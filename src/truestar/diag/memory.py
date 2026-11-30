@@ -160,11 +160,27 @@ class StepStats:
 
 @dataclass
 class MemoryTimeline:
+    """Per module memory events of one ``step`` with its start, peak and end ``stats``; ``to_text`` tabulates them.
+
+    Args:
+        step: the step number, an int.
+        events: the per module memory events of that step, a list.
+        stats: the StepStats (start, peak and end allocation) or None.
+    """
+
     step: int
     events: List[Event]
     stats: Optional[StepStats]
 
     def to_text(self, top: int = 10) -> str:
+        """The timeline as a table of per module memory after each forward or backward.
+
+        Args:
+            top: how many of the largest increases the last line names (default 10).
+        Returns:
+            str: the start, peak and end bytes of the step, one row per module event with its phase, allocated
+            bytes, change, peak and output shapes, then the largest increases.
+        """
         lines = [f"truestar memory timeline, step {self.step}"]
         if self.stats is not None:
             s = self.stats
@@ -184,12 +200,42 @@ class MemoryTimeline:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
+        """The timeline as a JSON ready dict.
+
+        Returns:
+            dict with "step", "stats" (None when the step has none) and "events", one dict per event.
+        """
         return {"step": self.step, "stats": None if self.stats is None else vars(self.stats),
                 "events": [vars(e) for e in self.events]}
 
 
 @dataclass
 class OOMReport:
+    """A CUDA out of memory explained: the step, phase and module where it failed, the user line, memory
+    counters, the modules and tensors holding the most memory, and the peak trend over recent steps.
+
+    Args:
+        step: the step where the allocation failed, an int.
+        phase: "forward", "backward" or "outside modules".
+        module: qualified name of the module instance, or None.
+        module_type: the class name of that module, or None.
+        module_source: file:line of that module's forward, or None.
+        module_chain: the chain of modules active at the failure, a list of str.
+        failed_bytes: bytes the failed allocation asked for, an int or None.
+        failed_text: the original error text, a str.
+        user_line: (file, line, function, code) of the user's line, or None.
+        allocated: bytes allocated, an int.
+        reserved: bytes reserved, an int.
+        capacity: device memory in bytes, an int.
+        step_peak: peak bytes of the step, an int.
+        top_modules: (module, bytes kept by its forward, output shapes) of the heaviest modules, a list.
+        top_tensors: (label, shape, dtype, bytes) of the largest tensors, a list.
+        trend: the StepStats of recent steps, a list.
+        trend_verdict: what the trend shows, a str.
+        context: extra text, a str, default empty.
+        error: the error message, a str, default empty.
+    """
+
     step: int
     phase: str                      # "forward", "backward" or "outside modules"
     module: Optional[str]           # qualified name of the module instance
@@ -211,6 +257,13 @@ class OOMReport:
     error: str = ""
 
     def to_text(self) -> str:
+        """The out of memory report as readable text.
+
+        Returns:
+            str: where the step failed (phase and module), the failed allocation against the device counters,
+            the failing user line, the module chain, the top memory holders, the largest live CUDA tensors
+            and the trend verdict.
+        """
         where = self.phase if self.module is None else f"{self.phase} of {self.module}"
         lines = [f"truestar memory: CUDA out of memory at step {self.step}, {where}"
                  + (f" ({self.module_type}, {self.module_source})" if self.module else "")]
@@ -236,6 +289,11 @@ class OOMReport:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
+        """The out of memory report as a JSON ready dict.
+
+        Returns:
+            dict of every field of the report, with "trend" as a list of one dict per recent step.
+        """
         d = {k: v for k, v in vars(self).items() if k != "trend"}
         d["trend"] = [vars(s) for s in self.trend]
         return d
@@ -251,6 +309,14 @@ class MemoryTracker(ContextDecorator):
     History (per step peaks and per module events) persists across uses of the same tracker, which
     is what makes the trend in the report possible. A new step starts at each call of the root
     module's forward unless :meth:`step` is called by hand.
+
+    Args:
+        model: the nn.Module whose calls are tracked.
+        device: the device to read memory from, default None (the device of the first CUDA parameter, else cuda when available, else cpu).
+        top: how many modules and tensors the report lists, an int, default 5.
+        keep_steps: how many recent steps keep their events, an int, default 3.
+        verbose: print the OOM report to stream (stderr when None), default True.
+        stream: where the report is printed, default None.
     """
 
     def __init__(self, model: nn.Module, device: Optional[torch.device] = None, top: int = 5,
@@ -554,7 +620,13 @@ class MemoryTracker(ContextDecorator):
 
     # -- summaries
     def memory_timeline(self, step: int = -1) -> MemoryTimeline:
-        """Per module memory events of one step (default: the latest)."""
+        """Per module memory events of one step (default: the latest).
+
+        Args:
+            step: a step number, or a negative index into the recorded steps; default -1 (the latest).
+        Returns:
+            the MemoryTimeline of that step; an empty one (step 0) when no step was recorded.
+        """
         if not self.steps:
             return MemoryTimeline(0, [], None)
         st = self.steps[step] if step < 0 else next(s for s in self.steps if s.step == step)
@@ -562,9 +634,24 @@ class MemoryTracker(ContextDecorator):
 
 
 def track_memory(model: nn.Module, **kw) -> MemoryTracker:
-    """Create a :class:`MemoryTracker`; use it as ``with tracker:`` or ``@tracker``."""
+    """Create a :class:`MemoryTracker`; use it as ``with tracker:`` or ``@tracker``.
+
+    Args:
+        model: the nn.Module whose calls are tracked.
+        **kw: the other arguments of MemoryTracker (device, top, keep_steps, verbose, stream).
+    Returns:
+        a MemoryTracker.
+    """
     return MemoryTracker(model, **kw)
 
 
 def memory_timeline(tracker: MemoryTracker, step: int = -1) -> MemoryTimeline:
+    """The MemoryTimeline of ``step`` (default: the latest) recorded by ``tracker``.
+
+    Args:
+        tracker: the MemoryTracker that recorded the steps.
+        step: a step number, or a negative index into the recorded steps; default -1 (the latest).
+    Returns:
+        the MemoryTimeline of that step.
+    """
     return tracker.memory_timeline(step)

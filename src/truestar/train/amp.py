@@ -49,7 +49,15 @@ class AutocastPolicy:
     torch 2.11: linear, matmul, conv2d and scaled dot product attention return float16 or bfloat16;
     softmax, log_softmax, layer_norm, gelu, tanh and relu follow their input; mse_loss and
     cross_entropy run in float32 (the training step casts model outputs to float32 before the loss).
-    For CUDA's lists pass ``fp32_ops={"softmax", "log_softmax", "layer_norm", ...}``."""
+    For CUDA's lists pass ``fp32_ops={"softmax", "log_softmax", "layer_norm", ...}``.
+
+    Args:
+        dtype: the low precision dtype, torch.float16 (default) or torch.bfloat16.
+        low_ops: names of the ops that run in dtype, a frozenset, default {"linear", "matmul", "conv2d", "attention"}.
+        fp32_ops: names of the ops that run in float32 with their low precision inputs cast up, a frozenset, default empty.
+    Raises:
+        IRError: dtype is not float16 or bfloat16, or an op is in both low_ops and fp32_ops.
+    """
 
     dtype: torch.dtype = torch.float16
     low_ops: FrozenSet[str] = frozenset({"linear", "matmul", "conv2d", "attention"})
@@ -67,11 +75,22 @@ class AutocastPolicy:
         """torch.autocast("cuda")'s lists for the ops the IR has: linear, matmul, conv2d and attention
         in ``dtype``; softmax, log_softmax, the norms (batch norm too: its float32 statistics, as
         cuDNN keeps them), exp, log, pow, rsqrt and sum in float32
-        (torch 2.11; scripts/bench_train_amp.py prints the live lists next to its rows)."""
+        (torch 2.11; scripts/bench_train_amp.py prints the live lists next to its rows).
+
+        Args:
+            dtype: the low precision dtype, torch.bfloat16 (default) or torch.float16.
+        Returns:
+            an AutocastPolicy with CUDA's lists for the ops the IR has.
+        """
         return cls(dtype, fp32_ops=frozenset({"softmax", "log_softmax", "layer_norm", "group_norm", "rms_norm", "batch_norm",
                                                "exp", "log", "pow", "rsqrt", "sum"}))
 
     def config(self) -> dict:
+        """The policy as a dict.
+
+        Returns:
+            dict with "dtype" (a name such as "float16"), and the sorted "low_ops" and "fp32_ops".
+        """
         return {"dtype": str(self.dtype).replace("torch.", ""), "low_ops": sorted(self.low_ops),
                 "fp32_ops": sorted(self.fp32_ops)}
 
@@ -84,7 +103,15 @@ class LossScaler:
     ``1 / scale`` after it. If any gradient entry is NaN or infinite the step is skipped (params and
     optimizer state keep their values), the scale is multiplied by ``backoff_factor`` and the growth
     counter resets. After ``growth_interval`` consecutive finite steps the scale is multiplied by
-    ``growth_factor`` (if the result is finite in float32) and the counter resets."""
+    ``growth_factor`` (if the result is finite in float32) and the counter resets.
+
+    Args:
+        init_scale: the starting scale, a float, default 2.0 ** 16.
+        growth_factor: multiplier after growth_interval finite steps, a float, default 2.0.
+        backoff_factor: multiplier after a step with a non finite gradient, a float, default 0.5.
+        growth_interval: consecutive finite steps before the scale grows, an int, default 2000.
+        enabled: False turns the scaler off, default True.
+    """
 
     init_scale: float = 2.0 ** 16
     growth_factor: float = 2.0
@@ -93,11 +120,24 @@ class LossScaler:
     enabled: bool = True
 
     def config(self) -> dict:
+        """The scaler's settings as a dict.
+
+        Returns:
+            dict of init_scale, growth_factor, backoff_factor, growth_interval and enabled.
+        """
         return asdict(self)
 
 
 def autocast(prog: Program, policy: AutocastPolicy = AutocastPolicy(), name: Optional[str] = None) -> Program:
-    """Apply the mixed precision policy to a forward program (see the module docstring)."""
+    """Apply the mixed precision policy to a forward program (see the module docstring).
+
+    Args:
+        prog: a forward Program.
+        policy: the AutocastPolicy, default AutocastPolicy() (float16, the default op lists).
+        name: name of the result, default "autocast_" plus the program name.
+    Returns:
+        a new Program with casts inserted around the ops in the policy's lists; the input program is not changed.
+    """
     cache: Dict[tuple, Value] = {}
 
     def cast(e: Editor, x: Optional[Value], dtype: torch.dtype) -> Optional[Value]:
@@ -144,7 +184,7 @@ def _group_escapes(prog: Program) -> set:
 
 def emulate_precision(prog: Program, dtypes: Sequence[torch.dtype] = ROUNDED_DTYPES,
                       kernel_groups: bool = True, profile=None, range_only: bool = False,
-                      rounding: str = "nearest") -> Program:
+                      rounding: str = "nearest", seed: int = 0) -> Program:
     """Round after every op whose result is declared in one of ``dtypes`` (reference interpreter
     only, see the module docstring). The rounded value keeps the original name and identity, so the
     program's outputs and every reader see the rounded value.
@@ -157,26 +197,57 @@ def emulate_precision(prog: Program, dtypes: Sequence[torch.dtype] = ROUNDED_DTY
     ``profile``: a :class:`truestar.devsim.Profile` or its name (``"sim:ane"``). Every float result
     rounds to the profile's storage dtype (the declared dtype when it has none) under its rules,
     and the float inputs of its ``ir_low_ops`` round to its low precision dtype. Without a profile
-    the rounding is IEEE round to nearest even in the declared dtype.
+    the rounding is IEEE round to nearest even in the declared dtype. ``rounding="toward_zero"``
+    rounds every 16 bit value to its neighbour on the zero side instead; ``rounding="random"``
+    rounds every 16 bit value to one of its two neighbours at random, the upper one with probability
+    its distance from the lower one over their spacing (unbiased), drawn from a generator seeded by
+    ``seed`` and the rounding's position, so the run is a pure function of the program, the inputs
+    and ``seed``. Both stay within one unit in the last place of round to nearest. Directed rounding
+    moves every term of a sum the same way and so keeps the sign of a sum that cancels; independent
+    random roundings do not, as a different but equally correct evaluation order does not.
 
     ``range_only``: the inserted casts do not round; a value stays exact unless it is beyond the
     declared dtype's range, where it becomes infinite as rounding to that dtype would make it. With
     ``dtypes=LOW_DTYPES`` this is the float64 reference of a mixed precision program that overflows
     where its declared float16 values overflow (so a loss scaler skips the steps torch and the
-    compiled program skip) and is exact otherwise: the end to end reference of ``mixed=True``."""
+    compiled program skip) and is exact otherwise: the end to end reference of ``mixed=True``.
+
+    Args:
+        prog: the Program to rewrite.
+        dtypes: the declared dtypes that are rounded, default float32, float16 and bfloat16.
+        kernel_groups: round only values that leave one backward kernel's group of nodes, default True.
+        profile: a truestar.devsim.Profile or its name such as "sim:ane", default None (IEEE rounding in the declared dtype).
+        range_only: casts only turn values beyond the declared dtype's range into infinity and do not round, default False.
+        rounding: "nearest" (default), "toward_zero" or "random" for the 16 bit values.
+        seed: int seed of the random rounding, default 0.
+    Returns:
+        a new Program whose outputs and readers see the rounded values.
+    Raises:
+        IRError: rounding is not "nearest", "toward_zero" or "random".
+    """
     if profile is not None:
         return _emulate_profile(prog, profile, kernel_groups)
     nodes: List[Node] = []
     names = {v.name for v in prog.inputs + prog.params} | {o.name for n in prog.nodes for o in n.outputs}
+    if rounding not in ("nearest", "toward_zero", "random"):
+        raise IRError(f"emulate_precision: rounding must be nearest, toward_zero or random, not {rounding!r}")
     escapes = _group_escapes(prog) if kernel_groups else None
     k = 0
+    site = [0]
+
+    def directed() -> Dict:
+        if rounding == "toward_zero":
+            return {"toward_zero": True}
+        site[0] += 1
+        return {"random_round": int(seed) * 1_000_003 + site[0]}
+
     for n in prog.nodes:
         dt = n.output.type.dtype
-        if (rounding == "toward_zero" and n.op == "cast" and not n.attrs.get("sr") and dt.is_floating_point
+        if (rounding != "nearest" and n.op == "cast" and not n.attrs.get("sr") and dt.is_floating_point
                 and torch.finfo(dt).bits < 32):
-            # the program's own 16 bit casts (the policy's, a gradient cast back) round toward zero too;
+            # the program's own 16 bit casts (the policy's, a gradient cast back) round the same way;
             # the casts inside stochastic rounding keep round to nearest, which their algorithm needs
-            nodes.append(Node("cast", n.inputs, {**n.attrs, "toward_zero": True}, n.output, n.source))
+            nodes.append(Node("cast", n.inputs, {**n.attrs, **directed()}, n.output, n.source))
             continue
         if n.extra_outputs or n.op in _EXACT_OPS or dt not in dtypes or (
                 escapes is not None and id(n.output) not in escapes):
@@ -190,8 +261,8 @@ def emulate_precision(prog: Program, dtypes: Sequence[torch.dtype] = ROUNDED_DTY
         raw = Value(raw_name, n.output.type, "op")
         nodes.append(Node(n.op, n.inputs, dict(n.attrs), raw, n.source))
         attrs = {"dtype": dt, "range_only": True} if range_only else {"dtype": dt}
-        if rounding == "toward_zero":
-            attrs["toward_zero"] = True
+        if rounding != "nearest" and torch.finfo(dt).bits < 32:
+            attrs.update(directed())
         nodes.append(Node("cast", (raw,), attrs, n.output, n.source))
     out = Program(prog.name, list(prog.inputs), list(prog.params), dict(prog.param_data), nodes,
                   list(prog.outputs), dict(prog.symbols))
@@ -245,7 +316,12 @@ def _emulate_profile(prog: Program, profile, kernel_groups: bool) -> Program:
 
 class EmulatedReferenceExecutor:
     """The reference interpreter on ``emulate_precision(program)``: float64 arithmetic rounded to
-    each value's declared dtype after every op."""
+    each value's declared dtype after every op.
+
+    Args:
+        dtypes: the declared dtypes that are rounded after every op, default float32, float16 and bfloat16.
+        profile: a truestar.devsim.Profile or its name, default None.
+    """
 
     name = "reference_emulated"
 
@@ -256,9 +332,23 @@ class EmulatedReferenceExecutor:
             self.name = f"reference_{profile if isinstance(profile, str) else profile.name}"
 
     def transform(self, program: Program) -> Program:
+        """The program with every op rounded to its declared dtype.
+
+        Args:
+            program: the program to emulate.
+        Returns:
+            Program: ``emulate_precision(program)`` for this executor's dtypes and profile.
+        """
         return emulate_precision(program, self.dtypes, profile=self.profile)
 
     def prepare(self, program: Program) -> Callable[[Sequence[torch.Tensor]], List[torch.Tensor]]:
+        """A function that runs the program on the emulating reference interpreter.
+
+        Args:
+            program: the program to run.
+        Returns:
+            callable: ``run(inputs)`` takes a sequence of tensors and returns the list of outputs.
+        """
         from ..ir import reference
 
         emulated = self.transform(program)

@@ -89,7 +89,13 @@ _CODE_NAMES = {0: "int", 1: "uint", 2: "float", 3: "opaque handle", 4: "bfloat",
 
 
 class DLPackError(ValueError):
-    """An exchange that would be wrong, unsafe or a hidden copy. ``code`` is stable."""
+    """An exchange that would be wrong, unsafe or a hidden copy. ``code`` is stable.
+
+    Args:
+        code: the stable slug of the refusal (for example "dlpack_requires_grad"), a str.
+        message: what is wrong, a str.
+        suggestion: how to fix it, a str, default empty; added to the message as a "fix:" line.
+    """
 
     def __init__(self, code: str, message: str, suggestion: str = ""):
         self.code = code
@@ -98,12 +104,32 @@ class DLPackError(ValueError):
         super().__init__(f"{message}" + (f"\n  fix: {suggestion}" if suggestion else ""))
 
     def to_dict(self):
+        """The error as a JSON ready dict.
+
+        Returns:
+            dict with "code", "message" and "suggestion".
+        """
         return {"code": self.code, "message": self.message, "suggestion": self.suggestion}
 
 
 @dataclass(frozen=True)
 class DLPackInfo:
-    """What a capsule says, read without consuming it."""
+    """What a capsule says, read without consuming it.
+
+    Args:
+        versioned: True for a DLPack 1.0 capsule (dltensor_versioned), False for the legacy dltensor.
+        version: the (major, minor) pair of a versioned capsule, None for a legacy one.
+        device: the device kind as a str, such as "cpu", "cuda" or "rocm".
+        device_id: the device index, an int.
+        dtype: the torch dtype, or None when PyTorch has none for it.
+        dtype_desc: the dtype as text, such as "float32".
+        shape: the dims, a tuple of ints.
+        strides: the strides in elements, a tuple of ints; None means compact row major.
+        byte_offset: offset of the first element from data, an int.
+        data: the address of the buffer, an int.
+        readonly: the capsule marks the memory read only, a bool.
+        copied: the capsule marks the memory as a copy made by the producer, a bool.
+    """
 
     versioned: bool
     version: Optional[Tuple[int, int]]
@@ -120,10 +146,12 @@ class DLPackInfo:
 
     @property
     def compact(self) -> bool:
+        """True when the strides are None or are the compact row major strides of ``shape``."""
         return self.strides is None or self.strides == _compact_strides(self.shape)
 
     @property
     def negative_strides(self) -> bool:
+        """True when a dimension longer than 1 has a negative stride."""
         return self.strides is not None and any(s < 0 for s, n in zip(self.strides, self.shape) if n > 1)
 
     def __str__(self) -> str:
@@ -142,7 +170,15 @@ def _compact_strides(shape) -> Tuple[int, ...]:
 
 
 def inspect_capsule(capsule) -> DLPackInfo:
-    """Read a DLPack capsule (legacy ``dltensor`` or 1.0 ``dltensor_versioned``) without consuming it."""
+    """Read a DLPack capsule (legacy ``dltensor`` or 1.0 ``dltensor_versioned``) without consuming it.
+
+    Args:
+        capsule: a PyCapsule named dltensor or dltensor_versioned.
+    Returns:
+        a DLPackInfo describing the tensor; the capsule stays usable.
+    Raises:
+        DLPackError: code "dlpack_bad_capsule" when the object is not a capsule or was already consumed.
+    """
     name = _GetName(capsule) if type(capsule).__name__ == "PyCapsule" else None
     if name not in (b"dltensor", b"dltensor_versioned"):
         used = name in (b"used_dltensor", b"used_dltensor_versioned")
@@ -346,7 +382,21 @@ def from_dlpack(obj: Any, *, name: str = "tensor", expect=None, device=None, str
     ``expect`` is a ``Tensor[...]`` annotation or an IR ``TensorType``: dtype, rank and fixed dims must
     match (symbolic dims are bound later by the function call). ``device`` asks for a device and
     refuses a cross device copy unless ``copy=True``. ``stream`` is the consumer stream (CUDA).
-    Raises DLPackError with a stable ``code``."""
+    Raises DLPackError with a stable ``code``.
+
+    Args:
+        obj: an object with __dlpack__ (or a capsule) to import.
+        name: how the tensor is called in messages, a str, default "tensor".
+        expect: a Tensor[...] annotation or an IR TensorType the dtype, rank and fixed dims must match, default None (no check).
+        device: the device the result must be on, default None (wherever obj is); a cross device copy is refused unless copy=True.
+        stream: the consumer stream (CUDA), default None.
+        allow_readonly: accept read only memory, default False.
+        copy: allow a copy across devices, default False.
+    Returns:
+        a torch tensor sharing obj's memory.
+    Raises:
+        DLPackError: with a stable code such as "dlpack_bad_capsule", "dlpack_dtype_mismatch", "dlpack_not_supported", "dlpack_refused_by_producer", "dlpack_unsupported_dtype", "dlpack_negative_strides", "dlpack_readonly" or "dlpack_device_mismatch".
+    """
     return import_with_info(obj, name=name, expect=expect, device=device, stream=stream,
                             allow_readonly=allow_readonly, copy=copy)[0]
 
@@ -359,7 +409,17 @@ def to_dlpack(t: torch.Tensor, *, stream=None, versioned: bool = True):
 
     ``stream`` is the consumer's stream (CUDA); the producer (PyTorch) makes it wait for pending work.
     Refuses what DLPack cannot carry, with the fix: a tensor that requires grad (detach it, the
-    gradient would be lost silently), a conjugate or negative view (resolve it), sparse layouts."""
+    gradient would be lost silently), a conjugate or negative view (resolve it), sparse layouts.
+
+    Args:
+        t: the torch tensor to export.
+        stream: the consumer's stream (CUDA), default None.
+        versioned: ask for a DLPack 1.0 capsule (dltensor_versioned), default True; falls back to the legacy capsule when the tensor type does not take max_version.
+    Returns:
+        the PyCapsule that carries t.
+    Raises:
+        DLPackError: code "dlpack_not_supported" (not a torch tensor), "dlpack_requires_grad", "dlpack_layout" (not strided) or "dlpack_lazy_view" (conjugate or negative view).
+    """
     if not isinstance(t, torch.Tensor):
         raise DLPackError("dlpack_not_supported", f"to_dlpack takes a torch tensor, got {type(t).__name__}")
     if t.requires_grad:

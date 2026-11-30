@@ -55,7 +55,12 @@ def test_import_matches_pytorch_float64(name):
         assert _rel(g, w) < 1e-10, (name, _rel(g, w))
 
 
-@pytest.mark.parametrize("name", COVERED)
+# measured at 20 s or more (.test_durations): the slow tier, off with -m "not slow"
+SLOW_COMPILES = {"deeplabv3_mobilenet", "detr", "fcn_resnet50", "maskrcnn_dense", "maskrcnn_roi", "retinanet_dense"}
+
+
+@pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.slow) if n in SLOW_COMPILES else n
+                                  for n in COVERED])
 def test_compiled_cpu_float32_is_verified_on_first_call_with_no_fallback(name):
     pytest.importorskip("numba")
     from truestar.compiler import compile_program

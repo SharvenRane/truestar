@@ -34,10 +34,27 @@ and a whole attention block are each one kernel.
 | `Dim(size)` | the value of a size (an int, or a symbol bound at call time) |
 | `Index(axis)` | the current index along an axis, as a number |
 | `Load(buffer, index, pad=None)` | element of an input; each index entry is an `Axis`, an `int` (0 for a broadcast dim) or a strided index (below) |
-| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `math.expm1` in numba, `libdevice.expm1` in Triton) |
+| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `math.expm1` in numba, `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below) |
 | `Binary(op, a, b)` | `add sub mul div maximum minimum`, comparisons `lt le gt ge eq ne`, logic `and or` |
 | `Where(c, a, b)` | select |
 | `Reduce(op, axis, body)` | `sum max min` of body over axis |
+
+### Rounding to 16 bits inside a kernel (2026-11-28)
+
+`K.rnd(x, "bfloat16")` (or `"float16"`) is the float32 value `x` rounded to that dtype and widened
+again: what storing `x` in a buffer of that dtype and loading it back gives (round to nearest even,
+overflow to infinity, the subnormals of the 16 bit dtype). A kernel computes in float32 and rounds
+only when it stores, so before this op a 16 bit intermediate value needed a buffer, and a kernel,
+of its own; the compiler uses the op to keep such a value inside its reader with the bits the
+buffer held (docs/history/COMPILER_LOG.md, View fusion). Triton emits the store's own conversion and a widening
+(`x.to(tl.bfloat16).to(tl.float32)`), the CPU backend rounds at the dtype's precision and exponent
+range (`_rnd16`). The float64 reference reads the op as the identity: the rounding is an error of
+the kernel there, so a kernel that contains it is judged with the tolerance of a kernel that reads
+or writes a buffer of that dtype (`verify.rounded_dtypes`); the rounded run and the error model of
+docs/TOLERANCE.md round and perturb at that node with the 16 bit unit roundoff. A value that
+overflows the 16 bit dtype there fails the check as an overflowing 16 bit output does (infinities
+differ from the reference). Round once math passes the op through (it is exact); Metal and Lumen
+do not take it.
 
 ### Strided indices (2026-11-24)
 
@@ -125,6 +142,37 @@ scheduler whether the kernel fits a loop shape, and if not materializes the near
 producer and asks again. The tensor IR can call `triton_backend.plan(kernel)` the same way; it
 raises `Unschedulable` with the reason.
 
+## 4b. A fused value has the stored value's bits (2026-11-28)
+
+The fusion pass of the tensor IR (`compiler/lower.py`) decides per program which values become
+buffers: a value with one reader is inlined, the same value with two readers in two kernels is
+stored, and `_unmaterialize` inlines stored values again. So two programs that share a subgraph
+store different values of it: the update of one tensor in a replica that owns only that tensor
+against the single device step, a pipeline stage's forward program against the whole model's
+backward program. They give the same float32 bits only if inlining a value never changes a bit.
+
+In a Triton kernel that holds by construction: a kernel with float32 outputs computes every value
+in float32, so a register value is the number a store and a load would give. In a numba kernel it
+did not hold. The generated loop computes two float32 loads in float32, but a float32 load against
+a Python float literal, the result of the division helper and a reduction's accumulator are
+float64, so an inlined float32 value stayed a float64 register value and no store ever rounded it.
+Measured on the compiled CPU executor before the fix: 85 of 256 entries of a weight after one AdamW
+step (the optimizer's float64 scalar chain and the float32 clipping factor fused into the update
+kernel of a replica that owns one tensor), and 7.5e-9 in a weight gradient of a pipeline stage (the
+stage's forward program fused the linear layer into the GELU, the whole backward program stored the
+pre activation, so the two programs multiplied by activations that differed in the last bit).
+
+The rule now: on the CPU the lowering wraps the expression of every inlined float32 value in
+`round32` (`Lowering._as_stored`), and numba emits `np.float32(...)` for it: the value is rounded
+once, to nearest, where its store would have rounded it. Constants, float32 loads and values already
+rounded are left alone. The float64 references take `round32` as the identity, so verification
+compares with the same unrounded float64 result as before, and the error model gives it no error of
+its own (the op under it already has one unit roundoff). Tests: tests/test_fusion_bits.py.
+
+Not covered: 16 bit programs on the CPU (a float16 value is stored through float32 and rounded
+outside the kernel, which no numba expression reproduces, so there a fused value keeps float32
+precision as before), and `kernel.Graph` on the CPU (it inlines everything but the outputs).
+
 ## 5. GPU loop shapes
 
 The Triton scheduler (`triton_backend.plan`) chooses a shape from the IR structure only. Op names
@@ -132,11 +180,34 @@ never matter, so a new layer written with the plain ops above is fused if its st
 
 | Shape | IR structure | Code |
 |---|---|---|
-| tile | no reductions, or reductions that all run over axes of one size and each give one value per row | 2D block of rows by lanes; whole row in registers up to 4096, looped above |
+| tile | no reductions, or reductions that all run over axes of one size and each give one value per row | 2D block of rows by lanes; whole row in registers up to 4096, looped above. Since 2026-11-28: a reduction over at most 8 static terms with one value per row is written out term by term, and a row reduction kernel may store outputs per row next to its outputs per element (both below) |
 | contraction | one `sum` of a product whose factors split the output axes (matmul), any elementwise prologue on the factors and epilogue on the result | tiled `tl.dot` with grouped program order |
 | attention | `sum_j W[i, j] * V[j, d]` where `W` is a linear combination of softmaxes over `j`, each softmax score any elementwise function of one dot product, indices and loads | one online softmax pass with one running max, sum and accumulator per softmax term |
 | conv (2026-11-24) | a chain of two or more nested sums over a product `a * b` with a strided load, whose output axes split into M axes (only in `a`), N axes (only in `b`) and batch axes (in both); any elementwise epilogue | implicit GEMM: M axes flattened into rows (batch times output pixels), N into columns (output channels), the summed axes into K. No unfolded input is written; zero padding is the load mask |
 | window (2026-11-24) | a kernel with a strided load whose reductions all have static sizes (at most 4096 steps per output element) and none is GEMM shaped | each program owns a block of output elements; every reduction is a loop inside it, nested as written. Pooling, depthwise and grouped convolution, the gather form of the max pooling gradient |
+
+Tile details added 2026-11-28:
+
+* **Short reductions are written out** (`triton_backend.unrolled`). A sum, max or min over a
+  static axis of at most 8 entries, with one value per row and no output along the reduced size,
+  used to be a block reduction: every row padded to 16 lanes, 16 rows per program. The sum over
+  the 4 repeats of a grouped query attention's key gradient (262144 rows of 4) took 18.0 us on an
+  RTX 5070 Ti that way. Now the program holds `BR` rows of one value each (512 by default, as a
+  pointwise program) and adds the terms in the order of the source, `((t0 + t1) + t2) + ...`:
+  its time is in the sprint end benchmark pass. The order is fixed, so the bits no longer follow the launch config (as a block
+  reduction they changed with `BR` and the warps: 18 of 28 configs gave other float32 bits than
+  the default) and such a kernel is tuned freely even when deterministic. A sum of terms that are
+  all `-0.0` is `-0.0` (the padded block gave `+0.0`). Such kernels carry `unroll=v1` in their
+  cache key.
+* **Outputs per row** (`triton_backend._plan_tile_rows`). Output 0 is over (rows, lane) and decides
+  the shape; every other output is over the same axes or over the rows alone (the same axis
+  objects, then unit axes for kept dims), and a row output's expression may not depend on the
+  lane. The program computes each reduction once and stores the row outputs from the values the
+  lane outputs read: an RMSNorm forward is one program that writes the normalized output and the
+  row's mean of squares (2.9 us for 8 x 256 x 512, against 2.3 us for the row kernel plus 3.8 us
+  for the pointwise kernel that loads its result). Outputs of any other axis sets are refused as
+  before. The CPU backend takes such a kernel as it takes any (one loop nest per output); Metal
+  and Lumen refuse it.
 
 Conv details (code in `kernel/triton_conv.py`, a kernel family of its own; it uses the shared
 emitter and launch ABI of `triton_backend.py` but none of the contraction code):
@@ -182,13 +253,33 @@ Attention details:
   program stores its float32 running max, sum and accumulator to a workspace laid out [chunks,
   batch, query rows, terms, BD + 2]; a second generated kernel (`kern_splitkv`) merges the chunks
   in the fixed order 0, 1, 2, ... (a chunk whose keys are all masked stores max -inf and sum 0 and
-  adds nothing) and applies the same epilogue. The default chunk (`triton_backend.kv_chunk`) is the
-  smallest power of two that keeps about 4 waves of programs on the GPU's SMs, and a decode splits
-  only when one program would otherwise walk at least 2048 keys in a row (waves times context):
-  below that the second launch costs more than it saves. A decode that does not split, and every
+  adds nothing) and applies the same epilogue. The chunk (`triton_backend.decode_kv_chunk`, since
+  2026-11-28) is a pure function of the context length N: clamp(pow2(ceil(N / 16)), 256, 2048) keys,
+  no split when one chunk holds every key (N up to 256). It is the same in the default and the
+  deterministic mode, at every batch size and on every GPU, and the autotuner never changes it, so a
+  request decoded alone has the bits it has in a batch (tests/test_decode_split_rule.py). Until
+  2026-11-27 the default mode aimed at about one wave of programs of the GPU's SMs (so the chunk
+  followed the SM count and the batch) and the deterministic one used 256 keys from 2048 keys on.
+  Fused merge (2026-11-28, `FUSE_COMBINE`): the last program of a query block to store its partials
+  (an acquire release ticket at gpu scope after a CTA barrier; one zeroed int32 ticket per batch
+  entry and query block, in a buffer per device with a region per kernel plan) merges the chunks
+  itself with the same code and order as `kern_splitkv`, loading through L2, runs the epilogue and
+  sets its ticket back to zero. One launch per decode instead of two, the same bits (tested
+  bitwise against the two kernel merge). AMD plans, the torch free runtime launcher and a launch
+  whose tickets would first be allocated inside a graph capture keep the second kernel. A decode
+  that does not split, and every
   prefill, keeps the blocks it had before split KV. Multi term (differential) attention splits every term. The workspace is allocated
-  per call like the split K one, so CUDA graph capture works. Paged KV caches and grouped query
-  heads reach the kernel already gathered and expanded (docs/LLM.md), so they split the same way.
+  per call like the split K one, so CUDA graph capture works. The merge runs one program per 32
+  value columns and loads chunk c + 1 while it merges chunk c (same order, same bits; a batch 1
+  merge of 64 chunks went from 18 to 11 us). Paged KV caches reach the kernel already gathered.
+* Grouped query attention (2026-11-27): q [B, KV, G, T, D] against k, v [B, KV, 1, N, D] (the
+  importer's form, docs/LLM.md) is one attention kernel. Before, the planner found two query side
+  axes and refused it, and the step ran as three kernels (scores, softmax, values). The query axis
+  is the one an index mask compares with the keys, else the last; a decode (G x T at most 16 rows,
+  static sizes, no index mask) folds G into the rows (`AttentionPlan.fold`), so one program reads
+  its KV head's keys and values once for all G query heads; otherwise G stays a batch axis. The
+  folded kernel gives the bits of the one program per head kernel over repeated K and V
+  (tests/test_gqa_decode.py). The Metal backend unfolds the plan.
 
 The Metal backend (`metal_backend.py`, docs/METAL.md) uses this scheduler's structure analysis and
 maps tile kernels to a pointwise or a threadgroup per row shape, contractions to SIMD group matrix
@@ -222,6 +313,29 @@ Each GPU loop shape has a launch config, a flat dict chosen per call signature:
 | tile, looped reduction (rows above 4096) | `BC num_warps` |
 | contraction | `BM BN BK GROUP num_warps num_stages KTAIL SPLIT_K` |
 | attention | `BM BN num_warps num_stages LPT SPLIT KV_CHUNK` |
+
+**Pointwise programs take 512 elements with 8 warps (2026-11-28, `POINTWISE_ELEMS`).** The default
+was 4096 elements with 8 warps, chosen on tensors far larger than the cache, where the DRAM bound
+hides everything else. On the tensors of a training step (0.4 to 17 MB, in the L2 cache of an RTX
+5070 Ti) a sweep of block shapes and warps with CUPTI kernel times showed one thing: a program is
+fast while every thread holds at most two elements (four for 16 bit kernels) and about three times
+slower beyond that, whatever the block shape. 512 elements with 8 warps is two per thread.
+
+| kernel (RTX 5070 Ti, Triton 3.7.1, median of 40 launches) | 4096 elements, 8 warps | 512 elements, 8 warps |
+|---|---|---|
+| bfloat16 `a * b`, 8 x 256 x 1408 | 22.9 us | 10.0 us (8.9 with 1024 elements) |
+| bfloat16 `silu`, 8 x 256 x 1408 | 25.2 us | 8.5 us |
+| float32 to bfloat16 cast, 4096 x 512 | 21.3 us | 5.1 us |
+| float32 to bfloat16 cast, 8 x 256 x 512 | 11.6 us | 3.0 us |
+| float32 to bfloat16 cast, 8 x 8 x 256 x 64 | 11.6 us | 3.5 us |
+| RMSNorm scale from a stored row sum, 8 x 256 x 512 | 13.9 us | 3.8 us |
+| AdamW update (three float32 outputs), 1408 x 512 | 17.5 us | 6.7 us |
+| float32 to bfloat16 cast, 2040 x 4096 (50 MB, DRAM bound) | 112 us (min 92) | 109 us (min 98) |
+
+A pointwise kernel's bits do not depend on its launch config, so no result changed (every config of
+the sweep gave the default's bits). The candidates of the autotuner keep the larger programs. Four
+elements per thread, the best for 16 bit kernels, is not the default: a float32 update with three
+outputs over 4096 x 512 took 125 us at 1024 elements against 67 us at 512.
 
 `triton_backend.default_config` is the fixed heuristic, `candidates` the search space (default
 first; contraction candidates are pruned by shape to at most 5 tiles plus split K neighbours),
@@ -319,22 +433,105 @@ bias, relu of a bias, a residual or both; it is chosen per shape bucket by timin
 `<base key>:library`) and verified like any launch config. See `kernel/library.py` and
 docs/COMPILER.md.
 
+### Decode step fusions (2026-11-28)
+
+For a decode step, a left factor with one row per entry of the folded batch axes (a `[rows, 1, K]`
+activation), the contraction shape takes two more forms (`triton_backend._plan_step`). Both are
+CUDA only (`plan(k, fused=False)` is what the Metal backend asks, and the fusion pass then splits
+as before). `TRUESTAR_DECODE_FUSION` chooses: `twin` (the default), `all`, `norm` or `0`. Measured
+2026-11-28 (RTX 5070 Ti, replayed graph of the serve step, bench preset): the twin is neutral at 1
+and 8 rows and 3% faster at 32 rows (630 against 652 us); the prologue is slower at every row
+count (802, 805 and 739 us against 746, 752 and 652 without it), because every program of every
+projection recomputes the norm and that costs more than the norm kernel it removes. So the
+prologue is opt in: fewer kernels did not mean a faster step here.
+
+* **Twin contraction** (`ContractionPlan.twins`): up to two sums over K of the same left factor
+  times different weights of one shape, `silu(x @ w1.T) * (x @ w3.T)`: the gate and up projections
+  of a SwiGLU are one kernel that loads the activation once and keeps one float32 accumulator per
+  weight. Each accumulator runs the chain its own kernel would, so in float32 the result has the
+  bits of the two kernel form (tested for every row bucket); in 16 bit programs the two kernel
+  form rounded the up projection to 16 bits before the product and the twin does not. No split K.
+* **Row statistic prologue** (`ContractionPlan.pre`): a sum nested in the left factor that depends
+  on the row only (the mean of squares of an RMSNorm) is computed by each program before its K
+  loop, so the norm is no kernel of its own and its output is never stored. The order is fixed by
+  the codegen constant `PRE_LANES` (64): lane l adds terms l, l + 64, l + 128, ... in that order,
+  then the lanes are added in pairs, then those sums in pairs, every step an elementwise add (no
+  `tl.sum`, whose tree follows the warps), so the statistic has the same bits for every tile and
+  row count. The fusion pass keeps the norm chain inlined in every projection that reads it
+  (`Lowering._step_prologue`).
+* The residual add was already the epilogue of the output and down projections.
+
+With both on, a Llama style layer of `truestar serve` is 10 Truestar kernels instead of 13; with
+the default (twin only) it is 12. Tests: tests/test_twin_contraction.py.
+
+**In place `index_copy` on two kernels (2026-11-28).** The KV cache write of a decode step
+(`x.index_copy_(0, index, rows)`) runs as `gather_native.index_copy_rows` on CUDA: one Triton
+kernel checks the index into a flag (range, negative wrap, and repeats by comparing every row's
+index with every other, so no sort), and a second reads the flag on the device and copies the rows
+only when it is clear, so a refused call writes nothing into a KV pool other sequences share and no
+host sync is needed. The torch step issued about thirteen small launches around each copy. With
+the check and the copy in one kernel (before the review fix, which stored a clamped row before the
+flag was read) an ungraphed step went from 133 to 109 GPU launches and the replayed graph did not
+get faster (745 us with and without); the two kernel form adds one launch per copy and has not
+been timed yet.
+`TRUESTAR_NATIVE_INDEX_COPY=0` keeps the torch step. Tests: tests/test_native_index_copy.py.
+
 ## 6b. Determinism
 
 * **Run to run:** every Truestar kernel gives the same bits for the same inputs, shapes and launch
   config. No kernel uses atomics; split K adds its partials in a fixed order in a second kernel.
 * **Across launch configs and batch sizes:** without split K, a contraction's result is bitwise
-  independent of the launch config (BM, BN, BK, warps, stages, KTAIL), measured over 72 configs for
-  IEEE float32 and TF32 dots: each output element is accumulated over K in the same order in every
-  tile shape. So a row's result does not depend on the batch it was computed in, nor on which
-  config tuning picked. Split K changes the order (partials of chunks), and its chunk count follows
-  M, so with split K a row computed in a batch of 7 and in a batch of 300 can differ in the last
-  bits (tests/test_contraction_split.py shows both).
+  independent of its output tile, warps, stages and program order (BM, BN, num_warps, num_stages,
+  GROUP), measured over 72 configs for IEEE float32 and TF32 dots: each output element is
+  accumulated over K in the same order in every tile shape. It is **not** independent of the K
+  walk (BK, KTAIL, SPLIT_K) outside deterministic mode. Measured 2026-11-28 (Triton 3.7.1): a
+  linear layer with a bias, K 64 and N 16, gives other bits with BK 64 than with BK 32 (113 of 128
+  outputs). The cause is a Triton rewrite, not the GPU: `tl.dot(a, b, zeros) + d` becomes
+  `tl.dot(a, b, d)`, so the sum starts from the addend instead of adding it at the end. The
+  rewrite needs one dot with a constant zero accumulator feeding the add directly, which is the
+  kernel exactly when one BK slab covers K and the single trip loop folds away. With several slabs
+  the accumulator is a loop value and the add stays an add. A contraction whose epilogue does not
+  add to the sum directly (no epilogue, a scale, a scale then a bias) showed no BK dependence. The
+  default BK follows the row count and the SM count, so outside deterministic mode such a row can
+  differ in the last bits between two batch sizes. A launch that reuses a config compiled for
+  another shape keeps the default's BK, KTAIL and SPLIT_K (`triton_backend.REUSE_ORDER_FREE`), so
+  a dynamic program equals its static compile on the 26 SM laptop GPU too. Split K changes the
+  order (partials of chunks), and its chunk count follows M, so with split K a row computed in a
+  batch of 7 and in a batch of 300 can differ in the last bits (tests/test_contraction_split.py
+  shows both).
+* **Rounding of every multiply and add.** Every Truestar Triton launch passes
+  `enable_fp_fusion=False`, and from sm_100 on that alone is not enough: LLVM packs two float32
+  values into one register (`mul.rn.f32x2`, `add.rn.f32x2`) and ptxas 12.8.93 contracts a packed
+  multiply into the packed add after it at every optimization level above 0, in spite of `.rn` and
+  `--fmad=false`. Measured 2026-11-28 on an RTX 5070 Ti: `q * c + r * s` over loaded values came
+  out as fma(q, c, r * s) in all 65536 elements, while the same expression with the cosine and
+  sine computed in the kernel stayed scalar and unfused. So the bits followed whether LLVM packed
+  the expression: a rotary embedding over stored cosines (the paged decode step) differed from one
+  that computes them (the dense step) in about 90 percent of the logits. `truestar/fpstrict.py`
+  wraps Triton's PTX stage for launches with fusion off and rewrites the packed add, sub and mul
+  into scalar round to nearest instructions (a packed fma is a spelled fma and stays). The package
+  installs it when Triton is imported; its key is part of Triton's cache key
+  (tests/test_fpstrict.py, tests/test_paged_kv.py). `truestar fingerprint` records whether the hook
+  is installed (`fpstrict_hook` and `fpstrict_key` in its environment), and `fingerprint compare`
+  lists a difference there with the other environment differences.
 * **`compile(..., deterministic=True)`** (and `CompiledExecutor`/`compile_program` with
   `deterministic=True`, or `None`, the default, which follows
   `torch.use_deterministic_algorithms`) never chooses a split from M or the SM count. Where K is
   one chain (K up to 1024, TF32, half precision, a symbolic K) `SPLIT_K` stays 1 and
-  `check_config` rejects a split config, also one read back from the tuning cache. A strict
+  `check_config` rejects a split config, also one read back from the tuning cache. The K sum of
+  a deterministic contraction starts from a zero Triton cannot see through
+  (`triton_backend._acc_zero`: the program index times 0.0), so the rewrite above never applies
+  and every BK and KTAIL gives the bits of the plain K order sum (since 2026-11-28, codegen
+  version 9; tests/test_detautotune.py checks K blocks 16 to 128, both tail forms, and rows across
+  batch sizes). Since codegen version 10 (2026-11-28) the default mode starts from the same opaque
+  zero, so a K block or tail form picked by timing no longer moves the bits of a default mode
+  contraction that runs one program along K (a default mode split cuts K at whole K blocks, so
+  with SPLIT_K above 1 both BK and SPLIT_K set the order, by design; measured on K 1064 with 8
+  rows, where the default is SPLIT_K 4), and the implicit GEMM convolution does too: its
+  K loop is one trip for a 1 x 1 convolution with at most BK channels and for a flat K at most BK,
+  and with a bias the bits followed BK there in the same way (tests/test_conv_kernels.py checks BK
+  16, 32 and 64 in both modes). Default mode results for a small K with a bias changed bits with
+  this version. A strict
   float32 contraction with a constant K above 1024 sums K in fixed chunks instead
   (`triton_backend.det_k_chunk`, since 2026-11-25): chunk c covers elements [512 c, 512 (c + 1)),
   each chunk is one fused multiply add chain in K order from zero, and the chunk sums are added
@@ -343,18 +540,68 @@ docs/COMPILER.md.
   program or in up to one program each (then added by `kern_splitk` in the same order) is a launch
   choice with the same bits (tests/test_contraction_split.py checks configs, batches, layouts and
   a float64 emulation of the order).
+* **Row buckets and the frozen K walk (2026-11-28, deterministic mode).** The K walk of a
+  contraction is what decides the order in which one output adds its K products: `BK`, `KTAIL` and
+  the deterministic K chunks. Up to 64 rows (folded rows: at every row count) it is a constant of the operand class
+  (`triton_backend.FROZEN_BK`: 64 for strict float32 and TF32, 128 for half precision; a weight
+  shape can be given its own block in `K_WALK_SHAPES`), never of the row count, the SM count or a
+  timing. Before, the defaults used BK 64, 32 and 16 for one weight depending on the rows (20 of
+  28 decode weight shapes had two or three walks between 1 and 512 rows). What follows the rows
+  is the tile, by row bucket 1, 2-4, 5-8, 9-16, 17-32, 33-64 (`m_bucket`, `BUCKET_TILES`): BM is
+  16 up to 16 rows and covers the bucket above (the weight is read once per call, not once per 16
+  rows), and BN narrows until about two waves of programs run (`BUCKET_WAVES`), with one warp per
+  1024 outputs; a narrow weight that cannot fill the SMs takes shorter tiles. Half precision and
+  TF32 keep their measured tiles up to 16 rows. The programs along deterministic K chunks stay a
+  launch choice. Measured 2026-11-28 on an RTX 5070 Ti as the replayed CUDA graph of the truestar
+  serve step (bench preset, strict float32, `scripts/profile_b32_step.py`, median of 24 samples,
+  tools interleaved): 747 to 584 us at 1 row, 751 to 590 us at 8 rows, 997 to 644 us at 32 rows
+  (1.28x, 1.27x, 1.55x). The kernels of a small model end when their slowest program ends, so more
+  and smaller programs win until the SMs are full; per kernel the 32 row time is at most 1.42x
+  the 1 row time (the head; the projections are under 1x). Not measured on an L4 or on a model
+  larger than the L2 cache yet. `scripts/sweep_bucket_tiles.py` times single kernels per bucket
+  under a bitwise check (42 and 63 tiles of the 512 x 512 weight were all bitwise equal; launched
+  from Python its timings are too compressed to choose tiles, the step profile is the tool), and
+  `TRUESTAR_BUCKET_TILES=<file>` lays a JSON table over the built in one. The file can name tiles
+  only, so it cannot change a bit. `TRUESTAR_FROZEN_WALK=0` gives the tiles of before.
+  Folded rows (batch axes folded into M) take none of this: other tiles changed their bits on an
+  L4, so until bitwise evidence exists there a deterministic folded contraction has one tile per
+  operand class at every row count (`triton_backend.FOLDED_TILE`), no split K, and the table file
+  does not reach it. Its cost at many rows is not timed yet, and the serve step times above were
+  measured with bucket tiles on folded rows. Plain rows up to 64 take the table on every SM count,
+  26 SMs as 70; the tiles measured per SM class decide above 64 rows and outside deterministic mode.
+  Above 64 rows the measured tiles keep their own K block (`FROZEN_ABOVE_BUCKETS` is off until BK
+  64 is timed against them); there the guarantee is the measured one of the bullet above. Folded
+  rows are the exception (the serve step, up to 512 rows of decode and prefill): they stay on the
+  frozen walk and on their one tile at every row count (review H3, 2026-11-28).
+  Tests: tests/test_bucket_tiles.py (table on 26, 58 and 70 SMs; on CUDA a row alone against the
+  row inside 2 to 64 rows, bitwise, float32 and bfloat16, folded and plain rows, float64
+  agreement, run to run).
+* **Deterministic tuning keeps the K walk (2026-11-28).** A contraction left
+  `CONFIG_FREE_KINDS`: compiled deterministic it is tuned over `ORDER_FREE["contraction"]` (BM,
+  BN, GROUP, warps, stages; SPLIT_K stays the default's, and folded rows tune nothing), the candidates
+  are the timing grid's tiles on the default's BK, KTAIL and SPLIT_K, a cached config with another walk is
+  refused, and the pick is checked bitwise against the default on the tuning inputs; its source
+  reads `order tuned`. Before, a deterministic contraction without folded rows was timed over BK
+  16 and 32 as well.
 * **Across GPUs of different sizes:** SM aware defaults change tiles and the number of programs
   along K, never the accumulation order in deterministic mode, so a deterministic compiled result
   does not depend on the GPU's SM count. Measured: the compiled executor gave bitwise equal outputs on an RTX
   5070 Ti (70 SMs) and an RTX 5060 Laptop GPU (26 SMs) for an MLP, a TransformerEncoderLayer and
   resnet18 (scripts/laptop_fingerprint.py), before and after the change.
 * **Launch configs in deterministic mode.** Tuning by timing picks the fastest config, and that pick
-  differs per GPU and can differ per run. For a contraction (without split K) or a pointwise tile
-  the pick cannot change the bits, so these are still tuned. For attention and for reductions
-  (`tile_single`, `tile_looped`) the block sizes and warps set the order of the sums and of the
-  online softmax rescaling, so a kernel compiled deterministic keeps their default config, which
-  depends only on the shapes: it is neither tuned nor read from the tuning cache, and
-  `launch_configs()` reports its source as `pinned` (`triton_backend.bits_follow_config`). Measured
+  differs per GPU and can differ per run. For a pointwise tile the pick cannot change the bits, so
+  it is still tuned. A contraction is tuned over its output tile, warps, stages and program order
+  only: its K walk (BK, KTAIL, SPLIT_K) stays the default's, a cached config with another K walk
+  is refused, and the pick is checked bitwise against the default like every order keeping choice
+  below (source `order tuned`; before 2026-11-28 `CONFIG_FREE_KINDS` listed contractions and the
+  tuner could move BK). The opaque zero already makes BK bit neutral for the cases measured; the
+  pin keeps a deterministic result from depending on that staying true. A contraction with folded
+  batch axes tunes nothing (other tiles changed its bits on an L4). For attention and for
+  reductions (`tile_single`, `tile_looped`) the block sizes and warps set the order of the sums
+  and of the online softmax rescaling, so a kernel compiled deterministic keeps their default
+  config, which depends only on the shapes: it is neither tuned nor read from the tuning cache,
+  and `launch_configs()` reports its source as `pinned` (`triton_backend.bits_follow_config`).
+  Measured
   2026-11-24 on the TransformerEncoderLayer of `truestar fingerprint` at batch 256: before the pin the
   attention was tuned from BN 32 to BN 64 in deterministic mode, which changed its bits and made row
   0 differ between batch 64 and batch 256; with the pin row 0 is equal at batch 1, 64 and 256.
@@ -375,8 +622,9 @@ docs/COMPILER.md.
   (8 configs each, RTX 5070 Ti). What this does not cover across GPUs: other architectures compile
   the same Triton source to other instructions (docs/CROSS_CHIP.md).
 * **Split KV decode:** run to run deterministic in both modes (fixed merge order, no atomics). In
-  deterministic mode the chunk is `DET_KV_CHUNK` (256 keys) from a context of 2048 keys, on
-  every GPU: the chunking depends on the context length only, never on the SM count, the batch or
+  every mode the chunk is `decode_kv_chunk(N)` (since 2026-11-28; before, 256 keys from a context
+  of 2048 keys in deterministic mode only), on every GPU: the chunking depends on the context length
+  only, never on the SM count, the batch or
   the launch blocks, so a 26 SM and a 70 SM GPU, and a row decoded alone or in a batch, give the
   same bits (tests/test_splitkv.py). `check_config` rejects any other chunk for a deterministic
   attention. A decode and a prefill of the same row are different launches and can differ in the
@@ -397,8 +645,8 @@ fixed sequence of correctly rounded float64 operations rounded once, emitted as 
 for Triton (launched with `enable_fp_fusion=False`) and numba; `sqrt` becomes the IEEE float32
 square root. Correct rounding is proven over all float16 and bfloat16 inputs and checked over all
 2^32 float32 inputs with a measured error bound; the cost on this GPU is 6 to 77 times the native
-op. Metal, float64 buffers, cos and sin, and the attention loop shape are refused (TS1089 to
-TS1093). Every compiled kernel is still checked against float64 on its first call. Details,
+op. Float64 buffers and cos and sin are refused (TS1089 to TS1093); attention takes a round
+once online softmax (docs/CROSS_VENDOR.md). Every compiled kernel is still checked against float64 on its first call. Details,
 numbers and limits: docs/ROUND_ONCE.md.
 
 ## 7. Verification
@@ -530,7 +778,8 @@ tolerance, for the faults a first call check cannot see.
   Strides and pointers keep Triton's default specialization.
 * SPLIT duplicates the attention loop body (two or three loops), which makes a cold attention
   compile slower than with one loop (see the status log).
-* The CPU backend widens float16 and bfloat16 to float32 and computes in float64 inside its loops;
+* The CPU backend widens float16 and bfloat16 to float32 and computes in mixed float32 and float64
+  inside its loops (float32 values fused into a kernel are rounded to float32, section 4b);
   its attention is a plain loop nest (quadratic work per output element).
 * NaN propagation through `max` and `min` reductions on the GPU follows the hardware and can differ
   from the reference; verification reports it as a NaN mismatch.

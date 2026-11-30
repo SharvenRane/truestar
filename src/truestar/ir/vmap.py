@@ -48,7 +48,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from .core import Dim, IRError, Node, Program, ShapeError, TensorType, UnsupportedOpError, Value, symbol
@@ -69,7 +69,10 @@ BATCH_RULES: Dict[str, Rule] = {}
 # rms_norm, a per element index of index_copy, conv2d with per element weights and a symbolic batch).
 # kvq_attention (truestar.kvquant's decode attention) takes the loop: its cache layout, scale groups
 # and live tail length have no batch dim to fold, and the op is pure, so the loop is exact.
-LOOP_FALLBACK: set = {"kvq_attention", "mla_attention"}   # mla_attention: the same, pos and caches
+# quant_linear (truestar.quant.native) takes the loop too: its packed leaves have a fixed layout per
+# format, and the op is pure, so the per element loop is exact.
+LOOP_FALLBACK: set = {"kvq_attention", "mla_attention", "paged_attention",   # mla_attention: the same, pos and caches
+                      "quant_linear"}
 RANDOM_OPS = {"multinomial", "random", "random_batched"}
 # Ops whose per element meaning vmap cannot define. Empty for the ops on main; an op added later is
 # refused until it is classified (test_every_ir_op_has_a_batching_rule), so a new random op can
@@ -310,7 +313,7 @@ def _axis_spec(spec, names: Sequence[str], what: str, extra: Sequence[str] = ())
 def _fresh_symbol(prog: Program, name: Optional[str]) -> sympy.Symbol:
     used = set(prog.symbols)
     for v in prog.inputs + prog.params:
-        used |= {str(s) for d in v.type.shape if isinstance(d, sympy.Basic) for s in d.free_symbols}
+        used |= {str(s) for d in v.type.shape if is_a(d, "Basic") for s in d.free_symbols}
     if name is not None:
         if name in used:
             raise IRError(f"vmap: axis_name {name!r} is already a symbol of program {prog.name}")
@@ -352,7 +355,7 @@ def vmap(program: Any, in_axes: Union[int, None, Sequence, Dict[str, Optional[in
     n = _fresh_symbol(prog, axis_name) if size is None else (
         symbol(size) if isinstance(size, str) else size)
     symbols = dict(prog.symbols)
-    if isinstance(n, sympy.Symbol) and str(n) not in symbols:
+    if is_a(n, "Symbol") and str(n) not in symbols:
         symbols[str(n)] = (1, None)
 
     e = Emitter(Emitter.names_of(prog), "v_", [p for p in prog.params if p.name not in batched_params],
@@ -418,11 +421,13 @@ def vmap(program: Any, in_axes: Union[int, None, Sequence, Dict[str, Optional[in
 
 @batch_rule("neg", "exp", "sqrt", "rsqrt", "tanh", "relu", "gelu", "hardswish", "hardsigmoid", "silu",
             "sigmoid", "clamp", "logical_not", "cos", "sin", "log", "reciprocal", "erf", "expm1", "abs", "cast",
-            "full_like", "pad", "triu", "tril", "all_reduce", "frozen")
+            "full_like", "pad", "triu", "tril", "all_reduce", "frozen", "debug_print", "fft", "rfft",
+            "irfft", "require")
 def _unary(bt: _Batcher, n: Node, ins):
     """Ops that act on each entry, or only on trailing dims (pad, triu, tril): the batch dim in front
     changes nothing. all_reduce (truestar.train) reduces each entry across ranks, so one
-    collective on the batched tensor equals one per element."""
+    collective on the batched tensor equals one per element. debug_print is the identity: the
+    batched program prints the whole batch once, with the batch dim in front."""
     return [(bt.e.op(n.op, ins[0][0], **n.attrs), True)]
 
 
@@ -448,7 +453,8 @@ def _promote_operands(bt: _Batcher, n: Node, ins, value_positions: Sequence[int]
 
 
 @batch_rule("add", "sub", "mul", "div", "eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or",
-            "pow", "fmod", "remainder", "maximum", "minimum")
+            "pow", "fmod", "remainder", "maximum", "minimum", "atan2",
+            "bitwise_and", "bitwise_or", "bitwise_xor", "shift_left", "shift_right")
 def _binary(bt: _Batcher, n: Node, ins):
     args = _promote_operands(bt, n, ins, [0, 1])
     return [(bt.e.op(n.op, *args, **n.attrs), True)]
@@ -766,6 +772,20 @@ def _lowered(bt: _Batcher, n: Node, ins):
     return [bt.env[id(n.output)]]
 
 
+@batch_rule("fused_cross_entropy")
+def _fused_cross_entropy(bt: _Batcher, n: Node, ins):
+    """Batched through its lowering (ir/fused_ce.py): a per element loss over [N, C] rows."""
+    return _lowered(bt, n, ins)
+
+
+@batch_rule("linear_cross_entropy")
+def _linear_cross_entropy(bt: _Batcher, n: Node, ins):
+    """Batched through its lowering (ir/fused_ce.py): linear, the cross entropy chain and, with
+    grads, the gradients, each a per element value."""
+    _lowered(bt, n, ins)
+    return [bt.env[id(o)] for o in n.outputs]
+
+
 @batch_rule("batch_norm")
 def _batch_norm(bt: _Batcher, n: Node, ins):
     if any(p is not None and p[1] for p in ins[1:]):
@@ -1007,3 +1027,5 @@ from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention, P60:
 _linattn_ops.register_vmap(LOOP_FALLBACK)
 from . import attention_grad as _attention_grad  # noqa: E402  (the fused attention backward)
 _attention_grad.register_vmap(batch_rule)
+from . import moe_ops as _moe_ops  # noqa: E402  (moe_experts: the exact per element loop)
+_moe_ops.register_vmap(LOOP_FALLBACK)

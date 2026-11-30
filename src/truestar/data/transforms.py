@@ -26,7 +26,16 @@ def key_ints_batch(keys: np.ndarray, count: int, high: int, site: str = "truesta
 def key_ints(key: int, count: int, high: int, site: str = "truestar.data/aug") -> np.ndarray:
     """``count`` integers in ``[0, high)`` from ``key``: exactly ``rng.generate("randint", (count,),
     torch.int64, key, site, low=0, high=high)``, computed in numpy (element i: ``h = mix(K ^ i)``, then
-    ``((h >> 32) * high) >> 32``)."""
+    ``((h >> 32) * high) >> 32``).
+
+    Args:
+        key: the int key.
+        count: how many integers (int).
+        high: exclusive upper bound (int).
+        site: name of the random site (str, default "truestar.data/aug").
+    Returns:
+        An int64 numpy array of ``count`` integers in [0, high).
+    """
     return key_ints_batch(np.asarray([rng.as_i64(int(key))], dtype=np.int64), count, high, site)[0]
 
 
@@ -42,7 +51,11 @@ def _scalar_ints(key: int, site: int, count: int, high: int):
 class RandomCropFlip:
     """Pad an image ``[C, H, W]`` (or a ``(image, label, ...)`` sample) by ``pad`` zeros, crop it back to
     ``H x W`` at a keyed offset and mirror it horizontally with probability one half. ``batch`` does a
-    whole batch at once with the same bits."""
+    whole batch at once with the same bits.
+
+    Args:
+        pad: number of zero pixels added on each side before the crop (int, default 4).
+    """
 
     def __init__(self, pad: int = 4):
         self.pad = int(pad)
@@ -60,6 +73,14 @@ class RandomCropFlip:
         return (out,) + tuple(rest) if rest is not None else out
 
     def batch(self, sample, keys: np.ndarray):
+        """Pad, crop and flip a whole batch, with the same bits as ``__call__`` on each sample.
+
+        Args:
+            sample: images [N, C, H, W], or a tuple ``(images, label, ...)`` of batched arrays.
+            keys: int64 array [N] with the key of every sample.
+        Returns:
+            The augmented images [N, C, H, W] in the input dtype, or the tuple with the other entries unchanged.
+        """
         imgs, rest = (sample[0], sample[1:]) if isinstance(sample, tuple) else (sample, None)
         n, c, h, w = imgs.shape
         p = self.pad

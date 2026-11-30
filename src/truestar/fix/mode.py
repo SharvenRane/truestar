@@ -35,7 +35,14 @@ DISPATCH_KEYS = {"cuda": "CUDA", "mps": "MPS", "xpu": "XPU", "cpu": "CPU"}
 
 @dataclass(frozen=True)
 class Remedy:
-    """Replace `op` by the decomposition `decomposition` when it runs on `device_type`."""
+    """Replace `op` by the decomposition `decomposition` when it runs on `device_type`.
+
+    Args:
+        op: the full ATen overload name of the op to replace, a str.
+        device_type: the device type the replacement applies on, a str such as "cuda".
+        decomposition: the short name of the Decomposition, a str.
+        custom: a Decomposition that is not in the table, default None; ignored by comparison.
+    """
 
     op: str
     device_type: str
@@ -45,9 +52,15 @@ class Remedy:
 
     @property
     def entry(self) -> Decomposition:
+        """The Decomposition this remedy applies: the custom one when given, else the built in table's entry."""
         return self.custom if self.custom is not None else lookup(self.op, self.decomposition)
 
     def as_dict(self) -> Dict[str, str]:
+        """The remedy as a JSON ready dict.
+
+        Returns:
+            dict with "op", "device_type", "decomposition" and the entry's "description".
+        """
         e = self.entry
         return {"op": self.op, "device_type": self.device_type, "decomposition": self.decomposition,
                 "description": e.description}
@@ -68,7 +81,11 @@ def _on_device(obj: Any, device_type: str) -> bool:
 
 class RemedyMode(TorchDispatchMode):
     """Dispatch mode applying remedies. `hits` counts replaced calls per op, so a caller can prove
-    the remedy fired (a remedy that never fires fixes nothing)."""
+    the remedy fired (a remedy that never fires fixes nothing).
+
+    Args:
+        remedies: the Remedy objects to apply, a sequence.
+    """
 
     def __init__(self, remedies: Sequence[Remedy]):
         super().__init__()
@@ -92,7 +109,11 @@ class RemedyMode(TorchDispatchMode):
 
 class LibraryOverride:
     """torch.library kernels for the remedies on their device dispatch keys. `remove()` restores
-    the previous kernels (the dispatcher keeps them underneath)."""
+    the previous kernels (the dispatcher keeps them underneath).
+
+    Args:
+        remedies: the Remedy objects to install, a sequence.
+    """
 
     def __init__(self, remedies: Sequence[Remedy]):
         self.remedies = list(remedies)
@@ -100,6 +121,14 @@ class LibraryOverride:
         self._lib = None
 
     def install(self) -> "LibraryOverride":
+        """Register the remedies as kernels for their device dispatch keys.
+
+        Returns:
+            LibraryOverride: this object; a second call changes nothing.
+        Raises:
+            ValueError: when a remedy calls the op it replaces (use mechanism "mode" for those) or its device
+                type has no dispatch key. Nothing stays registered after the error.
+        """
         if self._lib is not None:
             return self
         lib = torch.library.Library("aten", "IMPL")
@@ -134,6 +163,7 @@ class LibraryOverride:
         return kernel
 
     def remove(self) -> None:
+        """Remove the registered kernels so the previous ones run again; does nothing when not installed."""
         if self._lib is not None:
             self._lib._destroy()
             self._lib = None
@@ -196,6 +226,14 @@ def patched(target: Any, mechanism: str = "mode") -> Iterator[Union[RemedyMode, 
     `target` is a FixReport (its verified remedies), a CheckReport (first table entry per blamed
     op, unverified, with a warning), a model passed to apply(), a Remedy or a list of Remedies.
     Yields the mode or library override; its `hits` counter shows how often the remedy fired.
+
+    Args:
+        target: a FixReport, a CheckReport, a model passed to apply(), a Remedy or a list of Remedies.
+        mechanism: "mode" (default) or "library".
+    Returns:
+        a context manager that yields the RemedyMode or LibraryOverride; its hits counter shows how often each remedy fired.
+    Raises:
+        ValueError: mechanism is not "mode" or "library".
     """
     if mechanism not in MECHANISMS:
         raise ValueError(f"mechanism must be one of {MECHANISMS}")
@@ -248,6 +286,15 @@ def apply(target: Any, model: Optional[nn.Module] = None, mechanism: str = "mode
       nothing else in the process is touched. The model's code and weights are not changed.
     * mechanism "library" applies the remedies process wide as kernels on the device's dispatch
       key; `model` is optional and only recorded.
+
+    Args:
+        target: a FixReport, a CheckReport, a model passed to apply(), a Remedy or a list of Remedies.
+        model: the nn.Module whose forward runs with the remedies; required for mechanism "mode", default None.
+        mechanism: "mode" (default) or "library".
+    Returns:
+        the handle whose remove() undoes the opt in.
+    Raises:
+        ValueError: mechanism is not "mode" or "library", the target holds no verified remedy, or mechanism "mode" is used without a model.
     """
     if mechanism not in MECHANISMS:
         raise ValueError(f"mechanism must be one of {MECHANISMS}")

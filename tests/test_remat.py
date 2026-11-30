@@ -113,6 +113,26 @@ def test_mode_fits_the_budget_bitwise(mode, frac):
 
 
 @gpu
+@pytest.mark.parametrize("mode,frac", [("greedy", 0.57), ("mincut", 0.5)])
+def test_a_kernel_with_several_outputs_is_rerun_whole_with_the_same_bits(mode, frac):
+    """The attention kernels of the LM step also store their rows' log sum exp (two outputs). The
+    recompute passes may rerun such a kernel: every output is written again, the check run compares
+    each with the stored one (TS421), and the gradients equal the plain program's bit for bit.
+    Before (2026-11-29) recompute= turned that output off, so the backward computed the log sum exp
+    itself and 26 of 39 gradients differed from the plain program."""
+    from truestar.compiler import compile_program
+    from truestar.compiler import runtime as R
+    gp, inputs, ref, budget = _budget(frac)
+    cp = compile_program(gp, "cuda", "float32", memory_budget=budget, memory_dims={"B": 8}, recompute=mode)
+    multi = [s for s in cp.plan.steps if isinstance(s, R.MultiKernelStep)]
+    assert multi and cp.opts.attention_lse
+    rerun = [s for s in cp.plan.steps if isinstance(s, R.RecomputeStep) and isinstance(s.producer, R.MultiKernelStep)]
+    assert rerun, [s.name for s in cp.plan.steps if isinstance(s, R.RecomputeStep)]
+    out = cp(inputs)
+    assert all(torch.equal(a, b) for a, b in zip(out, ref))
+
+
+@gpu
 def test_mincut_recomputes_no_more_work_than_needed_to_fit():
     """Every value the refined cut recomputes is needed: storing any one recomputed step again
     breaks the budget (that is what the refinement checks), so the report is not empty and fits."""

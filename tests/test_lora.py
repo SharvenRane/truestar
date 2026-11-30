@@ -1,6 +1,5 @@
 """truestar.lora: LoRA and QLoRA on truestar.nn models, checked against Hugging Face Llama in float64."""
 
-import math
 import os
 
 import pytest
@@ -8,7 +7,8 @@ import torch
 
 import truestar
 from truestar import Tensor, codes, lora, nn, ops, optim
-from truestar.nn.llama import Llama, from_hf, hf_rope
+from truestar.ir import reference
+from truestar.nn.llama import Llama, from_hf
 
 F64 = torch.float64
 transformers = pytest.importorskip("transformers")
@@ -24,30 +24,13 @@ def _hf(net: Llama, dtype=F64):
                                    attn_implementation="sdpa")
     torch.manual_seed(0)
     m = transformers.LlamaForCausalLM(cfg).to(dtype).eval()
-    _exact_rope(m)
-    for mod in m.modules():
-        if type(mod).__name__ == "LlamaRMSNorm":
-            mod.forward = _rms64(mod)
+    orig = m.forward
+
+    def forward(*args, **kwargs):   # transformers' float32 casts (norm, rotary angles) kept exact in float64
+        with reference.exact_float32_casts():
+            return orig(*args, **kwargs)
+    m.forward = forward
     return m
-
-
-def _rms64(mod):
-    def forward(x):   # transformers computes the norm in float32; the same formula in the input dtype
-        return mod.weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + mod.variance_epsilon))
-    return forward
-
-
-def _exact_rope(m):
-    rot = m.model.rotary_emb
-    hd = m.config.hidden_size // m.config.num_attention_heads
-    k = torch.arange(0, hd, 2, dtype=F64)
-    inv = torch.exp(k * (-math.log(hf_rope(m.config)[0]) / hd))
-
-    def forward(x, position_ids):   # transformers forces float32 here; the same formula in float64
-        emb = position_ids[:, :, None].to(F64) * inv[None, None, :]
-        emb = torch.cat((emb, emb), dim=-1)
-        return emb.cos().to(x.dtype), emb.sin().to(x.dtype)
-    rot.forward = forward
 
 
 def _load_tree(m, p):
@@ -158,7 +141,7 @@ def test_from_hf_matches_hugging_face_in_float64(tied):
 
 def test_from_hf_refuses_what_it_cannot_represent():
     m = _hf(_net())
-    m.config.rope_scaling = {"rope_type": "linear", "factor": 2.0}
+    m.config.rope_scaling = {"rope_type": "dynamic", "factor": 2.0}
     with pytest.raises(ValueError, match="rope_scaling"):
         from_hf(m)
 
@@ -293,9 +276,24 @@ def test_qlora_gradients_match_float64_of_the_dequantized_model(quant):
     assert lora.tree_bytes(base) < 0.5 * lora.tree_bytes(p)
 
 
-def test_decode_check_catches_a_wrong_table():
+def test_decode_check_catches_a_wrong_int4_decoder(monkeypatch):
+    """int4 decodes by arithmetic (no tables since 2026-11-25): a nibble order bug in it is caught."""
     net = _net()
     lm = lora.wrap(net, quant="int4:g32", rank=2)
+    base = lm.prepare_base(net.init(seed=0))
+    good = lora._deq_int4
+
+    def swapped(q, n, k, g, dt):
+        w = good(q, n, k, g, dt).reshape(n, k // g, 2, g // 2)
+        return w.flip(2).reshape(n, k)
+    monkeypatch.setattr(lora, "_deq_int4", swapped)
+    with pytest.raises(lora.LoRAError, match="TS1375.*l0.self_attn.q_proj"):
+        lora.verify_decode(lm, base)
+
+
+def test_decode_check_catches_a_wrong_table():
+    net = _net()
+    lm = lora.wrap(net, quant="nvfp4", rank=2)
     base = lm.prepare_base(net.init(seed=0))
     q = base["l0"]["self_attn"]["q_proj"]["qw"]
     q["lut_hi"] = q["lut_lo"].clone()                                   # a nibble order bug

@@ -88,11 +88,60 @@ def lr_ratio(rows: int, cols: int, adjust: str) -> float:
 class Muon(Optimizer):
     """Muon for 2D leaves, AdamW for every other leaf (biases, norms, 1D or 4D tensors).
 
-    ``ns_dtype`` is the dtype of the iteration: "bf16" (torch.optim.Muon's), "f16", "f32" or "f64".
-    The AdamW part uses ``adam_lr`` (default ``lr``), ``adam_b1``, ``adam_b2``, ``adam_eps`` and
-    ``adam_weight_decay`` (default ``weight_decay``). Slots: ``m`` (Muon's momentum buffer for 2D
-    leaves, AdamW's first moment otherwise) and ``v`` (AdamW's second moment; unused and kept at
-    zero for 2D leaves, which costs one parameter sized buffer per matrix)."""
+    A matrix is updated along the orthogonalized momentum (a Newton Schulz iteration, torch.optim.Muon's rule),
+    with its learning rate scaled by ``adjust_lr``. ``ns_dtype`` is the dtype of the iteration: "bf16"
+    (torch.optim.Muon's), "f16", "f32" or "f64". The AdamW part uses ``adam_lr`` (default ``lr``), ``adam_b1``,
+    ``adam_b2``, ``adam_eps`` and ``adam_weight_decay`` (default ``weight_decay``). Slots: ``m`` (Muon's momentum
+    buffer for 2D leaves, AdamW's first moment otherwise) and ``v`` (AdamW's second moment; unused and kept at
+    zero for 2D leaves, which costs one parameter sized buffer per matrix).
+
+    Args:
+        lr: default 0.02; a number >= 0 or a schedule (a callable ``step -> lr``).
+        weight_decay: default 0.1; the decoupled decay of the matrices.
+        momentum: default 0.95; the momentum average, in [0, 1).
+        nesterov: default True; blend the gradient into the momentum before orthogonalizing.
+        ns_coefficients: default ``DEFAULT_COEFFICIENTS``; the three numbers (a, b, c) of the iteration.
+        ns_steps: default 5; iterations, in [0, 50].
+        eps: default 1e-7; added to the norm that starts the iteration.
+        adjust_lr: default "original"; how the matrix shape scales the rate: "original", "match_rms_adamw" or "none".
+        ns_dtype: default "bf16"; "bf16", "f16", "f32" or "f64".
+        adam_lr: default None, uses ``lr``; the rate of the non matrix leaves, a number or a schedule.
+        adam_b1: default 0.9; the first moment decay of the AdamW part, in [0, 1).
+        adam_b2: default 0.95; the second moment decay of the AdamW part, in [0, 1).
+        adam_eps: default 1e-8; the AdamW denominator term.
+        adam_weight_decay: default None, uses ``weight_decay``.
+    Returns:
+        A frozen :class:`Muon` optimizer with the slots ``m`` and ``v``. ``check(params, grads, state, step)``
+        measures each matrix update against float64 and returns ``OrthoReport`` objects; a failure of a
+        compiled step can be raised as TS1040 (``MuonOrthogonalityError``).
+    Raises:
+        ValueError: when ``momentum`` or an Adam beta is outside [0, 1), ``ns_coefficients`` is not three
+            numbers, ``ns_steps`` is outside [0, 50], or ``ns_dtype`` or ``adjust_lr`` is not one of the
+            names above.
+    Example:
+        import torch
+        from truestar import optim
+
+        torch.manual_seed(0)
+        opt = optim.Muon(lr=0.02, ns_dtype="f32")
+        params = {"w": torch.randn(24, 16), "b": torch.zeros(16)}
+        grads = {"w": torch.randn(24, 16), "b": torch.randn(16)}
+        state = opt.init(params)
+        assert set(state) == {"m", "v"}
+        reports = opt.check(params, grads, state, 0)         # float64 verdict on the update of each matrix
+        assert len(reports) == 1 and reports[0].ok, reports[0].line()
+        new, state = opt.update(params, grads, state, step=0)
+        assert torch.allclose(state["m"]["w"], grads["w"] * 0.05, atol=1e-6)    # momentum buffer: (1 - 0.95) g
+        assert not state["v"]["w"].any()                                         # a matrix keeps no second moment
+        assert torch.allclose(state["m"]["b"], grads["b"] * 0.1, atol=1e-6)     # the bias follows AdamW
+        assert new["w"].shape == (24, 16) and not torch.equal(new["w"], params["w"])
+        try:
+            optim.Muon(momentum=1.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("momentum = 1.0 was accepted")
+    """
 
     lr: Any = 0.02
     weight_decay: float = 0.1
@@ -129,16 +178,34 @@ class Muon(Optimizer):
 
     @property
     def ns_torch_dtype(self) -> torch.dtype:
+        """The torch dtype named by ``ns_dtype``, the dtype of the Newton Schulz iteration."""
         return _NS_DTYPES[self.ns_dtype]
 
     @property
     def adam_wd(self) -> float:
+        """Weight decay of the AdamW part: ``adam_weight_decay``, or ``weight_decay`` when that is None."""
         return self.weight_decay if self.adam_weight_decay is None else float(self.adam_weight_decay)
 
     def adam_lr_at(self, step: int) -> float:
+        """The learning rate of the AdamW part at update ``step``.
+
+        Args:
+            step: 0 based update number.
+        Returns:
+            Float: the schedule of ``adam_lr`` at ``step``, or of ``lr`` when ``adam_lr`` is None.
+        """
         return float(_schedule(self.adam_lr if self.adam_lr is not None else self.lr)(step))
 
     def scalars(self, t, lr):
+        """The per update values of the Muon and AdamW rules.
+
+        Args:
+            t: 1 based update number, a float64 0 dim tensor.
+            lr: learning rate of this update, a float64 0 dim tensor.
+        Returns:
+            ``{"lr": lr, "decay": 1 - lr * weight_decay}`` for matrices, and ``astep``, ``c2s`` and ``adecay`` for the
+            AdamW part (its learning rate is ``lr`` times the ratio of ``adam_lr`` to ``lr``).
+        """
         c1 = -ops.expm1(t * math.log(self.adam_b1)) if self.adam_b1 > 0.0 else ops.ones_like(t)
         c2 = -ops.expm1(t * math.log(self.adam_b2)) if self.adam_b2 > 0.0 else ops.ones_like(t)
         alr = lr * self.adam_lr_scale
@@ -148,13 +215,26 @@ class Muon(Optimizer):
     @property
     def adam_lr_scale(self) -> float:
         """AdamW's learning rate as a multiple of Muon's (a constant ratio, so one schedule drives
-        both: ``adam_lr`` is read at step 0 against ``lr`` at step 0)."""
+        both).  Probes steps 0 through 100 so a warmup from 0 does not hide the ratio."""
         if self.adam_lr is None:
             return 1.0
-        base = self.lr_at(0)
-        return self.adam_lr_at(0) / base if base > 0 else 1.0
+        for s in range(101):
+            base = self.lr_at(s)
+            if base > 0:
+                return self.adam_lr_at(s) / base
+        raise ValueError("adam_lr is set but lr is 0 for the first 100 steps; cannot compute the ratio")
 
     def leaf(self, p, g, s, k):
+        """Update one tensor: the orthogonalized momentum step for a matrix, an AdamW step for any other tensor.
+
+        Args:
+            p: the parameter tensor.
+            g: its gradient.
+            s: slot dict ``{"m": ..., "v": ...}``; ``v`` is only used by the AdamW part.
+            k: scalars from ``scalars``.
+        Returns:
+            The pair ``(new p, {"m": new m, "v": new v})``; ``v`` is returned unchanged for a 2D tensor.
+        """
         dt = p.dtype
         if p.ndim == 2:
             mu = self.momentum
@@ -184,13 +264,27 @@ class Muon(Optimizer):
     # ------------------------------------------------------------------ checks against float64
 
     def ns_input(self, g: torch.Tensor, m: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(the matrix the iteration orthogonalizes, the new buffer), eagerly in the leaf's dtype."""
+        """(the matrix the iteration orthogonalizes, the new buffer), eagerly in the leaf's dtype.
+
+        Args:
+            g: gradient of a 2D leaf.
+            m: momentum buffer of that leaf, the same shape as ``g``.
+        Returns:
+            The pair ``(u, buf)``: the matrix the iteration orthogonalizes and the new buffer, in the leaf's dtype.
+        """
         mu = self.momentum
         buf = m * mu + g * (1.0 - mu)
         u = g * (1.0 - mu) + buf * mu if self.nesterov else buf
         return u, buf
 
     def orthogonalize(self, u: torch.Tensor) -> torch.Tensor:
+        """Run the Newton Schulz iteration of this config on a matrix.
+
+        Args:
+            u: the 2D matrix to orthogonalize (the momentum step of a leaf).
+        Returns:
+            Tensor of the shape of u in the iteration dtype, with singular values pushed near 1.
+        """
         a, b, c = self.ns_coefficients
         return newton_schulz(u, a, b, c, self.ns_steps, self.eps, self.ns_torch_dtype)
 
@@ -198,7 +292,20 @@ class Muon(Optimizer):
               raise_on_fail: bool = False) -> List["OrthoReport"]:
         """An ``OrthoReport`` for the orthogonalized update of every 2D leaf of update ``step``
         (state as before the update). Eager: the iteration runs in ``ns_dtype`` through PyTorch.
-        ``raise_on_fail`` raises MuonOrthogonalityError (TS1040) when a report is not ok."""
+        ``raise_on_fail`` raises MuonOrthogonalityError (TS1040) when a report is not ok.
+
+        Args:
+            params: parameter tree.
+            grads: gradient tree with the structure of ``params``.
+            state: optimizer state as before the update.
+            step: 0 based update number (int).
+            leaves: indices of the leaves to check (list of ints, default None, every 2D leaf).
+            raise_on_fail: whether to raise when a report is not ok (default False).
+        Returns:
+            A list of OrthoReport, one per checked 2D leaf.
+        Raises:
+            TS1040: when ``raise_on_fail`` is True and a report is not ok (MuonOrthogonalityError).
+        """
         ps, _ = _leaves(params)
         gs, _ = _leaves(grads)
         ms, _ = _leaves(state["m"])
@@ -217,13 +324,28 @@ class Muon(Optimizer):
     def recover_update(self, p_old: torch.Tensor, p_new: torch.Tensor, step: int) -> torch.Tensor:
         """The orthogonalized update a step applied to the 2D leaf ``p_old`` (for example inside a
         compiled step program): (p_old (1 - lr wd) - p_new) / (lr r), in float64. Exact up to the
-        rounding of the parameter update itself (|p| u / (lr r) per entry)."""
+        rounding of the parameter update itself (|p| u / (lr r) per entry).
+
+        Args:
+            p_old: the 2D leaf before the step.
+            p_new: the same leaf after the step.
+            step: 0 based update number the step used (int).
+        Returns:
+            The orthogonalized update as a float64 tensor of the leaf's shape.
+        """
         lr = self.lr_at(step)
         r = lr_ratio(p_old.shape[0], p_old.shape[1], self.adjust_lr)
         return (p_old.to(F64) * (1.0 - lr * self.weight_decay) - p_new.to(F64)) / (lr * r)
 
     def recover_resolution(self, p_old: torch.Tensor, step: int) -> float:
-        """Frobenius norm of the error ``recover_update`` adds: the parameter's own rounding."""
+        """Frobenius norm of the error ``recover_update`` adds: the parameter's own rounding.
+
+        Args:
+            p_old: the 2D leaf before the step.
+            step: 0 based update number the step used (int).
+        Returns:
+            The Frobenius norm of that error as a float.
+        """
         lr = self.lr_at(step)
         r = lr_ratio(p_old.shape[0], p_old.shape[1], self.adjust_lr)
         u = _UNIT.get(p_old.dtype, 2.0 ** -24)
@@ -235,7 +357,11 @@ class Muon(Optimizer):
 
 class MuonOrthogonalityError(RuntimeError):
     """TS1040: a Muon update is off the float64 result of its own iteration by more than its
-    dtype's rounding."""
+    dtype's rounding.
+
+    Args:
+        reports: the OrthoReport list; only the ones that are not ok are kept in ``.reports``.
+    """
 
     def __init__(self, reports: List["OrthoReport"]):
         self.reports = [r for r in reports if not r.ok]
@@ -248,7 +374,23 @@ class OrthoReport:
     """The orthogonality of one Newton Schulz result ``o`` of the matrix ``u``, against float64.
 
     Norms are Frobenius norms divided by sqrt(rank) (so 1.0 is the size of an orthogonal factor),
-    except ``ortho_error``, the largest distance of a singular value of ``o`` from 1."""
+    except ``ortho_error``, the largest distance of a singular value of ``o`` from 1.
+
+    Args:
+        name: label of the matrix (str).
+        shape: shape of ``u`` as ``(rows, cols)``.
+        dtype: dtype name of ``o`` (str).
+        rank: numerical rank of ``u`` (int).
+        ortho_error: largest distance of a singular value of ``o`` from 1 (float).
+        sv_range: smallest and largest singular value of ``o`` over the rank.
+        polar_distance: distance of ``o`` from the polar factor, divided by sqrt(rank).
+        intended: distance of the exact iteration from the polar factor, divided by sqrt(rank).
+        intended_sv_range: smallest and largest singular value of the exact iteration.
+        rounding: distance of ``o`` from the exact iteration, divided by sqrt(rank).
+        estimate: typical rounding for this dtype and spectrum.
+        bound: first order worst case of ``rounding``.
+        amplification: product over the steps of the worst case gain.
+    """
 
     name: str
     shape: Tuple[int, int]
@@ -266,6 +408,7 @@ class OrthoReport:
 
     @property
     def tolerance(self) -> float:
+        """The largest rounding that passes: the smaller of 4 times ``estimate`` and ``bound``."""
         return min(ESTIMATE_FACTOR * self.estimate, self.bound)
 
     @property
@@ -274,17 +417,34 @@ class OrthoReport:
         return self.rounding <= self.tolerance
 
     def issue(self):
+        """The report as a diagnostic.
+
+        Returns:
+            An ``Issue`` with code TS1041 (info) when the report is ok and TS1040 (error) when rounding exceeds the
+            tolerance, carrying the text of ``line()``.
+        """
         from ..codes import Issue
 
         return Issue("TS1041" if self.ok else "TS1040", self.line())
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a plain dict.
+
+        Returns:
+            Every field, plus ``"ok"`` and ``"tolerance"``.
+        """
         d = dataclasses.asdict(self)
         d["ok"] = self.ok
         d["tolerance"] = self.tolerance
         return d
 
     def line(self) -> str:
+        """The report as one line of text.
+
+        Returns:
+            String with the name, shape, dtype, orthogonality error, singular value range, rounding, tolerance and the
+            verdict "ok" or "EXCEEDS BOUND".
+        """
         v = "ok" if self.ok else "EXCEEDS BOUND"
         return (f"{self.name} {self.shape[0]}x{self.shape[1]} {self.dtype}: orthogonality error "
                 f"{self.ortho_error:.3g} (sv {self.sv_range[0]:.3f}..{self.sv_range[1]:.3f}); intended "
@@ -427,7 +587,22 @@ def orthogonality_report(u: torch.Tensor, o: torch.Tensor, coefficients=DEFAULT_
                          extra_error: float = 0.0) -> OrthoReport:
     """Measure ``o`` (a Newton Schulz result of ``u``, any dtype and device) against float64.
     ``extra_error`` is a Frobenius error already present in ``o`` and allowed on top of the bound
-    (``Muon.recover_resolution`` for an update read back from parameters)."""
+    (``Muon.recover_resolution`` for an update read back from parameters).
+
+    Args:
+        u: the matrix that was orthogonalized, 2D, any dtype and device.
+        o: the result of the iteration, the same shape as ``u``.
+        coefficients: the three Newton Schulz coefficients (default ``DEFAULT_COEFFICIENTS``).
+        steps: number of iterations (int, default 5).
+        eps: floor for the norm the matrix is divided by (float, default 1e-7).
+        dtype: dtype the iteration ran in (default None, the dtype of ``o``).
+        name: label for the report (default "update").
+        extra_error: Frobenius error already in ``o`` that is allowed on top of the bound (float, default 0.0).
+    Returns:
+        An OrthoReport measured against float64; every norm is infinite when ``o`` has non finite entries.
+    Raises:
+        ValueError: when ``u`` is not 2D or ``o`` has another shape.
+    """
     if u.dim() != 2 or tuple(o.shape) != tuple(u.shape):
         raise ValueError(f"u and o must be 2D and of one shape, got {tuple(u.shape)} and {tuple(o.shape)}")
     dtype = dtype or o.dtype

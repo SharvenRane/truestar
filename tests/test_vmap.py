@@ -156,6 +156,13 @@ extra("int_ops", [randint(9, 3, 4), randint(4, 4)],
       lambda b, x, y: [b.op("fmod", x, b.op("add", y, b.op("full", shape=[], value=1, dtype=I64))),
                        b.op("remainder", x, b.op("full", shape=[], value=3, dtype=I64)),
                        b.op("maximum", x, y), b.op("minimum", x, y)])
+extra("int_bits", [randint(200, 3, 4), randint(7, 4)],
+      lambda b, x, y: [b.op("bitwise_and", x, y), b.op("bitwise_or", x, y), b.op("bitwise_xor", x, y),
+                       b.op("shift_left", x, y), b.op("shift_right", x, y),
+                       b.op("shift_right", y, b.op("full", shape=[], value=1, dtype=I64))])
+extra("require", [positive(3, 4)],
+      lambda b, x: b.op("where", b.op("require", b.op("gt", x, b.op("full", shape=[], value=0.0, dtype=F64)),
+                                      message="x must be positive"), x, b.op("neg", x)))
 extra("pow_log_trig", [positive(3, 4), randn(4)],
       lambda b, x, y: [b.op("pow", x, y), b.op("log", x), b.op("sin", y), b.op("cos", x), b.op("reciprocal", x),
                        b.op("abs", y), b.op("cast", b.op("mul", y, b.op("full", shape=[], value=3.0, dtype=F64)),
@@ -273,6 +280,13 @@ extra("kvq_attention_batched_cache",
        positive(1, 1, 3), randn(1, 1, 2, 4), randn(1, 1, 2, 4), lambda g: torch.randint(0, 3, (1,), generator=g)],
       lambda b, q, kd, ks, vd, vs, tk, tv, tl: b.op("kvq_attention", q, kd, ks, vd, vs, tk, tv, tl, None,
                                                      fmt="int8", group=2, vgroup=2, channel=False, scale=None))
+# a quantized linear (truestar.quant.native, int4 with zero points, groups of 32): every operand
+# batched, the packed codes, scales and zero points too (each element its own weight)
+extra("quant_linear_batched",
+      [randn(3, 64), lambda g: torch.randint(0, 256, (8, 32), generator=g).to(torch.uint8),
+       lambda g: (torch.rand(8, 2, generator=g) * 0.1 + 0.01).half(),
+       lambda g: torch.randint(0, 16, (8, 2), generator=g).to(torch.uint8)],
+      lambda b, x, d, s, z: b.op("quant_linear", x, d, s, z, None, None, spec="int4:g32:zp"))
 # fused MLA latent attention (truestar.mla.latent): every operand batched, the position too (each
 # element attends over its own cache prefix)
 extra("mla_attention_batched",
@@ -280,6 +294,12 @@ extra("mla_attention_batched",
        lambda g: torch.randint(0, 6, (1,), generator=g), randn(2, 3, 4), randn(2, 3, 4)],
       lambda b, qn, qr, cc, rc, lat, kr, pos, wk, wv: b.op("mla_attention", qn, qr, cc, rc, lat, kr, pos, wk, wv,
                                                           scale=0.5))
+# fused paged attention of truestar serve (serve/paged.py): every operand batched, the table and the
+# positions too (each element reads its own slots)
+extra("paged_attention_batched",
+      [randn(3, 4, 2), randn(8, 2, 2, 2), randn(8, 2, 2, 2), lambda g: torch.randint(0, 4, (3, 2), generator=g),
+       lambda g: torch.randint(0, 4, (3, 1), generator=g)],
+      lambda b, q, kp, vp, t, pos: b.op("paged_attention", q, kp, vp, t, pos, layer=1, block=2, scale=0.5))
 
 # the derivative ops of linear_attention (P60): the cotangent of g and the tangent of o, every operand
 # batched, the per element loop against the op alone
@@ -287,10 +307,27 @@ _LA = [randn(1, 4, 2, 3), randn(1, 4, 2, 3), randn(1, 4, 2, 2),
        lambda g: -torch.rand((1, 4, 2), generator=g, dtype=F64) * 0.3, lambda g: torch.rand((1, 4, 2), generator=g, dtype=F64)]
 extra("linear_attention_vjp_batched", _LA + [randn(1, 4, 2, 2)],
       lambda b, q, k, v, g, beta, do: b.op("linear_attention_vjp", q, k, v, g, beta, do, rule="delta", scale=1.0, wrt=3))
+# with a recurrent state (linear_attention_state): the cotangent of the state from both cotangents,
+# and both tangents, every operand batched
+extra("linear_attention_state_vjp_batched", _LA + [randn(1, 2, 3, 2), randn(1, 4, 2, 2), randn(1, 2, 3, 2)],
+      lambda b, q, k, v, g, beta, s0, do, dS: b.op("linear_attention_state_vjp", q, k, v, g, beta, s0, do, dS,
+                                                  rule="delta", scale=1.0, wrt=5))
+extra("linear_attention_state_jvp_batched",
+      _LA + [randn(1, 2, 3, 2), randn(1, 4, 2, 3), randn(1, 4, 2, 3), randn(1, 4, 2, 2), randn(1, 4, 2), randn(1, 4, 2),
+             randn(1, 2, 3, 2)],
+      lambda b, q, k, v, g, beta, s0, tq, tk, tv, tg, tb, ts: list(b.op_multi(
+          "linear_attention_state_jvp", q, k, v, g, beta, s0, tq, tk, tv, tg, tb, ts, rule="delta", scale=1.0)))
 extra("linear_attention_jvp_batched", _LA + [randn(1, 4, 2, 3), randn(1, 4, 2, 3), randn(1, 4, 2, 2), randn(1, 4, 2),
                                              randn(1, 4, 2)],
       lambda b, q, k, v, g, beta, tq, tk, tv, tg, tb: b.op("linear_attention_jvp", q, k, v, g, beta, tq, tk, tv, tg, tb,
                                                            rule="delta", scale=1.0))
+
+# the fused backward of moe_experts (ir/moe_ops.py, four outputs): every float operand batched, the
+# routes shared, the per element loop against the op alone
+extra("moe_experts_grad_batched", [randn(5, 4), lambda g: torch.stack([torch.randperm(3, generator=g)[:2] for _ in range(5)]),
+                                   randn(5, 2), randn(3, 6, 4), randn(3, 4, 3), randn(5, 4)],
+      lambda b, x, i, w, gu, dn, do: list(b.op_multi("moe_experts_grad", x, i, w, gu, dn, do, act="silu")),
+      flags=[True, False, True, True, True, True])
 
 
 def make_extra(name):

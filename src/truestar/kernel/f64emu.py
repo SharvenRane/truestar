@@ -218,7 +218,7 @@ def _digits_cuda(xs, s):
 
     total = xs.numel()
     out = torch.empty((s,) + tuple(xs.shape), dtype=torch.int8, device=xs.device)
-    _digits_kernel()[(triton.cdiv(total, 1024),)](xs, out, total, S=s, BLOCK=1024, num_warps=4)
+    _digits_kernel()[(triton.cdiv(total, 1024),)](xs, out, total, S=s, BLOCK=1024, num_warps=4, enable_fp_fusion=False)
     return out
 
 
@@ -238,7 +238,8 @@ def _triton_products(ad, bd, s, C, BM=128, BN=128, BK=64):
         for k0 in range(0, K, kc):
             k[grid](ad, bd, C, M, N, k0, min(K, k0 + kc), ad.stride(0), ad.stride(1), ad.stride(2),
                     bd.stride(0), bd.stride(1), bd.stride(2), p0, p1, d, 2.0 ** (-DIGIT_BITS * d),
-                    BM=BM, BN=BN, BK=BK, num_warps=8, num_stages=3)
+                    BM=BM, BN=BN, BK=BK, num_warps=8, num_stages=3,
+                    enable_fp_fusion=False)
             launches += p1 - p0 + 1
     return launches
 
@@ -368,7 +369,7 @@ def _cpu_check(a, b, C, E, native, info, rows: int = 64):
                                 f"{float(ref[i, j])!r}, beyond both proven bounds {float(lim[i, j]):.3e}")
 
 
-def sliced_einsum(spec: str, x, y):
+def sliced_einsum(spec: str, x, y, matmul=None):
     """torch.einsum(spec, x, y) in float64 through sliced_matmul when spec is two operands with one
     contracted letter (batch letters in both operands loop). None when the spec has another form."""
     import torch
@@ -395,7 +396,8 @@ def sliced_einsum(spec: str, x, y):
     nb = math.prod(sizes[c] for c in batch)
     xa = xa.reshape(nb, xa.shape[-2], xa.shape[-1])
     yb = yb.reshape(nb, yb.shape[-2], yb.shape[-1])
-    outs = [sliced_matmul(xa[i].to(torch.float64), yb[i].to(torch.float64))[0] for i in range(nb)]
+    mm = matmul or (lambda p, q: sliced_matmul(p, q)[0])
+    outs = [mm(xa[i].to(torch.float64), yb[i].to(torch.float64)) for i in range(nb)]
     r = torch.stack(outs).reshape([sizes[c] for c in batch + fa + fb])
     order = batch + fa + fb
     return r.permute(*[order.index(c) for c in out])

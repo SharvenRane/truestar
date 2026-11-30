@@ -193,13 +193,69 @@ When to revisit (the condition, with the number to watch):
   values. They run eagerly at 14 to 20 us per launch, 10 us of it Python. If a real model spends
   more than about 30% of its step there, act. The first fix is still in Python: have the kernel
   layer's `_Launch` call Triton's compiled launcher directly with prepacked arguments, which skips
-  the 5 to 7 us binder per launch (that change belongs in `src/truestar/kernel/`, owned by the
-  autotuning work, so it is recommended here and not done).
+  the 5 to 7 us binder per launch (done 2026-11-27, see Lean launch below).
 * Steps whose GPU time is below about 30 us even after capture (decode of a tiny model). Then the
   6 to 7 us replay floor and the copies are a real fraction. Removing input copies needs graph
   node pointer updates (`cudaGraphExecKernelNodeSetParams`), which PyTorch does not expose; that
   is the one thing a small C++ extension would buy. Until then, `static=` and the static buffers
   avoid the copies from Python.
+
+## Lean launch (2026-11-27, branch wt/gapinfer)
+
+An ordinary compiled call (automatic graphs off, or the first two calls at a signature) launches
+every kernel from Python. Two changes in `kernel/compiler.py` cut that cost; neither changes a bit.
+
+* **Triton's binder is skipped after the first launch of a signature** (`_Lean`, `_lean_launch`).
+  For a planned signature everything `JITFunction.run` computes per call is fixed (strides and sizes
+  are int arguments of the signature, dtypes are part of it, constexprs come from the launch config)
+  except the 16 byte alignment of each pointer. The compiled kernel Triton picked is kept per
+  alignment pattern and called through its C launcher with the pointers as ints (Triton then skips
+  its per pointer attribute query; the tensors were checked when the signature was planned). A new
+  alignment pattern, a launch hook (a profiler adding to Triton 3.7's `HookChain`) or a function
+  that is not a plain JIT function goes through Triton's own call, which also fills the table.
+* **Program kernel steps call `CompiledKernel.run_args`**, which for a verified signature builds
+  no name keyed dicts. A first call, `TRUESTAR_VERIFY=all`, a check collection or a non tensor
+  argument is `__call__` as before. Library slot steps reuse the view geometry of their signature
+  (`library.views_of_signature`) and skip the device guard when the device is current.
+
+Setting `truestar.kernel.compiler._LEAN[0] = False` restores the old path, for measurement (the
+tests and scripts/bench_gapinfer.py do; the environment switch was removed on 2026-11-28).
+Tests: tests/test_lean_launch.py (8 of its 13 fail on the code before the change).
+
+### Bound launch (2026-11-29, branch wt/launchpath)
+
+The first verified `run_args` call of a signature builds a closure (`_bind_launch`) that holds what
+used to be worked out on every call from the signature alone: the argument positions, the output
+shapes and dtypes, the device, and for a library slot step the view geometry and the argument
+positions of the factors, bias and residual. Since wt/gemm32 that step is one Lumen launch with
+the fused epilogue (the cuBLAS call is removed), the same launch the unbound path makes, so the
+bits are the same; where Lumen does not take a call's operands the unbound path runs the Triton
+launch. A program call reads `TRUESTAR_VERIFY` and `TRUESTAR_LUMEN`
+once (`_call_env`) and hands them to its steps through the runtime (`rt.kenv`, cleared when the
+call ends; a locate run reads the environment again). Every check stays where it was: a first call,
+`TRUESTAR_VERIFY=all`, compiled in checks and check collections take `__call__`; a PyTorch precision
+that is no longer the kernel's takes the unbound path. Tests: tests/test_launchpath.py.
+
+Measured on a Modal L4 (Linux, torch 2.11.0, Triton 3.7.1, transformers latest), 15 coverage
+families at batch 3, float32, automatic graphs off, `scripts/bench_gapinfer.py --rows launch`:
+lean on and off interleaved in one process with eager, 25 rounds, a sample is G calls with a sync
+after each call (latency) or G calls then one sync (pipelined), 0.5 s warm up before every sample.
+Only the binder skip was in this run (`run_args` came after it and is unmeasured on L4).
+
+| | ordinary call vs eager, median (min to max) |
+|---|---|
+| before (Triton's JIT call) | 0.64x (0.51x to 0.74x) |
+| lean launch | 0.80x (0.65x to 1.02x) |
+| lean over before, same calls | 1.28x (1.23x to 1.40x) |
+
+Outputs were bitwise equal between the first (verified) call, later lean calls and the JIT path in
+15 of 15 families; errors against float64 unchanged (1.6e-7 to 1.3e-6, eager 1.7e-7 to 9.6e-7).
+The ordinary call still trails eager at batch 3 on that host (target 1.0x, not reached): the call
+is host bound (5 to 7 ms for 35 to 45 kernels, so over 100 us per kernel step on that container's
+CPU), and Truestar's per step Python (layout steps, the step loop, output allocation, the end of
+call index check sync) remains.
+From the second call at a signature the default (automatic graphs) replays at 0.29 to 0.56 ms
+against eager's 2.5 to 15 ms on the same families.
 
 ## 4. Limits (2026-11-24)
 

@@ -54,28 +54,83 @@ def _cfg(name):
         return t.Gemma3TextConfig(**base, head_dim=16, query_pre_attn_scalar=12, sliding_window=3,
                                   sliding_window_pattern=2, rope_local_base_freq=100.0,
                                   rope_scaling={"rope_type": "linear", "factor": 4.0})
+    # rope scaling: yarn (original == max_position_embeddings, which every transformers version reads
+    # the same way) and longrope (switches to the long factors at 6 positions)
+    if name == "qwen2_yarn":
+        return t.Qwen2Config(**base, rope_scaling={"type": "yarn", "factor": 4.0,
+                                                   "original_max_position_embeddings": 64})
+    if name == "phi3_longrope":
+        return t.Phi3Config(**dict(base, max_position_embeddings=64), original_max_position_embeddings=6,
+                            pad_token_id=0, rope_scaling={"type": "longrope", "short_factor": [1.0, 1.1, 1.3, 1.7],
+                                                          "long_factor": [1.5, 2.5, 4.0, 7.0]})
+    # mixture of experts
+    if name == "mixtral":
+        return t.MixtralConfig(**base, num_local_experts=4, num_experts_per_tok=2)
+    if name == "qwen2_moe":   # layer 1 dense, a gated shared expert, renormalized top k
+        return t.Qwen2MoeConfig(**base, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=24,
+                                shared_expert_intermediate_size=40, norm_topk_prob=True, mlp_only_layers=[1])
+    if name == "qwen3_moe":
+        return t.Qwen3MoeConfig(**base, head_dim=16, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=24)
+    if name == "olmoe":       # q and k norms over the whole projection, clip_qkv
+        return t.OlmoeConfig(**base, num_experts=4, num_experts_per_tok=2, clip_qkv=1.5, pad_token_id=0,
+                             eos_token_id=1)
+    # DeepSeek: key/value heads = heads, as in the published configs (latent attention expands per head;
+    # the sdpa path of transformers 5.24 fails on fewer)
+    if name == "deepseek_v3":   # latent attention, groups, score bias, shared expert, first layer dense, yarn
+        return t.DeepseekV3Config(**dict(base, num_key_value_heads=4), n_routed_experts=8, num_experts_per_tok=2,
+                                  moe_intermediate_size=24, n_shared_experts=1, n_group=4, topk_group=2,
+                                  first_k_dense_replace=1, q_lora_rank=16, kv_lora_rank=8, qk_nope_head_dim=8,
+                                  qk_rope_head_dim=4, v_head_dim=12, routed_scaling_factor=2.5,
+                                  rope_scaling={"rope_type": "yarn", "factor": 4.0,
+                                                "original_max_position_embeddings": 16, "mscale": 0.8,
+                                                "mscale_all_dim": 0.9, "beta_fast": 8, "beta_slow": 1})
+    if name == "deepseek_v3_plain":   # q without a low rank, one group, the rotate half layout
+        return t.DeepseekV3Config(**dict(base, num_key_value_heads=4), n_routed_experts=4, num_experts_per_tok=3,
+                                  moe_intermediate_size=24, n_shared_experts=2, n_group=1, topk_group=1,
+                                  first_k_dense_replace=0, q_lora_rank=None, kv_lora_rank=8, qk_nope_head_dim=8, qk_rope_head_dim=8,
+                                  v_head_dim=8, norm_topk_prob=False, rope_interleave=False)
     raise KeyError(name)
 
 
+_NEEDS = {"qwen3": "Qwen3Config", "gemma3": "Gemma3TextConfig", "qwen3_moe": "Qwen3MoeConfig",
+          "deepseek_v3": "DeepseekV3Config", "deepseek_v3_plain": "DeepseekV3Config"}
+
+
 def _has(name):
-    cls = {"qwen3": "Qwen3Config", "gemma3": "Gemma3TextConfig"}.get(name)
+    cls = _NEEDS.get(name)
     return cls is None or hasattr(transformers, cls)
 
 
-FAMILIES = [n for n in ("llama", "llama_tied", "mistral", "qwen2", "qwen3", "phi3", "gemma2", "gemma3") if _has(n)]
-SKIPPED = sorted(set(("qwen3", "gemma3")) - set(FAMILIES))
+ALL = ("llama", "llama_tied", "mistral", "qwen2", "qwen3", "phi3", "gemma2", "gemma3", "qwen2_yarn", "phi3_longrope",
+       "mixtral", "qwen2_moe", "qwen3_moe", "olmoe", "deepseek_v3", "deepseek_v3_plain")
+FAMILIES = [n for n in ALL if _has(n)]
+SKIPPED = sorted(set(ALL) - set(FAMILIES))
+MOE_FAMILIES = [n for n in ("mixtral", "qwen2_moe", "qwen3_moe", "olmoe", "deepseek_v3", "deepseek_v3_plain")
+                if _has(n)]
 
 
 def _hf(name, seed=0):
     cfg = _cfg(name)
     attn = "eager" if name.startswith("gemma") else "sdpa"
     torch.manual_seed(seed)
-    m = transformers.AutoModelForCausalLM.from_config(cfg, attn_implementation=attn, torch_dtype=torch.float64)
+    kw = {}
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        kw["experts_implementation"] = "eager"   # the per expert loop (grouped_mm takes no float64)
+    m = transformers.AutoModelForCausalLM.from_config(cfg, attn_implementation=attn, torch_dtype=torch.float64, **kw)
     m = m.double().eval()
     g = torch.Generator().manual_seed(seed + 1)
     with torch.no_grad():   # every weight random, norms and biases included: a swapped name shows
         for p in m.parameters():
             p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * 0.2)
+        for n, b in m.named_buffers():
+            if n.endswith("e_score_correction_bias"):
+                b.add_(torch.randn(b.shape, generator=g, dtype=b.dtype) * 0.2)
+    if name == "phi3_longrope":
+        # transformers computes the long table on first use, in float32; computed inside
+        # exact_float32_casts it would be float64 arithmetic. Compute it now, as a float32 run does.
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+        rot = m.model.rotary_emb
+        rot.long_inv_freq = ROPE_INIT_FUNCTIONS["longrope"](m.config, None, seq_len=7)[0]
     return m
 
 
@@ -94,6 +149,18 @@ def _saved(name, tmp_path_factory):
 def _want(m, ids):
     with torch.no_grad(), reference.exact_float32_casts():
         return m(input_ids=ids, use_cache=False).logits
+
+
+def _want_steps(m, ids, first):
+    """transformers' logits for the prompt ids[:, :first] and then one token steps through its cache."""
+    with torch.no_grad(), reference.exact_float32_casts():
+        out = m(input_ids=ids[:, :first], use_cache=True)
+        rows, pkv = [out.logits], out.past_key_values
+        for t in range(first, ids.shape[1]):
+            out = m(input_ids=ids[:, t:t + 1], past_key_values=pkv, use_cache=True)
+            rows.append(out.logits)
+            pkv = out.past_key_values
+    return torch.cat(rows, dim=1)
 
 
 def _ids(b, t, seed=3):
@@ -121,7 +188,9 @@ def test_native_decode_steps_match_the_full_forward(name, tmp_path_factory):
     m, path = _saved(name, tmp_path_factory)
     lm = models.from_pretrained(path)
     ids = _ids(2, 8, seed=11)
-    want = _want(m, ids)
+    # longrope picks its table per call (max position + 1 > 6 uses the long factors), so a cached
+    # decode differs from one full forward: compare with transformers' own cached steps there
+    want = _want_steps(m, ids, 5) if name == "phi3_longrope" else _want(m, ids)
     cache = lm.init_cache(2, 10)
     logits, cache = lm.step(ids[:, :5], torch.arange(5), cache)
     assert _rel(logits, want[:, :5]) < BAR
@@ -129,6 +198,10 @@ def test_native_decode_steps_match_the_full_forward(name, tmp_path_factory):
         logits, cache = lm.step(ids[:, t:t + 1], torch.tensor([t]), cache)
         assert _rel(logits[:, 0], want[:, t]) < BAR, (name, t, _rel(logits[:, 0], want[:, t]))
     assert lm.fns[1].compile_count == 1
+    if name == "phi3_longrope":
+        full = _want(m, ids)            # the long table for every position: not what the steps saw
+        assert _rel(full[:, :5], want[:, :5]) > 1e-6
+        return
     out = lm.generate(ids[:, :4], 3)
     ref = ids[:, :4]
     for _ in range(3):   # greedy by full recomputation in transformers (its generate stops at eos)
@@ -185,10 +258,10 @@ def test_unsupported_settings_and_hub_ids_are_refused(tmp_path):
         models.from_pretrained("meta-llama/Llama-3.2-1B")
     assert e.value.code == "TS1397"
     raw = _cfg("llama").to_dict()
-    raw["rope_scaling"] = {"rope_type": "yarn", "factor": 4.0}
+    raw["rope_scaling"] = {"rope_type": "dynamic", "factor": 4.0}
     with pytest.raises(models.ModelLoadError) as e:
         models.decoder_config(raw)
-    assert e.value.code == "TS1391" and "yarn" in str(e.value)
+    assert e.value.code == "TS1391" and "dynamic" in str(e.value)
     with pytest.raises(models.ModelLoadError) as e:
         models.decoder_config({"model_type": "gpt2"})
     assert e.value.code == "TS1390"
@@ -237,8 +310,200 @@ def test_the_bar_has_teeth(tmp_path_factory):
     want = _want(m, ids)
     lm = models.from_pretrained(path)
     p = lm.params
-    swapped = dict(p, l1=dict(p["l1"], attn=dict(p["l1"]["attn"], q=p["l1"]["attn"]["o"], o=p["l1"]["attn"]["q"])))
+    a1 = p["l1"]["self_attn"]
+    swapped = dict(p, l1=dict(p["l1"], self_attn=dict(a1, q_proj=a1["o_proj"], o_proj=a1["q_proj"])))
     assert _rel(lm.fns[0](swapped, ids, torch.arange(7)), want) > 1e-3
     inv = p["rope"]["inv"]
     nudged = dict(p, rope={"inv": torch.nextafter(inv, torch.full_like(inv, 2.0))})
     assert _rel(lm.fns[0](nudged, ids, torch.arange(7)), want) > BAR
+
+
+# ----------------------------------------------------------------------------- padding masks
+
+
+PAD_FAMILIES = [n for n in ("llama", "gemma2", "phi3", "qwen2_moe", "mixtral", "deepseek_v3", "phi3_longrope")
+                if _has(n)]
+
+
+def _padded(b=3, t=7, seed=21):
+    ids = _ids(b, t, seed)
+    mask = torch.ones(b, t, dtype=torch.long)
+    mask[1, :3] = 0          # left padding of different lengths
+    mask[2, :1] = 0
+    return ids, mask
+
+
+def _want_masked(m, ids, mask):
+    pos = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)   # the positions transformers' generate passes
+    with torch.no_grad(), reference.exact_float32_casts():
+        return m(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False).logits
+
+
+@pytest.mark.parametrize("name", PAD_FAMILIES)
+def test_padded_batch_matches_transformers_float64(name, tmp_path_factory):
+    m, path = _saved(name, tmp_path_factory)
+    lm = models.from_pretrained(path)
+    for b, t in ((3, 7), (3, 5)):
+        ids, mask = _padded(b, t, seed=b + t)
+        want = _want_masked(m, ids, mask)
+        got = lm(ids, mask=mask)
+        keep = mask.bool()
+        assert _rel(got[keep], want[keep]) < BAR, (name, b, t, _rel(got[keep], want[keep]))
+        if name == "phi3_longrope":
+            continue   # a row alone has a smaller largest position, so longrope may pick the other table
+        for r in range(b):   # each row alone, unpadded, gives the same logits at its real tokens
+            alone = lm(ids[r:r + 1, keep[r]])
+            assert _rel(got[r, keep[r]], alone[0]) < BAR
+    assert lm.masked_fns[0].compile_count == 1
+
+
+@pytest.mark.parametrize("name", PAD_FAMILIES)
+def test_padded_decode_matches_transformers_float64(name, tmp_path_factory):
+    m, path = _saved(name, tmp_path_factory)
+    lm = models.from_pretrained(path)
+    ids, mask = _padded(3, 9, seed=5)
+    T0 = 6
+    full = torch.zeros(3, 10, dtype=torch.bool)
+    full[:, :9] = mask.bool()
+    cache = lm.init_cache(3, 10)
+    logits, cache = lm.step(ids[:, :T0], torch.arange(T0), cache, mask=full)
+    steps = [logits]
+    for t in range(T0, 9):
+        logits, cache = lm.step(ids[:, t:t + 1], torch.tensor([t]), cache, mask=full)
+        steps.append(logits)
+    got = torch.cat(steps, dim=1)
+    if name == "phi3_longrope":
+        # per call tables: compare with the cached steps of transformers under the same mask
+        pos = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)
+        with torch.no_grad(), reference.exact_float32_casts():
+            out = m(input_ids=ids[:, :T0], attention_mask=mask[:, :T0], position_ids=pos[:, :T0], use_cache=True)
+            rows, pkv = [out.logits], out.past_key_values
+            for t in range(T0, 9):
+                out = m(input_ids=ids[:, t:t + 1], attention_mask=mask[:, :t + 1], position_ids=pos[:, t:t + 1],
+                        past_key_values=pkv, use_cache=True)
+                rows.append(out.logits)
+                pkv = out.past_key_values
+        want = torch.cat(rows, dim=1)
+    else:
+        want = _want_masked(m, ids, mask)
+    keep = mask.bool()
+    assert _rel(got[keep], want[keep]) < BAR, (name, _rel(got[keep], want[keep]))
+    assert lm.masked_fns[1].compile_count == 1
+    if name == "phi3_longrope":
+        return
+    out = lm.generate(ids[:, :T0], 3, mask=mask[:, :T0])
+    ref, rm = ids[:, :T0], mask[:, :T0]
+    for _ in range(3):
+        nxt = _want_masked(m, ref, rm)[:, -1].argmax(-1, keepdim=True)
+        ref = torch.cat([ref, nxt], dim=1)
+        rm = torch.cat([rm, torch.ones(3, 1, dtype=rm.dtype)], dim=1)
+    assert torch.equal(out, ref), (name, out, ref)
+
+
+def test_bad_masks_are_refused(tmp_path_factory):
+    m, path = _saved("llama", tmp_path_factory)
+    lm = models.from_pretrained(path)
+    ids = _ids(2, 4)
+    for bad, text in ((torch.ones(2, 3), "shape"), (torch.full((2, 4), 2), "0 or 1"),
+                      (torch.tensor([[1, 1, 1, 1], [0, 0, 0, 0]]), "no real token")):
+        with pytest.raises(models.ModelLoadError) as e:
+            lm(ids, mask=bad)
+        assert e.value.code == "TS1399" and text in str(e.value)
+
+
+# ----------------------------------------------------------------------------- mixture of experts
+
+
+@pytest.mark.parametrize("name", MOE_FAMILIES)
+def test_moe_tree_and_routing(name, tmp_path_factory):
+    m, path = _saved(name, tmp_path_factory)
+    lm = models.from_pretrained(path)
+    c = lm.config
+    assert c.moe is not None and any(c.moe_layers) and "experts top" in repr(lm)
+    r = [i for i, x in enumerate(c.moe_layers) if x][0]
+    node = lm.params[f"l{r}"]["mlp"]
+    assert set(node["experts"]) == {str(e) for e in range(c.moe.experts)}
+    # two experts' weights swapped: the bar fails
+    ids = _ids(2, 7)
+    want = _want(m, ids)
+    ex = node["experts"]
+    moved = dict(node, experts=dict(ex, **{"0": ex["1"], "1": ex["0"]}))
+    p2 = dict(lm.params, **{f"l{r}": dict(lm.params[f"l{r}"], mlp=moved)})
+    assert _rel(lm.fns[0](p2, ids, torch.arange(7)), want) > 1e-6
+
+
+def test_router_ties_follow_the_moe_tie_rule():
+    """Equal router scores go to the lower expert index (truestar.moe.TIE_RULE), eager and compiled."""
+    from truestar import moe as tmoe
+    from truestar.frontend.function import NativeFunction
+    from truestar.frontend.types import Tensor
+
+    blk = models.SparseMoE(8, 4, 2, 6, dtype="f64", upcast="f64")
+    p = blk.init(seed=1)
+    p["gate"]["w"] = torch.zeros(4, 8, dtype=torch.float64)       # every score equal
+    x = torch.randn(1, 3, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+
+    def f(p: blk.spec, x: Tensor["B", "T", 8, "f64"]):
+        return blk(p, x)
+    got = NativeFunction(f, eager=False)(p, x)
+    _, idx = tmoe.route_topk(torch.zeros(3, 4, dtype=torch.float64), 2)
+    assert idx.tolist() == [[0, 1]] * 3
+    h = x.reshape(3, 8)
+    ref = (blk.experts.parts["0"](p["experts"]["0"], h) * 0.25 +
+           blk.experts.parts["1"](p["experts"]["1"], h) * 0.25).reshape(1, 3, 8)
+    assert _rel(got, ref) < 1e-14 and _rel(blk(p, x), ref) < 1e-14
+
+
+# ----------------------------------------------------------------------------- from_hf, LoRA, Gemma 3
+
+
+@pytest.mark.parametrize("name", [n for n in ("llama", "qwen2_moe", "deepseek_v3", "gemma2") if _has(n)])
+def test_from_hf_in_memory_matches(name, tmp_path_factory):
+    m, _ = _saved(name, tmp_path_factory)
+    lm = models.from_hf(m)
+    ids = _ids(2, 6)
+    assert _rel(lm(ids), _want(m, ids)) < BAR
+
+
+def test_lora_targets_hugging_face_names_on_a_loaded_moe(tmp_path_factory):
+    from truestar import lora
+    m, path = _saved("qwen2_moe", tmp_path_factory)
+    lm = models.from_pretrained(path)
+    wrapped = lora.wrap(lm.model, targets=("q_proj", "v_proj", "down_proj"), rank=2)
+    assert "l0.self_attn.q_proj" in wrapped.adapted and "l0.mlp.experts.3.down_proj" in wrapped.adapted
+    ids = _ids(2, 5)
+    assert torch.equal(wrapped(lm.params, wrapped.init(seed=0), ids), lm.model(lm.params, ids))
+
+
+@pytest.mark.skipif(not hasattr(transformers, "Gemma3ForConditionalGeneration"), reason="no Gemma 3 here")
+def test_multimodal_gemma3_folder_loads_its_text_model(tmp_path):
+    t = transformers
+    tc = dict(vocab_size=VOCAB + 4, hidden_size=32, intermediate_size=48, num_hidden_layers=3, num_attention_heads=4,
+              num_key_value_heads=2, head_dim=16, max_position_embeddings=64, sliding_window=3,
+              sliding_window_pattern=2, query_pre_attn_scalar=12, rope_local_base_freq=100.0)
+    vc = dict(hidden_size=16, intermediate_size=24, num_hidden_layers=1, num_attention_heads=2, image_size=28,
+              patch_size=14)
+    cfg = t.Gemma3Config(text_config=tc, vision_config=vc, mm_tokens_per_image=1, image_token_index=VOCAB + 3,
+                         boi_token_index=VOCAB + 1, eoi_token_index=VOCAB + 2)
+    torch.manual_seed(0)
+    prev = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)   # built in float64, as from_config(torch_dtype=float64) builds:
+    try:                                     # the embedding scale buffer is then sqrt(hidden) in float64
+        m = t.Gemma3ForConditionalGeneration(cfg).eval()
+    finally:
+        torch.set_default_dtype(prev)
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for prm in m.parameters():
+            prm.add_(torch.randn(prm.shape, generator=g, dtype=prm.dtype) * 0.2)
+    m.save_pretrained(str(tmp_path), safe_serialization=True)
+    lm = models.from_pretrained(str(tmp_path))
+    assert lm.config.family == "gemma3" and lm.info.vision
+    assert any(f["code"] == "TS1520" for f in lm.info.findings())
+    ids = _ids(2, 7)
+    with torch.no_grad(), reference.exact_float32_casts():
+        want = m(input_ids=ids, use_cache=False).logits
+    assert _rel(lm(ids), want) < BAR
+    with pytest.raises(models.ModelLoadError) as e:
+        lm(torch.tensor([[1, VOCAB + 3, 2]]))
+    assert e.value.code == "TS1521"

@@ -39,7 +39,7 @@ these inputs in this precision. Truestar answers it per element, from `fn` itsel
      `x * g(x)` activations (GELU, SiLU and others) also four unit roundoffs of `|x|`, since their
      usual formulas cancel where the output is tiny (PyTorch float32 GELU on the CPU is 3.7 u |x| off
      at x = -3.3);
-   * reductions (matmul, bmm, addmm, sum, mean): u_acc times the running sums of a sequential order,
+   * matmul partial sums (matmul, bmm, addmm): u_acc times the running sums of a sequential order,
      checkpointed every 32 terms plus that chunk's absolute sum. That follows the data: about
      sqrt(K) times tighter than the classic `sqrt(K) u sum|x y|` on random signs, and as large as it
      when the running sum grows and then cancels. A tiled kernel holds the same running sums at its
@@ -48,11 +48,22 @@ these inputs in this precision. Truestar answers it per element, from `fn` itsel
      `torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`, on by default):
      `2 u sqrt(sum (x y)^2)`, measured on cuBLAS float16 GEMMs at K = 2048 and 8192, where outputs
      that cancel to near zero are thousands of ulps off float64;
-   * convolutions, softmax, layer and group norm, variance: their own rules (the norms carry the
-     mean's error times |mean| / std, so a two pass or Welford kernel passes and a one pass variance
-     with a large mean does not);
+   * sums, means and cumsums (terms one by one): the exact running sums, in two tiers: rigorous
+     `u_acc sum_k |s_k|` (proved, T5 in docs/PROOFS.md), or, where a cheap test says rounding
+     errors can be independent (enough spread, at most half of the terms repeating a value),
+     Higham and Mary's `u_acc sqrt(sum_k s_k^2)` plus, in full, every term below one ulp of the
+     running sum (round to nearest drops those with one sign: a sum of squares loses its small
+     squares), never above the rigorous tier;
+   * layer, group, instance (batch) and RMS norm: a stable algorithm (two pass or Welford) whose
+     mean and sum of squared deviations carry that two tier sum error, propagated to first order
+     through the subtraction, the variance and rsqrt; a one pass variance with a large mean
+     (E[x^2] - E[x]^2) is outside it and fails, as it must (`kernelbench.ln_one_pass`);
+   * softmax and norms in half types: float32 inside, one rounding to the output dtype;
+   * convolutions, variance: their own rules;
    * data movement, selection, max and ReLU: exact.
-   Each op's error size is computed once and reused by the other runs. The spread over the runs is a
+   Each op's error size is computed once and reused by the other runs; the sums' and norms' rules
+   are computed on a clean run (no error added), so their tier tests see the terms a correct
+   kernel rounds from (a constant stays constant after the ops before it). The spread over the runs is a
    standard deviation `sigma` per element.
 
 **Verdict.** An element passes when
@@ -231,12 +242,15 @@ Findings:
   own op model allows (0.81x at the lowest). With 64 runs every point clears it by 1.8x or more.
   Left as is: removing it costs 8x the derivation time, and a correct kernel would have to sit at
   its worst case on exactly those elements.
-* **Loose in half types:** softmax and layer norm in float16 and bfloat16 are 48x to 104x over
-  FPTaylor. The rules charge `TRANSCENDENTAL_ULPS` working dtype unit roundoffs per element, while
-  the policy (and PyTorch) computes them in float32 and rounds once to the half type. Charging the
-  transcendental part at `u_acc` plus one `u` of output rounding would follow the policy; not
-  changed here because it shifts the measured false fail rates above and needs that benchmark
-  rerun.
+* **Loose in half types (fixed 2026-11-25, normlean):** softmax and layer norm in float16 and
+  bfloat16 charged `TRANSCENDENTAL_ULPS` working dtype unit roundoffs per element, while the
+  policy (and PyTorch) computes them in float32 and rounds once to the half type. They now charge
+  `TRANSCENDENTAL_ULPS u_acc` plus one `u` of output rounding (`tolerance._out_round`; float32
+  unchanged). At db59544 (after the gated GELU rule, which these numbers include) the half rows
+  were 113x to 243x over FPTaylor (23 rows over 100x); now softmax 55x to 63x and layer norm 29x to
+  60x, 3 rows over 100x (SiLU, untouched). No row under FPTaylor's sound bound or the pointwise
+  worst case (`tests/test_bound_crosscheck.py`, cached fixture unchanged). Float32 layer norm moves
+  from 22x to 36x to 24x to 41x with the new norm model below.
 * The interval comparison alone cannot see a cancelling kernel judged by the bound of a stable one
   (1 - exp(x) against -expm1(x) is only 3.8x on absolute error); the relative and pointwise
   checks flag it.
@@ -295,7 +309,10 @@ bound this page derives (Method above), from the computation the check covers:
 * **Kernel** (`kernel/verify.py check_outputs`, `kernel/compiler.py _derived_runs`): the kernel IR
   expression in float64 with every node rounded to float32 (`reference.RoundedEvaluator`), and 8
   error model runs with every node's result given a uniform relative error of one unit roundoff,
-  four for transcendental functions (`reference.ErrorModelEvaluator`); the same verdict. Only for
+  four for transcendental functions (`reference.ErrorModelEvaluator`); the same verdict, with the
+  ulp that of a 16 bit output's dtype (the store's rounding, which the rounded run stops short of:
+  a kernel that rounds inside with `rnd` and then cancels, such as a fused rotary backward, is off
+  from float64 by both roundings; 2026-11-28). Only for
   kernels that compute in float32 (float32, float16 and bfloat16 kernels: their math is float32); a
   float64 kernel keeps its fixed tolerance.
 

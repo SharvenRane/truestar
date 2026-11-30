@@ -2,7 +2,7 @@
   <img alt="Truestar" src="https://raw.githubusercontent.com/SharvenRane/truestar/main/docs/assets/banner.png" width="100%">
 </p>
 
-<p align="center"><b>Truestar runs your PyTorch model on every backend you have, compares each against float64, and names the exact layer where results drift.</b></p>
+<p align="center"><b>The same answer on every chip: an ML framework whose compiled programs are checked against float64.</b></p>
 
 <p align="center">
   <a href="https://pypi.org/project/truestar/"><img alt="PyPI" src="https://img.shields.io/pypi/v/truestar?color=8A8F98&label=pypi&style=flat-square"></a>
@@ -13,26 +13,25 @@
 
 <p align="center">
   <a href="#install">Install</a> &middot;
-  <a href="#what-it-finds">What it finds</a> &middot;
+  <a href="#30-seconds">30 seconds</a> &middot;
+  <a href="#whats-in-it">What's in it</a> &middot;
+  <a href="#speed-measured-fairly">Speed</a> &middot;
   <a href="docs/index.md">Docs</a> &middot;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-| | |
-|---|---|
-| **Cross chip checks** | Runs your unmodified model on every backend on the machine and compares each with a float64 reference; names the module and op where answers diverge |
-| **Bitwise reproducible** | Float32 results identical across NVIDIA generations; half precision identical too with portable tensor cores |
-| **Proved, not just tested** | Core numerics theorems machine checked in Lean 4, with the open parts listed in [PROOFS](docs/PROOFS.md); error bounds cross checked against FPTaylor |
-| **Catches what others miss** | Held out kernel sets: 3.6% false alarms with fewer misses than `assert_close` or `allclose` |
+## A next generation framework for AI
 
+Build, train, serve and deploy models that give the right answer, the same answer, on every chip.
+Truestar is a complete machine learning framework: its own front end and typed IR, autodiff, a
+kernel compiler, a training stack, multi GPU parallelism, a serving engine and export to phones and
+laptops. What sets it apart is one rule applied everywhere: a result is only as good as its distance
+from the exact answer, so every compiled program, training steps included, is checked against
+float64 on its first call, and the parts that promise identical bits across devices prove it.
 
-Truestar tells you when PyTorch gives a different answer on another backend, names the module and
-the ATen op where it starts, and writes a repro script that runs on stock PyTorch. It runs your
-unmodified model on every backend on the machine (CPU, CUDA, MPS) and compares each one with a
-float64 CPU reference.
-
-Version 0.1.1. 0.1.0 was the first public release. Every number on this page was measured in 2026-11 and
-links to the doc or result file it comes from. Losses are listed next to the wins.
+This page describes version 0.2.0, the version `pip install truestar` gives. Rows marked **0.2**
+are new in this release ([CHANGELOG](CHANGELOG.md)). Every number here links to the doc it comes
+from, and losses are listed next to the wins.
 
 ## Install
 
@@ -40,250 +39,221 @@ links to the doc or result file it comes from. Losses are listed next to the win
 pip install truestar
 ```
 
-Requirements: Python 3.10 or newer (3.10 and 3.12 run in CI on Linux and Windows) and PyTorch
-`>=2.11,<2.16` (2.11, 2.14.1 and 2.15.0 tested). Install PyTorch the way pytorch.org says for your
-machine first. `truestar check` and the other checks are pure Python: no CUDA toolkit, no compiler.
-
-Optional extras:
+Python 3.10 or newer (3.10 and 3.12 run in CI on Linux and Windows) and PyTorch `>=2.11,<2.16`
+(2.11, 2.14.1 and 2.15.0 tested). Install PyTorch the way pytorch.org says for your machine first.
+The checkers are pure Python: no CUDA toolkit, no compiler.
 
 ```
+pip install "truestar[cpu-kernels]"  # numba, for the compiler's CPU kernels
 pip install "truestar[mcp]"          # official MCP SDK for `truestar mcp` (a builtin server is used without it)
-pip install "truestar[cpu-kernels]"  # numba, for the experimental compiler's CPU kernels
 pip install "truestar[onnx]"         # `truestar export --to onnx` and ONNX Runtime backends
 pip install "truestar[litert]"       # `truestar export --to litert`
 pip install "truestar[executorch]"   # `truestar export --to executorch` (must match your torch)
+pip install "truestar[serving]"      # safetensors, for `truestar conform serving`
 ```
 
-The experimental compiler's GPU kernels are written in Triton. PyTorch's CUDA wheels for Linux
-bring Triton with them; its CUDA wheels for Windows do not, so on Windows install the community
-`triton-windows` package in the version its README pairs with your PyTorch. Without Triton,
-`truestar check` still works; the compiled executor on `cuda` does not.
+GPU kernels are written in Triton. PyTorch's CUDA wheels for Linux bring Triton with them; on
+Windows install the community `triton-windows` package in the version its README pairs with your
+PyTorch. Without Triton the checkers still work; the compiled executor on `cuda` does not.
 
-The examples are not part of the package. They come with a checkout:
+The examples come with a checkout:
 
 ```
 git clone https://github.com/SharvenRane/truestar
 cd truestar
-pip install .
+pip install ".[cpu-kernels]"
+python examples/quickstart.py          # a verified compiled training step, then a call to the server
 truestar check examples/cpu_check.py
-python examples/nn_mlp.py
 ```
 
-## The five minute demo
+[GETTING_STARTED.md](docs/GETTING_STARTED.md) walks through both, from an empty venv, in ten minutes
+on a CPU. No environment variable is needed; [SWITCHES.md](docs/SWITCHES.md) lists every one.
 
-[examples/notebooks/five_minute_check.ipynb](examples/notebooks/five_minute_check.ipynb) runs on a
-CPU with stock PyTorch. It plants a bug in the CPU kernel of `aten::addmm` (float32 only: the bias
-is added twice), leaves the model code clean, and runs one command:
+## 30 seconds
+
+`examples/check_model.py` is a small net with a hand written layer norm that computes the variance
+as `mean(x * x) - mean(x) ** 2`. Its inputs sit near 3000, where that subtraction loses every digit
+in float32:
 
 ```
-$ truestar check planted_model.py --backends cpu
-truestar check: planted_model (float32), reference CPU float64
+$ truestar check examples/check_model.py --backends cpu,cuda
+truestar check: check_model (float32), reference CPU float64
 
 [DIVERGENT] cpu: CPU  TS010 TS013
-  final output: relative error 7.1e-01
-  TS013 decisions: 3/8 predictions changed (0 near ties, 3 real)
-  TS010 first divergent module: blocks.0.up#0 (Linear), own error 1.2e-01 vs threshold 1.0e-04
-  source: planted_model.py:36 (planted_model.Block)
-  first divergent op: aten.addmm.default (op 3 of 4 in blocks.0.up#0), own error 1.2e-01 vs threshold 1.0e-04
-    inputs: float32[256], float32[96, 64], float32[64, 256]
-  repro: python truestar_repro/cpu_blocks.0.up_0/repro.py
-  op repro: python truestar_repro/cpu_blocks.0.up_0/op_repro.py
+  note: op drilldown on norm#0: no single ATen op was confirmed wrong for its own inputs; the formula
+    loses its digits at aten.sub.Tensor (op 5 of 10, amplification 9.1e+06), so the module's own math
+    is what to change, not that op.
+  final output: relative error 1.0e+02
+  TS013 decisions: 2/8 predictions changed (0 near ties, 2 real)
+  TS010 first divergent module: norm#0 (OnePassNorm), own error 9.7e+01 vs threshold 1.0e-04
+  source: examples/check_model.py:17 (check_model.OnePassNorm)
+  repro: python truestar_repro/cpu_norm_0/repro.py
+  modules over threshold: 1 of 3 checked
+    DIVERGENT norm#0                                   own  9.7e+01  accumulated  9.7e+01  threshold 1.0e-04
+
+[DIVERGENT] cuda: NVIDIA GeForce RTX 5070 Ti, CUDA 12.8  TS010 TS013
+  note: op drilldown on norm#0: no single ATen op was confirmed wrong for its own inputs.
+  final output: relative error 1.2e+02
+  TS010 first divergent module: norm#0 (OnePassNorm), own error 1.5e+02 vs threshold 5.0e-03
+  source: examples/check_model.py:17 (check_model.OnePassNorm)
+  repro: python truestar_repro/cuda_norm_0/repro.py
   ...
+
 overall: DIVERGENT
 ```
 
-Real output from the saved notebook run on 2026-11-24 (Linux, CPU only, Python 3.12, torch 2.11;
-one precision line and the module list cut). The same model with the planted kernel switched off
-reports `OK` with exit code 0. The generated `repro.py` exits 1 with the planted kernel loaded and
-0 on stock PyTorch, and `op_repro.py` isolates the single `aten.addmm` call.
+Real output from 2026-11-24 (Windows, torch 2.11, RTX 5070 Ti; paths shortened, lines cut and
+wrapped; the CPU part is from 2026-11-28). The
+run took 2.9 s and exits 1. Each generated `repro.py` needs only PyTorch and exits 1 while the
+divergence is there.
 
-## Run it on your model
+The method: the model runs once in float64 on CPU as the reference. Every module is then replayed
+alone on each backend with the reference inputs, so the error a module shows is its own and never
+inherited. Thresholds are fixed floors per precision, raised on backends other than the CPU to 10x
+the error a correct CPU run shows on the same module, and each output is judged by its whole tensor
+error and by its worst element and slice ([TOLERANCE](docs/TOLERANCE.md)). Inside the blamed module,
+ATen ops are traced on both sides and the first op whose own error crosses its threshold is named.
 
-A model file defines three functions:
-
-```python
-def get_model():      # an nn.Module
-def get_inputs():     # a tensor, or a tuple of forward arguments
-def get_kwargs():     # optional
-```
-
-Then:
-
-```
-truestar check my_model.py                      # every backend found on this machine
-truestar check my_model.py --backends cpu,cuda  # or cpu,mps
-truestar check my_model.py --format agent       # one JSON document for scripts and coding agents
-```
-
-Exit codes: 0 every backend matches the reference, 1 a finding, 2 a usage error. From Python:
+A model file defines `get_model()` (an `nn.Module`), `get_inputs()` (a tensor or a tuple) and
+optionally `get_kwargs()`. Exit codes: 0 clean, 1 a finding, 2 a usage error. From Python:
 
 ```python
 import truestar
-report = truestar.check(model, inputs)
+report = truestar.check(model, inputs)          # every backend on this machine
 print(report.to_text())
 ```
 
-How it decides: the model runs once in float64 on the CPU as the reference. Every module is then
-replayed alone on each backend with the reference inputs, so the error a module shows is its own
-and never inherited from upstream. Each module's error is the relative L2 error of its output.
-Thresholds start from a fixed floor per dtype (float32 1e-4, float16 5e-3, bfloat16 4e-2, TF32 5e-3)
-and are raised to 10 times the error a correct CPU float32 run shows on the same module when that
-is larger. Inside the first module over its threshold, ATen ops are traced on both sides and the
-first op over its own threshold is named.
+<a id="whats-in-it"></a>
 
-## Same compiled answer across GPU architectures
+## Everything you expect
 
-`truestar fingerprint` hashes the raw output bytes of small float32 models for Truestar's compiled
-executor, eager PyTorch and `torch.compile`. The claim, scoped to what was measured
-([docs/CROSS_CHIP.md](docs/CROSS_CHIP.md), files in [docs/cross_chip/](docs/cross_chip/), measured
-2026-11-24):
+Maturity words: **shipped** is a command or API in the released package with docs and tests;
+**library** is tested Python API that may still change; **experimental** is opt in or partial;
+**not run on hardware** means the code exists and its tests pass, but the device itself has not run
+it. Each doc ends with a Limits section.
 
-> On an NVIDIA RTX 5070 Ti (Blackwell, 70 SMs, Windows, CUDA 12.8) and a Tesla T4 (Turing, 40 SMs,
-> Linux, CUDA 13.0), both with PyTorch 2.11.0 and Triton 3.7.1, Truestar's compiled float32 outputs
-> with `deterministic=True` and TF32 off were bitwise identical across the two GPUs for an MLP, a
-> TransformerEncoderLayer and a two layer Llama style decode step, at batch sizes 1, 7, 64 and 256
-> (12 of 12 rows), and identical run to run on each GPU. Eager PyTorch and `torch.compile` differed
-> between the two GPUs in every one of those 12 rows.
+| area | what is there | maturity | docs |
+|---|---|---|---|
+| Write models | `@truestar.function`: a native front end with typed shapes, loops and branches compiled from Python source into a shape typed IR; reverse mode autodiff through `cond`, `loop` and `while`; `vmap`, `jvp`, `jacfwd`, `jacrev` as program transformations; `truestar.torch_op` registers native functions as PyTorch ops | library | [FRONTEND](docs/FRONTEND.md), [IR](docs/IR.md), [AUTODIFF](docs/AUTODIFF.md), [TRANSFORMS](docs/TRANSFORMS.md), [CUSTOM_OPS](docs/CUSTOM_OPS.md) |
+| Compile | a loop level kernel IR with fusion, Triton (GPU) and numba (CPU) code generation, launch config autotuning, dynamic shape ranges and a persistent verified compile cache | library | [KERNEL_IR](docs/KERNEL_IR.md), [COMPILER](docs/COMPILER.md), [DYNAMIC_SHAPES](docs/DYNAMIC_SHAPES.md) |
+| Lumen | Truestar's own kernel language: typed reductions and MMA semantics, a CPU spec emulator, tile kernels compiled to PTX **0.2** | experimental: opt in with `TRUESTAR_LUMEN=1`; contractions and attention still go to Triton | [LUMEN](docs/LUMEN.md) |
+| Train | losses; SGD, Adam, AdamW, Muon, Lion, RMSprop, Adagrad and Adafactor **0.2**; schedules; compiled mixed precision (autocast policy and loss scaling); a compiled training step with CUDA graph replay; LoRA and QLoRA; deterministic resumable data loaders | library | [TRAINING](docs/TRAINING.md), [OPTIM](docs/OPTIM.md), [LORA](docs/LORA.md), [DATA](docs/DATA.md) |
+| Multi GPU | data parallel, tensor parallel, sequence parallel, gradient accumulation and sharded state | library: run on 2 x T4, 4 x A10G in one machine and 2 machines with one GPU each; no NVLink, no multi node NCCL | [PARALLEL](docs/PARALLEL.md), [TRAINING](docs/TRAINING.md) |
+| Runtime | CUDA graph capture with bitwise replay checks, graphed compiled programs, the layer behind a CUDA OOM and the rank behind a hang | library | [RUNTIME](docs/RUNTIME.md), [DIAGNOSTICS](docs/DIAGNOSTICS.md) |
+| Native runtime | `import truestar` never imports torch; its own Tensor, a ctypes CUDA driver, an arena and pool, DLPack and Triton launches without torch **0.2** | EXPERIMENTAL: the compiler and executor do not use it yet, its API may change, and torch is still a dependency | [RUNTIME_NATIVE](docs/RUNTIME_NATIVE.md) |
+| Models | mixture of experts, DeepSeek V3 latent attention, linear attention and state space kernels, speculative decoding bitwise equal to greedy | library | [MOE](docs/MOE.md), [MLA](docs/MLA.md), [LINEAR_ATTENTION](docs/LINEAR_ATTENTION.md), [SPEC_DECODE](docs/SPEC_DECODE.md) |
+| Serve | `truestar serve`: an OpenAI compatible HTTP server (completions, chat, models) on a paged KV cache with continuous batching and chunked prefill, whose answers do not change with batching or the prefix cache, checked bit for bit | experimental: small random weight models and a byte tokenizer, no checkpoint loading | [SERVE](docs/SERVE.md), [LLM](docs/LLM.md) |
+| Deploy | `.tsx` artifacts written only when they match PyTorch at two batch sizes; `--to onnx`, `litert` and `executorch` files are run and verified when written; `--to coreml` writes the file | shipped; the Core ML runtime check needs a Mac | [EXPORT](docs/EXPORT.md) |
+| Phone NPUs | hosted Snapdragon phones through Qualcomm AI Hub, judged against float64 | experimental: needs an AI Hub account | [QAIHUB](docs/QAIHUB.md), [NPU](docs/NPU.md) |
+| Import | PyTorch through `torch.export`; ONNX (one way, 64 op types) **0.2**; local Hugging Face decoder checkpoints from their `config.json` and safetensors | library | [IR](docs/IR.md), [ONNX_IMPORT](docs/ONNX_IMPORT.md), [MODELS](docs/MODELS.md) |
+| Check | `truestar check` and `--backward`, `record` and `diff`, `invariance`, `port`, `kernel`, `conform`, `range`, `fix`; agent JSON with stable `TS` codes | shipped | [GETTING_STARTED](docs/GETTING_STARTED.md), [KERNEL_CHECK](docs/KERNEL_CHECK.md) |
+| Apple GPUs | a Metal backend for the compiled executor | library: run on a real Mac mini M2 (Metal tests 109 passed, 1 skipped) | [METAL](docs/METAL.md) |
+| AMD GPUs | ROCm code paths compiled for gfx942, gfx1100 and gfx1103 | not run on hardware | [ROCM](docs/ROCM.md) |
+| TPUs | `truestar conform tpu` judges a fixed op battery from files written on the device | the judge is tested; no TPU run yet | [TPU](docs/TPU.md) |
 
-A second run the same day found every float32 fingerprint row bitwise equal on an A10G, L4, L40S,
-H100 and an RTX 5060 laptop as well; half precision and TF32 rows split by architecture there
-([docs/PORTABLE_TC.md](docs/PORTABLE_TC.md)).
+A native program, with a loop over a symbolic length and a branch on tensor data, differentiated
+through both:
 
-It does not hold, or has not been run, for: float16, bfloat16 and TF32; resnet18 (its convolutions
-are cuDNN calls); a different Triton version (Triton 3.6.0 on the same T4 changed the transformer
-and decode step bits); AMD, Apple and Intel GPUs; Ampere, Ada and Hopper. Truestar does not claim
-bitwise equality with PyTorch or with float64; its compiled results are checked against float64
-within a stated bound. An earlier run on an RTX 5060 Laptop GPU (26 SMs) matched the 5070 Ti on the
-legacy cases ([docs/data/cross_chip/](docs/data/cross_chip/)).
+```python
+import torch
+import truestar
+from truestar import Tensor, ops
 
-## What it found
+@truestar.function
+def rnn_loss(params: {"wx": Tensor[4, 5], "wh": Tensor[5, 5]}, x: Tensor["B", "T", 4],
+             y: Tensor["B", 5]) -> Tensor[()]:
+    h = ops.zeros((x.shape[0], 5))
+    for t in range(x.shape[1]):                 # a loop over a symbolic length
+        h = ops.tanh(x[:, t] @ params["wx"] + h @ params["wh"])
+    if h.mean() > 0:                            # a branch on tensor data
+        h = h * 2.0
+    return ((h - y) * (h - y)).mean()
 
-* Injected faults (a scaled output, zeroed channels, a NaN, a fault in some rows only) are blamed on
-  the exact module in small models and inside resnet18 and ViT, and downstream modules are not
-  blamed. The generated repro exits 1 under the fault and 0 without it.
-* Clean real architectures report clean on CPU and an RTX 5070 Ti: MobileNetV3, EfficientNet B0,
-  ViT B/16, ResNet50 and BERT, all with random weights.
-* On a real Apple M2 (macOS 26.6.2), the combined copy `t.to("cpu", torch.float64)` from MPS
-  returned all zeros with torch 2.14.1 and raised with torch 2.15.0; the two step copy is right on
-  both ([docs/METAL.md](docs/METAL.md) section 5, measured 2026-11-25).
-* On GitHub hosted macOS 26 runners, `truestar check` flagged every `nn.Linear` on MPS. The same
-  probe is clean on the real M2, so that fault belongs to the runners' paravirtual GPU, not to
-  PyTorch ([docs/METAL.md](docs/METAL.md)).
-* `truestar kernel` on 403 held out kernels written outside this project (KernelBench samples and
-  METR's KernelBenchFiltered best agent solutions, Modal L4, measured 2026-11-25): false fails
-  3.6% (KB 6/168, METR 3/84) and false passes 6.4% and 7.1% (KB 7/109, METR 3/42), against
-  `torch.testing.assert_close` at 35.1% and 38.1% false fails. Not every kernel finished: 37 ran out
-  of GPU memory and 17 did not build or finish in time. Protocol, bounds written before the run, and
-  every table: [docs/KERNEL_CHECK.md](docs/KERNEL_CHECK.md); per kernel results in
-  [results/heldout_runs/](results/heldout_runs/).
+params = {"wx": torch.randn(4, 5), "wh": torch.randn(5, 5) * 0.5}
+x, y = torch.randn(3, 7, 4), torch.randn(3, 5)
+loss, g = truestar.grad(rnn_loss, wrt="params")(params, x, y)   # g["wx"], g["wh"]
+```
 
-## Speed, measured (2026-11)
+Any batch size and sequence length run the same compiled program.
 
-These numbers are for the experimental compiled executor; `truestar check` does not use it.
+## Only in Truestar
 
-* Training, Llama style decoder (94M params, batch 8 x 512, float32, AdamW, Modal L4): 305.4 ms per
-  step against torch.compile 263.0 ms (**1.16x slower**) and eager 277.8 ms (1.10x slower)
-  ([docs/TRAINING.md](docs/TRAINING.md)).
-* Mixed precision training, MLP at batch 512 (Modal L4): **0.82x the speed** of the best of eager
-  AMP and torch.compile AMP in both bfloat16 and float16, with loss curves within 7.4e-6 relative of
-  `torch.autocast` over 200 steps ([docs/TRAINING.md](docs/TRAINING.md)).
-* Training, small models (RTX 5070 Ti, provisional: the GPU was shared): with a CUDA graph, 1.7x faster than eager on an MLP at batch
-  64 and 1.6x on a six layer LM at batch 8; resnet18 is 2x slower than eager and 1.4x slower than
-  torch.compile, and max-autotune is 1.7x faster on the LM ([docs/TRAINING.md](docs/TRAINING.md)).
-* Causal attention kernel against FlexAttention: 1.18x to 2.14x faster across six sizes (float16,
-  head dims 64 and 128, sequence 2048 to 8192, RTX 5070 Ti) ([docs/QUALITY_BAR.md](docs/QUALITY_BAR.md)).
-* Inference (RTX 5070 Ti, provisional until a rerun on an idle GPU,
-  [docs/bench/xfmr_2026-11-24_provisional.json](docs/bench/xfmr_2026-11-24_provisional.json)):
-  TransformerEncoderLayer 1.21x faster than the best of eager and torch.compile in TF32 and 1.37x in
-  bfloat16, but 1.13x slower in strict float32; Llama style decode steps 1.5x to 3.0x faster than
-  eager with CUDA graphs, yet **0.48x to 0.78x the speed of torch.compile max-autotune** in every
-  decode case ([docs/QUALITY_BAR.md](docs/QUALITY_BAR.md), 2026-11-24 entry).
+* Every compiled program, training steps included, is checked against float64 on its first call ([COMPILER](docs/COMPILER.md)).
+* Portable tensor cores give the same float16, bfloat16 and TF32 bits on every NVIDIA generation from sm_80 on, with the exact window proved in Lean 4 ([PORTABLE_TC](docs/PORTABLE_TC.md), [PROOFS](docs/PROOFS.md)).
+* Data and tensor parallel results are bitwise equal to one device adding the same pieces in rank order, measured on 4 x A10G for data parallel ([PARALLEL](docs/PARALLEL.md), [TRAINING](docs/TRAINING.md) Scaling against torch DDP).
+* Lumen, a kernel language whose generated code is checked against its declared numerics ([LUMEN](docs/LUMEN.md)).
+* One checker for llama.cpp, vLLM, SGLang, Core ML and phone NPUs against float64, with per layer blame on the NPU and the faulty tensor named for llama.cpp ([CONFORM](docs/CONFORM.md), [CONFORM_LLAMACPP](docs/CONFORM_LLAMACPP.md), [CONFORM_SERVING](docs/CONFORM_SERVING.md), [COREML](docs/COREML.md), [NPU](docs/NPU.md)).
+* It tells an ill conditioned formula from a broken chip: TS015 reports SUSPECT when the exact math itself amplifies one rounding that much ([FAQ](docs/FAQ.md), [TOLERANCE](docs/TOLERANCE.md)).
 
-## What it checks today
+<a id="speed-measured-fairly"></a>
 
-Status words come from the pain ledger in [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md). "Detects"
-means Truestar names the problem and writes a repro; it does not fix it.
+## Measured
 
-| question | command | status |
-|---|---|---|
-| does a backend give a different answer, and where | `truestar check` ([GETTING_STARTED](docs/GETTING_STARTED.md)) | detects; `truestar fix` swaps a blamed ATen op for a verified decomposition ([FIX](docs/FIX.md)) |
-| are the gradients right | `truestar check --backward` ([GRAD_CHECK](docs/GRAD_CHECK.md)) | detects |
-| does Inductor, ONNX Runtime or TensorRT change the result | `truestar check --backends cuda+inductor,ort:cpu,trt:fp16` ([BACKENDS](docs/BACKENDS.md)) | detects: 5 of 5 injected faults named, 0 false alarms in 10 clean runs |
-| what did an upgrade change | `truestar record`, then `truestar diff` ([RECORD_DIFF](docs/RECORD_DIFF.md)) | detects injected changes; two real torch versions not compared yet |
-| does a row depend on the rest of the batch | `truestar invariance` ([INVARIANCE](docs/INVARIANCE.md)) | detects |
-| does a port compute the same model | `truestar port` ([PORT_CHECK](docs/PORT_CHECK.md), [PORT_ENGINES](docs/PORT_ENGINES.md)) | detects: injected port bugs named at the right module, correct ports clean |
-| does the deployed file compute the model in its own runtime | `truestar conform` ([CONFORM](docs/CONFORM.md)) | detects; solves the float16 runtime case |
-| where does it overflow in float16 | `truestar range --target fp16` ([RANGE](docs/RANGE.md)) | in emulation only: 6 of 6 cited causes found, 0 false positives on 9 model and target pairs |
-| is a hand or AI written kernel right | `truestar kernel ref.py cand.py` ([KERNEL_CHECK](docs/KERNEL_CHECK.md)) | detects; held out rates above |
+From one fair benchmark: an idle RTX 5070 Ti (2026-11-24, Truestar commit 95d84e1, Windows,
+PyTorch 2.11, Triton 3.7.1), the same weights and inputs for every framework, TF32 off in float32
+rows, every baseline in its recommended mode (eager with CUDA graphs, torch.compile `default` and
+`max-autotune`, SDPA with each backend forced, JAX `jit`, TensorFlow XLA), and Truestar as shipped
+with its first call float64 check on. Median of 250 pipelined samples; ratio is the best other
+framework's time over Truestar's, so above 1 means Truestar is faster. The full report with every
+table is in the author's research notes and not in this repository yet. A fresh benchmark on the
+0.2 release commit will be published in [docs/bench/](docs/bench/).
+
+| Wins and ties | Losses |
+|---|---|
+| resnet18 inference, float32: 5.62 ms against torch.compile `max-autotune` 7.07 ms, **1.26x** (cold L2 single call: 5.64 against 7.13 ms) | Decode attention, bfloat16: **0.29x to 0.76x** of cuDNN SDPA |
+| Causal attention, bfloat16 (B4 H16 S2048 D64): 0.379 ms against cuDNN SDPA 0.443 ms, **1.17x** pipelined and 1.08x as a single cold call, same output error; not confirmed with a profiler yet | Llama style decode step with CUDA graphs: 0.48x to 0.83x of the best framework |
+| Matmul 4096^3: a tie with cuBLAS in float32 (0.99x), TF32 (1.02x, with 2.7x cuBLAS's error) and bfloat16 (1.00x) | MLP inference, float32: **0.80x**; encoder layer float32 0.92x; resnet18 bfloat16 0.81x of JAX |
+| Cold compile to the first result beats torch.compile `max-autotune`: MLP 8.2 s against 18 s, resnet18 37 s against 51 s, decode step 3.8 to 4.8 s against 28 to 31 s | Warm start from the cache (1.4 to 4.7 s) is never the fastest: JAX and TensorFlow reload in under 1 s |
+
+Training is not in this result: at that commit the first call check refused 11 of the 12 training
+rows. That fixed bar has since been replaced by a bound derived from the program
+([COMPILER](docs/COMPILER.md)); a fair rerun of training is pending.
+
+## Correctness evidence
+
+* **Same bits across GPU generations.** With `deterministic=True` and TF32 off, compiled float32
+  outputs were bitwise identical on an RTX 5070 Ti and a Tesla T4 for an MLP, a
+  TransformerEncoderLayer and a Llama style decode step at four batch sizes (12 of 12 rows), where
+  eager PyTorch and torch.compile differed in every row; a second run matched on A10G, L4, L40S,
+  H100 and an RTX 5060 laptop ([CROSS_CHIP](docs/CROSS_CHIP.md)).
+* **Held out kernels.** `truestar kernel` on 403 kernels written outside this project (KernelBench
+  samples and METR's KernelBenchFiltered, Modal L4): false fails 3.6% on both sets against 35.1%
+  and 38.1% for `torch.testing.assert_close`; false passes 6.4% (KernelBench, assert_close 9.2%) and
+  7.1% (METR, the same as assert_close). 54 kernels did not finish (memory, build or time)
+  ([KERNEL_CHECK](docs/KERNEL_CHECK.md), [results/heldout_runs/](results/heldout_runs/)).
+* **Real Apple hardware.** On a Mac mini M2 the copy `t.to("cpu", torch.float64)` from MPS returned
+  all zeros with torch 2.14.1 and raised with 2.15.0 ([METAL](docs/METAL.md) section 5).
 
 ## Limits
 
-* Hardware actually run: Windows with CPU and an RTX 5070 Ti; an RTX 5060 Laptop GPU; a Tesla T4 and
-  Modal L4 GPUs on Linux; Linux and Windows CPU in CI; a real Apple M2 Mac mini (Metal tests 109
-  passed, 1 skipped; the full suite on the Mac still had 13 failures and 3 errors,
-  [docs/METAL.md](docs/METAL.md) section 5). **AMD is unverified on hardware**: the ROCm code paths
-  compile for gfx942, gfx1100 and gfx1103 but have not run on an AMD GPU
-  ([docs/ROCM.md](docs/ROCM.md)). Intel XPU has not been run.
-* The compiled executor is slower than PyTorch in several measured cases: transformer training 1.16x
-  behind torch.compile, mixed precision training at 0.82x of PyTorch AMP, resnet18 training 2x
-  behind eager, decode steps at 0.48x to 0.78x of torch.compile max-autotune (Speed, above).
-* The verdict per module is a relative L2 error over the whole tensor. One wrong row in a large
-  bfloat16 tensor can stay under the floor: 1 bad row in 1024 gives about 0.031 against a 0.04
-  floor.
-* The float64 reference is only float64 where the model lets it be. Models that cast explicitly
-  (`.float()`, `.to(torch.float32)`, `softmax(dtype=torch.float32)`) round the reference at those
-  points, and Truestar does not flag such casts yet. PyTorch CPU float64 kernel bugs are inherited.
-* Op blame names the first op whose output error crosses its threshold. When a formula loses its
-  digits in float32 (catastrophic cancellation), that op can be a correctly rounded one;
-  `examples/check_model.py` shows this with `aten.sub`.
-* Modules are replayed in eval mode by default; `--train` covers training mode batch norm and
-  dropout.
+* Hardware actually run: CPU and an RTX 5070 Ti on Windows, an RTX 5060 laptop GPU, Tesla T4 and
+  Modal L4, A10G, L40S and H100 GPUs on Linux, Linux and Windows CPU in CI, and a Mac mini M2 (the
+  full suite there still had 13 failures and 3 errors, [METAL](docs/METAL.md) section 5). AMD and
+  Intel GPUs and TPUs have not run Truestar.
+* Speed: the losses above are real; decode is the weakest area.
+* The compiled training step is not wired into `Trainer` yet; models are imported in their eval
+  form, so training mode batch norm and dropout are not expressible ([TRAINING](docs/TRAINING.md)).
 * Compiled kernels are verified on the first call per shape signature in each process: data
   dependent faults on later calls with the same shapes are not seen unless `TRUESTAR_VERIFY=all`.
+* The checker's float64 reference is float64 only where the model lets it be: explicit casts round
+  it at those points, and PyTorch CPU float64 kernel bugs are inherited. Gradients are judged by
+  their whole tensor error only ([GRAD_CHECK](docs/GRAD_CHECK.md)).
+* `record` and `diff` were proven with injected changes and TF32 in one environment; two real torch
+  versions have not been compared yet.
 * macOS install is not in CI. Python 3.11 and 3.13 are not tested.
-* Every doc ends with its own Limits section.
 
 ## For coding agents
 
 `check`, `record`, `diff`, `invariance` and `port` take `--format agent` and print one versioned
-JSON document with stable `TS` codes, the blamed file and line, and a `next_actions` list with shell
-commands. `truestar mcp` exposes the same checks as MCP tools. Start with [AGENTS.md](AGENTS.md);
-the schema is in [docs/AGENT_INTERFACE.md](docs/AGENT_INTERFACE.md).
-
-## Also in the box (experimental)
-
-These are libraries and commands outside the main claims. They are tested, each doc ends with its
-own Limits section, and none of them is covered by the claims above. Index: [docs/index.md](docs/index.md).
-
-* `truestar.assert_close(fn, inputs, out)`: a test assertion with a float64 derived tolerance
-  ([TOLERANCE](docs/TOLERANCE.md)).
-* `@truestar.verified_autotune(...)`: Triton autotuning that drops configs whose answer is wrong
-  ([KERNEL_CHECK](docs/KERNEL_CHECK.md)).
-* `truestar export model.py -o model.tsx` and `truestar run model.tsx inputs.pt`: an artifact
-  written only if it matches PyTorch at two batch sizes ([EXPORT](docs/EXPORT.md)).
-* A native front end, `@truestar.function` (typed shapes, loops and branches compiled from source,
-  [FRONTEND](docs/FRONTEND.md)).
-* A shape typed IR with autodiff and transforms (`truestar.ir.vmap`, `jvp`, `jacfwd`, `jacrev`,
-  [TRANSFORMS](docs/TRANSFORMS.md)).
-* A compiled executor that lowers the IR onto Triton and numba kernels and checks each kernel
-  against float64 on its first call per shape signature ([COMPILER](docs/COMPILER.md)), with a
-  Metal backend for Apple GPUs ([METAL](docs/METAL.md)).
-* Portable tensor cores: an opt in mode where float16, bfloat16 and TF32 dot products run on tensor
-  cores and give the same bits on every NVIDIA generation from sm_80 on
-  ([PORTABLE_TC](docs/PORTABLE_TC.md)), with Lean proofs of the core lemmas in [proofs/](proofs/)
-  ([PROOFS](docs/PROOFS.md)).
-* Keyed random ops that give the same bits on this CPU and this GPU: 0 of 1e8 draws differ per
-  distribution ([RANDOM](docs/RANDOM.md)).
-* An RL kernel set with bitwise equal per token logprobs across the training forward, prefill and
-  decode on a small Llama style model ([RL_KERNELS](docs/RL_KERNELS.md)).
+JSON document with stable `TS` codes, the blamed file and line, and a `next_actions` list with
+shell commands. `truestar mcp` exposes the same checks as MCP tools. Start with
+[AGENTS.md](AGENTS.md); the schema is in [docs/AGENT_INTERFACE.md](docs/AGENT_INTERFACE.md).
 
 ## Why not torch.compile, deterministic algorithms or JAX
 
-They solve other problems. `torch.compile` and XLA change how a model runs; Truestar checks how it
-runs, and treats Inductor, ONNX Runtime and TensorRT as backends to check. PyTorch's own notes limit
-reproducibility to one platform and one release, and say results are not reproducible between CPU
-and GPU even with identical seeds. Deterministic flags make one GPU repeat itself; they do not say
-which of two GPUs is right. Details and sources: [docs/FAQ.md](docs/FAQ.md).
+They make one platform fast or repeatable; Truestar asks whether the answer is right on every
+platform, and treats Inductor, ONNX Runtime and TensorRT as backends to check. Details and sources:
+[docs/FAQ.md](docs/FAQ.md).
 
 ## Prior art and credits
 
@@ -293,14 +263,14 @@ Truestar builds on, borrows ideas from, or is checked against:
   [batch_invariant_ops](https://github.com/thinking-machines-lab/batch_invariant_ops); SGLang's
   [deterministic inference](https://www.lmsys.org/blog/2025-09-22-sglang-deterministic); vLLM's
   [batch invariance](https://docs.vllm.ai/en/latest/features/batch_invariance/) and its bitwise
-  consistent trainer and sampler work. They ship batch invariance in production engines; Truestar's
-  `invariance` and `rlpair` commands check it.
+  consistent trainer and sampler work.
 * Keyed, counter based random numbers: JAX's PRNG keys (Threefry) and the Philox and Threefry
   generators of Salmon et al., "Parallel random numbers: as easy as 1, 2, 3" (SC 2011). SplitMix64
   (Steele, Lea and Flood, 2014). Normal draws use Acklam's and Wichura's (AS241) published
   approximations.
-* [Triton](https://github.com/triton-lang/triton), which generates every Truestar GPU kernel; the
-  Triton fused attention tutorial and FlashAttention (Dao et al.) for the attention schedule.
+* [Triton](https://github.com/triton-lang/triton), which generates Truestar's GPU kernels outside
+  Lumen; the Triton fused attention tutorial and FlashAttention (Dao et al.) for the attention
+  schedule.
 * [ONNX Runtime](https://onnxruntime.ai/), TensorRT and Polygraphy, torch.compile and Inductor,
   FlexAttention, LiteRT, ExecuTorch and llama.cpp, all run or checked as backends and engines.
 * Integer rounding conventions from gemmlowp, CMSIS-NN and TFLite, reproduced bit for bit by

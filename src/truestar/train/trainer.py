@@ -49,7 +49,17 @@ class WarmupCosine:
     """Linear warmup, then cosine decay. The learning rate of step ``k`` (0 based) is
     ``base * (s + (1 - s) * k / W)`` for ``k < W``, then
     ``min_lr + (base - min_lr) * (1 + cos(pi * (k - W) / (T - W))) / 2`` up to ``T``, then ``min_lr``.
-    Equal to torch's ``SequentialLR([LinearLR(s, 1, W), CosineAnnealingLR(T - W, min_lr)], [W])``."""
+    Equal to torch's ``SequentialLR([LinearLR(s, 1, W), CosineAnnealingLR(T - W, min_lr)], [W])``.
+
+    Args:
+        base_lr: the peak learning rate, a float.
+        warmup_steps: W, the number of warmup steps, an int with 0 <= W < total_steps.
+        total_steps: T, the step where decay ends, an int.
+        min_lr: the final learning rate, a float, default 0.0.
+        warmup_start_factor: s, the fraction of base_lr at step 0, a float, default 0.0.
+    Raises:
+        ValueError: warmup_steps is negative or not below total_steps.
+    """
 
     base_lr: float
     warmup_steps: int
@@ -70,17 +80,33 @@ class WarmupCosine:
         return self.min_lr + (self.base_lr - self.min_lr) * (1.0 + math.cos(math.pi * (k - w) / (t - w))) / 2.0
 
     def config(self) -> dict:
+        """The schedule as a dict.
+
+        Returns:
+            dict {"schedule": "WarmupCosine", base_lr, warmup_steps, total_steps, min_lr, warmup_start_factor}.
+        """
         return {"schedule": "WarmupCosine", **vars(self)}
 
 
 @dataclass(frozen=True)
 class Constant:
+    """A schedule returning the fixed learning rate ``lr`` at every step.
+
+    Args:
+        lr: the learning rate, a float.
+    """
+
     lr: float
 
     def __call__(self, k: int) -> float:
         return self.lr
 
     def config(self) -> dict:
+        """The schedule as a dict.
+
+        Returns:
+            dict {"schedule": "Constant", "lr": lr}.
+        """
         return {"schedule": "Constant", "lr": self.lr}
 
 
@@ -88,7 +114,12 @@ class Constant:
 
 
 class NonFiniteError(IRError):
-    """A NaN or Inf in the loss or the gradients, with the first op that produced it."""
+    """A NaN or Inf in the loss or the gradients, with the first op that produced it.
+
+    Args:
+        message: the text of the error, a str.
+        report: where the first non finite value appeared (see first_nonfinite), a dict, default empty; kept as the report attribute.
+    """
 
     def __init__(self, message: str, report: Optional[Dict[str, Any]] = None):
         super().__init__(message)
@@ -102,7 +133,14 @@ def _count(t: torch.Tensor) -> Dict[str, int]:
 def first_nonfinite(program: Program, inputs: Sequence[torch.Tensor]) -> Dict[str, Any]:
     """Run ``program`` on the reference interpreter keeping every value, and return where the first
     NaN or Inf appears: a program input, or the first node (in program order, so its operands are all
-    finite) whose result is not finite."""
+    finite) whose result is not finite.
+
+    Args:
+        program: the Program to run.
+        inputs: tensors for program.inputs, in order.
+    Returns:
+        a dict with "kind" ("input", "param", "node" or "none"), a "message", and for a hit the value name, type and counts; a node hit adds "op" and "source".
+    """
     from ..ir import reference
 
     for v, t in zip(program.inputs, inputs):
@@ -150,6 +188,18 @@ def _prepare(executor, program: Program) -> Callable[[Sequence[torch.Tensor]], L
 
 @dataclass
 class StepResult:
+    """One Trainer step: its number, the ``lr`` used, ``loss``, gradient norm, whether it was ``skipped``
+    (non finite under a loss scaler) and the loss ``scale``.
+
+    Args:
+        step: the step number, an int.
+        lr: the learning rate used, a float.
+        loss: the loss, a float.
+        grad_norm: the gradient norm, a float.
+        skipped: the step was skipped because of a non finite value under a loss scaler, a bool.
+        scale: the loss scale, a float, default None (no scaler).
+    """
+
     step: int
     lr: float
     loss: float
@@ -158,12 +208,26 @@ class StepResult:
     scale: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        """The result as a dict.
+
+        Returns:
+            dict with step, lr, loss, grad_norm, skipped and scale.
+        """
         return dict(vars(self))
 
 
 class Trainer:
     """Runs a :class:`TrainStep`. ``lr`` is a float or a schedule ``k -> lr``; default: the
-    optimizer's own ``lr``."""
+    optimizer's own ``lr``.
+
+    Args:
+        step: the TrainStep to run.
+        lr: a float or a schedule k -> lr, default None (the optimizer's own lr).
+        executor: the executor that runs the program, default None (the reference interpreter).
+        log_every: print a line every this many steps, an int, default 0 (never).
+        stream: where the lines go, default None (sys.stdout).
+        seed: seed of the per step random keys, an int, default None.
+    """
 
     def __init__(self, step: TrainStep, lr: Union[float, Callable[[int], float], None] = None,
                  executor: Any = None, log_every: int = 0, stream=None, seed: Optional[int] = None):
@@ -190,13 +254,31 @@ class Trainer:
         return t.detach().to(self._carried_types[name].dtype).clone()
 
     def params(self) -> Dict[str, torch.Tensor]:
+        """The current trainable parameters.
+
+        Returns:
+            dict name to tensor: the live tensors of the trainer's state (not copies).
+        """
         return {n: self.state[n] for n in self.step_def.param_names}
 
     def lr_at(self, k: int) -> float:
+        """The learning rate of a step.
+
+        Args:
+            k: step number, 0 based.
+        Returns:
+            float: the schedule's value at ``k``.
+        """
         return float(self.schedule(k))
 
     def key_at(self, k: int) -> int:
-        """The random key of step ``k`` (signed int64 form), with ``seed=`` set."""
+        """The random key of step ``k`` (signed int64 form), with ``seed=`` set.
+
+        Args:
+            k: the step number, an int.
+        Returns:
+            the key as an int in the signed int64 range.
+        """
         return rng.as_i64(rng.call_key(self.seed, k))
 
     def _inputs(self, batch: Sequence[torch.Tensor], lr: float) -> List[torch.Tensor]:
@@ -211,6 +293,19 @@ class Trainer:
 
     # -- one step
     def train_step(self, *batch: torch.Tensor) -> StepResult:
+        """Run one training step and carry the new parameters and state forward.
+
+        Args:
+            batch: the batch tensors, in the order of the step's ``batch_inputs``; the random key input may be
+                left out when the trainer has a ``seed``.
+        Returns:
+            StepResult with the step number, the learning rate used, the loss, the gradient norm, whether the
+            step was skipped (non finite under a loss scaler) and the loss scale.
+        Raises:
+            NonFiniteError: the loss or gradients are not finite and there is no loss scaler; nothing is applied
+                and the error names the first non finite value.
+            IRError: the number of batch tensors does not match the step.
+        """
         s = self.step_def
         lr = self.lr_at(self.step_count)
         inputs = self._inputs(batch, lr)
@@ -232,6 +327,14 @@ class Trainer:
         return r
 
     def fit(self, batches: Iterable[Sequence[torch.Tensor]], steps: Optional[int] = None) -> List[StepResult]:
+        """Train on an iterable of batches.
+
+        Args:
+            batches: an iterable of tuples of batch tensors.
+            steps: stop after this many batches (default all).
+        Returns:
+            list of StepResult, one per step run.
+        """
         out = []
         for i, b in enumerate(batches):
             if steps is not None and i >= steps:
@@ -252,7 +355,13 @@ class Trainer:
 
     # -- checkpoints
     def checkpoint_bytes(self, loader: Any = None) -> bytes:
-        """The checkpoint of this trainer, with ``loader``'s position when given."""
+        """The checkpoint of this trainer, with ``loader``'s position when given.
+
+        Args:
+            loader: a loader whose position is saved, default None.
+        Returns:
+            the checkpoint as bytes.
+        """
         s = self.step_def
         sched = self.schedule.config() if hasattr(self.schedule, "config") else {"schedule": repr(self.schedule)}
         state = {"step": self.step_count, "step_program_hash": serialize.program_hash(s.program),
@@ -263,16 +372,38 @@ class Trainer:
         return ckpt.dumps({n: self.state[n] for n in s.carried}, state)
 
     def save(self, path: str, loader: Any = None) -> str:
-        """Write the checkpoint atomically (temporary file, flush, rename)."""
+        """Write the checkpoint atomically (temporary file, flush, rename).
+
+        Args:
+            path: the file to write, a str.
+            loader: a loader whose position is saved, default None.
+        Returns:
+            path.
+        """
         return serialize.write_bytes(self.checkpoint_bytes(loader), path)
 
     def load(self, path_or_bytes: Union[str, bytes], loader: Any = None) -> None:
         """Restore params, optimizer state, step count, history and seed from a checkpoint written by
         ``save``; with ``loader``, also its position, so the next batch is the one the uninterrupted run
-        would have taken."""
+        would have taken.
+
+        Args:
+            path_or_bytes: a checkpoint path or its bytes.
+            loader: a loader whose position is restored, default None.
+        Raises:
+            DataError: code TS1388 when the checkpoint was written by a different step program, other param or state names, or other shapes or dtypes; code TS1389 when its seed differs from the trainer's, or a loader is passed and the checkpoint has no loader position.
+        """
         tensors, meta = ckpt.loads(path_or_bytes)
         s = self.step_def
         want = serialize.program_hash(s.program)
+        copies = set((getattr(s, "weight_copies", None) or {}).values())
+        if copies and meta["step_program_hash"] != want and meta.get("params") == s.param_names \
+                and list(meta.get("state") or []) == [n for n in s.state_names if n not in copies]:
+            # a checkpoint of the same step before it carried the 16 bit weight copies
+            # (build_train_step weight_copies): its state lacks them and its program differs
+            raise DataError("TS1388", "the checkpoint was written by a step without 16 bit weight copies "
+                            f"({len(copies)} values such as {sorted(copies)[0]} are missing): build the step "
+                            "with weight_copies=False to resume it, then save again to move to the new layout")
         if meta["step_program_hash"] != want:
             raise DataError("TS1388", "the checkpoint was written by a different training step program (model, "
                             f"loss, optimizer settings or policy differ): checkpoint {meta['step_program_hash'][:16]}, "

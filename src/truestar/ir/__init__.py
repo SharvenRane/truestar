@@ -16,9 +16,14 @@ from .core import (Builder, Dim, IRError, Node, Program, ShapeError, TensorType,
                    Value, symbol)
 from .importer import import_exported, import_module, initial_state, supported_aten_ops
 from .reference import run
+from .transform_util import specialize
 from .shapes import RULES as _RULES
 from . import custom_vjp as _custom_vjp  # noqa: F401  registers the custom_vjp op and its gradient rule
+from . import debug_print as _debug_print  # noqa: F401  registers debug_print
+from . import require as _require  # noqa: F401  registers require
+_require.register_handler()
 from . import random_batched as _random_batched  # noqa: F401  registers random_batched (vmap of random)
+from . import fft as _fft  # noqa: F401  registers fft and atan2 (complex values in the pair layout)
 
 
 def ir_ops():
@@ -29,6 +34,7 @@ def ir_ops():
 __all__ = [
     "Builder", "Dim", "IRError", "Node", "Program", "ShapeError", "TensorType", "UnsupportedOpError",
     "Value", "symbol", "import_exported", "import_module", "initial_state", "supported_aten_ops", "run", "ir_ops",
+    "specialize",
     "grad", "vmap", "jvp", "jacfwd", "jacrev", "hessian", "linearize",
 ]
 

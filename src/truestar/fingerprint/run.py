@@ -28,7 +28,7 @@ import tempfile
 import time
 import traceback
 import warnings
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
@@ -129,6 +129,35 @@ def _driver() -> Optional[str]:
         return None
 
 
+def _fp_fusion() -> Dict[str, Any]:
+    """What a Truestar Triton launch actually compiles with: the value its launches pass (read from
+    the backend, not assumed), the Triton default an unpinned launch would take, and whether the
+    PTX stage hook that keeps packed float32 multiplies and adds from being contracted
+    (truestar/fpstrict.py) is installed: True, False (this Triton has no stage hook, or somebody
+    replaced ours) or None (no Triton). Without it a fusion free launch on sm_100 and later can
+    still get fused multiply adds from ptxas, so two fingerprints that differ here can differ in bits."""
+    try:
+        from ..kernel import triton_backend as tb
+        pinned = tb.FP_FUSION
+    except Exception:  # noqa: BLE001  (a fingerprint never fails on an optional part)
+        pinned = None
+    try:
+        from triton import knobs
+        default = bool(knobs.language.default_fp_fusion)
+    except Exception:  # noqa: BLE001  (no Triton, or a Triton without knobs)
+        default = None
+    hook = key = None
+    try:
+        from .. import fpstrict
+        key = fpstrict.KEY
+        import triton  # noqa: F401  (importing it is what installs the hook, truestar/__init__.py)
+        hook = bool(fpstrict.installed())
+    except Exception:  # noqa: BLE001  (no Triton: nothing to hook)
+        hook = None
+    return {"enable_fp_fusion": pinned, "triton_default_fp_fusion": default,
+            "fpstrict_hook": hook, "fpstrict_key": key}
+
+
 def environment() -> dict:
     import numpy
 
@@ -151,6 +180,8 @@ def environment() -> dict:
         env["torchvision"] = torchvision.__version__
     except ImportError:
         env["torchvision"] = None
+    env.update(_fp_fusion())
+    env["TRITON_DEFAULT_FP_FUSION"] = os.environ.get("TRITON_DEFAULT_FP_FUSION")
     if torch.cuda.is_available():
         p = torch.cuda.get_device_properties(0)
         env.update(gpu=p.name, capability=f"{p.major}.{p.minor}", sm_count=p.multi_processor_count,

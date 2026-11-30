@@ -1,169 +1,191 @@
 # LoRA and QLoRA fine tuning
 
-Author: Sharven Rane. First written 2026-11-24. Codes TS1370 to TS1377.
-Code: `src/truestar/lora/__init__.py`, the Llama decoder and Hugging Face importer
-`src/truestar/nn/llama.py`; tests `tests/test_lora.py`; benchmark `scripts/bench_lora.py`.
-Built on truestar.nn (docs/NN.md), truestar.optim and `train_step` (docs/OPTIM.md) and the weight
-formats of docs/QUANT.md.
+`truestar.lora` trains small adapter matrices beside chosen `nn.Linear` layers of a `truestar.nn`
+model and leaves the base weights frozen. With `quant=` the frozen base is stored in one of
+Truestar's weight formats (QLoRA). The training step differentiates and updates the adapter tree
+only, so the optimizer slots and checkpoints hold adapters and nothing else. This page is the
+current guide. The step by step version is [tutorials/finetune.md](tutorials/finetune.md); the
+dated measurements and design notes are in [history/LORA_LOG.md](history/LORA_LOG.md); every name is
+in [truestar.lora](api/truestar_lora.md).
 
-## Use
+## Which path
+
+| You want | Use |
+|---|---|
+| Adapters on a float base | `lora.wrap(net, targets=..., rank=..., alpha=...)` |
+| Adapters on a 4 bit or 8 bit base (less memory) | the same with `quant="int4:g64"` or another format of the table below |
+| Every weight trained | not this module: `truestar.train_step(loss, optimizer, params="p")`, see [TRAINING.md](TRAINING.md) and [OPTIM.md](OPTIM.md) |
+| A real checkpoint | `truestar.nn.llama.from_hf(hf_model)` or `truestar.models.from_pretrained(folder)`, then wrap the result (`lm.model` for the second), see [MODELS.md](MODELS.md) |
+| Plain weights to serve | `lm.merge(base, adapters)`, then [SERVE.md](SERVE.md) |
+
+## Wrap, train, merge
 
 ```python
+import tempfile
+import os
+
+import torch
+
 import truestar
 from truestar import Tensor, lora, nn, ops, optim
-from truestar.nn.llama import Llama, from_hf
+from truestar.nn.llama import Llama
 
-net, p = from_hf(hf_model)                 # a transformers LlamaForCausalLM; or net = Llama(...), p = net.init(0)
-lm = lora.wrap(net, targets=("q_proj", "v_proj"), rank=8, alpha=16, dropout=0.05)
-# QLoRA: lora.wrap(net, ..., quant="int4:g64")  (int8, int4:g32/64/128, nvfp4, mxfp4)
-base = lm.prepare_base(p)                  # frozen base tree (quantized with quant=)
-a = lm.init(seed=0)                        # A keyed uniform, B zero: starts equal to the base model
+V = 64
+net = Llama(vocab=V, dim=64, depth=1, heads=4, kv_heads=2, ffn=128, dtype="f64")
+p = net.init(seed=0)                        # stands in for pretrained weights
+lm = lora.wrap(net, targets=("q_proj", "v_proj"), rank=4, alpha=8.0, dropout=0.1)
+base = lm.prepare_base(p)                   # the frozen tree (quantized when quant= is set)
+a = lm.init(seed=0)                         # A keyed uniform, B zero: the model starts equal to the base
 
-@truestar.native
+
+@truestar.native(seed=3)
 def loss(a: lm.spec, p: lm.base_spec, ids: Tensor["B", "T", "i64"], y: Tensor["B", "T", "i64"],
-         training: bool = False) -> Tensor[()]:
+         training: bool = False) -> Tensor["f64"]:
     logits = lm(p, a, ids, training=training)
-    return nn.cross_entropy(ops.reshape(logits, [-1, net.vocab]), ops.reshape(y, [-1]))
+    return nn.cross_entropy(ops.reshape(logits, [-1, V]), ops.reshape(y, [-1]))
 
-step = truestar.train_step(loss, optim.AdamW(lr=1e-3), params="a", static={"training": True},
-                           executor="cuda")
+
+ids = (torch.arange(16)[None, :] + torch.arange(4)[:, None]) % 8      # next token of a short cycle
+y = torch.roll(ids, -1, 1)
+step = truestar.train_step(loss, optim.AdamW(lr=3e-2), params="a", static={"training": True})
 ts = step.init(a)
-ts, r = step(ts, base, ids, y)             # the base is an input, never differentiated or updated
+history = []
+for _ in range(4):
+    ts, r = step(ts, base, ids, y)          # the base is an input: never differentiated or updated
+    history.append(r.loss)
+assert history[-1] < history[0], history
 
-merged = lm.merge(base, ts.params)         # plain weights for `net` (quantized weights decoded)
-lora.verify_merge(lm, base, ts.params, ids)          # float64 check, TS1374 on failure
-lora.save_adapters("run.lora.safetensors", lm, ts.params)
-a = lora.load_adapters("run.lora.safetensors", lm)   # TS1373 for another config or base layout
+merged = lm.merge(base, ts.params)          # plain weights for `net`
+err = lora.verify_merge(lm, base, ts.params, ids)      # float64 check, TS1374 on failure
+assert err < 1e-12, err
+logits = net(merged, ids)                   # the merged weights run in the original model
+assert logits.shape == (4, 16, V)
+
+with tempfile.TemporaryDirectory() as d:
+    path = lora.save_adapters(os.path.join(d, "run.lora.safetensors"), lm, ts.params)
+    again = lora.load_adapters(path, lm)
+    lora.assert_bitwise(ts.params, again)   # the file round trip is bit exact
 ```
 
-## How it is built
+`lm(p, a, x, training=False)` runs the model on the base tree `p` and the adapter tree `a`, eagerly
+or inside a `truestar.native` function. The layer computes
+`y = x W^T + b + (alpha / rank) dropout(x) A^T B^T`, with A uniform on +-1/sqrt(d_in) (drawn at a key
+derived from the seed and the layer path) and B zero. Dropout is the keyed `ops.dropout`: its mask
+depends on the step's key and the call site only, so it is the same on every chip and after a
+resume. The training program has one random op per adapter, the evaluation program none. Two runs
+from the same seed and batches give bit identical adapters (`lora.assert_bitwise`, TS1377).
 
-* **Targets.** `wrap` walks the layer config tree and replaces every `nn.Linear` whose dotted path
-  (`l0.self_attn.q_proj`) or last name matches a shell pattern (`q_proj`, `l1.*`, `*_proj`) with a
-  `LoRALinear`. With `quant`, every other Linear except `quant_skip` (default `lm_head`) becomes a
-  `LoRALinear` of rank 0: frozen, base weight in the format. The original config is not changed
-  (tested); no match is TS1371 with the list of Linear paths.
-* **Two trees.** The model is called as `lm(p, a, x)`. `merge_trees(p, a)` joins the base and
-  adapter trees at compile time. It is a new kind of front end call, a structure function
-  (`__truestar_structure__`): it runs as Python on the traced values and emits no op. So
-  `train_step(params="a")` differentiates and updates the adapter leaves only, the optimizer slots
-  and checkpoints hold adapters only, and the base tree is an ordinary input. The LoRA step program
-  of the benchmark's small model has 785 nodes against 1182 for full fine tuning: the backward
-  computes no frozen weight gradient.
-* **The layer.** `y = x W^T + b + (alpha / r) dropout(x) A^T B^T`, PEFT's formula and initial
-  values (A uniform on +-1/sqrt(d_in), drawn at the key `fold(seed, path.lora_a)`, B zero).
-  Dropout is the keyed `ops.dropout`. Its mask depends on the step's key (`call_key(seed, step)`)
-  and the call site only, so it is the same on every chip and after a resume. Training and
-  evaluation are two configs (`lm.train_model`, `lm.eval_model`). The evaluation program has no
-  random op, and the training program has exactly one per adapter (tested by counting).
-* **QLoRA base weights** are the codes and scales of `truestar.quant.formats.quantize_weight`
-  (docs/QUANT.md), decoded inside the program with ops that already have kernels: a cast of the
-  packed bytes to int64, an `index_select` into a 256 entry table per nibble (the signed int4 value,
-  or the E2M1 value), a second table for E4M3 or E8M0 block scales, a broadcast multiply. No bit
-  operations are needed, and no new IR op. `verify_decode` checks that this decoder, run in
-  float64, is bit identical to `QuantWeight.dequantize` for every quantized layer (TS1375). A test
-  swaps the high and low nibble tables and is refused.
-* **Merge** computes `W + (alpha / r) B A` in float64 from the decoded base weight and rounds once
-  to the layer dtype. `verify_merge` runs the adapter model and the merged plain model in float64
-  and refuses a relative difference above 1e-12 (TS1374). A test doubling one layer's alpha is refused.
-* **Hugging Face import.** `truestar.nn.llama.from_hf` copies a `LlamaForCausalLM`'s weights into
-  a truestar.nn Llama tree that keeps Hugging Face's module names, so the usual target names
-  apply. It refuses rope scaling, attention or MLP biases, a non SiLU activation and a head dim
-  other than hidden / heads. This is a one way importer. The model then trains natively.
+## `lora.wrap`
 
-## Verified (2026-11-24, torch 2.11, transformers 4.48, CPU, float64)
+```
+lora.wrap(model, targets=("q_proj", "v_proj"), rank=8, alpha=16.0, dropout=0.0,
+          quant=None, quant_skip=("lm_head",)) -> LoRAModel
+```
 
-`tests/test_lora.py`, 18 tests:
-
-| Check | Result |
+| argument | meaning |
 |---|---|
-| `from_hf` forward vs `LlamaForCausalLM` (untied and tied head), native and eager | below 1e-12 relative. transformers computes RMSNorm and the rotary angles in float32 even for a float64 model, so the test replaces those two modules' forwards with the same formula in float64; with them as shipped the difference is 8e-8 |
-| LoRA loss and every adapter gradient (q, v and down projections, B random) vs a hand written torch LoRA module on the Hugging Face model, float64 autograd | loss 1e-13, gradients below 1e-11 relative |
-| QLoRA, int8, int4:g32, int4:g64, nvfp4, mxfp4: loss and adapter gradients vs float64 autograd of the Hugging Face model holding the exactly dequantized weights | loss 1e-13, gradients below 1e-11 relative. The decoder is bit identical to the format for all 14 quantized layers, and the base tree is under half the float tree's bytes |
-| Merged forward vs adapter forward, float64 (plain, int4:g32, nvfp4 base) | below 1e-13 relative. The merged weight equals `W + 2 B A` bit for bit |
-| Training: 12 AdamW steps with dropout on the reference executor | loss below 0.8 of the first, two runs bitwise equal (adapters and loss history), base untouched, only adapter leaves carried |
-| Adapter file | round trip bitwise, under 20 kB against a 0.3 MB base, TS1373 for another rank or base layout, TS1372 for a missing adapter |
+| `model` | a `truestar.nn` layer: `nn.Sequential`, `nn.llama.Llama`, the `model` of `models.from_pretrained`. The original config is not changed |
+| `targets` | shell patterns matched against each Linear's dotted path (`l0.self_attn.q_proj`) and its last name (`q_proj`, `l1.*`, `*_proj`). A single string is one pattern |
+| `rank` | adapter rank r, at least 1 |
+| `alpha` | the update is `(alpha / rank) B A` |
+| `dropout` | on the adapter input in training mode, in [0, 1) |
+| `quant` | `None` keeps float base weights; otherwise one of the formats below, applied to every Linear not matched by `quant_skip` |
+| `quant_skip` | patterns of Linears whose base weight stays float under `quant` |
 
-The tests can fail. Removing the `alpha / r` scale fails 9 of 18. Swapping the FP4 nibble tables
-fails 3 (both FP4 decode checks and the nvfp4 merge).
+In an `nn.Sequential` the layers are named by position (`"0"`, `"2"`). Wrapping a Sequential
+adapts the named layers. Until the fix of 2026-11-28 (commit d54fc10c) a wrapped Sequential ran
+its original layer list, so the adapters were never called and every adapter gradient was zero;
+`tests/test_lora_sequential.py` and the `wrap` docstring example now check that they train.
 
-## Measured
+The returned `LoRAModel` has `spec` and `base_spec` (annotations of the adapter and base trees, for
+the native function's signature), `init(seed)`, `prepare_base(p)`, `merge(base, adapters)`,
+`dequantized_base(base)`, `adapted` (path to adapted layer), `quantized`, `num_adapter_params()`
+and `config()`. `lora.memory_report(lm, base, float_params)` returns the bytes a step carries for
+LoRA and for full fine tuning of the float model.
 
-`scripts/bench_lora.py`: a Llama style model with random weights from a config learns next token
-= a fixed random permutation of the current token, AdamW lr 3e-3, the same batches for every
-configuration. "carried" counts the bytes a step holds: trained tensors, their gradients, the two
-AdamW slots and the frozen base.
+## QLoRA formats
 
-### CPU (Windows desktop, shared, 12 steps, median after 3): vocab 128, dim 128, 2 blocks, 4 heads / 2 KV, ffn 256, batch 8 x 32; 328k params
+| `quant=` | base weight stored as | input block |
+|---|---|---|
+| `int8` | int8 codes, one scale per output row | none |
+| `int4:g32`, `int4:g64`, `int4:g128` | two signed 4 bit codes per byte, scale per group of 32, 64 or 128 inputs | 32, 64, 128 |
+| `nvfp4` | FP4 (E2M1) codes with E4M3 block scales and a tensor scale | 16 |
+| `mxfp4` | FP4 (E2M1) codes with E8M0 block scales | 32 |
 
-| Configuration | loss first to last | step ms | first call s | carried bytes |
-|---|---|---|---|---|
-| truestar LoRA r8 q,v (compiled CPU) | 5.042 to 4.704 | 28.1 | 44 | 1.43 MB (adapters 28.7 kB) |
-| truestar QLoRA int4:g64 (compiled CPU) | 5.046 to 4.702 | 38.7 | 6.9 | 0.43 MB |
-| truestar full fine tuning (compiled CPU) | 5.042 to 1.931 | 45.7 | 18.6 | 5.25 MB |
-| eager PyTorch full fine tuning | 5.042 to 1.931 | 8.1 | | 5.25 MB |
-| hand written LoRA, eager PyTorch | 5.042 to 4.701 | 4.7 | | 1.43 MB |
+The formats are those of `truestar.quant.formats.quantize_weight` ([QUANT.md](QUANT.md)). The codes are
+decoded inside the training program with ops that already have kernels, so QLoRA adds no new IR
+op. A layer whose input size is not a multiple of the block is refused (TS1376) with the layer
+named: pick a smaller group or list it in `quant_skip`.
 
-Two truestar LoRA runs from the same seed: adapters bit identical, loss histories equal. Truestar
-full fine tuning follows eager PyTorch to 1.4e-6 on the last loss after 12 steps in float32 (the
-same weights and batches), which is an independent check of the whole compiled step. LoRA's loss
-falls more slowly than full fine tuning's, as expected for a rank 8 adapter on two projections of
-a randomly initialized model. The LoRA and hand written LoRA losses agree to 3e-3 after 12 steps;
-their dropout masks differ (keyed against torch's generator).
+```python
+import torch
 
-### Modal L4 (40 steps, median after 8): vocab 512, dim 512, 4 blocks, 8 heads / 4 KV, ffn 1024, batch 16 x 64; 9.97M params
+from truestar import lora
+from truestar.nn.llama import Llama
 
-"steady peak" is the device memory allocated during steps 2 on, beyond what was allocated before step 2
-(torch.cuda.max_memory_allocated). The carried state (params, slots) is held before the step and is in the
-"carried" column, not in that delta. "first call peak" includes the compile and the first call's float64 check.
+net = Llama(vocab=64, dim=64, depth=1, heads=4, kv_heads=2, ffn=128, dtype="f64")
+p = net.init(seed=0)
+lm = lora.wrap(net, targets=("q_proj", "v_proj"), rank=4, alpha=8.0, quant="int4:g32")
+base = lm.prepare_base(p)                       # base weights now hold codes and scales
+assert lora.verify_decode(lm, base) == len(lm.quantized)    # in program decoder == the format, bit for bit
+a = lm.init(seed=0)
+ids = torch.arange(16)[None, :] % 64
+merged = lm.merge(base, a)                      # decoded, so float again (not requantized)
+assert lora.verify_merge(lm, base, a, ids) <= 1e-12
+assert "w" in merged["l0"]["mlp"]["down_proj"]
+```
 
-| Configuration | loss first to last | step ms | first call s | carried | steady peak | first call peak |
-|---|---|---|---|---|---|---|
-| truestar LoRA r8 q,v (compiled CUDA) | 6.386 to 5.207 | 39.4 (60.4 in an earlier run) | 76 | 40.8 MB (adapters 0.23 MB, AdamW 0.46 MB) | 138 MB | 455 MB |
-| truestar QLoRA int4:g64 (compiled CUDA) | 6.389 to 5.212 | 56.9 (87.2) | 33 | 8.1 MB (base 7.2 MB against 39.9 MB) | 288 MB | 423 MB |
-| truestar full fine tuning (compiled CUDA) | refused, see below | | | 159.5 MB | | |
-| eager PyTorch full fine tuning | 6.386 to 1.855 | 14.2 (21.2) | 0.1 | 159.5 MB | 174 MB | 224 MB |
-| hand written LoRA, eager PyTorch | 6.386 to 5.226 | 12.3 (18.9) | 0.03 | 40.8 MB | 131 MB | 172 MB |
+## Adapter files
 
-* **Loss goes down** in every configuration that ran. LoRA's first loss equals eager PyTorch's to 8e-8 relative, the
-  same model and weights through a separate implementation.
-* **Bitwise determinism**: two truestar LoRA runs from the same seed (dropout on) gave bit identical adapters
-  and equal loss histories on the L4, as on the CPU.
-* **Adapter only memory**: the trained state (adapters, gradients, AdamW slots) is 0.92 MB against 159.5 MB
-  for full fine tuning (174x less). The whole carried state is 40.8 MB with a float32 base and 8.1 MB with
-  an int4:g64 base (QLoRA, 19.7x less than full fine tuning).
-* **QLoRA's working memory is larger**: 288 MB steady against 138 MB. Each step decodes every quantized
-  weight into a float temporary, and the decoder casts the packed bytes to int64 for `index_select`
-  (8 bytes per two weights), so the decode temporaries are bigger than the float weights they produce.
-  A fused decode and matmul kernel would remove both. Not built.
-* **Speed**: on the L4 the compiled truestar LoRA step is 3.2x slower than the hand written eager PyTorch
-  LoRA (39.4 against 12.3 ms), and QLoRA 4.6x. The step times moved by up to 1.5x between two runs on Modal,
-  so they are preliminary.
-* **AdamW's first update is ill conditioned in float32.** The LoRA step was refused by the compiled
-  executor's end to end check on its first call (two outputs 2.3x and 5.6x over the float64 bar, where an
-  independent float32 evaluation is itself 1.7x and 3.3x over). The benchmark runs the documented
-  `accept_ill_conditioned=True` (TS782). Each such output is listed and warned about, and every other output
-  keeps its bar. Not needed on the CPU.
-* **Found, not fixed: the compiled full fine tuning step on CUDA is refused** by the same check:
-  output `%sub_48` 4.1e-3 to 4.5e-3 relative against a bar of 1.9e-3, while the independent float32
-  evaluation is 9.2e-4 off, within the bar. So this is not ill conditioning; the compiled CUDA program
-  is less accurate than float32 should be on one parameter update. The same step passes on the CPU,
-  where it follows eager PyTorch to 1.4e-6. Not isolated (docs/OPTIM.md measured the CUDA steps of
-  smaller models). Owner decision: compiler follow up.
+`lora.save_adapters(path, lm, adapters)` writes a safetensors file with the adapter tensors only,
+named by tree path, and as metadata the LoRA configuration and a hash of the base model's
+parameter layout. `lora.load_adapters(path, lm)` reads it back for a model with the same
+configuration (targets, rank, alpha, dropout, quant) and base layout, and refuses anything else with
+TS1373, naming what differs. `lora.check_adapters(lm, adapters)` lists every missing, extra or
+misshapen leaf (TS1372); `merge` and `save_adapters` call it first.
 
+## Verification helpers
 
-## Limits (2026-11-24)
+| helper | checks | refuses with |
+|---|---|---|
+| `lora.verify_merge(lm, base, adapters, x, tol=1e-12)` | the merged plain model and the adapter model agree in float64 on `x`; returns the relative difference | TS1374 |
+| `lora.verify_decode(lm, base)` | every quantized base weight, decoded as the program decodes it, equals the format's float64 dequantization bit for bit; returns the count | TS1375 |
+| `lora.assert_bitwise(a, b)` | two adapter trees are bit identical, the first differing leaf is named | TS1377 |
+| `lora.check_adapters(lm, adapters)` | an adapter tree fits the wrapped model | TS1372 |
 
-* Speed: the compiled truestar step is slower than eager PyTorch on these small models (the
-  compiler's kernel count and launch overhead, docs/OPTIM.md). LoRA is faster than full fine tuning
-  inside truestar because the frozen weight gradients are not in the program.
-* QLoRA decodes every quantized weight on every step into a float temporary of the full weight
-  (the memory of the stored base shrinks, the per layer peak does not). A fused decode and matmul
-  kernel is not built.
-* `from_hf` covers Llama style decoders without rope scaling or biases. Imported IR programs
-  (`ir.import_module`, docs/TRAINING.md) are not rewritten with adapters. The native model is the
-  path.
-* Adapter dropout follows PEFT (on the adapter input only). No DoRA, rsLoRA scaling, per layer
-  rank or alpha, or embedding adapters yet. `merge` returns float weights and does not requantize.
+Merge computes `W + (alpha / rank) B A` in float64 from the decoded base weight and rounds once to
+the layer dtype (or to `dtype=` when given).
+
+## Codes
+
+| code | meaning |
+|---|---|
+| TS1370 | bad configuration: rank below 1, dropout outside [0, 1), or a model that is not a `truestar.nn` layer |
+| TS1371 | no Linear matches `targets`; the message lists the Linear paths |
+| TS1372 | an adapter tree does not fit the wrapped model |
+| TS1373 | an adapter file was written for another configuration or base layout |
+| TS1374 | the merged model differs from the adapter model beyond float64 rounding |
+| TS1375 | the in program decoder of a quantized weight disagrees with the format |
+| TS1376 | unsupported `quant`, or an input size that is not a multiple of the block |
+| TS1377 | two runs from the same seed gave adapters that are not bit identical |
+
+`truestar explain <code>` prints the cause and the fix; the full list is [ERRORS.md](ERRORS.md).
+
+## Limits
+
+* No DoRA, rsLoRA scaling, per layer rank or alpha, or embedding adapters. Dropout follows PEFT (on
+  the adapter input only).
+* `merge` returns float weights and does not requantize.
+* QLoRA decodes every quantized weight into a float temporary on every step: the stored base
+  shrinks, the per layer peak does not. A fused decode and matmul kernel is not built.
+* `from_hf` is a one way importer for the native families of [MODELS.md](MODELS.md); what the
+  native decoder does not implement is refused with its TS code. Imported IR programs
+  (`ir.import_module`) are not rewritten with adapters: the native model is the path.
 * The eager call `lm(p, a, x, training=True)` with dropout needs a key, like every eager random
-  layer. Use the native function or `training=False`.
+  layer. Use a native function or `training=False`.
+* The compiled step is slower than eager PyTorch on small models (kernel count and launch
+  overhead). Measurements with dates, the CUDA graph work and the memory table are in
+  [history/LORA_LOG.md](history/LORA_LOG.md); `scripts/bench_lora.py` reruns them.
+
+Tests: `tests/test_lora.py` (checks against Hugging Face Llama in float64, and a planted error for
+each check), `tests/test_train_graphs.py`.

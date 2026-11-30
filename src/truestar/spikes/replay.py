@@ -40,7 +40,7 @@ EPS = {torch.float16: 2.0 ** -10, torch.bfloat16: 2.0 ** -7, torch.float32: 2.0 
 
 
 class ReplayError(ValueError):
-    """The run directory cannot replay this step (TS698)."""
+    """The run directory cannot replay this step (TS697)."""
 
 
 @dataclasses.dataclass

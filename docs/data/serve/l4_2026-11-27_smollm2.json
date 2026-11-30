@@ -1,0 +1,132 @@
+{
+ "env": {
+  "torch": "2.11.0+cu130",
+  "gpu": "NVIDIA L4",
+  "model": "HuggingFaceTB/SmolLM2-360M",
+  "prompt": 128,
+  "new": 128,
+  "reps": 20
+ },
+ "check": [
+  {
+   "prompt": "The capital of France is",
+   "tokens_equal_hf_f32": true,
+   "first_difference": null,
+   "alone_bitwise_vs_batched": true,
+   "text": " Paris. It is the largest city in France and the second largest in Europe. It is also the most populous city in Europe. It is the capital of France and the largest city in Europe. It is the capital of France and the largest"
+  },
+  {
+   "prompt": "def fibonacci(n):\n    ",
+   "tokens_equal_hf_f32": true,
+   "first_difference": null,
+   "alone_bitwise_vs_batched": true,
+   "text": " if n == 0:\n         return 0\n     elif n == 1:\n         return 1\n     else:\n         return fibonacci(n-1) + fibonacci(n-2)\n\nprint(fibonacci("
+  },
+  {
+   "prompt": "Once upon a time, in a small village,",
+   "tokens_equal_hf_f32": true,
+   "first_difference": null,
+   "alone_bitwise_vs_batched": true,
+   "text": " lived a kind and gentle woman named Mrs. Green. She was known throughout the land for her warm smile, loving heart, and wonderful recipes. One day, she decided to share her culinary skills with her neighbors, hoping they would enjoy her"
+  },
+  {
+   "prompt": "The three laws of thermodynamics state that",
+   "tokens_equal_hf_f32": true,
+   "first_difference": null,
+   "alone_bitwise_vs_batched": true,
+   "text": ":\n\n\u2022 The entropy of an isolated system never decreases.\n\u2022 The entropy of an isolated system can only increase or stay the same.\n\u2022 The entropy of an isolated system can only decrease if the system is in contact with a"
+  },
+  {
+   "prompt": "Q: What is 17 times 23?\nA:",
+   "tokens_equal_hf_f32": true,
+   "first_difference": null,
+   "alone_bitwise_vs_batched": true,
+   "text": " 351\n\nQ: What is 17 times 24?\nA: 388\n\nQ: What is 17 times 25?\nA: 425\n\n"
+  }
+ ],
+ "profile": {
+  "batch": 32,
+  "ms_per_step_wall": 20.26667025000073,
+  "ms_per_step_gpu_replay": 18.11660861968994
+ },
+ "vllm_probe_reps2": {
+  "vllm": [
+   {
+    "batch": 1,
+    "method": "vLLM 0.34.0 (float32, CUDA graphs)",
+    "tokens_per_s": {
+     "median": 140.03458793718704,
+     "min": 139.91053501724141,
+     "max": 140.15864085713264,
+     "iqr": 0.12405291994562617,
+     "n": 2
+    },
+    "ttft_ms": {
+     "median": 65.83150499999846,
+     "min": 65.4233160000075,
+     "max": 66.23969399998941,
+     "iqr": 0.4081889999909549,
+     "n": 2
+    },
+    "request0_tokens_equal_batch1": true,
+    "request0_tokens": [
+     216,
+     33,
+     41,
+     41,
+     32,
+     99,
+     216,
+     33,
+     41,
+     41,
+     32,
+     99,
+     216,
+     33,
+     41,
+     41
+    ]
+   },
+   {
+    "batch": 32,
+    "method": "vLLM 0.34.0 (float32, CUDA graphs)",
+    "tokens_per_s": {
+     "median": 2363.9755863661853,
+     "min": 2363.4633743368236,
+     "max": 2364.487798395547,
+     "iqr": 0.5122120293617627,
+     "n": 2
+    },
+    "ttft_ms": {
+     "median": 394.86205100000404,
+     "min": 393.68279100000336,
+     "max": 396.0413110000047,
+     "iqr": 1.1792600000006814,
+     "n": 2
+    },
+    "request0_tokens_equal_batch1": true,
+    "request0_tokens": [
+     216,
+     33,
+     41,
+     41,
+     32,
+     99,
+     216,
+     33,
+     41,
+     41,
+     32,
+     99,
+     216,
+     33,
+     41,
+     41
+    ]
+   }
+  ],
+  "version": "0.34.0",
+  "dtype": "float32"
+ }
+}

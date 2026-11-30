@@ -32,7 +32,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from ..frontend.function import NativeFunction, function as _native_function
@@ -44,7 +44,11 @@ _REGISTERED: Dict[str, "TorchOp"] = {}
 
 
 class CustomOpError(Exception):
-    """A native function cannot be registered as a torch op, with the reason."""
+    """A native function cannot be registered as a torch op, with the reason.
+
+    Args:
+        message: the reason, as text.
+    """
 
 
 # ----------------------------------------------------------------------------- shape rules on SymInts
@@ -54,30 +58,30 @@ def _eval_dim(d, env: Dict[str, Any]):
     """Evaluate an IR dim (int or sympy expression) over sizes that may be torch SymInts."""
     if isinstance(d, int):
         return d
-    if isinstance(d, sympy.Integer):
+    if is_a(d, "Integer"):
         return int(d)
-    if isinstance(d, sympy.Symbol):
+    if is_a(d, "Symbol"):
         return env[str(d)]
-    if isinstance(d, sympy.Add):
+    if is_a(d, "Add"):
         acc = 0
         for a in d.args:
             acc = acc + _eval_dim(a, env)
         return acc
-    if isinstance(d, sympy.Mul):
+    if is_a(d, "Mul"):
         acc = 1
         for a in d.args:
             acc = acc * _eval_dim(a, env)
         return acc
-    if isinstance(d, sympy.Pow) and isinstance(d.exp, sympy.Integer) and int(d.exp) > 0:
+    if is_a(d, "Pow") and is_a(d.exp, "Integer") and int(d.exp) > 0:
         base = _eval_dim(d.base, env)
         acc = 1
         for _ in range(int(d.exp)):
             acc = acc * base
         return acc
-    if isinstance(d, sympy.floor):
+    if is_a(d, "floor"):
         num, den = d.args[0].as_numer_denom()
         return _eval_dim(num, env) // _eval_dim(den, env)
-    if isinstance(d, sympy.ceiling):
+    if is_a(d, "ceiling"):
         num, den = d.args[0].as_numer_denom()
         return -((-_eval_dim(num, env)) // _eval_dim(den, env))
     raise CustomOpError(f"cannot evaluate the dim expression {d} on torch sizes")
@@ -99,7 +103,7 @@ def _bind(program: Program, tensors: Sequence[torch.Tensor], who: str) -> Dict[s
         if t.dtype != v.type.dtype:
             raise ValueError(f"{who}: {v.name} has dtype {t.dtype}, the signature declares {v.type}")
         for d, n in zip(v.type.shape, t.shape):
-            if isinstance(d, sympy.Symbol) and str(d) not in env:
+            if is_a(d, "Symbol") and str(d) not in env:
                 env[str(d)] = n
     for v, t in zip(program.inputs, tensors):
         for i, (d, n) in enumerate(zip(v.type.shape, t.shape)):
@@ -180,7 +184,17 @@ def _schema(arg_names: Sequence[str], n_out: int) -> str:
 
 
 class TorchOp:
-    """A native function registered as ``torch.ops.truestar.<name>``. Call it like the function."""
+    """A native function registered as ``torch.ops.truestar.<name>``. Call it like the function.
+
+    Args:
+        fn: the native function to register.
+        name: op name (str, default None, the function's name made unique).
+        static: values for the non tensor parameters, baked into the op (dict, default None).
+        kernels: whether the kernel layer may run the program (default True).
+        autograd: whether the backward op is registered (default True).
+    Raises:
+        CustomOpError: when ``fn`` takes structured arguments or returns nothing.
+    """
 
     def __init__(self, fn: NativeFunction, name: Optional[str] = None, static: Optional[Dict[str, Any]] = None,
                  kernels: bool = True, autograd: bool = True):
@@ -312,13 +326,29 @@ class TorchOp:
         return self.overload(*args)
 
     def plan(self, device_type: str = "cpu", backward: bool = False) -> "_exec.Plan":
-        """The execution plan the forward (or backward) program gets on a device type."""
+        """The execution plan the forward (or backward) program gets on a device type.
+
+        Args:
+            device_type: "cpu" or "cuda" (default "cpu").
+            backward: whether to plan the backward program (default False).
+        Returns:
+            The cached Plan for that program on that device type.
+        Raises:
+            CustomOpError: when the backward program was asked for and there is none.
+        """
         prog = self.grad_program if backward else self.program
         if prog is None:
             raise CustomOpError(f"{self.qualname} has no backward: {self.grad_error}")
         return _exec.plan(prog, device_type, self.allow_kernel)
 
     def report(self) -> Dict[str, Any]:
+        """Describe the registered op and the paths its programs have run on.
+
+        Returns:
+            Dict with ``op``, ``schema``, ``signature``, ``register_seconds``, ``backward`` (name of the backward op
+            or None), ``backward_error`` and ``paths``: per ``forward/<device>`` or ``backward/<device>``, the
+            ``path``, its ``reason`` and the number of ``calls``.
+        """
         out = {"op": self.qualname, "schema": self.schema, "signature": str(self.signature),
                "register_seconds": round(self.register_seconds, 4),
                "backward": f"{self.qualname}_backward" if self.backward_op is not None else None,
@@ -338,7 +368,56 @@ def torch_op(fn=None, *, name: Optional[str] = None, static: Optional[Dict[str, 
     """Register a native function as a PyTorch custom op. Works as ``torch_op(f)``, ``@torch_op`` or
     ``@torch_op(name=..., static=..., dims=...)``, on a plain typed function or an existing
     ``@truestar.function``. ``static`` fixes the values of non tensor parameters. ``kernels=False``
-    forces the reference interpreter (reported as slow)."""
+    forces the reference interpreter (reported as slow).
+
+    Registration builds the schema from the typed signature, the fake (meta) implementation from the
+    IR shape rules, and the backward from ``truestar.ir.grad`` as a second op ``<name>_backward``;
+    no C, C++ or CUDA compiler is called. The op is one node under ``torch.compile`` (docs/CUSTOM_OPS.md).
+
+    Args:
+        fn: a plain typed function (``Tensor[...]`` annotations) or a ``@truestar.native`` function;
+            omit it to get a decorator that takes the options below.
+        name: the op name under ``torch.ops.truestar``; default None, the function's name. A name
+            already taken gets ``_2``, ``_3``, and so on.
+        static: values for the non tensor parameters, baked into the op; default None.
+        dims: symbol ranges, ``{"B": (lo, hi)}``, used when ``fn`` is a plain function; default None.
+        kernels: True (default) runs the kernel layer (Triton on CUDA, numba on CPU) when every op
+            lowers, verified against the float64 reference on the first call; False forces the
+            reference interpreter and warns ``SlowPathWarning``.
+        autograd: True (default) registers the backward op; False registers the forward only.
+    Returns:
+        A ``TorchOp`` (or, without ``fn``, a decorator that makes one). Calling it runs
+        ``torch.ops.truestar.<name>``; it also has ``qualname``, ``schema``, ``overload`` (the
+        ``OpOverload``), ``op`` (the ``CustomOpDef``), ``program``, ``grad_program``, ``backward_op``,
+        ``plan(device_type, backward=False)`` and ``report()``.
+    Raises:
+        CustomOpError: when the function takes structured (dict, NamedTuple, dataclass) arguments or
+            returns nothing.
+        FrontendError: when ``fn`` cannot be translated (the native front end's errors, naming the line).
+        ProgramMismatchError: at a call, when a fast path result disagrees with the float64 reference.
+    Example:
+        import warnings
+
+        import torch
+        import truestar
+        from truestar import Tensor, customop, ops
+
+        @truestar.torch_op(name="doc_scaled_tanh", kernels=False)
+        def scaled_tanh(x: Tensor["B", 8], w: Tensor[8]) -> Tensor["B", 8]:
+            return ops.tanh(x) * w
+
+        assert scaled_tanh.qualname.startswith("truestar::doc_scaled_tanh")
+        x = torch.randn(4, 8, requires_grad=True)
+        w = torch.randn(8)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", customop.SlowPathWarning)
+            y = scaled_tanh(x, w)
+            y.sum().backward()
+        assert y.shape == (4, 8) and torch.allclose(y, torch.tanh(x) * w, atol=1e-6)
+        want = (1 - torch.tanh(x.detach()) ** 2) * w
+        assert torch.allclose(x.grad, want, atol=1e-6)
+        assert scaled_tanh.plan("cpu").path == "reference"
+    """
     def wrap(f):
         nf = f if isinstance(f, NativeFunction) else _native_function(f, dims=dims)
         return TorchOp(nf, name=name, static=static, kernels=kernels, autograd=autograd)

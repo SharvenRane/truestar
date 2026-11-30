@@ -11,7 +11,10 @@
    logprobs.
 3. Throughput on the ``bench`` preset (vocab 8192, width 512, 4 layers, 8/2 heads, random weights): B
    requests of ``--prompt`` random tokens, ``--new`` greedy tokens each, all submitted at once.
-   * Truestar serve, compiled cuda step (float32, deterministic).
+   * Truestar serve, compiled cuda step (float32, deterministic): fused paged attention, pools updated
+     in place, one CUDA graph per row count.
+   * The same with the first design's step (every row gathers the whole table width, new pools each
+     call, the program's automatic graphs), for the before and after.
    * Truestar serve's scheduler with the same step in eager PyTorch (float32).
    * eager PyTorch generate: a static batch loop over a dense KV cache (prefill, then one step per
      token), the way ``generate`` runs; float32, same weights.
@@ -22,7 +25,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -30,6 +35,11 @@ import time
 
 import numpy as np
 import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import truestar_bench_det as DET  # noqa: E402
+import truestar_bench_lock as BL  # noqa: E402
 
 
 def sync():
@@ -99,17 +109,22 @@ def eager_generate(model, prompt, new):
     return torch.stack(toks, 1).cpu(), torch.stack(lps, 1).cpu()
 
 
-def throughput(out, batches, prompt_len, new, rounds, hf):
+def throughput(out, batches, prompt_len, new, rounds, hf, preset="bench", logprobs=True, only_serve=False):
     import copy
 
     from truestar.serve.engine import Engine, Request, StepRunner
     from truestar.serve.model import TinyLM, config, to_hf
 
-    c = config("bench")
+    c = config(preset)
     m = TinyLM(c)
+    # the GPU lock is kept but open to test slots while the steps are imported, compiled and warmed
+    # up (every first call verified against float64) and closed again before any method is timed
+    phase = contextlib.ExitStack()
+    phase.enter_context(BL.cpu_phase("import, compile and warm up the serve steps"))
     t0 = time.perf_counter()
     comp = StepRunner(m, "cuda")
     print(f"bench preset: import + compile {time.perf_counter() - t0:.1f} s, fallbacks {comp.fallbacks}", flush=True)
+    first_design = StepRunner(m, "cuda", fused=False, inplace=False)
     eag = StepRunner(m, "eager-cuda")
     m32 = copy.deepcopy(m).float().cuda()
     hfm = None
@@ -124,7 +139,8 @@ def throughput(out, batches, prompt_len, new, rounds, hf):
 
     def serve_run(runner, b):
         eng = Engine(m, runner=runner, max_batch=b, prefix_cache=False, max_rows=512)
-        seqs = [eng.submit(Request(prompts[i], max_tokens=new)) for i in range(b)]
+        kw = {} if logprobs else {"logprobs": False}   # --no-logprobs: greedy rows read no logits on the host
+        seqs = [eng.submit(Request(prompts[i], max_tokens=new, **kw)) for i in range(b)]
         sync()
         t = time.perf_counter()
         eng.run_until_idle()
@@ -155,9 +171,17 @@ def throughput(out, batches, prompt_len, new, rounds, hf):
 
     # warm up: every row bucket of the compiled step, and each method once
     Engine(m, runner=comp, max_rows=512).warmup()
+    Engine(m, runner=first_design, max_rows=512).warmup()
+    phase.close()
+    region = contextlib.ExitStack()
+    region.enter_context(BL.timed_region("serve throughput", warm=lambda: serve_run(comp, 2)))
     methods = [("truestar serve (compiled cuda, deterministic)", lambda b: serve_run(comp, b)),
+               ("truestar serve, first design (full width gather, new pools, automatic graphs)",
+                lambda b: serve_run(first_design, b)),
                ("truestar serve scheduler, eager PyTorch step", lambda b: serve_run(eag, b)),
                ("eager PyTorch generate (static batch, dense cache)", eager_run)]
+    if only_serve:
+        methods = [methods[0], methods[3]]
     if hfm is not None:
         methods.append(("Hugging Face generate (sdpa)", hf_run))
     for _, fn in methods:
@@ -172,8 +196,9 @@ def throughput(out, batches, prompt_len, new, rounds, hf):
     ref_lp = torch.log_softmax(full, -1)
     first = next((i for i, (a, b) in enumerate(zip(toks1[0], ref_tok)) if a != b), None)
     n = first if first is not None else new
-    f64 = {"tokens_equal": first is None, "first_difference": first,
-           "logprob_max_error": max(abs(ref_lp[i, t].item() - lps1[0][i]) for i, t in enumerate(toks1[0][:n]))}
+    f64 = {"tokens_equal": first is None, "first_difference": first}
+    if lps1[0]:     # --no-logprobs: the server recorded none, so only the tokens are compared
+        f64["logprob_max_error"] = max(abs(ref_lp[i, t].item() - lps1[0][i]) for i, t in enumerate(toks1[0][:n]))
     if first is not None:
         r = full[first]
         f64["tie_gap"] = abs(r[toks1[0][first]].item() - r[ref_tok[first]].item()) / r.abs().max().item()
@@ -199,9 +224,42 @@ def throughput(out, batches, prompt_len, new, rounds, hf):
             print(f"| {b} | {name} | {row['tokens_per_s']:.0f} | {row['ms_per_step']:.2f} | "
                   f"{'bitwise' if same else ('tokens equal, logprobs differ' if tok_same else 'TOKENS DIFFER')} |",
                   flush=True)
+    region.close()
     out["throughput"] = rows
     out["env"] = {"torch": torch.__version__, "gpu": torch.cuda.get_device_name(), "prompt": prompt_len, "new": new,
-                  "rounds": rounds}
+                  "rounds": rounds, "preset": preset}
+
+
+def det_throughput(batches, prompt_len, new, rounds, preset):
+    """The deterministic child (scripts/truestar_bench_det.py): the eager PyTorch generate loop of
+    ``throughput`` (same model, prompts and float32 copy) under deterministic settings, one DETROW
+    per batch. torch.compile is not an arm here: the loop's position argument is a new Python
+    integer every token, so a compiled dense_step would specialize per position."""
+    import copy
+
+    from truestar.serve.model import TinyLM, config
+    info = DET.enable()
+    m = TinyLM(config(preset))
+    m32 = copy.deepcopy(m).float().cuda()
+    g = np.random.Generator(np.random.PCG64(5))
+    prompts = [[int(x) for x in g.integers(0, 256, prompt_len)] for _ in range(max(batches))]
+
+    def run(b):
+        p = torch.tensor(prompts[:b], device="cuda")
+        sync()
+        t = time.perf_counter()
+        toks, lps = eager_generate(m32, p, new)
+        sync()
+        return time.perf_counter() - t, toks.tolist(), lps.tolist()
+    for b in batches:
+        def arm():
+            with BL.timed_region(f"deterministic eager generate, batch {b}", warm=lambda: run(min(b, 2))):
+                got = [run(b) for _ in range(rounds)]
+            med = statistics.median(t for t, _, _ in got)
+            return med, all(g_[1:] == got[0][1:] for g_ in got)
+        r, err = DET.attempt(f"eager generate batch {b}", arm)
+        DET.emit({"batch": b, "arm": "eager PyTorch generate (static batch, dense cache)", "seconds": r and r[0],
+                  "tokens_per_s": r and b * new / r[0], "runs_bitwise_equal": r and r[1], "error": err, "settings": info})
 
 
 def main(argv=None):
@@ -212,14 +270,37 @@ def main(argv=None):
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--hf", action="store_true")
     ap.add_argument("--skip-check", action="store_true")
+    ap.add_argument("--no-logprobs", action="store_true", help="serve rows without logprobs")
+    ap.add_argument("--only-serve", action="store_true", help="skip the first design and eager scheduler rows")
     ap.add_argument("--json")
+    ap.add_argument("--preset", default="bench", help="serve model preset of the throughput part (tiny: a smoke test)")
+    ap.add_argument("--det-baseline", action="store_true",
+                    help="add the informational column 'best deterministic baseline': the eager generate loop under "
+                         "torch.use_deterministic_algorithms, timed in a child process")
+    ap.add_argument("--deterministic", action="store_true", help="the child of --det-baseline")
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("needs CUDA")
+    batches = [int(x) for x in a.batches.split(",")]
+    if a.deterministic:
+        det_throughput(batches, a.prompt, a.new, a.rounds, a.preset)
+        return
     out = {}
     if not a.skip_check:
-        guarantee(out)
-    throughput(out, [int(x) for x in a.batches.split(",")], a.prompt, a.new, a.rounds, a.hf)
+        with BL.timed_region("invariance check on the GPU"):     # a GPU correctness run: locked, not timed
+            guarantee(out)
+    throughput(out, batches, a.prompt, a.new, a.rounds, a.hf, a.preset, not a.no_logprobs, a.only_serve)
+    if a.det_baseline:
+        # informational: the gate stays the fastest baseline of the table above
+        r = DET.run_child(__file__, ["--deterministic", "--batches", a.batches, "--prompt", a.prompt, "--new", a.new,
+                                     "--rounds", a.rounds, "--preset", a.preset])
+        out["deterministic_baseline"] = r
+        for d in r["rows"]:
+            name, v = DET.best({d["arm"]: d.get("seconds")})
+            print(f"| {d['batch']} | {DET.COLUMN}: {name or 'n/a'} | "
+                  + (f"{d['tokens_per_s']:.0f} | runs {'bitwise' if d['runs_bitwise_equal'] else 'DIFFER'} |" if v
+                     else f"n/a | {d.get('error')} |"), flush=True)
+    out["lock"] = BL.summary()
     text = json.dumps(out, indent=1, default=str)
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:

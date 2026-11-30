@@ -152,6 +152,7 @@ class CollectiveRecorder:
     # -- files
     @property
     def path(self) -> str:
+        """Path of this rank's record file, ``<directory>/rank<rank>.jsonl``."""
         return os.path.join(self.directory, f"rank{self.rank}.jsonl")
 
     def _write(self, rec: Dict[str, Any]) -> None:
@@ -361,7 +362,13 @@ class CollectiveRecorder:
 
 
 def record_collectives(**kw) -> CollectiveRecorder:
-    """Create a :class:`CollectiveRecorder` (see its arguments)."""
+    """Create a :class:`CollectiveRecorder` (see its arguments).
+
+    Args:
+        **kw: the arguments of CollectiveRecorder (directory, timeout, last_n, on_hang, exit_code, settle, stream, max_records).
+    Returns:
+        a CollectiveRecorder, used as a context manager on each rank.
+    """
     return CollectiveRecorder(**kw)
 
 
@@ -437,6 +444,25 @@ def _ranks(rs) -> str:
 
 @dataclass
 class Diagnosis:
+    """A collective hang verdict from ``diagnose``: the ``kind`` (crash, skip, extra, mismatch, site, behind,
+    stall, ok), the blamed ``rank`` and sequence number, the source location and a ``message``.
+
+    Args:
+        kind: crash, skip, extra, mismatch, behind, stall or ok, a str.
+        rank: the rank blamed, an int or None.
+        seq: the sequence number in the process group where it went wrong, an int or None.
+        file: source file of the divergence or crash, or None.
+        line: its line number, or None.
+        message: the verdict in words, a str.
+        group: the process group, a str, default "world".
+        behind: the ranks that are behind, a list of int, default empty.
+        world: the number of ranks, an int, default 0.
+        states: the recorded state of every rank, a dict from rank to RankState, default empty.
+        last_n: how many recent collectives per rank the text shows, an int, default 10.
+        reporter: the rank that wrote the verdict, an int or None.
+        reason: why that rank is stuck, a str, default empty.
+    """
+
     kind: str                         # crash, skip, extra, mismatch, behind, stall, ok
     rank: Optional[int]               # the rank blamed
     seq: Optional[int]                # sequence number (in the process group) where it went wrong
@@ -452,6 +478,12 @@ class Diagnosis:
     reason: str = ""
 
     def to_text(self) -> str:
+        """The hang diagnosis as a readable report.
+
+        Returns:
+            str: the verdict, the divergence line with its source code, how many collectives each rank
+            entered, the ranks that are behind, each rank's state, and the last ``last_n`` collectives per rank.
+        """
         head = f"truestar collectives: hang diagnosis ({self.world} ranks"
         if self.reporter is not None:
             head += f", written by rank {self.reporter}"
@@ -489,6 +521,13 @@ class Diagnosis:
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:
+        """The hang diagnosis as a JSON ready dict.
+
+        Returns:
+            dict with kind, rank, seq, file, line, message, group, behind, world, reporter and reason, and
+            "ranks": per rank (keys are strings) its last ``last_n`` calls, which of them are done, the crash,
+            the finished and stalled flags and the stack.
+        """
         return {
             "kind": self.kind, "rank": self.rank, "seq": self.seq, "file": self.file, "line": self.line,
             "message": self.message, "group": self.group, "behind": self.behind, "world": self.world,
@@ -540,7 +579,14 @@ def load_states(directory: str) -> Tuple[Dict[int, RankState], int]:
 
 
 def diagnose(directory: str, last_n: int = 10) -> Diagnosis:
-    """Read every rank's records in ``directory`` and explain the hang."""
+    """Read every rank's records in ``directory`` and explain the hang.
+
+    Args:
+        directory: the shared folder holding every rank's rank<N>.jsonl records, a str.
+        last_n: how many recent collectives per rank the diagnosis shows, an int, default 10.
+    Returns:
+        a Diagnosis.
+    """
     states, world = load_states(directory)
     base = dict(states=states, world=world, last_n=last_n)
     for r in range(world):

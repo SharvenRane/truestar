@@ -198,6 +198,7 @@ def _compiled_updates_are_orthogonal(executor):
         assert r.ok, r.line()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not HAVE_NUMBA, reason="needs numba")
 def test_compiled_cpu_updates_pass_the_float64_verdict():
     _compiled_updates_are_orthogonal("cpu")

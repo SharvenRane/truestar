@@ -44,7 +44,7 @@ def test_every_example_is_tested():
               "fix_demo.py", "llama_kv_decode.py", "rl_kernels_pair.py", "llama_paged_decode.py",
               "range_model.py", "kernel_reference.py", "kernel_candidate.py", "device_softplus.py",
               "size_cliff.py", "parallel_model.py", "spike_demo.py", "precision_model.py", "nn_mlp.py",
-              "nn_cnn.py", "nn_gpt.py", "llama_kvquant_decode.py"}
+              "nn_cnn.py", "nn_gpt.py", "llama_kvquant_decode.py", "quickstart.py"}
     assert {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} == tested
 
 
@@ -59,9 +59,15 @@ def test_check_blames_the_one_pass_variance(tmp_path):
     assert p.returncode == 1, p.stdout + p.stderr
     assert "first divergent module: norm#0 (OnePassNorm)" in p.stdout
     assert "check_model.py:17" in p.stdout
-    assert "first divergent op: aten.sub.Tensor" in p.stdout
+    # The module is wrong, the subtraction is not: aten.sub is correctly rounded and its inputs cancel
+    # (TS015's conditioning test per op, 8faecb9). The report names the op where the formula loses
+    # its digits and writes no single op repro, which would accuse a correct PyTorch op.
+    assert "first divergent op" not in p.stdout
+    assert "no single ATen op was confirmed wrong for its own inputs" in p.stdout
+    assert "the formula loses its digits at aten.sub.Tensor (op 5 of 10, amplification " in p.stdout
     repro = tmp_path / "truestar_repro" / "cpu_norm_0" / "repro.py"
-    assert repro.is_file()
+    assert repro.is_file() and not (repro.parent / "op_repro.py").exists()
+    assert "[DIVERGENT] cpu" in p.stdout and "TS015" not in p.stdout     # the norm itself is well conditioned
 
 
 @needs_cuda
@@ -76,7 +82,8 @@ def test_fault_demo_blames_the_cuda_only_layer(tmp_path):
     pytest.importorskip("torchvision")
     p = run(tmp_path, "check", ex("fault_demo.py"), "--backends", "cpu,cuda", "--no-repro")
     assert p.returncode == 1, p.stdout + p.stderr
-    assert "[OK] cpu" in p.stdout and "[DIVERGENT] cuda" in p.stdout
+    gpu = "rocm" if getattr(torch.version, "hip", None) else "cuda"   # backends.py names the platform
+    assert "[OK] cpu" in p.stdout and f"[DIVERGENT] {gpu}" in p.stdout, p.stdout
     assert "layer3.1.bn2.1" in p.stdout
 
 
@@ -300,6 +307,7 @@ def test_spike_demo_replay_says_numerics(tmp_path):
     assert "verdict: NUMERICS [TS692] the spike vanishes in float64" in p.stdout and "first split norm" in p.stdout
 
 
+@pytest.mark.slow
 @needs_cuda
 def test_llama_kvquant_decode_runs(tmp_path):
     p = run(tmp_path, ex("llama_kvquant_decode.py"), module=False)
@@ -308,3 +316,15 @@ def test_llama_kvquant_decode_runs(tmp_path):
         line = next(l for l in p.stdout.splitlines() if l.startswith(fmt + ":"))
         assert "fallbacks 0" in line
         assert int(line.split("%")[0].split()[-1]) >= 90      # greedy tokens equal to float32
+
+
+@pytest.mark.slow
+def test_quickstart_trains_verified_and_serves(tmp_path):
+    pytest.importorskip("numba")
+    p = run(tmp_path, ex("quickstart.py"), env={"CUDA_VISIBLE_DEVICES": "-1"}, module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "train: step program verified against float64 on its first call: True" in p.stdout
+    assert "serve: step program verified against float64: True; the same request again gives the same bits: True" \
+        in p.stdout
+    assert "export: verified .tsx written" in p.stdout and "at batch 5: True" in p.stdout
+    assert p.stdout.rstrip().endswith("OK")

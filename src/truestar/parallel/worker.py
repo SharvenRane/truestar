@@ -29,13 +29,9 @@ def gloo_rank(rank: int, world: int, directory: str, timeout: float) -> None:
         dist.init_process_group("gloo", init_method=file_init_method(os.path.join(directory, "init")),
                                 rank=rank, world_size=world,
                                 timeout=datetime.timedelta(seconds=timeout))
-        groups = {}
-        for d in range(lay.dp):
-            g = tuple(d * lay.tp + j for j in range(lay.tp))
-            groups[g] = dist.new_group(list(g)) if len(g) > 1 else None
-        for t in range(lay.tp):
-            g = tuple(i * lay.tp + t for i in range(lay.dp))
-            groups[g] = dist.new_group(list(g)) if len(g) > 1 else None
+        groups = {(r,): None for r in range(world)}
+        for g in lay.groups():      # every tp, dp and pp group, in the same order on every rank
+            groups[g] = dist.new_group(list(g))
         comm = GlooComm(rank, world, groups)
         rec = run_rank(comm, model, pay["inputs"], pay["targets"], pay["loss"], lay, pay["plan"], pay["optimizer"],
                        pay["lr"], pay["clip"], pay["faults"], abort=lambda: None)

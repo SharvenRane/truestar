@@ -52,6 +52,9 @@ DET_CHUNK = 256          # keys per chunk in deterministic mode, on every GPU
 MIN_SERIAL_KEYS = DET_CHUNK + 1   # deterministic mode splits from this many keys (2048 before 2026-11-25)
 TARGET_PROGRAMS = 256    # otherwise: chunks for about this many programs (a constant, not the SM count)
 BLOCK_N = 64             # keys per inner step
+# Launch of the one row kernel (no grouped query heads) outside deterministic mode: shapes decide
+# (row_launch). None = the defaults above; a dict overrides them (scripts/sweep_kvq_rows.py).
+_ROW_TUNE = None
 MAX_ROWS = 16            # query rows per call (decode)
 
 
@@ -216,7 +219,8 @@ def _sms() -> int:
 
 
 def chunk_for(B: int, Hq: int, N: int, T: int = 1, deterministic: Optional[bool] = None,
-              sms: Optional[int] = None, Hkv: Optional[int] = None) -> int:
+              sms: Optional[int] = None, Hkv: Optional[int] = None, target: Optional[int] = None,
+              block: int = BLOCK_N) -> int:
     """Keys per chunk for a call, or N (one chunk: no split). Shapes decide, never the GPU.
 
     Deterministic mode: DET_CHUNK keys per chunk from MIN_SERIAL_KEYS keys (the context length
@@ -228,11 +232,12 @@ def chunk_for(B: int, Hq: int, N: int, T: int = 1, deterministic: Optional[bool]
         deterministic = torch.are_deterministic_algorithms_enabled()
     if deterministic:
         return DET_CHUNK if N >= MIN_SERIAL_KEYS else N
+    target = TARGET_PROGRAMS if target is None else target
     progs = B * Hkv if Hkv else B * Hq * T
-    if progs >= TARGET_PROGRAMS or N <= BLOCK_N:
+    if progs >= target or N <= block:
         return N
-    chunks = -(-TARGET_PROGRAMS // progs)
-    c = BLOCK_N
+    chunks = -(-target // progs)
+    c = block
     while c * chunks < N:
         c *= 2
     return min(c, N)
@@ -462,6 +467,24 @@ def _kernels():
 GRP_MAX_ROWS = 64   # the grouped kernel takes up to this many query rows (heads x rows) per KV head
 
 
+def row_launch(B: int, Hq: int, N: int, T: int = 1, deterministic: bool = False, D: int = 128) -> dict:
+    """Programs target, keys per inner step, warps and stages of the one row kernel. Deterministic
+    mode keeps TARGET_PROGRAMS, BLOCK_N, 4 warps and the default stages (its bits depend on the
+    context length only)."""
+    base = dict(target=TARGET_PROGRAMS, bn=BLOCK_N, warps=4, stages=None)
+    if deterministic:
+        return base
+    if _ROW_TUNE is not None:
+        return {**base, **_ROW_TUNE}
+    if N > BLOCK_N:
+        # scripts/sweep_kvq_rows.py on an NVIDIA L4 (2026-11-25, fp8, 8 heads of 128, batch 1 and 8,
+        # 1024 to 16384 keys, 36 launches): 128 keys per step, 4 warps, 2 stages and about 1024
+        # programs was within 1% of the fastest launch in 5 of 6 cases and 11% to 29% faster than
+        # the defaults in all 6. Head dims above 128 keep the defaults (not measured).
+        return dict(base, target=1024, bn=128, stages=2) if D <= 128 else base
+    return base
+
+
 def grouped_block(G: int, T: int, vgroup: int, channel: bool) -> int:
     """Keys per step of the grouped query kernel for this call, or 0 for the one row kernel.
 
@@ -522,7 +545,11 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
         raise KVQuantError("[TS701] q must be float16 or bfloat16")
     det = torch.are_deterministic_algorithms_enabled() if deterministic is None else deterministic
     gbn = 0 if kc.low else grouped_block(Hq // Hk, T, vc.group, kc.channel)
-    ch = chunk_for(B, Hq, N, T, det, Hkv=Hk if gbn else None) if chunk is None else chunk
+    rl = row_launch(B, Hq, N, T, det, D)
+    if gbn:
+        ch = chunk_for(B, Hq, N, T, det, Hkv=Hk) if chunk is None else chunk
+    else:
+        ch = chunk_for(B, Hq, N, T, det, target=rl["target"], block=rl["bn"]) if chunk is None else chunk
     if chunk is None and det and prefix_len is not None and N > DET_CHUNK:
         # the live length is on the device, so the chunks cannot follow it: a fixed capacity cache
         # chunks by DET_CHUNK always (bitwise an exact length cache from MIN_SERIAL_KEYS live keys)
@@ -584,7 +611,8 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
                 tk.stride(0), tk.stride(1), tk.stride(2),
                 sc * 1.4426950408889634, GROUP=kc.group, VGROUP=vc.group,
                 HAS_TAIL=tail is not None, HAS_PLEN=prefix_len is not None, CHUNK=max(ch, 1), BN=gbn,
-                RP=max(16, 1 << (G * T - 1).bit_length()), D=D, num_warps=4)
+                RP=max(16, 1 << (G * T - 1).bit_length()), D=D, num_warps=4,
+                enable_fp_fusion=False)
         else:
             kvq_decode[(B * Hq, nch, T)](
                 qq, ks, vs, kscale, vscale, ws, tk, tv, tlen, plen, T, N, Hq, Hq // Hk, kscale.shape[2], nq,
@@ -592,12 +620,13 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
                 kscale.stride(0), kscale.stride(1), vscale.stride(0), vscale.stride(1),
                 tk.stride(0), tk.stride(1), tk.stride(2),
                 sc * 1.4426950408889634, GROUP=kc.group, VGROUP=vc.group, K_CHANNEL=kc.channel,
-                HAS_TAIL=tail is not None, HAS_PLEN=prefix_len is not None, CHUNK=max(ch, 1), BN=BLOCK_N,
-                D=D, num_warps=4)
+                HAS_TAIL=tail is not None, HAS_PLEN=prefix_len is not None, CHUNK=max(ch, 1), BN=rl["bn"],
+                D=D, num_warps=rl["warps"], enable_fp_fusion=False,
+                **({} if rl["stages"] is None else {"num_stages": rl["stages"]}))
         kvq_merge[(B * Hq, T)](ws, out, T, nch, out.stride(0), out.stride(1), out.stride(2), Hq,
-                               D=D, num_warps=4)
+                               D=D, num_warps=4, enable_fp_fusion=False)
     key = (tuple(q.shape), kc.shape, kc.fmt, kc.group, kc.channel, vc.group, ch, str(q.dtype), sc,
-           None if tail is None else tuple(tk.shape))
+           None if tail is None else tuple(tk.shape), gbn, tuple(sorted(rl.items())))
     if verify and key not in _VERIFIED:
         _check(q, kc, vc, sc, out, tail, prefix_len)
         _VERIFIED.add(key)

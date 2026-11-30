@@ -2,6 +2,29 @@
 and policy (protocol in docs/KERNEL_CHECK.md, held out section).
 
     python -I scripts/heldout_summary.py DIR[,DIR...] [--adjudicate] [--no-ts1301]
+        [--replay-policy] [--degeneracy FILE] [--hand] [--gaps]
+
+--replay-policy applies the numerics policy of 2026-11-27 to results recorded before it, from
+what each result holds (a lower bound on what a rerun would change):
+  TF32        on these float32 tasks, a candidate source that `kernelcheck.tf32_in_source` flags
+              is rejected (TS1301, a precision variant in every scope), and a TS1301 from the
+              lean test is rejected. Not replayable: the bound for convolutions, which the runs
+              derived with cuDNN's TF32 default on and the check now derives for IEEE float32
+              with the flag off.
+  exceedance  a TS200 variant with one output, no non finite mismatch and no RMS failure, at
+              most `Exceedance.allowed(n)` elements over and the worst at most the cap, is
+              excused when its elements are known to be off every guarded place; the record
+              shows that only for a single bad element (its worst index), so more than one stays
+              rejected.
+--degeneracy FILE (from scripts/heldout_degeneracy.py): kernels whose task is degenerate leave
+both denominators and are listed on their own.
+--hand applies tests/data/heldout/hand_adjudication.json (a reason per residual kernel, read by
+hand) over the rule labels; an entry without a label keeps the rule label.
+--gaps applies tests/data/heldout/gap_replay.json: the three checker gaps closed on 2026-11-28
+(output dtype, train mode BatchNorm, driven outputs) on results recorded before them. A kernel
+it lists with after = reject gets a rejection in every scope (truestar only; the baselines are
+not replayed), and a label it gives replaces the rule label. Each entry is read from the kernel's
+source and measured on a CPU stand in (the file says how); it is not a rerun.
 
 Policies. numerics: a method rejects a kernel for a wrong number only; truestar's TS202 (NaN
 handled differently while every finite element is right) and TS203 (nondeterministic) verdicts do
@@ -39,8 +62,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ADJ = os.path.join(ROOT, "tests", "data", "heldout", "adjudication.json")
 BASELINES = ("assert_close", "allclose_1e-2", "allclose_1e-4")
 METHODS = ("truestar", "truestar+lean") + BASELINES
-SCOPES = {"example": ("base",), "task": ("base", "family", "repeat"),
-          "all": ("base", "family", "repeat", "shape", "stride", "dtype", "extra")}
+SCOPES = {"example": ("base", "precision"), "task": ("base", "family", "repeat", "precision"),
+          "all": ("base", "family", "repeat", "shape", "stride", "dtype", "extra", "precision")}
+HAND = os.path.join(ROOT, "tests", "data", "heldout", "hand_adjudication.json")
+GAPS = os.path.join(ROOT, "tests", "data", "heldout", "gap_replay.json")
 NAN_FAMILY = "NaN in one element"
 FAR = 100.0  # times the derived bound
 
@@ -113,6 +138,95 @@ def _label(r, strict):
     return r["label"], ""
 
 
+_BEYOND = re.compile(r"^output: (\d+) of (\d+) elements beyond the derived bound; worst at "
+                     r"\[([\d, ]*)\]: .*?, ([\d.]+)x its bound")
+
+
+def _shape_from(msg, ndim):
+    """The output shape from the location text ("... of dim d (size s)") when every dim is
+    named; else None."""
+    sizes = {int(d): int(s) for d, s in re.findall(r"of dim (\d+) \(size (\d+)\)", msg)}
+    if set(sizes) != set(range(ndim)):
+        return None
+    return tuple(sizes[d] for d in range(ndim))
+
+
+def _excusable(v, ex, guarded):
+    """"" or why a recorded TS200 variant passes under the bounded exceedance policy."""
+    msg = v.get("message") or ""
+    if v.get("truestar") != "fail" or v.get("code") != "TS200":
+        return ""
+    if "NaN or infinity" in msg or "overall error" in msg or "output 1" in msg:
+        return ""
+    m = _BEYOND.match(msg)
+    if not m:
+        return ""
+    bad, n = int(m.group(1)), int(m.group(2))
+    idx = tuple(int(x) for x in m.group(3).split(",") if x.strip())
+    ratio = v.get("ratio") or float(m.group(4))
+    if bad != 1 or bad > ex.allowed(n) or ratio > ex.cap:
+        return ""
+    shape = _shape_from(msg, len(idx))
+    if shape is None:
+        return ""
+    import torch
+    flat = 0
+    for i, size in zip(idx, shape):
+        flat = flat * size + i
+    if bool(guarded(torch.tensor([flat]), shape, ex.tile)[0]):
+        return ""
+    return f"1 of {n} at {list(idx)} ({ratio:.3f}x)"
+
+
+def replay_policy(rows):
+    """The 2026-11-27 numerics policy on recorded results (module docstring); counts."""
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    from truestar.kernelcheck import EXCEEDANCE, tf32_in_source
+    from truestar.tolerance import _guarded
+
+    c = collections.Counter()
+    for r in rows:
+        why = tf32_in_source(_source(r))
+        for v in r["variants"]:
+            if v.get("code") == "TS1301":
+                v.update(truestar="fail", offline="TS1301 divergent (strict float32 policy)")
+                c["ts1301_lean"] += 1
+        if why:
+            r["variants"].append({"name": "float32 task, TF32 policy", "kind": "precision",
+                                  "truestar": "fail", "code": "TS1301", "message": why,
+                                  "offline": "source scan"})
+            c["ts1301_source"] += 1
+            c["ts1301_source " + r["id"]] += 1
+        for v in r["variants"]:
+            got = _excusable(v, EXCEEDANCE, _guarded) if EXCEEDANCE is not None else ""
+            if got:
+                v.update(truestar="ok", code="", offline="excused: " + got)
+                c["excused " + r["id"] + " " + v["name"]] += 1
+    return c
+
+
+def replay_gaps(rows, adj):
+    """The checker gaps of 2026-11-28 on recorded results (module docstring); counts."""
+    gaps = {k: g for k, g in json.load(open(GAPS, encoding="utf-8")).items()
+            if not k.startswith("_")}
+    c = collections.Counter()
+    by_id = {r["id"]: r for r in rows}
+    for k, g in sorted(gaps.items()):
+        r = by_id.get(k)
+        if r is None:
+            c["not in these results " + k] += 1
+            continue
+        c[g["gap"] + ", " + g["after"]] += 1
+        if g["after"] == "reject":
+            r["variants"].append({"name": "gap replay: " + g["gap"], "kind": "base",
+                                  "truestar": "fail", "code": g["code"],
+                                  "message": g["basis"][:300], "offline": "gap replay"})
+        if g.get("label"):
+            adj[k] = dict(adj.get(k, {}), label=g["label"],
+                          label_strict=g.get("label_strict", g["label"]), reason=g["basis"])
+    return c
+
+
 def adjudicate(rows):
     adj = {}
     for r in rows:
@@ -169,10 +283,25 @@ def main(argv):
         for v in r["variants"]:  # the same source scan, applied here
             if v.get("code") == "TS1300" and source_tags(r) & {"low_precision", "tf32"}:
                 v.update(code="TS1301", truestar="warn", offline="TS1301 from the source scan")
+    if "--replay-policy" in argv:
+        print("policy replay:", dict(sorted(replay_policy(rows).items())))
+    if "--degeneracy" in argv:
+        deg = json.load(open(argv[argv.index("--degeneracy") + 1], encoding="utf-8"))
+        gone = [r for r in rows if (deg.get(r["ref"]) or {}).get("degenerate")]
+        print("degenerate tasks, left out of both denominators:",
+              sorted((r["id"], r["label"]) for r in gone))
+        rows = [r for r in rows if r not in gone]
     if "--adjudicate" in argv:
         with open(ADJ, "w", encoding="utf-8") as f:
             json.dump(adjudicate(rows), f, indent=1, sort_keys=True)
     adj = json.load(open(ADJ, encoding="utf-8")) if os.path.exists(ADJ) else {}
+    if "--hand" in argv and os.path.exists(HAND):
+        for k, h in json.load(open(HAND, encoding="utf-8")).items():
+            if h.get("label"):
+                adj[k] = dict(adj.get(k, {}), label=h["label"],
+                              label_strict=h.get("label_strict", h["label"]), reason=h["reason"])
+    if "--gaps" in argv:
+        print("gap replay:", dict(sorted(replay_gaps(rows, adj).items())))
     print("status:", dict(sorted(collections.Counter((r["set"], r.get("status"))
                                                      for r in res).items())))
     for key in ("label", "label_strict"):

@@ -17,12 +17,13 @@ from __future__ import annotations
 import math
 from typing import List
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from . import reference, shapes
 from .core import ShapeError, UnsupportedOpError, Value, norm_dim
-from .grad_rules import _fixed, _pair, _prod, _same_shape, conv_input_grad, grad_rule, lowering
+from .grad_rules import (REVERSE_KEEPS_WHOLE, _fixed, _pair, _prod, _same_shape, _spread, conv_input_grad,
+                         grad_rule, lowering)
 
 # ----------------------------------------------------------------------------- log_softmax as a core op
 # ``log_softmax`` was registered only by truestar.train (its shape rule and kernel live there); the
@@ -392,7 +393,11 @@ def _lower_rms_norm(e, n):
 
 @lowering("vector_norm")
 def _lower_vector_norm(e, n):
-    """(sum |x|^p)^(1/p); p = 2 is sqrt(sum x^2), p = +-inf is the max (min) of |x|."""
+    """(sum |x|^p)^(1/p); p = 2 is sqrt(sum x^2), p = +-inf is the max (min) of |x|.
+
+    The reverse pass of a finite p norm does not go through this lowering (its backward through
+    sqrt or pow is 0/0 = NaN at a zero vector): it uses the dedicated rule below, which gives 0
+    there, as torch does. Forward mode and vmap read the lowering."""
     (x,) = n.inputs
     dims = n.attrs.get("dims")
     dims = list(range(x.type.rank)) if dims is None or len(dims) == 0 else list(dims)
@@ -410,6 +415,36 @@ def _lower_vector_norm(e, n):
         return
     s = e.op("sum", e.op("pow", a, e.const(p, x)), dims=dims, keepdim=keep)
     e.op("pow", s, e.const(1.0 / p, x), out=n.output)
+
+
+def _finite_norm(n) -> bool:
+    p = float(n.attrs.get("ord", 2.0))
+    return p != 0 and not math.isinf(p)
+
+
+REVERSE_KEEPS_WHOLE["vector_norm"] = _finite_norm
+
+
+@grad_rule("vector_norm")
+def _vector_norm_grad(e, n, g):
+    """Finite p (IR-2): dx = x |x|^(p-2) g / y^(p-1), and 0 where y == 0 (a zero vector) or x == 0,
+    torch's norm backward. p = 2 is x g / y. The +-inf and 0 norms take the lowering."""
+    (x,) = n.inputs
+    p = float(n.attrs.get("ord", 2.0))
+
+    def fn():
+        y, _ = _spread(e, n, n.output)
+        gb, _ = _spread(e, n, g)
+        zero = e.const(0.0, x)
+        if p == 2:
+            t = e.op("div", e.op("mul", x, gb), y)
+        else:
+            a = e.op("abs", x)
+            num = e.op("mul", e.op("mul", x, e.op("pow", a, e.const(p - 2.0, x))), gb)
+            t = e.op("div", num, e.op("pow", y, e.const(p - 1.0, x)))
+        dead = e.op("logical_or", e.op("eq", y, zero), e.op("eq", x, zero))
+        return e.op("where", dead, zero, t)
+    return [fn]
 
 
 @lowering("adaptive_max_pool2d")
@@ -437,3 +472,47 @@ def _lower_adaptive_max_pool2d(e, n):
     first = e.op("argmax", taps, dim=-1, keepdim=True)
     picked = e.op("gather", taps, first, dim=len(lead) + 2)
     e.op("reshape", picked, shape=lead + [oh, ow], out=n.output)
+
+
+# ----------------------------------------------------------------------------- fft and atan2 (ir/fft.py)
+
+from . import fft as _fft_ops  # noqa: E402,F401  registers the fft and atan2 ops
+
+
+@grad_rule("fft")
+def _fft(e, n, g):
+    """y = F x with F[k, j] = w^(s j k): the adjoint is conj(F), the same transform with the
+    opposite sign (inverse flipped), unnormalized like the op itself."""
+    return [lambda: e.op("fft", g, inverse=not n.attrs["inverse"])]
+
+
+def _bin_weights(e, n: int, like, invert: bool):
+    """ir/fft.py real_bin_weights (or its reciprocal, 0 kept) as a constant: exact in every dtype."""
+    w = _fft_ops.real_bin_weights(n)
+    if invert:
+        w = torch.where(w == 0, w, 1.0 / torch.where(w == 0, torch.ones_like(w), w))
+    return e.tensor_const("bin_weights", w, like.type.dtype)
+
+
+@grad_rule("rfft")
+def _rfft(e, n, g):
+    size = n.inputs[0].type.shape[-1]
+    if not isinstance(size, int):
+        raise UnsupportedOpError(f"the gradient of an rfft of symbolic length ({size}) is not supported")
+    return [lambda: e.op("irfft", e.op("mul", g, _bin_weights(e, size, g, True)), n=size)]
+
+
+@grad_rule("irfft")
+def _irfft(e, n, g):
+    return [lambda: e.op("mul", e.op("rfft", g), _bin_weights(e, n.attrs["n"], g, False))]
+
+
+@grad_rule("atan2")
+def _atan2(e, n, g):
+    """a = atan2(y, x): da/dy = x / (x^2 + y^2), da/dx = -y / (x^2 + y^2)."""
+    y, x = n.inputs
+
+    def den():
+        return e.op("add", e.op("mul", x, x), e.op("mul", y, y))
+    return [lambda: e.sum_to(e.op("div", e.op("mul", g, x), den()), y.type),
+            lambda: e.sum_to(e.op("neg", e.op("div", e.op("mul", g, y), den())), x.type)]

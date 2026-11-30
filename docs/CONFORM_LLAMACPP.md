@@ -95,7 +95,7 @@ greedy tokens stay the same, TS1317 when the tokens change, with each change at 
 
 Engine: llama.cpp v1.0.0 built from the official release source tarball
 (`archive/refs/tags/v1.0.0.tar.gz`, sha256 `3f5f750e…532b`, release commit `f1f9a08f`), cmake
-Release, CPU only (GGML_NATIVE), g++ 13.3, on a rented Linux server (16 cores, at most 4 threads
+Release, CPU only (GGML_NATIVE), g++ 13.3, on a Linux CPU server (16 cores, at most 4 threads
 used). Converter: that release's `convert_hf_to_gguf.py` under transformers 5.24 and torch 2.11
 (its requirements file pins transformers 4.57.6; the Llama and Qwen2 paths ran unchanged).
 

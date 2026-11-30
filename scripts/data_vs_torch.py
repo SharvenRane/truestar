@@ -4,7 +4,10 @@ Measures samples per second for a plain epoch (no per sample work) and an augmen
 random crop, random flip), and checks determinism: the sha256 of every batch of an epoch across
 worker counts and modes, and across two separate processes.
 
-    python scripts/data_vs_torch.py [--n 50000] [--out results/data_loader/data_vs_torch.json]
+Process workers are measured with shared memory batch transfer (the default) and with pickling
+through a pipe (``shared_memory=False``).
+
+    python scripts/data_vs_torch.py [--n 50000] [--workers 2,4,8] [--out results/data_loader/data_vs_torch.json]
 """
 
 from __future__ import annotations
@@ -74,21 +77,22 @@ def digest(batches):
     return h.hexdigest()
 
 
-def rate(loader, n, epochs=2):
-    """Samples per second of the last epoch (the first one starts the workers)."""
-    best = None
+def rate(loader, n, epochs=4):
+    """Samples per second: the median over epochs 2 to ``epochs`` (the first one starts the workers)."""
+    times = []
     for _ in range(epochs):
         t = time.perf_counter()
         for _b in loader:
             pass
-        best = time.perf_counter() - t
-    return n / best
+        times.append(time.perf_counter() - t)
+    return n / float(np.median(times[1:]))
 
 
 def ts_loader(x, y, aug, workers=0, mode="thread"):
     t = {False: None, True: RandomCropFlip(4), "per_sample": PerSample()}[aug]
-    return Loader(ArraySource(x, y), B, seed=0, transform=t,
-                  workers=workers, mode=mode)
+    shm = mode != "process-pickle"
+    return Loader(ArraySource(x, y), B, seed=0, transform=t, workers=workers,
+                  mode="process" if mode.startswith("process") else mode, shared_memory=shm)
 
 
 def torch_loader(x, y, aug, workers=0):
@@ -108,10 +112,12 @@ def main():
     ap.add_argument("--n", type=int, default=50000)
     ap.add_argument("--out", default=os.path.join("results", "data_loader", "data_vs_torch.json"))
     ap.add_argument("--digest-only", action="store_true")
+    ap.add_argument("--workers", default="2,4,8", help="process worker counts to measure (at most 8)")
     a = ap.parse_args()
     torch.set_num_threads(4)
     if a.digest_only:
         return digest_only(a.n)
+    ws = [int(w) for w in a.workers.split(",") if w]
     x, y = make(a.n)
     rows = []
 
@@ -124,22 +130,20 @@ def main():
             ld.close()
 
     for aug in (False, True, "per_sample"):
-        for w, mode in ((0, "-"), (4, "thread"), (4, "process")):
-            if not aug and w:
-                continue
+        cases = [(0, "-")] + ([(4, "thread")] if aug else []) + [(w, m) for w in ws for m in ("process", "process-pickle")]
+        for w, mode in cases:
             add("truestar", "ts", aug, w, mode, ts_loader(x, y, aug, w, "thread" if mode == "-" else mode))
         if aug == "per_sample":
             continue
-        for w in (0, 4):
-            if not aug and w:
-                continue
+        for w in [0] + ws:
             add("torch", "torch", aug, w, "process" if w else "-", torch_loader(x, y, aug, w))
 
     # determinism
     n_det = min(a.n, 8192)
     xd, yd = make(n_det)
     ts_dig = {}
-    for w, mode in ((0, "thread"), (1, "thread"), (2, "thread"), (4, "thread"), (2, "process"), (4, "process")):
+    for w, mode in ((0, "thread"), (1, "thread"), (2, "thread"), (4, "thread"), (2, "process"), (4, "process"),
+                    (8, "process"), (4, "process-pickle")):
         with ts_loader(xd, yd, True, w, mode) as ld:
             ts_dig[f"{mode}x{w}"] = digest(ld)
     other = subprocess.run([sys.executable, os.path.abspath(__file__), "--digest-only", "--n", str(n_det)],

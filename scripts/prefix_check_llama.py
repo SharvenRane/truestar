@@ -118,7 +118,7 @@ def run(length=160, splits=(1, 37, 64, 120), caches=("dense", "paged", "dense-de
 def attention_case(keys=2200, rows=100, dtype="float16", seed=0):
     """The fused attention kernel alone, deterministic: the last query row computed inside a prefill
     of ``rows`` rows (no split: a prefill has a program per query block) and as a one row decode over
-    the same keys (split KV in chunks of 256 from 2048 keys). Shows where a decode can differ from the
+    the same keys (split KV in chunks of decode_kv_chunk(keys) above 256 keys). Shows where a decode can differ from the
     prefill it continues, as the Llama steps above do not (their attention runs unfused)."""
     import torch
     from truestar import kernel as K

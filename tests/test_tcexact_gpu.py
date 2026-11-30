@@ -53,3 +53,37 @@ def test_plain_mode_unchanged():
     a = torch.randn(64, 128, device="cuda").half()
     b = torch.randn(128, 32, device="cuda").half()
     torch.testing.assert_close(_out(ck(a=a, b=b)).float(), (a.float() @ b.float()), rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("dtype,tf32", [("float16", False), ("float32", True)])
+def test_non_finite_inputs_equal_the_emulation_and_ieee(dtype, tf32):
+    """K-02: the device engines and the NumPy twin give the same IEEE values for inf and NaN
+    inputs (inf with finite partners is +-inf, not NaN), for every config the tuner may pick."""
+    rs = np.random.RandomState(5)
+    M, Kd, N = 40, 200, 24
+    a = rs.standard_normal((M, Kd)).astype(np.float32)
+    b = rs.standard_normal((Kd, N)).astype(np.float32)
+    a[0, 3], a[1, 70], a[2, 150] = np.inf, -np.inf, np.nan
+    b[70, 4] = 0.0
+    b[120, 9] = -np.inf
+    a[6, 120] = 0.0
+    a = torch.from_numpy(a).to(TD[dtype])
+    b = torch.from_numpy(b).to(TD[dtype])
+    want = X.emulate_matmul(a.float().numpy(), b.float().numpy(), X.PORTABLE_BK, tf32)
+    want = torch.from_numpy(want).to(TD[dtype]).float().numpy()
+    with np.errstate(invalid="ignore", over="ignore"):
+        a64, b64 = a.double().numpy(), b.double().numpy()
+        ieee = (a64[:, :, None] * b64[None, :, :]).sum(axis=1)
+    bad = ~np.isfinite(ieee)
+    assert np.isposinf(ieee[0]).any() and np.isneginf(ieee[0]).any() and np.isnan(ieee[6, 9])
+    assert np.array_equal(np.isnan(want[bad]), np.isnan(ieee[bad]))
+    assert np.array_equal(want[bad & ~np.isnan(ieee)], ieee[bad & ~np.isnan(ieee)].astype(np.float32))
+    kern = _mm(dtype)
+    ag, bg = a.cuda(), b.cuda()
+    for c in (None, (16, 32, 64, 4, 3), (64, 64, 64, 4, 2)):
+        kw = {} if c is None else {"_config": tb._cfg(*c)}
+        ck = K.compile(kern, "cuda", allow_tf32=tf32, portable_tensor_cores=True, **kw)
+        got = _out(ck(a=ag, b=bg)).float().cpu().numpy()
+        nan = np.isnan(want)
+        assert np.array_equal(np.isnan(got), nan), c
+        assert np.array_equal(got[~nan].view(np.int32), want[~nan].view(np.int32)), c

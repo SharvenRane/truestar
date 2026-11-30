@@ -85,19 +85,24 @@ def test_target_limits_override_and_restore():
 
 
 def test_defaults_follow_cu_count():
-    """The SM aware defaults read CUs on AMD: the small M strict float32 linear splits K to fill
-    304 CUs and to fill 12 (below FEW_SMS); deterministic mode splits only into its K chunks (fixed by K), the same on both."""
+    """The SM aware defaults read CUs on AMD. Since 2026-11-29 every contraction walks K by the frozen
+    rule (b7fed79e): the K block and the K chunks are fixed by K, the same on 304 CUs and on 12, and
+    the CU count still picks the tile and how many of the fixed chunks run apart. The measured class
+    config (heuristic_config, what the default mode launched before) still splits K on both."""
     p, env = _plan("linear_m16_k8192_float32")
-    pd, _ = _plan("linear_m16_k8192_float32", {"deterministic": True})
-    got = {}
+    got, heur = {}, {}
     for arch in ("gfx942", "gfx1103"):
         t = rocm.target(arch)
         with tb.target_limits(t.cus, t.lds, t.memory):
             got[arch] = tb.default_config(p, env)
-            assert pd.kchunk == tb.DET_K_CHUNK          # K 8192: chunks fixed by K, not by the CUs
-            assert all(c["SPLIT_K"] <= 8192 // pd.kchunk for c in [tb.default_config(pd, env)] + tb.candidates(pd, env))
-    assert got["gfx942"]["SPLIT_K"] > 1 and got["gfx1103"]["SPLIT_K"] > 1
-    assert got["gfx942"] != got["gfx1103"]
+            heur[arch] = tb.heuristic_config(p, env)
+            assert p.kchunk == tb.DET_K_CHUNK          # K 8192: chunks fixed by K, not by the CUs
+            assert all(c["SPLIT_K"] <= 8192 // p.kchunk for c in [got[arch]] + tb.candidates(p, env))
+    walk = lambda c: (c["BK"], c["KTAIL"])  # noqa: E731
+    assert walk(got["gfx942"]) == walk(got["gfx1103"])
+    assert got["gfx942"] != got["gfx1103"]                       # the tile and split follow the CUs
+    assert got["gfx1103"]["SPLIT_K"] > got["gfx942"]["SPLIT_K"]  # 12 CUs: more chunks run apart
+    assert heur["gfx942"]["SPLIT_K"] > 1 and heur["gfx1103"]["SPLIT_K"] > 1
 
 
 def test_lds_budget_trims_stages():
@@ -173,8 +178,9 @@ def test_rocm_refused_without_hip():
 
 
 @compile_only
-@pytest.mark.parametrize("arch", ["gfx942", "gfx1100", "gfx1103"])
-@pytest.mark.parametrize("name", list(CASES))
+@pytest.mark.parametrize("name,arch", [
+    pytest.param(n, a, marks=[pytest.mark.slow] if (n, a) == ("linear_1024_float32", "gfx1103") else [])
+    for a in ("gfx942", "gfx1100", "gfx1103") for n in CASES])   # one case is in the slow tier (.test_durations)
 def test_every_loop_shape_compiles_for_amd(name, arch):
     k, shapes, kw = CASES[name]
     b = rocm.build(k, arch, shapes, **kw)
@@ -188,10 +194,12 @@ def test_every_loop_shape_compiles_for_amd(name, arch):
         assert f.lds <= t.lds
         assert f.scratch == 0 and f.vgpr_spills == 0, (name, arch, b.config, f)
     assert b.notes[-1].startswith("[TS885]")
-    if kw.get("deterministic"):
-        assert len(b.functions) == (2 if b.config["SPLIT_K"] > 1 else 1)   # K chunks may split (fixed by K)
-    if name == "linear_m16_k8192_float32":
-        assert b.config["SPLIT_K"] > 1 and [f.name for f in b.functions] == ["kern", "kern_splitk"]
+    if b.plan_kind == "contraction":
+        # every contraction walks K by the frozen rule since 2026-11-29 (batch invariant rows, b7fed79e):
+        # a split is into K chunks fixed by K, so the combine pass exists exactly when the config splits
+        assert len(b.functions) == (2 if b.config["SPLIT_K"] > 1 else 1)
+        if b.config["SPLIT_K"] > 1:
+            assert [f.name for f in b.functions] == ["kern", "kern_splitk"]
     if kw.get("allow_tf32"):
         assert b.tf32 == t.xf32
         assert ('input_precision="tf32"' in b.source) == t.xf32
@@ -345,3 +353,44 @@ def test_relief_path_of_the_launcher_runs_and_verifies(monkeypatch):
     assert seen[1]["num_warps"] == 2 * tb.default_config(fn.art.plan, L.env)["num_warps"]
     ref = torch.relu(xs["x"].double() @ xs["w"].double().T + xs["b"].double())
     assert ((y.double() - ref).abs().max() / ref.abs().max()).item() < 2e-3
+
+
+# ----------------------------------------------------------------------------- C compiler on Windows
+
+
+def _fake_wheels(tmp_path, clang=True, tcc=True):
+    for on, parts in ((clang, ("_rocm_sdk_core", "lib", "llvm", "bin", "clang-cl.exe")),
+                      (tcc, ("triton", "runtime", "tcc", "tcc.exe"))):
+        if on:
+            f = tmp_path.joinpath(*parts)
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"")
+    return str(tmp_path)
+
+
+def test_windows_cc_is_tinycc_when_the_wheel_clang_has_no_msvc(tmp_path):
+    """Found on the Radeon 780M (2026-11-28): Triton picks the clang-cl of the ROCm wheel, which
+    cannot find stdlib.h without MSVC and the Windows SDK, so no kernel launched."""
+    lib = _fake_wheels(tmp_path)
+    tcc = str(tmp_path / "triton" / "runtime" / "tcc" / "tcc.exe")
+    assert rocm._windows_cc(lib, lambda: (None, [], [])) == tcc
+    assert rocm._windows_cc(lib, lambda: ("cl.exe", ["msvc"], [])) == tcc          # MSVC without an SDK lib dir
+    assert rocm._windows_cc(lib, lambda: ("cl.exe", ["inc"], ["lib"])) is None      # a full toolchain: clang-cl works
+
+    def broken():
+        raise OSError("vswhere failed")
+    assert rocm._windows_cc(lib, broken) == tcc
+
+
+def test_windows_cc_leaves_other_setups_alone(tmp_path):
+    none = lambda: (None, [], [])     # noqa: E731
+    assert rocm._windows_cc(_fake_wheels(tmp_path / "a", clang=False), none) is None   # no ROCm wheel: Triton's own order
+    assert rocm._windows_cc(_fake_wheels(tmp_path / "b", tcc=False), none) is None     # nothing better to offer
+
+
+def test_ensure_c_compiler_never_overrides_cc(monkeypatch):
+    monkeypatch.setattr(rocm, "_CC_NOTE", None)
+    monkeypatch.setenv("CC", "my-compiler")
+    assert rocm.ensure_c_compiler() is None
+    import os
+    assert os.environ["CC"] == "my-compiler"

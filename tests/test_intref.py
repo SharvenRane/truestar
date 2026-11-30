@@ -150,11 +150,29 @@ def test_indistinguishable_and_no_match_codes():
     assert match_op("requantize", case, p, dev).code == "TS541"
 
 
+def _x86_without_vnni():
+    """True on an x86 CPU without AVX512 VNNI (numpy's own CPU feature detection)."""
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__ as feats
+    except ImportError:   # numpy 1.x
+        from numpy.core._multiarray_umath import __cpu_features__ as feats
+    return not feats.get("AVX512VNNI", False)
+
+
 def test_onnxruntime_oracle():
     pytest.importorskip("onnxruntime")
     pytest.importorskip("onnx")
     o = onnxruntime_cases()
-    assert "onnx_qlinear" in o["QLinearConv"]["matched"]
+    if _x86_without_vnni():
+        # ONNX Runtime's QLinearConv takes another kernel on x86 CPUs without VNNI, and its result
+        # matches no modelled convention there (measured on GitHub's AMD EPYC 7763 runners, every
+        # ORT 1.23 to 1.32 and numpy tried): Truestar must report that, not hide it
+        assert o["QLinearConv"]["code"] == "TS541" and o["QLinearConv"]["matched"] == [], o["QLinearConv"]
+    else:
+        assert "onnx_qlinear" in o["QLinearConv"]["matched"], o["QLinearConv"]
     assert "tflite_ref" not in o["QLinearConv"]["matched"]
     assert o["QuantizeLinear"]["matched"] == ["onnx_qlinear"]
     assert o["QLinearAdd"]["code"] == "TS541"  # matches no modelled convention: reported, not hidden

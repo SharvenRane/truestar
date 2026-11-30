@@ -224,9 +224,9 @@ def test_verify_catches_a_corrupted_program():
 
 class _Unsupported(nn.Module):
     def forward(self, x):
-        # cumsum, then flip and sort were the examples until they became supported (2026-11-24)
+        # cumsum, then flip and sort, then logcumsumexp were the examples until they became supported
         y = x + torch.trace(x[:, :2].t() @ x[:, :2])
-        return torch.logcumsumexp(y, dim=1)
+        return torch.special.bessel_j0(y)
 
 
 def test_unsupported_ops_fail_loudly_with_all_names():
@@ -234,7 +234,7 @@ def test_unsupported_ops_fail_loudly_with_all_names():
     with pytest.raises(ir.UnsupportedOpError) as e:
         ir.import_exported(ep)
     msg = str(e.value)
-    assert "aten.trace.default" in msg and "aten.logcumsumexp.default" in msg
+    assert "aten.trace.default" in msg and "aten.special_bessel_j0.default" in msg
     assert "test_ir.py" in msg and "nothing was skipped" in msg
 
 
@@ -352,3 +352,131 @@ def test_reference_checks_its_own_output_types(monkeypatch):
     monkeypatch.setitem(reference.IMPLS, "adaptive_avg_pool2d", lambda a, args, s: args[0])
     with pytest.raises(ir.IRError, match="adaptive_avg_pool2d produced"):
         ir.run(prog, torch.randn(*shape))
+
+
+class _VmapMask(nn.Module):
+    """A causal mask built with torch.vmap inside forward, the way transformers 4.53 to 4.57 build
+    every mask (masking_utils._vmap_for_bhqkv); torch.export keeps the vmap as functorch calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(6, 6)
+
+    def forward(self, x):
+        t = torch.arange(x.shape[1])
+        mask = torch.vmap(lambda q: t <= q)(t)                      # [T, T], True on and below the diagonal
+        scores = self.proj(x) @ x.transpose(1, 2)
+        return torch.where(mask, scores, torch.zeros_like(scores))
+
+
+def _vmap_mode_assertion(x):
+    """Raise the assertion torch 2.8's export raises inside a vmap body (from inside a real vmap)."""
+    def body(q):
+        raise AssertionError("Current active mode <ProxyTorchDispatchMode object at 0x0> not registered")
+    return torch.vmap(body)(x)
+
+
+def test_vmap_export_failure_names_the_cause(monkeypatch):
+    """torch 2.8 cannot export transformers 4.53 to 4.57 causal masks (a vmap through a torch function
+    mode): import_module and export must say so, not pass on a bare mode stack AssertionError."""
+    from truestar.ir.importer import vmap_export_failure
+
+    try:
+        _vmap_mode_assertion(torch.arange(3))
+    except AssertionError as e:
+        why = vmap_export_failure(e)
+    assert why is not None and "cannot export a torch.vmap in forward" in why and "transformers 4.53" in why
+    assert vmap_export_failure(AssertionError("Current active mode x not registered")) is None  # no vmap frame
+    assert vmap_export_failure(RuntimeError("not registered")) is None
+
+    monkeypatch.setattr(torch.export, "export", lambda *a, **k: _vmap_mode_assertion(torch.arange(3)))
+    with pytest.raises(ir.UnsupportedOpError, match="cannot export a torch.vmap in forward"):
+        ir.import_module(nn.Linear(2, 2), (torch.randn(1, 2),))
+    from truestar import export
+    with pytest.raises(export.ExportError, match="cannot export a torch.vmap in forward"):
+        export.export(nn.Linear(2, 2), (torch.randn(2, 2),), output=None)
+
+
+def test_vmap_in_forward_is_applied_on_import():
+    torch.manual_seed(0)
+    model = _VmapMask().double().eval()
+    x = torch.randn(2, 5, 6, dtype=torch.float64)
+    try:
+        ep = torch.export.export(model, (x,), dynamic_shapes=({0: Dim("B", min=1, max=64)},))
+    except Exception as e:  # noqa: BLE001  torch 2.6 to 2.8 fail inside torch.export itself
+        pytest.skip(f"torch {torch.__version__} cannot export a vmap in forward: {type(e).__name__}")
+    if not any(getattr(n.target, "__name__", "") == "_add_batch_dim" for n in ep.graph.nodes):
+        pytest.skip(f"torch {torch.__version__} applies vmap during export already")
+    prog = ir.import_exported(ep, name="vmap_mask", dim_names={("x", 0): "B"})
+    for batch in (1, 4):
+        xb = torch.randn(batch, 5, 6, dtype=torch.float64, generator=torch.Generator().manual_seed(batch))
+        assert rel_err(ir.run(prog, xb)[0], model(xb)) < TOL
+
+
+def test_broadcast_masks_match_the_vmap_masks():
+    """truestar.ir.hf_masks builds transformers' attention masks by broadcasting the four index
+    vectors (torch 2.8 cannot export the vmap form); the values must equal the nested vmaps."""
+    from truestar.ir.hf_masks import _broadcast_for_bhqkv
+
+    pad = torch.tensor([[True, True, True, False, False], [False, True, True, True, True]])
+
+    def causal_and_padded(b, h, q, kv):
+        return (kv <= q) & pad[b, kv] & (q - kv < 3)          # causal, padding, sliding window 3
+
+    def vmapped(fn, bh):
+        dims = [(None, None, None, 0), (None, None, 0, None)]
+        if bh:
+            dims += [(None, 0, None, None), (0, None, None, None)]
+        nested = fn
+        for d in dims:
+            nested = torch.vmap(nested, in_dims=d, out_dims=0)
+
+        def run(b, h, q, kv):
+            # torch 2.8's eager vmap cannot index pad[b, kv] with batched indices (it calls .item()),
+            # so there the reference is the same function called once per index tuple
+            try:
+                return nested(b, h, q, kv)
+            except RuntimeError as e:
+                if ".item()" not in str(e):
+                    raise
+            if not bh:
+                return torch.stack([torch.stack([fn(None, None, qi, ki) for ki in kv]) for qi in q])
+            return torch.stack([torch.stack([torch.stack([torch.stack([fn(bi, hi, qi, ki) for ki in kv])
+                                                          for qi in q]) for hi in h]) for bi in b])
+        return run
+
+    b, h, q, kv = torch.arange(2), torch.arange(1), torch.arange(2, 5), torch.arange(5)
+    want = vmapped(causal_and_padded, True)(b, h, q, kv)
+    got = _broadcast_for_bhqkv(causal_and_padded)(b, h, q, kv)
+    assert got.shape == want.shape == (2, 1, 3, 5) and torch.equal(got, want)
+
+    def causal(b, h, q, kv):
+        return kv <= q
+    want = vmapped(causal, False)(None, None, q, kv)
+    got = _broadcast_for_bhqkv(causal, bh_indices=False)(None, None, q, kv)
+    assert got.shape == want.shape == (3, 5) and torch.equal(got, want)
+
+
+def test_export_is_retried_with_broadcast_masks_after_a_vmap_failure(monkeypatch):
+    """The first torch.export fails inside the mask vmap (torch 2.8); the retry runs with the
+    broadcast masks swapped in and its program is returned."""
+    import contextlib
+    from truestar.ir import hf_masks, importer
+
+    calls = []
+
+    def fake_export(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            _vmap_mode_assertion(torch.arange(3))
+        return "exported"
+
+    @contextlib.contextmanager
+    def swapped():
+        calls.append("swap")
+        yield True
+
+    monkeypatch.setattr(importer, "_export_tracking_constants_once", fake_export)
+    monkeypatch.setattr(hf_masks, "broadcast_masks", swapped)
+    assert importer._export_tracking_constants(nn.Linear(2, 2), (torch.randn(1, 2),), None) == "exported"
+    assert calls == [1, "swap", 1]

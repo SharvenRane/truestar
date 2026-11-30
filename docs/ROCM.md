@@ -5,10 +5,12 @@ Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/rocm.
 `scripts/rocm_compile_matrix.py`, `scripts/rocm_validate.py`; manual workflow
 `.github/workflows/rocm.yml`. Ledger row P43.
 
-**Status: compiles, never run.** No AMD GPU has run any of this yet. Every loop shape compiles to
-AMDGPU code objects for gfx942 (MI300X), gfx1100 (RX 7900 XTX) and gfx1103 (Radeon 780M) through
-Triton's AMD backend, on a machine without an AMD GPU. Whether the results are right, and how fast
-they are, is unknown until `scripts/rocm_validate.py` has run on the hardware (section 5).
+**Status: runs on one AMD GPU (2026-11-28).** A Radeon 780M (gfx1103, Windows 11) ran the case
+matrix, the hardware tests, `truestar check`, the compiled executor and the fingerprint; section 7
+has the numbers and what did not match. gfx942 (MI300X) and gfx1100 still only compile: every loop
+shape compiles to AMDGPU code objects for them through Triton's AMD backend on a machine without an
+AMD GPU, and nothing about their results or speed is known until `scripts/rocm_validate.py` has run
+on that hardware (section 5). No speed was measured on any AMD GPU.
 
 ## 1. Two ways in
 
@@ -163,7 +165,7 @@ DigitalOcean ROCm image docs, not yet followed by us):
 `.github/workflows/rocm.yml` runs the same script by hand (`workflow_dispatch`) on a self hosted
 runner labelled `self-hosted, linux, rocm`; no such runner exists yet.
 
-## 6. Untested until hardware
+## 6. Untested until hardware (MI300X, and speed everywhere)
 
 * Every result: values, the float64 checks on the GPU, determinism, speed. The hardware group of
   tests/test_rocm.py (every case against float64, batch independence of a deterministic linear,
@@ -177,3 +179,61 @@ runner labelled `self-hosted, linux, rocm`; no such runner exists yet.
   and `truestar profile` on ROCm.
 * Archs other than the three in the table (gfx90a, gfx950, gfx1101, gfx1102, gfx12): described from
   the device on hardware, never compiled here.
+
+## 7. First run on hardware: Radeon 780M (2026-11-28)
+
+Machine: Ryzen 9 270 laptop, Radeon 780M iGPU, Windows 11 build 26200, Radeon driver
+32.0.13062.3005 (June 2025; ROCm 10.2.0 lists Adrenalin 26.11.2, the older driver was enough here).
+Python 3.12 venv:
+
+```
+python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "torch[device-gfx1103]==2.15.0+rocm10.2.0" "torchvision[device-gfx1103]==0.29.2+rocm10.2.0"
+python -m pip install "triton-windows==3.7.1.post27" numpy pytest "numba>=0.60" sympy
+```
+
+torch 2.15.0+rocm10.2.0, HIP 7.17.26434, Triton 3.7.1 (the version Truestar is tested with; torch
+2.15 pairs with Triton 3.9, so `rocm+inductor` was not tried). What the device reports:
+`gcnArchName` gfx1103, wave 32, **6** CUs (`multi_processor_count`; the table above assumed 12),
+64 KiB LDS, 6.2 GiB, 2048 lanes per CU. float64 runs on the device, so the float64 reference of
+every first call ran on the GPU.
+
+Two things broke and are fixed:
+
+* **C compiler.** Triton builds a C launcher and prefers the clang-cl inside the ROCm wheel, which
+  needs MSVC and the Windows SDK (`'stdlib.h' file not found` without them): all 21 hardware tests
+  failed. `rocm.ensure_c_compiler()` (called by `current_target()`) now sets `CC` to Triton's
+  bundled TinyCC in exactly that case and never changes a `CC` that is set.
+* **Round once rsqrt.** Triton's HIP libdevice has no `sqrt_rn`, so round once kernels with rsqrt
+  did not compile. The helpers written for an AMD launch use `tl.sqrt` on the float64 value.
+
+With both: tests/test_rocm.py, tests/test_ordersum.py and tests/test_roundonce.py give 186 passed,
+15 skipped (Metal, the refusal for machines without ROCm, the NVIDIA emulation), none failed. That
+covers all 19 cases against float64 (default config and its wave32 spill relief), batch
+independence of a deterministic linear, the compiled executor on `"rocm"` and `current_target()`.
+`truestar check examples/check_model.py --backends cpu,rocm` blames the same module on both.
+
+Bits against an NVIDIA RTX 5070 Ti (torch 2.11.0+cu128, Triton 3.7.1, same commit, same seeded
+inputs; every row equal run to run on both):
+
+| what | equal across the two vendors |
+|---|---|
+| float32 linear 1024 x 1024 x 1024, deterministic | yes |
+| float32 linear M 16, K 8192, default (split K) and deterministic | yes |
+| float32 conv 3 x 3, max pool 3 x 3 | yes |
+| float16 pointwise `x * sigmoid(x)` | yes |
+| order free sums (`osum`, every launch config) | yes: equal to the CPU definition on both |
+| round once exp, log, tanh, sigmoid, erf, rsqrt, 16 bit exhaustive and 65536 float32 inputs | yes: equal to the CPU definition on both |
+| float32 pointwise `x * sigmoid(x)`, softmax, float32 attention | no (the vendor's exp; not round once here) |
+| float32 row sum of 16384 terms, plain reduction | no, cause not isolated |
+| float16 and bfloat16 linear, conv and attention | no by default (WMMA against NVIDIA tensor cores); yes in the cross vendor mode, docs/CROSS_VENDOR.md |
+| `truestar fingerprint` deterministic arm: mlp, transformer, llama_step in float32, float16, bfloat16 at batch 1, 7, 64, 256 | 3 of 36 rows (bfloat16 mlp at batch 1 and 7, bfloat16 llama_step at batch 1) |
+
+So the cross vendor claim that holds today is per kernel: strict float32 contractions and
+convolutions, order free sums and round once functions. Whole models do not match yet. The likely
+cause for float32 is the vendor's exp and tanh in their pointwise and softmax kernels (the kernel
+rows above point there); it was not isolated per model: the same MLP with ReLU only gave
+e7945e36 b4364111 5dd1f587 62228b1b on the 780M at batch 1, 7, 64, 256 and has no NVIDIA run yet. The claim in
+docs/CROSS_CHIP.md stays NVIDIA only.
+
+Not done on the 780M: any timing, the tuner, `scripts/rocm_validate.py` as a whole (its kernel test
+list is a superset of what ran), `rocm+inductor`, hipGraph capture, resnet18.

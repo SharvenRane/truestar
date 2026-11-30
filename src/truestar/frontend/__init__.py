@@ -3,7 +3,7 @@
 See docs/FRONTEND.md.
 """
 
-from . import ops
+from . import debug, ops
 from .errors import (FrontendError, FrontendNameError, FrontendShapeError, InputError, StaticValueError,
                      UnsupportedConstructError)
 from .function import (Compiled, Executor, GradFunction, NativeFunction, ReferenceExecutor, Signature,
@@ -13,7 +13,7 @@ from .types import Tensor, TensorSpec
 from .custom_grad import CustomGradientError, GradReport
 
 __all__ = [
-    "ops", "function", "native", "grad", "value_and_grad", "ValueAndGrad", "GradFunction", "Tensor", "TensorSpec", "NativeFunction", "Signature", "Compiled", "Executor",
+    "ops", "debug", "function", "native", "grad", "value_and_grad", "ValueAndGrad", "GradFunction", "Tensor", "TensorSpec", "NativeFunction", "Signature", "Compiled", "Executor",
     "ReferenceExecutor", "set_default_executor", "compile_count", "FrontendError", "FrontendShapeError",
     "UnsupportedConstructError", "FrontendNameError", "StaticValueError", "InputError", "CustomGradientError",
     "GradReport",

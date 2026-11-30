@@ -17,6 +17,13 @@ from ..ir.shapes import infer
 
 
 class Editor:
+    """Builder that extends an existing IR program: starts from its inputs, params, nodes and outputs, adds
+    inputs, constants and shape checked nodes under fresh names, and ``build`` verifies the result.
+
+    Args:
+        prog: the Program to extend.
+        name: name of the result, default the name of prog.
+    """
     def __init__(self, prog: Program, name: Optional[str] = None):
         self.name = name or prog.name
         self.inputs: List[Value] = list(prog.inputs)
@@ -33,6 +40,13 @@ class Editor:
         self.source = "truestar.train"
 
     def fresh(self, base: str) -> str:
+        """An unused value name.
+
+        Args:
+            base: the wanted name.
+        Returns:
+            str: ``base`` when free, else ``base_1``, ``base_2`` and so on; the name is reserved.
+        """
         name = base
         while name in self.names:
             self._counters[base] = self._counters.get(base, 0) + 1
@@ -42,7 +56,17 @@ class Editor:
 
     def input(self, name: str, dtype: torch.dtype, shape: Sequence[Any]) -> Value:
         """A new program input. The name is used as given; a clash is an error, not a rename,
-        because callers address training step inputs by name."""
+        because callers address training step inputs by name.
+
+        Args:
+            name: the input name, used as given, a str.
+            dtype: a torch dtype.
+            shape: the dims; an int is a fixed dim and a str names a symbolic dim.
+        Returns:
+            the new input Value.
+        Raises:
+            IRError: the program already defines a value called name.
+        """
         if name in self.names:
             raise IRError(f"cannot add input %{name}: the program already defines a value of that name")
         dims = []
@@ -58,7 +82,14 @@ class Editor:
 
     def const(self, value: float, dtype: torch.dtype) -> Value:
         """A 0 dim constant. The stored data is the exact Python number in float64 (as the importer
-        stores scalar constants); a 0 dim operand never widens the dtype of the other operand."""
+        stores scalar constants); a 0 dim operand never widens the dtype of the other operand.
+
+        Args:
+            value: the number, a float.
+            dtype: a torch dtype of the constant.
+        Returns:
+            a 0 dim Value; the same (value, dtype) gives the same Value again.
+        """
         key = (float(value), dtype)
         if key not in self._consts:
             v = Value(self.fresh("t_const"), TensorType(dtype, ()), "param")
@@ -70,6 +101,19 @@ class Editor:
 
     def op(self, op: str, *inputs: Optional[Value], name: Optional[str] = None, source: str = "",
            **attrs: Any) -> Value:
+        """Add a node, checked by the IR's shape rules.
+
+        Args:
+            op: the IR op name.
+            inputs: the input values (None for an absent optional input).
+            name: wanted name of the result (default the op name; a clash gets a suffix).
+            source: source text for error messages (default the Editor's ``source``).
+            attrs: the op's attributes.
+        Returns:
+            the result Value.
+        Raises:
+            ShapeError: when the op rejects the input types; it carries the source.
+        """
         src = source or self.source
         try:
             t = infer(op, [None if x is None else x.type for x in inputs], attrs)
@@ -80,6 +124,16 @@ class Editor:
         return out
 
     def build(self, outputs: Optional[Sequence[Value]] = None, name: Optional[str] = None) -> Program:
+        """The extended program, verified.
+
+        Args:
+            outputs: values to output (default the outputs the Editor started with).
+            name: program name (default the Editor's).
+        Returns:
+            Program.
+        Raises:
+            IRError: when verification fails.
+        """
         prog = Program(name or self.name, list(self.inputs), list(self.params), dict(self.param_data),
                        list(self.nodes), list(self.outputs if outputs is None else outputs), dict(self.symbols))
         prog.verify()
@@ -89,7 +143,16 @@ class Editor:
 def params_to_inputs(prog: Program, names: Sequence[str]) -> Program:
     """A copy of ``prog`` where the params ``names`` are program inputs instead (appended after the
     existing inputs, in the given order). Training feeds weights in and gets new weights out, so the
-    weights cannot be constants baked into the program."""
+    weights cannot be constants baked into the program.
+
+    Args:
+        prog: the Program whose params become inputs.
+        names: the param names to move, a sequence of str, each floating point and listed once.
+    Returns:
+        a new Program with those params as inputs after the existing inputs, in the order of names.
+    Raises:
+        IRError: a name is not a param of prog, is listed twice, or is not floating point.
+    """
     by_name = {p.name: p for p in prog.params}
     missing = [n for n in names if n not in by_name]
     if missing:

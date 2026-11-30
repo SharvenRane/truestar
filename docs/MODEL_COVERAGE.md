@@ -82,24 +82,15 @@ The CPU rows above use the same kernel IR and verification as the CUDA backend.
 transformers 5.24 all five import, match PyTorch float64 within 6.1e-16 and train one step equal to
 torch.autograd; on 4.48 (no module function to lower) they stay refused with the reason.
 
-**Refused, planned** (`truestar.ir.refusals`, before any op is imported, on `import_module` and on
-`import_exported`; the message names the layer class and its module path):
-
-| Family | Code | Layer named in the refusal |
-|---|---|---|
-| gpt-oss | TS940 MoE routing | `GptOssTopKRouter` (also has attention sinks and 128 token windows, which import) |
-| Qwen3 MoE | TS940 | `Qwen3MoeSparseMoeBlock` |
-| Qwen3 Next | TS940 (also TS941) | `Qwen3NextSparseMoeBlock`, `Qwen3NextGatedDeltaNet` |
-| Llama 4 | TS940 | `Llama4TextExperts` |
-| DeepSeek V3 | TS940 | `DeepseekV3MoE` (MLA itself is not refused separately) |
-| Kimi Linear | TS940 (also TS941) | `KimiLinearExperts`, `KimiDeltaAttention` |
-| OLMoE | TS940 | `OlmoeSparseMoeBlock` |
-| Nemotron H | TS940 (also TS942) | `NemotronHMoE` |
+**Refused by name** (`truestar.ir.refusals`, before any op is imported, on `import_module` and on
+`import_exported`; the message names the layer class and its module path). The eight families of
+the first table here import now: Qwen3 MoE, DeepSeek V3 and OLMoE since `truestar.moe`, and gpt-oss,
+Qwen3 Next, Llama 4, Kimi Linear and Nemotron H since 2026-11-28 ("Coverage 3" below).
 
 The rule matches exact class names first and then name parts (`SparseMoe`, `Experts`, `TopKRouter`,
 `GatedDeltaNet`, `DeltaAttention`, `LightningAttention`, `Mamba2`), so a new family built from the
 same layers is refused too; the Mamba 1 sequential scan (`MambaMixer`) and look alike names are
-not. Planned: MoE with the near tie routing report (<research>/LIVE_RESEARCH_2026_11.md
+not. Planned: MoE with the near tie routing report (`<research>/LIVE_RESEARCH_2026_11.md`
 4.3), chunked linear attention and SSD with chunk size invariance (5.2).
 
 **Former gaps, closed 2026-11-25** (`ir/importer_vision.py`): SigLIP2 vision and Pixtral vision
@@ -153,6 +144,312 @@ Found on the torch side: Gemma 3n's float64 gradient from torch.autograd has NaN
 test inputs (seed 3, batch 2: up to 1024 entries per weight, in the last layer's AltUp and Laurel
 weights and the per layer inputs). Truestar's gradient has NaN at exactly the same entries and
 agrees elsewhere; the cause was not traced.
+
+## Core ATen ops and real checkpoints (coverage 2, 2026-11-28)
+
+The sweeps above measure the ops that the listed models produce. Two things they did not measure:
+the torch functions a user's own module calls, and published weights at a sequence length that is
+not fixed. Both were measured here on torch 2.11.0 CPU, Windows, Python 3.12, transformers 4.48
+(the `ts` env), before at 8e1214f and after on this branch. Code: `ir/importer.py`
+(`_decompose_unknown`), `ir/importer_current.py` (section "core ATen ops"),
+`truestar.testing_ops.core_ops`, `truestar.testing_real`; tests `tests/test_core_ops.py`,
+`tests/test_op_coverage.py`, `tests/test_real_checkpoints.py`.
+
+**What was already there (checked first, nothing redone).** The 7 of 197 ATen ops that did not
+import all came from SigLIP2 vision, which imports since 2026-11-25. Mixtral, Qwen3 MoE, OLMoE and
+DeepSeek V3 (MoE and MLA) import through `truestar.moe` and load natively through
+`truestar.models`. A probe of every transformers 5.24 model type with a generically shrunk config
+(269 finished before the machine ran out of memory, so this is a partial count) built 153 models
+(causal LM and base classes counted apart): 141 import and match PyTorch in float64, 12 are refused
+(6 by name with TS940 or TS941, 2 at torch.export on a data dependent value, 4 on an op or a setting), and the only ATen op without a
+handler in all of them was `logsumexp` (Granite SWA). MPNet, NomicBert and the Florence-2 base
+model were among the 141. So the model sweeps were not missing ops; the gaps were elsewhere.
+
+**Gap 1: functions outside the model sweeps.** 217 common torch functions (elementary math,
+reductions, indexing and scatter, linear algebra, creation, `torch.nn.functional`), each exported
+alone and compared with PyTorch in float64 (bar 1e-10):
+
+| | before (8e1214f) | after |
+|---|---|---|
+| functions that import and match PyTorch float64 | 79 of 217 | 183 of 217 |
+| ATen overloads with a handler (`supported_aten_ops()`) | 393 | 484 |
+| core ATen opset (torch's `core` tag, 189 overloads) with a handler | 142 | 168 |
+| `tests/test_op_coverage.py` and `tests/test_core_ops.py` (the first 847 tests on the old importer; 884 now, Linux server, CPU) | 371 failed, 476 passed | 884 passed |
+
+Two changes closed it:
+
+* **torch's own decompositions, for ops without a handler only.** `import_exported` gives
+  `run_decompositions` a table holding just the unknown overloads, so every op the importer takes
+  directly (layer norm, attention, convolutions, in place forms) stays as exported, and repeats
+  while the result holds further unknown ops. The rewritten program is used only when every op of
+  it imports; otherwise the refusal names the op the user wrote and then the reason its
+  decomposition was refused. A program with no unknown op is not touched (a test spies on
+  `run_decompositions`). This alone took the scan from 79 to 132: `hstack`, `cross`, `logsumexp`,
+  `logaddexp`, `addcmul`, `lerp`, `sinc`, `logit`, `kron`, `tensordot`, `rot90`, `take_along_dim`,
+  `linalg.norm`, `block_diag`, bilinear and bicubic `grid_sample`, nearest exact interpolation,
+  the margin and embedding losses, and others.
+* **Lowerings onto existing IR ops** (no new IR op, so the float64 reference, the reverse, forward
+  and batching rules and the kernels are the existing ones):
+
+| ATen op | Lowering |
+|---|---|
+| `atan` | above 1: pi/2 - atan(1/x); one half angle step to below tan(pi/8); 22 terms of the odd series |
+| `asin`, `acos`, `atan2` | atan(x / sqrt((1 - x)(1 + x))); 2 atan(sqrt((1 - x) / (1 + x))); atan(abs(y) / abs(x)) placed by the signs, signed zeros and infinite corners included |
+| `sinh`, `cosh`, `tan` | (expm1(x) - expm1(-x)) / 2; (exp(x) + exp(-x)) / 2; above 700 (e^(x/2) / 2) e^(x/2), which overflows where the function does; sin / cos |
+| `asinh`, `acosh`, `atanh` | through the accurate `log1p` composite; log(2x) above 1e8 |
+| `log2`, `log10`, `exp2` | log(x) / ln(base); `pow` of base 2 |
+| `round`, `trunc` | from `floor`: half to even, exact, signed zeros kept, gradient 0; `round` to decimals refused (TS860) |
+| `isnan`, `isinf`, `isposinf`, `isneginf`, `isfinite`, `logical_xor`, `bitwise_xor` of masks | comparisons |
+| `clamp` with tensor bounds, `hypot`, `copysign`, `fmax`, `fmin`, `xlogy`, `nanmean` | maximum and minimum; scaled square root; sign of the second operand including -0.0; NaN skipping |
+| `prod` over all, `cumprod` | sequential products along a fixed size |
+| `diagonal` | the two dims flattened, a strided slice |
+| `scatter` with a source | the last write along the dim wins (torch's CPU order, one of the results torch allows for repeated indices); the gradient is the derivative of that |
+| `scatter_add`, `scatter_reduce` (sum, mean, amax, amin) | `scatter_add`; extremes over a one hot of the writes; `prod` refused |
+| `argsort`, `msort`, `kthvalue`, `median`, `searchsorted` | the stable `sort`; counts of sequence elements below each value |
+| `mT`, `mH`, `adjoint`, `narrow`, `ravel`, `unfold`, `tensor_split`, `atleast_1d/2d/3d` | layout |
+| `eye`, `linspace`, `logspace`, `tril_indices`, `triu_indices`, window functions | fixed arguments: computed once by torch at import, stored in torch's dtype (the same bits) |
+| `cdist`, `pdist` (p of 1, 2, inf) | the norm of every difference, pair by pair |
+
+Accuracy against torch in float64 over the whole range (zeros of both signs, subnormals, the
+branch points, 1e300, infinities, NaN): at most 3 units in the last place for the elementary
+functions, bit for bit for `round`, `trunc`, `copysign`, `fmax`, `fmin` and the layout ops.
+Between 709.78 and 710.4758 `sinh` and `cosh` are finite; the Windows libm behind torch returns
+inf there, so that window is tested against 40 digit decimal arithmetic (below 1e-15 relative).
+
+**Found and fixed on the way.** The float64 reference of `abs` returned -0.0 for -0.0 (`-x`
+below zero, else `x`); `atan2` and `copysign` read that sign. It is now +0.0, as torch and the
+kernels. The kernel backends inline an elementwise value into every reader, so the series of `atan`,
+which reads its argument once per term, generated a kernel of 27 to 120 thousand characters that
+numba could not compile (the worker ran out of memory). The half angle value is now a sum over a
+new axis of size 1 (one term, exact), which the compiler computes once and stores. 36 of the new
+lowerings are compiled on the CPU in float32 in `tests/test_core_ops.py`, none with a float64
+fallback; the rest were not compiled.
+
+**Still refused by name, with the reason** (34 of the 217; `tests/test_core_ops.py` keeps four of
+them failing as documented): random draws inside the forward (`rand`, `randn_like`, `randperm`,
+`bernoulli`); data dependent shapes (`nonzero`, `masked_select`, and `one_hot` and
+`gaussian_nll_loss`, which torch.export itself cannot trace); factorizations (`linalg.inv`, `det`,
+`cholesky`, `solve`, `qr`, `svdvals`, `eigh`, `matrix_exp`); complex numbers (`fft`, `stft`,
+`view_as_real`); special functions whose composite would lose the tails (`erfc`, `lgamma`,
+`digamma`); integer bit operations (`&`, `|`, `<<` of integer tensors; reflection padding of
+`grid_sample` needs them); `cummax`, `logcumsumexp`, `index_put` with accumulate, `max_unpool2d`,
+`rrelu`, `ctc_loss`, `histc`.
+
+**Gap 2: a symbolic sequence length.** Every config built sweep keeps the token count fixed.
+With the length symbolic, no BERT style encoder imported: `position_ids[:, :T]` and the token
+type buffer were refused ("slice with symbolic bounds"). A slice of a fixed size dim to a
+symbolic end is now `arange(T)` read with `index_select`; the length is the one torch.export
+recorded, so an end it could not prove to be inside the table is refused, not clamped.
+
+**Real checkpoints** (`truestar.testing_real`; published weights, their own tokenizer, real
+sentences, padded batches with the attention mask; one imported program with symbolic batch and
+length, run at batches 1, 2, 3 and 5 and two lengths):
+
+| Checkpoint (license) | What runs | import, worst against PyTorch float64 | compiled CPU float32, against the float64 model | PyTorch float32 against it |
+|---|---|---|---|---|
+| sentence-transformers/all-MiniLM-L6-v2 (Apache 2.0) | encoder, masked mean pooling, L2 norm | 1.5e-15 | 2.5e-8, 76 kernels, no fallback | 9.6e-8 |
+| BAAI/bge-small-en-v1.5 (MIT) | encoder, first token, L2 norm | 1.1e-15 | 3.1e-8, 138 kernels, no fallback | 1.0e-7 |
+| cross-encoder/ms-marco-MiniLM-L6-v2 (Apache 2.0) | pair encoder and its classification head, logits | 3.1e-16 | 4.9e-7, 72 kernels, no fallback | 3.3e-6 |
+| sentence-transformers/all-mpnet-base-v2 (Apache 2.0) | MPNet encoder (relative position buckets), mean pooling | 2.4e-15 | not run | |
+
+Before this branch none of the four imported with a symbolic length. The cross encoder ranks the
+passage that answers each query above an unrelated one by more than 5 logits, and the MiniLM
+embedding of "How many people live in Berlin?" is nearest to the sentence about Berlin's
+population. The tests read the local Hugging Face cache only and skip when a checkpoint is not
+there (`testing_real.fetch` downloads one; no test calls it). The numbers in the table were
+measured with a script on the Windows PC (torch 2.11 CPU, transformers 4.48); the pytest file ran
+there on 2026-11-28: 9 passed, none skipped.
+
+**Not done, measured state.** NomicBert and the Florence-2 base model import from configs
+(random weights, transformers 5.24, fixed shapes) but were not run with published weights.
+Chronos-2 and Kokoro are not transformers model types (they need the `chronos-forecasting` and
+`kokoro` packages, and Kokoro's vocoder ends in an inverse STFT, which is complex arithmetic the
+IR does not have); neither was run. The detectors' eval forward stays refused by name as above (gpt-oss, Llama 4, Qwen3
+Next, Kimi Linear, Nemotron H and the Qwen and Idefics vision language models import since
+Coverage 3, below). CUDA was not run for anything in this section (the PC GPU was busy); the CPU compile tests
+use the same kernel IR and verification.
+
+## Coverage 3: routed families, special functions, integer bits, vision language models (2026-11-28)
+
+Measured on the Windows PC, CPU, torch 2.11.0, transformers 5.24.0, random weights from small
+configs, before at a86feed. CUDA was not run for anything in this section.
+
+**Decoder families** (`testing_hf.IMPORTED_2026`; every layer kind of the family is built and every
+window, chunk and group is smaller than the 6 token input). All were refused by name before. Each
+imports with a symbolic batch and equals PyTorch float64, exports a verified artifact, compiles on
+the CPU in float32 with no fallback and trains one step equal to torch.autograd (bar 1e-10).
+
+| Config | What it has | import, worst against PyTorch float64 | How |
+|---|---|---|---|
+| gpt-oss | transposed experts with biases, interleaved clamped SwiGLU, attention sinks | 4.5e-16 | `moe.coverage.layout` |
+| Qwen3 Next | Gated DeltaNet, full attention, routed and shared experts | 4.2e-16 | `hf_linattn` |
+| Llama 4 text, top 1 | chunked RoPE layer, NoPE layer with the temperature, dense and MoE layers | 4.7e-16 | dense block, complex import |
+| Llama 4 text, top 2 | no QK norm | 4.0e-16 | the same |
+| Kimi Linear | Kimi Delta Attention around an MLA layer | 4.6e-16 | `hf_linattn.kda_chunk` |
+| Kimi Linear, groups | 8 experts in 4 groups | 3.9e-16 | the same |
+| Nemotron H | Mamba 2 SSD, ungated experts, attention, MLP | 3.1e-16 | `hf_linattn`, `layout` |
+| Nemotron H, latent | experts in a latent space, 8 experts in 4 groups | 4.2e-16 | the same |
+
+* Experts: the static form runs the layout the instance declares (transposed weights, biases, its
+  own `_apply_gate`, no gate). `use_grouped` still covers the plain layout only. A norm after each
+  expert, per expert modules and capacity dropping stay refused with the reason.
+* Llama 4's block already runs every expert on every token. Its own reshapes leave torch.export a
+  guard it cannot prove for a symbolic batch; the lowered block is bit for bit equal in float64.
+  Its RoPE is complex and goes through the importer's complex values (`ir/importer_complex.py`).
+* Kimi Linear's MLA class, `KimiLinearAttention`, matched the name part `LinearAttention` and was
+  refused as a linear attention; it is exempt by its full module name.
+* The running sum over experts became one kernel expression as deep as the expert count: 256
+  experts did not compile on the CPU ("too many nested parentheses"). The partial sum is stored
+  every 32 experts, with the same bits. The static form still costs E / k times the expert work.
+
+**Functions and ops.**
+
+| | before (a86feed) | after |
+|---|---|---|
+| functions of the 217 that import and match PyTorch float64 | 183 | 190 |
+| ATen overloads with a handler | 484 | 499 |
+| core ATen opset (189 overloads) with a handler | 168 | 168 |
+
+On the integration branch with the complex, FFT and indexing work merged: 195 of 217, 510, 170.
+
+New: `erfc`, `lgamma`, `digamma` (`ir/importer_special.py`, composites of existing IR ops, our own
+coefficients from `scripts/fit_special_functions.py`), integer `&`, `|`, `^`, `<<`, `>>`, and
+`grid_sample` with reflection padding through them. Against 60 digit values in float64:
+
+| | worst, units in the last place | torch on the same points |
+|---|---|---|
+| `erfc`, up to the underflow at 26.5 | 4.5 | 0.7 |
+| `lgamma`, positive axis, next to its zeros too | 2.1 | 0.6 |
+| `digamma`, positive axis | 2.0 | 2.5e8 next to its root, 14 elsewhere |
+| `lgamma`, `digamma` from -30 to -1 | 32 and 63 (absolute 2e-14 and 5e-13) | 0.6 and 290 |
+
+On the negative axis the two terms of the reflection cancel next to the zeros, so the error is
+absolute there. The derivative is infinite at 0 and NaN at the poles and at NaN. torch's own
+trigamma is 4e-10 off at 1, so the gradient of `digamma` is tested against exact values. The
+integer ops are IR ops (`bitwise_and`, `bitwise_or`, `bitwise_xor`, `shift_left`, `shift_right`)
+whose reference is the exact integer result; a compiled program runs them as the other integer
+tensor steps. A shift count below 0 or of the width and above shifts every bit out.
+
+**Vision language models** (`testing_hf_text`, image tokens merged, prefill and one decode step, a
+fixed image size, prompt layout and batch). Refused before; each imports, compiles on the CPU in
+float32 with no fallback and trains one step equal to torch.autograd.
+
+| Model | import, worst against PyTorch float64 |
+|---|---|
+| Qwen2-VL | 8.3e-16 |
+| Qwen2.5-VL | 8.7e-16 |
+| Qwen3-VL | 9.2e-16 |
+| Idefics2 | 4.8e-16 |
+| Idefics3, SmolVLM | 7.5e-16 |
+
+`ir/hf_vision.py`: Qwen's patch positions, window order, attention segments and 3D rope index
+depend on the image grid and the token types only; when those are constants, transformers' own
+function is run once on the real values during the export and its result is a constant. A grid that
+is an input stays refused at the model line. Idefics drops images whose pixels are all 0.0, so the
+image count depends on the values: the program keeps every image and raises
+`RuntimeRequirementError` naming an image that is all 0.0 (the IR op `require`), where the model
+itself raises. Not done: the first Idefics (gated cross
+attention), video inputs, several images of different sizes per program.
+
+**Found on the way.** A strided slice write of one entry (`x[..., 1:3:3] = y`) was never written
+by the compiled kernel: the rule compared the index with Python's `==`. The first call check
+refused every such program, so no wrong value was returned (`tests/test_compiler_coverage.py`).
+
+## Coverage 4: the last of the 217 functions, linear algebra, export twins (2026-11-28)
+
+The 217 functions are now a module (`truestar.testing_functions`), a script and a test, so the
+count is reproducible: `PYTHONPATH=src python scripts/function_coverage.py` and
+`pytest tests/test_function_coverage.py` (Linux server, CPU, torch 2.11). A function that draws
+random numbers is compared with PyTorch running on the same keyed draws
+(`importer_random.keyed_torch_random`); before, `rand` and `randn_like` counted as failures only
+because the scan passed no key.
+
+| | before (b0f3017, wt/integ-next) | after |
+|---|---|---|
+| functions of the 217 that import and match PyTorch float64 | 197 | 215 |
+| refused on purpose, with the reason | 0 | 2 (`nonzero`, `masked_select`) |
+
+New, all onto existing IR ops (float64 reference, reverse, forward and batching rules and kernels
+of those ops; `ir/importer_scans.py`, `ir/importer_linalg.py`, `ir/export_twins.py`):
+
+| Function | How |
+|---|---|
+| `cummax`, `cummin` | a scan in log2(n) steps; the later element wins when it is NaN or at least (at most) the earlier, which is torch's rule on ties, signed zeros and NaN |
+| `logcumsumexp` | the same scan of `hi + log1p(exp(lo - hi))`; a tie gives each side half the gradient |
+| `histc` | bin `floor((x - min) * bins / (max - min))` in the input dtype (the bin torch gives on both sides of every edge, float32 and float64; dividing first does not); the data range when min equals max; a range that is not finite stops the program (TS505) |
+| `max_pool2d` indices, `max_unpool2d` | first largest of each window, last NaN, never padding (measured); unpooling writes to the checked flat indices |
+| `rrelu` (eval) | `leaky_relu` with slope (lower + upper) / 2; training mode refused |
+| `bernoulli`, `randperm` | keyed draws: a uniform below the probability; the stable order of n uniforms |
+| `one_hot`, `gaussian_nll_loss`, `ctc_loss` | torch.export cannot trace them (a Python `if` on a value, a data dependent output size). While `import_module` exports, a TorchFunctionMode runs a traceable twin: `one_hot` as a comparison with `arange`, `gaussian_nll_loss` with its clamp passing the gradient as torch's in place clamp does, `ctc_loss` as the forward recursion over the time steps (padded and concatenated targets, every reduction, `zero_infinity`). The input checks of the functions become `require` (TS505) |
+| `linalg.inv`, `solve`, `det` | Gauss Jordan elimination with partial pivoting (first largest pivot); a zero pivot stops inv and solve, det is 0 there |
+| `linalg.cholesky` | column by column; a pivot that is not positive stops the program |
+| `linalg.qr` | Householder with LAPACK's sign rule, so Q and R have torch's signs (reduced, complete, r) |
+| `linalg.eigvalsh` (`eigh` eigenvalues) | cyclic Jacobi, round robin order, 12 sweeps; the eigenvectors are refused (their signs are the LAPACK routine's choice) |
+| `linalg.svdvals` | the eigenvalues of `[[0, A], [A^T, 0]]` (no squared condition number) |
+| `linalg.matrix_exp` | scaling and squaring, Taylor degree 18, the squaring count from the 1 norm |
+
+The linear algebra is unrolled over the matrix size, so the size must be fixed and is capped at 64
+rows (TS861 above). Against torch float64: inv, det, solve, cholesky and qr within 4e-16 to 7e-15
+relative, eigvalsh of 32 by 32 within 6e-15, svdvals within 2e-15, matrix_exp within 3e-15.
+Every new function is in `testing_ops.core_ops`, so `tests/test_op_coverage.py` checks its value,
+gradient, vmap and forward mode; `tests/test_cover4_ops.py` has the edge values.
+
+**Refused on purpose.** `nonzero` and `masked_select` (and `argwhere`) return as many elements as
+pass a test: a data dependent shape the IR does not have. The refusal now says so and names
+`torch.where(mask, x, fill)` instead.
+
+**Found and fixed: `detach` carried a gradient.** The importer read `aten.detach` as the identity,
+so a straight through estimator `x + (q(x) - x).detach()` got the gradient of q instead of 1. It is
+now `frozen` (values unchanged, no gradient); `tests/test_cover4_ops.py` fails on the old importer.
+
+**The torch.nn to native function bridge (TS680).** `interop.TorchModule(module)` makes a torch
+module callable inside a native function as `module(p, *tensors)`: it is imported to IR at the call
+site for the caller's argument types (a symbolic dim keeps its name) and inlined, its parameters
+being the structured argument `p`. `parallel.nn_pipeline.sequential_stages(model, pp, inputs,
+targets, loss)` turns an `nn.Sequential` into the stage functions and the single device loss of
+`truestar.pipeline_step`, so a torch model runs on the native pipeline step (thread, gloo or device
+ranks) instead of a second torch autograd stage loop. Tests: the bridged loss equals the torch
+module in value and gradient, its train step is PyTorch's float64 SGD step, and on 2 and 3 gloo
+ranks the pipeline is bitwise `train_step(whole, accumulate=k)` (`tests/test_nn_pipeline.py`). With
+`--ranks devices --device cpu` the layout check's `pp` path now runs this way (cover4b,
+docs/history/PARALLEL_LOG.md); on thread and gloo ranks it keeps its own stage loop, which records every module
+for the diagnosis and takes the injected faults.
+
+## Coverage 5: the most downloaded architectures (2026-11-29)
+
+`scripts/hf_top_coverage.py` ranks model types by the summed 30 day downloads of the 1000 most
+downloaded transformers models on the Hub (`scripts/data/hf_top_types_2026-11-29.json`), builds
+each of the top 80 from a small generic config (random weights, sub configs shrunk too), imports it
+in float64 and compares with PyTorch (bar 1e-10). One architecture per process, run on the Linux
+box only: `bash tools/ovh_script.sh <ref> scripts/hf_top_coverage.py --top 80 --tf 5.24.0`.
+
+| top 80 types, transformers 5.24 | before (a78e6d46) | after |
+|---|---|---|
+| import and match PyTorch float64 | 41 | 42 |
+| share of the top 80 downloads | 79.6% | 80.0% |
+| refused by the importer or torch.export | 3 | 2 |
+| the generic small config does not build (probe limit) | 29 | 29 |
+
+The probe then kept a backbone's stage count when a detector reads it by stage, shrank detector
+queries and projection sizes, and gave AST its spectrogram input: 45 of the top 80 import and match
+(80.9% of the downloads), 26 still do not build. The new passes were measurement limits, not importer
+changes. With per layer configs kept and the vision language models with gridded images (Qwen, GLM
+OCR) built on their text path, 53 import and match (91.3% of the downloads): Qwen 3.5, Gemma 4, Qwen 3
+VL and the Qwen 3.5 MoE (its Gated DeltaNet is Qwen 3.5's layer, now lowered the same way; refused
+TS941 before, a config in `testing_hf.LOWERED_2026`). A `torch._check` of an `.item()` (transformers'
+image placeholder count check, in about 380 modeling files) now imports as IR ops on the count and a
+`require` every output reads, where it was refused: with it, the MLA sizes and the multimodal rotary
+split, 58 import and match (93.1% of the downloads), Qwen 2 and 2.5 VL, DeepSeek V3, GLM OCR and the
+Gemma 3 composite among the new ones. DeepSeek V3.2 and GLM 5.2 stay refused by design (TS1202: the
+indexer's top k decides which keys a query reads). Longformer stays refused: torch.export cannot trace its Python branch on the global
+attention mask (`if is_global_attn:` in the model's own code), so there is no graph to import.
+
+New: `aten.broadcast_to` (WavLM). Still failing at import: Longformer (torch.export stops at a
+branch on the global attention mask, a value) and GLM 4 MoE Lite (torch.export fails inside its
+SDPA call). Of the 29 that the generic config cannot build, the text towers and the vision language
+layouts of Qwen 2 to 3.5, Gemma 3 and 4, SigLIP, Idefics 3 and SmolVLM have their own configs in
+`truestar.testing_hf` and pass in tests/test_hf_models.py and tests/test_hf_text.py; the detectors
+(RT-DETR, Grounding DINO), CLAP, AST, MusicGen, SAM 3 video and Florence 2 were not measured.
 
 ## Image generation, detection and segmentation (2026-11-24)
 
@@ -1037,10 +1334,10 @@ What each wrapper runs (sizes: vocab 96, width 32, 2 layers, 4 heads of 8, MLP 6
 | LLaVA (`llava`) | CLIP vision tower, projector, 16 image tokens merged (`masked_scatter`), Llama prefill and decode step | PASS 7.9e-16 | PASS | PASS | fixed |
 | LLaVA-NeXT (`llava_next`) | anyres: base image and one crop, unpadding, row end tokens (36 image tokens), decode step | PASS 8.7e-16 | PASS | PASS | fixed |
 | Gemma 3 multimodal (`gemma3`) | SigLIP tower (no pooling head, as Gemma 3), pooled to 4 tokens, bidirectional image block mask (built with `torch.vmap`), local and global layers, decode step | PASS 6.2e-16 | PASS | PASS | fixed |
-| Qwen2.5-VL (`qwen2_5_vl`) | window attention vision encoder, 3D rope | refused | | | refused by name |
-| Qwen3-VL (`qwen3_vl`) | deepstack vision encoder, interleaved 3D rope | refused | | | refused by name |
-| Idefics3 (`idefics3`) | pixel shuffle connector | refused | | | refused by name |
-| SmolVLM (`smolvlm`) | as Idefics3 | refused | | | refused by name |
+| Qwen2.5-VL (`qwen2_5_vl`) | window attention vision encoder, 3D rope | refused then | | | imports since 2026-11-28, see Coverage 3 |
+| Qwen3-VL (`qwen3_vl`) | deepstack vision encoder, interleaved 3D rope | refused then | | | imports since 2026-11-28, see Coverage 3 |
+| Idefics3 (`idefics3`) | pixel shuffle connector | refused then | | | imports since 2026-11-28, see Coverage 3 |
+| SmolVLM (`smolvlm`) | as Idefics3 | refused then | | | imports since 2026-11-28, see Coverage 3 |
 
 Compile worst errors against the float64 reference: 6.7e-8 to 2.6e-7 (float32). Train worst:
 2.7e-16 to 9.8e-16. Counts: 19 families, 15 pass every stage (5 needed nothing, 10 fixed here),
@@ -1048,7 +1345,7 @@ Compile worst errors against the float64 reference: 6.7e-8 to 2.6e-7 (float32). 
 on transformers 4.x, where the cache, mask and vision language code differ and nothing was measured);
 `tests/test_importer_text.py`: 17 tests with plain torch modules.
 
-**Refused by name** (`KNOWN_GAPS_TEXT`, tests check the refusal): torch.export itself cannot trace
+**Refused by name until 2026-11-28** (the state of 2026-11-24; Coverage 3 lowers these): torch.export itself cannot trace
 these at a fixed image size, because the model reads the image layout from tensor values. Truestar
 now names the model line instead of torch's internal frame:
 

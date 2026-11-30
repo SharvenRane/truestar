@@ -61,11 +61,17 @@ Where it is not fair, and what Truestar does about it:
   found one itself: CPU float64 `sqrt` is not correctly rounded ([RANDOM.md](RANDOM.md)).
 * **Some formulas lose their digits in float32 whatever the kernel does.** Catastrophic
   cancellation is real float32 behavior, and Truestar reports it as a divergence because the float32
-  answer is wrong. The op it names can be a correctly rounded one (`aten.sub` in
-  `examples/check_model.py`). Separating an ill conditioned formula from a wrong kernel is planned.
+  answer is wrong. A correctly rounded op is not blamed for it: the report says where the formula loses
+  its digits (`aten.sub` in `examples/check_model.py`) and writes no single op repro. Since 0.2 a flagged module whose error is within 10x of what the exact
+  float64 math shows when its inputs and weights move by one rounding of the arithmetic a correct
+  kernel uses is reported SUSPECT with TS015 (ill conditioned), not DIVERGENT; the layer's
+  `ill_conditioned` field carries the evidence. A module whose own error is more than that is still
+  DIVERGENT.
 * **Thresholds are not zero.** A module passes when the relative L2 error of its output is under a
-  floor per dtype (float32 1e-4, float16 5e-3, bfloat16 4e-2, TF32 5e-3), raised to 10 times the
-  error a correct CPU float32 run shows on that module when that is larger. Because the measure is
+  floor per dtype (float32 1e-4, float16 5e-3, bfloat16 4e-2, TF32 5e-3), raised, on a non CPU
+  backend, to 10 times the error a correct CPU float32 run shows on that module when that is larger.
+  The CPU backend itself gets the floor only (no noise floor: it is the run the floor is calibrated
+  on). Because the measure is
   over the whole tensor, one wrong row in a large bfloat16 tensor can stay under the floor (1 bad
   row in 1024 gives about 0.031 against 0.04). A per element check is planned.
 

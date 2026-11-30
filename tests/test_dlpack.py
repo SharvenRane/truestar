@@ -145,7 +145,9 @@ def test_cuda_zero_copy_and_stream_handles():
     p = Producer(x)
     t = from_dlpack(p)
     assert t.data_ptr() == x.data_ptr() and t.device == x.device
-    assert p.streams[-1] == 1  # the legacy default stream, never the ambiguous 0
+    # DLPack: on CUDA the legacy default stream is 1 (0 is ambiguous); on ROCm the default stream is 0
+    hip = bool(getattr(torch.version, "hip", None))
+    assert p.streams[-1] == (0 if hip else 1)
     side = torch.cuda.Stream()
     from_dlpack(p, stream=side)
     assert p.streams[-1] == side.cuda_stream
@@ -154,8 +156,12 @@ def test_cuda_zero_copy_and_stream_handles():
     assert p.streams[-1] == side.cuda_stream  # the current stream by default
     from_dlpack(p, stream=-1)
     assert p.streams[-1] == -1
-    with pytest.raises(DLPackError, match="ambiguous"):
+    if hip:
         from_dlpack(p, stream=0)
+        assert p.streams[-1] == 0
+    else:
+        with pytest.raises(DLPackError, match="ambiguous"):
+            from_dlpack(p, stream=0)
     with pytest.raises(DLPackError) as ei:
         from_dlpack(p, device="cpu")
     assert ei.value.code == "dlpack_device_mismatch"

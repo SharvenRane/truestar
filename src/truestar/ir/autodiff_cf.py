@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from .core import Builder, IRError, Node, Program, TensorType, UnsupportedOpError, Value, norm_dim

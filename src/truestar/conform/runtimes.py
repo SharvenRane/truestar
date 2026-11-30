@@ -181,9 +181,12 @@ class OrtRuntime(Runtime):
             import onnxruntime as ort
         except Exception as exc:
             return f"onnxruntime is not installed ({type(exc).__name__})"
-        if self.target == "cuda" and "CUDAExecutionProvider" not in ort.get_available_providers():
-            return (f"onnxruntime {ort.__version__} here has no CUDA provider (installed providers: "
-                    f"{', '.join(ort.get_available_providers())}); install onnxruntime-gpu")
+        if self.target == "cuda":
+            from ..stacks import ort_cuda_unavailable   # listed is not loaded: a one node session asks
+
+            why = ort_cuda_unavailable()
+            if why:
+                return why
         if self.target == "webgpu":
             try:
                 self._webgpu_device()

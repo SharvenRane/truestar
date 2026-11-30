@@ -1,0 +1,41 @@
+.....................................ss......s.......................... [ 62%]
+......ss....................................                             [100%]
+=============================== warnings summary ===============================
+tests/test_lumen_gpu.py::test_strided_lane_axis_stays_on_triton
+  /w/tests/test_lumen_gpu.py:65: UserWarning: [TS1610] kernel softmax: [TS1600] kernel softmax: b0 has lane stride 64 (E1 covers unit lane strides); Triton keeps it; Triton runs it
+    r = K.compile(k, "cuda", tune=False)(**ins)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+111 passed, 5 skipped, 1 warning in 17.23s
+[bench_lumen] lumen tests exit code 0
+{"kernel": "softmax float32 4096x1024", "triton_us": 37.68, "lumen_us": 17.97, "speed": 2.097, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.38, "cold_lumen_s": 0.035, "validate_ms": 30.1, "gpu_util_after": 0}
+{"kernel": "softmax float32 2048x4096", "triton_us": 274.23, "lumen_us": 264.5, "speed": 1.037, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.315, "cold_lumen_s": 0.056, "validate_ms": 51.3, "gpu_util_after": 0}
+{"kernel": "softmax float32 512x32000", "triton_us": 1026.56, "lumen_us": 1036.03, "speed": 0.991, "bitwise": 1.0, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.356, "cold_lumen_s": 0.037, "validate_ms": 33.3, "gpu_util_after": 1}
+{"kernel": "layernorm float32 8192x768", "triton_us": 81.15, "lumen_us": 77.88, "speed": 1.042, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.429, "cold_lumen_s": 0.042, "validate_ms": 35.9, "gpu_util_after": 0}
+{"kernel": "layernorm float32 4096x4096", "triton_us": 564.12, "lumen_us": 573.64, "speed": 0.983, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.376, "cold_lumen_s": 0.062, "validate_ms": 54.5, "gpu_util_after": 0}
+{"kernel": "layernorm float32 1024x12288", "triton_us": 493.11, "lumen_us": 539.03, "speed": 0.915, "bitwise": 0.9372, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.414, "cold_lumen_s": 0.04, "validate_ms": 33.9, "gpu_util_after": 0}
+{"kernel": "rmsnorm float32 8192x1024", "triton_us": 267.78, "lumen_us": 257.28, "speed": 1.041, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.386, "cold_lumen_s": 0.025, "validate_ms": 21.1, "gpu_util_after": 0}
+{"kernel": "rmsnorm float32 4096x4096", "triton_us": 564.68, "lumen_us": 578.82, "speed": 0.976, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.358, "cold_lumen_s": 0.043, "validate_ms": 30.6, "gpu_util_after": 0}
+{"kernel": "rowsum float32 8192x1024", "triton_us": 17.97, "lumen_us": 19.87, "speed": 0.905, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.316, "cold_lumen_s": 0.021, "validate_ms": 17.3, "gpu_util_after": 0}
+{"kernel": "rowsum float32 1024x16384", "triton_us": 256.2, "lumen_us": 256.1, "speed": 1.0, "bitwise": 1.0, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 4, "cold_triton_s": 0.303, "cold_lumen_s": 0.02, "validate_ms": 15.7, "gpu_util_after": 0}
+{"kernel": "silu float32 4096x4096", "triton_us": 564.84, "lumen_us": 568.17, "speed": 0.994, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.295, "cold_lumen_s": 0.002, "validate_ms": 0.1, "gpu_util_after": 0}
+{"kernel": "silu float32 8192x3072", "triton_us": 851.35, "lumen_us": 847.26, "speed": 1.005, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.297, "cold_lumen_s": 0.003, "validate_ms": 0.1, "gpu_util_after": 9}
+{"kernel": "bias_relu float32 4096x4096", "triton_us": 569.4, "lumen_us": 569.96, "speed": 0.999, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 4, "cold_triton_s": 0.322, "cold_lumen_s": 0.003, "validate_ms": 0.1, "gpu_util_after": 0}
+{"kernel": "softmax float16 4096x1024", "triton_us": 42.14, "lumen_us": 10.96, "speed": 3.846, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.391, "cold_lumen_s": 0.04, "validate_ms": 34.1, "gpu_util_after": 0}
+{"kernel": "softmax float16 2048x4096", "triton_us": 94.16, "lumen_us": 20.17, "speed": 4.668, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.333, "cold_lumen_s": 0.062, "validate_ms": 53.0, "gpu_util_after": 0}
+{"kernel": "softmax float16 512x32000", "triton_us": 221.34, "lumen_us": 153.29, "speed": 1.444, "bitwise": 1.0, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.364, "cold_lumen_s": 0.04, "validate_ms": 38.4, "gpu_util_after": 0}
+{"kernel": "layernorm float16 8192x768", "triton_us": 39.73, "lumen_us": 18.79, "speed": 2.114, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.433, "cold_lumen_s": 0.13, "validate_ms": 41.5, "gpu_util_after": 0}
+{"kernel": "layernorm float16 4096x4096", "triton_us": 267.57, "lumen_us": 261.53, "speed": 1.023, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.39, "cold_lumen_s": 0.067, "validate_ms": 58.5, "gpu_util_after": 0}
+{"kernel": "layernorm float16 1024x12288", "triton_us": 143.67, "lumen_us": 68.76, "speed": 2.089, "bitwise": 1.0, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.429, "cold_lumen_s": 0.043, "validate_ms": 42.2, "gpu_util_after": 0}
+{"kernel": "rmsnorm float16 8192x1024", "triton_us": 62.52, "lumen_us": 18.12, "speed": 3.449, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.396, "cold_lumen_s": 0.031, "validate_ms": 26.0, "gpu_util_after": 0}
+{"kernel": "rmsnorm float16 4096x4096", "triton_us": 268.39, "lumen_us": 265.47, "speed": 1.011, "bitwise": 1.0, "mode": "single", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.354, "cold_lumen_s": 0.04, "validate_ms": 37.9, "gpu_util_after": 0}
+{"kernel": "rowsum float16 8192x1024", "triton_us": 15.41, "lumen_us": 10.19, "speed": 1.513, "bitwise": 1.0, "mode": "single", "BR": 4, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.333, "cold_lumen_s": 0.022, "validate_ms": 19.0, "gpu_util_after": 0}
+{"kernel": "rowsum float16 1024x16384", "triton_us": 32.92, "lumen_us": 20.79, "speed": 1.584, "bitwise": 1.0, "mode": "looped", "BR": 1, "BC": 1024, "W": 4, "v": 8, "cold_triton_s": 0.299, "cold_lumen_s": 0.021, "validate_ms": 17.8, "gpu_util_after": 0}
+{"kernel": "silu float16 4096x4096", "triton_us": 267.0, "lumen_us": 275.4, "speed": 0.969, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.306, "cold_lumen_s": 0.002, "validate_ms": 0.1, "gpu_util_after": 0}
+{"kernel": "silu float16 8192x3072", "triton_us": 403.1, "lumen_us": 430.49, "speed": 0.936, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.308, "cold_lumen_s": 0.002, "validate_ms": 0.2, "gpu_util_after": 0}
+{"kernel": "bias_relu float16 4096x4096", "triton_us": 266.65, "lumen_us": 264.5, "speed": 1.008, "bitwise": 1.0, "mode": "pointwise", "BR": 1, "BC": 4096, "W": 8, "v": 8, "cold_triton_s": 0.338, "cold_lumen_s": 0.002, "validate_ms": 0.1, "gpu_util_after": 0}
+GEOMEAN speed (triton_time / lumen_time): 1.33
+device: NVIDIA L4 sm_89
+bitwise all equal: False
+
+[modal_gpu] gpu=L4 exit=0

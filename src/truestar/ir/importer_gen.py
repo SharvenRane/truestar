@@ -4,15 +4,15 @@ section "Image generation, detection and segmentation"; models in ``truestar.tes
 Measured first: ``scripts/op_coverage.py --sources gen`` listed the ops these models produce that the
 importer did not take.
 
-* ``concat`` and ``concatenate``: other names of ``cat`` (SDXL's added time embedding joins the
+* ``concat``: another name of ``cat``, as ``concatenate``, which is registered with ``cat`` itself
+  (SDXL's added time embedding joins the
   pooled text embedding and the time ids with ``torch.concat``).
 * ``div`` with ``rounding_mode`` (``"floor"`` or ``"trunc"``) and ``floor_divide``: DETR's sine
   position embedding builds its frequency table with ``torch.div(arange, 2, rounding_mode="floor")``.
   A value computed from constants only is computed at import with ``torch.div`` itself on the
-  folded float64 (or integer) data, so the program holds exactly torch's quotient. Of a value that
-  depends on an input it is refused (TS860): torch's float floor division is Python's ``//``, which
-  differs from ``floor(a / b)`` when the quotient rounds up to an integer (``1 // 0.1`` is 9, while
-  ``floor(1 / 0.1)`` is 10), and no composite of the IR's ops gives the exact remainder it needs.
+  folded float64 (or integer) data, so the program holds exactly torch's quotient. Of a float value
+  that depends on an input it is Python's ``//`` built on the exact remainder ``fmod`` (``_float_div_mode``;
+  ``1 // 0.1`` is 9 where ``floor(1 / 0.1)`` is 10), and trunc(x / y) for "trunc".
   ``rounding_mode=None`` is the plain division.
 """
 
@@ -25,7 +25,7 @@ from .importer_current import constant_value
 from .importer_extra import _t, _unsupported
 
 
-@aten("aten.concat.default", "aten.concatenate.default")
+@aten("aten.concat.default")
 def _concat(c, a):
     return HANDLERS["aten.cat.default"](c, a)
 
@@ -60,9 +60,7 @@ def _div_mode(c, a):
     if (x is None or y is None) and not fake.dtype.is_floating_point:
         return _int_div_mode(c, a, mode, fake.dtype)
     if x is None or y is None:
-        _unsupported(c, f"div with rounding_mode {mode!r} of a value that depends on an input (only a value "
-                        "computed from constants is supported: it is computed at import with torch.div; torch's "
-                        "floor division is Python's //, which floor(a / b) does not give exactly)")
+        return _float_div_mode(c, a, mode, fake.dtype)
     out = torch.div(x, y, rounding_mode=mode)
     out = out if torch.is_tensor(out) else torch.tensor(out)
     return _declared(c, f"div_{mode}", out, fake.dtype)
@@ -85,6 +83,38 @@ def _int_div_mode(c, a, mode, dtype):
         neg = _op(c, "neg", floor_value(c, _op(c, "neg", q)))
         r = _op(c, "where", _op(c, "lt", q, c.const(0.0, q)), neg, floor_value(c, q))
     return _op(c, "cast", r, dtype=dtype)
+
+
+def _float_div_mode(c, a, mode, dtype):
+    """Float ``torch.div(x, y, rounding_mode=...)`` of a value that depends on an input, in the result
+    dtype. "trunc" is trunc(x / y). "floor" is Python's ``//`` (cover4b): with the exact remainder
+    m = fmod(x, y) (IEEE fmod is exact), q = (x - m) / y, one less when m is not 0 and has the other
+    sign than y, then floor(q), one more when that is more than 1/2 below q; a zero quotient takes the
+    sign of x / y. So ``1 // 0.1`` is 9 (floor(1 / 0.1) is 10). y = 0 gives x / y, as torch."""
+    from .importer_current import floor_value, trunc_value
+    from .importer_extra import _f, _op
+
+    x, y = c.tensor(a["self"]), c.operand(a["other"], c.tensor(a["self"]))
+    if x.type.dtype != dtype:
+        x = _op(c, "cast", x, dtype=dtype)
+    if y.type.dtype != dtype:
+        y = _op(c, "cast", y, dtype=dtype)
+    plain = _op(c, "div", x, y)
+    if mode == "trunc":
+        return trunc_value(c, plain)
+    zero = _f(c, 0.0, x)
+    m = _op(c, "fmod", x, y)
+    q = _op(c, "div", _op(c, "sub", x, m), y)
+    flip = _op(c, "logical_and", _op(c, "ne", m, zero), _op(c, "ne", _op(c, "lt", y, zero), _op(c, "lt", m, zero)))
+    q = _op(c, "where", flip, _op(c, "sub", q, _f(c, 1.0, x)), q)
+    fl = floor_value(c, q)
+    fl = _op(c, "where", _op(c, "gt", _op(c, "sub", q, fl), _f(c, 0.5, x)), _op(c, "add", fl, _f(c, 1.0, x)), fl)
+    # the sign of x / y, -0.0 included (1 / -0.0 is -inf)
+    negative = _op(c, "lt", _op(c, "div", _f(c, 1.0, x), plain), zero)
+    signed_zero = _op(c, "where", negative, _f(c, -0.0, x), zero)
+    fl = _op(c, "where", _op(c, "eq", q, zero), signed_zero, fl)
+    out = _op(c, "where", _op(c, "eq", y, zero), plain, fl)
+    return _op(c, "frozen", out)          # piecewise constant: gradient 0, as torch's
 
 
 @aten("aten.div.Tensor_mode", "aten.div.Scalar_mode", "aten.div_.Tensor_mode", "aten.div_.Scalar_mode")

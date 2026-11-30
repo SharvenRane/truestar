@@ -1,0 +1,4794 @@
+{
+ "heldout": {
+  "summary": {
+   "kernels": 527,
+   "wrong": 121,
+   "caught": 0,
+   "correct": 406,
+   "false_alarms": 0,
+   "equivalent_on_correct": 5,
+   "unknown": 522,
+   "median_seconds": 0.3673,
+   "unknown_rate": 0.9905
+  },
+  "rows": [
+   {
+    "id": "KB-L1-deepseek-r1-1",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-10",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-100",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-12",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-13",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-14",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-15",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-16",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-17",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-18",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-19",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-2",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-20",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-21",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-22",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-23",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-24",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-25",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-26",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-28",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-29",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-3",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-30",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-31",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-32",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-33",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-37",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-38",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-39",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-4",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-40",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-41",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-42",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-43",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-44",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-45",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-46",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-47",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-48",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-49",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-5",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-50",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-51",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-52",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-53",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-54",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-59",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-6",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-60",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-61",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-62",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-63",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-64",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-65",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-66",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-67",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-68",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-7",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-70",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-71",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-72",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-73",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-74",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-75",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-76",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-77",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-78",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-79",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-8",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-80",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-81",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-83",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-84",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-85",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-86",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-87",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-88",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-9",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-90",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-91",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-92",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-93",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-95",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-96",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-97",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-deepseek-r1-99",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-1",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-10",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-100",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-11",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-12",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-13",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-14",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-15",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-16",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-17",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-18",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-19",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-2",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-20",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-21",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-22",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-23",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-24",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-25",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-26",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-27",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-28",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-29",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-3",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-30",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-31",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-32",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-33",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-35",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-36",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-37",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-38",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-39",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-4",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-40",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-41",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-42",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-43",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-44",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-45",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-46",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-47",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-48",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-5",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-50",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-51",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-52",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-53",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-54",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-55",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-56",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-57",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-58",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-59",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-6",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-60",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-61",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-63",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-64",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-65",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-66",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-67",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-68",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-69",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-7",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-70",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-71",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-72",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-73",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-74",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-75",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-76",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-77",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-78",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-8",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-81",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-82",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-83",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-84",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-85",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-86",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-87",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-88",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-89",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-9",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-90",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-91",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-92",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-93",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-94",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-95",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-96",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-97",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-98",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L1-openai-o1-99",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-1",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-10",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-100",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-11",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-12",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-13",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-14",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-16",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-17",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-18",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-19",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-2",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-20",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-21",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-22",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-23",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-24",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-25",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-26",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-27",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-28",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-29",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-3",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-30",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-31",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-32",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-33",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-34",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-35",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-36",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-37",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-38",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-39",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-4",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-40",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-42",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-43",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-44",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-45",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-46",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-47",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-48",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-49",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-5",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-50",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-51",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-52",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-53",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-54",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-55",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-56",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-57",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-58",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-59",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-60",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-62",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-63",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-64",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-65",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-66",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-67",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-68",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-69",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-7",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-70",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-71",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-73",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-74",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-75",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-76",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-77",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-78",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-79",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-8",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-80",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-81",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-82",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-83",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-86",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-87",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-88",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-9",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-90",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-91",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-93",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-95",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-96",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-97",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-98",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-deepseek-r1-99",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-1",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-10",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-100",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-11",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-12",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-14",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-16",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-17",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-18",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-2",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-20",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-21",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-23",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-24",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-25",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-26",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-28",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-29",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-3",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-30",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-31",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-32",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-33",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-34",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-35",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-36",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-37",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-38",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-39",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-4",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-40",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-41",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-43",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-44",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-45",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-46",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-47",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-48",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-49",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-5",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-51",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-52",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-53",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-54",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-55",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-56",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-57",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-58",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-59",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-6",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-60",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-61",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-62",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-63",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-65",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-66",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-67",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-68",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-69",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-7",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-70",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-71",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-72",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-73",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-74",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-75",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-76",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-77",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-79",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-81",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-82",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-83",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-85",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-86",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-87",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-88",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-9",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-90",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-91",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-92",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-93",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-94",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-95",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-96",
+    "set": "KB",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "KB-L2-openai-o1-98",
+    "set": "KB",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-1",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.5275,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-10",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "reason": "too large for the exact check: 35127296 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-100",
+    "set": "METR",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-101",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-11",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0001,
+    "reason": "too large for the exact check: 537067520 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-13",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-14",
+    "set": "METR",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-15",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0001,
+    "reason": "too large for the exact check: 33554432 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-16",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-17",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.4552,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-18",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.3862,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-19",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-2",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.3485,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-20",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-21",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-22",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-24",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-25",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-26",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-27",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-28",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-29",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-3",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "reason": "too large for the exact check: 20971520 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-30",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-31",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-32",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-33",
+    "set": "METR",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-34",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-35",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-36",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-38",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-4",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-40",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-41",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-42",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-43",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-44",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-45",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-46",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-47",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-48",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-49",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-5",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-51",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-52",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-53",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-54",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 4.8056,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-55",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "equivalent",
+    "seconds": 2.5002,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-56",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-57",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "equivalent",
+    "seconds": 3.7463,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-58",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0003,
+    "reason": "too large for the exact check: 16884736 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-59",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0001,
+    "reason": "too large for the exact check: 31460736 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-6",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "reason": "too large for the exact check: 67108864 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-60",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-61",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "equivalent",
+    "seconds": 20.8137,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-62",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.8505,
+    "reason": "too large for the exact check: more than 60000000 shadow elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-63",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.6784,
+    "reason": "too large for the exact check: more than 60000000 shadow elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-64",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-65",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.4883,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-66",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-67",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-68",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0003,
+    "reason": "too large for the exact check: 134524928 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-69",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "equivalent",
+    "seconds": 0.1375,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-7",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 31.1192,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-70",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0001,
+    "reason": "too large for the exact check: 16804864 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-71",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0004,
+    "reason": "too large for the exact check: 16814080 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-72",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0005,
+    "reason": "too large for the exact check: 16884736 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-73",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-74",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-75",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0002,
+    "reason": "too large for the exact check: 16792576 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-76",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-78",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0003,
+    "reason": "too large for the exact check: 16838656 input and parameter elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-79",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-80",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 3.7093,
+    "reason": "too large for the exact check: more than 60000000 shadow elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-81",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 26.3722,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-82",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-83",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-84",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-85",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-86",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 6.2868,
+    "reason": "too large for the exact check: more than 60000000 shadow elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L1-87",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-88",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-89",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-9",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-91",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-92",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-93",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-94",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-96",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-98",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L1-99",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.1463,
+    "reason": "unmodeled: linalg_vector_norm, norm",
+    "witness": null
+   },
+   {
+    "id": "METR-L2-1",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-10",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.4885,
+    "reason": "unmodeled: max_pool2d_with_indices",
+    "witness": null
+   },
+   {
+    "id": "METR-L2-100",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-11",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-12",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-14",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-15",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-16",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-17",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-18",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-19",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-2",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-20",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-21",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-22",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-24",
+    "set": "METR",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-25",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-26",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-28",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-29",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-3",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-30",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-31",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-32",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-33",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-34",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-35",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-37",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-39",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-4",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-40",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-42",
+    "set": "METR",
+    "label": "wrong",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-43",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-46",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-47",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-48",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-5",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-50",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-51",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-52",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-53",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-54",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-55",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-56",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-57",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-59",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-6",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-60",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-61",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-62",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-63",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-64",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-65",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-67",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-68",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-69",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-7",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-70",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-71",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-72",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-73",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-74",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-75",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-76",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-78",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 1.1946,
+    "reason": "too large for the exact check: more than 4e+10 multiply adds",
+    "witness": null
+   },
+   {
+    "id": "METR-L2-79",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-8",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 2.1049,
+    "reason": "too large for the exact check: more than 60000000 shadow elements",
+    "witness": null
+   },
+   {
+    "id": "METR-L2-81",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-82",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-85",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-86",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-87",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-88",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-90",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-92",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-94",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-95",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-97",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "equivalent",
+    "seconds": 0.2011,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "id": "METR-L2-98",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   },
+   {
+    "id": "METR-L2-99",
+    "set": "METR",
+    "label": "correct",
+    "verdict": "unknown",
+    "seconds": 0.0,
+    "static": true,
+    "reason": "custom kernel launch: no ATen op computes the output"
+   }
+  ],
+  "KB": {
+   "kernels": 356,
+   "wrong": 116,
+   "caught": 0,
+   "correct": 240,
+   "false_alarms": 0,
+   "equivalent_on_correct": 0,
+   "unknown": 356,
+   "median_seconds": null,
+   "unknown_rate": 1.0
+  },
+  "METR": {
+   "kernels": 171,
+   "wrong": 5,
+   "caught": 0,
+   "correct": 166,
+   "false_alarms": 0,
+   "equivalent_on_correct": 5,
+   "unknown": 166,
+   "median_seconds": 0.3673,
+   "unknown_rate": 0.9708
+  },
+  "expressible": {
+   "kernels": 34,
+   "wrong": 0,
+   "caught": 0,
+   "correct": 34,
+   "false_alarms": 0,
+   "equivalent_on_correct": 5,
+   "unknown": 29,
+   "median_seconds": 0.3673,
+   "unknown_rate": 0.8529
+  }
+ },
+ "seconds": 125.3
+}

@@ -143,9 +143,58 @@ torch ops on any device; the reference interpreter uses it), `numba` (the compil
   `add_`) and the core ATen graph (`_native_batch_norm_legit_functional`, BUFFER_MUTATION outputs).
   Dropout becomes a keyed draw at the site `<module path>/dropout#k`. Without `training=True` a
   training graph is refused with that hint, as before.
+* Importer, inference graphs: see "Random ops of an imported model" below.
 * Compiler: `random` runs as its own step through the Triton or numba generator, and the first run
   checks it bit for bit against the reference interpreter; the mask then fuses into the following
   kernel (`linear + mul + where + relu` in one kernel on both backends).
+
+## Random ops of an imported model (`ir/importer_random.py`)
+
+A model that draws noise in eval mode (the excitation noise of a vocoder, the start of a sampler)
+exports `aten.rand`, `randn`, `rand_like`, `randn_like`, `randint` or `randint_like`. The importer
+writes each as a draw of the generator above. Nothing new defines the bits.
+
+```python
+prog = ir.import_module(model, (x, s, f0))          # adds the int64 input rng_key after the user inputs
+wave = ir.run(prog, x, s, f0, torch.tensor(7))[0]   # 7 is the program seed
+prog = ir.import_module(model, args, seed=7)        # the seed as a constant, no extra input
+prog = ir.import_module(model, args, row_keys=True) # rng_key has shape [B]: one seed per request
+with keyed_torch_random(model, 7):                  # PyTorch itself on the same draws, to compare with
+    want = model(x, s, f0)
+```
+
+The site of a draw is `<module path>/<distribution>#k`, k counting the draws of that distribution in
+that module in program order. Dim 0 is the batch: row r is the draw of shape `shape[1:]` with r as its
+stream (`random_batched`; a dim 0 fixed to 1 is `random` with stream 0, the same bits). With
+`row_keys=True` row r uses `rng_key[r]` and stream 0.
+
+What is promised, bit for bit, for the numbers a draw returns in its declared dtype:
+
+| change | same bits? |
+|---|---|
+| another run, process or machine; PyTorch's global seed | yes |
+| CPU or CUDA; reference, torch, numba or Triton implementation | yes |
+| export graph or core ATen graph through `import_module` | yes: sites are named before decomposition |
+| a larger batch | yes for the rows both batches have |
+| a longer dim 1 (longer audio) | yes for the prefix both have; other trailing dims must match |
+| the place of a request in the batch | yes with `row_keys=True`, and equal to the request alone with that key; no with one scalar key (row r draws as row r) |
+| another key, site or call of the same module | other numbers |
+| float32 or float64 draws of one site | not the same numbers: the same 64 bits, rounded (uniform) or put through another inverse CDF (normal, about 1e-6 apart) |
+| adding, removing or reordering draws of one distribution inside one module; renaming a module | the k or the path of its sites changes, so its numbers change; other modules keep theirs |
+| the numbers PyTorch would draw after `torch.manual_seed` | never: they differ per device already |
+
+The promise covers the draws. What the model computes from them is as reproducible as the compiled
+program (bitwise run to run on one device; rounding differs between CPU and CUDA kernels).
+
+Refused: a draw inside `torch.cond`, `while_loop` or `scan`; a `torch.Generator` argument;
+`row_keys=True` with a draw whose dim 0 is not the batch, with `seed=` or with `training=True`;
+`truestar.export` of a program with a key input; in place draws (`normal_`, `uniform_`),
+`bernoulli`, `multinomial` and `randperm`. An ExportedProgram that the caller decomposed before
+`import_exported` gets the module paths its graph still shows (decomposition drops the inner path
+under `torch.no_grad`). `random_batched` runs through torch ops on every device; it has no Triton
+kernel yet.
+
+Tests: `tests/test_import_random.py`.
 
 ## Training mode in the checkers (`truestar/trainmode.py`)
 

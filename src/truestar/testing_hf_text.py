@@ -17,7 +17,7 @@ What each wrapper runs, as the model is used in practice:
 * ``audio``: wav2vec2, HuBERT. The convolutional feature extractor on the raw waveform, the
   convolutional position embedding (weight norm) and the encoder.
 * ``speech_decode``: Whisper, as ``seq2seq`` with log mel features.
-* ``vlm``: Qwen2.5-VL, Qwen3-VL, LLaVA, LLaVA-NeXT, Gemma 3, Idefics3, SmolVLM. One image per row
+* ``vlm``: Qwen2-VL, Idefics2, Qwen2.5-VL, Qwen3-VL, LLaVA, LLaVA-NeXT, Gemma 3, Idefics3, SmolVLM. One image per row
   at a fixed size: the image placeholder tokens are put in front of the text ids, the model merges
   the projected image features into those positions, runs the prefill with the cache on and then
   one decode step. The prompt layout (where the image tokens are) is fixed per program, as for a
@@ -98,7 +98,7 @@ class TextWrap(nn.Module):
         full = torch.cat([lay.expand(b, -1), ids], 1)
         n = full.shape[1]
         kw = {}
-        if f in ("qwen2_5_vl", "qwen3_vl"):
+        if f in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl"):
             # the processor's patch layout: the image repeated over the temporal patch, patches grouped by
             # the 2 x 2 spatial merge, one row per patch of C * T * P * P values
             vc = c.vision_config
@@ -115,7 +115,7 @@ class TextWrap(nn.Module):
         elif f == "llava_next":
             kw["pixel_values"] = torch.stack([pixels, pixels], 1)      # base image and the one 32 x 32 crop
             kw["image_sizes"] = [[IMAGE, IMAGE]] * b       # Python ints: the anyres grid is fixed per program
-        elif f in ("idefics3", "smolvlm"):
+        elif f in ("idefics2", "idefics3", "smolvlm"):
             kw["pixel_values"] = pixels.unsqueeze(1)                    # one image per row
         elif f == "gemma3":
             kw["pixel_values"] = pixels
@@ -128,7 +128,7 @@ class TextWrap(nn.Module):
         skw = {}
         if f == "gemma3":
             skw["token_type_ids"] = torch.zeros((b, 1), dtype=torch.long, device=dev)
-        if f in ("qwen2_5_vl", "qwen3_vl"):
+        if f in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl"):
             skw["mm_token_type_ids"] = torch.zeros((b, 1), dtype=torch.int32, device=dev)
         nxt = m(input_ids=step, past_key_values=out.past_key_values, use_cache=True,
                 cache_position=torch.tensor([n], device=dev), **skw)
@@ -293,6 +293,23 @@ def _llava_cfg(model_type: str, **extra):
     return f
 
 
+def _qwen2_cfg():
+    return _cfg("qwen2_vl",
+                text_config={**_DEC, "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0,
+                                                          "mrope_section": [1, 1, 2]}},
+                vision_config=dict(depth=2, embed_dim=32, hidden_size=32, mlp_ratio=2, num_heads=4, patch_size=8,
+                                   spatial_merge_size=2, temporal_patch_size=2),
+                image_token_id=IMAGE_TOKEN, video_token_id=VIDEO_TOKEN, vision_start_token_id=START_TOKEN,
+                vision_end_token_id=END_TOKEN)
+
+
+def _idefics2_cfg():
+    return _cfg("idefics2", vision_config={"model_type": "idefics2_vision", **_VIS},
+                perceiver_config=dict(hidden_size=32, resampler_n_latents=4, resampler_depth=2, resampler_n_heads=4,
+                                      resampler_head_dim=8, num_key_value_heads=2),
+                text_config={"model_type": "mistral", **_DEC}, image_token_id=IMAGE_TOKEN)
+
+
 def _qwen25_cfg():
     return _cfg("qwen2_5_vl",
                 text_config={**_DEC, "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0,
@@ -356,12 +373,14 @@ MODELS_TEXT: Dict[str, Callable] = {
     "hubert": _entry("hubert", _hubert),
     "whisper_decode": _entry("whisper", _whisper_decode),
     # (4) vision language models, image tokens merged into the text, prefill and one decode step
+    "qwen2_vl": _vlm_entry("qwen2_vl", _qwen2_cfg, "Qwen2VLForConditionalGeneration", _QWEN_LAYOUT),
     "qwen2_5_vl": _vlm_entry("qwen2_5_vl", _qwen25_cfg, "Qwen2_5_VLForConditionalGeneration", _QWEN_LAYOUT),
     "qwen3_vl": _vlm_entry("qwen3_vl", _qwen3_cfg, "Qwen3VLForConditionalGeneration", _QWEN_LAYOUT),
     "llava": _vlm_entry("llava", _llava_cfg("llava"), "LlavaForConditionalGeneration", _LLAVA_LAYOUT),
     "llava_next": _vlm_entry("llava_next", _llava_cfg("llava_next", image_grid_pinpoints=[[IMAGE, IMAGE]]),
                              "LlavaNextForConditionalGeneration", _LLAVA_NEXT_LAYOUT),
     "gemma3_vlm": _vlm_entry("gemma3", _gemma3_cfg, "Gemma3ForConditionalGeneration", _GEMMA3_LAYOUT),
+    "idefics2": _vlm_entry("idefics2", _idefics2_cfg, "Idefics2ForConditionalGeneration", _IDEFICS3_LAYOUT),
     "idefics3": _vlm_entry("idefics3", _idefics3_cfg("idefics3", "idefics3_vision"),
                            "Idefics3ForConditionalGeneration", _IDEFICS3_LAYOUT),
     "smolvlm": _vlm_entry("smolvlm", _idefics3_cfg("smolvlm", "smolvlm_vision"),
@@ -369,21 +388,9 @@ MODELS_TEXT: Dict[str, Callable] = {
 }
 
 # Families that do not go through every stage, with the measured reason (tests keep them failing as
-# documented, so a fix shows up as a test to update). Measured 2026-11-24 on transformers 5.24: in
-# each, torch.export itself cannot trace the model at a fixed image size, because the image layout is
-# read from tensor values inside the model; Truestar refuses with the model line named
-# (ir/importer_text.explain_export_failure).
-KNOWN_GAPS_TEXT: Dict[str, str] = {
-    "qwen2_5_vl": "the vision encoder's window attention reads the patch grid from image_grid_thw with "
-                  "int() (transformers vision_utils.py:162, get_vision_window_index); the patch split "
-                  "per image and the 3D rope index also use .tolist() of tensors",
-    "qwen3_vl": "the vision encoder's attention splits the patches per image with "
-                "torch.split(t, lengths.tolist()) from image_grid_thw (modeling_qwen3_vl.py:304)",
-    "idefics3": "all zero padding images are dropped with a boolean selection pixel_values[real_images_inds] "
-                "(modeling_idefics3.py:557), so the image count is data dependent and the vision "
-                "attention guards on it",
-    "smolvlm": "as Idefics3: pixel_values[real_images_inds] (modeling_smolvlm.py:480)",
-}
+# documented). Empty since 2026-11-28: the Qwen and Idefics vision language models read their image
+# layout from tensor values, which torch.export cannot trace; ir/hf_vision.py lowers that code.
+KNOWN_GAPS_TEXT: Dict[str, str] = {}
 
 # Kinds whose program has a symbolic batch (the vision language wrappers fix the batch: the patch
 # rows of Qwen's pixel input are batch times patches, and the prompt layout is a constant per row)

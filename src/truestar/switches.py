@@ -1,0 +1,505 @@
+"""Every TRUESTAR_* environment switch Truestar reads, in one table (docs/SWITCHES.md).
+
+Each entry gives the default, the values it takes, what it does to the bits of a result, its kind
+and the module that owns it. ``scripts/gen_switches.py`` writes docs/SWITCHES.md from this table and
+the read sites it finds in ``src/truestar``; ``tests/test_switches.py`` fails when a TRUESTAR_ name
+in the source is missing here, when an entry here is no longer in the source, or when the doc is
+out of date. Standard library only: importing it imports nothing else.
+
+Bits, the question a user asks first ("does setting this change my numbers?"):
+
+* ``same``: the outputs keep their bits; only speed, memory, launches or where work runs change.
+  The reason is in the entry (a docstring or a test that shows it).
+* ``other``: the outputs can take other bits (another kernel, another order of a sum, another
+  library). A compiled program is still checked against float64 on its first call either way.
+* ``unproven``: it changes which kernels run and nothing yet shows the bits stay the same; treat it
+  as ``other`` until a test says so.
+* ``checks``: it changes what verification does (when, where, how strict, how much memory), not
+  what a program computes. Turning a check off means a wrong result is no longer refused.
+* ``none``: a path, a tool location or process setup, outside any computation.
+
+Kinds: ``user`` (a setting a user may need), ``measure`` (a hook to time or bisect one part against
+the old path; candidates for removal), ``temporary`` (a vendor path kept only as a baseline, with a
+queue item to remove it), ``internal`` (Truestar sets it for its own worker processes), ``file`` (a
+file name Truestar looks for, not an environment variable).
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Mapping, Optional, Tuple
+
+BITS = ("same", "other", "unproven", "checks", "none")
+KINDS = ("user", "measure", "temporary", "internal", "file")
+NAME = re.compile(r"TRUESTAR_[A-Z0-9_]*[A-Z0-9]")
+
+
+@dataclass(frozen=True)
+class Switch:
+    default: str
+    values: str
+    bits: str
+    kind: str
+    owner: str
+    effect: str
+
+
+S = Switch
+SWITCHES: Dict[str, Switch] = {
+    # ---------------------------------------------------------------- verification
+    "TRUESTAR_VERIFY": S(
+        "first", "first, all, 0, off", "checks", "user", "kernel/verify.py",
+        "When a compiled program and its kernels are checked against float64: the first call per shape "
+        "signature, every call (refused inside graphed()), or never (0, debugging only)."),
+    "TRUESTAR_VERIFY_DEVICE": S(
+        "auto", "auto, gpu, cpu", "checks", "user", "kernel/verify.py",
+        "Where the float64 reference of a GPU kernel runs. Same math, tolerances and schedule on "
+        "either side; only the time and the memory used differ."),
+    "TRUESTAR_VERIFY_GPU_MB": S(
+        "the device's free memory less max(1024 MB, 10% of total)", "MB", "checks", "user",
+        "compiler/runtime.py",
+        "A region check whose float64 working set is larger than this stays on the CPU. Unset, the cap "
+        "follows what the GPU has free at the check (its unused torch cache included) less a reserve."),
+    "TRUESTAR_VERIFY_FAULTS": S(
+        "unset", "unset, raise", "checks", "user", "compiler/runtime.py",
+        "A crash inside a derivation, cut verdict, float32 reference or decision replay is named as TS1655 "
+        "(a warning, the verdict falls back as without that evaluation); raise turns it into an error."),
+    "TRUESTAR_VERIFY_HEADROOM_MB": S(
+        "unset", "MB", "checks", "user", "compiler/runtime.py",
+        "Unset: a training step's checks may raise its GPU peak by at most 64 MB (or 15% of that peak, "
+        "whichever is larger); any other call's checks may use the GPU's free memory less max(1 GB, 10% "
+        "of the card), released when the check ends, and a check that runs out of GPU memory runs on "
+        "the CPU. Set: every call's checks may raise the program's peak by at most this (or 15%), the "
+        "strict rule before 2026-11-29 (default then 512). Same float64 math either way."),
+    "TRUESTAR_VERIFY_F64": S(
+        "native", "native, sliced, crt", "checks", "user", "kernel/reference.py",
+        "On CUDA, large float64 reference contractions run as the sliced or CRT float64 matmul on "
+        "int8 tensor cores, proven at least as accurate as native float64 (docs/SLICED_F64.md)."),
+    "TRUESTAR_VERIFY_BIAS": S(
+        "on", "on, warn, off", "checks", "user", "kernel/verify.py",
+        "The systematic bias test of a kernel's error (TS960, docs/BIAS.md): refuse, warn, or skip."),
+    "TRUESTAR_BIAS_LOG": S(
+        "unset", "file path", "none", "measure", "kernel/verify.py",
+        "Appends one JSON line per output the bias test looked at (for false positive studies)."),
+    "TRUESTAR_VERIFY_NOISE": S(
+        "exact", "exact, fast", "checks", "user", "tolerance.py",
+        "The CPU error model noise: torch's serial generator, or counter keyed PCG64 streams on "
+        "several threads (other draws of the same distribution, so a bar can move slightly)."),
+    "TRUESTAR_VERIFY_NOISE_THREADS": S(
+        "0 (automatic)", "integer", "same", "user", "tolerance.py",
+        "Threads for VERIFY_NOISE=fast; the draws are the same for a seed whatever the count."),
+    "TRUESTAR_VERIFY_PREFETCH_MB": S(
+        "64", "MB, 0 off", "same", "user", "tolerance.py",
+        "CPU noise drawn ahead of the error model run, so the draws overlap the runs."),
+    "TRUESTAR_VERIFY_OFFLOAD": S(
+        "auto", "auto, 1, 0", "same", "user", "tolerance.py",
+        "Where a CUDA derivation keeps the tensors it holds across runs. auto: on the device when the "
+        "whole derivation fits (decided from the reference run's measured peak), else on the host, "
+        "one output at a time; 1: always the host; 0: always the device. The same IEEE arithmetic, so "
+        "the same sigma."),
+    "TRUESTAR_VERIFY_RESERVE_MB": S(
+        "1024", "MB", "checks", "user", "tolerance.py",
+        "Host memory the tolerance derivation leaves free; below it the check stops by name before "
+        "the process faults (TS1650)."),
+    "TRUESTAR_VERIFY_MEM_MB": S(
+        "unset (no budget)", "MB", "checks", "user", "tolerance.py",
+        "A cap on how much the process may grow while a tolerance is derived (TS1650)."),
+    "TRUESTAR_VERIFY_MEMO_MB": S(
+        "1024", "MB", "checks", "user", "tolerance.py",
+        "Memory for float64 values kept between regions of one check (at most a quarter of free "
+        "device memory on CUDA)."),
+    "TRUESTAR_VERIFY_BLOCK_MB": S(
+        "256", "MB, at least 1", "checks", "user", "tolerance.py",
+        "The float64 working set of one sigma block; the same numbers as one tile, in less memory."),
+    "TRUESTAR_VERIFY_COMMIT_RESERVE_MB": S(
+        "768", "MB", "checks", "user", "kernel/verify.py",
+        "Windows commit memory the CPU check leaves free before it stops by name."),
+    "TRUESTAR_SENTINELS": S(
+        "off", "nan, inf, overflow, div, all", "checks", "user", "compiler/executor.py",
+        "Compiled in runtime checks on every call (docs/COMPILER.md, Sentinels). They also turn view "
+        "fusion off, since an overflow check sits on the store view fusion would remove."),
+    # ---------------------------------------------------------------- compiler plan
+    "TRUESTAR_GRAPHS": S(
+        "auto", "auto, off", "same", "user", "compiler/runtime.py",
+        "Automatic CUDA graph replay from the second call at a signature, each replay checked bitwise "
+        "against the verified call it was recorded after."),
+    "TRUESTAR_VIEW_FUSION": S(
+        "1", "1, 0, all", "same", "user", "compiler/lower.py",
+        "Cat, slice, reshape, permute and expand of an elementwise value read inside the kernel that "
+        "uses them (CUDA; all: also CPU). Measured bitwise against the unfused Llama step on "
+        "2026-11-28 with the reordering parts off."),
+    "TRUESTAR_ROW_FUSION": S(
+        "0", "0, 1", "other", "user", "compiler/lower.py",
+        "Turns on the fusion parts that move a row reduction into a kernel with other work; measured "
+        "to change the bits of RMSNorm weight gradients, so off by default."),
+    "TRUESTAR_FUSE_SKIP": S(
+        "unset", "cat, views, rnd, reduce_inline, rows, rowonly, rowpairs, pairs", "same", "measure",
+        "compiler/lower.py",
+        "Leaves the named fusion parts out, to bisect which part a difference comes from (part of the "
+        "program record key)."),
+    "TRUESTAR_ROW_OUTPUTS": S(
+        "1", "1, 0, all, update", "same", "user", "compiler/lower.py",
+        "Kernels that store a row statistic next to their outputs per element (CUDA; all: also CPU). "
+        "Bitwise on against off on a Llama training step, CUDA and CPU (tests/test_switch_bits.py)."),
+    "TRUESTAR_MULTI_OUTPUT": S(
+        "1", "1, 0, all", "same", "user", "compiler/lower.py",
+        "Kernels with several outputs instead of one kernel per stored value (CUDA; all: also CPU). "
+        "Bitwise on against off on a Llama training step, CUDA and CPU (tests/test_switch_bits.py)."),
+    "TRUESTAR_ATTENTION_LSE": S(
+        "1", "1, 0", "other", "user", "compiler/lower.py",
+        "The attention forward stores its log sum exp for the compiled backward (CUDA). The backward "
+        "then rounds differently: loss and gradients within 3.7e-9 of off (tests/test_switch_bits.py)."),
+    "TRUESTAR_KERNEL_CAT": S(
+        "1", "1, 0", "same", "measure", "compiler/lower.py",
+        "A float cat is read where it is used and a constant full is a number inside its reader; "
+        "both are copies, no arithmetic changes."),
+    "TRUESTAR_RECOMPUTE_CHEAP": S(
+        "1", "1, 0", "same", "user", "compiler/lower.py",
+        "A cheap elementwise value read by several kernels is computed again in each (GPU); the same "
+        "float32 operations on the same operands."),
+    "TRUESTAR_DECODE_FUSION": S(
+        "twin", "1, all, 0, none, twin, norm", "other", "user", "kernel/triton_backend.py",
+        "Decode step fusions on CUDA: twin contractions in one kernel, and the RMSNorm row statistic "
+        "as a prologue of the projections (norm, slower, opt in). twin (the default) keeps the bits of "
+        "0; norm and all change them at 8 rows and more, within 1e-6 (tests/test_switch_bits.py)."),
+    "TRUESTAR_WGRAD_UPDATE": S(
+        "1", "1, 0", "same", "user", "compiler/lower.py",
+        "The optimizer update of a weight runs in the epilogue of the kernel that computes its gradient "
+        "(CUDA, with the fpstrict stage hook); the bits of the separate kernels (tests/test_wgrad_update.py)."),
+    "TRUESTAR_PDL": S(
+        "0", "1, 0", "same", "measure", "kernel/compiler.py",
+        "Programmatic dependent launch (sm_90 and newer): each kernel waits for the previous grid as its "
+        "first statement, so it can start while the one before drains; timing only, the same bits."),
+    "TRUESTAR_NATIVE_CONV_GRAD": S(
+        "1", "1, 0", "other", "user", "compiler/lower.py",
+        "Convolution gradients on Truestar's own implicit GEMM kernels (compiler/conv_bwd.py); 0 keeps "
+        "the kernel rule lowering (conv_rules.py)."),
+    "TRUESTAR_NATIVE_INDEX_COPY": S(
+        "1", "1, 0", "same", "user", "compiler/gather_native.py",
+        "Truestar's own index_copy with its index checks; 0 keeps torch's index_copy_ (a copy either way)."),
+    "TRUESTAR_ATTENTION_PAIR": S(
+        "1", "1, 0", "same", "measure", "compiler/attention_bwd.py",
+        "The causal attention backward gives each program block i and its mirror n - 1 - i (equal tile counts), "
+        "each block computed as alone, same bits; 0 keeps one block per program for timing."),
+    "TRUESTAR_FUSED_ATTENTION_GRAD": S(
+        "1", "1, 0", "other", "measure", "ir/attention_grad.py",
+        "The fused attention backward (three Truestar kernels); 0 keeps the old lowering for timing."),
+    "TRUESTAR_LINEAR_CROSS_ENTROPY": S(
+        "1", "1, 0", "other", "measure", "ir/fused_ce.py",
+        "A training step fuses its linear head and its loss (the logits are never held whole), 16 bit "
+        "logits included; 0 keeps the separate head for timing."),
+    "TRUESTAR_CPU_TILE": S(
+        "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
+        "The CPU executor runs contractions through shared tiled kernels (kernel/cpu_shared.py), same bits; "
+        "0 brings back the plain loop nests for timing."),
+    "TRUESTAR_TUNE": S(
+        "auto", "auto, on, off", "other", "user", "kernel/tune.py",
+        "Launch config search: launches big enough to matter, every launch, or the default config. "
+        "Another config can sum in another order; the one used is verified."),
+    "TRUESTAR_TUNE_BUDGET": S(
+        "30", "seconds", "other", "user", "kernel/tune.py",
+        "Time for one search; candidates not compiled when it runs out are skipped."),
+    "TRUESTAR_TUNE_WORKERS": S(
+        "0 (up to 8)", "integer", "other", "user", "kernel/tune.py",
+        "Threads compiling tuning candidates; changes bits only through which candidates finish "
+        "inside the budget."),
+    "TRUESTAR_PREFETCH": S(
+        "1", "1, 0", "same", "measure", "kernel/compiler.py",
+        "Kernels are compiled ahead in a pool; 0 compiles each at its own first launch."),
+    "TRUESTAR_FROZEN_WALK": S(
+        "1", "1, 0", "other", "measure", "kernel/triton_backend.py",
+        "Deterministic contractions take the frozen K walk; 0 restores the tiles of before 2026-11-28 "
+        "for timing."),
+    "TRUESTAR_BUCKET_TILES": S(
+        "unset", "JSON file path", "same", "user", "kernel/triton_backend.py",
+        "Laid over the bucket tile table; it cannot name BK, KTAIL or a K chunk, so it cannot change a "
+        "bit."),
+    "TRUESTAR_LOGPROB_KERNEL": S(
+        "1", "1, 0", "same", "user", "serve/logprob_kernel.py",
+        "Serving logprobs in one kernel on CUDA; 0 gives the same bits from the other forms."),
+    "TRUESTAR_TREE_KERNEL": S(
+        "1", "1, 0", "same", "measure", "parallel/tree_kernel.py",
+        "The fixed tree contraction as one Triton kernel; bitwise the torch arm 0 runs instead."),
+    "TRUESTAR_MOE_METHOD": S(
+        "tiles", "tiles, segments", "other", "temporary", "moe/routed.py",
+        "TEMPORARY: segments runs one cuBLAS matmul per expert as the vendor baseline of "
+        "moe_routed_bench; it goes away once the strict float32 tiles are at parity (docs/MOE.md, "
+        "NEXT_QUEUE.md)."),
+    # ---------------------------------------------------------------- Lumen
+    "TRUESTAR_LUMEN": S(
+        "0", "0, 1", "other", "user", "lumen/backend.py",
+        "Kernel compiles opt into Lumen tile kernels (Lumen's output must equal Triton's bit for bit "
+        "or the signature stays on Triton). Library contractions run on Lumen's float32 GEMM "
+        "whatever this switch says (kernel/library.py)."),
+    "TRUESTAR_LUMEN_DECODE": S(
+        "0", "0, 1", "other", "user", "lumen/decode.py",
+        "Decode attention kernels (one softmax term, no masks, head dim 64 or 128, at most 16 query "
+        "rows per KV head, float16 or bfloat16) run on the Lumen decode kernel, checked by its "
+        "translation validator on every compile; other bits than the Triton decode, which stays the "
+        "default (docs/LUMEN.md, section 12). TRUESTAR_LUMEN=1 turns it on as well."),
+    "TRUESTAR_PTXAS": S(
+        "Triton's bundled ptxas", "file path", "none", "user", "lumen/gemm.py",
+        "The ptxas Lumen pins; without one the driver JIT is used and the record says so."),
+    # ---------------------------------------------------------------- Metal
+    "TRUESTAR_METAL_SIMDGROUP": S(
+        "probe", "0, 1", "other", "user", "kernel/metal_backend.py",
+        "Forces SIMD group matrices for Metal contractions on or off instead of the device probe. "
+        "Another summation order (8 x 8 blocks against plain multiply adds), so other bits "
+        "(docs/METAL.md, Determinism); not measured off a Mac."),
+    "TRUESTAR_METAL_ATTENTION": S(
+        "auto", "auto, simd, rows, loops", "other", "user", "kernel/metal_backend.py",
+        "Metal attention kernel shape; each falls back to rows, then loops, where it does not apply. "
+        "The shapes sum in other orders (two pass SIMD group products, a running max per row, serial "
+        "loops: docs/METAL.md), so other bits; not measured off a Mac."),
+    "TRUESTAR_METAL_ATT_GROUP": S(
+        "unset", "threads per group", "other", "measure", "kernel/metal_backend.py",
+        "Threads of the rows attention shape, for measurements (tests/test_metal.py runs 32 and 256). "
+        "The group size sets the order of each row's sums, so other bits; not measured off a Mac."),
+    "TRUESTAR_METAL_ATT_TILE": S(
+        "unset", "8, 16, 32", "unproven", "measure", "kernel/metal_backend.py",
+        "Query rows of the simd attention shape, for measurements (tests/test_metal.py runs 16). "
+        "Needs Apple: Metal kernels have no CPU path, and no run compared the bits."),
+    "TRUESTAR_METAL_LA_BV": S(
+        "the built in cap", "integer", "same", "measure", "linattn/metal_kernels.py",
+        "Value columns per threadgroup in Metal linear attention; a state column never mixes with "
+        "another, so the width changes no bits."),
+    # ---------------------------------------------------------------- caches and paths
+    "TRUESTAR_CACHE_DIR": S(
+        "~/.cache/truestar/kernels", "directory", "none", "user", "compile_cache.py",
+        "The persistent compile cache: kernel sources, tuned configs, Triton binaries, program records."),
+    "TRUESTAR_CACHE_MAX_MB": S(
+        "4096", "MB", "none", "user", "compile_cache.py",
+        "Size cap of the compile cache; least recently used entries are deleted (TS1352)."),
+    "TRUESTAR_COMPILE_CACHE": S(
+        "1", "1, 0, inputs", "same", "user", "compile_cache.py",
+        "Cross process reuse; a record is accepted only when the outputs are bitwise the recorded ones "
+        "from the same kernel binaries. 0 turns reuse off, inputs keys records on input values too."),
+    "TRUESTAR_CACHE": S(
+        "~/.cache/truestar", "directory", "none", "user", "conform/llamacpp.py",
+        "Downloads and builds of the conform and NPU tools (llama.cpp, AI Hub jobs)."),
+    "TRUESTAR_OZAKI2_DIR": S(
+        "<temp>/truestar_ozaki2", "directory", "none", "user", "kernel/ozaki2.py",
+        "Generated Ozaki scheme II kernel sources."),
+    "TRUESTAR_COLLECTIVE_DIR": S(
+        "<temp>/truestar_collectives/<MASTER_PORT>", "directory", "none", "user", "diag/collectives.py",
+        "Where each rank writes its collective records for the hang attribution (docs/DIAGNOSTICS.md)."),
+    "TRUESTAR_LLAMA_CPP": S(
+        "unset", "llama.cpp checkout or install prefix", "none", "user", "conform/llamacpp.py",
+        "The llama.cpp build `truestar conform llamacpp` runs."),
+    "TRUESTAR_DXC_DIR": S(
+        "unset", "directory", "none", "user", "conform/runtimes.py",
+        "Where the DirectX shader compiler is looked up first for the WebGPU runtime."),
+    "TRUESTAR_CUDA_LIBRARY": S(
+        "the platform's driver library", "file name or path", "none", "user", "runtime/cuda.py",
+        "The CUDA driver library the native runtime loads."),
+    "TRUESTAR_HIP_LIBRARY": S(
+        "the platform's HIP library", "file name or path", "none", "user", "runtime/hip.py",
+        "The HIP library the native runtime loads."),
+    "TRUESTAR_EP_LIBRARY": S(
+        "the bundled plugin", "file path", "none", "user", "winml/__init__.py",
+        "The ONNX Runtime execution provider library the WinML worker registers."),
+    "TRUESTAR_WEBGPU_PYTHON": S(
+        "this Python", "interpreter path", "none", "user", "webgpu/client.py",
+        "The Python that hosts the WebGPU worker."),
+    "TRUESTAR_WINML_PYTHON": S(
+        "this Python", "interpreter path", "none", "user", "winml/__init__.py",
+        "The Python that hosts the WinML worker."),
+    "TRUESTAR_WEBNN_CHANNEL": S(
+        "chrome", "chrome, msedge, chromium", "none", "user", "webnn/__init__.py",
+        "The browser channel the WebNN backend drives."),
+    "TRUESTAR_WEBGPU_LOG": S(
+        "set by the client", "file path", "none", "internal", "webgpu/client.py",
+        "The log file the WebGPU and WinML workers write; the client sets it for its worker."),
+    "TRUESTAR_GIT_COMMIT": S(
+        "unset", "commit hash", "none", "user", "fingerprint/run.py",
+        "The commit recorded in a fingerprint when the source has no .git (embedded runs)."),
+    "TRUESTAR_GIT_DIRTY": S(
+        "unknown", "true, false", "none", "user", "fingerprint/run.py",
+        "Whether that source had local changes, recorded next to TRUESTAR_GIT_COMMIT."),
+    "TRUESTAR_SOURCE": S(
+        "none", "a file next to a llama.cpp build", "none", "file", "conform/llamacpp.py",
+        "Not an environment variable: a note file read from a llama.cpp build folder, if present."),
+    # ---------------------------------------------------------------- distributed
+    "TRUESTAR_MASTER": S(
+        "MASTER_ADDR and MASTER_PORT", "host:port", "none", "user", "parallel/devices.py",
+        "Where rank 0 listens; wins over MASTER_ADDR and MASTER_PORT."),
+    "TRUESTAR_RANK": S(
+        "RANK", "0 to world minus 1", "none", "user", "parallel/devices.py",
+        "This process's rank; wins over RANK."),
+    "TRUESTAR_WORLD": S(
+        "WORLD_SIZE, else 1", "integer", "none", "user", "parallel/devices.py",
+        "The number of processes of the job; wins over WORLD_SIZE."),
+    "TRUESTAR_RESTART": S(
+        "0", "0, 1, 2, ...", "none", "internal", "parallel/launch.py",
+        "Set by truestar launch for every rank: which attempt of the job this is (0 first, then one more per restart)."),
+    "TRUESTAR_LOCAL_WORLD": S(
+        "none", "integer", "none", "internal", "parallel/launch.py",
+        "Set by truestar launch for every rank: the number of ranks on this node."),
+}
+del S
+
+
+GROUPS = ("Verification", "Compiler and kernels", "Lumen", "Metal", "Caches, paths and tools", "Distributed")
+
+
+def group(name: str, sw: Switch) -> str:
+    """The section of docs/SWITCHES.md an entry is listed in (one of GROUPS)."""
+    if name.startswith("TRUESTAR_VERIFY") or name in ("TRUESTAR_BIAS_LOG", "TRUESTAR_SENTINELS"):
+        return "Verification"
+    if name.startswith("TRUESTAR_LUMEN") or name == "TRUESTAR_PTXAS":
+        return "Lumen"
+    if name.startswith("TRUESTAR_METAL"):
+        return "Metal"
+    if sw.owner == "parallel/devices.py":
+        return "Distributed"
+    if sw.bits == "none" or name in ("TRUESTAR_COMPILE_CACHE",):
+        return "Caches, paths and tools"
+    return "Compiler and kernels"
+
+
+def scan(root: str, skip: Tuple[str, ...] = ("switches.py",)) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """(mentioned, read) for the Python files under ``root``: every TRUESTAR_ name in the text, and
+    every one that is a whole string constant (an environment read, or a name passed to one), each
+    with ``path:line`` sites relative to ``root`` in forward slashes. ``skip``: paths relative to
+    ``root`` left out (this table itself names every switch)."""
+    mentioned: Dict[str, List[str]] = {}
+    read: Dict[str, List[str]] = {}
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+        for f in sorted(files):
+            if not f.endswith(".py"):
+                continue
+            path = os.path.join(d, f)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            if rel in skip:
+                continue
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            for i, line in enumerate(text.splitlines(), 1):
+                for m in NAME.finditer(line):
+                    mentioned.setdefault(m.group(0), []).append(f"{rel}:{i}")
+            for node in ast.walk(ast.parse(text, filename=path)):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                        and NAME.fullmatch(node.value):
+                    read.setdefault(node.value, []).append(f"{rel}:{node.lineno}")
+    for d in (mentioned, read):
+        for k in d:
+            d[k] = sorted(set(d[k]), key=lambda s: (s.rsplit(":", 1)[0], int(s.rsplit(":", 1)[1])))
+    return mentioned, read
+
+
+def active(environ: Optional[Mapping[str, str]] = None) -> Dict[str, Tuple[str, Optional[Switch]]]:
+    """The TRUESTAR_ variables set in ``environ`` (default ``os.environ``): name -> (value, entry),
+    the entry None for a name Truestar does not read (a typo, or a switch that was removed)."""
+    env = os.environ if environ is None else environ
+    return {k: (v, SWITCHES.get(k)) for k, v in sorted(env.items()) if k.startswith("TRUESTAR_")}
+
+
+# ---------------------------------------------------------------------------------------------- options
+
+_NOT_CHOICES = frozenset({"MB", "integer", "seconds", "directory"})
+
+
+def choices(name: str) -> Optional[Tuple[str, ...]]:
+    """The values a switch accepts when its table row lists them as words (``first, all, 0``), else None
+    (a size, a path, a count: anything is passed on). ``unset`` is in the tuple when the row names it."""
+    parts = [p.strip() for p in SWITCHES[name].values.split(",")]
+    if all(re.fullmatch(r"[A-Za-z0-9_]+", p) and p not in _NOT_CHOICES for p in parts):
+        return tuple(parts)
+    return None
+
+
+def _full_name(key: str) -> str:
+    name = key if key.startswith("TRUESTAR_") else "TRUESTAR_" + key.upper()
+    return name
+
+
+def _usage_error(text: str):
+    from .codes import CodedError
+
+    class OptionError(CodedError, ValueError):
+        code = "TS021"
+
+    return OptionError(text)
+
+
+def _check(key: str, value) -> Tuple[str, Optional[str]]:
+    """(environment name, text or None for unset) for one setting, or a TS021 error."""
+    import difflib
+
+    name = _full_name(key)
+    sw = SWITCHES.get(name)
+    if sw is None or sw.kind != "user":
+        user = sorted(n[9:].lower() for n, s in SWITCHES.items() if s.kind == "user")
+        near = difflib.get_close_matches(key.lower().removeprefix("truestar_"), user, n=3)
+        why = ("is not a setting" if sw is None else
+               f"is a {sw.kind} switch, not a setting (docs/SWITCHES.md)")
+        hint = f" Did you mean {', '.join(repr(n) for n in near)}?" if near else " The names: `truestar switches --all`."
+        raise _usage_error(f"[TS021] truestar.options: {key!r} {why}.{hint}")
+    if value is None:
+        text = None
+    elif isinstance(value, bool):
+        text = "1" if value else "0"
+    else:
+        text = str(value)
+    ch = choices(name)
+    if text is not None and ch is not None and "unset" in ch and text.strip().lower() == "unset":
+        text = None
+    if text is not None and ch is not None and text.strip().lower() not in {c.lower() for c in ch}:
+        raise _usage_error(f"[TS021] truestar.options: {key}={value!r} is not one of {', '.join(ch)}. "
+                           f"{sw.effect}")
+    return name, text
+
+
+class options:
+    """Set TRUESTAR_ settings from Python: for the rest of the process, or for one ``with`` block.
+
+    Every setting is a keyword: its name without the ``TRUESTAR_`` prefix, in lower case
+    (``verify`` for ``TRUESTAR_VERIFY``). A value is a string, a number, a bool (``True`` is ``1``) or
+    None, which removes the setting. Only the settings of docs/SWITCHES.md that are meant for users
+    can be set; any other name, and any value outside a setting's listed choices, raises TS021 before
+    anything changes. A setting is read when a program is compiled or a check runs, so set it before
+    the call it is meant for; it changes nothing in a program that already ran. You need none of
+    them: with nothing set you get the defaults.
+
+    Args:
+        **settings: name=value pairs, for example ``verify="all"``, ``sentinels="nan"``, ``lumen=True``.
+    Returns:
+        An object that is a context manager: on exit it puts each setting back to what it was.
+        ``options.current()`` gives the settings now set.
+    Raises:
+        TS021: a name that is not a user setting, or a value outside the setting's choices.
+    Example:
+        import truestar
+
+        with truestar.options(verify="all"):
+            assert truestar.options.current()["verify"] == "all"
+        assert "verify" not in truestar.options.current()
+    """
+
+    def __init__(self, **settings) -> None:
+        resolved = [(k, *_check(k, v)) for k, v in settings.items()]     # every name and value, before any change
+        self._saved = {name: os.environ.get(name) for _, name, _ in resolved}
+        for _, name, text in resolved:
+            if text is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = text
+
+    def __enter__(self) -> "options":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for name, old in self._saved.items():
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
+
+    @staticmethod
+    def current() -> Dict[str, str]:
+        """The user settings that are set now, as ``{name without TRUESTAR_, lower case: value}``."""
+        return {n[9:].lower(): v for n, (v, sw) in active().items() if sw is not None and sw.kind == "user"}

@@ -110,8 +110,8 @@ def tolerance(dtype: torch.dtype, H: int, inter: int, k: int, tf32: bool = False
 
 
 def _tf32(x: torch.Tensor) -> bool:
-    return x.is_cuda and x.dtype == torch.float32 and (
-        torch.backends.cuda.matmul.allow_tf32 or torch.get_float32_matmul_precision() != "highest")
+    from .routed import _tf32_allowed
+    return _tf32_allowed(x)
 
 
 def grouped_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up: torch.Tensor,
@@ -143,11 +143,29 @@ def grouped_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up
 def static_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up: torch.Tensor,
                    down: torch.Tensor, act: Callable) -> torch.Tensor:
     """Every expert on every token, the routed ones kept by a mask (the importer's form)."""
+    return static_experts_fn(x, idx, w, gate_up.shape[0], lambda h, e: _apply(h, gate_up[e], down[e], act))
+
+
+# The kernel backends inline an elementwise value into its reader, so the running sum over E experts
+# became one expression E levels deep (256 experts: "too many nested parentheses" on the CPU). A sum
+# over a new axis of size 1 is a reduction, which the compiler stores.
+_STORE_EVERY = 32
+
+
+def static_experts_fn(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, num_experts: int,
+                      apply: Callable[[torch.Tensor, int], torch.Tensor],
+                      out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+    """The static form for any expert computation: ``apply(x, e)`` is expert e on every token (the
+    layout of the weights, biases and gate are the caller's). Unrouted experts add an exact zero.
+    ``out_dtype`` is the dtype the eager loop accumulates in (default: the dtype of x)."""
+    acc = out_dtype or x.dtype
     out = None
-    for e in range(gate_up.shape[0]):
+    for e in range(num_experts):
         hit = idx == e                                               # [T, k]; at most one slot per token
         we = torch.where(hit, w, torch.zeros_like(w)).sum(-1, keepdim=True)   # exact: one term or none
-        y = _apply(x, gate_up[e], down[e], act)
-        c = torch.where(hit.any(-1, keepdim=True), y * we, torch.zeros_like(y)).to(x.dtype)  # as eager: per expert
+        y = apply(x, e)
+        c = torch.where(hit.any(-1, keepdim=True), y * we, torch.zeros_like(y)).to(acc)  # as eager: per expert
         out = c if out is None else out + c
-    return out.to(x.dtype)
+        if (e + 1) % _STORE_EVERY == 0 and e + 1 < num_experts:
+            out = out.unsqueeze(-1).sum(-1)     # the same bits (a sum of one term), computed and stored
+    return out.to(acc)

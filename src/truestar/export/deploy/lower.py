@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-import sympy
+from ..._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from ...ir import reference
@@ -69,7 +69,7 @@ def static_shape(target: str, v: Value, node: Optional[Node] = None) -> Tuple[in
 
 
 def symbolic_entries(shape: Sequence) -> List[int]:
-    return [i for i, d in enumerate(shape) if isinstance(d, sympy.Basic) and not d.is_Integer]
+    return [i for i, d in enumerate(shape) if is_a(d, "Basic") and not d.is_Integer]
 
 
 _NEVER_FOLD = {"random", "random_batched", "multinomial", "cond", "loop", "custom_vjp", "frozen"}
@@ -91,7 +91,7 @@ def prepare(prog: Program) -> Lowered:
         foldable = (n.op not in _NEVER_FOLD and not n.extra_outputs and n.op in reference.IMPLS
                     and all(i is None or i.name in consts for i in n.inputs)
                     and all(is_const(d) for d in n.output.type.shape)
-                    and not any(isinstance(a, sympy.Basic) for a in n.attrs.values()))
+                    and not any(is_a(a, "Basic") for a in n.attrs.values()))
         if foldable:
             args = [None if i is None else consts[i.name].to(reference._compute_dtype(consts[i.name].dtype))
                     for i in n.inputs]

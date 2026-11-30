@@ -78,6 +78,7 @@ def test_eager_pytorch_is_not_row_invariant_even_in_float64():
     assert not r.invariant and r.codes == ["TS705"] and r.max_abs < 1e-12
 
 
+@pytest.mark.slow
 @gpu
 def test_compiled_deterministic_target_is_row_invariant_and_speculative_is_exact():
     from truestar.compiler import compile_program

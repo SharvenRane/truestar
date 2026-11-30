@@ -21,6 +21,18 @@ floor_out half its smallest subnormal. The sqrt(K) term is the probabilistic acc
 (Higham and Mary, 2019) with LAMBDA = 16; the worst case bound K * 2^-23 * S is reported too.
 Correct kernels measured at most 0.036 of the bound over the formats, shapes and tile buckets in
 the tests (docs/QUANT.md).
+
+Two formats get their own, tighter or wider, derived bound:
+
+* `int8_dyn`: the int32 accumulation is exact, so with A the exact integer dot product the kernel
+  computes fl_out(fl(fl(fl(A) sx) sw)): three float32 roundings and one output rounding, and
+
+      |y - ref| <= u_out |ref| + (1 + u_out) gamma_3 |ref| + floor_out,  gamma_3 = 3u / (1 - 3u)
+
+  with u = 2^-24. No accumulation term, no sqrt(K): any error beyond the scale and output
+  roundings is a bug.
+* `fp8_e4m3:b128`: each 128 wide K step is a float32 dot product (the accumulation term above),
+  then two scale multiplies and one add per step, which add 3 u S to the accumulation term.
 """
 
 from __future__ import annotations
@@ -136,7 +148,22 @@ def check_quantizer(x: torch.Tensor, act: F.QuantAct) -> Tuple[int, int]:
     M, K = x.shape
     bad = 0
     amb = 0
-    if fmt.kind == "fp8":
+    if fmt.kind == "int8_dyn":
+        s_exp = F.div_f32_rn(x.abs().amax(dim=1), 127.0)
+        bad += int((s_exp != act.scale).sum())
+        sv = act.scale.to(F.F64)[:, None].expand(M, K)
+        ex = torch.where(sv > 0, x64 / torch.where(sv > 0, sv, torch.ones_like(sv)),
+                         torch.zeros_like(x64))
+        want = F.round_half_even_int(ex, -127, 127)
+        bad += int((want != act.codes()).sum())
+        return bad, amb
+    if fmt.kind == "fp8" and fmt.scale == "block":
+        codec = F.FP8[fmt.elem]
+        B = fmt.group
+        s_exp = F.div_f32_rn(x.abs().view(M, K // B, B).amax(dim=2), codec.max_finite)
+        bad += int((s_exp != act.scale).sum())
+        sv = act.scales_f64()
+    elif fmt.kind == "fp8":
         codec = F.FP8[fmt.elem]
         s_exp = F.div_f32_rn(x.abs().amax(dim=1), codec.max_finite)
         bad += int((s_exp != act.scale).sum())
@@ -185,8 +212,7 @@ def check_matmul(x: torch.Tensor, qw: F.QuantWeight, y: torch.Tensor,
     nonfinite = int((~torch.isfinite(yd) & finite_ref).sum())
     err = (yd - ref).abs()
     err = torch.where(torch.isfinite(err), err, torch.full_like(err, math.inf))
-    tol = u * ref.abs() + LAMBDA * math.sqrt(K) * U32 * S * (1 + u) + FLOOR_OUT[y.dtype]
-    worst = u * ref.abs() + K * 2.0 * U32 * S * (1 + u) + FLOOR_OUT[y.dtype]
+    tol, worst = bound(qw.fmt, K, ref, S, y.dtype)
     r = err / tol
     flat = int(torch.argmax(torch.where(torch.isnan(r), torch.full_like(r, math.inf), r)))
     ratio = float(r.reshape(-1)[flat])
@@ -194,6 +220,28 @@ def check_matmul(x: torch.Tensor, qw: F.QuantWeight, y: torch.Tensor,
     qm, qa = check_quantizer(x, act) if act is not None else (0, 0)
     return KernelCheck(qw.fmt.spec, (M, N, K), ratio, float((err / worst).max()),
                        float(err.max()) / scale, (flat // N, flat % N), nonfinite, qm, qa, layer)
+
+
+def gamma(n: int, u: float = U32) -> float:
+    """gamma_n = n u / (1 - n u): the relative error of n roundings (Higham, Lemma 3.1)."""
+    return n * u / (1 - n * u)
+
+
+def bound(fmt: F.Format, K: int, ref: torch.Tensor, S: torch.Tensor, out_dtype):
+    """(tol, worst) per output element for a kernel of format `fmt` (module docstring)."""
+    u = U_OUT[out_dtype]
+    fl = FLOOR_OUT[out_dtype]
+    if fmt.kind == "int8_dyn":
+        t = u * ref.abs() + (1 + u) * gamma(3) * ref.abs() + fl
+        return t, t
+    extra = 3.0 if (fmt.kind == "fp8" and fmt.scale == "block") else 0.0
+    # nf4: each weight is the float32 product level * absmax (one float32 rounding), rounded once
+    # more to the activation dtype (u, the output dtype here) before the dot: at most
+    # (u + 2 u32) |w| per weight, so (u + 2 u32) S over the dot product
+    wround = (u + 2.0 * U32) if fmt.kind == "nf4" else 0.0
+    tol = u * ref.abs() + ((LAMBDA * math.sqrt(K) + extra) * U32 + wround) * S * (1 + u) + fl
+    worst = u * ref.abs() + ((K * 2.0 + extra) * U32 + wround) * S * (1 + u) + fl
+    return tol, worst
 
 
 # ----------------------------------------------------------------------------- diagnosis
@@ -241,8 +289,39 @@ def diagnose(qw: F.QuantWeight, run: Callable[[torch.Tensor], torch.Tensor],
                + (f" and {len(gcols)} of {K // G} {unit}s ({_ranges(gcols)}) of {G} inputs"
                   if G < K else ""))
     n0 = int(chans[0])
+    if qw.fmt.zp:
+        off = _zero_offsets(We[n0].cpu(), Wd[n0].cpu(), qw.scales_f64()[n0].cpu(), G, u)
+        if off:
+            out.extend(f"channel {n0}: {m}" for m in off)
+            return out
     out.extend(_explain_row(We[n0].cpu(), Wd[n0].cpu(), qw.scales_f64()[n0].cpu(), n0, G, K, unit, u,
                             TINY_OUT[dtype]))
+    return out
+
+
+def _zero_offsets(we: torch.Tensor, wd: torch.Tensor, sc: torch.Tensor, G: int,
+                  u: float) -> List[str]:
+    """For a format with zero points: are the wrong groups off by one constant each, a whole
+    number of scale steps? That is a wrong zero point (another group's zero, or an off by one
+    such as a GPTQ v1 zero read without its + 1). Empty when the pattern is something else."""
+    K = we.numel()
+    d = (we - wd).view(K // G, G)
+    s = sc.view(K // G, G)[:, 0]
+    tol = 4 * u * wd.abs().view(K // G, G).amax(dim=1) + 1e-30
+    const = (d - d[:, :1]).abs().amax(dim=1) <= 2 * tol
+    wrong = (d[:, 0].abs() > tol).nonzero().flatten().tolist()
+    if not wrong or not bool(const[wrong].all()):
+        return []
+    # the effective weight carries one output rounding (up to 15 u steps for |u - z| <= 15)
+    steps = [float(d[g].mean() / s[g]) for g in wrong if float(s[g]) > 0]
+    if not steps or any(abs(v - round(v)) > 0.05 for v in steps):
+        return []
+    whole = sorted({int(round(v)) for v in steps})
+    out = [f"{len(wrong)} of {K // G} groups ({_ranges(wrong)}) off by a constant of "
+           f"{', '.join(str(v) for v in whole[:4])} times the group scale: a wrong zero point"]
+    if whole == [1] or whole == [-1]:
+        out.append("every wrong group is off by exactly one step: the zero point is off by one "
+                   "(a GPTQ v1 zero read without its + 1, or a v2 zero read with it)")
     return out
 
 
@@ -361,6 +440,16 @@ def quantize_act_ref(x: torch.Tensor, fmt: F.Format) -> torch.Tensor:
     shp = x64.shape
     x2 = x64.reshape(-1, shp[-1])
     M, K = x2.shape
+    if fmt.kind == "int8_dyn":
+        s = x2.abs().amax(dim=1, keepdim=True) / 127
+        q = torch.where(s > 0, x2 / torch.where(s > 0, s, torch.ones_like(s)), torch.zeros_like(x2))
+        return (F.round_half_even_int(q, -127, 127).to(F.F64) * s).reshape(shp)
+    if fmt.kind == "fp8" and fmt.scale == "block":
+        codec = F.FP8[fmt.elem]
+        B = fmt.group
+        s = (x2.abs().view(M, K // B, B).amax(dim=2) / codec.max_finite).repeat_interleave(B, dim=1)
+        q = torch.where(s > 0, x2 / torch.where(s > 0, s, torch.ones_like(s)), torch.zeros_like(x2))
+        return (codec.decode(codec.encode(q)) * s).reshape(shp)
     if fmt.kind == "fp8":
         codec = F.FP8[fmt.elem]
         s = x2.abs().amax(dim=1, keepdim=True) / codec.max_finite

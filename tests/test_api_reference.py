@@ -1,0 +1,45 @@
+"""docs/api/ is the API reference generated from docstrings: every public name of the modules in
+scripts/gen_api_reference.py MODULES has a docstring, and the committed pages are current."""
+
+import importlib.util
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _gen():
+    spec = importlib.util.spec_from_file_location("gen_api_reference",
+                                                  os.path.join(ROOT, "scripts", "gen_api_reference.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_every_public_name_has_a_docstring():
+    assert _gen().undocumented() == []
+
+
+def test_the_reference_pages_are_current():
+    assert _gen().problems() == [], "run: PYTHONPATH=src python scripts/gen_api_reference.py"
+
+
+def test_a_name_without_a_docstring_is_reported(monkeypatch):
+    g = _gen()
+    import types
+
+    mod = types.ModuleType("truestar_fake_api")
+    exec("def documented():\n    '''Has one.'''\n\ndef bare():\n    pass\n__all__ = ['documented', 'bare']\n",
+         mod.__dict__)
+    monkeypatch.setitem(__import__("sys").modules, "truestar_fake_api", mod)
+    monkeypatch.setattr(g, "MODULES", [("truestar_fake_api", "fake", "a test module")])
+    assert g.undocumented() == [("truestar_fake_api", "bare")]
+    page = g.render_module("truestar_fake_api", "fake", "a test module")
+    assert "UNDOCUMENTED" in page and "Has one." in page
+
+
+def test_pages_hold_no_machine_paths_or_addresses():
+    pages, _ = _gen().build()
+    for name, text in pages.items():
+        assert " at 0x" not in text, name
+        for marker in ("site-packages", "\\Users\\", "/home/", "/srv/"):
+            assert marker not in text, (name, marker)

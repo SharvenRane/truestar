@@ -118,8 +118,30 @@ error flat. `chain_error` reports TS1062 when the last quarter is above 4x the f
   applied as row scales after the dots, so q and k are the only key width operands (this halved the
   shared memory of the dk 128 case and made it compile).
 
-Per key channel decay (gated linear attention, Kimi Delta Attention) has no Triton kernel yet: it
-runs in the chunked PyTorch form (`chunked.py`), on CPU or CUDA, verified the same way.
+Per key channel decay (gated linear attention, Kimi Delta Attention) runs the same two kernels since
+2026-11-25 (`CHANNEL`): the intra chunk scores `A_ij = sum_d q_id k_jd exp(c_id - c_jd)` are not one
+dot any more, so they are built one row i at a time from `k * exp(c_i - c)` masked to `j <= i` and
+reduced over the key channels (every exponent is at most 0, so no overflow however strong the decay);
+the prep kernel's `M` likewise with `j < i`; `q` takes `exp(c)` and `k` takes `exp(c_C - c)` as
+elementwise scales before their dots, and the state decays per key row. Same deterministic config
+(chunk 16, dims only), no atomics. Checked against float64 (tests/test_linattn.py,
+`test_channel_decay_triton_*`: dk 16 to 128, decays down to -13 per step and channel, errors under
+5e-6, bitwise run to run and row alone against in a batch; gradients through the chunked form).
+
+Measured (`scripts/bench_linattn_channel.py`, `results/linattn_channel/bench_5070ti.json`, RTX 5070
+Ti at 99% utilization from other jobs before and after, so absolute times carry noise; the two forms
+interleave in 5 rounds; float32, forward, deterministic):
+
+| shape (B, T, H, dk, dv), rule | chunked PyTorch ms | Triton ms | speedup | first call error vs float64 |
+|---|---|---|---|---|
+| GLA 1.3B like (1, 4096, 4, 256, 256), add | 460.6 | 22.0 | 20.9x | 1.6e-6 |
+| GLA (4, 2048, 16, 64, 64), add | 301.5 | 1.62 | 186x | 7.6e-7 |
+| KDA, Kimi Linear layer (1, 4096, 32, 128, 128), delta | 569.8 | 50.6 | 11.3x | 1.2e-6 |
+| KDA (4, 2048, 16, 64, 64), delta | 218.7 | 4.43 | 49.4x | 1.0e-6 |
+
+The per row score build costs C exps per key channel and row (as the PyTorch form's pair tensor
+does) without materializing the `[C, C, dk]` tensor; it is the slow part of the channel kernel, and
+a sub chunked tensor core form (as fla does) is the next step if a layer needs it.
 `linear_attention(impl=None)` picks the kernels when they run the call and says what it ran in
 `last_call()`; `impl="triton"` refuses the rest with TS1061, never a quiet switch.
 
@@ -221,8 +243,12 @@ of section 10 are registered, so it is True for `Mamba2Mixer`, `FalconH1Mixer`, 
 
 ## 9. Limits (2026-11-24)
 
-* No Triton kernel for per key channel decay; it runs in the chunked PyTorch form (slower, O(C^2 dk)
-  memory per chunk).
+* Per key channel decay runs the Triton kernels since 2026-11-25 (section 4) with a per row score
+  build (CUDA cores, not tensor cores); no Metal kernel for it.
+* 16 bit tensor core dots for `q k^T` (the one dot whose operands are the 16 bit inputs, exact
+  products in float32) were tried on 2026-11-25 and not shipped: bfloat16 and float16 inputs at the
+  four speed shapes of section 7 ran 0.92x to 1.03x of the float32 dot (RTX 5070 Ti, shared), with
+  the same errors; the kernel is bound by its sequential state dots, which take the float32 state.
 * No fused backward: gradients come from autograd through the chunked PyTorch form.
 * Head dims up to 256; dk 256 was not measured for speed.
 * Mamba 3's complex valued state and MIMO recurrence are not covered.
@@ -247,10 +273,12 @@ g = dt A; Gated DeltaNet: rule delta, scale 1/sqrt(dk)). The importer turns it i
 through the float64 recurrence), vmap by the exact per element loop, compiled as a library step
 that runs section 4's kernels on CUDA and the chunked form on the CPU, checked on its first call.
 
-Still refused, with the reason in the message: a class with no lowering (Kimi Delta Attention,
-lightning attention, mLSTM, the layers of MoE families, which TS940 refuses first), a transformers
-without the module function (4.48), a program exported without the lowering, and (TS1150) a call
-with an initial recurrent state or a final state request (generation with a cache).
+Still refused, with the reason in the message: a class with no lowering (lightning attention,
+mLSTM, the layers of Qwen3.5 MoE and Granite 4 hybrids; Kimi Delta Attention, Qwen3 Next and
+Nemotron H are lowered since 2026-11-28), a transformers without the module function (4.48) and a
+program exported without the lowering. A call with an initial recurrent state or a final state
+request (generation with a cache) was refused with TS1150 until 2026-11-28 and is lowered since
+(section 13), except for Kimi Delta Attention, which keeps TS1150 there.
 
 Measured, transformers 5.24.0 (from a local wheel on the ts env), torch 2.11, CPU, test configs of
 `testing_hf.LOWERED_2026`:
@@ -310,6 +338,39 @@ kernels of about 0.1 ms each; Qwen3.5 is dominated by its 51 CPU kernels. A larg
 cut the loop but changes the bits of every CPU linear attention program (the chunk is part of the
 summation order, section 4), so it was not changed here; nor were the CPU kernels. Not shipped.
 
+**Batched chunk form on the CPU (2026-11-25).** Only the state is sequential. `chunked` now runs
+every product that does not need the state of its own chunk once for all chunks as one batched
+product: rule `add` keeps no product in the chunk loop (the state update `exp(c_C) S + K^T V` is an
+elementwise multiply add on a batched `K^T V`), rule `delta` keeps 2 of 4 (`Wk S` and `K^T U`), and
+the outputs `q S + A U` are one batched product after the loop. The chunk (16) and every operation
+are those of the plain loop, in the loop's order, with the same per matrix shapes and layouts (a
+column major `U` piece stays column major in the stack). The bits are the loop's: the BLAS chooses
+its batched kernel by the batch count too, and for some shapes (float64 with a 256 wide key at
+chunk 16) the batched product rounds differently, so equality is never assumed. The first call of
+each signature (shapes, strides, dtypes, rule, chunk, thread count) runs both forms and compares
+them bit for bit; a signature that matched runs the batched form afterwards, one that did not keeps
+the loop. Calls under autograd run the loop, so gradients are unchanged. Measured on 216 cases
+(both rules, three decays, float32, float64 and bfloat16, six shapes, chunks 16 and 64): 210 bitwise
+equal, the 6 others are the float64 dk 256 chunk 16 cases, which keep the loop. Tests:
+`test_batched_chunk_form_*` and `test_tracked_calls_run_the_loop` in tests/test_linattn.py.
+
+Measured with `scripts/bench_linattn_cpu_ab.py` (the desktop CPU, 12 threads, shared with other
+jobs; eager, loop and batched interleaved in 15 rounds, best of 3 per round, median over rounds;
+batch 4, 256 tokens, float32, `results/linattn_import/cpu_ab.json`); the compiled outputs of both
+arms are bitwise equal in every family:
+
+| family | eager ms | compiled, loop ms | compiled, batched ms | gain | against eager |
+|---|---|---|---|---|---|
+| Mamba 2 | 7.30 | 10.09 | 7.41 | 1.36x | 0.98x |
+| Qwen3.5 | 8.28 | 17.94 | 17.14 | 1.05x | 0.48x |
+| Bamba | 6.64 | 15.08 | 13.24 | 1.14x | 0.50x |
+| Zamba 2 | 9.51 | 18.82 | 15.94 | 1.18x | 0.60x |
+| Falcon H1 | 432.9 | 223.6 | 197.3 | 1.13x | 2.19x |
+
+Mamba 2 on the CPU is now at parity with eager (it was 0.39x to 0.53x); the rest of its compiled
+call and most of Qwen3.5's is the generated CPU kernels (about 0.1 ms each), not the recurrence.
+Not tried: a numba kernel for the chunk loop (its own summation order would change the bits).
+
 Gaps found (not fixed here):
 
 * Falcon H1 on CUDA at the test shape (batch 3, 6 tokens): the Triton kernel's own float64 check
@@ -323,3 +384,335 @@ Gaps found (not fixed here):
   Qwen3.5 model itself passes its checks on CPU and CUDA.
 * A `slice_scatter` with a step other than 1 is a kernel only when it writes one entry; the real
   Qwen3.5 rotary sections (11 entries) fall back to the float64 reference for that op.
+
+## 11. Decode step kernel and the hybrid model gap, 2026-11-27 (L4 numbers partly pending)
+
+The premise that the imported hybrid families run 0.45x to 0.70x of transformers eager on CUDA (the
+section 10 table measured before the automatic CUDA graph) is out of date. A Modal L4 smoke run on
+2026-11-27 (`scripts/bench_linattn_gap.py`, 3 rounds of 2 calls, so not a valid median under the
+benchmark rules; transformers 5.24.1, torch 2.11, fla-core 0.6.0 installed, TF32 off in torch) gave,
+batch 4, 256 tokens, float32, forward:
+
+| family | transformers eager ms | Truestar ms | speedup | Truestar bitwise run to run |
+|---|---|---|---|---|
+| Mamba 2 (pure PyTorch eager, no mamba_ssm) | 5.70 | 0.309 | 18.4x | yes |
+| Qwen3.5 (eager calls fla's chunk kernel, since fla is installed) | 5.88 | 0.511 | 11.5x | yes |
+
+The other families, the torch.compile max autotune baseline and the 20 round medians are pending
+(Modal credit exhausted on 2026-11-27 before the full run).
+
+Op level, same smoke run (CUDA graph replay, microseconds; error = largest error against the float64
+recurrence relative to its largest value; fla's float32 dots are TF32):
+
+| shape (B, T, H, dk, dv), rule | Truestar strict | Truestar TF32 | fla | error Truestar / Truestar TF32 / fla |
+|---|---|---|---|---|
+| Qwen3.5 zoo layer prefill (4, 256, 4, 8, 8), delta | 46.4 | 44.7 | 76.2 | 2.2e-7 / 1.5e-3 / 1.6e-3 |
+| Qwen3.5 class prefill (2, 2048, 16, 128, 128), delta | 5602 | 3175 | 2707 | 5.2e-7 / 1.9e-3 / 1.9e-3 |
+| Qwen3.5 zoo layer decode, chunk kernels (4, 1, 4, 8, 8) | 27.1 | 26.2 | 18.4 | 7.7e-8 / 1.7e-3 / not comparable |
+| Qwen3.5 class decode, chunk kernels (2, 1, 16, 128, 128) | 51.3 | 43.3 | 23.7 | 3.9e-7 / 1.3e-3 / not comparable |
+
+(The smoke run passed beta to fla's fused recurrent kernel positionally, where fla 0.6 takes `gk`, so
+its decode errors are not comparable; the script now passes keywords.) So Truestar wins the zoo
+shapes and loses to fla at the realistic Gated DeltaNet width: 1.17x slower with TF32 dots, 2.07x
+slower in strict float32 (fla has no strict float32 mode), and 1.5x to 2.2x slower on one token
+decode, where the chunk kernels pad the token to a chunk of 16 and the delta rule launches two
+kernels.
+
+What was added:
+
+* `_la_step` (triton_kernels.py): the recurrence one step at a time, one launch, the state slice in
+  float32 registers, every sum over the key width in one fixed order set by the dims and warps.
+  Checked against float64 on its first call like the chunk kernels; tests
+  `test_decode_step_kernel_matches_float64_and_is_bitwise_stable` (both rules, three decays, three
+  shapes, decays down to -3 per step, errors under 1e-5, bitwise run to run and for a row alone
+  against in a batch), `test_decode_steps_chain_like_one_long_call` (40 chained steps against the
+  float64 recurrence of all 40) and `test_decode_step_gradients_against_float64`. It is OFF by default
+  (`STEP_MAX_T = 0`): its speed against the chunk kernels has not been measured on an idle GPU, and a
+  run on the busy desktop GPU (99% used by other jobs, numbers not valid) did not show a win. Not
+  shipped as the default until measured.
+* `linear_attention` skips the autograd node when no input needs a gradient (same kernels, same bits,
+  less host time per call).
+
+Model level decode of an imported hybrid was open here (no transformers model with a cache was
+imported, so the recurrent state path had no end to end caller); section 13 closes it.
+
+Commands for the pending rows (an idle L4, inside a quiet window):
+
+    python scripts/bench_linattn_gap.py --part all --rounds 20 --inner 5 --warm 0.5 --model-nofla --out results/linattn_import/gap_l4.json
+    python scripts/bench_linattn_decode_ab.py --rounds 20
+
+## 12. Two pass prefill, 2026-11-28 (verified, speed not measured yet)
+
+Why: at the Gated DeltaNet width of section 11 the one pass kernel `_la_fwd` runs 128 programs
+(4 blocks of value columns times 32 batch and head pairs), each walking 128 chunks with five dots
+per chunk, so most of the GPU waits on a chain that is five dots long per chunk. Only two of the
+five dots need the state of the chunk before.
+
+What was added (`triton_kernels.py`, `linear_attention(..., passes=2, carry=...)`):
+
+* `_la_carry`, pass 1, one launch, one program per (block of value columns, batch and head), the
+  chunks in the fixed order 0, 1, 2, ...: per chunk the pseudo values `U = Wv - Wk S` (delta rule;
+  written over `Wv` in the scratch buffer) and the next state `S' = exp(c_C) S + (k * exp(c_C - c))^T U`.
+  Nothing else is sequential.
+* `_la_emit`, pass 2, one program per (chunk, block of value columns, batch and head), every chunk
+  at once: the intra chunk scores `A`, then `o = scale ((q * exp(c)) S + A U)`. No program of this
+  pass reads what another one writes.
+* What pass 1 leaves of the state for pass 2 is the `carry`. `"state"`: the state entering every
+  chunk, `4 B H ceil(T / C) dk dv` bytes (256 MiB at B 2, T 2048, H 16, dk = dv = 128, chunk 16),
+  and pass 1 is two dots per chunk. `"proj"`: the query projection `(q * exp(c)) S`, a buffer of
+  the output's size in float32 (32 MiB at that shape), and pass 1 is three dots per chunk. The
+  default is `"proj"`: its memory does not grow with `dk`, and no call is refused for its size.
+  `"state"` runs when a call names it and is refused (TS1061) above `STATE_SCRATCH_MAX` (1 GiB).
+  The carry is never picked from the batch or the length, so the bits depend on the inputs only.
+* The delta rule's `_la_prep` is unchanged and runs first, as before.
+
+Bits (tests/test_linattn.py, `test_two_pass_*`, RTX 5070 Ti, Triton 3.7.1):
+
+* Every dot of the two pass kernels has the shape and operands of the same dot in `_la_fwd`, and
+  the results are the same bits: with no decay and with a per head decay the output and the final
+  state of `passes=2` equal `passes=1` bit for bit, in strict float32 for float32, float16 and
+  bfloat16 inputs and with TF32 dots for float32 inputs, both rules, at key widths 48, 64 and 128
+  (the per head decay also at 4, 8, 17 and 256 in strict float32). The two carries give the same
+  bits there too.
+* With a per key channel decay the sums over the chunk and the key channels (`tl.cumsum`, `tl.sum`)
+  run in the layout Triton gives each kernel, so the two pass outputs equal the one pass outputs
+  to rounding, not to the bit (largest difference 1.7e-7 of the largest output at dk = dv = 64 and
+  128), and at key widths 4, 8 and 17 with the add rule the two carries differ from each other in
+  the last place as well. Each kernel and carry is bitwise stable on its own (run to run, a row
+  alone against in a batch), and all agree with float64 alike.
+* The value blocks and warps of both passes (`TILES`) do not change the bits (six tiles, dk = dv =
+  64 and 128, per head and per channel decay).
+* Run to run, a row alone against in a batch, the batch cut into parts, and three simulated SM
+  counts: bitwise equal. `deterministic=True` pins chunk 16 and refuses another (TS1063).
+* Chunk sizes 16, 32 and 64 agree with float64 and with each other to under 2e-5 per element, and
+  the error does not grow over 4096 steps (same bounds as the one pass tests).
+
+Against float64 at the section 11 shape (2, 2048, 16, 128, 128), delta rule, largest error relative
+to the largest reference value (`scripts/bench_linattn_prefill.py --dry`, which times nothing):
+5.2e-7 strict float32 and 1.9e-3 with TF32 dots for float32 inputs, the one pass kernel's numbers to
+every digit; bfloat16 inputs 2.0e-3 strict (the rounding of the 16 bit output) and 2.8e-3 with TF32;
+float16 inputs 2.5e-4 and 1.4e-3. The first call check, its tolerance and the gradient (autograd
+through the chunked form) are those of section 6. A strict call no longer marks the TF32 call of
+the same shapes as checked (the dot precision is part of the check's signature since this change).
+
+Status: **off by default** (`TWO_PASS_MIN_T = 0`). The desktop GPU was at 99% from other jobs on
+2026-11-28 and no Modal credit was left, so no time was measured, and nothing here claims the two
+pass kernels are faster. `TILES` holds the one pass kernel's measured tile (32 value columns, 4
+warps up to a key width of 64, 8 above) for both passes as a starting point, not a tuned choice:
+the sweep below picks the tiles for dk = dv = 64 and 128, strict and TF32. If the A/B shows a win,
+set `TWO_PASS_MIN_T` (calls of at least that many steps then run two passes; for no decay and a per
+head decay that changes no bits).
+
+Commands for the quiet window (idle GPU; on the desktop under `tools/gpulock.py`; fla-core 0.6.0
+installed for the fla arm, else that arm is skipped and says so):
+
+    python scripts/bench_linattn_prefill.py --rounds 20 --inner 5 --warm 0.5 --out results/linattn_prefill/ab.json
+    python scripts/bench_linattn_prefill.py --sweep --shapes gdn_real,gdn_64,ssd_real,ssd_64 --rounds 20 --inner 5 --warm 0.25 --out results/linattn_prefill/sweep.json
+    python scripts/bench_linattn_gap.py --part op --shapes gdn_real,ssd_real,gdn_zoo,ssd_zoo --rounds 20 --inner 5 --warm 0.5 --out results/linattn_import/gap_op_2pass.json
+    python scripts/bench_linattn_decode_ab.py --rounds 20
+
+The first prints, per shape and input dtype, the one pass kernel, both carries (strict and TF32)
+and fla, each as the whole call and replayed from a CUDA graph, with the error against float64, a
+bitwise repeat and the roofline numbers. `--dry` runs every arm and check once and times nothing.
+
+Limits and notes:
+
+* A value that is not finite (nan, inf) at step t makes step t's outputs of that value column not
+  finite, and also the earlier steps of the same chunk (the masked scores multiply it by zero). No
+  other value column and no earlier chunk is touched. The one pass kernel and the chunked PyTorch
+  form behave the same; the sequential recurrence does not reach back.
+* The scratch buffers are indexed with 32 bit offsets. A call whose buffers would pass 2^31
+  elements is refused (TS1061) in both the one pass and the two pass path; before this change the
+  one pass delta path had no such check.
+* No fused backward, as before.
+
+### Design note: a recurrent state cache in the importer
+
+Built on 2026-11-28, see section 13 (the four steps of the note as written before: a second
+PyTorch op, an IR op with two results, the Mamba 2 state transpose, and a caller that exports the
+model with its cache as inputs and outputs).
+
+## 13. Decoding with a recurrent state: imported hybrids generate token by token, 2026-11-28
+
+Code: `src/truestar/ir/hf_cache.py` (the cached import and the decoder), `src/truestar/ir/hf_linattn.py`
+(the cached lowerings), `src/truestar/ir/linattn_ops.py` and `src/truestar/linattn/torch_op.py` (the
+op with a state). Tests: tests/test_hf_cache.py, the `state` tests at the end of tests/test_linattn.py,
+the `linear_attention_state` cases of tests/test_autodiff.py, test_forward.py and test_vmap.py.
+
+Before this, nothing imported a transformers model run with a cache, so an imported Mamba 2,
+Qwen3.5, Bamba, Zamba 2 or Falcon H1 could only recompute the whole sequence for every new token,
+and the kernels' `initial_state` and final state had no caller above the op.
+
+```python
+from truestar.ir import hf_cache
+dec = hf_cache.import_decoder(model, example_ids)      # a transformers causal LM, ids [B >= 2, T]
+dec.compile("cuda", "float32")                          # or leave it: the float64 reference runs
+tokens = dec.generate(prompt_ids, max_new_tokens=64)    # greedy, the prompt once, then one token per step
+logits, states = dec.run_prefill(prompt_ids)            # or drive it yourself
+logits, states = dec.run_step(next_ids, states)
+```
+
+**The op.** `torch.ops.truestar.linear_attention_state(q, k, v, g, beta, s0, rule, scale)` returns
+`(o, S)`: the recurrence of section 1 started from `s0` (None: zeros; it enters before the first
+step's decay) and the state after the last step, `[B, H, dk, dv]` in float32 (float64 for float64
+operands). The IR op `linear_attention_state` defines two values:
+
+| part | what it is |
+|---|---|
+| shape rule | `o` has v's type, `S` is `[B, H, dk, dv]`; an `s0` of another shape or dtype is refused |
+| reference | the float64 sequential recurrence, which returns both |
+| reverse mode | `linear_attention_state_vjp(q, k, v, g, beta, s0, do, dS) wrt=i`, i from 0 to 5 (5 is the state); either cotangent may be absent, so a program that reads only the state still differentiates. The pass hands an op with several differentiable results one cotangent per result (`autodiff.MULTI_RULES`, the path control flow already used) |
+| forward mode | `linear_attention_state_jvp`, 6 operands and 6 tangents, the tangents of `o` and `S` |
+| vmap | the exact per element loop, as for `linear_attention` |
+| compiled | library steps (compiler/runtime.py): the Triton kernels with their initial and final state on CUDA, the chunked form on the CPU, autograd and forward AD through the chunked form at chunk 16 for the derivative ops. The first run check covers both results at the op's own tolerance |
+
+**The lowerings.** A layer with a cache makes three kinds of calls, and each is one
+`linear_attention_state`:
+
+* the prompt: `mamba2_chunk_scan(..., return_final_states=True)` or
+  `torch_chunk_gated_delta_rule(..., output_final_state=True)`, no initial state;
+* more than one token from a state: the same functions with `initial_states` / `initial_state`;
+* one token from a state: `mamba2_selective_state_update` (which writes the new state into its
+  argument) or `torch_recurrent_gated_delta_rule`. These two are replaced during export as well,
+  so a decode step is the same verified recurrence with T = 1 and not a second formula.
+
+Mamba 2 keeps its state as `[B, H, head_dim, state_size]`, the transpose of the op's
+`[B, H, dk = state_size, dv = head_dim]`; the lowering transposes on the way in and out. Its state
+enters before the first step's decay exactly as `s0` does (confirmed against transformers' own
+cached forward in float64, table below). The one token SSD function takes dt as
+`[B, H, head_dim]` and A as `[H, head_dim, state_size]`, one value per head expanded; the lowering
+reads the per head log decay at channel 0 and refuses another layout (TS1150). Gated DeltaNet's
+state is the op's layout already.
+
+**The caller.** transformers' cache is a Python object, which torch.export does not take as an
+input. `hf_cache` exports two modules around the model's own forward with `use_cache=True`:
+
+* `prefill(ids [B, T]) -> (logits, *states)`;
+* `step(ids [B, 1], *states) -> (logits, *states)`, with a `DynamicCache` rebuilt from the state
+  tensors before the call and read back after it.
+
+The states are the cache's tensors in a fixed order (`CachedDecoder.slots`): per layer the keys and
+values of an attention layer, the convolution state (the last `conv_kernel` inputs of the causal
+convolution) and the recurrent state. B is symbolic in both programs, T in the prefill, and the KV
+length S in the step (keys and values come back one token longer), so one step program serves
+every position, batch and cache length. Positions come from S inside the program (`arange(1) + S`).
+Nothing in this is special to the recurrent layers: Llama, GPT 2 and Qwen3 (attention only) import
+the same way with their keys and values as the states (3.0e-16 to 4.0e-16 against transformers'
+cached forward in float64; `test_plain_attention_decoders_import_with_their_kv_cache`).
+
+What the importer needed for this, each usable on its own:
+
+* a slice with symbolic bounds (`x[..., -k:]` of a dim of T, the first T of T + k - 1, the last T)
+  as a read at computed positions, taken only when torch.export proved the length the bounds
+  give for every size in the dim's range (no clamping);
+* a symbolic size as a number next to a tensor (`arange(T) + S`), as `dim_scalar`;
+* negation of a symbolic size, and the dynamic shapes of a `*args` parameter;
+* the fake kernels of both PyTorch ops no longer use `empty_like` (its stride rules put guards on a
+  symbolic T that torch.export cannot prove; the forward without a cache now exports with a
+  symbolic T too);
+* `repeat_kv` (the grouped KV head repeat) is, during these exports only, the read of head
+  `i // n_rep` it is documented to equal: its `expand` and `reshape` ask torch.export a question
+  about strides that it cannot answer for a symbolic length.
+
+**Measured** (transformers 5.24.0, torch 2.11, the desktop CPU, the configs of
+`testing_hf.LOWERED_2026`; tests/test_hf_cache.py asserts every row):
+
+float64, the reference of the two programs against transformers' own cached forward called as
+`generate` calls it (batch 3, a prompt of 5, then 6 single token steps; the import saw batch 2 and 6
+tokens), largest error relative to the largest reference value:
+
+| family | state tensors (recurrent, convolution, keys and values) | logits | every state tensor |
+|---|---|---|---|
+| Mamba 2 | 2, 2, 0 | 5.8e-16 | 1.3e-15 |
+| Falcon H1 | 2, 2, 4 | 3.6e-16 | 5.5e-16 |
+| Qwen3.5 | 1, 1, 2 | 4.5e-16 | 3.5e-16 |
+| Bamba | 1, 1, 2 | 3.8e-16 | 3.2e-16 |
+| Zamba 2 | 2, 2, 2 | 3.9e-16 | 5.5e-16 |
+
+float32, compiled for the CPU, greedy decoding of 12 new tokens after a prompt of 7 at batch 3
+against `model.generate(..., use_cache=True)` in float32 (no end of sequence stop):
+
+| family | tokens equal | largest logit difference | smallest gap between the top two logits | second decode, same bits | a row alone, same tokens |
+|---|---|---|---|---|---|
+| Mamba 2 | 36 of 36 | 7.7e-7 | 1.3e-2 | yes | yes |
+| Falcon H1 | 36 of 36 | 6.2e-8 | 1.6e-4 | yes | yes |
+| Qwen3.5 | 36 of 36 | 4.6e-8 | 2.7e-4 | yes | yes |
+| Bamba | 36 of 36 | 6.0e-8 | 1.3e-3 | yes | yes |
+| Zamba 2 | 36 of 36 | 7.5e-8 | 1.3e-3 | yes | yes |
+
+The gap is at least 2600 times the difference in every family, so equal tokens is a real check and
+not a tie broken by luck; the test asserts a factor of 4. No step of either program falls back to
+the float64 reference. CUDA: the same check exists
+(`test_compiled_cuda_decode_equals_transformers_cached_generate_token_for_token`, with Falcon H1
+expected to be refused by TS1060 as in section 10, and `test_state_op_compiled_on_cuda_runs_the_kernels_and_chains`
+for the op on the Triton kernels) but had not run when this was written: the desktop GPU's lock
+queue did not reach it on 2026-11-28. Nothing here claims a CUDA result. The command:
+
+    python D:/dev/truestar-research/tools/gpulock.py -- python -m pytest -q -n 1 tests/test_hf_cache.py tests/test_linattn.py -k "compiled_cuda or state_op_compiled_on_cuda"
+
+A real checkpoint, `scripts/linattn_decode_checkpoint.py` on tiiuae/Falcon-H1-Tiny-90M-Instruct
+(91.1 M parameters, 24 layers, each a Mamba 2 SSD mixer of 24 heads with state 64 next to grouped
+query attention with 8 heads on 2 KV heads; 96 state tensors; the folder is local, nothing is
+downloaded by Truestar):
+
+| check | result |
+|---|---|
+| float64, prefill and 3 steps against transformers' cached forward, logits and all 96 states | 6.5e-15 |
+| float32 on the CPU, 24 new tokens against `generate` | equal, token for token |
+| largest logit difference, smallest top two gap | 5.0e-5, 4.7e-2 |
+| second decode | same bits |
+| the text both produce after "The capital of France is Paris. The capital of Italy is" | " Rome, and the capital of Spain is Madrid." and on |
+| import, then compile and first (checked) decode | 40 s, 139 s (one linear_attention_state op per layer in each program, no fallback) |
+
+**Found on the way.**
+
+* `generate` passes `position_ids` to every model whose forward takes them, and Bamba's forward
+  numbers the tokens of a call from 0 when they are missing. A cached call written by hand without
+  them (`model(input_ids=next, cache=cache)`) therefore rotates the new token as position 0 and is
+  7.7e-4 off Bamba's own forward without a cache on the test model, while `generate` is right. The
+  two programs call the model as `generate` does (positions counted from the KV length), so the
+  import follows `generate`, not the bare call. The other four families give the same result
+  either way.
+* torch.export could not export any of the five families with a symbolic sequence length before
+  this change (the fake kernel's `empty_like` and `repeat_kv`, see above), cache or no cache.
+* The recurrent state of the Falcon H1, Zamba 2 and Bamba test models moves the next token's
+  logits by only 2.0e-8 to 1.8e-7 when it is zeroed (their SSD layers write little into the
+  residual stream at these sizes), so the tests compare every state tensor with transformers'
+  cache directly and do not rely on the logits alone.
+
+**Limits.**
+
+* The prefill program takes prompts of at least the widest convolution state (4 tokens for every
+  family here): the cache pads a shorter prompt in a Python branch on the length, which one program
+  with a symbolic T cannot hold. `import_decoder` says so for a short example, and the program's
+  dim range refuses a short prompt.
+* The step program is one token per row. More than one token from a state (a second prompt
+  chunk) is lowered and checked at the function level, but no program is exported for it.
+* Caches whose layers hold more than these tensors (sliding window, static, quantized, offloaded,
+  recorded past) are refused by name (TS1150).
+* `generate` is greedy (argmax, the first maximum on a tie). Sampling ops exist in the IR
+  (docs/LLM.md) but are not wired in here.
+* The KV cache grows by concatenation, as transformers' `DynamicCache` does: every step copies the
+  keys and values. The fixed capacity and paged caches of docs/LLM.md are not used by this path.
+* Falcon H1 on CUDA is still refused by the kernel's own check (TS1060, section 10).
+* Every new KV length is a new shape for the attention kernels of the step program, checked on
+  first sight; a decode over lengths already seen skips those checks.
+* Speed is not measured (the GPU was busy on 2026-11-28). A rough look on the shared desktop CPU,
+  not a measurement: at the 32 wide test configs a warm decode of 32 tokens took about twice as
+  long as transformers eager (0.11 s against 0.06 s for Mamba 2, 0.12 s against 0.05 s for
+  Qwen3.5), in line with the CPU rows of section 10 (the per call cost of about 0.1 ms per
+  generated CPU kernel dominates models this small). The command, for an idle GPU:
+
+      python scripts/bench_linattn_decode_model.py --device cuda --rounds 20 --new 64 --out results/linattn_import/decode_model.json
+
+  It decodes the same prompt with transformers' cached `generate` (eager, and the same cached loop
+  under torch.compile max autotune, reported as failed with the reason where that does not
+  compile), with the import without a cache recomputing the whole sequence for every token (the
+  only way before this section; for the families with attention that arm is refused today, since
+  their mask code takes a `diff` over the symbolic length) and with the imported decoder,
+  interleaved in a shuffled order. It checks equal tokens and a bitwise repeat before it times
+  anything, and prints the median and spread of tokens per second for each arm. `--step-kernel`
+  also times the one step kernel of section 11 (`STEP_MAX_T = 1`), `--wide` adds a Mamba 2 and a
+  Qwen3.5 model of a realistic layer width, `--dry` runs every arm and check once and times
+  nothing (run on the desktop CPU on 2026-11-28 for Mamba 2 and Qwen3.5: tokens equal, bitwise
+  repeat).

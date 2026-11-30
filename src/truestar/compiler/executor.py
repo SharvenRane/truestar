@@ -38,10 +38,13 @@ DTYPES = ("float32", "float16", "bfloat16")
 def _options(device: str, dtype: str, allow_tf32: Optional[bool], hidden: Dict[str, Any],
              deterministic: Optional[bool] = None, memory_reuse: bool = True, sentinels=None,
              sentinel_read: str = "call", library=(), accept_ill_conditioned: bool = False,
-             portable_tensor_cores: bool = False, mixed: bool = False) -> Options:
+             portable_tensor_cores: bool = False, mixed: bool = False, same_bits: bool = False) -> Options:
     device = str(device)
     if device not in DEVICES:
-        raise ValueError(f"unknown device {device!r}; the compiled executor runs on 'cuda', 'rocm', 'cpu' or 'metal'")
+        alias = {"gpu": "cuda", "mps": "metal", "hip": "rocm", "amd": "rocm"}.get(device.split(":")[0].lower())
+        hint = f" ('{alias}' is the compiled executor's name for it)" if alias else ""
+        raise ValueError(f"unknown device {device!r}{hint}; the compiled executor runs on 'cuda', 'rocm', 'cpu' "
+                         "or 'metal'")
     platform = ""
     if device == "rocm":
         from ..kernel import rocm
@@ -68,7 +71,7 @@ def _options(device: str, dtype: str, allow_tf32: Optional[bool], hidden: Dict[s
     if mixed and dtype == "float32":
         raise ValueError("mixed=True keeps float32 values in float32 islands of a 16 bit program; compile it "
                          "with dtype='bfloat16' or 'float16' (in float32 every value is already float32 or wider)")
-    bad = set(hidden) - {"_break"}
+    bad = set(hidden) - {"_break", "_sched"}     # _sched: code generation measurement hook (K.compile)
     if bad:
         raise TypeError(f"unknown options: {', '.join(sorted(bad))}")
     library = tuple(library or ())
@@ -83,13 +86,14 @@ def _options(device: str, dtype: str, allow_tf32: Optional[bool], hidden: Dict[s
         sentinels = os.environ.get("TRUESTAR_SENTINELS") or None
     if sentinel_read not in ("call", "deferred"):
         raise ValueError(f"sentinel_read must be 'call' or 'deferred', not {sentinel_read!r}")
+    if same_bits:
+        portable_tensor_cores = True   # the cross vendor mode (docs/CROSS_VENDOR.md) includes them
     if portable_tensor_cores:
         from ..kernel import tcexact
-        if device != "cuda" or platform:
+        if device != "cuda":
             raise tcexact.PortableTensorCoreError(
-                "TS1330" if device != "cuda" else "TS1331",
-                f"portable tensor cores run on NVIDIA CUDA GPUs (sm_80 and newer) only, not on "
-                f"{platform or device!r}")
+                "TS1330", f"portable tensor cores run on GPUs through Triton (NVIDIA sm_80 and newer, AMD), "
+                          f"not on {device!r}")
         if library:
             raise tcexact.PortableTensorCoreError(
                 "TS1333", f"library={list(library)} runs those ops through vendor kernels whose "
@@ -100,7 +104,8 @@ def _options(device: str, dtype: str, allow_tf32: Optional[bool], hidden: Dict[s
                    None if deterministic is None else bool(deterministic), dict(hidden), bool(memory_reuse),
                    library=library, checks=parse(sentinels), sentinel_read=sentinel_read, platform=platform,
                    accept_ill_conditioned=bool(accept_ill_conditioned),
-                   portable_tensor_cores=bool(portable_tensor_cores), mixed=bool(mixed))
+                   portable_tensor_cores=bool(portable_tensor_cores), mixed=bool(mixed),
+                   same_bits=bool(same_bits))
 
 
 def compile_program(program: Program, device: str = "cuda", dtype: str = "float32", *,
@@ -110,7 +115,7 @@ def compile_program(program: Program, device: str = "cuda", dtype: str = "float3
                     memory_reuse: bool = True, sentinels=None, sentinel_read: str = "call",
                     library: Sequence[str] = (), accept_ill_conditioned: bool = False, graphs: str = "auto",
                     portable_tensor_cores: bool = False, end_to_end: str = "auto", mixed: bool = False,
-                    **hidden) -> CompiledProgram:
+                    same_bits: bool = False, **hidden) -> CompiledProgram:
     """Compile an IR program. The result is called with a list of input tensors and returns a list of
     outputs; ``.report`` is the compile report.
 
@@ -152,9 +157,18 @@ def compile_program(program: Program, device: str = "cuda", dtype: str = "float3
     docs/TOLERANCE.md); the derivation runs only when an output is over the bar. "derived": every float
     output by its derived bound alone, also one within the bar: catches errors smaller than the bar
     (a wrong weight decay sign) at the cost of the derivation (about ten float64 runs of the program)
-    on the first call. "auto" (default): "derived" for a call that writes the caller's state in place
-    (``update=`` or ``donate=True``, as a training loop calls its step: an error there carries into
-    every later step), "bar" otherwise.
+    on the first call. "noise" (float32 programs; others use "derived"): every float output within
+    NOISE_FACTOR times the distance from float64 of an independent correct float32 evaluation of the
+    same program (the reference interpreter in float32), both measured against the float64 reference
+    taking this run's decisions at near ties (comparisons and argmax decided the other way than
+    float64 on operands within float32 noise of each other, named in ``near_ties`` and a TS783
+    warning); an output computed from other outputs (a new weight from its new moments) is judged
+    from their compiled values (docs/history/TRAINING_LOG.md, Verified by default). "auto" (default): "noise"
+    for a float32 call that writes the caller's state in place (``update=`` or ``donate=True``, as a
+    training loop calls its step: an error there carries into every later step), "derived" for such
+    a call in another dtype, "bar" otherwise. In every mode a float32 call records the cell each
+    max pool gradient window chose and adjudicates it by the near tie rule of "noise": one that
+    differs from float64 away from a near tie is refused, one on a near tie is named and replayed.
 
     ``mixed`` (bfloat16 or float16 only): every value keeps its declared dtype. Values declared in
     the working precision (the low precision casts and contractions of an autocast step) are computed
@@ -168,17 +182,68 @@ def compile_program(program: Program, device: str = "cuda", dtype: str = "float3
     against it, so the outputs keep their bits (docs/COMPILER.md, Automatic graphs); "off" (or
     TRUESTAR_GRAPHS=off) keeps every call an ordinary call.
 
-    ``portable_tensor_cores`` (CUDA, sm_80 and newer): float16, bfloat16 and TF32 dot products run
+    ``portable_tensor_cores`` (NVIDIA sm_80 and newer, AMD): float16, bfloat16 and TF32 dot products run
     as exact tensor core blocks with all rounding in a fixed order, so the result bits are the same
-    on Ampere, Ada, Hopper and Blackwell (docs/PORTABLE_TC.md). Implies deterministic. Refused with
-    TS1330 to TS1332 where it cannot apply."""
+    on Ampere, Ada, Hopper and Blackwell (docs/PORTABLE_TC.md) and on AMD GPUs, where every block uses
+    the integer engine. Implies deterministic. Refused with TS1330 to TS1332 where it cannot apply.
+
+    ``same_bits``: the cross vendor mode (docs/CROSS_VENDOR.md): portable tensor cores, deterministic,
+    and every kernel compiled with round once math and order free row sums, so a program's outputs
+    have the same bits on NVIDIA and AMD GPUs. Ops outside Truestar kernels (fallbacks) keep the
+    vendor's bits and are listed in the report as usual.
+
+    Args:
+        program: the IR program to compile.
+        device: "cuda" (default), "rocm", "cpu" or "metal".
+        dtype: "float32" (default), "float16" or "bfloat16".
+        verify: None (default, follows TRUESTAR_VERIFY, which checks the first run), "all" or "off".
+        allow_tf32: None (default) follows PyTorch's float32 matmul precision at every call; True or False pins it.
+        allow_fallback: True (default); False refuses programs that need the fallback path.
+        deterministic: None (default) follows ``torch.are_deterministic_algorithms_enabled()``; True or False pins it.
+        memory_budget: a size in bytes or a string such as "6 GiB" that the planned peak must not exceed; None
+            (default) sets no budget.
+        memory_dims: symbol values the memory is planned at, a dict; None (default) uses the largest declared values.
+        recompute: False (default), True, "mincut", "offload" or "mincut+offload", how values are recomputed or
+            offloaded to fit the budget.
+        memory_reuse: True (default) frees values after their last reader and reuses dead buffers.
+        sentinels: None (default, follows TRUESTAR_SENTINELS), True (nan and div), "all" or a list of nan, inf,
+            overflow and div.
+        sentinel_read: "call" (default) or "deferred", when the sentinel flags are read.
+        library: names of ops to run through torch kernels instead of Truestar kernels (default none).
+        accept_ill_conditioned: float32 only, False by default; True accepts an output within 4x of an independent
+            float32 evaluation's distance from float64.
+        graphs: "auto" (default) or "off", whether a CUDA program is replayed from CUDA graphs.
+        portable_tensor_cores: True makes half and TF32 dot products exact tensor core blocks with the same bits on
+            every supported GPU (default False).
+        end_to_end: "auto" (default), "bar", "derived" or "noise", how the first call's end to end check judges each
+            float output.
+        mixed: bfloat16 or float16 only; True keeps every value's declared dtype (default False).
+        same_bits: True compiles the cross vendor mode, the same bits on NVIDIA and AMD GPUs (default False).
+        hidden: test hooks passed to the kernel compiler.
+
+    Returns:
+        A CompiledProgram, called with a list of input tensors; it returns a list of output tensors, and ``.report``
+        is the CompileReport.
+
+    Raises:
+        TS420: the planned peak memory exceeds ``memory_budget``, before any launch.
+        TS421: ``recompute`` produced a value that is not bitwise equal.
+        TS1330: ``portable_tensor_cores`` cannot apply on this backend (TS1331 and TS1332 for an unproven device and
+            an unsupported block).
+    """
+    from ..ir.split_import import ProgramChain
+    if isinstance(program, ProgramChain):     # nonzero, masked_select: every part compiled (ir/split_import.py)
+        from ..ir.split_import import compile_chain
+        kw = dict(verify=verify, allow_tf32=allow_tf32, allow_fallback=allow_fallback, deterministic=deterministic,
+                  graphs=graphs, **hidden)
+        return compile_chain(program, device, dtype, **kw)
     if graphs not in ("auto", "off"):
         raise ValueError(f"graphs must be 'auto' or 'off', not {graphs!r}")
-    if end_to_end not in ("auto", "bar", "derived"):
-        raise ValueError(f"end_to_end must be 'auto', 'bar' or 'derived', not {end_to_end!r}")
+    if end_to_end not in ("auto", "bar", "derived", "noise"):
+        raise ValueError(f"end_to_end must be 'auto', 'bar', 'derived' or 'noise', not {end_to_end!r}")
     cp = CompiledProgram(program, _options(device, dtype, allow_tf32, hidden, deterministic, memory_reuse,
                                            sentinels, sentinel_read, library, accept_ill_conditioned,
-                                           portable_tensor_cores, mixed),
+                                           portable_tensor_cores, mixed, same_bits),
                          verify, allow_fallback, memory_budget, memory_dims, recompute)
     if graphs == "off":
         cp.auto_graphs = False
@@ -196,6 +261,69 @@ class CompiledExecutor(Executor):
     (see compile_program).
     ``sentinels``: compiled in runtime checks, raising SentinelError with the op, the line and the first
     offending element (True: nan and div; "all"; or a list of nan, inf, overflow, div). Off by default.
+
+    Pass it as ``executor=`` to ``@truestar.native`` or ``truestar.train_step``, or install it with
+    ``set_default_executor``. Each program is compiled once in ``prepare`` and every compiled program
+    is checked against the float64 reference interpreter (on its first run by default). Outputs come
+    back on ``device`` in ``dtype``; there is never a silent fallback to another device.
+
+    Args:
+        device: "cuda" (default), "rocm", "cpu" (numba kernels) or "metal".
+        dtype: "float32" (default), "float16" or "bfloat16" (also "f32", "f16", "bf16", "half");
+            float64 is the reference interpreter, not this executor.
+        verify: None (default, follows TRUESTAR_VERIFY: check the first run), "all" or "off".
+        allow_tf32: None (default, follows PyTorch's float32 matmul precision at every call), True or False.
+        allow_fallback: True (default); False refuses programs that need the fallback path.
+        deterministic: None (default, follows ``torch.are_deterministic_algorithms_enabled()``), True
+            makes contraction results independent of the batch size, False.
+        memory_budget: bytes or a string such as "6 GiB"; a program whose planned peak exceeds it is
+            refused before any launch. Default None, no budget.
+        memory_dims: symbol values to plan the memory at; default None, the largest declared values.
+        recompute: False (default); True, "mincut", "offload" or "mincut+offload" recompute or offload
+            stored values until the plan fits ``memory_budget`` (docs/MEMORY.md).
+        memory_reuse: True (default); False holds every value to the end of the call.
+        sentinels: compiled in runtime checks as above; default None (follows TRUESTAR_SENTINELS, off).
+        sentinel_read: "call" (default) or "deferred".
+        library: op names (``conv2d``, ``max_pool2d``, ``avg_pool2d``, ``adaptive_avg_pool2d``) run
+            through torch library kernels instead of Truestar kernels; default none.
+        accept_ill_conditioned: False (default); True (float32 only) accepts an output within 4x of an
+            independent float32 evaluation's distance from float64, with a TS782 warning.
+    Returns:
+        The executor. ``prepare(program)`` returns a ``CompiledProgram`` (called with a list of input
+        tensors, it returns the list of outputs; ``.report`` is the compile report). ``name`` is
+        ``"compiled:<device>:<dtype>"``, ``compile_count`` the number of programs prepared,
+        ``programs`` the list of them and ``last`` the newest.
+    Raises:
+        ValueError: for an unknown device, an unsupported dtype (float64 included), an unknown
+            ``library`` op or a bad ``sentinel_read``.
+        RuntimeError: when "cuda" is asked for on a machine without CUDA.
+        TS022 (MissingDependencyError): when "cpu" is asked for and numba is not installed.
+        TS883 (RocmUnavailable): when "rocm" is asked for without a ROCm build of torch and an AMD GPU.
+        TS840 (MetalUnavailable): when "metal" is asked for on a machine that cannot run it.
+        TS420 (MemoryBudgetError): when a program's planned peak exceeds ``memory_budget``, before any launch.
+        ProgramMismatchError: at a verified call, when a compiled output disagrees with the float64 reference.
+        TypeError: for an unknown keyword option.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, ops
+        from truestar.compiler import CompiledExecutor
+
+        ex = CompiledExecutor("cpu", "float32")
+        assert ex.name == "compiled:cpu:float32"
+
+        @truestar.native(executor=ex)
+        def layer(x: Tensor["B", 16], w: Tensor[16, 8], b: Tensor[8]) -> Tensor["B", 8]:
+            return ops.relu(x @ w + b) * 2.0
+
+        g = torch.Generator().manual_seed(0)
+        w, b = torch.randn(16, 8, generator=g), torch.randn(8, generator=g)
+        for batch in (1, 4, 9):
+            x = torch.randn(batch, 16, generator=g)
+            y = layer(x, w, b)
+            assert y.dtype == torch.float32 and y.device.type == "cpu"
+            assert torch.allclose(y, torch.relu(x @ w + b) * 2.0, rtol=1e-4, atol=1e-4)
+        assert ex.compile_count == 1          # one compiled program for every batch size
     """
 
     name = "compiled"
@@ -218,6 +346,14 @@ class CompiledExecutor(Executor):
         self.name = f"compiled:{self.device}:{self.dtype}"
 
     def prepare(self, program: Program) -> CompiledProgram:
+        """Compile a program for this executor's device and dtype.
+
+        Args:
+            program: the IR ``Program`` to compile.
+        Returns:
+            A ``CompiledProgram``. Each call compiles anew, adds one to ``compile_count`` and appends the result to
+            ``programs``.
+        """
         cp = CompiledProgram(program, self.options, self.verify, self.allow_fallback, **self.memory)
         self.compile_count += 1
         self.programs.append(cp)
@@ -225,6 +361,7 @@ class CompiledExecutor(Executor):
 
     @property
     def last(self) -> CompiledProgram:
+        """The most recently compiled program (``programs[-1]``); IndexError before the first ``prepare``."""
         return self.programs[-1]
 
 
@@ -235,7 +372,16 @@ _EXPORT_CACHE: Dict[Tuple[int, str, str], Tuple[Program, CompiledProgram]] = {}
 
 def export_executor(device: str, dtype: str = "float32") -> Callable[[Program, Sequence[torch.Tensor]], List]:
     """An executor function for ``truestar.export.runner.register_executor``: compiles each program
-    once per device and precision and reuses it for every later call."""
+    once per device and precision and reuses it for every later call.
+
+    Args:
+        device: the device the programs are compiled for, such as "cuda" or "cpu".
+        dtype: the float precision, "float32" by default.
+
+    Returns:
+        A function ``run(program, inputs)`` that returns the list of output tensors; it has a ``.compiled(program)``
+        attribute that returns the CompiledProgram.
+    """
     def run(program: Program, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
         key = (id(program), device, dtype)
         hit = _EXPORT_CACHE.get(key)

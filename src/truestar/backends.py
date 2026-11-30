@@ -21,6 +21,21 @@ class BackendUnavailable(RuntimeError):
 
 @dataclass
 class Backend:
+    """A device or stack a model is checked on: ``name`` ("cpu", "cuda", ...), the torch ``device`` string,
+    ``kind`` ("torch", "webgpu" or a compiler stack), whether ``tf32`` is on, and ``sim`` for a simulated device.
+
+    Args:
+        name: the kind of device, "cpu", "cuda", "rocm", "mps" or "xpu".
+        device: the torch device string to run on.
+        description: a human readable description of the backend.
+        tf32: True when TF32 math is enabled for convolutions or matmuls (default False).
+        notes: remarks about the backend, a list of strings (default empty).
+        kind: "torch" (default), "webgpu" or a compiler stack.
+        info: backend specific facts such as the adapter and versions (default empty dict).
+        options: backend specific settings such as execution provider options (default empty dict).
+        sim: the name of the simulated device profile, or None (default) for a real device.
+    """
+
     name: str  # "cpu", "cuda", "rocm", "mps", "xpu"
     device: str  # torch device string
     description: str
@@ -36,6 +51,12 @@ class Backend:
     sim: Optional[str] = None
 
     def as_dict(self) -> Dict:
+        """The backend as a JSON compatible dict: name, device, description, tf32 and notes.
+
+        Returns:
+            A dict. ``kind`` and ``info`` (without the "python" entry) are added only for a backend that is not a
+            plain torch device, and ``simulated`` is True only for a simulated device.
+        """
         d = {
             "name": self.name,
             "device": self.device,
@@ -52,7 +73,14 @@ class Backend:
 
     def context(self, notes=None):
         """Context manager to run this backend's ops in: the profile's numerics for a simulated
-        backend, nothing for a real one."""
+        backend, nothing for a real one.
+
+        Args:
+            notes: a list to which the simulated numerics add their notes; None (default) adds none.
+
+        Returns:
+            A context manager: the profile's numerics for a simulated backend, a null context for a real one.
+        """
         if not self.sim:
             import contextlib
 
@@ -71,7 +99,16 @@ class Backend:
         return simulate(get_profile(self.sim).ideal())
 
     def floor_dtype(self, dtype):
-        """The dtype whose tolerance floor applies on this backend."""
+        """The dtype whose tolerance floor applies on this backend.
+
+        Args:
+            dtype: the torch dtype of the model.
+
+        Returns:
+            The torch dtype whose tolerance floor applies: ``dtype`` itself for a real backend, or when the simulated
+            profile's floor dtype is None, not narrower than ``dtype``, or ``dtype`` is not floating point; the
+            profile's floor dtype otherwise.
+        """
         if not self.sim:
             return dtype
         from .devsim import get_profile
@@ -149,7 +186,27 @@ def _xpu_backend() -> Optional[Backend]:
 
 
 def available_backends() -> List[Backend]:
-    """Every backend this machine can run, CPU first."""
+    """Every backend this machine can run, CPU first.
+
+    The CPU is always there. CUDA (or ROCm), MPS and XPU are listed when a device answers. Simulated devices and
+    compiler or runtime stacks are not listed here; ``truestar check --backends`` takes them by name (see
+    ``resolve_backends``).
+
+    Args:
+        None: the function takes no arguments; it probes this machine.
+    Returns:
+        A list of ``Backend`` objects: ``name`` ("cpu", "cuda", "rocm", "mps" or "xpu"), the torch ``device`` string,
+        ``description``, ``tf32`` (TF32 math on for conv or matmul), ``notes``, ``kind``, ``info`` and ``options``.
+        ``as_dict()`` gives the same as a dict.
+    Example:
+        import truestar
+
+        backends = truestar.available_backends()
+        assert backends[0].name == "cpu" and backends[0].device == "cpu"
+        names = [b.name for b in backends]
+        assert len(names) == len(set(names)) and set(names) <= {"cpu", "cuda", "rocm", "mps", "xpu"}
+        assert all(b.as_dict()["name"] == b.name for b in backends)
+    """
     found = [Backend(name="cpu", device="cpu", description="CPU")]
     for probe in (_cuda_backend, _mps_backend, _xpu_backend):
         b = probe()
@@ -170,6 +227,18 @@ def resolve_backends(requested: Optional[List[str]], allow_sim: bool = False,
     them rather than run the model on the plain CPU under a simulated name. Compiler and runtime
     stacks (``cuda+inductor``, ``ort:*``, ``trt:*``, truestar.stacks) likewise need
     ``allow_stacks``, which only ``truestar check`` passes.
+
+    Args:
+        requested: the backend names asked for, or None to run every available backend.
+        allow_sim: True lets requested ``sim:*`` backends run; False (default) refuses them.
+        allow_stacks: True lets requested compiler and runtime stacks run; False (default) refuses them.
+
+    Returns:
+        A pair (backends to run, skipped): a list of Backend and a list of (name, reason) pairs for known backends
+        that are unavailable.
+
+    Raises:
+        TS001: a backend that was requested explicitly is not available (BackendUnavailable).
     """
     avail = {b.name: b for b in available_backends()}
     # On a ROCm build the device is still torch "cuda"; accept either spelling.

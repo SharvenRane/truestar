@@ -1,4 +1,4 @@
-"""Measurements for docs/PARALLEL.md: detection of every injected fault, false alarms on correct
+"""Measurements for docs/history/PARALLEL_LOG.md: detection of every injected fault, false alarms on correct
 layouts, and the cost of one check on threads and on gloo processes.
 
     PYTHONPATH=src;tests python scripts/parallel_study.py

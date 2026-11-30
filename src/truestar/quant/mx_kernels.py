@@ -70,7 +70,8 @@ def matmul(a: MXTensor, b: MXTensor, BM: int = 64, BN: int = 64, BK: int = 128) 
     y = torch.empty((M, N), device=ac.device, dtype=torch.float32)
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
     _mx_kernel[grid](ac, sa, bc, sb, y, M, N, K, K // BLOCK, FA=TRITON_NAME[a.fmt],
-                     FB=TRITON_NAME[b.fmt], BM=BM, BN=BN, BK=BK)
+                     FB=TRITON_NAME[b.fmt], BM=BM, BN=BN, BK=BK,
+                     enable_fp_fusion=False)
     return y
 
 

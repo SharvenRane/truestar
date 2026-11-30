@@ -47,30 +47,81 @@ FAULTS: Dict[str, str] = {
     "shard_stale_params": "with sharded state (shard=1 or 2), each replica writes back only the slice it "
                           "updated and keeps its stale copy of the other slices (the parameter all gather "
                           "after the update is missing)",
+    "pp_input_grad_dropped": "with pipeline stages (pp), a stage sends zeros back instead of the gradient of "
+                             "its input, so the stages before it train on nothing",
 }
 
 
 class MSE:
-    """Squared error summed over elements, divided by the element count."""
+    """Squared error summed over elements, divided by the element count.
+
+    Args:
+        No constructor arguments; ``sum(out, tgt)`` and ``count(tgt)`` give the loss numerator and its divisor.
+    """
 
     def sum(self, out: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+        """The squared error summed over all elements.
+
+        Args:
+            out: the model output.
+            tgt: the target, broadcastable against ``out``.
+        Returns:
+            A scalar tensor.
+        """
         return ((out - tgt) ** 2).sum()
 
     def count(self, tgt: torch.Tensor) -> torch.Tensor:
+        """The number the summed error is divided by.
+
+        Args:
+            tgt: the target.
+        Returns:
+            A float64 scalar tensor holding the number of elements of ``tgt``.
+        """
         return torch.tensor(float(tgt.numel()), dtype=torch.float64)
+
+    def count_traced(self, tgt: torch.Tensor) -> torch.Tensor:
+        """The count as ops torch.export records (a symbolic batch stays symbolic).
+
+        Args:
+            tgt: the target tensor.
+
+        Returns:
+            A float64 scalar tensor with the number of elements of ``tgt``.
+        """
+        return torch.ones_like(tgt, dtype=torch.float64).sum()
 
 
 class CrossEntropy:
-    """Cross entropy over the last dim, summed over counted targets, divided by their number."""
+    """Cross entropy over the last dim, summed over counted targets, divided by their number.
+
+    Args:
+        ignore_index: the target id that counts for nothing (default -100).
+    """
 
     def __init__(self, ignore_index: int = -100) -> None:
         self.ignore_index = ignore_index
 
     def sum(self, out, tgt):
+        """The cross entropy summed over the counted targets.
+
+        Args:
+            out: logits with the classes on the last dim.
+            tgt: integer class ids; those equal to ``ignore_index`` add nothing.
+        Returns:
+            A scalar tensor.
+        """
         return F.cross_entropy(out.reshape(-1, out.shape[-1]), tgt.reshape(-1), ignore_index=self.ignore_index,
                                reduction="sum")
 
     def count(self, tgt):
+        """The number the summed loss is divided by.
+
+        Args:
+            tgt: integer class ids.
+        Returns:
+            A float64 scalar tensor holding how many entries of ``tgt`` differ from ``ignore_index``.
+        """
         return (tgt != self.ignore_index).sum().to(torch.float64)
 
 
@@ -256,6 +307,8 @@ def run_rank(comm: Comm, model: nn.Module, inputs: Sequence, targets, loss, layo
     from .gradsync import GradientSync
     from .sharded import FlatShard
 
+    if layout.pp > 1:
+        return run_pipeline_rank(comm, model, inputs, targets, loss, layout, optimizer, lr, clip, faults, abort)
     rank = comm.rank
     faults = set(faults)
     rec = RankRecord(rank, layout.tp_rank(rank), layout.dp_rank(rank))
@@ -424,6 +477,208 @@ def _sharded_update(comm, rec, model, params, with_grad, sh, layout, plan, optim
             rec.updated[n] = p.detach().clone()
     if layout.shard == 2:
         sh.release_params()  # only the slice `piece` stays until the next step gathers it
+
+
+# ----------------------------------------------------------------------------- pipeline stages (pp)
+
+PP_FAULTS = ("dp_sum_of_means", "dp_average_twice", "ga_divided_twice", "ga_mean_of_means", "clip_local_norm",
+             "pp_input_grad_dropped")
+
+
+def split_stages(model: nn.Module, pp: int) -> List[List[str]]:
+    """The children of an nn.Sequential in `pp` contiguous stages, as even as possible by count (the
+    first stages take one more when they do not divide)."""
+    from .layout import LayoutError
+
+    if not isinstance(model, nn.Sequential):
+        raise LayoutError(f"pp={pp}: the stages are the children of an nn.Sequential split in order; the model "
+                          f"is a {type(model).__name__}")
+    names = [n for n, _ in model.named_children()]
+    if len(names) < pp:
+        raise LayoutError(f"pp={pp}: the nn.Sequential has {len(names)} children, fewer than the stages")
+    per, extra = divmod(len(names), pp)
+    out, i = [], 0
+    for s in range(pp):
+        k = per + (1 if s < extra else 0)
+        out.append(names[i:i + k])
+        i += k
+    return out
+
+
+def run_pipeline_rank(comm: Comm, model: nn.Module, inputs: Sequence, targets, loss, layout: Layout,
+                      optimizer: str, lr: float, clip: float, faults: Sequence[str],
+                      abort: Callable[[], None]) -> RankRecord:
+    """One step of one pipeline stage of one dp replica: the `ga` micro batches on the one forward one
+    backward table of `truestar.pipeline_step` (parallel/pipeline.schedule), activations sent forward
+    and input gradients back between neighbouring stages in the order of that step, the stage's
+    gradients summed over its dp replicas, the clipping norm summed over the stages, the optimizer on
+    the stage's parameters. The record holds this stage's modules and parameters only
+    (`merge_stage_records` joins a pipeline's records into one replica record for the diagnosis)."""
+    from .pipeline import schedule
+
+    rank = comm.rank
+    faults = set(faults)
+    S, s, d = layout.pp, layout.pp_stage(rank), layout.dp_rank(rank)
+    rec = RankRecord(rank, 0, d)
+    recorder = None
+    try:
+        stages = split_stages(model, S)
+        mods = dict(model.named_children())
+        mine = [mods[n] for n in stages[s]]
+        prefixes = tuple(f"{n}." for n in stages[s])
+        params = [(n, p) for n, p in model.named_parameters() if n.startswith(prefixes)]
+        for pname, p in params:
+            mname, _, short = pname.rpartition(".")
+            rec.owner[pname] = (mname, None, short)
+            rec.init[pname] = p.detach().clone()
+        recorder = _Recorder(model, rec, {}, layout)
+        dpg, ppg = layout.dp_group(rank), layout.pp_group(rank)
+        last = s == S - 1
+        dev = next((p.device for p in model.parameters()), torch.device("cpu"))
+        x_rank = [_split_batch(x, layout.dp, d) for x in inputs]
+        y_rank = _split_batch(targets, layout.dp, d)
+        local_count = loss.count(y_rank)
+        global_count = comm.all_reduce(local_count, dpg, "loss count all reduce") if last else None
+        micro_x = [[_split_batch(x, layout.ga, m) for x in x_rank] for m in range(layout.ga)]
+        micro_y = [_split_batch(y_rank, layout.ga, m) for m in range(layout.ga)]
+        total = torch.zeros((), dtype=torch.float64, device=dev)
+        held: Dict[int, Tuple[Optional[torch.Tensor], torch.Tensor]] = {}   # micro batch -> (stage input, output)
+        h_in: Dict[int, torch.Tensor] = {}
+        cot: Dict[int, torch.Tensor] = {}
+
+        def run_stage(xs):
+            h = xs
+            for mod in mine:
+                h = mod(*h) if isinstance(h, (tuple, list)) else mod(h)
+            return h
+
+        for row in schedule(S, layout.ga):
+            op = row[s]
+            send_f = send_b = None
+            if op is not None:
+                kind, m = op
+                if kind in ("F", "FB"):
+                    if s == 0:
+                        x0 = micro_x[m]
+                        out = run_stage(x0 if len(x0) > 1 else x0[0])
+                        inp = None
+                    else:
+                        inp = h_in.pop(m).requires_grad_(True)
+                        out = run_stage(inp)
+                    held[m] = (inp, out)
+                    send_f = out.detach() if kind == "F" else None
+                if kind in ("B", "FB"):
+                    inp, out = held.pop(m)
+                    if kind == "FB":
+                        sm = loss.sum(out, micro_y[m])
+                        if "ga_mean_of_means" in faults:
+                            micro = sm / loss.count(micro_y[m]) / (layout.ga * layout.dp)
+                        elif "dp_sum_of_means" in faults:
+                            micro = sm / local_count
+                        else:
+                            micro = sm / global_count
+                        micro.backward()
+                        total = total + micro.detach()
+                    else:
+                        out.backward(cot.pop(m))
+                    if inp is not None:
+                        g = inp.grad if inp.grad is not None else torch.zeros_like(inp)
+                        send_b = torch.zeros_like(g) if "pp_input_grad_dropped" in faults else g.detach()
+            for link in (s - 1, s):     # what this tick produced moves one stage on, in the order of pipeline_step
+                if link < 0 or link >= S - 1:
+                    continue
+                f_op, b_op = row[link], row[link + 1]
+                if f_op is not None and f_op[0] == "F":
+                    if link == s:
+                        comm.send(send_f, ppg[s + 1], f"pipeline activation of micro batch {f_op[1]}, stage {s} to "
+                                                      f"{s + 1}")
+                    else:
+                        h_in[f_op[1]] = comm.recv(ppg[s - 1], f"pipeline activation of micro batch {f_op[1]}, "
+                                                              f"stage {s - 1} to {s}")
+                if b_op is not None and b_op[0] in ("B", "FB"):
+                    if link == s:
+                        cot[b_op[1]] = comm.recv(ppg[s + 1], f"pipeline input gradient of micro batch {b_op[1]}, "
+                                                             f"stage {s + 1} to {s}")
+                    else:
+                        comm.send(send_b, ppg[s - 1], f"pipeline input gradient of micro batch {b_op[1]}, stage {s} "
+                                                      f"to {s - 1}")
+        recorder.remove()
+        recorder = None
+        if last:
+            rec.loss = float(comm.all_reduce(total, dpg, "loss all reduce"))
+        if "ga_divided_twice" in faults and layout.ga > 1:
+            for _, p in params:
+                if p.grad is not None:
+                    p.grad.div_(layout.ga)
+        with_grad = [(n, p) for n, p in params if p.grad is not None]
+        if layout.dp > 1 and with_grad:
+            flat = torch.cat([p.grad.reshape(-1) for _, p in with_grad])
+            flat = comm.all_reduce(flat, dpg, f"stage {s} gradient bucket all reduce over dp ({flat.numel()} entries)")
+            if "dp_average_twice" in faults:
+                flat = flat / layout.dp
+            i = 0
+            for _, p in with_grad:
+                k = p.grad.numel()
+                p.grad.copy_(flat[i:i + k].view_as(p.grad))
+                i += k
+        for n, p in params:
+            rec.grads[n] = None if p.grad is None else p.grad.detach().clone()
+        if clip > 0:
+            sq = torch.zeros((), dtype=torch.float64, device=dev)
+            for _, p in with_grad:
+                sq = sq + p.grad.double().pow(2).sum()
+            if "clip_local_norm" not in faults:
+                sq = comm.all_reduce(sq, ppg, "gradient norm all reduce over pipeline stages")
+            norm = float(sq.sqrt())
+            rec.clip_norm = norm
+            coef = min(clip / (norm + 1e-6), 1.0)
+            for _, p in with_grad:
+                p.grad.mul_(coef)
+        if params:
+            make_optimizer([p for _, p in params], optimizer, lr).step()
+        for n, p in params:
+            rec.updated[n] = p.detach().clone()
+    except BaseException as exc:  # noqa: BLE001 - every failure is reported, then the others are released
+        from .comm import CollectiveAborted
+
+        if isinstance(exc, CollectiveAborted):
+            rec.error = f"aborted: {exc}"
+        else:
+            rec.error = f"{type(exc).__name__}: {exc} (pipeline stage {s})"
+            rec.error_module = recorder.stack[-1][0] if (recorder and recorder.stack) else None
+            rec.error_where = _where(exc)
+        abort()
+    finally:
+        if recorder is not None:
+            recorder.remove()
+    rec.log = list(comm.log)
+    return rec
+
+
+def merge_stage_records(recs: Sequence[RankRecord], layout: Layout) -> List[RankRecord]:
+    """One record per dp replica from the records of its pipeline stages: modules, parameters, calls
+    and logs of every stage, the loss and the clipping norm of the last stage. A failed stage makes the
+    replica's record failed (its own failure before the aborted ones)."""
+    out = []
+    for d in range(layout.dp):
+        parts = [recs[layout._rank(d, s, 0)] for s in range(layout.pp)]
+        m = RankRecord(parts[0].rank, 0, d)
+        for p in parts:
+            m.calls.update(p.calls)
+            m.order += p.order
+            m.init.update(p.init)
+            m.grads.update(p.grads)
+            m.updated.update(p.updated)
+            m.owner.update(p.owner)
+            m.log += list(p.log)
+        m.loss = parts[-1].loss
+        m.clip_norm = parts[-1].clip_norm
+        bad = [p for p in parts if p.error and not p.error.startswith("aborted")] or [p for p in parts if p.error]
+        if bad:
+            m.error, m.error_module, m.error_where = bad[0].error, bad[0].error_module, bad[0].error_where
+            m.rank = bad[0].rank
+        out.append(m)
+    return out
 
 
 def run_reference(model: nn.Module, inputs: Sequence, targets, loss, optimizer: str, lr: float,

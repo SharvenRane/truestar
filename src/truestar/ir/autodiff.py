@@ -25,13 +25,14 @@ See docs/AUTODIFF.md and ``grad_rules.py``.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 
 import torch
 
 from .core import (Dim, IRError, Node, Program, ShapeError, TensorType, UnsupportedOpError, Value,
                    dims_equal)
-from .grad_rules import GRAD_RULES, LOWERINGS, NONDIFF, rule_table as _rule_table
+from .grad_rules import (GRAD_RULES, KEEP_WHOLE, LOWERINGS, NONDIFF, REVERSE_KEEPS_WHOLE,
+                         rule_table as _rule_table)
 from . import attention_grad as _attention_grad
 from .shapes import infer
 from .autodiff_cf import CF_FORWARD, CF_RULES, LOOP_MEMORY
@@ -39,11 +40,18 @@ from .autodiff_cf import CF_FORWARD, CF_RULES, LOOP_MEMORY
 __all__ = ["grad", "rule_table", "GRAD_RULES", "LOWERINGS", "NONDIFF", "LOOP_MEMORY"]
 
 
+# Ops that define several differentiable values without being control flow (linear_attention_state,
+# the output and the recurrent state): the rule gets one cotangent per result, as a control flow
+# rule does, and returns one cotangent per operand.
+MULTI_RULES: Dict[str, Callable] = {}
+
+
 def rule_table() -> Dict[str, str]:
     """Every op the pass knows, with how it is handled: "rule", "lowered", "no gradient" or
     "control flow" (cond and loop, autodiff_cf.py)."""
     table = _rule_table()
     table.update({op: "control flow" for op in CF_RULES})
+    table.update({op: "rule" for op in MULTI_RULES})
     return table
 
 
@@ -54,7 +62,7 @@ def _control_flow_backward(e, n: Node, total, add_cotangent, active: Set[int]) -
     if all(g is None for g in gs):
         return
     try:
-        grads = CF_RULES[n.op](e, n, gs, active)
+        grads = (CF_RULES.get(n.op) or MULTI_RULES[n.op])(e, n, gs, active)
     except UnsupportedOpError as err:
         raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}") from None
     for x, g in zip(n.inputs, grads):
@@ -245,8 +253,9 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
         if n.op in CF_FORWARD and _on_path(n, active, needed):
             e.context = f"forward of {n.op} {_where(n)}"
             CF_FORWARD[n.op](e, n, active)  # control flow, autodiff_cf.py
-        elif (n.op in LOWERINGS and id(n.output) in active and id(n.output) in needed
-              and not _attention_grad.eligible(n)):   # plain self attention: kept whole, attention_grad
+        elif (n.op in LOWERINGS and n.op not in KEEP_WHOLE and id(n.output) in active and id(n.output) in needed
+              and not _attention_grad.eligible(n)   # plain self attention: kept whole, attention_grad
+              and not REVERSE_KEEPS_WHOLE.get(n.op, lambda _n: False)(n)):   # its grad rule does it
             e.context = f"lowered {n.op} {_where(n)}"
             try:
                 LOWERINGS[n.op](e, n)
@@ -260,7 +269,8 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
 
     # 2. every op on the gradient path must have a rule. Report all that do not, before any work.
     missing = [n for n in forward
-               if _on_path(n, active, needed) and n.op not in GRAD_RULES and n.op not in CF_RULES]
+               if _on_path(n, active, needed) and n.op not in GRAD_RULES and n.op not in CF_RULES
+               and n.op not in MULTI_RULES]
     if missing:
         lines = [f"  no gradient rule for IR op {n.op!r} ({_where(n)})" for n in missing]
         raise UnsupportedOpError(f"grad cannot differentiate program {program.name} ({len(missing)} op(s) on the "
@@ -273,6 +283,15 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
     def add_cotangent(v: Value, g: Value, why: str) -> None:
         if g.type.rank != v.type.rank or not all(dims_equal(a, b) for a, b in zip(g.type.shape, v.type.shape)):
             raise IRError(f"internal error: {why} produced a cotangent of type {g.type} for {v.ref}: {v.type}")
+        if (g.type.dtype != v.type.dtype and g.type.dtype.is_floating_point
+                and v.type.dtype.is_floating_point):
+            # The cotangent of a value has the value's dtype, as torch's autograd casts a gradient
+            # to its tensor's dtype on every edge. A 16 bit value read by a float32 op (a residual
+            # add promotes) gets a float32 cotangent from that op's rule; without the cast every
+            # backward matmul behind it ran as a float32 product (an encoder layer's weight
+            # gradients: 3 ms each instead of 0.1), and attention_grad, which takes one
+            # dtype, could not be built at all.
+            g = e.op("cast", g, dtype=v.type.dtype)
         pending.setdefault(id(v), []).append(g)
 
     def total(v: Value) -> Optional[Value]:
@@ -296,7 +315,7 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
     # 4. backward: reverse order, so every reader of a value has added its cotangent before the
     #    value's own node is differentiated.
     for n in reversed(forward):
-        if n.op in CF_RULES:  # control flow defines several values, autodiff_cf.py
+        if n.op in CF_RULES or n.op in MULTI_RULES:  # several values: control flow (autodiff_cf.py), MULTI_RULES
             if _on_path(n, active, needed):
                 _control_flow_backward(e, n, total, add_cotangent, active)
             continue
@@ -331,3 +350,7 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
                   list(program.outputs) + grads, dict(program.symbols))
     out.verify()
     return out
+
+
+from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention_state: two results)
+_linattn_ops.register_grad_multi(MULTI_RULES)

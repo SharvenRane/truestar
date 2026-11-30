@@ -202,7 +202,7 @@ def test_an_injected_bug_is_refused(bug, base, watch):
 
 @pytest.mark.parametrize("bug,base,watch", BUGS, ids=BUG_IDS)
 def test_a_training_loop_call_refuses_every_injected_bug_by_default(bug, base, watch, monkeypatch):
-    """The default (end_to_end="auto") through the real first call of a training loop, cp(inputs,
+    """The default (end_to_end="auto", the noise verdict) through the real first call of a training loop, cp(inputs,
     update=upd): the compiled step's results are swapped for the wrong step's, as a code generator bug
     would make them, and the call is refused; the right results pass the same call."""
     from truestar.compiler.runtime import ProgramMismatchError
@@ -210,7 +210,8 @@ def test_a_training_loop_call_refuses_every_injected_bug_by_default(bug, base, w
     upd = {3 + k: 3 + k for k in range(len(good.program.outputs) - 3)}
     cp = compile_program(good.program, "cuda", "float32", graphs="off")
     monkeypatch.setattr(cp.plan, "run", lambda args, rt, own=False: [w.clone() for w in wrong])
-    with pytest.raises(ProgramMismatchError, match="derived from the program"):
+    # the default of a float32 training step is the noise verdict (docs/history/TRAINING_LOG.md, Verified by default)
+    with pytest.raises(ProgramMismatchError, match="independent float32 evaluation"):
         cp([t.clone() for t in lst], update=upd)
     ok = compile_program(good.program, "cuda", "float32")
     ok([t.clone() for t in lst], update=upd)

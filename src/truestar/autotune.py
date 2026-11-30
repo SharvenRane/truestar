@@ -134,6 +134,9 @@ class VerifiedAutotuner:
 
     def _launch(self, grid, args, kwargs, cfg, named):
         current = dict(kwargs, **_cfg_kwargs(cfg))
+        # no compiler chosen a*b+c contraction unless the caller asks for it by name: with it on, a
+        # change of block size can change which products fuse, so the candidates' bits would differ
+        current.setdefault("enable_fp_fusion", False)
         g = grid(dict(named, **current)) if callable(grid) else grid
         for n in self.reset_to_zero:
             named[n].zero_()
@@ -224,9 +227,64 @@ def verified_autotune(configs: Sequence, key: Sequence[str], reference: Callable
                       inputs: Sequence[str], outputs: Sequence[str],
                       reset_to_zero: Sequence[str] = (), warmup: int = 25, rep: int = 100,
                       check_determinism: bool = True):
-    """Decorator for a @triton.jit kernel: autotune over `configs` like triton.autotune, but every
-    config's outputs are first checked against `reference` in float64 with a derived tolerance,
-    and wrong configs are removed (see the module docstring)."""
+    """Decorator for a @triton.jit kernel: autotune like triton.autotune, but check every config's answer first.
+
+    On the first call for each autotune key every config runs on the real arguments with its outputs prefilled with
+    NaN, and its outputs are checked against ``reference`` in float64 with a derived tolerance. A config that fails is
+    removed from the tuning set with a named reason (TS207) and a ``VerifiedAutotuneWarning``; only the configs that
+    pass are timed (``triton.testing.do_bench``) and the fastest is cached for the key. The module docstring has the
+    full account. Usage:
+
+        @truestar.verified_autotune(configs=[...], key=["N"], reference=lambda x: torch.softmax(x, -1),
+                                    inputs=["x_ptr"], outputs=["y_ptr"])
+        @triton.jit
+        def softmax_kernel(x_ptr, y_ptr, N, BLOCK: tl.constexpr): ...
+
+        softmax_kernel[grid](x, y, N)
+
+    Args:
+        configs: the ``triton.Config`` candidates, as for ``triton.autotune``.
+        key: argument names whose values select a separate tuning (and the dtypes of the tensors are added).
+        reference: takes the tensors named in ``inputs``, in that order, and returns the tensors named in ``outputs``
+            (one tensor, or a tuple in that order); run in float64 to derive the tolerance.
+        inputs: names of the kernel arguments that are read.
+        outputs: names of the kernel arguments that are written.
+        reset_to_zero: default (); names of arguments zeroed before every launch.
+        warmup: default 25; the ``do_bench`` warmup, in milliseconds.
+        rep: default 100; the ``do_bench`` repetition time, in milliseconds.
+        check_determinism: default True; run each passing config twice and record whether its bits differ.
+    Returns:
+        A decorator. Applied to a ``@triton.jit`` function it gives a ``VerifiedAutotuner``: ``tuned[grid](*args)``
+        launches it, ``reports`` maps each key to a ``TuneReport`` (each config's result, the removed ones, ``best``),
+        and ``best_config`` is the chosen config.
+    Raises:
+        ValueError: when a name in ``key``, ``inputs``, ``outputs`` or ``reset_to_zero`` is not an argument of the kernel.
+        VerifiedAutotuneError: at the first call for a key, when no config gives the right answer (TS207 for each,
+            in the message): a wrong result is never returned.
+    Example:
+        import torch
+        import truestar
+
+        class Kernel:
+            # stands in for a @triton.jit function: the decorator reads only its name and argument names
+            def __init__(self):
+                self.__name__ = "softmax_kernel"
+                self.arg_names = ["x_ptr", "y_ptr", "N", "BLOCK"]
+
+        deco = truestar.verified_autotune(configs=[], key=["N"], reference=lambda x: torch.softmax(x, -1),
+                                          inputs=["x_ptr"], outputs=["y_ptr"], warmup=5, rep=10)
+        tuned = deco(Kernel())
+        assert tuned.key == ["N"] and tuned.inputs == ["x_ptr"] and tuned.outputs == ["y_ptr"]
+        assert tuned.reports == {} and tuned.best_config is None        # nothing is tuned until the first launch
+        bad = truestar.verified_autotune(configs=[], key=["N"], reference=lambda x: x, inputs=["x_ptr"],
+                                         outputs=["out_ptr"])
+        try:
+            bad(Kernel())
+        except ValueError as e:
+            assert "'out_ptr' is not an argument of softmax_kernel" in str(e), e
+        else:
+            raise AssertionError("an output that is not a kernel argument was accepted")
+    """
 
     def deco(fn):
         return VerifiedAutotuner(fn, configs, key, reference, inputs, outputs, reset_to_zero,

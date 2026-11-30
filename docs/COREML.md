@@ -44,7 +44,7 @@ bundle (usage error, exit 2).
 
 ## 3. Measured (2026-11-25, Mac mini M2, 10 core GPU, macOS 26.6.2, coremltools 9.0, torch 2.14.1)
 
-`truestar conform coreml` on the 32 run bundle (<research>/mac_real/coreml/):
+`truestar conform coreml` on the 32 run bundle (`<research>/mac_real/coreml/`):
 
 | model | precision | CPU_ONLY | CPU_AND_GPU | CPU_AND_NE | ALL |
 |---|---|---|---|---|---|
@@ -65,7 +65,7 @@ What it shows:
   Neural Engine supports none of the operations at FLOAT32. The prediction succeeds with no
   warning, and on the large conv net in the study it took 19 ms against 6.5 ms on CPU_AND_GPU.
 - **Small models run on the CPU whatever is asked.** In the separate study
-  (<research>/mac_real/coreml/table.md) an MLP of 512 wide at batch 8 and a conv net
+  (`<research>/mac_real/coreml/table.md`) an MLP of 512 wide at batch 8 and a conv net
   on 32 x 32 inputs were planned on the CPU for CPU_AND_GPU and ALL too, though the GPU supports
   every operation (TS1160 in this command's terms).
 - **ALL is a per operation choice**: on the 4096 wide MLP at FLOAT16 four operations went to the

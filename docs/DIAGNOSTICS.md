@@ -105,7 +105,7 @@ Example, three ranks where rank 1 skips an `all_reduce` inside `if has_aux:`:
 truestar collectives: hang diagnosis (3 ranks, written by rank 0)
   trigger: collective seq 3 made no progress for 2 s
   verdict: rank 1 skipped collective seq 2 all_reduce (8,) float32 at diag_workers.py:42 that ranks 0, 2 called; rank 1 went on to all_reduce (8,) float32 at diag_workers.py:44, so every later collective is paired with the wrong one. Look for a data dependent branch around diag_workers.py:42.
-  divergence starts at: <repo>\tests\diag_workers.py:42
+  divergence starts at: tests\diag_workers.py:42
       dist.all_reduce(aux)  # MARK:skip_target
   collectives entered: rank 0: 4, rank 1: 3, rank 2: 4
   behind: rank 1

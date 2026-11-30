@@ -40,7 +40,7 @@ from typing import Dict, Iterable, Sequence
 FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
 MODES = ("default", "round_once")
 # ops that are already correctly rounded natively; round once mode only asks for the IEEE form
-NATIVE_EXACT = ("neg", "abs", "not", "sqrt")
+NATIVE_EXACT = ("neg", "abs", "not", "sqrt", "round32", "rnd_bfloat16", "rnd_float16")
 DTYPES = ("float32", "float16", "bfloat16")
 
 # precision p (with the hidden bit) and the exponent range of each output format
@@ -516,6 +516,10 @@ class _Trace:
             return self.emit(f"ts_dsqrt({self.lit(a)})")
         if self.dialect == "numba":
             return self.emit(f"math.sqrt({self.lit(a)})")
+        if self.dialect == "hip":
+            # Triton's HIP libdevice has no sqrt_rn (the kernel did not compile on a Radeon 780M);
+            # tl.sqrt is LLVM's fsqrt, which the AMDGPU backend expands to an IEEE float64 sqrt
+            return self.emit(f"tl.sqrt({self.lit(a)})")
         return self.emit(f"libdevice.sqrt_rn({self.lit(a)})")
 
     def floor(self, a):
@@ -588,15 +592,16 @@ def _helper(name: str, dialect: str) -> str:
     return f"{deco}\ndef _ro_{name}(x):\n" + "\n".join(tr.lines) + f"\n    return {ret}\n"
 
 
-def triton_source(names: Iterable[str]) -> str:
+def triton_source(names: Iterable[str], hip: bool = False) -> str:
     """@triton.jit helpers _ro_<name>(x): float32 in, float32 out, evaluated round once.
 
     The module that holds them must be launched with enable_fp_fusion=False (the generated
-    kernel module sets TS_FP_FUSION = False and triton_backend.prepare passes it)."""
+    kernel module sets TS_FP_FUSION = False and triton_backend.prepare passes it). ``hip=True``
+    writes them for Triton's AMD backend, whose float64 sqrt is spelled differently."""
     names = sorted(set(names))
     for n in names:
         _check_name(n)
-    return "\n\n".join(_helper(n, "triton") for n in names)
+    return "\n\n".join(_helper(n, "hip" if hip else "triton") for n in names)
 
 
 def metal_source(names: Iterable[str]) -> str:

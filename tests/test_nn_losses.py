@@ -129,6 +129,7 @@ def sp32(x: Tensor["N", "f32"]) -> Tensor["N", "f32"]:
     return nn.softplus(x)
 
 
+@pytest.mark.slow
 @needs_numba
 def test_log1p_and_softplus_are_accurate_in_compiled_float32():
     """Compiled float32 against float64 torch.log1p: within 2 float32 ulps relative everywhere
@@ -153,6 +154,7 @@ def bce32(x: Tensor["N", "f32"], y: Tensor["N", "f32"]) -> Tensor["N", "f32"]:
     return nn.binary_cross_entropy_with_logits(x, y, reduction="none")
 
 
+@pytest.mark.slow
 @needs_numba
 def test_float32_bce_with_logits_against_float64_at_large_margins():
     """Confident correct predictions (loss about exp(-|x|)): the compiled float32 loss keeps its

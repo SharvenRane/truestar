@@ -19,7 +19,8 @@ thread pool (`TRUESTAR_TUNE_WORKERS`, default up to 8), and skips whatever is no
 budget (`TRUESTAR_TUNE_BUDGET`, seconds, default 30) runs out; most of the cost is the Triton
 compile of each candidate. Candidates that fail to compile or launch (for example too much shared
 memory) are skipped. Timing uses triton.testing.do_bench (L2 flushed between runs, median), in two
-rounds: every candidate briefly, then the best three again for longer.
+rounds: every candidate briefly, then the best three again for longer (skipped when the
+first round's best leads the runner up by CLEAR_LEAD).
 
 Correctness does not depend on tuning: every config runs the same generated source, and the
 config that is used is the one the first call verifies against the float64 reference.
@@ -30,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -39,8 +41,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 TUNE_VERSION = 1
 # Bumped when triton_backend's default configs or candidates change, so configs tuned over an old
 # search space are looked up under a new key (a plain miss, no warning) and searched again.
-SEARCH_SPACE = 12
+SEARCH_SPACE = 14   # 13: pruned convolution candidates (triton_conv.CONV_GRID); 14: pointwise programs of 512 elements, unrolled short reductions
 DEFAULT_BUDGET_S = 30.0
+CLEAR_LEAD = 1.15   # a first round winner this much faster than the runner up is not timed again
 
 
 class TuneCacheWarning(UserWarning):
@@ -167,14 +170,35 @@ def load(key: str, check: Callable[[Dict], Optional[str]]) -> Optional[Dict]:
     return cfg
 
 
+def peek(key: str, check: Callable[[Dict], Optional[str]]) -> Optional[Dict]:
+    """load without side effects (no statistics, warning or timestamp): the cached config when it
+    is valid, else None. For planning ahead (CompiledKernel.prefetch); the call itself loads."""
+    from .. import compile_cache
+    if not compile_cache.enabled():
+        return None
+    try:
+        rec = json.loads(path_for(key).read_text(encoding="utf-8"))
+        cfg = rec.get("config") if isinstance(rec, dict) else None
+        if (rec.get("version") != TUNE_VERSION or rec.get("key") != key
+                or rec.get("digest") != _digest(key, cfg) or check(cfg) is not None):
+            return None
+        return cfg
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def store(key: str, cfg: Dict, record: Dict):
     d = tune_dir()
     d.mkdir(parents=True, exist_ok=True)
     rec = dict(record, version=TUNE_VERSION, key=key, config=cfg, digest=_digest(key, cfg))
     path = path_for(key)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    from ..compile_cache import replace
+    try:
+        replace(tmp, path)          # retried while another process reads the same record
+    except PermissionError:
+        pass                        # another process holds it: its record stands, ours is not needed
 
 
 def _bench(fn, rep_ms: float, stat: str = "median") -> float:
@@ -240,10 +264,13 @@ def search(make_launch: Callable[[Dict], Tuple[Callable[[], None], Callable[[], 
     torch.cuda.synchronize()
     t_built = time.perf_counter()
     # the GPU idles at low clocks after compiling; spin it up before the first timing
+    # Synchronized after every launch: a launch loop timed on the host alone queues as many launches
+    # as the host issues in 50 ms (thousands), each as long as the kernel runs on the GPU, so a 15 ms
+    # kernel queued 75 s of work (a mixed precision encoder layer's first call: 79 of 114 s)
     t = time.perf_counter()
     while time.perf_counter() - t < 0.05:
         run0()
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
     timings: List[Tuple[int, float]] = []
     for n in sorted(runs):
         try:
@@ -257,9 +284,13 @@ def search(make_launch: Callable[[Dict], Tuple[Callable[[], None], Callable[[], 
             continue
         stats.candidates += 1
         timings.append((n, ms))
-    # second round: the best three again, longer, so noise does not pick the winner
+    # second round: the best three again, longer, so noise does not pick the winner; skipped when
+    # the first round's best leads every other candidate by CLEAR_LEAD (noise there is a few percent)
     top = sorted(timings, key=lambda x: x[1])[:3]
-    final = {n: min(ms, _bench(runs[n], 40)) for n, ms in top}
+    if len(top) == 1 or top[1][1] >= CLEAR_LEAD * top[0][1]:
+        final = {top[0][0]: top[0][1]}
+    else:
+        final = {n: min(ms, _bench(runs[n], 40)) for n, ms in top}
     best_n = min(final, key=final.get)
     secs = time.perf_counter() - t0
     first = dict(timings)

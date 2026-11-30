@@ -28,7 +28,7 @@ and the adapters; ``merge_trees`` joins them at compile time (it emits no op), s
 differentiates and updates the adapter tree only. Dropout on the adapter input is the keyed
 ``ops.dropout``: its mask depends on the step's key and the call site only, the same on every chip.
 
-Codes TS1370 to TS1379 (``truestar codes``).
+Codes TS1370 to TS1377 (``truestar codes``).
 """
 
 from __future__ import annotations
@@ -47,10 +47,41 @@ from ..frontend import ops
 from ..frontend.types import TensorSpec
 from ..nn.core import Layer, Param, _dtype, fan_in_uniform, inline, layer, native_method, param_key, zeros
 from ..nn.layers import Linear
+from ..codes import CodedError
 
 
-class LoRAError(ValueError):
-    """A LoRA configuration, tree or adapter file Truestar refuses; ``code`` is TS1370 to TS1379."""
+class LoRAError(CodedError, ValueError):
+    """A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1379.
+
+    It is a ``ValueError`` and a ``CodedError``: ``str(e)`` starts with the code in brackets and ``e.code`` is the
+    code. The codes it carries are TS1370 (invalid configuration), TS1371 (no Linear matches ``targets``),
+    TS1372 (adapters do not fit the model), TS1373 (adapter file written for another model), TS1374 (merged model
+    differs from the adapter model), TS1375 (the in program decoder of a quantized weight is wrong), TS1376
+    (unsupported quantization) and TS1377 (two adapter trees are not bit identical).
+
+    Args:
+        message: what was refused and why.
+        code: default "TS1370"; the TS code of the refusal.
+    Returns:
+        The exception object; ``e.code`` is the code and ``str(e)`` is ``"[<code>] <message>"``.
+    Example:
+        from truestar import lora, nn
+
+        net = nn.Sequential(nn.Linear(8, 16, dtype="f64"), nn.GELU(), nn.Linear(16, 4, dtype="f64"))
+        try:
+            lora.wrap(net, targets=("0", "2"), rank=0)
+        except lora.LoRAError as e:
+            assert e.code == "TS1370" and str(e).startswith("[TS1370]"), e
+        else:
+            raise AssertionError("rank 0 was accepted")
+        try:
+            lora.wrap(net, targets=("query",))
+        except lora.LoRAError as e:
+            assert e.code == "TS1371", e
+        else:
+            raise AssertionError("a target that matches nothing was accepted")
+        assert issubclass(lora.LoRAError, ValueError)
+    """
 
     def __init__(self, message: str, code: str = "TS1370"):
         super().__init__(f"[{code}] {message}")
@@ -71,9 +102,21 @@ def _deq_int8(q, dt):
 
 @inline
 def _deq_int4(q, n, k, g, dt):
-    idx = ops.reshape(ops.cast(q["codes"], "i64"), [n * (k // 2)])
-    lo = ops.reshape(ops.index_select(q["lut_lo"], 0, idx), [n, k // g, g // 2])
-    hi = ops.reshape(ops.index_select(q["lut_hi"], 0, idx), [n, k // g, g // 2])
+    # The two signed nibbles of each byte by exact float arithmetic (comparisons and subtractions of
+    # small integers, exact in any float precision): elementwise steps the compiler fuses, instead of
+    # two table lookups through int64 indices. The values equal the tables lut_lo and lut_hi exactly.
+    c = ops.cast(q["codes"], dt)
+    z = c * 0.0
+    b3 = ops.where(c >= 128.0, z + 1.0, z)
+    c = c - b3 * 128.0
+    b2 = ops.where(c >= 64.0, z + 1.0, z)
+    c = c - b2 * 64.0
+    b1 = ops.where(c >= 32.0, z + 1.0, z)
+    c = c - b1 * 32.0
+    b0 = ops.where(c >= 16.0, z + 1.0, z)
+    c = c - b0 * 16.0
+    hi = ops.reshape(b0 + b1 * 2.0 + b2 * 4.0 - b3 * 8.0, [n, k // g, g // 2])
+    lo = ops.reshape(ops.where(c >= 8.0, c - 16.0, c), [n, k // g, g // 2])
     s = ops.reshape(ops.cast(q["scale"], dt), [n, k // g, 1])
     return ops.reshape(ops.cat([lo, hi], dim=2) * s, [n, k])
 
@@ -98,7 +141,20 @@ class LoRALinear(Layer):
     """y = x W^T + b + (alpha / rank) * dropout(x) A^T B^T. W is frozen and either a float tensor
     (``p["w"]``) or a quantized weight (``p["qw"]``, decoded in the program). ``rank`` 0 is a frozen
     (possibly quantized) linear without an adapter. ``train`` turns the adapter dropout on: the
-    training and the evaluation models are two configs, so the evaluation program has no random op."""
+    training and the evaluation models are two configs, so the evaluation program has no random op.
+
+    Args:
+        d_in: input width (int).
+        d_out: output width (int).
+        bias: whether the frozen linear has a bias (default True).
+        rank: adapter rank, 0 for no adapter (int, default 8).
+        alpha: adapter scale numerator, the scale is ``alpha / rank`` (float, default 16.0).
+        dropout: dropout on the adapter input when ``train`` is True (float, default 0.0).
+        quant: weight format of the frozen base such as "int8", "int4:g64", "nvfp4" or "mxfp4" (str, default "", a
+            float weight).
+        train: whether the adapter dropout is on (default False).
+        dtype: parameter dtype name (default "f32").
+    """
 
     d_in: int
     d_out: int
@@ -112,19 +168,28 @@ class LoRALinear(Layer):
 
     @property
     def scale(self) -> float:
+        """The adapter scale ``alpha / rank`` (0.0 when ``rank`` is 0)."""
         return float(self.alpha) / self.rank if self.rank else 0.0
 
     @property
     def qkind(self) -> str:
+        """The quantization kind before any ``:`` in ``quant`` ("int8", "int4", "nvfp4" or "mxfp4"), "" when none."""
         return self.quant.split(":")[0] if self.quant else ""
 
     @property
     def group(self) -> int:
+        """Quantization group size: N for ``int4:gN``, 16 for nvfp4, 32 for mxfp4, else 0."""
         if self.quant.startswith("int4:g"):
             return int(self.quant[6:])
         return {"nvfp4": 16, "mxfp4": 32}.get(self.quant, 0)
 
     def params(self):
+        """The weight, bias and adapter matrices this layer declares.
+
+        Returns:
+            ``{"w": [d_out, d_in]}``, ``"b"`` [d_out] when ``bias``, and, when ``rank`` is above 0, ``"lora_a"``
+            [rank, d_in] (uniform on plus or minus 1 / sqrt(d_in)) and ``"lora_b"`` [d_out, rank] (zeros).
+        """
         out = {"w": Param((self.d_out, self.d_in), fan_in_uniform(self.d_in))}
         if self.bias:
             out["b"] = Param((self.d_out,), fan_in_uniform(self.d_in))
@@ -134,6 +199,15 @@ class LoRALinear(Layer):
         return out
 
     def forward(self, p, x):
+        """Compute the frozen (possibly quantized) linear plus the scaled low rank update.
+
+        Args:
+            p: parameter tree with ``"w"`` (or the packed ``"qw"`` of a quantized layer), ``"b"`` when ``bias``, and
+                ``"lora_a"`` and ``"lora_b"`` when ``rank`` is above 0.
+            x: tensor [..., d_in].
+        Returns:
+            Tensor [..., d_out]: x W^T + b + scale * (x A^T) B^T, with dropout on the adapter input when ``train``.
+        """
         if self.qkind == "":
             w = p["w"]
         elif self.qkind == "int8":
@@ -159,7 +233,16 @@ class LoRALinear(Layer):
 
 def merge_trees(base, adapters):
     """The union of two nested dicts (the base tree and the adapter tree), computed at compile time:
-    it only rearranges values and emits no op. A key present in both must hold dicts in both."""
+    it only rearranges values and emits no op. A key present in both must hold dicts in both.
+
+    Args:
+        base: the base parameter tree, a nested dict.
+        adapters: the adapter tree, a nested dict.
+    Returns:
+        A new nested dict holding the entries of both.
+    Raises:
+        TS1372: when ``adapters`` is not a dict or an adapter key collides with a base tensor.
+    """
     if not isinstance(adapters, dict):
         raise LoRAError("adapter tree node is not a dict", "TS1372")
     out = dict(base)
@@ -222,6 +305,11 @@ def _rewrite(lay: Layer, prefix: str, fn) -> Layer:
         return lay
     clone = copy.copy(lay)
     object.__setattr__(clone, "_parts", new)
+    seq = getattr(lay, "layers", None)
+    if isinstance(seq, tuple) and set(new) == {str(i) for i in range(len(seq))}:
+        # nn.Sequential runs self.layers, not its parts: without this the adapted layers were never
+        # called and every adapter gradient was zero (tests/test_lora_sequential.py)
+        object.__setattr__(clone, "layers", tuple(new[str(i)] for i in range(len(seq))))
     return clone
 
 
@@ -245,7 +333,15 @@ def _luts(kind: str, dtype: torch.dtype) -> Dict[str, torch.Tensor]:
 
 def quantize_leaf(w: torch.Tensor, spec: str, dtype: torch.dtype) -> Dict[str, torch.Tensor]:
     """A float weight [N, K] as the leaves ``LoRALinear`` decodes: codes, scales and lookup tables.
-    The codes and scales are exactly those of ``truestar.quant.formats.quantize_weight``."""
+    The codes and scales are exactly those of ``truestar.quant.formats.quantize_weight``.
+
+    Args:
+        w: float weight [N, K].
+        spec: the weight format string, such as "int8", "int4:g64", "nvfp4" or "mxfp4".
+        dtype: torch dtype of the lookup tables.
+    Returns:
+        A dict of CPU tensors: "codes", "scale", the lookup tables and, for nvfp4, "ts".
+    """
     from ..quant.formats import quantize_weight
 
     qw = quantize_weight(w, spec)
@@ -265,7 +361,15 @@ def quantize_leaf(w: torch.Tensor, spec: str, dtype: torch.dtype) -> Dict[str, t
 
 def dequantize_leaf(q: Dict[str, torch.Tensor], spec: str, shape: Tuple[int, int]) -> torch.Tensor:
     """The float64 weight a quantized leaf stands for (``QuantWeight.dequantize``, independent of the
-    in program decoder)."""
+    in program decoder).
+
+    Args:
+        q: the quantized leaf, a dict with "codes", "scale" and for nvfp4 "ts".
+        spec: the weight format string, such as "int8" or "int4:g64".
+        shape: shape ``(N, K)`` of the weight.
+    Returns:
+        The float64 weight [N, K] that the leaf stands for.
+    """
     from ..quant.formats import QuantWeight, parse
 
     fmt = parse(spec)
@@ -298,7 +402,20 @@ def _quant_spec_tree(lin: LoRALinear) -> Dict[str, TensorSpec]:
 
 class LoRAModel:
     """A model with LoRA adapters (built by ``wrap``). ``lm(p, a, x, training=False)`` calls the
-    model on the base tree ``p`` and the adapter tree ``a``, eagerly or inside a native function."""
+    model on the base tree ``p`` and the adapter tree ``a``, eagerly or inside a native function.
+
+    Args:
+        base: the model, a ``truestar.nn`` layer.
+        targets: shell patterns of the Linears that get an adapter (a string is one pattern).
+        rank: adapter rank (int, at least 1).
+        alpha: adapter scale numerator (float).
+        dropout: dropout on the adapter input in training mode (float in [0, 1)).
+        quant: weight format of the frozen base, or None for float weights.
+        quant_skip: patterns of Linears that keep a float base weight when ``quant`` is set.
+    Raises:
+        TS1370: when ``rank`` is below 1 or ``dropout`` is outside [0, 1).
+        TS1376: when ``quant`` is not a supported weight format.
+    """
 
     def __init__(self, base: Layer, targets: Sequence[str], rank: int, alpha: float, dropout: float,
                  quant: Optional[str], quant_skip: Sequence[str]):
@@ -372,7 +489,14 @@ class LoRAModel:
 
     def init(self, seed: int = 0) -> Dict[str, Any]:
         """Adapters before training: A uniform on +-1/sqrt(d_in) at the key fold(seed, path), B zero,
-        so the adapted model starts equal to the base model."""
+        so the adapted model starts equal to the base model.
+
+        Args:
+            seed: int that keys the adapters together with their paths (default 0).
+        Returns:
+            The adapter tree: a nested dict with ``lora_a`` [rank, d_in] and ``lora_b`` [d_out, rank] for every
+            adapted layer.
+        """
         out: Dict[str, Any] = {}
         for path, lin in self.adapted.items():
             dt = _dtype(lin.dtype)
@@ -382,7 +506,14 @@ class LoRAModel:
         return out
 
     def prepare_base(self, p: Dict[str, Any]) -> Dict[str, Any]:
-        """The frozen base tree from the model's float parameters: quantized where ``quant`` asks."""
+        """The frozen base tree from the model's float parameters: quantized where ``quant`` asks.
+
+        Args:
+            p: the model's float parameter tree.
+        Returns:
+            The base tree for this model: the weights that ``quant`` asks for are replaced by quantized ``qw``
+            entries; other leaves are unchanged.
+        """
         out = p
         for path, lin in self.quantized.items():
             node = dict(_get(p, path))
@@ -393,7 +524,14 @@ class LoRAModel:
 
     def dequantized_base(self, base: Dict[str, Any], dtype=torch.float64) -> Dict[str, Any]:
         """The base tree with every quantized weight replaced by the float weight its format stands
-        for (float64 by default): the model the QLoRA gradients are verified against."""
+        for (float64 by default): the model the QLoRA gradients are verified against.
+
+        Args:
+            base: a base tree from ``prepare_base``.
+            dtype: dtype of the result (default torch.float64).
+        Returns:
+            A float tree of that dtype with every quantized weight replaced by the weight its format stands for.
+        """
         out = base
         for path, lin in self.quantized.items():
             node = dict(_get(base, path))
@@ -404,7 +542,17 @@ class LoRAModel:
     def merge(self, base: Dict[str, Any], adapters: Dict[str, Any], dtype: Optional[torch.dtype] = None):
         """Plain parameters for the original model: W + (alpha / rank) B A for every adapted layer,
         computed in float64 and rounded once to the layer's dtype (or ``dtype``). Quantized weights are
-        decoded first, so the merged tree is float."""
+        decoded first, so the merged tree is float.
+
+        Args:
+            base: the base tree.
+            adapters: the adapter tree.
+            dtype: dtype of the merged weights (default None, each layer's own dtype).
+        Returns:
+            A parameter tree for the original model, float, with the adapters folded into the weights.
+        Raises:
+            TS1372: when ``adapters`` does not fit this model.
+        """
         check_adapters(self, adapters)
         out = base
         for path, lin in self.quantized.items():
@@ -433,6 +581,16 @@ class LoRAModel:
         return LoRAModel.forward(self, p, a, x, training)
 
     def forward(self, p, a, x, training=False):
+        """Run the model on the base tree merged with the adapter tree.
+
+        Args:
+            p: base parameter tree.
+            a: adapter tree (the ``lora_a`` and ``lora_b`` entries by layer path).
+            x: the model's input.
+            training: use the training model, with adapter dropout, when True (default False).
+        Returns:
+            What the wrapped model returns for ``(merged tree, x)``.
+        """
         q = merge_trees(p, a)
         if training:
             m = self.train_model
@@ -444,11 +602,18 @@ class LoRAModel:
 
     # -- numbers
     def config(self) -> Dict[str, Any]:
+        """The settings of the wrapped model as a plain dict.
+
+        Returns:
+            Dict with the targets, rank, alpha, dropout, quant, quant_skip, the sorted paths of the adapted and
+            quantized layers, and the repr of the base model.
+        """
         return {"targets": list(self.targets), "rank": self.rank, "alpha": self.alpha, "dropout": self.dropout,
                 "quant": self.quant, "quant_skip": list(self.quant_skip), "adapted": sorted(self.adapted),
                 "quantized": sorted(self.quantized), "model": repr(self.base)}
 
     def num_adapter_params(self) -> int:
+        """The number of trained adapter elements: rank * (d_in + d_out) summed over the adapted layers."""
         return sum(lin.rank * (lin.d_in + lin.d_out) for lin in self.adapted.values())
 
     def __repr__(self):
@@ -483,7 +648,54 @@ def wrap(model: Layer, targets: Sequence[str] = ("q_proj", "v_proj"), rank: int 
     """Add LoRA adapters to every ``nn.Linear`` of ``model`` whose path (``l0.self_attn.q_proj``) or
     last name matches one of ``targets`` (shell patterns: ``q_proj``, ``l1.*``, ``*_proj``). With
     ``quant`` (one of QUANT_SPECS) every Linear not matching ``quant_skip`` keeps its base weight in
-    that format (QLoRA). The model's own config is not changed."""
+    that format (QLoRA). The model's own config is not changed.
+
+    Args:
+        model: a ``truestar.nn`` layer (``nn.Sequential``, ``nn.llama.Llama``, the ``model`` of
+            ``truestar.models.from_pretrained``, ...).
+        targets: shell patterns matched against each Linear's path and last name; default
+            ("q_proj", "v_proj"). A single string is one pattern.
+        rank: the adapter rank r, at least 1; default 8.
+        alpha: the scale numerator, the update is ``(alpha / rank) B A``; default 16.0.
+        dropout: dropout on the adapter input in training mode, in [0, 1); default 0.0.
+        quant: None (default) keeps float base weights; one of "int8", "int4:g32", "int4:g64",
+            "int4:g128", "nvfp4", "mxfp4" quantizes every Linear base weight not matched by ``quant_skip``.
+        quant_skip: patterns of Linears whose base weight stays float with ``quant``; default ("lm_head",).
+    Returns:
+        A ``LoRAModel``. ``lm(p, a, x, training=False)`` runs the model on the base tree ``p`` and
+        the adapter tree ``a``, eagerly or inside a native function. It also has ``spec`` and
+        ``base_spec`` (annotations of the two trees), ``init(seed)`` (A keyed uniform, B zero, so it
+        starts equal to the base model), ``prepare_base(p)``, ``merge(base, a)``, ``adapted`` (path to
+        adapted layer), ``num_adapter_params()`` and ``config()``.
+    Raises:
+        TS1370 (LoRAError): when ``model`` is not a truestar.nn layer, ``rank`` is below 1 or
+            ``dropout`` is outside [0, 1).
+        TS1371 (LoRAError): when no Linear matches ``targets``; the message lists the Linear paths.
+        TS1376 (LoRAError): when ``quant`` is not a supported format, or a quantized layer's input size
+            is not a multiple of the format's block.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, lora, nn
+
+        net = nn.Sequential(nn.Linear(8, 16, dtype="f64"), nn.GELU(), nn.Linear(16, 4, dtype="f64"))
+        lm = lora.wrap(net, targets=("0", "2"), rank=2, alpha=4.0)
+        assert sorted(lm.adapted) == ["0", "2"], lm.adapted
+        assert lm.num_adapter_params() == 2 * (8 + 16) + 2 * (16 + 4), lm.num_adapter_params()
+        p = net.init(seed=0)
+        a = lm.init(seed=0)
+        x = torch.randn(5, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+        assert torch.allclose(lm(p, a, x), net(p, x), rtol=0, atol=1e-12), "B starts at zero"
+
+        @truestar.native
+        def loss(a: lm.spec, p: lm.base_spec, x: Tensor["B", 8, "f64"], y: Tensor["B", 4, "f64"]) -> Tensor["f64"]:
+            return nn.mse(lm(p, a, x), y)
+
+        value, g = truestar.grad(loss, wrt="a")(a, lm.prepare_base(p), x, torch.zeros(5, 4, dtype=torch.float64))
+        assert sorted(g) == ["0", "2"], sorted(g)
+        assert g["0"]["lora_a"].shape == (2, 8), {k: tuple(v.shape) for k, v in g["0"].items()}
+        assert float(g["2"]["lora_b"].abs().max()) > 0, "the trained tree is the adapters only"
+    """
     if not isinstance(model, Layer):
         raise LoRAError(f"wrap needs a truestar.nn layer, got {type(model).__name__} (import a Hugging Face Llama "
                         "with truestar.nn.llama.from_hf first)", "TS1370")
@@ -491,7 +703,14 @@ def wrap(model: Layer, targets: Sequence[str] = ("q_proj", "v_proj"), rank: int 
 
 
 def check_adapters(lm: LoRAModel, adapters: Dict[str, Any]) -> None:
-    """Refuse an adapter tree that does not fit ``lm``, naming every missing, extra or misshapen leaf."""
+    """Refuse an adapter tree that does not fit ``lm``, naming every missing, extra or misshapen leaf.
+
+    Args:
+        lm: the LoRAModel.
+        adapters: the adapter tree to check.
+    Raises:
+        TS1372: when a leaf is missing, unexpected, or has another shape or dtype than the model expects.
+    """
     want = dict(_leaves(lm.spec))
     have = dict(_leaves(adapters)) if isinstance(adapters, dict) else {}
     problems = [f"missing {k}" for k in want if k not in have]
@@ -515,7 +734,17 @@ def _base_hash(lm: LoRAModel) -> str:
 
 def save_adapters(path: str, lm: LoRAModel, adapters: Dict[str, Any]) -> str:
     """A safetensors file with the adapter tensors only (named by tree path) and, as metadata, the
-    LoRA configuration and a hash of the base model's parameter layout."""
+    LoRA configuration and a hash of the base model's parameter layout.
+
+    Args:
+        path: file to write (str).
+        lm: the LoRAModel.
+        adapters: the adapter tree.
+    Returns:
+        The path that was written.
+    Raises:
+        TS1372: when ``adapters`` does not fit ``lm``.
+    """
     from ..interop.safetensors import save_file
 
     check_adapters(lm, adapters)
@@ -526,8 +755,37 @@ def save_adapters(path: str, lm: LoRAModel, adapters: Dict[str, Any]) -> str:
 
 
 def load_adapters(path: str, lm: LoRAModel) -> Dict[str, Any]:
-    """Read adapters written by ``save_adapters`` for a model with the same LoRA configuration and base
-    layout (TS1373 otherwise, naming what differs)."""
+    """Read adapters written by ``save_adapters`` for a model with the same LoRA configuration and base layout.
+
+    Args:
+        path: a safetensors file written by ``lora.save_adapters``.
+        lm: the ``LoRAModel`` the adapters are for (``lora.wrap(...)``).
+    Returns:
+        The adapter tree (the structure of ``lm.init``), bit for bit what was saved.
+    Raises:
+        TS1373 (LoRAError): when the file is not a Truestar LoRA adapter file, or was written for another LoRA
+            configuration or base layout; the message names what differs.
+        TS1372 (LoRAError): when the tensors in the file do not fit ``lm``: missing, extra or misshapen leaves.
+    Example:
+        import os
+        import tempfile
+
+        from truestar import lora, nn
+
+        net = nn.Sequential(nn.Linear(8, 16, dtype="f32"), nn.GELU(), nn.Linear(16, 4, dtype="f32"))
+        lm = lora.wrap(net, targets=("0", "2"), rank=2, alpha=4.0)
+        a = lm.init(seed=0)
+        path = lora.save_adapters(os.path.join(tempfile.mkdtemp(), "a.safetensors"), lm, a)
+        back = lora.load_adapters(path, lm)
+        lora.assert_bitwise(a, back)
+        assert sorted(back) == ["0", "2"] and os.path.getsize(path) < 20_000        # adapters only, not the base
+        try:
+            lora.load_adapters(path, lora.wrap(net, targets=("0", "2"), rank=4, alpha=4.0))
+        except lora.LoRAError as e:
+            assert e.code == "TS1373", e
+        else:
+            raise AssertionError("adapters of another rank were loaded")
+    """
     from ..interop.safetensors import LoadReport, load_file
 
     rep = LoadReport(path)
@@ -553,13 +811,30 @@ def load_adapters(path: str, lm: LoRAModel) -> Dict[str, Any]:
 
 
 def tree_bytes(tree) -> int:
+    """Total storage bytes of every tensor in a nested dict of tensors.
+
+    Args:
+        tree: nested dict of tensors.
+    Returns:
+        The total storage of every tensor, in bytes (int).
+    """
     return sum(v.numel() * v.element_size() for _, v in _leaves(tree))
 
 
 def memory_report(lm: LoRAModel, base: Dict[str, Any], float_params: Dict[str, Any], optimizer_slots: int = 2
                   ) -> Dict[str, int]:
     """Bytes a step carries: trained tensors, their gradients and optimizer slots, and the frozen base,
-    for LoRA (this model) and for full fine tuning of the float model."""
+    for LoRA (this model) and for full fine tuning of the float model.
+
+    Args:
+        lm: the LoRAModel.
+        base: the base tree.
+        float_params: the float parameter tree of the original model, for the full fine tuning side.
+        optimizer_slots: slots per trained tensor of the optimizer (int, default 2).
+    Returns:
+        A dict of byte counts: ``lora_trained``, ``lora_grads_and_slots``, ``lora_frozen_base``, ``lora_total``,
+        ``full_trained``, ``full_grads_and_slots`` and ``full_total``.
+    """
     a_bytes = sum(lin.rank * (lin.d_in + lin.d_out) * _dtype(lin.dtype).itemsize for lin in lm.adapted.values())
     full = tree_bytes(float_params)
     return {"lora_trained": a_bytes, "lora_grads_and_slots": a_bytes * (1 + optimizer_slots),
@@ -576,7 +851,15 @@ __all__ = ["LoRAError", "LoRALinear", "LoRAModel", "QUANT_SPECS", "check_adapter
 
 
 def decode_weight(lin: LoRALinear, q: Dict[str, torch.Tensor], dtype=torch.float64) -> torch.Tensor:
-    """The in program decoder of a quantized base weight, run eagerly."""
+    """The in program decoder of a quantized base weight, run eagerly.
+
+    Args:
+        lin: the LoRALinear whose weight is quantized.
+        q: the quantized leaf of that layer.
+        dtype: dtype of the result (default torch.float64).
+    Returns:
+        The decoded float weight [d_out, d_in].
+    """
     if lin.qkind == "int8":
         return _deq_int8(q, dtype)
     luts = {k: (v.to(dtype) if k.startswith("lut") else v) for k, v in q.items()}
@@ -587,7 +870,16 @@ def decode_weight(lin: LoRALinear, q: Dict[str, torch.Tensor], dtype=torch.float
 
 def verify_decode(lm: LoRAModel, base: Dict[str, Any]) -> int:
     """Every quantized base weight, decoded the way the program decodes it (in float64), must equal
-    the format's exact dequantization bit for bit (TS1375 otherwise). Returns the number checked."""
+    the format's exact dequantization bit for bit (TS1375 otherwise). Returns the number checked.
+
+    Args:
+        lm: the LoRAModel.
+        base: the base tree from ``prepare_base``.
+    Returns:
+        The number of quantized weights that were checked (int).
+    Raises:
+        TS1375: when a decoded weight differs from the format's dequantization in any entry.
+    """
     bad = []
     for path, lin in lm.quantized.items():
         q = _get(base, path)["qw"]
@@ -604,9 +896,42 @@ def verify_decode(lm: LoRAModel, base: Dict[str, Any]) -> int:
 
 def verify_merge(lm: LoRAModel, base: Dict[str, Any], adapters: Dict[str, Any], x: torch.Tensor,
                  tol: float = 1e-12) -> float:
-    """Run the adapter model and the merged model in float64 on ``x`` and return the largest
-    difference relative to the largest output magnitude; TS1374 when it exceeds ``tol``. Merging is
-    exact in real arithmetic, so the difference is float64 rounding only."""
+    """Check that merging the adapters into the base weights gives the same model, in float64.
+
+    Runs the adapter model and the merged model in float64 on ``x`` and returns the largest difference relative to
+    the largest output magnitude. Merging is exact in real arithmetic, so the difference is float64 rounding only.
+
+    Args:
+        lm: the ``LoRAModel`` from ``lora.wrap``.
+        base: the frozen base tree, ``lm.prepare_base(p)``.
+        adapters: the adapter tree, from ``lm.init`` or training.
+        x: the model input to compare on.
+        tol: default 1e-12; the largest relative difference to accept.
+    Returns:
+        The largest difference between the two outputs, relative to the largest output magnitude.
+    Raises:
+        TS1374 (LoRAError): when the difference exceeds ``tol``.
+    Example:
+        import torch
+        from truestar import lora, nn
+
+        net = nn.Sequential(nn.Linear(8, 16, dtype="f64"), nn.GELU(), nn.Linear(16, 4, dtype="f64"))
+        lm = lora.wrap(net, targets=("0", "2"), rank=2, alpha=4.0)
+        base = lm.prepare_base(net.init(seed=0))
+        a = lm.init(seed=0)
+        g = torch.Generator().manual_seed(1)
+        for key, d_out in (("0", 16), ("2", 4)):                 # B starts at zero; give it values worth merging
+            a[key]["lora_b"] = torch.randn(d_out, 2, dtype=torch.float64, generator=g)
+        x = torch.randn(5, 8, dtype=torch.float64, generator=g)
+        err = lora.verify_merge(lm, base, a, x)
+        assert err < 1e-12, err
+        try:
+            lora.verify_merge(lm, base, a, x, tol=-1.0)           # a bound no result can meet shows the refusal
+        except lora.LoRAError as e:
+            assert e.code == "TS1374", e
+        else:
+            raise AssertionError("an impossible bound was met")
+    """
     b64, a64 = _cast_tree(base, torch.float64), _cast_tree(adapters, torch.float64)
     ref = lm.eval_model(merge_trees(b64, a64), x)
     merged = lm.merge(base, adapters, dtype=torch.float64)
@@ -619,7 +944,38 @@ def verify_merge(lm: LoRAModel, base: Dict[str, Any], adapters: Dict[str, Any], 
 
 
 def assert_bitwise(a: Dict[str, Any], b: Dict[str, Any], what: str = "adapters") -> None:
-    """Two adapter trees must be bit identical (TS1377 otherwise, naming the first leaf that differs)."""
+    """Check that two adapter trees are bit identical, naming the first leaf that differs.
+
+    The comparison is of the raw bytes, so it separates two values that compare equal (0.0 and -0.0) and treats a
+    NaN as equal to the same NaN. Use it to prove that two runs of a fine tune, or a saved and a loaded file,
+    agree exactly.
+
+    Args:
+        a: the first adapter tree (a nested dict of tensors).
+        b: the second adapter tree.
+        what: default "adapters"; the noun used in the error message.
+    Returns:
+        None when the trees are identical.
+    Raises:
+        TS1377 (LoRAError): when a leaf of ``a`` is missing from ``b`` or differs in dtype, shape or bits; the message
+            names the leaf.
+    Example:
+        import torch
+        from truestar import lora, nn
+
+        net = nn.Sequential(nn.Linear(8, 16, dtype="f32"), nn.GELU(), nn.Linear(16, 4, dtype="f32"))
+        lm = lora.wrap(net, targets=("0", "2"), rank=2, alpha=4.0)
+        a, b = lm.init(seed=0), lm.init(seed=0)
+        lora.assert_bitwise(a, b)                                 # the same seed gives the same bits
+        w = b["0"]["lora_a"]
+        b["0"]["lora_a"] = torch.nextafter(w, w + 1)              # one step of the last bit
+        try:
+            lora.assert_bitwise(a, b)
+        except lora.LoRAError as e:
+            assert e.code == "TS1377" and "lora_a" in str(e), e
+        else:
+            raise AssertionError("trees that differ by one ulp were called identical")
+    """
     la, lb = dict(_leaves(a)), dict(_leaves(b))
     for k in la:
         x, y = la[k], lb.get(k)
@@ -629,3 +985,9 @@ def assert_bitwise(a: Dict[str, Any], b: Dict[str, Any], what: str = "adapters")
 
 
 __all__ += ["assert_bitwise", "decode_weight", "verify_decode", "verify_merge"]
+
+
+def __getattr__(name):
+    from .._suggest import missing
+
+    raise missing(__name__, name, __all__)

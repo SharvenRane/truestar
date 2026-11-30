@@ -18,10 +18,12 @@ import math
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from .core import IRError, Node, Program, ShapeError, TensorType, eval_dim, symbol
+from .rowpatch import RowPatch, dense as _dense, patchable as _patchable
+from . import rowpatch as _rp
 
 Impl = Callable[[Dict[str, Any], List[Optional[torch.Tensor]], Tuple[int, ...]], torch.Tensor]
 IMPLS: Dict[str, Impl] = {}
@@ -114,7 +116,7 @@ def _full(attrs, args, shape):
 
 @impl("arange")
 def _arange(attrs, args, shape):
-    if any(isinstance(attrs[k], sympy.Basic) for k in ("start", "end", "step")):
+    if any(is_a(attrs[k], "Basic") for k in ("start", "end", "step")):
         # symbolic end: the length is already solved into ``shape``; value i is start + i * step
         return attrs["start"] + attrs["step"] * _iota(shape[0], _compute_dtype(attrs["dtype"]))
     return torch.arange(attrs["start"], attrs["end"], attrs["step"], dtype=_compute_dtype(attrs["dtype"]))
@@ -181,15 +183,32 @@ def _softmax(attrs, args, shape):
 # ----------------------------------------------------------------------------- linear algebra
 
 
+def _contract(spec: str, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """torch.einsum(spec, a, b) in float64. On a CUDA device with TRUESTAR_VERIFY_F64=crt (or sliced)
+    a large contraction of a plain run (the end to end reference, the reference run of a derivation)
+    goes through the integer tensor core float64 matmul (kernel/ozaki2.py, kernel/f64emu.py), whose
+    every entry is proven at least as accurate as native float64. Under an error model or rounding
+    mode (truestar.tolerance) the einsum stays an aten op, so the mode sees one matmul."""
+    if a.is_cuda and a.dtype == torch.float64 and b.dtype == torch.float64:
+        from torch.utils._python_dispatch import is_in_torch_dispatch_mode
+        if not is_in_torch_dispatch_mode():
+            from ..kernel.reference import einsum64
+            return einsum64(spec, a, b)
+    return torch.einsum(spec, a, b)
+
+
 @impl("matmul")
 def _matmul(attrs, args, shape):
-    return torch.matmul(args[0], args[1])
+    a, b = args
+    if a.is_cuda and a.dim() == 2 and b.dim() == 2:
+        return _contract("ik,kj->ij", a, b)
+    return torch.matmul(a, b)
 
 
 @impl("linear")
 def _linear(attrs, args, shape):
     x, w, b = args
-    y = torch.matmul(x, w.transpose(0, 1))
+    y = _contract("ik,jk->ij", x, w) if x.is_cuda and x.dim() == 2 else torch.matmul(x, w.transpose(0, 1))
     return y if b is None else y + b
 
 
@@ -204,16 +223,16 @@ def _conv2d(attrs, args, shape):
     n, c, h, wd = x.shape
     o, cg, kh, kw = w.shape
     _, _, oh, ow = shape
-    xp = torch.zeros((n, c, h + 2 * ph, wd + 2 * pw), dtype=x.dtype)
+    xp = torch.zeros((n, c, h + 2 * ph, wd + 2 * pw), dtype=x.dtype, device=x.device)
     xp[:, :, ph:ph + h, pw:pw + wd] = x
     xg = xp.reshape(n, g, cg, h + 2 * ph, wd + 2 * pw)
     wg = w.reshape(g, o // g, cg, kh, kw)
-    out = torch.zeros((n, g, o // g, oh, ow), dtype=x.dtype)
+    out = torch.zeros((n, g, o // g, oh, ow), dtype=x.dtype, device=x.device)
     for u in range(kh):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
             patch = xg[:, :, :, r0:r0 + sh * (oh - 1) + 1:sh, c0:c0 + sw * (ow - 1) + 1:sw]
-            out = out + torch.einsum("ngchw,goc->ngohw", patch, wg[:, :, :, u, v])
+            out = out + _contract("ngchw,goc->ngohw", patch, wg[:, :, :, u, v])
     out = out.reshape(n, o, oh, ow)
     if b is not None:
         out = out + b.reshape(1, o, 1, 1)
@@ -271,7 +290,7 @@ def _attention(attrs, args, shape):
     scores = torch.matmul(q, k.transpose(-2, -1)) * scale
     L, S = q.shape[-2], k.shape[-2]
     if attrs.get("is_causal", False):
-        keep = torch.ones((L, S), dtype=torch.bool).tril()
+        keep = torch.ones((L, S), dtype=torch.bool, device=scores.device).tril()
         scores = torch.where(keep, scores, torch.full_like(scores, -math.inf))
     if mask is not None:
         if mask.dtype == torch.bool:
@@ -296,9 +315,9 @@ def _max_pool2d(attrs, args, shape):
     # pad with -inf on every side, enough for the last window (ceil mode may need extra on the right)
     H = max(h + 2 * ph, (oh - 1) * sh + dh * (kh - 1) + 1)
     W = max(w + 2 * pw, (ow - 1) * sw + dw * (kw - 1) + 1)
-    xp = torch.full((n, c, H, W), -math.inf, dtype=x.dtype)
+    xp = torch.full((n, c, H, W), -math.inf, dtype=x.dtype, device=x.device)
     xp[:, :, ph:ph + h, pw:pw + w] = x
-    out = torch.full((n, c, oh, ow), -math.inf, dtype=x.dtype)
+    out = torch.full((n, c, oh, ow), -math.inf, dtype=x.dtype, device=x.device)
     for u in range(kh):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
@@ -330,7 +349,7 @@ def _adaptive_avg_pool2d(attrs, args, shape):
 
 @impl("reshape")
 def _reshape(attrs, args, shape):
-    return args[0].reshape(shape)
+    return args[0].reshape(shape)        # a RowPatch keeps itself when the last dim stays (ir/rowpatch.py)
 
 
 @impl("permute")
@@ -444,7 +463,7 @@ def bind_symbols(prog: Program, inputs: Sequence[torch.Tensor],
             raise ShapeError("input", f"%{v.name} has rank {t.dim()}, declared rank {v.type.rank}",
                              [(f"%{v.name} declared", v.type), ("given", list(t.shape))])
         for i, (d, n) in enumerate(zip(v.type.shape, t.shape)):
-            if isinstance(d, sympy.Symbol):
+            if is_a(d, "Symbol"):
                 if d in bindings and bindings[d] != n:
                     raise ShapeError("input", f"symbol {d} is {bindings[d]} elsewhere but {n} in %{v.name} dim {i}",
                                      [(f"%{v.name} declared", v.type), ("given", list(t.shape))])
@@ -456,7 +475,7 @@ def bind_symbols(prog: Program, inputs: Sequence[torch.Tensor],
     # Derived dims (2*T, T + 1): solve each for its one still unknown symbol (added 2026-11-24).
     for v, t in zip(prog.inputs, inputs):
         for i, (d, n) in enumerate(zip(v.type.shape, t.shape)):
-            if isinstance(d, sympy.Basic) and not isinstance(d, sympy.Symbol):
+            if is_a(d, "Basic") and not is_a(d, "Symbol"):
                 free = [s for s in d.free_symbols if s not in bindings]
                 if len(free) != 1:
                     continue
@@ -480,31 +499,67 @@ def bind_symbols(prog: Program, inputs: Sequence[torch.Tensor],
     return bindings
 
 
+def _patch_inputs(prog, return_all: bool, keep_patches: bool) -> set:
+    """Values that may be held as a RowPatch in this run (ir/rowpatch.py); none with return_all."""
+    if return_all:
+        return set()
+    return _patchable(prog, keep_patches)
+
+
+def _as_patch(t: torch.Tensor, ok: bool, device):
+    """A large float input whose readers all take a RowPatch is held as the caller's tensor."""
+    if (ok and t.is_floating_point() and t.dim() and t.numel() * 8 >= _rp.MIN_BYTES
+            and _compute_dtype(t.dtype) == torch.float64):        # a float32 evaluation copies as before
+        return RowPatch(t, t.shape, device=device)
+    return None
+
+
+def _call_args(node, args):
+    """Arguments of ``node``: a RowPatch only where the op takes one, else its dense float64 value."""
+    takes = _rp.OPS.get(node.op, ())
+    return [_dense(a) if isinstance(a, RowPatch) and j not in takes else a for j, a in enumerate(args)]
+
+
 def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: bool = False, device=None,
-         overrides: Optional[Dict[int, torch.Tensor]] = None):
+         overrides: Optional[Dict[int, torch.Tensor]] = None, capture: Optional[Dict[int, Any]] = None,
+         keep_patches: bool = False):
     dev = torch.device("cpu") if device is None else torch.device(device)
-    if overrides and dev.type != "cpu":
-        raise ValueError("overrides are supported by the CPU interpreter only")
+    if dev.type == "meta" and (overrides or capture):
+        raise ValueError("overrides and capture need a real device")
     if dev.type != "cpu":
-        return _run_on_device(prog, inputs, known, return_all, dev)
+        return _run_on_device(prog, inputs, known, return_all, dev, overrides=overrides, capture=capture,
+                              keep_patches=keep_patches)
     bindings = bind_symbols(prog, inputs, known)
     env: Dict[int, torch.Tensor] = {}
+    patch = _patch_inputs(prog, return_all, keep_patches)
     for v, t in zip(prog.inputs, inputs):
         t = t.detach()
         if t.device.type == "mps":   # copy first, widen on the CPU (kernel.verify.to_host_f64)
             t = t.cpu()
-        env[id(v)] = t.to("cpu", _compute_dtype(t.dtype))
-    for p in prog.params:
-        data = prog.param_data[p.name]
-        env[id(p)] = data.detach().to("cpu", _compute_dtype(data.dtype))
+        env[id(v)] = _as_patch(t, id(v) in patch, "cpu")
+        if env[id(v)] is None:
+            env[id(v)] = _to_host(t)
+    # a parameter is widened when its first reader runs and freed after its last one, so a model's
+    # float64 copy never exists whole next to the activations
+    lazy = _lazy_params(prog)
     named: Dict[str, torch.Tensor] = {}
-    for node in prog.nodes:
+    # a value is freed after its last reader, as on a device: a resnet18 training step at batch 32
+    # held about 9 GB of float64 intermediates here before (docs/VERIFY_COST.md)
+    last = {} if return_all else _last_use(prog)
+    for i, node in enumerate(prog.nodes):
         fn = IMPLS.get(node.op)
         if fn is None:
             raise IRError(f"the reference interpreter has no implementation of {node.op}")
-        args = [None if x is None else env[id(x)] for x in node.inputs]
+        for x in node.inputs:
+            if x is not None and id(x) in lazy:
+                env[id(x)] = _to_host(lazy.pop(id(x)))
+        args = _call_args(node, [None if x is None else env[id(x)] for x in node.inputs])
         outs_decl = node.outputs
+        if node.op in _RESULT_TYPED and not outs_decl[0].type.dtype.is_floating_point:
+            args = _in_result_dtype(node.op, args, outs_decl[0].type.dtype)
         shapes = [tuple(eval_dim(d, bindings) for d in o.type.shape) for o in outs_decl]
+        # a view has no memory of its own and a block above 256 MB fails cleanly: ask for the rest
+        _commit_guard(min(8 * sum(math.prod(s) for s in shapes), 1 << 28))
         if node.op in BINDING_OPS:
             result = fn(node.attrs, args, shapes[0] if len(shapes) == 1 else shapes, bindings=bindings)
         else:
@@ -517,24 +572,61 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
             if tuple(out.shape) != shape or out.dtype != want_dtype:
                 raise IRError(f"reference {node.op} produced {out.dtype} {list(out.shape)} but %{o.name} "
                               f"is declared {o.type} = {want_dtype} {list(shape)} ({node.source})")
-            if overrides is not None and id(o) in overrides:
-                out = overrides[id(o)].to("cpu", out.dtype)
+            if capture is not None or overrides is not None:   # what the node computed, then any override
+                out = _decision_hooks(node, args, o, out, overrides, capture, "cpu")
             env[id(o)] = out
             if return_all:
                 named[o.name] = out
-    outs = [env[id(v)] for v in prog.outputs]
+        del args, result, results
+        if not return_all:
+            for x in list(node.inputs) + list(outs_decl):
+                if x is not None and last.get(id(x), -1) <= i:
+                    env.pop(id(x), None)
+    outs = [env[id(v)] if id(v) in env else _to_host(lazy[id(v)]) for v in prog.outputs]
+    if not keep_patches:
+        outs = [_dense(o) for o in outs]
     return (outs, named) if return_all else outs
 
 
+def _lazy_params(prog: Program) -> Dict[int, torch.Tensor]:
+    """{id(parameter): its tensor}, not yet converted."""
+    return {id(p): prog.param_data[p.name] for p in prog.params}
+
+
+def _commit_guard(nbytes: int) -> None:
+    from ..kernel.verify import commit_guard
+    commit_guard(nbytes)
+
+
+def _to_host(t: torch.Tensor) -> torch.Tensor:
+    """``t`` on the CPU in the dtype the interpreter computes in; a copy asks for its memory first."""
+    want = _compute_dtype(t.dtype)
+    if t.device.type != "cpu" or t.dtype != want:
+        _commit_guard(t.numel() * torch.empty((), dtype=want).element_size())
+    return t.detach().to("cpu", want)
+
+
 def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=None,
-        overrides: Optional[Dict[int, torch.Tensor]] = None):
+        overrides: Optional[Dict[int, torch.Tensor]] = None, capture: Optional[Dict[int, Any]] = None,
+        keep_patches: bool = False):
     """Execute ``prog`` in float64. Returns a list of outputs (or every value with return_all).
 
     ``device`` (default: the CPU) is where the float64 math runs; see ``_run_on_device``.
-    ``overrides`` (CPU only): ``id(value)`` of top level values to the tensor to use instead of
+    ``overrides``: ``id(value)`` of top level values to the tensor to use instead of
     what their node computes, after the node's shape and dtype check. The compiler replays a
-    program with the branch decisions a compiled run took (runtime ``_branch_flips``)."""
-    return _run(prog, inputs, None, return_all, device=device, overrides=overrides)
+    program with the branch decisions a compiled run took (runtime ``_branch_flips``, the
+    noise verdict). ``capture``: a dict whose keys are ``id(value)`` of top level values; each
+    is set to the tensor its node computed (before an override replaces it), kept although the
+    value is freed after its last reader. For a ``max_pool2d_grad`` value both hold the window
+    winners (``max_pool2d_taps``), the decision that op takes inside, not its output.
+    ``keep_patches``: an output that is a large input with rows written into it (a KV pool after the
+    step's index_copy) may come back as an ``ir.rowpatch.RowPatch`` instead of a dense float64 tensor
+    (compiler.runtime._compare reads one by chunks). Inside the run such inputs are never copied whole
+    whatever this flag says (ir/rowpatch.py)."""
+    if not isinstance(prog, Program) and hasattr(prog, "stages"):    # a ProgramChain (ir/split_import.py)
+        return prog.run(*inputs, device=device)
+    return _run(prog, inputs, None, return_all, device=device, overrides=overrides, capture=capture,
+                keep_patches=keep_patches)
 
 
 # ----------------------------------------------------------------------------- the same math on a GPU
@@ -596,6 +688,11 @@ def _attention_rows(attrs, args, shape):
 
 
 DEVICE_IMPLS: Dict[str, Impl] = {"attention": _attention_rows}
+# The CPU takes the same blocks of query rows: the whole score matrix in float64 at B 4, H 16, S 4096
+# is 8 GiB, and the unblocked rule held about 4.5 of them at once (a first call check of one
+# attention reached 74 GB of host memory on a 31 GB machine, 2026-11-28). Each row's sums are the
+# same; only the rows evaluated together change.
+IMPLS["attention"] = _attention_rows
 
 
 def _device_unsupported(e: BaseException) -> bool:
@@ -639,25 +736,61 @@ def _last_use(prog: Program) -> Dict[int, int]:
     return last
 
 
-def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.device):
+def device_peak_bytes(prog: Program, inputs, known=None) -> int:
+    """An estimate of the bytes ``run(prog, *inputs, device=...)`` holds at its peak: the values live
+    at each node by the same liveness as ``_run_on_device`` (floats as float64), plus twice the
+    node's largest result for the temporaries inside one implementation. The compiler uses it to
+    decide whether a whole program check fits beside the program on its GPU (runtime.gpu_room)."""
+    bindings = bind_symbols(prog, inputs, known)
+
+    def size(v) -> int:
+        n = 1
+        for d in v.type.shape:
+            n *= int(eval_dim(d, bindings))
+        return n * (8 if v.type.dtype.is_floating_point else max(1, torch.empty((), dtype=v.type.dtype).element_size()))
+
+    live = {id(v): size(v) for v in list(prog.inputs) + list(prog.params)}
+    cur = sum(live.values())
+    peak = cur
+    last = _last_use(prog)
+    for i, node in enumerate(prog.nodes):
+        outs = [size(o) for o in node.outputs]
+        for o, b in zip(node.outputs, outs):
+            live[id(o)] = b
+            cur += b
+        peak = max(peak, cur + 2 * max(outs, default=0))
+        for x in list(node.inputs) + list(node.outputs):
+            if x is not None and last.get(id(x), -1) <= i and id(x) in live:
+                cur -= live.pop(id(x))
+    return peak
+
+
+def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.device, overrides=None,
+                   capture=None, keep_patches: bool = False):
     bindings = bind_symbols(prog, inputs, known)
     env: Dict[int, torch.Tensor] = {}
+    patch = _patch_inputs(prog, return_all, keep_patches)
     for v, t in zip(prog.inputs, inputs):
-        env[id(v)] = t.detach().to(dev, _compute_dtype(t.dtype))
-    for p in prog.params:
-        data = prog.param_data[p.name]
-        env[id(p)] = data.detach().to(dev, _compute_dtype(data.dtype))
+        env[id(v)] = _as_patch(t.detach(), id(v) in patch, dev)
+        if env[id(v)] is None:
+            env[id(v)] = t.detach().to(dev, _compute_dtype(t.dtype))
+    lazy = _lazy_params(prog)       # moved to the device at their first reader, freed after their last
     last = {} if return_all else _last_use(prog)
     named: Dict[str, torch.Tensor] = {}
     for i, node in enumerate(prog.nodes):
         if node.op not in IMPLS:
             raise IRError(f"the reference interpreter has no implementation of {node.op}")
-        args = [None if x is None else env[id(x)] for x in node.inputs]
+        for x in node.inputs:
+            if x is not None and id(x) in lazy:
+                data = lazy.pop(id(x))
+                env[id(x)] = data.detach().to(dev, _compute_dtype(data.dtype))
+        args = _call_args(node, [None if x is None else env[id(x)] for x in node.inputs])
         outs_decl = node.outputs
+        if node.op in _RESULT_TYPED and not outs_decl[0].type.dtype.is_floating_point:
+            args = _in_result_dtype(node.op, args, outs_decl[0].type.dtype)
         shapes = [tuple(eval_dim(d, bindings) for d in o.type.shape) for o in outs_decl]
         result = call_on_device(node.op, node.attrs, args, shapes[0] if len(shapes) == 1 else shapes, dev,
                                 bindings=bindings)
-        del args
         results = list(result) if isinstance(result, (list, tuple)) else [result]
         if len(results) != len(outs_decl):
             raise IRError(f"reference {node.op} produced {len(results)} values, the node defines "
@@ -667,14 +800,21 @@ def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.de
             if tuple(out.shape) != shape or out.dtype != want_dtype:
                 raise IRError(f"reference {node.op} produced {out.dtype} {list(out.shape)} but %{o.name} "
                               f"is declared {o.type} = {want_dtype} {list(shape)} ({node.source})")
+            if capture is not None or overrides is not None:
+                with torch.device(dev):
+                    out = _decision_hooks(node, args, o, out, overrides, capture, dev)
             env[id(o)] = out
             if return_all:
                 named[o.name] = out
+        del args
         if not return_all:
             for x in list(node.inputs) + list(outs_decl):
                 if x is not None and last.get(id(x), -1) <= i:
                     env.pop(id(x), None)
-    outs = [env[id(v)] for v in prog.outputs]
+    outs = [env[id(v)] if id(v) in env else lazy[id(v)].detach().to(dev, _compute_dtype(lazy[id(v)].dtype))
+            for v in prog.outputs]
+    if not keep_patches:
+        outs = [_dense(o) for o in outs]
     return (outs, named) if return_all else outs
 
 
@@ -694,7 +834,9 @@ IMPLS["log"] = lambda attrs, args, shape: torch.log(args[0].to(COMPUTE_DTYPE))
 IMPLS["erf"] = lambda attrs, args, shape: torch.erf(args[0].to(COMPUTE_DTYPE))
 IMPLS["expm1"] = lambda attrs, args, shape: torch.expm1(args[0].to(COMPUTE_DTYPE))
 IMPLS["reciprocal"] = lambda attrs, args, shape: 1.0 / args[0].to(COMPUTE_DTYPE)
-IMPLS["abs"] = lambda attrs, args, shape: torch.where(args[0] < 0, -args[0], args[0])
+# 0 - x at and below zero: abs(-0.0) is +0.0, as torch.abs and the kernels' fabs (-x there kept the
+# sign bit until 2026-11-28, which atan2 and copysign read); nan stays nan, integers stay integers
+IMPLS["abs"] = lambda attrs, args, shape: torch.where(args[0] <= 0, 0 - args[0], args[0])
 
 
 def _pow(a, b):
@@ -702,16 +844,37 @@ def _pow(a, b):
 
 
 def _fmod(a, b):
-    """a - trunc(a / b) * b: the result has the sign of a (C fmod)."""
+    """C fmod, the sign of a. Floats: the exact IEEE remainder (torch.fmod). The formula
+    a - trunc(a / b) * b used here before cover4b is not exact: fmod(1, 0.1) is 0.09999999999999995,
+    the formula gives 0, and fmod(1e17, 3) is 1 where it gave 0."""
     if a.dtype.is_floating_point:
-        return a - torch.trunc(a / b) * b
+        return _repair_extreme(torch.fmod(a, b), a, b, False)
     return a - torch.div(a, b, rounding_mode="trunc") * b
 
 
+def _repair_extreme(r, a, b, python_mod: bool):
+    """torch 2.11's vectorized CPU fmod returns NaN where a / b overflows (fmod(1e308, 1e-308) on 8 or
+    more elements; the scalar path and C's fmod give 3.5e-309). Those entries are recomputed with C's
+    fmod (NumPy), and for Python's % moved to the sign of b, so the reference is the exact remainder."""
+    a, b = torch.broadcast_tensors(a, b)
+    bad = torch.isnan(r) & torch.isfinite(a) & torch.isfinite(b) & (b != 0)
+    if not bool(bad.any()):
+        return r
+    import numpy as np
+    m = torch.from_numpy(np.fmod(a[bad].cpu().numpy(), b[bad].cpu().numpy())).to(r.device, r.dtype)
+    if python_mod:
+        bb = b[bad]
+        m = torch.where((m != 0) & ((m < 0) != (bb < 0)), m + bb, m)
+    r = r.clone()
+    r[bad] = m
+    return r
+
+
 def _remainder(a, b):
-    """a - floor(a / b) * b: the result has the sign of b (Python %)."""
+    """Python %, the sign of b. Floats: torch.remainder (built on the exact fmod; the formula
+    a - floor(a / b) * b used before cover4b is off where a / b rounds to an integer)."""
     if a.dtype.is_floating_point:
-        return a - torch.floor(a / b) * b
+        return _repair_extreme(torch.remainder(a, b), a, b, True)
     return a - torch.div(a, b, rounding_mode="floor") * b
 
 
@@ -722,12 +885,48 @@ def _same(a, b):
     return a, b
 
 
+def _shift(a, b, left: bool):
+    """a << b or a >> b of integer tensors, defined for every count: a count below 0 or of the width
+    and above shifts every bit out (0, or -1 for the right shift of a negative number, which keeps
+    the sign). The right shift is arithmetic for signed and logical for unsigned dtypes. The machine
+    shift of such a count is undefined, so the count is replaced before the shift."""
+    bits = torch.iinfo(a.dtype).bits
+    ok = (b >= 0) & (b < bits)
+    n = torch.where(ok, b, torch.zeros_like(b))
+    if left:
+        return torch.where(ok, torch.bitwise_left_shift(a, n), torch.zeros_like(a))
+    return torch.where(ok, torch.bitwise_right_shift(a, n), -(a < 0).to(a.dtype) if a.dtype.is_signed
+                       else torch.zeros_like(a))
+
+
+# integer tensors only (shapes.BITWISE_OPS): exact, so the reference is the integer result itself
+IMPLS["bitwise_and"] = _binary(lambda a, b: torch.bitwise_and(*_same(a, b)))
+IMPLS["bitwise_or"] = _binary(lambda a, b: torch.bitwise_or(*_same(a, b)))
+IMPLS["bitwise_xor"] = _binary(lambda a, b: torch.bitwise_xor(*_same(a, b)))
+IMPLS["shift_left"] = _binary(lambda a, b: _shift(*_same(a, b), True))
+IMPLS["shift_right"] = _binary(lambda a, b: _shift(*_same(a, b), False))
 IMPLS["pow"] = _binary(lambda a, b: _pow(*_same(a, b)))
 IMPLS["fmod"] = _binary(lambda a, b: _fmod(*_same(a, b)))
 IMPLS["remainder"] = _binary(lambda a, b: _remainder(*_same(a, b)))
 # NaN propagates, as in torch.maximum / torch.minimum
 IMPLS["maximum"] = _binary(lambda a, b: (lambda a, b: torch.where((a > b) | (a != a), a, b))(*_same(a, b)))
 IMPLS["minimum"] = _binary(lambda a, b: (lambda a, b: torch.where((a < b) | (a != a), a, b))(*_same(a, b)))
+
+
+# elementwise ops whose integer or bool result torch computes in the result dtype: an operand of
+# another integer dtype (a 0 dim int64 next to an int32 tensor, a bool next to an int) is converted
+# to it first, as torch converts it (so int32 arithmetic wraps as in torch)
+_RESULT_TYPED = frozenset({"add", "sub", "mul", "pow", "maximum", "minimum", "fmod", "remainder", "where",
+                           "bitwise_and", "bitwise_or", "bitwise_xor", "shift_left", "shift_right"})
+
+
+def _in_result_dtype(op, args, dtype):
+    out = list(args)
+    for i, a in enumerate(args):
+        if a is None or (op == "where" and i == 0) or a.dtype.is_floating_point or a.dtype == dtype:
+            continue
+        out[i] = a.to(dtype)
+    return out
 
 
 _CREATION = {"tensor", "as_tensor", "full", "zeros", "ones", "empty", "arange", "linspace", "full_like",
@@ -801,6 +1000,22 @@ def _cast(attrs, args, shape):
         back = torch.nextafter(r, torch.zeros_like(r))
         r = torch.where(fin & (r.to(x.dtype).abs() > x.abs()), back, r)
         return r.to(COMPUTE_DTYPE)
+    if attrs.get("random_round") is not None and dtype.is_floating_point and torch.finfo(dtype).bits < 32:
+        # A rounding inserted by emulate_precision(rounding="random"): one of the two 16 bit neighbours,
+        # the one above |x| with probability (|x| - lo) / spacing (lo = |x| rounded toward zero), from a
+        # generator seeded by the attribute (the same draw on every run). Exact values stay.
+        r = x.to(dtype)
+        fin = torch.isfinite(r)
+        rb = r.to(x.dtype)
+        lo = torch.where(fin & (rb.abs() > x.abs()), torch.nextafter(r, torch.zeros_like(r)), r)
+        hi = torch.where(fin & (lo.to(x.dtype) != x), torch.nextafter(lo, torch.where(x < 0, -math.inf, math.inf).to(dtype)), lo)
+        lo64, hi64 = lo.to(x.dtype), hi.to(x.dtype)
+        gap = (hi64 - lo64).abs()
+        p = torch.where(gap > 0, (x - lo64).abs() / torch.where(gap > 0, gap, torch.ones_like(gap)), torch.zeros_like(gap))
+        g = torch.Generator(device="cpu").manual_seed(int(attrs["random_round"]) % (2 ** 63))
+        u = torch.rand(x.shape, generator=g, dtype=torch.float64).to(x.device)
+        out = torch.where(fin & torch.isfinite(hi64) & (u < p), hi, lo)
+        return out.to(COMPUTE_DTYPE)
     if attrs.get("range_only") and dtype.is_floating_point:
         # A range check inserted by emulate_precision(range_only=True): the value stays exact but
         # overflows where the declared dtype overflows. Round to nearest sends |x| >= max + ulp(max) / 2
@@ -926,13 +1141,13 @@ def _avg_pool2d(attrs, args, shape):
     lead = tuple(x.shape[:-2])
     H = max(h + 2 * ph, (oh - 1) * sh + kh)
     W = max(w + 2 * pw, (ow - 1) * sw + kw)
-    xp = torch.zeros(lead + (H, W), dtype=x.dtype)
+    xp = torch.zeros(lead + (H, W), dtype=x.dtype, device=x.device)
     xp[..., ph:ph + h, pw:pw + w] = x
-    total = torch.zeros(lead + (oh, ow), dtype=x.dtype)
+    total = torch.zeros(lead + (oh, ow), dtype=x.dtype, device=x.device)
     for u in range(kh):
         for v in range(kw):
             total = total + xp[..., u:u + sh * (oh - 1) + 1:sh, v:v + sw * (ow - 1) + 1:sw]
-    div = torch.zeros((oh, ow), dtype=x.dtype)
+    div = torch.zeros((oh, ow), dtype=x.dtype, device=x.device)
     for i in range(oh):
         for j in range(ow):
             h0, w0 = i * sh - ph, j * sw - pw
@@ -966,7 +1181,7 @@ def _pad(attrs, args, shape):
     """A tensor of ``value`` with x copied in; negative pads crop."""
     x = args[0]
     pads = list(attrs["pads"])
-    out = torch.full(shape, attrs.get("value", 0.0), dtype=x.dtype)
+    out = torch.full(shape, attrs.get("value", 0.0), dtype=x.dtype, device=x.device)
     src = [slice(None)] * x.dim()
     dst = [slice(None)] * x.dim()
     for i in range(len(pads) // 2):
@@ -1096,7 +1311,7 @@ def _sort_last(y: torch.Tensor, descending: bool):
         before = _less(yi, yj) if descending else _less(yj, yi)
         tie = _equal(yj, yi) & (pos.reshape(1, n) < pos[s:s + block].reshape(-1, 1))
         ranks.append((before | tie).to(torch.int64).sum(dim=-1))
-    rank = torch.cat(ranks, dim=-1) if ranks else torch.zeros(y.shape, dtype=torch.int64)
+    rank = torch.cat(ranks, dim=-1) if ranks else torch.zeros(y.shape, dtype=torch.int64, device=y.device)
     # indices[r] = the i whose rank is r
     hit = rank.unsqueeze(-1) == pos.reshape(*([1] * rank.dim()), n)   # [..., i, r]
     indices = (hit.to(torch.int64) * pos.reshape(-1, 1)).sum(dim=-2)
@@ -1108,7 +1323,7 @@ def _sort_last(y: torch.Tensor, descending: bool):
 def _sort(attrs, args, shapes):
     x = args[0]
     if x.dim() == 0:
-        return [x.clone(), torch.zeros((), dtype=torch.int64)]
+        return [x.clone(), torch.zeros((), dtype=torch.int64, device=x.device)]
     d = attrs.get("dim", -1) % x.dim()
     v, i = _sort_last(x.movedim(d, -1), bool(attrs.get("descending", False)))
     return [v.movedim(-1, d).contiguous(), i.movedim(-1, d).contiguous()]
@@ -1120,7 +1335,7 @@ def _topk(attrs, args, shapes):
     x = args[0]
     k = attrs["k"]
     if x.dim() == 0:
-        return [x.clone(), torch.zeros((), dtype=torch.int64)]
+        return [x.clone(), torch.zeros((), dtype=torch.int64, device=x.device)]
     d = attrs.get("dim", -1) % x.dim()
     v, i = _sort_last(x.movedim(d, -1), bool(attrs.get("largest", True)))
     return [v[..., :k].movedim(-1, d).contiguous(), i[..., :k].movedim(-1, d).contiguous()]
@@ -1165,6 +1380,10 @@ def _index_copy(attrs, args, shape):
     idx = i.to(torch.int64) % max(x.shape[d], 1)
     if len(set(idx.tolist())) != idx.numel():
         raise IRError(f"index_copy: repeated indices {idx.tolist()}; the result would depend on write order")
+    if isinstance(x, RowPatch):
+        if d == 0:
+            return x.index_copy(idx, src)
+        x = x.dense()
     out = x.clone()
     out[(slice(None),) * d + (idx,)] = src.to(out.dtype)
     return out
@@ -1197,7 +1416,7 @@ def _multinomial(attrs, args, shape):
     offset = int(args[1].item()) if len(args) > 1 and args[1] is not None else 0
     rows = p.reshape(1, -1) if p.dim() == 1 else p
     n = attrs.get("num_samples", 1)
-    out = torch.zeros((rows.shape[0], n), dtype=torch.int64)
+    out = torch.zeros((rows.shape[0], n), dtype=torch.int64, device=p.device)
     for r in range(rows.shape[0]):
         w = rows[r].tolist()
         if any(not math.isfinite(v) or v < 0 for v in w):
@@ -1309,14 +1528,14 @@ def _conv2d_input_grad(attrs, args, shape):
     o, cg, kh, kw = w.shape
     oh, ow = g.shape[2:]
     H, W = _padded_extent(h, oh, sh, dh, kh, ph), _padded_extent(wd, ow, sw, dw, kw, pw)
-    xp = torch.zeros((n, groups, cg, H, W), dtype=g.dtype)
+    xp = torch.zeros((n, groups, cg, H, W), dtype=g.dtype, device=g.device)
     gg = g.reshape(n, groups, o // groups, oh, ow)
     wg = w.reshape(groups, o // groups, cg, kh, kw)
     for u in range(kh):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
             xp[:, :, :, r0:r0 + sh * (oh - 1) + 1:sh, c0:c0 + sw * (ow - 1) + 1:sw] += \
-                torch.einsum("ngohw,goc->ngchw", gg, wg[:, :, :, u, v])
+                _contract("ngohw,goc->ngchw", gg, wg[:, :, :, u, v])
     return xp.reshape(n, c, H, W)[:, :, ph:ph + h, pw:pw + wd].contiguous()
 
 
@@ -1332,11 +1551,11 @@ def _conv2d_weight_grad(attrs, args, shape):
     n, c, h, wd = x.shape
     oh, ow = g.shape[2:]
     H, W = _padded_extent(h, oh, sh, dh, kh, ph), _padded_extent(wd, ow, sw, dw, kw, pw)
-    xp = torch.zeros((n, c, H, W), dtype=x.dtype)
+    xp = torch.zeros((n, c, H, W), dtype=x.dtype, device=x.device)
     xp[:, :, ph:ph + h, pw:pw + wd] = x
     xg = xp.reshape(n, groups, cg, H, W)
     gg = g.reshape(n, groups, o // groups, oh, ow)
-    out = torch.zeros((groups, o // groups, cg, kh, kw), dtype=x.dtype)
+    out = torch.zeros((groups, o // groups, cg, kh, kw), dtype=x.dtype, device=x.device)
     for u in range(kh):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
@@ -1345,31 +1564,92 @@ def _conv2d_weight_grad(attrs, args, shape):
     return out.reshape(o, cg, kh, kw)
 
 
-@impl("max_pool2d_grad")
-def _max_pool2d_grad(attrs, args, shape):
-    """Each window sends its cotangent to its first maximal tap in row major order (PyTorch's tie
-    rule), the taps walked as strided slices of the input padded with minus infinity."""
-    x, g = args
+def _pool_tap_grid(attrs, x_shape, out_hw):
+    """For max_pool2d over an input of ``x_shape`` with ``out_hw`` windows: the padded extent, and for
+    each tap (u, v) in row major order its slices into the padded input and the flat index
+    (h * W + w, into the unpadded input) of the cell each window reads there, -1 in the padding."""
     kh, kw = _pair(attrs["kernel_size"])
     sh, sw = _pair(attrs.get("stride") or attrs["kernel_size"])
     ph, pw = _pair(attrs.get("padding", 0))
     dh, dw = _pair(attrs.get("dilation", 1))
-    n, c, h, w = x.shape
-    oh, ow = g.shape[2:]
-    y = IMPLS["max_pool2d"](attrs, [x], (n, c, oh, ow))
+    h, w = x_shape[2:]
+    oh, ow = out_hw
     H, W = _padded_extent(h, oh, sh, dh, kh, ph), _padded_extent(w, ow, sw, dw, kw, pw)
-    xp = torch.full((n, c, H, W), -math.inf, dtype=x.dtype)
-    xp[:, :, ph:ph + h, pw:pw + w] = x
-    out = torch.zeros((n, c, H, W), dtype=g.dtype)
-    taken = torch.zeros((n, c, oh, ow), dtype=torch.bool)
+    taps = []
     for u in range(kh):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
             rows, cols = slice(r0, r0 + sh * (oh - 1) + 1, sh), slice(c0, c0 + sw * (ow - 1) + 1, sw)
-            first = (xp[:, :, rows, cols] == y) & ~taken
-            taken = taken | first
-            out[:, :, rows, cols] += torch.where(first, g, torch.zeros_like(g))
+            hi = torch.arange(oh, dtype=torch.int64) * sh + r0 - ph
+            wi = torch.arange(ow, dtype=torch.int64) * sw + c0 - pw
+            inside = ((hi >= 0) & (hi < h))[:, None] & ((wi >= 0) & (wi < w))[None, :]
+            flat = torch.where(inside, hi[:, None] * w + wi[None, :], torch.full((oh, ow), -1, dtype=torch.int64))
+            taps.append((rows, cols, flat))
+    return (H, W, ph, pw), taps
+
+
+def max_pool2d_taps(attrs, x, out_hw):
+    """The decision of ``max_pool2d_grad``: for each window [n, c, i, j], the flat index (h * W + w)
+    of the input cell its cotangent goes to, the first maximal tap in row major order (PyTorch's tie
+    rule); -1 when no cell takes it (a window whose maximum is NaN, or reached only in the padding).
+    int64, on x's device."""
+    n, c, h, w = x.shape
+    oh, ow = out_hw
+    (H, W, ph, pw), grid = _pool_tap_grid(attrs, x.shape, out_hw)
+    y = IMPLS["max_pool2d"](attrs, [x], (n, c, oh, ow))
+    xp = torch.full((n, c, H, W), -math.inf, dtype=x.dtype, device=x.device)
+    xp[:, :, ph:ph + h, pw:pw + w] = x
+    taps = torch.full((n, c, oh, ow), -1, dtype=torch.int64, device=x.device)
+    taken = torch.zeros((n, c, oh, ow), dtype=torch.bool, device=x.device)
+    for rows, cols, flat in grid:
+        first = (xp[:, :, rows, cols] == y) & ~taken
+        taken = taken | first
+        taps = torch.where(first, flat.to(taps.device), taps)
+    return taps
+
+
+@impl("max_pool2d_grad")
+def _max_pool2d_grad(attrs, args, shape, taps=None):
+    """Each window sends its cotangent to its first maximal tap in row major order (PyTorch's tie
+    rule), the taps walked as strided slices of the input padded with minus infinity. ``taps``
+    (the layout of max_pool2d_taps) replaces that decision: the cotangent of each window goes to the
+    cell named there (the noise verdict replays a compiled run's winners this way)."""
+    x, g = args
+    n, c, h, w = x.shape
+    oh, ow = g.shape[2:]
+    (H, W, ph, pw), grid = _pool_tap_grid(attrs, x.shape, (oh, ow))
+    if taps is None:
+        taps = max_pool2d_taps(attrs, x, (oh, ow))
+    taps = taps.to(g.device)
+    out = torch.zeros((n, c, H, W), dtype=g.dtype, device=g.device)
+    for rows, cols, flat in grid:
+        first = (taps == flat.to(taps.device)) & (taps >= 0)
+        out[:, :, rows, cols] += torch.where(first, g, torch.zeros_like(g))
     return out[:, :, ph:ph + h, pw:pw + w].contiguous()
+
+
+def _decision_hooks(node, args, o, out, overrides, capture, dev):
+    """capture and overrides for one output of one node (run and its device twin). A float decision
+    op's output is the decision itself. ``max_pool2d_grad`` decides inside the op, so its captured
+    and overriding tensors are window winners (max_pool2d_taps), and an override reroutes the
+    cotangent the reference computed to those winners. ``topk`` decides with its index output: an
+    override of it makes the values output the entries at those indices."""
+    pool = node.op == "max_pool2d_grad"
+    if (node.op == "topk" and overrides is not None and o is node.outputs[0]
+            and id(node.outputs[1]) in overrides and args[0].dim() > 0):
+        if capture is not None and id(o) in capture:
+            capture[id(o)] = out
+        return args[0].gather(node.attrs.get("dim", -1) % args[0].dim(),
+                              overrides[id(node.outputs[1])].to(args[0].device, torch.int64))
+    if capture is not None and id(o) in capture:
+        capture[id(o)] = max_pool2d_taps(node.attrs, args[0], tuple(args[1].shape[2:])) if pool else out
+    if overrides is not None and id(o) in overrides:
+        if pool:
+            out = _max_pool2d_grad(node.attrs, args, tuple(out.shape), taps=overrides[id(o)].to(dev))
+        else:
+            out = overrides[id(o)].to(dev, out.dtype)
+    return out
+
 
 @impl("mla_attention")
 def _mla_attention(attrs, args, shape):
@@ -1377,6 +1657,24 @@ def _mla_attention(attrs, args, shape):
     (truestar.mla.latent.reference)."""
     from ..mla.latent import reference as mla_ref
     return mla_ref(*args, attrs["scale"]).to(args[0].dtype)
+
+
+@impl("paged_attention")
+def _paged_attention(attrs, args, shape):
+    """float64 attention of every row over its own slots 0 .. pos through its block table row
+    (truestar.serve.paged.reference)."""
+    from ..serve.paged import reference as paged_ref
+    return paged_ref(*args, attrs["layer"], attrs["block"], attrs["scale"]).to(args[0].dtype)
+
+
+@impl("quant_linear")
+def _quant_linear(attrs, args, shape):
+    """float64 x @ dequant(W)^T + b from the exactly decoded weight (truestar.quant.native); the
+    W8A8 formats round the activations by the format's rule first."""
+    from ..quant import native as QN
+    x, data, scale, zero, perm, bias = args
+    qw = QN.weight_of(attrs["spec"], data, scale, zero, perm)
+    return QN.reference(x, qw, bias)
 
 
 @impl("kvq_attention")

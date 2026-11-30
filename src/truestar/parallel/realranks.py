@@ -62,6 +62,17 @@ def _rank_step(rank, world, info, pay, model, order, sync):
     from .runtime import RankRecord, run_rank
 
     lay = pay["layout"]
+    if lay.pp > 1:   # pipeline stages: the native step through the torch.nn bridge (nn_pipeline.py)
+        from .nn_pipeline import run_native_pipeline_rank
+        try:
+            rec = run_native_pipeline_rank(rank, world, info.device, info.backend, model.double().eval(),
+                                           pay["inputs"], pay["targets"], pay["loss"], lay, pay["optimizer"],
+                                           pay["lr"], pay["clip"], order=order)
+        except BaseException as exc:  # noqa: BLE001
+            rec = RankRecord(rank, 0, lay.dp_rank(rank))
+            rec.error = f"{type(exc).__name__}: {exc}"
+        rec.device = info.text()
+        return rec_to_cpu(rec)
     try:
         groups = make_groups(lay)
         comm = DeviceComm(rank, world, info.device, info.backend, groups, order=order)

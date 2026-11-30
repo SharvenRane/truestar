@@ -39,6 +39,12 @@ _UNINITIALIZED = {
     "aten.new_empty_strided", "aten.resize_", "aten.set_",
 }
 
+# Dtype and device conversions. `x.to(torch.float64)` is a no op in the float64 reference and a
+# real copy in a lower precision run, so a conversion present on one side only is not a branch on
+# the dtype in the module's code. The copy itself can still be wrong (pytorch 197715: an MPS to
+# CPU float64 copy wrote nothing), so these ops stay in the op by op comparison.
+_CONVERSIONS = {"aten._to_copy", "aten.to", "aten.copy_", "aten.clone", "aten.lift_fresh"}
+
 
 # ----------------------------------------------------------------------------- containers
 
@@ -268,6 +274,34 @@ def _isolate(dev: OpRecord, ref: Optional[OpRecord], device: str, is_cpu: bool, 
     return iso, thr, args, kwargs, reference
 
 
+def _op_ill_conditioned(func, args, kwargs, reference, iso: Diff, thr: float,
+                        dtype: torch.dtype) -> Optional[float]:
+    """The op's amplification of one rounding when its error `iso` is within ILL_FACTOR times
+    what the exact float64 op shows on its inputs moved by one unit roundoff of `dtype` (the
+    conditioning test of check._ill_conditioned, at op level); None otherwise."""
+    from .check import ILL_FACTOR, ILL_SEEDS, _perturbed, _unit_roundoff
+
+    if iso.nonfinite_mismatch or iso.shape_mismatch or not (iso.rel_err < float("inf")):
+        return None
+    u = _unit_roundoff(dtype, False)
+    rel, loc = 0.0, 0.0
+    try:
+        for seed in range(ILL_SEEDS):
+            g = torch.Generator().manual_seed(seed)
+            a, k = _map((args, kwargs), lambda t: _perturbed(t, dtype, u, g))
+            d = diff_lists(_call(func, a, k, "cpu"), reference)
+            if d.nonfinite_mismatch or d.shape_mismatch:
+                return None
+            rel, loc = max(rel, d.rel_err), max(loc, d.local_err)
+    except Exception:
+        return None
+    if not (0.0 < rel < float("inf")) or iso.rel_err > ILL_FACTOR * rel:
+        return None
+    if iso.local_status(thr) != OK and iso.local_err > ILL_FACTOR * loc:
+        return None
+    return rel / u
+
+
 def _align(ref_names: List[str], dev_names: List[str]) -> Dict[int, int]:
     """dev index -> ref index for ops both sides ran at the same place in the sequence."""
     sm = difflib.SequenceMatcher(None, ref_names, dev_names, autojunk=False)
@@ -335,7 +369,10 @@ def code_difference(ref_ops: List[OpRecord], low_ops: List[OpRecord],
     """Where the module's own code differs between the float64 reference run and a CPU run in the
     model dtype: a different op sequence, or the same op called with different constants. Both
     runs are on CPU, so a difference can only come from the module's code branching on the dtype.
-    None when the two runs execute the same ops with the same constants."""
+    None when the two runs execute the same ops with the same constants. Dtype and device
+    conversions are left out: they are no ops in the float64 run (_CONVERSIONS)."""
+    ref_ops = [r for r in ref_ops if str(r.func.overloadpacket) not in _CONVERSIONS]
+    low_ops = [r for r in low_ops if str(r.func.overloadpacket) not in _CONVERSIONS]
     ref_names = [r.name for r in ref_ops]
     low_names = [r.name for r in low_ops]
     if ref_names != low_names:
@@ -406,18 +443,28 @@ def drill(ref_module: nn.Module, dev_module: nn.Module, module_key: str, args: T
     pairs = _align([r.name for r in ref_ops], [r.name for r in dev_ops])
 
     suspect: Optional[OpResult] = None
+    ill_ops: List[str] = []
+    skipped: List[str] = []
     for i, d in enumerate(dev_ops):
         r = ref_ops[pairs[i]] if i in pairs else None
-        acc = diff_lists(d.outputs, r.outputs) if r is not None else None
-        if acc is not None and acc.status(threshold) == OK:
-            continue  # this op's output matches: nothing to blame here
-        got = _isolate(d, r, device, is_cpu, threshold, dtype, ctx, calibration, tol_dtype)
+        try:
+            acc = diff_lists(d.outputs, r.outputs) if r is not None else None
+            if acc is not None and acc.status(threshold) == OK:
+                continue  # this op's output matches: nothing to blame here
+            got = _isolate(d, r, device, is_cpu, threshold, dtype, ctx, calibration, tol_dtype)
+        except Exception as exc:  # one op that cannot be compared must not end the drilldown
+            skipped.append(f"{d.name} (op {i + 1}: {type(exc).__name__}: {exc})")
+            continue
         if got is None:
             continue
         iso, thr, a, k, reference = got
         status = iso.status(thr)
         if status == OK:
             continue  # error inherited from an earlier op, not its own
+        amp = _op_ill_conditioned(d.func, a, k, reference, iso, thr, tol_dtype or dtype)
+        if amp is not None:
+            ill_ops.append(f"{d.name} (op {i + 1} of {len(dev_ops)}, amplification {amp:.1e})")
+            continue  # a correct op on inputs that amplify rounding: not to blame
         leaves = _leaves((a, k))
         res = OpResult(
             op=d.name, module=module_key, index=i + 1, total=len(dev_ops),
@@ -427,8 +474,19 @@ def drill(ref_module: nn.Module, dev_module: nn.Module, module_key: str, args: T
             args=a, kwargs=k, reference=reference,
         )
         if status == DIVERGENT:
-            return res, notes
+            break
         suspect = suspect or res
+    else:
+        res = None
+    if skipped:
+        notes.append(f"op drilldown on {module_key}: skipped {len(skipped)} op(s) that could not be "
+                     "compared or replayed: " + "; ".join(skipped[:3]) + ".")
+    if ill_ops:
+        notes.append(f"op drilldown on {module_key}: not blamed, ill conditioned for their inputs "
+                     "(the exact float64 op moves as much when its inputs move by one rounding): "
+                     + ", ".join(ill_ops[:5]) + ".")
+    if res is not None:
+        return res, notes
     if suspect is not None:
         return suspect, notes
     matched_ref = set(pairs.values())
@@ -441,5 +499,8 @@ def drill(ref_module: nn.Module, dev_module: nn.Module, module_key: str, args: T
                 "example a device specific branch) is the likely cause. Ops only here: "
                 + (", ".join(only_here[:5]) or "none") + "; only in the reference: "
                 + (", ".join(only_ref[:5]) or "none"))
+    elif ill_ops and not skipped:
+        msg += (f"; the formula loses its digits at {ill_ops[0]}, so the module's own math is what "
+                "to change, not that op")
     notes.append(msg + ".")
     return None, notes

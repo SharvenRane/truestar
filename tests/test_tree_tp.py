@@ -210,3 +210,67 @@ def test_gloo_processes_each_on_its_own_gpu(tmp_path, tp):
                       device="cuda", plain=False)
     assert r.bitwise, r.to_text()
     assert [d.split(" ")[0] for d in r.devices] == [f"cuda:{i}" for i in range(tp)], r.devices
+
+
+# ----------------------------------------------------------------------------- CPU vector remainder
+
+
+def _vector_floats():
+    cap = torch.backends.cpu.get_cpu_capability()
+    return {"AVX512": 16, "AVX2": 8, "DEFAULT": 0}.get(cap)
+
+
+def test_cpu_silu_on_a_strided_gate_is_scalar_past_the_vector_body():
+    """The cause of the tp mismatches on AVX2 (Linux CI) and NEON (Mac) CPUs: torch's CPU silu runs
+    each contiguous run in steps of two vectors and the remainder with scalar code of other bits.
+    The gate half of a fused gate_up output is a strided view whose run is one row of ff entries
+    (ff / tp on a rank), so which entries take the scalar code depends on tp and the vector width.
+    Reproduce on any AVX512 PC with ATEN_CPU_CAPABILITY=avx2 (the 9 Mac failures, bit for bit)."""
+    w = _vector_floats()
+    if not w:
+        pytest.skip("needs an x86 CPU with AVX2 or AVX512 kernels")
+    g = torch.Generator().manual_seed(0)
+    step = 2 * w
+    hit = 0
+    for ff in (12, 24, 48, 64):
+        y = torch.randn(256, 2 * ff, generator=g)
+        strided = torch.nn.functional.silu(y[:, :ff])
+        body = torch.nn.functional.silu(torch.cat([y[:, :ff].reshape(-1)] * 4))[: 256 * ff].reshape(256, ff)
+        differs = (strided != body).any(0).tolist()
+        cut = (ff // step) * step                  # the vector body ends here in every row
+        assert not any(differs[:cut]), (ff, w)
+        hit += any(differs[cut:])
+        # a contiguous copy is one long run: vector code for every entry when the size is a multiple of the step
+        assert torch.equal(torch.nn.functional.silu(y[:, :ff].contiguous()), body)
+    assert hit                                     # the scalar remainder does give other bits
+
+
+def test_tp_step_with_a_strided_silu_gate_differs_only_through_the_remainder():
+    """The tiny model with silu on the strided gate (no copy): bitwise when no row of ff or ff / tp
+    reaches past a full step on this CPU, else TS1101; with the copy (tests/parallel_models.py) it
+    is bitwise everywhere."""
+    import torch.nn.functional as F
+    w = _vector_floats()
+    if not w:
+        pytest.skip("needs an x86 CPU with AVX2 or AVX512 kernels")
+
+    class StridedGate(PM.SwiGLU):
+        def forward(self, x):
+            g_, u = self.gate_up(x).chunk(2, dim=-1)
+            return self.down(F.silu(g_) * u)
+
+    def vector(n):   # entries of a run of n that take the vector code
+        return set(range((n // (2 * w)) * 2 * w))
+
+    for ff, tp in ((24, 2), (48, 2), (24, 4), (64, 4)):
+        torch.manual_seed(0)
+        m = PM.Tiny(ff=ff)
+        for b in m.blocks:
+            s = StridedGate(16, ff)
+            s.load_state_dict(b.mlp.state_dict())
+            b.mlp = s
+        r = TR.tree_check(m, PM.tiny_inputs(), tp=tp, plan=PM.tiny_plan(), clip=1.0, plain=False)
+        n = ff // tp
+        one = vector(ff)
+        split = {rk * n + j for rk in range(tp) for j in vector(n)}
+        assert r.bitwise == (one == split), (ff, tp, w, r.to_text())

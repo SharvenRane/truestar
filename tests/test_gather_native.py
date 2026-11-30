@@ -73,7 +73,8 @@ def _same(got, want):
         assert torch.equal(got, want)
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", [pytest.param(d, marks=pytest.mark.slow) if d == "cuda" else d
+                                    for d in DEVICES])   # the cuda case is in the slow tier (.test_durations)
 def test_advanced_indexing_every_placement_equals_torch(device):
     x = _x((3, 5, 6, 4), F32, seed=1)
     a = torch.randint(-5, 5, (2, 3), generator=_g(1))

@@ -81,7 +81,23 @@ _UNARY = {
     "rsqrt": lambda x: 1.0 / np.sqrt(x), "sigmoid": lambda x: 1.0 / (1.0 + np.exp(-x)),
     "tanh": np.tanh, "abs": np.abs, "not": np.logical_not,
     "erf": np.vectorize(math.erf, otypes=[np.float64]), "cos": np.cos, "sin": np.sin, "expm1": np.expm1,
+    "round32": lambda x: x,     # where a fused float32 value would be stored: no rounding in float64
+    # a rounding to 16 bits is the identity in the float64 reference (ir.ROUND_OPS)
+    "rnd_bfloat16": lambda x: x, "rnd_float16": lambda x: x,
 }
+
+
+def round_to_16(x, dtype: str):
+    """float64 array x rounded to float32 and then to the 16 bit ``dtype`` (nearest even, overflow to
+    infinity), as float64: what ``rnd_<dtype>`` computes in a float32 kernel."""
+    f = np.asarray(x, dtype=np.float32)
+    if dtype == "float16":
+        with np.errstate(over="ignore"):
+            return f.astype(np.float16).astype(np.float64)
+    bits = np.atleast_1d(f).view(np.uint32).astype(np.uint64)
+    r = ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).astype(np.uint32)
+    out = r.view(np.float32).astype(np.float64).reshape(np.shape(f))
+    return np.where(np.isnan(f), np.nan, out)
 _BINARY = {
     "add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide,
     "maximum": np.maximum, "minimum": np.minimum, "lt": np.less, "le": np.less_equal,
@@ -316,9 +332,16 @@ def _peak_elements(o: ir.Output, env, fixed: int) -> int:
     worst = 1
     for n in ir.walk(o.expr):
         if isinstance(n, Reduce):
-            # a sum of a product goes through einsum, which never builds the full product
-            if n.op == "sum" and isinstance(n.body, Binary) and n.body.op == "mul":
-                parts = [n.body.a, n.body.b]
+            # a sum of a product goes through einsum, which never builds the full product; so does
+            # a chain of nested sums over a product (a convolution sums over channels and both
+            # taps: Evaluator._chain), whose inner sums are never materialized. Before 2026-11-28 the
+            # outer sums of a chain counted the inner sum's iteration space (batch x out channels x
+            # in channels x pixels x taps), so a convolution's reference ran in hundreds of blocks
+            inner = n
+            while isinstance(inner, Reduce) and inner.op == "sum":
+                inner = inner.body
+            if n.op == "sum" and isinstance(inner, Binary) and inner.op == "mul":
+                parts = [inner.a, inner.b]
             else:
                 parts = [n.body]
             for part in parts:
@@ -338,12 +361,15 @@ class RoundedEvaluator(Evaluator):
 
     def _ev(self, e) -> Named:
         v, ax = super()._ev(e)
+        if isinstance(e, Unary) and e.op in ir.ROUND_OPS and getattr(v, "dtype", None) == np.float64:
+            return round_to_16(v, ir.ROUND_OPS[e.op]), ax
         if isinstance(e, (Unary, Binary, Reduce)) and getattr(v, "dtype", None) == np.float64:
             v = np.asarray(v, dtype=np.float32).astype(np.float64)
         return v, ax
 
 
 U32 = 2.0 ** -24                                 # float32 unit roundoff
+U16 = {"bfloat16": 2.0 ** -8, "float16": 2.0 ** -11}   # unit roundoff of the 16 bit dtypes (ir.ROUND_OPS)
 CORRECTLY_ROUNDED = ("add", "sub", "mul", "div")   # IEEE basic operations (and sqrt)
 TRANSCENDENTAL = ("exp", "log", "tanh", "sigmoid", "erf", "cos", "sin", "expm1", "rsqrt")
 
@@ -362,8 +388,12 @@ class ErrorModelEvaluator(Evaluator):
 
     def _ev(self, e) -> Named:
         v, ax = super()._ev(e)
+        if isinstance(e, Unary) and e.op == "round32":
+            return v, ax     # the op under it has its rounding error already; a float32 kernel adds none here
         if isinstance(e, (Unary, Binary, Reduce)) and getattr(v, "dtype", None) == np.float64:
             c = 4.0 if isinstance(e, Unary) and e.op in TRANSCENDENTAL else 1.0
+            if isinstance(e, Unary) and e.op in ir.ROUND_OPS:   # one unit roundoff of the 16 bit dtype
+                c = U16[ir.ROUND_OPS[e.op]] / U32
             noise = c * U32 * self.rng.uniform(-1.0, 1.0, np.shape(v))
             if (isinstance(e, Binary) and e.op in CORRECTLY_ROUNDED) or (isinstance(e, Unary) and e.op == "sqrt"):
                 # correctly rounded: a result representable in float32 is returned exactly
@@ -416,6 +446,10 @@ GPU_CHUNK_ELEMENTS = 1 << 25  # 256 MB of float64 per intermediate array on the 
 # Below this much work the NumPy reference takes a few milliseconds, less than the GPU's own fixed
 # costs (its first float64 use in a process costs 0.1 to 0.3 s), so small kernels keep it.
 GPU_MIN_WORK = 1 << 20
+# A kernel on the CPU at least this big takes the torch interpreter on the CPU (kernel/compiler.py
+# CompiledKernel.check): the NumPy gathers of a convolution's taps and its einsums run on one thread
+# (resnet18 at batch 2: 17.6 s of NumPy reference against 0.7 s in torch on 2 threads)
+CPU_TORCH_MIN_WORK = 1 << 20
 
 
 def work_estimate(k: Kernel, env: Dict[str, int]) -> int:
@@ -445,7 +479,8 @@ def _t_unary():
         "neg": torch.neg, "exp": torch.exp, "log": torch.log, "sqrt": torch.sqrt,
         "rsqrt": lambda x: 1.0 / torch.sqrt(x), "sigmoid": lambda x: 1.0 / (1.0 + torch.exp(-x)),
         "tanh": torch.tanh, "abs": torch.abs, "not": torch.logical_not, "erf": torch.erf,
-        "cos": torch.cos, "sin": torch.sin, "expm1": torch.expm1,
+        "cos": torch.cos, "sin": torch.sin, "expm1": torch.expm1, "round32": lambda x: x,
+        "rnd_bfloat16": lambda x: x, "rnd_float16": lambda x: x,
     }
 
 
@@ -466,12 +501,13 @@ def _f64(torch, x):
 class TorchEvaluator(Evaluator):
     """Evaluator whose arrays are float64 (or bool) torch tensors on one device."""
 
-    def __init__(self, inputs, env: Dict[str, int], device, window=None):
+    def __init__(self, inputs, env: Dict[str, int], device, window=None, lazy: bool = False):
         import torch
         self.torch = torch
         self.device = device
         self.window = window or {}  # output axis -> (start, stop): evaluate only that range
         self.inputs = inputs  # float64 tensors on `device` (run_reference_torch converts them)
+        self.lazy = lazy      # floating inputs kept in their own dtype, each loaded window widened (exact)
         self.env = env
         self.memo = {}
         self.un = _t_unary()
@@ -525,12 +561,17 @@ class TorchEvaluator(Evaluator):
         if isinstance(e, Load):
             arr = self.inputs[e.buffer.name]
             if e.is_strided:
+                if self.lazy and arr.dtype != torch.float64:
+                    arr = arr.to(torch.float64)
                 return load_strided(e, arr, lambda a: self.window.get(a, (0, self.size(a.size))),
                                     _torch_ns(torch, self.device))
             sl = tuple(a if isinstance(a, int) else
                        slice(*self.window[a]) if a in self.window else slice(None)
                        for a in e.index)
-            return arr[sl], tuple(a for a in e.index if isinstance(a, Axis))
+            got = arr[sl]
+            if self.lazy and got.dtype != torch.float64:
+                got = got.to(torch.float64)
+            return got, tuple(a for a in e.index if isinstance(a, Axis))
         if isinstance(e, Unary):
             x, ax = self.ev(e.x)
             return self._op(self.un, _UNARY, e.op, x), ax
@@ -599,19 +640,25 @@ class TorchEvaluator(Evaluator):
 
 
 SLICED_MIN_WORK = 1 << 30      # multiply adds below which the native float64 einsum is kept
-sliced_stats = {"used": 0, "native": 0}
+# used: contractions the emulated float64 matmul took; native: torch.einsum; crt_mismatch: the CRT
+# matmul disagreed with its CPU check (TS1435), warned and recomputed natively.
+sliced_stats = {"used": 0, "native": 0, "crt_mismatch": 0}
+
+
+def _on_cuda(a, b) -> bool:
+    return bool(a.is_cuda and b.is_cuda)
 
 
 def einsum64(spec, a, b):
-    """A float64 einsum of two operands for the device reference. With TRUESTAR_VERIFY_F64=sliced
+    """A float64 einsum of two operands for the device reference. With TRUESTAR_VERIFY_F64=sliced or crt
     (opt in) a large contraction runs as the sliced float64 matmul on int8 tensor cores
     (kernel/f64emu.py, docs/SLICED_F64.md), whose every entry is proven at least as accurate as
     native float64; anything it cannot take keeps torch.einsum."""
     import os
     import torch
 
-    if (os.environ.get("TRUESTAR_VERIFY_F64", "native").strip().lower() == "sliced"
-            and a.is_cuda and b.is_cuda):
+    mode = os.environ.get("TRUESTAR_VERIFY_F64", "native").strip().lower()
+    if mode in ("sliced", "crt") and _on_cuda(a, b):
         letters = {}
         ins = spec.split("->")[0].split(",")
         for t, sub in zip((a, b), ins):
@@ -622,10 +669,23 @@ def einsum64(spec, a, b):
             work *= n
         if work >= SLICED_MIN_WORK:
             from . import f64emu
+            from . import ozaki2
             try:
-                r = f64emu.sliced_einsum(spec, a, b)
+                if mode == "crt":     # Ozaki scheme II: one int8 GEMM per modulus (docs/OZAKI2.md)
+                    r = ozaki2.crt_einsum(spec, a, b)
+                else:
+                    r = f64emu.sliced_einsum(spec, a, b)
             except f64emu.SlicedF64Error:
                 r = None
+            except ozaki2.Ozaki2Error as ex:
+                r = None
+                if ex.code == "TS1435":
+                    # a wrong CRT result, not a refusal: never silent (r2 review); the native
+                    # float64 einsum below gives the reference
+                    import warnings
+                    sliced_stats["crt_mismatch"] += 1
+                    warnings.warn(f"{ex}; this contraction ({spec}) falls back to the native "
+                                  "float64 einsum", RuntimeWarning, stacklevel=2)
             if r is not None:
                 sliced_stats["used"] += 1
                 return r
@@ -639,29 +699,67 @@ def run_reference_torch(k: Kernel, inputs: Dict, device) -> Dict:
     chunked axis takes as many indices per block as fit, not one). Returns float64 torch tensors
     on that device."""
     import torch
+    device = torch.device(device)
+    host = device.type == "cpu"
+    # on the host: the NumPy interpreter's chunk size, and every float64 block asked for first
+    # (kernel.verify.commit_guard: torch's CPU allocator faults on Windows out of commit memory)
+    chunk = CHUNK_ELEMENTS if host else GPU_CHUNK_ELEMENTS
     env = bind_sizes(k, {n: tuple(np.shape(v)) for n, v in inputs.items()})
-    ev_inputs = {n: (v.detach() if isinstance(v, torch.Tensor)
-                     else torch.as_tensor(np.asarray(v, dtype=np.float64)))
-                 .to(device=device, dtype=torch.float64) for n, v in inputs.items()}
+    if host:
+        from .verify import commit_guard
+        commit_guard(8 * sum(int(np.prod(np.shape(v))) for v in inputs.values()))
+    ev_inputs = device_inputs(inputs, device)
     res = {}
     for o in k.outputs:
-        fixed = 0
-        while fixed < len(o.axes) and _peak_elements(o, env, fixed) > GPU_CHUNK_ELEMENTS:
-            fixed += 1
-        if fixed == 0:
-            res[o.name] = TorchEvaluator(ev_inputs, env, device).output(o)
-            continue
-        lead = o.axes[:fixed]
-        out = torch.empty(tuple(size_of(a.size, env) for a in o.axes), dtype=torch.float64,
-                          device=device)
-        last = size_of(lead[-1].size, env)
-        block = max(1, min(last, GPU_CHUNK_ELEMENTS // max(1, _peak_elements(o, env, fixed))))
-        for vals in itertools.product(*[range(size_of(a.size, env)) for a in lead[:-1]]):
-            for lo in range(0, last, block):
-                hi = min(last, lo + block)
-                win = {a: (v, v + 1) for a, v in zip(lead[:-1], vals)}
-                win[lead[-1]] = (lo, hi)
-                sl = tuple(slice(v, v + 1) for v in vals) + (slice(lo, hi),)
-                out[sl] = TorchEvaluator(ev_inputs, env, device, win).output(o)
-        res[o.name] = out
+        if host:       # a block holds at most a chunk; a few intermediates live at once
+            commit_guard(8 * 3 * min(_peak_elements(o, env, 0), chunk))
+        whole = None
+        for sl, block in reference_blocks(o, ev_inputs, env, device, max_elements=chunk):
+            if sl is None:
+                whole = block
+                break
+            if whole is None:
+                whole = torch.empty(tuple(size_of(a.size, env) for a in o.axes), dtype=torch.float64,
+                                    device=device)
+            whole[sl] = block
+        res[o.name] = whole
     return res
+
+
+def device_inputs(inputs: Dict, device, lazy: bool = False) -> Dict:
+    """The kernel inputs as torch tensors on ``device``: float64, or with ``lazy`` floating tensors
+    in their own dtype (TorchEvaluator(lazy=True) widens each loaded window, the same values)."""
+    import torch
+
+    def one(v):
+        t = v.detach() if isinstance(v, torch.Tensor) else torch.as_tensor(np.asarray(v, dtype=np.float64))
+        if lazy and t.is_floating_point():
+            return t.to(device=device)
+        return t.to(device=device, dtype=torch.float64)
+    return {n: one(v) for n, v in inputs.items()}
+
+
+def reference_blocks(o, ev_inputs: Dict, env: Dict[str, int], device, max_elements: int = None,
+                     lazy: bool = False):
+    """The float64 reference of output ``o`` in blocks of its leading axes: yields (index, block),
+    each block within ``max_elements`` peak elements (default GPU_CHUNK_ELEMENTS; the last chunked
+    axis takes as many indices per block as fit, not one), or (None, whole output) when it fits in
+    one. The blocks of run_reference_torch; a streaming check (kernel.verify.check_streamed) uses
+    them without holding the whole reference."""
+    cap = GPU_CHUNK_ELEMENTS if max_elements is None else int(max_elements)
+    fixed = 0
+    while fixed < len(o.axes) and _peak_elements(o, env, fixed) > cap:
+        fixed += 1
+    if fixed == 0:
+        yield None, TorchEvaluator(ev_inputs, env, device, lazy=lazy).output(o)
+        return
+    lead = o.axes[:fixed]
+    last = size_of(lead[-1].size, env)
+    block = max(1, min(last, cap // max(1, _peak_elements(o, env, fixed))))
+    for vals in itertools.product(*[range(size_of(a.size, env)) for a in lead[:-1]]):
+        for lo in range(0, last, block):
+            hi = min(last, lo + block)
+            win = {a: (v, v + 1) for a, v in zip(lead[:-1], vals)}
+            win[lead[-1]] = (lo, hi)
+            sl = tuple(slice(v, v + 1) for v in vals) + (slice(lo, hi),)
+            yield sl, TorchEvaluator(ev_inputs, env, device, win, lazy=lazy).output(o)

@@ -14,8 +14,10 @@ Two messages instead of a generic failure:
 
 * a runtime check on a value read from a tensor (``torch._check`` of an ``.item()``): transformers
   checks that the image placeholder tokens match the image features this way in every vision
-  language model. The IR has no runtime assertion, and leaving the check out would run an input the
-  model rejects, so it is refused, naming the line and the switch transformers documents for it.
+  language model. Since cover4 (2026-11-29) a chain of Python arithmetic and comparisons on the value
+  becomes IR ops on the 0 dim tensor it was read from and the assertion a ``require`` op that every
+  output reads, so the program stops with TS505 on an input the model rejects; a chain with another
+  op is still refused, naming the line and the switch transformers documents for it.
 * torch.export failing on a data dependent size (``.tolist()``, ``.item()`` or a boolean selection
   inside the model): the user's line is named instead of torch's internal frame.
 """
@@ -166,6 +168,97 @@ def runtime_checks(graph: torch.fx.Graph, target_name) -> Dict[torch.fx.Node, to
         if item not in bad:
             for n in chain:
                 out[n] = item
+    return out
+
+
+# Python number ops of a check chain and the IR op each becomes on the 0 dim tensor the item read
+_CHECK_OPS = {"mul": "mul", "add": "add", "sub": "sub", "eq": "eq", "ne": "ne", "ge": "ge", "gt": "gt", "le": "le",
+              "lt": "lt", "and_": "logical_and", "or_": "logical_or"}
+
+
+def _check_op(n) -> Optional[str]:
+    t = n.target
+    if getattr(t, "__module__", "") in ("_operator", "operator") and getattr(t, "__name__", "") in _CHECK_OPS:
+        return _CHECK_OPS[t.__name__]
+    if t is torch.sym_not:
+        return "logical_not"
+    if "cast_symbool_to_symint" in getattr(t, "__name__", ""):
+        return "cast"
+    return None
+
+
+def lowerable_checks(checks: Dict[torch.fx.Node, torch.fx.Node], target_name) -> set:
+    """The item nodes whose whole check chain lowers to IR ops and a ``require`` (cover4, 2026-11-29):
+    Python arithmetic and comparisons of the value with numbers and sizes, then the assertion."""
+    bad = set()
+    for n, item in checks.items():
+        name = target_name(n) if n.op == "call_function" else ""
+        if name in ("aten.item.default", "aten._assert_scalar.default", "aten.sym_constrain_range_for_size.default"):
+            continue
+        if _check_op(n) is None:
+            bad.add(item)
+    return set(checks.values()) - bad
+
+
+def lower_check(c, node, target_name) -> None:
+    """One node of a lowerable check chain. The value read by ``item`` stays the 0 dim tensor it was
+    read from; arithmetic on it is IR ops; the assertion is a ``require`` that every output of the
+    program reads (``_Ctx.requires``), so the program stops with TS505 where the model raises."""
+    from .require import OP as REQUIRE
+
+    name = target_name(node)
+    if name == "aten.item.default":
+        c.env[node.name] = ("check", c.tensor(node.args[0]))
+        return
+    if name == "aten.sym_constrain_range_for_size.default":
+        c.env[node.name] = None          # torch's own range hint on the value, not the model's check
+        return
+
+    def val(a, like):
+        v = c.env.get(a.name) if isinstance(a, torch.fx.Node) else a
+        if isinstance(v, tuple) and v and v[0] == "check":
+            return v[1]
+        return c.operand(a, like)
+    if name == "aten._assert_scalar.default":
+        cond = c.env.get(node.args[0].name) if isinstance(node.args[0], torch.fx.Node) else None
+        if not (isinstance(cond, tuple) and cond and cond[0] == "check"):
+            c.env[node.name] = None
+            return
+        ok = cond[1] if cond[1].type.dtype == torch.bool else _op(c, "ne", cond[1], c.const(0, cond[1]))
+        msg = node.args[1] if len(node.args) > 1 and isinstance(node.args[1], str) else "a check of the model"
+        c.requires.append(_op(c, REQUIRE, ok, message=f"the model's check failed: {msg}"[:400]))
+        c.env[node.name] = None
+        return
+    op = _check_op(node)
+    first = next((c.env[a.name][1] for a in node.args if isinstance(a, torch.fx.Node)
+                  and isinstance(c.env.get(a.name), tuple) and c.env[a.name][0] == "check"), None)
+    if first is None:     # arithmetic on sizes only: as the importer does it
+        c.env[node.name] = None
+        return
+    if op == "cast":
+        c.env[node.name] = ("check", _op(c, "cast", first, dtype=torch.int64))
+        return
+    if op == "logical_not":
+        c.env[node.name] = ("check", _op(c, "logical_not", first if first.type.dtype == torch.bool else
+                                         _op(c, "ne", first, c.const(0, first))))
+        return
+    args = [val(a, first) for a in node.args]
+    c.env[node.name] = ("check", _op(c, op, *args))
+
+
+def tie_requires(c, outputs):
+    """Every output reads the requirements: x * 1 for numbers (exact), x and ok for bools."""
+    if not c.requires:
+        return outputs
+    ok = c.requires[0]
+    for r in c.requires[1:]:
+        ok = _op(c, "logical_and", ok, r)
+    out = []
+    for o in outputs:
+        if o.type.dtype == torch.bool:
+            out.append(_op(c, "logical_and", o, ok))
+        else:
+            out.append(_op(c, "mul", o, _op(c, "cast", ok, dtype=o.type.dtype)))
     return out
 
 

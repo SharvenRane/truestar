@@ -187,9 +187,11 @@ def test_clean_models_are_clean_on_every_sim(sim):
     for model, x in _clean_models():
         rep = check(model, x, backends=[sim], drill_ops=False)
         r = rep.results[0]
-        if sim == "sim:hexagon" and any(isinstance(m, nn.GELU) for m in model.modules()):
-            # the Snapdragon GELU's errors lean up on the real device too (tests/test_hexagon_sim.py):
-            # TS961 there is the device's finding, the only one allowed
+        if sim == "sim:hexagon" and any(isinstance(m, (nn.GELU, nn.MultiheadAttention))
+                                        for m in model.modules()):
+            # the Snapdragon GELU's errors lean up and its softmax's lean down on the real device
+            # too (tests/test_hexagon_sim.py): TS961 there is the device's finding, the only one
+            # allowed
             assert set(r.codes) <= {"TS520", "TS1140", "TS961"}, (sim, r.codes, r.notes)
             continue
         assert r.status == "ok", (sim, type(model).__name__, r.codes, r.notes)

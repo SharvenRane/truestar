@@ -135,6 +135,85 @@ def test_triton_bfloat16_against_float64():
         assert _rel(a, b) < 2e-2
 
 
+def _lse64(q, k, scale, causal):
+    """Natural log sum exp of the scaled (masked) scores per query row, in float64."""
+    s = torch.matmul(q, k.transpose(-1, -2)) * scale
+    if causal:
+        T_ = q.shape[-2]
+        s = s.masked_fill(torch.ones(T_, T_, dtype=torch.bool).triu(1), -math.inf)
+    return torch.logsumexp(s, dim=-1)
+
+
+def test_cpu_blocks_with_the_forward_log_sum_exp():
+    q, k, v, do = _qkvd((2, 3, 70, 16), seed=5)
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=0.25)
+    lse = _lse64(q, k, 0.25, True).float()
+    got = _blocked_torch(*(t.float() for t in (q, k, v, o, do)), 0.25, True, lse=lse)
+    for a, b in zip(got, reference_grad(q, k, v, do, 0.25, True)):
+        assert _rel(a, b) < 1e-5
+
+
+@gpu
+@pytest.mark.parametrize("dtype,bar", [(torch.float32, 2e-6), (torch.bfloat16, 2e-2), (torch.float16, 4e-3)])
+@pytest.mark.parametrize("T_,D,causal", [(1024, 64, True), (333, 128, True), (257, 64, False), (96, 80, False)])
+def test_triton_with_and_without_the_forward_log_sum_exp_against_float64(dtype, bar, T_, D, causal):
+    """The kernels read the forward's natural log sum exp (``lse=``) or recompute it: both within
+    the dtype's bar of float64, every call the same bits."""
+    q, k, v, do = _qkvd((2, 2, T_, D), seed=T_ + D)
+    scale = 1.0 / math.sqrt(D)
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale)
+    lse = _lse64(q, k, scale, causal).float().cuda()
+    dev = [t.to(dtype).cuda() for t in (q, k, v, o, do)]
+    want = reference_grad(q, k, v, do, scale, causal)
+    for kw in ({}, {"lse": lse}):
+        got = attention_grad(*dev, scale, causal, **kw)
+        assert torch.equal(got, attention_grad(*dev, scale, causal, **kw))
+        for a, b in zip(got.cpu(), want):
+            assert _rel(a, b) < bar, (kw.keys(), _rel(a, b))
+
+
+@gpu
+def test_triton_reads_a_padded_log_sum_exp():
+    """torch's SDPA kernels return the log sum exp with the rows padded: only the first T are read."""
+    q, k, v, do = _qkvd((1, 2, 100, 32), seed=9)
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    lse = torch.full((1, 2, 128), float("nan"), dtype=torch.float32)
+    lse[..., :100] = _lse64(q, k, 32 ** -0.5, True).float()
+    dev = [t.float().cuda() for t in (q, k, v, o, do)]
+    got = attention_grad(*dev, 32 ** -0.5, True, lse=lse.cuda())
+    assert torch.isfinite(got).all()
+    for a, b in zip(got.cpu(), reference_grad(q, k, v, do, 32 ** -0.5, True)):
+        assert _rel(a, b) < 2e-6
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_triton_backward_workspace_is_bounded(dtype):
+    """Peak memory of the backward: the gradients and two float32 rows per head. 16 bit operands hold
+    nothing [T, T]; float32 holds the score gradients of the heads it works on, 64 MiB at most
+    whatever the batch (the stored schedule, compiler/attention_bwd.py)."""
+    from truestar.compiler import attention_bwd as AB
+    B, H, T_, D = 2, 4, 512, 64
+    q, k, v, do = (t.float().cuda().to(dtype) for t in _qkvd((B, H, T_, D), seed=2))
+    # contiguous like do: an output in another layout is copied once (a q sized workspace_bytes entry)
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True).contiguous()
+    attention_grad(q, k, v, o, do, D ** -0.5, True)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    # the bytes asked for, not the blocks handed out: the caching allocator gives a whole cached block
+    # when the rest of it is too small to split off, so memory_allocated depends on the tests before
+    # (0.33 and 0.87 MiB over in the two orders seen, with the same four allocations)
+    base = torch.cuda.memory_stats()["requested_bytes.all.current"]
+    attention_grad(q, k, v, o, do, D ** -0.5, True)
+    torch.cuda.synchronize()
+    extra = torch.cuda.memory_stats()["requested_bytes.all.peak"] - base
+    assert extra >= 3 * q.numel() * q.element_size()       # the statistic saw the gradients
+    ds = AB.ds_heads(T_, B * H, dtype) * T_ * T_ * 4 if AB.stores_ds(dtype, T_) else 0
+    assert (ds > 0) == (dtype == torch.float32) and ds <= AB.DS_WORKSPACE_BYTES
+    assert AB.ds_heads(T_, 4096, torch.float32) * T_ * T_ * 4 <= AB.DS_WORKSPACE_BYTES      # any batch
+    assert extra <= 3 * q.numel() * q.element_size() + 2 * B * H * T_ * 4 + ds + 2048, extra
+
+
 class _Decoder(nn.Module):
     def __init__(self, d=32, heads=4, vocab=64):
         super().__init__()
@@ -154,6 +233,7 @@ class _Decoder(nn.Module):
         return self.head(x)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
 def test_compiled_train_step_with_the_fused_backward(device):
     from truestar.train.compiled import CompiledTrainStep
@@ -204,3 +284,62 @@ def test_graph_step_with_an_embedding_checks_token_ids_after_each_replay():
     bad[0, 0] = 64
     with pytest.raises(Exception, match="index|range"):
         graph(bad, x, lr=0.1)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_cpu_references_hold_no_score_sized_value(monkeypatch, causal):
+    """The float64 references of attention and of attention_grad on the CPU work in blocks of query
+    rows: no product of [.., T, T] is ever made (a first call check of attention at B 4, H 16, S 4096
+    reached 74 GB of host memory with the whole score matrix, 2026-11-28), and the results equal the
+    unblocked rules in float64."""
+    from truestar.ir import attention_grad as AG
+    from truestar.ir import reference as R
+    B, H, T_, D = 2, 3, 96, 16
+    q, k, v, do = _qkvd((B, H, T_, D), seed=11)
+    whole_o = R._attention({"is_causal": causal, "scale": 0.2}, (q, k, v, None), q.shape)
+    whole_g = AG.reference_grad(q, k, v, do, 0.2, causal)     # default chunk: one block here
+    chunk = B * H * T_ * 16                          # 16 query rows per block
+    monkeypatch.setattr(R, "DEVICE_CHUNK_ELEMENTS", chunk)
+    biggest = [0]
+    mm = torch.matmul
+
+    def spy(a, b, *args, **kw):
+        r = mm(a, b, *args, **kw)
+        if r.shape[-1] == T_:                        # a block of scores
+            biggest[0] = max(biggest[0], r.numel())
+        return r
+    monkeypatch.setattr(torch, "matmul", spy)
+    o = R.IMPLS["attention"]({"is_causal": causal, "scale": 0.2}, (q, k, v, None), q.shape)
+    g = AG.reference_grad(q, k, v, do, 0.2, causal)
+    assert 0 < biggest[0] <= chunk < B * H * T_ * T_
+    assert torch.allclose(o, whole_o, rtol=1e-13, atol=1e-15)
+    for a, b in zip(g, whole_g):
+        assert torch.allclose(a, b, rtol=1e-12, atol=1e-14)
+
+
+@gpu
+@pytest.mark.parametrize("dtype,use_ds", [(torch.float32, True), (torch.float32, False), (torch.bfloat16, False)])
+@pytest.mark.parametrize("T_", [96, 352, 1000])
+def test_causal_pairing_keeps_every_bit(monkeypatch, dtype, use_ds, T_):
+    """A causal launch pairs block i with block n - 1 - i in one program (attention_bwd.pairs): the
+    gradients have the same bits as one block per program, for the stored and the recompute schedule,
+    odd and even block counts, with and without the forward's log sum exp; full masks are unchanged."""
+    from truestar.compiler import attention_bwd as AB
+    q, k, v, do = (t.to(dtype).cuda() for t in _qkvd((2, 3, T_, 64), seed=T_))
+    for causal in (True, False):
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=causal).contiguous()
+        lse = torch.logsumexp((q.double() @ k.double().transpose(-1, -2)) * 0.125 + (
+            torch.full((T_, T_), -math.inf, device="cuda", dtype=torch.float64).triu(1) if causal else 0), -1).float()
+        for kw in ({}, {"lse": lse}):
+            monkeypatch.setenv("TRUESTAR_ATTENTION_PAIR", "0")
+            one = AB._triton(q, k, v, o, do, 0.125, causal, False, use_ds=use_ds, **kw)
+            monkeypatch.setenv("TRUESTAR_ATTENTION_PAIR", "1")
+            assert AB.pairs(causal) == causal
+            two = AB._triton(q, k, v, o, do, 0.125, causal, False, use_ds=use_ds, **kw)
+            assert torch.equal(one, two), (causal, kw.keys())
+    want = reference_grad(*(t.double().cpu() for t in (q, k, v, do)), 0.125, True)
+    got = AB._triton(q, k, v, F.scaled_dot_product_attention(q, k, v, is_causal=True).contiguous(), do, 0.125, True,
+                     False, use_ds=use_ds)
+    bar = 2e-6 if dtype == torch.float32 else 2e-2
+    for a, b in zip(got.cpu(), want):
+        assert _rel(a, b) < bar

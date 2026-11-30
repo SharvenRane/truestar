@@ -37,12 +37,12 @@ def _state_dtype(dtype: torch.dtype) -> torch.dtype:
     return torch.float64 if dtype == torch.float64 else torch.float32
 
 
-def chunked(q, k, v, g=None, beta=None, *, rule: str = "add", chunk: int = 64, scale: float = 1.0,
-            initial_state: Optional[torch.Tensor] = None, state_dtype: Optional[torch.dtype] = None):
-    """Chunked recurrence. Returns (o [B, T, H, dv] in v's dtype, final state [B, H, dk, dv])."""
-    B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
+def _parts(q, k, v, g, beta, rule, chunk, state_dtype=None):
+    """Everything that depends on a chunk's own inputs only (no state), for all chunks at once."""
     if not isinstance(chunk, int) or chunk < 1:
         raise LinAttnError(f"[TS1061] chunk must be a positive int, got {chunk!r}")
+    B, T, H = q.shape[0], q.shape[1], q.shape[2]
+    dv = v.shape[-1]
     kind = decay_kind(g, k)
     sd = state_dtype or _state_dtype(v.dtype)
     C = chunk
@@ -101,15 +101,110 @@ def chunked(q, k, v, g=None, beta=None, *, rule: str = "add", chunk: int = 64, s
         W = torch.linalg.solve_triangular(eye + M, rhs, upper=False, unitriangular=True)
         Wv, Wk = W[..., :dv], W[..., dv:]
 
-    S = (torch.zeros(B, H, dk, dv, dtype=sd, device=q.device) if initial_state is None
-         else initial_state.to(sd))
+    out = dict(sd=sd, N=N, vc=vc, A=A, q_start=q_start, k_end=k_end, state_decay=state_decay)
+    if rule == "delta":
+        out.update(Wv=Wv, Wk=Wk)
+    return out
+
+
+def _loop(p, S, rule, scale, B, H, T, C, dv, out_dtype):
+    """The plain per chunk loop: four (add: three) small products per chunk."""
+    N = p["N"]
     outs = []
     for n in range(N):
-        U = vc[:, :, n] if rule == "add" else Wv[:, :, n] - Wk[:, :, n] @ S
-        outs.append((q_start[:, :, n] @ S + A[:, :, n] @ U) * scale)
-        S = state_decay[:, :, n] * S + k_end[:, :, n].transpose(-1, -2) @ U
-    if N:
-        o = torch.stack(outs, dim=2).reshape(B, H, N * C, dv)[:, :, :T]
+        U = p["vc"][:, :, n] if rule == "add" else p["Wv"][:, :, n] - p["Wk"][:, :, n] @ S
+        outs.append((p["q_start"][:, :, n] @ S + p["A"][:, :, n] @ U) * scale)
+        S = p["state_decay"][:, :, n] * S + p["k_end"][:, :, n].transpose(-1, -2) @ U
+    o = torch.stack(outs, dim=2).reshape(B, H, N * C, dv)[:, :, :T]
+    return o.transpose(1, 2).to(out_dtype), S
+
+
+def _stack_like(xs, dim):
+    """torch.stack, keeping the layout of the last two axes of the pieces (a column major piece stays
+    column major inside the stack), so a batched product sees the same matrices as the per piece ones."""
+    x0 = xs[0]
+    if x0.dim() >= 2 and x0.stride(-2) == 1 and x0.stride(-1) != 1:
+        return torch.stack([x.transpose(-1, -2) for x in xs], dim=dim).transpose(-1, -2)
+    return torch.stack(xs, dim=dim)
+
+
+def _batched(p, S, rule, scale, B, H, T, C, dv, out_dtype):
+    """Only the state is sequential: every product that does not need the state of its own chunk runs
+    once for all N chunks as one batched product (add: 1 product per chunk in the loop instead of 3,
+    and that one became an elementwise update; delta: 2 instead of 4)."""
+    N = p["N"]
+    states = [S]
+    if rule == "add":
+        U = p["vc"]
+        kv = p["k_end"].transpose(-1, -2) @ U                         # [B, H, N, dk, dv]
+        for n in range(N):
+            S = p["state_decay"][:, :, n] * S + kv[:, :, n]
+            states.append(S)
     else:
-        o = torch.zeros(B, H, 0, dv, dtype=sd, device=q.device)
-    return o.transpose(1, 2).to(v.dtype), S
+        us = []
+        for n in range(N):
+            Un = p["Wv"][:, :, n] - p["Wk"][:, :, n] @ S
+            us.append(Un)
+            S = p["state_decay"][:, :, n] * S + p["k_end"][:, :, n].transpose(-1, -2) @ Un
+            states.append(S)
+        U = _stack_like(us, 2)
+    S_before = _stack_like(states[:-1], 2)                            # the state entering each chunk
+    o = ((p["q_start"] @ S_before + p["A"] @ U) * scale).reshape(B, H, N * C, dv)[:, :, :T]
+    return o.transpose(1, 2).to(out_dtype), S
+
+
+# Signature -> True when the batched form gave the loop's bits on its first call. Batched products go
+# through the BLAS's batched kernels, whose choice (and so the summation order inside one small
+# matrix product) may depend on the batch count; it does not for most shapes measured (2026-11-25)
+# but does for some (float64 with a 256 wide key). So equality is never assumed: the first call of
+# every signature (shapes, strides, dtypes, rule, chunk, thread count) runs both forms and compares
+# them bit for bit, and only a signature that matched runs the batched form afterwards. The output
+# is therefore always the loop's bits.
+_batched_ok: dict = {}
+
+
+def _sig(p, S, rule, chunk):
+    ts = [p[k] for k in ("vc", "A", "q_start", "k_end", "state_decay", "Wv", "Wk") if k in p]
+    return (rule, chunk, str(S.dtype), tuple(S.shape), tuple(S.stride()), torch.get_num_threads(), str(S.device),
+            tuple((tuple(t.shape), t.stride()) for t in ts))
+
+
+def chunked(q, k, v, g=None, beta=None, *, rule: str = "add", chunk: int = 64, scale: float = 1.0,
+            initial_state: Optional[torch.Tensor] = None, state_dtype: Optional[torch.dtype] = None):
+    """Chunked recurrence. Returns (o [B, T, H, dv] in v's dtype, final state [B, H, dk, dv])."""
+    B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
+    p = _parts(q, k, v, g, beta, rule, chunk, state_dtype)
+    sd = p["sd"]
+    S = (torch.zeros(B, H, dk, dv, dtype=sd, device=q.device) if initial_state is None
+         else initial_state.to(sd))
+    if not p["N"]:
+        return torch.zeros(B, H, 0, dv, dtype=sd, device=q.device).transpose(1, 2).to(v.dtype), S
+    args = (p, S, rule, scale, B, H, T, chunk, dv, v.dtype)
+    # under autograd the loop runs, so the backward graph (and its bits) is the loop's
+    tracked = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state))
+    if tracked:
+        return _loop(*args)
+    sig = _sig(p, S, rule, chunk)
+    ok = _batched_ok.get(sig)
+    if ok:
+        return _batched(*args)
+    if ok is None:
+        lo, ls = _loop(*args)
+        bo, bs = _batched(*args)
+        _batched_ok[sig] = bool(torch.equal(lo, bo) and torch.equal(ls, bs))
+        return lo, ls
+    return _loop(*args)
+
+
+def chunk_loop(q, k, v, g=None, beta=None, *, rule: str = "add", chunk: int = 64, scale: float = 1.0,
+               initial_state: Optional[torch.Tensor] = None, batched: bool = False):
+    """One form only, without the first call comparison: the plain per chunk loop (the yardstick of
+    ``chunked``) or, with ``batched=True``, the batched form. Same arguments and results as ``chunked``."""
+    B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
+    p = _parts(q, k, v, g, beta, rule, chunk)
+    S = (torch.zeros(B, H, dk, dv, dtype=p["sd"], device=q.device) if initial_state is None
+         else initial_state.to(p["sd"]))
+    if not p["N"]:
+        return torch.zeros(B, H, 0, dv, dtype=p["sd"], device=q.device).transpose(1, 2).to(v.dtype), S
+    return (_batched if batched else _loop)(p, S, rule, scale, B, H, T, chunk, dv, v.dtype)

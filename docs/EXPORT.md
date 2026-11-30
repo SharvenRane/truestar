@@ -1,27 +1,57 @@
-# Export (pain P7)
+# Export and run
 
-Author: Sharven Rane. First written 2026-11-24.
+`truestar export` turns a PyTorch model into a file that was checked before it was written. The
+program is imported, run in float64 by Truestar's reference interpreter and compared with your
+module on the example inputs and on a second batch size. If any check disagrees, nothing is
+written. The `.tsx` artifact then runs with no model class, no source and no `torch.export`.
+`--to` writes a deployable file (ONNX, LiteRT, Core ML, ExecuTorch) and runs it in its own
+runtime before it keeps it. This page is the current guide. The dated measurements, the full
+torchvision sweep and the design notes are in [history/EXPORT_LOG.md](history/EXPORT_LOG.md); the
+step by step version is [tutorials/export.md](tutorials/export.md); the API is in
+[api/truestar_export.md](api/truestar_export.md).
 
-Pain P7: export bakes in Python branches, freezes the batch size and fails on stock CNNs, while
-TorchScript is deprecated and ExecuTorch is not ready to replace it. Truestar's answer is "export is
-compile": the artifact that was verified is the artifact that ships, and an artifact that was not
-verified is never written.
+## Which path
 
-Code: `src/truestar/ir/serialize.py` (file format), `src/truestar/export/` (exporter and runner),
-tests in `tests/test_export.py`, scripts `scripts/onnx_branch_compare.py` and `scripts/export_zoo.py`.
+Code: `src/truestar/ir/serialize.py` (file format), `src/truestar/export/` (exporter, native
+exporter and runner), tests in `tests/test_export.py` and `tests/test_export_native.py`, scripts
+`scripts/onnx_branch_compare.py` and `scripts/export_zoo.py`.
 
-## Use
+Two sources make the same `.tsx` file:
+
+* a **native Truestar model** (`@truestar.native` over `truestar.nn` layers or `truestar.ops`),
+  exported from its own IR with no torch.export (section "Native models", below);
+* a **PyTorch module**, imported through torch.export (the rest of this page).
+
+## Use: native models
+
+```python
+import torch
+import truestar
+from truestar import Tensor, nn
+from truestar.export import export, load
+
+net = nn.Sequential(nn.Linear(20, 64), nn.GELU(), nn.Linear(64, 5))
+
+@truestar.native
+def predict(p: net.spec, x: Tensor["B", 20]) -> Tensor["B", 5]:
+    return net(p, x)
+
+p = net.init(seed=0)                                        # or weights you trained
+export(predict, (p, torch.randn(4, 20)), "model.tsx", weights=["p"])
+out = load("model.tsx")(torch.randn(7, 20))[0]              # no layer classes, no weights file
+```
+
+```
+truestar export native_model.py -o model.tsx --weights p    # get_model() returns the native function
+truestar export native_model.py -o model.tsx --weights p --size T=none   # skip the second T check
+```
+
+## Use: PyTorch modules
 
 ```
 truestar export model.py -o model.tsx     # model.py defines get_model() and get_inputs()
 truestar run model.tsx inputs.pt -o outputs.pt
 truestar run model.tsx --info             # signature, program hash, verification evidence
-```
-
-```python
-from truestar.export import export, load
-res = export(model.eval(), torch.randn(2, 3, 224, 224), "model.tsx")   # raises if anything disagrees
-outs = load("model.tsx")(torch.randn(7, 3, 224, 224))                    # no model class needed
 ```
 
 Exit codes of `truestar export`: 0 written, 1 refused (nothing written), 2 usage error.
@@ -40,6 +70,23 @@ out = load("m.tsx")(batch, extras, scale=s)                             # the mo
 res = export(rnn, (xs, h0), "rnn.tsx", dynamic_batch=False,
              dynamic_dims={"xs": {0: "T", 1: "B"}, "h0": {0: "B"}})    # each symbol verified at a second size
 ```
+
+Dims inside a nested argument are addressed by a dotted path (a dict key, a list or tuple index, a
+dataclass or NamedTuple field), and a symbol may carry a range. A symbol used on several tensors is
+one symbol, so a mask and the sequence it masks keep one length `T`:
+
+```python
+res = export(model, (x, {"mask": mask}), "m.tsx",
+             dynamic_dims={"x": {1: ("T", 2, 512)}, "extras.mask": {1: "T"}})   # T in [2, 512]
+```
+
+```
+truestar export model.py -o m.tsx --dynamic x:1=T[2..512] --dynamic extras.mask:1=T
+```
+
+An example size outside the range, two different ranges for one symbol, a path that reaches no
+tensor (the error lists the tensors there are) and a size 1 example dim (torch.export specializes it)
+are refused with nothing written. The second size check picks a size inside the range.
 
 ## What export does
 
@@ -70,7 +117,7 @@ Evidence stored in the artifact under `metadata.truestar_export`: per check the 
 dtypes, sha256 of the inputs, max abs and max relative error; the tolerance; the batch symbol and
 range; the program hash it verified; torch, truestar and Python versions; UTC date.
 
-## File format (version 1)
+## File format (versions 1 and 2)
 
 One file, no new dependencies, all integers little endian:
 
@@ -85,7 +132,8 @@ One file, no new dependencies, all integers little endian:
 | | D | data section: raw little endian tensor bytes, each tensor 64 byte aligned |
 | end minus 32 | 32 | sha256 of every byte before it |
 
-Header: `format`, `format_version`, `program_hash`, `data_nbytes`, `program`, `metadata`. The program
+Header: `format`, `format_version`, `program_hash`, `data_nbytes`, `program`, `metadata` (version 2 adds
+`probes` and `program_nbytes`, below). The program
 holds the symbols with their ranges, inputs and params with dtype and shape (symbolic dims as an
 expression tree over `Add`, `Mul`, `Pow`, `Mod`, `floor`, `ceiling`, `Max`, `Min`, never through
 `eval`), every node as op name, input names, attributes, output and source line, and the outputs.
@@ -105,11 +153,56 @@ excludes the metadata, so the same model exported twice (on different days, from
 inputs) has the same program hash; the evidence differs. `dumps` of the same program gives the same
 bytes, and reading then writing an artifact gives the same bytes.
 
+**Versions.** Version 1 is the layout above. Version 2 adds device probes: `probes` lists
+`{name, inputs, outputs}`, each tensor a `{dtype, shape, offset, nbytes, sha256}` reference into the data
+section after the program's own data, and `program_nbytes` says where the program's data ends. The program
+hash covers the program's data only, so a model exported before and after probes existed has one
+hash. The writer uses the lowest version that holds the content: a file without probes is version 1,
+byte for byte what the version 1 writer wrote, so an older truestar still reads it. The reader reads
+every version from 1 to the newest it knows; a newer version says "upgrade truestar", version 0 or any
+other is refused, never guessed at. `tests/data/artifacts/mlp_v1.tsx` (written before version 2
+existed) and `mlp_v2.tsx` are committed, and `tests/test_export_device.py` loads both, rewrites both to the same
+bytes and checks their program hashes agree. A format change that cannot keep those tests green needs a new
+version, a new fixture and an old reader test.
+
 **Reading** checks, in order, and raises `ArtifactError` on the first failure: magic, format
 version (a newer version says "upgrade truestar", an unknown one is never guessed at), reserved
 field, file checksum (naming the damaged tensors when the header still parses), header format,
 data length, op names (an op this truestar does not define is named), the program hash, param dtypes,
 and finally `Program.verify()` (SSA order plus every shape rule).
+
+## Device verification
+
+An export proves the artifact against PyTorch once, on the exporting machine. Since version 2 the file
+also carries a probe: the example input (its first two rows when the example is above 256 KiB with its
+outputs and every input's dim 0 is the batch) and the float64 reference outputs. The loading machine can
+check itself with nothing but the file:
+
+```python
+r = load("model.tsx", executor="cpu", verify_device=True)      # raises DeviceVerificationError on a failure
+print(r.device_report.to_text())
+```
+
+```
+truestar run model.tsx --executor cuda --verify-device
+```
+
+Checks, each named in the report:
+
+1. the stored outputs against the float64 interpreter on this machine, at the export's own bar
+   (`evidence["tolerance"]`, 1e-9 relative to the largest magnitude, measured agreement about 1e-15). It
+   catches a damaged probe, another interpreter and a float64 library that disagrees;
+2. for a compiled executor ("cpu", "cuda", the float16 forms), a call on the probe through the
+   compiler's first call check against float64, which must have run and passed, plus the declared kinds
+   and shapes and the same NaN, inf and integer values as the stored outputs. The value error against the
+   stored outputs is reported. Its bar is the compiler's derived tolerance, not a constant of this module;
+3. any other registered executor against the stored outputs at `device_tolerance=` (required).
+
+Planted at 1e-8 (ten times the bar) in the stored outputs, check 1 fails on every executor; 1e-12 passes.
+An executor that is 1e-5 off fails check 3 at a bar of 1e-6. A file with no probe (version 1, a
+probe over the 256 KiB budget with no batch to slice, an export before 2026-11-29) says so and how to get
+one: export it again. The export lists "no device probe stored" in its warnings. `verify_device` is off
+by default because it compiles at load.
 
 ## Runner
 
@@ -124,7 +217,68 @@ model's source file is deleted, a fresh Python process blocks importing the mode
 torchvision, replaces `torch.export.export`, `torch.export.load` and `torch.jit.load` with functions
 that raise, loads the artifact, runs batch 5 (exported at batch 2) and matches eager PyTorch.
 
-## Native front end programs
+## Native models (2026-11-29)
+
+`export(fn, args, path, weights=[...])`, or `export_native` with the same arguments, takes a native
+function and its example call. Nothing goes through torch.export: the program is the IR the native
+front end already compiled for that call.
+
+**What goes in the file.** The parameters named in `weights` (a parameter tree such as `p`, batch
+norm state such as `s`, or separate tensors such as Llama's `embed`, `wq`, ...) become the
+artifact's params, with the values of the example call. They must have fixed shapes. Every other
+tensor parameter stays an input, in signature order, with its symbolic dims (`B`, `T`, a cache
+capacity `S`). Static parameters are fixed at their example values. The call structure is stored,
+so `load(path).call(...)` takes the same nested arguments (a KV cache dict, for example) and returns
+the function's own output structure (a tuple, a dict).
+
+**Checks**, all on the program parsed back from the artifact bytes. Any failure writes nothing.
+
+1. *Bitwise against the native program.* On the example call, the artifact and the native
+   function's program (weights as inputs) give identical outputs in the float64 reference.
+2. *Float64 against the source.* The artifact in float64 against the function's Python source run
+   eagerly in float64 through PyTorch. Layers run eagerly, and helper native functions called from
+   the model run their source too (`frontend.function.source_mode`). The bar is 1e-9 relative per
+   output; measured agreement is 1e-16 or better on every family below. It runs on the example and,
+   for every symbolic dim of the inputs, at a second size of that dim (`second_B` is 7 by default,
+   others the example size plus 3; `sizes={"T": 5}` picks one, `sizes={"T": None}` skips one, for
+   example when positions are data and a resized position list would repeat entries). A custom
+   float64 reference can be given as `reference_fn`.
+3. *Compiled executors, optional.* `executors=["cpu"]` (or "cuda") compiles the artifact and the
+   native program for that executor and requires identical bits on the example call; the compiled
+   program's own first call check against float64 must pass too (`first_call_verified` in the
+   evidence).
+
+Branches are counted: the evidence lists how often each side of each `if` on tensor data ran, and
+a side no check reached is a warning. Programs with random draws, or with state carried between
+calls (a training step), are refused; export the forward function.
+
+**Running.** `load(path)` uses the reference interpreter. With a compiled executor
+(`load(path, executor="cpu")`), a native artifact compiles in its native form, the stored weights
+fed back as inputs in the function's own input order (evidence `native_inputs`), so the outputs are
+bit identical to the native function compiled with `CompiledExecutor` for the same device and dtype.
+`fold_weights=True` compiles them as params instead; the compiler may then specialize on their
+values (measured 11-29: a conv plus batch norm model gives other float32 bits, still verified on
+its first call).
+
+**Families covered by tests** (`tests/test_export_native.py`), each reloaded and compared bit for bit
+with the native function at batch and length sizes other than the example:
+
+| family | source | stored weights | inputs |
+|---|---|---|---|
+| MLP | `examples/nn_mlp.py`, `examples/quickstart.py`, `examples/switching/infer_native.py` | `p` | `x [B, 8]` |
+| CNN with batch norm (inference) | `examples/nn_cnn.py` | `p`, `s` | `x [B, 1, 8, 8]` |
+| GPT forward | `examples/nn_gpt.py` | `p` | `ids [B, T]`, `pos [T]` |
+| GPT decode with KV cache | `examples/nn_gpt.py` | `p` | `ids`, `pos`, cache dict `[B, H, S, D]` |
+| RNN with a loop and a data branch | `examples/native_function.py` | `wx`, `wh` (or none) | `x [B, T, 16]` |
+| Llama decoder with a helper function | `examples/llama_kv_decode.py` | 12 keyword tensors | `ids`, `pos`, two caches |
+
+Also tested: the compiled CPU executor bitwise with its first call verified (MLP and CNN), a run in
+a fresh process with `truestar.nn`, the translator and `torch.export.export` blocked, a planted
+error of 1e-8 relative refused with nothing written, a reference wrong only off the example batch
+caught by `second_B`, and the refusals (unknown weight name, symbolic weight shape, random draws,
+torch.export options given to a native function).
+
+## Native front end programs: control flow in the file
 
 Programs written with `@truestar.function` (docs/FRONTEND.md) carry real control flow: `cond` with
 `then_branch` and `else_branch` regions, `loop` with a `body` region and a symbolic `trip_count`,
@@ -185,276 +339,276 @@ branch or use another batch size.
 
 ```python
 import torch
-from torch import nn
+from truestar.export import export, load
 
-class ValueBranch(nn.Module):          # a Python if on a tensor value
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 3)).eval()
+path = os.path.join(tempfile.mkdtemp(), "mlp.tsx")
+
+res = export(model, torch.randn(4, 8), path)          # raises if anything disagrees
+print(res.to_text())                                   # the checks, the batch symbol, the program hash
+assert [c["name"] for c in res.evidence["checks"]] == ["example", "second_batch"]
+
+run = load(path)                                       # no model class needed
+for batch in (1, 4, 9):                                # dim 0 stays symbolic
+    x = torch.randn(batch, 8)
+    out = run(x)[0]
+    assert out.shape == (batch, 3) and torch.allclose(out, model(x), atol=1e-5)
+print(run.signature())
+```
+
+`truestar export` exit codes: 0 written, 1 refused (nothing written), 2 usage error.
+
+| `export(...)` argument | CLI flag | default and meaning |
+|---|---|---|
+| `model`, `args` | `model.py` with `get_model()` and `get_inputs()` | the example call; a tensor or a tuple of arguments |
+| `output` | `-o` | path to write; `None` runs every check and writes nothing |
+| `kwargs` | `get_kwargs()` in the model file | keyword arguments of the example call |
+| `dynamic_batch` | `--static-batch` turns it off | `True`: dim 0 of every input tensor is the symbol `B` |
+| `max_batch` | `--max-batch` | `None`: no upper bound on `B` |
+| `dynamic_dims` | `--dynamic x:1=T` (repeatable) | more symbolic dims, by top level argument name |
+| `second_batch` | `--second-batch` | 7, or a nearby size inside the range |
+| `tolerance` | `--tolerance` | `1e-9`, relative to each output's largest magnitude |
+| `decompose` | `--decompose` | import the core ATen graph instead of the default one |
+| `name` | none | the program name stored in the artifact |
+
+## What export checks
+
+1. The model is imported through `torch.export` and the importer (see [IR.md](IR.md)). Every op
+   it cannot express is listed at once with your source line.
+2. The program is serialized, then parsed back from those bytes. Verification runs on the parsed
+   program, so a serializer bug cannot hide.
+3. Float64 comparison of the IR reference with your module, on the example inputs and on a second
+   batch: the example rows reversed and cycled, with noise of 5% of the input std on float inputs.
+   Each symbol of `dynamic_dims` gets its own second size (`second_T` and so on). The bar is
+   `tolerance`; NaN or inf mismatches, shape mismatches and integer differences fail.
+4. If every check passes, the same bytes are written atomically and read back byte for byte, with
+   the evidence in `metadata["truestar_export"]` (per check the shapes, input hashes and errors).
+
+A weak check is reported, not hidden: when every output is zero, or the outputs do not depend on
+the input row, `res.evidence["warnings"]` says so. A model that only works for some batch sizes
+or branches on a tensor value is refused with the line named:
+
+```python
+import os
+import tempfile
+
+import torch
+from truestar.export import ExportError, export
+
+
+class ValueBranch(torch.nn.Module):
     def forward(self, x):
-        if x.mean() > 0:
+        if x.mean() > 0:                  # a Python branch on a value: torch.export bakes in one side
             return torch.relu(x)
         return -x
 
-class BatchBranch(nn.Module):          # a Python if on the batch size
-    def forward(self, x):
-        if x.shape[0] > 4:
-            return x * 2
-        return x + 1
+
+path = os.path.join(tempfile.mkdtemp(), "v.tsx")
+try:
+    export(ValueBranch(), torch.full((2, 3), 3.0), path)
+except ExportError as e:
+    print(str(e).splitlines()[0])
+assert not os.path.exists(path)
 ```
 
-Real output (2026-11-24, CPU):
+`torch.onnx.export` writes a file for this model that is silently wrong on the other side (max
+abs error 3 on the 2026-11-24 run); the comparison is in the history page. Also refused: an
+example batch of 1 (torch.export specializes size 1 dims), a dim that torch.export specializes
+although you made it symbolic, and a model that hard codes the batch.
 
+## Control flow and structured inputs
+
+`torch.cond` is imported as an IR `cond` and checked on both sides: a side no check takes runs on
+the operands that reached the `cond` and is compared in float64 with torch's own captured branch
+(`evidence["branches"]`). `while_loop` and `scan` import as an IR `loop` with a symbolic trip count.
+Inputs and outputs may be tuples, lists, dicts, NamedTuples and dataclasses of tensors, plus
+keyword arguments; `load(path)(...)` takes and returns the same structure.
+
+```python
+import os
+import tempfile
+
+import torch
+from torch import nn
+from truestar.export import export, load
+
+
+class Gate(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+
+    def forward(self, batch, *, scale):
+        h = torch.cond(batch["x"].mean() > 0, lambda t: torch.relu(self.lin(t)), lambda t: -t * 0.5,
+                       (batch["x"],))
+        return {"y": h * scale, "none": None}
+
+
+torch.manual_seed(0)
+m = Gate().eval()
+path = os.path.join(tempfile.mkdtemp(), "gate.tsx")
+x = torch.rand(2, 3) + 0.5                              # every check takes the then side
+res = export(m, ({"x": x},), path, kwargs={"scale": torch.full((2, 1), 2.0)})
+(b,) = res.evidence["branches"]
+assert b["else_taken"] == 0 and b["other_side"]["passed"]  # the else side was checked against torch
+
+run = load(path)
+neg = -torch.rand(5, 3) - 0.5                           # the side the example never took
+got = run({"x": neg}, scale=torch.full((5, 1), 2.0))
+assert got["none"] is None
+assert torch.allclose(got["y"], m({"x": neg}, scale=torch.full((5, 1), 2.0))["y"], atol=1e-5)
 ```
-torch 2.11.0+cu128, onnx 1.17.0, onnxruntime 1.20.1
 
-[ValueBranch] torch.onnx.export(dynamo=False, dynamic batch=False) at x=3*ones(2, 3)
-  export: wrote a file
-  warning: Converting a tensor to a Python boolean might cause the trace to be incorrect. We can't record the data flow of Python values, so this value will be treated as 
-  onnxruntime x=-3*ones(2, 3), other side: WRONG, max abs error 3
-  onnxruntime x=3*ones(7, 3), batch 7: raised InvalidArgument: [ONNXRuntimeError] : 2 : INVALID_ARGUMENT : Got invalid dimensions for input: onnx::Relu_0 for the following indices
+More symbolic dims: `dynamic_dims={"xs": {0: "T", 1: "B"}, "h0": {0: "B"}}` with
+`dynamic_batch=False`, or `--dynamic xs:0=T --dynamic xs:1=B --dynamic h0:0=B`. A mismatch at run
+time names the leaf, for example `batch.x: is torch.float64 but the artifact declares f32[B, 4]`.
 
-[BatchBranch] torch.onnx.export(dynamo=False, dynamic batch=True) at x=3*ones(2, 3)
-  export: wrote a file
-  warning: Converting a tensor to a Python boolean might cause the trace to be incorrect. We can't record the data flow of Python values, so this value will be treated as 
-  onnxruntime x=3*ones(2, 3), same batch: matches eager
-  onnxruntime x=3*ones(7, 3), batch 7: WRONG, max abs error 2
+## The runner
 
-[ValueBranch] torch.onnx.export(dynamo=True, dynamic batch=False) at x=3*ones(2, 3)
-  export: raised TorchExportError: Failed to export the model with torch.export. This is step 1/3 of exporting the model to ONNX. Next steps: | - Modify the model code for `torch.export.export` to succeed. Refer to https://pytorch.org/docs/stable/generated/exportdb/index.html for more information. | - Debug `torch.export.export` and submit a PR to PyTorch.
+```python
+import os
+import tempfile
 
-[BatchBranch] torch.onnx.export(dynamo=True, dynamic batch=True) at x=3*ones(2, 3)
-  export: wrote a file
-  onnxruntime x=3*ones(2, 3), same batch: matches eager
-  onnxruntime x=3*ones(7, 3), batch 7: WRONG, max abs error 2
+import torch
+from truestar.export import export, load
 
-[ValueBranch] truestar export at x=3*ones(2, 3), dynamic batch
-  export refused: ValueBranch has a Python branch on a tensor's value, which torch.export cannot capture; exporting it would bake in whichever side the example inputs took.
-    branch: onnx_branch_compare.py:27 in forward: if x.mean() > 0:
-  No artifact was written. Fix: compute both sides and pick with torch.where, or use torch.cond (torch.export captures it; truestar imports it once IR control flow ops land).
+torch.manual_seed(0)
+m = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Tanh()).eval()
+path = os.path.join(tempfile.mkdtemp(), "m.tsx")
+export(m, torch.randn(3, 4), path, max_batch=16)
 
-[BatchBranch] truestar export at x=3*ones(2, 3), dynamic batch
-  export refused: BatchBranch has code that only works for some batch sizes, so torch.export cannot keep the batch dim symbolic; exporting it would freeze the batch or bake in a branch.
-    branch: onnx_branch_compare.py:36 in forward: if x.shape[0] > 4:  (guard: L['x'].size()[0] <= 4)
-    torch.export: Not all values of B = L['x'].size()[0] in the specified range B <= 1024 satisfy the generated guard 2 <= L['x'].size()[0] and L['x'].size()[0] <= 4
-  No artifact was written. Fix: make that code batch independent, export a fixed batch (--static-batch, dynamic_batch=False), or limit --max-batch to the range torch.export suggests above.
+run = load(path)                                       # executor="reference": float64 interpreter
+print(run.signature(), run.program.name, run.evidence["tolerance"])
+try:
+    run(torch.randn(17, 4))                            # outside the range the artifact declares
+except Exception as e:
+    print(type(e).__name__)
 ```
 
-What this shows:
+`load(path, executor=..., cast_outputs=True)`. Executors: `reference` (default, float64, outputs
+cast to the declared dtypes, CPU only and slow), `cpu`, `cuda`, `cpu:float16`, `cuda:float16` (the
+compiled executor, see [COMPILER.md](COMPILER.md); `cpu` needs numba, TS022 when it is missing).
+`truestar run model.tsx inputs.pt --executor cpu` does the same from the shell; a dict in
+`inputs.pt` is passed as keyword arguments. Before anything runs the file is parsed and checked
+(`ArtifactError` on a bad magic, an unknown version, a failed checksum or program hash), and the
+inputs are checked for count, dtype, shape and symbol range (`IRError`).
 
-* **TorchScript ONNX exporter (`dynamo=False`)** traces one side of each branch. For `ValueBranch`
-  it writes a file that is silently wrong on the other side (max abs error 3) and, with no
-  `dynamic_axes`, rejects batch 7 at run time. For `BatchBranch` it writes a file with a symbolic
-  batch that is wrong at batch 7 (max abs error 2). The only signal is a TracerWarning at export.
-* **torch.export based ONNX exporter (`dynamo=True`, the default in torch 2.11)** refuses
-  `ValueBranch` with torch.export's error. For `BatchBranch` it is worse than the tracer: it writes
-  a file whose input is declared with a symbolic `B`, whose graph is a single `Add` (the `x + 1` side
-  baked in), with no warning about the branch at all. torch.export alone refuses the same model with
-  the same dynamic shape (checked with both `strict=False` and `strict=True`). The ONNX capture
-  code (`torch/onnx/_internal/exporter/_capture_strategies.py`) catches that refusal, applies
-  torch.export's suggested fix (`B = Dim('B', max=4)`) and exports again; the ONNX file then
-  declares `x: [B, 3]` with no range, so the restriction to batch 2 to 4 is lost and batch 7 runs
-  the wrong side. Inspected with `onnx.load`: input `x: [B, 3]`, nodes `['Add']`.
-* **truestar export** refuses both, names the line of the branch, and writes nothing. A branch
-  captured with `torch.cond` exports since 2026-11-24 with both sides verified (section above);
-  `test_captured_branch_is_exported_correctly_or_refused` now requires the export and both sides
-  to run correctly.
+## File format
 
-## torchvision classifiers
+One file, little endian: magic `TRUESTAR`, a u32 format version (1), a reserved u32 (0), a u64
+header length, the JSON header (sorted keys), zero padding to 64 bytes, the data section with
+every tensor 64 byte aligned, and a sha256 of everything before it as the last 32 bytes. The header
+holds `program` (symbols with ranges, inputs, params, nodes, outputs), `program_hash` and
+`metadata`. `program_hash` covers the program and the data but not the metadata, so exporting the
+same model twice gives the same hash. Attributes use tagged JSON values (`int`, `float` as an exact
+hex string, `dim`, `program` for nested regions, `tensor`, and so on); anything else raises
+`SerializeError` naming the op and node. Symbolic expressions are stored as a tree, never as a
+string that is evaluated. Checkpoints use the same container ([DATA.md](DATA.md)). The full table
+is in [history/EXPORT_LOG.md](history/EXPORT_LOG.md#file-format-version-1).
 
-`scripts/export_zoo.py` exports every torchvision classifier up to 100M params with random weights
-(64x64 inputs, 224 for ViT, Swin and MaxViT, 299 for Inception), each through the full export path
-(float64 checks at batch 2 and 7), then loads the artifact and runs batch 3 through the runner
-against eager float32. Result on 2026-11-24 (torch 2.11, torchvision 0.26, CPU):
-
-**Rerun on 2026-11-24 after the op coverage work: 62 of 63 swept models export and round trip, 1
-passes with a weak check, none is refused; 17 above 100M params were not swept.** googlenet now
-passes too (2026-11-25, see below), so 63 of 63 export and round trip with an input dependent check. Worst float64
-relative error in any check: 6.0e-15. Runner float32 output against eager float32: at most 1.7e-6.
-
-| Status | Models |
-|---|---|
-| PASS (62) | the 46 below plus densenet 121, 161, 169, 201; inception_v3; shufflenet_v2 x0_5, x1_0, x1_5, x2_0; maxvit_t; swin t, s, b; swin_v2 t, s, b |
-| WEAK (1) | googlenet, unchanged (see below); PASS since 2026-11-25: float64 4.9e-14, runner float32 against eager 1.6e-5, with measured batch norm statistics |
-| REFUSED (0) | |
-
-The first sweep, on 2026-11-24 before that work:
-
-**46 of 63 swept models export and round trip, 1 passes with a weak check, 16 are refused with the
-missing ops named; 17 above 100M params were not swept.** Worst float64 relative error in any
-check: 6.4e-15. Runner float32 output against eager float32: at most 1.4e-6.
-
-| Result | Models |
-|---|---|
-| PASS (46) | alexnet; convnext tiny, small, base; efficientnet b0 to b7, v2_s, v2_m; mnasnet 0_5, 0_75, 1_0, 1_3; mobilenet_v2, v3_small, v3_large; regnet_x 400mf, 800mf, 1_6gf, 3_2gf, 8gf, 16gf; regnet_y 400mf, 800mf, 1_6gf, 3_2gf, 8gf, 16gf; resnet 18, 34, 50, 101, 152; resnext50_32x4d, resnext101_32x8d, resnext101_64x4d; squeezenet 1_0, 1_1; vit_b_16, vit_b_32; wide_resnet50_2 |
-| WEAK (1) | googlenet: with random weights at 64x64 its outputs are the same for every input row (to 1.5e-11 relative), so the check passes but proves little; the evidence says so |
-| REFUSED (16) | densenet 121, 161, 169, 201 and inception_v3: `aten.avg_pool2d`; shufflenet_v2 (4): `aten.chunk`; maxvit_t: `avg_pool2d`, `chunk`, `einsum`, `index.Tensor`, `swapaxes`; swin t, s, b: `fill_`, `index.Tensor`, `masked_fill`, `new_zeros`, `pad`, `roll`; swin_v2 t, s, b: the swin list plus `clamp_min`, `expand_as`, `linalg_vector_norm`, `zero_` |
-| not swept (17) | over 100M params: vgg (8), vit_l_16, vit_l_32, vit_h_14, convnext_large, efficientnet_v2_l, regnet_x_32gf, regnet_y_32gf, regnet_y_128gf, wide_resnet101_2 |
-
-Every refusal is the importer saying which op is missing, with its source line, and nothing is
-written. The op coverage work (docs/IR.md) added every op on that list; Swin's shifted window mask
-(`mask[a:b, c:d] = k` on a fresh tensor) and Swin V2's bias edit are imported by rewriting the in
-place change through slices as `slice_scatter`. The same 16 models also import and match PyTorch
-in float64 from the core ATen graph (worst 1.5e-15 for densenet121, inception_v3, shufflenet_v2_x1_0,
-maxvit_t, swin_t, swin_v2_t, checked once by hand).
-
-Two findings from the sweep changed the exporter:
-
-* torchvision zero initializes the ViT head, so with random weights every output is exactly 0 and
-  any comparison passes. The first sweep counted that as a pass. The exporter now records a
-  warning in the evidence (`warnings`, also printed) when every output is zero or when the outputs
-  do not depend on the input row within the tolerance. The sweep gives zero initialized weight
-  matrices random values before exporting.
-* googlenet with random weights is input independent at 64x64 and is now reported as WEAK rather
-  than PASS. The cause is its init, not the exporter: torchvision draws its convolutions with
-  std 0.01, and with the default batch norm statistics (mean 0, variance 1) the activations shrink to
-  zero through its 57 convolutions, so every row gives exactly the same output. The sweep now
-  measures batch norm statistics on random inputs (train mode, cumulative average, buffers only) for
-  a model whose outputs do not depend on the input row (googlenet was the only model with that warning in
-  the 2026-11-24 rerun; the other 62 were not rerun), and googlenet then passes (`tests/test_export.py::test_googlenet_exports_with_an_input_dependent_check`).
-
-The tests export and round trip resnet18, mobilenet_v3_small, mobilenet_v2, efficientnet_b0,
-squeezenet1_1 and mnasnet0_5 with randomized batch norm statistics.
-
-## Tests that prove the tests work
-
-Manual checks on 2026-11-24, each reverted after the run:
-
-* Skipping the file checksum check in `loads` failed 2 tests (the corrupted weight and corrupted
-  header cases).
-* Skipping the format version check failed `test_unknown_versions_are_loud`.
-* Removing the second batch check from the exporter failed 3 tests, including
-  `test_disagreement_only_at_another_batch_is_caught`, where the program is right at batch 2 and
-  wrong at every other batch.
-
-* Not storing `extra_outputs` failed `test_native_data_dependent_if_round_trips` (the second
-  result of the `cond` was then undefined).
-
-Permanent tests that break the system on purpose: a reference relu that is off by 0.1% makes
-export refuse and write nothing; a reference linear that is wrong only above batch 2 passes the
-example check and fails the second batch check; a header edit or a weight edit with a refreshed
-file checksum is still caught by the program hash.
-
-## Deploy targets: `--to onnx|litert|coreml|executorch` (2026-11-24)
-
-The checker becomes a deploy tool: the deployable file is written from the verified Truestar
-program, run in its own runtime, judged against Truestar's float64 reference, and refused when it
-fails. Code: `src/truestar/export/deploy/` (lower.py, onnx_writer.py, tflite_writer.py,
-coreml_writer.py, pte_writer.py, `__init__.py`). Tests: `tests/test_export_deploy.py`, models in
-`tests/deploy_models.py`. Codes TS1410 to TS1419.
+## Deploy targets
 
 ```
 truestar export model.py --to onnx -o model.onnx          # symbolic batch B, verified at batch 7 too
-truestar export model.py --to litert -o model.tflite      # static shapes, NHWC inside
-truestar export model.py --to coreml -o model.mlpackage   # runtime check pending (needs a Mac)
-truestar export model.py --to executorch -o model.pte     # portable kernels
+truestar export model.py --to litert -o model.tflite      # static shapes
+truestar export model.py --to coreml -o model.mlpackage   # runtime check pending off a Mac
+truestar export model.py --to executorch -o model.pte
 truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json report.json
 ```
 
+| target (`--to`) | extension | default runtime | other runtimes (`--runtime`) |
+|---|---|---|---|
+| `onnx` | `.onnx` | `ort:cpu` | `ort:cuda`, `ort:webgpu` |
+| `litert` (alias `tflite`) | `.tflite` | `tflite:interp` | `tflite:ref`, `tflite:cpu`, `tflite:gpu`, `tflite:gpu-f32` |
+| `coreml` (alias `mlpackage`) | `.mlpackage` | none off Apple devices | none |
+| `executorch` (alias `pte`) | `.pte` | `pte:cpu` | none |
+
+The other flags: `--samples` (inputs the file is checked on, default 4, the example first),
+`--force` (write a file whose runtime check failed, TS1415), `--json` (the report as JSON). The
+evidence is written next to the file as `<file>.truestar.json`. The optional packages must be
+installed (`onnx` and `onnxruntime`, `ai-edge-litert`, `executorch`; TS022 otherwise).
+
 ```python
-from truestar.export.deploy import export_to
-r = export_to(model, example, "model.onnx", to="onnx")   # DeployError (with .code) and nothing written on failure
-print(r.to_text()); r.used["kernels"]; r.used["residency"]
+import os
+import tempfile
+
+import torch
+from truestar.export.deploy import DeployError, export_to
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 4)).eval()
+path = os.path.join(tempfile.mkdtemp(), "mlp.onnx")
+try:
+    r = export_to(model, torch.randn(4, 8), path, to="onnx")   # DeployError (.code) and no file on failure
+except ImportError as e:                                       # onnx or onnxruntime not installed (TS022)
+    print("skipped:", e)
+except DeployError as e:
+    print(e.code)
+    raise
+else:
+    print(r.to_text())
+    assert r.written and r.status == "verified" and os.path.exists(path)
 ```
 
-Exit codes: 0 written (verified, or runtime check pending), 1 refused (nothing written) or written
-with `--force` after a failed check, 2 usage error or missing optional package (TS022).
+What happens: the model is verified as for `.tsx` (a failure is TS1411); constants that do not
+depend on the input are folded in float64; Truestar writes the format from its own IR (an op with
+no exact form is refused naming the node and line, TS1412, never approximated); the written bytes
+run in the runtime on the example, three more samples and, for ONNX with a symbolic batch, batch 7;
+each output is judged against the float64 reference with the float32 threshold of `truestar check`
+and the per element bound of [TOLERANCE.md](TOLERANCE.md). The file's own float64 math is checked
+too (ONNX reference evaluator, Truestar's TFLite rules, the decoded Core ML program); ExecuTorch
+has none, so only its runtime check judges. The report lists what the runtime actually ran.
 
-**What happens.**
+| code | severity | meaning |
+|---|---|---|
+| TS1410 | info | written, and its outputs in its own runtime agree within the derived tolerance |
+| TS1411 | error | the model could not be verified against PyTorch in float64; nothing written |
+| TS1412 | error | an op or attribute has no exact lowering for the target; nothing written |
+| TS1413 | warning | the runtime cannot run here (Core ML off macOS): written, runtime check pending |
+| TS1414 | error | the runtime outputs miss the tolerance; refused |
+| TS1415 | warning | written only because of `--force`; the evidence says `"verified": false` |
+| TS1416 | warning | nodes ran off the requested delegate or provider (named with their op) |
+| TS1417 | info | the runtime fused ops or ran lower precision; nothing to fix if the outputs pass |
+| TS1418 | error | the file's own float64 math differs from the verified program; refused |
+| TS1419 | error | usage: unknown target, wrong extension, a runtime of another format, nested or keyword inputs |
 
-1. The model is imported and verified against PyTorch in float64 exactly as for `.tsx` (example
-   and second batch). A failure is TS1411.
-2. Input independent nodes are folded once in float64 (a causal mask from `ones(t, t).tril()`,
-   positions from `arange`), then the target writer emits the file. Truestar writes every format
-   from its own IR: ONNX node by node (opset 17), LiteRT flatbuffers through the schema in the
-   LiteRT wheel, Core ML as a hand encoded protobuf (Model spec 6, an ML Program in opset CoreML5,
-   weights as immediate values, in the `.mlpackage` layout; no coremltools, which has no Windows
-   wheel). ExecuTorch programs can only be produced by ExecuTorch's own serializer, so the IR is
-   turned back into a module of plain torch ops (`IRModule`, one op per IR node) and exported
-   through `executorch.exir`. An op without an exact form in the target is refused with the node
-   and source line (TS1412); nothing is approximated.
-3. The written bytes run in the runtime (`ort:cpu`, `tflite:interp`, `pte:cpu` by default, any
-   runtime of that format from `truestar conform runtimes` with `--runtime`) on the example, three
-   more samples (floats drawn around the example, integer ids redrawn in the example's range) and,
-   for ONNX with a symbolic batch, batch 7. Each output is judged against Truestar's float64
-   reference (`ir.run` of the verified program) with the float32 threshold `truestar check` uses
-   (relative L2, at least 10x what a float32 PyTorch run of the model shows) and the per element
-   bound of docs/TOLERANCE.md. The bound is derived on `IRModule`, not on the user's module: on
-   `nn.TransformerEncoderLayer` the user's module calls the fused `aten._transformer_encoder_layer_fwd`,
-   which has no error rule, and the bound derived there was broken by PyTorch's own float32 run (8
-   elements, up to 17x). A bound that Truestar's own float32 run of the program breaks is dropped
-   for that output, with a note.
-4. The file's own math in float64: the ONNX reference evaluator on a float64 copy, Truestar's
-   TFLite float64 rules (extended with every op the writer emits), and for Core ML the file decoded
-   from its bytes and its MIL program evaluated in float64. A disagreement beyond the conversion bar
-   is TS1418 and refuses the file before any runtime result counts. ExecuTorch has no float64
-   evaluator; there only the runtime check judges.
-5. What the runtime actually ran: ONNX Runtime from one profiled session (kernels after its graph
-   fusions, their providers and element types, and whether profiling changed the outputs), LiteRT
-   from the execution plan (XNNPACK partitions and every node left on a builtin kernel), ExecuTorch
-   from the program's kernel and delegate calls. Nodes off the requested path are TS1416; fused or
-   reduced precision execution is TS1417.
-6. A failed runtime check (TS1414) or conversion check (TS1418) writes nothing unless `--force`
-   (TS1415, the evidence says `"verified": false`). Otherwise the file is written atomically and
-   read back byte for byte, with the evidence next to it in `<file>.truestar.json`. Core ML is
-   written with TS1413 (runtime verification pending).
+`truestar explain TS1414` prints the fix; the table of every code is [ERRORS.md](ERRORS.md).
+Deploy exit codes: 0 written (verified, or runtime check pending), 1 refused, or written with
+`--force` after a failed check, 2 usage error or a missing optional package.
 
-**Measured (2026-11-24, CPU, torch 2.11, onnx 1.17, onnxruntime 1.20.1, ai-edge-litert 2.4.0,
-executorch 1.2.0 in a scratch location).** Random weights, randomized norm statistics. Worst
-relative L2 error over the checks of the runtime output against Truestar float64 (bar 1e-4 in
-every case, 0 elements beyond the derived bound in every case); in brackets the file's own float64
-math against Truestar float64.
+## torchvision
 
-| model | onnx (ort:cpu) | litert (tflite:interp) | coreml | executorch (pte:cpu) |
-|---|---|---|---|---|
-| MLP 16-32-32-10, relu and gelu, batch 4 | 1.5e-7 [3.4e-9] | 1.8e-7 [2.7e-16] | pending [2.5e-16] | 1.9e-7 |
-| resnet18, 64x64, batch 2 | 4.0e-7 [1.3e-12] | 8.4e-7 [4.3e-8] | pending [1.3e-12] | 9.1e-7 |
-| TransformerEncoderLayer d32 h4, batch 2 x 8 | 1.1e-7 [1.2e-9] | 1.0e-7 [1.2e-9] | pending [1.2e-9] | 1.1e-7 |
-| decoder (embeddings, 2 causal blocks, head), ids 2 x 8 | 1.6e-7 [1.6e-9] | 1.5e-7 [9.9e-10] | pending [9.9e-10] | 1.5e-7 |
+Every torchvision classifier up to 100M parameters with random weights exports and round trips
+through the runner: 63 of 63 models swept on 2026-11-24 and 2026-11-25 (torch 2.11, torchvision
+0.26, CPU), worst float64 relative error 6.0e-15 (measured on those dates, not rerun for this page).
+The list per family, the 17 models above 100M parameters that were not swept, and the two findings
+that changed the exporter (zero initialized heads and input independent outputs now produce a
+warning in the evidence) are in [history/EXPORT_LOG.md](history/EXPORT_LOG.md#torchvision-classifiers).
+`scripts/export_zoo.py` reruns the sweep.
 
-Each export takes 0.2 to 4.2 s. The ONNX gelu is written as `0.5 x (1 + erf(x / sqrt 2))` with
-float32 constants, which is where its 3.4e-9 conversion error comes from; the 4.3e-8 of resnet18 in
-LiteRT is batch norm written as one multiply and add whose constants are rounded to float32 once.
+```python
+import os
+import tempfile
 
-What the runtimes did with the files, as reported:
+import torch
+from truestar.export import export, load
 
-* ONNX Runtime CPU rewrote the graphs: `FusedGemm` and its own `Gelu` kernel for the MLP (the erf
-  decomposition was recognized), `FusedMatMul` and `BiasGelu` for the decoder, `ReorderOutput`
-  (its NCHWc layout) for resnet18. Reported as TS1417; the outputs still pass.
-* LiteRT XNNPACK left `PADV2` (the -inf padding of resnet18's max pool), `STRIDED_SLICE` with a
-  shrink axis (the encoder's q, k, v selects), `GATHER` (the embedding) and `SELECT_V2` (the causal
-  mask) on builtin kernels: TS1416 names them. The first writer padded convolutions with `PADV2`
-  too, which XNNPACK also refused (5 nodes on builtin kernels, 6 partitions); the writer now uses
-  `PAD` for zero padding (1 node left, 2 partitions).
-* ExecuTorch ran every program on portable kernels (`aten::addmm.out`, `aten::convolution.out`,
-  `aten::native_layer_norm.out` ...), no delegate.
+try:
+    import torchvision
+except ImportError:
+    torchvision = None
 
-**Tests that prove the tests work** (manual, reverted): accepting every runtime output failed
-`test_runtime_mismatch_refused_unless_forced`; accepting every conversion error failed
-`test_wrong_lowering_is_refused_and_nothing_written`. Permanent fault tests: a writer that emits
-gelu as its tanh approximation is refused with TS1418 and writes nothing; a runtime whose outputs are
-1e-3 off is refused with TS1414, and with `force=True` the file is written with TS1415 and
-`"verified": false`.
-
-**Tried and not shipped.** ExecuTorch with the XNNPACK delegate: the partitioner imports torchao,
-and torchao 0.15 (the build next to executorch 1.2) refuses torch 2.11's C++ extensions and the
-import then fails inside executorch (IndexError); no delegated file could be verified, so the option
-is not offered. ExecuTorch 1.5.1 installs but its runtime fails on every input with torch 2.11
-("tensor does not have a device"): the ExecuTorch package must match the torch build.
-
-**Limits.** Core ML runtime verification needs macOS with coremltools; elsewhere it stays pending
-(TS1413). On a Mac the written .mlpackage is compiled and run by Core ML itself with CPU_ONLY (the
-verified, float32 run, judged against the float64 reference like every other runtime), and
-CPU_AND_GPU and ALL are run too, with each unit's planned devices from MLComputePlan and its
-difference from the CPU run in `used["coreml"]`. First run on a Mac mini M2 (macOS 26.6.2,
-2026-11-25): every file failed to load, because MIL value names must be identifiers and parameter
-names like `fc1.weight` were written as is; the writer now maps every name to an identifier. After
-that, all four models of tests/deploy_models.py load and verify on all three units (errors 1.0e-7
-to 7.4e-7 against a 1e-4 bar); resnet18 runs on the GPU with CPU_AND_GPU and ALL (4.1e-6 from the
-CPU run), the MLP, encoder layer and decoder stay on the CPU on every unit. Core ML inputs that are int64 in the model are int32 in the file (Core
-ML multiarrays have no int64). LiteRT, Core ML and ExecuTorch files have static shapes; ONNX keeps
-the batch symbolic when the model allows it (else the batch is frozen with a note). Deploy targets
-take positional tensor inputs; control flow (`cond`, `loop`) and training programs are refused.
-Depthwise and grouped convolutions are refused for LiteRT. Reading a `.pte` back needs ExecuTorch's
-`flatc` binary, which the Windows wheel does not ship, so the plan is read from the program object
-at write time.
+if torchvision is not None:
+    torch.manual_seed(0)
+    net = torchvision.models.resnet18(weights=None, num_classes=10).eval()
+    path = os.path.join(tempfile.mkdtemp(), "resnet18.tsx")
+    res = export(net, torch.randn(2, 3, 64, 64), path)
+    x = torch.randn(3, 3, 64, 64)
+    with torch.no_grad():
+        want = net(x)
+    assert torch.allclose(load(path)(x)[0], want, atol=1e-4)
+```
 
 ## Limits
 
@@ -465,14 +619,24 @@ at write time.
 * Structured outputs that are not tensors, `None`, tuples, lists, dicts, NamedTuples or dataclasses
   (a registered custom container other than a mapping with string keys) are refused. A Hugging
   Face style mapping output comes back as a dict.
-* Only dim 0 is symbolic automatically; other dims through `dynamic_dims` / `--dynamic`, by
-  top level argument name (a dim inside a nested argument is not addressable yet).
+* PyTorch modules: only dim 0 is symbolic automatically; other dims through `dynamic_dims` /
+  `--dynamic`, by argument path (nested arguments included) with an optional range. A dim is never
+  guessed: the caller names it. Native models keep every symbolic dim of their signature.
+* A device probe is one input. It shows the device computes that input right, not every shape; the
+  first call check of a compiled executor still runs at each new shape.
+* Native models: deploy targets (`--to onnx|litert|coreml|executorch`) still go through
+  torch.export, so they take PyTorch modules only. A symbol that appears only inside an expression
+  of an input dim (`T - 1`) gets no second size check. Random draws and training state are refused.
 * `torch.map` and `associative_scan` are refused. A loop's trip count is not forced the way a
-  branch side is: a body is checked at the lengths the checks reach.
-* The never taken side of a branch is compared with torch's captured subgraph, not with the eager
-  module, and only on the operands the other side saw first.
-* Verification covers the given example inputs and one generated batch. It proves the artifact
-  matches PyTorch on those inputs, not on every input.
-* The second batch is generated from the example rows; a model whose input domain is narrow (token
-  ids, masks) gets the rows unchanged, floats get small noise.
-* Artifacts are written and read on little endian hosts only (every current target).
+  branch side is, so a body is checked at the lengths the checks reach. The never taken side of a
+  branch is compared with torch's captured subgraph, not the eager module.
+* Outputs that are not tensors, `None` or a plain container (tuple, list, dict with string keys,
+  NamedTuple, dataclass) are refused.
+* Deploy targets take positional tensor inputs, refuse `cond`, `loop` and training programs, and
+  refuse grouped and depthwise convolutions for LiteRT. LiteRT, Core ML and ExecuTorch files have
+  static shapes; ONNX keeps the batch symbolic when the model allows it, else the batch is frozen
+  with a note. Core ML int64 inputs become int32 in the file.
+* Core ML runtime verification needs macOS with coremltools; elsewhere it stays pending (TS1413).
+  ExecuTorch with the XNNPACK delegate is not offered; the ExecuTorch package must match the torch
+  build. Details and the 2026-11-24 error table per model and target are in the history page.
+* Artifacts are written and read on little endian hosts only.

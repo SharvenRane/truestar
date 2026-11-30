@@ -18,7 +18,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from .codes import CODES, INFO, Issue, severity, slug
+from .codes import CODES, INFO, Issue, fix, severity, slug
 
 if TYPE_CHECKING:
     from torch import nn
@@ -432,5 +432,5 @@ def _code_number(code: str) -> int:
 
 
 def code_table() -> List[Dict[str, str]]:
-    return [{"code": c, "severity": severity(c), "slug": slug(c), "meaning": CODES[c][2]}
+    return [{"code": c, "severity": severity(c), "slug": slug(c), "meaning": CODES[c][2], "fix": fix(c)}
             for c in sorted(CODES, key=_code_number)]

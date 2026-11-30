@@ -187,3 +187,61 @@ def test_compile_refusals():
     assert e.value.code == "TS1330"
     from truestar.codes import CODES
     assert all(c in CODES for c in X.CODES)
+
+
+def _ieee(a, b):
+    """a @ b by float64 products summed in float64: exact classification of every non finite
+    output (finite products of float32 values cannot overflow float64)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        return (a.astype(np.float64)[:, :, None] * b.astype(np.float64)[None, :, :]).sum(axis=1)
+
+
+def _special_inputs(kb, seed):
+    rs = np.random.RandomState(seed)
+    a = rs.standard_normal((8, kb)).astype(np.float32)
+    b = rs.standard_normal((kb, 6)).astype(np.float32)
+    a[0, 3] = np.inf                     # row 0: inf times finite nonzero: +-inf per column sign
+    a[1, 2] = -np.inf                    # row 1: -inf, and a zero in b under it in column 4: NaN
+    b[2, 4] = 0.0
+    a[2, 5] = np.nan                     # row 2: NaN everywhere
+    a[3, 1], a[3, 7] = np.inf, np.inf    # row 3: two infs: NaN where b[1] and b[7] differ in sign
+    b[1, :] = np.abs(b[1, :])
+    b[7, :3] = np.abs(b[7, :3])
+    b[7, 3:] = -np.abs(b[7, 3:])
+    b[9, 5] = np.inf                     # column 5: inf in b
+    a[5, 9] = 0.0                        # row 5 col 5: 0 * inf: NaN
+    return a, b
+
+
+@pytest.mark.parametrize("kb", [16, 64])
+@pytest.mark.parametrize("tf32", [False, True])
+def test_non_finite_inputs_give_the_ieee_value(kb, tf32):
+    """K-02: an inf with finite partners is +-inf (3e6724a turned it into NaN), NaN only where
+    IEEE gives NaN; rows and columns without inf or NaN keep their exact finite value."""
+    a, b = _special_inputs(kb, kb)
+    got = X.emulate_block(a, b, tf32)
+    ar, br = (X.round_tf32(a), X.round_tf32(b)) if tf32 else (a, b)
+    want = _ieee(ar, br)
+    bad = ~np.isfinite(want)
+    assert bad[0].all() and bad[1].all() and bad[2].all() and bad[:, 5].all()
+    assert np.isposinf(want[0]).any() and np.isneginf(want[0]).any()   # the test hits both signs
+    assert np.isnan(want[1, 4]) and np.isnan(want[5, 5]) and np.isnan(want[3, 3:]).all()
+    assert np.array_equal(np.isnan(got[bad]), np.isnan(want[bad]))
+    fin = bad & ~np.isnan(want)
+    assert np.array_equal(got[fin], want[fin].astype(np.float32))
+    clean_rows = [4, 6, 7]
+    clean_cols = [c for c in range(6) if c != 5]
+    ref = X.emulate_block(np.delete(ar, [0, 1, 2, 3, 5], 0), np.delete(br, 5, 1), False)
+    assert np.array_equal(got[np.ix_(clean_rows, clean_cols)].view(np.int32), ref.view(np.int32))
+
+
+def test_non_finite_matmul_over_blocks_is_ieee():
+    a, b = _special_inputs(64, 3)
+    a = np.concatenate([a, a[:, ::-1]], 1)          # K = 128: two blocks of 64
+    b = np.concatenate([b, -b[::-1]], 0)            # the second block flips the infinite signs
+    got = X.emulate_matmul(a, b, 64)
+    want = _ieee(a, b)
+    bad = ~np.isfinite(want)
+    assert np.array_equal(np.isnan(got[bad]), np.isnan(want[bad]))
+    fin = bad & ~np.isnan(want)
+    assert np.array_equal(got[fin], want[fin].astype(np.float32))

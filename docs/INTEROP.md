@@ -2,7 +2,7 @@
 
 Author: Sharven Rane. First written 2026-11-24.
 
-The design asks for zero copy exchange through DLPack and for loading safetensors weights
+STRATEGY.md section 7 asks for zero copy exchange through DLPack and for loading safetensors weights
 directly. Both are here, and both check before they share or load anything. Code in
 `src/truestar/interop/`, tests in `tests/test_dlpack.py` (18) and `tests/test_safetensors.py` (15),
 measurements by `scripts/dlpack_bench.py` and `scripts/safetensors_bench.py`. No new dependency: the
@@ -69,6 +69,7 @@ from truestar.interop import load_file, save_file, load_weights, save_weights
 w = load_weights("mlp.safetensors", into=mlp)        # a native function: fn(x, **w)
 w = load_weights("model.safetensors", into=module)   # an nn.Module: checked, then loaded
 w = load_weights("model.safetensors", into=program)  # an IR program: w.program has the new params
+w = load_weights("llama_dir", into=module, rename={"model.": ""})   # a sharded HF folder, names mapped
 save_weights("mlp.safetensors", weights, check=mlp)  # also records reference outputs
 ```
 
@@ -89,6 +90,14 @@ when anything is wrong. For a native function, symbolic dims must bind to one va
 weights (`w2: dim 1 is H = 7, but b1 has H = 6`), and the parameters not in the file are reported
 as its data inputs. For a module there is no silent dtype cast (`cast=True` allows it), and a tied
 weight (an lm head sharing the embedding) is filled from the one name the file has.
+
+**Sharded checkpoints and other names.** `path` may be a Hugging Face sharded checkpoint: its
+folder or its `model.safetensors.index.json`. The index and the shards are checked against each
+other before any tensor is read (a missing shard, a name in the wrong shard or in two, a tensor the
+index does not list: TS1395), then every shard is memory mapped. `rename` maps the file's names to
+the target's before the check: a dict of prefixes (`{"model.": ""}`, the longest prefix wins) or a
+callable (name to new name, `None` leaves the tensor out). Two names renamed to one are refused.
+Tested in `tests/test_dataio_resume.py`.
 
 **Reference outputs.** Shape checks cannot see two tensors of one shape swapped or a square weight
 stored transposed, and `load_state_dict(strict=True)` accepts both. `save_weights(..., check=model)`

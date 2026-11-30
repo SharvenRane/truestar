@@ -336,11 +336,11 @@ def order_free_sum_cuda(x, block: int = 1024, programs: Optional[int] = None):
     k_anchor, k_sum = _cuda_kernels()
     pb = 1 << max(0, programs - 1).bit_length()
     a = torch.empty(programs, dtype=torch.int32, device=x.device)
-    k_anchor[(programs,)](x, a, n, BLOCK=block, ITERS=iters)
+    k_anchor[(programs,)](x, a, n, BLOCK=block, ITERS=iters, enable_fp_fusion=False)
     parts = torch.empty(programs * 4, dtype=torch.int64, device=x.device)
-    k_sum[(programs,)](x, a, parts, n, programs, BLOCK=block, ITERS=iters, PB=pb)
+    k_sum[(programs,)](x, a, parts, n, programs, BLOCK=block, ITERS=iters, PB=pb, enable_fp_fusion=False)
     out = torch.empty((), dtype=torch.float32, device=x.device)
-    _CUDA["finish"][(1,)](a, parts, out, programs, PB=pb)
+    _CUDA["finish"][(1,)](a, parts, out, programs, PB=pb, enable_fp_fusion=False)
     return out
 
 

@@ -1,4 +1,4 @@
-"""Real multi GPU runs for docs/PARALLEL.md and docs/TRAINING.md (Multi GPU): verification and speed.
+"""Real multi GPU runs for docs/history/PARALLEL_LOG.md and docs/TRAINING.md (Multi GPU): verification and speed.
 
     PYTHONPATH=src python scripts/multigpu_verify.py --out results.json            # every GPU of this machine
     PYTHONPATH=src python scripts/multigpu_verify.py --device cpu --size small     # 2 CPU gloo ranks (debug)

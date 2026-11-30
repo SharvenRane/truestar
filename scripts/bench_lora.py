@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import statistics
 import sys
@@ -50,15 +49,15 @@ class TorchLlama(torch.nn.Module):
         self.lora = torch.nn.ParameterDict()
         self.scale = {}
         for path, t in lora._leaves(p):
+            if path.startswith("rope."):
+                continue
             self.w[path.replace(".", "__")] = torch.nn.Parameter(t.clone())
         for path in lora_paths:
             node = lora._get(a, path)
             self.lora[path.replace(".", "__") + "__a"] = torch.nn.Parameter(node["lora_a"].clone())
             self.lora[path.replace(".", "__") + "__b"] = torch.nn.Parameter(node["lora_b"].clone())
             self.scale[path] = lm.adapted[path].scale
-        hd = net.dim // net.heads
-        k = torch.arange(0, hd, 2, dtype=torch.float64)
-        self.register_buffer("inv", torch.exp(k * (-math.log(net.base) / hd)), persistent=False)
+        self.register_buffer("inv", p["rope"]["inv"].to(torch.float64), persistent=False)   # the tree's table
 
     def W(self, path):
         return self.w[path.replace(".", "__")]
@@ -102,11 +101,11 @@ class TorchLlama(torch.nn.Module):
 
 
 def _executor(dev):
-    """The compiled executor. AdamW's first update is ill conditioned in float32 (m / (sqrt(v) + eps) on
-    gradients near eps): outputs within 4x of an independent float32 evaluation's distance from float64
-    are accepted and reported (TS782, docs/COMPILER.md), every other output keeps its float64 bar."""
+    """The compiled executor with default verification: a training step's first call is judged by the
+    noise verdict (docs/history/TRAINING_LOG.md, Verified by default), so AdamW's ill conditioned first update needs
+    no opt in (it needed accept_ill_conditioned=True before 2026-11-27)."""
     from truestar.compiler import CompiledExecutor
-    return CompiledExecutor(dev, accept_ill_conditioned=True)
+    return CompiledExecutor(dev)
 
 
 def _conditioning(step):

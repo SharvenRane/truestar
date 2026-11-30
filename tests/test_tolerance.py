@@ -296,3 +296,202 @@ def test_held_out_bound_misses_are_derived_now(name):
         bad = out * (1 + 2 ** -12)  # 2.4e-4: a stale scale, far below allclose 1e-2
     clear_cache()
     assert not close_report(ref, x, bad).ok
+
+
+def test_one_pass_norm_sums_at_zero_mean_pass_and_faults_still_fail():
+    """Held out third round: layer and group norms that sum x and x^2 one term after another in
+    float32 (one thread per group, or atomicAdd onto one address) over a million terms. The
+    sum of squares drops its squares below one ulp of the running sum, which the probabilistic
+    tier alone does not cover; the stagnation charge of _running_sigma does. The price is
+    resolution: the sound charge grows with K (bound / |y| about 1e-5 at K = 768, 9e-4 at 65536,
+    7e-2 at a million, docs/KERNEL_CHECK.md), so a channel off by 2^-10 still fails at K = 4096
+    and one off by 2^-3 at a million."""
+    rp = _repro()
+    g = torch.Generator().manual_seed(3)
+    ref = lambda x, w, b: torch.nn.functional.layer_norm(x, x.shape[1:], w, b)  # noqa: E731
+    for shape, scale in (((1, 16, 256, 256), 2 ** -3), ((1, 16, 16, 16), 2 ** -10)):
+        x = torch.randn(*shape, generator=g)
+        w, b = torch.ones(shape[1:]), torch.zeros(shape[1:])
+        clear_cache()
+        out = rp.ln_atomic(x, w, b)
+        rep = close_report(ref, (x, w, b), out)
+        assert rep.ok, rep.message()
+        bad = out.clone()
+        bad[:, -1] = bad[:, -1] * (1 + scale)
+        clear_cache()
+        assert not close_report(ref, (x, w, b), bad).ok, shape
+    xg = torch.randn(1, 64, 128, 128, generator=g)  # groups of 8 x 16384
+    wg, bg = torch.ones(64), torch.zeros(64)
+    refg = lambda x, w, b: torch.nn.functional.group_norm(x, 8, w, b)  # noqa: E731
+    clear_cache()
+    assert close_report(refg, (xg, wg, bg), rp.gn_one_pass(xg, wg, bg)).ok
+
+
+def test_repeated_terms_use_the_rigorous_tier_after_upstream_ops():
+    """A conv of a constant tensor gives each channel one value; summed after a sigmoid (held out
+    KB level 2 task 65) the repeated terms round alike. The tier test sees the exact terms (the
+    clean sigma pass), not terms the error model has already perturbed."""
+    rp = _repro()
+    ref, cand, x = rp.norm_cases(small=True)["sum after sigmoid, constant tensor"]
+    clear_cache()
+    out = cand(*x)
+    assert close_report(ref, x, out).ok
+    clear_cache()
+    assert not close_report(ref, x, out * (1 + 2 ** -10)).ok
+
+
+@pytest.mark.parametrize("mode", ["memo_off", "memo_budget_0"])
+def test_repeated_terms_keep_the_clean_tier_without_the_memo(mode, monkeypatch):
+    """The clean tier test of a sum must not depend on the memo: with derive(memo=False) or a
+    memo budget of 0 the task 65 stand in passes correct and refuses x (1 + 2^-10), as with it."""
+    rp = _repro()
+    ref, cand, x = rp.norm_cases(small=True)["sum after sigmoid, constant tensor"]
+    memo = mode != "memo_off"
+    if mode == "memo_budget_0":
+        monkeypatch.setenv("TRUESTAR_VERIFY_MEMO_MB", "0")
+    out = cand(*x)
+    clear_cache()
+    rep = close_report(ref, x, out, memo=memo)
+    assert rep.ok, rep.message()
+    clear_cache()
+    assert not close_report(ref, x, out * (1 + 2 ** -10), memo=memo).ok
+
+
+def test_one_pass_instance_norm_with_a_large_mean_is_refused():
+    """Held out KB level 2 task 17 at x / 128: the conv bias makes |mean| / std 25 to 50, and the
+    one pass variance cancels (the kernelbench.ln_one_pass fault). The same input through a
+    two pass kernel with the same sequential sums passes."""
+    rp = _repro()
+    ref, cand, x = rp.norm_cases(small=True)["instance norm, one pass, x / 128"]
+    clear_cache()
+    assert not close_report(ref, x, cand(*x)).ok
+    clear_cache()
+    assert close_report(ref, x, rp.inorm_div_two_pass(*x)).ok
+
+
+def test_half_softmax_and_layer_norm_charge_float32_and_one_rounding():
+    """Half types compute softmax and layer norm in float32 and round once: the bound is a few
+    output ulps, not TRANSCENDENTAL_ULPS of them per op (FPTaylor cross check: 113x to 243x
+    over its sound bound before, 29x to 63x now; tests/test_bound_crosscheck.py keeps it above)."""
+    g = torch.Generator().manual_seed(5)
+    x = (torch.randn(64, 1000, generator=g) * 3).half()
+    clear_cache()
+    tol = derive(lambda t: torch.softmax(t, -1), (x,))
+    ref = tol.reference[0]
+    ulp = torch.where(ref != 0, (ref.abs().half().double() * 2 ** -10), torch.zeros_like(ref))
+    assert float((tol.bound() / ulp.clamp_min(1e-300))[ref.abs() > 1e-3].median()) < 12
+
+
+# ----------------------------------------------------------------------------- audit H1, H2
+
+
+def test_cache_sees_module_weights_and_mode():
+    """H1: a module whose weights changed in place, or whose training flag flipped, is derived
+    again; the stale output of the old weights is refused."""
+    clear_cache()
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(8, 8)
+    x = torch.randn(4, 8)
+    stale = lin(x).detach()
+    assert close_report(lin, (x,), stale).ok
+    with torch.no_grad():
+        lin.weight.add_(1.0)
+    assert not close_report(lin, (x,), stale).ok
+    t1 = derive(lin, (x,))
+    lin.train(not lin.training)
+    assert derive(lin, (x,)) is not t1
+
+
+def test_cache_sees_state_a_closure_reads():
+    """H1: a function that reads a tensor from its closure, a default argument or a global is
+    derived again once that tensor changes, so a stale result is refused."""
+    clear_cache()
+    g = torch.Generator().manual_seed(1)
+    w = torch.randn(16, 16, generator=g, dtype=torch.float64).float()
+    x = torch.randn(8, 16, generator=g)
+
+    def ref(x):
+        return x @ w.to(x.dtype)
+    stale = ref(x)
+    assert close_report(ref, (x,), stale).ok
+    w.mul_(1.5)                          # in place
+    assert not close_report(ref, (x,), stale).ok
+    w = w * 2                            # the cell rebound to a new tensor
+    assert not close_report(ref, (x,), stale * 1.5).ok
+    scale = [2.0]
+
+    def ref2(x, s=scale):
+        return x * s[0]
+    out2 = ref2(x)
+    assert close_report(ref2, (x,), out2).ok
+    scale[0] = 3.0                       # a mutable default
+    assert not close_report(ref2, (x,), out2).ok
+    clear_cache()
+    t = derive(kernelbench.mm_ref, (x, w))   # a state free function is still cached
+    assert derive(kernelbench.mm_ref, (x, w)) is t
+
+
+def test_unknown_closure_state_turns_the_cache_off():
+    from truestar import tolerance as T
+
+    class Holder:
+        pass
+    h = Holder()
+    h.k = 2.0
+
+    def ref(x):
+        return x * h.k
+    assert T._fn_sig(ref) is T._UNCACHEABLE
+    x = torch.randn(8)
+    clear_cache()
+    out = ref(x)
+    assert close_report(ref, (x,), out).ok
+    h.k = 5.0
+    assert not close_report(ref, (x,), out).ok
+
+
+def test_input_mutating_reference_leaves_the_callers_inputs_alone():
+    """H2: every float64 run gets its own copy of the inputs, so an fn that writes into an input
+    neither corrupts later runs nor the caller's float64 tensors."""
+    clear_cache()
+    x = torch.randn(32, 32, dtype=torch.float64)
+    keep = x.clone()
+
+    def ref(x):
+        x.mul_(2.0)
+        return x.sum(-1)
+    out = keep.mul(2.0).sum(-1).float()
+    rep = close_report(ref, (x.float(),), out)
+    assert rep.ok, rep.message()
+    out64 = keep.mul(2.0).sum(-1)
+    tol = derive(ref, (x,), like=out64, cache=False)
+    assert torch.equal(x, keep) and tol.check(out64, explain=False).ok
+
+
+@pytest.mark.parametrize("kind", ["rng", "dropout", "state"])
+def test_nondeterministic_reference_is_refused(kind):
+    """H2: an fn whose two float64 runs differ (random numbers, dropout in training mode, a
+    counter it updates) would give a sigma that absorbs the difference: derive refuses it."""
+    from truestar.tolerance import NondeterministicReferenceError
+    clear_cache()
+    x = torch.randn(64, 64)
+    if kind == "rng":
+        def fn(x):
+            return x + torch.randn_like(x)
+    elif kind == "dropout":
+        fn = torch.nn.Dropout(0.5).train()
+    else:
+        calls = {"n": 0}
+
+        def fn(x):
+            calls["n"] += 1
+            return x * calls["n"]
+    with pytest.raises(NondeterministicReferenceError, match="not deterministic"):
+        derive(fn, (x,), cache=False)
+
+
+def test_deterministic_reference_with_nan_and_inf_is_accepted():
+    clear_cache()
+    x = torch.tensor([1.0, float("nan"), float("inf"), -float("inf"), 0.0, 1e-40])
+    f = lambda x: x * 2  # noqa: E731
+    assert close_report(f, (x,), f(x)).ok

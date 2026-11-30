@@ -1,0 +1,2166 @@
+{
+ "self": {
+  "summary": {
+   "kernels": 147,
+   "wrong": 78,
+   "caught": 48,
+   "correct": 69,
+   "false_alarms": 0,
+   "equivalent_on_correct": 69,
+   "unknown": 9,
+   "median_seconds": 0.0413,
+   "unknown_rate": 0.0612
+  },
+  "rows": [
+   {
+    "case": "mm_blocked_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 1.0909,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0389,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0413,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0593,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0658,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0642,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_bf16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0452,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_bf16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0394,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_blocked_bf16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0456,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0263,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0244,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0235,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0439,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0442,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_split_k_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0453,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_fp16_accumulation",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "float16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.2043,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_fp16_accumulation",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "float16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.1674,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_fp16_accumulation",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "float16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.1591,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_bf16_accumulation",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "bfloat16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.1653,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_bf16_accumulation",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "bfloat16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.1669,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_bf16_accumulation",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "bfloat16 accumulation",
+    "verdict": "equivalent",
+    "seconds": 0.1636,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_column_tail_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last column tile not written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0393,
+    "reason": "output 0 element (0, 192) differs in exact arithmetic (768 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      192
+     ],
+     "elements_differing": 768,
+     "elements": 19200,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 515401553,
+     "candidate_residue": 0,
+     "reference_value": 9.21875,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "mm_column_tail_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last column tile not written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0399,
+    "reason": "output 0 element (0, 192) differs in exact arithmetic (768 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      192
+     ],
+     "elements_differing": 768,
+     "elements": 19200,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 1939897296,
+     "candidate_residue": 0,
+     "reference_value": -22.5,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "mm_column_tail_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last column tile not written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0431,
+    "reason": "output 0 element (0, 192) differs in exact arithmetic (768 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      192
+     ],
+     "elements_differing": 768,
+     "elements": 19200,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 921109984,
+     "candidate_residue": 0,
+     "reference_value": 64.8125,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "mm_column_tail_even_shape",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last column tile not written (only at shapes that do not divide 64)",
+    "verdict": "equivalent",
+    "seconds": 0.0337,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_column_tail_even_shape",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last column tile not written (only at shapes that do not divide 64)",
+    "verdict": "equivalent",
+    "seconds": 0.0292,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_column_tail_even_shape",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last column tile not written (only at shapes that do not divide 64)",
+    "verdict": "equivalent",
+    "seconds": 0.0338,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_k_tail_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "ragged K tail dropped",
+    "verdict": "not_equivalent",
+    "seconds": 0.0187,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1784415219,
+     "candidate_residue": 992503853,
+     "reference_value": -4.078094482421875,
+     "candidate_value": 9.721028327941895
+    }
+   },
+   {
+    "case": "mm_k_tail_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "ragged K tail dropped",
+    "verdict": "not_equivalent",
+    "seconds": 0.0199,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 375804300,
+     "candidate_residue": 1081546040,
+     "reference_value": 13.193900108337402,
+     "candidate_value": 15.228249549865723
+    }
+   },
+   {
+    "case": "mm_k_tail_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "ragged K tail dropped",
+    "verdict": "not_equivalent",
+    "seconds": 0.0187,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 180730675,
+     "candidate_residue": 2059109203,
+     "reference_value": -27.78407859802246,
+     "candidate_value": -20.140596389770508
+    }
+   },
+   {
+    "case": "mm_scale_1e-5_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "constant off by 1e-5 relative",
+    "verdict": "not_equivalent",
+    "seconds": 0.0191,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1784415219,
+     "candidate_residue": 237276259,
+     "reference_value": -4.078094482421875,
+     "candidate_value": -4.0781354904174805
+    }
+   },
+   {
+    "case": "mm_scale_1e-5_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "constant off by 1e-5 relative",
+    "verdict": "not_equivalent",
+    "seconds": 0.0191,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 375804300,
+     "candidate_residue": 190288850,
+     "reference_value": 13.193900108337402,
+     "candidate_value": 13.194032669067383
+    }
+   },
+   {
+    "case": "mm_scale_1e-5_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "constant off by 1e-5 relative",
+    "verdict": "not_equivalent",
+    "seconds": 0.0189,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 180730675,
+     "candidate_residue": 149887398,
+     "reference_value": -27.78407859802246,
+     "candidate_value": -27.78435707092285
+    }
+   },
+   {
+    "case": "mm_scale_1e-3_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "constant off by 1e-3 relative (two float16 ulps)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0394,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1784415219,
+     "candidate_residue": 1440454778,
+     "reference_value": -4.08984375,
+     "candidate_value": -4.09375
+    }
+   },
+   {
+    "case": "mm_scale_1e-3_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "constant off by 1e-3 relative (two float16 ulps)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0393,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 375804300,
+     "candidate_residue": 1020425178,
+     "reference_value": 13.1953125,
+     "candidate_value": 13.203125
+    }
+   },
+   {
+    "case": "mm_scale_1e-3_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "constant off by 1e-3 relative (two float16 ulps)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0403,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (19200 of 19200 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 19200,
+     "elements": 19200,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 180730675,
+     "candidate_residue": 556721032,
+     "reference_value": -27.78125,
+     "candidate_value": -27.8125
+    }
+   },
+   {
+    "case": "mm_tf32_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "TF32 operands under an IEEE float32 policy",
+    "verdict": "unknown",
+    "seconds": 0.0538,
+    "reason": "unmodeled: integer values from floats, where with a condition computed from floats",
+    "witness": null
+   },
+   {
+    "case": "mm_tf32_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "TF32 operands under an IEEE float32 policy",
+    "verdict": "unknown",
+    "seconds": 0.0414,
+    "reason": "unmodeled: integer values from floats, where with a condition computed from floats",
+    "witness": null
+   },
+   {
+    "case": "mm_tf32_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "TF32 operands under an IEEE float32 policy",
+    "verdict": "unknown",
+    "seconds": 0.0407,
+    "reason": "unmodeled: integer values from floats, where with a condition computed from floats",
+    "witness": null
+   },
+   {
+    "case": "mm_contiguity_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "assumes contiguous operands (only wrong on strided inputs)",
+    "verdict": "equivalent",
+    "seconds": 0.0186,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_contiguity_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "assumes contiguous operands (only wrong on strided inputs)",
+    "verdict": "equivalent",
+    "seconds": 0.0195,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_contiguity_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "assumes contiguous operands (only wrong on strided inputs)",
+    "verdict": "equivalent",
+    "seconds": 0.0182,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0911,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0867,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0891,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0888,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0853,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_online_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.084,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_no_max_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "no max subtraction (overflows only on large logits)",
+    "verdict": "equivalent",
+    "seconds": 0.0205,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_no_max_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "no max subtraction (overflows only on large logits)",
+    "verdict": "equivalent",
+    "seconds": 0.0327,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_no_max_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "no max subtraction (overflows only on large logits)",
+    "verdict": "equivalent",
+    "seconds": 0.0262,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "softmax_tail_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last partial block left out of the sum",
+    "verdict": "not_equivalent",
+    "seconds": 0.0554,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (64000 of 64000 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 64000,
+     "elements": 64000,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 797502752,
+     "candidate_residue": 1283246446,
+     "reference_value": 0.0,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "softmax_tail_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last partial block left out of the sum",
+    "verdict": "not_equivalent",
+    "seconds": 0.0632,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (64000 of 64000 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 64000,
+     "elements": 64000,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 2084444507,
+     "candidate_residue": 645677556,
+     "reference_value": 8.940696716308594e-06,
+     "candidate_value": 9.000301361083984e-06
+    }
+   },
+   {
+    "case": "softmax_tail_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last partial block left out of the sum",
+    "verdict": "not_equivalent",
+    "seconds": 0.0612,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (64000 of 64000 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 64000,
+     "elements": 64000,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1221273487,
+     "candidate_residue": 1452187708,
+     "reference_value": 1.9073486328125e-06,
+     "candidate_value": 1.9669532775878906e-06
+    }
+   },
+   {
+    "case": "attn_causal_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0488,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_causal_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0491,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_causal_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0398,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_causal_bf16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.049,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_causal_bf16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0499,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_causal_bf16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0326,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "attn_mask_edge_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "causal mask edge off by one in the last query block",
+    "verdict": "not_equivalent",
+    "seconds": 0.0491,
+    "reason": "output 0 element (0, 0, 128, 0) differs in exact arithmetic (8064 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      128,
+      0
+     ],
+     "elements_differing": 8064,
+     "elements": 24576,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1982118345,
+     "candidate_residue": 924669237,
+     "reference_value": 0.0980224609375,
+     "candidate_value": 0.10107421875
+    }
+   },
+   {
+    "case": "attn_mask_edge_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "causal mask edge off by one in the last query block",
+    "verdict": "not_equivalent",
+    "seconds": 0.0703,
+    "reason": "output 0 element (0, 0, 128, 0) differs in exact arithmetic (8064 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      128,
+      0
+     ],
+     "elements_differing": 8064,
+     "elements": 24576,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 180455838,
+     "candidate_residue": 525909039,
+     "reference_value": -0.1051025390625,
+     "candidate_value": -0.1142578125
+    }
+   },
+   {
+    "case": "attn_mask_edge_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "causal mask edge off by one in the last query block",
+    "verdict": "not_equivalent",
+    "seconds": 0.0387,
+    "reason": "output 0 element (0, 0, 128, 0) differs in exact arithmetic (8064 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      128,
+      0
+     ],
+     "elements_differing": 8064,
+     "elements": 24576,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1047904044,
+     "candidate_residue": 1122850495,
+     "reference_value": 0.081787109375,
+     "candidate_value": 0.07916259765625
+    }
+   },
+   {
+    "case": "attn_scale_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "scale 1/sqrt(d+1)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0464,
+    "reason": "output 0 element (0, 0, 1, 0) differs in exact arithmetic (24448 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      1,
+      0
+     ],
+     "elements_differing": 24448,
+     "elements": 24576,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1156456596,
+     "candidate_residue": 1311083405,
+     "reference_value": 1.048828125,
+     "candidate_value": 1.046875
+    }
+   },
+   {
+    "case": "attn_scale_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "scale 1/sqrt(d+1)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0403,
+    "reason": "output 0 element (0, 0, 1, 0) differs in exact arithmetic (24448 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      1,
+      0
+     ],
+     "elements_differing": 24448,
+     "elements": 24576,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 91109270,
+     "candidate_residue": 211860368,
+     "reference_value": -0.64111328125,
+     "candidate_value": -0.64111328125
+    }
+   },
+   {
+    "case": "attn_scale_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "scale 1/sqrt(d+1)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0319,
+    "reason": "output 0 element (0, 0, 1, 0) differs in exact arithmetic (24448 of 24576 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0,
+      1,
+      0
+     ],
+     "elements_differing": 24448,
+     "elements": 24576,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 624662212,
+     "candidate_residue": 1154332243,
+     "reference_value": 0.00977325439453125,
+     "candidate_value": 0.00922393798828125
+    }
+   },
+   {
+    "case": "ln_two_pass_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0192,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0275,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0219,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0713,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0893,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.093,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_offset_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0674,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_offset_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0732,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_welford_offset_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0644,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_one_pass_offset_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "one pass variance (cancellation with a large mean)",
+    "verdict": "unknown",
+    "seconds": 0.0316,
+    "reason": "the outputs differ only where a max, min, clamp or other selection decides (selections are uninterpreted: not a proof)",
+    "witness": null
+   },
+   {
+    "case": "ln_one_pass_offset_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "one pass variance (cancellation with a large mean)",
+    "verdict": "unknown",
+    "seconds": 0.0567,
+    "reason": "the outputs differ only where a max, min, clamp or other selection decides (selections are uninterpreted: not a proof)",
+    "witness": null
+   },
+   {
+    "case": "ln_one_pass_offset_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "one pass variance (cancellation with a large mean)",
+    "verdict": "unknown",
+    "seconds": 0.0439,
+    "reason": "the outputs differ only where a max, min, clamp or other selection decides (selections are uninterpreted: not a proof)",
+    "witness": null
+   },
+   {
+    "case": "ln_eps_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5",
+    "verdict": "not_equivalent",
+    "seconds": 0.0153,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1906628017,
+     "candidate_residue": 902345453,
+     "reference_value": -2.55244517326355,
+     "candidate_value": -2.551196813583374
+    }
+   },
+   {
+    "case": "ln_eps_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5",
+    "verdict": "not_equivalent",
+    "seconds": 0.0282,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 335400091,
+     "candidate_residue": 2088137960,
+     "reference_value": -0.305088609457016,
+     "candidate_value": -0.3049445152282715
+    }
+   },
+   {
+    "case": "ln_eps_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5",
+    "verdict": "not_equivalent",
+    "seconds": 0.0185,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1457635029,
+     "candidate_residue": 872178904,
+     "reference_value": -0.900687575340271,
+     "candidate_value": -0.9003368020057678
+    }
+   },
+   {
+    "case": "ln_eps_small_var_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5 (rows with small variance)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0189,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1906628017,
+     "candidate_residue": 902345453,
+     "reference_value": -2.546875,
+     "candidate_value": -2.16015625
+    }
+   },
+   {
+    "case": "ln_eps_small_var_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5 (rows with small variance)",
+    "verdict": "not_equivalent",
+    "seconds": 0.0415,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 335400091,
+     "candidate_residue": 2088137960,
+     "reference_value": -0.304443359375,
+     "candidate_value": -0.259521484375
+    }
+   },
+   {
+    "case": "ln_eps_small_var_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "epsilon 1e-3 instead of 1e-5 (rows with small variance)",
+    "verdict": "not_equivalent",
+    "seconds": 0.027,
+    "reason": "output 0 element (0, 0) differs in exact arithmetic (49152 of 49152 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      0
+     ],
+     "elements_differing": 49152,
+     "elements": 49152,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1457635029,
+     "candidate_residue": 872178904,
+     "reference_value": -0.8994140625,
+     "candidate_value": -0.791015625
+    }
+   },
+   {
+    "case": "rowsum_sequential_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0246,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_sequential_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0218,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_sequential_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0168,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_blocks_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0182,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_blocks_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0178,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_blocks_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0208,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "rowsum_racy_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "racy reduction loses a block partial now and then",
+    "verdict": "not_equivalent",
+    "seconds": 0.0234,
+    "reason": "output 0 element (12,) differs in exact arithmetic (2 of 128 elements): the candidate computes another function, not a rounding of the same one (on this run: the kernel draws random numbers)",
+    "witness": {
+     "output": 0,
+     "element": [
+      12
+     ],
+     "elements_differing": 2,
+     "elements": 128,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1563766316,
+     "candidate_residue": 970927416,
+     "reference_value": 74.31450653076172,
+     "candidate_value": 65.63845825195312
+    }
+   },
+   {
+    "case": "rowsum_racy_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "racy reduction loses a block partial now and then",
+    "verdict": "not_equivalent",
+    "seconds": 0.0216,
+    "reason": "output 0 element (29,) differs in exact arithmetic (4 of 128 elements): the candidate computes another function, not a rounding of the same one (on this run: the kernel draws random numbers)",
+    "witness": {
+     "output": 0,
+     "element": [
+      29
+     ],
+     "elements_differing": 4,
+     "elements": 128,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 2113175241,
+     "candidate_residue": 2120624549,
+     "reference_value": -45.45494079589844,
+     "candidate_value": -43.800567626953125
+    }
+   },
+   {
+    "case": "rowsum_racy_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "racy reduction loses a block partial now and then",
+    "verdict": "not_equivalent",
+    "seconds": 0.0212,
+    "reason": "output 0 element (1,) differs in exact arithmetic (3 of 128 elements): the candidate computes another function, not a rounding of the same one (on this run: the kernel draws random numbers)",
+    "witness": {
+     "output": 0,
+     "element": [
+      1
+     ],
+     "elements_differing": 3,
+     "elements": 128,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 64063003,
+     "candidate_residue": 1807603013,
+     "reference_value": 79.57524108886719,
+     "candidate_value": 81.78287506103516
+    }
+   },
+   {
+    "case": "rowsum_tail_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last partial block not summed",
+    "verdict": "not_equivalent",
+    "seconds": 0.015,
+    "reason": "output 0 element (0,) differs in exact arithmetic (128 of 128 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0
+     ],
+     "elements_differing": 128,
+     "elements": 128,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1306463498,
+     "candidate_residue": 1073004334,
+     "reference_value": -60.00587463378906,
+     "candidate_value": -61.8155632019043
+    }
+   },
+   {
+    "case": "rowsum_tail_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last partial block not summed",
+    "verdict": "not_equivalent",
+    "seconds": 0.0176,
+    "reason": "output 0 element (0,) differs in exact arithmetic (128 of 128 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0
+     ],
+     "elements_differing": 128,
+     "elements": 128,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 793126933,
+     "candidate_residue": 1388468238,
+     "reference_value": -8.845848083496094,
+     "candidate_value": -6.451242446899414
+    }
+   },
+   {
+    "case": "rowsum_tail_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last partial block not summed",
+    "verdict": "not_equivalent",
+    "seconds": 0.0178,
+    "reason": "output 0 element (0,) differs in exact arithmetic (128 of 128 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0
+     ],
+     "elements_differing": 128,
+     "elements": 128,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1299784931,
+     "candidate_residue": 579751063,
+     "reference_value": 11.689901351928711,
+     "candidate_value": 8.38211441040039
+    }
+   },
+   {
+    "case": "gelu_fp32_internal_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0039,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_fp32_internal_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0032,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_fp32_internal_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0029,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_torch_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0028,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_torch_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0027,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_torch_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0024,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_torch_fp32",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0058,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_torch_fp32",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0058,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_torch_fp32",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0057,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "gelu_tanh_fp32",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "tanh approximation instead of erf",
+    "verdict": "unknown",
+    "seconds": 0.0054,
+    "reason": "outputs differ, but the two use different unmodeled functions (['erf'] against [])",
+    "witness": null
+   },
+   {
+    "case": "gelu_tanh_fp32",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "tanh approximation instead of erf",
+    "verdict": "unknown",
+    "seconds": 0.0055,
+    "reason": "outputs differ, but the two use different unmodeled functions (['erf'] against [])",
+    "witness": null
+   },
+   {
+    "case": "gelu_tanh_fp32",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "tanh approximation instead of erf",
+    "verdict": "unknown",
+    "seconds": 0.0056,
+    "reason": "outputs differ, but the two use different unmodeled functions (['erf'] against [])",
+    "witness": null
+   },
+   {
+    "case": "gelu_last_element_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last element of a ragged launch never written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0035,
+    "reason": "output 0 element (32, 126) differs in exact arithmetic (1 of 4191 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      32,
+      126
+     ],
+     "elements_differing": 1,
+     "elements": 4191,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1839277309,
+     "candidate_residue": 0,
+     "reference_value": 2.33984375,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "gelu_last_element_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last element of a ragged launch never written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0029,
+    "reason": "output 0 element (32, 126) differs in exact arithmetic (1 of 4191 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      32,
+      126
+     ],
+     "elements_differing": 1,
+     "elements": 4191,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 806014724,
+     "candidate_residue": 0,
+     "reference_value": 0.04156494140625,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "gelu_last_element_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last element of a ragged launch never written",
+    "verdict": "not_equivalent",
+    "seconds": 0.0028,
+    "reason": "output 0 element (32, 126) differs in exact arithmetic (1 of 4191 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      32,
+      126
+     ],
+     "elements_differing": 1,
+     "elements": 4191,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 528369827,
+     "candidate_residue": 0,
+     "reference_value": -0.051849365234375,
+     "candidate_value": 0.0
+    }
+   },
+   {
+    "case": "silu_unfused_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0052,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_unfused_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0053,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_unfused_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0052,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_unfused_bf16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0052,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_unfused_bf16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0059,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "silu_unfused_bf16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0056,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_row_tiles_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.9097,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_row_tiles_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 1.2993,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_row_tiles_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 1.4826,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in fp16",
+    "verdict": "equivalent",
+    "seconds": 2.412,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in fp16",
+    "verdict": "equivalent",
+    "seconds": 1.2589,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in fp16",
+    "verdict": "equivalent",
+    "seconds": 1.4706,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_scale_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.992,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 2033421779,
+     "candidate_residue": 824571158,
+     "reference_value": -17.03125,
+     "candidate_value": -17.15625
+    }
+   },
+   {
+    "case": "mm_last_row_tile_scale_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.6309,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 1673812731,
+     "candidate_residue": 596370388,
+     "reference_value": -22.25,
+     "candidate_value": -22.421875
+    }
+   },
+   {
+    "case": "mm_last_row_tile_scale_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.5929,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1239370831,
+     "candidate_residue": 1299385062,
+     "reference_value": 52.09375,
+     "candidate_value": 52.5
+    }
+   },
+   {
+    "case": "ln_two_pass_fp16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.1205,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_fp16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.1767,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_fp16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.1239,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_last_channel_no_bias_fp16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.0577,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1551024860,
+     "candidate_residue": 1407735636,
+     "reference_value": -0.68994140625,
+     "candidate_value": -0.6064453125
+    }
+   },
+   {
+    "case": "ln_last_channel_no_bias_fp16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.0584,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 1875817460,
+     "candidate_residue": 2131465057,
+     "reference_value": 0.9169921875,
+     "candidate_value": 0.869140625
+    }
+   },
+   {
+    "case": "ln_last_channel_no_bias_fp16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.0588,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1918919117,
+     "candidate_residue": 1405662721,
+     "reference_value": -1.0361328125,
+     "candidate_value": -1.1611328125
+    }
+   },
+   {
+    "case": "mm_row_tiles_bf16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.6584,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_row_tiles_bf16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.5871,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_row_tiles_bf16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.4799,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_bf16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in bf16",
+    "verdict": "equivalent",
+    "seconds": 0.496,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_bf16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in bf16",
+    "verdict": "equivalent",
+    "seconds": 0.5382,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_half_acc_bf16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows accumulates in bf16",
+    "verdict": "equivalent",
+    "seconds": 0.4669,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "mm_last_row_tile_scale_bf16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.3599,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 2033421779,
+     "candidate_residue": 824571158,
+     "reference_value": -17.0,
+     "candidate_value": -17.125
+    }
+   },
+   {
+    "case": "mm_last_row_tile_scale_bf16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.5883,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 1673812731,
+     "candidate_residue": 596370388,
+     "reference_value": -22.125,
+     "candidate_value": -22.375
+    }
+   },
+   {
+    "case": "mm_last_row_tile_scale_bf16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "last tile of 1024 rows scaled by 1 + 2^-7",
+    "verdict": "not_equivalent",
+    "seconds": 0.8977,
+    "reason": "output 0 element (3072, 0) differs in exact arithmetic (65536 of 262144 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      3072,
+      0
+     ],
+     "elements_differing": 65536,
+     "elements": 262144,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1239370831,
+     "candidate_residue": 1299385062,
+     "reference_value": 52.0,
+     "candidate_value": 52.5
+    }
+   },
+   {
+    "case": "ln_two_pass_bf16",
+    "draw": 0,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.0633,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_bf16",
+    "draw": 1,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.1023,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_two_pass_bf16",
+    "draw": 2,
+    "label": "correct",
+    "bug": "",
+    "verdict": "equivalent",
+    "seconds": 0.1042,
+    "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+    "witness": null
+   },
+   {
+    "case": "ln_last_channel_no_bias_bf16",
+    "draw": 0,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.0963,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 0,
+     "modulus": 2147483579,
+     "reference_residue": 1551024860,
+     "candidate_residue": 1407735636,
+     "reference_value": -0.69140625,
+     "candidate_value": -0.60546875
+    }
+   },
+   {
+    "case": "ln_last_channel_no_bias_bf16",
+    "draw": 1,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.1164,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 1,
+     "modulus": 2147483579,
+     "reference_residue": 1875817460,
+     "candidate_residue": 2131465057,
+     "reference_value": 0.9140625,
+     "candidate_value": 0.8671875
+    }
+   },
+   {
+    "case": "ln_last_channel_no_bias_bf16",
+    "draw": 2,
+    "label": "wrong",
+    "bug": "one channel (the last) stored without its bias",
+    "verdict": "not_equivalent",
+    "seconds": 0.0854,
+    "reason": "output 0 element (0, 767) differs in exact arithmetic (1024 of 786432 elements): the candidate computes another function, not a rounding of the same one",
+    "witness": {
+     "output": 0,
+     "element": [
+      0,
+      767
+     ],
+     "elements_differing": 1024,
+     "elements": 786432,
+     "seed": 2,
+     "modulus": 2147483579,
+     "reference_residue": 1918919117,
+     "candidate_residue": 1405662721,
+     "reference_value": -1.03125,
+     "candidate_value": -1.15625
+    }
+   }
+  ]
+ },
+ "seconds": 26.1
+}

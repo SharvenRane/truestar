@@ -235,7 +235,18 @@ IndexAtom = Union[Axis, int, Strided]
 # --------------------------------------------------------------------------- expressions
 
 
-UNARY_OPS = ("neg", "exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "abs", "not", "erf", "cos", "sin", "expm1")
+UNARY_OPS = ("neg", "exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "abs", "not", "erf", "cos", "sin", "expm1",
+             "round32", "rnd_bfloat16", "rnd_float16")
+# round32: x rounded to float32 (to nearest, ties to even), the rounding a float32 store does. It marks
+# where a fused value would have been stored, for a backend whose registers are wider than float32
+# (numba computes float32 loads against Python float literals in float64). The float64 reference takes
+# it as the identity, and so does a backend that computes every float32 value in float32.
+# rnd_<dtype>: the float32 value rounded to that 16 bit dtype and widened again, exactly what
+# storing it in a buffer of that dtype and loading it back gives (round to nearest even, overflow
+# to infinity). It lets a kernel hold a 16 bit intermediate value without a buffer for it
+# (compiler/lower.py, inline rounding). The float64 reference reads it as the identity: the
+# rounding is an error of the kernel there, covered by the 16 bit tolerance (verify.tolerance).
+ROUND_OPS = {"rnd_bfloat16": "bfloat16", "rnd_float16": "float16"}
 BINARY_OPS = ("add", "sub", "mul", "div", "maximum", "minimum",
               "lt", "le", "gt", "ge", "eq", "ne", "and", "or")
 COMPARE_OPS = ("lt", "le", "gt", "ge", "eq", "ne")
@@ -517,7 +528,15 @@ def rsqrt(x): return Unary("rsqrt", x)
 def sigmoid(x): return Unary("sigmoid", x)
 def tanh(x): return Unary("tanh", x)
 def abs_(x): return Unary("abs", x)
+
+
+def rnd(x, dtype: str):
+    """x rounded to the 16 bit ``dtype`` as a store and a load would (ROUND_OPS)."""
+    if dtype not in ("bfloat16", "float16"):
+        raise IRError(f"rnd rounds to bfloat16 or float16, not {dtype!r}")
+    return Unary("rnd_" + dtype, x)
 def erf(x): return Unary("erf", x)
+def round32(x): return Unary("round32", x)
 def maximum(a, b): return Binary("maximum", a, b)
 def minimum(a, b): return Binary("minimum", a, b)
 def relu(x): return Binary("maximum", x, Const(0.0))

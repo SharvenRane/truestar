@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from truestar import kernel as K  # noqa: E402
 from truestar.kernel import f64emu as F  # noqa: E402
+from truestar.kernel import ozaki2 as O  # noqa: E402
 from truestar.kernel import reference as R  # noqa: E402
 
 
@@ -64,6 +65,9 @@ def main():
             row = {"n": n, "kind": kind, "info": info.as_dict(),
                    "ms_sliced": round(timed(lambda: F.sliced_matmul(a, b, check_cpu=False)), 2),
                    "ms_native_gpu_float64": round(timed(lambda: a @ b), 2)}
+            Cc, cinfo = O.crt_matmul_f64(a, b, check_cpu=n <= args.cpu_max)
+            row["crt_info"] = cinfo.as_dict()
+            row["ms_crt"] = round(timed(lambda: O.crt_matmul_f64(a, b, check_cpu=False)), 2)
             if n <= args.cpu_max:
                 ac, bc = a.cpu(), b.cpu()
                 t = time.perf_counter()
@@ -71,6 +75,7 @@ def main():
                 row["ms_cpu_float64"] = round((time.perf_counter() - t) * 1e3, 2)
             if n <= 2048:
                 row["err_over_absprod_sliced"] = exact_err(a, b, C)
+                row["err_over_absprod_crt"] = exact_err(a, b, Cc)
                 row["err_over_absprod_native_gpu"] = exact_err(a, b, a @ b)
                 row["gamma_K"] = F.gamma(n)
             row["speedup_vs_native_gpu"] = round(row["ms_native_gpu_float64"] / row["ms_sliced"], 2)
@@ -86,7 +91,7 @@ def main():
     k = K.kernel("mm", [K.output("y", (i, j), K.reduce_sum(r, A[i, r] * B[r, j]))])
     x, y = torch.randn(n, n, device="cuda"), torch.randn(n, n, device="cuda")
     ver = {}
-    for mode in ("native", "sliced"):
+    for mode in ("native", "sliced", "crt"):
         os.environ["TRUESTAR_VERIFY_F64"] = mode
         os.environ["TRUESTAR_VERIFY"] = "all"
         fn = K.compile(k, "cuda", tune=False)

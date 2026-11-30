@@ -1,8 +1,10 @@
 # Sliced float64 matmul for verification
 
+> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+
 Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/f64emu.py`, hooked into
 the device reference by `reference.einsum64`. Research item 1.8 of
-<research>/LIVE_RESEARCH_2026_11.md (FP64 emulation on low precision tensor cores,
+`<research>/LIVE_RESEARCH_2026_11.md` (FP64 emulation on low precision tensor cores,
 Ozaki schemes).
 
 ## Why
@@ -46,6 +48,8 @@ float64 matmul on 64 sampled rows; a difference beyond the sum of both proven bo
 `SlicedF64Mismatch` (TS1085). The CUDA 13.5 release notes fixed a silent wrong result in the vendor's
 own float64 emulation path, which is why the check exists. Non finite operands, CPU tensors or
 shapes it cannot take raise `SlicedF64Error` (TS1086) and verification keeps the native einsum.
+
+Ozaki scheme II does the same job with one int8 GEMM per modulus (16 instead of 36 at 8 digits) and is 1.5x to 4.5x faster than this path on L4, A10G and H100: `TRUESTAR_VERIFY_F64=crt`, docs/OZAKI2.md.
 
 ## Using it
 

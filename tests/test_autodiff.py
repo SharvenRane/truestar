@@ -164,6 +164,8 @@ case("mul_broadcast", [(3, 1, 4), (2, 4)], lambda b, x, y: b.op("mul", x, y))
 case("mul_scalar", [(3, 4), ()], lambda b, x, y: b.op("mul", x, y))
 case("div_broadcast", [(3, 1, 4), (2, 1)], lambda b, x, y: b.op("div", x, y), positive(1))
 case("neg", [(3, 4)], lambda b, x: b.op("neg", x))
+# the identity with a print: its gradient, tangent and batched form pass straight through
+case("debug_print", [(3, 4)], lambda b, x: b.op("mul", b.op("debug_print", x, label="case", summary=True), x))
 case("exp", [(3, 4)], lambda b, x: b.op("exp", x))
 case("sqrt", [(3, 4)], lambda b, x: b.op("sqrt", x), positive())
 case("rsqrt", [(3, 4)], lambda b, x: b.op("rsqrt", x), positive())
@@ -271,6 +273,49 @@ case("linear_attention_delta", [(2, 5, 2, 3), (2, 5, 2, 3), (2, 5, 2, 4), (2, 5,
      lambda b, q, k, v, g, beta: b.op("linear_attention", q, k, v, g, beta, rule="delta", scale=0.5), _linattn_prep)
 case("linear_attention_channel", [(1, 4, 2, 3), (1, 4, 2, 3), (1, 4, 2, 2), (1, 4, 2, 3)],
      lambda b, q, k, v, g: b.op("linear_attention", q, k, v, g, None, rule="add", scale=1.0), _linattn_prep)
+
+
+# the same with a recurrent state in and out (linear_attention_state, generation with a cache): two
+# differentiable results, so the reverse rule gets a cotangent for each; the state is operand 5
+
+
+def _linattn_state_prep(beta_at=None):
+    def prep(inputs, gen):
+        inputs[3] = -inputs[3].abs() * 0.3 - 0.05
+        if beta_at is not None:
+            inputs[beta_at] = torch.sigmoid(inputs[beta_at])
+        return inputs
+    return prep
+
+
+case("linear_attention_state_ssd", [(2, 5, 2, 3), (2, 5, 2, 3), (2, 5, 2, 4), (2, 5, 2), (2, 2, 3, 4)],
+     lambda b, q, k, v, g, s0: list(b.op_multi("linear_attention_state", q, k, v, g, None, s0, rule="add", scale=1.0)),
+     _linattn_state_prep())
+case("linear_attention_state_delta",
+     [(2, 5, 2, 3), (2, 5, 2, 3), (2, 5, 2, 4), (2, 5, 2), (2, 5, 2), (2, 2, 3, 4)],
+     lambda b, q, k, v, g, beta, s0: list(b.op_multi("linear_attention_state", q, k, v, g, beta, s0, rule="delta",
+                                                     scale=0.5)), _linattn_state_prep(4))
+# one decode step from a state, and only the final state read (no cotangent of o at all). The
+# final state does not depend on q (its exact gradient is zero, which the relative error against
+# finite difference noise cannot grade), so q is k here and every input has a real gradient.
+
+
+def _linattn_state_only_prep(inputs, gen):
+    inputs[2] = -inputs[2].abs() * 0.3 - 0.05
+    inputs[3] = torch.sigmoid(inputs[3])
+    return inputs
+
+
+case("linear_attention_state_one_step_state_only",
+     [(2, 1, 2, 3), (2, 1, 2, 4), (2, 1, 2), (2, 1, 2), (2, 2, 3, 4)],
+     lambda b, k, v, g, beta, s0: b.op_multi("linear_attention_state", k, k, v, g, beta, s0, rule="delta",
+                                             scale=1.0)[1], _linattn_state_only_prep)
+# no initial state (prefill): the state result alone feeds a second call, as two calls of a decoder do
+case("linear_attention_state_chained", [(1, 3, 2, 3), (1, 3, 2, 3), (1, 3, 2, 2), (1, 3, 2)],
+     lambda b, q, k, v, g: b.op_multi(
+         "linear_attention_state", q, k, v, g, None,
+         b.op_multi("linear_attention_state", q, k, v, g, None, None, rule="add", scale=1.0)[1],
+         rule="add", scale=1.0)[0], _linattn_state_prep())
 case("attention", [(2, 3, 4, 6), (2, 3, 5, 6), (2, 3, 5, 4)],
      lambda b, q, k, v: b.op("attention", q, k, v, None, scale=None, is_causal=False))
 case("attention_bool_mask", [(2, 4, 6), (2, 5, 6), (2, 5, 3), (4, 5)],
@@ -286,6 +331,24 @@ case("attention_grad_causal", [(2, 4, 6)] * 4,
      lambda b, q, k, v, do: b.op("attention_grad", q, k, v,
                                  b.op("attention", q, k, v, None, scale=0.41, is_causal=True), do,
                                  scale=0.41, is_causal=True))
+
+
+# routed mixture of experts (ir/moe_ops.py): the router's softmax and topk feeding moe_experts, so the
+# routing weights' cotangent reaches the logits; and fixed routes with an expert no token uses
+
+
+def _moe_routed(b, x, logits, gu, dn):
+    w, i = b.op_multi("topk", b.op("softmax", logits, dim=-1), k=2, dim=1, largest=True, sorted=True)
+    return b.op("moe_experts", x, i, w, gu, dn, act="silu")
+
+
+def _moe_fixed(b, x, w, gu, dn):
+    idx = b.param("idx", torch.tensor([[0, 1], [2, 0], [1, 2], [0, 2], [2, 1], [1, 0], [0, 1]]))  # expert 3: none
+    return b.op("moe_experts", x, idx, w, gu, dn, act="gelu_tanh")
+
+
+case("moe_experts_routed", [(7, 5), (7, 4), (4, 6, 5), (4, 5, 3)], _moe_routed)
+case("moe_experts_fixed_unused_expert", [(7, 5), (7, 2), (4, 6, 5), (4, 5, 3)], _moe_fixed)
 
 
 # pooling
@@ -457,6 +520,15 @@ case("reciprocal", [(3, 4)], lambda b, x: b.op("reciprocal", x), positive())
 case("abs", [(4, 5)], lambda b, x: b.op("abs", x), kinks([0.0]))
 case("cast_f32_roundtrip", [(3, 4)], lambda b, x: b.op("cast", b.op("cast", x, dtype=torch.float32), dtype=F64))
 case("log_softmax", [(3, 5)], lambda b, x: b.op("log_softmax", x, dim=-1))
+# EW-12: ignored row 1, an out of range target (row 3) and an ignore_index that is not a class
+for _red in ("mean", "sum"):
+    case(f"fused_cross_entropy_{_red}", [(4, 5)],
+         lambda b, x, _red=_red: b.op("fused_cross_entropy", x, b.param("ce_t", torch.tensor([1, -100, 4, 7])),
+                                      reduction=_red, label_smoothing=0.0, ignore_index=-100))
+    case(f"linear_cross_entropy_{_red}", [(4, 3), (5, 3), (5,)],
+         lambda b, x, w, bias, _red=_red: b.op("linear_cross_entropy", x, w, bias,
+                                               b.param("lce_t", torch.tensor([1, -100, 4, 2])),
+                                               reduction=_red, ignore_index=-100))
 case("pow_both", [(3, 4), (4,)], lambda b, x, y: b.op("pow", x, y), positive(0))
 case("pow_scalar_exponent", [(3, 4), ()], lambda b, x, y: b.op("pow", x, y), positive(0))
 
@@ -585,6 +657,16 @@ def custom_vjp_case(b, x, w):
 
 case("custom_vjp", [(3, 4), (4,)], custom_vjp_case)
 
+# the DFT (ir/fft.py): a mixed radix length (6 = 2 * 3) and a prime length (7), both directions;
+# atan2 with x > 0, away from the branch cut, broadcasting y against x
+case("fft_mixed_radix", [(2, 6, 2)], lambda b, x: b.op("fft", x, inverse=False))
+case("fft_prime_inverse", [(3, 7, 2)], lambda b, x: b.op("fft", b.op("fft", x, inverse=True), inverse=False))
+case("rfft_even", [(2, 6)], lambda b, x: b.op("rfft", x))
+case("rfft_odd", [(3, 7)], lambda b, x: b.op("rfft", x))
+case("irfft_even", [(2, 4, 2)], lambda b, z: b.op("irfft", z, n=6))
+case("irfft_odd", [(3, 4, 2)], lambda b, z: b.op("irfft", z, n=7))
+case("atan2", [(3, 4), (4,)], lambda b, y, x: b.op("atan2", y, x), prep=positive(1))
+
 FD_RESULTS = {}
 
 
@@ -616,7 +698,7 @@ def test_every_ir_op_is_classified():
     assert len(IR_OPS) == 48
     assert [op for op in IR_OPS if op not in table] == []
     assert {op for op, kind in table.items() if kind == "lowered"} == {
-        "batch_norm", "layer_norm", "attention", "group_norm", "rms_norm", "vector_norm", "adaptive_max_pool2d",
+        "batch_norm", "layer_norm", "attention", "group_norm", "rms_norm", "adaptive_max_pool2d",
         "attention_grad"}
     assert {op for op, kind in table.items() if kind == "no gradient"} == set(grad_rules.NONDIFF)
     # the added op is a real IR op: shape rule and reference kernel
@@ -1177,3 +1259,20 @@ def test_zz_report_measured_errors(capsys):
             print(f"\nfinite differences: {len(FD_RESULTS)} cases, worst {FD_RESULTS[worst]:.2e} ({worst})")
         for (name, decompose), err in sorted(MODEL_RESULTS.items()):
             print(f"autograd: {name} {'core_aten' if decompose else 'export_graph'} {err:.2e}")
+
+
+def test_mean_grad_counts_only_the_symbolic_dims():
+    """r2 follow up of c4efbf8: the gradient of a mean over [B, 256, 8] computes its count as the
+    sum of B ones times the fixed 2048, not a sum of B x 2048 ones (a full reduction of the
+    activation's size on every step), and the gradient is g / (2048 B) exactly."""
+    b = ir.Builder("mean_sym")
+    x = b.input("x", F64, ("B", 256, 8))
+    prog = b.build([b.op("mean", x, dims=None, keepdim=False)])
+    gp = grad(prog, ["x"], seed="ones")
+    fulls = [n for n in gp.nodes if n.op == "full"]
+    assert fulls and all([str(d) for d in n.attrs["shape"]] == ["B"] for n in fulls), \
+        [n.attrs["shape"] for n in fulls]
+    for batch in (1, 3):
+        xv = torch.randn(batch, 256, 8, dtype=F64)
+        _, gx = ir.run(gp, xv)
+        assert torch.equal(gx, torch.full_like(xv, 1.0 / (2048 * batch)))

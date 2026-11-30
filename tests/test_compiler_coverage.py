@@ -175,3 +175,86 @@ def test_float_maximum_and_minimum_are_kernels_and_propagate_nan(device):
         assert torch.equal(torch.isnan(g), torch.isnan(w))
         assert torch.equal(g[~torch.isnan(g)].double(), w[~torch.isnan(w)])
     assert not cp.report.fallbacks and not cp.report.library
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_float64_mask_constant_is_saturated_in_the_kernel_and_in_its_check(device):
+    """A Hugging Face causal mask in a float64 import, full(torch.finfo(float64).min) behind a where
+    and a cast, read by a softmax. The full kernel rule saturates the value to float32's largest
+    finite number; the group check's float64 reference reads the same number (it read 1.8e308 and
+    every model failed its first call on CUDA with relative error 1)."""
+    b = ir.Builder("mask64")
+    x = b.input("x", F64, ("B", 8))
+    i = b.op("arange", start=0, end=8, step=1, dtype=torch.int64)
+    j = b.op("reshape", b.op("add", i, b.param("one", torch.tensor(1, dtype=torch.int64))), shape=[8, 1])
+    full = b.op("full", shape=[8, 8], value=torch.finfo(F64).min, dtype=F64)
+    mask = b.op("cast", b.op("where", b.op("lt", i, j), b.param("zero", torch.tensor(0.0, dtype=F64)), full),
+                dtype=F64)
+    # broadcast against a batched input, so the mask is a kernel of its own whose stored value is checked
+    s = b.op("add", b.op("reshape", x, shape=[x.type.shape[0], 8, 1]), b.op("reshape", mask, shape=[1, 8, 8]))
+    prog = b.build([b.op("softmax", s, dim=-1)])
+    _check(prog, lambda n: [_r(n, 8, seed=n).double()], device, tol=2e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_constants_outside_the_float32_normal_range_stay_float32(device):
+    """Constants a float32 kernel reads that float32 cannot hold as normal numbers: a subnormal, one
+    that underflows to zero and one beyond the largest finite. Each rounds to float32 as an operand of
+    the float32 program does; Triton typed them float64 and the op ran in float64 (sqrt_rn refused
+    it: every vector norm failed to compile on CUDA)."""
+    b = ir.Builder("f32consts")
+    x = b.input("x", F32, ("B", 8))
+    a = b.op("abs", x)
+    outs = [b.op("sqrt", b.op("clamp", b.op("mul", a, a), min=1.4e-76)),
+            b.op("clamp", b.op("mul", a, b.param("z", torch.tensor(0.0, dtype=F64))), min=3e-41),
+            b.op("sqrt", b.op("clamp", a, min=3e-41))]
+    prog = b.build(outs)
+    cp = compile_program(prog, device, "float32")
+    xv = _r(3, 8, seed=4)
+    xv[0] = 0.0
+    got = [o.cpu() for o in cp([xv.to(device)])]      # verified against the reference on this call
+    if device == "cuda":     # the CPU backend evaluates these constants in float64 (within tolerance)
+        assert torch.equal(got[0][0], torch.zeros(8))                    # 1.4e-76 is 0 in float32
+        assert torch.equal(got[1], torch.full((3, 8), 3e-41, dtype=F32))  # the float32 subnormal, kept
+        assert torch.equal(got[0][1:], xv[1:].abs())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_gradient_of_a_norm_at_an_all_zero_vector_is_zero(device):
+    """The vector norm lowering clamps the sum of squares away from 0 so its backward never divides
+    by zero. The clamp must be a float32 number: tiny * tiny (1.4e-76) is 0 in a float32 kernel and
+    the gradient of an all zero row became inf * 0 (refused by the kernel check)."""
+    from truestar.ir import autodiff
+    b = ir.Builder("norm0")
+    x = b.input("x", F32, (4, 6))
+    prog = b.build([b.op("sum", b.op("vector_norm", x, ord=2.0, dims=[1], keepdim=False), dims=None, keepdim=False)])
+    g = autodiff.grad(prog, ["x"])
+    xv = _r(4, 6, seed=3)
+    xv[1] = 0.0
+    got = compile_program(g, device, "float32")([xv.to(device)])[-1].cpu()
+    want = ir.run(g, xv.double())[-1]
+    assert torch.equal(got[1], torch.zeros(6)) and torch.isfinite(got).all()
+    assert (got.double() - want).abs().max().item() < 1e-6
+
+
+@pytest.mark.parametrize("dim", [0, 1, 2])
+def test_a_strided_write_of_one_entry_is_written(dim):
+    """Qwen3 VL's interleaved rotary sections at a small head width. The kernel compared the index
+    with ``==``, which is structural equality on kernel expressions, so nothing was written and the
+    first call check refused the program."""
+    from truestar.compiler import compile_program
+    for start, end, step in ((0, 1, 2), (1, 2, 3), (2, 4, 3), (3, 4, 2), (1, 3, 2)):
+        where = [slice(None)] * 3
+        where[dim] = slice(start, end, step)
+        where = tuple(where)
+
+        class Write(torch.nn.Module):
+            def forward(self, v, s):
+                v = v.clone()
+                v[where] = s[where]
+                return v
+        g = torch.Generator().manual_seed(dim)
+        a, b = torch.randn(4, 4, 4, generator=g), torch.randn(4, 4, 4, generator=g)
+        cp = compile_program(ir.import_module(Write(), (a, b)), "cpu", "float32")
+        assert torch.equal(cp([a, b])[0], Write()(a, b)), (start, end, step)
+        assert not cp.report.fallbacks

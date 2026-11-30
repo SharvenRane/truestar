@@ -70,6 +70,15 @@ def test_split_k_matches_float64(split, ktail):
         return
     kern = linear_kernel(200, 1000)
     cfg = tb._cfg(32, 64, 32, 4, 3, ktail=ktail, split=split)
+    if split > 1:
+        # since 2026-11-29 every contraction walks K by the deterministic rule: K 1000 is one chain,
+        # so a split K (a chunk count that would follow the rows) is refused by name
+        p = tb.plan(ir.canonicalize(kern)[0])
+        p.deterministic = True
+        assert "deterministic" in tb.check_config(p, {"s0": 37}, cfg)
+        with pytest.raises(ValueError, match="deterministic"):
+            K.compile(kern, "cuda", _config=cfg)(x=x, w=w, b=b)
+        return
     out = K.compile(kern, "cuda", _config=cfg)(x=x, w=w, b=b)   # verified against float64 too
     assert rel(out, ref) < 1e-5
 
@@ -78,7 +87,9 @@ def test_split_k_matches_float64(split, ktail):
 def test_split_k_half_precision(dtype, tol):
     x, w, b, ref = data(20, 96, 777, dtype=dtype)
     kern = linear_kernel(96, 777, str(dtype).replace("torch.", ""))
-    out = K.compile(kern, "cuda", _config=tb._cfg(16, 32, 64, 4, 3, split=4))(x=x, w=w, b=b)
+    with pytest.raises(ValueError, match="deterministic"):     # half precision: one chain over K
+        K.compile(kern, "cuda", _config=tb._cfg(16, 32, 64, 4, 3, split=4))(x=x, w=w, b=b)
+    out = K.compile(kern, "cuda")(x=x, w=w, b=b)
     assert out.dtype == dtype and rel(out, ref) < tol
 
 
@@ -93,9 +104,10 @@ def test_split_k_batched_contraction_with_residual_epilogue():
     at, bt, rt = torch.randn(3, 50, 600, device="cuda"), torch.randn(3, 600, 40, device="cuda") / 25, \
         torch.randn(3, 50, 40, device="cuda")
     ref = torch.tanh(at.double() @ bt.double()) * 2 + rt.double()
-    for split in (1, 4):
-        out = K.compile(kern, "cuda", _config=tb._cfg(16, 32, 32, 4, 3, split=split))(a=at, b=bt, r=rt)
-        assert rel(out, ref) < 1e-5
+    out = K.compile(kern, "cuda", _config=tb._cfg(16, 32, 32, 4, 3, split=1))(a=at, b=bt, r=rt)
+    assert rel(out, ref) < 1e-5
+    with pytest.raises(ValueError, match="deterministic"):     # K 600: one chain, no split K
+        K.compile(kern, "cuda", _config=tb._cfg(16, 32, 32, 4, 3, split=4))(a=at, b=bt, r=rt)
 
 
 def test_default_uses_split_k_for_few_tiles_and_is_run_to_run_deterministic():
@@ -128,18 +140,17 @@ def test_without_split_k_results_do_not_depend_on_config_or_batch():
     assert all(torch.equal(r, rows[0]) for r in rows)   # K 1536: chunks fixed by K (det_k_chunk)
 
 
-def test_split_k_makes_rows_depend_on_the_batch_and_deterministic_mode_does_not():
-    """The documented price of split K: the chunk count follows M, so a row computed in a batch of
-    7 and in a batch of 300 can differ in the last bits. deterministic=True gives equal bits."""
+def test_rows_do_not_depend_on_the_batch_in_either_mode():
+    """Split K used to follow M in the default mode, so a row computed in a batch of 7 and in a
+    batch of 300 could differ in the last bits. Since 2026-11-29 the default mode splits K only
+    along the fixed K chunks, as deterministic=True does (tests/test_batch_invariance.py)."""
     kern = linear_kernel(1024, 4096)
     x, w, b, ref = data(300, 1024, 4096)
     fast = K.compile(kern, "cuda", tune=False)
     rows = _rows_by_batch(fast, w, b, x)
-    splits = sorted({c["SPLIT_K"] for _, c, _ in fast.launch_configs()})
-    assert len(splits) > 1                       # the chunk count changed with M
-    assert not all(torch.equal(r, rows[0]) for r in rows)
+    assert all(torch.equal(r, rows[0]) for r in rows)
     for r in rows:
-        assert rel(r, ref[:7]) < 1e-5            # every one is still float32 accurate
+        assert rel(r, ref[:7]) < 1e-5
     det = K.compile(kern, "cuda", tune=False, deterministic=True)
     drows = _rows_by_batch(det, w, b, x)
     assert all(torch.equal(r, drows[0]) for r in drows)
@@ -167,7 +178,7 @@ def test_deterministic_mode_rejects_a_cached_split_config(monkeypatch, tmp_path)
     (1024, "float32", {"deterministic": True}, 0),          # K up to DET_K_MIN: one chain, bits as before
     (1025, "float32", {"deterministic": True}, 512),
     (8192, "float32", {"deterministic": True}, 512),
-    (8192, "float32", {}, 0),                               # default mode keeps its own split K
+    (8192, "float32", {}, 512),                             # the default mode walks K the same way
     (8192, "float32", {"deterministic": True, "allow_tf32": True}, 0),
     (8192, "float16", {"deterministic": True}, 0),
 ])

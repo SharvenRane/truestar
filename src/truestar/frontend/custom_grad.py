@@ -54,7 +54,12 @@ RESERVED = ("g", "out")
 
 
 class CustomGradientError(FrontendError):
-    """A user written gradient disagrees with the function it belongs to (or cannot be checked)."""
+    """A user written gradient disagrees with the function it belongs to (or cannot be checked).
+
+    Args:
+        message: what is wrong; the keyword fields are those of FrontendError (code, function, file, line, col,
+            source_line, op, operands, suggestion).
+    """
 
     code = "wrong_gradient"
 
@@ -70,7 +75,17 @@ class InputCheck:
 
 @dataclass
 class GradReport:
-    """What registration checked. ``to_dict()`` is JSON compatible."""
+    """What registration checked. ``to_dict()`` is JSON compatible.
+
+    Args:
+        function: the name of the function the gradient belongs to.
+        verified: True when the numeric check ran and passed.
+        unverified_reason: why the check was skipped, or None.
+        autodiff: None when autodiff of the primal was used as the reference, otherwise why it was unavailable.
+        sizes: the symbol values the check ran at, a list of dicts.
+        inputs: one InputCheck per checked input (default empty).
+        seconds: how long the check took (default 0.0).
+    """
 
     function: str
     verified: bool
@@ -81,6 +96,12 @@ class GradReport:
     seconds: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
+        """The report as a JSON compatible dict.
+
+        Returns:
+            A dict with function, verified, unverified_reason, autodiff_unavailable, sizes, seconds (rounded to 4
+            places), the two error bars and one entry per checked input.
+        """
         return {
             "function": self.function, "verified": self.verified, "unverified_reason": self.unverified_reason,
             "autodiff_unavailable": self.autodiff, "sizes": self.sizes, "seconds": round(self.seconds, 4),

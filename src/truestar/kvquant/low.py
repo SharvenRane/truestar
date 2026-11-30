@@ -285,9 +285,10 @@ def decode(q, kc, vc, sc, ch, nch, tail=None, prefix_len=None):
             qq.stride(0), qq.stride(1), qq.stride(2), kd.stride(0), kd.stride(1), kd.stride(2),
             kb.stride(0), kb.stride(1), kb.stride(2), ks.stride(0), ks.stride(1), qk_scale,
             GROUP=kc.group, FP4=kc.fmt == "nvfp4", CHUNK=max(ch, 1), BN=64, DH=D // 2,
-            HAS_TAIL=tail is not None, HAS_PLEN=prefix_len is not None, num_warps=4)
+            HAS_TAIL=tail is not None, HAS_PLEN=prefix_len is not None, num_warps=4,
+            enable_fp_fusion=False)
         merge[(B * Hq, T)](ws, out, T, nch, out.stride(0), out.stride(1), out.stride(2), Hq,
-                           D=D, num_warps=4)
+                           D=D, num_warps=4, enable_fp_fusion=False)
     if kc.rot:
         out = fwht(out, scale=1.0 / D, out_dtype=q.dtype)
     return out

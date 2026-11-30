@@ -5,9 +5,9 @@
 For each family transformers knows: a tiny random model (built from a config in code, nothing
 downloaded) saved with save_pretrained, then
 
-* the worst relative error of the native logits (reference interpreter, float64) and of four
-  decode steps through the KV cache against transformers in float64 (its float32 casts kept exact,
-  as in tests/test_hf_models.py);
+* the worst relative error of the native logits (reference interpreter, float64), of a left
+  padded batch (at its real tokens) and of four decode steps through the KV cache against
+  transformers in float64 (its float32 casts kept exact, as in tests/test_hf_models.py);
 * the time to build the native model from the folder and to compile it, against the time
   ``truestar.ir.import_module`` (torch.export) takes on the transformers model;
 * with ``--compiled``: the native prefill on Truestar kernels in float32 (CompiledExecutor, which
@@ -44,13 +44,17 @@ def one(name, compiled):
     t_first = time.perf_counter() - t0
     row = {"family": name, "params": lm.model.num_params(), "load_s": round(t_load, 3),
            "compile_and_first_call_s": round(t_first, 3), "prefill_rel": T._rel(got, want)}
+    wd = T._want_steps(m, ids, 4) if name == "phi3_longrope" else want   # longrope: per call tables
     cache = lm.init_cache(2, 8)
     lg, cache = lm.step(ids[:, :4], torch.arange(4), cache)
-    worst = T._rel(lg, want[:, :4])
+    worst = T._rel(lg, wd[:, :4])
     for t in range(4, 8):
         lg, cache = lm.step(ids[:, t:t + 1], torch.tensor([t]), cache)
-        worst = max(worst, T._rel(lg[:, 0], want[:, t]))
+        worst = max(worst, T._rel(lg[:, 0], wd[:, t]))
     row["decode_rel"] = worst
+    pids, mask = T._padded(3, 7)
+    keep = mask.bool()
+    row["padded_rel"] = T._rel(lm(pids, mask=mask)[keep], T._want_masked(m, pids, mask)[keep])
 
     class W(torch.nn.Module):
         def __init__(self, mm):

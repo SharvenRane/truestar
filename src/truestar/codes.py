@@ -7,19 +7,21 @@ report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 INFO, WARNING, ERROR = "info", "warning", "error"
 
 # code: (severity, slug, one line meaning)
 CODES: Dict[str, tuple] = {
     "TS001": (ERROR, "backend_unavailable",
-              "A backend was requested or expected but is not available on this machine."),
+              "A backend was requested or expected but is not available on this machine (an error when "
+              "requested; listed with severity info when it was only skipped)."),
     "TS002": (ERROR, "model_failed_on_backend",
               "The model raised an exception when run on this backend."),
     "TS003": (WARNING, "reference_degraded",
               "The float64 CPU reference could not run, so the reference is the CPU run in the "
-              "model's own dtype and CPU bugs cannot be detected."),
+              "model's own dtype and CPU bugs cannot be detected (truestar port: both models ran "
+              "in their own dtype only)."),
     "TS004": (WARNING, "module_set_differs",
               "The modules that ran on this backend differ from the reference run."),
     "TS005": (ERROR, "reference_failed",
@@ -36,10 +38,21 @@ CODES: Dict[str, tuple] = {
               "Some per input predictions changed versus the reference, beyond near ties."),
     "TS014": (ERROR, "module_replay_failed",
               "A module raised an exception when replayed alone on this backend."),
+    "TS015": (WARNING, "ill_conditioned",
+              "A module's own error is over its threshold, but the exact float64 math shows an "
+              "error of the same order when its inputs and weights, rounded to the model dtype, "
+              "move by one rounding of the arithmetic a correct kernel uses: the module amplifies "
+              "rounding (ill conditioned), the backend is not shown to be wrong."),
+    "TS016": (WARNING, "threshold_lifted_by_noise",
+              "A module's own error is over the 0.1 divergent cap and over twice its noise floor, "
+              "and is not divergent only because that measured noise floor (a correct run of the "
+              "module in this precision) lifted its threshold: the backend is within 10x of a "
+              "correct run, which is all the check can say."),
     # compilers and runtimes as check backends (docs/BACKENDS.md)
     "TS400": (WARNING, "stack_cpu_fallback",
               "A runtime asked for a GPU ran floating point nodes on the CPU with no error (ONNX "
-              "Runtime provider fallback); the result is partly the CPU provider's."),
+              "Runtime provider fallback, or ops with no Metal kernel run through the float64 "
+              "reference on the CPU); the result is partly the CPU's."),
     "TS401": (ERROR, "stack_provider_missing",
               "The requested execution provider did not load, so the runtime silently ran the "
               "whole model on the CPU."),
@@ -60,6 +73,10 @@ CODES: Dict[str, tuple] = {
               "A parent module's gradients are off float64 only because ReLU masks flip at near "
               "ties: every leaf is clean and a correctly rounded run with the backend's masks "
               "matches (suspect, not a backward bug)."),
+    "TS189": (WARNING, "grad_threshold_lifted_by_noise",
+              "A module's own gradient error is over the 0.1 divergent cap and over twice its "
+              "noise floor, and is not divergent only because that measured noise floor lifted "
+              "its threshold: the backend is within 10x of a correct run."),
     "TS182": (ERROR, "grad_forward_divergent",
               "A module's gradients diverge and so does its own forward, so the gradient error "
               "may follow from the forward one (run the forward check first)."),
@@ -88,6 +105,14 @@ CODES: Dict[str, tuple] = {
               "shows through)."),
     "TS206": (ERROR, "kernel_mutates_inputs",
               "`truestar kernel`: the candidate writes into its input tensors."),
+    "TS208": (ERROR, "kernel_output_dtype",
+              "`truestar kernel`: an output has another dtype than the reference returns on the "
+              "same inputs (int32 indices where the task returns int64, float16 or float64 "
+              "where it returns float32). No cast is applied before the compare."),
+    "TS209": (ERROR, "kernel_running_statistics",
+              "`truestar kernel`: the output of a train mode BatchNorm task is right, but the "
+              "running statistics the call leaves in the candidate (its tensors named as the "
+              "reference's layers) are not the ones the reference's BatchNorm leaves."),
     "TS207": (ERROR, "autotune_config_rejected",
               "`truestar.verified_autotune`: an autotune config gives a wrong result and was removed "
               "from the tuning set."),
@@ -141,7 +166,13 @@ CODES: Dict[str, tuple] = {
     "TS020": (ERROR, "model_file_invalid",
               "The model file is missing, fails to import, or lacks get_model() / get_inputs()."),
     "TS021": (ERROR, "usage_error",
-              "The command line or tool arguments are invalid."),
+              "The command line or tool arguments are invalid, or a truestar.options setting names no user switch "
+              "or a value outside its choices."),
+    "TS023": (ERROR, "bad_call",
+              "A Truestar object was called or built with something it cannot take: a parameter tree missing a "
+              "layer's entry, a layer input whose last dim is not the layer's input size, a step called without "
+              "its TrainState, a layer built with a size below 1 or an unknown dtype, or export given a "
+              "function that is neither a torch module nor a native function."),
     "TS022": (ERROR, "optional_dependency_missing",
               "A path that was asked for needs an optional module that is not installed (for "
               "example numba for CPU kernels); the message names the pip extra that installs it."),
@@ -152,7 +183,7 @@ CODES: Dict[str, tuple] = {
     "TS421": (ERROR, "recompute_not_bitwise",
               "A recomputed value is not bitwise equal to the stored value it replaces; the result "
               "was not returned."),
-    # compiled training steps (P37, docs/TRAINING.md, Compiled)
+    # compiled training steps (P37, docs/history/TRAINING_LOG.md, Compiled)
     "TS780": (ERROR, "train_graph_capture_refused",
               "A compiled training step cannot be replayed from one CUDA graph: a carried param or "
               "state value is not written over its own buffer, or the first replay differs bit for "
@@ -164,6 +195,11 @@ CODES: Dict[str, tuple] = {
               "A compiled float32 output over its end to end float64 bar was accepted because the caller "
               "passed accept_ill_conditioned=True and an independent float32 evaluation of the same "
               "program is as far off float64 (within 4x); each output is named with its numbers."),
+    "TS783": (WARNING, "near_tie_decisions_replayed",
+              "A verified float32 call took decisions (comparisons, argmax, max pool winners, top k routes) the other "
+              "way than float64 on operands within float32 noise of each other; it was judged against "
+              "the float64 reference taking those decisions. Each is named with its numbers in "
+              "CompiledProgram.near_ties."),
     # truestar port (P16, docs/PORT_CHECK.md)
     "TS160": (ERROR, "port_divergence",
               "A candidate module computes differently from its mapped reference module on the "
@@ -192,7 +228,8 @@ CODES: Dict[str, tuple] = {
     "TS190": (ERROR, "rl_module_divergence",
               "A module computes differently in the RL sampler than in the trainer for the same "
               "tokens and positions: in the incremental (KV cache) path, or in the sampler's own "
-              "implementation."),
+              "implementation; when no single module explains it, the logprobs are reported as "
+              "differing and not localized."),
     "TS191": (WARNING, "rl_precision_mismatch",
               "Trainer and sampler logprobs differ only as far as the sampler's dtype explains; "
               "every module stays within its emulated dtype band."),
@@ -232,7 +269,8 @@ CODES: Dict[str, tuple] = {
     "TS051": (WARNING, "nondeterministic",
               "The same row run twice alone gives different bits."),
     "TS052": (ERROR, "batch_dependent",
-              "A row's output depends on the other rows beyond float tolerance."),
+              "A row's output depends on the other rows beyond float tolerance, or a layer cannot run "
+              "one row alone at all (batch norm in training mode)."),
     "TS053": (WARNING, "invariance_flips",
               "The non invariance changes argmax predictions or greedy decoded tokens."),
     "TS054": (WARNING, "invariance_unattributed",
@@ -302,6 +340,10 @@ CODES: Dict[str, tuple] = {
     "TS504": (ERROR, "sentinel_index_bounds",
               "An index was out of bounds (or repeated where it must be unique); index bounds are "
               "always checked and nothing was read or written out of bounds."),
+    # a condition the imported model states or relies on (truestar.ir.require), raised as RuntimeRequirementError
+    "TS505": (ERROR, "runtime_requirement_failed",
+              "An input breaks a condition the imported model relies on (an Idefics image that is all zero, "
+              "which the model would drop); the first failing entry is named and no output was returned."),
     # truestar profile (docs/PROFILE.md)
     "TS510": (ERROR, "profile_events_unaccounted",
               "Some step runs have no valid GPU time; the profile is incomplete and says so."),
@@ -352,8 +394,14 @@ CODES: Dict[str, tuple] = {
               "Format loss measured from float64 references only (loss delta, KL, flips); no "
               "decision changed beyond near ties."),
     "TS464": (ERROR, "quant_format_unsupported",
-              "A quantized format was asked for that this GPU, Triton version or shape cannot "
-              "run; nothing falls back to another path."),
+              "A quantized checkpoint or format that Truestar cannot represent exactly (bits, "
+              "group size, layout or scale dtype): refused, never approximated or requantized."),
+    "TS465": (WARNING, "quant_gptq_zero_wrap",
+              "A GPTQ v1 checkpoint stores a zero point as the 4 bit wrap of 0 - 1: Truestar "
+              "reads 0, a runtime that adds 1 without the wrap reads 16."),
+    "TS466": (WARNING, "quant_static_input_scale",
+              "An FP8 checkpoint's static input_scale is not used: Truestar quantizes the "
+              "activations per token at run time, so its results differ from a static run."),
 
     # WebGPU backend (truestar.webgpu, docs/WEBGPU.md)
     "TS560": (ERROR, "webgpu_session_on_cpu",
@@ -431,6 +479,19 @@ CODES: Dict[str, tuple] = {
               "Bitwise equality with the single device step was asked for, but the reduction order or "
               "the devices do not allow it (native all reduce over 3 or more ranks, different GPU "
               "models); results are compared within tolerance instead."),
+    "TS826": (ERROR, "sharded_state_unsupported",
+              "A sharded state setting of the native training step cannot run as asked (shard without "
+              "data parallel, layers without shard=2, gradients of several dtypes with a "
+              "sharded gradient sum, saving one replica's share as a checkpoint); the message names the "
+              "setting that runs."),
+    "TS827": (ERROR, "pipeline_step_unsupported",
+              "A pipeline parallel step cannot be built as given: stages times replicas is not the rank "
+              "count, the loss parameters are not one dict entry per stage, a stage does not take that "
+              "entry and the output of the stage before it, or a stage draws random numbers."),
+    "TS828": (ERROR, "process_group_env_invalid",
+              "The environment does not describe a rank of a job (master address and port, rank, world "
+              "size missing, not integers or out of range); every problem is listed before any socket "
+              "is opened."),
     # training spikes: float64 shadow and replay (docs/SPIKES.md)
     "TS691": (WARNING, "spike_shadow_gap",
               "On a shadowed training step the low precision loss or gradient is far from the same step "
@@ -460,7 +521,8 @@ CODES: Dict[str, tuple] = {
               "A runtime was asked for (or is a default for the format) but cannot run here; nothing "
               "else runs in its place."),
     "TS622": (ERROR, "conform_divergent",
-              "The deployed artifact's output in this runtime diverges from the PyTorch model in float64."),
+              "The deployed artifact's output in this runtime diverges from the PyTorch model in float64, "
+               "or the artifact and the model return different numbers of outputs."),
     "TS623": (WARNING, "conform_suspect",
               "The artifact's output error is above its calibrated limit but below the divergent cutoff."),
     "TS624": (ERROR, "conform_decision_flips",
@@ -497,7 +559,7 @@ CODES: Dict[str, tuple] = {
     "TS636": (ERROR, "conform_runtime_failed",
               "The runtime could not load or run the artifact; its error is given."),
     "TS637": (ERROR, "conform_inputs_mismatch",
-              "The model's inputs do not fit the artifact's signature (count, shape or dtype)."),
+              "The model's example inputs and the artifact's signature have different numbers of inputs."),
     "TS638": (INFO, "conform_meaning_unavailable",
               "The file's float64 meaning could not be evaluated (an op without a float64 rule), so "
               "conversion and runtime faults are not told apart."),
@@ -535,9 +597,14 @@ CODES: Dict[str, tuple] = {
               "wider than the dim); the message names the op, the setting and the user's line."),
     "TS861": (ERROR, "import_size_not_fixed",
               "A lowering needs a fixed size that is symbolic here (a recurrent layer's sequence "
-              "length, which is unrolled; an interpolated, padded or shuffled dim; a 3D depth)."),
+              "length, which is unrolled; an interpolated, padded or shuffled dim; a 3D depth), or a "
+              "linear algebra op's matrix is over its fixed size cap."),
 
     # model families refused by name (coverage refresh, docs/MODEL_COVERAGE.md, ir/refusals.py)
+    "TS862": (ERROR, "count_sized_op_in_graph_capture",
+              "A program chain split at an op whose output size is a count of its input (nonzero, "
+              "masked_select, argwhere) reads that count on the host between its programs, which a CUDA "
+              "graph capture cannot hold; call it without graphed()."),
     "TS940": (ERROR, "moe_routing_unsupported",
               "The model has a mixture of experts layer Truestar does not lower (truestar.moe lowers routed "
               "top k experts stored as stacked gate_up_proj and down_proj with act(gate) * up, as in Mixtral, "
@@ -546,7 +613,7 @@ CODES: Dict[str, tuple] = {
               "capacity dropping)."),
     "TS941": (ERROR, "linear_attention_unsupported",
               "The model has a chunked linear attention or delta rule layer that Truestar does not lower "
-              "(Kimi Delta Attention, lightning attention, mLSTM, a Gated DeltaNet on a transformers "
+              "(the older KimiDeltaAttention class, lightning attention, mLSTM, a Gated DeltaNet on a transformers "
               "without the module function the lowering replaces): nothing is imported; the message names "
               "the layer class, its path and why it was not lowered."),
     "TS942": (ERROR, "chunked_ssm_unsupported",
@@ -556,9 +623,11 @@ CODES: Dict[str, tuple] = {
               "its path and why it was not lowered."),
     # Mamba 2 SSD and Gated DeltaNet layers lowered to linear_attention (ir/hf_linattn.py, P60)
     "TS1150": (ERROR, "linattn_lowering_call_unsupported",
-               "A lowered Mamba 2 SSD or Gated DeltaNet layer was called with what the lowering does not "
-               "cover: an initial recurrent state or a request for the final state (generation with a "
-               "cache). Import the forward without a cache."),
+               "A lowered Mamba 2 SSD or Gated DeltaNet layer, or the cached import of a model "
+               "(truestar.ir.hf_cache), met what it does not cover: a one token update whose decay is not "
+               "one value per head, or a cache layer that holds more than keys, values, convolution and "
+               "recurrent states (sliding window, static, quantized, offloaded). Generation with a plain "
+               "cache is lowered (docs/LINEAR_ATTENTION.md section 13)."),
 
     # vision and image generation coverage (docs/MODEL_COVERAGE.md, ir/refusals.py)
     "TS1260": (ERROR, "detection_postprocess_unsupported",
@@ -607,7 +676,8 @@ CODES: Dict[str, tuple] = {
               "engine does not have."),
     "TS652": (ERROR, "framework_unavailable",
               "A candidate framework or backend (JAX, Flax, Keras with a given backend) is not "
-              "installed or failed to start; nothing runs elsewhere instead."),
+              "installed or failed to start, or the framework kind is not one Truestar knows; "
+              "nothing runs elsewhere instead."),
     "TS653": (ERROR, "framework_port_divergent",
               "A candidate layer in another framework, run alone on the reference layer's inputs, "
               "computes differently from the reference layer."),
@@ -637,8 +707,8 @@ CODES: Dict[str, tuple] = {
               "Metal kernels were requested on a machine that cannot run them (not macOS, no MPS "
               "device, or a torch without torch.mps.compile_shader); nothing falls back to another device."),
     "TS841": (ERROR, "metal_float64_unsupported",
-              "A kernel or model needs float64 arithmetic, which Metal does not have; it is refused "
-              "before any launch."),
+              "A kernel or model needs float64 arithmetic, which Metal does not have, or another float "
+              "dtype than float32, float16 or bfloat16; it is refused before any launch."),
     "TS842": (ERROR, "metal_checks_unsupported",
               "Compiled in checks (sentinels) were requested for a Metal kernel; they are not generated "
               "for Metal yet."),
@@ -674,6 +744,22 @@ CODES: Dict[str, tuple] = {
               "The default launch config spilled registers on the AMD GPU, so the first config of "
               "the relief ladder that does not spill (more waves, fewer stages, smaller tiles) is "
               "used; it is verified like any other config."),
+
+    # NVIDIA targets built ahead of time without the GPU (truestar.kernel.nvaot, docs/DAY_ONE.md)
+    "TS887": (ERROR, "nv_aot_compile_failed",
+              "A kernel did not compile or assemble for an NVIDIA target named ahead of time (sm_80, "
+              "sm_90), or its PTX names another chip; the message names the kernel, function, "
+              "launch config and target."),
+    "TS888": (ERROR, "nv_aot_smem_over_limit",
+              "A launch built ahead of time for an NVIDIA target needs more shared memory than one "
+              "block may use on that target; it would be refused at load on that GPU."),
+    "TS889": (INFO, "nv_aot_compiled_not_run",
+              "A kernel was built for an NVIDIA target without running it; nothing about its "
+              "results is verified until it runs on that GPU."),
+    "TS890": (INFO, "nv_default_relieved",
+              "The default launch config needed local memory (spilled registers) on the NVIDIA GPU, so "
+              "the first config of the relief ladder that needs none (more warps, fewer stages, smaller "
+              "tiles; never the K walk or an attention's BN) is used; it is verified like any other config."),
 
     # chunked linear attention and SSM kernels (docs/LINEAR_ATTENTION.md, truestar.linattn, P53)
     "TS1060": (ERROR, "linattn_kernel_mismatch",
@@ -778,8 +864,9 @@ CODES: Dict[str, tuple] = {
                "A request was refused: prompt plus max_tokens exceed the model length, the KV block pool, or "
                "(without chunked prefill) the tokens per step."),
     "TS1404": (ERROR, "serve_bad_request",
-               "A request was refused: a malformed field, or a parameter the server does not implement asked for "
-               "something other than its default (n, echo, penalties, logit_bias, ...); never ignored silently."),
+               "A request was refused before it ran: a malformed field, or a parameter the server does not implement "
+               "asked for something other than its default (n, echo, penalties, logit_bias, ...); never ignored "
+               "silently."),
     "TS1405": (INFO, "serve_seed_assigned",
                "A sampled request came without a seed; the server drew one and returned it, so the request can "
                "be replayed exactly."),
@@ -792,8 +879,28 @@ CODES: Dict[str, tuple] = {
                "The float32 server's greedy tokens equal the float64 reference server's, and the reference server "
                "equals a plain forward with no KV cache."),
     "TS1409": (WARNING, "serve_baseline_not_invariant",
-               "The eager PyTorch baseline gave a request other bits batched than alone (measured by "
+               "Reserved, not reported by any command yet: the eager PyTorch baseline gave a request other bits batched than alone (measured by "
                "scripts/bench_serve.py); shown for contrast with truestar serve."),
+    "TS1436": (ERROR, "serve_request_failed",
+               "A request that was accepted failed while it ran (HTTP 500): the step raised, and every running "
+               "and waiting request was failed and released so none hangs; the message carries the cause."),
+    "TS1437": (ERROR, "serve_logits_nonfinite",
+               "The logits of a sampled token were not finite (NaN or infinity), so no token can be drawn from "
+               "them; the request fails rather than return a made up token."),
+    "TS1438": (ERROR, "serve_check_failed",
+               "truestar serve --check could not complete for a reason other than an unavailable executor; the "
+               "message names the exception."),
+    "TS1530": (ERROR, "serve_checkpoint_unsupported",
+               "truestar serve --model: the checkpoint needs a setting the serve step model does not implement "
+               "(a rope scaling, sliding windows, q/k norms, soft caps, experts, another activation or norm, ...); "
+               "every such setting is named, nothing is approximated."),
+    "TS1531": (ERROR, "serve_tokenizer_missing",
+               "truestar serve --model: text in and out needs the folder's tokenizer.json and the tokenizers "
+               "library."),
+    "TS1510": (ERROR, "paged_attention_bad_operands",
+               "The fused paged attention (serve/paged.py) was given operands it does not take: q [N, H, D], "
+               "slot major pools [P, L, HKV, D] with P whole blocks, table [N, M], pos [N, 1], H a multiple of "
+               "HKV, matching head dims and row counts."),
 
     # low precision formats: FP8 variants, MX, keyed stochastic rounding (docs/QUANT.md)
     "TS1000": (ERROR, "fp8_variant_mismatch",
@@ -841,10 +948,10 @@ CODES: Dict[str, tuple] = {
                "forward did (per channel or 1D block scales of W and W^T differ), so the gradient is the "
                "gradient of another weight."),
     "TS1044": (WARNING, "lowp_gradient_over_budget",
-               "A layer's weight gradient in the low precision recipe is farther from float64 than the "
+               "Reserved, not reported by any command yet: a layer's weight gradient in the low precision recipe is farther from float64 than the "
                "budget, so the plan keeps it in higher precision."),
     "TS1045": (INFO, "lowp_format_unavailable",
-               "A low precision training format is not available here (not in truestar.quant, or no "
+               "Reserved, not reported by any command yet: a low precision training format is not available here (not in truestar.quant, or no "
                "kernel for this GPU); it is named and nothing is substituted for it."),
     "TS1047": (ERROR, "invariant_prob_rows",
                "Rows of a softmax output do not sum to one within the tolerance derived from their dtype "
@@ -895,8 +1002,9 @@ CODES: Dict[str, tuple] = {
                "and a copy stream)."),
     # persistent compile cache (truestar.compile_cache, docs/COMPILER.md, Compile cache)
     "TS1350": (INFO, "compile_cache_hit",
-               "A first call was accepted from a compile cache record made by a verified call on the same "
-               "inputs: the same kernel binaries ran and the outputs are bitwise equal to the recorded ones."),
+               "A first call was accepted from a compile cache record that a verified call of this same "
+               "process wrote or rechecked: the same kernel binaries ran and the outputs are bitwise equal to "
+               "the recorded ones. A record from another process is never accepted this way (TS1355)."),
     "TS1351": (WARNING, "compile_cache_entry_unreadable",
                "A compile cache entry failed to parse, has another format version or a wrong digest; it was "
                "ignored, deleted and is rebuilt."),
@@ -909,6 +1017,10 @@ CODES: Dict[str, tuple] = {
     "TS1354": (INFO, "compile_cache_replay_mismatch",
                "A compile cache record existed for these inputs but the unchecked call launched other kernel "
                "binaries or returned other bits; the call was verified in full instead."),
+    "TS1355": (INFO, "compile_cache_rechecked",
+               "A compile cache record from another process existed for this first call; the call was "
+               "verified against float64 again (a record never stands for a new process) and the record "
+               "agreed with it: the same kernel binaries and the same output bits."),
 
     "TS705": (ERROR, "spec_rows_variant",
               "The target's logits for a row depend on how many query rows the call has: speculative "
@@ -959,10 +1071,12 @@ CODES: Dict[str, tuple] = {
               "A compile or inference job failed, so the run has no output to judge."),
     "TS923": (WARNING, "qaihub_float32_ran_float16",
               "A float32 model ran at float16 level on the device: every tap within 4x of the "
-              "sim:ieee-f16 prediction, so correct float16 arithmetic, not float32."),
+              "sim:ieee-f16 prediction (on a Hexagon v73 or v81 NPU: of sim:hexagon or sim:ieee-f16, "
+              "whichever is larger), so float16 arithmetic, not float32."),
     "TS924": (ERROR, "qaihub_beyond_float16",
               "A tap's error against float64 is more than 4x what correct float16 arithmetic "
-              "(sim:ieee-f16) gives on the same model and inputs."),
+              "(sim:ieee-f16) gives on the same model and inputs, and on a Hexagon v73 or v81 NPU "
+              "also more than 4x what sim:hexagon gives."),
     "TS925": (INFO, "qaihub_float32_on_accelerator",
               "A run asked for the NPU or GPU but every tap is float32 accurate: it ran on the CPU or "
               "in float32 (the per layer placement is named)."),
@@ -1044,12 +1158,13 @@ CODES: Dict[str, tuple] = {
     # sim:hexagon fitted to real Snapdragon outputs (docs/DEVICES.md section 7)
     "TS1140": (INFO, "hexagon_fitted_op",
                "sim:hexagon computed an op with the behaviour fitted to real Snapdragon NPU outputs "
-               "(GELU: the device's approximation, fused with the linear layer before it); the fit, "
-               "its range and its held out error are in docs/DEVICES.md section 7."),
+               "(GELU: the device's approximation, fused with the linear layer before it; softmax "
+               "and attention: the device's normaliser); the fit, its range and its held out error "
+               "are in docs/DEVICES.md section 7."),
     "TS1141": (INFO, "hexagon_op_unmeasured",
                "sim:hexagon computed an op whose device behaviour Truestar has not modelled as "
-               "correct float16 (named, with what is known: softmax and attention are 1.7x to 2.0x "
-               "further from float64 on the device)."),
+               "correct float16 (named, with what is known: GELU with approximate='tanh' and "
+               "log_softmax were not measured on the device)."),
     # dynamic shapes: one compile per range, checks per bucket (docs/DYNAMIC_SHAPES.md)
     "TS1420": (ERROR, "dynamic_shape_out_of_range",
                "A call's symbolic dim is outside its declared range (or its shapes do not fit the "
@@ -1076,6 +1191,10 @@ CODES: Dict[str, tuple] = {
     "TS1427": (ERROR, "dynamic_prove_needs_module",
                "prove compiles the static program per shape from the torch module; an IR program has no "
                "static source."),
+    "TS1428": (ERROR, "dynamic_bitwise_fused_multiply_add",
+               "Bitwise equality with the static compile was asked for while an attention kernel leaves its "
+               "multiply adds to the compiler (a _sched measurement hook): which a*b+c become one rounding "
+               "follows constant folding, so a literal length and a symbolic one round differently."),
     # Core ML battery: placement and accuracy of saved runs (docs/COREML.md)
     "TS1160": (WARNING, "coreml_silent_fallback",
                "A Core ML run asked for the GPU or the Neural Engine, but Core ML's compute plan put "
@@ -1104,7 +1223,7 @@ CODES: Dict[str, tuple] = {
                "An order free sum was asked for on terms it cannot take: not float32, or more than "
                "2**24 - 1 terms per row, where the exact int64 total could overflow."),
     "TS1081": (ERROR, "order_free_sum_backend_unsupported",
-               "A kernel with an order free sum was compiled for a backend that does not generate "
+               "Reserved, not reported by any command yet: a kernel with an order free sum was compiled for a backend that does not generate "
                "them; nothing falls back to a plain sum. Every kernel backend generates them since "
                "2026-11-25 (Metal included), so no current backend raises it."),
 
@@ -1142,16 +1261,34 @@ CODES: Dict[str, tuple] = {
     # portable tensor cores: exact tensor core blocks (docs/PORTABLE_TC.md)
     "TS1330": (ERROR, "portable_tc_backend_unsupported",
                "Portable tensor cores were asked for on a backend that does not generate them "
-               "(only CUDA Triton does); refused, never a silent native fallback."),
+               "(only Triton, on NVIDIA and AMD GPUs, does); refused, never a silent native fallback."),
     "TS1331": (ERROR, "portable_tc_device_unproven",
                "Portable tensor cores were asked for on a GPU the exactness proof does not cover "
-               "(AMD, or NVIDIA below sm_80)."),
+               "(NVIDIA below sm_80; AMD GPUs run every block on the integer engine)."),
     "TS1332": (ERROR, "portable_tc_block_unsupported",
-               "A dot product's K block is outside 16 to 256 columns, where an exact tensor core "
+               "A dot product's K block is outside 16 to 128 columns (32 to 128 for int8), where an exact tensor core "
                "block's integer sums could exceed 2**24."),
     "TS1333": (ERROR, "portable_tc_library_ops",
                "library= ops run through vendor kernels whose tensor core rounding differs by GPU, "
                "so they cannot be combined with portable tensor cores."),
+
+    # Ozaki scheme II: CRT matmuls on int8 tensor cores (docs/OZAKI2.md)
+    "TS1430": (ERROR, "crt_matmul_device_unsupported",
+               "The CRT matmul runs on CUDA tensors of an NVIDIA GPU from sm_80 on (int8 tensor "
+               "cores); its CPU twin is ozaki2.emulate."),
+    "TS1431": (ERROR, "crt_operands_not_exact",
+               "exact_matmul was given operands that need more than 62 bits per row or column to be "
+               "represented exactly; the correctly rounded product is refused, never approximated."),
+    "TS1432": (ERROR, "crt_reduction_too_long",
+               "The contracted dimension is above 131071 (int32 residue sums could overflow) or needs "
+               "more than 24 moduli."),
+    "TS1433": (ERROR, "crt_nonfinite_operands",
+               "exact_matmul and the CRT float64 matmul take finite operands only."),
+    "TS1434": (ERROR, "crt_shape_or_dtype",
+               "The CRT matmul takes M x K and K x N matrices of a supported dtype."),
+    "TS1435": (ERROR, "crt_cpu_mismatch",
+               "The CRT float64 matmul disagreed with a CPU float64 matmul beyond both proven "
+               "bounds on its first call for a shape."),
 
     # round once elementwise math (docs/ROUND_ONCE.md)
     "TS1089": (ERROR, "round_once_backend_unsupported",
@@ -1167,8 +1304,8 @@ CODES: Dict[str, tuple] = {
                "A kernel compiled with round once math uses an op that has no round once form (it "
                "covers exp, log, tanh, erf, rsqrt, sigmoid; sqrt, abs and neg are exact natively)."),
     "TS1093": (ERROR, "round_once_shape_unsupported",
-               "The kernel's loop shape evaluates a transcendental itself (the attention online "
-               "softmax) and has no round once form yet."),
+               "The kernel's loop shape evaluates a function itself that has no round once form "
+               "(the attention online softmax's exp has one; its base 2 form does not)."),
 
     # verified rotations before quantization (docs/ROTATION.md)
     "TS1020": (ERROR, "rotation_equivalence_failed",
@@ -1333,8 +1470,8 @@ CODES: Dict[str, tuple] = {
                "model through truestar.ir.import_module instead."),
     "TS1391": (ERROR, "native_setting_unimplemented",
                "config.json asks for a setting the native decoder does not implement (a rope scaling "
-               "other than default, linear or llama3, Qwen sliding windows, multimodal Gemma 3); "
-               "refused instead of ignored."),
+               "other than default, linear, llama3, yarn or longrope, Qwen sliding windows, a bidirectional "
+               "Gemma 3); refused instead of ignored."),
     "TS1392": (ERROR, "checkpoint_tensor_missing",
                "The native model needs a tensor the folder does not hold (every missing one is listed)."),
     "TS1393": (ERROR, "checkpoint_tensor_unexpected",
@@ -1351,6 +1488,19 @@ CODES: Dict[str, tuple] = {
     "TS1397": (ERROR, "pretrained_not_local",
                "from_pretrained was given something that is not a local folder; it never downloads "
                "from the Hub."),
+    "TS1398": (ERROR, "native_moe_setting_unimplemented",
+               "config.json asks for a mixture of experts setting the native decoder does not implement "
+               "(a router scoring or top k method other than softmax, or sigmoid with noaux_tc; experts not "
+               "divisible into n_group groups; k outside 1..experts); refused instead of ignored."),
+    "TS1399": (ERROR, "padding_mask_invalid",
+               "A padding mask passed to a native model is not [B, S] of 0 and 1 (or bool), or a row has "
+               "no real token."),
+    "TS1520": (INFO, "vision_tower_not_loaded",
+               "A multimodal Gemma 3 folder was loaded as its text model; its vision tower and projector "
+               "tensors were not loaded (listed in info.vision)."),
+    "TS1521": (ERROR, "image_tokens_refused",
+               "The ids hold the image token of a multimodal Gemma 3 loaded as its text model; images need "
+               "the vision tower, which is not native."),
     "TS1370": (ERROR, "lora_bad_config",
                "A LoRA configuration Truestar refuses (rank below 1, dropout outside [0, 1), a model "
                "that is not a truestar.nn layer); docs/LORA.md."),
@@ -1411,10 +1561,34 @@ CODES: Dict[str, tuple] = {
                "derived tolerance but lean one way (the TS960 lean test: mean signed error beyond "
                "what unbiased round to nearest allows, and above 1/64 of the size tolerance), on "
                "the example input."),
-    "TS1301": (WARNING, "kernel_reduced_precision",
-               "`truestar kernel`: the candidate's errors lean one way (TS1300's test) and its "
-               "source asks for reduced precision (TF32 matmuls, float16 or bfloat16 compute): a "
-               "precision verdict of its own, not a wrong number."),
+    "TS1301": (ERROR, "kernel_reduced_precision",
+               "`truestar kernel`: a float32 task computed in reduced precision. TF32 (its source "
+               "switches TF32 matmuls or convolutions on, a Triton tl.dot keeps its TF32 default, "
+               "a CUDA source uses TF32 types, or a TF32 flag is on while it runs on CUDA), or "
+               "float16 or bfloat16 compute that makes its errors lean one way (TS1300's test). "
+               "Divergent under the default policy (TF32_ON_FLOAT32 = 'fail'); suspect with "
+               "--allow-tf32, the explicit opt out, where the bound is derived for TF32."),
+    "TS1302": (WARNING, "kernel_task_cannot_distinguish",
+               "`truestar kernel`: the task's float64 reference does not move (within 4 float32 "
+               "ulps) when its inputs and weights are perturbed with a keyed RNG, so a constant "
+               "output would pass: a pass on this task says nothing, and the report is suspect, "
+               "not ok. A candidate that fails the reference still fails."),
+    # exact arithmetic equivalence in `truestar kernel` (truestar.symeq)
+    "TS1570": (ERROR, "kernel_not_equivalent",
+               "`truestar kernel`: the candidate computes another function than the reference in "
+               "exact arithmetic (every rounding taken as the identity), shown by an output "
+               "element whose residues differ at a random point of a finite field (a witness): a "
+               "wrong kernel even when every number is within the tolerance (a fault below dtype "
+               "resolution, such as a scale of 1 + 2^-7 on one tile)."),
+    "TS1571": (INFO, "kernel_equivalent",
+               "`truestar kernel`: the candidate and the reference agree on every output element "
+               "at a random point modulo a 31 bit prime: the same real function with probability "
+               "at least 1 - d/P per element. Rounding is left to the tolerance check."),
+    "TS1572": (INFO, "kernel_equivalence_unknown",
+               "`truestar kernel`: exact equivalence was not decided, with the reason: values "
+               "written by a custom kernel launch, an unmodeled op, outputs that differ only "
+               "where a selection (max, clamp, abs) decides, data read back into Python, random "
+               "numbers, or work beyond the size or time budget."),
 
     # compiled mixed precision training (compile_program mixed=True, docs/TRAINING.md)
     "TS1480": (ERROR, "mixed_precision_mismatch",
@@ -1428,22 +1602,238 @@ CODES: Dict[str, tuple] = {
                "branch decisions on near ties (a relu input within rounding of 0): the float64 reference "
                "taking this run's decisions matches every output within its bar. Listed in mixed_bounds."),
     "TS1482": (INFO, "mixed_precision_ill_conditioned",
-               "An output that the declared precision itself leaves more than 0.1 from float64 (a cancelling "
+               "Reserved, not reported by any command yet: an output that the declared precision itself leaves more than 0.1 from float64 (a cancelling "
                "bias gradient behind batch norm); its bar follows that distance and it is listed as ill "
                "conditioned in mixed_bounds."),
+    # ONNX import into the IR (truestar.interop.onnx_import, docs/ONNX_IMPORT.md)
+    "TS1490": (ERROR, "onnx_op_unsupported",
+               "An ONNX model holds ops the importer has no rule for. Every such op type is listed at once and "
+               "nothing is imported; supported_onnx_ops() lists what is translated."),
+    "TS1491": (ERROR, "onnx_attribute_unsupported",
+               "An ONNX node uses an attribute, rank or dtype outside what the importer translates exactly "
+               "(Conv or pooling that is not 2D, auto_pad SAME, asymmetric pads, a Slice step, BatchNormalization "
+               "in training mode, a run time tensor where a shape is needed). The node is named; nothing is imported."),
+    # torch free tensor runtime (truestar.runtime, docs/RUNTIME_NATIVE.md): experimental in 0.2
+    "TS1590": (ERROR, "runtime_driver_unavailable",
+               "The GPU driver library (nvcuda / libcuda, amdhip64 / libamdhip64) is missing, lacks an entry "
+               "point, or is older than CUDA 12.0."),
+    "TS1591": (ERROR, "runtime_driver_error",
+               "A GPU driver call made by the torch free runtime returned an error status."),
+    "TS1592": (ERROR, "runtime_out_of_memory",
+               "A device memory request of the torch free runtime could not be met (out of memory, or a pool "
+               "limit)."),
+    "TS1593": (ERROR, "runtime_tensor_refused",
+               "A runtime tensor operation was refused: dtype or device mismatch, negative or bad strides, or a "
+               "view outside its buffer."),
+    "TS1594": (ERROR, "runtime_dlpack_refused",
+               "A DLPack exchange was refused (unsupported dtype, device, version, lanes or flags)."),
+    "TS1595": (ERROR, "runtime_plan_invalid",
+               "An arena plan failed its check (overlap, alignment, size), or a request is not in the plan."),
+    "TS1596": (ERROR, "runtime_use_after_free",
+               "A runtime buffer was used after it was freed, or freed twice."),
+    "TS1597": (ERROR, "runtime_triton_without_torch",
+               "Triton could not be driven without torch (no usable launcher path), or a torch only Triton "
+               "feature was asked for."),
+    # Lumen PTX backend (truestar.lumen, docs/LUMEN.md); TS1600 to TS1619 are reserved for it
+    "TS1600": (ERROR, "lumen_shape_unsupported",
+               "The kernel shape is not supported by the Lumen PTX backend; Triton keeps the kernel."),
+    "TS1601": (ERROR, "lumen_op_unsupported",
+               "An operation has no Lumen lowering yet (log, tanh, erf, cos, sin, expm1: libdevice functions "
+               "in the Triton backend)."),
+    "TS1602": (ERROR, "lumen_mma_not_native",
+               "The declared MMA semantics are not honored natively on the target architecture."),
+    "TS1603": (ERROR, "lumen_ptx_tree_invalid",
+               "Translation validator: the emitted PTX does not keep the declared reduction tree, or has a "
+               "float op without a rounding modifier."),
+    "TS1604": (ERROR, "lumen_driver_error",
+               "The CUDA driver is not available to Lumen, or a driver call failed."),
+    "TS1605": (ERROR, "lumen_ptx_jit_failed",
+               "The PTX JIT (cuModuleLoadDataEx) failed on a Lumen kernel."),
+    "TS1606": (ERROR, "lumen_launch_invalid",
+               "The launch config or resources are invalid for the Lumen backend (reserved)."),
+    "TS1607": (ERROR, "lumen_spec_not_declared",
+               "Spec emulator: the semantics are not fully declared (a native approximate op), so there are no "
+               "spec bits."),
+    "TS1608": (ERROR, "lumen_type_error",
+               "Lumen type error: an implicit narrowing, or an OCP / FNUZ format mixup."),
+    "TS1609": (ERROR, "lumen_tree_invalid",
+               "An invalid reduction tree was declared to Lumen."),
+    "TS1610": (WARNING, "lumen_fell_back",
+               "Lumen was requested but the kernel (or one call signature) runs on Triton."),
+    "TS1611": (ERROR, "lumen_spec_bits_differ",
+               "The device bits of a Lumen kernel differ from the spec emulator (reserved for the runtime spec "
+               "check)."),
+    "TS1650": (ERROR, "verify_out_of_memory",
+               "The float64 verification (the derived tolerance of a program or of truestar.derive) would not fit "
+               "in memory: its estimate or growth passed the host memory left free (TRUESTAR_VERIFY_RESERVE_MB) "
+               "or TRUESTAR_VERIFY_MEM_MB, or an allocation failed; it stops before the process faults."),
+    "TS1655": (WARNING, "verifier_fault",
+               "An evaluation inside the float64 checks (a derived bound, a cut verdict, a float32 reference, a decision "
+               "replay) crashed for a reason other than an op it does not cover: a bug in the verifier, named with its "
+               "place. The verdict falls back as without that evaluation; TRUESTAR_VERIFY_FAULTS=raise raises it."),
+    # replica checkpoints and streaming data (docs/DATA.md), TS1700 to TS1709
+    "TS1700": (ERROR, "replica_checkpoint_incomplete",
+               "A replica checkpoint folder does not hold the training state exactly once: a replica's part is missing, the parts mix steps or replica counts, or a tensor is missing or in two parts. Nothing was loaded."),
+    "TS1701": (ERROR, "replica_checkpoint_corrupt",
+               'A file in a replica checkpoint folder is not a part written by save_replica, or fails its checksum.'),
+    "TS1702": (ERROR, "replica_checkpoint_other_step",
+               'A replica checkpoint was written by a step with another model, loss or optimizer settings (its layout free math hash differs); the number of replicas, micro batches and the sharding may differ, these may not.'),
+    "TS1703": (ERROR, "stream_bad_config",
+               'A stream loader setting is invalid: batch size or window below 1, a rank outside the world, fewer shard files than ranks, or a shard file that does not exist.'),
+    "TS1704": (ERROR, "stream_state_mismatch",
+               'A saved stream position was written with other settings (seed, batch size, shuffle, window, rank, world, drop_last) or another shard list than the stream loader it is restored into.'),
 }
 
 
 def severity(code: str) -> str:
+    """The severity of a code: "error", "warning" or "info".
+
+    Args:
+        code: a TS code, for example "TS010" (the keys of ``CODES``).
+    Returns:
+        "error", "warning" or "info". An error means the result or run is wrong or refused; a warning means it may be
+        wrong or slow; info is a fact worth knowing.
+    Raises:
+        KeyError: when ``code`` is not a code.
+    Example:
+        from truestar import codes
+
+        assert codes.severity("TS010") == "error"
+        assert codes.severity("TS094") == "info"
+        assert all(codes.severity(c) in ("error", "warning", "info") for c in codes.CODES)
+        try:
+            codes.severity("TS99999")
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("an unknown code has a severity")
+    """
     return CODES[code][0]
 
 
 def slug(code: str) -> str:
+    """The stable snake case name of a code, for example "divergence" for TS010.
+
+    Args:
+        code: a TS code, for example "TS010" (the keys of ``CODES``).
+    Returns:
+        The name that tools use in place of the number. No two codes share a slug.
+    Raises:
+        KeyError: when ``code`` is not a code.
+    Example:
+        from truestar import codes
+
+        assert codes.slug("TS010") == "divergence"
+        assert codes.slug("TS001") == "backend_unavailable"
+        names = [codes.slug(c) for c in codes.CODES]
+        assert len(names) == len(set(names))                      # one name per code
+        try:
+            codes.slug("TS99999")
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("an unknown code has a slug")
+    """
     return CODES[code][1]
+
+
+def fix(code: str) -> str:
+    """What to do about a code: the next command, flag or code change (src/truestar/code_fixes.py).
+
+    Every code has one; tests/test_error_codes.py fails on a code without it. Raises KeyError for a
+    name that is not a code.
+
+    Args:
+        code: a TS code, a str.
+    Returns:
+        the fix text of the code.
+    Raises:
+        KeyError: code is not in CODES.
+    """
+    from .code_fixes import FIXES
+
+    if code not in CODES:
+        raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
+    return FIXES[code]
+
+
+def explain(code: str) -> Dict[str, str]:
+    """Everything known about one code: code, severity, slug, meaning and fix (``truestar explain``).
+
+    Args:
+        code: a TS code, a str; case, spaces, brackets and a trailing colon are ignored.
+    Returns:
+        a dict with the keys "code", "severity", "slug", "meaning" and "fix".
+    Raises:
+        KeyError: code is not in CODES.
+    """
+    code = code.strip().upper().strip("[]:")
+    if code not in CODES:
+        raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
+    sev, name, meaning = CODES[code]
+    return {"code": code, "severity": sev, "slug": name, "meaning": meaning, "fix": fix(code)}
+
+
+_CODE_IN_TEXT = None
+
+
+def fix_line(message: str, code: Optional[str] = None) -> str:
+    """For an error message that names a TS code (or for ``code``, when the error carries it apart from
+    its message): the line naming its fix, else an empty string.
+
+    Used by Truestar's own exceptions (``CodedError``) so a raised error says what to do next. A
+    message that already carries a fix line gets none.
+
+    Args:
+        message: the text of an error message, a str.
+        code: the code the error carries apart from its message, a str, default None.
+    Returns:
+        the fix line (starting with a newline) or an empty string.
+    """
+    global _CODE_IN_TEXT
+    if "\n  fix (TS" in message:
+        return ""
+    if _CODE_IN_TEXT is None:
+        import re
+
+        _CODE_IN_TEXT = re.compile(r"\bTS\d{3,4}\b")
+    m = _CODE_IN_TEXT.search(message)
+    found = m.group(0) if m and m.group(0) in CODES else (code if isinstance(code, str) and code in CODES else None)
+    if found is None:
+        return ""
+    try:
+        text = fix(found)
+    except KeyError:
+        return ""
+    return f"\n  fix ({found}): {text} More: `truestar explain {found}`, or its row in docs/ERRORS.md."
+
+
+class CodedError:
+    """Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the
+    error's ``code`` attribute (docs/ERRORS.md). Put it first in the bases: ``class E(CodedError, ValueError)``.
+
+    Args:
+        The arguments are those of the exception class it is mixed into; the mixin adds none.
+    """
+
+    def __str__(self) -> str:
+        text = super().__str__()
+        return text + fix_line(text, getattr(self, "code", None))
 
 
 @dataclass
 class Issue:
+    """One finding of a report: its code, the message and the backend it is about (empty for the report).
+
+    ``as_dict()`` is the form the JSON reports carry (docs/AGENT_INTERFACE.md).
+
+    Args:
+        code: a TS code in CODES, a str.
+        message: what was found, a str.
+        backend: the backend the finding is about, a str, default empty (a report level issue).
+    Raises:
+        ValueError: code is not in CODES.
+    """
     code: str
     message: str
     backend: str = ""  # empty for report level issues
@@ -1453,6 +1843,12 @@ class Issue:
             raise ValueError(f"unknown truestar code {self.code}")
 
     def as_dict(self) -> Dict[str, str]:
+        """The issue as a JSON ready dict.
+
+        Returns:
+            dict with the keys "code", "slug" and "severity" (from the code table), "backend" (None for a
+            report level issue) and "message".
+        """
         return {
             "code": self.code,
             "slug": slug(self.code),

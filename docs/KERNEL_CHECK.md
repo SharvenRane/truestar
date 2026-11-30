@@ -249,7 +249,7 @@ Changes to the check, made from the first run's false fails:
   bound u sum_k |s_k| instead of the independent error model, since every step's rounding error
   then repeats; and batch norm (which instance norm runs on) had no model and got an elementwise
   bound; it now gets the layer norm model over its batch statistics.
-* `lean=True` (`truestar kernel --lean`, TS1300) runs the TS960 lean test of `truestar.bias` on the
+* `lean=True` (the default; `truestar kernel --no-lean` skips it, TS1300) runs the TS960 lean test of `truestar.bias` on the
   example input, effect floor 1/64 of the compiled kernels' size tolerance for the output dtype.
   Not on the value families: they squeeze intermediates into a few rounding intervals, where
   round to nearest itself leans (a correct unfused bfloat16 SiLU leans toward zero at x / 128,
@@ -440,6 +440,346 @@ step), level 2 task 16 (two kernels, one element of 8.9 million at 1.0x), instan
 (2.3x), a sum after a sigmoid on the constant tensor (2.6x); METR the reverse cumsum (3.2x), a fast
 math mish (3.1x) and a fast math tanh at large values (17.8x).
 
+### Fourth round: the running bound for norms (2026-11-25, CPU only, not rerun on the held out set)
+
+The norm false fails above are one pass kernels (KB level 1 tasks 35 and 40, level 2 task 17):
+they sum x and x^2 one term after another in float32 (one thread per group of 524288, or
+atomicAdd onto one address per row of 4194304) and take E[x^2] - E[x]^2. The norm rules had no
+running bound: a flat sqrt(K) u_acc (|mean| / std + 1). Changes (`src/truestar/tolerance.py`):
+
+* `_running_sigma`: sums, means and the norm statistics use the exact running sums (one cumsum;
+  no 32 term checkpoints, which only matmul needs). Rigorous `u_acc sum_k |s_k|` (Lean T5);
+  probabilistic `u_acc sqrt(sum_k s_k^2)` plus, in full, every term below one ulp of the running
+  sum. That charge is the root cause of the layer and group norm misses: round to nearest drops a
+  term below half an ulp, so a sum of squares (all terms one signed, many near 0) loses its small
+  squares with one sign, far past the independent model; a step's error is never above its term,
+  so the charge needs no assumption. The probabilistic tier also needs at most half of the
+  nonzero terms to repeat a value.
+* The tier tests run on a clean pass (no error added), for sums and norms only: the sum after a
+  sigmoid of a conv of a constant (KB level 2 task 65) repeats 16 values 225 times each, but the
+  error model had perturbed them into distinct values before the sum's test saw them.
+* `_stats_sigma`: layer, group, instance (batch) and RMS norm as a stable algorithm (two pass or
+  Welford) with both sums under the two tiers, to first order through the subtraction, variance
+  and rsqrt. The one pass variance is deliberately not modelled: `kernelbench.ln_one_pass` is a
+  fault the check must refuse.
+
+`scripts/repro_heldout_misses.py --norms` (CPU stand ins, worst ratio to the derived bound, before
+at db59544 and after; `--atomic` sums on CUDA with atomicAdd, `index_add_`):
+
+| case | sequential, before | sequential, after | atomics, before | atomics, after |
+|---|---|---|---|---|
+| group norm, one pass, groups of 524288 (task 35 at batch 2) | 0.96x | 0.028x | 0.95x | 0.046x |
+| layer norm, one pass, rows of 4194304 (task 40 at batch 2) | 7.04x | 0.026x | 7.05x | 0.026x |
+| instance norm, one pass, x / 128 (task 17) | 3.38x | 5.5x | 6.91x | 5.62x |
+| sum after sigmoid of a conv of a constant (task 65) | 1.54x | 0.031x | | |
+| reverse cumsum as total minus prefix (METR task 91) | 13.9x | 13.9x | | |
+
+On the held out GPU runs the same kernels were 5.6x (task 35) and 45.1x (task 40) over the old
+bound, about 6x more than these stand ins; the new bound has 36x to 38x of room on the stand ins,
+so about 6x on the held out runs if that factor carries over.
+Value families on CPU (`--families`, the model input varied, weights kept): group and layer norm
+pass large values, small values, the constant tensor and the large offset (0.017x to 0.056x); on
+the offset the one pass kernels pass because a sequential sum of 0.5 to 4 million terms near
+64 rms has no spread above one ulp of its running sum and gets the rigorous tier, which covers
+the cancellation there.
+
+**The price: resolution at very large K.** The stagnation charge is a worst case (every small
+square lost with one sign), so it grows with K. Bound over |y|, layer norm of a sequential one
+pass kernel, median: 1.1e-5 at K = 768 (the old rule gave about 1.7e-5), 3.4e-5 at 4096, 9.0e-4
+at 65536, 7.1e-2 at a million; the actual error is 3% to 8% of the bound throughout. A channel
+off by 2^-10 is refused at K = 4096, off by 2^-3 at a million (tested). The held out kernel at
+4 million terms really is 0.4% off float64, so any bound that passes it is at least that loose;
+the rest of the gap is the worst case charge times lambda (8 to 15), which the rigorous parts do
+not need (open, below).
+
+Not passed, by design:
+
+* **instance norm, one pass, x / 128** (task 17): the conv bias makes |mean| / std 25 to 50 and the
+  one pass variance cancels; that is the `ln_one_pass` fault. The same input through a two pass
+  kernel with the same sequential sums is 0.14x. The adjudication's 100x line calls this kernel
+  correct; under truestar's model it is a numerically unstable kernel, and the decision whether
+  the held out label should say so is open.
+* **reverse cumsum** (METR task 91): the kernel computes out[i] = total - prefix(i - 1) (its
+  source says so), so the last element, which any scan returns exactly (it is x[-1] alone),
+  carries the whole row's rounding error: 4.1 million ulps on the held out run. Passing it would
+  mean charging every cumsum element the error of the whole row, a loosening of the cumsum model.
+
+Open: the rigorous tier and the stagnation charge are worst cases, yet they enter sigma like the
+probabilistic tier and are multiplied by lambda (8 to 15) in the verdict. Charging them at
+1 / lambda would make them exactly the proved bound and about 10x tighter at large K, but the
+8 run estimate of sigma then needs its own sampling bound (the t quantile lambda carries now).
+
+Faults: every case of `truestar.kernelbench` keeps its verdict (`tests/test_tolerance.py`,
+`tests/test_kernelcheck.py`), and the self authored set (`scripts/bench_kernel_check.py --draws 3`,
+CPU, `results/heldout_runs/self_set_normlean.txt`): 0 false fails, 0 false passes with the lean
+verdict; without it the two documented below precision cases pass (the float16 scale of 1e-3 and
+the bfloat16 tail tile scaled by 1 + 2^-7, 3 of 3 each; the first is 3 of 3 at db59544 too, 2 of 3
+in the step 3 file, which an older commit wrote). Tests added in `tests/test_tolerance.py`:
+one pass norm sums pass and faults fail (above), repeated terms after upstream ops, one pass
+instance norm refused while two pass passes, the half softmax bound; all but the instance norm
+refusal fail at
+db59544.
+
+Not rerun on the held out GPU set (no Modal budget used): the false fail and false pass tables
+above are unchanged until that rerun.
+
+### Fifth round: the numerics policy (2026-11-28, replayed on the recorded results)
+
+Three rules and one adjudication pass. The two policy values are the owner's call of 2026-11-27
+and are the shipped defaults (named constants at the top of `src/truestar/kernelcheck.py`). Every
+justification below is Truestar's own measured data; no outside source is cited for them.
+
+**(a) TF32 on a float32 task is a failure (TS1301, divergent).** `TF32_ON_FLOAT32 = "fail"`.
+Evidence of TF32: the candidate's Python code switches TF32 matmuls or convolutions on
+(`allow_tf32 = True`, `set_float32_matmul_precision("high")`, `fp32_precision = "tf32"`,
+`input_precision="tf32"`), a Triton `tl.dot` keeps Triton's TF32 default for float32 operands, a
+CUDA source uses a TF32 type or instruction, or, on CUDA, a TF32 flag is found on after a
+candidate call or a TF32 matmul flag is already on when the check starts. Comments, docstrings
+and other prose in the file are not scanned for the Python patterns. On CUDA the check runs with
+torch's TF32 flags off and restores them after, so cuDNN's TF32 default (on in torch) no longer
+reaches either the candidate or the bound, and the bound is derived for IEEE float32. float16 or
+bfloat16 compute that makes the errors lean (the old TS1301 path) is divergent too. The only opt
+out is explicit: `check_kernel(allow_tf32=True)` or `truestar kernel --allow-tf32`, which derives
+the bound for TF32 as torch's flags stand and keeps the old suspect verdict.
+
+Why: all 3 METR false passes after the third round were TF32 kernels (level 1 tasks 2 and 18,
+level 2 task 10), and 2 of them passed only because their module level `allow_tf32 = True` ran at
+import, before the bound was derived, so the bound itself became a TF32 bound (worst 0.58x of it
+in both); task 10 passed at 0.64x of a bound derived with cuDNN's TF32 default on.
+
+**(b) Bounded exceedance** (`truestar.tolerance.Exceedance`, `kernelcheck.EXCEEDANCE`): at most
+1 element per million of an output (at least 1) may be over its bound, each at most 1.5x it, and
+never on a tile edge (index 0 or 15 modulo 16 in any dim or in the flat index), the first or last
+index of a dim, the partial last tile of a dim, or within one of the diagonal of the last two dims.
+A non finite mismatch or an RMS error over the limit keeps the strict verdict. Every excused
+element is named with its ratio in a note of the report. It is a named policy of
+`Tolerance.check(exceedance=...)`, off by default there, on by default in `truestar kernel`, and
+`--strict-bound` (or `exceedance=None`) turns it off.
+
+**(c) Task degeneracy (TS1302).** After the variants, the float64 reference reruns on 2 keyed
+perturbations of the inputs (each floating input redrawn with its mean and std) and of an
+nn.Module reference's parameters (each moved by half its mean magnitude). When no output element
+moves by more than 4 float32 ulps (plus 4 times the output RMS times float32 unit roundoff;
+integer outputs: any change; NaN must stay NaN), a constant output would pass, so a pass is
+reported suspect with TS1302 and `report.task == "cannot_distinguish"`. A candidate that fails the
+reference still fails. `--no-degeneracy` turns it off. Held out: `scripts/heldout_degeneracy.py`
+(reference only, CPU, float64) and `heldout_summary.py --degeneracy` drop such kernels from both
+denominators.
+
+**Hand adjudication of the residuals.** `tests/data/heldout/hand_adjudication.json` gives a
+reason, read from the source, for each of the 19 residual false fails and false passes of the
+third round tables (task scope, numerics policy, adjudicated labels). Two labels change, for the
+reason the rules already used for 4 kernels: KB level 2 o1 tasks 90 and 95 draw a parameter with
+`torch.randn(..., device="cuda")`, so KernelBench's harness compared unshared weights (its
+average difference, 0.415 and 0.24 in all 5 trials, is the weight difference); with the reference's
+weights both pass every variant. The others keep their labels and name what they show: two KB
+BatchNorm kernels fold running statistics (right in this harness's eval mode, wrong in
+KernelBench's train mode: the check does not cover train mode BatchNorm); an argmin that returns
+int32 where the task returns int64 (the integer compare casts, so the dtype contract is not
+checked); a tanh GELU after a LogSumExp whose inputs no value family drives into the range where
+tanh and erf GELU differ; three norm and sum kernels measured before the fourth round's running
+bound (CPU stand ins now pass, not rerun on the GPU); and the two fast math kernels and the reverse
+cumsum the doc already lists.
+
+**Measured, replayed on the recorded third round results** (`heldout_summary.py
+results/heldout_runs/out2,results/heldout_runs/out3 --replay-policy [--hand] [--degeneracy
+results/heldout_runs/degeneracy.json]`; task scope, numerics policy, lean on; before is
+`summary_step3.txt`, reproduced exactly):
+
+| step | KB false fail | KB false pass | METR false fail | METR false pass |
+|---|---|---|---|---|
+| third round (`summary_step3.txt`) | 6/168 (3.6%) | 7/109 (6.4%) | 3/84 (3.6%) | 3/42 (7.1%) |
+| + TF32 policy, bounded exceedance (`summary_step5_tf32.txt`) | 6/168 (3.6%) | 7/109 (6.4%) | 3/84 (3.6%) | 0/42 (0.0%) |
+| + degenerate tasks out of both denominators (`summary_step5_degeneracy.txt`) | 6/163 (3.7%) | 6/107 (5.6%) | 3/84 (3.6%) | 0/42 (0.0%) |
+| + hand adjudication (`summary_step5_hand.txt`) | 6/165 (3.6%) | 4/105 (3.8%) | 3/84 (3.6%) | 0/42 (0.0%) |
+
+Baselines on the last row: KB assert_close 61/165 (37.0%) and 9/105 (8.6%), allclose 1e-2 5/165
+(3.0%) and 18/105 (17.1%); METR unchanged (assert_close 32/84 and 3/42, allclose 1e-2 6/84 and
+9/42). Strict rule, last row: KB 14/173 (8.1%) and 4/97 (4.1%), METR 7/88 (8.0%) and 0/38.
+Precision shedding counted correct, last row: METR 7/88 (8.0%) and 0/38; quote the policy with
+the number.
+
+Degenerate tasks (`results/heldout_runs/degeneracy.json`; 309 problems, 271 not degenerate, 33
+too large for a float64 CPU run at over 20 million input elements, not measured): KB level 1
+task 50 (a product of 256 normal values underflows float32 to 0 everywhere), level 2 task 13 (a
+softmax over the one channel a mean keeps), 66 (the same after a dropout), 80 (a max minus its own
+mean over a size 1 dim, 0 everywhere) and 83 (min with 0 then clamp to [0, 1], 0 everywhere).
+7 finished kernels sit on them (6 labelled correct, 1 wrong) and leave both denominators. The
+held out kernel the memo named (KB level 2 task 13) is among the 15 results dropped for a float64
+reference out of memory, so it is not in these tables.
+
+What the replay can and cannot show:
+
+* TF32: the source scan flags 6 METR kernels (the 3 false passes and 3 Triton kernels whose
+  `tl.dot` keeps the TF32 default; those 3 were already rejected at 170x or more on every task variant) and no KB
+  kernel, and the 2 lean TS1301 verdicts become rejections. METR false pass goes from 3/42 to
+  0/42; false fail is unchanged on the main table (precision shedding counts as wrong there). In
+  the sensitivity table that counts precision shedding as correct, METR false fail goes from 4/88
+  to 7/88: that is the policy, not a defect. Not replayable: correct convolution kernels now run
+  and are bounded with cuDNN TF32 off (the recorded runs had it on); a candidate with a custom
+  convolution is now held to the float32 bound. That needs a GPU rerun of the held out
+  convolution kernels, not done (no Modal budget).
+* Bounded exceedance: it excuses no recorded variant. The two kernels it was meant to clear (KB
+  level 2 task 16, one element of 8921088 at 1.046x on the example input) sit at channel 0, and
+  on the large values family 6 elements at up to 1.03x include column 0; on the large offset one
+  element sits at row 31 of 33. Each is a guarded place under the owner's guard, so both stay
+  false fails. A replay can only excuse a variant with a single bad element (the record keeps only
+  the worst index), so a rerun can excuse more than this, never fewer. No wrong kernel is excused.
+* Faults: every self authored case keeps its verdict with the policy on
+  (`tests/test_kernelcheck.py::test_rates_against_single_input_allclose`, 0 false fails and 0
+  false passes), and `tests/test_kernelcheck_policy.py` injects a 1% single element error, float16
+  and bfloat16 accumulators, wrong tile edges and tails, one wrong element, and TF32 emulated
+  without any flag: all rejected before and after.
+
+### Sixth round: the three gaps of the hand adjudication (2026-11-28)
+
+The hand adjudication named three things the check did not look at. All three are closed.
+
+**(a) Output dtype (TS208, divergent).** Each output must have the dtype the reference returns
+on the same inputs, run as given (one extra reference run per set of input dtypes). No cast is
+applied before the compare: an argmin that returns int32 where the task returns int64 used to pass
+because the integer compare cast the reference, and a float16 output used to lower the derived
+bound to float16's (the bound follows `like=out`), so a half precision result passed a float32
+task. When the reference does not run in the inputs' own dtype (a float32 module on a float16
+dtype variant), the float64 run still fixes the integer and boolean outputs. Shapes were already
+compared exactly. A reference must therefore return the task's dtype: one that widens its result
+to float64 on float32 inputs asks for float64.
+
+**(b) BatchNorm in train mode (TS209 for the running statistics).** A KernelBench `Model` with
+BatchNorm layers is a train mode task: a new nn.Module is in train mode and KernelBench never
+calls `eval()`. `kernelcheck.task_modes` (used by `load_pair` and `scripts/bench_heldout.py`)
+puts such a Model and its ModelNew in train mode, with the layers that draw random numbers there
+(dropout, RReLU) in eval mode, since no reference with random outputs can be checked. If the
+reference is still random in that mode (a functional dropout that follows `self.training`), both
+run in eval mode and a warning says so. `MODE = "eval"` in ref.py or `truestar kernel
+--eval-mode` gives the earlier behaviour. `check_kernel` itself runs a reference module in the
+mode its layers are in. On the example inputs the running statistics are checked too: before
+every candidate call the candidate's state is put back (so each call starts from the reference's
+statistics), and after the call its tensors named as the reference's layers (`bn.running_mean`,
+`bn.running_var`; buffers, or parameters that take no gradient) are judged against the float64
+statistics with a derived bound. Those are rebuilt from each layer's input with plain ops (mean,
+unbiased variance, the momentum update, cumulative when momentum is None), so the bound comes from
+the same error model as any output. A layer the reference's forward does not call keeps its
+statistics, and they are still paired with the candidate's tensors of the same names; a candidate
+may leave such a layer out. A candidate without the tensors of a layer that runs is not checked
+for the running statistics, and a note says so.
+
+**(c) Driven outputs (a value family).** The scale, offset and constant families leave the
+outputs of a LogSumExp over 512 values above log(512), so a function after it only ever sees one
+range. `driven_variants` moves the first floating input along the gradient of the float64
+reference's summed output (at most 40 normalized steps of a quarter of the input's norm, 20 s)
+and keeps the inputs where the mean output is 0.5 and 0.75 of the example's output RMS lower and
+0.5 higher (bisection on the last step). The float64 reference is the truth on any input it
+accepts, so the search only chooses where to look. No variant when the reference is not
+differentiable in that input, has no floating output, or a target is not reached.
+
+**Tests** (`tests/test_kernelcheck_gaps.py`, the real KernelBench task files with CPU stand ins
+that compute what the held out kernels' sources compute; each fails on the checker before this
+round): the int32 argmin of level 1 task 52 (TS208); BatchNorm folded from running statistics on
+level 2 tasks 97 and 73 and level 1 task 33 (over 100x the bound in train mode, a pass with
+`MODE = "eval"`); a train mode kernel that leaves no or a biased running variance (TS209) while
+the one with the right update passes; the tanh GELU of level 2 task 64, which passes every
+earlier family and is rejected on the outputs driven down.
+
+**Replayed on the recorded third round results** (`heldout_summary.py
+results/heldout_runs/out2,results/heldout_runs/out3 --replay-policy --hand --degeneracy
+results/heldout_runs/degeneracy.json [--gaps]`; task scope, numerics policy, lean on; output in
+`summary_step6_gaps.txt`). The held out kernels are CUDA sources and were not rerun (no GPU
+budget): `--gaps` applies `tests/data/heldout/gap_replay.json`, one entry per kernel read from
+its source, each rejection measured on the stand in above.
+
+| step | KB false fail | KB false pass | METR false fail | METR false pass |
+|---|---|---|---|---|
+| fifth round, last row (`summary_step5_hand.txt`) | 6/165 (3.6%) | 4/105 (3.8%) | 3/84 (3.6%) | 0/42 (0.0%) |
+| + the three gaps (`summary_step6_gaps.txt`) | 6/164 (3.7%) | 0/106 (0.0%) | 3/84 (3.6%) | 0/42 (0.0%) |
+
+The 4 KernelBench false passes go: level 1 o1 task 52 (dtype), level 2 r1 task 97 and o1 task 73
+(folded BatchNorm), level 2 r1 task 64 (tanh GELU). Without the lean test the row goes from
+5/105 to 0/106 (level 2 o1 task 41 folds BatchNorm too). One kernel changes label: level 1 r1
+task 33, published correct, reads only its own running statistics, so in train mode it is about
+1e-3 from the batch normalized output, inside KernelBench's 1e-2 and far over 100x the float32
+bound (the adjudication's rule for wrong); under the strict rule it stays correct and is a
+false fail there (KB strict: 14/173 to 15/173, false pass 4/97 to 0/97).
+
+What this replay does not show, and a GPU rerun of both sets would (`python
+scripts/bench_heldout.py --run results/heldout_runs/items.json --out-dir results/heldout_runs/out6
+--workers 4`, then the summary on `out6` with `--hand --degeneracy`):
+
+* the dtype check on the kernels without a recorded dtype error (KernelBench recorded one for
+  task 52 only; METR's set has no such record);
+* level 2 r1 task 39, the one held out kernel with its own train mode path (a one pass variance),
+  left as recorded;
+* the driven outputs on the other 402 kernels. They can only add rejections, so the false pass
+  numbers are upper bounds and the false fail numbers lower bounds. On CPU, every correct kernel
+  of the self authored set still passes with them on
+  (`tests/test_kernelcheck.py::test_rates_against_single_input_allclose`);
+* the baselines on the train mode tasks (their columns are the recorded eval mode ones);
+* the ratio of level 1 r1 task 33 at the task's size (measured at 8 x 64 x 32 x 32).
+
+## Exact arithmetic equivalence (TS1570 to TS1572, `truestar.symeq`)
+
+No tolerance catches a fault smaller than the rounding a correct kernel is allowed:
+`mm_scale_1e-3_fp16` (a GEMM times 1.001, two float16 ulps) and a bfloat16 tail tile times 1 + 2^-7
+pass every bound that also passes the correct kernel. After the numeric variants, `truestar kernel`
+asks a second question on the example inputs: do the two compute the same function of their
+inputs when every rounding is the identity? Rounding stays with the tolerance check.
+
+**How.** Both kernels run under a dispatch mode that shadows every floating tensor with its value
+at a random point of a finite field: each input element gets a random residue modulo the safe
+prime P = 2147483579 = 2Q + 1 and, independently, modulo Q. Ring ops act on both residues, division
+uses the field inverse, matmuls and convolutions run exactly in float64 on 16 bit halves of the
+residues. `exp` maps the residue modulo Q to 9^r modulo P (9 has order Q), so exp(a + b) =
+exp(a) exp(b) holds exactly and a softmax with any running max (online softmax, flash attention)
+equals the plain one; sigmoid, tanh, SiLU and GELU's tanh form go through it. `sqrt`, `erf`, `log`
+are uninterpreted (a keyed hash of the argument); so are selections (max, min, clamp, relu, abs),
+with max and min symmetric in their operands and an `amax` the same hash on the same values.
+Views, slices, indexing, padding, concatenation and in place writes move residues as they move
+values; masks and indices come from the concrete run. Constants are their exact binary values,
+except that a value within a few float64 ulps of a rational with denominator up to 4096, or of the
+square root of one, is taken as that number (x / 6 equals x * (1 / 6); a float32 rounded 1/6 does
+not).
+
+**Verdicts.** NOT EQUIVALENT (TS1570, the report becomes divergent): an output element with
+different residues, a proof that the real functions differ (modulo the uninterpreted functions,
+which both sides must use: when their sets differ, or the difference sits only where a selection
+decides, the verdict is UNKNOWN instead). The witness is the element, the seed, both residues and
+both concrete outputs there; `check_equivalence(ref, cand, inputs, seed=...)` replays it.
+EQUIVALENT (TS1571): every element agrees, so the two are the same rational function with
+probability at least 1 - d/P per element. UNKNOWN (TS1572) with the reason: values written by a
+custom kernel launch (no ATen op computes them), an unmodeled op, bit reinterpretation, a value read
+back into Python, random numbers, or beyond 60 million shadow elements, 4e10 multiply adds or the
+time budget (30 s in `truestar kernel`). `--no-symbolic` skips it.
+
+**Measured (2026-11-25, CPU, `scripts/bench_symeq.py`; `results/symeq_self_set.json`,
+`results/symeq_heldout.json`).**
+
+| set | kernels | wrong caught | false alarms | correct proved equivalent | UNKNOWN | median s |
+|---|---|---|---|---|---|---|
+| self authored, 3 input draws | 49 x 3 | 48 of 78 | 0 of 69 | 69 of 69 | 9 (6.1%) | 0.04 |
+| KB held out | 356 | 0 of 116 | 0 of 240 | 0 | 356 (100%) | static |
+| METR held out | 171 | 0 of 5 | 0 of 166 | 5 | 166 (97.1%) | 0.37 |
+
+The 6.1% UNKNOWN rate is of the self authored set only. On the held out sets almost every kernel
+is UNKNOWN (97.1% METR, 100% KB), mostly because custom kernel launches write values no ATen op
+computes; quote the rate with the set it comes from.
+
+* Both documented misses are caught on every draw: `mm_scale_1e-3_fp16`, and the last 1024 row tile
+  scaled by 1 + 2^-7 in float16 and bfloat16 (witness in row 3072, exactly the 65536 tile elements
+  differ). Also caught: column and K tails, both constant scales, softmax tail, the attention mask
+  edge and scale, both epsilon faults, the racy row sum (on the run where a block was lost), the
+  row sum tail, the last GELU element and the last channel's bias.
+* Not caught by design, all rounding or input dependent faults that the numeric check owns:
+  float16 and bfloat16 accumulation (both tail tile variants too), softmax without the max (only
+  overflows), the contiguity and even shape cases (correct at the example's layout and shape).
+  UNKNOWN: TF32 operand rounding (bit tricks), one pass variance (`clamp_min` decides), tanh GELU
+  against erf GELU (different unmodeled functions).
+* Held out: every KB candidate and 137 METR candidates launch their own kernels (CUDA through
+  `load_inline`, Triton), so no ATen op computes their outputs; they count as UNKNOWN without being
+  built (the dynamic path gives the same verdict, `test_values_written_outside_aten_are_unknown`).
+  Of the 34 METR candidates written in PyTorch (all labeled correct): 5 EQUIVALENT, 27 beyond the
+  size budget at the task's shapes, 2 unmodeled (vector norm, max pooling). No wrong
+  held out kernel is expressible, so the held out catch rate is not measured.
+
 ## `@truestar.verified_autotune` (R7)
 
 `@triton.autotune` times each config and keeps the fastest, so a config that is fast and wrong is
@@ -494,6 +834,9 @@ oracle.
 * Op blame sees ATen ops only. Triton and CUDA launches are not ATen ops; for them the element
   location is the blame.
 * Nondeterminism is reported (TS203, suspect) but not separated from a wrong value when both happen.
-* `verified_autotune` checks each config on the arguments of the first call per key; a config right
+* The TF32 source scan reads the whole file the candidate is defined in (module level flags are
+  how held out kernels switch TF32 on). A candidate defined in a larger file that sets a TF32 flag
+  elsewhere is flagged too; put candidates in their own file. A CUDA TF32 type is matched in any
+  string, Python flags only in code.* `verified_autotune` checks each config on the arguments of the first call per key; a config right
   there and wrong at another size within the same key is not caught. Key on every size that a block
   size must divide.

@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 import torch
 
 from .. import rng
+from ..codes import CodedError, fix_line
 from ..frontend.types import DTYPES, TensorSpec, parse_dim
 
 # ----------------------------------------------------------------------------- initializers
@@ -36,7 +37,15 @@ from ..frontend.types import DTYPES, TensorSpec, parse_dim
 
 def fans(shape: Tuple[int, ...]) -> Tuple[int, int]:
     """(fan_in, fan_out) of a weight as torch.nn.init computes them: dims 1 and 0 times the product
-    of the remaining (receptive field) dims; a 1D tensor has fan_in = fan_out = its length."""
+    of the remaining (receptive field) dims; a 1D tensor has fan_in = fan_out = its length.
+
+    Args:
+        shape: shape of a weight, a tuple of ints with at least one dim.
+    Returns:
+        The pair ``(fan_in, fan_out)`` of ints.
+    Raises:
+        ValueError: when ``shape`` has no dims.
+    """
     if len(shape) == 0:
         raise ValueError("fan in and fan out need a tensor of at least one dim")
     if len(shape) == 1:
@@ -47,7 +56,17 @@ def fans(shape: Tuple[int, ...]) -> Tuple[int, int]:
 
 def gain(nonlinearity: str = "linear", param: Optional[float] = None) -> float:
     """The gain torch.nn.init.calculate_gain gives ``nonlinearity`` (linear, conv, sigmoid 1; tanh
-    5/3; relu sqrt 2; leaky_relu sqrt(2 / (1 + a^2)) with a = ``param`` or 0.01; selu 3/4)."""
+    5/3; relu sqrt 2; leaky_relu sqrt(2 / (1 + a^2)) with a = ``param`` or 0.01; selu 3/4).
+
+    Args:
+        nonlinearity: name such as "linear", "conv2d", "sigmoid", "tanh", "relu", "leaky_relu" or "selu" (default
+            "linear").
+        param: the negative slope of "leaky_relu" (float, default None meaning 0.01); read only for that name.
+    Returns:
+        The gain as a float.
+    Raises:
+        ValueError: when there is no gain for ``nonlinearity``.
+    """
     if nonlinearity in ("linear", "conv1d", "conv2d", "conv3d", "conv_transpose1d", "conv_transpose2d",
                         "conv_transpose3d", "sigmoid"):
         return 1.0
@@ -70,7 +89,16 @@ class Init:
     (standard deviation ``scale``, cut to [``lo``, ``hi``], torch's trunc_normal_ by inverse CDF), or a
     shape dependent scheme whose bound or deviation comes from the parameter's fans at draw time:
     "xavier_uniform", "xavier_normal" (``scale`` is the gain), "kaiming_uniform", "kaiming_normal"
-    (``scale`` is the gain, ``mode`` "fan_in" or "fan_out")."""
+    (``scale`` is the gain, ``mode`` "fan_in" or "fan_out").
+
+    Args:
+        kind: the scheme, one of "normal", "uniform", "constant", "trunc_normal", "xavier_uniform", "xavier_normal",
+            "kaiming_uniform" or "kaiming_normal".
+        scale: standard deviation, bound, constant value or gain, as the scheme reads it (float).
+        lo: lower cut of "trunc_normal" (float, default -2.0).
+        hi: upper cut of "trunc_normal" (float, default 2.0).
+        mode: "fan_in" or "fan_out", read by the kaiming schemes (default "fan_in").
+    """
 
     kind: str
     scale: float
@@ -79,7 +107,15 @@ class Init:
     mode: str = "fan_in"
 
     def resolve(self, shape: Tuple[int, ...]) -> "Init":
-        """The plain normal or uniform Init a shape dependent scheme is for this shape."""
+        """The plain normal or uniform Init a shape dependent scheme is for this shape.
+
+        Args:
+            shape: shape of the parameter the fans are taken from (tuple of ints, at least one dim for the shape
+                dependent schemes).
+        Returns:
+            The Init itself for "normal", "uniform", "constant" and "trunc_normal"; for the xavier and kaiming schemes
+            a new Init of kind "normal" or "uniform" with the standard deviation or bound those fans give.
+        """
         if self.kind in ("xavier_uniform", "xavier_normal"):
             fi, fo = fans(shape)
             std = self.scale * math.sqrt(2.0 / float(fi + fo))
@@ -91,6 +127,19 @@ class Init:
         return self
 
     def draw(self, shape: Tuple[int, ...], dtype: torch.dtype, key: int, site: str) -> torch.Tensor:
+        """Draw a tensor of ``shape`` and ``dtype`` from this initializer at ``key``.
+
+        Args:
+            shape: shape of the tensor to draw.
+            dtype: torch dtype of the result.
+            key: int key of the draw (``param_key(seed, path)`` for a layer parameter).
+            site: name of the random site of the draw, the parameter's path for a layer parameter.
+        Returns:
+            The drawn tensor; the same bits on every backend for the same arguments. A "constant" initializer
+            ignores ``key`` and ``site``.
+        Raises:
+            ValueError: when ``kind`` is not a known initializer.
+        """
         if self.kind == "constant":
             return torch.full(shape, float(self.scale), dtype=dtype)
         if self.kind.startswith(("xavier", "kaiming")):
@@ -120,14 +169,35 @@ def _normal_cdf(x: float) -> float:
 
 
 def normal(std: float) -> Init:
+    """Initializer drawing from a normal distribution with mean 0 and standard deviation ``std``.
+
+    Args:
+        std: standard deviation (float).
+    Returns:
+        An Init of kind "normal" with that standard deviation and mean 0.
+    """
     return Init("normal", float(std))
 
 
 def uniform(bound: float) -> Init:
+    """Initializer drawing uniformly from [-bound, bound).
+
+    Args:
+        bound: half width of the interval (float).
+    Returns:
+        An Init of kind "uniform" on [-bound, bound).
+    """
     return Init("uniform", float(bound))
 
 
 def constant(value: float) -> Init:
+    """Initializer filling every element with ``value``.
+
+    Args:
+        value: the number every element equals (float).
+    Returns:
+        An Init of kind "constant".
+    """
     return Init("constant", float(value))
 
 
@@ -137,19 +207,78 @@ ones = constant(1.0)
 
 def trunc_normal(std: float = 1.0, lo: float = -2.0, hi: float = 2.0) -> Init:
     """Normal with standard deviation ``std`` (before the cut) truncated to [lo, hi] (absolute
-    bounds, as torch.nn.init.trunc_normal_); ViT and timm models start from it."""
+    bounds, as torch.nn.init.trunc_normal_); ViT and timm models start from it.
+
+    Args:
+        std: standard deviation of the normal before the cut (default 1.0); must be above 0.
+        lo: lower bound of every drawn value (default -2.0).
+        hi: upper bound of every drawn value (default 2.0); must be above ``lo``.
+    Returns:
+        An :class:`Init` of kind "trunc_normal". Pass it in ``layer.init(seed, rules={"w": nn.trunc_normal()})``
+        or as the ``Param`` initializer of a layer; the draw is keyed, so the same seed gives the same bits.
+    Raises:
+        ValueError: when ``lo`` is not below ``hi`` or ``std`` is not above 0.
+    Example:
+        import torch
+        from truestar import nn
+
+        init = nn.trunc_normal(std=0.02, lo=-0.04, hi=0.04)
+        assert init.kind == "trunc_normal" and init.lo == -0.04 and init.hi == 0.04
+
+        lin = nn.Linear(16, 16, dtype="f64")
+        p = lin.init(seed=0, rules={"w": init})
+        assert p["w"].abs().max() <= 0.04
+        assert torch.equal(p["w"], lin.init(seed=0, rules={"w": init})["w"])
+        assert torch.equal(p["b"], lin.init(seed=0)["b"])   # another parameter keeps its bits
+
+        try:
+            nn.trunc_normal(lo=1.0, hi=-1.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("lo must be below hi")
+    """
     if not lo < hi or not std > 0:
         raise ValueError(f"need lo < hi and std > 0, got {lo}, {hi}, {std}")
     return Init("trunc_normal", float(std), float(lo), float(hi))
 
 
 def xavier_uniform(gain: float = 1.0) -> Init:
-    """U[-b, b] with b = gain sqrt(6 / (fan_in + fan_out)) from the parameter's shape (Glorot)."""
+    """U[-b, b] with b = gain sqrt(6 / (fan_in + fan_out)) from the parameter's shape (Glorot).
+
+    Args:
+        gain: multiplier of the bound (default 1.0); ``nn.gain("relu")`` gives the usual value for relu.
+    Returns:
+        An :class:`Init` of kind "xavier_uniform". The bound is worked out from the shape of each
+        parameter it is applied to, at draw time. Pass it in ``layer.init(seed, rules={"w": nn.xavier_uniform()})``
+        or as the ``Param`` initializer of a layer.
+    Example:
+        import math
+
+        import torch
+        from truestar import nn
+
+        init = nn.xavier_uniform()
+        assert init.kind == "xavier_uniform" and nn.xavier_uniform(2.0).scale == 2.0
+
+        lin = nn.Linear(4, 6, dtype="f64")
+        p = lin.init(seed=0, rules={"w": init})
+        bound = math.sqrt(6.0 / (4 + 6))
+        assert p["w"].abs().max() <= bound
+        assert p["w"].abs().max() > 0.5 * bound
+        assert torch.equal(p["b"], lin.init(seed=0)["b"])   # another parameter keeps its bits
+    """
     return Init("xavier_uniform", float(gain))
 
 
 def xavier_normal(gain: float = 1.0) -> Init:
-    """N(0, std^2) with std = gain sqrt(2 / (fan_in + fan_out))."""
+    """N(0, std^2) with std = gain sqrt(2 / (fan_in + fan_out)).
+
+    Args:
+        gain: multiplier of the standard deviation (float, default 1.0).
+    Returns:
+        An Init of kind "xavier_normal"; the standard deviation is taken from the parameter's fans when it is drawn.
+    """
     return Init("xavier_normal", float(gain))
 
 
@@ -161,27 +290,63 @@ def _kaiming(kind, a, mode, nonlinearity):
 
 def kaiming_uniform(a: float = 0.0, mode: str = "fan_in", nonlinearity: str = "leaky_relu") -> Init:
     """U[-b, b] with b = gain sqrt(3 / fan) (He), torch.nn.init.kaiming_uniform_'s arguments.
-    ``kaiming_uniform(a=sqrt(5))`` is torch.nn's default Linear and Conv weight bound 1 / sqrt(fan_in)."""
+    ``kaiming_uniform(a=sqrt(5))`` is torch.nn's default Linear and Conv weight bound 1 / sqrt(fan_in).
+
+    Args:
+        a: negative slope of the leaky relu the gain is taken for (float, default 0.0).
+        mode: "fan_in" or "fan_out", the fan the bound divides by (default "fan_in").
+        nonlinearity: name the gain is taken for (default "leaky_relu"), as in ``gain``.
+    Returns:
+        An Init of kind "kaiming_uniform".
+    Raises:
+        ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+    """
     return _kaiming("kaiming_uniform", a, mode, nonlinearity)
 
 
 def kaiming_normal(a: float = 0.0, mode: str = "fan_in", nonlinearity: str = "leaky_relu") -> Init:
-    """N(0, std^2) with std = gain / sqrt(fan)."""
+    """N(0, std^2) with std = gain / sqrt(fan).
+
+    Args:
+        a: negative slope of the leaky relu the gain is taken for (float, default 0.0).
+        mode: "fan_in" or "fan_out", the fan the standard deviation divides by (default "fan_in").
+        nonlinearity: name the gain is taken for (default "leaky_relu"), as in ``gain``.
+    Returns:
+        An Init of kind "kaiming_normal".
+    Raises:
+        ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+    """
     return _kaiming("kaiming_normal", a, mode, nonlinearity)
 
 
 def fan_in_uniform(fan_in: int) -> Init:
     """Uniform on [-1/sqrt(fan_in), 1/sqrt(fan_in)): the scale torch.nn uses by default for linear and
-    conv weights and biases, so trained models start from the same distribution."""
+    conv weights and biases, so trained models start from the same distribution.
+
+    Args:
+        fan_in: number of inputs each output reads (int; values below 1 count as 1).
+    Returns:
+        An Init drawing uniformly on [-1/sqrt(fan_in), 1/sqrt(fan_in)).
+    """
     return uniform(1.0 / math.sqrt(max(int(fan_in), 1)))
 
 
 @dataclasses.dataclass(frozen=True)
 class Param:
-    """One parameter of a layer: its shape (ints) and how it is initialized."""
+    """One parameter of a layer: its shape (ints), how it is initialized and, when it differs from
+    the layer's dtype, its own dtype (a torch dtype or a name; the packed codes and scales of a
+    quantized linear, ``truestar.quant.native``).
+
+    Args:
+        shape: shape of the tensor, a tuple of ints.
+        init: the Init the tensor is drawn from.
+        dtype: the parameter's own torch dtype or dtype name when it differs from the layer's (default None, the
+            layer's dtype).
+    """
 
     shape: Tuple[int, ...]
     init: Init
+    dtype: Any = None
 
 
 def _dtype(name: str) -> torch.dtype:
@@ -194,7 +359,14 @@ def _dtype(name: str) -> torch.dtype:
 
 
 def param_key(seed: int, path: str) -> int:
-    """The key a parameter at ``path`` is drawn with: ``rng.fold(seed, path)``."""
+    """The key a parameter at ``path`` is drawn with: ``rng.fold(seed, path)``.
+
+    Args:
+        seed: the integer seed of the run.
+        path: dotted path of the parameter in the tree, such as "blocks.0.attn.q.w" (str).
+    Returns:
+        The int key of that parameter, ``rng.fold(seed, path)``; it depends on the seed and the path only.
+    """
     return rng.fold(rng.as_u64(int(seed)), path)
 
 
@@ -204,7 +376,13 @@ def param_key(seed: int, path: str) -> int:
 class Inline:
     """A plain Python function written in the native subset, usable two ways: called eagerly it runs
     as Python through PyTorch; called inside a native function it is translated from its source
-    and inlined. Losses and the layer forwards are Inline."""
+    and inlined. Losses and the layer forwards are Inline.
+
+    Args:
+        fn: the plain Python function written in the native subset.
+        name: name used for the wrapper and for the random sites inside it (str, default None, the function's own
+            name).
+    """
 
     def __init__(self, fn, name: Optional[str] = None):
         self.fn = fn
@@ -232,6 +410,36 @@ class Inline:
 
 
 def inline(fn) -> Inline:
+    """Wrap ``fn`` as an :class:`Inline`: called eagerly it runs as Python, called inside a native function its
+    translated source is inlined. Usable as a decorator.
+
+    Args:
+        fn: a function written in the native subset (``truestar.ops`` calls and static Python), taking tensors
+            and plain values, with no free variable that is a tensor.
+    Returns:
+        An :class:`Inline` with the name and docstring of ``fn``. Calling it with torch tensors returns what
+        ``fn`` returns; calling it inside a ``truestar.native`` function translates the source of ``fn`` into
+        the same program, so its gradient comes with everything else.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, nn, ops
+
+        @nn.inline
+        def relu_sq(x):
+            return ops.relu(x) ** 2
+
+        x = torch.tensor([-1.0, 2.0, 3.0], dtype=torch.float64)
+        y = relu_sq(x)
+        assert torch.equal(y, torch.tensor([0.0, 4.0, 9.0], dtype=torch.float64))
+
+        @truestar.native
+        def f(x: Tensor["N", "f64"]):
+            return relu_sq(x)
+
+        z = f(x)
+        assert torch.allclose(z.double(), y, atol=1e-12)
+    """
     return Inline(fn)
 
 
@@ -239,6 +447,22 @@ def inline(fn) -> Inline:
 
 
 _NATIVE_METHODS: Dict[Tuple[type, str], Any] = {}
+
+
+class ParamTreeError(CodedError, KeyError):
+    """A layer was called with a parameter tree that has no entry for one of its sublayers (TS023)."""
+
+    code = "TS023"
+
+    def __str__(self) -> str:
+        text = str(self.args[0]) if self.args else ""
+        return text + fix_line(text)
+
+
+class LayerConfigError(CodedError, ValueError):
+    """A layer was built with a size or dtype it cannot have (TS023)."""
+
+    code = "TS023"
 
 
 def native_method(cls, name: str = "forward"):
@@ -287,6 +511,42 @@ class Layer:
     The trees are derived from those three methods: ``spec`` and ``init`` for parameters,
     ``state_spec`` and ``init_state`` for state. A layer with neither params nor state is called
     without a tree (``nn.GELU()(x)``).
+
+    Args:
+        The fields are those of the subclass (declare it with the ``@nn.layer`` decorator). Every layer
+        has a ``dtype`` field, default "f32", the dtype of its own parameters and state.
+    Returns:
+        ``layer.init(seed=0, rules=None)`` returns the nested dict of parameters, each leaf drawn from the
+        key ``fold(seed, path)`` (the same bits on every machine); ``rules`` maps ``fnmatch`` patterns of the
+        path to an initializer. ``layer.spec`` is the matching annotation, ``layer.init_state()`` and
+        ``layer.state_spec`` are the same for state, ``layer.parts`` is the dict of child layers, and
+        ``layer.num_params()`` counts the parameter elements. ``layer(...)`` runs ``forward``.
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        @nn.layer
+        class Residual(nn.Layer):
+            dim: int
+            dtype: str = "f64"
+
+            def children(self):
+                return {"fc": nn.Linear(self.dim, self.dim, dtype=self.dtype)}
+
+            def forward(self, p, x):
+                return x + self.fc(p["fc"], x)
+
+        r = Residual(3)
+        p = r.init(seed=0)
+        assert list(p) == ["fc"] and p["fc"]["w"].shape == (3, 3)
+        assert r.num_params() == 12 and r.has_params and not r.has_state
+        assert list(r.parts) == ["fc"] and r == Residual(3)
+        x = torch.randn(2, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+
+        y = r(p, x)
+        assert torch.allclose(y, x + F.linear(x, p["fc"]["w"], p["fc"]["b"]))
+        assert torch.equal(r.init(seed=0)["fc"]["w"], p["fc"]["w"])
     """
 
     dtype: str = "f32"
@@ -294,20 +554,37 @@ class Layer:
 
     # -- structure
     def params(self) -> Dict[str, Param]:
+        """The tensors this layer owns itself, by name (default none).
+
+        Returns:
+            Dict ``{name: Param}``; subclasses override it.
+        """
         return {}
 
     def children(self) -> Dict[str, "Layer"]:
+        """The layers this layer is built from, by name (default none).
+
+        Returns:
+            Dict ``{name: Layer}``; subclasses override it. Its result is read once and kept as ``parts``.
+        """
         return {}
 
     def state(self) -> Dict[str, Param]:
+        """The carried non trained tensors this layer owns itself, by name (default none).
+
+        Returns:
+            Dict ``{name: Param}``; subclasses override it.
+        """
         return {}
 
     @property
     def has_params(self) -> bool:
+        """True when this layer or any layer below it declares a parameter."""
         return bool(self.params()) or any(c.has_params for c in self.parts.values())
 
     @property
     def has_state(self) -> bool:
+        """True when this layer or any layer below it declares state (such as batch norm running statistics)."""
         return bool(self.state()) or any(c.has_state for c in self.parts.values())
 
     # -- trees
@@ -318,7 +595,7 @@ class Layer:
         own = self.params() if which == "params" else self.state()
         dt = _dtype(self.dtype)
         for name, prm in own.items():
-            out[name] = fn(prefix + name, prm, dt)
+            out[name] = fn(prefix + name, prm, dt if prm.dtype is None else _dtype(prm.dtype))
         for name, child in self.parts.items():
             if getattr(child, f"has_{which}"):
                 out[name] = child._tree(which, fn, f"{prefix}{name}.")
@@ -340,7 +617,16 @@ class Layer:
         ``rules`` overrides initializers: a dict ``{pattern: Init}`` whose first ``fnmatch`` pattern
         matching the path wins (``{"*.w": nn.xavier_uniform(), "*.b": nn.zeros}``), or a function
         ``(path, Param) -> Init or None``. A parameter keeps its key, so overriding one parameter
-        never changes the bits of another."""
+        never changes the bits of another.
+
+        Args:
+            seed: int that keys every parameter together with its path (default 0).
+            rules: optional initializer overrides, a dict ``{pattern: Init}`` or a function ``(path, Param) -> Init or
+                None`` (default None, every parameter keeps its own Init).
+        Returns:
+            The parameter tree: a nested dict with a torch tensor of the layer's dtype at every parameter path, the
+            same bits on every machine for one seed.
+        """
         rule = _rule_fn(rules)
 
         def draw(path, prm, dt):
@@ -350,6 +636,12 @@ class Layer:
         return self._tree("params", draw)
 
     def init_state(self) -> Dict[str, Any]:
+        """Build the state tree, every entry drawn by its initializer.
+
+        Returns:
+            Nested dict of tensors shaped like ``state_spec`` (running means as zeros and variances as ones for batch
+            norm); an entry exists only for layers that have state.
+        """
         return self._tree("state", lambda path, prm, dt: prm.init.draw(tuple(prm.shape), dt, 0, path))
 
     @property
@@ -375,12 +667,24 @@ class Layer:
         raise AttributeError(f"{type(self).__name__} has no attribute or child layer {name!r}")
 
     def num_params(self) -> int:
+        """Count the elements of every trained parameter of this layer and its children.
+
+        Returns:
+            Int; state such as running statistics is not counted.
+        """
         n = 0
         for _, prm in self.named_params():
             n += math.prod(prm.shape)
         return n
 
     def named_params(self, prefix: str = "") -> Iterator[Tuple[str, Param]]:
+        """Walk the parameters of this layer and its children with their dotted paths.
+
+        Args:
+            prefix: text put before every path (default "").
+        Returns:
+            Iterator of ``(path, Param)``: this layer's own entries first, then each child's under ``name.``.
+        """
         for name, prm in self.params().items():
             yield prefix + name, prm
         for name, child in self.parts.items():
@@ -391,12 +695,88 @@ class Layer:
         return native_method(type(self)), (self,)
 
     def __call__(self, *args, **kwargs):
-        return type(self).forward(self, *args, **kwargs)
+        try:
+            r = type(self).forward(self, *args, **kwargs)
+        except KeyError as e:
+            tree = args[0] if args else None
+            if isinstance(tree, dict) and e.args and isinstance(e.args[0], str) and e.args[0] not in tree:
+                raise ParamTreeError(
+                    f"[TS023] {type(self).__name__} looked for {e.args[0]!r} in the parameter tree it was given, "
+                    f"which holds {sorted(map(str, tree))}. A tree for this layer is what `layer.init(seed=0)` "
+                    "returns, and `layer.spec` shows its structure.") from None
+            raise
+        for post in self.__dict__.get("_truestar_post", ()):   # forward hooks (nn.hook), eagerly
+            r = post(r)
+        return r
 
     def forward(self, *args, **kwargs):
+        """The computation of the layer, written by each subclass in the native subset.
+
+        Args:
+            *args: the parameter tree first when the layer has parameters, then the state tree when it has state,
+                then the inputs.
+            **kwargs: keyword inputs such as ``training``.
+        Returns:
+            Whatever the subclass returns; the base class has no computation.
+        Raises:
+            NotImplementedError: always, on the base class.
+        """
         raise NotImplementedError
 
 
 def layer(cls):
-    """Class decorator for layers: a frozen dataclass compared and hashed by its config."""
+    """Class decorator for layers: a frozen dataclass compared and hashed by its config.
+
+    Args:
+        cls: a subclass of :class:`Layer` whose annotated class attributes are its config fields (sizes,
+            flags, a ``dtype``), with ``params()``, ``children()``, ``state()`` and a ``forward`` written
+            in the native subset. The decorated layer is called ``layer(p, x)`` when it has parameters
+            (p is the tree its ``init`` returns) and ``layer(x)`` when it has none.
+    Returns:
+        The same class made a frozen dataclass: built from its fields, immutable, equal and hashed by
+        its config. Its instances' ``init(seed)`` returns the parameter tree declared by ``params()``
+        and ``children()``, and ``spec`` the matching annotation for a native function.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, nn
+
+        @nn.layer
+        class Scale(nn.Layer):
+            dim: int
+            dtype: str = "f64"
+
+            def params(self):
+                return {"g": nn.Param((self.dim,), nn.ones)}
+
+            def forward(self, p, x):
+                return x * p["g"]
+
+        s = Scale(3)
+        assert s == Scale(3) and hash(s) == hash(Scale(3))
+        p = s.init(seed=0)
+        assert torch.equal(p["g"], torch.ones(3, dtype=torch.float64))
+        p = {"g": torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)}
+        x = torch.ones(2, 3, dtype=torch.float64)
+
+        y = s(p, x)
+        assert torch.equal(y, torch.tensor([[1.0, 2.0, 3.0]] * 2, dtype=torch.float64))
+
+        @truestar.native
+        def f(p: s.spec, x: Tensor["B", 3, "f64"]):
+            return s(p, x)
+
+        assert torch.allclose(f(p, x).double(), y.double(), atol=1e-5)
+    """
+    inherited = getattr(cls, "__post_init__", None)
+
+    def __post_init__(self):
+        if inherited is not None:
+            inherited(self)
+        dt = getattr(self, "dtype", None)
+        if isinstance(dt, str) and dt not in DTYPES:
+            raise LayerConfigError(f"[TS023] {type(self).__name__}: unknown dtype {dt!r}; use one of "
+                                   "f32, f64, bf16 or f16")
+
+    cls.__post_init__ = __post_init__
     return dataclasses.dataclass(frozen=True, eq=True)(cls)

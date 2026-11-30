@@ -13,12 +13,19 @@ from truestar.ir.core import UnsupportedOpError  # noqa: E402
 from truestar import testing_hf  # noqa: E402
 from truestar.testing_hf import MODELS, build  # noqa: E402
 
-# the 2025 to 2026 families this transformers knows (all 28 on 5.24), minus the measured gaps
-CURRENT = sorted(n for n in testing_hf.available(testing_hf.MODELS_2026) if n not in testing_hf.KNOWN_GAPS_2026)
+# the 2025 to 2026 families this transformers knows (all 28 on 5.24), minus the measured gaps and those whose
+# code in this transformers release does not import (testing_hf.VERSION_GAPS_2026)
+VERSION_GAPS = testing_hf.version_gaps()
+# families supported only from a later transformers release (testing_hf.FAMILY_FLOOR_2026)
+BELOW_FLOOR = testing_hf.below_floor()
+CURRENT = sorted(n for n in testing_hf.available(testing_hf.MODELS_2026)
+                 if n not in testing_hf.KNOWN_GAPS_2026 and n not in VERSION_GAPS and n not in BELOW_FLOOR)
 # Mamba 2 SSD and Gated DeltaNet families lowered to linear_attention (P60): on transformers 5.24
 # all five; on 4.48 none (no module function to lower), and those are refused below instead
 LOWERED = sorted(testing_hf.lowered_families())
-NAMES = sorted(MODELS) + CURRENT + LOWERED
+# gpt-oss, Qwen3 Next, Llama 4, Kimi Linear and Nemotron H: refused by name until 2026-11-28 (coverage 3)
+IMPORTED = sorted(n for n in testing_hf.available(testing_hf.IMPORTED_2026) if n not in BELOW_FLOOR)
+NAMES = sorted(MODELS) + CURRENT + LOWERED + IMPORTED
 REFUSED = sorted(testing_hf.available(testing_hf.REFUSED_2026))
 NOT_LOWERED = sorted(set(testing_hf.available(testing_hf.LOWERED_2026)) - set(LOWERED))
 CUDA = torch.cuda.is_available()
@@ -40,7 +47,18 @@ def _import(name, batch=2):
     if name in FIXED:     # a per image Python loop: one program per batch size
         return m64, ir.import_module(m64, a64)
     B = torch.export.Dim("B", min=1, max=64)
-    return m64, ir.import_module(m64, a64, dynamic_shapes=({0: B},))
+    try:
+        return m64, ir.import_module(m64, a64, dynamic_shapes=({0: B},))
+    except UnsupportedOpError as e:
+        _skip_if_vmap_gap(str(e))
+        raise
+
+
+def _skip_if_vmap_gap(msg):
+    """torch 2.8 with transformers 4.53 to 4.57 (vmap causal masks): torch.export itself fails, and
+    Truestar says so (docs/COMPATIBILITY.md); test_ir checks that message."""
+    if "cannot export a torch.vmap in forward" in msg:
+        pytest.skip(msg.split(". ")[0])
 
 
 _PROGRAMS = {}
@@ -77,15 +95,20 @@ def test_export_writes_a_verified_artifact_that_runs(name, tmp_path):
 
     model, args = build(name, batch=2)
     path = tmp_path / f"{name}.tsx"
-    if name == "gemma2" and TRANSFORMERS_MAJOR < 5:
-        # transformers 4.x builds Gemma 2's embedding scale as torch.tensor(sqrt(width), dtype=the
-        # model's dtype): the float32 export holds sqrt(32) rounded to float32 (1.7e-8 off), the
-        # float64 model the exact value, and the 1e-9 export bar refuses the artifact (2.1e-9).
-        # transformers 5 keeps it in a buffer, which the float64 copy converts, and the export passes.
+    if name == "gemma2" and not any(n.endswith("embed_scale") for n, _ in model.named_buffers()):
+        # transformers before 5.15 builds Gemma 2's embedding scale as torch.tensor(sqrt(width),
+        # dtype=the model's dtype): the float32 export holds sqrt(32) rounded to float32 (1.7e-8
+        # off), the float64 model the exact value, and the 1e-9 export bar refuses the artifact
+        # (2.1e-9). 5.15 and later keep it in an embed_scale buffer, which the float64 copy
+        # converts, and the export passes.
         with pytest.raises(export.VerificationError, match="max rel error"):
             export.export(copy.deepcopy(model), args, output=str(path))
         return
-    export.export(copy.deepcopy(model), args, output=str(path), dynamic_batch=name not in FIXED)
+    try:
+        export.export(copy.deepcopy(model), args, output=str(path), dynamic_batch=name not in FIXED)
+    except export.ExportError as e:
+        _skip_if_vmap_gap(str(e))
+        raise
     runner = export.load(str(path))
     _, xs = build(name, batch=2 if name in FIXED else 3, seed=4)
     got = runner(*xs)
@@ -97,7 +120,8 @@ def test_export_writes_a_verified_artifact_that_runs(name, tmp_path):
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.slow) if n == "swin" else n
+                                  for n in NAMES])   # swin is in the slow tier (.test_durations)
 def test_compiled_on_cuda_matches_the_reference_on_first_call(name):
     from truestar.compiler import compile_program
 
@@ -318,10 +342,10 @@ def test_moe_linear_attention_and_chunked_ssm_families_are_refused_by_name(name)
     assert info2.value.code == ("TS940" if name in ("qwen3_next", "kimi_linear") else code)
 
 
-@pytest.mark.parametrize("name", sorted(n for n in testing_hf.KNOWN_GAPS_2026 if n in testing_hf.available(
-    testing_hf.MODELS_2026)))
+@pytest.mark.parametrize("name", sorted(n for n in set(testing_hf.KNOWN_GAPS_2026) | set(VERSION_GAPS)
+                                         if n in testing_hf.available(testing_hf.MODELS_2026)))
 def test_known_gaps_still_fail_as_documented(name):
-    if TRANSFORMERS_MAJOR < 5:
+    if TRANSFORMERS_MAJOR < 5 and name not in VERSION_GAPS:
         pytest.skip("the gaps were measured on transformers 5.24 (Pixtral's 4.x vision model imports)")
     model, args = build(name, batch=2)
     with pytest.raises(Exception):     # noqa: B017  (UnsupportedOpError or torch.export's own error)
@@ -333,9 +357,10 @@ def test_current_families_are_all_measured():
     """On a transformers that knows them all (5.24 in docs/MODEL_COVERAGE.md), every 2025 to 2026
     family is either tested above or listed as a gap with its reason."""
     known = testing_hf.available(testing_hf.MODELS_2026)
-    assert set(known) == set(CURRENT) | (set(testing_hf.KNOWN_GAPS_2026) & set(known))
+    gaps = (set(testing_hf.KNOWN_GAPS_2026) | set(VERSION_GAPS) | set(BELOW_FLOOR)) & set(known)
+    assert set(known) == set(CURRENT) | gaps
     if len(known) == len(testing_hf.MODELS_2026):
-        assert len(CURRENT) == 28
+        assert len(CURRENT) == 28 - len(set(VERSION_GAPS) & set(known))
 
 
 # ----------------------------------------------------------------------------- lowered linear attention (P60)
@@ -392,18 +417,20 @@ def test_lowering_is_undone_after_export_and_a_plain_export_is_still_refused():
     ir.import_exported(ep, name="mamba2")     # the lowered export imports
 
 
-def test_a_call_with_a_recurrent_state_is_refused_with_ts1150():
-    """Generation with a cache passes an initial state or asks for the final one: not lowered."""
+def test_a_call_with_a_recurrent_state_is_lowered_to_the_state_op():
+    """Generation with a cache passes an initial state or asks for the final one. That was refused
+    (TS1150) until the state op; now the call is torch.ops.truestar.linear_attention_state, with
+    Mamba 2's state in its own layout [B, H, head_dim, state_size]. tests/test_hf_cache.py compares
+    the results with transformers' functions and decodes whole models."""
     from truestar.ir import hf_linattn
 
     x = torch.randn(1, 3, 2, 4)
-    with pytest.raises(UnsupportedOpError) as info:
-        hf_linattn.ssd_chunk_scan(x, torch.rand(1, 3, 2), -torch.ones(2), torch.randn(1, 3, 1, 2),
-                                  torch.randn(1, 3, 1, 2), 4, initial_states=torch.zeros(1, 2, 4, 2))
-    assert info.value.code == "TS1150"
-    with pytest.raises(UnsupportedOpError) as info:
-        hf_linattn.gdn_chunk(x, x, x, -torch.rand(1, 3, 2), torch.rand(1, 3, 2), output_final_state=True)
-    assert info.value.code == "TS1150"
+    out, state = hf_linattn.ssd_chunk_scan(x, torch.rand(1, 3, 2), -torch.ones(2), torch.randn(1, 3, 1, 2),
+                                           torch.randn(1, 3, 1, 2), 4, initial_states=torch.zeros(1, 2, 4, 2),
+                                           return_final_states=True)
+    assert out.shape == x.shape and state.shape == (1, 2, 4, 2)
+    out, state = hf_linattn.gdn_chunk(x, x, x, -torch.rand(1, 3, 2), torch.rand(1, 3, 2), output_final_state=True)
+    assert out.shape == x.shape and state.shape == (1, 2, 4, 4)
 
 
 def test_a_view_written_twice_imports_and_a_stale_view_is_still_refused():
@@ -433,3 +460,66 @@ def test_a_view_written_twice_imports_and_a_stale_view_is_still_refused():
     # compiled on the CPU this pattern is refused by the first call check today (P60 status entry)
     with pytest.raises(UnsupportedOpError, match="value semantics|take the view again"):
         ir.import_module(Stale(), (x,))
+
+
+def test_broadcast_masks_equal_the_transformers_vmap_masks():
+    """On transformers 4.53 to 4.57 (masks built with torch.vmap), the broadcast masks Truestar
+    swaps in when torch 2.8 cannot export the vmap give the same sdpa and eager masks."""
+    from truestar.ir import hf_masks
+    mu = pytest.importorskip("transformers.masking_utils")
+    if not hf_masks.applicable():
+        pytest.skip(f"transformers {transformers.__version__} builds masks without torch.vmap")
+    pad = torch.tensor([[1, 1, 1, 1, 0, 0], [0, 0, 1, 1, 1, 1]], dtype=torch.bool)   # 4.57's sdpa_mask takes a bool mask
+    kw = dict(batch_size=2, cache_position=torch.arange(6), kv_length=6, attention_mask=pad,
+              allow_is_causal_skip=False)
+    for fn in (mu.causal_mask_function, mu.sliding_window_causal_mask_function(3)):
+        want = mu.sdpa_mask(mask_function=fn, **kw)
+        with hf_masks.broadcast_masks() as swapped:
+            got = mu.sdpa_mask(mask_function=fn, **kw)
+            eager = mu.eager_mask(mask_function=fn, dtype=torch.float32, **kw)
+        assert swapped and got.shape == want.shape and torch.equal(got, want)
+        assert torch.equal(eager, mu.eager_mask(mask_function=fn, dtype=torch.float32, **kw))
+    assert mu._vmap_for_bhqkv is not hf_masks._broadcast_for_bhqkv      # restored after the block
+
+
+# ----------------------------------------------------------------------------- families refused by name until 2026-11-28 (coverage 3)
+
+
+@pytest.mark.parametrize("name", IMPORTED)
+def test_formerly_refused_family_compiles_on_cpu_with_no_fallback(name):
+    """gpt-oss, Qwen3 Next, Llama 4, Kimi Linear, Nemotron H: their linear attention and SSD layers
+    are one linear_attention op each (none in gpt-oss and Llama 4), and the CPU float32 program
+    compiles with no float64 fallback, its first call checked against the reference."""
+    from truestar.compiler import compile_program
+    from truestar.ir.hf_linattn import lowerable
+
+    m64, prog = _program(name)
+    assert prog.op_counts().get("linear_attention", 0) == len(lowerable(m64))
+    cp = compile_program(prog, "cpu", "float32")
+    _, xs = build(name, batch=3, seed=5)
+    outs = cp(list(xs))
+    want = ir.run(prog, *xs)
+    assert _rel(outs[0].cpu(), want[0]) < 1e-4
+    assert not cp.report.fallbacks, [f["ops"] for f in cp.report.fallbacks]
+
+
+def test_kimi_delta_attention_lowering_matches_transformers_float64():
+    """hf_linattn.kda_chunk against transformers' own chunk_kimi_delta_attention (chunk 4, so 7 steps
+    cross chunk borders), float64 in and out, with its l2 norm of q and k."""
+    mod = pytest.importorskip("transformers.models.kimi_linear.modeling_kimi_linear")
+    from truestar.ir import hf_linattn
+
+    g = torch.Generator().manual_seed(7)
+    B, T, H, dk, dv = 2, 7, 3, 4, 5
+    q, k = (torch.randn(B, T, H, dk, generator=g, dtype=torch.float64) for _ in range(2))
+    v = torch.randn(B, T, H, dv, generator=g, dtype=torch.float64)
+    gate = -torch.rand(B, T, H, dk, generator=g, dtype=torch.float64) * 2   # per channel log decay
+    beta = torch.rand(B, T, H, generator=g, dtype=torch.float64)
+    with ir.reference.exact_float32_casts():
+        want, _ = mod.chunk_kimi_delta_attention(q, k, v, gate, beta, chunk_size=4, use_qk_l2norm_in_kernel=True)
+        got, state = hf_linattn.kda_chunk(q, k, v, gate, beta, chunk_size=4, use_qk_l2norm_in_kernel=True)
+    assert state is None and got.shape == want.shape
+    assert _rel(got, want) < 1e-12
+    with pytest.raises(UnsupportedOpError) as info:
+        hf_linattn.kda_chunk(q, k, v, gate, beta, output_final_state=True)
+    assert info.value.code == "TS1150"

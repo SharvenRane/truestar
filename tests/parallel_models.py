@@ -43,6 +43,11 @@ class SwiGLU(nn.Module):
 
     def forward(self, x):
         g, u = self.gate_up(x).chunk(2, dim=-1)
+        # contiguous before the activation: torch's CPU silu, sigmoid and gelu run the first
+        # 2 * vector width entries of each contiguous run with vector code and the rest with scalar
+        # code of other bits, and the gate half is a strided view whose run is one row of ff (ff / tp
+        # per rank), so without the copy which entries are scalar depends on tp and on the CPU's
+        # vector width (docs/history/PARALLEL_LOG.md, "CPU vector remainder")
         return self.down(self.act(g.contiguous()) * u)
 
 
@@ -127,3 +132,11 @@ def padded_targets(B=8, T=6, classes=7, seed=2):
     y[1, 3:] = -100
     y[2, 5:] = -100
     return y
+
+
+def stack(seed=0, n=2):
+    """The tiny transformer as an nn.Sequential (input projection, n blocks, norm, head): its children
+    are what pipeline stages (pp) split."""
+    torch.manual_seed(seed)
+    return nn.Sequential(nn.Linear(12, 16), *[Block(16, 24, 4, F.silu) for _ in range(n)], RMSNorm(16),
+                         nn.Linear(16, 6))

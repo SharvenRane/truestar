@@ -1,4 +1,5 @@
-"""Error codes of the data loader and the checkpoint format (TS1380 to TS1389).
+"""Error codes of the data loader and the checkpoint format (TS1380 to TS1389), replica checkpoints
+and the stream loader (TS1700 to TS1704).
 
 The codes live in ``truestar.codes.CODES`` with their rows in docs/AGENT_INTERFACE.md;
 ``DATA_CODES`` is the view of that range. Every error raised by ``truestar.data`` and by checkpoint
@@ -14,10 +15,19 @@ from ..ir.core import IRError
 
 # code: (severity, slug, one line meaning), the TS1380 to TS1389 range of codes.CODES
 DATA_CODES: Dict[str, Tuple[str, str, str]] = {c: CODES[c] for c in (f"TS{i}" for i in range(1380, 1390))}
+# replica checkpoints and the stream loader
+DATA_CODES.update({c: CODES[c] for c in (f"TS{i}" for i in range(1700, 1705))})
 
 
 class DataError(IRError):
-    """An error of the data loader or the checkpoint format, with its code in ``.code``."""
+    """An error of the data loader or the checkpoint format, with its code in ``.code``.
+
+    Args:
+        code: a data code from the TS1380 to TS1389 or TS1700 to TS1704 range (str).
+        message: detail text (str).
+    Raises:
+        ValueError: when ``code`` is not a data code.
+    """
 
     def __init__(self, code: str, message: str):
         if code not in DATA_CODES:

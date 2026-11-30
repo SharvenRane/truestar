@@ -35,11 +35,46 @@ Factory = Callable[[Program, str], Optional[Runner]]
 
 
 class SlowPathWarning(UserWarning):
-    """A custom op runs on the float64 reference interpreter instead of compiled kernels."""
+    """A custom op runs on the float64 reference interpreter instead of compiled kernels.
+
+    The warning is issued once per program and device, the first time the plan is chosen. It is correct and slow:
+    every op of the program runs one at a time in float64 and the results are cast back to the input dtypes. The
+    message names the program, the device and why the kernel layer was not used (an op that does not lower, or
+    ``kernels=False``). Filter it with ``warnings.filterwarnings`` when the slow path is intended.
+
+    Args:
+        message: the text of the warning (as for any ``UserWarning``).
+    Returns:
+        The warning object; as a category it is passed to ``warnings.filterwarnings`` or ``simplefilter``.
+    Example:
+        import warnings
+
+        import torch
+        import truestar
+        from truestar import Tensor, customop, ops
+
+        @truestar.torch_op(name="doc_slow_scale", kernels=False)
+        def scaled_tanh(x: Tensor["B", 8], w: Tensor[8]) -> Tensor["B", 8]:
+            return ops.tanh(x) * w
+
+        x, w = torch.randn(4, 8, requires_grad=True), torch.randn(8)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            y = scaled_tanh(x, w)
+        slow = [c for c in caught if issubclass(c.category, customop.SlowPathWarning)]
+        assert slow and "reference interpreter" in str(slow[0].message), [str(c.message) for c in caught]
+        assert issubclass(customop.SlowPathWarning, UserWarning)
+        assert torch.allclose(y, torch.tanh(x) * w, atol=1e-6)          # slow, not wrong
+        assert scaled_tanh.plan("cpu").path == "reference"
+    """
 
 
 class ProgramMismatchError(AssertionError):
-    """A fast path disagreed with the float64 reference interpreter. Never silently ignored."""
+    """A fast path disagreed with the float64 reference interpreter. Never silently ignored.
+
+    Args:
+        message: what differed between the fast path and the reference.
+    """
 
 
 # float tolerance of the whole program check, by the lowest precision among the outputs
@@ -53,7 +88,13 @@ _LOCK = threading.Lock()
 def register_executor(name: str, factory: Factory, first: bool = True) -> None:
     """Plug in another executor. ``factory(program, device_type)`` returns a runner taking the input
     tensors and returning the output tensors (declared dtypes, on the input device), or None to
-    decline. Registered executors are tried before the kernel layer. Clears cached plans."""
+    decline. Registered executors are tried before the kernel layer. Clears cached plans.
+
+    Args:
+        name: executor name (str); an executor with the same name is replaced.
+        factory: function ``(program, device_type)`` that returns a runner, or None to decline.
+        first: whether it is tried before the executors already registered (default True).
+    """
     unregister_executor(name)
     if first:
         _EXECUTORS.insert(0, (name, factory))
@@ -63,11 +104,17 @@ def register_executor(name: str, factory: Factory, first: bool = True) -> None:
 
 
 def unregister_executor(name: str) -> None:
+    """Remove the executor registered under ``name`` (nothing happens when there is none) and clear cached plans.
+
+    Args:
+        name: executor name (str).
+    """
     _EXECUTORS[:] = [(n, f) for n, f in _EXECUTORS if n != name]
     clear_plans()
 
 
 def clear_plans() -> None:
+    """Drop every cached Plan, so each program picks its path again on its next call."""
     _PLANS.clear()
 
 
@@ -92,6 +139,21 @@ def _rel_error(out: torch.Tensor, ref: torch.Tensor) -> float:
 
 @dataclass
 class Plan:
+    """The cached way one program runs on one device type: ``path`` (kernel, reference or an executor name),
+    the ``reason`` for it, and the ``runner``. A call runs the inputs and, per TRUESTAR_VERIFY, checks a
+    fast path against the float64 reference interpreter.
+
+    Args:
+        program: the IR program.
+        device_type: "cpu" or "cuda".
+        path: how it runs, "kernel", "reference" or a registered executor name.
+        reason: why that path.
+        runner: the callable that runs the inputs.
+        calls: number of calls so far (int, default 0).
+        verified: input signatures already checked against the reference (set).
+        kernels: number of fused kernels (int, default 0).
+    """
+
     program: Program
     device_type: str
     path: str                      # "kernel", "reference" or a registered executor name
@@ -113,6 +175,18 @@ class Plan:
         return outs
 
     def check(self, inputs, outs) -> None:
+        """Compare the outputs of a run with the float64 reference interpreter.
+
+        Args:
+            inputs: the input tensors of the run.
+            outs: the output tensors the plan returned for them.
+        Returns:
+            None when every output has the shape and dtype the IR declares and a relative error within the
+            tolerance of its dtype.
+        Raises:
+            ProgramMismatchError: when an output's shape or dtype differs from the IR's, or its error is above
+                the tolerance.
+        """
         refs = reference.run(self.program, *inputs)
         for i, (o, r, v) in enumerate(zip(outs, refs, self.program.outputs)):
             if tuple(o.shape) != tuple(r.shape) or o.dtype != v.type.dtype:
@@ -171,7 +245,16 @@ def _kernel_runner(program: Program, device_type: str) -> Tuple[Runner, int]:
 
 
 def plan(program: Program, device_type: str, allow_kernel: bool = True) -> Plan:
-    """The execution plan for ``program`` on a device type ("cpu" or "cuda"), cached per program."""
+    """The execution plan for ``program`` on a device type ("cpu" or "cuda"), cached per program.
+
+    Args:
+        program: the IR program.
+        device_type: "cpu" or "cuda".
+        allow_kernel: whether the kernel layer may be used (default True).
+    Returns:
+        The Plan for that program on that device type, cached; it warns with SlowPathWarning when only the float64
+        reference interpreter is left.
+    """
     key = (id(program), device_type, allow_kernel)
     with _LOCK:
         hit = _PLANS.get(key)
@@ -210,6 +293,14 @@ def plan(program: Program, device_type: str, allow_kernel: bool = True) -> Plan:
 
 
 def execute(program: Program, inputs: Sequence[torch.Tensor], allow_kernel: bool = True) -> List[torch.Tensor]:
-    """Run ``program`` on ``inputs`` (all on one device) through the fastest available path."""
+    """Run ``program`` on ``inputs`` (all on one device) through the fastest available path.
+
+    Args:
+        program: the IR program.
+        inputs: the input tensors, all on one device.
+        allow_kernel: whether the kernel layer may be used (default True).
+    Returns:
+        The list of output tensors.
+    """
     dev = inputs[0].device.type if inputs else "cpu"
     return plan(program, dev, allow_kernel)(inputs)

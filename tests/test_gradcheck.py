@@ -200,6 +200,7 @@ def scalar_draw():
     return out
 
 
+@pytest.mark.slow
 def test_float16_resnet_scalar_cpu_draw_reports_clean(scalar_draw):
     """The draw CI's ubuntu runners failed on (TS180 at <model>#0, layer4.1.bn2.weight 1.13e-01):
     no kernel is wrong, so it must be OK, and the gradient float16 cannot resolve there is checked

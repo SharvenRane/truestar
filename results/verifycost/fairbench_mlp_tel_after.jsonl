@@ -1,0 +1,8 @@
+{"config": "mlp:adamw:plain", "first_call_s": 31.170138500005123, "passed": true, "derived_accepts": 0, "derivation_s": 3.774828699999489, "auto_graph_replays": 2}
+{"config": "mlp:adamw:graph", "first_call_s": 1.2753770999988774, "passed": true, "derived_accepts": 0, "derivation_s": 0, "auto_graph_replays": 0}
+{"config": "mlp:sgd:plain", "first_call_s": 7.339409700012766, "passed": true, "derived_accepts": 0, "derivation_s": 2.8139272999978857, "auto_graph_replays": 2}
+{"config": "mlp:sgd:graph", "first_call_s": 0.8992645999969682, "passed": true, "derived_accepts": 0, "derivation_s": 0, "auto_graph_replays": 0}
+{"config": "tel:adamw:plain", "first_call_s": 51.507488100003684, "passed": true, "derived_accepts": 0, "derivation_s": 6.985516799992183, "auto_graph_replays": 2}
+{"config": "tel:adamw:graph", "first_call_s": 1.7639786999934586, "passed": true, "derived_accepts": 0, "derivation_s": 0, "auto_graph_replays": 0}
+{"config": "tel:sgd:plain", "first_call_s": 24.463896300003398, "passed": true, "derived_accepts": 0, "derivation_s": 15.564599000004819, "auto_graph_replays": 2}
+{"config": "tel:sgd:graph", "first_call_s": 1.642867099988507, "passed": true, "derived_accepts": 0, "derivation_s": 0, "auto_graph_replays": 0}

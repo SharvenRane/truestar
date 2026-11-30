@@ -86,7 +86,7 @@ def fwht(x: torch.Tensor, scale: float = 1.0, out_dtype=None, verify: bool = Tru
         _K = _kernel()
     if M:
         with torch.cuda.device(x.device):
-            _K[(-(-M // BM),)](x2, y, M, x2.stride(0), y.stride(0), float(scale), D=D, BM=BM, num_warps=4)
+            _K[(-(-M // BM),)](x2, y, M, x2.stride(0), y.stride(0), float(scale), D=D, BM=BM, num_warps=4, enable_fp_fusion=False)
     key = (D, str(x.dtype), str(out_dtype), float(scale))
     if verify and M and key not in _VERIFIED:
         ref = walsh(x2, normalize=False) * scale

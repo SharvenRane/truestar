@@ -16,6 +16,7 @@ interconnect is not. Every call is logged with its purpose, so a finding can nam
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
 from typing import Dict, List, Sequence, Tuple
@@ -84,7 +85,14 @@ class _Hub:
         self.timeout = timeout
         self.lock = threading.Lock()
         self.groups: Dict[Tuple[int, ...], Tuple[threading.Barrier, list]] = {}
+        self.boxes: Dict[Tuple[int, int], "queue.Queue"] = {}
         self.aborted = False
+
+    def box(self, src: int, dst: int):
+        with self.lock:
+            if (src, dst) not in self.boxes:
+                self.boxes[(src, dst)] = queue.Queue()
+            return self.boxes[(src, dst)]
 
     def group(self, members: Tuple[int, ...]):
         with self.lock:
@@ -132,6 +140,30 @@ class ThreadComm(Comm):
         self._note("all_gather", purpose, group, t)
         return torch.cat(self._exchange(t.detach().contiguous(), group), dim=dim)
 
+    def send(self, t: torch.Tensor, dst: int, purpose: str) -> None:
+        """`t` to rank `dst` (pipeline stages): a copy into the mailbox of the pair."""
+        self._note("send", purpose, (self.rank, dst), t)
+        self.hub.box(self.rank, dst).put(t.detach().clone())
+
+    def recv(self, src: int, purpose: str) -> torch.Tensor:
+        box = self.hub.box(src, self.rank)
+        waited = 0.0
+        while True:
+            if self.hub.aborted:
+                raise CollectiveAborted("a transfer could not complete: another rank failed")
+            try:
+                x = box.get(timeout=0.05)
+                break
+            except queue.Empty:
+                waited += 0.05
+                if waited > self.hub.timeout:
+                    raise CollectiveAborted(f"rank {src} never sent {purpose}") from None
+        self._note("recv", purpose, (src, self.rank), x)
+        return x
+
+
+_WIRE = [torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.int32, torch.bool]
+
 
 class GlooComm(Comm):
     def __init__(self, rank: int, world: int, groups: Dict[Tuple[int, ...], object]) -> None:
@@ -157,6 +189,30 @@ class GlooComm(Comm):
         bufs = [torch.empty_like(t) for _ in group]
         dist.all_gather(bufs, t, group=self.groups[tuple(group)])
         return torch.cat(bufs, dim=dim)
+
+    def send(self, t: torch.Tensor, dst: int, purpose: str) -> None:
+        """`t` to rank `dst` (pipeline stages): a header with the dtype and shape, then the values,
+        with gloo's point to point send."""
+        import torch.distributed as dist
+
+        self._note("send", purpose, (self.rank, dst), t)
+        x = t.detach().contiguous()
+        if x.dim() > 8 or x.dtype not in _WIRE:
+            raise ValueError(f"send: {x.dtype} with {x.dim()} dims is not supported ({purpose})")
+        head = torch.tensor([_WIRE.index(x.dtype), x.dim()] + list(x.shape) + [0] * (8 - x.dim()), dtype=torch.int64)
+        dist.send(head, dst)
+        dist.send(x, dst)
+
+    def recv(self, src: int, purpose: str) -> torch.Tensor:
+        import torch.distributed as dist
+
+        head = torch.zeros(10, dtype=torch.int64)
+        dist.recv(head, src)
+        h = [int(v) for v in head.tolist()]
+        x = torch.empty(h[2:2 + h[1]], dtype=_WIRE[h[0]])
+        dist.recv(x, src)
+        self._note("recv", purpose, (src, self.rank), x)
+        return x
 
 
 # ----------------------------------------------------------------------------- autograd functions

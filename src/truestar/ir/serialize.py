@@ -2,12 +2,11 @@
 
 One file holds the whole program: inputs with their symbolic dims, params with their weights, every
 node with its op name, typed attributes and source location, the outputs, and free form metadata
-(the export path stores its verification evidence there). Format version 1, all integers little
-endian::
+(the export path stores its verification evidence there). All integers little endian::
 
     offset  size  field
     0       8     magic b"TRUESTAR"
-    8       4     u32 format version (1)
+    8       4     u32 format version (1 or 2)
     12      4     u32 reserved, must be 0
     16      8     u64 header length H
     24      H     header: UTF 8 JSON, sorted keys, no whitespace
@@ -16,9 +15,17 @@ endian::
     end-32  32    sha256 of every byte before it
 
 The header is ``{"format", "format_version", "program_hash", "data_nbytes", "program",
-"metadata"}``. ``program_hash`` is the sha256 of the canonical program JSON plus the data section,
+"metadata"}``. ``program_hash`` is the sha256 of the canonical program JSON plus the program's data,
 so it identifies the program and its weights and does not change when only the metadata does.
 Writing the same program twice gives the same bytes.
+
+Versions. Version 1 is the layout above. Version 2 adds device probes: ``header["probes"]`` lists
+``{"name", "inputs", "outputs"}`` entries, each tensor a ``{dtype, shape, offset, nbytes, sha256}``
+reference into the data section after the program's own data, and ``header["program_nbytes"]`` says
+where the program's data ends. The program hash covers only the program's data, so adding probes
+never changes it. The writer uses the lowest version that holds the content (no probes: version 1,
+byte for byte what an older truestar wrote), and the reader reads every version up to the newest it
+knows; a newer version says to upgrade, an older unknown one is never guessed at.
 
 Ops are encoded generically: op name, input value names, attributes, the output value and, for
 nodes that define several values (``cond``, ``loop``), the extra outputs. Attribute
@@ -46,13 +53,14 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from .core import IRError, Node, Program, TensorType, Value, norm_dim, symbol
 
 FORMAT = "truestar.program"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2          # the newest version this truestar reads and writes
+MIN_FORMAT_VERSION = 1      # the oldest it reads
 MAGIC = b"TRUESTAR"
 ALIGN = 64
 _PREFIX = struct.Struct("<8sIIQ")  # magic, version, reserved, header length
@@ -66,10 +74,10 @@ _DTYPES = {
 _DTYPE_BY_NAME = {v: k for k, v in _DTYPES.items()}
 
 # sympy functions a dim expression may use. Anything else is refused on write and on read.
-_EXPR_FNS = {
-    "Add": sympy.Add, "Mul": sympy.Mul, "Pow": sympy.Pow, "Mod": sympy.Mod,
-    "floor": sympy.floor, "ceiling": sympy.ceiling, "Max": sympy.Max, "Min": sympy.Min,
-}
+_EXPR_FNS = frozenset({   # names in sympy (imported on first use)
+    "Add", "Mul", "Pow", "Mod",
+    "floor", "ceiling", "Max", "Min",
+})
 
 _KNOWN_PROGRAM_FIELDS = {"name", "inputs", "params", "param_data", "nodes", "outputs", "symbols",
                          "state", "state_init", "key"}   # the last three: optional keys, absent when empty
@@ -96,7 +104,8 @@ class Artifact:
     program: Program
     metadata: Dict[str, Any] = field(default_factory=dict)
     program_hash: str = ""
-    format_version: int = FORMAT_VERSION
+    format_version: int = MIN_FORMAT_VERSION
+    probes: List[Dict[str, Any]] = field(default_factory=list)   # version 2: {"name", "inputs", "outputs"} tensors
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -135,11 +144,11 @@ def _dtype_of(name: Any, what: str) -> torch.dtype:
 
 
 def _expr_to_json(e: sympy.Basic, what: str) -> Any:
-    if isinstance(e, sympy.Integer):
+    if is_a(e, "Integer"):
         return int(e)
-    if isinstance(e, sympy.Rational):
+    if is_a(e, "Rational"):
         return {"rat": [int(e.p), int(e.q)]}
-    if isinstance(e, sympy.Symbol):
+    if is_a(e, "Symbol"):
         if e != symbol(e.name):
             raise SerializeError(f"{what}: symbol {e} does not have the IR's assumptions (positive "
                                  "integer); build dims with truestar.ir.symbol")
@@ -162,7 +171,7 @@ def _expr_from_json(j: Any, what: str) -> sympy.Expr:
     if isinstance(j, dict) and set(j) == {"sym"}:
         return symbol(j["sym"])
     if isinstance(j, dict) and set(j) == {"fn", "args"} and j["fn"] in _EXPR_FNS:
-        return _EXPR_FNS[j["fn"]](*[_expr_from_json(a, what) for a in j["args"]])
+        return getattr(sympy, j["fn"])(*[_expr_from_json(a, what) for a in j["args"]])
     raise ArtifactError(f"{what}: bad dim expression {j!r}")
 
 
@@ -312,7 +321,7 @@ class _Encoder:
             return {"dict": items}
         if isinstance(v, torch.dtype):
             return {"dtype": _dtype_name(v, what)}
-        if isinstance(v, sympy.Basic):
+        if is_a(v, "Basic"):
             return {"dim": _expr_to_json(v, what)}
         if isinstance(v, Value):
             for s in reversed(scopes):
@@ -466,16 +475,41 @@ def _encode(program: Program) -> Tuple[Dict[str, Any], bytes, str]:
 
 
 def program_hash(program: Program) -> str:
-    """sha256 identifying the program and its weights (metadata excluded)."""
+    """sha256 identifying the program and its weights (metadata and probes excluded)."""
     return _encode(program)[2]
 
 
-def dumps(program: Program, metadata: Optional[Dict[str, Any]] = None) -> bytes:
-    """Serialize ``program`` (and plain JSON ``metadata``) to bytes. Same input, same bytes."""
-    pj, data, phash = _encode(program)
-    header = _canonical({"format": FORMAT, "format_version": FORMAT_VERSION, "program_hash": phash,
-                         "data_nbytes": len(data), "program": pj, "metadata": metadata or {}})
-    head = _PREFIX.pack(MAGIC, FORMAT_VERSION, 0, len(header)) + header
+def _encode_probes(program: Program, probes: List[Dict[str, Any]]):
+    enc = _Encoder()
+    pj = enc.program(program, [])
+    program_nbytes = enc.size
+    phash = hashlib.sha256(_canonical(pj) + b"\0" + b"".join(enc.chunks)).hexdigest()
+    refs = []
+    for i, pr in enumerate(probes):
+        if set(pr) != {"name", "inputs", "outputs"}:
+            raise SerializeError(f"probe {i} must have exactly the keys name, inputs and outputs, got {sorted(pr)}")
+        refs.append({"name": str(pr["name"]),
+                     "inputs": [enc.tensor(t, f"probe {pr['name']} input {j}") for j, t in enumerate(pr["inputs"])],
+                     "outputs": [enc.tensor(t, f"probe {pr['name']} output {j}") for j, t in enumerate(pr["outputs"])]})
+    return pj, b"".join(enc.chunks), refs, program_nbytes, phash
+
+
+def dumps(program: Program, metadata: Optional[Dict[str, Any]] = None,
+          probes: Optional[List[Dict[str, Any]]] = None) -> bytes:
+    """Serialize ``program`` (and plain JSON ``metadata``) to bytes. Same input, same bytes.
+
+    ``probes`` (optional) are device probes, ``[{"name": str, "inputs": [tensor], "outputs": [tensor]}]``,
+    stored in the data section after the program's data (format version 2). Without probes the bytes
+    are format version 1."""
+    if probes:
+        pj, data, refs, pn, phash = _encode_probes(program, probes)
+        version, extra = 2, {"probes": refs, "program_nbytes": pn}
+    else:
+        pj, data, phash = _encode(program)
+        version, extra = 1, {}
+    header = _canonical({"format": FORMAT, "format_version": version, "program_hash": phash,
+                         "data_nbytes": len(data), "program": pj, "metadata": metadata or {}, **extra})
+    head = _PREFIX.pack(MAGIC, version, 0, len(header)) + header
     head += b"\0" * ((-len(head)) % ALIGN)
     body = head + data
     return body + hashlib.sha256(body).digest()
@@ -489,11 +523,12 @@ def loads(blob: bytes, verify: bool = True) -> Artifact:
     magic, version, reserved, hlen = _PREFIX.unpack_from(blob, 0)
     if magic != MAGIC:
         raise ArtifactError(f"not a truestar artifact: magic is {magic!r}, expected {MAGIC!r}")
-    if version != FORMAT_VERSION:
+    if not MIN_FORMAT_VERSION <= version <= FORMAT_VERSION:
         newer = version > FORMAT_VERSION
-        raise ArtifactError(f"unsupported artifact format version {version}; this truestar reads version "
-                            f"{FORMAT_VERSION} only" + (". The file was written by a newer truestar: upgrade "
-                                                         "truestar to load it" if newer else ""))
+        raise ArtifactError(f"unsupported artifact format version {version}; this truestar reads versions "
+                            f"{MIN_FORMAT_VERSION} to {FORMAT_VERSION}"
+                            + (". The file was written by a newer truestar: upgrade truestar to load it"
+                               if newer else ""))
     if reserved != 0:
         raise ArtifactError(f"artifact header reserved field is {reserved}, expected 0 (corrupted file?)")
     body, digest = blob[:-_DIGEST], blob[-_DIGEST:]
@@ -519,11 +554,33 @@ def loads(blob: bytes, verify: bool = True) -> Artifact:
         if unknown:
             raise ArtifactError(f"artifact uses IR op(s) {unknown} that this truestar does not define; it was "
                                 "written by a newer truestar or by hand")
+    pn = len(data)
+    if version >= 2:
+        pn = header.get("program_nbytes")
+        if not isinstance(pn, int) or isinstance(pn, bool) or not 0 <= pn <= len(data):
+            raise ArtifactError(f"artifact header program_nbytes is {pn!r}, expected 0 to {len(data)}")
     try:
-        prog = _Decoder(data).program(pj, [])
+        dec = _Decoder(data)
+        prog = dec.program(pj, [])
+        probes = []
+        if version >= 2:
+            for i, pr in enumerate(header.get("probes", [])):
+                where = f"probe {i}"
+                if not isinstance(pr, dict) or set(pr) != {"name", "inputs", "outputs"}:
+                    raise ArtifactError(f"{where} is malformed")
+                one: Dict[str, Any] = {"name": pr["name"]}
+                for side in ("inputs", "outputs"):
+                    one[side] = [dec.tensor(j, f"{where} {side[:-1]} {k}") for k, j in enumerate(pr[side])]
+                    for j, t in zip(pr[side], one[side]):
+                        raw = t.reshape(-1).view(torch.uint8).numpy().tobytes() if t.numel() else b""
+                        if hashlib.sha256(raw).hexdigest() != j["sha256"]:
+                            raise ArtifactError(f"{where} {side[:-1]} fails its sha256")
+                        if int(j["offset"]) < pn:
+                            raise ArtifactError(f"{where} {side[:-1]} overlaps the program's data")
+                probes.append(one)
     except (KeyError, TypeError, ValueError) as e:
         raise ArtifactError(f"artifact program is malformed: {type(e).__name__}: {e}") from None
-    phash = hashlib.sha256(_canonical(pj) + b"\0" + bytes(data)).hexdigest()
+    phash = hashlib.sha256(_canonical(pj) + b"\0" + bytes(data[:pn])).hexdigest()
     if phash != header["program_hash"]:
         raise ArtifactError(f"artifact program hash {phash} does not match the recorded {header['program_hash']}")
     if verify:
@@ -538,7 +595,7 @@ def loads(blob: bytes, verify: bool = True) -> Artifact:
             raise ArtifactError(f"artifact program failed verification: {e}") from None
         from .. import compile_cache    # the hash was just checked: the compile cache need not recompute it
         compile_cache.remember_hash(prog, phash)
-    return Artifact(prog, header["metadata"], phash, version)
+    return Artifact(prog, header["metadata"], phash, version, probes)
 
 
 def _locate_damage(blob: bytes, header_end: int, data_start: int) -> str:
@@ -561,9 +618,10 @@ def _locate_damage(blob: bytes, header_end: int, data_start: int) -> str:
     return "; the tensor data checks out, so the damage is in the header, padding or checksum"
 
 
-def save(program: Program, path: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+def save(program: Program, path: str, metadata: Optional[Dict[str, Any]] = None,
+         probes: Optional[List[Dict[str, Any]]] = None) -> str:
     """Write ``program`` to ``path`` atomically. Returns the program hash."""
-    return write_bytes(dumps(program, metadata), path)
+    return write_bytes(dumps(program, metadata, probes), path)
 
 
 def write_bytes(blob: bytes, path: str) -> str:
@@ -592,5 +650,5 @@ def load(path: str, verify: bool = True) -> Artifact:
         return loads(f.read(), verify=verify)
 
 
-__all__ = ["Artifact", "ArtifactError", "SerializeError", "FORMAT_VERSION", "dumps", "loads", "save", "load",
+__all__ = ["Artifact", "ArtifactError", "SerializeError", "FORMAT_VERSION", "MIN_FORMAT_VERSION", "dumps", "loads", "save", "load",
            "program_hash", "write_bytes"]

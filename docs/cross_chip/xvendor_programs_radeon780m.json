@@ -1,0 +1,121 @@
+{
+ "gpu": "AMD Radeon 780M Graphics",
+ "torch": "2.15.0+rocm10.2.0",
+ "hip": "7.17.26434",
+ "cases": {
+  "mlp_float32": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "3f566230b21e23a2",
+    "err64": 5.660327501216919e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.4572
+   },
+   "same_bits": {
+    "sha": "fada15ababe8b88d",
+    "err64": 5.172496116875954e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.6984
+   },
+   "eager_ms_b32": 0.4147
+  },
+  "mlp_float16": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "f12499be713ed648",
+    "err64": 0.0004590045063243489,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.2156
+   },
+   "same_bits": {
+    "sha": "c63e1676b76a22d4",
+    "err64": 0.0004590045063243489,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 2.4209
+   },
+   "eager_ms_b32": 0.506
+  },
+  "mlp_bfloat16": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "206b2ef663eeb0aa",
+    "err64": 0.003914060562417575,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.241
+   },
+   "same_bits": {
+    "sha": "206b2ef663eeb0aa",
+    "err64": 0.003914060562417575,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 2.5156
+   },
+   "eager_ms_b32": 0.5361
+  },
+  "transformer_float32": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "155e018f45fd5132",
+    "err64": 3.1002954876929007e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 2.8361
+   },
+   "same_bits": {
+    "sha": "855574e69027ec46",
+    "err64": 2.7946993016516297e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 7.311
+   },
+   "eager_ms_b32": 5.1523
+  },
+  "transformer_float16": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "6e3617cb4aa3fb5a",
+    "err64": 0.0006829650165539766,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.9208
+   },
+   "same_bits": {
+    "sha": "d179d325a875d5e6",
+    "err64": 0.0006387105534868638,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 9.7758
+   },
+   "eager_ms_b32": 2.8347
+  },
+  "transformer_bfloat16": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "f4e7ca4b5472e657",
+    "err64": 0.005678842687857757,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.9817
+   },
+   "same_bits": {
+    "sha": "93298d26dbbec75d",
+    "err64": 0.005287627463860749,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 9.3192
+   },
+   "eager_ms_b32": 2.7991
+  }
+ }
+}

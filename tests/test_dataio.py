@@ -112,6 +112,75 @@ def test_augmentation_depends_on_the_sample_not_the_position():
             assert np.array_equal(one[int(i)], im)
 
 
+class _MixedSamples:
+    """Per sample dicts and tuples with every leaf kind the default collate stacks, from integer
+    arithmetic only (the same bits on every machine and numpy version)."""
+
+    def __len__(self):
+        return 70
+
+    def __getitem__(self, i):
+        img = ((np.arange(3 * 40 * 40, dtype=np.float32) * (i + 1)) % 251 - 125).reshape(3, 40, 40) / 7
+        img[0, 0, :5] = [np.nan, np.inf, -np.inf, -0.0, np.float32(1e-45)]     # 19200 bytes per sample
+        return ({"img": img, "u16": (np.arange(5, dtype=np.uint16) * 13107 + i).astype(np.uint16),
+                 "c": np.complex64(i + 1j), "t": torch.arange(3, dtype=torch.int32) * i},
+                (i * 3 - 100, i / 7, i % 2 == 0, 2 ** 62 - i))
+
+
+def _tree_digest(batches):
+    h = hashlib.sha256()
+
+    def walk(b):
+        if isinstance(b, dict):
+            for k in b:
+                h.update(k.encode())
+                walk(b[k])
+        elif isinstance(b, (tuple, list)):
+            for v in b:
+                walk(v)
+        else:
+            h.update(str(b.dtype).encode() + str(tuple(b.shape)).encode())
+            h.update(b.contiguous().view(torch.uint8).numpy().tobytes())
+
+    for b in batches:
+        walk(b)
+    return h.hexdigest()
+
+
+def test_default_collate_bits_are_pinned():
+    # pinned on the np.stack collate before the single copy stacking (scripts/bench_dataloader.py):
+    # small (u16, scalars) and large (img, over _TORCH_ALLOC_MIN) leaves, nan, inf, -0.0, subnormal,
+    # int64 near the top of its range, bools, complex, torch tensors, two batch sizes, every worker mode
+    for workers, mode in [(0, "thread"), (2, "thread"), (2, "process")]:
+        with Loader(_MixedSamples(), 32, seed=3, workers=workers, mode=mode) as a, \
+                Loader(_MixedSamples(), 256, seed=3, workers=workers, mode=mode) as b:
+            assert _tree_digest(list(a) + list(b)) == PINNED_COLLATE, (workers, mode)
+
+
+PINNED_COLLATE = "4f1039b00775c1ebb744536ef249880fe04f119737b7fc27b7b4c381a6610c46"
+
+
+def test_default_collate_stacks_large_batches_into_reused_memory():
+    from truestar.data.collate import collate
+    from truestar.data.collate import _TORCH_ALLOC_MIN
+
+    big = [np.full((3, 40, 40), k, np.float32) for k in range(256)]
+    assert 256 * big[0].nbytes >= _TORCH_ALLOC_MIN
+    out = collate(big)
+    assert np.array_equal(out, np.stack(big)) and out.flags.writeable and out.flags.c_contiguous
+    base = out
+    while isinstance(base, np.ndarray) and base.base is not None:
+        base = base.base
+    # Windows: the allocator torch reuses, not fresh pages; elsewhere numpy's own (measured faster there)
+    assert isinstance(base, torch.Tensor) == (os.name == "nt")
+    small = collate([np.zeros(4, np.float32)] * 3)
+    assert small.base is None and small.dtype == np.float32
+    assert collate([1, 2]).dtype == np.int64 and collate([True]).dtype == np.bool_
+    assert collate([1.5]).dtype == np.float64
+    with pytest.raises(OverflowError):
+        collate([2 ** 64])
+
+
 def test_worker_and_collate_errors_name_the_batch():
     def bad(sample, key):
         if int(sample) == 7:
@@ -123,6 +192,11 @@ def test_worker_and_collate_errors_name_the_batch():
     ragged = [np.zeros(3), np.zeros(4)]
     with pytest.raises(DataError, match=r"TS1385.*shapes"):
         list(Loader(ragged, 2, shuffle=False))
+    mixed = [np.zeros(3), np.zeros(3, np.float32)]
+    with pytest.raises(DataError, match=r"TS1385.*dtypes \['float32', 'float64'\]"):
+        list(Loader(mixed, 2, shuffle=False))
+    with pytest.raises(DataError, match=r"TS1385.*dtypes \['float64', 'int64'\]"):
+        list(Loader([1, 2.5], 2, shuffle=False))
     with pytest.raises(DataError, match="TS1380"):
         Loader(np.arange(3), 0)
     with pytest.raises(DataError, match="TS1380"):
@@ -248,7 +322,7 @@ def test_checkpoint_file_checksums_versions_and_atomic_write(tmp_path):
                            {ckpt.CHECKPOINT_KEY: {"version": 99}})
     with pytest.raises(DataError, match="TS1387"):
         ckpt.loads(blob)
-    assert set(DATA_CODES) == {f"TS{c}" for c in range(1380, 1390)}
+    assert set(DATA_CODES) == {f"TS{c}" for c in list(range(1380, 1390)) + list(range(1700, 1705))}
 
 
 class DropMLP(nn.Module):

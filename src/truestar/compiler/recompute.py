@@ -54,9 +54,16 @@ def recomputable(st, facts) -> bool:
     """Steps whose rerun gives the same bits: Truestar kernels (deterministic: no atomics, launch
     config fixed per shape), layout copies and dtype adapters (exact copies and casts). Views are not
     worth it (they hold no storage of their own); library, index, host and fallback steps are never
-    recomputed (cuDNN may pick another algorithm when free memory differs)."""
+    recomputed (cuDNN may pick another algorithm when free memory differs).
+
+    A kernel with several outputs (an attention kernel that also stores its rows' log sum exp, a
+    row reduction that stores its row statistic beside the elementwise output) is recomputable too:
+    its rerun writes every output again, each into a new buffer, with the same bits. The planner
+    sees all of them written at the recompute (memory.step_io of the producer), so a stored sibling
+    output's life ends at its last read before the recompute and later readers read the new copy;
+    check runs compare every one of them with the stored value (TS421)."""
     from . import runtime as R
-    if type(st) is R.KernelStep:
+    if type(st) in (R.KernelStep, R.MultiKernelStep):
         return True
     if type(st) is R.AdapterStep:
         return True
@@ -109,8 +116,11 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
         return M.walk(t, facts_for(steps), M.schedule(t, True), donated=False, clone_outputs=cp._clone,
                       want_live=live, covers=cov)
 
-    def out_slot(st):
-        return st.dst if type(st) is R.AdapterStep else st.out
+    def out_slots(st):
+        """Every slot the step writes: one, or each output of a kernel with several."""
+        if type(st) is R.AdapterStep:
+            return [st.dst]
+        return list(st.outs) if type(st) is R.MultiKernelStep else [st.out]
 
     def out_bytes(st):
         return sum(b for _, b, _ in facts_of[id(st)].writes)
@@ -118,7 +128,7 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
     def work(st):
         k = id(st)
         if k not in costs:
-            costs[k] = _work(st.ck, values) if type(st) is R.KernelStep else max(1, out_bytes(st) // 4)
+            costs[k] = _work(st.ck, values) if isinstance(st, R.KernelStep) else max(1, out_bytes(st) // 4)
         return costs[k]
 
     steps = list(plan.steps)
@@ -134,7 +144,8 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
         producer: Dict[int, int] = {}
         for i, st in enumerate(steps):
             if type(st) is not R.RecomputeStep and recomputable(st, facts_of[id(st)]):
-                producer[out_slot(st)] = i
+                for o in out_slots(st):
+                    producer[o] = i
         reads_of: Dict[int, List[int]] = {}
         for i, (reads, _) in enumerate(io):
             for s in reads:
@@ -173,7 +184,7 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
                     break
                 last = prods
                 # estimate: bytes no longer stored over the peak, per unit of work
-                est = sum(out_bytes(p) for p in prods if out_slot(p) in at_peak)
+                est = sum(out_bytes(p) for p in prods if any(o in at_peak for o in out_slots(p)))
                 if est <= 0:
                     continue
                 cands.append((est / sum(work(p) for p in prods), rb, prods))
@@ -197,7 +208,7 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
         if names is None:
             names = M._names(plan)
         for st in prods:
-            name, src = names.get(out_slot(st), (st.name, ""))
+            name, src = names.get(out_slots(st)[0], (st.name, ""))
             chosen.append({"value": name, "step": st.name, "kind": st.kind, "ops": st.ops(), "source": src,
                            "bytes": out_bytes(st), "recomputed_before": steps[rb + len(prods)].name,
                            "work": work(st)})

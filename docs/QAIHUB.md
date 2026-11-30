@@ -39,6 +39,18 @@ and checks their hashes, and recomputes every reference itself.
   (TS923 on a float32 model). Above: beyond correct float16 (TS924), with the ratio to
   `sim:mali-fp16` (a float16 accumulator) as the next simulated explanation. An NPU or GPU run that
   is float32 accurate everywhere gets TS925 with the per layer placement AI Hub's profile reports.
+* Float taps of an NPU run on Hexagon v73 or v81 (since 2026-11-28): the float16 band is 4x the
+  larger of the `sim:ieee-f16` and the `sim:hexagon` error, so a tap that computes what these
+  chips are measured to compute (their own GELU approximation, docs/DEVICES.md section 7) is
+  float16 (TS923) and TS924 means beyond both. Each tap reports `ratio_to_sim_hexagon` (the judged
+  ratio) next to `ratio_to_sim_f16` (information). The chip is read from the run's `hexagon` field
+  or its AI Hub `attrs` (`hexagon:v81`), else from the device name (`qaihub.HEXAGON_DEVICES`, 16
+  AI Hub devices). CPU and GPU runs on the same devices, other Hexagon generations (v68, v75,
+  v79) and unknown devices are judged against `sim:ieee-f16` as before. See "Judging against
+  `sim:hexagon`" below for the evidence. A tap whose `sim:hexagon` prediction is not finite (the
+  simulated datapath overflowed) is judged against `sim:ieee-f16` alone (`judged_against` says so,
+  `ratio_to_sim_hexagon` is NaN), and a tap with no finite band at all cannot be float16.
+  `ratio_judged` is each tap's ratio to the band it was judged on.
 * INT8 taps: each layer is replayed with `truestar.intref` from the device's own previous tap (the
   battery input for the first layer), so a layer is judged on its own and not on inherited drift.
   Elements one step from the intended arithmetic (ONNX QLinear: exact integer accumulation, float32
@@ -67,6 +79,9 @@ Float battery (worst tap; ratio = device error over the `sim:ieee-f16` predictio
 | S26 TFLite cpu, X Elite ORT cpu | CPU | float32 | 7.8e-7 | ok |
 | S21 DLC npu, RB3 Gen 2 DLC npu | compile on device failed (v68 has no float16 HTP) | | | TS922 |
 
+The TS924 rows of this table are the verdicts of 2026-11-24. Since 2026-11-28 the same four NPU
+runs are judged against `sim:hexagon` and get TS923 (float16 level); see the next section.
+
 * Convolutions are `sim:ieee-f16` exactly: error ratio 1.00x and 94% to 100% of elements bitwise
   equal after float16 rounding. `sim:mali-fp16` (a float16 accumulator) is ruled out.
 * Layer norm 1.02x to 1.04x; softmax and attention 1.7x to 2.0x, different between v81 and v73.
@@ -78,6 +93,33 @@ Float battery (worst tap; ratio = device error over the `sim:ieee-f16` predictio
   only the error level and the profile show it (TS925).
 * X Elite outputs are float16 values moved about 1e-7 relative off the float16 grid (the float16 to
   float32 output conversion is inexact there); round to float16 before comparing devices bitwise.
+
+### Judging against `sim:hexagon` (2026-11-28)
+
+`sim:hexagon` (docs/DEVICES.md section 7) was fitted to the GELU tap of this run. It was then
+scored on inputs it never saw: 8 more inference jobs on the S26 (v81, TFLite and DLC) and the X
+Elite (v73, ONNX Runtime and DLC), all layers on the NPU, with a new seed (set A) and a second new
+seed with the MLP input scaled by 2.5 (set B).
+
+| inputs | GELU error over `sim:ieee-f16` | over `sim:hexagon` | bit equal to `sim:hexagon` | within 1 ulp |
+|---|---|---|---|---|
+| fitted seed | 6.22x | 0.997x | 89.6% | 99.5% |
+| set A (held out) | 5.92x | 0.996x | 89.9% to 90.0% | 99.5% |
+| set B (held out, input x 2.5) | 2.50x | 1.020x | 80.2% to 80.5% | 96.0% |
+
+The ratio to correct float16 moves with the input (6.2x, 5.9x, 2.5x); the ratio to `sim:hexagon`
+stays at 1.0x. Convolutions are 1.000x under both. So the check judges NPU runs on v73 and v81
+against `sim:hexagon`. The recorded 2026-11-28 bundle (22 runs), before and after:
+
+| run | before | after | largest ratio to `sim:hexagon` | to `sim:ieee-f16` (information) |
+|---|---|---|---|---|
+| S26 TFLite npu, S26 DLC npu | TS924 | TS923 float16 | 1.76x, enc.softmax | 6.22x, mlp.fc1_gelu |
+| X Elite ORT npu, X Elite DLC npu | TS924 | TS923 float16 | 1.90x, enc.softmax | 6.22x, mlp.fc1_gelu |
+
+Every other run keeps its verdict. Limits: the same network and weights with new inputs, two
+chips; softmax and attention are 1.7x to 2.1x under both simulations (not modelled, inside the 4x
+band); a new Hexagon generation or QNN runtime needs its own runs before it joins
+`qaihub.SIM_HEXAGON_VERSIONS`.
 
 INT8 battery (per layer replay from the device's own input):
 

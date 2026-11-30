@@ -13,6 +13,14 @@ the ``sim:ieee-f16`` error ran in float16 as simulated (TS923 on a float32 model
 is beyond correct float16 (TS924) and the report gives the ratio to ``sim:mali-fp16`` (a float16
 accumulator), the next simulated explanation.
 
+Hexagon NPUs. An NPU run on a Hexagon generation whose float16 behaviour ``sim:hexagon`` was fitted
+to and validated on (v73, v81: docs/DEVICES.md section 7, held out seeds in docs/QAIHUB.md) is
+judged against ``sim:hexagon`` as well: a tap within ``F16_FACTOR`` times the larger of the two
+predictions ran in float16 as that chip is known to compute it, and TS924 needs a tap above both.
+``ratio_to_sim_hexagon`` is the judged ratio there; ``ratio_to_sim_f16`` stays as information. The
+chip comes from the run's ``hexagon`` field or its AI Hub ``attrs`` (``hexagon:v81``), else from
+the device name.
+
 INT8 runs. Every tap is a requantized layer output, so its values are integers times a known
 step. Each layer is replayed with ``truestar.intref`` from the device's own previous tap (the
 battery input for the first layer), so a layer is judged on its own and not on inherited drift:
@@ -38,10 +46,48 @@ F32_FLOOR = 1e-5
 F16_FACTOR = 4.0
 CONVENTIONS = ("onnx_qlinear", "tflite_ref", "exact_half_away", "npu_fp16_input")
 ACCELERATOR_UNITS = ("npu", "gpu")
+# Hexagon generations whose float16 datapath sim:hexagon was fitted to and scored on held out inputs
+SIM_HEXAGON_VERSIONS = ("v73", "v81")
+# AI Hub device names by Hexagon generation (its device list, 2026-11), used when a run row carries
+# neither a ``hexagon`` field nor ``attrs``
+HEXAGON_DEVICES = {
+    "v73": ("Dragonwing IQ-9075 EVK", "Dragonwing Q-6690 MTP", "QCS8550 (Proxy)", "SA8775P ADP",
+            "Samsung Galaxy S23", "Samsung Galaxy S23 (Family)", "Samsung Galaxy S23 Ultra", "Samsung Galaxy S23+",
+            "Snapdragon 7 Gen 4 QRD", "Snapdragon X Elite CRD", "Snapdragon X Plus 8-Core CRD"),
+    "v81": ("Samsung Galaxy S26", "Samsung Galaxy S26 (Family)", "Samsung Galaxy S26 Ultra", "Samsung Galaxy S26+",
+            "Snapdragon X2 Elite CRD"),
+}
 
 
 class QaiHubBundleError(Exception):
     pass
+
+
+def hexagon_version(row: Dict) -> Optional[str]:
+    """The Hexagon generation of a run's device ("v81"), or None when it is not known. What the run
+    recorded wins over the name table: a ``hexagon`` field, then an AI Hub ``hexagon:vNN`` attribute."""
+    v = row.get("hexagon")
+    if not v:
+        attrs = row.get("attrs")
+        for a in attrs if isinstance(attrs, (list, tuple)) else ():
+            if isinstance(a, str) and a.lower().startswith("hexagon:"):
+                v = a.split(":", 1)[1]
+                break
+    if v:
+        v = str(v).strip().lower()
+        return v if re.fullmatch(r"v\d+", v) else None
+    dev = str(row.get("device", "")).strip()
+    for ver, names in HEXAGON_DEVICES.items():
+        if dev in names:
+            return ver
+    return None
+
+
+def judged_against_hexagon(row: Dict) -> Optional[str]:
+    """The Hexagon generation when this run is judged against sim:hexagon: an NPU run on a chip the
+    simulation was validated on. A CPU or GPU run on the same phone is not."""
+    v = hexagon_version(row)
+    return v if str(row.get("unit", "")).lower() == "npu" and v in SIM_HEXAGON_VERSIONS else None
 
 
 def rel_l2(a: np.ndarray, ref: np.ndarray) -> float:
@@ -170,6 +216,9 @@ def judge_float(name: str, row: Dict, got: Dict[str, np.ndarray], refs: _Refs) -
     f32 = refs.get("f32", lambda: B.float_reference(arrs, dtype=torch.float32))
     s16 = refs.get("sim16", lambda: B.simulated("sim:ieee-f16", arrs))
     acc16 = refs.get("simacc", lambda: B.simulated("sim:mali-fp16", arrs))
+    hexv = judged_against_hexagon(row)
+    shex = refs.get("simhex", lambda: B.simulated("sim:hexagon", arrs)) if hexv else None
+    sim = "sim:hexagon" if hexv else "sim:ieee-f16"
     rv = RunVerdict(name, "float", row.get("device", ""), row.get("runtime", ""), row.get("unit", ""), "float32",
                     layer_units=row.get("layer_units") or {})
     m = match_outputs(got, "float", {t: f64[t].shape for t in B.FLOAT_TAPS})
@@ -187,12 +236,28 @@ def judge_float(name: str, row: Dict, got: Dict[str, np.ndarray], refs: _Refs) -
         met = {"rel_l2": e, "float32_pred": e32, "sim_ieee_f16_pred": e16, "sim_mali_fp16_pred": eacc,
                "ratio_to_sim_f16": e / e16 if e16 else float("inf"),
                "max_abs_over_rms": float(np.max(np.abs(a - f64[t])) / max(np.sqrt(np.mean(f64[t] ** 2)), 1e-300)),
-               "nonfinite": int(np.sum(~np.isfinite(a)))}
+               "nonfinite": int(np.sum(~np.isfinite(a))), "judged_against": sim}
+        band = e16
+        if hexv:
+            ehex = rel_l2(shex[t], f64[t])
+            met["sim_hexagon_pred"] = ehex
+            met["ratio_to_sim_hexagon"] = e / ehex if ehex else float("inf")
+            met["hexagon"] = hexv
+            # a tap that is correct float16 is float16 on this chip too, so the band is the wider one;
+            # a sim:hexagon prediction that is not finite (its datapath overflowed) predicts nothing,
+            # so that tap is judged against sim:ieee-f16 alone
+            if np.isfinite(ehex):
+                band = max(e16, ehex)
+            else:
+                met["judged_against"] = "sim:ieee-f16"
+                met["ratio_to_sim_hexagon"] = float("nan")
+        met["ratio_judged"] = e / band if band else float("inf")
         if met["nonfinite"] or not np.isfinite(e):
             v = "beyond_float16"
         elif e <= max(F32_FACTOR * e32, F32_FLOOR):
             v = "float32"
-        elif e <= F16_FACTOR * e16:
+        elif np.isfinite(band) and e <= F16_FACTOR * band:
+            # no finite band (sim:ieee-f16 itself overflowed): float16 cannot be claimed
             v = "float16"
         else:
             v = "beyond_float16"
@@ -203,14 +268,20 @@ def judge_float(name: str, row: Dict, got: Dict[str, np.ndarray], refs: _Refs) -
     beyond = [tv for tv in rv.taps if tv.verdict == "beyond_float16"]
     if beyond:
         b = beyond[0]
+        also = f", {b.metrics['ratio_to_sim_hexagon']:.1f}x sim:hexagon (Hexagon {hexv})" if hexv else ""
         rv.issues.append(("TS924", f"{name}: {len(beyond)} taps beyond correct float16, first {b.tap} at rel_l2 "
-                                   f"{b.metrics['rel_l2']:.2e} = {b.metrics['ratio_to_sim_f16']:.1f}x sim:ieee-f16 "
+                                   f"{b.metrics['rel_l2']:.2e} = {b.metrics['ratio_to_sim_f16']:.1f}x sim:ieee-f16{also} "
                                    f"({b.metrics['rel_l2'] / max(b.metrics['sim_mali_fp16_pred'], 1e-300):.2f}x "
                                    "sim:mali-fp16, a float16 accumulator)"))
     elif worst == "float16":
-        hi = max(rv.taps, key=lambda tv: tv.metrics.get("ratio_to_sim_f16", 0.0))
+        hi = max(rv.taps, key=lambda tv: tv.metrics.get("ratio_judged", 0.0))
+        info = ""
+        if hexv:
+            h16 = max(rv.taps, key=lambda tv: tv.metrics.get("ratio_to_sim_f16", 0.0))
+            info = (f"; Hexagon {hexv}, for information {h16.metrics['ratio_to_sim_f16']:.2f}x sim:ieee-f16 "
+                    f"at {h16.tap}")
         rv.issues.append(("TS923", f"{name}: the float32 model ran at float16 level, within {F16_FACTOR:g}x of "
-                                   f"sim:ieee-f16 on every tap (largest {hi.metrics['ratio_to_sim_f16']:.2f}x at {hi.tap})"))
+                                   f"{sim} on every tap (largest {hi.metrics['ratio_judged']:.2f}x at {hi.tap}{info})"))
     if worst == "float32" and rv.unit in ACCELERATOR_UNITS:
         units = ", ".join(f"{k} {v}" for k, v in sorted(rv.layer_units.items()) if v) or "no layer placement saved"
         rv.issues.append(("TS925", f"{name}: asked for {rv.unit} but every tap is float32 accurate (layers: {units})"))
@@ -351,8 +422,9 @@ def to_text(verdicts, top) -> str:
             if not mt:
                 lines.append(f"      {t.tap:16s} {t.verdict}")
             elif v.model == "float":
+                hx = f"  {mt['ratio_to_sim_hexagon']:.2f}x sim:hexagon" if "ratio_to_sim_hexagon" in mt else ""
                 lines.append(f"      {t.tap:16s} {t.verdict:15s} rel_l2 {mt['rel_l2']:.2e}  "
-                             f"{mt['ratio_to_sim_f16']:.2f}x sim:ieee-f16")
+                             f"{mt['ratio_to_sim_f16']:.2f}x sim:ieee-f16{hx}")
             else:
                 lines.append(f"      {t.tap:16s} {t.verdict:15s} {mt['frac_off']:.2%} off (max {mt['max_steps']}), "
                              f"chained {mt['chained_frac_off']:.2%}, best {mt['best_convention']}")

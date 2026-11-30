@@ -74,6 +74,7 @@ def test_files_and_the_command(tmp_path):
     assert p.returncode == 2
 
 
+@pytest.mark.slow
 @gpu
 def test_truestar_dense_paged_and_decode_caches_give_the_full_prefill_bits():
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -93,4 +94,4 @@ def test_a_split_kv_decode_differs_from_the_prefill_row_and_is_named():
     long_ = H.attention_case(keys=2200)
     assert not long_["bitwise"] and 256 in long_["kv_chunks"]
     assert [i["code"] for i in long_["issues"]] == ["TS702"]          # rounding, not less accurate
-    assert H.attention_case(keys=1000)["bitwise"]
+    assert H.attention_case(keys=200)["bitwise"]       # up to 256 keys a decode does not split

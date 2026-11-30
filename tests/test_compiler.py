@@ -113,8 +113,9 @@ def test_mlp_matches_float64(device, dtype):
         assert rep.kernels[0]["ops"] == ["linear", "gelu"]
 
 
-@pytest.mark.parametrize("device,dtype", CONFIGS)
-@pytest.mark.parametrize("variant", ["relu_post", "gelu_pre"])
+@pytest.mark.parametrize("variant,device,dtype", [
+    pytest.param(v, d, t, marks=[pytest.mark.slow] if (v, d, t) == ("relu_post", "cpu", "float16") else [])
+    for d, t in CONFIGS for v in ("relu_post", "gelu_pre")])   # one case is in the slow tier (.test_durations)
 def test_transformer_encoder_layer_matches_float64(device, dtype, variant):
     torch.manual_seed(1)
     layer = nn.TransformerEncoderLayer(32, 4, 64, dropout=0.0, batch_first=True,
@@ -260,7 +261,13 @@ ZOOS = {"elementwise": (elementwise_zoo, lambda B: [rnd(B, 6, 8), rnd(B, 1, 8)])
 
 @pytest.mark.parametrize("device,dtype", RESNET_CONFIGS)     # half precision on the CPU is covered by the models
 @pytest.mark.parametrize("zoo", sorted(ZOOS))
-def test_every_lowering_rule_matches_the_reference(device, dtype, zoo):
+def test_every_lowering_rule_matches_the_reference(device, dtype, zoo, monkeypatch):
+    # Inputs from a generator of this test's own, not the module's shared one: with that, they
+    # followed which tests ran before. In the G14 job order (2026-11-28) the elementwise zoo's
+    # float16 inputs held x 1.3 against y 1.3, 0.00067 of their rms apart, one value in float16,
+    # so gt and le went the other way than float64 on a near tie, which the default verdict
+    # refuses for a bool output (ProgramMismatchError, by design). Alone the test passed.
+    monkeypatch.setitem(globals(), "g", torch.Generator().manual_seed(0))
     build, make = ZOOS[zoo]
     prog = build()
     cp = check_program(prog, make(4), device, dtype)
@@ -603,7 +610,9 @@ def test_executor_seam_of_native_functions(device, dtype):
     def layer(x: Tensor["B", 16], w: Tensor[16, 8], b: Tensor[8]) -> Tensor["B", 8]:
         return ops.softmax(ops.gelu(x @ w + b), dim=-1)
 
-    assert layer.executor.name == f"compiled:{device}:{dtype}"
+    # on a ROCm build of torch the GPU is spelled "cuda" but the executor names its platform
+    named = "rocm" if device == "cuda" and getattr(torch.version, "hip", None) else device
+    assert layer.executor.name == f"compiled:{named}:{dtype}"
     w, b = rnd(16, 8), rnd(8)
     for batch in (1, 4, 9):
         x = rnd(batch, 16)

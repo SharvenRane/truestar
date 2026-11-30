@@ -172,6 +172,17 @@ class BackendFix:
 
 @dataclass
 class FixReport:
+    """What ``truestar.fix`` returns: the check report ``before`` and one BackendFix per backend with a blamed
+    op; ``remedies()`` lists the verified remedies and ``status`` is the worst backend outcome.
+
+    Args:
+        model_name: name of the model, a str.
+        mechanism: "mode" or "library", the mechanism the remedies were verified with.
+        before: the CheckReport the remedies were found from.
+        backends: one BackendFix per backend with a blamed op, a list.
+        notes: extra remarks, a list of str, default empty.
+    """
+
     model_name: str
     mechanism: str
     before: CheckReport
@@ -188,16 +199,19 @@ class FixReport:
 
     @property
     def status(self) -> str:
+        """The worst backend outcome: clean, resolved, improved, not_applicable or unresolved ("clean" if none)."""
         if not self.backends:
             return CLEAN
         return max((b.outcome for b in self.backends), key=lambda o: _OUTCOME_RANK[o])
 
     @property
     def issues(self) -> List[Issue]:
+        """Every Issue of every backend, in backend order."""
         return [i for b in self.backends for i in b.issues]
 
     @property
     def codes(self) -> List[str]:
+        """The distinct TS codes of ``issues``, in first seen order."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -205,20 +219,44 @@ class FixReport:
         return out
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict.
+
+        Returns:
+            dict with "model", "mechanism", "status", "codes", "notes", "backends" (one dict per backend) and
+            "check_before" (the dict of the check report taken before fixing).
+        """
         return {"model": self.model_name, "mechanism": self.mechanism, "status": self.status,
                 "codes": self.codes, "notes": list(self.notes),
                 "backends": [b.as_dict() for b in self.backends],
                 "check_before": self.before.as_dict()}
 
     def to_json(self) -> str:
+        """The report as JSON text.
+
+        Returns:
+            str: ``as_dict()`` serialized with an indent of 2 (values json cannot hold are written with ``str``).
+        """
         return json.dumps(self.as_dict(), indent=2, default=str)
 
     def to_text(self) -> str:
+        """The report as readable text.
+
+        Returns:
+            str: one block per backend with its outcome, codes, the before and after snapshots and the remedies.
+        """
         from .output import fix_text
 
         return fix_text(self)
 
     def to_agent(self, model_file: Optional[str] = None) -> Dict[str, Any]:
+        """The report in the agent JSON schema (docs/AGENT_INTERFACE.md).
+
+        Args:
+            model_file: path of the model's source file; stored as an absolute path, None leaves it out.
+        Returns:
+            dict with the schema version, status, exit code, model, mechanism, codes, issues, backends and
+            next actions.
+        """
         from .output import fix_agent
 
         return fix_agent(self, model_file)
@@ -231,7 +269,16 @@ def verify_op(remedy: Remedy, op_result, device: str, mechanism: str = "mode"
               ) -> Tuple[Optional[float], bool, str]:
     """Run the blamed op alone on `device` with its saved inputs and the remedy applied.
 
-    Returns (relative error vs float64, ok at the op's own threshold, skip reason)."""
+    Returns (relative error vs float64, ok at the op's own threshold, skip reason).
+
+    Args:
+        remedy: the Remedy to test.
+        op_result: the check result of the blamed op, holding its saved args, kwargs, reference output and threshold.
+        device: the device to run on, a str.
+        mechanism: "mode" (default) or "library".
+    Returns:
+        the tuple (relative error against float64 or None, True when the error is within the op's own threshold, a skip reason that is empty when the op ran).
+    """
     from ..opdrill import _call  # private helper, same isolation the drilldown uses
 
     e = remedy.entry
@@ -267,7 +314,21 @@ def _layer(r: BackendResult, key: Optional[str]):
 def time_forward(model: nn.Module, args: Tuple, kwargs: Dict, device: str, dtype: torch.dtype,
                  remedies: Sequence[Remedy] = (), mechanism: str = "mode", reps: int = 20,
                  warmup: int = 3) -> float:
-    """Median forward time in milliseconds on `device`, with `remedies` applied if any."""
+    """Median forward time in milliseconds on `device`, with `remedies` applied if any.
+
+    Args:
+        model: the nn.Module to time; a copy is moved to the device.
+        args: positional inputs, a tuple.
+        kwargs: keyword inputs, a dict.
+        device: the device to run on, a str such as "cuda".
+        dtype: the torch dtype the floating point inputs are cast to.
+        remedies: the Remedy objects to apply while timing, default none.
+        mechanism: "mode" (default) or "library".
+        reps: timed forward calls, an int, default 20.
+        warmup: untimed calls before them, an int, default 3.
+    Returns:
+        the median forward time in milliseconds, a float.
+    """
     m = copy.deepcopy(model).to(device).eval()
     a, k = _cast_inputs(args, device, dtype), _cast_inputs(kwargs, device, dtype)
     times = []

@@ -34,13 +34,15 @@ def _per_element(out: torch.Tensor, ref: torch.Tensor, floor: float = 2.0) -> to
 
 
 def chunk_invariance(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, initial_state=None,
-                     chunks: Iterable[int] = (16, 32, 64), impl: Optional[str] = None) -> Dict[str, object]:
+                     chunks: Iterable[int] = (16, 32, 64), impl: Optional[str] = None,
+                     passes: Optional[int] = None, carry: Optional[str] = None) -> Dict[str, object]:
     with torch.no_grad():
         ref, sref = recurrent(q, k, v, g, beta, rule=rule, scale=scale, initial_state=initial_state)
         outs = {}
         for c in chunks:
             o, s = linear_attention(q, k, v, g, beta, rule=rule, scale=scale, initial_state=initial_state,
-                                    chunk=c, deterministic=False, impl=impl, output_final_state=True)
+                                    chunk=c, deterministic=False, impl=impl, output_final_state=True,
+                                    passes=passes, carry=carry)
             outs[c] = (o, s)
     per_chunk = {c: {"o": float(_per_element(o, ref).max()), "final_state": float(_per_element(s, sref).max())}
                  for c, (o, s) in outs.items()}
@@ -57,11 +59,11 @@ def chunk_invariance(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, initi
 
 
 def chain_error(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, chunk=64, impl=None,
-                deterministic=False) -> Dict[str, object]:
+                deterministic=False, passes: Optional[int] = None, carry: Optional[str] = None) -> Dict[str, object]:
     with torch.no_grad():
         ref, _ = recurrent(q, k, v, g, beta, rule=rule, scale=scale)
         o = linear_attention(q, k, v, g, beta, rule=rule, scale=scale, chunk=chunk, impl=impl,
-                             deterministic=deterministic)
+                             deterministic=deterministic, passes=passes, carry=carry)
     e = _per_element(o, ref)                                   # [B, T, H, dv]
     T = e.shape[1]
     n = -(-T // chunk)

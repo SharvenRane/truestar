@@ -150,7 +150,7 @@ does not work").
 | float32, all 2^32 inputs: correctly rounded | exhaustive sweep on CUDA, conditional on the error bound B = 16 times the sampled maximum (at least 2^-50): every input whose float64 value lies within B of a float32 rounding midpoint is flagged and checked against mpmath | 0 mismatches for all six after the six exceptions (table below) |
 | float32: CPU and CUDA give the same bits | 2^28 random bit patterns per function, raw bits | 0 differences |
 | float32: kernels give the torch evaluator's bits | Triton (CUDA) and numba (CPU) kernels with a float32 output, against the torch evaluator: all float16 inputs, all bfloat16 inputs, 2^22 random float32 inputs | 0 differences for all six, Triton vs numba also 0 |
-| Apple M2 GPU (Metal, soft float64) gives the CPU evaluator's bits | the soft float64 operations against NumPy float64 on 200,484 operand pairs (edge values, random bit patterns, random normals); the kernels against `R.apply` on all float16 and bfloat16 inputs; then an exhaustive sweep: every one of the 2^32 float32 bit patterns per function through the Metal kernel against the torch CPU evaluator on the same Mac (`ro_sweep.py`, <research>/mac_real/scripts/) | 0 differences in every operation and for all six functions over all 2^32 inputs (NaN bits included, -0 and +0 equal); the round once sqrt equals torch's correctly rounded sqrt on 2^20 inputs |
+| Apple M2 GPU (Metal, soft float64) gives the CPU evaluator's bits | the soft float64 operations against NumPy float64 on 200,484 operand pairs (edge values, random bit patterns, random normals); the kernels against `R.apply` on all float16 and bfloat16 inputs; then an exhaustive sweep: every one of the 2^32 float32 bit patterns per function through the Metal kernel against the torch CPU evaluator on the same Mac (`ro_sweep.py`, `<research>/mac_real/scripts/`) | 0 differences in every operation and for all six functions over all 2^32 inputs (NaN bits included, -0 and +0 equal); the round once sqrt equals torch's correctly rounded sqrt on 2^20 inputs |
 | two machines give the same bits | `scripts/roundonce_hashes.py` on this desktop (Windows, Zen 5, RTX 5070 Ti, torch 2.11 cu128) and on a Modal L4 (Linux, its x86 CPU, torch 2.11 cu130): SHA256 of the torch CPU, torch CUDA and Triton kernel outputs over all float16, all bfloat16 and 2^22 seeded float32 inputs | 72 of 72 hashes equal (docs/data/roundonce_hashes_*.json) |
 
 The float32 sweep in numbers (`scripts/roundonce_measure.py sweep`; "live" excludes NaN inputs,
@@ -201,12 +201,12 @@ size are in docs/data/roundonce_results.json.
   format and has no such case.
 * **Refused, never silently native** (the codes are in docs/AGENT_INTERFACE.md): a backend other
   than Triton, numba and Metal (TS1089), an unknown `math` value (TS1090), float64 buffers or outputs and non float dtypes (TS1091), ops
-  without a round once form such as cos and sin (TS1092), and the attention loop shape, whose online
-  softmax computes exp itself (TS1093). Tile shaped softmax kernels (`K.softmax_weight` without a
-  following contraction) do work, through the IR's own exp nodes.
-* **ROCm and other GPUs**: 'rocm' compiles the same Triton source, but whether its launches
-  accept and honor `enable_fp_fusion=False` was not checked, and nothing here was run on AMD
-  hardware. The cross device evidence is two NVIDIA GPUs of different generations (Blackwell
+  without a round once form such as cos and sin (TS1092), and a loop shape function without one
+  (TS1093). Since 2026-11-29 the attention loop shape works: its online softmax uses `_ro_exp`, an
+  exact fixed point row sum per key block, spelled fused multiply adds and IEEE `1 / l`, and every
+  float16 or bfloat16 conversion of a round once kernel is done on the bits (docs/CROSS_VENDOR.md).
+* **ROCm and other GPUs**: on a Radeon 780M the round once kernels of the case matrix give the same
+  bits as an RTX 5060 (docs/CROSS_VENDOR.md, 2026-11-29). Other AMD GPUs were not run. The cross device evidence is two NVIDIA GPUs of different generations (Blackwell
   desktop, Ada L4), an Apple M2 GPU (exhaustive float32 sweep, above) and three CPUs on three
   operating systems.
 * **Only these six functions.** cos, sin, pow, and the float32 arithmetic around them are not

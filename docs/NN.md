@@ -177,6 +177,53 @@ draws. `kaiming_uniform(a=sqrt(5))` is torch.nn's default Linear bound and gives
 "*.b": nn.zeros})` (first matching `fnmatch` pattern) or `rules=lambda path, prm: ...`; every
 parameter keeps its key, so an override changes no other parameter's bits (tested).
 
+## Conv3d, 1D and 3D pools, adaptive pools (added 2026-11-25)
+
+`Conv2d(..., dilation=)` (last field), `Conv3d` (cubic kernel; stride, padding, dilation, groups),
+`MaxPool3d(kernel, stride)`, `AvgPool3d(kernel)` (non overlapping), `MaxPool1d(kernel, stride,
+padding)`, `AvgPool1d(kernel)` (non overlapping), `AdaptiveAvgPool2d`, `AdaptiveMaxPool2d` (new
+`ops.adaptive_max_pool2d`). Conv3d is a sum over depth taps of conv2d with depth folded into the
+batch, and the 3D and 1D pools are 2D pools plus reshapes, so all run on Truestar's existing 2D
+kernels and gradient rules. Verified against the torch.nn layer of the same name in float64
+(tests/test_nn_pool.py): values within 1e-12, input, weight and bias gradients within 1e-11, eager and
+compiled; compiled CPU float32 within 1e-5 relative of float64. Not built: non cubic 3D kernels,
+padded 3D pools, ceil_mode.
+
+## Metrics (added 2026-11-25)
+
+`nn.top_k_accuracy(logits, targets, k)`, `nn.precision_recall_f1(logits, targets, average="macro" | "binary")`,
+`nn.f1_score`, `nn.auroc(scores, targets)` (binary, ties count one half; builds an [N, N] pair table; targets of
+one class only give NaN, where scikit-learn raises).
+`nn.inline` like the losses, so an evaluation step compiles into one program. Equal to scikit-learn
+1.5 (`top_k_accuracy_score`, `precision_recall_fscore_support` with `zero_division=0`,
+`roc_auc_score`) within 1e-14 in float64, eager and compiled, on ten draws with absent classes and
+tied scores (tests/test_nn_metrics.py).
+
+## Packed sequences (added 2026-11-25)
+
+`nn.document_ids(offsets, T)`, `nn.document_mask(ids, causal=True)` and
+`nn.document_positions(ids, offsets)` build the attention mask of documents packed into one row
+from run time `cu_seqlens` style offsets (int64 `[n + 1]`), inside the program, so one compiled
+program serves every packing. Segment ids `[B, T]` give a `[B, 1, T, T]` mask. Verified
+(tests/test_nn_masks.py): attention with the mask equals `F.scaled_dot_product_attention` run on
+every document separately within 1e-14 in float64, gradients of q, k, v within 1e-12, for four
+packings through one program; compiled CPU float32 within 2e-6 of float64. The mask goes through the
+existing bool mask path of `ops.attention`; a block sparse kernel that skips the masked tiles is
+not built. `&` and `|` of bool tensors now translate (logical_and, logical_or).
+
+## Forward hooks and intermediate capture (added 2026-11-25)
+
+`nn.hook(net, {"blocks.0.mlp": fn})` returns a copy of `net` whose sub layer at that parameter path
+passes its output through `fn` (a native function, an `nn.inline` function or a layer without
+parameters), as a torch forward hook that returns a value. The hook runs eagerly and is translated
+into native functions, so it is compiled and differentiated with the rest. `nn.capture(net, paths)`
+hooks `ops.debug_print` with the path as label: read the outputs with
+`truestar.debug.capture()`. Same parameter tree as `net`; `net` itself is unchanged. Verified
+against torch.nn forward hooks on the same float64 weights (tests/test_nn_hooks.py): captured values
+within 1e-13 eager and compiled, a scaling hook's outputs and gradients within 1e-12. Limits: hooks
+see the output only (no input or backward hooks); a function compiled before the hook keeps the old
+layers.
+
 ## Summary and counting
 
 `print(nn.summary(net))` lists every parameter and state entry (path, shape, dtype, count) from the

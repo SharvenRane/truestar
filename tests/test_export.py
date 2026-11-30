@@ -93,7 +93,7 @@ def test_round_trip_is_exact(resnet_prog):
     x = torch.randn(3, 3, 64, 64, dtype=torch.float64)
     assert torch.equal(ir.run(prog, x)[0], ir.run(back, x)[0])
     assert S.dumps(back) == blob  # read then write gives the same bytes
-    assert art.format_version == S.FORMAT_VERSION and art.program_hash == S.program_hash(prog)
+    assert art.format_version == 1 and art.program_hash == S.program_hash(prog)   # no probes: version 1
 
 
 def _all_types_program():
@@ -238,8 +238,8 @@ def _with_version(blob: bytes, version: int) -> bytes:
 
 
 def test_unknown_versions_are_loud(small_blob):
-    with pytest.raises(S.ArtifactError, match=r"version 2.*newer truestar"):
-        S.loads(_with_version(small_blob, 2))
+    with pytest.raises(S.ArtifactError, match=r"version 3.*newer truestar"):
+        S.loads(_with_version(small_blob, 3))
     with pytest.raises(S.ArtifactError, match="unsupported artifact format version 0"):
         S.loads(_with_version(small_blob, 0))
 

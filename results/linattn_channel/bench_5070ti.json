@@ -1,0 +1,78 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "torch": "2.11.0+cu128",
+ "rows": [
+  {
+   "name": "GLA 1.3B like (dv capped 256)",
+   "B": 1,
+   "T": 4096,
+   "H": 4,
+   "dk": 256,
+   "dv": 256,
+   "rule": "add",
+   "ms": {
+    "chunked": 460.6361999511719,
+    "triton": 22.038528442382812
+   },
+   "speedup": 20.90140460854508,
+   "first_call_errors": {
+    "chunked": 6.631187113776389e-07,
+    "triton": 1.6028177447477483e-06
+   }
+  },
+  {
+   "name": "GLA small batch 4",
+   "B": 4,
+   "T": 2048,
+   "H": 16,
+   "dk": 64,
+   "dv": 64,
+   "rule": "add",
+   "ms": {
+    "chunked": 301.5323791503906,
+    "triton": 1.620255947113037
+   },
+   "speedup": 186.10169565349184,
+   "first_call_errors": {
+    "chunked": 4.607362109408733e-07,
+    "triton": 7.630594869323174e-07
+   }
+  },
+  {
+   "name": "KDA layer (Kimi Linear)",
+   "B": 1,
+   "T": 4096,
+   "H": 32,
+   "dk": 128,
+   "dv": 128,
+   "rule": "delta",
+   "ms": {
+    "chunked": 569.7774047851562,
+    "triton": 50.54876708984375
+   },
+   "speedup": 11.271835844630044,
+   "first_call_errors": {
+    "chunked": 6.501682354768714e-07,
+    "triton": 1.24793697392347e-06
+   }
+  },
+  {
+   "name": "KDA small batch 4",
+   "B": 4,
+   "T": 2048,
+   "H": 16,
+   "dk": 64,
+   "dv": 64,
+   "rule": "delta",
+   "ms": {
+    "chunked": 218.65187072753906,
+    "triton": 4.428832054138184
+   },
+   "speedup": 49.370097591132755,
+   "first_call_errors": {
+    "chunked": 6.385250024718167e-07,
+    "triton": 1.004735762223068e-06
+   }
+  }
+ ]
+}

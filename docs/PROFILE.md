@@ -14,6 +14,7 @@ truestar profile model.py                         # text table
 truestar profile model.py --format agent          # one JSON document on stdout
 truestar profile model.py --crosscheck            # also compare with torch.profiler
 truestar profile model.py --dtype float16 --tf32 --sentinels nan,div --iters 50 --json out.json
+truestar profile model.py --device cpu            # the CPU program, steps timed with the host clock
 ```
 
 `model.py` defines `get_model()` and `get_inputs()` like every other command. The model is
@@ -114,7 +115,7 @@ float64 fallback, with their time).
 ## Measured
 
 Measured 2026-11-24 with `scripts/bench_profile.py` (RTX 5070 Ti shared with other jobs, torch
-2.11, CUDA 12.8, Windows; same models as the checks benchmark in docs/COMPILER.md; 30 timed calls
+2.11, CUDA 12.8, Windows; same models as the checks benchmark in docs/history/COMPILER_LOG.md; 30 timed calls
 per step, three runs per model, `--crosscheck` on).
 
 | model | steps (distinct) | step runs timed / expected | sum of steps (ms) | GPU busy call (ms) | difference | torch.profiler GPU time (ms) | Truestar kernel launches seen by torch.profiler |
@@ -136,7 +137,12 @@ per step, three runs per model, `--crosscheck` on).
 
 ## Limits
 
-* CUDA only. The CPU executor has no profile yet.
+* On the CPU (`--device cpu`, added 2026-11-29) every step of every call is timed with the host
+  clock around it: CPU kernels finish before the step returns, so no events are needed and nothing
+  can be lost. The rows, the line table and the agent JSON are those of CUDA (the `gpu_ms` fields
+  hold CPU milliseconds, `gpu` names the processor). The clock read costs about a microsecond per
+  step, inside each step's time. No torch.profiler crosscheck on the CPU. Tests:
+  `tests/test_profile_cpu.py`.
 * Each step is timed in its own calls, so a profile of n steps runs n times `--iters` calls (840
   calls for the transformer layer, about one second).
 * Steps timed in different calls on a shared GPU: per step times are the fastest call, and the sum

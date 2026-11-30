@@ -461,7 +461,7 @@ Evidence found was mixed and partly old (a 2023 benchmark with torch 2.0.1 showi
 2026 sentence transformers benchmark where OpenVINO INT8 or llama.cpp lead depending on the CPU,
 https://github.com/huggingface/sentence-transformers/blob/main/docs/sentence_transformer/usage/efficiency.rst).
 ONNX Runtime, OpenVINO and llama.cpp are mature and vendor tuned. Racing them is the cuBLAS trap
-the design already rules out. Only fused novel ops on CPU (P8) are worth measuring.
+STRATEGY.md section 8 already rules out. Only fused novel ops on CPU (P8) are worth measuring.
 
 ## Covered by existing rows (evidence only)
 
@@ -473,7 +473,7 @@ the design already rules out. Only fused novel ops on CPU (P8) are worth measuri
 * XLA memory surprise informs never introduce #5 and the N8 rule; JAX compile also exhausted swap in
   jax-ml/jax discussion #29678, 2025-06-24, https://github.com/jax-ml/jax/discussions/29678
 
-## Suggested ledger rows (proposed)
+## Suggested ledger rows (draft, for the owner to accept or reject)
 
 | # | Pain | Truestar answer | Acceptance test (vs baseline) |
 |---|---|---|---|

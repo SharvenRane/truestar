@@ -47,7 +47,13 @@ class SentinelError(IRError):
     user line, when the source names one), ``index`` (first offending element of ``value``, a
     tuple), ``bad_value`` (the value found there, or the bad index), ``count`` and ``numel`` (bad
     entries of ``value``), ``step`` (kernel or step name), ``fused_ops`` (every op in that kernel),
-    ``region``, ``iterations`` (loop iteration per enclosing loop, outermost first)."""
+    ``region``, ``iterations`` (loop iteration per enclosing loop, outermost first).
+
+    Args:
+        message: the text of the error.
+        fields: keyword fields stored on the error: check, code, op, value, source, file, line, index, bad_value,
+            count, numel, step, fused_ops, region and iterations.
+    """
 
     def __init__(self, message: str, **fields: Any):
         super().__init__(message)
@@ -58,6 +64,12 @@ class SentinelError(IRError):
             setattr(self, k, fields.get(k))
 
     def to_dict(self) -> Dict[str, Any]:
+        """The error as a JSON compatible dict.
+
+        Returns:
+            A dict with code, check, op, value, source, file, line, index (a list), bad_value (non finite values
+            written as text), count, numel, step, fused_ops, region, iterations, program, device, dtype and message.
+        """
         bad = self.bad_value
         if isinstance(bad, float) and not math.isfinite(bad):
             bad = str(bad)
@@ -159,14 +171,15 @@ def arm_inf(plan, classes: FrozenSet[str], opts, taint: Optional[Dict[int, Froze
             for o in step.spec.kernel.outputs:
                 signs = signs | kchecks.may_be_inf(o.expr, buf, memo)
             if signs:
-                taint[step.out] = signs
+                for s in step.outs or (step.out,):      # every stored value of the kernel
+                    taint[s] = signs
                 if "inf" in step.armed:
                     step.armed = step.armed - {"inf"}
                     step.disarmed = ("inf: the stored value can hold an infinity on purpose "
                                      "(an infinite constant or a value derived from one)")
                     step.ck = K.compile(step.spec.kernel, opts.device, allow_tf32=opts.allow_tf32,
                                         checks=step.armed, portable_tensor_cores=opts.portable_tensor_cores,
-                                        **opts.hidden)
+                                        **opts.kernel_mode(), **opts.hidden)
             continue
         if kind == "create":
             v = step.attrs.get("value") if step.op != "arange" else None
@@ -297,7 +310,7 @@ class ProgramChecks:
             r.check_loads = loads
             r.ck = K.compile(r.spec.kernel, opts.device, allow_tf32=opts.allow_tf32, checks=r.armed,
                              check_loads=loads, portable_tensor_cores=opts.portable_tensor_cores,
-                             **opts.hidden)
+                             **opts.kernel_mode(), **opts.hidden)
         plan.has_trig = any(getattr(st, "trig", None) for st in plan.steps)
 
     def _torch_trigger(self, step):

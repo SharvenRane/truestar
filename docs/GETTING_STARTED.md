@@ -1,8 +1,67 @@
 # Getting started
 
-Every command on this page runs today, on CPU, with the files in `examples/`, and each finishes in
-under 10 s on a desktop CPU. tests/test_examples.py runs the same commands and checks their output.
-Run them from the repository root.
+Every command on this page runs today, on CPU, with the files in `examples/`.
+tests/test_examples.py runs the same commands and checks their output. Run them from the
+repository root.
+
+## The first ten minutes
+
+From nothing to a verified compiled training step, an answer from the server and an exported model, on a CPU:
+
+```
+git clone https://github.com/SharvenRane/truestar
+cd truestar
+python -m venv .venv
+source .venv/bin/activate                # Windows: .venv\Scripts\activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install ".[cpu-kernels]"
+python examples/quickstart.py
+```
+
+`examples/quickstart.py` does three things and prints what it checked:
+
+```
+train: 30 compiled steps, loss 1.446 -> 0.420
+train: step program verified against float64 on its first call: True (largest error 2.4e-07)
+serve: POST /v1/completions -> 8 tokens, finish_reason length, usage 13 tokens
+serve: step program verified against float64: True; the same request again gives the same bits: True
+export: verified .tsx written, no torch.export; the runner matches the trained model at batch 5: True
+OK
+```
+
+1. **Train.** A small classifier written in Truestar's own API (`truestar.nn`, a `@truestar.native`
+   loss). `truestar.train_step` builds forward, backward, clipping and AdamW as one program, compiled
+   for the CPU in float32; its first call is checked against Truestar's float64 reference before
+   the result is used, and `truestar.fit` runs the 30 steps.
+2. **Serve.** It starts `truestar serve` in the same process on a free port (the `tiny` preset:
+   random weights from a config, a byte tokenizer, nothing downloaded), sends one
+   `POST /v1/completions` over HTTP and sends it again: the second answer has the same tokens and
+   logprob bits.
+3. **Export.** The trained model goes through `truestar.export.export` with its weights baked in. The
+   `.tsx` file is written only after the program it holds has been checked, bit for bit, against the
+   native program; `load` returns a runner that executes the file with no model class, at another
+   batch size than the example. (A PyTorch module exports the same way: [tutorials/export.md](tutorials/export.md).)
+
+The same server from the command line: `truestar serve --device cpu` (then `POST` to
+`http://127.0.0.1:8000/v1/completions`), and `truestar serve --check --device cpu` checks that a
+request gives the same bits alone, batched, cached and chunked ([SERVE.md](SERVE.md)).
+
+Timed from an empty venv with the pip cache off: `tests/test_quickstart_install.py` (run it by
+name, it downloads torch). Measured 2026-11-29 on a Linux server (Python 3.12, torch 2.15.0+cpu, with the export step of the
+quickstart): venv 1.4 s, torch 14.3 s, Truestar with numba 6.2 s, `truestar switches` 1.0 s, the
+quickstart 6.2 s, 29.2 s in all (2026-11-28, before the export step: 35.4 s). The torch download is most of it on a slower connection; the
+quickstart alone took 29 s on a Windows desktop CPU (2026-11-28), where numba compiles more slowly.
+
+Where next: the [tutorials](tutorials/index.md) (train, fine tune, Hugging Face checkpoints, serve, distributed, export),
+[PORTING.md](PORTING.md) for PyTorch users, the [API reference](api/index.md), and
+[ERRORS.md](ERRORS.md) for any `TS` code (`truestar explain <code>`). [SWITCHING.md](SWITCHING.md) writes a full training loop and inference script in this
+API, and [the cookbook](cookbook/index.md) has short recipes. You need no environment variable. When you do want to change a setting, do it from Python
+with `truestar.options(verify="all")` (also as a `with` block that restores the old value); a
+misspelled name or a value that is not one of the choices raises TS021 and changes nothing.
+[SWITCHES.md](SWITCHES.md) lists every `TRUESTAR_*` switch with its default and what it does to the
+bits, and `truestar switches` shows the ones set in your shell.
+
+The rest of this page is the checking commands, which take any PyTorch model.
 
 ## Install
 
@@ -46,12 +105,11 @@ truestar check examples/check_model.py --backends cpu
 The first model is clean: `overall: OK`, exit code 0. The second has a layer norm that computes the
 variance as `mean(x * x) - mean(x) ** 2` on inputs near 3000, which cancels to rounding error in
 float32. The report blames `norm#0 (OnePassNorm)` with the file and line of the class, names
-`aten.sub.Tensor` as the first op that goes wrong, and writes two scripts that reproduce it with
-plain PyTorch:
+`aten.sub.Tensor` as the op where the formula loses its digits (the op itself is correctly rounded,
+so it is not blamed), and writes a script that reproduces it with plain PyTorch:
 
 ```
 python truestar_repro/cpu_norm_0/repro.py        # exit 1: reproduced
-python truestar_repro/cpu_norm_0/op_repro.py     # the single op, exit 1
 ```
 
 On a machine with a GPU, `--backends cpu,cuda` checks both. `examples/fault_demo.py` (needs

@@ -293,6 +293,22 @@ def _():
     return model, (x,), dyn, [(randn(5, 4, 3, seed=1),), (randn(3, 9, 3, seed=2),)], ["arange", "cast"]
 
 
+@case("slice_symbolic_bounds")
+def _():
+    """Slices whose bounds or dim are symbolic (the convolution state and the causal convolution of
+    a cached SSD or Gated DeltaNet layer): the last 3 of T, the first T of T + 2, the last T, each
+    a read at computed positions; and a symbolic size used as a number next to a tensor."""
+    def fn(m, x):
+        n = x.shape[1]
+        wide = torch.cat([x[:, :2] * 0.5, x], dim=1)        # [B, T + 2, C]
+        pos = torch.arange(2) + n                            # arange(2) + T, int64
+        return x[:, -3:], wide[:, :n], wide[:, -n:], pos, x[:, :1] * n
+    model = Fn(fn)
+    dyn = ({0: B, 1: Dim("T", min=4, max=64)},)             # torch.export proves T >= 3 for x[:, -3:]
+    return (model, (randn(2, 7, 3),), dyn, [(randn(5, 4, 3, seed=1),), (randn(3, 9, 3, seed=2),)],
+            ["index_select", "dim_scalar"])
+
+
 @case("cumsum")
 def _():
     return batch_case(lambda m, x: (torch.cumsum(x, 1), torch.cumsum((x > 0).long(), 2), x.cumsum(-1)),
@@ -520,16 +536,37 @@ def test_rms_norm_default_eps_is_the_float32_epsilon():
     assert node.attrs["eps"] == torch.finfo(torch.float32).eps
 
 
-def test_reflect_pad_imports_and_over_a_symbolic_dim_is_refused_naming_the_mode():
+def test_reflect_pad_imports_and_a_negative_one_over_a_symbolic_dim_is_refused_naming_the_mode():
     # reflect, replicate and circular padding import since the op coverage work (2026-11-24,
-    # tests/test_op_coverage.py); a symbolic padded dim is still refused, naming the mode
+    # tests/test_op_coverage.py), over a symbolic dim since 2026-11-28 (tests/test_fft.py); cropping
+    # a symbolic dim is still refused, naming the mode
     x = randn(2, 3, 5)
     m = Fn(lambda m, x: F.pad(x, (1, 1), mode="reflect")).eval()
     assert torch.equal(ir.run(ir.import_module(m, (x,)), x)[0], F.pad(x, (1, 1), mode="reflect"))
     L = torch.export.Dim("L", min=3, max=16)
+    prog = ir.import_module(m, (x,), dynamic_shapes=({2: L},))
+    for n in (3, 5, 16):
+        y = randn(2, 3, n)
+        assert torch.equal(ir.run(prog, y)[0], F.pad(y, (1, 1), mode="reflect"))
+    crop = Fn(lambda m, x: F.pad(x, (1, -1), mode="reflect")).eval()
     with pytest.raises(ir.UnsupportedOpError) as e:
-        ir.import_module(m, (x,), dynamic_shapes=({2: L},))
+        ir.import_module(crop, (x,), dynamic_shapes=({2: L},))
     assert "reflect" in str(e.value)
+
+
+def test_a_symbolic_slice_that_clamps_for_some_sizes_is_refused():
+    """x[:, -3:] of a dim that may be shorter than 3 has min(3, T) entries: not the read of 3
+    entries the importer lowers a symbolic slice to, so it is refused, never imported clamped."""
+    x = randn(2, 7, 3)
+    m = Fn(lambda m, x: x[:, -3:] * 2.0).eval()
+    with pytest.raises((ir.UnsupportedOpError, torch._dynamo.exc.UserError)):
+        ir.import_module(m, (x,), dynamic_shapes=({1: Dim("T", min=2, max=64)},))
+    # from 4 up (at exactly 3 the slice is the whole tensor, which torch.export wants excluded)
+    prog = ir.import_module(m, (x,), dynamic_shapes=({1: Dim("T", min=4, max=64)},))
+    assert prog.op_counts().get("index_select") == 1
+    for t in (4, 5, 11):
+        y = randn(2, t, 3, seed=t)
+        assert torch.equal(ir.run(prog, y.double())[0], y.double()[:, -3:] * 2.0)
 
 
 def test_strided_view_that_is_not_a_reshape_is_refused():

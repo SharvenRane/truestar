@@ -32,7 +32,13 @@ _S30, _S27, _S31 = np.uint64(30), np.uint64(27), np.uint64(31)
 
 
 def mix_array(z: np.ndarray) -> np.ndarray:
-    """SplitMix64 on a uint64 array (wrapping arithmetic), equal to ``rng.mix`` element by element."""
+    """SplitMix64 on a uint64 array (wrapping arithmetic), equal to ``rng.mix`` element by element.
+
+    Args:
+        z: array convertible to uint64.
+    Returns:
+        A uint64 numpy array of the same shape.
+    """
     z = np.asarray(z, dtype=np.uint64)
     with np.errstate(over="ignore"):
         z = z + _G
@@ -42,7 +48,18 @@ def mix_array(z: np.ndarray) -> np.ndarray:
 
 
 def epoch_order(n: int, seed: int, epoch: int, shuffle: bool = True) -> np.ndarray:
-    """The sample indices of epoch ``epoch`` in the order they are served (int64, length n)."""
+    """The sample indices of epoch ``epoch`` in the order they are served (int64, length n).
+
+    Args:
+        n: dataset length (int, at least 0).
+        seed: seed (int).
+        epoch: epoch number (int).
+        shuffle: whether the order is shuffled (default True); False gives 0 to n - 1.
+    Returns:
+        An int64 numpy array of length ``n``.
+    Raises:
+        TS1381: when ``n`` is negative.
+    """
     if n < 0:
         raise_("TS1381", f"a dataset has a length of at least 0, got {n}")
     if not shuffle:
@@ -61,18 +78,44 @@ def usable(n: int, world: int, batch_size: int, drop_last: bool) -> int:
 
 
 def shard(order: np.ndarray, rank: int, world: int, start: int = 0, stop: int = None) -> np.ndarray:
-    """Rank ``rank``'s positions of ``order[start:stop]``: every ``world``-th one, starting at its rank."""
+    """Rank ``rank``'s positions of ``order[start:stop]``: every ``world``-th one, starting at its rank.
+
+    Args:
+        order: array of indices.
+        rank: this rank (int).
+        world: number of ranks (int).
+        start: first position taken from ``order`` (int, default 0).
+        stop: end position, exclusive (int, default None, the end of ``order``).
+    Returns:
+        The positions of ``order[start:stop]`` that belong to this rank, as an array.
+    """
     stop = len(order) if stop is None else stop
     return order[start:stop][rank::world]
 
 
 def sample_key(seed: int, epoch: int, index: int) -> int:
-    """The key a transform receives for dataset index ``index`` in epoch ``epoch`` (signed int64 form)."""
+    """The key a transform receives for dataset index ``index`` in epoch ``epoch`` (signed int64 form).
+
+    Args:
+        seed: the loader's seed (int).
+        epoch: epoch number (int).
+        index: dataset index of the sample (int).
+    Returns:
+        The signed int64 key.
+    """
     return rng.as_i64(rng.stream_key(int(seed), SAMPLE_SITE, [int(epoch), int(index)]))
 
 
 def sample_keys(seed: int, epoch: int, indices: np.ndarray) -> np.ndarray:
     """``sample_key`` for many indices at once (int64 array): ``mix(mix(K_e) ^ i)`` with
-    ``K_e = rng.stream_key(seed, SAMPLE_SITE, [epoch])``, since folding an int is ``mix(mix(k) ^ i)``."""
+    ``K_e = rng.stream_key(seed, SAMPLE_SITE, [epoch])``, since folding an int is ``mix(mix(k) ^ i)``.
+
+    Args:
+        seed: the loader's seed (int).
+        epoch: epoch number (int).
+        indices: dataset indices (numpy int array).
+    Returns:
+        An int64 numpy array of keys, one per index.
+    """
     pre = np.uint64(rng.mix(rng.stream_key(int(seed), SAMPLE_SITE, [int(epoch)])))
     return mix_array(np.asarray(indices, dtype=np.int64).astype(np.uint64) ^ pre).view(np.int64)

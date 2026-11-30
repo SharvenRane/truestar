@@ -5,8 +5,9 @@
   merges them in the fixed chunk order 0, 1, 2, ... Every chunk size, dtype, a causal and a data
   mask, a two softmax (differential) decode and fully masked rows are compared with float64.
 * Run to run: the same inputs and config give the same bits.
-* Deterministic mode chunks by DET_KV_CHUNK whatever the SM count or batch, so a 26 SM and a 70
-  SM GPU choose the same config and give the same bits; the fast mode may differ by SM count.
+* Every mode chunks by decode_kv_chunk(context length) whatever the SM count or batch, so a 26 SM
+  and a 70 SM GPU choose the same config and give the same bits (since 2026-11-28; before, the fast
+  mode followed the SM count).
 """
 
 import math
@@ -102,7 +103,7 @@ def test_only_decodes_split_and_prefill_configs_are_unchanged(sms):
     assert all(c["KV_CHUNK"] == 0 for c in tb.candidates(p, env_pre))
 
 
-def test_fast_chunks_follow_the_sm_count_and_deterministic_ones_do_not(sms):
+def test_chunks_follow_neither_the_sm_count_nor_the_batch(sms):
     kern = decode_kernel(4, 8, 128, "float16")
     p, pd = plan_of(kern), plan_of(kern, det=True)
     env = {p.i.size.name: 1, p.j.size.name: 8192}
@@ -110,11 +111,12 @@ def test_fast_chunks_follow_the_sm_count_and_deterministic_ones_do_not(sms):
     few, few_d = tb.default_config(p, env), tb.default_config(pd, env)
     sms(70)
     many, many_d = tb.default_config(p, env), tb.default_config(pd, env)
-    assert few["KV_CHUNK"] > many["KV_CHUNK"]          # fewer SMs: fewer, longer chunks
-    assert few_d == many_d and few_d["KV_CHUNK"] == tb.DET_KV_CHUNK
+    assert few == many and few_d == many_d
+    assert few["KV_CHUNK"] == few_d["KV_CHUNK"] == tb.decode_kv_chunk(8192) == 512
     for b in (1, 32):                                  # and not on the batch either
-        kb = decode_kernel(b, 8, 128, "float16")
-        assert tb.default_config(plan_of(kb, det=True), env)["KV_CHUNK"] == tb.DET_KV_CHUNK
+        for det in (False, True):
+            kb = decode_kernel(b, 8, 128, "float16")
+            assert tb.default_config(plan_of(kb, det=det), env)["KV_CHUNK"] == 512
 
 
 def test_check_config_rules_for_kv_chunk():
@@ -126,7 +128,10 @@ def test_check_config_rules_for_kv_chunk():
     assert "power of two" in tb.check_config(p, env, dict(d, KV_CHUNK=96))
     assert "power of two" in tb.check_config(p, env, dict(d, KV_CHUNK=32))     # below BN 64
     assert "deterministic" in tb.check_config(pd, env, dict(d, KV_CHUNK=512))
-    assert tb.check_config(pd, env, dict(d, KV_CHUNK=tb.DET_KV_CHUNK)) is None
+    assert tb.check_config(pd, env, dict(d, KV_CHUNK=tb.decode_kv_chunk(4096))) is None
+    env16 = {p.i.size.name: 1, p.j.size.name: 16384}       # the chunk follows the key count
+    assert tb.check_config(pd, env16, dict(d, KV_CHUNK=1024)) is None
+    assert "deterministic" in tb.check_config(pd, env16, dict(d, KV_CHUNK=256))
 
 
 # ----------------------------------------------------------------------------- on the GPU
@@ -218,8 +223,8 @@ def test_differential_attention_decode_splits_both_softmaxes():
 @gpu
 @pytest.mark.parametrize("det", [False, True])
 def test_default_decode_is_run_to_run_deterministic(det):
-    kern = decode_kernel(8, 8, 128, "bfloat16")
-    q, k, v = data(8, 8, 1, 3000, 128, "bfloat16")
+    kern = decode_kernel(2, 8, 128, "bfloat16")       # 16 programs: splits on every GPU we run
+    q, k, v = data(2, 8, 1, 3000, 128, "bfloat16")
     ck = K.compile(kern, "cuda", tune=False, deterministic=det)
     first = ck(q=q, k=k, v=v)
     assert ck.launch_configs()[0][1]["KV_CHUNK"] > 0
@@ -272,14 +277,14 @@ def test_unsplit_half_decode_takes_one_16_row_tile(dtype, det):
     the prefill block's BN and warps (the bits do not change, the test below checks it); the
     prefill keeps its 64 row blocks."""
     p = plan_of(decode_kernel(1, 8, 128, dtype), det)
-    c = tb.default_config(p, {p.i.size.name: 1, p.j.size.name: 1024})
+    c = tb.default_config(p, {p.i.size.name: 1, p.j.size.name: 256})     # 256 keys: no split
     assert (c["BM"], c["BN"], c["num_warps"], c["num_stages"], c["KV_CHUNK"]) == (16, 32, 4, 3, 0)
     pre = tb.default_config(p, {p.i.size.name: 64, p.j.size.name: 1024})
     assert pre["BM"] == 64 and pre["KV_CHUNK"] == 0
 
 
 @gpu
-@pytest.mark.parametrize("B,T,N", [(1, 1, 1024), (8, 1, 1024), (1, 4, 2000), (2, 16, 1536)])
+@pytest.mark.parametrize("B,T,N", [(1, 1, 256), (8, 1, 256), (1, 4, 200), (2, 16, 250)])
 def test_unsplit_half_decode_tile_keeps_the_bits(B, T, N):
     """The 16 row decode tile gives the bits of the 64 row block it replaced, in both modes."""
     kern = decode_kernel(B, 8, 128, "float16")
@@ -288,10 +293,7 @@ def test_unsplit_half_decode_tile_keeps_the_bits(B, T, N):
         new = K.compile(kern, "cuda", tune=False, deterministic=det)
         o = new(q=q, k=k, v=v)
         cfg = new.launch_configs()[0][1]
-        if cfg["KV_CHUNK"]:   # default mode on a GPU where this decode splits: other blocks
-            assert not det
-            continue
-        assert cfg["BM"] == 16
+        assert cfg["KV_CHUNK"] == 0 and cfg["BM"] == 16     # up to 256 keys never split
         old = K.compile(kern, "cuda", tune=False, deterministic=det,
                         _config=dict(cfg, BM=64, num_stages=2))
         assert torch.equal(o, old(q=q, k=k, v=v))

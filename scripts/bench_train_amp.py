@@ -14,7 +14,8 @@ Sides:
              call, end to end bars derived for the declared mixed precision, TS1480)
   graph      the same step replayed from one CUDA graph after its checked calls
   eager      torch.autocast(dtype) forward and loss, torch.amp.GradScaler for float16 (disabled for
-             bfloat16), torch.optim.AdamW(fused=True)
+             bfloat16), the --opt optimizer: torch.optim.SGD(momentum=0.9) by default or AdamW,
+             fused=True on CUDA
   compile    the same step with the forward plus loss under torch.compile (default) and the
              optimizer step compiled, as the torch.compile docs train
   autotune   the same under torch.compile(mode="max-autotune") (CUDA graphs on)
@@ -29,7 +30,10 @@ Timing as bench_train.py: warmup, then rounds in which each side runs reps steps
 its own CUDA events, sides interleaved; median and min. ``--parity N``: N steps from the same
 weights on a fixed cycle of 8 batches, Truestar against eager AMP, losses printed every 10 steps and
 the largest relative difference. ``--bitwise N``: two Truestar runs of N steps, every carried value
-compared bit for bit. Results are JSON lines.
+compared bit for bit. Results are JSON lines. GPU memory per side (MiB above what was allocated before
+the side was built): ``first_call_peak_mib`` (the build and the checked first call), ``capture_peak_mib``
+(graph side: the calls that capture and replay the graph), ``step_peak_mib`` (one warm step, above the
+memory before it) and ``held_mib`` (what the side keeps between steps: state, a graph's pool).
 """
 
 from __future__ import annotations
@@ -44,10 +48,13 @@ import sys
 import time
 
 import torch
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import truestar_bench_stop as ST  # noqa: E402
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.export import Dim
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.environ.get("TRUESTAR_SRC") or os.path.join(os.path.dirname(__file__), "..", "src"))
 
 LR = 1e-3
@@ -193,14 +200,14 @@ def make_case(name, batch=None, small=False):
 
 
 class TruestarStep:
-    def __init__(self, model, ex, loss, dtype, graph=False, device="cuda", opt="sgd"):
+    def __init__(self, model, ex, loss, dtype, graph=False, device="cuda", opt="sgd", weight_copies=None):
         from truestar import ir, train as T
         from truestar.train.compiled import CompiledTrainStep
         t0 = time.perf_counter()
         prog = ir.import_module(copy.deepcopy(model).eval(), (ex,), dynamic_shapes=({0: Dim("B", max=1024)},))
         o = T.SGD(LR, momentum=0.9) if opt == "sgd" else T.AdamW(LR, weight_decay=0.01)
         self.step = T.build_train_step(prog, loss, o, params=model,
-                                       amp=T.AutocastPolicy.cuda(dtype))
+                                       amp=T.AutocastPolicy.cuda(dtype), weight_copies=weight_copies)
         self.build_s = time.perf_counter() - t0
         t0 = time.perf_counter()
         self.cs = CompiledTrainStep(self.step, device, graph=graph)
@@ -208,6 +215,18 @@ class TruestarStep:
 
     def __call__(self, x, y):
         return self.cs(x, y, lr=LR)[0]
+
+    def breakdown(self, x, y, iters=1):
+        """GPU time by category of one step (bench_train_llama.py's categories)."""
+        import bench_train_llama as BL
+        self.cp = self.cs.cp
+        st = self.cs.carried_state()
+        b = {self.step.batch_inputs[0]: x, self.step.batch_inputs[1]: y}
+        lr = torch.tensor(LR, dtype=torch.float32, device=x.device)
+        ins = [b[n] if n in b else lr if n == "lr" else st[n].clone() for n in self.cs.names]
+        self.inputs_for_profile = lambda: ins
+        bd = BL.truestar_breakdown(self, iters)
+        return {k: (v[:25] if k == "groups" else v) for k, v in bd.items() if k != "top"}
 
 
 def torch_step(model, loss_fn, dtype, mode=None, device="cuda", opt_kind="sgd"):
@@ -236,18 +255,28 @@ def torch_step(model, loss_fn, dtype, mode=None, device="cuda", opt_kind="sgd"):
     return step, m
 
 
-def time_sides(sides, x, y, rounds, reps):
-    times = {k: [] for k in sides}
-    for _ in range(rounds):
-        for k, f in sides.items():
+def time_sides(sides, x, y, rounds, reps, stop=None):
+    """{side: [ms]}: ``rounds`` rounds, each side ``reps`` steps per round (fixed side order, as
+    before). Rounds go through truestar_bench_stop: below its minimum of 6 rounds (the default 4 or
+    5) it runs every round; with more it stops early only when every pair is decisive."""
+    row = ST.Row(list(sides), truestar=[k for k in sides if k in ("graph", "truestar")], max_rounds=rounds,
+                 label="train step")
+    for order in row.rounds(shuffle=False):
+        got = {}
+        for k in order:
+            f = sides[k]
+            got[k] = []
             for _ in range(reps):
                 a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 a.record()
                 f(x, y)
                 b.record()
                 b.synchronize()
-                times[k].append(a.elapsed_time(b))
-    return times
+                got[k].append(a.elapsed_time(b))
+        row.add_round(got)
+    if stop is not None:
+        stop.update(row.result())
+    return row.samples()
 
 
 def autocast_lists(dtype):
@@ -279,15 +308,19 @@ def main():
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--parity", type=int, default=0)
+    ap.add_argument("--bitwise-verify-both", action="store_true",
+                    help="verify the second --bitwise build against float64 too (default: it must equal the verified first build bit for bit)")
     ap.add_argument("--bitwise", type=int, default=0)
+    ap.add_argument("--breakdown", action="store_true", help="GPU time by category, Truestar and torch sides")
     ap.add_argument("--no-extra", default="", help="models that skip --parity and --bitwise (comma separated)")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = True
     t0 = time.perf_counter()
-    for name in a.model.split(","):
-        for dt in a.dtype.split(","):
+    models, dtypes = a.model.split(","), a.dtype.split(",")   # run_case overwrites a.model and a.dtype
+    for name in models:
+        for dt in dtypes:
             try:
                 run_case(a, name, dt, name not in a.no_extra.split(","))
             except Exception as e:  # noqa: BLE001
@@ -295,6 +328,18 @@ def main():
                       flush=True)
             torch.cuda.empty_cache()
             print(json.dumps({"elapsed_s": round(time.perf_counter() - t0, 1)}), flush=True)
+
+
+def _mem_base() -> int:
+    """Start of a GPU memory window: peak statistics reset, the bytes allocated now."""
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    return torch.cuda.memory_allocated()
+
+
+def _mem_peak_mib(base: int) -> float:
+    torch.cuda.synchronize()
+    return round((torch.cuda.max_memory_allocated() - base) / 2 ** 20, 1)
 
 
 def run_case(a, model_name, dtype_name, extra):
@@ -311,10 +356,12 @@ def run_case(a, model_name, dtype_name, extra):
     sides, info = {}, {}
     for side in [t for t in ("truestar", "graph") if t in tools]:
         try:
+            mb = _mem_base()
             ts = TruestarStep(model, ex, tloss, dtype, graph=side == "graph", opt=a.opt)
             t0 = time.perf_counter()
             ts(x, y)
             torch.cuda.synchronize()
+            first_mib = _mem_peak_mib(mb)
             info[side] = {"build_s": round(ts.build_s, 2), "compile_s": round(ts.compile_s, 2),
                           "first_call_s": round(time.perf_counter() - t0, 2),
                           "verify_s": round(ts.cs.cp.verify_seconds, 2),
@@ -322,11 +369,21 @@ def run_case(a, model_name, dtype_name, extra):
                           "kernels": ts.cs.cp.num_kernels,
                           "near_ties": sum(1 for b in ts.cs.cp.mixed_bounds if b and b.get("near_tie")),
                           "worst_bar_ratio": max((b["error"] / b["bar"] for b in ts.cs.cp.mixed_bounds
-                                                  if b and "error" in b and not b.get("near_tie")), default=0.0)}
+                                                  if b and "error" in b and not b.get("near_tie")), default=0.0),
+                          "first_call_peak_mib": first_mib}
             if side == "graph":
+                mc = _mem_base()
                 for _ in range(3):
                     ts(x, y)
                 torch.cuda.synchronize()
+                info[side]["capture_peak_mib"] = _mem_peak_mib(mc)
+            ms = _mem_base()
+            ts(x, y)
+            info[side]["step_peak_mib"] = _mem_peak_mib(ms)
+            info[side]["held_mib"] = round((torch.cuda.memory_allocated() - mb) / 2 ** 20, 1)
+            if a.breakdown and side == "truestar":
+                print(json.dumps({"model": a.model, "dtype": a.dtype, "side": side,
+                                  "breakdown": ts.breakdown(x, y)}), flush=True)
             sides[side] = ts
         except Exception as e:  # noqa: BLE001 (a refused or failed side is a row, not a crash)
             print(json.dumps({"model": a.model, "dtype": a.dtype, "side": side,
@@ -334,16 +391,31 @@ def run_case(a, model_name, dtype_name, extra):
     for name, mode in (("eager", None), ("compile", "default"), ("autotune", "max-autotune")):
         if name not in tools:
             continue
+        mb = _mem_base()
         t0 = time.perf_counter()
         f, m = torch_step(model, loss_fn, dtype, mode, opt_kind=a.opt)
         f(x, y)
         torch.cuda.synchronize()
-        info[name] = {"first_call_s": round(time.perf_counter() - t0, 2)}
+        info[name] = {"first_call_s": round(time.perf_counter() - t0, 2), "first_call_peak_mib": _mem_peak_mib(mb)}
+        for _ in range(2):
+            f(x, y)
+        ms = _mem_base()
+        f(x, y)
+        info[name]["step_peak_mib"] = _mem_peak_mib(ms)
+        info[name]["held_mib"] = round((torch.cuda.memory_allocated() - mb) / 2 ** 20, 1)
+        if a.breakdown and name in ("compile", "autotune"):
+            import bench_train_llama as BL
+            bd = BL.torch_breakdown(lambda: f(x, y), 1)
+            print(json.dumps({"model": a.model, "dtype": a.dtype, "side": name,
+                              "breakdown": {k: (v[:12] if k == "top" else v) for k, v in bd.items()}}), flush=True)
         sides[name] = f
     for f in sides.values():
         for _ in range(a.warmup):
             f(x, y)
-    times = time_sides(sides, x, y, a.rounds, a.reps)
+    stop = {}
+    times = time_sides(sides, x, y, a.rounds, a.reps, stop)
+    print(json.dumps({"model": a.model, "dtype": a.dtype, "stop": {k: v for k, v in stop.items() if k != "raw"},
+                      "raw": stop.get("raw")}), flush=True)
     for k, t in times.items():
         print(json.dumps({"model": a.model, "dtype": a.dtype, "side": k, "median_ms": round(statistics.median(t), 3),
                           "min_ms": round(min(t), 3), "n": len(t), **info.get(k, {})}), flush=True)
@@ -371,16 +443,30 @@ def run_case(a, model_name, dtype_name, extra):
         del ts
     if a.bitwise and extra:
         runs = []
-        for _ in range(2):
-            ts = TruestarStep(model, ex, tloss, dtype, graph=True, opt=a.opt)
-            losses = [ts(*batches[k % len(batches)]).item() for k in range(a.bitwise)]
+        for i in range(2):
+            # The first build is verified against float64 on its first call as usual. The second
+            # build of the same program skips that check (TRUESTAR_VERIFY=0 for it alone): its
+            # losses and final state must equal the verified build's bit for bit, which is a
+            # stronger check than the float64 bar, and a mismatch fails the row below.
+            prev = os.environ.get("TRUESTAR_VERIFY")
+            if i == 1 and not a.bitwise_verify_both:
+                os.environ["TRUESTAR_VERIFY"] = "0"
+            try:
+                ts = TruestarStep(model, ex, tloss, dtype, graph=True, opt=a.opt)
+                losses = [ts(*batches[k % len(batches)]).item() for k in range(a.bitwise)]
+            finally:
+                if prev is None:
+                    os.environ.pop("TRUESTAR_VERIFY", None)
+                else:
+                    os.environ["TRUESTAR_VERIFY"] = prev
             st = {n: t.clone() for n, t in ts.cs.carried_state().items()}
             runs.append((losses, st))
             del ts
         (la, sa), (lb, sb) = runs
         same = all(torch.equal(sa[n].reshape(-1).view(torch.uint8), sb[n].reshape(-1).view(torch.uint8)) for n in sa)
         print(json.dumps({"model": a.model, "dtype": a.dtype, "bitwise_steps": a.bitwise,
-                          "losses_equal": la == lb, "state_bitwise_equal": same, "values": len(sa)}), flush=True)
+                          "losses_equal": la == lb, "state_bitwise_equal": same, "values": len(sa),
+                          "second_build_verified": "float64" if a.bitwise_verify_both else "bitwise equal to the verified first build"}), flush=True)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ class Block(nn.Module):
     def forward(self, x):
         x = x + self.attn(self.norm1(x))
         g, u = self.gate_up(self.norm2(x)).chunk(2, dim=-1)
+        # contiguous: on the CPU a strided gate gives silu bits that depend on tp (docs/history/PARALLEL_LOG.md)
         return x + self.down(F.silu(g.contiguous()) * u)
 
 

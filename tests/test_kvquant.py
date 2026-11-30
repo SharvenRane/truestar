@@ -97,6 +97,28 @@ def test_several_query_rows(T):
     assert rel(KQ.decode_attention(q, kc, vc), KQ.reference(q, kc, vc)) < 2e-3
 
 
+def test_row_launch_rule_shapes_only():
+    """The one row kernel outside deterministic mode: 128 keys per step, 2 stages, about 1024
+    programs (measured on an L4, scripts/sweep_kvq_rows.py); deterministic mode keeps its launch."""
+    assert KQ.row_launch(8, 8, 16384, 1, False, 128) == dict(target=1024, bn=128, warps=4, stages=2)
+    assert KQ.row_launch(8, 8, 16384, 1, True, 128) == dict(target=KQ.TARGET_PROGRAMS, bn=KQ.BLOCK_N, warps=4,
+                                                            stages=None)
+    assert KQ.row_launch(1, 8, 4096, 1, False, 256)["bn"] == KQ.BLOCK_N   # not measured: defaults
+    assert KQ.chunk_for(8, 8, 16384, 1, False, target=1024, block=128) == 1024   # 16 chunks x 64 rows
+    assert KQ.chunk_for(1, 8, 100, 1, False, target=1024, block=128) == 100    # one block: no split
+
+
+@pytest.mark.parametrize("fmt", ["int8", "fp8"])
+@pytest.mark.parametrize("B,N", [(1, 1000), (2, 4100), (8, 5000)])
+def test_row_kernel_default_launch_float64_and_repeatable(fmt, B, N):
+    q, k, v = data(B, 8, 8, 1, N)
+    kc, vc = KQ.quantize(k, fmt), KQ.quantize(v, fmt)
+    a = KQ.decode_attention(q, kc, vc, deterministic=False)     # first call: checked against float64
+    b = KQ.decode_attention(q, kc, vc, deterministic=False)
+    assert torch.equal(a, b)
+    assert rel(a, KQ.reference(q, kc, vc)) < 2e-3
+
+
 def test_grouped_block_rule():
     assert KQ.grouped_block(4, 1, 32, False) == 32        # a block lies in one V group
     assert KQ.grouped_block(4, 1, 64, False) == 64

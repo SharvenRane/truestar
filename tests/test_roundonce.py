@@ -271,7 +271,7 @@ def test_triton_round_once_modules_launch_without_fusion():
     _, _, _, meta = tb.prepare(fn.art.module, fn.ck, fn.art.plan, env)
     assert meta.get("enable_fp_fusion") is False
     plain = K.compile(_unary_kernel("erf", "float32"), "cuda", tune=False)
-    assert "enable_fp_fusion" not in tb.prepare(plain.art.module, plain.ck, plain.art.plan, env)[3]
+    assert tb.prepare(plain.art.module, plain.ck, plain.art.plan, env)[3].get("enable_fp_fusion") is False  # every launch (R1-4)
     assert plain.art.key != fn.art.key
 
 
@@ -432,10 +432,46 @@ def test_float64_buffers_and_ops_without_a_form_are_refused():
 
 
 @needs_cuda
-def test_attention_loop_shape_is_refused():
+def test_attention_loop_shape_runs_round_once():
+    """Was refused (TS1093) until 2026-11-29: the online softmax's exp is now _ro_exp, its key block
+    row sums exact, 1 / l IEEE (docs/CROSS_VENDOR.md). Verified against float64 on the first call."""
+    import torch
     g = K.Graph()
     S, D = K.sym("S"), 16
     q, kk, v = (g.input(n, (2, S, D), "float32") for n in "qkv")
-    with pytest.raises(R.RoundOnceError) as e:
-        g.compile({"o": g.softmax((q @ kk.T) * 0.25) @ v}, "cuda", math="round_once", tune=False)
-    assert e.value.code == "TS1093"
+    cg = g.compile({"o": g.softmax((q @ kk.T) * 0.25) @ v}, "cuda", math="round_once", tune=False)
+    gen = torch.Generator().manual_seed(1)
+    xs = {n: torch.randn(2, 300, D, generator=gen).cuda() for n in "qkv"}
+    o = cg(**xs)["o"]
+    p = torch.softmax((xs["q"].double() @ xs["k"].double().transpose(1, 2)) * 0.25, -1)
+    want = p @ xs["v"].double()
+    assert (o.double() - want).abs().max().item() < 1e-5 * want.abs().max().item()
+
+
+def test_hip_helpers_use_a_sqrt_the_amd_backend_has():
+    """Found on a Radeon 780M (2026-11-28): Triton's HIP libdevice has no sqrt_rn, so every round
+    once kernel with rsqrt failed to compile on AMD. The HIP form compiles for gfx1103 ahead of time."""
+    src = R.triton_source(["rsqrt"], hip=True)
+    assert "sqrt_rn" not in src and "tl.sqrt(" in src
+    assert "libdevice.sqrt_rn(" in R.triton_source(["rsqrt"])       # the CUDA form is unchanged
+    from truestar.kernel import rocm
+    if not rocm.compile_available()[0]:
+        pytest.skip("Triton's AMD backend is not here")
+    import importlib.util
+    import tempfile
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    body = ("import triton\nimport triton.language as tl\nfrom triton.language.extra import libdevice\n\n\n"
+            + src + "\n\n@triton.jit\ndef kern(p_x, p_y):\n    i = tl.arange(0, 64)\n"
+            "    tl.store(p_y + i, _ro_rsqrt(tl.load(p_x + i)))\n")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "ro_hip_mod.py")
+        with open(path, "w") as fh:
+            fh.write(body)
+        spec = importlib.util.spec_from_file_location("ro_hip_mod", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out = triton.compile(ASTSource(mod.kern, {"p_x": "*fp32", "p_y": "*fp32"}),
+                             target=GPUTarget("hip", "gfx1103", 32), options={"enable_fp_fusion": False})
+    assert len(out.asm.get("hsaco", b"")) > 0

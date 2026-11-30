@@ -134,17 +134,20 @@ class _Checked(nn.Module):
         return feats * 2.0
 
 
-def test_runtime_check_on_an_item_is_refused_with_its_line():
-    """Before: three unrelated 'unsupported op' lines (aten.item, cast_symbool_to_symint_guardless,
-    eq). After: one problem naming the check, the user's line and the switch transformers documents."""
+def test_runtime_check_on_an_item_is_a_require_that_stops_a_rejected_input():
+    """Refused before cover4 (one problem naming the check). Now the check is IR ops on the count and a
+    require every output reads: a matching input gives torch's values, a rejected one stops (TS505)."""
+    from truestar.ir.require import RuntimeRequirementError
+
     ids = torch.tensor([[7, 7, 1, 2]])
     feats = torch.randn(1, 2, 3, dtype=torch.float64)
-    with pytest.raises(UnsupportedOpError) as info:
-        ir.import_module(_Checked(), (ids, feats))
-    msg = str(info.value)
-    assert "runtime check on a value read from a tensor" in msg
-    assert "test_importer_text.py" in msg and "TRANSFORMERS_DISABLE_TORCH_CHECK=1" in msg
-    assert "cast_symbool_to_symint_guardless" not in msg and "1 problem(s)" in msg
+    prog = ir.import_module(_Checked(), (ids, feats))
+    assert any(n.op == "require" for n in prog.nodes)
+    assert torch.equal(ir.run(prog, ids, feats)[0], _Checked()(ids, feats))
+    with pytest.raises(RuntimeRequirementError):
+        ir.run(prog, torch.tensor([[7, 1, 1, 2]]), feats)
+    with pytest.raises(RuntimeError):
+        _Checked()(torch.tensor([[7, 1, 1, 2]]), feats)       # torch rejects it too
 
 
 class _DataDependent(nn.Module):

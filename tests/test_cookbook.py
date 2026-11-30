@@ -46,7 +46,13 @@ def test_every_script_is_listed():
     assert found == set(SCRIPTS)
 
 
-@pytest.mark.parametrize("script", sorted(SCRIPTS))
+# measured at 20 s or more (.test_durations): the slow tier, off with -m "not slow"
+SLOW_SCRIPTS = {"cookbook/deterministic_training.py", "cookbook/memory_recompute.py",
+                "switching/import_once.py", "switching/train_native.py"}
+
+
+@pytest.mark.parametrize("script", [pytest.param(s, marks=pytest.mark.slow) if s in SLOW_SCRIPTS else s
+                                    for s in sorted(SCRIPTS)])
 def test_script_runs_on_cpu_in_under_a_minute(script):
     r, seconds = _run(script)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]

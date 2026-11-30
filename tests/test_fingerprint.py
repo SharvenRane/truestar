@@ -189,6 +189,27 @@ def test_portable_draws_are_exact():
     assert torch.equal(portable_normal(3, 2, (7,)), x[:7])     # a prefix is the smaller draw
 
 
+def test_portable_normal_needs_little_more_memory_than_its_result():
+    """The transformer case's inputs (16 MB) took 1.2 GB of temporaries. On 2026-11-28 a test worker
+    that was already near its job's memory cap was killed there, and the report showed only a failed
+    pinned hash test. The draws are made in blocks; the bits are the ones of one pass."""
+    import tracemalloc
+
+    from truestar.fingerprint.models import portable_normal, portable_uniform
+
+    n = (1 << 20) + 17      # 4 MB of float32; one pass peaked above 300 MB
+    tracemalloc.start()
+    x = portable_normal(5, 2, (n,))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 64 << 20, peak
+    u = portable_uniform(5, 2, 12 * n).reshape(n, 12)
+    assert torch.equal(x, torch.from_numpy((u.sum(axis=1) - 6.0).astype("float32")))
+    assert (portable_uniform(5, 2, 100, start=40) == portable_uniform(5, 2, 140)[40:]).all()
+    assert portable_normal(5, 2, ()).shape == () and portable_normal(5, 2, (0, 3)).shape == (0, 3)
+    assert torch.equal(portable_normal(5, 2, ()).reshape(1), x[:1])
+
+
 def test_committed_results_say_what_cross_chip_md_says():
     """docs/CROSS_CHIP.md quotes these files; if they change, the page must change with them."""
     d = os.path.join(ROOT, "docs", "cross_chip")
@@ -210,6 +231,7 @@ def test_committed_results_say_what_cross_chip_md_says():
 
 # ----------------------------------------------------------------- on this GPU
 
+@pytest.mark.slow
 @needs_gpu
 def test_fingerprint_is_stable_run_to_run_on_this_gpu(tmp_path):
     data_dir = str(tmp_path / "data")
@@ -260,17 +282,18 @@ def test_deterministic_mode_tunes_only_order_keeping_parameters(monkeypatch, tmp
     (_, cfg, src), = det.launch_configs()
     assert src in ("pinned", "order tuned")
     assert tb.order_key(plan, env, cfg) == tb.order_key(plan, env, tb.default_config(plan, env))
-    assert torch.equal(out_det, K.compile(attn, "cuda", _config=tb.default_config(plan, env))(**args))
+    assert torch.equal(out_det, K.compile(attn, "cuda", _config=tb.default_config(plan, env),
+                                         deterministic=True)(**args))
     searches = tune.stats.searches
     fast = K.compile(attn, "cuda", tune=True)
     fast(**args)
     assert fast.launch_configs()[0][2] == "tuned" and tune.stats.searches == searches + 1
 
     # the property the pin protects: another attention config gives other bits for the same inputs
-    outs = [K.compile(attn, "cuda", _config=c)(**args) for c in tb.candidates(plan, env)[1:]]
+    outs = [K.compile(attn, "cuda", _config=c, deterministic=True)(**args) for c in tb.candidates(plan, env)[1:]]
     assert any(not torch.equal(o, out_det) for o in outs)
 
-    # a reduction is pinned too; a contraction (config free without split K) is still tuned
+    # a reduction is pinned too; a contraction is tuned over its tile only, on its K walk (2026-11-28)
     g = Graph()
     x = g.input("x", (K.sym("M"), 4096), "float32")
     (_, red), = g.fuse({"y": g.softmax(x)})
@@ -289,7 +312,9 @@ def test_deterministic_mode_tunes_only_order_keeping_parameters(monkeypatch, tmp
     c = K.compile(lin, "cuda", tune=True, deterministic=True)
     c(x=torch.randn(64, 512, device="cuda"), w=torch.randn(256, 512, device="cuda"))
     (_, cfg, src), = c.launch_configs()
-    assert src == "tuned" and cfg["SPLIT_K"] == 1
+    lp, lenv = c.art.plan, {"s0": 64}
+    assert src == "order tuned" and cfg["SPLIT_K"] == 1
+    assert (cfg["BK"], cfg["KTAIL"]) == (tb.default_config(lp, lenv)["BK"], True)
     K.clear_memory_cache()
 
 

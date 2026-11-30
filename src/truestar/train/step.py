@@ -26,13 +26,32 @@ from .amp import AutocastPolicy, LossScaler, autocast, stochastic_round
 from .distributed import all_reduce_mean
 from .edit import Editor, _numel, inputs_to_group, params_to_inputs
 from .losses import Loss, attach_loss
-from .optim import ROW, Optimizer, any_nonfinite, clip_by_global_norm, global_norm
+from .optim import ROW, Optimizer, any_nonfinite, clip_by_global_norm, global_norm, monitor
 
 N_HEAD = 3  # loss, grad_norm, nonfinite
 
 
 @dataclass
 class TrainStep:
+    """A built training step: the ``program``, its batch input, param and state names, the ``initial`` values,
+    and the ``optimizer``, ``loss``, clipping, AMP and data parallel settings it was built with.
+
+    Args:
+        program: the training step Program.
+        batch_inputs: names of the inputs that take a batch (the model inputs, then the loss targets), a list of str.
+        param_names: names of the trained params, a list of str.
+        state_names: names of the optimizer and scaler state values, a list of str.
+        initial: the starting value of every carried tensor, a dict from name to tensor.
+        optimizer: the Optimizer.
+        loss: the Loss.
+        clip_grad_norm: the global norm clip, a float or None (default, no clip).
+        amp: the AutocastPolicy or None (default).
+        scaler: the LossScaler or None (default).
+        data_parallel: loss and gradients are averaged across torch.distributed ranks, default False.
+        layout: with a param group, a dict from param name to (group buffer name, offset, shape); default None.
+        key_input: name of the random key input, default None.
+    """
+
     program: Program
     batch_inputs: List[str]
     param_names: List[str]
@@ -52,7 +71,13 @@ class TrainStep:
     def unflatten(self, values: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         """Carried values by the original param names: with a param group, ``<param>`` and
         ``<param>.exp_avg`` (and so on) are views of the group's flat buffers; other values (the step
-        count, loss scale) are passed through. Without a group, ``values`` unchanged."""
+        count, loss scale) are passed through. Without a group, ``values`` unchanged.
+
+        Args:
+            values: carried values by name, a dict of tensors.
+        Returns:
+            a dict by the original param names (views of the flat buffers when there is a param group).
+        """
         if self.layout is None:
             return dict(values)
         grp = next(iter(self.layout.values()))[0]
@@ -72,6 +97,12 @@ class TrainStep:
         return self.param_names + self.state_names
 
     def config(self) -> Dict[str, Any]:
+        """The settings as a dict.
+
+        Returns:
+            dict with the optimizer and loss configs, clip_grad_norm, amp and scaler configs (None when
+            unused), data_parallel, batch_inputs, params and state.
+        """
         return {"optimizer": self.optimizer.config(), "loss": self.loss.config(),
                 "clip_grad_norm": self.clip_grad_norm, "amp": self.amp.config() if self.amp else None,
                 "scaler": self.scaler.config() if self.scaler else None, "data_parallel": self.data_parallel,
@@ -123,28 +154,38 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
                      params: Union[Sequence[str], torch.nn.Module], *, clip_grad_norm: Optional[float] = None,
                      amp: Optional[AutocastPolicy] = None, scaler: Union[LossScaler, None, str] = "auto",
                      data_parallel: bool = False, name: Optional[str] = None, param_group: bool = False,
-                     weights: str = "float32", sr_seed: int = 0) -> TrainStep:
+                     weights: str = "float32", sr_seed: int = 0,
+                     weight_copies: bool = False) -> TrainStep:
     """Compose forward, loss, gradient and update into one program.
 
-    model: a forward program (for example from ``ir.import_module``) whose outputs feed ``loss``.
-    params: names of the params to train, or the ``nn.Module`` the program was imported from (its
-      ``named_parameters`` with ``requires_grad``). Other params stay constants.
-    clip_grad_norm: clip by global norm (after unscaling and after the data parallel average).
-    amp: a mixed precision policy. The model's float32 params stay float32 master weights.
-    scaler: dynamic loss scaling. "auto" means a default ``LossScaler()`` for float16 and none for
-      bfloat16 or without ``amp``.
-    data_parallel: average loss and gradients across ``torch.distributed`` ranks inside the program.
-    param_group: keep every param in one flat buffer ``params.flat`` (the model reads views of it),
-      concatenate the gradients once, and run the optimizer on the flat buffers: one kernel per
-      updated value (the params, each moment) for the whole model, one norm and one non finite
-      check, instead of a handful per param. The state is ``params.flat.exp_avg`` and so on;
-      ``TrainStep.unflatten`` gives per param views. Needs one float dtype and fixed param shapes.
-    weights: "float32" (master weights, the default) or "bfloat16_sr" (with a bfloat16 policy): the
-      params are stored in bfloat16 and there is no float32 copy; the optimizer state stays float32,
-      the update is computed in float32 from the bfloat16 weight and the gradient, and the new weight
-      is rounded to bfloat16 stochastically (``stochastic_round``), keyed by the int64 program input
-      ``sr.key`` (the caller passes ``truestar.rng.call_key(sr_seed, step)``; CompiledTrainStep
-      does) and a site per param, so the rounding is the same on every backend and every run.
+    Args:
+        model: a forward program (for example from ``ir.import_module``) whose outputs feed ``loss``.
+        params: names of the params to train, or the ``nn.Module`` the program was imported from (its
+          ``named_parameters`` with ``requires_grad``). Other params stay constants.
+        clip_grad_norm: clip by global norm (after unscaling and after the data parallel average).
+        amp: a mixed precision policy. The model's float32 params stay float32 master weights.
+        scaler: dynamic loss scaling. "auto" means a default ``LossScaler()`` for float16 and none for
+          bfloat16 or without ``amp``.
+        data_parallel: average loss and gradients across ``torch.distributed`` ranks inside the program.
+        param_group: keep every param in one flat buffer ``params.flat`` (the model reads views of it),
+          concatenate the gradients once, and run the optimizer on the flat buffers: one kernel per
+          updated value (the params, each moment) for the whole model, one norm and one non finite
+          check, instead of a handful per param. The state is ``params.flat.exp_avg`` and so on;
+          ``TrainStep.unflatten`` gives per param views. Needs one float dtype and fixed param shapes.
+        weights: "float32" (master weights, the default) or "bfloat16_sr" (with a bfloat16 policy): the
+          params are stored in bfloat16 and there is no float32 copy; the optimizer state stays float32,
+          the update is computed in float32 from the bfloat16 weight and the gradient, and the new weight
+          is rounded to bfloat16 stochastically (``stochastic_round``), keyed by the int64 program input
+          ``sr.key`` (the caller passes ``truestar.rng.call_key(sr_seed, step)``; CompiledTrainStep
+          does) and a site per param, so the rounding is the same on every backend and every run.
+        weight_copies: with a mixed precision policy, keep each master weight's 16 bit copy (the cast the
+          forward reads) as carried state ``<param>.lowp``, written by the step from the new weight
+          (``_weight_copies``): the next step reads it and casts nothing. The copy is the same number the
+          cast would give, so every value has the bits of a step without copies; the end to end check
+          requires each copy to be, bit for bit, the rounding to nearest even of the new float32 weight
+          that passed its own float64 bar. Needs a policy with float32 master weights and no param group
+          or data parallel average. Off by default while a step with copies cannot always be replayed
+          from a CUDA graph (TS780: a copy moved to another buffer during capture, 2026-11-29).
     """
     names = _resolve_params(model, params)
     if weights not in ("float32", "bfloat16_sr"):
@@ -177,6 +218,12 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
                           f"{[str(initial[n].dtype) for n in low]}; import a float32 model")
 
     g, target_names, n_fwd = loss_and_grad(model, loss, names, amp, scaled=scaler is not None)
+    copies: Dict[str, str] = {}
+    if weight_copies:
+        if amp is None or sr or param_group or data_parallel:
+            raise IRError("weight_copies needs a mixed precision policy with float32 master weights, without "
+                          "param_group or data_parallel")
+        g, copies = _weight_copies(g, names, amp.dtype)
     layout = None
     if param_group:
         group = "params.flat"
@@ -227,12 +274,36 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
         inv = e.op("div", e.const(1.0, torch.float32), scale, name="inv_scale")
         grads = [e.op("mul", gr, inv, name=f"{gr.name}_unscaled") for gr in grads]
         nonfinite = any_nonfinite(e, grads)
-    else:
-        nonfinite = any_nonfinite(e, [loss_v] + grads)
-    norm = global_norm(e, grads)
-    if clip_grad_norm is not None:
-        grads, norm = clip_by_global_norm(e, grads, clip_grad_norm, norm)
+    # Without a loss scaler and without clipping the update reads neither the norm nor the flag, so
+    # the update is written first and the monitoring after it: the compiled step then stores each
+    # gradient's row sums of squares and row flags from the kernel that updates its parameter (one
+    # pass over the gradient instead of three, compiler/lower.py _row_groups). The values are the
+    # same either way; only the order of the nodes differs.
+    late = scaler is None and clip_grad_norm is None
+    if not late:
+        if scaler is None:
+            nonfinite = any_nonfinite(e, [loss_v] + grads)
+        norm = global_norm(e, grads)
+        if clip_grad_norm is not None:
+            grads, norm = clip_by_global_norm(e, grads, clip_grad_norm, norm)
     new_p, new_s = optimizer.emit(e, pvals, grads, state, lr)
+    lowp = [(c, n) for n, c in copies.items()]       # (copy state name, param name)
+    pos = {n: i for i, n in enumerate(names)}
+    lowp_new: Dict[str, Value] = {}
+
+    def copy_casts(vals):
+        # the 16 bit copy of every new weight, for the next step's forward. Marked by its source
+        # (WEIGHT_COPY_SOURCE, only here): the end to end check holds it to the exact rounding of its
+        # weight, and tests tell a copy from an update by it, never by its name
+        from ..compiler.runtime import WEIGHT_COPY_SOURCE
+        saved = e.source
+        for c, n in lowp:
+            lowp_new[c] = e.op("cast", vals[pos[n]], dtype=amp.dtype, name=f"{n}_lowp_new",
+                               source=WEIGHT_COPY_SOURCE)
+        e.source = saved
+
+    if late:
+        nonfinite, norm = monitor(e, [loss_v], grads)
     if sr:
         e.source = "truestar.train stochastic rounding"
         new_p = [stochastic_round(e, q, sr_key, f"truestar.train.sr.{n}") for n, q in zip(names, new_p)]
@@ -243,6 +314,15 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
         new_p = [e.op("where", nonfinite, p, q, name=f"{p.name}_kept") for p, q in zip(pvals, new_p)]
         new_state = [e.op("where", nonfinite, state[s], v, name=f"{s}_kept") for s, v in zip(state_names, new_state)]
         new_state += _scale_update(e, scaler, scale, tracker, nonfinite)
+    # after the monitoring, so a gradient's row values may still follow its update directly
+    # (TRUESTAR_ROW_OUTPUTS=update), and after the overflow skip, so a skipped step keeps the copy of
+    # the kept weight
+    copy_casts(new_p)
+    for c, n in lowp:
+        new_state.append(lowp_new[c])
+        state_names.append(c)
+        state[c] = by_name[c]
+        init_state[c] = initial[n].to(amp.dtype)
     for s, v in zip(state_names, new_state):
         want = state[s].type if s in state else (scale.type if s == "amp.scale" else tracker.type)
         if not v.type.same_as(want):
@@ -260,8 +340,55 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
     initial.update(init_state)
     ts = TrainStep(prog, batch, names, state_names, initial, optimizer, loss, clip_grad_norm, amp, scaler,
                    data_parallel, layout, getattr(model, "key", None))
+    ts.weight_copies = dict(copies)      # param name: the state value holding its 16 bit copy
     ts.sr_seed = sr_seed if sr else None   # weights="bfloat16_sr": the key of step k is rng.call_key(sr_seed, k)
     return ts
+
+
+WEIGHT_COPY_SUFFIX = ".lowp"
+
+
+def _weight_copies(prog: Program, names: Sequence[str], dtype: torch.dtype) -> Tuple[Program, Dict[str, str]]:
+    """``prog`` (the forward and backward program) where every cast of a trained param to ``dtype``
+    is replaced by a new input ``<param>.lowp`` of that dtype, and {param: copy input name} for the
+    params that had such a cast. The gradient of the param does not read the cast's result (the
+    cast's backward widens the incoming gradient), so the gradients are unchanged; a reader of the
+    cast (the forward linear, the backward's data gradient) reads the copy, which the step writes
+    as ``cast(new param)``: the number the cast computes from the same param."""
+    from ..ir.core import Node
+    params = {v.name: v for v in prog.inputs if v.name in set(names)}
+    casts: Dict[int, Value] = {}
+    found: Dict[str, None] = {}
+    for node in prog.nodes:
+        x = node.inputs[0] if node.inputs else None
+        if node.op == "cast" and x is not None and x.name in params and x is params[x.name] \
+                and node.output.type.dtype == dtype and not node.attrs.get("directed") \
+                and not node.extra_outputs:
+            casts[id(node.output)] = x
+            found.setdefault(x.name)
+    if not found:
+        return prog, {}
+    e = Editor(prog)
+    copy_of: Dict[str, Value] = {}
+    for n in names:
+        if n in found:
+            p = params[n]
+            copy_of[n] = e.input(n + WEIGHT_COPY_SUFFIX, dtype, [d.name if hasattr(d, "name") else d
+                                                              for d in p.type.shape])
+    repl = {cid: copy_of[x.name] for cid, x in casts.items()}
+    nodes = []
+    for node in prog.nodes:
+        if id(node.output) in repl:
+            continue
+        if any(x is not None and id(x) in repl for x in node.inputs):
+            node = Node(node.op, tuple(repl.get(id(x), x) if x is not None else None for x in node.inputs),
+                        dict(node.attrs), node.output, node.source, node.extra_outputs)
+        nodes.append(node)
+    outputs = [repl.get(id(v), v) for v in prog.outputs]
+    out = Program(prog.name, list(e.inputs), list(prog.params), dict(prog.param_data), nodes, outputs,
+                  dict(e.symbols))
+    out.verify()
+    return out, {n: v.name for n, v in copy_of.items()}
 
 
 def loss_and_grad(model: Program, loss: Loss, names: Sequence[str], amp: Optional[AutocastPolicy] = None,

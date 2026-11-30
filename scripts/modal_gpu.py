@@ -15,6 +15,13 @@ Cost: the estimate (GPU rate times the timeout, and times an expected time if ``
 given) is printed before the run, times the GPU count for ``--gpu A10G:4``; ``--max-usd`` refuses a run whose timeout could cost more. Rates
 are Modal's list prices per GPU second (modal.com/pricing, read 2026-11-24), GPU only.
 
+Image options (the version matrix in docs/COMPATIBILITY.md):
+  --torch 2.11.0     torch version (default 2.11.0, with torchvision 0.26.0 and triton 3.7.1)
+  --cuda cu128       CUDA build from download.pytorch.org/whl/<cuda> (default: PyPI's build)
+  --triton 3.9.0     triton version (default 3.7.1 with the default torch, else the one torch pins)
+  --python 3.12      Python in the image
+  --pip PKG==VER     install one more pinned package (repeatable)
+
 Credentials come from ~/.secrets/modal_token_{id,secret}.txt and are never printed.
 """
 import os
@@ -40,10 +47,21 @@ def main():
     worktree = pathlib.Path(argv.pop(0)).resolve()
     gpu, timeout, script, module, out_dir, commit = "L4", 1800, None, None, None, None
     fetch, extra_env, max_usd, expect_s, cpu = [], {}, None, None, 4.0
+    torch_v, cuda, triton_v, py, extra_pip = "2.11.0", None, None, "3.12", []
     while argv and argv[0] != "--":
         flag = argv.pop(0)
         if flag == "--gpu":
             gpu = argv.pop(0)
+        elif flag == "--torch":
+            torch_v = argv.pop(0)
+        elif flag == "--cuda":
+            cuda = argv.pop(0)
+        elif flag == "--triton":
+            triton_v = argv.pop(0)
+        elif flag == "--python":
+            py = argv.pop(0)
+        elif flag == "--pip":
+            extra_pip.append(argv.pop(0))
         elif flag == "--timeout":
             timeout = int(argv.pop(0))
         elif flag == "--script":
@@ -88,12 +106,20 @@ def main():
         extra_env.setdefault("TRUESTAR_GIT_COMMIT", commit)
         extra_env.setdefault("TRUESTAR_GIT_DIRTY", "false")
 
+    image = modal.Image.debian_slim(python_version=py)
+    if cuda:     # a CUDA build from PyTorch's own index; torch brings the triton it pins
+        image = image.pip_install(f"torch=={torch_v}", index_url=f"https://download.pytorch.org/whl/{cuda}")
+    default_torch = torch_v == "2.11.0"
+    image = image.pip_install(f"torch=={torch_v}", *(["torchvision==0.26.0"] if default_torch else []),
+                              "numpy==2.2.6", "pytest==8.3.3", "numba==0.68.1", "onnx==1.17.0", "onnxscript",
+                              "onnxruntime")
+    if extra_pip:
+        image = image.pip_install(*extra_pip)
+    # the Windows fingerprints ran Triton 3.7.1; pin it so Triton is not the difference
+    if triton_v or default_torch:
+        image = image.pip_install(f"triton=={triton_v or '3.7.1'}")
     image = (
-        modal.Image.debian_slim(python_version="3.12")
-        .pip_install("torch==2.11.0", "torchvision==0.26.0", "numpy==2.2.6", "pytest==8.3.3",
-                     "numba==0.68.1", "onnx==1.17.0", "onnxscript", "onnxruntime")
-        # the Windows fingerprints ran Triton 3.7.1; pin it so Triton is not the difference
-        .pip_install("triton==3.7.1")
+        image
         .add_local_dir(str(worktree / "src"), "/w/src")
         .add_local_dir(str(worktree / "tests"), "/w/tests")
         .add_local_dir(str(worktree / "scripts"), "/w/scripts")

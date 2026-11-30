@@ -61,12 +61,37 @@ def _shape(types, attrs):
     return TensorType(q.dtype, (3,) + tuple(q.shape))
 
 
-def reference_grad(q, k, v, do, scale: float, causal: bool):
-    """dq, dk, dv of softmax(q k^T scale) v in the dtype of the operands (float64 for the reference)."""
+def reference_grad(q, k, v, do, scale: float, causal: bool, rows: Optional[int] = None):
+    """dq, dk, dv of softmax(q k^T scale) v in the dtype of the operands (float64 for the reference).
+    Evaluated in blocks of ``rows`` query rows (default: ``reference.DEVICE_CHUNK_ELEMENTS`` scores per
+    block) so that no ``[.., T, T]`` value is ever held whole: each row's softmax, ``delta`` and dq
+    are the same, and dk and dv add the blocks' contributions in increasing row order."""
+    L, S = q.shape[-2], k.shape[-2]
+    lead = 1
+    for d in q.shape[:-2]:
+        lead *= d
+    if rows is None:
+        rows = max(1, reference.DEVICE_CHUNK_ELEMENTS // max(1, lead * S))
+    if rows >= L or q.shape[:-2] != k.shape[:-2]:
+        return _reference_grad_rows(q, k, v, do, scale, causal, 0, L)
+    dq = torch.empty_like(q)
+    dk = torch.zeros_like(k)
+    dv = torch.zeros_like(v)
+    for lo in range(0, L, rows):
+        hi = min(L, lo + rows)
+        bq, bk, bv = _reference_grad_rows(q[..., lo:hi, :], k, v, do[..., lo:hi, :], scale, causal, lo, hi)
+        dq[..., lo:hi, :] = bq
+        dk += bk
+        dv += bv
+    return dq, dk, dv
+
+
+def _reference_grad_rows(q, k, v, do, scale, causal, lo, hi):
+    """dq of query rows lo..hi and their contributions to dk and dv (q and do hold those rows)."""
     s = torch.matmul(q, k.transpose(-1, -2)) * scale
-    if causal:
-        t = s.shape[-1]
-        keep = torch.ones((s.shape[-2], t), dtype=torch.bool, device=s.device).tril()
+    if causal:        # tril of ones(T, T): keep key j for query row i when j <= i
+        keep = (torch.arange(s.shape[-1], device=s.device)[None, :]
+                <= torch.arange(lo, hi, device=s.device)[:, None])
         s = s.masked_fill(~keep, -math.inf)
     p = torch.softmax(s, dim=-1)
     dv = torch.matmul(p.transpose(-1, -2), do)

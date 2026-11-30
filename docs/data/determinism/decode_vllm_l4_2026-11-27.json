@@ -1,0 +1,855 @@
+{
+ "processes": [
+  {
+   "methods": "vllm:bfloat16",
+   "exit": 0,
+   "stderr_tail": "W1128 05:13:35.967000 4 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:13:35.967000 4 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:13:35.968000 4 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\nW1128 05:14:16.419000 23 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:14:16.419000 23 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:14:16.420000 23 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\n\nLoading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]\n\nLoading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00, 83.45it/s]\n\n[rank0]:W1128 05:14:37.786000 23 site-packages/torch/_inductor/utils.py:1806] Not enough SMs to use max_autotune_gemm mode\n\nCapturing CUDA graphs (PIECEWISE):   0%|          | 0/11 [00:00<?, ?it/s]\nCapturing CUDA graphs (PIECEWISE): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 11/11 [00:00<00:00, 151.97it/s]\n\nCapturing CUDA graphs (FULL):   0%|          | 0/7 [00:00<?, ?it/s]\nCapturing CUDA graphs (FULL): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 7/7 [00:00<00:00, 193.21it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.0+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "vllm:bfloat16",
+      "build_s": 84.0,
+      "dtype": "bfloat16",
+      "info": {
+       "version": "0.34.0",
+       "VLLM_BATCH_INVARIANT": null,
+       "prefix_caching": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 1,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.02518630027771
+       },
+       "32": {
+        "tokens_equal": 1,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.8972268104553223
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": false,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.1678406757326769,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.039742893945466484,
+         "tie_gap": 0.009925199178231498
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749673906
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 32,
+         "logprob_max_error": 0.10925374582891223,
+         "tie_gap": 0.019596359728742328
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.11709715092924888,
+         "tie_gap": 0.0001781505389763945
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.1348535887620339,
+         "tie_gap": 0.005447848294989584
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 12,
+         "logprob_max_error": 0.11152293228440735,
+         "tie_gap": 0.0040057617106713786
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 6,
+         "logprob_max_error": 0.07216166005488223,
+         "tie_gap": 0.005693208522171685
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.1678406757326769,
+         "tie_gap": 0.02161821933716281
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.13955640849999185,
+        "p10": 0.1342310396999963,
+        "p90": 0.14343805850000563,
+        "min": 0.1333984470000047,
+        "n": 20,
+        "tokens_per_s": 458.595923239195,
+        "ms_per_token_step": 2.1805688828123726
+       },
+       "8": {
+        "median": 0.16294586800000843,
+        "p10": 0.15747826380000446,
+        "p90": 0.1687554597000073,
+        "min": 0.15624985399999503,
+        "n": 20,
+        "tokens_per_s": 3142.1477959783156,
+        "ms_per_token_step": 2.5460291875001317
+       },
+       "32": {
+        "median": 0.22020137499999493,
+        "p10": 0.20647735100000092,
+        "p90": 0.23307965989999957,
+        "min": 0.19633470099999784,
+        "n": 20,
+        "tokens_per_s": 9300.577709835132,
+        "ms_per_token_step": 3.4406464843749207
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "vllm-bi:bfloat16",
+   "exit": 0,
+   "stderr_tail": "W1128 05:15:21.257000 138 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:15:21.322000 138 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:15:21.323000 138 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\nW1128 05:15:39.764000 150 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:15:39.764000 150 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:15:39.765000 150 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\n[W1128 05:15:51.339189390 Context.cpp:629] Warning: torch.backends.cuda.preferred_blas_library is an experimental feature. If you see any error or unexpected behavior when this flag is set please file an issue on GitHub. (function operator())\n\nLoading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]\n\nLoading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00, 79.54it/s]\n\n/usr/local/lib/python3.12/site-packages/torch/_dynamo/variables/functions.py:2762: UserWarning: Dynamo detected a call to a `functools.lru_cache`-wrapped function at 'batch_invariant.py:296'. Dynamo ignores the cache wrapper and directly traces the wrapped function. Silent incorrectness is only a *potential* risk, not something we have observed. Enable TORCH_LOGS=+dynamo for a DEBUG stack trace.\n\nThis call originates from:\n  File \"/usr/local/lib/python3.12/site-packages/vllm/model_executor/determinism/batch_invariant.py\", line 296, in matmul_persistent\n    NUM_SMS = num_compute_units(a.device.index)\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  torch._dynamo.utils.warn_once(msg)\n\nCapturing CUDA graphs (PIECEWISE):   0%|          | 0/11 [00:00<?, ?it/s]\nCapturing CUDA graphs (PIECEWISE): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 11/11 [00:00<00:00, 164.86it/s]\n\nCapturing CUDA graphs (FULL):   0%|          | 0/7 [00:00<?, ?it/s]\nCapturing CUDA graphs (FULL): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 7/7 [00:00<00:00, 186.30it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.0+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "vllm-bi:bfloat16",
+      "build_s": 70.6,
+      "dtype": "bfloat16",
+      "info": {
+       "version": "0.34.0",
+       "VLLM_BATCH_INVARIANT": "1",
+       "prefix_caching": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.16750784339625113,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.039742893945466484,
+         "tie_gap": 0.009925199178231498
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749673906
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 19,
+         "logprob_max_error": 0.0905554873933414,
+         "tie_gap": 0.0028572760801926973
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.11635423863676841,
+         "tie_gap": 0.0001781505389763945
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.1356756560227761,
+         "tie_gap": 0.005447848294989584
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 8,
+         "logprob_max_error": 0.11257459663682434,
+         "tie_gap": 0.008655055346792668
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 15,
+         "logprob_max_error": 0.10252712712641543,
+         "tie_gap": 0.006383137422586902
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.16750784339625113,
+         "tie_gap": 0.02161821933716281
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.14792467850000435,
+        "p10": 0.1433838284999922,
+        "p90": 0.15354982540000323,
+        "min": 0.13906916300001626,
+        "n": 20,
+        "tokens_per_s": 432.6526219220285,
+        "ms_per_token_step": 2.311323101562568
+       },
+       "8": {
+        "median": 0.1706980585000082,
+        "p10": 0.16481684720001227,
+        "p90": 0.17712264889999574,
+        "min": 0.162494028999987,
+        "n": 20,
+        "tokens_per_s": 2999.448291908812,
+        "ms_per_token_step": 2.667157164062628
+       },
+       "32": {
+        "median": 0.22987111100000845,
+        "p10": 0.22286390679999216,
+        "p90": 0.2339780332000032,
+        "min": 0.21221508599998629,
+        "n": 20,
+        "tokens_per_s": 8909.340504296448,
+        "ms_per_token_step": 3.591736109375132
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "vllm:float32",
+   "exit": 0,
+   "stderr_tail": "W1128 05:16:54.099000 266 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:16:54.168000 266 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:16:54.169000 266 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\nW1128 05:17:12.522000 279 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:17:12.523000 279 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:17:12.524000 279 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\n\nLoading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]\n\nLoading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00, 59.08it/s]\n\n[rank0]:W1128 05:17:31.309000 279 site-packages/torch/_inductor/utils.py:1806] Not enough SMs to use max_autotune_gemm mode\n\nCapturing CUDA graphs (PIECEWISE):   0%|          | 0/11 [00:00<?, ?it/s]\nCapturing CUDA graphs (PIECEWISE): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 11/11 [00:00<00:00, 144.69it/s]\n\nCapturing CUDA graphs (FULL):   0%|          | 0/7 [00:00<?, ?it/s]\nCapturing CUDA graphs (FULL): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 7/7 [00:00<00:00, 151.54it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.0+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "vllm:float32",
+      "build_s": 60.4,
+      "dtype": "float32",
+      "info": {
+       "version": "0.34.0",
+       "VLLM_BATCH_INVARIANT": null,
+       "prefix_caching": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 7,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.5499868392944336
+       },
+       "32": {
+        "tokens_equal": 7,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.4915590286254883
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": false,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 6,
+       "logprob_max_error": 0.015365666377783693,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 16,
+         "logprob_max_error": 0.015365666377783693,
+         "tie_gap": 0.0008112071736591775
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 47,
+         "logprob_max_error": 0.012483176957917674,
+         "tie_gap": 0.00012884779792066915
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.135951636499982,
+        "p10": 0.1310312479000288,
+        "p90": 0.14200828690002254,
+        "min": 0.11910389299998769,
+        "n": 20,
+        "tokens_per_s": 470.75564257741377,
+        "ms_per_token_step": 2.1242443203122185
+       },
+       "8": {
+        "median": 0.1631205854999962,
+        "p10": 0.15783700619999194,
+        "p90": 0.16657213460004527,
+        "min": 0.1563585590000116,
+        "n": 20,
+        "tokens_per_s": 3138.7822599497226,
+        "ms_per_token_step": 2.5487591484374406
+       },
+       "32": {
+        "median": 0.21762580400002207,
+        "p10": 0.21188943309998648,
+        "p90": 0.224839659800017,
+        "min": 0.20736789400001499,
+        "n": 20,
+        "tokens_per_s": 9410.648748251344,
+        "ms_per_token_step": 3.400403187500345
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "vllm-bi:float32",
+   "exit": 0,
+   "stderr_tail": "W1128 05:18:16.262000 399 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:18:16.324000 399 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:18:16.324000 399 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\nW1128 05:18:35.058000 411 site-packages/torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead\nW1128 05:18:35.059000 411 site-packages/torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead\nW1128 05:18:35.059000 411 site-packages/torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead\n[W1128 05:18:46.022376922 Context.cpp:629] Warning: torch.backends.cuda.preferred_blas_library is an experimental feature. If you see any error or unexpected behavior when this flag is set please file an issue on GitHub. (function operator())\n\nLoading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]\n\nLoading safetensors checkpoint shards: 100% Completed | 1/1 [00:00<00:00, 49.53it/s]\n\n/usr/local/lib/python3.12/site-packages/torch/_dynamo/variables/functions.py:2762: UserWarning: Dynamo detected a call to a `functools.lru_cache`-wrapped function at 'batch_invariant.py:296'. Dynamo ignores the cache wrapper and directly traces the wrapped function. Silent incorrectness is only a *potential* risk, not something we have observed. Enable TORCH_LOGS=+dynamo for a DEBUG stack trace.\n\nThis call originates from:\n  File \"/usr/local/lib/python3.12/site-packages/vllm/model_executor/determinism/batch_invariant.py\", line 296, in matmul_persistent\n    NUM_SMS = num_compute_units(a.device.index)\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n  torch._dynamo.utils.warn_once(msg)\n\nCapturing CUDA graphs (PIECEWISE):   0%|          | 0/11 [00:00<?, ?it/s]\nCapturing CUDA graphs (PIECEWISE): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 11/11 [00:00<00:00, 158.92it/s]\n\nCapturing CUDA graphs (FULL):   0%|          | 0/7 [00:00<?, ?it/s]\nCapturing CUDA graphs (FULL): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 7/7 [00:00<00:00, 182.02it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.0+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "vllm-bi:float32",
+      "build_s": 62.4,
+      "dtype": "float32",
+      "info": {
+       "version": "0.34.0",
+       "VLLM_BATCH_INVARIANT": "1",
+       "prefix_caching": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 3,
+       "logprob_max_error": 0.030487517536827546,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 44,
+         "logprob_max_error": 0.030080319604502748,
+         "tie_gap": 0.0007813116189306164
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.015663184707142896,
+         "tie_gap": 0.0017131749305044541
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 16,
+         "logprob_max_error": 0.023607507506283376,
+         "tie_gap": 0.00397083608044111
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 19,
+         "logprob_max_error": 0.013311422598981437,
+         "tie_gap": 0.00027256250341028195
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 16,
+         "logprob_max_error": 0.015493965165476187,
+         "tie_gap": 0.0008112071736591775
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.12538677500000972,
+        "p10": 0.12045272779997163,
+        "p90": 0.1314065148000168,
+        "min": 0.11952958699998817,
+        "n": 20,
+        "tokens_per_s": 510.4206564049122,
+        "ms_per_token_step": 1.9591683593751519
+       },
+       "8": {
+        "median": 0.15166856499999426,
+        "p10": 0.14239464130001805,
+        "p90": 0.15846342399999003,
+        "min": 0.14080450699998437,
+        "n": 20,
+        "tokens_per_s": 3375.7819229055103,
+        "ms_per_token_step": 2.3698213281249103
+       },
+       "32": {
+        "median": 0.20098293199998807,
+        "p10": 0.19569330640004523,
+        "p90": 0.21307634229998484,
+        "min": 0.19275381900001776,
+        "n": 20,
+        "tokens_per_s": 10189.92000773539,
+        "ms_per_token_step": 3.1403583124998136
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "truestar,eager:float32,eager-det:float32,eager:bfloat16,eager-det:bfloat16",
+   "exit": 0,
+   "stderr_tail": "",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.0+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "truestar",
+      "build_s": 28.2,
+      "dtype": "float32",
+      "info": {
+       "fallbacks": 0,
+       "deterministic": true
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 3.2190110190732923e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.10138269849997528,
+        "p10": 0.10119738419998611,
+        "p90": 0.10165672930000938,
+        "min": 0.10099544100000912,
+        "n": 20,
+        "tokens_per_s": 631.2714195510944,
+        "ms_per_token_step": 1.5841046640621137
+       },
+       "8": {
+        "median": 0.149728245499972,
+        "p10": 0.14934841519997236,
+        "p90": 0.15065296429997374,
+        "min": 0.1491124300000024,
+        "n": 20,
+        "tokens_per_s": 3419.528481685814,
+        "ms_per_token_step": 2.3395038359370623
+       },
+       "32": {
+        "median": 0.3274698355000396,
+        "p10": 0.3258697068000004,
+        "p90": 0.3372240263999856,
+        "min": 0.32060162199996967,
+        "n": 20,
+        "tokens_per_s": 6254.011142347651,
+        "ms_per_token_step": 5.116716179688119
+       }
+      }
+     },
+     {
+      "method": "eager:float32",
+      "build_s": 0.3,
+      "dtype": "float32",
+      "info": {
+       "flags": "none"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.6689300537109375e-05
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.9073486328125e-05
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 2.4108182310467186e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.2106374280000125,
+        "p10": 0.20703610049999951,
+        "p90": 0.2148059081999861,
+        "min": 0.20618910100000676,
+        "n": 20,
+        "tokens_per_s": 303.83963860400064,
+        "ms_per_token_step": 3.2912098125001954
+       },
+       "8": {
+        "median": 0.21614016949999382,
+        "p10": 0.21164243719999262,
+        "p90": 0.21922710709999932,
+        "min": 0.2101572120000128,
+        "n": 20,
+        "tokens_per_s": 2368.8331566706515,
+        "ms_per_token_step": 3.3771901484374034
+       },
+       "32": {
+        "median": 0.21952304650000087,
+        "p10": 0.21776931699999977,
+        "p90": 0.22439172079997433,
+        "min": 0.21441696300001922,
+        "n": 20,
+        "tokens_per_s": 9329.316591823044,
+        "ms_per_token_step": 3.4300476015625136
+       }
+      }
+     },
+     {
+      "method": "eager-det:float32",
+      "build_s": 0.4,
+      "dtype": "float32",
+      "info": {
+       "flags": "use_deterministic_algorithms + cudnn.deterministic"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.6689300537109375e-05
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.9073486328125e-05
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 2.4108182310467186e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.21450936899998396,
+        "p10": 0.21253415890000724,
+        "p90": 0.21917324519996556,
+        "min": 0.21074711500000376,
+        "n": 20,
+        "tokens_per_s": 298.35526671100683,
+        "ms_per_token_step": 3.3517088906247494
+       },
+       "8": {
+        "median": 0.2168659934999937,
+        "p10": 0.2151731591999976,
+        "p90": 0.21904904349998447,
+        "min": 0.21304679600001464,
+        "n": 20,
+        "tokens_per_s": 2360.9049613397083,
+        "ms_per_token_step": 3.3885311484374014
+       },
+       "32": {
+        "median": 0.22136137750001694,
+        "p10": 0.21920527779998905,
+        "p90": 0.22326589149998313,
+        "min": 0.2190240259999996,
+        "n": 20,
+        "tokens_per_s": 9251.839788536929,
+        "ms_per_token_step": 3.4587715234377647
+       }
+      }
+     },
+     {
+      "method": "eager:bfloat16",
+      "build_s": 0.4,
+      "dtype": "bfloat16",
+      "info": {
+       "flags": "none"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 2,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.1901919841766357
+       },
+       "32": {
+        "tokens_equal": 0,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 3.125901699066162
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.2096292177364827,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.14739505775169803,
+         "tie_gap": 0.010000301327331386
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749673906
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 7,
+         "logprob_max_error": 0.14631730924392228,
+         "tie_gap": 0.0036828514161631157
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 2,
+         "logprob_max_error": 0.15802168428559593,
+         "tie_gap": 0.009038158663067009
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.03288261762539424,
+         "tie_gap": 0.0029831077737619166
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.20461870499626889,
+         "tie_gap": 0.0015641363931835199
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 36,
+         "logprob_max_error": 0.2096292177364827,
+         "tie_gap": 0.017398509772192094
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10937611484974852,
+         "tie_gap": 0.006815702476614649
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.20034204749998707,
+        "p10": 0.1973190402999876,
+        "p90": 0.20399260710002523,
+        "min": 0.1963803869999765,
+        "n": 20,
+        "tokens_per_s": 319.4536583739573,
+        "ms_per_token_step": 3.130344492187298
+       },
+       "8": {
+        "median": 0.20682415000001697,
+        "p10": 0.20550638770001797,
+        "p90": 0.2099895700999923,
+        "min": 0.20487298699998746,
+        "n": 20,
+        "tokens_per_s": 2475.5329587959527,
+        "ms_per_token_step": 3.231627343750265
+       },
+       "32": {
+        "median": 0.20718940300002942,
+        "p10": 0.20572798759997682,
+        "p90": 0.2093071949000091,
+        "min": 0.2039165719999687,
+        "n": 20,
+        "tokens_per_s": 9884.675424252799,
+        "ms_per_token_step": 3.2373344218754596
+       }
+      }
+     },
+     {
+      "method": "eager-det:bfloat16",
+      "build_s": 0.4,
+      "dtype": "bfloat16",
+      "info": {
+       "flags": "use_deterministic_algorithms + cudnn.deterministic"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 2,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.1901919841766357
+       },
+       "32": {
+        "tokens_equal": 0,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 3.125901699066162
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.2096292177364827,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.14739505775169803,
+         "tie_gap": 0.010000301327331386
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749673906
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 7,
+         "logprob_max_error": 0.14631730924392228,
+         "tie_gap": 0.0036828514161631157
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 2,
+         "logprob_max_error": 0.15802168428559593,
+         "tie_gap": 0.009038158663067009
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.03288261762539424,
+         "tie_gap": 0.0029831077737619166
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.20461870499626889,
+         "tie_gap": 0.0015641363931835199
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 36,
+         "logprob_max_error": 0.2096292177364827,
+         "tie_gap": 0.017398509772192094
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10937611484974852,
+         "tie_gap": 0.006815702476614649
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.21182248299999173,
+        "p10": 0.2086043795000137,
+        "p90": 0.2143682680000154,
+        "min": 0.20815688800001908,
+        "n": 20,
+        "tokens_per_s": 302.1397874936746,
+        "ms_per_token_step": 3.309726296874871
+       },
+       "8": {
+        "median": 0.21705957950001675,
+        "p10": 0.2147391424000034,
+        "p90": 0.21848569430001702,
+        "min": 0.21434742700000697,
+        "n": 20,
+        "tokens_per_s": 2358.799372869699,
+        "ms_per_token_step": 3.3915559296877618
+       },
+       "32": {
+        "median": 0.2179953974999762,
+        "p10": 0.21603862239999216,
+        "p90": 0.22170571900003325,
+        "min": 0.2143266369999992,
+        "n": 20,
+        "tokens_per_s": 9394.693757239638,
+        "ms_per_token_step": 3.4061780859371282
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "wall_s": 505.19519090652466
+}

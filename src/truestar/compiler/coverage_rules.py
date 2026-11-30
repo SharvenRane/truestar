@@ -29,7 +29,7 @@ from .. import kernel as K
 from ..ir.core import Program
 from ..kernel import ir as kir
 from .conv_rules import aff
-from .lower import NotLowerable, _num, bidx, rule
+from .lower import NotLowerable, _bool, _num, bidx, kind_of, rule
 
 # ----------------------------------------------------------------------------- masks
 
@@ -119,6 +119,8 @@ def _slice_scatter(L, node):
     shape = L.shape_of(node.output)
     d = a["dim"] % len(shape)
     step = int(a.get("step", 1) or 1)
+    kind = kind_of(node.output.type.dtype)      # a bool mask stays a bool
+    conv = _bool if kind == "b" else _num
     if step != 1:
         # a strided write of one entry over a fixed size dim (Qwen3.5's rotary sections at small head
         # widths, P60) is a write at one index; more entries have no kernel form yet (an exact
@@ -132,9 +134,11 @@ def _slice_scatter(L, node):
 
         def fn_step(idx, lo):
             read = tuple(_shifted(e, -pos[0]) if k == d else e for k, e in enumerate(idx))
-            return K.where(K.index(idx[d]) == float(pos[0]), _num(lo(src, read, 0.0), src.kind), _num(lo(x, idx), x.kind))
+            # K.eq: ``==`` of kernel expressions is Python's structural equality (always False here,
+            # so the entry was never written; the first call check refused the program)
+            return K.where(K.eq(K.index(idx[d]), float(pos[0])), conv(lo(src, read, 0.0), src.kind), conv(lo(x, idx), x.kind))
 
-        return L.new(shape, "f", fn_step, (x, src), node=node)
+        return L.new(shape, kind, fn_step, (x, src), node=node)
     start, end = _bounds(xv.type.shape[d], a.get("start"), a.get("end"))
 
     def fn(idx, lo):
@@ -143,9 +147,9 @@ def _slice_scatter(L, node):
         if end is not None:
             inside = inside & (i < float(end))
         read = tuple(_shifted(e, -start) if k == d else e for k, e in enumerate(idx))
-        return K.where(inside, _num(lo(src, read, 0.0), src.kind), _num(lo(x, idx), x.kind))
+        return K.where(inside, conv(lo(src, read, 0.0), src.kind), conv(lo(x, idx), x.kind))
 
-    return L.new(shape, "f", fn, (x, src), node=node)
+    return L.new(shape, kind, fn, (x, src), node=node)
 
 
 @rule("select_scatter")
@@ -160,12 +164,15 @@ def _select_scatter(L, node):
             raise NotLowerable("a negative select_scatter index over a symbolic dim")
         index += shape[d]
 
+    kind = kind_of(node.output.type.dtype)      # a bool mask stays a bool (it was a float32 0/1 before)
+    conv = _bool if kind == "b" else _num
+
     def fn(idx, lo):
         at = K.eq(K.index(idx[d]), float(index))
         read = tuple(e for k, e in enumerate(idx) if k != d)
-        return K.where(at, _num(lo(src, read), src.kind), _num(lo(x, idx), x.kind))
+        return K.where(at, conv(lo(src, read), src.kind), conv(lo(x, idx), x.kind))
 
-    return L.new(shape, "f", fn, (x, src), node=node)
+    return L.new(shape, kind, fn, (x, src), node=node)
 
 
 # ----------------------------------------------------------------------------- maximum and minimum
@@ -255,7 +262,8 @@ def _pow(L, node):
 
 # ----------------------------------------------------------------------------- composites by lowering
 
-COMPOSITE_OPS = ("group_norm", "rms_norm", "vector_norm", "adaptive_max_pool2d")
+COMPOSITE_OPS = ("group_norm", "rms_norm", "vector_norm", "adaptive_max_pool2d",
+                 "fft", "rfft", "irfft")   # the DFT as matmul stages (ir/fft.py, lower_fft), not a grad_rules lowering
 
 
 def device_arg_extreme(attrs, args, shape):
@@ -290,10 +298,13 @@ DEVICE_INT_IMPLS = {"argmax": lambda attrs, args, shape: device_arg_extreme(dict
 
 def lower_composites(prog: Program) -> Program:
     """``prog`` with every ``group_norm``, ``rms_norm`` and ``vector_norm`` written as the primitive
-    ops of its verified lowering (the node's output value is kept, so readers are unchanged). A node
-    whose lowering refuses it (a 0 norm) is kept and takes its usual path."""
+    ops of its verified lowering, and every ``fft`` of a fixed length as matmul stages (ir/fft.py),
+    (the node's output value is kept, so readers are unchanged). A node whose lowering refuses it
+    (a 0 norm, a symbolic fft length) is kept and takes its usual path."""
     from ..ir.grad_rules import LOWERINGS
+    from ..ir.fft import lower_fft, lower_irfft, lower_rfft
     from ..ir.transform_util import Emitter
+    lowerings = dict(LOWERINGS, fft=lower_fft, rfft=lower_rfft, irfft=lower_irfft)
     if not any(n.op in COMPOSITE_OPS for n in prog.nodes):
         return prog
     e = Emitter(Emitter.names_of(prog), "c_", list(prog.params), dict(prog.param_data))
@@ -303,7 +314,7 @@ def lower_composites(prog: Program) -> Program:
             tmp = Emitter(set(e.names), "c_")
             tmp.context = n.source
             try:
-                LOWERINGS[n.op](tmp, n)
+                lowerings[n.op](tmp, n)
             except Exception:   # noqa: BLE001  (an unsupported setting: compile the node as it is)
                 nodes.append(n)
                 continue
@@ -317,3 +328,105 @@ def lower_composites(prog: Program) -> Program:
                   prog.state, prog.state_init, prog.key)
     return out
 
+
+
+# ----------------------------------------------------------------------------- cat and full as kernels
+#
+# Both used to be steps of their own: ``cat`` a torch copy that materialized every operand and its
+# own result, ``full`` a fill. A rotary embedding (``cat([-x2, x1])``) and the gradient of a slice
+# (``cat([dy, zeros])``) then wrote and read the whole activation once more per use. As kernel
+# rules the result of a cat is read where it is used (the rotary product inlines it, the two slice
+# gradients and their sum are one kernel) and a constant fill is a number inside its reader. The
+# lowering tries these rules first and keeps the old steps when a rule refuses (lower.py,
+# KERNEL_FIRST_OPS). Every entry is copied, not computed, so the result is the same bits.
+
+
+@rule("full")
+def _full_rule(L, node):
+    value = node.attrs.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise NotLowerable("full with a value that is not a number")
+    from .runtime import saturate_scalar
+    value = saturate_scalar(float(value), getattr(torch, L._cur_fdtype or L.opts.dtype))
+    shape = L.shape_of(node.output)
+    if any(not isinstance(d, int) for d in shape) and any(u.op != "cat" for u in _users(L, node.output)):
+        # a kernel without inputs cannot bind a symbolic size: only a constant that every reader
+        # (a cat) reads as a number, never stored, may have one
+        raise NotLowerable("full of a symbolic shape read by something other than cat")
+    return L.new(shape, "f", lambda idx, lo: kir.Const(value), (), node=node)
+
+
+def _users(L, v):
+    users = getattr(L, "_users_cache", None)
+    if users is None:
+        users = {}
+        for n in L.prog.nodes:
+            for x in n.inputs:
+                if x is not None:
+                    users.setdefault(id(x), []).append(n)
+        L._users_cache = users
+    out = list(users.get(id(v), []))
+    if any(o is v for o in L.prog.outputs):
+        out.append(type("Out", (), {"op": "output"})())
+    return out
+
+
+def _const_of(L, v):
+    """The number a ``full`` value holds, or None."""
+    lv = L.vals.get(id(v))
+    if lv is None or lv.leaf or lv.args or lv.node is None or lv.node.op != "full":
+        return None
+    e = lv.fn((), None)
+    return float(e.value) if isinstance(e, kir.Const) else None
+
+
+@rule("cat")
+def _cat_rule(L, node):
+    xs = [x for x in node.inputs if x is not None]
+    shape = L.shape_of(node.output)
+    d = node.attrs.get("dim", 0) % len(shape)
+    parts, start = [], 0
+    for xv in xs:
+        size = xv.type.shape[d]
+        if not isinstance(size, int):
+            raise NotLowerable("cat along a symbolic dim has no kernel form yet")
+        if size == 0:
+            continue
+        if kind_of_value(xv) != "f":
+            raise NotLowerable("cat of a bool or integer operand")
+        c = _const_of(L, xv)
+        parts.append((start, size, c, L.operand(xv) if c is not None else L.masked_operand(xv, (d,))))
+        start += size
+    if not parts:
+        raise NotLowerable("cat of empty operands")
+
+    def piece(p, idx, lo):
+        s, _, c, lv = p
+        if c is not None:
+            return kir.Const(c)
+        read = tuple(_shifted(e, -s) if k == d else e for k, e in enumerate(idx))
+        return lo(lv, read, 0.0)
+
+    def fn(idx, lo):
+        if not isinstance(idx[d], kir.Axis):
+            raise kir.IRError("a cat is read along its own dim at an index that is not an axis")
+        i = K.index(idx[d])
+        e = piece(parts[-1], idx, lo)
+        for p in reversed(parts[:-1]):
+            e = K.where(i < float(p[0] + p[1]), piece(p, idx, lo), e)
+        return e
+
+    # a constant operand stays an argument (never loaded) so that its node belongs to this kernel
+    out = L.new(shape, "f", fn, tuple(p[3] for p in parts), node=node)
+    # every other dim hands its index on to the pieces (view fusion, LV.sdims)
+    ok = set(range(len(shape))) - {d}
+    for p in parts:
+        if p[2] is None:
+            ok &= set(L.sd(p[3]))
+    out.sdims = frozenset(ok)
+    return out
+
+
+def kind_of_value(v):
+    from .lower import kind_of
+    return kind_of(v.type.dtype)

@@ -348,28 +348,53 @@ _add(Profile(
     name="sim:hexagon",
     description="Qualcomm Hexagon NPU (HTP v73, v81) running a float model: float16 datapath, "
                 "wide accumulator, GELU fused into the linear layer before it and computed with "
-                "the device's own approximation, fitted to real Snapdragon outputs",
+                "the device's own approximation, softmax with the device's normaliser, both "
+                "fitted to real Snapdragon outputs",
     storage=F16, acc="wide",
-    overrides=frozenset({"gelu_hexagon", "fuse_linear_gelu"}),
+    overrides=frozenset({"gelu_hexagon", "fuse_linear_gelu", "softmax_hexagon",
+                         "fuse_scale_softmax"}),
     rules=(
         Rule("float models run in float16 on the NPU, with a float32 class accumulator: "
              "convolutions equal correct float16 (sim:ieee-f16) bit for bit", _QAIHUB, MEASURED,
              "conv taps 94% to 100% bitwise equal to sim:ieee-f16 on S26 and X Elite"),
         Rule("GELU reads the linear layer's unrounded accumulator (the two are fused)", _QAIHUB,
-             MEASURED, "same curve: 89.4% of held out outputs bit equal from the accumulator, "
-                       "72.5% from the float16 rounded input"),
-        Rule("GELU is x * phi(x) rounded once, phi a piecewise fit of the device's normal CDF "
-             "approximation (line below |x| = 0.6, degree 5 above, 0 below -3.02, 1 above 3.00)",
-             _QAIHUB + "; fit: scripts/hexagon_sim_fit.py", MEASURED,
-             "held out: rel L2 2.73e-4 to the device against 2.71e-3 for exact GELU; bit equal "
-             "89.4% against 6.7%"),
+             MEASURED, "same curve on a held out seed: 93.8% of outputs bit equal from the "
+                       "accumulator, 73.0% from the float16 rounded input"),
+        Rule("GELU is x * phi(x) rounded toward zero, phi a piecewise fit of the device's normal "
+             "CDF approximation (one quadratic for |x| < 0.6, degree 5 per sign above, 0 below "
+             "-3.02, 1 above 2.98)",
+             _QAIHUB + ", seeds 20261124, 20261128, 20261129; fit: scripts/hexagon_sim_fit.py",
+             MEASURED,
+             "held out seed: rel L2 1.23e-4 to the device against 2.66e-3 for exact GELU, bit "
+             "equal 93.8% against 6.6%; held out half of the |x| >= 3 points: 482 of 482 bit "
+             "equal above +3, 98.1% below -3"),
+        Rule("between -3.02 and -0.6 the device's GELU scatters about 2e-5 around the fitted "
+             "curve, so about one output in three is bit equal for x in (-3, -2]", _QAIHUB,
+             MEASURED, "bit equal 31% to 36% for x in (-3, -2], three seeds"),
+        Rule("a multiply or divide by a constant before softmax is folded into it (softmax reads "
+             "the unrounded product)", _QAIHUB, MEASURED,
+             "rel L2 to the device 4.4e-4 folded against 5.9e-4 with the product rounded first "
+             "(held out seed, v81)"),
+        Rule("softmax divides by the exponential sum s through an approximate reciprocal: a row "
+             "factor 1 + G, G a curve of the mantissa of s between -1.7e-3 and +2e-4 (24 knots), "
+             "the same on v73 and v81",
+             _QAIHUB + "; fit on the v81 rows of seed 20261124 only: scripts/hexagon_sim_fit.py",
+             MEASURED,
+             "held out seeds: bit equal 44.9% and 45.3% on v81 (correct float16: 18.8%), 28.8% "
+             "and 29.5% on v73 (16.6%); device error over simulated error 1.11 to 1.12 on v81 "
+             "and 1.22 on v73 (correct float16: 1.79 to 2.10)"),
+        Rule("the per lane scatter left in softmax (4e-4 on v81, 8e-4 on v73, relative) is not "
+             "modelled", _QAIHUB, MEASURED, "rel L2 of sim:hexagon to the device, enc.softmax"),
+        Rule("the softmax row factor holds for any lane count and for s in [1, 2)",
+             "measured for 64 lanes and s from 2.8 to 24.4 only", GUESS),
+        Rule("fused attention (scaled_dot_product_attention) equals its measured pieces: matmul "
+             "rounded to float16, scale folded into softmax, the device's softmax, matmul",
+             "not measured (the battery writes attention op by op)", GUESS),
+        Rule("log_softmax is correct float16", "not measured", GUESS),
         Rule("GELU whose input is not a linear layer's output (a convolution, a matmul of two "
              "activations) reads its float16 input, unfused", "not measured (the battery has "
              "GELU after linear layers only)", GUESS),
         Rule("GELU with approximate='tanh' is correct float16", "not measured", GUESS),
-        Rule("softmax and attention are 1.7x to 2.0x further from float64 on the device than "
-             "correct float16; not modelled here (they run as correct float16)", _QAIHUB,
-             MEASURED, "enc.softmax and enc.attn_out, S26 and X Elite"),
         Rule("special values (NaN, infinity, subnormals, overflow) follow IEEE float16",
              "not measured", GUESS),
     ),

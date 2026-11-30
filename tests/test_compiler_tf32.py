@@ -185,7 +185,8 @@ def test_deterministic_follows_torch_and_keeps_rows_batch_invariant():
     try:
         torch.use_deterministic_algorithms(False)
         fast = rows()
-        assert not all(torch.equal(r, fast[0]) for r in fast)
+        # the default mode keeps rows batch invariant too since 2026-11-29 (frozen K walk)
+        assert all(torch.equal(r, fast[0]) for r in fast)
         torch.use_deterministic_algorithms(True)
         det = rows()
         assert cp.opts.deterministic

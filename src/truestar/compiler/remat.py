@@ -247,7 +247,7 @@ def mincut_recompute(cp, budget: int, dims: Dict[str, int], lambdas: Optional[Se
             fixed.add(s)
         k = id(st)
         if k not in costs:
-            costs[k] = float(_work(st.ck, values)) if type(st) is R.KernelStep else \
+            costs[k] = float(_work(st.ck, values)) if isinstance(st, R.KernelStep) else \
                 float(max(1, sum(nb for _, nb, _ in facts[producer[s]].writes) // 4))
         reads[s] = [u for u in io[producer[s]][0] if u in nodeset]
     work = {s: costs[id(steps[producer[s]])] for s in nodes}

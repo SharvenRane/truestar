@@ -866,6 +866,7 @@ def test_data_parallel_two_ranks_match_one_rank_on_the_whole_batch(tmp_path):
     assert all(torch.equal(a[n], b[n]) for n in a)  # ranks stay bit identical to each other
 
 
+@pytest.mark.slow
 @dp_ok
 def test_data_parallel_rank_that_runs_out_of_data_is_diagnosed(tmp_path):
     from truestar.diag.collectives import diagnose

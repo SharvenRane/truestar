@@ -27,7 +27,7 @@ import operator
 import textwrap
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 import torch.nn.functional as F
 
@@ -88,7 +88,7 @@ def is_tensor(v) -> bool:
 
 
 def is_dim(v) -> bool:
-    return isinstance(v, sympy.Basic)
+    return is_a(v, "Basic")
 
 
 def is_number(v) -> bool:
@@ -123,6 +123,9 @@ class Scope:
         if t.b is self.b:
             return t
         if self.parent is None:
+            via = self.__dict__.get("via")
+            if via is not None and via.b is self.b:   # an inlined callee's scope: capture through the caller's
+                return via.adopt(t)
             raise IRError(f"internal: tensor {t} is not visible from this scope")
         outer = self.parent.adopt(t)
         key = id(outer.v)
@@ -262,7 +265,7 @@ class FunctionSource:
 
 _UNARY_OPS = {"relu", "sigmoid", "tanh", "silu", "exp", "sqrt", "rsqrt", "cos", "sin", "log"}
 _LAYER_OPS = ("expm1", "log_softmax", "conv2d", "max_pool2d", "avg_pool2d", "adaptive_avg_pool2d",
-              "conv_transpose2d", "group_norm")
+              "adaptive_max_pool2d", "conv_transpose2d", "group_norm")
 
 # torch callables accepted as aliases of truestar ops (same argument conventions)
 TORCH_ALIASES = {
@@ -299,8 +302,8 @@ _PYBIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
 _CMP = {ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}
 _PYCMP = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
           ast.Gt: operator.gt, ast.GtE: operator.ge}
-_SYMCMP = {ast.Eq: sympy.Eq, ast.NotEq: sympy.Ne, ast.Lt: sympy.Lt, ast.LtE: sympy.Le,
-           ast.Gt: sympy.Gt, ast.GtE: sympy.Ge}
+_SYMCMP = {ast.Eq: "Eq", ast.NotEq: "Ne", ast.Lt: "Lt", ast.LtE: "Le",
+           ast.Gt: "Gt", ast.GtE: "Ge"}   # sympy relation names (sympy is imported on first use)
 _STATIC_BUILTINS = {range, len, min, max, abs, int, float, bool, tuple, list, dict, enumerate, zip,
                     isinstance, round, reversed, sorted, str}
 
@@ -957,7 +960,7 @@ class Translator:
     def static_compare(self, op, a, b, node):
         if is_dim(a) or is_dim(b):
             try:
-                r = _SYMCMP[type(op)](sympy.sympify(a), sympy.sympify(b))
+                r = getattr(sympy, _SYMCMP[type(op)])(sympy.sympify(a), sympy.sympify(b))
             except (TypeError, sympy.SympifyError):
                 r = None
             if r is sympy.true or r is True:
@@ -1050,6 +1053,11 @@ class Translator:
         if isinstance(op, ast.Pow):
             return self.power(a, b, node, scope)
         name = _BIN.get(type(op))
+        if name is None and isinstance(op, (ast.BitAnd, ast.BitOr)) and \
+                all(is_tensor(x) and x.type.dtype == torch.bool for x in (a, b)):
+            # & and | of bool tensors (masks), as PyTorch defines them
+            return self.emit(scope, "logical_and" if isinstance(op, ast.BitAnd) else "logical_or", [a, b], node,
+                             [la, lb])
         if name is None:
             raise self.unsupported(node, f"the {type(op).__name__} operator on tensors")
         if name == "matmul":
@@ -1284,11 +1292,29 @@ class Translator:
                     raise self.unsupported(e, "attention dropout")
                 if "attn_mask" in kwargs:
                     kwargs["mask"] = kwargs.pop("attn_mask")
+        if opname == "checkpoint":
+            from .checkpoint import emit_checkpoint
+            return emit_checkpoint(self, args, kwargs, e, scope)
         if opname is not None:
             return self.lower(opname, args, kwargs, e, labels, scope)
         from .function import NativeFunction
         if isinstance(func, NativeFunction):
             return self.inline(func, args, kwargs, e, scope)
+        program_hook = None if isinstance(func, type) else getattr(func, "__truestar_program__", None)
+        if program_hook is not None:   # an imported program inlined here (interop/torch_module.py)
+            def raw(v):
+                if isinstance(v, dict):
+                    return {k: raw(x) for k, x in v.items()}
+                if is_tensor(v):
+                    return scope.adopt(v).v
+                raise self.err(e, f"{getattr(func, 'name', func)} takes tensors and a dict of tensors, got {v!r}",
+                               code="type_error")
+            try:
+                outs = program_hook(scope.b, [raw(a) for a in args], {k: raw(v) for k, v in kwargs.items()})
+            except UnsupportedOpError as ex:
+                raise self.unsupported(e, str(ex)) from None
+            outs = [T(v, scope.b) for v in outs]
+            return outs[0] if len(outs) == 1 else tuple(outs)
         if getattr(func, "__truestar_structure__", False):
             # a compile time function over structures (dicts, lists) of values that only rearranges
             # them and emits no op (``truestar.lora.merge_trees``); run as Python on the traced values
@@ -1300,7 +1326,7 @@ class Translator:
         hook = None if isinstance(func, type) else getattr(func, "__truestar_inline__", None)
         if hook is not None:  # a layer or another object whose call is a native function (docs/NN.md)
             fn, lead = hook()
-            return self.inline(fn, list(lead) + args, kwargs, e, scope)
+            return self.apply_posts(func, self.inline(fn, list(lead) + args, kwargs, e, scope), e, scope)
         if func in (len,) and args and is_tensor(args[0]):
             return args[0].type.shape[0] if args[0].type.rank else self._raise_rank0(e)
         if func is abs and args and is_tensor(args[0]):
@@ -1333,6 +1359,19 @@ class Translator:
                                suggestion="use the truestar ops namespace (from truestar import ops) or another "
                                           "@truestar.function")
 
+    def apply_posts(self, obj, r, e, scope):
+        """Forward hooks attached to a layer object (``nn.hook``): each ``post(r)`` replaces the
+        result, translated like any call (a native function, an nn layer or an nn.inline function)."""
+        from .function import NativeFunction
+
+        for post in obj.__dict__.get("_truestar_post", ()) if hasattr(obj, "__dict__") else ():
+            if isinstance(post, NativeFunction):
+                r = self.inline(post, [r], {}, e, scope)
+            else:
+                fn, lead = post.__truestar_inline__()
+                r = self.apply_posts(post, self.inline(fn, list(lead) + [r], {}, e, scope), e, scope)
+        return r
+
     def _raise_rank0(self, e):
         raise self.err(e, "len() of a rank 0 tensor", FrontendShapeError)
 
@@ -1346,6 +1385,7 @@ class Translator:
         bound.apply_defaults()
         sub = Translator(fn.src, self.depth + 1, self.rng)
         root = Scope(scope.b, None, scope.loop_depth)
+        root.via = scope   # names stay private to the callee; tensors from outer regions are captured
         for pname, v in bound.arguments.items():
             spec = fn.specs.get(pname)
             if is_tensor(v):
@@ -1425,6 +1465,12 @@ class Translator:
                                StaticValueError)
             return v
 
+        if name == "debug_print":
+            lbl, summ = static("label"), static("summary")
+            if not isinstance(lbl, str):
+                raise self.err(e, f"ops.debug_print label must be a string, got {lbl!r}", code="type_error")
+            return self.emit(scope, "debug_print", [need_t("x")], e, L[:1],
+                             label=lbl or self.src.segment(e.args[0]) if e.args else lbl, summary=bool(summ))
         if name in _UNARY_OPS:
             return self.emit(scope, name, [need_t("x")], e, L[:1])
         if name == "gelu":
@@ -1468,6 +1514,10 @@ class Translator:
             b = a["bias"]
             return self.emit(scope, "linear", [need_t("x"), need_t("weight"), None if b is None else need_t("bias")],
                              e, L[:3])
+        if name == "quant_linear":
+            opt = [None if a[key] is None else need_t(key) for key in ("zero", "perm", "bias")]
+            return self.emit(scope, "quant_linear", [need_t("x"), need_t("data"), need_t("scale")] + opt,
+                             e, L[:6], spec=str(static("spec")))
         if name == "layer_norm":
             ns = static("normalized_shape")
             ns = [ns] if isinstance(ns, int) or is_dim(ns) else list(ns)
@@ -1684,6 +1734,9 @@ class Translator:
             return self.emit(scope, "max_pool2d", [need_t("x")], e, L[:1], kernel_size=k,
                              stride=k if s is None else ints2(s, "stride"), padding=ints2(static("padding"), "padding"),
                              dilation=[1, 1], ceil_mode=False)
+        if name == "adaptive_max_pool2d":
+            return self.emit(scope, "adaptive_max_pool2d", [need_t("x")], e, L[:1],
+                             output_size=ints2(static("output_size"), "output_size"))
         if name == "adaptive_avg_pool2d":
             return self.emit(scope, "adaptive_avg_pool2d", [need_t("x")], e, L[:1],
                              output_size=ints2(static("output_size"), "output_size"))

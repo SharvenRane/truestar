@@ -32,6 +32,20 @@ _HALF = (torch.float16, torch.bfloat16)
 
 @dataclass(frozen=True)
 class Decomposition:
+    """One entry of the fix table: a replacement ``fn`` for the ATen ``op`` under a short ``name``, the
+    ``devices`` it is offered on, and an optional ``guard`` that says why a call is unsupported.
+
+    Args:
+        op: the full ATen overload name, a str such as "aten.addmm.default".
+        name: a short id, unique per op, a str such as "mm_add".
+        description: what the replacement does, a str.
+        fn: the replacement callable, called with the arguments of the ATen call.
+        devices: the device types it is offered on, a tuple of str; default None (every device).
+        calls_self: the replacement calls the op it replaces, default False; such an entry is not offered to the library mechanism.
+        guard: a callable that says why a call is unsupported, default None (every call is accepted).
+        note: free text, default empty.
+    """
+
     op: str  # full overload name, e.g. "aten.addmm.default"
     name: str  # short id, unique per op, e.g. "mm_add"
     description: str
@@ -44,6 +58,15 @@ class Decomposition:
     note: str = ""
 
     def unsupported(self, args, kwargs) -> Optional[str]:
+        """Say why this entry cannot handle a call, or None when it can.
+
+        Args:
+            args: the positional arguments of the ATen call.
+            kwargs: its keyword arguments.
+        Returns:
+            str: the reason from the guard (``"unexpected arguments: ..."`` when the guard cannot take the
+            call's arguments); None when there is no guard or the guard accepts the call.
+        """
         if self.guard is None:
             return None
         try:
@@ -308,7 +331,16 @@ for _e in _ENTRIES:
 
 def candidates(op: str, device_type: str, mechanism: str = "mode",
                table: Optional[Dict[str, Sequence[Decomposition]]] = None) -> List[Decomposition]:
-    """Ordered decompositions for `op` on `device_type` usable with `mechanism`."""
+    """Ordered decompositions for `op` on `device_type` usable with `mechanism`.
+
+    Args:
+        op: the full ATen overload name, a str.
+        device_type: a device type such as "cpu" or "cuda".
+        mechanism: "mode" (default) or "library"; "library" leaves out entries with calls_self.
+        table: a dict from op to a sequence of Decomposition, default None (the built in TABLE).
+    Returns:
+        the list of Decompositions for op on device_type, in table order; empty when there is none.
+    """
     entries = (TABLE if table is None else table).get(op, ())
     out = []
     for e in entries:

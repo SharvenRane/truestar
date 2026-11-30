@@ -115,6 +115,50 @@ def _cuda_ok() -> bool:
         return False
 
 
+_ORT_CUDA_LOAD: Dict[str, Optional[str]] = {}
+
+
+def ort_cuda_unavailable() -> Optional[str]:
+    """None when ONNX Runtime's CUDA provider really loads here, else the reason.
+
+    ``get_available_providers()`` lists the providers the installed build was made with, not the
+    ones that load: an onnxruntime-gpu built for one CUDA major version beside another one's
+    libraries (onnxruntime-gpu 1.29 needs cublas64_13.dll; a torch cu128 install ships the CUDA 12
+    ones) lists CUDAExecutionProvider, fails to load it and runs every session on the CPU. So a
+    one node session asks for it, and the provider counts only when the session holds it. Checked
+    once per process."""
+    if "r" in _ORT_CUDA_LOAD:
+        return _ORT_CUDA_LOAD["r"]
+    why: Optional[str] = None
+    try:
+        import onnxruntime as ort
+        provs = ort.get_available_providers()
+        if "CUDAExecutionProvider" not in provs:
+            why = (f"onnxruntime {ort.__version__} has no CUDAExecutionProvider (install "
+                   f"onnxruntime-gpu); available: {', '.join(provs)}")
+        elif not _cuda_ok():
+            why = "no CUDA device"
+        else:
+            from onnx import TensorProto, helper
+            g = helper.make_graph([helper.make_node("Identity", ["x"], ["y"])], "probe",
+                                  [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])])
+            m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
+            m.ir_version = 8
+            so = ort.SessionOptions()
+            so.log_severity_level = 4      # the load failure is reported here, not as an ORT log line
+            sess = ort.InferenceSession(m.SerializeToString(), so,
+                                        providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            if "CUDAExecutionProvider" not in sess.get_providers():
+                why = (f"onnxruntime-gpu {ort.__version__} lists CUDAExecutionProvider but cannot load "
+                       f"it: the CUDA or cuDNN libraries this build links against are not on the "
+                       f"library path, so every session would run on the CPU")
+    except Exception as exc:  # noqa: BLE001 (not installed, no onnx to write the probe, a load error)
+        why = f"ONNX Runtime CUDA provider check failed ({type(exc).__name__}: {exc})"
+    _ORT_CUDA_LOAD["r"] = why
+    return why
+
+
 def probe(name: str) -> Tuple[Optional[StackBackend], str]:
     """(backend, "") when the stack can run here, else (None, the reason)."""
     key = name.strip().lower()
@@ -168,13 +212,10 @@ def probe(name: str) -> Tuple[Optional[StackBackend], str]:
             import onnxruntime as ort
         except Exception:
             return None, "onnxruntime is not installed"
-        provs = ort.get_available_providers()
         if opt == "cuda":
-            if "CUDAExecutionProvider" not in provs:
-                return None, ("this onnxruntime build has no CUDAExecutionProvider (install "
-                              "onnxruntime-gpu); available: " + ", ".join(provs))
-            if not _cuda_ok():
-                return None, "no CUDA device"
+            why = ort_cuda_unavailable()
+            if why:
+                return None, why
             desc = f"ONNX Runtime {ort.__version__}, CUDA provider (CPU fallback allowed)"
             return StackBackend(name=key, device="cuda:0", description=desc, kind=kind,
                                 option=opt), ""

@@ -68,8 +68,9 @@ def _rel(a, b):
     return (a - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
 
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("name", ["mlp", "encoder", "prefill"])
+@pytest.mark.parametrize("name,device", [
+    pytest.param(n, d, marks=[pytest.mark.slow] if (n, d) in (("encoder", "cpu"), ("prefill", "cpu")) else [])
+    for d in DEVICES for n in ("mlp", "encoder", "prefill")])   # two cases are in the slow tier (.test_durations)
 def test_one_compile_bitwise_static_and_float64(device, name):
     model, axes, dims, shape, sizes = _models()[name]
     dp = compile_dynamic(model, (rnd(*shape(sizes[1])),), axes=axes, dims=dims, device=device)
@@ -81,6 +82,52 @@ def test_one_compile_bitwise_static_and_float64(device, name):
         assert _rel(dp([x])[0], model.double()(x.double())) < 2e-4
         model.float()
     assert dp.stats.compiles == 1 and dict(STATS) == before
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="needs CUDA")
+def test_one_compile_bitwise_static_on_a_26_sm_gpu(monkeypatch):
+    """The MLP case with the GPU reported as the 26 SM laptop GPU: its few SM tile rules give 17 rows
+    other tiles (BK 32) than 8 rows (BK 64), and a launch must not reuse a config of another shape
+    whose tile changes the bits (kernel/compiler.py _reuse). It differed from the static compile in
+    100 of 272 outputs at 17 rows (TS1426) on the laptop and here."""
+    from truestar.kernel import triton_backend as tb
+    props = torch.cuda.get_device_properties
+
+    class Props:
+        def __init__(self, p):
+            self._p = p
+
+        def __getattr__(self, k):
+            return 26 if k == "multi_processor_count" else getattr(self._p, k)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a, **k: Props(props(*a, **k)))
+    monkeypatch.setattr(tb, "_LIMITS", {})
+    assert tb.device_limits()[0] == 26
+    test_one_compile_bitwise_static_and_float64("cuda", "mlp")
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="half precision programs run on the GPU")
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("name", ["encoder", "prefill"])
+def test_half_precision_bucketed_is_bitwise_static(name, dtype):
+    """float16 and bfloat16: the bucketed program equals the static compile at every shape (tensor
+    core contractions and attention included), and each result is within the dtype's float64 bar
+    (the first call check). scripts/probe_dynshape_half.py runs the 20 length sweep."""
+    model, axes, dims, shape, sizes = _models()[name]
+    dp = compile_dynamic(model, (rnd(*shape(sizes[1])),), axes=axes, dims=dims, device="cuda", dtype=dtype,
+                         verify="bucket")
+    rows = dp.prove([(rnd(*shape(n)),) for n in sizes])
+    assert [r["differing"] for r in rows] == [0] * len(sizes)
+    assert dp.stats.compiles == 1
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="the attention kernel's fused multiply adds are a GPU matter")
+def test_attention_left_to_the_compilers_fusion_is_refused():
+    model, axes, dims, shape, sizes = _models()["encoder"]
+    with pytest.raises(DynamicShapeError) as e:
+        compile_dynamic(model, (rnd(*shape(8)),), axes=axes, dims=dims, device="cuda", dtype="float16",
+                        _sched={"spelled_fma": False})
+    assert e.value.code == "TS1428"
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -49,7 +49,7 @@ reporter, not confirmed), **guess** (no public source; we picked a behaviour). `
 | `sim:mi350-tf32` | AMD MI350 / MI355X asked for TF32: no TF32 hardware, matmuls as BF16 inputs with float32 accumulation | [ROCm MI350 workload optimization](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/optimization/workload-optimization.html) (documented: TF32 is software emulation via BF16); one BF16 product per input pair (hypothesis, from AMD's 2023 MI250X TF32 emulation blog); convolutions included (guess) |
 | `sim:openvino-gpu-f16` | OpenVINO GPU plugin default f16 inference precision, gemm in f16 | [openvino#22613](https://github.com/openvinotoolkit/openvino/issues/22613) maintainer answer (documented); accumulator one element per step (guess) |
 | `sim:openvino-npu-f16` | Intel NPU, compiler 8.3 and older: f16 results that saturate at 65504, a wide accumulator | [openvino#39703](https://github.com/openvinotoolkit/openvino/issues/39703) (measured; the wide accumulator is inferred from its error below the cliff); saturation of every result (guess) |
-| `sim:hexagon` | Qualcomm Hexagon NPU (v73, v81) running a float model: float16 storage, wide accumulator, GELU fused into the linear layer before it and computed with the device's own approximation | Truestar's own Snapdragon runs through Qualcomm AI Hub (measured, section 7); GELU after other ops, tanh GELU and special values (guess) |
+| `sim:hexagon` | Qualcomm Hexagon NPU (v73, v81) running a float model: float16 storage, wide accumulator, GELU fused into the linear layer before it and computed with the device's own approximation (rounded toward zero), softmax with the device's normaliser | Truestar's own Snapdragon runs through Qualcomm AI Hub (measured, section 7); GELU after other ops, tanh GELU and special values (guess) |
 
 **GPU tensor cores.** `sim:v100-fp16`, `sim:a100-bf16`, `sim:h100-fp8`, `sim:b200-fp16`,
 `sim:sm120-fp16` and the rest run mm, addmm, bmm, baddbmm, mv and dot through a bit accurate
@@ -226,56 +226,120 @@ value probe: 28 cases on 10 backends in 2 to 3 s.
 ## 7. `sim:hexagon`: fitted to real Snapdragon outputs (P59)
 
 Every other profile in this file follows a public description. `sim:hexagon` follows Truestar's
-own device runs: the Qualcomm AI Hub battery (docs/QAIHUB.md, battery v1, seed 20261124) on a
-Galaxy S26 (Hexagon v81, TFLite NPU and QNN DLC) and a Snapdragon X Elite (v73, QNN DLC and ONNX
-Runtime QNN). The four float runs computed in float16 and agree with each other on 99.98% of the
-GELU outputs. Fit and measurement: `scripts/hexagon_sim_fit.py` (fit, measure, fixture); the small
-fixture the tests read is `tests/data/hexagon_npu_taps.npz` (66 KB).
+own device runs: the Qualcomm AI Hub battery (docs/QAIHUB.md, battery v1) on a Galaxy S26 (Hexagon
+v81, TFLite NPU and QNN DLC) and a Snapdragon X Elite (v73, QNN DLC and ONNX Runtime QNN), with
+three input seeds: the battery's own (20261124), set A (20261128) and set B (20261129, with the
+MLP input times 2.5 so that 1,895 of its 8,192 GELU inputs sit at |x| >= 3). The four float runs
+computed in float16 and agree with each other on 99.98% of the GELU outputs. Fit and measurement:
+`scripts/hexagon_sim_fit.py` (fit, measure, fixture); the fixture the tests read is
+`tests/data/hexagon_npu_taps.npz` (258 KB).
 
 What the profile does, each rule labelled in `truestar backends --sims`:
 
 * float16 storage and a wide accumulator, which is `sim:ieee-f16`: the convolutions measured equal
-  to it bit for bit on 94% to 100% of elements, so they are left alone;
+  to it bit for bit on 92.7% to 100% of elements, so they are left alone;
 * GELU is fused into the linear layer before it: it reads the unrounded accumulator (kept through
-  `view`, dropped by any in place write) and returns `x * phi(x)` rounded once to float16;
-* `phi` is the device's normal CDF approximation, fitted per sign: a line for |x| < 0.6 (slope
-  0.3871 where the true slope is 0.3989), a degree 5 polynomial up to the clamp, 0 for x at or below
-  -3.02 (every device output there is exactly 0) and 1 at or above 3.00. The device is not symmetric
-  (`phi(-x)` is not `1 - phi(x)`), and the tanh and sigmoid forms of GELU do not reproduce it.
+  `view`, dropped by any in place write) and returns `x * phi(x)` rounded **toward zero** to
+  float16, not to nearest (added 11-28: above the clamp all 960 measured outputs are x cut toward
+  zero; round to nearest matched half of them and missed by up to 0.0078);
+* `phi` is the device's normal CDF approximation. For |x| < 0.6 the whole GELU is one quadratic
+  through zero, `x * (0.50044 + 0.38721 x)`, the same for both signs (the true expansion is
+  `x * (0.5 + 0.39894 x)`). Above that a degree 5 polynomial per sign up to the clamp: 0 for x at
+  or below -3.02 (every device output there is exactly 0) and 1 at or above 2.98. The device is not
+  symmetric (`phi(-x) + phi(x)` is 1.0008), and the tanh and sigmoid forms of GELU do not
+  reproduce it;
+* softmax (added 11-28): a multiply or divide by a constant in front of it is folded in, so softmax
+  reads the unrounded product (kept like the GELU accumulator, dropped by an in place write). The
+  maximum is subtracted, the exponentials are summed to `s`, and every lane of the row is divided
+  by `s` through the device's approximate reciprocal: a row factor `1 + G`, where `G` is a curve of
+  the mantissa of `s` between -1.7e-3 and +2e-4 with a period of one binade (24 knots,
+  `hexagon.SOFTMAX_KNOTS`). The device's rows therefore sum to 0.9990 to 0.9991, not 1. The curve
+  is the same on v73 and v81 (the row factors of the two chips correlate at 0.97);
+* fused attention (`scaled_dot_product_attention` without dropout) is computed from the same
+  pieces: scores rounded to float16, the scale folded into softmax, the device's softmax, matmul.
+  That equality was not measured (the battery writes attention op by op), so the rule is a guess.
 
-TS1140 names each GELU that used the fit (and says when its input was not a linear layer, so the
-fusion was not applied); TS1141 names ops whose device behaviour is known to differ but is not
-modelled (softmax, attention) or was never measured (`approximate='tanh'`).
+TS1140 names each GELU, softmax and attention that used the fit (and says when a GELU's input was
+not a linear layer, or a softmax had no constant scale to fold); TS1141 names ops that were never
+measured and run as correct float16 (`approximate='tanh'`, `log_softmax`).
 
-**Measured, GELU alone** (the first MLP layer; fit on every other input sorted by value, scored on
-the other 4096):
+**What was fitted on what.** Nothing below is scored on data it was fitted to unless the row says
+"fit".
 
-| GELU on held out inputs | rel L2 to the S26 | bit equal |
-|---|---|---|
-| exact GELU of the float16 input (what `sim:ieee-f16` computes) | 2.71e-3 | 6.7% |
-| fitted curve, float16 rounded input (no fusion) | 4.14e-4 | 72.5% |
-| fitted curve, fused accumulator input (`sim:ieee-f16` to `sim:hexagon`) | 2.73e-4 | 89.4% |
+* GELU: the battery seed plus every other point (sorted by input) of set B. Held out: set A whole
+  (a seed the fit never saw) and the other half of set B.
+* softmax: the v81 rows of the battery seed only (256 rows). Held out: sets A and B, and every v73
+  row of all three seeds.
 
-**Measured, the whole battery** (`scripts/hexagon_sim_fit.py measure`, rel L2 of each simulation to
-the device, S26 TFLite NPU; the S26 DLC run gives the same numbers and both X Elite runs the
-same ratios, 10.9x, 7.8x, 6.1x and 1.8x):
+**Measured, GELU alone** (first MLP layer, S26; `scripts/hexagon_sim_fit.py fit`), bit equal share:
 
-| tap | sim:ieee-f16 | sim:hexagon | closer | bit equal before, after |
+| points | all | abs x < 0.6 | 0.6 to 3 | x >= 3 | x <= -3 | rel L2 to device | largest miss |
+|---|---|---|---|---|---|---|---|
+| fit (12,288) | 92.0% | 95.9% | 88.6% | 100% of 491 | 98.1% of 471 | 1.09e-4 | 0.0020 |
+| held out set A (8,192) | 93.8% | 96.7% | 91.4% | 100% of 15 | 90% of 10 | 1.23e-4 | 0.0020 |
+| held out half of set B (4,096) | 89.0% | 95.6% | 82.8% | 100% of 482 | 98.1% of 466 | 6.9e-5 | 0.0020 |
+| the 11-25 curve (round to nearest) on set A, set B half | 89.9%, 80.2% | 91.9%, 91.3% | 88.5%, 79.3% | 53%, 49% | 90%, 98.1% | 2.33e-4, 4.54e-4 | 0.0020, 0.0078 |
+| exact GELU of the float16 input (`sim:ieee-f16`) on set A | 6.6% | 6.4% | 6.6% | 40% | 0% | 2.66e-3 | 0.0042 |
+
+The tail the 11-28 queue asked for: at x >= 3 the held out share went from 49% to 100% and the
+largest miss from 0.0078 to one float16 step. The X Elite scores the same within 0.5 points (one
+of the 482 held out outputs above +3 differs between the two chips). Fed the float16 rounded input
+instead of the accumulator, the same curve reproduces 73.0% of set A, so the fusion stays.
+
+What the fit does not reach: for x in (-3, -2] only 31% to 36% of outputs are bit equal, fit and
+held out alike. There the device's outputs scatter about 2e-5 around any smooth curve while a
+float16 step is 1e-6 to 1.5e-5, so its internal arithmetic is coarser than its output format. The
+absolute error is small (the outputs are below 0.05), and the profile says so in a rule.
+
+**Measured, softmax alone** (`enc.softmax`, 4 heads x 64 rows x 64 lanes):
+
+| rows | bit equal, correct float16 | bit equal, `sim:hexagon` | device error over simulated error (float16, hexagon) | rel L2 to device (float16, hexagon) |
 |---|---|---|---|---|
-| mlp.fc1_gelu | 2.71e-3 | 2.50e-4 | 10.9x | 6.7%, 89.6% |
-| mlp.fc2_relu | 2.64e-3 | 3.41e-4 | 7.8x | 54.2%, 77.1% |
-| mlp.out | 2.19e-3 | 3.56e-4 | 6.1x | 10.0%, 61.3% |
-| enc.out (a GELU the fit never saw, 3d input) | 1.42e-3 | 7.74e-4 | 1.8x | 15.9%, 30.1% |
-| enc.softmax, enc.attn_out, enc.norm1 | 1.26e-3, 1.16e-3, 5.38e-4 | unchanged | 1.0x | unchanged |
-| conv.stem, block1, down, block2, pool, out | 5.1e-6 to 1.3e-4 | identical bits | 1.0x | 100%, 99.7%, 99.1%, 94.3%, 98.4%, 80% (unchanged) |
+| battery seed, v81 (fit) | 21.2% | 44.7% | 1.76, 1.12 | 1.26e-3, 4.3e-4 |
+| set A, v81 (held out) | 18.8% | 44.8% | 1.79, 1.12 | 1.34e-3, 4.5e-4 |
+| set B, v81 (held out) | 18.7% | 45.2% | 1.91, 1.11 | 1.32e-3, 4.6e-4 |
+| battery seed, v73 (held out chip) | 17.1% | 28.4% | 1.90, 1.21 | 1.39e-3, 7.8e-4 |
+| set A, v73 (held out) | 16.6% | 28.8% | 1.95, 1.22 | 1.45e-3, 7.8e-4 |
+| set B, v73 (held out) | 15.9% | 29.5% | 2.10, 1.22 | 1.46e-3, 7.7e-4 |
+
+Held out scores equal the fitted rows within one point, so the curve is not overfit. The ratio
+stays above 1 because the device has a per lane scatter the profile does not model (about 4e-4
+relative on v81 and 8e-4 on v73, growing as the lane's probability falls). That scatter is where
+v73 and v81 differ; the row factor is common to both. Tried and rejected because they did not
+lower the error to the device: an accumulator in float16 for the score matmul (sequential, tree
+and blocked orders), rounding or cutting the shifted input, the exponentials or their sum to
+float16, the input times log2(e) rounded to float16 or to a fixed point grid, and a softmax
+without the maximum shift. Limits: measured for 64 lanes with `s` from 2.8 to 24.4 (every mantissa
+is covered); other lane counts and `s` below 2 use the same curve as a labelled guess.
+
+**Measured, the whole battery** (`scripts/hexagon_sim_fit.py measure`, S26 TFLite NPU, set A, a
+seed no fit used; "ratio" is the device's error to float64 over the simulation's, the number
+`truestar conform qaihub` reports):
+
+| tap | rel L2 to device: sim:ieee-f16, sim:hexagon | bit equal: before, after | ratio: before, after |
+|---|---|---|---|
+| mlp.fc1_gelu | 2.66e-3, 1.23e-4 | 6.6%, 93.8% | 5.92, 1.00 |
+| mlp.fc2_relu | 2.68e-3, 2.41e-4 | 54.3%, 84.9% | 4.94, 1.00 |
+| mlp.out | 1.83e-3, 2.08e-4 | 7.5%, 66.2% | 3.98, 1.01 |
+| enc.softmax | 1.34e-3, 4.46e-4 | 18.8%, 44.8% | 1.79, 1.12 |
+| enc.attn_out | 1.24e-3, 5.04e-4 | 14.3%, 40.1% | 1.67, 1.09 |
+| enc.norm1 | 5.48e-4, 4.36e-4 | 45.0%, 57.9% | 0.98, 0.90 |
+| enc.out (softmax, then a GELU the fit never saw, 3d input) | 1.43e-3, 6.95e-4 | 16.4%, 34.6% | 1.97, 0.97 |
+| conv.stem, block1, down, block2, pool, out | identical bits in both simulations | 100%, 99.8%, 99.3%, 95.3%, 100%, 100% | 1.00 |
+
+On the X Elite (v73) the same set gives enc.softmax 1.95 to 1.22, enc.attn_out 1.82 to 1.18 and
+enc.out 1.99 to 0.98; the MLP rows are the same as on the S26.
 
 `sim:hexagon` and `sim:ieee-f16` give bitwise identical convolution outputs on the battery (a test).
 The device GELU's errors lean upward (TS961's own test on the real S26 tap: mean +6.53e-4 per
-element, p 1.6e-95); `sim:hexagon` predicts +6.59e-4 and `sim:ieee-f16` shows no lean. So a model
-with GELU gets TS961 (suspect) on `sim:hexagon`: that is the device's behaviour, not a false alarm,
-and models without GELU are clean (tests/test_hexagon_sim.py, tests/test_devsim.py).
-What is left on the encoder is softmax and attention, which the device computes 1.7x to 2.0x further
-from float64 than correct float16; nothing here models that yet (TS1141).
+element) and its softmax's lean downward (mean -4.13e-4, the row sums below 1); `sim:hexagon`
+predicts both (-3.97e-4 for softmax) and `sim:ieee-f16` shows no lean. So a model with GELU or
+attention can get TS961 (suspect) on `sim:hexagon`: that is the device's behaviour, not a false
+alarm, and models without them are clean (tests/test_hexagon_sim.py, tests/test_devsim.py).
+
+Found on the way (all profiles): `scaled_dot_product_attention` carries PyTorch's random tag for
+its dropout argument, so the simulation passed it through in float32 and never ran its attention
+kernel. Without dropout it is simulated now.
 
 **Tried and not shipped: an INT8 requantization rule.** On the NPU, 1% to 4.6% of the INT8 MLP's
 elements per layer are one step from exact requantization (never more). Replayed per layer from the

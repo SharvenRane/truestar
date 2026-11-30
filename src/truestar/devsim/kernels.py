@@ -342,6 +342,8 @@ def attention(a: dict, p: Profile, sdt):
         s = s.masked_fill(~keep, -math.inf)
     if mask is not None:
         s = s.masked_fill(~mask, -math.inf) if mask.dtype == torch.bool else rnd(s + mask, sdt, p)
+    if "softmax_hexagon" in p.overrides:
+        return _attention_hexagon(a, p, sdt, qf, kf, vf, scale, lead)
     m = s.amax(-1, keepdim=True)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     ex = rnd(torch.exp(rnd(s - m, sdt, p)), sdt, p)
@@ -350,3 +352,24 @@ def attention(a: dict, p: Profile, sdt):
     out = rnd(contract(prob, vf, p, sdt), sdt, p).reshape(*lead, lq, v.shape[-1])
     lse = (torch.log(tot) + m).squeeze(-1)
     return (out, lse)
+
+
+def _attention_hexagon(a: dict, p: Profile, sdt, qf, kf, vf, scale: float, lead):
+    """Attention as the Hexagon NPU computes its pieces (devsim/hexagon.py): the scores are rounded
+    to storage, the scale is folded into softmax (not rounded), softmax uses the device's
+    normaliser. An additive mask is added to the unrounded scores (not measured)."""
+    from . import hexagon as HX
+
+    lq, lk = qf.shape[1], kf.shape[1]
+    mask = a.get("attn_mask")
+    s = (rnd(contract(qf, kf.transpose(1, 2), p, sdt), sdt, p) * scale).reshape(*lead, lq, lk)
+    if a.get("is_causal"):
+        s = s.masked_fill(~torch.ones(lq, lk, dtype=torch.bool).tril(), -math.inf)
+    if mask is not None:
+        s = s.masked_fill(~mask, -math.inf) if mask.dtype == torch.bool else s + mask
+    m = s.amax(-1, keepdim=True)
+    m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    tot = torch.exp(s - m).sum(-1, keepdim=True)
+    prob = rnd(HX.softmax(s, -1), sdt, p).reshape(-1, lq, lk)
+    out = rnd(contract(prob, vf, p, sdt), sdt, p).reshape(*lead, lq, vf.shape[-1])
+    return (out, (torch.log(tot) + m).squeeze(-1))

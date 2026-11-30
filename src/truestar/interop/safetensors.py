@@ -32,13 +32,16 @@ import json
 import math
 import os
 import struct
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
+
+from ..codes import CodedError
 
 MAX_HEADER = 100 * 1024 * 1024
 CHECK_KEY = "truestar.check"
@@ -53,8 +56,15 @@ DTYPES: Dict[str, torch.dtype] = {
 NAMES = {v: k for k, v in DTYPES.items()}
 
 
-class SafetensorsError(ValueError):
-    """A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable."""
+class SafetensorsError(CodedError, ValueError):
+    """A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable.
+
+    Args:
+        code: the stable slug of the problem (for example "safetensors_mismatch"), a str.
+        summary: one line saying what is wrong, a str.
+        problems: every problem found, one str each, default empty; the message shows the first 50.
+        suggestion: how to fix it, a str, default empty; added to the message as a "fix:" line.
+    """
 
     def __init__(self, code: str, summary: str, problems: Sequence[str] = (), suggestion: str = ""):
         self.code = code
@@ -69,6 +79,11 @@ class SafetensorsError(ValueError):
         super().__init__("\n".join(lines))
 
     def to_dict(self):
+        """The error as a JSON ready dict.
+
+        Returns:
+            dict with "code", "summary", "problems" (every problem found) and "suggestion".
+        """
         return {"code": self.code, "summary": self.summary, "problems": self.problems, "suggestion": self.suggestion}
 
 
@@ -96,7 +111,15 @@ def _no_duplicates(pairs):
 
 
 def read_header(path: str) -> Tuple[Dict[str, Entry], Dict[str, str], int, int]:
-    """Validate the header. Returns (entries, metadata, data start offset, data length)."""
+    """Validate the header. Returns (entries, metadata, data start offset, data length).
+
+    Args:
+        path: path of a .safetensors file, a str.
+    Returns:
+        the tuple (entries, metadata, data start offset, data length): the tensor entries by name, the __metadata__ dict of str, the byte offset where the data buffer starts and its length in bytes.
+    Raises:
+        SafetensorsError: code "safetensors_truncated", "safetensors_bad_header" or "safetensors_invalid" (listing every problem found).
+    """
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(8)
@@ -170,6 +193,19 @@ def read_header(path: str) -> Tuple[Dict[str, Entry], Dict[str, str], int, int]:
 
 @dataclass
 class LoadReport:
+    """What a safetensors load did: ``path``, tensor count and bytes, whether it memory mapped, which unaligned
+    tensors were ``copied``, the time taken and the file's ``metadata``.
+
+    Args:
+        path: the file that was loaded, a str.
+        tensors: number of tensors read, an int, default 0.
+        bytes: bytes read, an int, default 0.
+        mmap: the file was memory mapped, a bool, default True.
+        copied: names of the unaligned tensors that had to be copied, a list of str, default empty.
+        seconds: load time in seconds, a float, default 0.0.
+        metadata: the file's __metadata__ as a dict of str, default empty.
+    """
+
     path: str
     tensors: int = 0
     bytes: int = 0
@@ -182,7 +218,18 @@ class LoadReport:
 def load_file(path: str, *, device="cpu", mmap: bool = True, report: Optional[LoadReport] = None
               ) -> Dict[str, torch.Tensor]:
     """Every tensor in the file, after the header is validated. With ``mmap`` (default) CPU tensors are
-    views of a copy on write memory map; other devices get a copy there."""
+    views of a copy on write memory map; other devices get a copy there.
+
+    Args:
+        path: path of a .safetensors file, a str.
+        device: where the tensors go, default "cpu".
+        mmap: memory map the file (default True); other devices get a copy.
+        report: a LoadReport to fill in, default None (a private one).
+    Returns:
+        a dict from tensor name to tensor.
+    Raises:
+        SafetensorsError: code "safetensors_truncated", "safetensors_bad_header" or "safetensors_invalid" when the file is wrong; nothing is loaded.
+    """
     t0 = time.perf_counter()
     entries, meta, start, data_len = read_header(path)
     rep = report if report is not None else LoadReport(path)
@@ -217,7 +264,17 @@ def load_file(path: str, *, device="cpu", mmap: bool = True, report: Optional[Lo
 
 def save_file(tensors: Mapping[str, torch.Tensor], path: str, metadata: Optional[Mapping[str, str]] = None) -> str:
     """Write a safetensors file atomically (temporary file, then rename). Tensors are ordered by
-    dtype size, largest first, then name, so every tensor is aligned to its dtype."""
+    dtype size, largest first, then name, so every tensor is aligned to its dtype.
+
+    Args:
+        tensors: a mapping from name (a str other than "__metadata__") to a strided torch tensor of a dtype safetensors names.
+        path: the file to write, a str.
+        metadata: a mapping from str to str stored under __metadata__, default None.
+    Returns:
+        path.
+    Raises:
+        SafetensorsError: code "safetensors_cannot_save" listing every bad name, tensor, dtype, layout or metadata entry.
+    """
     problems = []
     for k, t in tensors.items():
         if not isinstance(k, str) or k == "__metadata__":
@@ -245,7 +302,7 @@ def save_file(tensors: Mapping[str, torch.Tensor], path: str, metadata: Optional
         pos += nb
     hb = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     hb += b" " * (-len(hb) % 8)
-    tmp = f"{path}.tmp{os.getpid()}"
+    tmp = f"{path}.tmp{os.getpid()}.{threading.get_ident()}"
     with open(tmp, "wb") as f:
         f.write(struct.pack("<Q", len(hb)))
         f.write(hb)
@@ -253,8 +310,274 @@ def save_file(tensors: Mapping[str, torch.Tensor], path: str, metadata: Optional
             t = tensors[k].detach()
             if t.numel():
                 f.write(t.to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy().data)
+        f.flush()
+        os.fsync(f.fileno())   # on disk before the rename, so a crash leaves the old file or the new one
     os.replace(tmp, path)
     return path
+
+
+# --------------------------------------------------------------------------- async and sharded saves
+
+SHARD_PATTERN = "{prefix}-{i:05d}-of-{n:05d}.safetensors"
+
+
+def _snapshot(tensors: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Copies on the CPU, taken now: a later in place update of the originals cannot change the file."""
+    out = {}
+    for k, t in tensors.items():
+        out[k] = t.detach().to("cpu", copy=True) if isinstance(t, torch.Tensor) else t
+    return out
+
+
+class SaveHandle:
+    """A save running on the writer thread. ``result()`` waits and returns what the save returned (a
+    path, or a list of paths for a sharded save) or raises the error the writer hit.
+
+    Args:
+        future: the ``concurrent.futures.Future`` of the writer thread's job.
+        what: the path or folder being written, shown in ``repr``.
+    """
+
+    def __init__(self, future, what: str):
+        self._future, self.what = future, what
+
+    def done(self) -> bool:
+        """True once the save has finished, with a result or an error."""
+        return self._future.done()
+
+    def result(self, timeout: Optional[float] = None):
+        """Wait for the save and return what it returned.
+
+        Args:
+            timeout: seconds to wait; default None waits for ever.
+        Returns:
+            The path written, or the list of paths of a sharded save.
+        Raises:
+            The error the writer hit; ``concurrent.futures.TimeoutError`` when ``timeout`` passes first.
+        """
+        return self._future.result(timeout)
+
+    def exception(self, timeout: Optional[float] = None) -> Optional[BaseException]:
+        """Wait for the save and return the error it hit, or None when it succeeded.
+
+        Args:
+            timeout: seconds to wait; default None waits for ever.
+        Returns:
+            The exception or None.
+        """
+        return self._future.exception(timeout)
+
+    def __repr__(self) -> str:
+        return f"<SaveHandle {self.what} {'done' if self.done() else 'running'}>"
+
+
+_WRITER = None
+_PENDING: List[SaveHandle] = []
+
+
+def _submit(fn, what: str) -> SaveHandle:
+    """Run ``fn`` on the one writer thread: saves finish in the order they were submitted, so the last
+    save to a path is the file that stays."""
+    import concurrent.futures as cf
+
+    global _WRITER
+    if _WRITER is None:
+        _WRITER = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="truestar-save")
+    h = SaveHandle(_WRITER.submit(fn), what)
+    _PENDING[:] = [p for p in _PENDING if not p.done() or p.exception() is not None] + [h]
+    return h
+
+
+def flush_saves() -> int:
+    """Wait for every save still running and return how many finished. Raises the first error any
+    save hit, even one whose handle was dropped or already read with ``result()``; the other
+    errors are kept for the next call."""
+    pending, _PENDING[:] = list(_PENDING), []
+    first = None
+    for h in pending:
+        err = h.exception()
+        if err is not None and first is None:
+            first = err
+        elif err is not None:
+            _PENDING.append(h)
+    if first is not None:
+        raise first
+    return len(pending)
+
+
+def save_file_async(tensors: Mapping[str, torch.Tensor], path: str,
+                    metadata: Optional[Mapping[str, str]] = None, *, prepare=None) -> SaveHandle:
+    """``save_file`` on a writer thread, so training does not wait for the disk.
+
+    The tensors are copied before this returns, so the caller may update them at once; the file is
+    byte for byte what ``save_file`` writes. Saves finish in the order they were started.
+
+    Args:
+        tensors: name to tensor.
+        path: the file to write.
+        metadata: string to string metadata.
+        prepare: optional function ``snapshot -> metadata dict`` run on the writer thread, for
+            metadata that needs the data (a checksum).
+    Returns:
+        a ``SaveHandle``: ``result()`` waits and returns the path or raises the writer's error.
+    Raises:
+        SafetensorsError: at the call, for a bad name, dtype, layout or metadata (nothing is written).
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar.interop import flush_saves, load_file, save_file_async
+
+        path = os.path.join(tempfile.mkdtemp(), "w.safetensors")
+        w = torch.ones(4)
+        handle = save_file_async({"w": w}, path)
+        w.fill_(2.0)                    # the file keeps the values of the call
+        assert handle.result() == path
+        flush_saves()                   # waits for every save still running
+        assert torch.equal(load_file(path)["w"], torch.ones(4))
+    """
+    meta = dict(metadata or {})
+    snap = _snapshot(tensors)
+    _check_saveable(snap, meta, path)
+
+    def run():
+        m = dict(meta)
+        if prepare is not None:
+            m.update(prepare(snap))
+        return save_file(snap, path, m)
+    return _submit(run, path)
+
+
+def _check_saveable(tensors, meta, path) -> None:
+    problems = []
+    for k, t in tensors.items():
+        if not isinstance(k, str) or k == "__metadata__":
+            problems.append(f"{k!r}: names must be strings other than __metadata__")
+        elif not isinstance(t, torch.Tensor):
+            problems.append(f"{k}: not a tensor ({type(t).__name__})")
+        elif t.dtype not in NAMES:
+            problems.append(f"{k}: dtype {t.dtype} has no safetensors name")
+        elif t.layout != torch.strided:
+            problems.append(f"{k}: layout {t.layout} cannot be saved")
+    if not all(isinstance(a, str) and isinstance(b, str) for a, b in meta.items()):
+        problems.append("metadata must map strings to strings")
+    if problems:
+        raise SafetensorsError("safetensors_cannot_save", f"cannot write {path}:", problems)
+
+
+def plan_shards(tensors: Mapping[str, torch.Tensor], max_shard_bytes: int) -> List[List[str]]:
+    """Which tensors go in which shard: names in sorted order, a shard closed when the next tensor
+    would pass ``max_shard_bytes``; a tensor larger than that has a shard of its own."""
+    if not isinstance(max_shard_bytes, int) or isinstance(max_shard_bytes, bool) or max_shard_bytes < 1:
+        raise SafetensorsError("safetensors_cannot_save", "max_shard_bytes must be a positive int:",
+                               [f"got {max_shard_bytes!r}"])
+    shards: List[List[str]] = []
+    size = 0
+    for k in sorted(tensors):
+        nb = tensors[k].numel() * tensors[k].element_size()
+        if not shards or (size and size + nb > max_shard_bytes):
+            shards.append([])
+            size = 0
+        shards[-1].append(k)
+        size += nb
+    return shards
+
+
+def save_sharded(tensors: Mapping[str, torch.Tensor], folder: str, *, max_shard_bytes: int,
+                 metadata: Optional[Mapping[str, str]] = None, prefix: str = "model") -> List[str]:
+    """Write ``tensors`` as a Hugging Face style sharded checkpoint in ``folder``: ``<prefix>-00001-of-00003
+    .safetensors`` files of at most ``max_shard_bytes`` each (a larger tensor gets its own) and
+    ``<prefix>.safetensors.index.json`` with the weight map and the total size. Everything that fits in one shard is
+    written as ``<prefix>.safetensors`` with no index. ``load_weights``, ``open_checkpoint`` and the
+    transformers loader read it back, the index and shards checked against each other first.
+
+    Same tensors, same bytes (tensors are placed in sorted name order). Every file is written
+    atomically; the index comes last, so a save that stops half way leaves no index, and shards of an
+    earlier save with other names are removed after the new index is in place.
+
+    Args:
+        tensors: name to tensor.
+        folder: created when missing.
+        max_shard_bytes: the size a shard may reach, a positive int.
+        metadata: string to string metadata, written into every shard.
+        prefix: file name prefix; default "model".
+    Returns:
+        the paths written (shards, then the index).
+    Raises:
+        SafetensorsError: for a bad name, dtype or metadata, or a max_shard_bytes that is not a positive int.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar.interop import load_file, save_sharded
+
+        t = {f"w{i}": torch.full((64,), float(i)) for i in range(4)}
+        folder = tempfile.mkdtemp()
+        paths = save_sharded(t, folder, max_shard_bytes=600)         # 256 bytes per tensor: two per shard
+        assert [os.path.basename(p) for p in paths] == ["model-00001-of-00002.safetensors",
+                                                        "model-00002-of-00002.safetensors",
+                                                        "model.safetensors.index.json"]
+        assert torch.equal(load_file(paths[1])["w3"], t["w3"])
+    """
+    import glob
+    import re
+
+    _check_saveable(tensors, dict(metadata or {}), folder)
+    shards = plan_shards(tensors, max_shard_bytes)
+    os.makedirs(folder, exist_ok=True)
+    single = f"{prefix}.safetensors"
+    index_path = os.path.join(folder, f"{prefix}.safetensors.index.json")
+    if len(shards) <= 1:
+        names = [single]
+        parts = [dict(tensors)]
+    else:
+        names = [SHARD_PATTERN.format(prefix=prefix, i=i + 1, n=len(shards)) for i in range(len(shards))]
+        parts = [{k: tensors[k] for k in group} for group in shards]
+    written = [save_file(part, os.path.join(folder, name), metadata) for name, part in zip(names, parts)]
+    if len(shards) > 1:
+        weight_map = {k: name for name, group in zip(names, shards) for k in group}
+        total = sum(t.numel() * t.element_size() for t in tensors.values())
+        body = json.dumps({"metadata": {"total_size": total}, "weight_map": dict(sorted(weight_map.items()))},
+                          indent=2, sort_keys=False).encode("utf-8") + b"\n"
+        tmp = f"{index_path}.tmp{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, index_path)
+        written.append(index_path)
+    elif os.path.exists(index_path):
+        os.remove(index_path)
+    keep = set(names)
+    old = re.compile(re.escape(prefix) + r"-\d{5}-of-\d{5}\.safetensors$")
+    for p in glob.glob(os.path.join(glob.escape(folder), "*.safetensors")):
+        base = os.path.basename(p)
+        if base not in keep and (old.match(base) or base == single):
+            os.remove(p)
+    return written
+
+
+def save_sharded_async(tensors: Mapping[str, torch.Tensor], folder: str, *, max_shard_bytes: int,
+                       metadata: Optional[Mapping[str, str]] = None, prefix: str = "model") -> SaveHandle:
+    """``save_sharded`` on the writer thread, with the tensors copied first (see ``save_file_async``).
+
+    Args:
+        tensors: name to tensor.
+        folder: the folder the shards and the index are written into.
+        max_shard_bytes: keyword, the size limit of one shard file.
+        metadata: keyword, optional string metadata stored in every shard; default None.
+        prefix: keyword, the shard file name prefix; default "model".
+    Returns:
+        A ``SaveHandle``; ``result()`` gives the list of paths written.
+    """
+    snap = _snapshot(tensors)
+    meta = dict(metadata or {})
+    _check_saveable(snap, meta, folder)
+    plan_shards(snap, max_shard_bytes)
+    return _submit(lambda: save_sharded(snap, folder, max_shard_bytes=max_shard_bytes, metadata=meta,
+                                        prefix=prefix), folder)
 
 
 # --------------------------------------------------------------------------- reference inputs
@@ -348,7 +671,7 @@ def _bind_function(fn, weights: Mapping[str, Any], sizes: Dict[str, int]) -> Dic
         if w is None:
             continue
         for d, s in zip(t.shape, w.shape):
-            if isinstance(d, sympy.Symbol):
+            if is_a(d, "Symbol"):
                 bind.setdefault(str(d), int(s))
     for s in fn.signature.symbols:
         bind.setdefault(s, 2)
@@ -391,7 +714,20 @@ def run_check(into, weights: Mapping[str, torch.Tensor], spec: Dict[str, Any]) -
 
 def save_weights(path: str, weights: Mapping[str, torch.Tensor], *, check=None, check_inputs=None,
                  sizes: Optional[Dict[str, int]] = None, metadata: Optional[Mapping[str, str]] = None) -> str:
-    """``save_file`` plus, with ``check=model``, the reference record in ``__metadata__``."""
+    """``save_file`` plus, with ``check=model``, the reference record in ``__metadata__``.
+
+    Args:
+        path: the file to write, a str.
+        weights: a mapping from name to torch tensor.
+        check: a model whose outputs are recorded in __metadata__ so load_weights can verify them, default None (no record).
+        check_inputs: example inputs for the record, needed for a module, default None.
+        sizes: values for the symbolic dims of the example inputs, a dict, default None.
+        metadata: a mapping from str to str stored under __metadata__, default None.
+    Returns:
+        path.
+    Raises:
+        SafetensorsError: code "safetensors_cannot_save" (see save_file) or one of the "safetensors_check_*" codes when the record cannot be made.
+    """
     meta = dict(metadata or {})
     if check is not None:
         meta[CHECK_KEY] = json.dumps(make_check(check, weights, check_inputs, sizes), separators=(",", ":"))
@@ -403,7 +739,16 @@ def save_weights(path: str, weights: Mapping[str, torch.Tensor], *, check=None, 
 
 @dataclass
 class LoadedWeights(Mapping[str, torch.Tensor]):
-    """The checked tensors (a mapping, so ``fn(x, **w)`` works) and what was checked."""
+    """The checked tensors (a mapping, so ``fn(x, **w)`` works) and what was checked.
+
+    Args:
+        tensors: the checked tensors, a dict from name to tensor.
+        data_inputs: names of the target's parameters that the file does not hold (a function's data inputs), a list of str.
+        report: the LoadReport of the read.
+        check_errors: per output, the relative error against the recorded reference, a list of float; None when the file has no record.
+        program: for an IR program target, the program with these parameters; default None.
+        tied: module names filled through a tied weight, mapped to the file name used, a dict, default empty.
+    """
 
     tensors: Dict[str, torch.Tensor]
     data_inputs: List[str]
@@ -439,16 +784,96 @@ def _fmt(dtype, shape) -> str:
     return f"{NAMES.get(dtype, dtype)}{[str(d) for d in shape]}".replace("'", "")
 
 
+def _rename_all(tensors: Dict[str, torch.Tensor], rename, path: str) -> Dict[str, torch.Tensor]:
+    """``tensors`` under new names: ``rename`` is a callable (name -> new name, or None to leave the
+    tensor out) or a dict of name prefixes (``{"model.": ""}`` strips one; the longest prefix wins)."""
+    if rename is None:
+        return tensors
+    if isinstance(rename, Mapping):
+        pre = sorted(rename.items(), key=lambda kv: -len(kv[0]))
+
+        def fn(n):
+            for a, b in pre:
+                if n.startswith(a):
+                    return b + n[len(a):]
+            return n
+    elif callable(rename):
+        fn = rename
+    else:
+        raise TypeError(f"rename must be a callable or a dict of name prefixes, got {type(rename).__name__}")
+    out: Dict[str, torch.Tensor] = {}
+    came: Dict[str, str] = {}
+    problems = []
+    for n in sorted(tensors):
+        m = fn(n)
+        if m is None:
+            continue
+        if not isinstance(m, str) or not m:
+            problems.append(f"{n}: rename gave {m!r}, not a non empty name")
+        elif m in out:
+            problems.append(f"{n} and {came[m]} are both renamed to {m}")
+        else:
+            out[m], came[m] = tensors[n], n
+    if problems:
+        raise SafetensorsError("safetensors_mismatch", f"{path}: the rename is not one to one ({len(problems)} "
+                               "problem(s), nothing was loaded):", problems)
+    return out
+
+
+def _read_checkpoint(path: str, device, mmap: bool, rep: LoadReport) -> Dict[str, torch.Tensor]:
+    """One file, or a folder or index json of a sharded checkpoint (every shard checked against the
+    index first, TS1395), as one name -> tensor map."""
+    if not (os.path.isdir(path) or str(path).endswith(".json")):
+        return load_file(path, device=device, mmap=mmap, report=rep)
+    from .safetensors_np import open_checkpoint
+
+    ck = open_checkpoint(path)
+    out: Dict[str, torch.Tensor] = {}
+    rep.metadata = {}
+    for f in ck.files:
+        part = LoadReport(f.path)
+        got = load_file(f.path, device=device, mmap=mmap, report=part)
+        out.update({k: t for k, t in got.items() if ck._where[k] is f})
+        rep.tensors += part.tensors
+        rep.bytes += part.bytes
+        rep.copied += part.copied
+        if len(ck.files) == 1:
+            rep.metadata = part.metadata
+    rep.mmap = mmap
+    return out
+
+
 def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bool = True, cast: bool = False,
-                 verify: bool = True, assign: bool = False) -> LoadedWeights:
+                 verify: bool = True, assign: bool = False, rename=None) -> LoadedWeights:
     """Load ``path`` into a native function, an IR program or a module, after checking every tensor.
 
-    strict: missing or unexpected tensors are errors (for a function only unexpected ones: the
-    parameters not in the file are its data inputs). cast: allow a dtype conversion. verify: rerun
-    the reference record if the file has one. assign: a module takes the loaded tensors themselves
-    (zero copy from the memory map) instead of copying into its parameters."""
+    path: a .safetensors file, or a Hugging Face sharded checkpoint (its folder or its
+    ``model.safetensors.index.json``; the index and the shards are checked against each other
+    first). strict: missing or unexpected tensors are errors (for a function only unexpected ones:
+    the parameters not in the file are its data inputs). cast: allow a dtype conversion. verify:
+    rerun the reference record if the file has one. assign: a module takes the loaded tensors
+    themselves (zero copy from the memory map) instead of copying into its parameters. rename: a
+    callable (file name -> name in the target, None leaves the tensor out) or a dict of name
+    prefixes, applied before the check, for checkpoints whose names differ from the target's
+    (``{"model.": ""}``).
+
+    Args:
+        path: a .safetensors file, or a Hugging Face sharded checkpoint (its folder or its model.safetensors.index.json).
+        into: a native function, an IR program or a torch module to load into.
+        device: where the tensors go, default "cpu".
+        mmap: memory map the file, default True.
+        strict: missing or unexpected tensors are errors, default True; for a function only unexpected ones (the parameters not in the file are its data inputs).
+        cast: allow a dtype conversion, default False.
+        verify: rerun the reference record when the file has one, default True.
+        assign: a module takes the loaded tensors themselves (zero copy from the memory map) instead of copying into its parameters, default False.
+        rename: a callable (file name to name in the target, None leaves the tensor out) or a dict of name prefixes, applied before the check, default None.
+    Returns:
+        a LoadedWeights.
+    Raises:
+        SafetensorsError: code "safetensors_mismatch" when names, dtypes or shapes do not fit the target or a rename is not one to one (nothing is loaded), "safetensors_check_failed" when the loaded weights do not reproduce the recorded outputs, "safetensors_check_unsupported" (a record on an IR program), or a file error from read_header.
+    """
     rep = LoadReport(path)
-    tensors = load_file(path, device=device, mmap=mmap, report=rep)
+    tensors = _rename_all(_read_checkpoint(path, device, mmap, rep), rename, path)
     meta = rep.metadata
     kind, targets = _targets(into)
     problems = []
@@ -485,7 +910,7 @@ def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bo
                     problems.append(f"{n}: shape {list(t.shape)} in the file, {_fmt(dt, shape)} in the {kind} "
                                     f"(dim {i})")
                     break
-            elif isinstance(d, sympy.Symbol):
+            elif is_a(d, "Symbol"):
                 sym = str(d)
                 if sym in bind and bind[sym][0] != s:
                     problems.append(f"{n}: dim {i} is {sym} = {s}, but {bind[sym][1]} has {sym} = {bind[sym][0]}")

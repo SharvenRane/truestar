@@ -7,8 +7,7 @@ in Lean 4 (no `sorry`; the axioms used are Lean's standard `propext`, `Classical
 * `proofs/lean/`: Lean core only (no mathlib). T1, T2, T3, T6, T8 (uniqueness half only), T9, the instantiation at the
   Python constants, and the cross check executable.
 * `proofs/lean-analysis/`: needs real numbers, so it uses mathlib (pinned to commit
-  `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, the `v4.36.0` tag). T4 and T7 (T7 in real arithmetic; its
-  rounding bound is not done). T5 is not done.
+  `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, the `v4.36.0` tag). T4, T5 and T7 (T7 in real arithmetic; its rounding bound is not done).
 
 Both pin `leanprover/lean4:v4.36.0`.
 
@@ -128,11 +127,30 @@ chosen arbitrarily per node (any rounding mode with that bound; float32 nearest 
 `u = 2^-24`). **Assumed:** no underflow or overflow (the standard model's range). Statements:
 `tree_bound`, `tree_bound_root`, `pow_sub_one_le_gamma`.
 
-## T5: running error bound soundness: not done
+## T5: running error bound (`lean-analysis/RunningBound.lean`)
 
-The rule (ranked item 1 of LUMEN_MATH_FOUNDATIONS.md) is not implemented in the code yet, so
-there is no exact statement to check. It is the next theorem to add once `tolerance.py` has the
-rule.
+**Plain words.** Add terms one after another, every addition rounded with relative error at most
+`u`: the result is within `(1 + u)^n * u * sum_k |s_k|` of the exact sum, `s_k` the exact partial
+sums. That is the rigorous tier of `tolerance._running_sigma` (sums, means, norm statistics) and
+`_partial_sum_sigma` (matmul partial sums, which see `s_k` only every 32 terms).
+
+**Model.** The standard model `fl(a + b) = (a + b)(1 + delta)`, `|delta| <= u`, `delta` chosen
+arbitrarily per step. **Assumed:** no underflow or overflow; the order of the index (a kernel that
+adds in another order has other partial sums: the rule is checked against that order only).
+**Statements.** `running_bound` (for every `n`, so every cumsum prefix); `code_rule_sound` (the
+code's first order rule `u sum_k |s_k|` times any `c >= (1 + u)^n` is a bound; the check
+multiplies sigma by at least 8, and `(1 + 2^-24)^n <= 8` for `n` up to 3.4e7);
+`partial_le_checkpoint` and `chunk_sum_le` (inside a chunk, `|s_k| <= |s_end| + a`, so
+`n_b (|s_end| + a)` bounds the chunk's share, as `_partial_sum_sigma` charges it);
+`err_eq_sum_steps`, `nearest_step_le`, `split_small` (the error is the sum of step errors; with
+round to nearest onto a set holding the old sum a step's error is at most its term; so the terms
+the probabilistic tier charges in full, those below one ulp of the running sum, bound their part
+with no assumption).
+
+**Not proved.** The probabilistic tier itself (Higham and Mary's bound for the remaining steps,
+used only where the code's cheap test says its assumption can hold), and the composition through
+the error model runs: the check estimates the output sigma from 8 runs that add N(0, sigma) per
+op, so an end to end statement would also need the sampling bound on that estimate.
 
 ## T6: order free (binned) sums (`Binned.lean`)
 

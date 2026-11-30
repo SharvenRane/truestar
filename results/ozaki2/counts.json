@@ -1,0 +1,57 @@
+[
+ {
+  "K": 64,
+  "portable_crt_gemms": 7,
+  "digits_gemms_per_64_block": 6,
+  "digits_full_3x3": 9
+ },
+ {
+  "K": 1024,
+  "portable_crt_gemms": 7,
+  "digits_gemms_per_64_block": 6,
+  "digits_full_3x3": 9
+ },
+ {
+  "K": 4096,
+  "portable_crt_gemms": 7,
+  "digits_gemms_per_64_block": 6,
+  "digits_full_3x3": 9
+ },
+ {
+  "K": 8192,
+  "portable_crt_gemms": 8,
+  "digits_gemms_per_64_block": 6,
+  "digits_full_3x3": 9
+ },
+ {
+  "K": 16384,
+  "portable_crt_gemms": 8,
+  "digits_gemms_per_64_block": 6,
+  "digits_full_3x3": 9
+ },
+ {
+  "float64_digits": 6,
+  "sliced_gemms": 21,
+  "crt_gemms_K4096_same_bits": 13
+ },
+ {
+  "float64_digits": 7,
+  "sliced_gemms": 28,
+  "crt_gemms_K4096_same_bits": 14
+ },
+ {
+  "float64_digits": 8,
+  "sliced_gemms": 36,
+  "crt_gemms_K4096_same_bits": 16
+ },
+ {
+  "float64_digits": 9,
+  "sliced_gemms": 45,
+  "crt_gemms_K4096_same_bits": 18
+ },
+ {
+  "float64_digits": 10,
+  "sliced_gemms": 55,
+  "crt_gemms_K4096_same_bits": 20
+ }
+]

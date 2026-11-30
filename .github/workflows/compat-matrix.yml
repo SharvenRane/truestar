@@ -1,0 +1,142 @@
+name: compat-matrix
+
+# Dependency version matrix, CPU only. A plan job prints the rows from scripts/compat_matrix.py: a
+# pairwise covering design over Python 3.10 to 3.13, torch, numpy, transformers, numba,
+# onnx/onnxruntime and mcp (every pair of versions that pip can install together runs together in
+# at least one Linux job), probes of torch below the supported floor, and the oldest and newest rows on
+# Windows and macOS. Each job builds the wheel, installs it into a fresh venv with exactly the pinned
+# versions, checks the pins took, then runs a CPU subset of the tests from a copy outside the
+# checkout so they import the installed wheel. Results per row: docs/COMPATIBILITY.md.
+# Runs on push to compat/** branches or by hand, not on every push (Actions minutes).
+on:
+  push:
+    branches: ["compat/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+  BUILD_VERSION: "1.6.1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONIOENCODING: utf-8
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: plan
+        run: |
+          python -I scripts/compat_matrix.py --check
+          python -I scripts/compat_matrix.py --github >> "$GITHUB_OUTPUT"
+          python -I scripts/compat_matrix.py >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: plan
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.probe }}  # torch floor probes: expected to fail
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build the wheel
+        run: |
+          python -m pip install "build==$BUILD_VERSION"
+          python -m build --wheel
+
+      - name: Fresh venv with the wheel and the pinned versions
+        env:
+          ROW: ${{ toJSON(matrix) }}
+          PIN_TORCH: ${{ matrix.torch }}
+          PIN_NUMPY: ${{ matrix.numpy }}
+          PIN_TRANSFORMERS: ${{ matrix.transformers }}
+          PIN_NUMBA: ${{ matrix.numba }}
+          PIN_ONNX: ${{ matrix.onnx }}
+          PIN_ONNXRUNTIME: ${{ matrix.onnxruntime }}
+          PIN_MCP: ${{ matrix.mcp }}
+          PROBE: ${{ matrix.probe }}
+        run: |
+          V="$RUNNER_TEMP/fresh"
+          python -m venv "$V"
+          if [ -x "$V/Scripts/python.exe" ]; then BIN="$V/Scripts"; else BIN="$V/bin"; fi
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/python" -m pip install --upgrade pip
+          "$BIN/python" -m pip install --index-url "$TORCH_INDEX" "torch==${PIN_TORCH}"
+          # a constraints file keeps every later resolve on these pins (no silent torch upgrade)
+          C="$RUNNER_TEMP/pins.txt"
+          printf '%s\n' "torch==${PIN_TORCH}" "numpy==${PIN_NUMPY}" \
+            "transformers==${PIN_TRANSFORMERS}" "numba==${PIN_NUMBA}" \
+            "onnx==${PIN_ONNX}" "onnxruntime==${PIN_ONNXRUNTIME}" "mcp==${PIN_MCP}" > "$C"
+          # torch floor probes sit below the declared torch bound, which pip would refuse: install the
+          # wheel without its requirements there (torch brings sympy; numpy is pinned below)
+          WHEEL_FLAGS=""
+          if [ "$PROBE" = "true" ]; then WHEEL_FLAGS="--no-deps"; fi
+          "$BIN/python" -m pip install -c "$C" $WHEEL_FLAGS dist/*.whl
+          "$BIN/python" -m pip install -c "$C" "numpy==${PIN_NUMPY}" "transformers==${PIN_TRANSFORMERS}" \
+            "numba==${PIN_NUMBA}" "onnx==${PIN_ONNX}" "onnxruntime==${PIN_ONNXRUNTIME}" \
+            "mcp==${PIN_MCP}" pytest
+          "$BIN/python" -m pip list
+          "$BIN/python" -m pip check || echo "::warning::pip check reports a conflict (see above)"
+          "$BIN/python" -I scripts/compat_matrix.py --verify "$ROW"
+
+      - name: Import and CLI, outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -c "import sys, torch, truestar; print(truestar.__version__, truestar.__file__, 'torch', torch.__version__); sys.exit(0 if 'site-packages' in truestar.__file__ else 'truestar is not the installed wheel')"
+          truestar backends
+          # integer kernels (ONNX Runtime QLinear*) take different code paths per CPU feature set
+          if [ -r /proc/cpuinfo ]; then
+            grep -m1 "model name" /proc/cpuinfo
+            echo "vnni flags: $(grep -m1 '^flags' /proc/cpuinfo | grep -oE 'avx512_vnni|avx_vnni|amx_int8' | sort -u | tr '\n' ' ')"
+          fi
+
+      - name: CPU tests against the installed wheel, outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          S="$RUNNER_TEMP/smoke"
+          mkdir -p "$S"
+          cp -r "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/examples" "$GITHUB_WORKSPACE/docs" "$S/"
+          cp "$GITHUB_WORKSPACE/scripts/install_smoke_conftest.py" "$S/tests/conftest.py"
+          cd "$S"
+          test ! -e src
+          # smoke (install-check) + MCP on both transports + transformers + onnx/onnxruntime + numba
+          python -m pytest -q -p no:cacheprovider -rs --durations=15 --junitxml="$RUNNER_TEMP/junit.xml" \
+            tests/test_codes_unique.py tests/test_optional_deps.py tests/test_check.py tests/test_agent.py \
+            tests/test_hf_models.py tests/test_conform.py tests/test_intref.py \
+            tests/test_kernel.py tests/test_custom_grad.py tests/test_ir.py::test_vmap_in_forward_is_applied_on_import tests/test_ir.py::test_vmap_export_failure_names_the_cause \
+            -k "not mcp or mcp_lists or mcp_list_backends or mcp_check_model or mcp_rejects or mcp_unknown or sdk_2x or mcp_sdk_api or mcp_server_and_codes"
+
+      - name: Upload the test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: junit-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: ignore

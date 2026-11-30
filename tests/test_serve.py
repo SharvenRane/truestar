@@ -248,3 +248,27 @@ def test_guarantee_on_cuda_and_cpu_agree(model, cpu):
         b = drive(Engine(model, runner=cpu), [(0, t)])[0]
         assert a.out == b.out
         assert max(abs(x - y) for x, y in zip(a.logprobs, b.logprobs)) < 1e-4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_decode_row_bits_do_not_follow_a_prefill_sharing_its_steps():
+    """Review H3: the engine steps up to max_rows 512 rows, decode rows and prefill rows together.
+    A greedy request alone, and the same request while a 200 token prompt prefills in one step next
+    to its decode row (a 201 row step, padded to 256), give the same tokens and logprob bits. The
+    tiny preset's width 64 puts the residual projections at K = 64, one BK 64 slab."""
+    m = TinyLM(config("tiny", max_len=256))
+    cuda = StepRunner(m, "cuda")
+    g = np.random.Generator(np.random.PCG64(5))
+    tok = lambda n: [int(t) for t in g.integers(0, 256, n)]  # noqa: E731
+    target = Request(tok(12), max_tokens=16, rid="t", top_logprobs=2)
+    long = Request(tok(200), max_tokens=2, rid="long")
+    alone = drive(Engine(m, runner=cuda, prefix_cache=False, max_rows=512), [(0, target)])[0]
+    eng = Engine(m, runner=cuda, prefix_cache=False, max_rows=512)
+    rows = []
+    real_step = eng.step
+    eng.step = lambda: rows.append(real_step()) or rows[-1]
+    mixed = drive(eng, [(0, target), (4, long)])[0]
+    assert max(rows) > 128                       # one step carried the prompt and the decode row
+    assert mixed.out == alone.out
+    assert [float(x).hex() for x in mixed.logprobs] == [float(x).hex() for x in alone.logprobs]
+    assert mixed.top == alone.top

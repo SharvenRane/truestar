@@ -19,6 +19,7 @@ Spilled registers over the target's scratch limit raise TS700, as on NVIDIA. See
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -121,7 +122,10 @@ def target(arch) -> AmdTarget:
 # ----------------------------------------------------------------------------- the attached GPU
 
 def hip_version() -> Optional[str]:
-    import torch
+    try:
+        import torch
+    except ImportError:     # the torch free runtime (docs/RUNTIME_NATIVE.md): no ROCm torch either
+        return None
     return getattr(torch.version, "hip", None)
 
 
@@ -146,6 +150,62 @@ def require_hip(what: str) -> None:
                               f"device; ahead of time builds without a GPU: truestar.kernel.rocm.build")
 
 
+_CC_NOTE: Optional[str] = None
+
+
+def _windows_cc(platlib: str, find_toolchain) -> Optional[str]:
+    """The C compiler to hand Triton on Windows, or None to leave Triton's own choice alone.
+
+    Triton builds a small C launcher for the HIP driver. With a ROCm wheel installed it picks the
+    clang-cl inside that wheel, which has no C runtime headers of its own: it needs MSVC and the
+    Windows SDK. On a machine without them every launch fails at ``#include <stdlib.h>`` (seen on
+    the Radeon 780M, 2026-11-28), while the TinyCC that the Windows Triton wheel bundles builds the
+    same launcher. So: clang-cl from the wheel present, MSVC or the SDK missing, TinyCC present
+    means TinyCC. ``find_toolchain()`` returns (cl path or None, include dirs, lib dirs)."""
+    clang = os.path.join(platlib, "_rocm_sdk_core", "lib", "llvm", "bin", "clang-cl.exe")
+    tcc = os.path.join(platlib, "triton", "runtime", "tcc", "tcc.exe")
+    if not os.path.exists(clang) or not os.path.exists(tcc):
+        return None
+    try:
+        cl, inc, lib = find_toolchain()
+    except Exception:
+        cl, inc, lib = None, [], []
+    if cl and inc and lib:
+        return None
+    return tcc
+
+
+def ensure_c_compiler() -> Optional[str]:
+    """Windows only, once per process, before Triton's HIP driver is first built: when ``CC`` is
+    not set and Triton would pick a clang-cl that cannot compile here (``_windows_cc``), set ``CC``
+    to Triton's bundled TinyCC. A ``CC`` the user set is never touched. Returns the note saying
+    what was chosen (also kept in ``_CC_NOTE``), or None when nothing was changed."""
+    global _CC_NOTE
+    if os.name != "nt" or os.environ.get("CC") or _CC_NOTE is not None:
+        return _CC_NOTE
+    try:
+        import sysconfig
+        import warnings
+        from triton.runtime import build
+        from triton.windows_utils import find_msvc_winsdk
+
+        def find():
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return find_msvc_winsdk()
+
+        cc = _windows_cc(sysconfig.get_path("platlib"), find)
+    except Exception:
+        return None
+    if cc is None:
+        return None
+    os.environ["CC"] = cc
+    build.get_cc.cache_clear()
+    _CC_NOTE = (f"MSVC or the Windows SDK was not found, so the clang-cl of the ROCm wheel cannot build "
+                f"Triton's launcher; CC was set to Triton's bundled TinyCC ({cc})")
+    return _CC_NOTE
+
+
 _CURRENT: Dict[int, AmdTarget] = {}
 
 
@@ -155,6 +215,7 @@ def current_target(device=None) -> AmdTarget:
     the table does not know is still described from the device."""
     import torch
     require_hip("current_target")
+    ensure_c_compiler()
     dev = torch.cuda.current_device() if device is None else torch.device(device).index or 0
     t = _CURRENT.get(dev)
     if t is not None:
@@ -186,7 +247,9 @@ def kernel_opts(t: AmdTarget, opts: Dict) -> Tuple[Dict, List[str]]:
     requirement: on a target without xf32 float32 dots stay strict IEEE (more exact, never less)."""
     o = dict(opts)
     notes = []
-    if o.get("allow_tf32") and not t.xf32:
+    # portable tensor cores round to TF32 in software and sum exactly on the int8 engine, so TF32
+    # keeps its meaning there on any arch (kernel/tcexact.py)
+    if o.get("allow_tf32") and not t.xf32 and not o.get("portable_tc"):
         o.pop("allow_tf32")
         notes.append(f"[TS884] TF32 was allowed but {t.arch} has no TF32 (xf32) dot in Triton; "
                      f"float32 dots run as strict IEEE float32")
@@ -215,7 +278,7 @@ def compile_available() -> Tuple[bool, str]:
 
 
 _PTR = {"float16": "*fp16", "bfloat16": "*bf16", "float32": "*fp32", "float64": "*fp64"}
-_OPTION_KEYS = ("num_warps", "num_stages")
+_OPTION_KEYS = ("num_warps", "num_stages", "enable_fp_fusion")  # fusion pinned off by tb.prepare
 
 
 @dataclass
@@ -232,6 +295,7 @@ class FunctionBuild:
     scratch: int          # bytes of scratch per lane
     hsaco_bytes: int
     options: Dict = field(default_factory=dict)
+    matrix_ops: Dict = field(default_factory=dict)   # {matrix instruction mnemonic: count in the ISA}
 
 
 @dataclass
@@ -252,6 +316,18 @@ class AmdBuild:
                     config_kind=self.config_kind, config=self.config, tf32=self.tf32,
                     notes=list(self.notes),
                     functions=[dict(vars(f)) for f in self.functions])
+
+
+_MATRIX_OP = re.compile(r"\b(v_(?:mfma|smfmac|wmma|swmmac)_[a-z0-9_]+)")
+
+
+def matrix_ops(asm: str) -> Dict[str, int]:
+    """{mnemonic: count} of the matrix core instructions (MFMA, WMMA) in AMDGPU assembly: which
+    matrix unit, if any, a dot product compiled to (an FMA dot has none)."""
+    out: Dict[str, int] = {}
+    for m in _MATRIX_OP.findall(asm or ""):
+        out[m] = out.get(m, 0) + 1
+    return out
 
 
 def _int_field(text: str, key: str) -> int:
@@ -312,12 +388,14 @@ def _compile_fn(fn, t: AmdTarget, ck: ir.Kernel, meta: Dict, amd: Dict):
 
 
 def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: bool = False,
-          deterministic: bool = False, checks=None, config: Optional[Dict] = None) -> AmdBuild:
+          deterministic: bool = False, checks=None, config: Optional[Dict] = None,
+          same_bits: bool = False) -> AmdBuild:
     """Compile kernel k for AMD target ``arch`` at input ``shapes`` ({input name: shape}) without
     a GPU: plan the launch with the target's CUs and LDS (``config`` forces one), compile every
     Triton function of it (the split K second pass too) to an AMDGPU code object, and check its
     LDS and scratch. Raises UnknownTarget (TS880), triton_backend.Unschedulable, RocmCompileError
-    (TS881), LdsError (TS882) or triton_backend.ConfigResourceError (TS700)."""
+    (TS881), LdsError (TS882) or triton_backend.ConfigResourceError (TS700). ``same_bits``
+    builds the cross vendor mode (docs/CROSS_VENDOR.md)."""
     from . import checks as checks_mod
     from . import compiler, reference
     from . import triton_backend as tb
@@ -334,6 +412,11 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
     chk = checks_mod.text(checks_mod.parse(checks))
     if chk:
         opts["checks"] = chk
+    if same_bits:
+        # the cross vendor mode (docs/CROSS_VENDOR.md): what K.compile(..., deterministic=True,
+        # math="round_once", order_free=True, portable_tensor_cores=True) builds
+        k, _ = compiler._order_free_kernel(k)
+        opts.update(deterministic=True, math="round_once", portable_tc=True)
     opts, notes = kernel_opts(t, opts)
     ck, in_map, _ = ir.canonicalize(k)
     key = compiler.kernel_key(k, "triton", opts)
@@ -391,6 +474,11 @@ def _build_launch(k, t: AmdTarget, ck, art, p, env, cfg) -> List[FunctionBuild]:
     """Compile every Triton function of one launch with cfg for target t and check its resources."""
     from . import triton_backend as tb
     with tb.target_limits(t.cus, t.lds, t.memory):
+        # the planner refuses a config whose operand stages cannot fit before Triton compiles it:
+        # on an AMD target that is the LDS limit, TS882, as when the compiled function is too big
+        why = tb.check_config(p, env, cfg)
+        if why is not None and why.startswith(tb.SMEM_REFUSAL):
+            raise LdsError(f"[TS882] kernel {k.name} on {t.arch}: launch config {cfg}: {why} (LDS)")
         fn, _grid, _extra, meta = tb.prepare(art.module, ck, p, env, config=cfg)
         post = tb.split_k_epilogue(art.module, p, env, cfg)
     amd = launch_options(t, p.kind)
@@ -411,7 +499,7 @@ def _build_launch(k, t: AmdTarget, ck, art, p, env, cfg) -> List[FunctionBuild]:
             vgprs=_int_field(asm, "vgpr_count"), sgprs=_int_field(asm, "sgpr_count"),
             vgpr_spills=_int_field(asm, "vgpr_spill_count"), sgpr_spills=_int_field(asm, "sgpr_spill_count"),
             scratch=_int_field(asm, "private_segment_fixed_size"),
-            hsaco_bytes=len(ck_bin.asm.get("hsaco", b"")), options=used)
+            hsaco_bytes=len(ck_bin.asm.get("hsaco", b"")), options=used, matrix_ops=matrix_ops(asm))
         bad = _resources(t, fb, cfg)
         if bad is not None:
             code, msg = bad
@@ -434,6 +522,11 @@ def relief_ladder(p, env: Dict[str, int], cfg: Dict, t: AmdTarget) -> List[Dict]
         steps = [("warps",), ("stages", 1), ("BN",), ("BM",)]
     else:
         return []
+    if tb.bits_pinned(p):
+        # portable tensor cores and round once attention: the K block of an exact block and an
+        # attention's key block are constants of the mode, the same on every vendor (their rounding
+        # follows them); only warps, stages and the other tile sides may move
+        steps = [s for s in steps if s[0] != ("BN" if p.kind == "attention" else "BK")]
     out, c = [], dict(cfg)
     for st in steps:
         if st[0] == "warps":

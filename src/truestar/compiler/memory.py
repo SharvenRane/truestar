@@ -31,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from ..ir.core import IRError
@@ -139,13 +139,18 @@ def _step_io(step, with_check: bool) -> Tuple[List[int], List[int]]:
     if isinstance(s, (R.FenceStep, R.WaitStep)):
         return [s.slot], []
     if isinstance(s, R.KernelStep):
-        reads, writes = list(s.in_slots), [s.out] + ([s.true_slot] if s.true_slot is not None else [])
+        if s.outs is not None:      # a kernel with several outputs (all float tensors, no true typed copy)
+            reads, writes = list(s.in_slots), list(s.outs)
+        else:
+            reads, writes = list(s.in_slots), [s.out] + ([s.true_slot] if s.true_slot is not None else [])
     elif isinstance(s, R.AdapterStep):
         reads, writes = [s.src], [s.dst]
-    elif isinstance(s, (R.ImplStep, R.CreateStep, R.LibraryStep, R.IntStep, R.RandomStep)):
+    elif isinstance(s, (R.ImplStep, R.CreateStep, R.LibraryStep, R.IntStep, R.RandomStep, R.ConvGradStep)):
         reads, writes = [x for x in s.in_slots if x is not None], [s.out]
     elif isinstance(s, (R.HostStep, R.IndexStep)):     # FallbackStep is a HostStep
         reads, writes = [x for x in s.in_slots if x is not None], list(s.outs)
+        if getattr(s, "lse_slot", None) is not None:    # attention_grad reading the forward's log sum exp
+            reads.append(s.lse_slot)
     elif isinstance(s, R.DimScalarStep):
         reads, writes = [], [s.out]
     elif isinstance(s, R.CondStep):
@@ -178,6 +183,10 @@ class Schedule:
     # step index of an inplace_donated write: the program input whose buffer it writes over, also
     # through earlier in place writes (a chain of index_copy steps over one KV cache)
     donated_root: Dict[int, int] = field(default_factory=dict)
+    # a kernel step with several outputs: per output (in place input or -1, donated in place input or
+    # -1, the donated one goes first, its donated root or None); such a step has no entry in the four
+    # one output tables above. No input position is given to two outputs.
+    inplace_multi: Dict[int, Tuple[Tuple[int, int, bool, Optional[int]], ...]] = field(default_factory=dict)
 
 
 class _Union:
@@ -224,12 +233,23 @@ def elementwise_inputs(ck) -> List[int]:
 _EW_CACHE: Dict[int, Tuple[Any, List[int]]] = {}
 
 
+def _update_epilogue(ck) -> bool:
+    """A weight gradient kernel that applies the optimizer update in its epilogue (compiler/lower.py
+    _wgrad_groups), planned as one Triton contraction: each program loads its own tile of the old
+    param and slots after its K loop and before any store, and only that program stores that tile
+    (a split K launch: the second pass, one program per tile). The product's operands are loaded at
+    other indices (along K), so the index rule below never offers their buffers."""
+    plan = getattr(getattr(ck, "art", None), "plan", None)
+    return bool(getattr(ck.kernel, "wgrad_update", False)) and (getattr(plan, "kind", None) == "contraction"
+                                                             and getattr(ck, "_lib_form", None) is None)
+
+
 def _elementwise_inputs(ck) -> List[int]:
     k = ck.kernel
     if len(k.outputs) != 1:
         return []
     o = k.outputs[0]
-    if kir.contains_reduce(o.expr):
+    if kir.contains_reduce(o.expr) and not _update_epilogue(ck):
         return []
     loads = [n for n in kir.walk(o.expr) if isinstance(n, kir.Load)]
     res = []
@@ -239,6 +259,55 @@ def _elementwise_inputs(ck) -> List[int]:
         mine = [ld for ld in loads if ld.buffer.name == b.name]
         if mine and all(tuple(ld.index) == tuple(o.axes) for ld in mine):
             res.append(j)
+    return res
+
+
+def elementwise_inputs_multi(ck) -> List[List[int]]:
+    """``elementwise_inputs`` for a compiled kernel with several outputs: per output, the input
+    positions whose buffer that output may overwrite.
+
+    The kernel has no reduction anywhere and all outputs share their axes; the input has the
+    output's shape and dtype; every load of it, in the expression of ANY output, is at the outputs'
+    own index; and the output's own expression reads it (a new moment takes the old moment's buffer
+    or the gradient's, never the param's, as when each value had its own kernel). The Triton tile
+    program computes every output's block before it stores any of them (triton_backend.gen_tile),
+    so each element of that input is read, by the one program instance that will write it, before
+    any store of the launch: writing over it is safe whichever outputs read it."""
+    hit = _EW_CACHE.get(id(ck))
+    if hit is not None and hit[0] is ck:
+        return hit[1]
+    k = ck.kernel
+    none: List[List[int]] = [[] for _ in k.outputs]
+    res = none
+    axes = tuple(k.outputs[0].axes)
+    plain = not any(kir.contains_reduce(o.expr) for o in k.outputs) and all(tuple(o.axes) == axes for o in k.outputs)
+    # a Triton row reduction kernel (tile shape) with outputs over (rows, lane) and outputs per row
+    # (triton_backend._plan_tile_rows): one program covers whole rows, computes its reductions and
+    # every output's block from loads made before its first store, so an input every load of which
+    # is at the lane outputs' own index is still read before it is written. A row output has
+    # another shape and never takes a buffer; an input a reduction reads along the row is not safe.
+    plan = getattr(getattr(ck, "art", None), "plan", None)
+    rows = (not plain and getattr(plan, "kind", None) == "tile" and bool(getattr(plan, "row_outputs", None))
+            and all(tuple(o.axes) in (axes, axes[:-1]) for o in k.outputs))
+    if plain or rows or (_update_epilogue(ck) and all(tuple(o.axes) == axes for o in k.outputs)):
+        loads: Dict[str, List[Any]] = {}
+        own: List[List[str]] = []        # per output: the buffers its expression loads, first load first
+        for o in k.outputs:
+            names: Dict[str, None] = {}
+            for n in kir.walk(o.expr):
+                if isinstance(n, kir.Load):
+                    loads.setdefault(n.buffer.name, []).append(n)
+                    names.setdefault(n.buffer.name)
+            own.append(list(names))
+        safe = {name for name, lds in loads.items() if all(tuple(ld.index) == axes for ld in lds)}
+        pos = {b.name: j for j, b in enumerate(k.inputs)}
+        # in the order the output's own kernel would list its inputs (``elementwise_inputs`` walks
+        # ``kernel.inputs``, the order of first load): the new param is offered the old param before
+        # a moment's buffer, the new moment its old moment before the gradient
+        res = [[pos[nm] for nm in names if nm in safe and tuple(k.inputs[pos[nm]].shape) == tuple(o.shape)
+                and k.inputs[pos[nm]].dtype == o.dtype]
+               for o, names in zip(k.outputs, own)]
+    _EW_CACHE[id(ck)] = (ck, res)
     return res
 
 
@@ -312,9 +381,72 @@ def schedule(plan, reuse: bool = True) -> Schedule:
                     return False
         return True
 
+    def multi(i: int, st) -> None:
+        """A kernel with several outputs: the rules of the loop below, one output at a time in the
+        kernel's output order, over the inputs that output's own expression reads; an input given
+        to one output (in either role) is not offered to another.
+
+        Which donated input a program output takes: when the step writes as many program outputs as
+        it has donated inputs it may take, they are paired by rank (the output that comes first
+        among the program's outputs with the input that comes first among its inputs). A training
+        step lists its carried values in one order on both sides, so each new value takes its own
+        old buffer and the carried state keeps its addresses, whatever order the expressions load
+        them in (a Nesterov step with weight decay reads the param before the momentum in both
+        outputs). Otherwise each output takes the first one its expression loads."""
+        per = elementwise_inputs_multi(st.ck)
+        scalar_ins = getattr(st, "scalar_ins", ())
+        root: Dict[int, Optional[int]] = {}      # usable input position: its program input, or None
+        for j in sorted({j for js in per for j in js}):
+            s = st.in_slots[j]
+            group = groups.group(s)
+            if j in scalar_ins or any(m in outs or m in template for m in group) or st.in_slots.count(s) > 1 \
+                    or not dead_after(s, i):
+                continue
+            if any(groups.find(x) == groups.find(s) for k, x in enumerate(st.in_slots) if k != j):
+                continue
+            root[j] = next((m for m in group if m in inputs), None)
+        first_out = {}
+        for k, s in enumerate(plan.out_slots):
+            first_out.setdefault(s, k)
+        order_in = {s: k for k, s in enumerate(plan.in_slots)}
+        finals = sorted((k for k, o in enumerate(st.outs) if o in outs), key=lambda k: first_out[st.outs[k]])
+        donated = sorted((j for j, r in root.items() if r is not None), key=lambda j: order_in[root[j]])
+        paired: Dict[int, int] = {}
+        if finals and len(finals) == len(donated) and all(j in per[k] for k, j in zip(finals, donated)):
+            paired = dict(zip(finals, donated))
+        taken: Set[int] = set(paired.values())
+        picks = []
+        for k, (out, eligible) in enumerate(zip(st.outs, per)):
+            ip, ipd = -1, paired.get(k, -1)
+            for j in eligible:
+                if j not in root or j in taken:
+                    continue
+                if root[j] is not None:
+                    if ipd >= 0 or paired:
+                        continue
+                    ipd = j
+                elif ip < 0:
+                    ip = j
+                else:
+                    continue
+                taken.add(j)
+            if ip >= 0 and ipd >= 0 and out not in outs:
+                taken.discard(ipd)      # not a program output: the intermediate is taken, as in the
+                ipd = -1                # loop below, and the donated input stays free for another output
+            for j in (ip, ipd):
+                if j >= 0:
+                    groups.union(out, st.in_slots[j])
+            # a program output over a donated input goes first when the call donates (see below)
+            picks.append((ip, ipd, out in outs and ipd >= 0, root.get(ipd)))
+        if any(a >= 0 or b >= 0 for a, b, _, _ in picks):
+            sched.inplace_multi[i] = tuple(picks)
+
     for i, st in enumerate(plan.steps):
         if type(st) is R.IndexStep and st.node.op == "index_copy" and len(st.outs) == 1:
             eligible = [0]       # index_copy rewrites rows of its input 0 and keeps the rest
+        elif type(st) is R.MultiKernelStep:
+            multi(i, st)
+            continue
         elif type(st) is not R.KernelStep or st.scalar:
             continue
         else:
@@ -453,11 +585,17 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             f.writes.append(fresh(st.slot, env[st.host]))
         elif isinstance(st, (R.FenceStep, R.WaitStep)):
             pass
+        elif isinstance(st, R.KernelStep) and st.outs is not None:      # several outputs, each with its sizes
+            for slot, dt, sizes in zip(st.outs, st.out_dtypes, st.outs_sizes):
+                shape = tuple(eval_ksize(x, bindings) for x in sizes) or (1,)
+                f.writes.append(fresh(slot, _meta(shape, dt or wdt)))
+            _kernel_workspace(st, env, dev, f)
         elif isinstance(st, R.KernelStep):
             shape = tuple(eval_ksize(x, bindings) for x in st.out_sizes) or (1,)
             f.writes.append(fresh(st.out, _meta(shape, st.out_dtype or wdt)))
             if st.true_slot is not None:
                 f.writes.append(fresh(st.true_slot, _meta(shape if st.out_sizes else (), torch.bool)))
+            _kernel_workspace(st, env, dev, f)
         elif isinstance(st, R.AdapterStep):
             f.writes.append(fresh(st.dst, torch.empty(env[st.src].shape, dtype=st.dtype, device="meta")))
         elif isinstance(st, R.ImplStep):
@@ -503,11 +641,35 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             else:
                 out = torch.nn.functional.adaptive_avg_pool2d(args[0], **st.kw)
             f.writes.append(fresh(st.out, out.contiguous()))
+        elif isinstance(st, R.ConvGradStep):     # compiler/conv_bwd.py: output and workspace
+            from .conv_bwd import output_and_workspace
+            a_, b_ = (env[s_] for s_ in st.in_slots)
+            shape, dt, ws = output_and_workspace(st.node.op, a_, b_, st.size, **st.kw)
+            f.writes.append(fresh(st.out, _meta(shape, dt)))
+            f.extra = sum(block_bytes(b, dev) for b in ws)
+            f.note = "convolution gradient workspace"
         elif isinstance(st, R.IndexStep):
             res = st.fn(_Fake(), st.attrs, [None if x is None else env[x] for x in st.in_slots])
             for slot, r in zip(st.outs, res):
                 f.writes.append(fresh(slot, r.contiguous()))
             f.note = "index range checks"
+            if st.node.op == "linear_cross_entropy" and dev == "cuda":   # its block workspace (fused_ce.py)
+                from .fused_ce import linear_workspace_bytes
+                f.extra = sum(block_bytes(b, dev) for b in linear_workspace_bytes(
+                    env[st.in_slots[0]], env[st.in_slots[1]], bool(st.node.attrs.get("grads", False)),
+                    st.node.attrs.get("out_dtype")))
+                f.note = "linear cross entropy workspace"
+            if st.node.op == "attention_grad" and dev == "cuda":   # its workspace (attention_bwd.py)
+                from .attention_bwd import workspace_bytes
+                f.extra = sum(block_bytes(b, dev) for b in workspace_bytes(
+                    *(env[s_] for s_ in st.in_slots[:5]), has_lse=getattr(st, "lse_slot", None) is not None))
+                f.note = "attention backward workspace"
+            if st.node.op == "scatter_add" and dev == "cuda" and st.attrs.get("dim", 0) % max(1, env[st.in_slots[0]].dim()) == 0:
+                from .gather_native import scatter_rows_applies, scatter_rows_workspace
+                x, i, q = (env[s_] for s_ in st.in_slots[:3])
+                if scatter_rows_applies(tuple(x.shape), tuple(i.shape), tuple(i.stride()), tuple(q.shape)):
+                    f.extra = block_bytes(scatter_rows_workspace(x.shape[0], i.shape[0]), dev)
+                    f.note = "embedding gradient workspace"
         elif isinstance(st, R.RandomStep):
             shape = shape_of(st.shape_idx)
             declared = st.node.output.type.dtype
@@ -646,6 +808,20 @@ def walk(plan, facts: List[StepFacts], sched: Schedule, donated: bool, clone_out
             if k is None or holders[k] != 1 or k in pinned or (covers is not None and
                                                                 not covers.get(step.in_slots[ip], True)):
                 ip = None
+        into: Dict[int, int] = {}       # a kernel with several outputs: output slot -> the input it takes
+        for out, (a, b, dfirst, _) in zip(getattr(step, "outs", None) or (), sched.inplace_multi.get(i, ())):
+            j = a if a >= 0 else None
+            if donated and (j is None or dfirst) and b >= 0:
+                j = b
+            if j is None:
+                continue
+            k = sid.get(step.in_slots[j])
+            if k is None or holders[k] != 1 or k in pinned or (covers is not None and
+                                                                not covers.get(step.in_slots[j], True)):
+                continue
+            into[out] = j
+        if into:
+            w.inplace_steps += 1        # one launch, however many of its outputs take a buffer
         before = live
         for slot, nbytes, src in f.writes:
             live -= release(slot)   # a recompute step writes a slot again (normally dropped already)
@@ -653,6 +829,9 @@ def walk(plan, facts: List[StepFacts], sched: Schedule, donated: bool, clone_out
                 src = step.in_slots[ip]
                 nbytes = 0
                 w.inplace_steps += 1
+            elif slot in into:
+                src = step.in_slots[into[slot]]
+                nbytes = 0
             if src is not None and src in sid:
                 k = sid[src]
                 sid[slot] = k
@@ -841,6 +1020,25 @@ def input_metas(cp, dims_or_inputs) -> Tuple[Dict[str, int], List[torch.Tensor]]
     return values, metas
 
 
+def _kernel_workspace(st, env, dev, f) -> None:
+    """The float32 workspace a CUDA contraction or attention launch allocates and frees inside its
+    call (split K partials, split KV chunks) as the step's extra bytes; a note where the config is
+    only chosen at the first launch (a tuning search or a library duel)."""
+    ask = getattr(st.ck, "planned_workspace_elems", None)
+    if dev != "cuda" or ask is None:
+        return
+    names = getattr(st.ck, "_in_names", None)
+    if names is None or len(names) != len(st.in_slots):
+        return
+    scalar = set(getattr(st, "scalar_ins", None) or ())
+    got = {n: (env[s].reshape(1) if i in scalar else env[s]) for i, (n, s) in enumerate(zip(names, st.in_slots))}
+    elems = ask(got)
+    if elems is None:
+        f.note = "kernel workspace chosen at the first launch"
+    elif elems:
+        f.extra = block_bytes(4 * elems, dev)
+
+
 def plan_memory(cp, dims_or_inputs=None, donate: bool = False, rounding: bool = True) -> MemoryPlan:
     prev = _ROUND[0]
     _ROUND[0] = rounding
@@ -899,6 +1097,10 @@ def _plan_memory(cp, dims_or_inputs=None, donate: bool = False) -> MemoryPlan:
             notes.append(f"{n} random steps: the keyed generator's own temporaries are not planned")
         elif nt == "index range checks":
             notes.append(f"{n} index steps: their range check temporaries are not planned")
+        elif nt == "kernel workspace chosen at the first launch":
+            notes.append(f"{n} kernels: a split K or split KV workspace whose config is chosen at the "
+                         f"first launch (a tuning search or a library duel) is not planned; plan again "
+                         f"after a call at this shape")
         else:
             notes.append(f"{n} steps: {nt}")
     return MemoryPlan(cp.program.name, dev, cp.opts.dtype, values, w.peak, resident, w.end, hold.peak, noip.peak,

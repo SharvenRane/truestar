@@ -1,7 +1,7 @@
 # Dynamic shapes
 
 Author: Sharven Rane. 2026-11-24. Code: `src/truestar/compiler/dynamic.py`, tests
-`tests/test_dynamic_shapes.py`, benchmark `scripts/bench_dynshape.py`. Codes TS1420 to TS1427.
+`tests/test_dynamic_shapes.py`, benchmark `scripts/bench_dynshape.py`, half precision sweep `scripts/probe_dynshape_half.py`. Codes TS1420 to TS1428.
 
 One compile serves every batch size and sequence length inside declared ranges, and the result at
 every shape is bitwise the result of compiling that exact shape statically.
@@ -18,7 +18,7 @@ dp.prove([(x37,), (x200,)])               # static compile per shape, bits compa
 
 ## How it works
 
-The compiler already keeps symbolic dims symbolic (docs/COMPILER.md, Control flow and symbolic
+The compiler already keeps symbolic dims symbolic (docs/history/COMPILER_LOG.md, Control flow and symbolic
 dims): one Truestar compile, kernels bind sizes at call time, tails are masked in the kernel
 (`lane < N`), Triton does not specialize sizes. Block sizes over a symbolic reduced axis follow the
 next power of two, so those are the buckets in which Triton compiles a variant. This layer adds:
@@ -71,13 +71,43 @@ T 3 to 384; decoder prefill block (pre norm, causal SDPA, GELU MLP) d 256, batch
   runtime arguments instead of literals.
 * Per bucket verification skipped 78 (encoder) and 86 (prefill) kernel checks but saved no
   measurable time: each check costs 5 to 50 ms at these sizes, inside run to run noise. It is
-  opt in until a workload where checks dominate (batch 64 resnet18, docs/COMPILER.md) shows a gain.
+  opt in until a workload where checks dominate (batch 64 resnet18, docs/history/COMPILER_LOG.md) shows a gain.
 * Before the BR fix the same sweep found the differences named above; after it,
   `tests/test_dynamic_shapes.py` (prove at 6 shapes per model) passes on CPU and on the L4.
 
+## Half precision (2026-11-25)
+
+The bitwise promise now holds in float16 and bfloat16 as well, measured on the sweeps above (20
+sequence lengths for the encoder layer and the prefill block, 20 batch sizes for the MLP),
+`compile_dynamic(..., dtype=..., verify="bucket")` against `compile_program(..., deterministic=True)`
+at each shape (`scripts/probe_dynshape_half.py`, RTX 5070 Ti shared with other jobs):
+
+| Model | float16 | bfloat16 | float32 (control) |
+|---|---|---|---|
+| Encoder layer, T 3 to 384 | 0 of 20 shapes differ (before: 7 of 20, up to 144 of 32768 elements) | 0 of 20 (before: 1 of 20, 52 elements) | 0 of 20 |
+| Prefill block, T 3 to 384 | 0 of 20 | 0 of 20 | 0 of 20 |
+| MLP, batch 1 to 128 | 0 of 20 | 0 of 20 | 0 of 20 |
+
+**What differed and the fix.** Not a launch choice: the configs of every kernel were the same in
+both compiles. The non causal attention kernel's source differs only in its key count, a literal
+in the static compile and a runtime argument in the dynamic one, and with the literal the compiler
+folded the loop bounds and contracted another set of `a * b + c` into one rounding (fused multiply
+add). Compiled with `enable_fp_fusion=False` both agreed at every shape. A deterministic attention
+kernel now writes each multiply add of its online softmax as one (`tl.fma` for the running sum and
+the split KV merge, the rescaled accumulator as the dot's own accumulator) and launches with
+`enable_fp_fusion=False`, so no compiler pass decides the roundings (`triton_backend.gen_attention`,
+CODEGEN_VERSION 8). Non deterministic attention is unchanged. `bitwise_static` refuses an attention
+kernel compiled without the spelled form (the `_sched` measurement hook) with TS1428. The scores keep a separate multiply
+and subtract (two roundings where the fused build could make one); step time
+(`scripts/bench_spelled_fma.py`, L4 on Modal, median of 15 rounds, deterministic, spelled over the
+compiler's fusion): scaled_dot_product_attention full and causal at 4x8x1024x64 and 1x16x4096x128,
+encoder layer and prefill block at T 384, float16 0.965 to 1.010, bfloat16 0.976 to 1.010: no cost. The bits of deterministic attention therefore changed once with
+this version (still verified against float64 on the first call); the causal prefill and float32
+had matched before and still match.
+
 ## Limits
 
-* Not run on any other GPU than the L4 here, not in float16 or bfloat16.
+* Half precision measured on the RTX 5070 Ti only (float32 on the L4 and the 5070 Ti).
 * `verify="bucket"` trusts a kernel binary verified at one shape for the others of its bucket; tail
   paths at other sizes are covered by the kernel test suite, not per call.
 * `prove` needs the torch module (TS1427 for an IR program).

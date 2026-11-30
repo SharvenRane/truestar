@@ -51,7 +51,15 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 class Int8Simulator:
     """Fake quantized copy of a model on CPU. `run(keep)` returns logits with the layers in `keep`
-    left in float32 and every other quantizable layer in simulated INT8."""
+    left in float32 and every other quantizable layer in simulated INT8.
+
+    Args:
+        model: the nn.Module to simulate; a float32 CPU copy is used.
+        eval_x: evaluation inputs, a tensor split into batches of 64.
+        calib_x: inputs that set the activation ranges, a tensor.
+        w_bits: weight bits, an int, default 8.
+        a_bits: activation bits, an int, default 8.
+    """
 
     def __init__(self, model: nn.Module, eval_x: torch.Tensor, calib_x: torch.Tensor,
                  w_bits: int = 8, a_bits: int = 8):
@@ -106,6 +114,7 @@ class Int8Simulator:
 
     @property
     def total_macs(self) -> int:
+        """Multiply adds per sample of all quantizable layers (Conv1d, Conv2d, Linear), as seen in the calibration pass."""
         return sum(self.macs.values())
 
     def _quant_weight(self, w: torch.Tensor) -> torch.Tensor:
@@ -128,6 +137,14 @@ class Int8Simulator:
         return h
 
     def run(self, keep: Iterable[str] = ()) -> torch.Tensor:
+        """Run the evaluation inputs through the model with simulated INT8.
+
+        Args:
+            keep: names of the quantizable layers left in float32 (default none: every one is quantized).
+        Returns:
+            torch.Tensor: the concatenated outputs for the evaluation inputs. The model's weights are put
+            back afterwards, and the run counter ``runs`` goes up by one.
+        """
         keep = set(keep)
         hooks = []
         try:
@@ -149,14 +166,51 @@ class Int8Simulator:
         return out
 
     def flips(self, logits: torch.Tensor) -> int:
+        """Count the inputs whose predicted class differs from the float64 reference.
+
+        Args:
+            logits: the output of ``run`` [N, classes].
+        Returns:
+            int: the number of rows whose argmax over dim 1 differs from the reference's.
+        """
         return int((logits.argmax(1) != self.reference.argmax(1)).sum())
 
     def error(self, logits: torch.Tensor) -> float:
+        """Relative error of logits against the float64 reference.
+
+        Args:
+            logits: the output of ``run``, one row per evaluation input.
+        Returns:
+            float: norm(logits - reference) / norm(reference) in float64; 0.0 when they are equal.
+        """
         return _rel(logits, self.reference)
 
 
 @dataclass
 class PrecisionPlan:
+    """Result of ``select_precision``: the units to ``keep`` in float so simulated INT8 flips are at most
+    ``target_flips``, flips and errors before and after, and the share of compute kept in float.
+
+    Args:
+        model_name: name of the model, a str.
+        scheme: the quantization scheme that was simulated, a str such as "w8a8 fake quant".
+        n_inputs: number of evaluation inputs, an int.
+        target_flips: the most predicted class flips allowed, an int.
+        keep: the units kept in float, a list of str.
+        keep_leaves: the quantizable layers those units cover, a list of str.
+        n_leaves: number of quantizable layers, an int.
+        flips_before: flips with every layer in INT8, an int.
+        flips_after: flips with the kept units in float, an int.
+        err_before: relative error with every layer in INT8, a float.
+        err_after: relative error with the kept units in float, a float.
+        compute_fraction: multiply accumulates kept in float over all quantizable ones, a float.
+        ranking_source: "measured" or "layer error data".
+        ranking: (unit, score) pairs, best first.
+        steps: the keep and drop steps taken, a list of dicts, default empty.
+        simulations: number of simulated runs, an int, default 0.
+        notes: extra remarks, a list of str, default empty.
+    """
+
     model_name: str
     scheme: str
     n_inputs: int
@@ -177,10 +231,12 @@ class PrecisionPlan:
 
     @property
     def met(self) -> bool:
+        """True when the verified flips after keeping the chosen units in float are at most ``target_flips``."""
         return self.flips_after <= self.target_flips
 
     @property
     def issue(self) -> Issue:
+        """The Issue of the plan: TS094 when the flip target is met in simulation, TS095 when it is not."""
         if self.met:
             return Issue("TS094", f"verified in simulation: keeping {len(self.keep_leaves)} of "
                                   f"{self.n_leaves} layers in float takes flips "
@@ -198,6 +254,12 @@ class PrecisionPlan:
                 "where": "truestar.remote.qai_hub_quant.HubSession.quantize (not wired yet)"}
 
     def as_dict(self) -> Dict[str, Any]:
+        """The plan as a JSON ready dict.
+
+        Returns:
+            dict of every field, with "ranking" as a list of {"unit", "score"} dicts, plus "met", "issue"
+            (the dict of the Issue) and "qai_hub_hint".
+        """
         d = {k: v for k, v in self.__dict__.items()}
         d["ranking"] = [{"unit": u, "score": s} for u, s in self.ranking]
         d["met"] = self.met
@@ -206,11 +268,23 @@ class PrecisionPlan:
         return d
 
     def to_text(self) -> str:
+        """The plan as readable text.
+
+        Returns:
+            str: the scheme and target, the ranking source, the flips and output error before and after, the
+            units kept in float and the share of compute they hold.
+        """
         from .output import plan_text
 
         return plan_text(self)
 
     def to_agent(self) -> Dict[str, Any]:
+        """The plan in the agent JSON schema (docs/AGENT_INTERFACE.md).
+
+        Returns:
+            dict with status "resolved" or "unresolved", the exit code, the issue, ``as_dict()`` under
+            "precision_plan" and one next action that lists the layers to leave out of INT8.
+        """
         from .output import plan_agent
 
         return plan_agent(self)
@@ -251,6 +325,18 @@ def select_precision(model: nn.Module, eval_x: torch.Tensor, calib_x: Optional[t
     `layer_errors`: optional per layer error data (mapping name -> error in forward order, a
     truestar.remote.agreement.LayerBlame, or rows with name and error). When given, its names are
     the units and the ranking comes from it; otherwise each unit is measured.
+
+    Args:
+        model: the nn.Module to quantize in simulation.
+        eval_x: evaluation inputs, a tensor.
+        calib_x: calibration inputs, a tensor; default None (eval_x).
+        target_flips: the most predicted class flips allowed, an int, default 0.
+        units: names of the units that may be kept, default None (every quantizable layer, or the names in layer_errors).
+        layer_errors: per layer error data (a mapping name to error in forward order, a truestar.remote.agreement.LayerBlame, or rows with name and error); default None (each unit is measured).
+        model_name: name used in the plan, default None.
+        simulator: an Int8Simulator to reuse, default None (one is built).
+    Returns:
+        a PrecisionPlan.
     """
     sim = simulator or Int8Simulator(model, eval_x, eval_x if calib_x is None else calib_x)
     notes: List[str] = []

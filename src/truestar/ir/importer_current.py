@@ -69,6 +69,12 @@ def _diff(c, a):
     return x
 
 
+@aten("aten.broadcast_to.default")
+def _broadcast_to(c, a):
+    """``broadcast_to`` is ``expand`` (WavLM's relative position bias calls it; hf_top_coverage)."""
+    return _op(c, "expand", c.tensor(a["self"]), shape=c.dims(a["size"]))
+
+
 @aten("aten.square.default")
 def _square(c, a):
     x = c.tensor(a["self"])
@@ -301,3 +307,793 @@ def resolve_string_padding(c, x: Value, w: Value, padding: str, stride, dilation
 
 
 from . import importer_text  # noqa: E402,F401  (text, retrieval, speech and vision language sweep)
+
+
+# ----------------------------------------------------------------------------- core ATen ops (coverage 2, 2026-11-28)
+#
+# The function level scan of docs/MODEL_COVERAGE.md ("Core ATen ops") exported 217 common torch
+# functions one by one: 79 imported. torch's own decompositions of the ops without a handler
+# (importer._decompose_unknown) brought most of the rest onto known ops; what they end in, and
+# what has no decomposition, is lowered here onto existing IR ops, each from its mathematical
+# definition:
+#
+# * ``atan``: |x| above 1 is pi/2 - atan(1/|x|); one half angle step z -> z / (1 + sqrt(1 + z^2))
+#   brings the argument below tan(pi/8) = 0.414, where 22 terms of the odd series leave less than
+#   1e-18 relative; times 2. ``asin`` is atan(x / sqrt((1 - x)(1 + x))), ``acos`` is
+#   2 atan(sqrt((1 - x) / (1 + x))) (no cancellation near 1), ``atan2`` is atan(|y| / |x|) placed
+#   in its quadrant by the signs, signed zeros and the infinite corners included.
+# * ``sinh`` is (expm1(x) - expm1(-x)) / 2 (no cancellation near 0), ``cosh`` (exp(x) + exp(-x)) / 2;
+#   above 700 both are (e^(|x|/2) / 2) e^(|x|/2), which overflows where the function does and not before.
+#   ``tan`` is sin / cos. ``asinh`` is log1p(a + a^2 / (1 + sqrt(1 + a^2))) of a = |x| with the
+#   sign of x, ``acosh`` log1p(t + sqrt(t) sqrt(t + 2)) of t = x - 1, both log(2a) above 1e8 (the
+#   squares would overflow); ``atanh`` is log1p(2a / (1 - a)) / 2 with the sign of x.
+# * ``log2``, ``log10``: log(x) divided by the constant; ``exp2`` is ``pow`` of base 2 (exp(x ln 2)
+#   would miss the overflow at 1024 and the underflow at -1075 by the rounding of the product).
+# * ``round`` (half to even), ``trunc``: from ``floor``, exact, signed zeros kept, gradient 0.
+# * ``isnan``, ``isinf``, ``isposinf``, ``isneginf``, ``isfinite``, ``logical_xor``, ``clamp`` with
+#   tensor bounds, ``hypot``, ``copysign``, ``fmax``, ``fmin``, ``xlogy``, ``nanmean``.
+# * ``prod`` over everything and ``cumprod``: sequential products along a fixed size.
+# * ``diagonal``: the two dims flattened and a strided slice (a view in torch, a slice here).
+# * ``scatter_add``; ``scatter`` with a source tensor: the last write along the dim wins, which is
+#   what torch's CPU kernel does and one of the results torch allows for repeated indices;
+#   ``scatter_reduce`` (sum, mean, amax, amin).
+# * ``argsort``, ``msort``, ``kthvalue``, ``median``: through the stable ``sort``; ``searchsorted``:
+#   the count of sequence elements below each value.
+# * layout: ``mT``, ``mH`` and ``adjoint`` of real tensors, ``narrow``, ``ravel``, ``unfold``,
+#   ``tensor_split``, ``atleast_1d/2d/3d``.
+# * constants: ``eye``, ``linspace``, ``logspace``, ``tril_indices``, ``triu_indices`` and the
+#   window functions with fixed arguments are computed once by torch at import and stored in
+#   torch's dtype, so they are the bits the model sees in PyTorch.
+# * ``cdist`` and ``pdist`` (p of 1, 2 or inf): norms of the differences, pair by pair.
+
+_LN2 = math.log(2.0)
+_BIG = 1.0e8          # above it sqrt(1 + a^2) is a in float64 and log(2a) is the function
+_EXP_SAFE = 700.0     # exp(700) is finite in float64
+
+
+def _floatv(c, x: Value) -> Value:
+    """torch computes these functions of an integer tensor in the default float dtype."""
+    return x if x.type.dtype.is_floating_point else _op(c, "cast", x, dtype=torch.get_default_dtype())
+
+
+def _signed(c, x: Value, mag: Value) -> Value:
+    """An odd function with slope 1 at zero from its value at |x|: zero (of either sign) is x itself.
+    The magnitude is read once (times -1 or 1): the kernel backends inline shared subexpressions."""
+    zero = _f(c, 0.0, x)
+    r = _op(c, "mul", mag, _op(c, "where", _op(c, "lt", x, zero), _f(c, -1.0, x), _f(c, 1.0, x)))
+    return _op(c, "where", _op(c, "eq", x, zero), x, r)
+
+
+def _stored(c, v: Value) -> Value:
+    """v as a sum over a new axis of size 1: the same value (one term, exact), but a reduction, which
+    the compiler computes once and stores. A series reads its argument once per term, and the kernel
+    backends inline an elementwise value into every reader (the 45 copies of the half angle step
+    made a kernel numba could not compile)."""
+    return _op(c, "sum", _reshape(c, v, list(v.type.shape) + [1]), dims=[v.type.rank], keepdim=False)
+
+
+_ATAN_TERMS = 22      # (tan(pi/8))^2 = 0.1716; 0.1716^22 / 45 is below 1e-18
+
+
+def _atan_unit(c, r: Value) -> Value:
+    """atan of r in [0, 1]: one half angle step z = r / (1 + sqrt(1 + r^2)) <= tan(pi/8), the odd
+    series in z, times 2. r is read three times and the series reads z^2 once per term, which keeps
+    the fused kernel expression small."""
+    one = _f(c, 1.0, r)
+    z = _stored(c, _op(c, "div", r, _op(c, "add", one, _op(c, "sqrt", _op(c, "add", one, _op(c, "mul", r, r))))))
+    z2 = _op(c, "mul", z, z)
+    acc = None
+    for k in range(_ATAN_TERMS - 1, -1, -1):
+        coef = _f(c, (-1.0) ** k / (2 * k + 1), r)
+        acc = coef if acc is None else _op(c, "add", coef, _op(c, "mul", z2, acc))
+    return _op(c, "mul", _op(c, "mul", z, acc), _f(c, 2.0, r))
+
+
+def _atan_pos(c, ax: Value) -> Value:
+    """atan of a value that is not negative (inf gives pi/2, nan stays nan): above 1 it is
+    pi/2 - atan(1 / ax). min(1 / ax, ax) is the argument in [0, 1] (0 for 0 and for inf; at 1 the
+    second operand, ax, is taken, so the slope there is the one of the lower branch)."""
+    one = _f(c, 1.0, ax)
+    big = _op(c, "gt", ax, one)
+    t = _atan_unit(c, _op(c, "minimum", _op(c, "div", one, ax), ax))
+    sign = _op(c, "where", big, _f(c, -1.0, ax), one)
+    return _op(c, "add", _op(c, "where", big, _f(c, math.pi / 2, ax), _f(c, 0.0, ax)), _op(c, "mul", t, sign))
+
+
+def atan_value(c, x: Value) -> Value:
+    x = _floatv(c, x)
+    return _signed(c, x, _atan_pos(c, _op(c, "abs", x)))
+
+
+@aten("aten.atan.default", "aten.arctan.default")
+def _atan(c, a):
+    return atan_value(c, c.tensor(a["self"]))
+
+
+@aten("aten.asin.default", "aten.arcsin.default")
+def _asin(c, a):
+    x = _floatv(c, c.tensor(a["self"]))
+    one = _f(c, 1.0, x)
+    root = _op(c, "sqrt", _op(c, "mul", _op(c, "sub", one, x), _op(c, "add", one, x)))
+    return atan_value(c, _op(c, "div", x, root))
+
+
+@aten("aten.acos.default", "aten.arccos.default")
+def _acos(c, a):
+    x = _floatv(c, c.tensor(a["self"]))
+    one = _f(c, 1.0, x)
+    root = _op(c, "sqrt", _op(c, "div", _op(c, "sub", one, x), _op(c, "add", one, x)))
+    return _op(c, "mul", _atan_pos(c, root), _f(c, 2.0, x))
+
+
+def _negative(c, v: Value) -> Value:
+    """True where v is below zero or is -0.0 (whose reciprocal is -inf)."""
+    zero = _f(c, 0.0, v)
+    minus_zero = _op(c, "logical_and", _op(c, "eq", v, zero), _op(c, "lt", _op(c, "div", _f(c, 1.0, v), v), zero))
+    return _op(c, "logical_or", _op(c, "lt", v, zero), minus_zero)
+
+
+@aten("aten.atan2.default", "aten.arctan2.default")
+def _atan2(c, a):
+    y = _floatv(c, c.tensor(a["self"]))
+    x = _floatv(c, c.tensor(a["other"]))
+    if x.type.dtype != y.type.dtype:
+        dt = torch.promote_types(x.type.dtype, y.type.dtype)
+        x, y = _op(c, "cast", x, dtype=dt), _op(c, "cast", y, dtype=dt)
+    one, zero, inf = _f(c, 1.0, y), _f(c, 0.0, y), _f(c, math.inf, y)
+    ay, ax = _op(c, "abs", y), _op(c, "abs", x)
+    both_inf = _op(c, "logical_and", _op(c, "eq", ay, inf), _op(c, "eq", ax, inf))      # the corners: pi/4
+    both_zero = _op(c, "logical_and", _op(c, "eq", ay, zero), _op(c, "eq", ax, zero))   # 0 / 0: angle 0
+    # the plain quotient is nan at 0 / 0 and inf / inf; those two angles are set after the series,
+    # so the series reads the quotient only
+    q = _atan_pos(c, _op(c, "div", ay, ax))
+    q = _op(c, "where", both_zero, zero, _op(c, "where", both_inf, _f(c, math.pi / 4, y), q))
+    left = _negative(c, x)
+    r = _op(c, "add", _op(c, "where", left, _f(c, math.pi, y), zero),
+            _op(c, "mul", q, _op(c, "where", left, _f(c, -1.0, y), one)))
+    return _op(c, "mul", r, _op(c, "where", _negative(c, y), _f(c, -1.0, y), one))
+
+
+def _hyperbolic(c, a, odd: bool) -> Value:
+    x = _floatv(c, c.tensor(a["self"]))
+    ax = _op(c, "abs", x)
+    half = _f(c, 0.5, x)
+    small = _op(c, "clamp", x, min=-_EXP_SAFE, max=_EXP_SAFE)
+    if odd:
+        core = _op(c, "mul", _op(c, "sub", _op(c, "expm1", small), _op(c, "expm1", _op(c, "neg", small))), half)
+    else:
+        core = _op(c, "mul", _op(c, "add", _op(c, "exp", small), _op(c, "exp", _op(c, "neg", small))), half)
+    # e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2): halving is exact, and the product overflows where the
+    # function does (e^-|x| is far below half an ulp of it)
+    root = _op(c, "exp", _op(c, "mul", ax, half))
+    tail = _op(c, "mul", _op(c, "mul", root, half), root)
+    if odd:
+        tail = _op(c, "where", _op(c, "lt", x, _f(c, 0.0, x)), _op(c, "neg", tail), tail)
+    return _op(c, "where", _op(c, "gt", ax, _f(c, _EXP_SAFE, x)), tail, core)
+
+
+@aten("aten.sinh.default")
+def _sinh(c, a):
+    return _hyperbolic(c, a, True)
+
+
+@aten("aten.cosh.default")
+def _cosh(c, a):
+    return _hyperbolic(c, a, False)
+
+
+@aten("aten.tan.default")
+def _tan(c, a):
+    x = _floatv(c, c.tensor(a["self"]))
+    return _op(c, "div", _op(c, "sin", x), _op(c, "cos", x))
+
+
+def _log_2a(c, v: Value, big) -> Value:
+    """log(2 v) where ``big``, read as log(2) elsewhere (finite, and no gradient through the where)."""
+    return _op(c, "add", _op(c, "log", _op(c, "where", big, v, _f(c, 1.0, v))), _f(c, _LN2, v))
+
+
+@aten("aten.asinh.default", "aten.arcsinh.default")
+def _asinh(c, a):
+    from .importer_extra import _log1p
+    x = _floatv(c, c.tensor(a["self"]))
+    ax = _op(c, "abs", x)
+    one = _f(c, 1.0, x)
+    s = _op(c, "clamp", ax, min=None, max=_BIG)
+    s2 = _op(c, "mul", s, s)
+    core = _log1p(c, _op(c, "add", s, _op(c, "div", s2, _op(c, "add", one, _op(c, "sqrt", _op(c, "add", one, s2))))))
+    big = _op(c, "gt", ax, _f(c, _BIG, x))
+    return _signed(c, x, _op(c, "where", big, _log_2a(c, ax, big), core))
+
+
+@aten("aten.acosh.default", "aten.arccosh.default")
+def _acosh(c, a):
+    from .importer_extra import _log1p
+    x = _floatv(c, c.tensor(a["self"]))
+    t = _op(c, "clamp", _op(c, "sub", x, _f(c, 1.0, x)), min=None, max=_BIG)
+    # sqrt(t) is nan for every x below 1, as the function
+    core = _log1p(c, _op(c, "add", t, _op(c, "mul", _op(c, "sqrt", t), _op(c, "sqrt", _op(c, "add", t, _f(c, 2.0, x))))))
+    big = _op(c, "gt", x, _f(c, _BIG, x))
+    return _op(c, "where", big, _log_2a(c, x, big), core)
+
+
+@aten("aten.atanh.default", "aten.arctanh.default")
+def _atanh(c, a):
+    from .importer_extra import _log1p
+    x = _floatv(c, c.tensor(a["self"]))
+    ax = _op(c, "abs", x)
+    ratio = _op(c, "div", _op(c, "mul", ax, _f(c, 2.0, x)), _op(c, "sub", _f(c, 1.0, x), ax))
+    return _signed(c, x, _op(c, "mul", _log1p(c, ratio), _f(c, 0.5, x)))
+
+
+def _log_base(base: float):
+    def fn(c, a):
+        x = _floatv(c, c.tensor(a["self"]))
+        return _op(c, "div", _op(c, "log", x), _f(c, math.log(base), x))
+    return fn
+
+
+aten("aten.log2.default")(_log_base(2.0))
+aten("aten.log10.default")(_log_base(10.0))
+
+
+@aten("aten.exp2.default")
+def _exp2(c, a):
+    from .importer import HANDLERS
+    return HANDLERS["aten.pow.Scalar"](c, {"self": 2.0, "exponent": _floatv(c, c.tensor(a["self"]))})
+
+
+def round_value(c, x: Value) -> Value:
+    """Round half to even. floor(x) and x - floor(x) are exact, so the tie test is too."""
+    if not x.type.dtype.is_floating_point:
+        return x
+    f = floor_value(c, x)
+    d = _op(c, "sub", x, f)
+    half = _f(c, 0.5, x)
+    h = _op(c, "mul", f, half)
+    odd = _op(c, "ne", floor_value(c, h), h)
+    up = _op(c, "logical_or", _op(c, "gt", d, half), _op(c, "logical_and", _op(c, "eq", d, half), odd))
+    r = _op(c, "add", f, _op(c, "cast", up, dtype=x.type.dtype))
+    # a zero result has the sign of x (round(-0.2) is -0.0); x * 0 is that zero
+    zero = _f(c, 0.0, x)
+    return _op(c, "frozen", _op(c, "where", _op(c, "eq", r, zero), _op(c, "mul", x, zero), r))
+
+
+@aten("aten.round.default", "aten.round.decimals")
+def _round(c, a):
+    if a.get("decimals", 0) not in (0, None):
+        _unsupported(c, f"round to {a['decimals']} decimals (10^n times x is not exact in binary, so the ties of "
+                        "torch's result cannot be reproduced from the IR's ops)")
+    return round_value(c, c.tensor(a["self"]))
+
+
+def trunc_value(c, x: Value) -> Value:
+    if not x.type.dtype.is_floating_point:
+        return x
+    below = _op(c, "neg", floor_value(c, _op(c, "neg", x)))      # -floor(-x): toward zero, -0.0 kept
+    return _op(c, "where", _op(c, "lt", x, _f(c, 0.0, x)), below, floor_value(c, x))
+
+
+@aten("aten.trunc.default", "aten.fix.default")
+def _trunc(c, a):
+    return trunc_value(c, c.tensor(a["self"]))
+
+
+def _false_like(c, x: Value) -> Value:
+    return _op(c, "full_like", x, value=False, dtype=torch.bool)
+
+
+def _is(kind: str):
+    def fn(c, a):
+        x = c.tensor(a["self"])
+        if not x.type.dtype.is_floating_point:
+            return _op(c, "logical_not", _false_like(c, x)) if kind == "finite" else _false_like(c, x)
+        if kind == "nan":
+            return _op(c, "ne", x, x)
+        inf = _f(c, math.inf, x)
+        if kind == "inf":
+            return _op(c, "eq", _op(c, "abs", x), inf)
+        if kind == "posinf":
+            return _op(c, "eq", x, inf)
+        if kind == "neginf":
+            return _op(c, "eq", x, _f(c, -math.inf, x))
+        return _op(c, "lt", _op(c, "abs", x), inf)       # finite: false for nan too
+    return fn
+
+
+for _kind in ("nan", "inf", "posinf", "neginf", "finite"):
+    aten(f"aten.is{_kind}.default")(_is(_kind))
+
+
+def _as_bool(c, x: Value) -> Value:
+    return x if x.type.dtype == torch.bool else _op(c, "ne", x, c.const(0, x))
+
+
+@aten("aten.logical_xor.default")
+def _logical_xor(c, a):
+    return _op(c, "ne", _as_bool(c, c.tensor(a["self"])), _as_bool(c, c.tensor(a["other"])))
+
+
+@aten("aten.__xor__.Tensor", "aten.bitwise_xor.Tensor", "aten.__xor__.Scalar", "aten.bitwise_xor.Scalar")
+def _bitwise_xor(c, a):
+    x = c.tensor(a["self"])
+    y = c.operand(a["other"], x)
+    if x.type.dtype != torch.bool or y.type.dtype != torch.bool:
+        from .importer import _int_bitwise
+        return _int_bitwise(c, "bitwise_xor", x, y)
+    return _op(c, "ne", x, y)
+
+
+@aten("aten.clamp.Tensor", "aten.clip.Tensor")
+def _clamp_tensor(c, a):
+    x = c.tensor(a["self"])
+    if a.get("min") is not None:
+        x = _op(c, "maximum", x, c.tensor(a["min"]))
+    if a.get("max") is not None:
+        x = _op(c, "minimum", x, c.tensor(a["max"]))
+    return x
+
+
+@aten("aten.hypot.default")
+def _hypot(c, a):
+    x = c.tensor(a["self"])
+    ax, ay = _op(c, "abs", x), _op(c, "abs", c.tensor(a["other"]))
+    hi, lo = _op(c, "maximum", ax, ay), _op(c, "minimum", ax, ay)
+    zero, one = _f(c, 0.0, x), _f(c, 1.0, x)
+    # hi sqrt(1 + (lo / hi)^2): no overflow of the squares; 0 at the origin, inf when either is inf
+    flat = _op(c, "logical_or", _op(c, "eq", hi, zero), _op(c, "eq", hi, _f(c, math.inf, x)))
+    ratio = _op(c, "div", _op(c, "where", flat, zero, lo), _op(c, "where", flat, one, hi))
+    return _op(c, "mul", hi, _op(c, "sqrt", _op(c, "add", one, _op(c, "mul", ratio, ratio))))
+
+
+@aten("aten.copysign.Tensor", "aten.copysign.Scalar")
+def _copysign(c, a):
+    x = _floatv(c, c.tensor(a["self"]))
+    s = c.operand(a["other"], x)
+    s = _floatv(c, s) if s.type.rank else s
+    mag = _op(c, "abs", x)
+    return _op(c, "where", _negative(c, s), _op(c, "neg", mag), mag)
+
+
+def _nan_skipping(op: str):
+    def fn(c, a):
+        x, y = c.tensor(a["self"]), c.tensor(a["other"])
+        best = _op(c, op, x, y)
+        if not x.type.dtype.is_floating_point:
+            return best
+        # a nan operand gives the other one (nan only when both are)
+        return _op(c, "where", _op(c, "ne", x, x), y, _op(c, "where", _op(c, "ne", y, y), x, best))
+    return fn
+
+
+aten("aten.fmax.default")(_nan_skipping("maximum"))
+aten("aten.fmin.default")(_nan_skipping("minimum"))
+
+
+@aten("aten.xlogy.Tensor", "aten.xlogy.Scalar_Other")
+def _xlogy(c, a):
+    x = _floatv(c, c.tensor(a["self"]))
+    y = c.operand(a["other"], x)
+    y = _floatv(c, y) if y.type.rank else y
+    # x log(y); where x is 0 the log reads 1, so the product is 0 even for y of 0 or inf; nan for a nan y
+    val = _op(c, "mul", x, _op(c, "log", _op(c, "where", _op(c, "eq", x, _f(c, 0.0, x)), _f(c, 1.0, x), y)))
+    return _op(c, "where", _op(c, "ne", y, y), y, val)
+
+
+@aten("aten.nanmean.default")
+def _nanmean(c, a):
+    x = c.tensor(a["self"])
+    if a.get("dtype") is not None and a["dtype"] != x.type.dtype:
+        x = _op(c, "cast", x, dtype=a["dtype"])
+    dim = a.get("dim")
+    r = max(x.type.rank, 1)
+    dims = None if dim is None or dim == [] else ([dim % r] if isinstance(dim, int) else [d % r for d in dim])
+    keep = bool(a.get("keepdim", False))
+    real = _op(c, "eq", x, x)
+    total = _op(c, "sum", _op(c, "where", real, x, _f(c, 0.0, x)), dims=dims, keepdim=keep)
+    count = _op(c, "sum", _op(c, "cast", real, dtype=x.type.dtype), dims=dims, keepdim=keep)
+    return _op(c, "div", total, count)
+
+
+def _static(c, x: Value, d: int, what: str) -> int:
+    n = x.type.shape[d]
+    if not isinstance(n, int):
+        _unsupported(c, f"{what} along a symbolic dim ({n})", "TS861")
+    return n
+
+
+def _sequential_products(c, x: Value, d: int, n: int):
+    out = [_op(c, "slice", x, dim=d, start=0, end=1, step=1)]
+    for i in range(1, n):
+        out.append(_op(c, "mul", out[-1], _op(c, "slice", x, dim=d, start=i, end=i + 1, step=1)))
+    return out
+
+
+def _int_promoted(c, x: Value, dtype) -> Value:
+    if dtype is not None and dtype != x.type.dtype:
+        return _op(c, "cast", x, dtype=dtype)
+    if not x.type.dtype.is_floating_point and x.type.dtype != torch.int64:
+        return _op(c, "cast", x, dtype=torch.int64)      # torch multiplies bool and small ints as int64
+    return x
+
+
+@aten("aten.prod.default")
+def _prod_all(c, a):
+    x = _int_promoted(c, c.tensor(a["self"]), a.get("dtype"))
+    n = 1
+    for d in range(x.type.rank):
+        n *= _static(c, x, d, "prod")
+    if n == 0:
+        return _op(c, "full", shape=[], value=1, dtype=x.type.dtype)
+    return _reshape(c, _sequential_products(c, _reshape(c, x, [n]), 0, n)[-1], [])
+
+
+@aten("aten.cumprod.default")
+def _cumprod(c, a):
+    x = _int_promoted(c, c.tensor(a["self"]), a.get("dtype"))
+    if x.type.rank == 0:
+        return x
+    d = a["dim"] % x.type.rank
+    n = _static(c, x, d, "cumprod")
+    return x if n == 0 else _op(c, "cat", *_sequential_products(c, x, d, n), dim=d)
+
+
+@aten("aten.diagonal.default")
+def _diagonal(c, a):
+    x = c.tensor(a["self"])
+    r = x.type.rank
+    if r < 2:
+        _unsupported(c, f"diagonal of a tensor of rank {r}")
+    offset, d1, d2 = int(a.get("offset", 0)), a.get("dim1", 0) % r, a.get("dim2", 1) % r
+    if d1 == d2:
+        _unsupported(c, "diagonal with dim1 equal to dim2")
+    n, m = _static(c, x, d1, "diagonal"), _static(c, x, d2, "diagonal")
+    rest = [k for k in range(r) if k not in (d1, d2)]
+    lead = [x.type.shape[k] for k in rest]
+    length = max(min(n, m - offset), 0) if offset >= 0 else max(min(n + offset, m), 0)
+    flat = _reshape(c, _op(c, "permute", x, dims=rest + [d1, d2]), lead + [n * m])
+    if length == 0:
+        return _op(c, "slice", flat, dim=len(lead), start=0, end=0, step=1)
+    start = offset if offset >= 0 else -offset * m
+    return _op(c, "slice", flat, dim=len(lead), start=start, end=start + (length - 1) * (m + 1) + 1, step=m + 1)
+
+
+@aten("aten.mT.default", "aten.mH.default", "aten.adjoint.default")
+def _matrix_transpose(c, a):
+    x = c.tensor(a["self"])
+    r = x.type.rank
+    if r < 2 or x.type.dtype.is_complex:
+        _unsupported(c, f"the matrix transpose of {x.type}")
+    return _op(c, "permute", x, dims=list(range(r - 2)) + [r - 1, r - 2])
+
+
+@aten("aten.narrow.default")
+def _narrow(c, a):
+    x = c.tensor(a["self"])
+    start, length = c.val(a["start"]), c.val(a["length"])
+    if not isinstance(start, int) or not isinstance(length, int):
+        _unsupported(c, f"narrow with a start or length that is not a fixed integer ({start}, {length})", "TS861")
+    d = a["dim"] % x.type.rank
+    if start < 0:
+        start += _static(c, x, d, "narrow from the end")
+    return _op(c, "slice", x, dim=d, start=start, end=start + length, step=1)
+
+
+@aten("aten.ravel.default")
+def _ravel(c, a):
+    x = c.tensor(a["self"])
+    n = 1
+    for d in range(x.type.rank):
+        n *= _static(c, x, d, "ravel")
+    return _reshape(c, x, [n])
+
+
+# Tensor.unfold: importer_complex.py (the dim may be symbolic)
+
+
+def _split_at(c, x: Value, d: int, cuts):
+    n = _static(c, x, d, "tensor_split")
+    cuts = [min(max(k + n if k < 0 else k, 0), n) for k in cuts]
+    lo, out = 0, []
+    for hi in list(cuts) + [n]:
+        hi = max(hi, lo)
+        out.append(_op(c, "slice", x, dim=d, start=lo, end=hi, step=1))
+        lo = hi
+    return tuple(out)
+
+
+@aten("aten.tensor_split.sections")
+def _tensor_split_sections(c, a):
+    x = c.tensor(a["self"])
+    d, k = a.get("dim", 0) % x.type.rank, int(a["sections"])
+    n = _static(c, x, d, "tensor_split")
+    sizes = [n // k + (1 if i < n % k else 0) for i in range(k)]
+    return _split_at(c, x, d, [sum(sizes[:i + 1]) for i in range(k - 1)])
+
+
+@aten("aten.tensor_split.indices")
+def _tensor_split_indices(c, a):
+    x = c.tensor(a["self"])
+    return _split_at(c, x, a.get("dim", 0) % x.type.rank, [int(i) for i in a["indices"]])
+
+
+def _atleast(rank: int):
+    def fn(c, a):
+        x = c.tensor(a["self"])
+        s = list(x.type.shape)
+        if len(s) >= rank:
+            return x
+        # torch: 0 dim -> [1, 1, 1]; [n] -> [1, n] or [1, n, 1]; [n, m] -> [n, m, 1]
+        if rank == 3:
+            s = {0: [1, 1, 1], 1: [1] + s + [1], 2: s + [1]}[len(s)]
+        else:
+            s = [1] * (rank - len(s)) + s
+        return _reshape(c, x, s)
+    return fn
+
+
+for _rank in (1, 2, 3):
+    aten(f"aten.atleast_{_rank}d.default")(_atleast(_rank))
+
+
+_CONSTANT_CREATION = ("eye.default", "eye.m", "linspace.default", "logspace.default", "tril_indices.default",
+                      "triu_indices.default", "hann_window.default", "hann_window.periodic",
+                      "hamming_window.default", "hamming_window.periodic", "blackman_window.default",
+                      "blackman_window.periodic", "bartlett_window.default", "bartlett_window.periodic",
+                      "kaiser_window.default", "kaiser_window.periodic", "kaiser_window.beta")
+
+
+def _constant_creation(c, a):
+    """A table whose every argument is fixed: computed once by torch's own op and stored in the
+    dtype torch gave it, so the program reads the bits the PyTorch model reads."""
+    kw = {}
+    for k, v in a.items():
+        v = c.val(v)
+        if k in ("device", "layout", "pin_memory"):
+            continue
+        if isinstance(v, Value) or not (v is None or isinstance(v, (bool, int, float, torch.dtype))):
+            _unsupported(c, f"argument {k} is not a fixed number ({v!r})", "TS861")
+        kw[k] = v
+    data = c.node.target(**kw)
+    name = str(c.node.target).split(".")[1]
+    return _t(c, name, data.to(torch.float64) if data.dtype.is_floating_point else data, data.dtype)
+
+
+for _name in _CONSTANT_CREATION:
+    aten(f"aten.{_name}")(_constant_creation)
+
+
+# scatter -------------------------------------------------------------------------
+
+
+def _scatter_parts(c, a):
+    """(x, index, src, d) with src cut to the index's shape. The index must cover x on every other
+    dim (the usual case); a smaller index writes a corner only and is refused."""
+    x, index, src = c.tensor(a["self"]), c.tensor(a["index"]), c.tensor(a["src"])
+    d = a["dim"] % max(x.type.rank, 1)
+    if x.type.rank == 0 or index.type.rank != x.type.rank or src.type.rank != x.type.rank:
+        _unsupported(c, f"scatter of {src.type} at an index {index.type} into {x.type}")
+    for k in range(x.type.rank):
+        if k != d and index.type.shape[k] != x.type.shape[k]:
+            _unsupported(c, f"scatter with an index of shape {index.type} that does not cover dim {k} of {x.type}")
+    if src.type.dtype != x.type.dtype:
+        _unsupported(c, f"scatter of a {src.type.dtype} source into a {x.type.dtype} tensor")
+    for k in range(x.type.rank):
+        if src.type.shape[k] != index.type.shape[k]:
+            n = index.type.shape[k]
+            if not isinstance(n, int):
+                _unsupported(c, f"scatter with a source larger than its index along a symbolic dim ({n})", "TS861")
+            src = _op(c, "slice", src, dim=k, start=0, end=n, step=1)
+    return x, index, src, d
+
+
+def _wrapless(c, index: Value, n) -> Value:
+    """index with every negative entry turned into n, one past the end: torch's scatter refuses a
+    negative index where the IR index ops would wrap it, and n is refused by their bounds check."""
+    if not isinstance(n, int):
+        return index
+    i64 = _op(c, "cast", index, dtype=torch.int64)
+    return _op(c, "where", _op(c, "lt", i64, c.const(0, i64)), c.const(n, i64), i64)
+
+
+def _checked_index(c, x: Value, index: Value, d: int) -> Value:
+    """index unchanged when every entry is in [0, n) (n the size of x along d), else an error at run
+    time as torch raises: a one hot write would otherwise silently drop an entry that matches no
+    slot. The check is a gather from a table of the slot numbers, read by the rest of the lowering,
+    so no pass can drop it."""
+    n = x.type.shape[d]
+    if not isinstance(n, int):
+        return index
+    shape = list(index.type.shape)
+    shape[d] = n
+    view = [1] * len(shape)
+    view[d] = n
+    slots = _t(c, "scatter_valid", torch.arange(n, dtype=torch.int64), torch.int64)
+    table = _op(c, "expand", _reshape(c, slots, view), shape=shape)
+    return _op(c, "gather", table, _wrapless(c, index, n), dim=d)
+
+
+@aten("aten.scatter_add.default", "aten.scatter_add_.default")
+def _scatter_add(c, a):
+    x, index, src, d = _scatter_parts(c, a)
+    return _op(c, "scatter_add", x, _wrapless(c, index, x.type.shape[d]), src, dim=d)
+
+
+def _last_dim(c, v: Value, d: int) -> Value:
+    r = v.type.rank
+    return v if d == r - 1 else _op(c, "permute", v, dims=[k for k in range(r) if k != d] + [d])
+
+
+def _from_last(c, v: Value, d: int) -> Value:
+    r = v.type.rank
+    return v if d == r - 1 else _op(c, "permute", v, dims=list(range(d)) + [r - 1] + list(range(d, r - 1)))
+
+
+def _writes(c, x: Value, index: Value, src: Value, d: int):
+    """With dim d moved last: (x, src, onehot [.., m, n] of the slot each source element writes,
+    hit [.., n], the value of the last write to each slot, the leading shape, n, m)."""
+    n, m = _static(c, x, d, "scatter"), _static(c, index, d, "scatter")
+    xl, il, sl = _last_dim(c, x, d), _last_dim(c, index, d), _last_dim(c, src, d)
+    lead = list(il.type.shape[:-1])
+    slots = _t(c, "scatter_slots", torch.arange(n), torch.int64)
+    onehot = _op(c, "eq", _reshape(c, il, lead + [m, 1]), slots)
+    order = _t(c, "scatter_order", torch.arange(1, m + 1).reshape(m, 1), torch.int64)
+    last = _op(c, "amax", _op(c, "mul", _op(c, "cast", onehot, dtype=torch.int64), order),
+               dims=[len(lead)], keepdim=False)                       # 0: never written
+    hit = _op(c, "gt", last, c.const(0, last))
+    pick = _op(c, "maximum", _op(c, "sub", last, c.const(1, last)), c.const(0, last))
+    return xl, sl, onehot, hit, _op(c, "gather", sl, pick, dim=len(lead)), lead, n, m
+
+
+@aten("aten.scatter.src", "aten.scatter_.src")
+def _scatter_src(c, a):
+    x, index, src, d = _scatter_parts(c, a)
+    if 0 in (x.type.shape[d], index.type.shape[d]):
+        return x
+    index = _checked_index(c, x, index, d)
+    xl, _, _, hit, written, _, _, _ = _writes(c, x, index, src, d)
+    return _from_last(c, _op(c, "where", hit, written, xl), d)
+
+
+@aten("aten.scatter_reduce.two", "aten.scatter_reduce_.two")
+def _scatter_reduce(c, a):
+    x, index, src, d = _scatter_parts(c, a)
+    how, include = a["reduce"], bool(a.get("include_self", True))
+    if how not in ("sum", "mean", "amax", "amin"):
+        _unsupported(c, f"scatter_reduce with reduce={how!r} (sum, mean, amax and amin are lowered)")
+    if 0 in (x.type.shape[d], index.type.shape[d]):
+        return x
+    index = _checked_index(c, x, index, d)
+    if how in ("sum", "mean"):
+        if how == "mean" and not x.type.dtype.is_floating_point:
+            _unsupported(c, "scatter_reduce mean of an integer tensor (torch floors the quotient)")
+        zeros = _op(c, "full_like", x, value=0, dtype=None)
+        total = _op(c, "scatter_add", x if include else zeros, index, src, dim=d)
+        count = _op(c, "scatter_add", zeros, index, _op(c, "full_like", src, value=1, dtype=None), dim=d)
+        hit = _op(c, "gt", count, c.const(0, count))
+        if how == "sum":
+            return total if include else _op(c, "where", hit, total, x)
+        one = c.const(1.0, count)
+        if include:
+            return _op(c, "div", total, _op(c, "add", count, one))
+        return _op(c, "where", hit, _op(c, "div", total, _op(c, "maximum", count, one)), x)
+    xl, sl, onehot, hit, written, lead, n, m = _writes(c, x, index, src, d)
+    # every source element next to every slot: its value where it writes there, else one of the
+    # values written to that slot, which cannot change the extreme; then the slot's own value
+    best = _op(c, how, _op(c, "where", onehot, _reshape(c, sl, lead + [m, 1]), _reshape(c, written, lead + [1, n])),
+               dims=[len(lead)], keepdim=False)
+    if include:
+        best = _op(c, "maximum" if how == "amax" else "minimum", best, xl)
+    return _from_last(c, _op(c, "where", hit, best, xl), d)
+
+
+# order statistics ----------------------------------------------------------------
+
+
+def _sorted(c, x: Value, d: int, descending: bool = False):
+    from .importer import _emit_multi
+    return _emit_multi(c, "sort", [x], dim=d, descending=descending, stable=True)
+
+
+@aten("aten.argsort.default", "aten.argsort.stable")
+def _argsort(c, a):
+    x = c.tensor(a["self"])
+    return _sorted(c, x, a.get("dim", -1) % max(x.type.rank, 1), bool(a.get("descending", False)))[1]
+
+
+@aten("aten.msort.default")
+def _msort(c, a):
+    return _sorted(c, c.tensor(a["self"]), 0)[0]
+
+
+def _kth(c, x: Value, k: int, d: int, keep: bool):
+    """(value, index) of the k-th smallest along d (k from 1), by the stable sort; among equal
+    values the index is the first in the input, where torch names no rule."""
+    n = _static(c, x, d, "kthvalue")
+    if not 1 <= k <= n:
+        _unsupported(c, f"the {k}-th value of {n}")
+    vals, idx = _sorted(c, x, d)
+    out = [_op(c, "slice", v, dim=d, start=k - 1, end=k, step=1) for v in (vals, idx)]
+    if not keep:
+        shape = [s for j, s in enumerate(x.type.shape) if j != d]
+        out = [_reshape(c, v, shape) for v in out]
+    return tuple(out)
+
+
+@aten("aten.kthvalue.default")
+def _kthvalue(c, a):
+    x = c.tensor(a["self"])
+    if x.type.rank == 0:
+        _unsupported(c, "kthvalue of a 0 dim tensor")
+    return _kth(c, x, int(a["k"]), a.get("dim", -1) % x.type.rank, bool(a.get("keepdim", False)))
+
+
+@aten("aten.median.dim")
+def _median_dim(c, a):
+    x = c.tensor(a["self"])
+    if x.type.rank == 0:
+        _unsupported(c, "median along a dim of a 0 dim tensor")
+    d = a["dim"] % x.type.rank
+    return _kth(c, x, (_static(c, x, d, "median") - 1) // 2 + 1, d, bool(a.get("keepdim", False)))
+
+
+@aten("aten.median.default")
+def _median_all(c, a):
+    x = c.tensor(a["self"])
+    n = 1
+    for d in range(x.type.rank):
+        n *= _static(c, x, d, "median")
+    return _kth(c, _reshape(c, x, [n]), (n - 1) // 2 + 1, 0, False)[0]
+
+
+@aten("aten.searchsorted.Tensor")
+def _searchsorted(c, a):
+    seq, v = c.tensor(a["sorted_sequence"]), c.tensor(a["self"])
+    if a.get("sorter") is not None:
+        _unsupported(c, "searchsorted with a sorter")
+    right = bool(a.get("right", False)) or a.get("side") == "right"
+    if seq.type.rank != 1 and seq.type.rank != v.type.rank:
+        _unsupported(c, f"searchsorted of values {v.type} in a sequence {seq.type}")
+    if seq.type.dtype != v.type.dtype:
+        dt = torch.promote_types(seq.type.dtype, v.type.dtype)
+        seq, v = _op(c, "cast", seq, dtype=dt), _op(c, "cast", v, dtype=dt)
+    n = seq.type.shape[-1]
+    s = _reshape(c, seq, list(seq.type.shape[:-1]) + [1, n])
+    q = _reshape(c, v, list(v.type.shape) + [1])
+    below = _op(c, "le" if right else "lt", s, q)            # sequence elements before each value
+    count = _op(c, "sum", _op(c, "cast", below, dtype=torch.int64), dims=[v.type.rank], keepdim=False)
+    return _op(c, "cast", count, dtype=torch.int32) if a.get("out_int32") else count
+
+
+# distances -----------------------------------------------------------------------
+
+
+def _pair_norm(c, diff: Value, p: float, dim: int) -> Value:
+    if p not in (1.0, 2.0, math.inf):
+        _unsupported(c, f"a pairwise distance with p={p} (1, 2 and inf are lowered)")
+    return _op(c, "vector_norm", diff, ord=p, dims=[dim], keepdim=False)
+
+
+@aten("aten.cdist.default", "aten._cdist_forward.default")
+def _cdist(c, a):
+    """[.., P, M] and [.., R, M] to [.., P, R]: the norm of every difference, pair by pair (torch's
+    matrix product form for large inputs differs from it by its cancellation, not the other way)."""
+    x1, x2 = c.tensor(a["x1"]), c.tensor(a["x2"])
+    r = x1.type.rank
+    if r < 2 or x2.type.rank != r:
+        _unsupported(c, f"cdist of {x1.type} and {x2.type}")
+    s1, s2 = list(x1.type.shape), list(x2.type.shape)
+    diff = _op(c, "sub", _reshape(c, x1, s1[:-1] + [1, s1[-1]]), _reshape(c, x2, s2[:-2] + [1] + s2[-2:]))
+    return _pair_norm(c, diff, float(a.get("p", 2.0)), r)
+
+
+@aten("aten.pdist.default")
+def _pdist(c, a):
+    x = c.tensor(a["self"])
+    if x.type.rank != 2:
+        _unsupported(c, f"pdist of {x.type}")
+    n = _static(c, x, 0, "pdist")
+    i, j = torch.triu_indices(n, n, 1)
+    rows = _op(c, "index_select", x, _t(c, "pdist_i", i, torch.int64), dim=0)
+    cols = _op(c, "index_select", x, _t(c, "pdist_j", j, torch.int64), dim=0)
+    return _pair_norm(c, _op(c, "sub", rows, cols), float(a.get("p", 2.0)), 1)

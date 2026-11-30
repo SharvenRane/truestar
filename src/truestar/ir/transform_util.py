@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Set
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
-from .core import Dim, IRError, Node, Program, TensorType, Value, norm_dim
+from .core import Dim, IRError, Node, Program, TensorType, Value, norm_dim, symbol
 from .shapes import infer, infer_outputs
 
 
@@ -178,6 +178,46 @@ def prune(prog: Program) -> Program:
         params = [v for v in p.params if id(v) in needed]
         data = {v.name: p.param_data[v.name] for v in params}
         return Program(p.name, list(p.inputs), params, data, nodes, list(p.outputs), dict(p.symbols))
+
+    out = walk(prog)
+    out.verify()
+    return out
+
+
+def specialize(prog: Program, **sizes: int) -> Program:
+    """``prog`` with the named symbolic dims fixed: one import of a program of any length, then the
+    fixed size program of one length, which compiles like a static import (every kernel sees plain
+    sizes). Weights are shared, not copied. A size outside the symbol's declared range is refused."""
+    for name, v in sizes.items():
+        if name not in prog.symbols:
+            raise IRError(f"specialize: {prog.name} has no symbolic dim {name!r} (it has {sorted(prog.symbols)})")
+        lo, hi = prog.symbols[name]
+        if not isinstance(v, int) or isinstance(v, bool) or v < lo or (hi is not None and v > hi):
+            raise IRError(f"specialize: {name}={v!r} is outside its range [{lo}, {'inf' if hi is None else hi}]")
+    sub = {symbol(k): v for k, v in sizes.items()}
+
+    def fix(a: Any) -> Any:
+        if isinstance(a, sympy.Basic):
+            return norm_dim(a.subs(sub))
+        if isinstance(a, (list, tuple)):
+            return type(a)(fix(x) for x in a)
+        return walk(a) if isinstance(a, Program) else a
+
+    def walk(p: Program) -> Program:
+        new: Dict[int, Value] = {}
+
+        def val(v: Optional[Value]) -> Optional[Value]:
+            if v is None:
+                return None
+            if id(v) not in new:
+                new[id(v)] = Value(v.name, TensorType(v.type.dtype, tuple(fix(d) for d in v.type.shape)), v.kind)
+            return new[id(v)]
+
+        inputs, params = [val(v) for v in p.inputs], [val(v) for v in p.params]
+        nodes = [Node(n.op, tuple(val(x) for x in n.inputs), {k: fix(a) for k, a in n.attrs.items()}, val(n.output),
+                      n.source, tuple(val(o) for o in n.extra_outputs)) for n in p.nodes]
+        return Program(p.name, inputs, params, dict(p.param_data), nodes, [val(v) for v in p.outputs],
+                       {k: r for k, r in p.symbols.items() if k not in sizes}, list(p.state), dict(p.state_init), p.key)
 
     out = walk(prog)
     out.verify()

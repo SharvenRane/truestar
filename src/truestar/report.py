@@ -38,7 +38,7 @@ def render_text(report: "CheckReport", top: int = 5) -> str:
         if r.error:
             lines.append(f"  TS002 failed to run: {r.error}")
         for i in r.issues:
-            if i.code in ("TS004", "TS012", "TS961") or i.code.startswith("TS56"):  # TS56x: WebGPU
+            if i.code in ("TS004", "TS012", "TS015", "TS961") or i.code.startswith("TS56"):  # TS56x: WebGPU
                 lines.append(f"  {i.code}: {i.message}")
         for n in r.notes:
             for i, part in enumerate(n.rstrip().splitlines()):
@@ -66,6 +66,8 @@ def render_text(report: "CheckReport", top: int = 5) -> str:
             where = "" if fd.is_leaf else " in its own forward code, outside its submodules"
             code = "TS010" if fd.status == DIVERGENT else "TS011"
             kind = "divergent" if fd.status == DIVERGENT else "suspect"
+            if getattr(fd, "ill_conditioned", None) is not None:
+                code, kind = "TS015", "ill conditioned"
             if r.stack is not None:
                 where = " compiled alone by this backend"
                 if "TS402" in r.codes:

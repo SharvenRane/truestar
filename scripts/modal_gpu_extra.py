@@ -1,6 +1,6 @@
 """Run Truestar tests (or a script) on a Modal cloud GPU instead of the shared desktop GPU.
 
-Copy of <research>/tools/modal_gpu.py with --pip PKG (repeatable) and --cmd CMD
+Copy of the research notes' tools/modal_gpu.py with --pip PKG (repeatable) and --cmd CMD
 (repeatable, a shell command run in the image after the installs), for benchmarks that need a
 package Truestar does not depend on (scripts/bench_decode_flashinfer.py: flashinfer-python).
 
@@ -9,7 +9,7 @@ usage (from any worktree):
   python scripts/modal_gpu_extra.py <worktree> --script scripts/x.py -- <script args>
 
 Credentials come from ~/.secrets/modal_token_{id,secret}.txt. Spend is capped by the workspace usage limit
-($30/month, credits included). Keep runs short: L4 is about $0.80/hour; avoid A100/H100 for these runs.
+($30/month, credits included). Keep runs short: L4 is about $0.80/hour; never use A100/H100 without the owner's yes.
 The worktree's src/ and tests/ and scripts/ are uploaded (no .git, no results, no large files).
 Output: pytest/script stdout and exit code, printed locally.
 """

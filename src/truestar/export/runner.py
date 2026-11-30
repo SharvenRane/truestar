@@ -30,7 +30,15 @@ EXECUTORS: Dict[str, Executor] = {}
 
 
 def register_executor(name: str, fn: Executor) -> None:
-    """Add an executor: ``fn(program, inputs) -> outputs`` (outputs in any float precision)."""
+    """Add an executor: ``fn(program, inputs) -> outputs`` (outputs in any float precision).
+
+    Args:
+        name: the name the executor is registered under.
+        fn: a callable ``fn(program, inputs)`` that returns the list of output tensors in any float precision.
+
+    Returns:
+        None.
+    """
     EXECUTORS[name] = fn
 
 
@@ -52,9 +60,22 @@ def _ensure_executor(name: str) -> None:
 
 
 class Runner:
-    """A loaded artifact ready to run. ``runner(*inputs)`` returns a list of output tensors."""
+    """A loaded artifact ready to run. ``runner(*inputs)`` returns a list of output tensors.
 
-    def __init__(self, artifact: Artifact, executor: str = "reference", cast_outputs: bool = True):
+    Args:
+        artifact: the loaded Artifact to run.
+        executor: the name of a registered executor, "reference" by default.
+        cast_outputs: True (default) casts every output to the dtype the artifact declares.
+        fold_weights: True (default False) runs the artifact program as it is stored, with weights folded in, even for
+            a native artifact.
+
+    Raises:
+        ValueError: ``executor`` is not a registered name.
+    """
+
+    def __init__(self, artifact: Artifact, executor: str = "reference", cast_outputs: bool = True,
+                 fold_weights: bool = False, verify_device: bool = False,
+                 device_tolerance: Optional[float] = None):
         _ensure_executor(executor)
         if executor not in EXECUTORS:
             raise ValueError(f"unknown executor {executor!r}; available: {sorted(EXECUTORS)}")
@@ -62,20 +83,139 @@ class Runner:
         self.program = artifact.program
         self.executor = executor
         self.cast_outputs = cast_outputs
+        self.fold_weights = fold_weights
+        self._native = None   # (program, assemble) of a native artifact run in its native form
+        self.device_report = None
+        if verify_device:
+            self.verify_device(tolerance=device_tolerance)
+
+    def verify_device(self, tolerance: Optional[float] = None):
+        """Check that this executor, on this device, reproduces the probe stored in the artifact.
+
+        The probe is an input the exporter ran through the float64 reference, stored with its
+        outputs (format version 2). Three checks run, each listed in the report: the stored outputs
+        against the float64 interpreter on this machine (bar: the export's own tolerance); for a
+        compiled executor, a call on the probe through the compiler's first call check against
+        float64, plus dtypes, shapes and NaN, inf and integer positions against the stored outputs;
+        for any other registered executor, the stored outputs at ``tolerance`` (required).
+
+        Args:
+            tolerance: relative error (to each output's largest magnitude) allowed against the stored
+                outputs; used for an executor that is neither "reference" nor compiled.
+        Returns:
+            a ``DeviceReport`` (also kept as ``self.device_report``).
+        Raises:
+            DeviceVerificationError: the artifact has no probe, or a check failed; the message lists
+                every check.
+        """
+        from .exporter import _compare
+        from .probe import DeviceReport, DeviceVerificationError, device_name
+
+        art = self.artifact
+        if not art.probes:
+            why = ((self.evidence or {}).get("device_probe") or {}).get("reason")
+            raise DeviceVerificationError(
+                f"{self.program.name} has no device probe ({'format version ' + str(art.format_version) + '; ' if art.format_version < 2 else ''}"
+                + (why or "it was exported before probes existed") + "); export it again with this truestar")
+        probe = art.probes[0]
+        ins, want = probe["inputs"], probe["outputs"]
+        tol = float((self.evidence or {}).get("tolerance", 1e-9))
+        checks: List[Dict[str, Any]] = []
+
+        def add(name, passed, detail):
+            checks.append({"name": name, "passed": bool(passed), "detail": detail})
+
+        try:
+            ref = _reference_run(self.program, *ins)
+            max_abs, max_rel, problem = _compare(ref, want)
+            add("stored outputs against the float64 interpreter here", not problem and max_rel <= tol,
+                problem or f"max rel error {max_rel:.3e}, bar {tol:.0e}")
+        except Exception as e:      # an interpreter failure is a failed check, not a crash
+            add("stored outputs against the float64 interpreter here", False, f"{type(e).__name__}: {e}")
+        if self.executor != "reference":
+            _ensure_executor(self.executor)
+            fn = EXECUTORS[self.executor]
+            compiled = hasattr(fn, "compiled")
+            try:
+                saved, self.cast_outputs = self.cast_outputs, False    # the executor's own outputs, uncast
+                try:
+                    got = self._run_flat(list(ins))
+                finally:
+                    self.cast_outputs = saved
+                declared = [v.type for v in self.program.outputs]
+                shape_ok = len(got) == len(want) and all(
+                    g.dtype.is_floating_point == t.dtype.is_floating_point and tuple(g.shape) == tuple(w.shape)
+                    for g, t, w in zip(got, declared, want))
+                if not shape_ok:
+                    add(f"{self.executor} outputs have the declared kinds and shapes", False,
+                        "kind (float or integer) or shape differs from the artifact's outputs")
+                else:
+                    max_abs, max_rel, problem = _compare(got, want)
+                    if compiled:
+                        cp = None
+                        try:
+                            prog = self._native[0] if self._native is not None else self.program
+                            cp = fn.compiled(prog)
+                        except KeyError:
+                            pass
+                        verified = bool(getattr(cp, "verified", False))
+                        # a nonfinite or integer mismatch is a hard failure; the value error is the compiler's
+                        # derived check against float64 (verified), reported next to the stored outputs
+                        hard = problem if problem and (max_rel == float("inf")) else ""
+                        add(f"{self.executor} first call checked against float64 by the compiler", verified,
+                            f"max error {getattr(cp, 'max_error', float('nan')):.3e}" if verified else
+                            "the first call check did not run (verification switched off?)")
+                        add(f"{self.executor} outputs against the stored outputs", not hard,
+                            hard or f"declared kinds and shapes, max rel error {max_rel:.3e} (reported, the bar is "
+                                    "the compiler's derived check above)")
+                    else:
+                        if tolerance is None:
+                            raise DeviceVerificationError(
+                                f"executor {self.executor!r} is not compiled; pass tolerance= (relative to each "
+                                "output's largest magnitude) for the check against the stored outputs")
+                        add(f"{self.executor} outputs against the stored outputs", not problem and max_rel <= tolerance,
+                            problem or f"max rel error {max_rel:.3e}, bar {tolerance:.0e}")
+            except DeviceVerificationError:
+                raise
+            except Exception as e:
+                add(f"{self.executor} runs the probe", False, f"{type(e).__name__}: {e}")
+        report = DeviceReport(self.executor, device_name(self.executor), probe["name"], checks)
+        self.device_report = report
+        if not report.passed:
+            raise DeviceVerificationError(report.to_text())
+        return report
 
     @classmethod
     def load(cls, path: str, **kw: Any) -> "Runner":
+        """Load an artifact file and build a runner for it.
+
+        Args:
+            path: the artifact file.
+            **kw: keyword arguments of ``Runner``: ``executor`` (default "reference"), ``cast_outputs`` (default
+                True) and ``fold_weights`` (default False).
+        Returns:
+            A ``Runner``.
+        Raises:
+            ArtifactError: when the file is damaged or of an unknown version.
+        """
         return cls(_load(path), **kw)
 
     @property
     def metadata(self) -> Dict[str, Any]:
+        """The metadata dict stored in the artifact."""
         return self.artifact.metadata
 
     @property
     def evidence(self) -> Optional[Dict[str, Any]]:
+        """The verification evidence recorded at export (``truestar_export`` in the metadata), or None."""
         return self.artifact.metadata.get("truestar_export")
 
     def signature(self) -> str:
+        """The program's typed signature as one line.
+
+        Returns:
+            Text of the form ``name(%x: type, ...) -> (types)``, followed by the symbol ranges (``B in [1, inf]``).
+        """
         p = self.program
         ins = ", ".join(f"%{v.name}: {v.type}" for v in p.inputs)
         outs = ", ".join(str(v.type) for v in p.outputs)
@@ -101,7 +241,17 @@ class Runner:
             if t.dtype != v.type.dtype:
                 raise IRError(f"input %{v.name} is {t.dtype} but the artifact declares {v.type}; cast it with "
                               f".to({v.type.dtype})")
-        outs = EXECUTORS[self.executor](p, inputs)
+        order = (self.evidence or {}).get("native_inputs")
+        if order and self.executor != "reference" and not self.fold_weights:
+            # a native artifact: compile the native function's own program (weights as inputs), so a
+            # compiled executor gives the same bits as the native function compiled for it
+            if self._native is None:
+                from .native import native_form
+                self._native = native_form(p, order)
+            prog, assemble = self._native
+            outs = EXECUTORS[self.executor](prog, assemble(list(inputs)))
+        else:
+            outs = EXECUTORS[self.executor](p, inputs)
         if self.cast_outputs:
             outs = [o.to(v.type.dtype) for o, v in zip(outs, p.outputs)]
         return outs
@@ -114,7 +264,20 @@ class Runner:
     def call(self, *args: Any, **kwargs: Any) -> Any:
         """Run with the arguments structured as at export (nested dicts, lists, tuples, NamedTuples,
         dataclasses, keyword arguments); returns the model's output structure. A structure that
-        differs names the exact leaf, for example ``params['w']: missing key 'w'``."""
+        differs names the exact leaf, for example ``params['w']: missing key 'w'``.
+
+        Args:
+            args: the positional arguments, structured as at export.
+            kwargs: the keyword arguments, structured as at export.
+
+        Returns:
+            The model's output structure, with tensors as leaves.
+
+        Raises:
+            StructureError: the structure, dtype or shape of an argument differs from the artifact, naming the leaf.
+            IRError: an input is not a tensor or has another dtype than the artifact declares, or keyword arguments
+                are passed to an artifact stored without an input structure.
+        """
         from .. import pytree
 
         io = self.io
@@ -168,9 +331,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("-o", "--output", help="write the outputs (a list of tensors) here with torch.save")
     p.add_argument("--info", action="store_true", help="print the signature and the verification evidence")
     p.add_argument("--executor", default="reference", choices=sorted(set(EXECUTORS) | set(COMPILED_EXECUTORS)))
+    p.add_argument("--verify-device", action="store_true",
+                   help="run the probe stored in the file on this executor and device before anything else")
     a = p.parse_args(argv)
+    from .probe import DeviceVerificationError
     try:
         r = load(a.artifact, executor=a.executor)
+        if a.verify_device:
+            print(r.verify_device().to_text())
+    except DeviceVerificationError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     except (IRError, OSError, ImportError) as e:  # ImportError: MissingDependencyError (TS022)
         print(f"error: {e}", file=sys.stderr)
         return 2

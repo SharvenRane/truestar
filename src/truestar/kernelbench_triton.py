@@ -57,7 +57,7 @@ def _mm(a, b, *, floor_n=False, f16acc=False, rowmajor=False, BM=64, BN=64, BK=3
     grid = (triton.cdiv(M, BM), max(gn, 1))
     _mm_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1),
                      c.stride(0), c.stride(1), BM=BM, BN=BN, BK=BK, F16ACC=f16acc,
-                     ROWMAJOR=rowmajor)
+                     ROWMAJOR=rowmajor, enable_fp_fusion=False)
     return c
 
 
@@ -98,7 +98,7 @@ def _softmax(x, edge_bug=False):
         x = x.contiguous()
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
     _softmax_kernel[(m,)](x, y, n, x.stride(0), y.stride(0), BLOCK=triton.next_power_of_2(n),
-                          EDGE_BUG=edge_bug)
+                          EDGE_BUG=edge_bug, enable_fp_fusion=False)
     return y
 
 
@@ -126,7 +126,7 @@ def rowsum_triton_atomic(x):
     m, n = x.shape
     y = torch.zeros(m, device=x.device, dtype=torch.float32)
     BLOCK = 128
-    _rowsum_atomic_kernel[(m, triton.cdiv(n, BLOCK))](x, y, n, x.stride(0), BLOCK=BLOCK)
+    _rowsum_atomic_kernel[(m, triton.cdiv(n, BLOCK))](x, y, n, x.stride(0), BLOCK=BLOCK, enable_fp_fusion=False)
     return y.to(x.dtype)
 
 

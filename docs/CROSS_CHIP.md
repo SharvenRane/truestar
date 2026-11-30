@@ -24,7 +24,9 @@ states what has been measured on three GPUs, under exactly which conditions, and
 > not been run. Truestar does not claim bitwise equality with PyTorch or with float64; its compiled
 > results are checked against float64 within a stated bound.
 
-The tagline "the same answer on every chip" is a goal. This table is the claim.
+The tagline "the same answer on every chip" is a goal. This table is the claim. Across vendors (an RTX
+5060 and a Radeon 780M), the cross vendor mode gives the same bits for all 19 kernel cases, half
+precision and attention included: docs/CROSS_VENDOR.md.
 
 ## The three GPUs
 

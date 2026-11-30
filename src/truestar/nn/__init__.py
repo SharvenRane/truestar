@@ -22,7 +22,13 @@ from .layers import (GELU, MLP, Activation, AvgPool2d, BatchNorm, Conv2d, Dropou
                      TransformerBlock)
 from .layers_more import (ALiBi, ConvTranspose2d, Conv1d, EmbeddingBag, GatedMLP, GEGLU, GroupNorm, GRU, InstanceNorm,
                           LSTM, PixelShuffle, Rotary, SwiGLU, Upsample)
+from .layers_pool import (AdaptiveAvgPool2d, AdaptiveMaxPool2d, AvgPool1d, AvgPool3d, Conv3d, MaxPool1d,
+                          MaxPool3d)
+from .metrics import auroc, f1_score, precision_recall_f1, top_k_accuracy
+from .hooks import capture, hook
+from .masks import document_ids, document_mask, document_positions
 from .summary import Summary, count, summary
+from .params_io import load_params, save_params
 from .losses import (accuracy, binary_cross_entropy, binary_cross_entropy_with_logits, cosine_similarity, cross_entropy,
                      huber, kl_div, l1, log1p, mse, nll, smooth_l1, softplus)
 
@@ -38,4 +44,14 @@ __all__ = [
     "binary_cross_entropy", "binary_cross_entropy_with_logits", "cosine_similarity", "huber", "kl_div", "l1", "log1p",
     "nll", "smooth_l1", "softplus",
     "Summary", "count", "summary",
+    "capture", "hook", "auroc", "f1_score", "precision_recall_f1", "top_k_accuracy",
+    "AdaptiveAvgPool2d", "AdaptiveMaxPool2d", "AvgPool1d", "AvgPool3d", "Conv3d", "MaxPool1d", "MaxPool3d",
+    "document_ids", "document_mask", "document_positions",
+    "save_params", "load_params",
 ]
+
+
+def __getattr__(name):
+    from .._suggest import missing
+
+    raise missing(__name__, name, __all__)

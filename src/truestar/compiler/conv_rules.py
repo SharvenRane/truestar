@@ -656,8 +656,10 @@ def _max_pool2d_grad(L, node):
         a2, b2 = K.axis(f"r{lid}c", kh), K.axis(f"r{lid}d", kw)
         xt2 = lo(x, lead + (aff([(h, 1), (a2, dh), (u, -dh)]), aff([(w, 1), (b2, dw), (v, -dw)])),
                  -math.inf)
+        # a window holding a NaN has no winner (reference.max_pool2d_taps). The max reduction of the
+        # Triton backend drops NaN, so the NaN tap itself says so: -1 is the least index and no tap's
         first = kir.Reduce("min", a2, kir.Reduce("min", b2, K.where(
-            K.eq(xt2, mx), K.index(a2) * float(kw) + K.index(b2), BIG)))
+            kir.ne(xt2, xt2), -1.0, K.where(K.eq(xt2, mx), K.index(a2) * float(kw) + K.index(b2), BIG))))
         mine = K.eq(first, K.index(u) * float(kw) + K.index(v))
         gij = lo(g, lead + (i, j), 0.0)
         return kir.Reduce("sum", u, kir.Reduce("sum", v, K.where(mine, gij, 0.0)))

@@ -1,0 +1,21 @@
+Traceback (most recent call last):
+  File "D:\dev\truestar-research\tools\modal_gpu.py", line 80, in <module>
+    main()
+  File "D:\dev\truestar-research\tools\modal_gpu.py", line 71, in main
+    code, out, err = run.remote(cmd)
+                     ^^^^^^^^^^^^^^^
+  File "C:\Users\sharv\.venvs\ts\Lib\site-packages\modal\_object.py", line 49, in wrapped
+    return await method(self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sharv\.venvs\ts\Lib\site-packages\modal\_functions.py", line 2115, in remote
+    return await self._call_function(args, kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sharv\.venvs\ts\Lib\site-packages\modal\_functions.py", line 2050, in _call_function
+    return await invocation.run_function()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sharv\.venvs\ts\Lib\site-packages\modal\_functions.py", line 508, in run_function
+    return await _process_result(
+           ^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sharv\.venvs\ts\Lib\site-packages\modal\_utils\function_utils.py", line 574, in _process_result
+    raise RemoteError(result.exception)
+modal.exception.RemoteError

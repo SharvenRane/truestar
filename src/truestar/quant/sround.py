@@ -289,7 +289,7 @@ def round_triton(x: torch.Tensor, t, key: int, site="sround", step: int = 0,
         _triton_kernel()[((n + blk - 1) // blk,)](
             x32, e if e is not None else x32, out, n, start, K >> 32, K & 0xFFFFFFFF,
             HAS_E=e is not None, MB=tg.m, EMIN=tg.emin, MAXC=tg.max_code,
-            SIGNB=1 << (tg.bits - 1), BLOCK=blk)
+            SIGNB=1 << (tg.bits - 1), BLOCK=blk, enable_fp_fusion=False)
     return out.reshape(x.shape)
 
 

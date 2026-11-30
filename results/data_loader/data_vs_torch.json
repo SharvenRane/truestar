@@ -15,70 +15,217 @@
    "case": "plain",
    "workers": 0,
    "mode": "-",
-   "samples_per_s": 563807
+   "samples_per_s": 378290
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 2,
+   "mode": "process",
+   "samples_per_s": 393003
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 2,
+   "mode": "process-pickle",
+   "samples_per_s": 105625
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 4,
+   "mode": "process",
+   "samples_per_s": 394489
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 4,
+   "mode": "process-pickle",
+   "samples_per_s": 123491
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 8,
+   "mode": "process",
+   "samples_per_s": 598889
+  },
+  {
+   "loader": "truestar",
+   "case": "plain",
+   "workers": 8,
+   "mode": "process-pickle",
+   "samples_per_s": 113786
   },
   {
    "loader": "torch",
    "case": "plain",
    "workers": 0,
    "mode": "-",
-   "samples_per_s": 226270
+   "samples_per_s": 252650
+  },
+  {
+   "loader": "torch",
+   "case": "plain",
+   "workers": 2,
+   "mode": "process",
+   "samples_per_s": 156152
+  },
+  {
+   "loader": "torch",
+   "case": "plain",
+   "workers": 4,
+   "mode": "process",
+   "samples_per_s": 249087
+  },
+  {
+   "loader": "torch",
+   "case": "plain",
+   "workers": 8,
+   "mode": "process",
+   "samples_per_s": 468977
   },
   {
    "loader": "truestar",
    "case": "augment",
    "workers": 0,
    "mode": "-",
-   "samples_per_s": 117934
+   "samples_per_s": 117190
   },
   {
    "loader": "truestar",
    "case": "augment",
    "workers": 4,
    "mode": "thread",
-   "samples_per_s": 144143
+   "samples_per_s": 140357
+  },
+  {
+   "loader": "truestar",
+   "case": "augment",
+   "workers": 2,
+   "mode": "process",
+   "samples_per_s": 178819
+  },
+  {
+   "loader": "truestar",
+   "case": "augment",
+   "workers": 2,
+   "mode": "process-pickle",
+   "samples_per_s": 75739
   },
   {
    "loader": "truestar",
    "case": "augment",
    "workers": 4,
    "mode": "process",
-   "samples_per_s": 124680
+   "samples_per_s": 189844
+  },
+  {
+   "loader": "truestar",
+   "case": "augment",
+   "workers": 4,
+   "mode": "process-pickle",
+   "samples_per_s": 89691
+  },
+  {
+   "loader": "truestar",
+   "case": "augment",
+   "workers": 8,
+   "mode": "process",
+   "samples_per_s": 185475
+  },
+  {
+   "loader": "truestar",
+   "case": "augment",
+   "workers": 8,
+   "mode": "process-pickle",
+   "samples_per_s": 90459
   },
   {
    "loader": "torch",
    "case": "augment",
    "workers": 0,
    "mode": "-",
-   "samples_per_s": 76936
+   "samples_per_s": 52928
+  },
+  {
+   "loader": "torch",
+   "case": "augment",
+   "workers": 2,
+   "mode": "process",
+   "samples_per_s": 62474
   },
   {
    "loader": "torch",
    "case": "augment",
    "workers": 4,
    "mode": "process",
-   "samples_per_s": 211137
+   "samples_per_s": 101878
+  },
+  {
+   "loader": "torch",
+   "case": "augment",
+   "workers": 8,
+   "mode": "process",
+   "samples_per_s": 174846
   },
   {
    "loader": "truestar",
    "case": "augment_per_sample",
    "workers": 0,
    "mode": "-",
-   "samples_per_s": 102620
+   "samples_per_s": 63884
   },
   {
    "loader": "truestar",
    "case": "augment_per_sample",
    "workers": 4,
    "mode": "thread",
-   "samples_per_s": 52134
+   "samples_per_s": 38713
+  },
+  {
+   "loader": "truestar",
+   "case": "augment_per_sample",
+   "workers": 2,
+   "mode": "process",
+   "samples_per_s": 91325
+  },
+  {
+   "loader": "truestar",
+   "case": "augment_per_sample",
+   "workers": 2,
+   "mode": "process-pickle",
+   "samples_per_s": 68052
   },
   {
    "loader": "truestar",
    "case": "augment_per_sample",
    "workers": 4,
    "mode": "process",
-   "samples_per_s": 127382
+   "samples_per_s": 252001
+  },
+  {
+   "loader": "truestar",
+   "case": "augment_per_sample",
+   "workers": 4,
+   "mode": "process-pickle",
+   "samples_per_s": 105881
+  },
+  {
+   "loader": "truestar",
+   "case": "augment_per_sample",
+   "workers": 8,
+   "mode": "process",
+   "samples_per_s": 203200
+  },
+  {
+   "loader": "truestar",
+   "case": "augment_per_sample",
+   "workers": 8,
+   "mode": "process-pickle",
+   "samples_per_s": 96941
   }
  ],
  "determinism": {
@@ -89,7 +236,9 @@
    "threadx2": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
    "threadx4": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
    "processx2": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
-   "processx4": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7"
+   "processx4": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
+   "processx8": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
+   "process-picklex4": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7"
   },
   "truestar_second_process": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
   "truestar_all_equal": true,
@@ -98,8 +247,6 @@
    "workers2": "386594e9832686e505c5db3306650d2fcbc7ee074c4f2ce43fb97239bd2b617d",
    "workers4": "e91ed947ac573c3209e30138609651c90d558eb4452ed898408f0f5cc93af402"
   },
-  "torch_distinct_digests": 3,
-  "truestar_linux_modal_digest": "dcd3b6da624d56ac2f3f5ea8d49c6cd17ffbccc017f4ff11c1d1b8b0ef0b8aa7",
-  "truestar_linux_equals_windows": true
+  "torch_distinct_digests": 3
  }
 }

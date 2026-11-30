@@ -15,7 +15,34 @@ from .core import inline
 
 @inline
 def mse(pred, target):
-    """mean((pred - target)^2)."""
+    """mean((pred - target)^2).
+
+    Args:
+        pred: the predictions, a float tensor of any shape.
+        target: the targets, the shape of pred (or one that broadcasts against it).
+        Called eagerly it runs through PyTorch; called inside a native function it becomes IR.
+    Returns:
+        The mean of the squared differences over every element, a scalar tensor.
+    Example:
+        import torch
+        import torch.nn.functional as F
+        import truestar
+        from truestar import Tensor, nn
+
+        g = torch.Generator().manual_seed(0)
+        pred = torch.randn(4, 3, dtype=torch.float64, generator=g)
+        target = torch.randn(4, 3, dtype=torch.float64, generator=g)
+
+        loss = nn.mse(pred, target)
+        assert loss.shape == ()
+        assert torch.allclose(loss, F.mse_loss(pred, target))
+
+        @truestar.native
+        def f(pred: Tensor["B", 3, "f64"], target: Tensor["B", 3, "f64"]) -> Tensor["f64"]:
+            return nn.mse(pred, target)
+
+        assert torch.allclose(f(pred, target).double(), loss.double(), atol=1e-5)
+    """
     d = pred - target
     return ops.mean(d * d)
 
@@ -26,7 +53,40 @@ def cross_entropy(logits, targets, ignore_index=None, label_smoothing=0.0):
 
     ``ignore_index``: rows whose target equals it count for nothing (the mean is over the other
     rows). ``label_smoothing`` eps: (1 - eps) * nll + eps * mean over classes of -log p, as
-    torch.nn.functional.cross_entropy defines it."""
+    torch.nn.functional.cross_entropy defines it.
+
+    Args:
+        logits: unnormalized scores [..., C], C classes in the last dim.
+        targets: int64 class ids [...], the shape of logits without its last dim, values in [0, C).
+        ignore_index: a target value whose rows are left out of the mean (default None, none left out).
+        label_smoothing: eps in [0, 1] mixing in the uniform distribution over classes (default 0.0).
+        Called eagerly it runs through PyTorch; called inside a native function it becomes IR, and
+        the count of rows that are not ignored is computed in the program, so one program serves
+        every batch size.
+    Returns:
+        The mean loss over the counted rows, a scalar tensor of the dtype of logits.
+    Example:
+        import torch
+        import torch.nn.functional as F
+        import truestar
+        from truestar import Tensor, nn
+
+        g = torch.Generator().manual_seed(0)
+        logits = torch.randn(6, 4, dtype=torch.float64, generator=g)
+        targets = torch.tensor([0, 3, 1, 1, 2, 0])
+
+        loss = nn.cross_entropy(logits, targets)
+        assert loss.shape == ()
+        assert torch.allclose(loss, F.cross_entropy(logits, targets))
+        masked = nn.cross_entropy(logits, targets, ignore_index=1)
+        assert torch.allclose(masked, F.cross_entropy(logits, targets, ignore_index=1))
+
+        @truestar.native
+        def f(logits: Tensor["B", 4, "f64"], targets: Tensor["B", "i64"]) -> Tensor["f64"]:
+            return nn.cross_entropy(logits, targets)
+
+        assert torch.allclose(f(logits, targets).double(), loss.double(), atol=1e-5)
+    """
     C = logits.shape[-1]
     n = 1
     for d in targets.shape:
@@ -54,7 +114,32 @@ def cross_entropy(logits, targets, ignore_index=None, label_smoothing=0.0):
 
 @inline
 def accuracy(logits, targets):
-    """Fraction of rows whose largest logit is the target (a float scalar, no gradient)."""
+    """Fraction of rows whose largest logit is the target (a float scalar, no gradient).
+
+    Args:
+        logits: float tensor [N, C] (any leading dims, classes last).
+        targets: int64 tensor of the class of each row, shape ``logits.shape[:-1]``.
+    Returns:
+        A float scalar of the dtype of ``logits``: the share of rows where ``argmax(logits)`` equals the target.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, nn
+
+        logits = torch.tensor([[2.0, 1.0, 0.0], [0.0, 3.0, 1.0], [1.0, 0.0, 2.0], [5.0, 0.0, 0.0]],
+                              dtype=torch.float64)
+        targets = torch.tensor([0, 1, 1, 0], dtype=torch.int64)
+
+        acc = nn.accuracy(logits, targets)
+        assert float(acc) == 0.75
+        assert float(acc) == float((logits.argmax(-1) == targets).double().mean())
+
+        @truestar.native
+        def f(logits: Tensor[4, 3, "f64"], targets: Tensor[4, "i64"]):
+            return nn.accuracy(logits, targets)
+
+        assert float(f(logits, targets)) == 0.75
+    """
     hit = ops.argmax(logits, dim=-1) == targets
     return ops.mean(ops.cast(hit, logits.dtype))
 

@@ -44,7 +44,13 @@ def _scalar_type(dtype=torch.float64) -> TensorType:
 
 
 class Optimizer:
-    """Base class. Subclasses define ``state_spec`` and ``emit``."""
+    """Base class. Subclasses define ``state_spec`` and ``emit``.
+
+    Args:
+        lr: the learning rate, a float of at least 0.
+    Raises:
+        IRError: lr is negative or NaN.
+    """
 
     def __init__(self, lr: float):
         if not lr >= 0.0:
@@ -53,9 +59,25 @@ class Optimizer:
 
     # -- state
     def state_spec(self, params: Sequence[Value]) -> List[StateSpec]:
+        """The optimizer state the update needs.
+
+        Args:
+            params: the parameter values of the program.
+        Returns:
+            list of (name, TensorType, initial fill value); subclasses define it.
+        Raises:
+            NotImplementedError: on the base class.
+        """
         raise NotImplementedError
 
     def init_state(self, params: Sequence[Value]) -> Dict[str, torch.Tensor]:
+        """Fresh optimizer state.
+
+        Args:
+            params: the parameter values of the program.
+        Returns:
+            dict name to tensor, each filled with its ``state_spec`` initial value.
+        """
         out = {}
         for name, t, fill in self.state_spec(params):
             out[name] = torch.full(tuple(int(d) for d in t.shape), fill, dtype=t.dtype)
@@ -64,9 +86,27 @@ class Optimizer:
     # -- update
     def emit(self, e: Editor, params: Sequence[Value], grads: Sequence[Value], state: Dict[str, Value],
              lr: Value) -> Tuple[List[Value], Dict[str, Value]]:
+        """Append the update to a program.
+
+        Args:
+            e: the Editor to add nodes to.
+            params: parameter values.
+            grads: their gradients, in the same order.
+            state: the state values by ``state_spec`` name.
+            lr: the 0 dim learning rate input.
+        Returns:
+            (new parameter values, new state values by name); subclasses define it.
+        Raises:
+            NotImplementedError: on the base class.
+        """
         raise NotImplementedError
 
     def config(self) -> dict:
+        """The settings as a dict.
+
+        Returns:
+            dict {"optimizer": class name, plus every attribute, such as "lr"}; it goes into the checkpoint.
+        """
         return {"optimizer": type(self).__name__, **{k: v for k, v in vars(self).items()}}
 
     # helpers
@@ -97,6 +137,18 @@ def _check_beta(name, b):
 
 
 class SGD(Optimizer):
+    """SGD as torch.optim.SGD: optional ``momentum``, ``dampening``, ``weight_decay`` and ``nesterov``; with
+    momentum the state is a step count and one buffer per parameter.
+
+    Args:
+        lr: the learning rate, a float of at least 0.
+        momentum: momentum factor, a float, default 0.0 (no buffer).
+        dampening: dampening of the momentum, a float, default 0.0.
+        weight_decay: L2 penalty added to the gradient, a float, default 0.0.
+        nesterov: use Nesterov momentum, default False; needs momentum > 0 and dampening 0.
+    Raises:
+        IRError: lr is negative, or nesterov is set without a momentum or with dampening.
+    """
     def __init__(self, lr: float, momentum: float = 0.0, dampening: float = 0.0, weight_decay: float = 0.0,
                  nesterov: bool = False):
         super().__init__(lr)
@@ -105,6 +157,13 @@ class SGD(Optimizer):
         self.momentum, self.dampening, self.weight_decay, self.nesterov = momentum, dampening, weight_decay, nesterov
 
     def state_spec(self, params):
+        """SGD state.
+
+        Args:
+            params: the parameter values.
+        Returns:
+            empty without momentum; else a step count "step" and "<param>.momentum_buffer" per parameter.
+        """
         if self.momentum == 0:
             return []
         spec = [("step", _scalar_type(), 0.0)]
@@ -112,6 +171,17 @@ class SGD(Optimizer):
         return spec
 
     def emit(self, e, params, grads, state, lr):
+        """Append the SGD update (weight decay, momentum, Nesterov) as torch.optim.SGD does.
+
+        Args:
+            e: the Editor to add nodes to.
+            params: parameter values.
+            grads: their gradients, in the same order.
+            state: the state values by ``state_spec`` name.
+            lr: the 0 dim learning rate input.
+        Returns:
+            (new parameter values, new state values by name).
+        """
         new_p, new_s = [], {}
         first = None
         if self.momentum != 0:
@@ -134,6 +204,19 @@ class SGD(Optimizer):
 
 
 class Adam(Optimizer):
+    """Adam as torch.optim.Adam: ``betas``, ``eps``, ``weight_decay`` added to the gradient, optional
+    ``amsgrad``. State: a step count and two moments per parameter (three with amsgrad).
+
+    Args:
+        lr: the learning rate, a float, default 1e-3.
+        betas: the two moment decay rates, each in [0, 1), default (0.9, 0.999).
+        eps: added to the denominator, a float, default 1e-8.
+        weight_decay: L2 penalty added to the gradient, a float, default 0.0.
+        amsgrad: keep the running maximum of the second moment, default False.
+    Raises:
+        IRError: lr is negative or a beta is outside [0, 1).
+    """
+
     decoupled = False
 
     def __init__(self, lr: float = 1e-3, betas: Tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
@@ -144,6 +227,14 @@ class Adam(Optimizer):
         self.betas, self.eps, self.weight_decay, self.amsgrad = tuple(betas), eps, weight_decay, amsgrad
 
     def state_spec(self, params):
+        """Adam state.
+
+        Args:
+            params: the parameter values.
+        Returns:
+            a step count "step", then "<param>.exp_avg" and "<param>.exp_avg_sq" per parameter, and
+            "<param>.max_exp_avg_sq" with ``amsgrad``.
+        """
         spec = [("step", _scalar_type(), 0.0)]
         for p in params:
             spec += [(f"{p.name}.exp_avg", p.type, 0.0), (f"{p.name}.exp_avg_sq", p.type, 0.0)]
@@ -152,6 +243,17 @@ class Adam(Optimizer):
         return spec
 
     def emit(self, e, params, grads, state, lr):
+        """Append the Adam update with bias corrections as torch.optim.Adam does (decoupled decay for AdamW).
+
+        Args:
+            e: the Editor to add nodes to.
+            params: parameter values.
+            grads: their gradients, in the same order.
+            state: the state values by ``state_spec`` name.
+            lr: the 0 dim learning rate input.
+        Returns:
+            (new parameter values, new state values by name).
+        """
         b1, b2 = self.betas
         e.source = f"truestar.train {type(self).__name__} step count and bias corrections"
         step = e.op("add", state["step"], e.const(1.0, state["step"].type.dtype), name="adam_step")
@@ -192,6 +294,18 @@ class Adam(Optimizer):
 
 
 class AdamW(Adam):
+    """Adam with decoupled weight decay as torch.optim.AdamW: ``p *= 1 - lr * weight_decay``, default 1e-2.
+
+    Args:
+        lr: the learning rate, a float, default 1e-3.
+        betas: the two moment decay rates, each in [0, 1), default (0.9, 0.999).
+        eps: added to the denominator, a float, default 1e-8.
+        weight_decay: decoupled weight decay, a float, default 1e-2.
+        amsgrad: keep the running maximum of the second moment, default False.
+    Raises:
+        IRError: lr is negative or a beta is outside [0, 1).
+    """
+
     decoupled = True
 
     def __init__(self, lr: float = 1e-3, betas: Tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
@@ -200,6 +314,16 @@ class AdamW(Adam):
 
 
 class Lion(Optimizer):
+    """Lion (Chen et al. 2023): steps by the sign of an interpolated momentum, with decoupled ``weight_decay``;
+    the state is one moment per parameter.
+
+    Args:
+        lr: the learning rate, a float, default 1e-4.
+        betas: the two coefficients (interpolation and moment decay), each in [0, 1), default (0.9, 0.99).
+        weight_decay: decoupled weight decay, a float, default 0.0.
+    Raises:
+        IRError: lr is negative or a beta is outside [0, 1).
+    """
     def __init__(self, lr: float = 1e-4, betas: Tuple[float, float] = (0.9, 0.99), weight_decay: float = 0.0):
         super().__init__(lr)
         _check_beta("beta1", betas[0])
@@ -207,9 +331,27 @@ class Lion(Optimizer):
         self.betas, self.weight_decay = tuple(betas), weight_decay
 
     def state_spec(self, params):
+        """Lion state.
+
+        Args:
+            params: the parameter values.
+        Returns:
+            one moment "<param>.exp_avg" per parameter.
+        """
         return [(f"{p.name}.exp_avg", p.type, 0.0) for p in params]
 
     def emit(self, e, params, grads, state, lr):
+        """Append the Lion update: the sign of an interpolated momentum, with decoupled weight decay.
+
+        Args:
+            e: the Editor to add nodes to.
+            params: parameter values.
+            grads: their gradients, in the same order.
+            state: the state values by ``state_spec`` name.
+            lr: the 0 dim learning rate input.
+        Returns:
+            (new parameter values, new state values by name).
+        """
         b1, b2 = self.betas
         decay = None
         if self.weight_decay != 0:
@@ -249,26 +391,70 @@ def _rows(e: Editor, v: Value) -> Optional[Value]:
     return e.op("reshape", v, shape=[shape[0] // ROW, ROW], name=f"{v.name}_rows")
 
 
-def _reduce_all(e: Editor, op: str, v: Value) -> Value:
+def _reduce_all(e: Editor, op: str, v: Value, f=None) -> Value:
+    """``op`` over every entry of ``f(v)`` (``f`` elementwise, fused into the first reduction).
+
+    Two kernels in a fixed order whenever one program would otherwise walk the whole value: a long
+    flat value is viewed as rows of ROW (_rows); a matrix or higher rank value (every linear weight's
+    gradient) is reduced over its trailing dims, one program per leading index, then over the leading
+    dim. Before 2026-11-25 only flat values were split, and the gradient norm and non finite check of
+    a 94M decoder ran 114 one program reductions over whole weight gradients (about 80 ms a step on
+    the RTX 5070 Ti). No reshape for a matrix: a gradient stored transposed would be copied first."""
+    return _reduce_rest(e, op, *_reduce_rows(e, op, v, f))
+
+
+def _reduce_rows(e: Editor, op: str, v: Value, f=None, **attrs) -> Tuple[Value, bool]:
+    """The first kernel of ``_reduce_all``: (``f(v)`` reduced over its rows, True), or (``f(v)``,
+    False) for a value that one program reduces whole. ``attrs`` go on the row reduction."""
+    shape = v.type.shape
     r = _rows(e, v)
-    if r is None:
-        return e.op(op, v, dims=None, keepdim=False)
-    return e.op(op, e.op(op, r, dims=[1], keepdim=False), dims=[0], keepdim=False)
+    x = r if r is not None else v
+    if f is not None:
+        x = f(x)
+    if r is not None:
+        return e.op(op, x, dims=[1], keepdim=False, **attrs), True
+    if len(shape) >= 2:
+        return e.op(op, x, dims=list(range(1, len(shape))), keepdim=False, **attrs), True
+    return x, False
+
+
+def _reduce_rest(e: Editor, op: str, x: Value, rows: bool) -> Value:
+    """The second kernel of ``_reduce_all``: over the leading dim of the row results, or over all
+    of a value that was not split."""
+    return e.op(op, x, dims=[0] if rows else None, keepdim=False)
 
 
 def global_norm(e: Editor, grads: Sequence[Value]) -> Value:
-    """sqrt of the sum of squares of every gradient entry, as a 0 dim value."""
+    """sqrt of the sum of squares of every gradient entry, as a 0 dim value.
+
+    Args:
+        e: the Editor to emit into.
+        grads: the gradient Values.
+    Returns:
+        a 0 dim Value.
+    """
     e.source = "truestar.train global gradient norm"
     total = None
     for g in grads:
-        s = _reduce_all(e, "sum", e.op("mul", g, g))
+        s = _reduce_all(e, "sum", g, lambda x: e.op("mul", x, x))
         total = s if total is None else e.op("add", total, s)
     return e.op("sqrt", total, name="grad_norm")
 
 
 def clip_by_global_norm(e: Editor, grads: Sequence[Value], max_norm: float,
                         norm: Optional[Value] = None) -> Tuple[List[Value], Value]:
-    """torch.nn.utils.clip_grad_norm_ (norm type 2). Returns the clipped gradients and the norm."""
+    """torch.nn.utils.clip_grad_norm_ (norm type 2). Returns the clipped gradients and the norm.
+
+    Args:
+        e: the Editor to emit into.
+        grads: the gradient Values.
+        max_norm: the largest allowed global norm, a float above 0.
+        norm: an already computed global norm Value, default None (computed here).
+    Returns:
+        the pair (the clipped gradient Values, the norm Value).
+    Raises:
+        IRError: max_norm is not above 0.
+    """
     if not max_norm > 0:
         raise IRError(f"max_norm must be > 0, got {max_norm}")
     norm = norm if norm is not None else global_norm(e, grads)
@@ -278,18 +464,88 @@ def clip_by_global_norm(e: Editor, grads: Sequence[Value], max_norm: float,
     return [e.op("mul", g, coef, name=f"{g.name}_clipped") for g in grads], norm
 
 
+def _bad_of(e: Editor, x: Value) -> Value:
+    big = torch.finfo(x.type.dtype).max
+    ok = e.op("logical_and", e.op("le", x, e.const(big, x.type.dtype)),
+              e.op("ge", x, e.const(-big, x.type.dtype)))
+    return e.op("logical_not", ok)
+
+
 def any_nonfinite(e: Editor, values: Sequence[Value]) -> Value:
     """A 0 dim bool: some entry of some value is NaN or infinite. ``x <= max and x >= -max`` is false
-    exactly for NaN and both infinities, so only comparisons are needed."""
+    exactly for NaN and both infinities, so only comparisons are needed.
+
+    Args:
+        e: the Editor to emit into.
+        values: the Values to test.
+    Returns:
+        a 0 dim bool Value.
+    """
     e.source = "truestar.train non finite check"
     flag = None
     for v in values:
-        big = torch.finfo(v.type.dtype).max
-        ok = e.op("logical_and", e.op("le", v, e.const(big, v.type.dtype)),
-                  e.op("ge", v, e.const(-big, v.type.dtype)))
-        bad = _reduce_all(e, "any", e.op("logical_not", ok))
+        bad = _reduce_all(e, "any", v, lambda x: _bad_of(e, x))
         flag = bad if flag is None else e.op("logical_or", flag, bad)
     return flag
+
+
+def monitor(e: Editor, first: Sequence[Value], grads: Sequence[Value]) -> Tuple[Value, Value]:
+    """(the flag of ``any_nonfinite(first + grads)``, the norm of ``global_norm(grads)``) for a step
+    whose update reads neither (no loss scaler, no clipping), written so that the compiled step
+    needs few kernels for them:
+
+    * per gradient, the row flags and then the row sums of squares, next to each other and before
+      any reduction over the rows: the compiled step stores both from the one kernel that reads
+      that gradient to update its parameter (compiler/lower.py ``_row_groups``);
+    * then the reductions over the rows, the gradients grouped by the length of that reduction
+      (the number of rows of a matrix, the length of a vector): the results of one group are
+      combined first, in parameter order, and then the groups, shortest first. Reductions of one
+      length combined by one chain compile to one kernel, so a model's flags and sums take one
+      kernel per distinct length and not one per parameter.
+
+    The flag is the same bool either way (an or has no rounding). The norm is the same sum of the
+    same per gradient sums, added in this fixed order instead of the parameter order, so it can
+    differ from ``global_norm`` in its last bits; it is the same on every call and every backend
+    adds in this order."""
+    e.source = "truestar.train non finite check"
+    flag = None
+    for v in first:
+        bad = _reduce_all(e, "any", v, lambda x: _bad_of(e, x))
+        flag = bad if flag is None else e.op("logical_or", flag, bad)
+    rows = []
+    for g in grads:
+        e.source = "truestar.train non finite check"
+        bad_rows = _reduce_rows(e, "any", g, lambda x: _bad_of(e, x), stored=True)
+        e.source = "truestar.train global gradient norm"
+        sq_rows = _reduce_rows(e, "sum", g, lambda x: e.op("mul", x, x), stored=True)
+        rows.append((bad_rows, sq_rows))
+
+    def length(item):
+        x, two = item[1]
+        n = 1
+        for d in (x.type.shape[:1] if two else x.type.shape):
+            n = n * d if isinstance(d, int) and isinstance(n, int) else None
+        return (0, n) if n is not None else (1, 0)      # symbolic lengths last, in parameter order
+
+    groups: Dict[Tuple[int, int], list] = {}
+    for item in rows:
+        groups.setdefault(length(item), []).append(item)
+    total = None
+    for key in sorted(groups):
+        gflag = gsum = None
+        for bad_rows, sq_rows in groups[key]:
+            e.source = "truestar.train non finite check"
+            bad = _reduce_rest(e, "any", *bad_rows)
+            gflag = bad if gflag is None else e.op("logical_or", gflag, bad)
+            e.source = "truestar.train global gradient norm"
+            s = _reduce_rest(e, "sum", *sq_rows)
+            gsum = s if gsum is None else e.op("add", gsum, s)
+        e.source = "truestar.train non finite check"
+        flag = gflag if flag is None else e.op("logical_or", flag, gflag)
+        e.source = "truestar.train global gradient norm"
+        total = gsum if total is None else e.op("add", total, gsum)
+    e.source = "truestar.train global gradient norm"
+    return flag, e.op("sqrt", total, name="grad_norm")
 
 
 # ----------------------------------------------------------------------------- standalone program
@@ -300,7 +556,15 @@ def update_program(optimizer: Optimizer, param_types: Dict[str, TensorType], nam
 
     inputs: ``lr``, then one input per param (its name), one gradient per param (``<name>.grad``),
     then every state value in ``state_spec`` order. outputs: the new params, then the new state in
-    the same order."""
+    the same order.
+
+    Args:
+        optimizer: the Optimizer to build.
+        param_types: a dict from param name to its TensorType.
+        name: name of the program, default "update".
+    Returns:
+        a Program with the inputs and outputs described above.
+    """
     from ..ir.core import Builder
 
     b = Builder(name)

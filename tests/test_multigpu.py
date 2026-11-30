@@ -1,4 +1,4 @@
-"""Real multi GPU ranks (ledger row P39, docs/PARALLEL.md Real ranks, docs/TRAINING.md Multi GPU).
+"""Real multi GPU ranks (ledger row P39, docs/history/PARALLEL_LOG.md Real ranks, docs/history/TRAINING_LOG.md Multi GPU).
 
 On a machine without two GPUs the real rank code runs as separate CPU processes joined by gloo, the
 same DeviceComm, gradient buckets and sharded update a GPU job uses. Tests marked `two_gpus` run

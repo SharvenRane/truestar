@@ -150,7 +150,15 @@ def training_rules():
 
 
 def grad(program, wrt, **kw):
-    """``truestar.ir.grad`` with the training ops' gradient rules available."""
+    """``truestar.ir.grad`` with the training ops' gradient rules available.
+
+    Args:
+        program: the Program to differentiate.
+        wrt: names (or Values) of the inputs and params to differentiate with respect to.
+        **kw: the other arguments of truestar.ir.grad (of, seed, name, loop_memory).
+    Returns:
+        the Program that also returns the gradients, as truestar.ir.grad does, with the training ops' gradient rules available.
+    """
     from ..ir.autodiff import grad as _grad
 
     with training_rules():

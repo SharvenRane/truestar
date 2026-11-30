@@ -270,7 +270,7 @@ against 65 (4096 x 11008); at M = 2048 1.5x to 2.1x of cuBLAS for ours against 1
 ## Low precision formats: MX, the FP8 variant trap, keyed stochastic rounding
 
 Added 2026-11-24 (ledger row P50; research items 2.4, 2.3 and 2.1 of
-<research>/LIVE_RESEARCH_2026_11.md). Code: `quant/mx.py`, `quant/mx_kernels.py`,
+`<research>/LIVE_RESEARCH_2026_11.md`). Code: `quant/mx.py`, `quant/mx_kernels.py`,
 `quant/fp8variant.py`, `quant/sround.py`, the `sim:mi350-tf32` profile in `devsim/profiles.py`. Tests: `tests/test_lowp.py`. Numbers:
 `scripts/lowp_study.py`, `results/lowp/study.json` (RTX 5070 Ti, torch 2.11, Triton 3.7.1).
 
@@ -367,3 +367,206 @@ converts) is not wrapped, so there is no explicitly nondeterministic fast mode y
 * SR writes int64 codes; no SR fused into a matmul epilogue or an optimizer step; no hardware SR.
 * The FP8 variant check is an API; it is not wired into `truestar conform` or a CLI flag.
 * No AMD GPU was used; the gfx942 and gfx950 facts come from AMD's documentation.
+
+## Checkpoints and the formats PyTorch users ask for
+
+Added 2026-11-29. Code: `quant/ckpt.py`, new kernels in `quant/kernels.py`, bounds in
+`quant/verify.py`. Tests: `tests/test_quant_import.py`. Codes TS464 (now raised), TS465, TS466.
+
+### Three more formats
+
+| spec | what | PyTorch counterpart |
+|---|---|---|
+| `int8_dyn` | W8A8 INT8: int8 weights per channel, activations int8 per token at run time, `tl.dot` on int8 with exact int32 accumulation | torchao int8 dynamic activation, int8 weight (on `torch._int_mm`) |
+| `int4:g32:zp`, `int4:g64:zp`, `int4:g128:zp` | asymmetric INT4: unsigned codes minus a zero point per group, float16 group scales | torchao int4 weight only (zero points), GPTQ and AWQ checkpoints |
+| `fp8_e4m3:b128` | E4M3 weights with one float32 scale per 128 x 128 block, activations E4M3 per token and 128 inputs | block scaled FP8 checkpoints (`weight_scale_inv`, the 128 x 128 recipe) |
+
+The zero point kernel puts both the code u and the zero z into the mantissa of 1024 (128 for
+bfloat16) and subtracts, so u - z is exact and no extra rounding enters; act order (a GPTQ
+`g_idx` that is not k // G) becomes an input permutation, one gather of the activations.
+
+### Derived bounds
+
+* `int8_dyn`: the integer dot product A is exact, so the kernel output is fl_out(fl(fl(fl(A) sx)
+  sw)) and the bar is u_out |ref| + (1 + u_out) gamma_3 |ref| + floor_out, gamma_3 = 3u / (1 - 3u),
+  u = 2^-24. No accumulation term and no lambda: it is a rigorous bound, and anything past the
+  scale and output roundings is a bug.
+* `fp8_e4m3:b128`: the bound of the other kernels plus 3 u S for the two scale multiplies and one
+  add per 128 wide K step.
+* `int4:gG:zp`: the bound of `int4` unchanged (products of float16 activations and integers up to
+  15 are exact in float32).
+
+Planted errors at real bug size (rule 19): an output moved by 10 output roundings fails both new
+bars (CPU tests, outputs rounded from the exact float64 product pass); an activation scale read
+through bfloat16 (relative error up to 2^-9, four float16 roundings) fails `int8_dyn`; one
+activation code one step off is TS461.
+
+Injected kernel bugs and their diagnosis:
+
+| kernel | bug | diagnosis |
+|---|---|---|
+| int4:g128:zp | zero point of the next group | groups off by a whole number of scale steps: a wrong zero point |
+| int4:g128:zp | zero read as z - 1 (GPTQ v1 without its + 1) | every wrong group off by exactly one step: the zero point is off by one |
+| int4:g128:zp | scale of the next group | group 0 got the scale of group 1 |
+| int8_dyn | scale of the neighbouring channel | a wrong scale |
+| int8_dyn | activation codes truncated instead of rounded | TS461 |
+| fp8_e4m3:b128 | weight block row of the next 128 channels | a wrong scale |
+| fp8_e4m3:b128 | activation scale of the next K block | TS460 |
+
+
+### Speed (`scripts/bench_quant.py --lean`, `results/quant/bench_2026-11-29.json`)
+
+RTX 5070 Ti, clock locked at 2400 MHz, one gpulock job at priority 0, commit 13574d05, torch
+2.11, Triton 3.7.1, 3 rounds, GPU time per call with the activation quantizer included, speedup
+over cuBLAS float16 (Llama 7B class shapes, ranges over the three shapes):
+
+| format | M = 1 | M = 16 | M = 256 | M = 2048 |
+|---|---|---|---|---|
+| int8 (weight only) | 3.0x to 3.3x | 1.5x to 2.6x | 0.84x to 0.87x | 0.87x to 0.88x |
+| int8_dyn | 2.8x to 3.3x | 1.4x to 3.0x | 2.4x to 2.6x | 2.7x to 3.0x |
+| torch._int_mm int8 dynamic | refuses M <= 16 | refuses | 1.3x to 1.7x | 1.1x to 1.2x |
+| int4:g128 | 3.4x to 4.2x | 1.6x to 3.6x | 0.85x to 0.89x | 0.89x to 0.90x |
+| int4:g128:zp | 3.2x to 4.0x | 1.6x to 3.5x | 0.64x to 0.67x | 0.68x to 0.71x |
+| fp8_e4m3:channel | 2.9x to 3.2x | 1.5x to 3.0x | 1.5x to 1.7x | 1.6x to 1.8x |
+| fp8_e4m3:b128 | 3.6x to 4.2x | 1.8x to 3.3x | 1.1x to 1.2x | 1.1x to 1.3x |
+
+`int8_dyn` against PyTorch's own int8 dynamic path (eager quantization plus `torch._int_mm`):
+2.1x to 2.5x faster at M = 2048, 1.5x to 2.0x at M = 256, and it runs at decode sizes where
+`_int_mm` raises ("self.size(0) needs to be greater than 16"). The zero point kernel costs 2% to
+5% at decode and 25% to 35% at large M against the symmetric one (one more subtract per weight on
+CUDA cores; a weight only format is a decode format). Block FP8 pays a scale multiply per 128 wide
+K step and is 0.70x of per channel FP8 at M = 2048.
+
+### Importing quantized checkpoints (`ckpt.py`)
+
+`from_gptq`, `from_awq` and `from_fp8` read one linear's tensors; `import_linears(state_dict,
+quantization_config)` finds every quantized linear of a checkpoint; `load_into(model, ...)`
+replaces each `nn.Linear` by a `QuantLinear` on the imported weight and loads the other tensors,
+listing every mismatch at once; `dequantize_state_dict` gives float weights for loaders that take
+them (`truestar.models.from_pretrained`), with TS1396 counting the values the target dtype rounds.
+Nothing is requantized: `dequantize()` of an imported weight equals the checkpoint's own formula,
+(code - zero) * scale for GPTQ and AWQ, code times the block's `weight_scale_inv` for block FP8,
+bit for bit in the tests (packers written from the documented layouts, not from the importer).
+
+Layouts checked against the projects' own code on 2026-11-29: GPTQ packs codes along the input
+dim, code j of a word at bits 4j, zero points along the output dim; format v1 (`gptq`, the
+default) stores zero - 1, v2 the zero itself. AWQ packs along the output dim in the order 0, 2, 4,
+6, 1, 3, 5, 7. Block FP8 stores `weight_scale_inv` = amax / 448 and multiplies by it.
+
+Found: a GPTQ v1 zero of 0 is stored as -1, which in 4 bits is the field 15. A runtime that adds 1
+per field with the 4 bit wrap reads 0 (the quantizer's value); one that adds 1 without the wrap
+reads 16, a whole scale step off for every weight of that group. Truestar reads 0 and reports the
+count (TS465), so the disagreement is visible instead of silent. The planted error test shows
+the size of the confusion the other way round: v2 zeros read as v1 put every weight exactly one
+step off.
+
+Refused (TS464, `QuantImportError`): bits other than 4, group sizes other than 32, 64 and 128
+(including whole channel groups), AWQ GEMV, a `g_idx` whose groups are not all of size G, scales
+that float16 (int4) or float32 (FP8) cannot hold exactly, FP8 blocks other than 128 x 128 E4M3.
+A static FP8 `input_scale` is replaced by per token scaling (TS466).
+
+### Not done
+
+* compressed-tensors `pack_quantized` int4, bitsandbytes NF4 and int8, HQQ, Marlin and exllama
+  repacked layouts, GPTQ 2, 3 and 8 bit: not imported (TS464).
+* Quantized experts, latent attention projections, fused projections and a quantized head are
+  refused by `from_pretrained` (TS464); `dequantize_state_dict` gives float weights for them.
+* W8A8 (`fp8_e4m3:b128`, `int8_dyn`) folders run compiled on CUDA with the boundary rule below;
+  only a block FP8 folder is tested end to end (no int8_dyn checkpoint format exists to import).
+
+### Quantized folders in `from_pretrained`
+
+A folder whose config.json has a `quantization_config` (GPTQ, AWQ, FP8) loads as real quantized
+layers: every attention and dense MLP projection is a `QuantizedLinear` (models/decoder.py) whose
+parameter leaves are the checkpoint's own codes and scales repacked for the kernels (`qdata`,
+`qscale`, `qzero`, `qperm`; layout in `quant/native.py`). Its call is the IR op `quant_linear`:
+
+* the float64 reference interpreter dequantizes exactly (and rounds W8A8 activations by the
+  kernels' own rule: float32 scales amax / max, the format's rounding over them);
+* the compiled program on CUDA runs the quantized kernel; the first call of each shape is checked
+  against the exact float64 product of the operands the kernel read (verdict a, TS460 / TS461),
+  on top of the compiler's region check against the reference interpreter.
+
+Tests (tests/test_quant_native.py): a GPTQ folder, with and without act order, gives the same
+logits in the reference interpreter as the float folder of its exact dequantization (rtol 1e-5);
+one zero point one step off in one group moves them past that bar; a block FP8 folder loads with
+its codes bit for bit and reports TS466 for a static input scale; a quantized head or one float
+block linear is TS464 with every problem listed. On CUDA (PC, 01c7f291 and after) the compiled
+GPTQ model runs the kernels, checked, within 2e-2 of the float model, and decodes; a kernel bug
+planted inside the loaded model (zero point off by one) raises TS460.
+
+W8A8 boundaries in the end to end check (decided 11-29). A compiled block FP8 model passed every
+region (largest region error 0.00056) but failed end to end, 0.149 (float16) and 0.142 (bfloat16)
+against the bar: the whole program reference quantized activations that differ from the device's
+by upstream rounding, so FP8 codes moved at rounding ties. Now the region check of each W8A8
+`quant_linear` records the float64 product of the activations quantized from the very float16
+inputs the device fed it, and the end to end reference takes that value at the boundary
+(`Runtime.quant_boundary`, an override like the replayed pool and topk decisions) and checks
+everything downstream in float64 at the unchanged bar. No region only verdict and no looser bar.
+A planted error at real bug size (a `quant_linear` output off by 2^-7, 14x the largest region error,
+with the kernel's own first call check off) is still refused.
+* No real downloaded checkpoint was decoded (no downloads); the layouts come from the projects'
+  code and are tested with packers written from them.
+* FP8 training: see "FP8 training GEMMs on the tensor cores" below (gap G22).
+
+### NF4 and compressed tensors int4 (11-29)
+
+* `nf4`: bitsandbytes' 4 bit normal float. Code c stands for NF4[c] (16 float32 levels) times
+  its block's float32 absmax, blocks of 64 inputs; `dequantize()` is that product in float64.
+  Kernel (`matmul_nf4`): per block the levels times the absmax in float32, rounded once to the
+  activation dtype, then float32 `tl.dot`. That weight rounding is part of the kernel's design, so
+  its bar adds (u + 2 u32) S to the int4 bound (`verify.bound`), derived, not a constant. CPU
+  tests: an output computed with exactly the kernel's rounding passes, an output 10 output
+  roundings off and a level one step off fail. Injected kernel bugs (next block's absmax, a level
+  one step off) are TS460.
+* Import (`ckpt.from_bnb_nf4`): the packed codes (row major [N, K], first code in the high
+  nibble), the absmax or its nested form (uint8 codes over the 256 entry nested_quant_map times a
+  float32 nested absmax per 256 blocks, plus the nested offset, computed in float32 as the producer
+  does), the quant_map (must equal the NF4 table) and the packed JSON quant_state. fp4 quant_type,
+  other block sizes and a different table are TS464.
+* Import (`ckpt.from_compressed_int4`): `pack-quantized` group int4, symmetric to `int4:gG`,
+  asymmetric to `int4:gG:zp` (stored code and zero point, both plus 8, give u - z exactly), act
+  order (`weight_g_idx`) as the input permutation. Channel and tensor strategies are TS464.
+* Both formats load through `from_pretrained` as native quantized layers (`QuantizedLinear`),
+  matching the float folder of their exact dequantization (rtol 1e-5) in the reference interpreter.
+* Layouts checked on 11-29 against bitsandbytes' functional, utils and default backend code and
+  compressed tensors' pack quantized compressor and helpers.
+
+### Quantized experts and fused projections in `from_pretrained` (11-29)
+
+* Routed experts (Mixtral, Qwen2 MoE and Qwen3 MoE, OLMoE: every expert's gate, up and down projection, in the
+  `mlp.experts.e` or Mixtral `block_sparse_moe.experts.e.w1/w3/w2` spelling) and the shared expert load as
+  `QuantizedLinear`; the router gate (and a shared expert gate) stays float, and a quantized router is TS464.
+  Stacked expert tensors (`experts.gate_up_proj`) and latent attention (MLA) projections are not covered (TS464).
+* Fused projections (Phi 3 `qkv_proj`, `gate_up_proj`) are split by rows (`QuantWeight.rows`: the same codes,
+  scales and zero points); a block FP8 split that cuts a 128 row scale block is TS464.
+* Tests (tests/test_quant_moe.py): Mixtral, Qwen2 MoE with a shared expert, and Phi 3 GPTQ folders give the
+  logits of the float folder of their exact dequantization (rtol 1e-5); one zero point one step off in one
+  expert moves them; compiled on CUDA (G14) within 2e-2 of the float model.
+
+## FP8 training GEMMs on the tensor cores (`quant/fp8train.py`, 11-29, gap G22)
+
+`FP8TrainLinear` (and `fp8train.convert(model)`) runs the forward, input gradient and weight gradient of a
+linear layer in FP8 E4M3 with float32 accumulation on Truestar's FP8 kernel: activations, dY and dY^T per row,
+the weight and X^T per tensor (one scale, so W and W^T hold the same values and the input gradient is the
+gradient of the weight the forward used). The first step of every shape checks all three GEMMs against the
+exact float64 product of the operands the kernel read (TS460) and every quantizer against the format rule
+(TS461); later steps run unchecked. Deterministic, and the forward rows are batch invariant (tested).
+
+Tests (tests/test_fp8train.py, G14): first step checks at M 16, 200, 1024 in bf16 and fp16; a result off by
+2^-7 in each of the three GEMMs is TS460 naming that GEMM; a float16 accumulator is caught; gradients within
+15% of bf16; a 30 step AdamW run learns. Found: the GPU writes negative zero (0x80) for a negative quotient
+that rounds to zero, which the table encodes as 0; the quantizer check compares values.
+
+Speed (scripts/bench_fp8train.py, results/fp8train/bench_2026-11-29.json; PC RTX 5070 Ti, clock 2392 MHz,
+gpulock, 11-29 15:10, adaptive stop), one training step (forward plus both gradients, quantizers included)
+against the bf16 nn.Linear step on cuBLAS:
+
+| shape | M = 2048 | M = 4096 |
+|---|---|---|
+| 4096 x 4096 | 0.91x | 1.10x |
+| 11008 x 4096 | 1.01x | 1.17x |
+| 4096 x 11008 | 1.08x | 1.28x |
+
+The quantizers (two per row passes and two tensor passes per step, unfused) take what the FP8 MMA saves at
+M = 2048; fusing them into the GEMM prologues is the next lever.

@@ -17,12 +17,12 @@
    "ranks": [
     {
      "cpu": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
-     "host": "laptop",
+     "host": "Sharven",
      "torch": "2.11.0+cu128"
     },
     {
      "cpu": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
-     "host": "desktop",
+     "host": "<host>",
      "torch": "2.11.0+cu128"
     }
    ],

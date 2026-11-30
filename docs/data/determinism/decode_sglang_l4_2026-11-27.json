@@ -1,0 +1,788 @@
+{
+ "processes": [
+  {
+   "methods": "sglang:bfloat16",
+   "exit": 0,
+   "stderr_tail": "00:09,  1.65it/s]\nCapturing prefill shape (num_tokens=128 avail_mem=11.06 GB):  68%|\u2588\u2588\u2588\u2588\u2588\u2588\u258a   | 34/50 [01:19<00:09,  1.65it/s]\nCapturing prefill shape (num_tokens=112 avail_mem=11.06 GB):  68%|\u2588\u2588\u2588\u2588\u2588\u2588\u258a   | 34/50 [01:19<00:09,  1.65it/s]\nCapturing prefill shape (num_tokens=96 avail_mem=11.05 GB):  68%|\u2588\u2588\u2588\u2588\u2588\u2588\u258a   | 34/50 [01:19<00:09,  1.65it/s] \nCapturing prefill shape (num_tokens=96 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:19<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=80 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:19<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=64 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:20<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=48 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:20<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=32 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:20<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=28 avail_mem=11.05 GB):  78%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a  | 39/50 [01:20<00:04,  2.35it/s]\nCapturing prefill shape (num_tokens=28 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s]\nCapturing prefill shape (num_tokens=24 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s]\nCapturing prefill shape (num_tokens=20 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s]\nCapturing prefill shape (num_tokens=16 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s]\nCapturing prefill shape (num_tokens=12 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s]\nCapturing prefill shape (num_tokens=8 avail_mem=11.05 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [01:20<00:01,  3.32it/s] \nCapturing prefill shape (num_tokens=8 avail_mem=11.05 GB):  98%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a| 49/50 [01:20<00:00,  4.53it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=11.05 GB):  98%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a| 49/50 [01:20<00:00,  4.53it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=11.05 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 50/50 [01:20<00:00,  1.61s/it]\n\n  0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=11.10 GB):   0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=11.10 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=24 avail_mem=11.10 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=16 avail_mem=11.10 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=12 avail_mem=11.08 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=8 avail_mem=11.08 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s] \nCapturing batches (bs=4 avail_mem=11.06 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=2 avail_mem=11.06 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:01,  4.75it/s]\nCapturing batches (bs=2 avail_mem=11.06 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 7/8 [00:00<00:00, 25.14it/s]\nCapturing batches (bs=1 avail_mem=11.04 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 7/8 [00:00<00:00, 25.14it/s]\nCapturing batches (bs=1 avail_mem=11.04 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 8/8 [00:00<00:00, 20.77it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.1+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "sglang:bfloat16",
+      "build_s": 138.3,
+      "dtype": "bfloat16",
+      "info": {
+       "version": "0.5.23",
+       "deterministic": false,
+       "attention_backend": null,
+       "radix_cache": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 2,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.537205934524536
+       },
+       "32": {
+        "tokens_equal": 3,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.351365089416504
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.12066171259936986,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10899835395649582,
+         "tie_gap": 0.009925199178226877
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 28,
+         "logprob_max_error": 0.07788305121779127,
+         "tie_gap": 0.0023956766977878377
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 19,
+         "logprob_max_error": 0.1035674627173444,
+         "tie_gap": 0.00285727608019269
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 4,
+         "logprob_max_error": 0.08930994237207734,
+         "tie_gap": 0.016193271585910194
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.06859962812343623,
+         "tie_gap": 0.0029831077737654385
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 8,
+         "logprob_max_error": 0.11349608444505055,
+         "tie_gap": 0.014035279754670636
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 15,
+         "logprob_max_error": 0.10306129221807936,
+         "tie_gap": 0.0063831374225850265
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.12066171259936986,
+         "tie_gap": 0.02161821933716174
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.15823342899999204,
+        "p10": 0.15679542900001592,
+        "p90": 0.1608217660000065,
+        "min": 0.15628463100000545,
+        "n": 20,
+        "tokens_per_s": 404.4657339758669,
+        "ms_per_token_step": 2.4723973281248757
+       },
+       "8": {
+        "median": 0.16384401250000735,
+        "p10": 0.16310540979999927,
+        "p90": 0.1642909923000019,
+        "min": 0.16264563799998655,
+        "n": 20,
+        "tokens_per_s": 3124.9234695102273,
+        "ms_per_token_step": 2.560062695312615
+       },
+       "32": {
+        "median": 0.18519876849998695,
+        "p10": 0.18254837569998586,
+        "p90": 0.18734830930000612,
+        "min": 0.18160453400000165,
+        "n": 20,
+        "tokens_per_s": 11058.38886828313,
+        "ms_per_token_step": 2.893730757812296
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "sglang-det:bfloat16:triton",
+   "exit": 0,
+   "stderr_tail": "\u2588\u258d  | 37/50 [00:04<00:00, 22.22it/s]\nCapturing prefill shape (num_tokens=96 avail_mem=11.54 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:04<00:00, 22.22it/s] \nCapturing prefill shape (num_tokens=80 avail_mem=11.54 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:04<00:00, 22.22it/s]\nCapturing prefill shape (num_tokens=64 avail_mem=11.54 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:04<00:00, 22.22it/s]\nCapturing prefill shape (num_tokens=64 avail_mem=11.54 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:04<00:00, 24.44it/s]\nCapturing prefill shape (num_tokens=48 avail_mem=11.54 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:04<00:00, 24.44it/s]\nCapturing prefill shape (num_tokens=32 avail_mem=11.54 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:04<00:00, 24.44it/s]\nCapturing prefill shape (num_tokens=28 avail_mem=11.54 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:04<00:00, 24.44it/s]\nCapturing prefill shape (num_tokens=28 avail_mem=11.54 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [00:05<00:00,  7.56it/s]\nCapturing prefill shape (num_tokens=24 avail_mem=11.54 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [00:05<00:00,  7.56it/s]\nCapturing prefill shape (num_tokens=20 avail_mem=11.54 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [00:05<00:00,  7.56it/s]\nCapturing prefill shape (num_tokens=16 avail_mem=11.54 GB):  88%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a | 44/50 [00:05<00:00,  7.56it/s]\nCapturing prefill shape (num_tokens=16 avail_mem=11.54 GB):  94%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d| 47/50 [00:05<00:00,  8.92it/s]\nCapturing prefill shape (num_tokens=12 avail_mem=11.54 GB):  94%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d| 47/50 [00:05<00:00,  8.92it/s]\nCapturing prefill shape (num_tokens=8 avail_mem=11.53 GB):  94%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d| 47/50 [00:05<00:00,  8.92it/s] \nCapturing prefill shape (num_tokens=4 avail_mem=11.53 GB):  94%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d| 47/50 [00:05<00:00,  8.92it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=11.53 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 50/50 [00:05<00:00, 11.18it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=11.53 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 50/50 [00:05<00:00,  8.76it/s]\n\n  0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=11.60 GB):   0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=11.60 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:05,  1.25it/s]\nCapturing batches (bs=24 avail_mem=11.60 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:05,  1.25it/s]\nCapturing batches (bs=16 avail_mem=11.59 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:05,  1.25it/s]\nCapturing batches (bs=12 avail_mem=11.59 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:05,  1.25it/s]\nCapturing batches (bs=8 avail_mem=11.59 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:05,  1.25it/s] \nCapturing batches (bs=8 avail_mem=11.59 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00,  6.93it/s]\nCapturing batches (bs=4 avail_mem=11.59 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00,  6.93it/s]\nCapturing batches (bs=2 avail_mem=11.59 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00,  6.93it/s]\nCapturing batches (bs=1 avail_mem=11.59 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00,  6.93it/s]\nCapturing batches (bs=1 avail_mem=11.59 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 8/8 [00:01<00:00,  4.09it/s]\nCapturing batches (bs=1 avail_mem=11.59 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 8/8 [00:01<00:00,  4.04it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.1+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "sglang-det:bfloat16:triton",
+      "build_s": 59.4,
+      "dtype": "bfloat16",
+      "info": {
+       "version": "0.5.23",
+       "deterministic": true,
+       "attention_backend": "triton",
+       "radix_cache": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.11764169896387422,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.0807829930123356,
+         "tie_gap": 0.009925199178226877
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 28,
+         "logprob_max_error": 0.09068451680762735,
+         "tie_gap": 0.0023956766977878377
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 19,
+         "logprob_max_error": 0.10486016825323308,
+         "tie_gap": 0.00285727608019269
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.11764169896387422,
+         "tie_gap": 0.0001781505389796492
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.0604673917001457,
+         "tie_gap": 0.0029831077737654385
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 13,
+         "logprob_max_error": 0.1152734949522527,
+         "tie_gap": 0.0012986201765014366
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 15,
+         "logprob_max_error": 0.10432204966436842,
+         "tie_gap": 0.0063831374225850265
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 7,
+         "logprob_max_error": 0.07586701488046588,
+         "tie_gap": 0.0044542722841424956
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.15717920450001088,
+        "p10": 0.15570338420000382,
+        "p90": 0.16177261909999457,
+        "min": 0.1554948730000092,
+        "n": 20,
+        "tokens_per_s": 407.17854631969186,
+        "ms_per_token_step": 2.45592507031267
+       },
+       "8": {
+        "median": 0.16246823800000243,
+        "p10": 0.1620915837000041,
+        "p90": 0.16811359160000167,
+        "min": 0.16182723500000407,
+        "n": 20,
+        "tokens_per_s": 3151.3851956712447,
+        "ms_per_token_step": 2.538566218750038
+       },
+       "32": {
+        "median": 0.18668196349997856,
+        "p10": 0.1848219399000186,
+        "p90": 0.18980174410000927,
+        "min": 0.1843254139999999,
+        "n": 20,
+        "tokens_per_s": 10970.529565917252,
+        "ms_per_token_step": 2.916905679687165
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "sglang-det:bfloat16:flashinfer",
+   "exit": 0,
+   "stderr_tail": "66%|\u2588\u2588\u2588\u2588\u2588\u2588\u258c   | 33/50 [00:01<00:00, 29.90it/s]\nCapturing prefill shape (num_tokens=128 avail_mem=9.51 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:01<00:00, 30.49it/s]\nCapturing prefill shape (num_tokens=112 avail_mem=9.51 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:01<00:00, 30.49it/s]\nCapturing prefill shape (num_tokens=96 avail_mem=9.50 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:01<00:00, 30.49it/s] \nCapturing prefill shape (num_tokens=80 avail_mem=9.50 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:01<00:00, 30.49it/s]\nCapturing prefill shape (num_tokens=64 avail_mem=9.50 GB):  74%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258d  | 37/50 [00:01<00:00, 30.49it/s]\nCapturing prefill shape (num_tokens=64 avail_mem=9.50 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:01<00:00, 30.74it/s]\nCapturing prefill shape (num_tokens=48 avail_mem=9.50 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:01<00:00, 30.74it/s]\nCapturing prefill shape (num_tokens=32 avail_mem=9.50 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:01<00:00, 30.74it/s]\nCapturing prefill shape (num_tokens=28 avail_mem=9.50 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:01<00:00, 30.74it/s]\nCapturing prefill shape (num_tokens=24 avail_mem=9.50 GB):  82%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258f | 41/50 [00:01<00:00, 30.74it/s]\nCapturing prefill shape (num_tokens=24 avail_mem=9.50 GB):  90%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 | 45/50 [00:01<00:00, 30.78it/s]\nCapturing prefill shape (num_tokens=20 avail_mem=9.49 GB):  90%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 | 45/50 [00:01<00:00, 30.78it/s]\nCapturing prefill shape (num_tokens=16 avail_mem=9.49 GB):  90%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 | 45/50 [00:01<00:00, 30.78it/s]\nCapturing prefill shape (num_tokens=12 avail_mem=9.49 GB):  90%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 | 45/50 [00:01<00:00, 30.78it/s]\nCapturing prefill shape (num_tokens=8 avail_mem=9.49 GB):  90%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 | 45/50 [00:01<00:00, 30.78it/s] \nCapturing prefill shape (num_tokens=8 avail_mem=9.49 GB):  98%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a| 49/50 [00:01<00:00, 26.03it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=9.49 GB):  98%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u258a| 49/50 [00:01<00:00, 26.03it/s]\nCapturing prefill shape (num_tokens=4 avail_mem=9.49 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 50/50 [00:01<00:00, 25.16it/s]\n\n  0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=9.56 GB):   0%|          | 0/8 [00:00<?, ?it/s]\nCapturing batches (bs=32 avail_mem=9.56 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:00,  9.81it/s]\nCapturing batches (bs=24 avail_mem=9.56 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:00,  9.81it/s]\nCapturing batches (bs=16 avail_mem=9.54 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:00,  9.81it/s]\nCapturing batches (bs=12 avail_mem=9.54 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:00,  9.81it/s]\nCapturing batches (bs=8 avail_mem=9.51 GB):  12%|\u2588\u258e        | 1/8 [00:00<00:00,  9.81it/s] \nCapturing batches (bs=8 avail_mem=9.51 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00, 23.97it/s]\nCapturing batches (bs=4 avail_mem=9.51 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00, 23.97it/s]\nCapturing batches (bs=2 avail_mem=9.49 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00, 23.97it/s]\nCapturing batches (bs=1 avail_mem=9.49 GB):  62%|\u2588\u2588\u2588\u2588\u2588\u2588\u258e   | 5/8 [00:00<00:00, 23.97it/s]\nCapturing batches (bs=1 avail_mem=9.49 GB): 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 8/8 [00:00<00:00, 24.58it/s]\n",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.1+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "sglang-det:bfloat16:flashinfer",
+      "build_s": 49.1,
+      "dtype": "bfloat16",
+      "info": {
+       "version": "0.5.23",
+       "deterministic": true,
+       "attention_backend": "flashinfer",
+       "radix_cache": false
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.14464022659592946,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10899811553791672,
+         "tie_gap": 0.009925199178226877
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 28,
+         "logprob_max_error": 0.07561926680922193,
+         "tie_gap": 0.0023956766977878377
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 19,
+         "logprob_max_error": 0.13555894449835026,
+         "tie_gap": 0.00285727608019269
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.08957029546045625,
+         "tie_gap": 0.0001781505389796492
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.03135505268037031,
+         "tie_gap": 0.0029831077737654385
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 8,
+         "logprob_max_error": 0.14464022659592946,
+         "tie_gap": 0.014035279754670636
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 6,
+         "logprob_max_error": 0.10306129221807936,
+         "tie_gap": 0.005693208522174514
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.09077871201555432,
+         "tie_gap": 0.02161821933716174
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.1607506495000166,
+        "p10": 0.15751369330002946,
+        "p90": 0.1661487855999894,
+        "min": 0.1567538719999675,
+        "n": 20,
+        "tokens_per_s": 398.132139428733,
+        "ms_per_token_step": 2.5117288984377595
+       },
+       "8": {
+        "median": 0.1698751940000136,
+        "p10": 0.16660990479999782,
+        "p90": 0.17246904779999567,
+        "min": 0.16484417200001644,
+        "n": 20,
+        "tokens_per_s": 3013.9774262742503,
+        "ms_per_token_step": 2.6542999062502126
+       },
+       "32": {
+        "median": 0.1887555925000015,
+        "p10": 0.18733101789995316,
+        "p90": 0.19154313300001036,
+        "min": 0.18669967299996415,
+        "n": 20,
+        "tokens_per_s": 10850.009649382884,
+        "ms_per_token_step": 2.9493061328125236
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "methods": "truestar,eager:float32,eager-det:float32,eager:bfloat16,eager-det:bfloat16",
+   "exit": 0,
+   "stderr_tail": "",
+   "result": {
+    "gpu": "NVIDIA L4",
+    "torch": "2.14.1+cu130",
+    "prompt": 32,
+    "new": 64,
+    "reps": 20,
+    "methods": [
+     {
+      "method": "truestar",
+      "build_s": 40.8,
+      "dtype": "float32",
+      "info": {
+       "fallbacks": 0,
+       "deterministic": true
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 8,
+        "of": 8,
+        "logprob_max_diff": 0.0
+       }
+      },
+      "batch_invariant": true,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 3.219011017030482e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.12011596400003555,
+        "p10": 0.11987375099998872,
+        "p90": 0.12089419269998984,
+        "min": 0.11963504100003775,
+        "n": 20,
+        "tokens_per_s": 532.8184353578602,
+        "ms_per_token_step": 1.8768119375005554
+       },
+       "8": {
+        "median": 0.1711956299999997,
+        "p10": 0.17105096110003046,
+        "p90": 0.17161489669999241,
+        "min": 0.17093685599996888,
+        "n": 20,
+        "tokens_per_s": 2990.7305461009773,
+        "ms_per_token_step": 2.6749317187499955
+       },
+       "32": {
+        "median": 0.34665669499995033,
+        "p10": 0.344886383499977,
+        "p90": 0.34858006599998814,
+        "min": 0.3435683639999638,
+        "n": 20,
+        "tokens_per_s": 5907.862243942219,
+        "ms_per_token_step": 5.416510859374224
+       }
+      }
+     },
+     {
+      "method": "eager:float32",
+      "build_s": 0.4,
+      "dtype": "float32",
+      "info": {
+       "flags": "none"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.6689300537109375e-05
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.9073486328125e-05
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 2.4108182309579007e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.28937930600002915,
+        "p10": 0.2838285172000042,
+        "p90": 0.29642758999997343,
+        "min": 0.28371329999998807,
+        "n": 20,
+        "tokens_per_s": 221.16301571334046,
+        "ms_per_token_step": 4.521551656250455
+       },
+       "8": {
+        "median": 0.29519279900000583,
+        "p10": 0.29330909910001424,
+        "p90": 0.29811582950001136,
+        "min": 0.29323564399999213,
+        "n": 20,
+        "tokens_per_s": 1734.459653942947,
+        "ms_per_token_step": 4.612387484375091
+       },
+       "32": {
+        "median": 0.298839356000002,
+        "p10": 0.2980633726000065,
+        "p90": 0.2999047000000303,
+        "min": 0.2979135389999783,
+        "n": 20,
+        "tokens_per_s": 6853.180342150069,
+        "ms_per_token_step": 4.669364937500031
+       }
+      }
+     },
+     {
+      "method": "eager-det:float32",
+      "build_s": 0.5,
+      "dtype": "float32",
+      "info": {
+       "flags": "use_deterministic_algorithms + cudnn.deterministic"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.6689300537109375e-05
+       },
+       "32": {
+        "tokens_equal": 8,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 1.9073486328125e-05
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 8,
+       "logprob_max_error": 2.4108182309579007e-05,
+       "differences": []
+      },
+      "time_s": {
+       "1": {
+        "median": 0.3186077130000058,
+        "p10": 0.316856091000011,
+        "p90": 0.3228478009000071,
+        "min": 0.3159796159999928,
+        "n": 20,
+        "tokens_per_s": 200.87398198046398,
+        "ms_per_token_step": 4.97824551562509
+       },
+       "8": {
+        "median": 0.3301752130000182,
+        "p10": 0.3242157532000022,
+        "p90": 0.333253910200034,
+        "min": 0.3220418719999998,
+        "n": 20,
+        "tokens_per_s": 1550.6918140459316,
+        "ms_per_token_step": 5.158987703125284
+       },
+       "32": {
+        "median": 0.33102536300000907,
+        "p10": 0.3281767501999866,
+        "p90": 0.33725827329996605,
+        "min": 0.3259355389999996,
+        "n": 20,
+        "tokens_per_s": 6186.837109517629,
+        "ms_per_token_step": 5.172271296875142
+       }
+      }
+     },
+     {
+      "method": "eager:bfloat16",
+      "build_s": 0.6,
+      "dtype": "bfloat16",
+      "info": {
+       "flags": "none"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 2,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.1901919841766357
+       },
+       "32": {
+        "tokens_equal": 0,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 3.125901699066162
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.209629217736512,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.14739505775170247,
+         "tie_gap": 0.010000301327331656
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749676617
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 7,
+         "logprob_max_error": 0.1463173092439365,
+         "tie_gap": 0.00368285141616186
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 2,
+         "logprob_max_error": 0.15802168428557817,
+         "tie_gap": 0.00903815866307475
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.032882617625389354,
+         "tie_gap": 0.0029831077737654385
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.20461870499628398,
+         "tie_gap": 0.0015641363931816284
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 36,
+         "logprob_max_error": 0.209629217736512,
+         "tie_gap": 0.017398509772183626
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10937611484975873,
+         "tie_gap": 0.0068157024766132696
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.29451436849998913,
+        "p10": 0.2936301728999865,
+        "p90": 0.30510732149998604,
+        "min": 0.2933367460000227,
+        "n": 20,
+        "tokens_per_s": 217.30688497801546,
+        "ms_per_token_step": 4.60178700781233
+       },
+       "8": {
+        "median": 0.3163958630000252,
+        "p10": 0.31513866950001557,
+        "p90": 0.31825163859997474,
+        "min": 0.3040337629999499,
+        "n": 20,
+        "tokens_per_s": 1618.2259627078602,
+        "ms_per_token_step": 4.943685359375394
+       },
+       "32": {
+        "median": 0.3145296275000078,
+        "p10": 0.30210684009999794,
+        "p90": 0.318798755600011,
+        "min": 0.30147233399998186,
+        "n": 20,
+        "tokens_per_s": 6511.31028983891,
+        "ms_per_token_step": 4.914525429687622
+       }
+      }
+     },
+     {
+      "method": "eager-det:bfloat16",
+      "build_s": 0.6,
+      "dtype": "bfloat16",
+      "info": {
+       "flags": "use_deterministic_algorithms + cudnn.deterministic"
+      },
+      "batch_invariance": {
+       "8": {
+        "tokens_equal": 2,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 2.1901919841766357
+       },
+       "32": {
+        "tokens_equal": 0,
+        "logprobs_bitwise": 0,
+        "of": 8,
+        "logprob_max_diff": 3.125901699066162
+       }
+      },
+      "batch_invariant": false,
+      "run_to_run_bitwise": true,
+      "float64": {
+       "requests": 8,
+       "tokens_equal": 0,
+       "logprob_max_error": 0.209629217736512,
+       "differences": [
+        {
+         "tokens_equal": false,
+         "first_difference": 24,
+         "logprob_max_error": 0.14739505775170247,
+         "tie_gap": 0.010000301327331656
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 0,
+         "logprob_max_error": 0.0,
+         "tie_gap": 0.012215272749676617
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 7,
+         "logprob_max_error": 0.1463173092439365,
+         "tie_gap": 0.00368285141616186
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 2,
+         "logprob_max_error": 0.15802168428557817,
+         "tie_gap": 0.00903815866307475
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.032882617625389354,
+         "tie_gap": 0.0029831077737654385
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 20,
+         "logprob_max_error": 0.20461870499628398,
+         "tie_gap": 0.0015641363931816284
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 36,
+         "logprob_max_error": 0.209629217736512,
+         "tie_gap": 0.017398509772183626
+        },
+        {
+         "tokens_equal": false,
+         "first_difference": 3,
+         "logprob_max_error": 0.10937611484975873,
+         "tie_gap": 0.0068157024766132696
+        }
+       ]
+      },
+      "time_s": {
+       "1": {
+        "median": 0.310250142000001,
+        "p10": 0.3092323160999513,
+        "p90": 0.31087520499998506,
+        "min": 0.30895869699998,
+        "n": 20,
+        "tokens_per_s": 206.28515941178776,
+        "ms_per_token_step": 4.847658468750016
+       },
+       "8": {
+        "median": 0.31990343850000613,
+        "p10": 0.31884620530000235,
+        "p90": 0.32054179959998236,
+        "min": 0.31876394200003233,
+        "n": 20,
+        "tokens_per_s": 1600.4829532333713,
+        "ms_per_token_step": 4.998491226562596
+       },
+       "32": {
+        "median": 0.317858753500019,
+        "p10": 0.3129216790999692,
+        "p90": 0.3191895273000057,
+        "min": 0.31248314699996627,
+        "n": 20,
+        "tokens_per_s": 6443.113418928944,
+        "ms_per_token_step": 4.966543023437797
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "wall_s": 1177.0020022392273
+}

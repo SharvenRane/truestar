@@ -13,7 +13,8 @@ Times, from the model in memory: ``export`` (ir.import_module, torch.export), ``
 (compile_program), ``first_call`` (the first call, verification included) and ``first_result``
 (compile plus first call: the compiler's share, after the front end). Every output is written to
 disk and compared bit for bit across the three runs. Models are small versions of the fair
-benchmark's (<research>/FAIR_BENCH_2026_11) so the shared GPU is busy only briefly.
+benchmark's (scripts/fairbench; its results folder is named by TRUESTAR_FAIR_BENCH) so the
+shared GPU is busy only briefly.
 """
 
 from __future__ import annotations

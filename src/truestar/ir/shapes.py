@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from .core import Dim, ShapeError, TensorType, UnsupportedOpError, dims_equal, norm_dim
@@ -70,7 +70,18 @@ def _is_float(dtype: torch.dtype) -> bool:
     return dtype.is_floating_point
 
 
-def _numel(shape) -> sympy.Expr:
+def _sym(d):
+    """A dim as an operand of + - *: an int stays an int (sympy is not needed for it), anything
+    else becomes a sympy expression."""
+    return d if isinstance(d, int) else sympy.sympify(d)
+
+
+def _numel(shape) -> Dim:
+    if all(isinstance(d, int) for d in shape):
+        out = 1
+        for d in shape:
+            out *= d
+        return out
     out = sympy.Integer(1)
     for d in shape:
         out = out * sympy.sympify(d)
@@ -155,6 +166,8 @@ def _binary(op):
         dtype = torch.bool if op in _BOOL_RESULT else result_dtype(a, b)
         if op == "div" and not dtype.is_floating_point:
             dtype = torch.get_default_dtype()
+        if op == "pow" and dtype == torch.bool:     # torch: a bool power is int64
+            dtype = torch.int64
         return TensorType(dtype, shape)
     return fn
 
@@ -195,12 +208,12 @@ def _arange(types, attrs):
     start, end, step = attrs["start"], attrs["end"], attrs["step"]
     if step == 0:
         raise ShapeError("arange", "step must not be 0")
-    if any(isinstance(v, sympy.Basic) for v in (start, end, step)):
+    if any(is_a(v, "Basic") for v in (start, end, step)):
         # arange(T) or arange(start, T, step) with a symbolic end: n = ceil((end - start) / step)
         if not (isinstance(start, int) and isinstance(step, int) and step > 0):
             raise UnsupportedOpError("arange with a symbolic end needs an int start and a positive int step")
         # floor((end - start + step - 1) / step): the form torch.export records, so the two compare equal
-        n = _floor_div(norm_dim(sympy.sympify(end) - start + step - 1), step)
+        n = _floor_div(norm_dim(_sym(end) - start + step - 1), step)
         return TensorType(attrs["dtype"], (n,))
     n = max(0, math.ceil((end - start) / step))
     return TensorType(attrs["dtype"], (n,))
@@ -283,7 +296,7 @@ def _conv2d(types, attrs):
     pad = _ints("conv2d", attrs.get("padding", 0), 2, "padding")
     dil = _ints("conv2d", attrs.get("dilation", 1), 2, "dilation")
     g = attrs.get("groups", 1)
-    if not dims_equal(x.shape[1], sympy.sympify(w.shape[1]) * g):
+    if not dims_equal(x.shape[1], _sym(w.shape[1]) * g):
         raise ShapeError("conv2d", f"input channels {x.shape[1]} != weight channels {w.shape[1]} x groups {g}",
                          _labels(types, names))
     if isinstance(w.shape[0], int) and w.shape[0] % g:
@@ -293,10 +306,10 @@ def _conv2d(types, attrs):
     out_hw = []
     for i in range(2):
         span = dil[i] * (w.shape[2 + i] - 1) + 1
-        num = norm_dim(sympy.sympify(x.shape[2 + i]) + 2 * pad[i] - span)
+        num = norm_dim(_sym(x.shape[2 + i]) + 2 * pad[i] - span)
         if isinstance(num, int) and num < 0:
             raise ShapeError("conv2d", "kernel is larger than the padded input", _labels(types, names))
-        out_hw.append(norm_dim(sympy.sympify(_floor_div(num, stride[i])) + 1))
+        out_hw.append(norm_dim(_sym(_floor_div(num, stride[i])) + 1))
     return TensorType(result_dtype(x, w), (x.shape[0], w.shape[0], *out_hw))
 
 
@@ -357,8 +370,8 @@ def _attention(types, attrs):
 
 
 def pool_out(op, size: Dim, k: int, s: int, p: int, d: int, ceil_mode: bool) -> Dim:
-    num = norm_dim(sympy.sympify(size) + 2 * p - d * (k - 1) - 1)
-    out = norm_dim(sympy.sympify(_ceil_div(num, s) if ceil_mode else _floor_div(num, s)) + 1)
+    num = norm_dim(_sym(size) + 2 * p - d * (k - 1) - 1)
+    out = norm_dim(_sym(_ceil_div(num, s) if ceil_mode else _floor_div(num, s)) + 1)
     if ceil_mode and isinstance(out, int) and isinstance(size, int) and (out - 1) * s >= size + p:
         out -= 1
     if ceil_mode and not isinstance(out, int):
@@ -405,8 +418,13 @@ def _reshape(types, attrs):
         raise ShapeError("reshape", f"at most one -1 allowed in {shape}", [("x", x)])
     total = _numel(x.shape)
     known = _numel([d for d in shape if d != -1])
-    if -1 in shape:
-        rest = sympy.simplify(total / known)
+    if -1 in shape and isinstance(total, int) and isinstance(known, int):
+        if known == 0 or total % known:
+            raise ShapeError("reshape", f"cannot infer -1 in {shape}: {total} is not a multiple of {known}",
+                             [("x", x)])
+        shape = [total // known if d == -1 else d for d in shape]
+    elif -1 in shape:
+        rest = sympy.simplify(sympy.sympify(total) / known)
         if not (rest.is_integer or (rest.is_Integer)):
             raise ShapeError("reshape", f"cannot infer -1 in {shape}: {total} is not a multiple of {known}",
                              [("x", x)])
@@ -473,10 +491,15 @@ def _slice(types, attrs):
         n = max(0, -(-(end - start) // step))
     else:
         start = start or 0
+        if not isinstance(start, int) or not (end is None or isinstance(end, int)):
+            # a bound that is itself symbolic (diff over a symbolic length builds one): refused here
+            # as an unsupported op, not as a failed comparison of symbols
+            raise UnsupportedOpError("slice with symbolic bounds is not supported by the IR slice op (the "
+                                     "importer lowers aten.slice with such bounds to a read at computed positions)")
         if start < 0 or (end is not None and end < 0 and end != -1):
             raise UnsupportedOpError("slice with negative bounds on a symbolic dim is not supported")
         if end is None or end >= 2 ** 62:
-            n = _ceil_div(norm_dim(sympy.sympify(size) - start), step)
+            n = _ceil_div(norm_dim(_sym(size) - start), step)
         else:
             raise UnsupportedOpError("slice with a fixed end on a symbolic dim is not supported")
     return TensorType(x.dtype, x.shape[:d] + (n,) + x.shape[d + 1:])
@@ -488,12 +511,12 @@ def _cat(types, attrs):
         raise ShapeError("cat", "needs at least one tensor")
     t0 = types[0]
     d = _axis("cat", attrs["dim"], t0.rank, t0)
-    total = sympy.Integer(0)
+    total = 0
     for i, t in enumerate(types):
         if t.rank != t0.rank or any(not dims_equal(a, b) for j, (a, b) in enumerate(zip(t.shape, t0.shape)) if j != d):
             raise ShapeError("cat", f"tensor {i} does not match tensor 0 outside dim {d}",
                              [(f"tensor {j}", u) for j, u in enumerate(types)])
-        total = total + sympy.sympify(t.shape[d])
+        total = total + _sym(t.shape[d])
     dtype = t0.dtype
     for t in types[1:]:
         dtype = torch.promote_types(dtype, t.dtype)
@@ -641,6 +664,24 @@ for _op in ("pow", "fmod", "remainder", "maximum", "minimum"):
     RULES[_op] = _binary(_op)
 
 
+BITWISE_OPS = ("bitwise_and", "bitwise_or", "bitwise_xor", "shift_left", "shift_right")
+
+
+def _bitwise(op):
+    def fn(types, attrs):
+        _need(op, types, 2, ["a", "b"])
+        a, b = types
+        for label, t in (("a", a), ("b", b)):
+            if t.dtype.is_floating_point or t.dtype == torch.bool:
+                raise ShapeError(op, f"takes integer tensors, got {t.dtype} (masks use logical ops)", [(label, t)])
+        return TensorType(result_dtype(a, b), broadcast(op, [a, b], ["a", "b"]))
+    return fn
+
+
+for _op in BITWISE_OPS:
+    RULES[_op] = _bitwise(_op)
+
+
 @rule("cast")
 def _cast(types, attrs):
     """Dtype conversion. Float to integer truncates toward zero, anything to bool is ``!= 0``."""
@@ -755,7 +796,7 @@ def _pad(types, attrs):
     shape = list(x.shape)
     for i in range(len(pads) // 2):
         d = x.rank - 1 - i
-        new = norm_dim(sympy.sympify(shape[d]) + pads[2 * i] + pads[2 * i + 1])
+        new = norm_dim(_sym(shape[d]) + pads[2 * i] + pads[2 * i + 1])
         if isinstance(new, int) and new < 0:
             raise ShapeError("pad", f"negative padding removes more than dim {d} holds", [("x", x)])
         if not isinstance(new, int) and (pads[2 * i] < 0 or pads[2 * i + 1] < 0):
@@ -1058,17 +1099,21 @@ def _conv2d_input_grad(types, attrs):
         raise ShapeError("conv2d_input_grad", "g must be [N, O, OH, OW] and weight [O, C/groups, kH, kW]",
                          _labels(types, names))
     s, p, d, groups = _conv_grad_geometry("conv2d_input_grad", attrs)
-    hw = _ints("conv2d_input_grad", attrs["input_size"], 2, "input_size")
+    hw = attrs["input_size"]
+    if isinstance(hw, (list, tuple)) and len(hw) == 2 and any(isinstance(v, sympy.Basic) for v in hw):
+        hw = [norm_dim(v) for v in hw]      # a symbolic size: a transposed convolution of any length
+    else:
+        hw = _ints("conv2d_input_grad", hw, 2, "input_size")
     if not dims_equal(g.shape[1], w.shape[0]):
         raise ShapeError("conv2d_input_grad", f"g channels {g.shape[1]} != weight out channels {w.shape[0]}",
                          _labels(types, names))
     for i in range(2):
         want = pool_out("conv2d_input_grad", hw[i], w.shape[2 + i], s[i], p[i], d[i], False) \
-            if isinstance(w.shape[2 + i], int) else None
+            if isinstance(w.shape[2 + i], int) and isinstance(hw[i], int) else None
         if want is not None and isinstance(g.shape[2 + i], int) and want != g.shape[2 + i]:
             raise ShapeError("conv2d_input_grad", f"input size {hw} does not give the g spatial sizes",
                              _labels(types, names))
-    c = norm_dim(sympy.sympify(w.shape[1]) * groups)
+    c = norm_dim(_sym(w.shape[1]) * groups)
     return TensorType(result_dtype(g, w), (g.shape[0], c, hw[0], hw[1]))
 
 
@@ -1088,7 +1133,7 @@ def _conv2d_weight_grad(types, attrs):
     if isinstance(x.shape[1], int) and x.shape[1] % groups:
         raise ShapeError("conv2d_weight_grad", f"channels {x.shape[1]} not divisible by groups {groups}",
                          _labels(types, names))
-    cg = norm_dim(sympy.sympify(x.shape[1]) / groups)
+    cg = x.shape[1] // groups if isinstance(x.shape[1], int) else norm_dim(sympy.sympify(x.shape[1]) / groups)
     return TensorType(result_dtype(x, g), (g.shape[1], cg, k[0], k[1]))
 
 
@@ -1117,6 +1162,60 @@ def _mla_attention(types, attrs):
     if not dims_equal(wk.shape[2], cc.shape[2]) or not dims_equal(wv.shape[2], cc.shape[2]):
         raise ShapeError("mla_attention", "W_uk and W_uv must end in the latent rank", _labels(types, names))
     return TensorType(qn.dtype, (qn.shape[0], qn.shape[1], qn.shape[2], wv.shape[1]))
+
+
+@rule("paged_attention")
+def _paged_attention(types, attrs):
+    """truestar serve's fused paged attention (serve/paged.py): q [N, H, D], pools [P, L, HKV, D] (slot major),
+    table [N, M] and pos [N, 1] integer; the output is q's type."""
+    names = ["q", "k_pool", "v_pool", "table", "pos"]
+    _need("paged_attention", types, 5, names)
+    q, kp, vp, table, pos = types
+    if (q.rank, kp.rank, vp.rank, table.rank, pos.rank) != (3, 4, 4, 2, 2):
+        raise ShapeError("paged_attention", "ranks must be 3, 4, 4, 2, 2", _labels(types, names))
+    if not dims_equal(kp.shape[3], q.shape[2]) or not dims_equal(table.shape[0], q.shape[0]):
+        raise ShapeError("paged_attention", "head dims or row counts differ", _labels(types, names))
+    if table.dtype.is_floating_point or pos.dtype.is_floating_point:
+        raise ShapeError("paged_attention", "table and pos must be integer", _labels(types, names))
+    return TensorType(q.dtype, q.shape)
+
+
+@rule("quant_linear")
+def _quant_linear(types, attrs):
+    """A quantized linear (truestar.quant.native): x [..., K] float, packed data and scales (and
+    optional zero points, input permutation and bias) in the layout of the spec. The output is
+    [..., N] in x's dtype."""
+    names = ["x", "data", "scale", "zero", "perm", "bias"]
+    _need("quant_linear", types, 3, names)
+    x, data, scale, zero, perm, bias = types
+    from ..quant import formats as QF
+    from ..quant import native as QN
+    try:
+        spec = QF.parse(str(attrs.get("spec", ""))).spec
+    except QF.FormatError as ex:
+        raise ShapeError("quant_linear", str(ex)) from None
+    if data.rank != 2 or not isinstance(data.shape[0], int) or not isinstance(data.shape[1], int):
+        raise ShapeError("quant_linear", f"data must be a static [N, *], got {data}", _labels(types, names))
+    n = data.shape[0]
+    k = 2 * data.shape[1] if spec.startswith(("int4", "nf4")) else data.shape[1]
+    try:
+        want = QN.param_layout(spec, n, k, perm is not None)
+    except QF.FormatError as ex:
+        raise ShapeError("quant_linear", str(ex)) from None
+    for key, t in (("qdata", data), ("qscale", scale), ("qzero", zero), ("qperm", perm)):
+        if key not in want:
+            if t is not None:
+                raise ShapeError("quant_linear", f"{spec} takes no {key[1:]}", _labels(types, names))
+            continue
+        shp, dt = want[key]
+        if t is None or tuple(t.shape) != shp or t.dtype != dt:
+            raise ShapeError("quant_linear", f"{key[1:]} must be {dt} {list(shp)} for {spec}, got {t}",
+                             _labels(types, names))
+    if x.rank < 1 or not dims_equal(x.shape[-1], k) or not x.dtype.is_floating_point:
+        raise ShapeError("quant_linear", f"x must be float [..., {k}], got {x}", _labels(types, names))
+    if bias is not None and (bias.rank != 1 or not dims_equal(bias.shape[0], n)):
+        raise ShapeError("quant_linear", f"bias must be [{n}], got {bias}", _labels(types, names))
+    return TensorType(x.dtype, tuple(x.shape[:-1]) + (n,))
 
 
 @rule("kvq_attention")

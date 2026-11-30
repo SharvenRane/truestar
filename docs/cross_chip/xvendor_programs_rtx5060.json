@@ -1,0 +1,121 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+ "torch": "2.11.0+cu128",
+ "hip": null,
+ "cases": {
+  "mlp_float32": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "70544c1cb24c54f5",
+    "err64": 5.027483196736482e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.0382
+   },
+   "same_bits": {
+    "sha": "fada15ababe8b88d",
+    "err64": 5.172496119601921e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.136
+   },
+   "eager_ms_b32": 0.1272
+  },
+  "mlp_float16": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "808df0505bb339c6",
+    "err64": 0.0004590045063242578,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.0379
+   },
+   "same_bits": {
+    "sha": "c63e1676b76a22d4",
+    "err64": 0.0004590045063242578,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.1364
+   },
+   "eager_ms_b32": 0.1261
+  },
+  "mlp_bfloat16": {
+   "weights": "cda761070d2d375e",
+   "inputs": "313995f8ea626f98",
+   "det": {
+    "sha": "206b2ef663eeb0aa",
+    "err64": 0.003914060562417664,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.0427
+   },
+   "same_bits": {
+    "sha": "206b2ef663eeb0aa",
+    "err64": 0.003914060562417664,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.1175
+   },
+   "eager_ms_b32": 0.1327
+  },
+  "transformer_float32": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "9cd69091517b2aca",
+    "err64": 2.8248711582636963e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.1825
+   },
+   "same_bits": {
+    "sha": "855574e69027ec46",
+    "err64": 2.7946993030272345e-07,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 3.3758
+   },
+   "eager_ms_b32": 0.5771
+  },
+  "transformer_float16": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "94efffb8a6ab3ec4",
+    "err64": 0.0006829650165539763,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.1175
+   },
+   "same_bits": {
+    "sha": "d179d325a875d5e6",
+    "err64": 0.0006387105534872303,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 3.2476
+   },
+   "eager_ms_b32": 0.6074
+  },
+  "transformer_bfloat16": {
+   "weights": "d12f270292c10437",
+   "inputs": "ea71b115ed3d753d",
+   "det": {
+    "sha": "6093426bc2083a6f",
+    "err64": 0.005678842687857804,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 0.1236
+   },
+   "same_bits": {
+    "sha": "93298d26dbbec75d",
+    "err64": 0.005287627463860575,
+    "run_to_run": true,
+    "fallbacks": 0,
+    "ms_b32": 3.2294
+   },
+   "eager_ms_b32": 0.5753
+  }
+ }
+}

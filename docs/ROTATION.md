@@ -1,5 +1,7 @@
 # Rotations proven before quantizing
 
+> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+
 Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/rotate/` (`hadamard.py`,
 `fold.py`, `walsh_kernel.py`, `learned.py`, `qerror.py`); tests in `tests/test_rotate.py` and
 `tests/test_kvquant_low.py`; study in `scripts/rotation_study.py` (weights and activations) and

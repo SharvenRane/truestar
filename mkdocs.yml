@@ -1,5 +1,6 @@
 # Docs site for Truestar. Built locally with `mkdocs build --strict`; not deployed anywhere.
 # GitHub Pages: .github/workflows/docs.yml (manual dispatch only). Read the Docs: .readthedocs.yaml.
+# See docs/LAUNCH_CHECKLIST.md for the owner steps before either goes live.
 site_name: Truestar
 site_description: "The same answer on every chip: find where an ML model's results diverge across backends."
 site_author: Sharven Rane
@@ -18,6 +19,9 @@ theme:
 # Internal notes and unfiled upstream drafts stay in the repo but out of the site.
 exclude_docs: |
   upstream/
+  STRATEGY.md
+  IDEA_LOG.md
+  PUBLICATION_REVIEW.md
 
 validation:
   links:
@@ -30,6 +34,43 @@ nav:
   - Home: index.md
   - Getting started: GETTING_STARTED.md
   - Switching to Truestar: SWITCHING.md
+  - Porting from PyTorch: PORTING.md
+  - Tutorials:
+      - Overview: tutorials/index.md
+      - The first ten minutes: tutorials/first_steps.md
+      - Train a model: tutorials/train.md
+      - Clip, accumulate, schedule, resume: tutorials/train_options.md
+      - Find the op behind a NaN: tutorials/debug_step.md
+      - Fine tune with LoRA: tutorials/finetune.md
+      - A Hugging Face checkpoint: tutorials/huggingface.md
+      - A quantized checkpoint: tutorials/quantized.md
+      - Load data: tutorials/data.md
+      - Serve a model: tutorials/serve.md
+      - Distributed training: tutorials/distributed.md
+      - Export and deploy: tutorials/export.md
+  - API reference:
+      - Overview: api/index.md
+      - truestar: api/truestar.md
+      - truestar.nn: api/truestar_nn.md
+      - truestar.optim: api/truestar_optim.md
+      - truestar.ops: api/truestar_ops.md
+      - truestar.data: api/truestar_data.md
+      - truestar.compiler: api/truestar_compiler.md
+      - truestar.models: api/truestar_models.md
+      - truestar.lora: api/truestar_lora.md
+      - truestar.serve: api/truestar_serve.md
+      - truestar.export: api/truestar_export.md
+      - truestar.parallel: api/truestar_parallel.md
+      - truestar.interop: api/truestar_interop.md
+      - truestar.frontend: api/truestar_frontend.md
+      - truestar.train: api/truestar_train.md
+      - truestar.fix: api/truestar_fix.md
+      - truestar.diag: api/truestar_diag.md
+      - truestar.customop: api/truestar_customop.md
+      - truestar.runtime: api/truestar_runtime.md
+      - truestar.codes: api/truestar_codes.md
+  - Error codes and fixes: ERRORS.md
+  - Environment switches: SWITCHES.md
   - Cookbook:
       - Overview: cookbook/index.md
       - Verify a model against float64: cookbook/verify_float64.md
@@ -87,6 +128,7 @@ nav:
       - Quantized kernels: QUANT.md
       - Rotations before quantizing: ROTATION.md
       - Runtime: RUNTIME.md
+      - Torch free runtime: RUNTIME_NATIVE.md
       - Diagnostics: DIAGNOSTICS.md
       - Phone NPUs: NPU.md
       - WebGPU: WEBGPU.md
@@ -104,3 +146,4 @@ nav:
       - Design: DESIGN.md
       - Quality bar and status log: QUALITY_BAR.md
       - Pain research: PAIN_RESEARCH_2.md
+      - Launch checklist: LAUNCH_CHECKLIST.md

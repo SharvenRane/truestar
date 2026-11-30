@@ -1,4 +1,4 @@
-"""Measurements for docs/PARALLEL.md, "Bitwise tensor parallel by one canonical tree" (P55).
+"""Measurements for docs/history/PARALLEL_LOG.md, "Bitwise tensor parallel by one canonical tree" (P55).
 
 Part "check": the example transformer one step at tp=2 and tp=4, threads (CPU) and gloo processes
 (CPU and CUDA), both leaves, AdamW and SGD, clipping 1.0: bitwise verdict of the tree, and how far

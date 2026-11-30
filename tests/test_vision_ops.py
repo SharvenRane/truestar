@@ -2,6 +2,8 @@
 cast in ir/importer.py, the TS1260 refusal in ir/refusals.py; docs/MODEL_COVERAGE.md). Small
 programs only: the models themselves are in tests/test_vision_models.py."""
 
+import math
+
 import pytest
 import torch
 
@@ -52,12 +54,50 @@ def test_div_with_a_rounding_mode_of_constants_is_folded_to_torchs_quotient():
     assert sum(p.name.startswith("div_") for p in prog.params) == 6      # six folded quotients
 
 
-def test_div_with_a_rounding_mode_of_an_input_is_refused_by_name():
-    x = torch.randn(4, dtype=F64)
-    with pytest.raises(UnsupportedOpError) as info:
-        _imp(lambda v: torch.div(v, 0.1, rounding_mode="floor"), x)
-    assert info.value.code == "TS860"
-    assert "rounding_mode 'floor' of a value that depends on an input" in str(info.value)
+_EDGE_A = [1.0, -1.0, 5.0, -5.0, 0.0, -0.0, math.inf, -math.inf, math.nan, 7.0, 1e308, 3.0, 0.3, -0.3, 1e-300, 7.5, -7.5]
+_EDGE_B = [0.1, 0.1, -2.0, -2.0, 3.0, 3.0, 2.0, 2.0, 2.0, 0.0, 1e-308, -0.0, 0.1, 0.1, 3.0, -2.0, 2.0]
+
+
+@pytest.mark.parametrize("mode", ["floor", "trunc"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_div_with_a_rounding_mode_of_an_input_is_torchs_quotient_bit_for_bit(mode, dtype):
+    """Python's // for floor (1 // 0.1 is 9, not floor(1 / 0.1) = 10), signed zeros, infinities, NaN
+    and a zero divisor as torch gives them. Refused (TS860) before cover4b."""
+    a = torch.tensor(_EDGE_A, dtype=dtype)
+    b = torch.tensor(_EDGE_B, dtype=dtype)
+    g = torch.Generator().manual_seed(4)
+    a = torch.cat([a, torch.randn(400, generator=g, dtype=dtype) * 50])
+    b = torch.cat([b, (torch.randn(400, generator=g, dtype=dtype) * 3).round(decimals=1)])
+    prog, m = _imp(lambda u, v: torch.div(u, v, rounding_mode=mode), a, b)
+    # the reference computes a float32 program's math exactly (in float64, docs/IR.md), so a float32
+    # quotient that torch rounds to an integer (1 / 0.1 in float32 is 10.0) is compared with the
+    # exact quotient of the same float32 values
+    got, want = ir.run(prog, a, b)[0], m(a.double(), b.double())
+    assert torch.equal(torch.isnan(got), torch.isnan(want))
+    ok = ~torch.isnan(want)
+    assert torch.equal(got[ok], want[ok]) and torch.equal(torch.signbit(got[ok]), torch.signbit(want[ok]))
+    if mode == "floor" and dtype == torch.float64:
+        assert got[0].item() == 9.0
+
+
+def test_fmod_and_remainder_are_the_exact_remainder():
+    """The reference used a - trunc(a / b) * b: fmod(1, 0.1) came out 0 (torch 0.09999999999999995) and
+    fmod(1e17, 3) 0 (torch 1). Also the entries where torch's vectorized fmod itself returns NaN."""
+    a = torch.tensor([1.0, -1.0, 1e17, -1e17, 5.5, 1e308, 7.0, -0.0, 0.3] * 2, dtype=F64)
+    b = torch.tensor([0.1, 0.1, 3.0, 3.0, -0.3, 1e-308, -2.0, 3.0, -0.1] * 2, dtype=F64)
+    for fn in (torch.fmod, torch.remainder):       # torch one element at a time: its scalar path is exact
+        prog, _ = _imp(lambda u, v: fn(u, v), a, b)
+        got = ir.run(prog, a, b)[0]
+        want = torch.stack([fn(x.reshape(1), y.reshape(1))[0] for x, y in zip(a, b)])
+        assert torch.equal(got, want) and torch.equal(torch.signbit(got), torch.signbit(want)), (fn, got, want)
+
+
+def test_floor_divide_of_floats_has_no_gradient():
+    from truestar.ir.autodiff import grad as ir_grad
+    x = torch.randn(5, dtype=F64) * 4
+    prog, _ = _imp(lambda u: torch.floor_divide(u, 0.7) + u, x)
+    gp = ir_grad(prog, wrt=[prog.inputs[0].name], of=[0], seed="input")
+    assert torch.equal(ir.run(gp, x, torch.ones(5, dtype=F64))[-1], torch.ones(5, dtype=F64))
 
 
 def test_div_rounding_mode_none_is_the_plain_division():

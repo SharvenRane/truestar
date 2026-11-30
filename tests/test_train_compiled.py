@@ -1,4 +1,4 @@
-"""Compiled training steps (docs/TRAINING.md, Compiled; ledger row P37).
+"""Compiled training steps (docs/history/TRAINING_LOG.md, Compiled; ledger row P37).
 
 * the ops a training step adds (erf from the exact gelu gradient, log_softmax from cross entropy,
   expm1 from Adam's bias correction) are Truestar kernels, not fallbacks;
@@ -91,7 +91,11 @@ def test_compiled_step_has_no_fallbacks_and_matches_torch(opt):
     kinds = [s.kind for _, s in cs.cp.plan.all_steps()]
     assert "fallback" not in kinds, cs.cp.report
     ops = {n.op for _, s in cs.cp.plan.all_steps() if s.kind == "kernel" for n in s.nodes}
-    assert {"erf", "log_softmax"} <= ops
+    # the head and the loss are one library step (linear_cross_entropy: the logits are never held
+    # whole, loss and gradients from one pass); the gelu's erf is in the generated kernels
+    assert "erf" in ops
+    index_ops = {n.op for _, s in cs.cp.plan.all_steps() if s.kind == "library" for n in s.nodes}
+    assert "linear_cross_entropy" in index_ops, cs.cp.report
     if opt == "adamw":
         assert "expm1" in ops
     ref = copy.deepcopy(model).double()
@@ -174,10 +178,11 @@ def test_donated_state_keeps_its_buffers_and_graph_replay_is_bitwise():
 
 
 @gpu
-def test_split_weight_gradient_is_deterministic_and_checked():
+def test_split_weight_gradient_is_deterministic_and_checked(monkeypatch):
     """conv2d_weight_grad cut into row chunks (conv_rules.weight_grad_splits) and summed in a fixed
     order: two compiles and two calls give the same bits, and the executor's float64 checks pass."""
     from truestar.compiler import conv_rules
+    monkeypatch.setenv("TRUESTAR_NATIVE_CONV_GRAD", "0")   # the kernel rule split (native: test_conv_bwd_native.py)
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     assert conv_rules.weight_grad_splits(64 * 64 * 9, 56, 56) > 1
@@ -231,6 +236,7 @@ def test_param_group_step_equals_the_per_param_step(opt):
     assert upd(b) * 3 < upd(a)     # 6 params: the per param part shrinks 6x, the bias corrections stay
 
 
+@pytest.mark.slow
 @gpu
 def test_ill_conditioned_adamw_first_step_passes_by_its_derived_bound_and_ts782_still_works():
     """The benchmark MLP's first AdamW step is ill conditioned (each update divides by |g|): eager

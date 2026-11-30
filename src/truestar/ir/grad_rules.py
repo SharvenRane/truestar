@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from . import reference, shapes
@@ -37,8 +37,13 @@ from .core import Dim, IRError, Node, UnsupportedOpError, Value, dims_equal, nor
 Thunk = Optional[Callable[[], Value]]
 GRAD_RULES: Dict[str, Callable[[Any, Node, Value], List[Thunk]]] = {}
 LOWERINGS: Dict[str, Callable[[Any, Node], None]] = {}
+# ops with both a grad rule and a lowering whose reverse pass uses the grad rule (the lowering is
+# for forward mode, vmap and anything else that looks inside the op)
+# (op name -> predicate on the node; True keeps that node whole)
+REVERSE_KEEPS_WHOLE: Dict[str, Callable[[Node], bool]] = {}
 NONDIFF = frozenset({"eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or", "logical_not",
-                     "any", "full", "full_like", "arange", "random", "frozen", "argmax", "argmin"})
+                     "any", "full", "full_like", "arange", "random", "random_batched", "frozen", "argmax", "argmin",
+                     "bitwise_and", "bitwise_or", "bitwise_xor", "shift_left", "shift_right", "require"})
 
 # ----------------------------------------------------------------------------- the added op: erf
 
@@ -351,8 +356,15 @@ def _mean(e, n, g):
         count = _prod([x.type.shape[i] for i in axes])
         if isinstance(count, int):
             return e.scale(spread, 1.0 / count)
-        ones = e.op("full", shape=[count], value=1.0, dtype=x.type.dtype)
-        return e.op("div", spread, e.op("sum", ones, dims=None, keepdim=False))
+        # only the symbolic dims are counted by a sum of ones; the fixed ones are a constant factor
+        # (a mean over [B, 256, 512] summed 131072 B ones on every step, a full reduction of the
+        # activation's size)
+        dims = [x.type.shape[i] for i in axes]
+        fixed = _prod([d for d in dims if isinstance(d, int)])
+        ones = e.op("full", shape=[_prod([d for d in dims if not isinstance(d, int)])], value=1.0,
+                    dtype=x.type.dtype)
+        n_sym = e.op("sum", ones, dims=None, keepdim=False)
+        return e.op("div", spread, n_sym if fixed == 1 else e.scale(n_sym, float(fixed)))
     return [fn]
 
 
@@ -411,7 +423,7 @@ def _conv_attrs(n: Node) -> Dict[str, Any]:
 def conv_input_grad(e, g: Value, w: Value, attrs, input_size) -> Value:
     """The transposed convolution as one op. A compiled backward reads g at the strided indices
     (h + p - u d) / s, exact only; the zero inserted copy of g that the textbook form builds is never
-    made (docs/COMPILER.md, convolution)."""
+    made (docs/history/COMPILER_LOG.md, convolution)."""
     return e.op("conv2d_input_grad", g, w, input_size=list(input_size), **attrs)
 
 
@@ -822,7 +834,8 @@ def _scatter_add_rule(e, n, g):
 def rule_table() -> Dict[str, str]:
     """Every op the pass knows, with how it is handled: "rule", "lowered" or "no gradient"."""
     table = {op: "rule" for op in GRAD_RULES}
-    table.update({op: "lowered" for op in LOWERINGS})
+    table.update({op: "lowered" for op in LOWERINGS
+                  if op not in KEEP_WHOLE and (op not in REVERSE_KEEPS_WHOLE or op not in GRAD_RULES)})
     table.update({op: "no gradient" for op in NONDIFF})
     return dict(sorted(table.items()))
 
@@ -835,3 +848,11 @@ _linattn_ops.register_grad(grad_rule)
 from . import attention_grad as _attention_grad  # noqa: E402  (attention_grad, the fused attention backward)
 _attention_grad.register_grad(grad_rule)
 _attention_grad.register_lowering(lowering)   # its definition, for forward mode and a second reverse pass
+
+from . import fused_ce as _fused_ce  # noqa: E402, F811  (fused cross entropy, EW-12)
+
+# Ops with both a gradient rule and a lowering whose reverse mode keeps the op whole (the rule's fused
+# backward); forward mode and vmap still use the lowering.
+KEEP_WHOLE: set = set()
+from . import moe_ops as _moe_ops  # noqa: E402  (moe_experts: the routed experts and their fused backward)
+_moe_ops.register_grad(grad_rule, lowering, KEEP_WHOLE)

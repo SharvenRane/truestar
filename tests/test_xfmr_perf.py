@@ -184,8 +184,8 @@ def test_a_broken_library_call_is_caught(monkeypatch):
     kern, used = _linear_kernel("bias")
     real = library.run
 
-    def wrong(form, canon, out, mats=None):
-        real(form, canon, out, mats)
+    def wrong(form, canon, out, *rest, **kw):     # takes whatever library.run takes (mats, reserve, ...)
+        real(form, canon, out, *rest, **kw)
         out.mul_(1.001)                       # 0.1%: far above the float32 tolerance
         return out
     monkeypatch.setattr(library, "run", wrong)

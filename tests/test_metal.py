@@ -200,6 +200,37 @@ def test_source_is_generated_for_every_shape(name, simd):
         assert "threadgroup_barrier" in src and "atomic" not in src
 
 
+def _fp_pragmas_lead(src):
+    """Safe math, then contraction off, at file scope before the first function or macro."""
+    lines = [ln.strip() for ln in src.splitlines()]
+    safe, off = "#pragma METAL fp math_mode(safe)", "#pragma METAL fp contract(off)"
+    assert lines.count(safe) == 1 and lines.count(off) == 1, (lines.count(safe), lines.count(off))
+    i, j = lines.index(safe), lines.index(off)
+    first_code = next(n for n, ln in enumerate(lines) if "{" in ln or ln.startswith("#define"))
+    assert lines.index("using namespace metal;") < i < j < first_code
+    assert not any("contract(on)" in ln or "contract(fast)" in ln or "FP_CONTRACT ON" in ln for ln in lines)
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+@pytest.mark.parametrize("simd", [True, False])
+def test_source_turns_fp_contraction_off(name, simd):
+    """math_mode(safe) leaves the FP contract on (a * b + c may fuse within a statement: Metal
+    Shading Language Specification 1.6.3), so every generated source also says contract(off)."""
+    src, _ = mb.generate(_canon(CASES[name][0]()), {"simdgroup": simd})
+    _fp_pragmas_lead(src)
+
+
+def test_attention_osum_and_linear_attention_sources_turn_fp_contraction_off():
+    gr, outs, _ = attention_graph()
+    for opts in ({}, {"simdgroup": False}, {"attention": "loops"}):
+        _fp_pragmas_lead(mb.generate(_canon(_single(gr, outs)), opts)[0])
+    _fp_pragmas_lead(mb.generate(_canon(k_unary("erf")), {})[0])
+    assert mb.HEADER.count(mb.FP_PRAGMAS) == 1
+    from truestar.linattn import metal_kernels as lm
+    for delta in (False, True):
+        _fp_pragmas_lead(lm._source(delta, True, True, 16, 16, 8))
+
+
 def test_attention_and_unary_ops_generate():
     gr, outs, _ = attention_graph()
     src, p = mb.generate(_canon(_single(gr, outs)), {})

@@ -1,6 +1,7 @@
 """`truestar serve`: run the server, or check its guarantee.
 
-    truestar serve [--preset tiny|bench] [--device cpu|cuda|reference] [--port 8000] [--chunk N]
+    truestar serve [--preset tiny|bench | --model HUB_ID_OR_FOLDER [--max-len 512]]
+                   [--device cpu|cuda|reference] [--port 8000] [--chunk N]
                    [--no-prefix-cache] [--max-batch 32] [--max-rows 512]
     truestar serve --check [--device cpu|cuda] [--format agent] [--json out.json]
 
@@ -16,10 +17,24 @@ import sys
 EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
+def executor_unavailable(exc: BaseException) -> bool:
+    """True when ``exc`` says the serving executor cannot run here (TS1407): a missing package (numba,
+    triton) or no usable CUDA device. Anything else is a failure of the check itself (TS1438)."""
+    if isinstance(exc, ImportError):
+        return True
+    text = str(exc).lower()
+    return ("cuda" in text and ("not available" in text or "no cuda" in text or "driver" in text)) or \
+        "numba" in text
+
+
 def add_parser(sub) -> None:
     p = sub.add_parser("serve", help="a small LLM server whose answers do not change with batching, prefix "
                                      "caching or chunked prefill (OpenAI compatible subset)")
     p.add_argument("--preset", default="tiny", choices=("tiny", "bench"), help="model built from a config in code")
+    p.add_argument("--model", default=None, help="a Hugging Face checkpoint: a local folder or a Hub id "
+                   "(downloaded with huggingface_hub); weights read by Truestar's own loader, text through its "
+                   "tokenizer.json (docs/history/SERVE_LOG.md, Real checkpoints)")
+    p.add_argument("--max-len", type=int, default=512, help="with --model: positions per sequence")
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda", "reference"),
                    help="compiled float32 on cpu or cuda, or the float64 reference interpreter")
     p.add_argument("--host", default="127.0.0.1")
@@ -49,8 +64,22 @@ def run(a) -> int:
     from .engine import Engine, StepRunner
     from .http import serve
 
+    tok, name = None, f"truestar-{a.preset}"
+    if a.model:
+        import os
+
+        from .pretrained import PretrainedServeError, fetch, load
+
+        try:
+            folder = a.model if os.path.isdir(a.model) else fetch(a.model)
+            model, tok = load(folder, max_len=a.max_len, max_batch=a.max_batch)
+        except (PretrainedServeError, ValueError, OSError) as exc:
+            print(f"truestar serve: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        name = a.model
     try:
-        model = TinyLM(config(a.preset))
+        if not a.model:
+            model = TinyLM(config(a.preset))
         runner = StepRunner(model, a.device)
     except Exception as exc:   # no GPU, no numba
         print(f"truestar serve: TS1407 the executor {a.device!r} is unavailable: {exc}", file=sys.stderr)
@@ -58,10 +87,10 @@ def run(a) -> int:
     if runner.fallbacks:
         print(f"truestar serve: TS1406 the compiled step has {runner.fallbacks} fallbacks", file=sys.stderr)
     eng = Engine(model, runner=runner, max_batch=a.max_batch, chunk=a.chunk, prefix_cache=not a.no_prefix_cache,
-                 max_rows=a.max_rows)
+                 max_rows=a.max_rows, tokenizer=tok)
     eng.warmup()
-    srv = serve(eng, a.host, a.port, model_name=f"truestar-{a.preset}")
-    print(f"truestar serve: {a.preset} model on {a.device}, http://{a.host}:{srv.server_address[1]}/v1", flush=True)
+    srv = serve(eng, a.host, a.port, model_name=name)
+    print(f"truestar serve: {name} on {a.device}, http://{a.host}:{srv.server_address[1]}/v1", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -82,9 +111,12 @@ def _check(a) -> int:
     try:
         rep = run_check(a.preset, a.device)
     except Exception as exc:
-        msg = f"TS1407 the executor {a.device!r} is unavailable: {type(exc).__name__}: {exc}"
+        code = "TS1407" if executor_unavailable(exc) else "TS1438"
+        what = (f"the executor {a.device!r} is unavailable" if code == "TS1407"
+                else "the check could not complete")
+        msg = f"{code} {what}: {type(exc).__name__}: {exc}"
         if a.format == "agent":
-            _agent("error", EXIT_USAGE, ["TS1407"], [{"code": "TS1407", "message": msg}])
+            _agent("error", EXIT_USAGE, [code], [{"code": code, "message": msg}])
         else:
             print(f"truestar serve --check: {msg}", file=sys.stderr)
         return EXIT_USAGE

@@ -61,19 +61,28 @@ def _splitmix(x: np.ndarray) -> np.ndarray:
         return x ^ (x >> np.uint64(31))
 
 
-def portable_uniform(seed: int, stream: int, n: int) -> np.ndarray:
-    """n float64 values k / 2**24 in [0, 1), the same bits on every platform."""
+def portable_uniform(seed: int, stream: int, n: int, start: int = 0) -> np.ndarray:
+    """n float64 values k / 2**24 in [0, 1), the same bits on every platform: draws ``start`` to
+    ``start + n`` of the stream."""
     key = np.uint64(((seed * 1_000_003 + stream) * 0x2545F4914F6CDD1D) & _M64)
     with np.errstate(over="ignore"):
-        x = _splitmix(np.arange(n, dtype=np.uint64) ^ key)
+        x = _splitmix(np.arange(start, start + n, dtype=np.uint64) ^ key)
     return (x >> np.uint64(40)).astype(np.float64) / float(1 << 24)
 
 
+NORMAL_BLOCK = 1 << 16     # values portable_normal makes per block
+
+
 def portable_normal(seed: int, stream: int, shape) -> torch.Tensor:
-    """Mean 0, variance 1 float32 values: 12 uniforms summed exactly in float64, minus 6."""
+    """Mean 0, variance 1 float32 values: 12 uniforms summed exactly in float64, minus 6. Made
+    NORMAL_BLOCK values at a time: one pass held about 80 bytes of temporaries per value byte."""
     n = int(np.prod(shape)) if len(shape) else 1
-    u = portable_uniform(seed, stream, 12 * n).reshape(n, 12)
-    return torch.from_numpy((u.sum(axis=1) - 6.0).astype(np.float32).reshape(shape))
+    out = np.empty(n, dtype=np.float32)
+    for i in range(0, n, NORMAL_BLOCK):
+        m = min(NORMAL_BLOCK, n - i)
+        u = portable_uniform(seed, stream, 12 * m, start=12 * i).reshape(m, 12)
+        out[i:i + m] = (u.sum(axis=1) - 6.0).astype(np.float32)
+    return torch.from_numpy(out.reshape(shape))
 
 
 def portable_ints(seed: int, stream: int, shape, high: int) -> torch.Tensor:

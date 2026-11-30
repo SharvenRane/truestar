@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures as cf
+import concurrent.futures.process as cfp
+import weakref
 from typing import Any, Callable, Dict, Iterator, Optional
 
 import numpy as np
@@ -19,6 +21,7 @@ import numpy as np
 from .collate import collate as default_collate, to_torch
 from .errors import DataError, raise_
 from .order import epoch_order, sample_keys, shard, usable
+from . import shm as _shm
 from .sources import ArraySource, fingerprint_of
 
 STATE_VERSION = 1
@@ -69,6 +72,14 @@ def _run_in_worker(epoch: int, number: int, indices: np.ndarray):
     return _WORKER_JOB(epoch, number, indices)
 
 
+def _run_in_worker_shm(epoch: int, number: int, indices: np.ndarray, slot: Optional[str], size: int, keep: int):
+    if _WORKER_JOB.batched or _WORKER_JOB.collate is not None:     # no default collate to build in place
+        return _shm.put(_WORKER_JOB(epoch, number, indices), slot, size, keep)
+    with _shm.filling(slot, size, keep):     # the default collate builds the batch inside the slot
+        batch = _WORKER_JOB(epoch, number, indices)
+    return _shm.put(batch, slot, size, keep)
+
+
 class Loader:
     """Batches of ``source`` for one data parallel rank.
 
@@ -79,16 +90,80 @@ class Loader:
     the same bits as the per sample call. ``collate(samples)`` replaces the default stacking. ``workers`` threads or processes (``mode``) build batches ahead,
     at most ``prefetch`` per worker; the output order never depends on them. ``pin_memory`` puts the
     tensors in page locked memory when CUDA is available (``self.pinned`` says whether it did) and
-    ``device`` moves them there without blocking.
+    ``device`` moves them there without blocking. ``shared_memory`` (process workers only): workers
+    write batches of numeric arrays into a ring of shared memory slots that the loader maps without a
+    copy, instead of pickling them through a pipe; the batches are the same bits either way.
 
     One ``for batch in loader`` serves the rest of the current epoch, then moves to the next epoch.
+
+    Args:
+        source: the data, as above.
+        batch_size: samples per batch, an int of at least 1.
+        seed: keys the epoch order and every sample's transform key; default 0.
+        shuffle: True (default) serves each epoch in its keyed order; False in index order.
+        drop_last: False (default) serves every sample (the last batch of a rank may be short); True
+            serves only as many samples as fill whole batches on every rank.
+        rank: this data parallel rank, in [0, world); default 0.
+        world: the number of data parallel ranks, at least 1; default 1.
+        transform: ``transform(sample, key)``, as above; default None.
+        collate: ``collate(samples)``, as above; default None (stack arrays, keep tuples and dicts).
+        workers: worker threads or processes, at least 0; default 0 builds batches in the caller.
+        mode: "thread" (default) or "process".
+        prefetch: batches in flight per worker, at least 1; default 2.
+        pin_memory: False (default); True pins the tensors when CUDA is available.
+        device: where to move each batch, for example "cuda"; default None keeps it on the CPU.
+        as_torch: True (default) gives torch tensors; False keeps numpy arrays.
+        shared_memory: True (default; process workers only) passes batches through shared memory.
+    Returns:
+        The loader. Iterating it yields batches in the structure of a sample (a tensor, a tuple or a
+        dict of tensors). ``len(loader)`` is the batches per epoch on this rank, ``epoch`` and
+        ``position`` say where it is, ``state_dict()`` and ``load_state_dict(state)`` save and
+        resume that position, ``batches(epoch)`` serves one epoch without moving it, and ``close()``
+        (or ``with``) stops the workers.
+    Raises:
+        TS1380 (DataError): for a bad setting (``batch_size``, ``world``, ``rank``, ``mode``,
+            ``workers`` or ``prefetch``).
+        TS1381 (DataError): when the source is invalid, for example an array source read out of range.
+        TS1384 (DataError): while iterating, when loading a batch raised or a worker process died;
+            the message names the epoch, batch and samples.
+        TS1385 (DataError): while iterating, when the default collate cannot stack the samples.
+        TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
+        TS1383 (DataError): from ``load_state_dict``, when the dataset changed.
+    Example:
+        import numpy as np
+        import torch
+        from truestar.data import ArraySource, Loader
+
+        x = np.arange(30, dtype=np.float32).reshape(10, 3)
+        y = np.arange(10, dtype=np.int64)
+        loader = Loader(ArraySource(x, y), 4, seed=7)
+        assert len(loader) == 3
+        epoch0 = list(loader)                       # batches of 4, 4 and 2
+        assert [len(b[1]) for b in epoch0] == [4, 4, 2]
+        assert isinstance(epoch0[0][0], torch.Tensor) and epoch0[0][0].shape == (4, 3)
+        assert sorted(torch.cat([b[1] for b in epoch0]).tolist()) == list(range(10))
+        assert loader.epoch == 1
+
+        with Loader(ArraySource(x, y), 4, seed=7, workers=2) as threaded:
+            same = list(threaded)                   # the same batches for any worker count
+        assert all(torch.equal(a[1], b[1]) for a, b in zip(epoch0, same))
+
+        first = Loader(ArraySource(x, y), 4, seed=7)
+        it = iter(first)
+        next(it)
+        state = first.state_dict()                  # plain JSON: settings, dataset identity, position
+        resumed = Loader(ArraySource(x, y), 4, seed=7)
+        resumed.load_state_dict(state)
+        rest = list(resumed)
+        assert [b[1].tolist() for b in rest] == [b[1].tolist() for b in epoch0[1:]]
     """
 
     def __init__(self, source: Any, batch_size: int, *, seed: int = 0, shuffle: bool = True,
                  drop_last: bool = False, rank: int = 0, world: int = 1,
                  transform: Optional[Callable[[Any, int], Any]] = None,
                  collate: Optional[Callable[[list], Any]] = None, workers: int = 0, mode: str = "thread",
-                 prefetch: int = 2, pin_memory: bool = False, device: Any = None, as_torch: bool = True):
+                 prefetch: int = 2, pin_memory: bool = False, device: Any = None, as_torch: bool = True,
+                 shared_memory: bool = True):
         if not isinstance(batch_size, int) or batch_size < 1:
             raise_("TS1380", f"batch_size must be an int of at least 1, got {batch_size!r}")
         if not isinstance(world, int) or world < 1:
@@ -113,6 +188,9 @@ class Loader:
             self.pinned = bool(torch.cuda.is_available())
         self._job = _Job(source, transform, collate, self.seed)
         self._pool: Optional[cf.Executor] = None
+        self.shared_memory = bool(shared_memory) and mode == "process"
+        self._ring: Optional[_shm.Ring] = None
+        self._ring_closer = None
         self.epoch = 0
         self.position = 0           # positions of this epoch's order consumed across all ranks
         self._order_cache = (None, None)
@@ -132,14 +210,24 @@ class Loader:
         return -(-k // self.batch_size)
 
     def order(self, epoch: Optional[int] = None) -> np.ndarray:
-        """The global sample order of ``epoch`` (default: the current one)."""
+        """The global sample order of ``epoch`` (default: the current one).
+
+        Args:
+            epoch: epoch number (int, default None, the current epoch).
+        Returns:
+            An int64 numpy array with the dataset indices in the order they are served.
+        """
         e = self.epoch if epoch is None else int(epoch)
         if self._order_cache[0] != e:
             self._order_cache = (e, epoch_order(len(self.source), self.seed, e, self.shuffle))
         return self._order_cache[1]
 
     def set_epoch(self, epoch: int) -> None:
-        """Start epoch ``epoch`` from its beginning."""
+        """Start epoch ``epoch`` from its beginning.
+
+        Args:
+            epoch: epoch number (int); the position within it is reset to 0.
+        """
         self.epoch, self.position = int(epoch), 0
 
     # ------------------------------------------------------------------ iteration
@@ -150,6 +238,10 @@ class Loader:
             if self.mode == "thread":
                 self._pool = cf.ThreadPoolExecutor(self.workers, thread_name_prefix="truestar-data")
             else:
+                if self.shared_memory:
+                    # created before the workers (see Ring)
+                    self._ring = _shm.Ring(keep=self.workers * self.prefetch + 4)
+                    self._ring_closer = weakref.finalize(self, self._ring.close)
                 self._pool = cf.ProcessPoolExecutor(self.workers, initializer=_init_worker, initargs=(self._job,))
         return self._pool
 
@@ -173,7 +265,17 @@ class Loader:
             self.epoch, self.position = epoch + 1, 0
 
     def _ordered(self, pool: cf.Executor, jobs):
-        """Results of ``jobs`` in job order with a bounded number in flight."""
+        """Results of ``jobs`` in job order with a bounded number in flight. A dead worker process
+        breaks the pool; whether ``submit`` or ``result`` sees it first is a race, so both say TS1384."""
+        try:
+            yield from self._ordered_any(pool, jobs)
+        except cfp.BrokenProcessPool as e:
+            raise self._broken(e) from None
+
+    def _ordered_any(self, pool: cf.Executor, jobs):
+        if self._ring is not None:
+            yield from self._ordered_shm(pool, jobs, self._ring)
+            return
         fn = self._job if self.mode == "thread" else _run_in_worker
         window = self.workers * self.prefetch
         pending: collections.deque = collections.deque()
@@ -188,13 +290,74 @@ class Loader:
                 nxt = next(it, None)
                 if nxt is not None:
                     pending.append(pool.submit(fn, *nxt))
-                yield fut.result()
+                yield self._result(fut)
         finally:
             for f in pending:
                 f.cancel()
 
+    def _ordered_shm(self, pool: cf.Executor, jobs, ring: "_shm.Ring"):
+        """``_ordered`` for process workers writing into shared memory slots. A slot belongs to its
+        job until the job is done, then to the batch mapped from it, then back to the ring."""
+        window, keep = self.workers * self.prefetch, self.workers * self.prefetch + 4
+        pending: collections.deque = collections.deque()
+
+        def submit(j):
+            s = ring.acquire()
+            try:
+                fut = pool.submit(_run_in_worker_shm, *j, s.name if s else None, s.size if s else 0, keep)
+            except BaseException:
+                ring.release(s)
+                raise
+            pending.append((fut, s))
+
+        it = iter(jobs)
+        try:
+            for j in it:
+                submit(j)
+                if len(pending) >= window:
+                    break
+            while pending:
+                fut, s = pending.popleft()
+                nxt = next(it, None)
+                if nxt is not None:
+                    submit(nxt)
+                try:
+                    out = self._result(fut)
+                except BaseException:
+                    ring.release(s)
+                    raise
+                if out[0] == "shm":
+                    yield ring.view(s, out[1])
+                else:
+                    ring.release(s)
+                    ring.grow(out[2])
+                    yield out[1]
+        finally:
+            # a running job may still write its slot: the slot is freed only once the job is done
+            for f, s in pending:
+                f.cancel()
+                f.add_done_callback(lambda _f, s=s: ring.release(s))
+
+    def _result(self, fut):
+        try:
+            return fut.result()
+        except cfp.BrokenProcessPool as e:
+            raise self._broken(e) from None
+
+    def _broken(self, e: BaseException) -> DataError:
+        self.close()
+        return DataError("TS1384", f"a worker process died while loading ({e}); the workers were stopped "
+                                   "and the next iteration starts new ones")
+
     def batches(self, epoch: int) -> Iterator[Any]:
-        """Every batch of epoch ``epoch`` on this rank, without touching the saved position."""
+        """Every batch of epoch ``epoch`` on this rank, without touching the saved position.
+
+        Args:
+            epoch: epoch number (int).
+        Returns:
+            An iterator over the batches of that epoch on this rank; the loader's epoch and position are restored
+            afterwards.
+        """
         saved = (self.epoch, self.position)
         self.epoch, self.position = int(epoch), 0
         try:
@@ -203,9 +366,16 @@ class Loader:
             self.epoch, self.position = saved
 
     def close(self) -> None:
+        """Stop the workers and release the shared memory ring.
+
+        Batches already returned stay readable. A later iteration starts new workers; calling it again does nothing.
+        """
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
+        if self._ring_closer is not None:
+            self._ring_closer()     # unlinks every slot; arrays still held stay readable
+            self._ring, self._ring_closer = None, None
 
     def __enter__(self):
         return self
@@ -231,7 +401,16 @@ class Loader:
         """Continue from ``state``. The settings must match, so the resume serves exactly the batches the
         uninterrupted loader would have. ``elastic=True`` allows another ``world``/``rank`` (and so
         another per rank batching): the remaining samples of the epoch are then re sharded, still with
-        no overlap and no drop, but the batches differ from the uninterrupted run."""
+        no overlap and no drop, but the batches differ from the uninterrupted run.
+
+        Args:
+            state: a dict from ``state_dict``.
+            elastic: allow another ``world`` or ``rank`` (default False).
+        Raises:
+            TS1382: when ``state`` is not a loader state or its settings differ from this loader's (an elastic resume
+                with ``drop_last=True`` and another world size too).
+            TS1383: when the dataset length or fingerprint changed.
+        """
         if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
             raise_("TS1382", f"not a loader state of version {STATE_VERSION}: {state!r:.120}")
         keys = ["seed", "batch_size", "shuffle", "drop_last"] + ([] if elastic else ["rank", "world"])

@@ -37,8 +37,14 @@ DTYPE_FLOOR = {
     torch.float8_e5m2: 1e-1,
 }
 TF32_FLOOR = 5e-3
-# Above threshold * DIVERGENT_FACTOR the result is wrong, not just imprecise. In any precision a
-# relative error above DIVERGENT_CAP is wrong, so low precision floors cannot hide real bugs.
+# Above threshold * DIVERGENT_FACTOR the result is wrong, not just imprecise. A relative error
+# above DIVERGENT_CAP is wrong whenever the threshold is at most DIVERGENT_CAP / 2, which holds for
+# the float32, TF32, float16 and bfloat16 floors, so their generous floors cannot hide real bugs.
+# A threshold above that (the float8 floors, whose correct error reaches the cap, or a measured
+# noise floor: a correct run of the layer in this precision is that far off) keeps a SUSPECT band
+# of 2x: divergent above max(DIVERGENT_CAP, 2 threshold), never at or below the threshold itself,
+# so a correct result is never DIVERGENT. Where the noise floor alone keeps an error over the cap
+# from DIVERGENT, the report says so (TS016, TS189; see lifted_by_noise).
 DIVERGENT_FACTOR = 20.0
 DIVERGENT_CAP = 0.1
 # Localized faults (one wrong row, element, column or small value region). The worst element or
@@ -62,6 +68,32 @@ def local_limit(threshold: float) -> float:
     return threshold * LOCAL_FACTOR
 
 
+def divergent_limit(threshold: float) -> float:
+    """The largest aggregate error that is not DIVERGENT under `threshold` (see DIVERGENT_CAP)."""
+    return min(threshold * DIVERGENT_FACTOR, max(DIVERGENT_CAP, threshold * 2))
+
+
+def local_divergent_limit(threshold: float) -> float:
+    """The largest local error that is not DIVERGENT: the aggregate rule on local_limit, with
+    LOCAL_DIVERGENT_CAP. Always at least 2x local_limit, so a local error under the local OK limit
+    is never DIVERGENT."""
+    lim = local_limit(threshold)
+    return min(lim * DIVERGENT_FACTOR, max(LOCAL_DIVERGENT_CAP, lim * 2))
+
+
+def lifted_by_noise(err: float, threshold: float, dtype: torch.dtype) -> bool:
+    """True when an error over DIVERGENT_CAP, and over twice the noise floor, is not DIVERGENT only
+    because a measured noise floor lifted `threshold` above DIVERGENT_CAP / 2 (and above the
+    precision's own floor). Without the noise floor the error would be DIVERGENT; with it, the
+    backend is less than 10x worse than a correct run of this layer, which is all the check can
+    say. NaN and infinite errors give False (they are DIVERGENT on their own)."""
+    base = DTYPE_FLOOR.get(dtype, 1e-4)
+    if not threshold > max(base, DIVERGENT_CAP / 2):
+        return False
+    noise = threshold / 10.0  # threshold_for: max(floor, 10 noise), and threshold > floor here
+    return max(DIVERGENT_CAP, 2.0 * noise) < err <= divergent_limit(threshold)
+
+
 @dataclass
 class Diff:
     rel_err: float  # ||a - b|| / ||b|| over finite elements
@@ -80,7 +112,7 @@ class Diff:
         return worst(self.aggregate_status(threshold), self.local_status(threshold))
 
     def aggregate_status(self, threshold: float) -> str:
-        if self.rel_err > min(threshold * DIVERGENT_FACTOR, max(DIVERGENT_CAP, threshold * 2)):
+        if self.rel_err > divergent_limit(threshold):
             return DIVERGENT
         if self.rel_err > threshold:
             return SUSPECT
@@ -88,7 +120,7 @@ class Diff:
 
     def local_status(self, threshold: float) -> str:
         lim = local_limit(threshold)
-        if self.local_err > min(lim * DIVERGENT_FACTOR, max(LOCAL_DIVERGENT_CAP, lim * 2)):
+        if self.local_err > local_divergent_limit(threshold):
             return DIVERGENT
         if self.local_err > lim:
             return SUSPECT
@@ -154,7 +186,12 @@ def _local(d: torch.Tensor, b: torch.Tensor):
 
 def diff_tensors(actual: torch.Tensor, reference: torch.Tensor, local: bool = True) -> Diff:
     """Compare one tensor to its reference. Both are moved to CPU float64 first. local=False
-    skips the per element and per slice measure (local_err stays 0)."""
+    skips the per element and per slice measure (local_err stays 0). Sparse tensors (COO, CSR,
+    CSC, BSR, BSC) are compared by their dense values: a value the layout leaves out is a zero."""
+    if actual.layout != torch.strided:
+        actual = actual.to_dense()
+    if reference.layout != torch.strided:
+        reference = reference.to_dense()
     if actual.shape != reference.shape:
         return Diff(float("inf"), float("inf"), False, True,
                     note=f"shape {tuple(actual.shape)} vs reference {tuple(reference.shape)}")
@@ -184,9 +221,13 @@ def diff_tensors(actual: torch.Tensor, reference: torch.Tensor, local: bool = Tr
         nonfinite_mismatch = not bool(torch.equal(torch.isnan(a), torch.isnan(b))) or not bool(
             torch.equal(torch.where(torch.isinf(a), a, 0.0), torch.where(torch.isinf(b), b, 0.0))
         )
+    if nonfinite_mismatch:
+        # A NaN or Inf where the reference has a number (or the other way round) is an unbounded
+        # error. Report it as inf so no printout reads as if nothing differs.
+        return Diff(float("inf"), float("inf"), True, False)
     mask = fa & fb
     if not bool(mask.any()):
-        return Diff(0.0, 0.0, nonfinite_mismatch, False)
+        return Diff(0.0, 0.0, False, False)
     dm = torch.where(mask, a - b, 0.0)
     bm = torch.where(mask, b, 0.0)
     d = dm[mask]

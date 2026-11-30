@@ -134,8 +134,14 @@ def test_reuse_gives_the_same_bits(name):
         assert all(torch.equal(p, q) for p, q in zip(a, b))
     mp = reuse.memory_plan({"B": 9})
     assert mp.peak_bytes <= mp.hold_peak_bytes
-    if name in ("mlp", "transformer", "attention"):
+    if name in ("transformer", "attention"):
         assert mp.peak_bytes < mp.hold_peak_bytes
+    if name == "mlp":
+        # since 2026-11-29 the plan counts the split K partials of the first contraction (cuBLAS off
+        # by default): that step, before anything can be reused, is the peak of both plans; reuse
+        # still lowers the live bytes of later steps
+        hp = hold.memory_plan({"B": 9})
+        assert any(r["live"] < h["live"] for r, h in zip(mp.timeline, hp.timeline))
 
 
 @gpu
@@ -313,6 +319,10 @@ def _lm():
     return gp, [x, y] + params
 
 
+RECOMPUTE_SHARE = 0.57
+
+
+@pytest.mark.slow
 @gpu
 def test_recompute_fits_the_budget_with_bitwise_equal_gradients():
     from truestar.compiler import compile_program
@@ -320,10 +330,12 @@ def test_recompute_fits_the_budget_with_bitwise_equal_gradients():
     base = compile_program(gp, "cuda", "float32")
     ref = base(inputs)
     mp0 = base.memory_plan({"B": 8})
-    # 55% of the peak: since the relu gradient reads its output (2026-11-24) the peak without
-    # recompute is 16% lower (3.47 against 4.12 MiB), and 55% of it (1.91 MiB) is a tighter absolute
-    # budget than the 50% of the old peak (2.06 MiB) this test asked for before
-    budget = mp0.resident_bytes + int(mp0.peak_bytes * 0.55)
+    # a share of the peak without recompute: since the relu gradient reads its output (2026-11-24)
+    # 55%, and since the fused cross entropy forward (EW-12, a7f36fd) stores no log_softmax the peak
+    # is 160 KiB lower again (3.18 against 3.34 MB), so 55% of it (2.449 MB in all) fell under the
+    # attention gradient step's own floor (2.45 MB, TS420). 57% of the new peak (2.513 MB in all) is
+    # still a tighter absolute budget than 55% of the old one (2.539 MB) asked for
+    budget = mp0.resident_bytes + int(mp0.peak_bytes * RECOMPUTE_SHARE)
     cp = compile_program(gp, "cuda", "float32", memory_budget=budget, memory_dims={"B": 8}, recompute=True)
     assert cp.recompute_report and cp.report.counts()["recompute"] >= len(cp.recompute_report) // 2
     mp = cp.memory_plan({"B": 8})
@@ -344,7 +356,7 @@ def test_recompute_check_catches_a_corrupted_recompute():
     from truestar.compiler import compile_program, runtime as R
     gp, inputs = _lm()
     mp0 = compile_program(gp, "cuda", "float32").memory_plan({"B": 8})
-    cp = compile_program(gp, "cuda", "float32", memory_budget=mp0.resident_bytes + int(mp0.peak_bytes * 0.55),
+    cp = compile_program(gp, "cuda", "float32", memory_budget=mp0.resident_bytes + int(mp0.peak_bytes * RECOMPUTE_SHARE),
                          memory_dims={"B": 8}, recompute=True)
     victim = next(s for s in cp.plan.steps if isinstance(s, R.RecomputeStep) and s.producer.kind == "kernel")
     run = victim.producer.run

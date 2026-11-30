@@ -1,4 +1,4 @@
-"""CUDA graph replay of a compiled program, one graph per input signature (docs/COMPILER.md, CUDA
+"""CUDA graph replay of a compiled program, one graph per input signature (docs/COMPILER.md, Automatic
 graphs).
 
 A compiled call issues one launch per step from Python: 14 to 20 us of host time each. A decode
@@ -30,11 +30,37 @@ What is kept from the ordinary call, and how:
 Inputs listed in ``static=`` and every input of ``update=`` are bound by address: the graph reads
 the caller's tensor, every call must pass that same tensor, and an input of ``update=`` is written
 in place (a KV cache). Other inputs are copied into the graph's buffers, one launch for all.
+
+Adopted inputs (``adopt=True``, the default): inputs that the caller passes as the same memory
+(address, shape, strides, dtype) on three calls in a row, such as a KV cache read by a decode
+attention, are read where they are: a second graph of the same signature is recorded with those
+inputs bound by address, checked bitwise against the copying graph on the same
+inputs (TS801 refuses it), and replayed while the caller keeps passing that memory. A call with
+other memory replays the copying graph, so a changed tensor is never missed; the bound graph only
+saves the copy (a decode attention at batch 8 and 8192 keys copied 128 MiB per call, more time
+than the attention itself). At most ADOPT_MAX recordings per signature. The bound graph holds a
+reference to the adopted tensors, as the copying graph holds buffers of their size.
+
+Outputs (``outputs="ring"``, the default): a replay used to clone every output after the graph
+(``outputs="copy"``), a second submission outside the graph that cost 5 to 10 us per call (decode
+attention at batch 1 and 1024 keys: 11.3 us without it, 22.3 us with it). Now each recording gets
+up to RING_MAX output slots: a slot is the same recording made again with one more step inside the
+graph, a copy of every output into that slot's own buffers (allocated outside every graph pool, so
+no other replay writes them), and it is checked bitwise against the first recording before use. A
+call returns views of a free slot's buffers. A slot is free only when nothing outside the graph
+refers to its memory: no tensor or view of it (counted by the storage's reference count, which
+also counts DLPack capsules, tensors saved for autograd and NumPy arrays), no handle of its
+storage object, and its address unchanged. A caller that keeps the outputs of every call (more
+than RING_MAX at once) gets a cloned copy, as ``"copy"`` gives, so a tensor the caller holds never
+changes. ``"static"`` returns the recording's own buffers, which any later replay may overwrite.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence
+
+import sys
+import weakref
 
 import torch
 
@@ -42,36 +68,79 @@ from ..runtime.graphs import BucketError, CaptureError, CaptureMismatchError, Ho
 
 
 class _Entry:
-    __slots__ = ("graph", "static_in", "outs", "host", "pending", "done", "key", "flags", "views", "chk")
+    __slots__ = ("graph", "static_in", "outs", "host", "pending", "done", "key", "flags", "views", "chk",
+                 "bound", "ptrs", "adoptions", "bind", "stab", "tick", "full", "ring", "ring_off", "hand",
+                 "cin", "sin", "fnp", "hnp", "wrefs")
+
+
+_VM = []
+
+
+def _verify_mode():
+    """runtime.verify_mode, imported once (an import statement per replay cost microseconds)."""
+    if not _VM:
+        from .runtime import verify_mode
+        _VM.append(verify_mode)
+    return _VM[0]
+
+
+ADOPT_MIN_BYTES = 0         # every input may be adopted: with all of them bound, no copy launch
+ADOPT_MAX = 3               # bound recordings per signature (a caller whose memory keeps moving)
+RING_MAX = 3                # output slots per recording (outputs="ring"): 2 serve a loop that holds
+                            # the last result while it makes the next one
+
+_USE = torch._C._storage_Use_Count
+
+
+def _counts(h) -> tuple:
+    """(storage use count, references to the storage object, address) of one slot buffer h =
+    [buffer, storage handle, storage object, baseline]. Measured the same way at the baseline
+    and at every check, so the frames add the same references both times."""
+    return _USE(h[1]), sys.getrefcount(h[2]), h[0].data_ptr()
+
+
+def _free(s) -> bool:
+    """A ring slot nobody outside the graph refers to (module docstring, Outputs)."""
+    for h in s.hand:
+        if _counts(h) != h[3]:
+            return False
+    return True
 
 
 class GraphedProgram:
-    """``cp.graphed(static=(), update=None, outputs="copy")``: see the module docstring.
+    """``cp.graphed(static=(), update=None, outputs="ring")``: see the module docstring.
 
-    ``outputs="copy"`` (default) returns fresh tensors; ``"static"`` returns the graph's own output
-    buffers, which the next replay overwrites. Outputs named in ``update`` are always the updated
-    input tensors themselves."""
+    ``outputs="ring"`` (default) returns tensors no later call writes while the caller refers to
+    them, without a copy per call; ``"copy"`` clones every output after each replay; ``"static"``
+    returns the graph's own output buffers, which the next replay overwrites. Outputs named in
+    ``update`` are always the updated input tensors themselves."""
 
     def __init__(self, cp, static: Sequence[int] = (), update: Optional[Dict[int, int]] = None,
-                 outputs: str = "copy"):
+                 outputs: str = "ring", adopt: bool = True):
         if cp.opts.device != "cuda":
             raise ValueError("graphed(): CUDA graphs need a program compiled for 'cuda'")
-        if outputs not in ("copy", "static"):
-            raise ValueError(f"outputs must be 'copy' or 'static', not {outputs!r}")
+        if outputs not in ("ring", "copy", "static"):
+            raise ValueError(f"outputs must be 'ring', 'copy' or 'static', not {outputs!r}")
         self.cp = cp
         self.update = {int(i): int(j) for i, j in dict(update or {}).items()}
         self.static = set(int(i) for i in static) | set(self.update)
         self.outputs = outputs
+        self.adopt = bool(adopt)
         self._entries: Dict[tuple, _Entry] = {}
         self._pool = None
+        self._bound_pool = None
+        self.adopted = 0                       # bound recordings made (module docstring)
+        self.adopt_refusals: List[str] = []
         self.captures = 0
         self.replays = 0
+        self.ring_slots = 0                    # output slots recorded (module docstring, Outputs)
+        self.ring_copies = 0                   # replays that cloned because every slot was held
+        self.ring_refusals: List[str] = []
 
     # ---- calls
     def __call__(self, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
-        from .runtime import verify_mode
         cp = self.cp
-        if verify_mode(cp.verify) == "all":
+        if _verify_mode()(cp.verify) == "all":
             raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY=all checks every call against float64 on the "
                                 "host; a CUDA graph replays without checks. Use verify='first' or 'off'.")
         if cp.follows_tf32 or cp.follows_deterministic:
@@ -80,11 +149,12 @@ class GraphedProgram:
                 cp._switch(want)
         inputs = list(inputs)
         for i, t in enumerate(inputs):
-            if not isinstance(t, torch.Tensor) or t.device.type != "cuda":
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
                 raise CaptureError(f"graphed(): input {i} must be a CUDA tensor, got "
                                    f"{getattr(t, 'device', type(t).__name__)}")
+        # (shape, dtype, device index): every replay builds it, so no torch.device objects
         key = (bool(cp.opts.allow_tf32), bool(cp.opts.deterministic),
-               tuple((tuple(t.shape), t.dtype, t.device) for t in inputs))
+               tuple([(t.shape, t.dtype, t.get_device()) for t in inputs]))
         e = self._entries.get(key)
         if e is None:
             return self._first(key, inputs)
@@ -104,7 +174,19 @@ class GraphedProgram:
         before = {i: inputs[i].detach().clone() for i in self.update}
         outs = cp(list(inputs), update=self.update or None)
         after = {i: inputs[i].detach().clone() for i in self.update}
-        e = self._capture(key, inputs, outs, before, after)
+        try:
+            e = self._capture(key, inputs, outs, before, after)
+        except BaseException as exc:
+            # whatever stopped the recording (a refusal, an out of memory, a driver error, Ctrl+C):
+            # the recording ran the step again from the "before" state, so put back what the
+            # verified call wrote, and hand its outputs to the caller
+            for i, v in after.items():
+                inputs[i].copy_(v)
+            try:
+                exc.ordinary_outputs = outs
+            except AttributeError:
+                pass
+            raise
         self._entries[key] = e
         return outs
 
@@ -153,16 +235,26 @@ class GraphedProgram:
         pending, rt.pending, rt.checked = rt.pending, [], {}
         return outs, pending
 
-    def _capture(self, key, inputs, outs1, before, after) -> _Entry:
+    def _capture(self, key, inputs, outs1, before, after, bind=frozenset(), share=None) -> _Entry:
+        """One recording at this signature, checked bitwise against outs1 and `after`. share: a
+        recording whose input buffers this one reads too, recorded as an output slot of it: one
+        more step in the graph copies every output (except the updated inputs) into buffers of its
+        own, allocated here outside the pool (module docstring, Outputs)."""
         cp = self.cp
         dev, dt = cp.opts.torch_device, cp.opts.torch_dtype
-        static_in = []
-        for i, (t, k) in enumerate(zip(inputs, cp._kinds)):
-            if i in self.static:
-                static_in.append(t)
-            else:
-                idt = cp._in_dtypes[i] or dt
-                static_in.append((t.to(dev, idt) if k == "f" else t.to(dev)).detach().clone())
+        if share is not None:
+            static_in = list(share.static_in)
+        else:
+            static_in = []
+            for i, (t, k) in enumerate(zip(inputs, cp._kinds)):
+                if i in self.static or i in bind:
+                    static_in.append(t)
+                else:
+                    idt = cp._in_dtypes[i] or dt
+                    static_in.append((t.to(dev, idt) if k == "f" else t.to(dev)).detach().clone())
+        upd_outs = set(self.update.values())
+        slot = ({j: torch.empty_like(o) for j, o in enumerate(outs1) if j not in upd_outs}
+                if share is not None else None)
         rt = cp._bound[tuple([t.shape for t in inputs])]
         mode = rt.mode
         rt.mode = "off"
@@ -182,12 +274,23 @@ class GraphedProgram:
             torch.cuda.synchronize()
             host = torch.zeros(max(1, len(pending)), dtype=torch.int32, pin_memory=True)
             restore()
-            if self._pool is None:
-                self._pool = torch.cuda.graph_pool_handle()
+            if bind:     # its own pool: the copying graph's buffers stay untouched by its replays
+                if self._bound_pool is None:
+                    self._bound_pool = torch.cuda.graph_pool_handle()
+                pool = self._bound_pool
+            else:
+                if self._pool is None:
+                    self._pool = torch.cuda.graph_pool_handle()
+                pool = self._pool
             g = torch.cuda.CUDAGraph()
             try:
-                with torch.cuda.graph(g, pool=self._pool):
+                with torch.cuda.graph(g, pool=pool):
                     outs_g, pending = self._run(rt, static_in, flags)
+                    if slot:
+                        js = sorted(slot)
+                        torch._foreach_copy_([slot[j] for j in js], [outs_g[j] for j in js])
+                        for j in js:
+                            outs_g[j] = slot[j]
                     if pending:
                         iflags = torch.stack([f[0].reshape(()) for f in pending]).to(torch.int32)
                         host[: len(pending)].copy_(iflags, non_blocking=True)
@@ -222,45 +325,212 @@ class GraphedProgram:
         e.host, e.pending = host, [p[1:] for p in pending]
         e.flags, e.chk = flags, self.cp.checks
         e.done = torch.cuda.Event() if (pending or flags is not None) else None
-        self.captures += 1
+        e.bound, e.ptrs, e.adoptions, e.bind = None, None, 0, frozenset(bind)
+        e.stab, e.tick, e.full = None, 0, False
+        e.wrefs = None
+        # per replay: which inputs are copied in and which are checked as bound, and NumPy views of
+        # the pinned flag words (a torch op on them cost a few us per replay; same host memory)
+        e.sin = [i for i in range(len(static_in)) if i in self.static]
+        e.cin = [i for i in range(len(static_in)) if i not in self.static and i not in e.bind]
+        e.fnp = flags[0].numpy() if flags is not None else None
+        e.hnp = host.numpy()
+        e.ring = [] if (self.outputs == "ring" and share is None) else None
+        e.ring_off, e.hand = False, None
+        if share is None:
+            self.captures += 1
+        else:
+            self.ring_slots += 1
+            hand = []
+            for j in sorted(slot):
+                st = slot[j].untyped_storage()
+                hand.append([slot[j], st._cdata, st, None])
+                del st
+            del outs_g, slot
+            for h in hand:
+                h[3] = _counts(h)
+            e.hand = hand
         return e
 
-    def _replay(self, e: _Entry, inputs):
-        cp = self.cp
-        dst, src = [], []
+    # ---- adopted inputs (module docstring)
+    def _adoptable(self, e: _Entry, inputs) -> tuple:
+        """(index, address, strides) of every input this call could have read in place: not bound
+        already, at least ADOPT_MIN_BYTES, laid out exactly as the graph's own buffer for it."""
+        out = []
         for i, (t, s) in enumerate(zip(inputs, e.static_in)):
-            if i in self.static:
-                if t.data_ptr() != s.data_ptr() or t.shape != s.shape:
-                    raise BucketError(f"[TS802] graphed(): input {i} is bound by address; pass the tensor the graph was "
-                                      f"recorded with")
-            else:
-                dst.append(s)
-                src.append(t)
-        if dst:
-            torch._foreach_copy_(dst, src)
-        if e.flags is not None:
-            e.flags[0].zero_()             # pinned host memory: a memset, the last replay is done
-        e.graph.replay()
-        self.replays += 1
-        if e.done is not None:
-            e.done.record()
-            e.done.synchronize()
-            if e.flags is not None and bool(e.flags[0].any()):
-                self._located(e, inputs)
-            n = len(e.pending)
-            if n and bool(e.host[:n].any()):
-                from .checks import bounds_error
-                hit = next(p for p, h in zip(e.pending, e.host[:n].tolist()) if h)
-                _, op, node, index, size, unique = hit
-                raise bounds_error(op, node, index, size, unique)
+            if i in self.static or t.nbytes < ADOPT_MIN_BYTES:
+                continue
+            st = t.stride()
+            if t.dtype != s.dtype or st != s.stride() or t.device != s.device:
+                continue          # (the signature key already fixed the shape)
+            out.append((i, t.data_ptr(), st))
+        return tuple(out)
+
+    def _pick(self, e: _Entry, inputs):
+        """The recording to replay: the bound one while the caller passes the memory it reads,
+        else e, the copying graph. A bound recording is made (at most ADOPT_MAX per signature)
+        when the same inputs came as the same memory on three calls in a row and bind more bytes
+        than the current one, so a single call with other memory does not cost a recording.
+        Returns (recording, None), or (recording, outputs) when making it ran this call already."""
+        if not self.adopt:
+            return e, None
+        b = e.bound
+        if b is not None:
+            e.tick += 1
+            if self._matches(b, inputs) and (b.full or e.tick % 64):
+                e.ptrs = b.ptrs
+                return b, None         # the common case: no scan of the inputs
+        cand = self._adoptable(e, inputs)
+        last, e.ptrs = e.ptrs, cand
+        # the same address is the same memory only while the last call's tensor is still alive (the
+        # caller keeps it, or a bound recording does): a tensor made fresh for every call and freed
+        # after it often gets the freed block's address again, and binding that churned recordings
+        held = set(b.ptrs) if b is not None else ()
+        refs = e.wrefs or {}
+        stable = tuple(c for c in cand if last is not None and c in last
+                       and (c in held or (c[0] in refs and refs[c[0]]() is not None)))
+        e.wrefs = {i: weakref.ref(inputs[i]) for i, _, _ in cand}
+        prev, e.stab = e.stab, stable
+        hit = b is not None and all(c in cand for c in b.ptrs)
+        have = sum(inputs[i].nbytes for i, _, _ in b.ptrs) if hit else -1
+        if stable and stable == prev and e.adoptions < ADOPT_MAX and                 sum(inputs[i].nbytes for i, _, _ in stable) > have:
+            e.adoptions += 1
+            try:
+                nb, outs = self._adopt(e, inputs, stable)
+            except (CaptureMismatchError, HostSyncError) as exc:
+                self.adopt_refusals.append(str(exc).splitlines()[0][:200])
+                e.adoptions = ADOPT_MAX
+                return e, getattr(exc, "ordinary_outputs", None)
+            nb.full = len(stable) == len(cand)
+            e.bound = nb
+            return nb, outs
+        return (b if hit else e), None
+
+    @staticmethod
+    def _matches(b: _Entry, inputs) -> bool:
+        for i, ptr, st in b.ptrs:
+            t = inputs[i]
+            if t.data_ptr() != ptr or t.stride() != st:
+                return False
+        return True
+
+    def _adopt(self, e: _Entry, inputs, stable):
+        """e's signature recorded again with the `stable` inputs bound by address, checked bitwise
+        against e (the copying graph) replayed on these same inputs. The check's replay leaves
+        the update inputs as one call writes them; the new graph's checked replay writes them the
+        same way from the same state, so the caller sees one call: that call's outputs come back
+        with the recording and are not replayed again (a second replay applied an update such as
+        a training step twice). A refused recording carries the call's outputs as
+        ``ordinary_outputs``, with the updated inputs put back to one call's state."""
+        bind = frozenset(c[0] for c in stable)
+        before = {i: inputs[i].detach().clone() for i in self.update}
+        self._launch(e, inputs)
+        outs1 = [o.clone() for o in e.outs]
+        after = {i: inputs[i].detach().clone() for i in self.update}
+        try:
+            nb = self._capture(e.key, inputs, outs1, before, after, bind=bind)
+        except BaseException as exc:
+            for i, v in after.items():       # the recording rolled the updates back: one call's state
+                inputs[i].copy_(v)
+            try:
+                exc.ordinary_outputs = self._fresh(outs1, inputs)
+            except AttributeError:
+                pass
+            raise
+        nb.ptrs = stable
+        self.adopted += 1
+        return nb, self._fresh(outs1, inputs)
+
+    def _fresh(self, outs, inputs) -> List[torch.Tensor]:
+        """Outputs already cloned, with the updated inputs themselves in their places."""
+        outs = list(outs)
+        for i, j in self.update.items():
+            outs[j] = inputs[i]
+        return outs
+
+    def _replay(self, e: _Entry, inputs):
+        b, outs = self._pick(e, inputs)
+        if outs is not None:
+            return outs
+        return self._replay_one(b, inputs)
+
+    def _replay_one(self, e: _Entry, inputs):
+        ring = e.ring
+        if ring is not None:
+            for s in ring:
+                if _free(s):
+                    self._launch(s, inputs)
+                    return self._slot_outputs(s, inputs)
+            if len(ring) < RING_MAX and not e.ring_off:
+                return self._ring_add(e, inputs)
+            self.ring_copies += 1
+        self._launch(e, inputs)
         outs = []
         inv = {j: i for i, j in self.update.items()}
         for j, o in enumerate(e.outs):
             if j in inv:
                 outs.append(inputs[inv[j]])
             else:
-                outs.append(o.clone() if self.outputs == "copy" else o)
+                outs.append(o if self.outputs == "static" else o.clone())
         return outs
+
+    def _slot_outputs(self, s: _Entry, inputs) -> List[torch.Tensor]:
+        """Views of a slot's buffers (each a new tensor, so any reference the caller keeps to it
+        counts on the buffer's storage), the updated inputs themselves in their places."""
+        outs = [h[0].detach() for h in s.hand]
+        for i, j in sorted(self.update.items(), key=lambda kv: kv[1]):
+            outs.insert(j, inputs[i])
+        return outs
+
+    def _ring_add(self, e: _Entry, inputs):
+        """This call made by e, then e recorded again as an output slot (module docstring, Outputs),
+        checked bitwise against it; its checked replay writes the updated inputs from the same
+        state, so the caller sees one call. A slot that cannot be recorded (a mismatch, out of
+        memory) leaves e on cloned outputs from then on."""
+        before = {i: inputs[i].detach().clone() for i in self.update}
+        self._launch(e, inputs)
+        outs1 = [o.clone() for o in e.outs]
+        after = {i: inputs[i].detach().clone() for i in self.update}
+        try:
+            s = self._capture(e.key, inputs, outs1, before, after, bind=e.bind, share=e)
+        except BaseException as exc:
+            for i, v in after.items():
+                inputs[i].copy_(v)
+            if not isinstance(exc, Exception):
+                raise
+            e.ring_off = True
+            self.ring_refusals.append(f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}")
+            return self._fresh(outs1, inputs)
+        e.ring.append(s)
+        return self._slot_outputs(s, inputs)
+
+    def _launch(self, e: _Entry, inputs) -> None:
+        """Copy the inputs into e's buffers, replay e, read its index checks and sentinels."""
+        static_in = e.static_in
+        for i in e.sin:
+            t, s = inputs[i], static_in[i]
+            if t.data_ptr() != s.data_ptr() or t.shape != s.shape:
+                raise BucketError(f"[TS802] graphed(): input {i} is bound by address; pass the tensor the graph was "
+                                  f"recorded with")
+        # adopted inputs (e.bind) are the graph's own input memory (checked by _pick): not copied
+        cin = e.cin
+        if cin:
+            torch._foreach_copy_([static_in[i] for i in cin], [inputs[i] for i in cin])
+        fnp = e.fnp
+        if fnp is not None:
+            fnp.fill(0)                    # pinned host memory: a memset, the last replay is done
+        e.graph.replay()
+        self.replays += 1
+        if e.done is not None:
+            e.done.record()
+            e.done.synchronize()
+            if fnp is not None and fnp.any():
+                self._located(e, inputs)
+            n = len(e.pending)
+            if n and e.hnp[:n].any():
+                from .checks import bounds_error
+                hit = next(p for p, h in zip(e.pending, e.host[:n].tolist()) if h)
+                _, op, node, index, size, unique = hit
+                raise bounds_error(op, node, index, size, unique)
 
     def _located(self, e, inputs):
         """A sentinel fired in a replay: the ordinary locate run on these inputs names the op."""

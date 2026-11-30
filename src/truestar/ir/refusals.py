@@ -10,7 +10,7 @@ answer is never a silent CPU fallback or a number nobody checked:
   Qwen3 MoE, Qwen3 Next, Qwen3.5 MoE, Llama 4, DeepSeek V3, Kimi Linear, OLMoE, Gemma 4 26B A4B,
   Granite 4 hybrids, Jamba and the other routed models.
 * TS941 ``linear_attention_unsupported``: chunked linear attention and delta rule recurrences
-  with no lowering (Kimi Delta Attention, lightning attention, mLSTM, and a Gated DeltaNet that
+  with no lowering (the older KimiDeltaAttention class, lightning attention, mLSTM, and a Gated DeltaNet that
   ``hf_linattn`` does not cover).
 * TS942 ``chunked_ssm_unsupported``: chunked selective state space scans with no lowering. The Mamba
   1 sequential scan is supported.
@@ -89,7 +89,7 @@ EXACT = {
     "KimiSparseMoeBlock": "moe", "OlmoeSparseMoeBlock": "moe", "MiniMaxSparseMoeBlock": "moe",
     "Dots1MoE": "moe", "JambaSparseMoeBlock": "moe", "GraniteMoeHybridMoE": "moe", "NemotronHMoE": "moe",
     "Qwen3NextGatedDeltaNet": "linear", "Qwen3_5GatedDeltaNet": "linear", "Qwen3_5MoeGatedDeltaNet": "linear",
-    "KimiDeltaAttention": "linear", "MiniMaxLightningAttention": "linear", "xLSTMLayer": "linear",
+    "KimiDeltaAttention": "linear", "KimiLinearDeltaAttention": "linear", "MiniMaxLightningAttention": "linear", "xLSTMLayer": "linear",
     "Mamba2Mixer": "ssm", "FalconH1Mixer": "ssm", "NemotronHMamba2Mixer": "ssm", "BambaMixer": "ssm",
     "Zamba2MambaMixer": "ssm", "GraniteMoeHybridMambaLayer": "ssm",
     "DeepseekV32Indexer": "sparse", "DeepseekV4Indexer": "sparse", "GlmMoeDsaIndexer": "sparse",
@@ -103,6 +103,11 @@ EXACT = {
 DETECT_MODULE = "torchvision.models.detection"
 DETECT = {"RegionProposalNetwork", "RoIHeads", "GeneralizedRCNN", "FasterRCNN", "MaskRCNN", "KeypointRCNN",
           "RetinaNet", "FCOS", "SSD"}
+
+# classes a name part below would match although the layer is an ordinary one, with their module:
+# Kimi Linear's full attention layer (multi head latent attention without RoPE) is the "attention of
+# Kimi Linear", not a linear attention. A class of that name elsewhere is still refused.
+ORDINARY = {"transformers.models.kimi_linear.modeling_kimi_linear.KimiLinearAttention"}
 
 # name parts that mark the same layers in families not listed above
 PATTERNS = [
@@ -120,6 +125,8 @@ def _short(cls_name: str) -> str:
 
 def classify(cls_name: str) -> Optional[str]:
     """The refused kind of a module class name (short, or qualified with its module), or None."""
+    if cls_name in ORDINARY:
+        return None
     if "." in cls_name:
         mod, cls_name = cls_name.rsplit(".", 1)
         if cls_name in DETECT and (mod == DETECT_MODULE or mod.startswith(DETECT_MODULE + ".")):
@@ -241,7 +248,8 @@ def _lowered_in_graph(graph_module: torch.fx.GraphModule):
     out = set()
     for gm in [graph_module] + [m for m in graph_module.modules() if isinstance(m, torch.fx.GraphModule)]:
         for node in gm.graph.nodes:
-            if node.op != "call_function" or str(node.target) != "truestar.linear_attention.default":
+            if node.op != "call_function" or str(node.target) not in (
+                    "truestar.linear_attention.default", "truestar.linear_attention_state.default"):
                 continue
             for path, cls in (node.meta.get("nn_module_stack") or {}).values():
                 cls_name = (cls if isinstance(cls, str) else getattr(cls, "__name__", str(cls))).rsplit(".", 1)[-1]

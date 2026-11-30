@@ -17,7 +17,7 @@ from .ir import (Axis, Buffer, Const, Dim, Expr, Index, IRError, Kernel, Load, N
                  log, maximum, minimum, ne, order_free_sum, output, reduce_max, reduce_min, reduce_sum, relu,
                  rsqrt, sigmoid, softmax_weight, sqrt, Strided, strided, sym, tanh, Term,
                  to_order_free, where)
-from .compiler import CompiledKernel, cache_dir, clear_memory_cache, collect_checks, compile, kernel_key, stats
+from .compiler import CompiledKernel, cache_dir, clear_memory_cache, collect_checks, compile, kernel_key, prefetch_enabled, stats
 from .tune import TuneCacheWarning
 from .tune import stats as tune_stats
 from .reference import ShapeError, run_reference

@@ -188,6 +188,20 @@ Front end changes they needed:
   copy after a dtype, shape, stride and device check (docs/INTEROP.md). Weights load from
   safetensors with `truestar.interop.load_weights(path, into=fn)`.
 
+## Debug print (added 2026-11-25)
+
+`h = ops.debug_print(h, "label")` prints `h` when that point of the program runs and returns it
+unchanged; `summary=True` prints shape, min, max, mean and the non finite count instead. Without a
+label the source text of the argument is used. It is the IR op `debug_print` (ir/debug_print.py):
+identity with a side effect, gradient passed through, run by compiled executors as a host step
+that receives the device value exactly as computed. A compiled call that verifies itself against
+float64 runs the program more than once; those reruns are muted, so each print appears once per call
+with the caller's values. `with truestar.debug.capture() as got:` records `(label, tensor)` pairs
+instead of printing. Use the result (`h = ops.debug_print(h)`): the op is ordered by its data, and a
+call whose result is unused still runs but is not ordered against later steps. Verified in
+tests/test_debug_print.py (eager, float64 reference, compiled CPU float32 with and without the first
+call check, inside a loop, under `truestar.grad`).
+
 ## Errors
 
 Every error names the user's file, line and column, the source line, the op and every operand
@@ -195,7 +209,7 @@ type, plus a fix when the fix is obvious:
 
 ```
 shape mismatch in matmul: inner dims differ: 32 vs 64
-  at <repo>\scripts/frontend_vs_torch_compile.py:148 in buggy
+  at D:\dev	ruestar-wt-frontend\scripts/frontend_vs_torch_compile.py:148 in buggy
   148 |             h = h @ w
   h: f32[B, 32]
   w: f32[64, 32]

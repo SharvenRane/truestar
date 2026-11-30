@@ -4,7 +4,141 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
-## Unreleased
+## 0.2.0 (2026-11-30)
+
+- Model coverage: 58 of the 80 most downloaded Hugging Face architectures import and match float64 (93.1% of downloads, was 42 and 80.0%). New: Qwen 3.5 MoE (Gated DeltaNet), image placeholder count checks (`torch._check` of an `.item()`), MLA head widths and multimodal rotary splits; `aten.broadcast_to` lowers as expand; ops whose output size is a count of their input (`nonzero`, `masked_select`) import as a chain of compiled programs.
+- Quantization: NF4 and compressed tensors int4 weights with their own kernel and a derived bar; quantized routed and shared MoE experts; FP8 training GEMMs (`quant.fp8train`) with fused quantizers, all three GEMMs checked against float64 on the first step of each shape.
+- Same bits across vendors: `compile_program(same_bits=True)` gives whole programs the same bits on NVIDIA and AMD (an MLP and a 2 layer transformer in float32, float16 and bfloat16 matched bit for bit on an RTX 5060 and a Radeon 780M, 0 fallbacks); portable tensor cores now run on AMD integer matrix instructions; round once attention.
+- Training step: the AdamW and SGD momentum update fused into the weight gradient GEMM epilogue (gated on fpstrict); every contraction takes a K walk fixed by K and the weight, so rows are batch invariant in the default mode; a small row count rule for strict float32 contractions.
+- CPU executor: register tiled contractions and convolutions, same bits; shared kernels compiled once and disk cached.
+- Distributed: `truestar launch` with restart and elastic rejoin; replicas meet after their first call checks and carry one verdict (`ReplicaRefused`); pipeline stages over NCCL equal the one GPU accumulated step bit for bit.
+- Data: on a Ryzen CPU the loader matches or beats `torch.utils.data.DataLoader` in 11 of 12 cells (median 1.62x samples per second).
+- Docs: every public name that takes arguments has an Args section; tested tutorials for first steps, loading data, training options, debugging a step, Hugging Face checkpoints and quantized checkpoints.
+- Fixed: a near tie route, pool winner or argmax decision is replayed and adjudicated again in every program that holds a quantized linear; compiled `select_scatter` and `slice_scatter` keep a bool mask bool, so an invalid input raises TS505 instead of a TypeError.
+- Verification: CPU kernel references in torch (resnet18 b2 CPU 17.6 to 0.7 s); convolution references in one block (resnet18 b32 kernel checks 3.65 to 0.91 s); region derived bounds work on CUDA (they crashed on a device mismatch and refused correct fused weight gradient + AdamW kernels); verifier crashes are reported as TS1655.
+- CPU executor: shared contraction kernels and tiled loops, 8 to 19x faster than before (resnet18 b1 145 -> 11 ms on OVH), same bits; NaN results canonical; TRUESTAR_CPU_TILE=0 restores the old kernels.
+- Native export: `export(native_fn, args, "m.tsx", weights=["p"])` writes a `.tsx` from the native function's own IR with no torch.export, checked bit for bit against the native program, in float64 against its source run eagerly (the example and a second size per symbol), and optionally bit for bit under a compiled executor with its first call verified; `truestar export --weights/--size` (docs/EXPORT.md, Native models).
+- Data and checkpoints: `step.save_async`, `step.save_replica_async` and `fit(async_checkpoint=True)` write checkpoints on a writer thread (state copied first, same bytes as the synchronous save); `truestar.interop.save_sharded` writes Hugging Face style sharded safetensors with an index that `load_weights` and the `safetensors` package read (docs/DATA.md).
+- Export: `dynamic_dims` reaches into nested arguments by path (`extras.mask`, `pair.0`) and takes ranges (`("T", 2, 512)`, `--dynamic x:1=T[2..512]`); artifacts carry a device probe (file format version 2, version 1 files still read) and `load(path, executor=..., verify_device=True)` or `truestar run --verify-device` checks the loading device against it; a reader test loads committed version 1 and 2 files (docs/EXPORT.md).
+- compat-matrix.yml: dependency version matrix (Python 3.10 to 3.13 crossed with torch, numpy, transformers, numba, onnx and mcp, 24 CPU jobs) and docs/COMPATIBILITY.md.
+- Fixed: first call float64 check reads the saturated float64 mask constant like the kernel (11 Hugging Face models failed their first CUDA call); float32 kernels keep constants below the float32 normal range as float32; TS1597 no longer fires with torch loaded; debug_print has forward, batching and finite difference rules; dynamic shape config reuse keeps the default K walk (bits independent of SM count).
+- truestar kernel: strict float32 policy (TF32 is TS1301, divergent; cuDNN TF32 off during the check), bounded exceedance (1 per million, 1.5x cap, tile edges strict, every excused element named), task degeneracy check (TS1302); held out METR false pass 3/42 to 0/42, KernelBench 7/109 to 4/105.
+### Added
+
+* Lumen, Truestar's own kernel language: an E0 core and an E1 backend that emits PTX for tile
+  kernels, with a benchmark gate and a strided lane fallback (docs/LUMEN.md).
+* Lumen decode attention, opt in (`TRUESTAR_LUMEN_DECODE=1`): grouped query decode on mma.sync
+  with an ordered split KV combine in one launch, bitwise run to run and batch invariant, checked
+  on every compile by a translation validator; Triton stays the default (docs/LUMEN.md, section 12).
+* Torch free runtime, phases D0 and D1: `import truestar` and the torch free entry points never
+  import torch (D0); a tensor runtime with its own Tensor, a ctypes CUDA driver, an arena and pool,
+  DLPack exchange and Triton launches without torch (D1, EXPERIMENTAL: see Known issues;
+  docs/RUNTIME_NATIVE.md, codes TS1590 to TS1597).
+* ONNX import into the Truestar IR (one way): 64 op types, symbolic dims kept, shape arithmetic
+  folded (TS1490, TS1491).
+* Optimizers and layers: Adafactor with factored slots, param_groups by path; top k accuracy,
+  precision, recall, F1 and binary AUROC metrics; Conv2d dilation, Conv3d, 1D and 3D pooling and
+  adaptive 2D pooling; forward hooks on truestar.nn layers (`nn.hook`, `nn.capture`);
+  `ops.debug_print` from compiled code; `ops.checkpoint`, gradient checkpointing of straight line
+  code whose backward recomputes the region (gradients bitwise equal in float64).
+* Transformer training step: gradient norm and non finite check in two kernels per matrix,
+  attention backward dq from stored score gradients, embedding gradient as a row scatter
+  (docs/TRAINING.md).
+* Compiled mixed precision: measured on four models in both 16 bit dtypes, 16 bit values
+  recomputed by their readers instead of stored (docs/TRAINING.md).
+* Dynamic shapes in float16 and bfloat16: deterministic attention spells out its fused multiply
+  adds (docs/DYNAMIC_SHAPES.md).
+* `derive` refuses a nondeterministic reference with `NondeterministicReferenceError` (audit H2).
+* Fair benchmark harness (scripts/fairbench): torch, JAX and TensorFlow XLA runners, one process
+  per row on an idle GPU. Originality and naming audit scripts.
+* truestar.models: more mixture of experts families, yarn and longrope rotary scaling, padding
+  masks, Gemma 3 text from multimodal folders.
+* truestar serve: fused paged attention that reads only each row's slots, pools updated in place,
+  one CUDA graph per row count (TS1510). LoRA training steps replay from a CUDA graph; int4 weights
+  decode by exact arithmetic.
+* Linear attention: Triton kernels for per key channel decay (GLA, Kimi Delta Attention); CPU
+  batched chunk products that keep the loop's bits.
+* `truestar kernel`: exact arithmetic equivalence of two kernels over a finite field (TS1570 to
+  TS1572).
+* Data loaders: shared memory batch transfer for process workers.
+* Fused cross entropy forward: one kernel per row, no materialized log_softmax.
+* Verification cost: the float64 reference frees dead values, the error model memo is capped, and
+  an Ozaki scheme II float64 matmul runs on int8 GEMMs (docs/VERIFY_COST.md). Derived tolerances
+  use a two tier running bound for norms and sums; Lean proof T5 (running error bound of a
+  sequential sum).
+
+### Changed
+
+* Every Triton launch pins `enable_fp_fusion=False`, so the bits no longer depend on which
+  multiplies the compiler fuses for a given block size. float32 sqrt and div use correctly rounded
+  `sqrt_rn` and `div_rn`.
+* Cold compile: every kernel's Triton compile is prefetched in one pool, with one search per conv
+  shape (measured only on a busy GPU so far, docs/COMPILER.md; no number is claimed here until an
+  idle rerun). The fusion pass keeps each kernel verdict per root, so fusing the mixed precision
+  ResNet-18 training step takes 21 s instead of 78 s.
+* The w8 quantized kernel uses one K block for every batch size bucket (batch invariance).
+* Environment fingerprints record the Triton FP fusion setting.
+* CI: every Action pinned by SHA, inputs passed through env, write permissions scoped to deploy
+  jobs, Dependabot for Actions, a TestPyPI workflow (manual), a ruff config.
+
+### Fixed
+
+* `derive(memo=False)` and `TRUESTAR_VERIFY_MEMO_MB=0` no longer falsely fail a correct sum after
+  an upstream op (held out KB level 2 task 65); the clean pass sigmas of sums and norms are always
+  kept.
+* The divergent cutoff is never below the threshold, so correct bfloat16 and float8 results are
+  not DIVERGENT. The 0.1 cap is hard for thresholds up to 0.05; new warnings TS016 and TS189
+  appear when a noise floor alone admits an error over the cap.
+* The tolerance cache sees closure, default and global state of plain callables (stale
+  reference, audit H1).
+* The runtime and Lumen codes TS1590 to TS1597 and TS1600 to TS1611 are registered; a test checks
+  every TS code named in src.
+* A CRT float64 mismatch (TS1435) in the reference einsum now warns and is counted instead of
+  being swallowed.
+* truestar check: a NaN or Inf where the reference has a number is reported as an infinite error
+  (null with `nonfinite_mismatch` in JSON), no longer as a relative error of 0.0e+00.
+* truestar check: a dtype conversion (`x.to("cpu", torch.float64)`) is no longer read as a branch
+  on the dtype, so a broken copy is compared op by op and named.
+* truestar check: a module that only amplifies rounding is reported SUSPECT TS015, no longer
+  DIVERGENT TS010 (a conditioning test over 3 seeds; the evidence is in the layer's
+  `ill_conditioned` field).
+* truestar check: the op drilldown handles sparse tensors (compared by their dense values); an op
+  whose comparison still raises is skipped with a note instead of failing the drilldown.
+* Torch free runtime: a CPU `Tensor.numpy()` view keeps its buffer alive (it could read a pool
+  block reused by another tensor, or memory a DLPack producer or `from_numpy` source had freed);
+  a pool block used on a side stream (`record_stream`, launch stream passed to `empty`) is not
+  reused before that stream's work is done.
+* serve: a failure while sampling or in a listener fails only that request (logged, its stream
+  ends); a crashed step ends every stream instead of leaving HTTP streams waiting; a temperature
+  as small as 5e-324 samples the top token instead of raising. Non streamed failed requests get
+  HTTP 500.
+* serve paged attention: positions and table entries are bounds checked (TS1510 on the CPU and in
+  the float64 reference; on CUDA an out of range row reads nothing and comes out NaN).
+* A CUDA graph recording that fails for any reason restores the `update=` inputs to what the
+  verified call wrote; automatic graphs return that call's outputs.
+* rng: the Triton kernel failed to compile for randint with `high - low == 1` (an int argument of
+  1 became a constant).
+* ONNX import: opset < 13 LogSoftmax over a flattened tail is refused (TS1491) like Softmax; it
+  was imported with per axis semantics.
+* Tolerance cache key includes parameter and buffer state and the training flag; derivation
+  clones inputs before each run; DIVERGENT_CAP is a hard ceiling (a 20% bfloat16 error was
+  SUSPECT).
+* randint with high 0 and the rng span when high is None; Muon's adam_lr_scale probe; serve
+  rejects a NaN or infinite temperature and survives a crashed step; a failed graph capture
+  restores tensor state; nearest upsample index arithmetic matches ATen; vector_norm p=2 near zero;
+  folded contractions kept off the few SM path; tensor core exact blocks propagate NaN.
+* `div_rn` with an integer shape divisor in generated Triton code.
+* Mixed precision programs: a float constant declared 32 bits or wider saturates to float32, not
+  to the 16 bit working dtype.
+
+### Known issues
+
+* Lumen is opt in (`TRUESTAR_LUMEN=1`) and falls back to Triton (TS1610) on most kernels:
+  contraction and attention are not built, and since every Triton launch pins
+  `enable_fp_fusion=False` its benchmark gate (docs/LUMEN.md) needs a re measure on 0.2.
+* The torch free native runtime (`truestar.runtime` tensors, allocators, DLPack, CUDA driver,
+  Triton launcher) is experimental: nothing in the compiler or executor uses it yet and its API
+  may change.
 
 ## 0.1.1 (2026-11-25)
 
@@ -14,6 +148,14 @@ All notable changes are listed here. Versions follow semantic versioning
   those are absent, so the suite passes on a plain install.
 - README: new header and badges.
 
+## 0.1.0 (2026-11-25)
+
+First public release, on PyPI 2026-11-25. Built 2026-11-23 to 2026-11-24.
+
+### Also in the published 0.1.0 package
+
+These entries sat under "Unreleased" when 0.1.0 was cut (and under 0.1.1 afterwards), but the code
+is in the 0.1.0 wheel on PyPI.
 
 * Lean 4 proofs under proofs/ of the exact tensor core window, fixed order determinism and the
   digit split, with a generator for the constants they use and a test that checks the generated
@@ -71,7 +213,7 @@ All notable changes are listed here. Versions follow semantic versioning
   constant tables are stored in their declared dtype, so float32 programs holding one export.
 * torch 2.15 graphs import: torch.clamp's gradient at its bounds follows the installed torch
   (measured from its autograd), aten._assert_async checked at import (TS860 when it depends on an
-  input); pyproject declares the tested range torch>=2.11,<2.16.
+  input); pyproject declares the tested range torch>=2.8,<2.16 (2.8 is the compat matrix floor; 2.11 and 2.15 have full suite passes).
 * Real Apple M2 results (docs/METAL.md section 5): Metal contraction and attention kernels, order
   free sums, round once math, linear attention and orderprobe on Metal; no combined float64 copy
   off a device (MPS gave silent zeros); truestar conform coreml judges placement and numerics of
@@ -147,10 +289,6 @@ All notable changes are listed here. Versions follow semantic versioning
 * `truestar check --backward`: a parent whose float16 gradients are off only through ReLU masks
   flipping at near ties is SUSPECT with code TS185 and next action `accept_near_tie`, instead of a
   false TS180.
-
-## 0.1.0 (2026-11-25)
-
-First public release, on PyPI 2026-11-25. Built 2026-11-23 to 2026-11-24.
 
 ### Commands
 

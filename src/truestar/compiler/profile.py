@@ -1,4 +1,8 @@
-"""``truestar profile``: GPU time of every compiled step, mapped to its IR ops and the user's lines.
+"""``truestar profile``: time of every compiled step, mapped to its IR ops and the user's lines.
+
+On CUDA each step is timed with events (below). On the CPU, where kernels run synchronously on the
+calling thread, each step is timed with the host clock around it (``CpuStepTimer``); the report has
+the same rows, so the slowest kernels and lines are named the same way on both.
 
 Truestar runs every step of a compiled program itself, so it can time each one directly: a CUDA
 event before and after every step (kernel, library kernel, fallback, layout copy), recorded from
@@ -92,6 +96,37 @@ class StepTimer:
         self.records.append((plan, step, e0, e1, time.perf_counter() - t0))
 
 
+class CpuStepTimer:
+    """Host clock time of every step run of a CPU program, from Plan._run_instrumented. CPU kernels
+    finish before the step returns, so the clock around a step is the step."""
+
+    def __init__(self, rt=None):
+        self.rt = rt
+        self.records: List[tuple] = []     # (plan, step, seconds, call number)
+        self.ran = 0
+        self.call = 0
+        self.runs: Dict[int, int] = {}
+        self.bytes: Dict[int, int] = {}
+        self._open: Dict[int, float] = {}
+        self.last = None
+        self.target = None
+
+    def start(self, plan, step) -> None:
+        if step.kind in ("cond", "loop"):
+            return
+        self._open[id(step)] = time.perf_counter()
+
+    def stop(self, plan, step, env) -> None:
+        if step.kind in ("cond", "loop"):
+            return
+        t1 = time.perf_counter()
+        self.runs[id(step)] = self.runs.get(id(step), 0) + 1
+        self.ran += 1
+        if id(step) not in self.bytes:
+            self.bytes[id(step)] = _bytes(step, env)
+        self.records.append((plan, step, t1 - self._open.pop(id(step)), self.call))
+
+
 def _shape(plan, t, rt) -> tuple:
     from ..ir.reference import eval_dim
     return tuple(d if isinstance(d, int) else int(eval_dim(d, rt.bindings)) for d in t.type.shape)
@@ -153,9 +188,12 @@ def _lines(step) -> List[Dict[str, Any]]:
 
 def profile_program(cp, inputs: Sequence[torch.Tensor], iters: int = 30, warmup: int = 3,
                     crosscheck: bool = False) -> Dict[str, Any]:
-    """Profile a CompiledProgram on CUDA. Returns the profile as a dict (see docs/PROFILE.md)."""
+    """Profile a CompiledProgram on CUDA or the CPU. Returns the profile as a dict (see docs/PROFILE.md)."""
+    if cp.opts.device == "cpu":
+        return _profile_cpu(cp, inputs, iters, warmup)
     if cp.opts.device != "cuda":
-        raise ValueError("truestar profile times GPU steps; compile the program for 'cuda'")
+        raise ValueError(f"truestar profile times CUDA and CPU steps; this program is compiled for "
+                         f"{cp.opts.device!r}")
     # the profile times each step of an ordinary call; an automatic graph replay has no steps to time
     auto, cp.auto_graphs = getattr(cp, "auto_graphs", False), False
     try:
@@ -249,6 +287,89 @@ def _profile_program(cp, inputs, iters, warmup, crosscheck):
 
 
 _CYCLES_PER_MS: List[float] = []
+
+
+def _profile_cpu(cp, inputs, iters: int, warmup: int) -> Dict[str, Any]:
+    """Every step of ``iters`` calls timed with the host clock; per step the fastest call is kept
+    (the median next to it), as on CUDA."""
+    import platform
+
+    t0 = time.perf_counter()
+    cp(list(inputs))
+    first = {"compile_s": cp.compile_seconds, "first_call_s": time.perf_counter() - t0,
+             "verify_s": cp.verify_seconds + cp.kernel_verify_seconds}
+    saved = cp.verify
+    cp.verify = "off"
+    try:
+        for _ in range(max(0, warmup)):
+            cp(list(inputs))
+        plain = []
+        for _ in range(iters):
+            h = time.perf_counter()
+            cp(list(inputs))
+            plain.append((time.perf_counter() - h) * 1000.0)
+        timer = CpuStepTimer()
+        _set_timer(cp, inputs, timer)
+        spans = []
+        try:
+            for c in range(iters):
+                timer.call = c
+                h = time.perf_counter()
+                cp(list(inputs))
+                spans.append((time.perf_counter() - h) * 1000.0)
+        finally:
+            _set_timer(cp, inputs, None)
+    finally:
+        cp.verify = saved
+    rows: Dict[int, Dict[str, Any]] = {}
+    for plan, step, sec, c in timer.records:
+        r = rows.get(id(step))
+        if r is None:
+            r = rows[id(step)] = {
+                "step": step.name, "kind": step.kind, "region": plan.path,
+                "shape": getattr(getattr(step, "ck", None), "plan_kind", None),
+                "ops": step.ops(), "values": [o.name for n in step.nodes for o in n.outputs],
+                "fused": step.kind == "kernel" and len(step.nodes) > 1,
+                "impl": getattr(step, "impl", None) or (getattr(step, "reason", None) and "fallback"),
+                "lines": _lines(step), "runs": 0, "by_call": {}, "bytes": timer.bytes.get(id(step), 0),
+                "flops": _flops(plan, step, timer.rt) if timer.rt is not None else None}
+        r["runs"] += 1
+        r["by_call"][c] = r["by_call"].get(c, 0.0) + sec * 1000.0
+    steps = []
+    for r in rows.values():
+        calls = list(r["by_call"].values())
+        best, runs = min(calls), r["runs"] / max(1, len(calls))
+        mean = best / runs
+        steps.append({k: v for k, v in r.items() if k not in ("by_call", "runs")} | {
+            "calls": int(runs) if runs == int(runs) else runs, "gpu_ms": best,
+            "gpu_ms_median": statistics.median(calls), "gpu_ms_per_launch": mean,
+            "gb_per_s": (r["bytes"] / (mean * 1e-3) / 1e9) if mean > 0 else None,
+            "tflop_per_s": (r["flops"] / (mean * 1e-3) / 1e12) if r["flops"] and mean > 0 else None})
+    steps.sort(key=lambda r: -r["gpu_ms"])
+    total = sum(r["gpu_ms"] for r in steps)
+    for r in steps:
+        r["share"] = r["gpu_ms"] / total if total > 0 else None
+    lines: Dict[tuple, Dict[str, Any]] = {}
+    for r in steps:
+        for ln in r["lines"]:
+            d = lines.setdefault((ln["file"], ln["line"]), {"file": ln["file"], "line": ln["line"], "text": ln["text"],
+                                                            "gpu_ms": 0.0, "gpu_ms_shared": 0.0, "steps": []})
+            d["gpu_ms" if len(r["lines"]) == 1 else "gpu_ms_shared"] += r["gpu_ms"]
+            d["steps"].append(r["step"])
+    med = statistics.median
+    expected = sum(timer.runs.values())
+    return {
+        "program": cp.program.name, "device": "cpu", "dtype": cp.opts.dtype,
+        "gpu": platform.processor() or platform.machine() or "CPU", "iterations": iters,
+        "totals": {"step_gpu_ms": total, "gpu_busy_ms": min(spans), "gpu_busy_ms_median": med(spans),
+                   "instrumented_span_ms": med(spans), "event_overhead_ms": med(spans) - med(plain),
+                   "call_span_ms": med(plain), "host_issue_ms": med(plain), "host_bound": False,
+                   "gpu_ms_without_line": sum(r["gpu_ms"] for r in steps if not r["lines"]), "steps": len(steps)},
+        "accounting": {"steps_run": timer.ran, "steps_expected": expected, "steps_timed": len(timer.records),
+                       "unaccounted": [], "method": "every step of every call, host clock (CPU kernels are synchronous)"},
+        "first_call": first, "steps": steps,
+        "lines": sorted(lines.values(), key=lambda d: -(d["gpu_ms"] + d["gpu_ms_shared"])),
+        "crosscheck": None, "sentinels": sorted(cp.opts.checks)}
 
 
 def _sleep_cycles(ms: float) -> int:
@@ -403,6 +524,11 @@ def _summarize(cp, timer, spans, per_iter, plain_ms, busy_ms, host_ms, first, it
 
 def to_text(p: Dict[str, Any], top: int = 15) -> str:
     t, acc = p["totals"], p["accounting"]
+    if p.get("device") == "cpu":
+        head = [f"truestar profile: {p['program']} on the CPU ({p['gpu']}), {p['dtype']}, {p['iterations']} calls",
+                f"  per call: {t['call_span_ms']:.3f} ms as run, steps sum to {t['step_gpu_ms']:.3f} ms in {t['steps']} "
+                f"distinct steps (fastest call per step; times below are CPU ms)",
+                f"  steps: {acc['steps_timed']} of {acc['steps_run']} step runs timed"]
     lines = [f"truestar profile: {p['program']} on {p['gpu']}, {p['dtype']}, {p['iterations']} calls",
              f"  per call: GPU busy {t['gpu_busy_ms']:.3f} ms, steps sum to {t['step_gpu_ms']:.3f} ms in {t['steps']} "
              f"distinct steps; as run {t['call_span_ms']:.3f} ms, host issue {t['host_issue_ms']:.3f} ms"
@@ -411,7 +537,10 @@ def to_text(p: Dict[str, Any], top: int = 15) -> str:
              + ("" if not acc["unaccounted"] else f", {len(acc['unaccounted'])} UNACCOUNTED (TS510)"),
              f"  first call: compile {p['first_call']['compile_s']:.2f} s, first run {p['first_call']['first_call_s']:.2f} s"
              f" (checks against float64 {p['first_call']['verify_s']:.2f} s), not in the times below",
-             "", f"  {'share':>6} {'ms/call':>8} {'calls':>5}  {'kind':<8} {'shape':<11} {'GB/s':>6} {'TFLOP/s':>7}  ops  [line]"]
+             ""]
+    if p.get("device") == "cpu":
+        lines = head + lines[3:]
+    lines += [f"  {'share':>6} {'ms/call':>8} {'calls':>5}  {'kind':<8} {'shape':<11} {'GB/s':>6} {'TFLOP/s':>7}  ops  [line]"]
     for r in p["steps"][:top]:
         where = ", ".join(f"{_short(ln['file'])}:{ln['line']}" for ln in r["lines"][:3]) or "-"
         ops = " + ".join(r["ops"])
@@ -472,7 +601,7 @@ def to_agent(p: Dict[str, Any], model_file: Optional[str] = None) -> Dict[str, A
         r = p["steps"][0]
         ln = r["lines"][0] if r["lines"] else None
         actions.append({"kind": "inspect_hot_step", "description":
-                        f"{r['step']} ({' + '.join(r['ops'])}) takes {100 * (r['share'] or 0):.1f}% of GPU time",
+                        f"{r['step']} ({' + '.join(r['ops'])}) takes {100 * (r['share'] or 0):.1f}% of the {'CPU' if p['device'] == 'cpu' else 'GPU'} time",
                         "command": None, "file": ln["file"] if ln else None, "line": ln["line"] if ln else None})
     doc["next_actions"] = actions
     return _clean(doc)
@@ -509,8 +638,10 @@ def run_cli(a) -> int:
             print(f"error: {message}", file=sys.stderr)
         return 2
 
-    if not torch.cuda.is_available():
-        return fail("TS001", "truestar profile times GPU steps and CUDA is not available here")
+    device = getattr(a, "device", "cuda")
+    if device == "cuda" and not torch.cuda.is_available():
+        return fail("TS001", "truestar profile times GPU steps and CUDA is not available here (--device cpu "
+                             "profiles the CPU program)")
     quiet = contextlib.redirect_stdout(sys.stderr) if a.format == "agent" else contextlib.nullcontext()
     with quiet:
         try:
@@ -526,11 +657,11 @@ def run_cli(a) -> int:
         try:
             model = model.eval()
             prog = ir.import_module(model, tuple(inputs), name=os.path.splitext(os.path.basename(a.model))[0])
-            cp = compile_program(prog, "cuda", a.dtype, allow_tf32=a.tf32, sentinels=a.sentinels)
+            cp = compile_program(prog, device, a.dtype, allow_tf32=a.tf32, sentinels=a.sentinels)
         except (ValueError, TypeError) as exc:
             return fail("TS021", f"{type(exc).__name__}: {exc}")
-        dev = [t.to("cuda") for t in inputs]
-        p = profile_program(cp, dev, iters=a.iters, warmup=a.warmup, crosscheck=a.crosscheck)
+        dev = [t.to(device) for t in inputs]
+        p = profile_program(cp, dev, iters=a.iters, warmup=a.warmup, crosscheck=a.crosscheck and device == "cuda")
     doc = to_agent(p, os.path.abspath(a.model))
     if a.json_path:
         with open(a.json_path, "w", encoding="utf-8") as f:

@@ -124,7 +124,7 @@ ONNX Runtime 1.20.1 CPU kernels as a real device (graph optimizations on):
 
 | ORT op | verdict |
 |---|---|
-| QLinearConv (uint8, per channel int8 weights) | matches onnx_qlinear and the single rounding class bit for bit; differs from tflite_ref and cmsis_nn (TS540) |
+| QLinearConv (uint8, per channel int8 weights) | on x86 with AVX512 VNNI and on ARM: matches onnx_qlinear and the single rounding class bit for bit; differs from tflite_ref and cmsis_nn (TS540). On x86 without VNNI (AMD EPYC 7763, ORT 1.23 to 1.32) ORT takes another kernel that matches no modelled convention (TS541); see docs/COMPATIBILITY.md |
 | QuantizeLinear with exact ties | matches onnx_qlinear only (half to even) (TS540) |
 | QLinearMul (com.microsoft), every int8 pair | matches the single rounding class, not onnx_qlinear: ORT computes this op in fixed point (TS540) |
 | QLinearMatMul | every convention agrees on these inputs (TS542) |

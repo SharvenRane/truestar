@@ -1,0 +1,29 @@
+changelog:
+  categories:
+    - title: Breaking changes
+      labels:
+        - breaking
+    - title: New features
+      labels:
+        - enhancement
+        - feature
+    - title: Bug fixes
+      labels:
+        - bug
+        - fix
+    - title: Numerics
+      labels:
+        - numerics
+    - title: Performance
+      labels:
+        - performance
+    - title: CI and tooling
+      labels:
+        - ci
+        - dependencies
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Other changes
+      labels:
+        - "*"

@@ -6,6 +6,8 @@ Fast: one run is a two line snippet in a fresh process; nothing imports torch in
 import importlib.util
 import os
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -120,3 +122,40 @@ def test_a_block_that_forgets_an_import_fails():
     code = "import truestar\ny = torch.zeros(3)\n"
     r = c.run_item({"id": "a:6", "kind": "doc", "rel": "a", "text": code, "code": code, "before": []})
     assert r["status"] == "fail" and "missing import: 'torch'" in r["reason"], r
+
+
+ONBOARDING = ("README.md:", "docs/GETTING_STARTED.md:", "docs/index.md:", "docs/SWITCHES.md:", "examples/quickstart.py")
+
+
+@pytest.mark.slow
+def test_the_onboarding_pages_and_the_quickstart_run():
+    pytest.importorskip("numba")
+    c = load()
+    items = [it for it in c.collect() if it["id"].startswith(ONBOARDING)]
+    assert any(it["id"] == "examples/quickstart.py" for it in items)
+    results = [c.run_item(it, timeout=300.0) for it in items]
+    bad = [(r["id"], r["status"], r.get("reason") or r.get("tail", "")[-400:]) for r in results
+           if r["status"] in ("fail", "timeout")]
+    assert not bad, bad
+
+
+def test_grading_skips_fix_lines_and_knows_placeholder_paths():
+    c = load()
+    err = ("Traceback (most recent call last):\n  File \"s.py\", line 3\n"
+           "truestar.models.config.ModelLoadError: 'path/to/folder' is not a local folder\n"
+           "  fix (TS1397): download the checkpoint first. More: `truestar explain TS1397`.\n")
+    assert c.last_error_line(err).endswith("is not a local folder")
+    code = 'lm = models.from_pretrained("path/to/folder")\n'
+    assert c._placeholder_path(c.last_error_line(err), code) == "path/to/folder"
+    assert c._placeholder_path(c.last_error_line(err), 'lm = load(name)\n') is None
+    assert "No module named 'triton'" in " ".join(c.CUDA_ERRORS)
+
+
+def test_page_scripts_are_one_item_each():
+    c = load()
+    pages = [it for it in c.collect() if it["kind"] == "page"]
+    assert {it["rel"] for it in pages} >= {"docs/PORTING.md", "docs/tutorials/train.md"}
+    assert not [it for it in c.collect() if it["kind"] == "doc" and c.is_page_script(it["rel"])]
+    ok = c.run_item({"id": "p", "kind": "page", "rel": "p", "text": "", "code": "x = 1\nassert x == 1\n"})
+    bad = c.run_item({"id": "p", "kind": "page", "rel": "p", "text": "", "code": "print(undefined_name)\n"})
+    assert ok["status"] == "pass" and bad["status"] == "fail" and "NameError" in bad["reason"]

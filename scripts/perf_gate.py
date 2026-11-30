@@ -5,7 +5,10 @@ as desktop, as Chrome already is there."""
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.environ.get("TRUESTAR_FAIR_BENCH", "fair_bench"), "scripts"))  # unpublished fair benchmark
+# the fair benchmark folder (its scripts/ and data/); without it, the copy of its scripts in scripts/fairbench
+_FAIR_BENCH = os.environ.get("TRUESTAR_FAIR_BENCH")
+sys.path.insert(0, os.path.join(_FAIR_BENCH, "scripts") if _FAIR_BENCH
+                else os.path.join(os.path.dirname(os.path.abspath(__file__)), "fairbench"))
 import fb_common  # noqa: E402
 
 DESKTOP_EXTRA = ("brave.exe", "msedge.exe", "firefox.exe")

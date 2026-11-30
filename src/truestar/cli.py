@@ -161,6 +161,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .parallel.cli import add_parser as _add_parallel  # docs/PARALLEL.md
 
     _add_parallel(sub)
+    from .parallel.launch import add_parser as _add_launch  # docs/PARALLEL.md, Launching
+
+    _add_launch(sub)
     from .spikes.cli import add_parser as _add_replay  # docs/SPIKES.md
 
     _add_replay(sub)
@@ -190,6 +193,13 @@ def _build_parser() -> argparse.ArgumentParser:
     cc.set_defaults(format="agent")
     k = sub.add_parser("codes", help="list every truestar code as JSON")
     k.set_defaults(format="agent")
+    ex = sub.add_parser("explain", help="what a TS code means and how to fix it (docs/ERRORS.md)")
+    ex.add_argument("code", nargs="+", help="one or more codes, for example TS861")
+    ex.add_argument("--format", choices=("text", "agent"), default="text")
+    sw = sub.add_parser("switches", help="the TRUESTAR_* environment switches set here, and what each does "
+                        "to the bits (JSON; docs/SWITCHES.md)")
+    sw.add_argument("--all", action="store_true", help="also list every switch Truestar reads")
+    sw.set_defaults(format="agent")
     m = sub.add_parser("mcp", help="run the MCP server on stdin/stdout")
     m.add_argument("--impl", choices=("auto", "sdk", "builtin"), default="auto",
                    help="auto uses the official mcp package when installed, else the builtin one")
@@ -208,11 +218,17 @@ def _build_parser() -> argparse.ArgumentParser:
     e.add_argument("--json", dest="json_path", default=None, help="--to: also write the report as JSON here")
     e.add_argument("--static-batch", action="store_true", help="freeze the batch size (default: symbolic B)")
     e.add_argument("--max-batch", type=int, default=None, help="upper bound of the batch symbol (default: none)")
-    e.add_argument("--dynamic", action="append", metavar="ARG:AXIS[=NAME]",
-                   help="make more dims symbolic, for example --dynamic x:1=T (repeatable)")
+    e.add_argument("--dynamic", action="append", metavar="ARG:AXIS[=NAME[MIN..MAX]]",
+                   help="make more dims symbolic, for example --dynamic x:1=T or --dynamic extras.0:2=S[8..512] "
+                        "(a dotted path reaches into a nested argument; repeatable)")
     e.add_argument("--second-batch", type=int, default=None, help="batch size of the second check (default 7)")
     e.add_argument("--tolerance", type=float, default=None, help="max relative error vs PyTorch float64")
     e.add_argument("--decompose", action="store_true", help="import the core ATen graph")
+    e.add_argument("--weights", action="append", metavar="NAME",
+                   help="native function (@truestar.native): a parameter whose example value is stored in the "
+                        "file, for example --weights p (repeatable)")
+    e.add_argument("--size", action="append", metavar="SYM=N",
+                   help="native function: size of a symbol in its second check, or SYM=none to skip it")
     pc = sub.add_parser("port", help="check that a second implementation computes the same model")
     pc.add_argument("reference", help="python file defining get_model() and get_inputs()")
     pc.add_argument("candidate", help="python file defining get_model() or get_model(reference); "
@@ -236,6 +252,17 @@ def _build_parser() -> argparse.ArgumentParser:
     kc.add_argument("--repeats", type=int, default=2, help="runs per input for the determinism check")
     kc.add_argument("--no-lean", action="store_true", help="skip the test of whether errors "
                     "within the tolerance lean one way (TS1300)")
+    kc.add_argument("--no-symbolic", action="store_true", help="skip the exact arithmetic "
+                    "equivalence check (TS1570 to TS1572)")
+    kc.add_argument("--allow-tf32", action="store_true", help="allow TF32 on a float32 task "
+                    "(by default it is TS1301, divergent) and derive the bound for TF32")
+    kc.add_argument("--strict-bound", action="store_true", help="no bounded exceedance: every "
+                    "element within its bound")
+    kc.add_argument("--no-degeneracy", action="store_true", help="skip the check that the "
+                    "task's reference moves when its inputs and weights do (TS1302)")
+    kc.add_argument("--eval-mode", action="store_true", help="run a Model with BatchNorm "
+                    "layers and its ModelNew in eval mode (running statistics); by default "
+                    "they run in train mode, as a new nn.Module does")
     kc.add_argument("--json", dest="json_path", help="also write the agent JSON here")
     kc.add_argument("--format", choices=("text", "agent"), default="text")
     v = sub.add_parser("invariance", help="check that a row's result does not depend on the batch")
@@ -267,8 +294,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _add_profile_parser(sub) -> None:
     """`truestar profile`; kept here so building the parser does not import torch."""
-    r = sub.add_parser("profile", help="GPU time per compiled step, mapped to IR ops and source lines")
+    r = sub.add_parser("profile", help="GPU or CPU time per compiled step, mapped to IR ops and source lines")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
+    r.add_argument("--device", choices=("cuda", "cpu"), default="cuda",
+                   help="cuda (default) times steps with CUDA events, cpu with the host clock")
     r.add_argument("--dtype", default="float32", help="float32 (default), float16 or bfloat16")
     r.add_argument("--iters", type=int, default=30, help="timed calls (default 30)")
     r.add_argument("--warmup", type=int, default=3, help="untimed calls after the first (default 3)")
@@ -368,6 +397,41 @@ def main(argv=None) -> int:
 
         print(json.dumps({"codes": code_table()}, indent=2))
         return EXIT_OK
+    if a.cmd == "explain":
+        from .codes import explain
+
+        rows, unknown = [], []
+        for name in a.code:
+            try:
+                rows.append(explain(name))
+            except KeyError:
+                unknown.append(name)
+        if a.format == "agent":
+            print(json.dumps({"codes": rows, "unknown": unknown}, indent=2))
+        else:
+            for r in rows:
+                print(f"{r['code']} {r['severity']} {r['slug']}")
+                print(f"  meaning: {r['meaning']}")
+                print(f"  fix: {r['fix']}")
+            for name in unknown:
+                print(f"{name}: not a truestar code (`truestar codes` lists every code)")
+        return EXIT_OK if not unknown else EXIT_USAGE
+    if a.cmd == "switches":
+        from .switches import SWITCHES, active
+
+        def row(name, sw, value=None):
+            d = {"name": name}
+            if value is not None:
+                d["value"] = value
+            d.update(sw.__dict__ if sw else {"known": False})
+            return d
+
+        doc = {"set": [row(n, sw, v) for n, (v, sw) in active().items()],
+               "unknown": [n for n, (_, sw) in active().items() if sw is None], "doc": "docs/SWITCHES.md"}
+        if a.all:
+            doc["switches"] = [row(n, sw) for n, sw in sorted(SWITCHES.items())]
+        print(json.dumps(doc, indent=2))
+        return EXIT_OK
     if a.cmd == "export":
         return _export(a)
     if a.cmd == "port":
@@ -408,6 +472,9 @@ def main(argv=None) -> int:
         from .spikes.cli import run as replay_run
 
         return replay_run(a)
+    if a.cmd == "launch":
+        from .parallel.launch import run as launch_run
+        return launch_run(a)
     if a.cmd == "parallel":
         from .parallel.cli import run as parallel_run
 
@@ -520,7 +587,11 @@ def _check(a) -> int:
 
 
 def _parse_dynamic(items) -> dict:
-    """--dynamic x:1=T,2 -> {"x": {1: "T", 2: "x_2"}}; repeatable."""
+    """--dynamic x:1=T,2 -> {"x": {1: "T", 2: "x_2"}}; repeatable. The argument may be a dotted path
+    into a nested argument (extras.0), and a name may carry a range: T[8..512] or T[8..] (no upper
+    bound) -> ("T", 8, 512) or ("T", 8, None)."""
+    import re
+
     out: dict = {}
     for item in items:
         name, sep, axes = item.partition(":")
@@ -532,7 +603,13 @@ def _parse_dynamic(items) -> dict:
                 ax = int(ax)
             except ValueError:
                 raise ValueError(f"--dynamic {item!r}: axis {ax!r} is not an integer") from None
-            out.setdefault(name, {})[ax] = sym or f"{name}_{ax}"
+            val = sym or re.sub(r"\W", "_", f"{name}_{ax}")
+            m = re.fullmatch(r"(\w+)\[(\d+)\.\.(\d*)\]", sym)
+            if m:
+                val = (m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else None)
+            elif sym and not re.fullmatch(r"\w+", sym):
+                raise ValueError(f"--dynamic {item!r}: {sym!r} is not a symbol name or NAME[MIN..MAX]")
+            out.setdefault(name, {})[ax] = val
     return out
 
 def _sweep(a, backends, fail, quiet) -> int:
@@ -639,6 +716,13 @@ def _export(a) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    from .export.native import is_native
+    if is_native(model):
+        return _export_native(a, model, inputs, kwargs)
+    if a.weights or a.size:
+        print("error: --weights and --size apply to a native function (@truestar.native); get_model() returned "
+              f"a {type(model).__name__}", file=sys.stderr)
+        return EXIT_USAGE
     if a.to != "tsx":
         return _export_to(a, model, inputs, kwargs)
     try:
@@ -646,6 +730,40 @@ def _export(a) -> int:
                      max_batch=a.max_batch, dynamic_dims=dyn, second_batch=a.second_batch,
                      tolerance=DEFAULT_TOLERANCE if a.tolerance is None else a.tolerance,
                      decompose=a.decompose, name=os.path.splitext(os.path.basename(a.model))[0])
+    except ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(res.to_text())
+    return 0
+
+
+def _export_native(a, model, inputs, kwargs) -> int:
+    """``truestar export`` of a native function: its own IR, no torch.export (docs/EXPORT.md)."""
+    from .export import DEFAULT_TOLERANCE, ExportError, export
+
+    if a.to != "tsx":
+        print("error: a native function exports to .tsx; --to targets go through torch.export", file=sys.stderr)
+        return EXIT_USAGE
+    flags = [f for f, on in (("--static-batch", a.static_batch), ("--max-batch", a.max_batch is not None),
+                             ("--dynamic", bool(a.dynamic)), ("--second-batch", a.second_batch is not None),
+                             ("--decompose", a.decompose)) if on]
+    if flags:
+        print(f"error: {', '.join(flags)} apply to torch.export; a native function keeps the symbolic dims of its "
+              "signature (use --size SYM=N)", file=sys.stderr)
+        return EXIT_USAGE
+    sizes = {}
+    for item in a.size or []:
+        sym, _, n = item.partition("=")
+        if not sym or not n or not (n.isdigit() or n.lower() == "none"):
+            print(f"error: --size {item}: expected SYM=N or SYM=none", file=sys.stderr)
+            return EXIT_USAGE
+        sizes[sym] = None if n.lower() == "none" else int(n)
+    weights = [w for item in a.weights or [] for w in item.split(",") if w]
+    inputs = (inputs,) if not isinstance(inputs, (tuple, list)) else tuple(inputs)
+    try:
+        res = export(model, inputs, a.output, kwargs=kwargs, weights=weights, sizes=sizes,
+                     tolerance=DEFAULT_TOLERANCE if a.tolerance is None else a.tolerance,
+                     name=os.path.splitext(os.path.basename(a.model))[0])
     except ExportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

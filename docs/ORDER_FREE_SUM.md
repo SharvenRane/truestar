@@ -1,8 +1,10 @@
 # Order free sums
 
+> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+
 Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/ordersum.py`, the `osum`
 reduction of the kernel IR (`kernel/ir.py`, `kernel/triton_backend.py`, `kernel/cpu_backend.py`).
-Research item 1.4 of <research>/LIVE_RESEARCH_2026_11.md.
+Research item 1.4 of `<research>/LIVE_RESEARCH_2026_11.md`.
 
 ## The problem
 
@@ -125,7 +127,7 @@ not a fast path.
   of the tests, subnormal terms and totals included, through a threadgroup per row and one thread
   per row. A body with arithmetic inherits the GPU's own float results, and the M2 flushes
   subnormal float32 arithmetic to zero (loads and stores keep subnormals; measured in
-  <research>/mac_real/ftz_probe.txt), so rows of subnormal products differ from a CPU
+  `<research>/mac_real/ftz_probe.txt`), so rows of subnormal products differ from a CPU
   or CUDA run there; on rows of normal products the bits are the same.
 * The body's own bits are not made portable here (exp, tanh: research item 1.7; FMA contraction).
 * +0.0 for a total of -0.0 terms, a documented difference from IEEE.

@@ -1,356 +1,358 @@
-# Parallel layouts against the single device step (`truestar parallel`)
+# Parallel layouts, real ranks and bitwise tensor parallel
 
-Author: Sharven Rane. First written 2026-11-24. Ledger row P34 (docs/QUALITY_BAR.md), research
-item R5 in <research>/PAIN_RESEARCH_3.md.
+A parallel layout can train a different model than one device does and raise no error: the loss falls,
+only worse. A gradient divided twice, a missing all reduce, a bias added on every rank or a clipping
+norm taken on one shard all look like a normal run. Truestar checks this at three levels, and this
+page says which to use:
 
-Tensor parallel, data parallel, gradient accumulation and sequence parallel layouts can train a
-different model than one device does, with no error: the run trains, just worse. Megatron-LM#7452
-(found by fuzzing, repros on CPU with gloo) lists silent wrong losses, gradients and activations
-from parallelism composition; Megatron-LM#5974 reports a 1.3x to 2x smaller step under FSDP than
-DDP for the same gradient; Megatron-LM#1754 a TP 2 loss off by 47 after 2000 steps; pytorch#149768
-a DTensor gradient clipping bug; transformers#34694, #35204, #37197, #35856 and #40564 the gradient
-accumulation normalization bug; verl#4710 a 3x grad norm gap between two backends. The usual check
-is two loss curves over hundreds or thousands of steps, which names nothing.
+| you want to know | use | what you get |
+|---|---|---|
+| does my layout and plan compute the single device step? | `truestar parallel` or `parallel_check` | the module or collective that differs, in one step |
+| does it still hold on real GPUs and real collectives? | the same command with `--ranks devices` | the same report with each rank's host, device and backend |
+| can I train data parallel and match one device bit for bit? | `truestar.train_step(..., data_parallel=comm)` | a step bitwise equal to one process with `accumulate` set to the world size |
+| can a tensor parallel float32 step match one device bit for bit? | `truestar.parallel.tree.tree_check` | bitwise equality of loss, outputs, gradients and updated weights |
 
-`truestar parallel` runs one training step twice, as the single device program and under the
-layout on simulated ranks, and names the module or the collective that differs.
+The dated measurements, design notes and benchmark tables that used to fill this page are in
+[history/PARALLEL_LOG.md](history/PARALLEL_LOG.md). The API page is [api/truestar_parallel.md](api/truestar_parallel.md)
+and the training step options are in [TRAINING.md](TRAINING.md).
+
+## Check a layout: `truestar parallel`
 
 ```
 truestar parallel examples/parallel_model.py --layout tp=2,dp=2,ga=2,sp=1
 truestar parallel model.py --layout tp=2,dp=2 --optimizer adamw --clip 1.0 --format agent
-truestar parallel model.py --layout tp=2 --ranks gloo        # one CPU process per rank, torch.distributed
+truestar parallel model.py --layout tp=2 --ranks gloo        # one CPU process per rank
 ```
+
+The command runs one training step twice, in float64: as the single device program, and under the
+layout on ranks. It compares every module output, the loss, every gradient and every updated weight
+in a fixed order, so the first difference names its own cause. A correct layout differs from the
+single device run only by the order of its sums, about 1e-16 relative, so one threshold (`TOL`, 1e-9)
+separates a layout bug from noise without a calibration run.
+
+Exit codes: 0 the layout computes the single device step, 1 a finding, 2 a usage error (TS680).
 
 ```python
-from truestar.parallel import parallel_check, CrossEntropy
-r = parallel_check(model, x, "tp=2,dp=2,ga=2,sp=1", plan=plan, targets=y, loss=CrossEntropy())
-print(r.to_text()); doc = r.to_agent()
+import torch
+from torch import nn
+
+from truestar.parallel import parallel_check
+
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+x = torch.randn(8, 8)
+r = parallel_check(model, x, "tp=2,dp=2", plan={"0": "column", "2": "row"})
+print(r.to_text())
+assert r.status == "ok" and r.worst and max(r.worst.values()) < 1e-9
+doc = r.to_agent()          # the same result as a JSON document (see AGENT_INTERFACE.md)
 ```
 
-**Simulated by default, real with `--ranks devices`.** With `--ranks threads` (default) or `gloo`
-the ranks are threads of one process or gloo processes on the CPU: the arithmetic of the layout
-(every shard, every partial sum, every gather) is real, an interconnect is not, and the report
-carries TS690. With `--ranks devices` every rank is its own process on its own device, joined by
-torch.distributed (NCCL between GPUs on Linux, gloo elsewhere), and the report carries TS820 with
-each rank's host, device, GPU model and backend (section Real ranks below).
+The report has `status` ("ok" or "divergent"), `codes`, `first()` (the first finding), `findings`
+(each with `code`, `message`, `module`, `collective`, `error`), the two losses, `worst` errors per
+stage and `timings`. The model must return one tensor that the loss reads and every input must carry
+the batch as dim 0.
 
-## The model file
+### The model file
 
-`get_model()` and `get_inputs()` as for `truestar check` (the batch is dim 0), plus optional:
+`truestar parallel model.py` reads the file as `truestar check` does (`get_model()`, `get_inputs()`),
+plus three optional functions:
 
-* `get_targets()`: default a fixed random target of the output's shape with mean squared error;
-* `get_loss()`: an object with `sum(out, target)` and `count(target)`; `truestar.parallel.MSE()`
-  and `CrossEntropy(ignore_index=-100)` are built in;
-* `get_parallel_plan(layout)`: module name to style. Without it, only unambiguous MLP pairs are
-  split (below).
+| function | default | meaning |
+|---|---|---|
+| `get_targets()` | a fixed random target of the output's shape | the targets |
+| `get_loss()` | `truestar.parallel.MSE()` | an object with `sum(out, target)` and `count(target)`; `CrossEntropy(ignore_index=-100)` is built in |
+| `get_parallel_plan(layout)` | the automatic plan | module name to style |
+
+`get_kwargs()` is refused (TS021). `examples/parallel_model.py` is a small transformer that uses all of them.
+
+### Options
+
+| option | default | meaning |
+|---|---|---|
+| `--layout` | required | `tp=N,dp=N,ga=N,sp=0` or `1`, `pp=N`, and `shard=0`, `1` or `2` (needs dp of 2 or more) |
+| `--optimizer`, `--lr`, `--clip` | `sgd`, 0.1, 0 | `sgd` or `adamw`; clip to this global norm, 0 is off |
+| `--ranks` | `threads` | `threads` (one process), `gloo` (one CPU process per rank) or `devices` (one process per real device) |
+| `--device` | `cuda` | with `--ranks devices`: a GPU per rank, or `cpu` processes |
+| `--backend` | `auto` | `auto`, `nccl` or `gloo` |
+| `--order` | `fixed` | sums over ranks: `fixed` (rank order, bitwise reproducible) or `native` (the backend's all reduce) |
+| `--bucket-mb`, `--no-overlap` | 25, off | gradient bucket size, and reducing the buckets after the backward pass instead of during it |
+| `--dist-master`, `--dist-world`, `--dist-rank` | none | spread real ranks over machines (below) |
+| `--inject FAULT` | none | switch in one known bug (below); repeatable |
+| `--timeout` | 60 | seconds a collective may wait |
+| `--json PATH`, `--format` | none, `text` | write the agent JSON; `--format agent` prints it |
+
+`parallel_check(model, inputs, layout, ...)` takes the same settings as keywords (`optimizer`, `lr`,
+`clip`, `faults`, `ranks`, `device`, `backend`, `order`, `sync`, `dist`, `timeout`). `ranks="gloo"` and
+`ranks="devices"` start new processes that build the model from its file, so they need
+`model_file=`. A layout text is parsed by `parse_layout`; a layout that cannot run raises
+`LayoutError` (TS680).
 
 ## Layouts and plans
 
-`--layout tp=N,dp=N,ga=N,sp=0|1,pp=1`. Ranks are numbered tp first (rank = dp rank * tp + tp rank).
-`pp` above 1 is refused (TS680): pipeline parallel is not built, and nothing is approximated by
-another layout. Plan styles:
+`tp` tensor parallel ranks, `dp` data parallel replicas, `ga` micro batches per replica, `sp` sequence
+parallel, `pp` pipeline stages, `shard` sharded state. The world size is `tp * dp * pp`; ranks are
+numbered tp first (rank = (dp rank * pp + stage) * tp + tp rank). A layout is capped at 16 ranks, and
+`sp=1` needs `tp` of 2 or more. The batch must divide by `dp * ga` and, with `sp=1`, the sequence (dim 1,
+or `seq_dim=`) by `tp`.
+
+A plan maps module names to a style:
 
 | style | what each tp rank holds and does |
 |---|---|
-| `column` | a slice of the Linear's output features (weight rows and bias); input gradient summed over tp in backward |
+| `column` | a slice of the Linear's output features; its input gradient is summed over tp in backward |
 | `column:K` | the same for a weight fused from K equal parts (gate and up, q k v): each part is sliced separately |
-| `row` | a slice of the input features (weight columns); partial outputs summed over tp, the bias added once after the sum |
-| `scatter` | with sp: the module's output is split along the sequence (the residual stream enters the sequence parallel region) |
+| `row` | a slice of the input features; partial outputs are summed over tp and the bias is added once after the sum |
+| `scatter` | with sp: the output is split along the sequence (the residual stream enters the sequence parallel region) |
 | `gather` | with sp: the output is gathered along the sequence (the stream leaves it) |
 | unnamed | replicated: every tp rank holds the whole module |
 
-With `sp=1` a column layer all gathers its input along the sequence (backward: reduce scatter) and
-a row layer reduce scatters its output (backward: all gather). Weights of modules that run on a
-sequence piece (norms, row biases) get partial gradients, which the step sums over tp.
+With `sp=1` a column layer all gathers its input along the sequence and a row layer reduce scatters its
+output; the plan must mark one `scatter` and one `gather`. Weights that run on a sequence piece (norms,
+row biases) get partial gradients, which the step sums over tp.
 
-The automatic plan only pairs two nn.Linear leaves of the same parent, consecutive among the leaves
-that own parameters, where the first widens (in differs from out) and the second takes exactly that
-width back: an MLP up and down projection. Square projections are never guessed, because q followed
-by k has the same shapes as a real pair, and a wrong plan made by Truestar would be a false alarm.
+Without a plan, only unambiguous MLP pairs are split: two `nn.Linear` leaves of the same parent,
+consecutive among the leaves that own parameters, where the first widens and the second takes exactly
+that width back. Square projections (attention q, k, v and out) are never guessed, because a wrong plan
+made by Truestar would be a false alarm; name them in `get_parallel_plan`. `auto_plan(model, inputs, tp)`
+shows what it would pick.
 
-## Method
+Pipeline stages: `pp` above 1 cuts the children of an `nn.Sequential` into contiguous stages and runs the
+`ga` micro batches on the schedule of `truestar.pipeline_step`, with `dp` replicas of every stage.
 
-Both arms run in float64. A correct layout then differs from the single device run only by the
-order of its sums, about 1e-16 relative, so one fixed threshold of 1e-9 separates a layout bug from
-noise with seven orders of margin and needs no calibration run (measured worst over 88 correct
-runs: 3.7e-11). A gradient that is zero in exact math (attention's key bias) is measured against
-1e-5 of the largest gradient of the same module instead of against itself.
+```python
+import torch
+from torch import nn
 
-The single device arm is plain torch: the whole batch, one forward, the loss sum divided by the
-count, one backward, `clip_grad_norm_`, one optimizer step. The layout arm is written from the
-definitions: shard the named weights, wrap their forward with the collective their split needs, run
-`ga` micro batches with every micro loss divided by the global count (all reduced over dp, so
-uneven token counts stay right), sum the gradients of sequence parallel weights over tp, sum every
-gradient over dp in one bucket, clip by the global norm (shards counted once each, replicated
-weights once), and step a torch optimizer on the local pieces (SGD and AdamW act per element, so a
-shard steps exactly as the same entries of the whole tensor). Every rank records each module's
-output, the gradient arriving at it, every parameter gradient after every sync, and the updated
-weights.
+from truestar.parallel import parallel_check
 
-The pieces are reassembled (tp pieces joined by the split the rank recorded, fused parts
-interleaved back, micro batches and replicas joined along the batch) and compared in an order that
-makes the first difference its own cause:
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+r = parallel_check(model, torch.randn(8, 8), "pp=2,ga=2")
+print(r.layout.text(), r.status)
+assert r.status == "ok"
+```
 
-1. **shards**: every rank's initial piece against the plan's split of the reference weight; a
-   wrong piece is named with the split it actually is (TS681);
-2. **forward**: the first module, in the order forwards finish, whose output differs (TS681); a
-   row layer whose difference is exactly tp minus 1 copies of its bias is named as that;
-3. **loss**: outputs match but the loss differs (TS682); the usual wrong normalizations (mean of
-   micro batch means, sum or mean of replica means) are computed on the same outputs and the one
-   the layout matched is named;
-4. **backward**: the last leaf whose output gradient differs while every later one matches; the
-   leaf after it passed the wrong gradient back (TS685), and for a column layer that is its
-   backward sum over tp;
-5. **parameter gradients**: a replicated weight on which ranks disagree (TS684, with whether the
-   ranks' sum is the reference, that is a missing all reduce); one factor over every gradient
-   (TS683) matched to dp, ga, tp, the world size or an inverse, and reported as ambiguous when two
-   of those are equal in the layout; else the module (TS686);
-6. **update**: right gradients and wrong weights after the step (TS687), with the clipping norm
-   each rank used against the single device norm;
-7. **drift**: replicated weights that differ between ranks after the step (TS688).
+## Injected faults
 
-A rank that raises (a shape error from a wrong split, model code that reads a sharded size) is
-TS689 with the module it was in and the user's line; the other ranks are released at once (thread
-barriers abort; gloo processes are stopped 3 s after a peer fails).
+`--inject NAME` (or `faults=[...]`) switches one known bug into the layout arm so the report can be seen
+on a known cause. The names are the keys of `truestar.parallel.FAULTS`.
 
-## Injected faults: one step, one finding each
+| fault | the bug | first finding |
+|---|---|---|
+| `dp_sum_of_means` | each replica divides by its own count and the sum runs over dp | TS682 |
+| `dp_average_twice` | the gradient sum averages over dp on top of the global count | TS683 |
+| `ga_divided_twice` | accumulated gradients divided by ga again | TS683 |
+| `ga_mean_of_means` | per micro batch means with unequal counts | TS682 |
+| `missing_tp_sync` | sequence parallel norm gradients not summed over tp | TS684 |
+| `column_input_grad_not_reduced` | a column layer's input gradient not summed over tp | TS685 |
+| `row_bias_every_rank` | the row bias added on every rank before the sum | TS681 |
+| `fused_split_as_block` | a fused weight split as one block | TS681 |
+| `row_split_dim0` | a row weight split on the wrong dim | TS689 |
+| `clip_local_norm` | clipping by the local shard norm | TS687 |
+| `shard_stale_params` | with `shard`, the parameter all gather after the update left out | TS687 |
+| `pp_input_grad_dropped` | with `pp`, a stage sends zeros back | TS685 |
 
-`--inject NAME` (or `faults=[...]`) switches one known bug into the layout arm, so the report can
-be seen on a known cause. Measured with `scripts/parallel_study.py` (tiny transformer, layout
-tp=2,dp=4,ga=3,sp=1, batch 24 by 4 tokens, clip 0.5, so dp 4, ga 3, tp 2 and world 8 all differ;
-the mean of means case on a padded cross entropy classifier at tp=2,dp=2,ga=2), threads:
+When dp and ga are equal in the layout, a gradient scale fault is reported as "1/dp or 1/ga" with both
+causes, never as one of them chosen at random. With `pp`, the faults allowed are
+`pp_input_grad_dropped`, `dp_sum_of_means`, `dp_average_twice`, `ga_divided_twice`, `ga_mean_of_means`
+and `clip_local_norm`. The fault model is Truestar's own runtime with one rule broken, not the code of
+the frameworks whose issues describe the same class. The measured detection table is in the
+[history page](history/PARALLEL_LOG.md).
 
-| fault | bug class (source) | first finding | named at | loss at step 1 differs |
-|---|---|---|---|---|
-| dp_sum_of_means | per replica mean, all reduce sums (Megatron-LM#5974, verl#4710) | TS682, sum of per replica means, gradients 4x | loss normalization | yes |
-| dp_average_twice | averaged over dp on top of the global count | TS683, 0.25 times (1/dp) | gradient bucket all reduce over dp | no |
-| ga_divided_twice | accumulated gradients divided by ga again (transformers#34694 class) | TS683, 0.333 times (1/ga) | gradient accumulation | no |
-| ga_mean_of_means | per micro batch mean with padding (transformers#34694) | TS682, mean of per micro batch means with the counts | loss normalization | yes |
-| missing_tp_sync | sequence parallel norm gradients not summed over tp (Megatron-LM#7452 class) | TS684, ranks' sum equals the reference | blocks.0.norm1, its all reduce over tp | no |
-| column_input_grad_not_reduced | column input gradient not summed over tp | TS685 | blocks.1.mlp.gate_up input gradient reduce scatter (backward) | no |
-| row_bias_every_rank | bias added on every rank before the sum | TS681, exactly 1 extra copy of the bias | blocks.0.attn.o output all reduce | yes |
-| fused_split_as_block | fused gate and up split as one block (wrong split) | TS681, "a split along dim 0 as one block", plan column:2 | blocks.0.mlp.gate_up | yes |
-| row_split_dim0 | row weight split on the wrong dim | TS689 shape error | blocks.0.attn.o | crash |
-| clip_local_norm | clipping by the local shard norm (pytorch#149768 class) | TS687, both norms | gradient norm all reduce over tp | no |
+```python
+import torch
+from torch import nn
 
-10 of 10 named in one step, 0.1 s to 0.4 s each on threads. The baseline, comparing the step 1
-loss, sees 4 of 10 (plus the crash) and names none; the other 5 change only gradients or the
-update, which a loss curve shows only after enough steps for the trajectories to part. With equal
-dp and ga (dp=2,ga=2) a ga fault is reported as "1/dp or 1/ga" with both causes, never as one of
-them chosen at random.
+from truestar.parallel import parallel_check
 
-The fault model is Truestar's own runtime with one rule broken, not the code of the frameworks in
-those issues; the findings of Megatron-LM#7452 were not rerun (no code from other projects is used
-here).
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+r = parallel_check(model, torch.randn(8, 8), "tp=2,dp=2", plan={"0": "column", "2": "row"},
+                   faults=["dp_average_twice"])
+f = r.first()
+print(f.code, f.message)
+assert r.status == "divergent" and f.code == "TS683"
+```
 
-## False alarms and cost
-
-* 0 of 88 correct runs flagged: the tiny transformer at tp=2, tp=4, tp=2,dp=2, tp=2,dp=2,ga=2,
-  tp=2,ga=2,sp=1, tp=2,dp=2,ga=2,sp=1, tp=4,dp=2,sp=1, dp=4,ga=2 and dp=8, 4 seeds, SGD and AdamW
-  with clipping; the padded classifier at three layouts with cross entropy; the MLP with the
-  automatic plan. Worst error over every stage 3.7e-11 against the 1e-9 threshold.
-* The wrong normalization `ga_mean_of_means` on micro batches with equal counts is the right
-  normalization and is not flagged.
-* Cost (tiny transformer, this desktop CPU): threads, tp=2,dp=2,ga=2,sp=1, 0.17 s in all (64
-  collectives per rank); gloo processes, the same layout, 5.1 s (process start up is most of it).
-  A 4 block, width 256 transformer at batch 16 by 32 tokens: 0.63 s on threads.
-
-## Real ranks (`--ranks devices`, ledger row P39)
-
-Added 2026-11-24. Code: `src/truestar/parallel/devices.py` (joining and the communicator),
-`gradsync.py` (gradient buckets), `sharded.py` (sharded state), `realranks.py` (the rank processes),
-tests `tests/test_multigpu.py`, measurements `scripts/multigpu_verify.py`, Kaggle kernel builder
-`scripts/kaggle_multigpu.py`.
+## Real ranks: `--ranks devices`
 
 ```
 truestar parallel examples/parallel_model.py --layout tp=2,ga=2,sp=1 --ranks devices        # one GPU per rank
 truestar parallel examples/parallel_model.py --layout dp=2,shard=2 --ranks devices --order native
 truestar parallel examples/parallel_model.py --layout dp=2 --ranks devices --device cpu    # CPU processes
-# two machines, one GPU each: the same command on both, rank 0 listens on the port
+# two machines: the same command on both, rank 0 listens on the port
 truestar parallel examples/parallel_model.py --layout dp=2 --ranks devices --dist-master 192.0.2.10:29515 --dist-world 2 --dist-rank 0
 truestar parallel examples/parallel_model.py --layout dp=2 --ranks devices --dist-master 192.0.2.10:29515 --dist-world 2 --dist-rank 1
 ```
 
-The rank program is the one the simulated ranks run, so every finding, code and fault of the
-sections above holds unchanged; both arms stay float64 (the single device arm runs on the first
-rank's device) and the threshold stays 1e-9. What changes:
+With `threads` and `gloo` the arithmetic of the layout is real and an interconnect is not, and the report
+carries TS690. With `devices` every rank is its own process on its own device, joined by
+`torch.distributed` (NCCL between GPUs on Linux, gloo elsewhere), the collectives are real, and the
+report carries TS820 with each rank's host, device, GPU model and backend. Both arms stay float64 and the
+threshold stays 1e-9. Every finding, code and fault above holds unchanged.
 
-* **Collectives are real.** `DeviceComm` calls torch.distributed between processes. Two orders for
-  every sum over ranks: `--order fixed` (default) adds every element's pieces left to right in rank
-  order, so the result is bitwise the same on every rank, every run, and equal to one device adding
-  the same pieces in the same order; `--order native` is the backend's all reduce (for 2 ranks each
-  element is one `a + b`, so it equals the fixed order bitwise; for 3 or more NCCL's ring or tree
-  association is not the rank order, reported as TS825). The fixed sum cuts the flat tensor into
-  world equal pieces: an all to all hands rank r piece r of every rank, rank r folds them in rank
-  order, an all gather returns the folded pieces (the fixed reduce scatter stops after the fold).
-  That moves the bytes of a ring all reduce, 2 (world - 1) / world of the tensor; the earlier all
-  gather of every whole tensor moved world - 1 times it and is kept as `fixed_algo="gather"`, bitwise
-  equal (tests/test_fixed_scatter.py). On CUDA the bucket version runs on a side stream, so the fold
-  does not stall the backward pass. Measured against torch DDP on 4 GPUs: docs/TRAINING.md, Scaling.
-  With gloo and CUDA tensors every collective goes through host memory.
-* **Gradient buckets that start during backward.** The dp gradient sum is cut into fixed buckets
-  (parameters in reverse registration order, `--bucket-mb`, default 25). A hook fires when a
-  parameter's gradient is final (`register_post_accumulate_grad_hook`); a bucket starts when its
-  last gradient arrives, and only after every earlier bucket started, so all ranks issue the same
-  collectives in the same order whatever order their gradients finish in. With gradient accumulation
-  only the backward of the last micro batch starts buckets. `--no-overlap` reduces them after the
-  backward pass instead.
-* **Sharded state (`shard=1`, `shard=2` in the layout).** Every trained parameter of a rank is laid
-  out in one flat vector padded to a multiple of dp; replica i owns one contiguous slice. The flat
-  gradient is reduce scattered, the squared norm of the slices is summed over dp (and tp) for
-  clipping, the optimizer steps the slice with its own state (SGD and AdamW act per element), and the
-  updated slices are all gathered back (`shard=1`). With `shard=2` a replica holds only its slice of
-  the parameters between steps and the step all gathers them for compute. A new injected fault,
-  `shard_stale_params` (the all gather after the update left out), is named as TS687 at "parameter
-  all gather over dp (sharded state)". Gathering per layer during forward and backward, instead of
-  for the whole step, is not built.
-* **Starting ranks.** Locally one process per GPU (`cuda:0` to `cuda:N-1`; more ranks than GPUs is
-  TS821, two ranks never share a GPU), meeting over a file store. Across machines every machine runs
-  the command with its rank; rank 0 sends the float64 weights and the batch, gathers every rank's
-  record and writes the report. A rendezvous that does not complete is TS822 with the address. With
-  gloo, the interface that routes to rank 0 is pinned (`GLOO_SOCKET_IFNAME`, needs psutil): on the
-  desktop the host name resolved to the WSL adapter (172.30.32.1) first, and the first two machine run
-  hung until its timeout because of it.
+* **Sum order.** `--order fixed` adds each element's pieces in rank order, so the result is bitwise the
+  same on every rank and every run. `--order native` uses the backend's all reduce: with 2 ranks it equals
+  the fixed order bitwise, with 3 or more NCCL's association can differ, and ranks on different GPU models
+  can round differently; the report then adds TS825 (a warning).
+* **Gradient buckets.** The dp gradient sum is cut into buckets (`--bucket-mb`, default 25) that start
+  during the backward pass, in the same order on every rank. `--no-overlap` sums after the backward pass.
+* **Sharded state.** `shard=1` shards optimizer state over the dp replicas (gradients reduce scattered,
+  updated slices all gathered); `shard=2` also keeps only a slice of the parameters between steps. Both
+  need `dp` of 2 or more.
+* **Starting ranks.** Locally one process per GPU; asking for more ranks than GPUs is TS821 (two ranks never
+  share a GPU). Across machines, `--dist-master HOST:PORT`, `--dist-world` and `--dist-rank` go together
+  with `--ranks devices`; rank 0 sends the weights and the batch, gathers every rank's record and writes the
+  report, and the others print a short note. A rendezvous that does not complete is TS822. With gloo the
+  interface that routes to rank 0 is pinned (`GLOO_SOCKET_IFNAME`, which needs psutil, unless you set it).
+* **Pipeline ranks.** `pp` with real ranks runs only with `--device cpu` on one machine, and runs the native
+  `pipeline_step` through the torch.nn bridge; faults are not injected there.
 
-### Measured on real GPUs (2026-11-24)
+## Native data parallel
 
-Kaggle GPU T4 x2 (private kernel `sharvenrane/truestar-multigpu-t4x2`, two Tesla T4 in one machine,
-NCCL 2.28.9, torch 2.11.0+cu130), and across the desktop (RTX 5070 Ti) and the laptop (RTX 5060
-Laptop GPU) over the home wireless network with gloo, torch 2.11.0+cu128.
-
-| check | T4 x2, NCCL | desktop + laptop, gloo over the wireless network |
-|---|---|---|
-| clean layouts, float64, `parallel_check(ranks="devices")`: dp=2, dp=2 ga=2, tp=2, tp=2 sp=1, tp=2 ga=2 sp=1, dp=2 shard=1, dp=2 ga=2 shard=2, fixed and native order | 14 of 14 OK, worst 3.5e-11 against 1e-9, about 4.8 s each (process start and CUDA init) | dp=2 and tp=2 sp=1 OK, worst 3.5e-11, about 10 s each |
-| injected faults on real ranks (the 10 of the table above plus `shard_stale_params`) | 11 of 11 named, the same code, module and collective as on threads | not run |
-| `truestar parallel ... --ranks devices` command line, 4 layouts and one fault | exit 0 four times, exit 1 with TS684 at blocks.0.norm1 | exit 0 twice |
-| `tests/test_multigpu.py` | 28 passed (including the two GPU tests) | not run |
-
-The dp=2 layouts on threads compare against the simulated step; these compare against the same
-step computed by two processes on two GPUs, so a wrong rank to device mapping, a collective issued
-in another order on one rank, or a backend reduction bug would show here and not there.
-Speed of the layout check itself is not the point (it records every activation in float64); the
-float32 training speed of the same pieces is in docs/TRAINING.md, Multi GPU.
-
-## Bitwise tensor parallel by one canonical tree (ledger row P55)
-
-Added 2026-11-24. Code: `src/truestar/parallel/tree.py`; tests `tests/test_tree_tp.py`; measurements
-`scripts/tree_tp_study.py`, results in `results/tree_tp/`. Research item 4.4 (sources: Zhang et al.,
-"Deterministic Inference across Tensor Parallel Sizes", arXiv 2511.17826; NCCL issue 1497).
-
-The check above compares in float64 within 1e-9, because a tp step adds its partial sums in another
-order than one device does. This makes the order the same, so a float32 tp step is **bitwise** the
-one device step. Every contraction of every nn.Linear (forward, input gradient, weight and bias
-gradient) walks one canonical binary tree fixed by the full shapes: the reduction axis (per part, for
-a fused `column:K` weight) is cut into G equal groups, G the largest power of two up to `cap`
-(default 8) dividing its length; the group sums are added pairwise, (2i, 2i+1), an odd last one
-carried up; the parts after that. A rank holding G/tp aligned groups of a split axis walks exactly a
-subtree, and the cross rank step all gathers the tp subtree roots and finishes the same tree (row
-forward, column input gradient). The clipping norm uses the same grouping on each weight's shard
-axis (squares in float64). So both arms perform the same additions in the same order, for every
-power of two tp that divides G.
-
-tp with an odd factor (added 2026-11-24, ledger row P66): for tp = W * 2^a with W odd (3 for tp=3
-and tp=6), each split axis is first cut into W equal blocks and each block into its own G groups,
-so the tree has W * G groups; its first log2(G) levels pair inside a block, so a rank's G / 2^a
-groups are again a subtree. `tree_check` gives the one device step the W of the tp it is compared
-with (`ways`, default 1, which is the tree above bit for bit: 192 of 192 tensors equal to the
-earlier code on three widths and both leaves). A split axis whose length W does not divide, or a
-block whose G the 2^a part does not divide, is refused with TS1102 naming the layer and the counts.
-Measured on CPU threads, AdamW and clipping: tp=3 and tp=6 (width 24, ff 48) and tp=4 and tp=8
-(width 32, ff 64) bitwise equal to the one device step; tp=3 also as 3 gloo processes.
-
-One measured exception outside the linear layers: torch 2.11's CPU `silu`, `gelu` and `sigmoid`
-give other bits on a strided view than on a contiguous tensor for some widths (the gate half of a
-fused `gate_up` output is a strided view). The tiny transformer with a silu gate is therefore not
-bitwise at tp=2 for ff=48 (or tp=4 for ff=32 and 64), with TS1101 naming the outputs; with a tanh
-gate, which showed no such difference, every case above is bitwise. In the same probe a contiguous
-copy of the gate gave equal bits at every width tried (6 to 64), so a model can avoid it with
-`.contiguous()` before the activation; the tree does not change user models.
+Training itself needs no layout check: `truestar.train_step` takes a communicator, and with one micro batch
+per replica, W replicas are bitwise one device with `accumulate=W`. Each process passes its own rows.
 
 ```python
-from truestar.parallel.tree import tree_check
-r = tree_check(model, x, tp=4, plan=plan, leaf="exact", optimizer="adamw", clip=1.0)          # CPU threads
-r = tree_check(model, x, tp=2, plan=plan, device="cuda", ranks="gloo", model_file="model.py")  # one process per rank
-print(r.to_text())   # TS1100 bitwise, TS1101 differs (named), TS1102 cannot split, TS1103 the plain step's gap
+import truestar
+from truestar.parallel.devices import join_from_env
+
+comm = join_from_env(device="cuda")            # reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT, LOCAL_RANK
+step = truestar.train_step(loss, opt, clip=1.0, executor="cuda", data_parallel=comm, check_replicas=100)
+ts, r = step(ts, x_of_this_rank, y_of_this_rank)
 ```
 
-How a group sum is formed (`leaf`):
+`loss` and `opt` are the native loss and optimizer of [TRAINING.md](TRAINING.md). The options that matter
+for several devices:
 
-* `exact`: each product is one IEEE multiply, the group is a pairwise tree down to single products.
-  Equal by construction on any device whose float multiply and add round to nearest. This is the
-  proven mode.
-* `tiled`: one batched matmul whose entries are canonical output tiles (edges from the full sizes),
-  each contiguous, so each entry has the same shape and layout in both arms; only the batch count
-  differs. Equal only when the library's per entry result does not depend on the batch count:
-  measured true on the CPU (MKL), false for cuBLAS on the small model (below).
-* `block`: one matmul per group, shapes as they come. Equal only when the library kernel is shape
-  stable; kept as the ablation that shows why the tree alone is not enough.
+| option | default | meaning |
+|---|---|---|
+| `data_parallel` | none | the communicator; `join_from_env(device=, backend=, timeout=, order=)` builds one |
+| `bucket_bytes`, `overlap` | 25 MiB, True | the gradient bucket size; start each bucket's sum from inside the backward pass |
+| `check_replicas` | 0 | every n steps compare parameter fingerprints across ranks (TS824) |
+| `shard`, `shard_gradients`, `layers` | 0, False, none | sharded optimizer state, parameters and gradients; see TRAINING.md |
+| `accumulate` | 1 | micro batches per replica |
 
-### Measured (2026-11-24)
+`join_from_env` reads `TRUESTAR_MASTER` or `MASTER_ADDR` and `MASTER_PORT`, `TRUESTAR_RANK` or `RANK`,
+`TRUESTAR_WORLD` or `WORLD_SIZE`, and optionally `LOCAL_RANK` (which picks the GPU). It checks all of them
+before opening a socket and names every problem in one TS828 error:
 
-One training step (forward, MSE, backward, clip 1.0, AdamW or SGD with momentum), float32. Models:
-the example transformer (`examples/parallel_model.py`, d16) and the same at d256, ff 512, 8 heads,
-batch 8 by 16 tokens. Values compared: loss, output, every gradient and every updated weight on
-every rank (128 at tp=2, 256 at tp=4). 46 runs, `results/tree_tp/check.json`.
+```python
+from truestar.parallel.devices import ProcessGroupEnvError, env_rank
 
-| leaf | CPU, threads and gloo processes (desktop) | CUDA, gloo processes on the RTX 5070 Ti | desktop + laptop, gloo over the network |
-|---|---|---|---|
-| exact | 10 of 10 bitwise (tp 2 and 4, both models, both optimizers) | 4 of 4 bitwise | bitwise (128 of 128) |
-| tiled | 12 of 12 bitwise | 2 of 4: the d16 model differs in 32 and 59 values (cuBLAS picks by batch count) | bitwise |
-| block | 6 of 12: the d16 model differs in 84 to 218 values | 3 of 4 | 107 of 128 differ |
-| plain step (F.linear, rank order sums) | 122 to 256 of 128 or 256 values differ in every run, worst relative difference on loss, outputs and updated weights 1.3e-3 to 2.6e-2 (AdamW turns a last bit gradient change into a full step) | same | |
+print(env_rank({"RANK": "1", "WORLD_SIZE": "2", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500"}))
+try:
+    env_rank({"RANK": "5", "WORLD_SIZE": "2"})
+except ProcessGroupEnvError as e:
+    print(e)
+    assert "TS828" in str(e)
+```
 
-Across machines: rank 0 and the one device step on the desktop (AMD family 26, Zen 5), rank 1 on the
-laptop (AMD family 25, Zen 4), torch 2.11.0 on both, tp=2, CPU, gloo over the home network
-(`scripts/tree_tp_study.py machines`, `results/tree_tp/machines_*.json`). The exact and tiled steps
-are bitwise equal to the desktop's one device step; block is not.
+A runnable two process version on a CPU, with the bitwise comparison to one process, is
+[tutorials/distributed.md](tutorials/distributed.md). The step refuses what would make it differ from the
+single device step: model state per replica such as batch norm statistics, random ops, float16 loss
+scaling and a batch that does not split into equal micro batches (TS823), and replicas holding different
+row counts (TS1210). Measured throughput against torch DDP and FSDP2 on CPU gloo and on 2 x T4 is in the
+[history page](history/PARALLEL_LOG.md) (Native step data parallel throughput, dated 2026-11-28); on that
+MLP, two GPUs were slower than one for every arm, so read the rows as a correctness record, not a speed claim.
 
-**Speed cost.** One nn.Linear forward and backward (`scripts/tree_tp_study.py speed`,
-`results/tree_tp/speed.json`, best of 5, GPU shared):
+## Bitwise tensor parallel: `tree_check`
 
-| device | M x K x N | F.linear | tiled | exact |
-|---|---|---|---|---|
-| CPU | 256 x 512 x 512 | 0.66 ms | 3.4 ms (5.2x) | 75 ms (114x) |
-| CPU | 1024 x 1024 x 1024 | 8.1 ms | 53 ms (6.5x) | 1363 ms (169x) |
-| CUDA | 256 x 512 x 512 | 0.31 ms | 2.0 ms (6.5x) | 6.6 ms (21x) |
-| CUDA | 1024 x 1024 x 1024 | 0.33 ms | 2.5 ms (7.6x) | 58 ms (174x) |
+The layout check compares in float64 within 1e-9, because a tensor parallel step adds its partial sums in
+another order than one device. `tree_check` makes the order the same, so a float32 tp step is bitwise the
+one device step. Every contraction of every `nn.Linear` (forward, input gradient, weight and bias
+gradient) walks one canonical binary tree fixed by the full shapes: the reduction axis is cut into G equal
+groups (G the largest power of two up to `cap` that divides its length), the group sums are added
+pairwise, and a rank holding aligned groups walks exactly a subtree. The cross rank step all gathers the
+subtree roots and finishes the same tree. The clipping norm uses the same grouping.
 
-In that table the tree is torch ops: the exact leaf materializes every product, and both leaves pay
-Python and launch overhead for the tree levels. The communication cost is the same bytes as an all
-reduce times tp (an all gather of the tp roots, then the finish on every rank).
+```python
+import torch
+from torch import nn
 
-**Triton chunk kernel for the exact leaf (2026-11-25).** On CUDA float32 the exact leaf now runs
-`parallel/tree_kernel.py`: one program forms a 16 x 16 tile of the products of an aligned chunk of C
-consecutive reduction entries (C the largest power of two up to 64 that divides the group size) in
-registers and adds them pairwise over log2(C) levels, with PTX `mul.rn.f32` and `add.rn.f32` (one
-rounding each, no fused multiply add, subnormals kept). Those are the first levels of the same
-pairwise tree, so `ptree` over the chunk sums finishes it with the same additions in the same order.
-Bitwise equal to the torch leaf (tests/test_tree_kernel.py: chunk widths 2 to 64, carried odd chunks,
-fused parts, strided operands, subnormal products, a tree_linear forward and backward) and the tp 2
-step on two A10G processes stayed bitwise equal to one device (tests/test_tree_tp.py, A10G x2).
-`TRUESTAR_TREE_KERNEL=0` runs the torch leaf. One nn.Linear forward and backward on an A10G
-(`scripts/tree_tp_study.py speed --cuda`, `results/tree_kernel/speed/speed.json`, best of 5):
+from truestar.parallel.tree import tree_check
 
-| M x K x N | F.linear | tiled | exact, torch leaf | exact, chunk kernel |
-|---|---|---|---|---|
-| 256 x 512 x 512 | 0.20 ms | 1.9 ms (9.4x) | 7.0 ms (34x) | 1.7 ms (8.5x) |
-| 1024 x 1024 x 1024 | 0.53 ms | 4.3 ms (8.1x) | 109 ms (208x) | 3.7 ms (7.1x) |
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 8))
+x = torch.randn(4, 8)
+r = tree_check(model, x, tp=2, plan={"0": "column", "2": "row"}, leaf="exact", optimizer="adamw", clip=1.0)
+print(r.to_text())
+assert r.bitwise and r.codes[0] == "TS1100"
+```
 
-The exact leaf, the one that is bitwise on every device, is now faster than tiled (which is not
-bitwise on CUDA) and 29x faster than before at 1024. What is left is the group and chunk levels in
-torch ops and the per call launches; a kernel that also walks those levels is not built.
-(Since the `ways` field was added for odd tp, the study script passed the leaf positionally into it,
-so every leaf timed the exact torch leaf: the first A10G run here gave 109 ms for all three. It now
-passes keywords; the table above is from the fixed script.)
+`tree_check(model, inputs, *, tp=2, plan=None, targets=None, loss=None, optimizer="adamw", lr=1e-2,
+clip=1.0, dtype=torch.float32, device="cpu", leaf="exact", cap=8, plain=True, ranks="threads",
+model_file=None)`. `ranks="threads"` is CPU threads of this process; `ranks="gloo"` is one process per
+rank, CPU or CUDA, and needs `model_file`. CUDA ranks run as processes, never threads. The report has
+`bitwise`, `compared`, `differing`, `findings` and `codes`: TS1100 bitwise equal, TS1101 a value differs
+(the first are named), TS1102 the layout cannot be split, TS1103 the plain step differs (recorded for
+contrast when `plain=True`).
 
-What it does not cover: dp, ga and sp layouts split the batch or the sequence, so their equality is
-a batch invariance property of every op of the model (norms, attention, losses), not only of the
-linear layers; `tree_check` runs tp layouts only. Ops other than nn.Linear run as torch ops in both
-arms; they get the same inputs and shapes except attention, whose per head matmuls see fewer heads
-per rank and were bitwise equal in every run above, which is measured, not proven. Thread ranks are
-CPU only: CUDA backward passes of all threads share one autograd engine thread per device, so a rank's
-backward collective waits forever for a peer queued behind it (found while building); CUDA ranks run
-as processes.
+| `leaf` | how a group sum is formed | equal on every device? |
+|---|---|---|
+| `exact` | each product is one IEEE multiply, then a pairwise tree | yes, the proven mode; on CUDA float32 it runs a Triton kernel (`TRUESTAR_TREE_KERNEL=chunk` keeps the older chunk kernel, `0` the torch ops) |
+| `tiled` | one batched matmul over canonical output tiles | only where the library's result does not depend on the batch count |
+| `block` | one matmul per group | only where the kernel is shape stable; kept as the ablation |
+
+Odd tp (3, 6) works: each split axis is cut into W equal blocks first, and a width that W does not divide
+is refused with TS1102 naming the layer and the counts. The tree costs time, 5x to 6.5x `F.linear` on
+the speed rows of 2026-11-25 and 2026-11-28 in the history page, because every product and sum is a
+separate rounded operation.
+
+One known source of a TS1101 on a CPU: torch's `silu`, `gelu` and `sigmoid` give other bits on a strided
+view than on a contiguous tensor for some widths, and the gate half of a fused `gate_up` output is a
+strided view. Apply the activation to `g.contiguous()`; the tree does not change your model.
+
+## Codes you may meet
+
+| code | meaning | first thing to try |
+|---|---|---|
+| TS680 | the layout or plan cannot run | the message says what to change: a width or batch that does not divide, a `pp` with tp, sp or shard, a model that is not an `nn.Sequential` for `pp` |
+| TS681 to TS689 | the layout differs from the single device step | the finding names the module or collective; `truestar explain TS683` and the fault table above show each class |
+| TS690 | note: ranks were simulated on this CPU | nothing; use `--ranks devices` to check real collectives |
+| TS820 | note: real ranks, with host, device and backend | nothing |
+| TS821 | more ranks than devices, or the backend is missing | ask for fewer ranks, use `--device cpu` or `--backend gloo` |
+| TS822 | the ranks could not rendezvous | make rank 0's address reachable and start every rank within `--timeout` |
+| TS823, TS824, TS1210 | the native data parallel step was refused, or replicas drifted or differ in size | see the paragraph above and [TRAINING.md](TRAINING.md) |
+| TS825 | warning: the reduction order or the devices do not allow bitwise equality | `--order fixed`, ranks on one GPU model |
+| TS828 | the process group environment is incomplete | set the variables the message lists |
+| TS1100 to TS1103 | `tree_check` results | TS1100 and TS1103 are information; for TS1101 start from the values named |
+| TS1211 | a reduce scatter dim does not split evenly | pad the dim to a multiple of the group size |
+
+Every code with its fix: [ERRORS.md](ERRORS.md).
+
+## Launching (`truestar launch`, 2026-11-29)
+
+`truestar launch` starts the rank processes of a training script on this node, watches them, and
+restarts the job when one fails. Code: `src/truestar/parallel/launch.py`; tests: `tests/test_launch.py`.
+
+```
+truestar launch --nproc 2 train.py --lr 3e-4
+truestar launch --nproc 2 --max-restarts 3 train.py                     # restart after a failure
+truestar launch --nproc 2 --max-restarts 1 --restart-nproc 1 train.py   # elastic: go on with 1 rank
+# two machines: the same line on both, each with its node rank
+truestar launch --nproc 2 --nnodes 2 --node-rank 0 --master 192.0.2.10:29515 train.py
+truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 train.py
+```
+
+* Every rank gets `RANK`, `WORLD_SIZE`, `LOCAL_RANK` and `TRUESTAR_MASTER`, the variables
+  `join_from_env` reads, plus `TRUESTAR_RESTART` (the attempt number) and `TRUESTAR_LOCAL_WORLD`.
+* When one rank exits with an error, the launcher stops the others on its node and starts the job
+  again. The script resumes itself: after each step every rank calls `step.save_replica(folder,
+  ts)` (no gather, no collective), and at start `step.load_replicas(last_complete_folder)` reads the
+  last complete folder on any number of ranks.
+* `--restart-nproc N` restarts on N ranks per node, for a single node that lost a device. The script
+  keeps its global batch by raising `accumulate`.
+* Measured on OVH with real gloo processes, 5 passed:
+  * A job whose rank 1 crashed at step 3 and restarted from step 2 ended bitwise equal to the
+    uninterrupted job: every parameter and AdamW slot, sharded state (`shard=1`).
+  * The same job restarted on one rank with accumulate 2 ended bitwise equal to the two rank job.
+  * Two launchers as two nodes, one rank each, meeting at one master, ended bitwise equal to one
+    node with two ranks.
+* Across nodes each node runs its own launcher. A failing rank ends its node's ranks, and the other
+  nodes' ranks fail at their next collective, so every node restarts. A script should end with
+  `os._exit(0)` after `leave()`: under load a normal interpreter exit can abort in a gloo thread
+  (exit -6), which the launcher would read as a failure.
 
 ## Limits
 
@@ -361,9 +363,15 @@ as processes.
   check tells whether the model and its plan compose into the single device program, and shows on
   known faults what each class of bug looks like; checking a third party step needs that step's
   per rank pieces, which is not built.
-* Sharded state gathers the parameters for the whole step, not layer by layer; pipeline parallel,
-  vocabulary parallel embeddings and cross entropy, context parallel attention and expert parallel
-  are not built.
+* Sharded state in this check gathers the parameters for the whole step, not layer by layer (the
+  native step has `shard=2` with layers); vocabulary parallel embeddings and cross entropy, context parallel attention and expert parallel
+  are not built. Pipeline stages (`pp`) run with dp and ga only, on simulated ranks; the native
+  `pipeline_step` also runs on GPU ranks (`scripts/pp_gpu_check.py`, `executor="cuda"`): two ranks on
+  the G14's GPU, every stage compiled for CUDA, 1F1B with 4 micro batches, bitwise the one GPU step
+  with `accumulate=4` for stages written as native functions (loss, norm, every parameter and AdamW
+  slot over 3 steps, max difference 0.0). A torch `nn.Sequential` through the TS680 bridge runs on
+  GPU ranks too, but its stages run torch's own ops and inherit torch's op determinism: there it
+  differed from the one GPU step by one float32 step (1.2e-7) at step 3.
 * The model must return one tensor that the loss reads, its last module must be replicated or row
   (a column output is not gathered for the loss), and every input must carry the batch as dim 0.
 * Float64 only: precision effects of a layout in bfloat16 (reduction order inside a sum over tp)

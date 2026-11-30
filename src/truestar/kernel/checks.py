@@ -72,6 +72,8 @@ def text(classes: Iterable[str]) -> str:
 def may_be_zero(den: Expr) -> bool:
     """False for denominators that cannot be exactly zero by construction: nonzero constants,
     sizes, and a sum of exponentials (softmax), which is at least 1 after the max is subtracted."""
+    while isinstance(den, Unary) and den.op == "round32":
+        den = den.x          # the float32 rounding of a fused value: a sum of at least 1 stays at least 1
     if isinstance(den, Const):
         return den.value == 0 or den.value != den.value
     if isinstance(den, Dim):
@@ -118,6 +120,8 @@ def may_be_inf(e: Expr, tainted: Dict[str, FrozenSet[str]], memo: Optional[dict]
             r = frozenset((POS,)) if x else _NONE
         elif e.op in ("sigmoid", "tanh", "erf", "not", "cos", "sin", "rsqrt"):
             r = _NONE
+        elif e.op in ("rnd_bfloat16", "rnd_float16"):
+            r = x | frozenset((POS, NEG))     # a finite value past the 16 bit range rounds to inf
         else:
             r = x
     elif isinstance(e, Binary):

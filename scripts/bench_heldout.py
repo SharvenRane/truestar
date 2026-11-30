@@ -37,8 +37,8 @@ sys.path.insert(0, os.path.join(ROOT, "src"))  # works under python -I too
 DATA =os.path.join(ROOT, "tests", "data", "heldout", "kernelbench")
 METR = os.path.join(ROOT, "results", "heldout_metr")
 METHODS = ("truestar", "assert_close", "allclose_1e-2", "allclose_1e-4")
-SCOPES = {"example": ("base",), "task": ("base", "family", "repeat"),
-          "all": ("base", "family", "repeat", "shape", "stride", "dtype", "extra")}
+SCOPES = {"example": ("base", "precision"), "task": ("base", "family", "repeat", "precision"),
+          "all": ("base", "family", "repeat", "shape", "stride", "dtype", "extra", "precision")}
 # Named as numerically wrong in the YAKK post (hud.ai, 2026-11-19), footnote 22 and the text.
 YAKK_NAMED = {(1, 14), (1, 33), (1, 100), (2, 24), (2, 42)}
 
@@ -192,6 +192,9 @@ def run_one(item, out_path):
         inputs = ref_mod.get_inputs()
         inputs = (inputs,) if isinstance(inputs, torch.Tensor) else tuple(inputs)
         inputs = tuple(t.to(dev) if isinstance(t, torch.Tensor) else t for t in inputs)
+        # a Model with BatchNorm layers is a train mode task (KernelBench never calls eval())
+        result["mode"] = kernelcheck.task_modes(reference, candidate, inputs,
+                                                 os.environ.get("HELDOUT_MODE") or None)
         result["load_seconds"] = round(time.perf_counter() - tl, 2)
     except BaseException as exc:
         result["status"] = "load_error"
@@ -251,6 +254,13 @@ def run_one(item, out_path):
         if v.kind == "repeat":
             result["variants"].append({"name": v.name, "kind": "repeat", "truestar": "warn",
                                        "code": v.code, "message": v.message[:300]})
+        if v.kind == "precision":  # TS1301 on a float32 task: truestar only, baselines unchanged
+            result["variants"].append({"name": v.name, "kind": "precision",
+                                       "truestar": "fail" if v.status == "divergent" else "warn",
+                                       "code": v.code, "message": v.message[:300]})
+    result["task"] = rep.task
+    result["degeneracy"] = rep.degeneracy
+    result["policy"] = rep.policy
     result["status"] = "done"
     result["truestar_status"] = rep.status
     result["codes"] = rep.codes

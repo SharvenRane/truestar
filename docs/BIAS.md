@@ -113,7 +113,7 @@ refused by the lean test alone.
 
 | run | outputs tested | fired | closest margin (1 = fires) |
 |---|---|---|---|
-| CPU kernel battery on a rented Linux server (50 kernel, compiler, training, nn, autodiff and quant test files + check, devsim, stacks, opdrill, fix, agent, examples tests: 2214 passed, 438 skipped for GPU) | 806 kernel outputs, 333 kernels | 0 | 0.61 (an 8 element cancelling row sum) |
+| CPU kernel battery on a Linux CPU server (50 kernel, compiler, training, nn, autodiff and quant test files + check, devsim, stacks, opdrill, fix, agent, examples tests: 2214 passed, 438 skipped for GPU) | 806 kernel outputs, 333 kernels | 0 | 0.61 (an 8 element cancelling row sum) |
 | GPU kernel tests on the RTX 5070 Ti (`-k "cuda or gpu or tf32"` of test_kernel, test_kernel_gpu_verify, test_compiler_tf32, test_kernel_verify_elements, test_conv_kernels: 168 passed) | 199 | 0 | 0.62 (a TF32 linear, after the magnitude recheck) |
 | `truestar check` zoo, CPU (resnet18, mobilenet_v3_small, efficientnet_b0, convnext_tiny, vit_b_16, tiny_transformer; `scripts/bias_survey.py --zoo cpu`) | 796 module outputs | 0 | 0.095 |
 | same zoo on CUDA (cuDNN TF32 convolutions on, torch default) | 796 | 0 | 0.44 (a TF32 1x1 convolution, 32 groups) |
@@ -144,7 +144,7 @@ floor in some 1x1 convolutions (mean -1.6e-4 against 7.8e-5) without reaching si
 
 ## PyTorch MPS on a Mac mini M2 (2026-11-25)
 
-`mps_lean.py` (<research>/mac_real/scripts/) runs the module lean test on 15 PyTorch
+`mps_lean.py` (`<research>/mac_real/scripts/`) runs the module lean test on 15 PyTorch
 ops on the M2's GPU in float32, float16 and bfloat16 (matmul K 1024 and 4096, linear, row sums and
 means of 4096, softmax, layer norm, an RMS norm, gelu, silu, exp, tanh, causal SDPA, a 3 x 3
 convolution, cumsum), 4096 to 1.5 million elements each, against float64 of the same rounded inputs,
@@ -154,7 +154,7 @@ outward), but under the floor: the largest significant effect is 0.26 of it (gel
 +6.6e-5 tolerance units). The largest effect of any is 0.46 of the floor (the RMS norm in bfloat16,
 outward, p 3e-5, not significant at ALPHA 1e-6). Matmuls, sums, convolution and cumsum show no
 significant lean; float32 softmax, layer norm, the RMS norm and SDPA lean significantly (p 1e-15 to
-1e-100) by 0.007 to 0.03 of the floor. Raw: <research>/mac_real/mps_lean.txt.
+1e-100) by 0.007 to 0.03 of the floor. Raw: `<research>/mac_real/mps_lean.txt`.
 
 ## Not verified
 

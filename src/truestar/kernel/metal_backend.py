@@ -18,7 +18,9 @@ structural shape maps to a Metal loop shape written here from the IR:
 
 Arithmetic runs in float32 (Metal has no float64): loads widen float16 and bfloat16 to float, every
 reduction accumulates in float, stores round to the output dtype. The source starts with
-``#pragma METAL fp math_mode(safe)`` and calls the ``precise::`` math functions, NaN tests read the
+``#pragma METAL fp math_mode(safe)`` and ``#pragma METAL fp contract(off)`` (safe mode alone leaves
+contraction on within a statement, so ``a * b + c`` could become one fused multiply add: Metal
+Shading Language Specification, section 1.6.3) and calls the ``precise::`` math functions, NaN tests read the
 bits, and division by zero, ``log``, ``sqrt``, ``rsqrt`` and ``max``/``min`` follow the reference's
 NaN and infinity rules explicitly, so the result does not depend on the compiler's math mode.
 Metal has no ``erf``; ``ts_erf`` is two fitted pieces (x P(x^2) to 1, 1 - exp(-x^2) Q(1/x) to 4).
@@ -220,7 +222,10 @@ def plan(k: Kernel, simdgroup: bool = True, attention: str = "auto", mm: str = "
             raise MetalUnsupported("TS841", f"kernel {k.name}: output {o.name} is float64; Metal has no "
                                             f"float64 arithmetic (use float32, float16 or bfloat16)")
     from . import triton_backend as tb   # IR analysis only; triton itself is not imported
-    base = tb.plan(k)
+    base = tb.plan(k, fused=False)   # the Metal contraction has one accumulator and no prologue
+    if getattr(base, "row_outputs", None):
+        raise tb.Unschedulable("outputs of one GPU kernel must share the same axes (outputs per row "
+                               "next to outputs per element are a CUDA tile program only)")
     if base.kind == "tile":
         if not base.reduces:
             return MetalPlan("tile", "pointwise", base, GROUP)
@@ -230,7 +235,7 @@ def plan(k: Kernel, simdgroup: bool = True, attention: str = "auto", mm: str = "
             return MetalPlan("tile", "loops", base, GROUP, via="tile")
         return MetalPlan("tile", "rows", base, _rows_group(base.rsize))
     if base.kind == "contraction":
-        if getattr(base, "fold", ()) and not (len(base.fold) == 1 and not base.batch and _fold_on()):
+        if getattr(base, "fold", ()) and not (len(base.fold) == 1 and not base.batch):
             # the CUDA plan folds batch axes the right factor does not depend on into the rows;
             # the Metal contraction keeps every batch axis on the grid's z dimension
             import dataclasses
@@ -243,6 +248,10 @@ def plan(k: Kernel, simdgroup: bool = True, attention: str = "auto", mm: str = "
             if a.isdigit() and b.isdigit() and int(a) in (32, 64) and int(b) in (16, 32):
                 t, bk = int(a), int(b)
         return MetalPlan("contraction", "contraction", base, MM_THREADS, simdgroup=bool(simdgroup), tile=(t, bk))
+    if base.kind == "attention":
+        # the CUDA plan folds grouped query heads into the rows; the Metal attention shape runs
+        # one query row per threadgroup, so they go back on the grid as batch axes
+        base = tb.unfold_attention(base, k.outputs[0])
     if base.kind == "attention" and attention and attention != "loops" and _attention_ok(base):
         mode, _, bq = attention.partition(":")
         sizes = (int(bq),) if bq.isdigit() and int(bq) in (8, 16, 32) else None
@@ -260,12 +269,6 @@ ATT_GROUPS = (32, 64, 128, 256)
 
 
 ATT_MODES = ("auto", "simd", "rows", "loops")
-
-
-def mm_option() -> str:
-    """Contraction tile and K slab for measurements ("64x16" from TRUESTAR_METAL_MM), part of the
-    cache key; "" is the default."""
-    return os.environ.get("TRUESTAR_METAL_MM", "").strip()
 
 
 def attention_option() -> str:
@@ -312,10 +315,16 @@ def _attention_ok(ap) -> bool:
 
 # =========================================================================== code generation
 
+# The two pragmas every generated Metal source starts with, at file scope and in this order: safe
+# math sets the FP contract to on (fusing a * b + c within one statement), the second line turns
+# contraction off, so a multiply and an add round one by one unless the kernel spells fma().
+# Spelling from Apple's Metal Shading Language Specification (2026-06-04), section 1.6.3:
+# "#pragma METAL fp math_mode([relaxed | safe | fast])", "#pragma METAL fp contract([off | on | fast])".
+FP_PRAGMAS = "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n"
+
 HEADER = """#include <metal_stdlib>
 using namespace metal;
-#pragma METAL fp math_mode(safe)
-
+""" + FP_PRAGMAS + """
 static inline bool ts_isnan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }
 static inline float ts_max(float a, float b) { return ts_isnan(a) ? a : (ts_isnan(b) ? b : (a >= b ? a : b)); }
 static inline float ts_min(float a, float b) { return ts_isnan(a) ? a : (ts_isnan(b) ? b : (a <= b ? a : b)); }
@@ -440,7 +449,7 @@ _UNARY = {
     "neg": "(-{0})", "exp": "precise::exp({0})", "log": "ts_log({0})", "sqrt": "ts_sqrt({0})",
     "rsqrt": "ts_rsqrt({0})", "sigmoid": "ts_sigmoid({0})", "tanh": "precise::tanh({0})",
     "abs": "fabs({0})", "not": "(!{0})", "erf": "ts_erf({0})", "cos": "precise::cos({0})",
-    "sin": "precise::sin({0})",
+    "sin": "precise::sin({0})", "round32": "({0})",     # Metal kernels compute in float32
 }
 _BINARY_SYM = {"add": "+", "sub": "-", "mul": "*", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
                "eq": "==", "ne": "!=", "and": "&&", "or": "||"}
@@ -846,10 +855,6 @@ def _gen_rows(k: Kernel, p: MetalPlan, em: _Em):
         em.close()
 
 
-def _fold_on() -> bool:
-    return os.environ.get("TRUESTAR_METAL_MM_FOLD", "1") != "0"
-
-
 def _plain_load(em, expr, row_axis, col_axis, fold=None):
     """(buffer, dim of row, dim of col, other dims) when expr is a plain load whose last dim is
     col_axis (tile rows contiguous in memory) and whose other axes are bound; else None."""
@@ -886,7 +891,7 @@ def _mm_direct(k, p, em, BM, BN, FR):
     are the same. Emits `if (direct) { ... } else {` and returns True, or emits nothing and returns
     False when the operands do not qualify."""
     cp = p.base
-    if not p.simdgroup or os.environ.get("TRUESTAR_METAL_MM_DIRECT", "1") == "0":
+    if not p.simdgroup:
         return False
     fold = cp.fold[0] if getattr(cp, "fold", ()) else None
     ia = _plain_load(em, cp.a, cp.m, cp.k, fold)
@@ -1034,7 +1039,7 @@ def _gen_contraction(k: Kernel, p: MetalPlan, em: _Em):
 
     ia, ib_kn, ib_nk = (_plain_load(em, cp.a, cp.m, cp.k, fold), plain(cp.b, cp.k, cp.n),
                         plain(cp.b, cp.n, cp.k))
-    vec = os.environ.get("TRUESTAR_METAL_MM_VEC", "1") != "0"
+    vec = True        # 4 wide staging of plain operands: the bits of element staging (M2, da30330)
     sa = lambda: stage("ts_A", BM * BK, BK, "ts_m0", "ts_k0", "ts_M", "ts_K", cp.a, cp.m, cp.k)
     sb = lambda: stage("ts_B", BK * BN, BN, "ts_k0", "ts_n0", "ts_K", "ts_N", cp.b, cp.k, cp.n)
     if vec and ia is not None:
@@ -1182,7 +1187,7 @@ def _gen_attention_simd(k: Kernel, p: MetalPlan, em: _Em):
     em.line("float ts_l = 0.0f;")
 
     def stage(name, n_cols, expr, col_axis):
-        info = _plain_load(em, expr, ap.j, col_axis) if os.environ.get("TRUESTAR_METAL_ATT_VEC", "1") != "0" else None
+        info = _plain_load(em, expr, ap.j, col_axis)
         if info is not None and n_cols % 4 == 0:
             # a key chunk of a plain load: 4 wide reads when the chunk is inside the buffer and its
             # rows are 16 byte aligned (the same values as element by element)

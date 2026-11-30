@@ -229,3 +229,99 @@ def test_int8_tflite_runs_the_battery_with_per_channel_weights():
     mean = g.evaluate64({g.inputs[0]: B.inputs("int8")["x_q"]}, g.outputs)
     for t, m in zip(B.INT8_TAPS, mean):
         assert np.max(np.abs(m - want[t])) / steps[t] < 1e-6, t
+
+
+def test_hexagon_npu_runs_are_judged_against_sim_hexagon(tmp_path):
+    """An NPU run on a Hexagon generation sim:hexagon was validated on (v73, v81) that computes what
+    sim:hexagon predicts is float16 on that chip (TS923), not beyond float16 (TS924): the device
+    GELU is about 6x the sim:ieee-f16 error there. The same outputs from an unknown device, from a
+    Hexagon generation without the validation, or from a CPU run of the same phone stay TS924."""
+    hexo = _ai_hub_names(B.simulated("sim:hexagon"), "float")
+    acc = _ai_hub_names(B.simulated("sim:mali-fp16"), "float")
+
+    def row(device, unit="npu", **kw):
+        return {"model": "float", "device": device, "runtime": "dlc", "unit": unit, **kw}
+
+    d = Q.write(str(tmp_path / "r"), {
+        "s26": (row("Samsung Galaxy S26 (Family)"), hexo),
+        "xelite": (row("Snapdragon X Elite CRD"), hexo),
+        "by_attr": (row("Some New Phone", attrs=["chipset:x", "hexagon:v81"]), hexo),
+        "by_field": (row("Some New Phone", hexagon="V73"), hexo),
+        "unknown": (row("Test Phone"), hexo),
+        "v79": (row("Samsung Galaxy S26 (Family)", hexagon="v79"), hexo),
+        "s26_cpu": (row("Samsung Galaxy S26 (Family)", unit="cpu"), hexo),
+        "s26_acc16": (row("Samsung Galaxy S26 (Family)"), acc),
+    })
+    vs, top = Q.check(d)
+    got = {v.run: v for v in vs}
+    for n, ver in (("s26", "v81"), ("xelite", "v73"), ("by_attr", "v81"), ("by_field", "v73")):
+        v = got[n]
+        assert v.verdict == "float16" and [c for c, _ in v.issues] == ["TS923"], (n, v.issues)
+        assert "sim:hexagon" in v.issues[0][1] and ver in v.issues[0][1] and "sim:ieee-f16" in v.issues[0][1]
+        gelu = v.taps[0].metrics
+        assert v.taps[0].tap == "mlp.fc1_gelu" and gelu["judged_against"] == "sim:hexagon" and gelu["hexagon"] == ver
+        assert abs(gelu["ratio_to_sim_hexagon"] - 1.0) < 1e-9
+        assert gelu["ratio_to_sim_f16"] > Q.F16_FACTOR  # kept as information, no longer the verdict
+    for n in ("unknown", "v79", "s26_cpu"):
+        v = got[n]
+        assert v.verdict == "beyond_float16" and [c for c, _ in v.issues] == ["TS924"], n
+        assert "ratio_to_sim_hexagon" not in v.taps[0].metrics
+        assert v.taps[0].metrics["judged_against"] == "sim:ieee-f16"
+    # a float16 accumulator is beyond float16 on a Hexagon chip too, and the message gives both ratios
+    v = got["s26_acc16"]
+    assert v.verdict == "beyond_float16" and [c for c, _ in v.issues] == ["TS924"]
+    assert "sim:hexagon (Hexagon v81)" in v.issues[0][1]
+    assert Q.is_finding(vs, top)
+    text = Q.to_text([got["s26"], got["unknown"]], [])
+    s26_line = next(ln for ln in text.splitlines() if "mlp.fc1_gelu" in ln)
+    assert "x sim:ieee-f16" in s26_line and "1.00x sim:hexagon" in s26_line
+
+
+def test_nonfinite_sim_hexagon_prediction_falls_back_to_sim_ieee_f16(tmp_path, monkeypatch):
+    """When sim:hexagon overflows on a tap (its prediction is not finite), that tap's band is
+    sim:ieee-f16 alone: a garbage NPU tap is still TS924, and a correct float16 tap is float16
+    judged against sim:ieee-f16. Before, the band became infinite and any finite result passed."""
+    real = B.simulated
+
+    def fake(profile, arrs=None):
+        out = real(profile, arrs)
+        if profile == "sim:hexagon":
+            out = dict(out)
+            t = B.FLOAT_TAPS[0]
+            out[t] = out[t].copy()
+            out[t].flat[0] = np.inf
+        return out
+
+    monkeypatch.setattr(B, "simulated", fake)
+    f16 = real("sim:ieee-f16")
+    tap = B.FLOAT_TAPS[0]
+    noisy = dict(f16)
+    noisy[tap] = np.random.default_rng(3).standard_normal(f16[tap].shape)
+
+    def row():
+        return {"model": "float", "device": "Samsung Galaxy S26 (Family)", "runtime": "dlc", "unit": "npu"}
+
+    d = Q.write(str(tmp_path / "r"), {"garbage": (row(), _ai_hub_names(noisy, "float")),
+                                      "good": (row(), _ai_hub_names(f16, "float"))})
+    vs, _ = Q.check(d)
+    got = {v.run: v for v in vs}
+    g = got["garbage"]
+    assert g.verdict == "beyond_float16" and "TS924" in [c for c, _ in g.issues], g.issues
+    m = g.taps[0].metrics
+    assert g.taps[0].tap == tap and m["judged_against"] == "sim:ieee-f16" and not np.isfinite(m["sim_hexagon_pred"])
+    ok = got["good"]
+    assert ok.verdict in ("float16", "float32"), ok.issues
+    assert ok.taps[0].metrics["judged_against"] == "sim:ieee-f16"
+    assert all(np.isfinite(tv.metrics["ratio_judged"]) for tv in ok.taps)
+
+
+def test_hexagon_version_reads_the_row_before_the_name_table():
+    assert Q.hexagon_version({"device": "Snapdragon X Elite CRD"}) == "v73"
+    assert Q.hexagon_version({"device": "Snapdragon X Elite CRD", "hexagon": "v81"}) == "v81"
+    assert Q.hexagon_version({"device": "Samsung Galaxy S21 (Family)"}) is None
+    assert Q.hexagon_version({"device": "x", "attrs": ["hexagon:v68"]}) == "v68"
+    assert Q.hexagon_version({"device": "x", "hexagon": "seventy three"}) is None
+    assert Q.hexagon_version({}) is None
+    assert Q.judged_against_hexagon({"device": "x", "attrs": ["hexagon:v68"], "unit": "npu"}) is None
+    assert Q.judged_against_hexagon({"device": "Samsung Galaxy S26", "unit": "gpu"}) is None
+    assert Q.judged_against_hexagon({"device": "Samsung Galaxy S26", "unit": "NPU"}) == "v81"

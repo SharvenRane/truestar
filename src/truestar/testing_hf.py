@@ -307,6 +307,43 @@ FIXED_BATCH_2026 = {
 }
 
 
+# Families whose modelling code does not import in a range of transformers releases, measured by
+# reading each release's source: name -> (first release with the gap, first without it, reason).
+VERSION_GAPS_2026 = {
+    "smolvlm_vision": ((4, 0), (5, 23), "SmolVLMVisionEmbeddings loops over the batch in Python (4.x, which "
+                                        "fixes the batch size) or gathers pos_ids[mask] with a boolean mask, a data "
+                                        "dependent shape (5.0 to 5.22); 5.23 writes it as torch.where and imports"),
+    "gemma3n": ((4, 0), (5, 0), "torch.export itself fails on the 4.x Gemma 3n text model (a fake tensor left in "
+                                "the exported program's constants, model.model.layers.0)"),
+}
+
+
+# Families supported from a transformers release on: below it their modelling code takes a form
+# Truestar does not import or compile without a fallback (measured on the compat matrix, 2026-11-29,
+# transformers 4.57.6 and 5.0.0 failing, 5.24.1 passing; the boundaries in between are not bisected).
+FAMILY_FLOOR_2026 = {
+    "gpt_oss": ((5, 0), "4.x routes experts through a GptOssTopKRouter layout outside truestar.moe.coverage "
+                        "(refused, TS940)"),
+    "qwen3_next": ((5, 24), "4.x has a Qwen3NextSparseMoeBlock layout outside truestar.moe.coverage (TS940); "
+                            "5.0 branches on cache_position values in _update_linear_attn_mask, which "
+                            "torch.export cannot trace"),
+    "siglip2_vision": ((5, 24), "before 5.24 the per image position embeddings run a slice_scatter that "
+                                "falls back to the float64 CPU reference"),
+}
+
+
+def below_floor() -> Dict[str, str]:
+    """The entries of FAMILY_FLOOR_2026 whose floor is above the installed transformers."""
+    v = tuple(int(p) for p in transformers.__version__.split(".")[:2])
+    return {k: why for k, (lo, why) in FAMILY_FLOOR_2026.items() if v < lo}
+
+
+def version_gaps() -> Dict[str, str]:
+    """The entries of VERSION_GAPS_2026 that apply to the installed transformers."""
+    v = tuple(int(p) for p in transformers.__version__.split(".")[:2])
+    return {k: why for k, (lo, hi, why) in VERSION_GAPS_2026.items() if lo <= v < hi}
+
+
 def _dinov3_vit():
     model, kind = _auto_vision("dinov3_vit", "DINOv3ViTModel", num_register_tokens=2, use_gated_mlp=True,
                                layerscale_value=0.1)()
@@ -326,18 +363,50 @@ def _mamba2():
 
 _mamba2.model_type = "mamba2"
 
-# Families Truestar refuses by name (truestar.ir.refusals, codes TS940 to TS942): mixture of experts
-# routing, chunked linear attention and delta rule recurrences, chunked selective state space scans.
-# Built here so the sweep shows each refusal on the real model.
+# Families Truestar refused by name until 2026-11-28 (truestar.ir.refusals, TS940 to TS942): mixture
+# of experts layouts outside the plain one, Gated DeltaNet, Kimi Delta Attention and SSD inside MoE
+# families. They import since the experts layouts of truestar.moe.coverage.layout (transposed,
+# biases, own gate, no gate, Llama 4's dense experts) and the hf_linattn lowerings of their linear
+# attention and SSD layers. HF's "eager" experts are the eager reference (its default grouped_mm has
+# no float64 kernel). Small configs that build every layer kind of the family and make each
+# window, chunk and group smaller than the 6 token input, so none of them is a no op.
 _MOE = dict(num_experts=4, num_local_experts=4, num_experts_per_tok=2, moe_intermediate_size=16)
-REFUSED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
-    "gpt_oss": _auto_lm("gpt_oss", attn="eager", sliding_window=4, layer_types=_TWO, num_local_experts=4,
-                        num_experts_per_tok=2),
-    "qwen3_next": _auto_lm("qwen3_next", layer_types=["linear_attention", "full_attention"], **_MOE),
-    "llama4_text": _auto_lm("llama4_text", num_local_experts=4, num_experts_per_tok=1, intermediate_size_mlp=64),
-    "kimi_linear": _auto_lm("kimi_linear"),
-    "nemotron_h": _auto_lm("nemotron_h"),
+_KIMI = dict(experts="eager", num_hidden_layers=3, layer_types=["linear_attention", "full_attention", "linear_attention"],
+             mlp_layer_types=["dense", "sparse", "sparse"], num_experts_per_tok=2, moe_intermediate_size=16,
+             linear_head_dim=8, linear_num_heads=4, kv_lora_rank=8, qk_rope_head_dim=8, qk_nope_head_dim=8,
+             v_head_dim=8, num_key_value_heads=4)
+_NEMOTRON = dict(experts="eager", layers_block_type=["linear_attention", "moe", "full_attention", "mlp"],
+                 num_hidden_layers=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                 moe_shared_expert_intermediate_size=16, mamba_num_heads=8, mamba_head_dim=8, n_groups=1,
+                 ssm_state_size=4, chunk_size=4)
+IMPORTED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
+    # transposed experts with biases, interleaved gate and up, clamped SwiGLU; attention sinks
+    "gpt_oss": _auto_lm("gpt_oss", attn="eager", experts="eager", sliding_window=4, layer_types=_TWO,
+                        num_local_experts=4, num_experts_per_tok=2),
+    # Gated DeltaNet and full attention layers, routed experts with a gated shared expert
+    "qwen3_next": _auto_lm("qwen3_next", experts="eager", layer_types=["linear_attention", "full_attention"],
+                           **_MOE),
+    # a chunked RoPE layer (chunk 4) with a dense MLP, a NoPE layer with the temperature (floor scale
+    # 2, so it varies inside the input) and a MoE layer, and a chunked MoE layer
+    "llama4_text": _auto_lm("llama4_text", num_hidden_layers=3, num_local_experts=4, num_experts_per_tok=1,
+                            intermediate_size_mlp=64, moe_layers=[1, 2], no_rope_layers=[1, 0, 1],
+                            attention_chunk_size=4, floor_scale=2),
+    "llama4_text_top2": _auto_lm("llama4_text", num_local_experts=4, num_experts_per_tok=2, intermediate_size_mlp=64,
+                                 use_qk_norm=False, attention_chunk_size=4),
+    # Kimi Delta Attention (per channel decay) around an MLA layer without RoPE
+    "kimi_linear": _auto_lm("kimi_linear", num_local_experts=4, **_KIMI),
+    # group limited routing: 8 experts in 4 groups, the 2 best groups, then the top 2 experts in them
+    "kimi_linear_groups": _auto_lm("kimi_linear", num_local_experts=8, n_group=4, topk_group=2, **_KIMI),
+    # Mamba 2 SSD, ungated ReLU squared experts, attention and MLP blocks
+    "nemotron_h": _auto_lm("nemotron_h", n_routed_experts=4, **_NEMOTRON),
+    # the experts run in a latent space of width 8; group limited routing
+    "nemotron_h_latent": _auto_lm("nemotron_h", n_routed_experts=8, n_group=4, topk_group=2, moe_latent_size=8,
+                                  **_NEMOTRON),
 }
+
+# Families Truestar refuses by name; empty since 2026-11-28 (the five above import). Kept so the
+# sweep and the refusal test pick up a family added here.
+REFUSED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {}
 
 # Mamba 2 SSD and Gated DeltaNet families (pain row P60): refused by name (TS941, TS942) until
 # 2026-11-24, now lowered to the verified linear_attention op (truestar.ir.hf_linattn) where the
@@ -356,6 +425,15 @@ LOWERED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
                         linear_value_head_dim=8, linear_conv_kernel_dim=4, head_dim=16,
                         rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5,
                                          "mrope_section": [2, 1, 1], "mrope_interleaved": True}),
+    # Qwen3.5 MoE (17.6M downloads a month, hf_top_coverage): the same Gated DeltaNet and attention
+    # layers as Qwen3.5 with routed experts
+    "qwen3_5_moe": _auto_lm("qwen3_5_moe_text", experts="eager", layer_types=["linear_attention", "full_attention"],
+                            linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8,
+                            linear_value_head_dim=8, linear_conv_kernel_dim=4, head_dim=16, num_experts=4,
+                            num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=16,
+                            rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                             "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1],
+                                             "mrope_interleaved": True}),
     "bamba": _auto_lm("bamba", attn_layer_indices=[1], mamba_n_heads=8, mamba_d_head=8, mamba_n_groups=1,
                       mamba_d_state=4, mamba_chunk_size=4, mamba_expand=2),
     "zamba2": _auto_lm("zamba2", layers_block_type=["mamba", "hybrid"], n_mamba_heads=8, mamba_d_state=4,
@@ -369,7 +447,7 @@ LOWERED_CUDA_GAPS = {
                  "-12.8 (A up to 128); the Triton kernel's float32 state is 1.2e-4 off float64 there against a "
                  "tolerance of 7.3e-5, so its own first call check refuses (the chunked form passes on the CPU)",
 }
-LOWERED_CODES = {"mamba2": "TS942", "falcon_h1": "TS942", "qwen3_5": "TS941", "bamba": "TS942", "zamba2": "TS942"}
+LOWERED_CODES = {"mamba2": "TS942", "falcon_h1": "TS942", "qwen3_5": "TS941", "qwen3_5_moe": "TS941", "bamba": "TS942", "zamba2": "TS942"}
 
 
 def lowered_families() -> Dict[str, Callable]:
@@ -384,7 +462,11 @@ def lowered_families() -> Dict[str, Callable]:
             model, _ = make()
         except Exception:   # noqa: BLE001  (a config this transformers cannot build: not lowered here)
             continue
-        if refusal_for([(p, type(m).__name__) for p, m in model.named_modules()], lowerable(model)) is None:
+        from .moe.coverage import lowered as moe_lowered
+        with moe_lowered(model):    # covered experts are swapped first, as in import_module
+            mods = [(p, f"{type(m).__module__}.{type(m).__qualname__}") for p, m in model.named_modules()]
+            ok = refusal_for(mods, lowerable(model)) is None   # the names import_module checks (refusals.check_module)
+        if ok:
             out[name] = make
     return out
 
@@ -428,6 +510,6 @@ def example_inputs(kind: str, batch: int, seed: int = 0, size: int = 32) -> Tupl
 def build(name: str, batch: int = 2, seed: int = 0, dtype: torch.dtype = torch.float32):
     """(wrapped model in eval mode, example args). Weights come from ``torch.manual_seed(seed)``."""
     torch.manual_seed(seed)
-    model, kind = {**MOE_2026, **REFUSED_2026, **LOWERED_2026, **MODELS_2026, **EXTRA_MODELS, **MODELS}[name]()
+    model, kind = {**MOE_2026, **IMPORTED_2026, **REFUSED_2026, **LOWERED_2026, **MODELS_2026, **EXTRA_MODELS, **MODELS}[name]()
     model = _Wrap(model, kind).eval().to(dtype)
     return model, example_inputs(kind, batch, seed, IMAGE_SIZE.get(name, 32))

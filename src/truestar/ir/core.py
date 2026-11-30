@@ -11,10 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
-Dim = Union[int, sympy.Expr]
+from ..codes import CodedError
+
+Dim = Union[int, "sympy.Expr"]   # a string: sympy is imported on first use (truestar._sympy)
 Shape = Tuple[Dim, ...]
 
 
@@ -49,7 +51,7 @@ def norm_dim(d: Any) -> Dim:
         raise TypeError(f"a dim cannot be a bool: {d!r}")
     if isinstance(d, int):
         return d
-    if isinstance(d, sympy.Basic):
+    if is_a(d, "Basic"):
         d = sympy.expand(d)
         if d.is_Integer:
             return int(d)
@@ -149,8 +151,9 @@ class Node:
 # ----------------------------------------------------------------------------- errors
 
 
-class IRError(Exception):
-    pass
+class IRError(CodedError, Exception):
+    """The base of Truestar's compile time and run time errors. When the message names a TS code (or
+    the error has a ``code`` attribute), the printed error ends with that code's fix (docs/ERRORS.md)."""
 
 
 class ShapeError(IRError):

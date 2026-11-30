@@ -127,19 +127,21 @@ def test_known_gaps_are_refused_with_the_model_line(name):
     assert type(info.value.__cause__).__name__ == "GuardOnDataDependentSymNode"
 
 
-def test_the_placeholder_count_check_is_refused_by_name_when_left_on():
-    """LLaVA with transformers' runtime check on: one problem naming the check and the switch."""
-    from truestar.ir.core import UnsupportedOpError
-
+def test_the_placeholder_count_check_left_on_imports_as_a_require():
+    """LLaVA with transformers' runtime check on: refused before cover4, now the check is a require
+    (TS505 on a prompt whose image tokens do not match the features)."""
     if "llava" not in KNOWN:
         pytest.skip("needs the llava model type")
     model, args = T.build("llava", batch=2)
     model.disable_check = False
-    with pytest.raises(UnsupportedOpError) as info:
-        ir.import_module(copy.deepcopy(model).double(), _to64(args))
-    msg = str(info.value)
-    assert "runtime check on a value read from a tensor" in msg and "modeling_llava.py" in msg
-    assert "TRANSFORMERS_DISABLE_TORCH_CHECK=1" in msg and "1 problem(s)" in msg
+    m64, a64 = copy.deepcopy(model).double(), _to64(args)
+    prog = ir.import_module(m64, a64)
+    assert any(n.op == "require" for n in prog.nodes)
+    with torch.no_grad(), ir.reference.exact_float32_casts():
+        want = m64(*a64)
+    want = want if isinstance(want, (tuple, list)) else (want,)
+    got = ir.run(prog, *a64)
+    assert all((g - w).abs().max() <= 1e-10 * w.abs().max().clamp_min(1e-300) for g, w in zip(got, want))
 
 
 def test_every_family_is_measured():
@@ -149,3 +151,96 @@ def test_every_family_is_measured():
     assert set(T.KNOWN_GAPS_TEXT) <= set(T.MODELS_TEXT)
     for name in T.MODELS_TEXT:
         assert T.kind_of(name) in ("seq2seq", "speech_decode", "embed", "audio", "vlm")
+
+
+# ----------------------------------------------------------------------------- image layouts (ir/hf_vision.py, coverage 3)
+
+VISION = [n for n in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "idefics2", "idefics3", "smolvlm") if n in KNOWN]
+
+
+@pytest.mark.parametrize("name", VISION)
+def test_the_vision_lowering_is_undone_after_the_export(name):
+    import sys
+    from truestar.ir import hf_vision
+
+    model, args = T.build(name, batch=2)
+    layers = hf_vision.lowerable(model)
+    assert layers
+    mods = dict(model.named_modules())
+    before = {p: dict(mods[p].__dict__) for p, _ in layers}
+    fns = {(m, f): getattr(m, f) for m in {sys.modules[type(mods[p]).__module__] for p, _ in layers}
+           for f in hf_vision.LAYOUT_FNS if hasattr(m, f)}
+    with pytest.raises(RuntimeError, match="stop"), hf_vision.lowered(model):
+        raise RuntimeError("stop")
+    assert all(set(mods[p].__dict__) == set(before[p]) for p, _ in layers)
+    assert all(getattr(m, f) is old for (m, f), old in fns.items())
+
+
+@pytest.mark.parametrize("name", [n for n in VISION if n.startswith(("idefics", "smolvlm"))])
+def test_a_padding_image_raises_as_the_model_does(name):
+    """The model drops an image of zeros, so the prompt's image tokens have no features and it
+    raises. The program raises too, naming the image, interpreted and compiled."""
+    from truestar.compiler import compile_program
+    from truestar.ir.require import RuntimeRequirementError
+
+    m64, prog = _program(name)
+    ids, pixels = _to64(T.build(name, batch=2, seed=4)[1])
+    zeroed = pixels.clone()
+    zeroed[1] = 0.0
+    with torch.no_grad(), pytest.raises(Exception):     # noqa: B017  (masked_scatter runs out of features)
+        m64(ids, zeroed)
+    with pytest.raises(RuntimeRequirementError, match=r"all zero.*index \(1,\) of \(2,\)"):
+        ir.run(prog, ids, zeroed)
+    cp = compile_program(prog, "cpu", "float32")
+    cp([ids, pixels.float()])
+    with pytest.raises(RuntimeRequirementError, match="all zero"):
+        cp([ids, zeroed.float()])
+
+
+@pytest.mark.parametrize("name", [n for n in VISION if n.startswith("qwen")])
+def test_an_image_grid_that_is_an_input_is_still_refused_at_the_model_line(name):
+    from truestar.ir.core import UnsupportedOpError
+
+    model, _ = T.build(name, batch=1)
+    visual = model.model.model.visual
+    vc = model.model.config.vision_config
+    patches = torch.randn(16, 3 * vc.temporal_patch_size * vc.patch_size ** 2)
+
+    class Visual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = visual
+
+        def forward(self, x, grid):
+            return self.visual(x, grid_thw=grid).pooler_output
+
+    with pytest.raises(UnsupportedOpError) as info:
+        ir.import_module(Visual(), (patches, torch.tensor([[1, 4, 4]])))
+    assert "nothing was" in str(info.value)
+
+    class Fixed(Visual):
+        def forward(self, x):
+            return self.visual(x, grid_thw=torch.tensor([[1, 2, 8]])).pooler_output
+
+    m64, x64 = copy.deepcopy(Fixed()).double(), patches.double()       # a grid that is not square
+    prog = ir.import_module(m64, (x64,))
+    # Qwen3 VL computes the weights that resample its position table in float32, and the program
+    # holds those bits. exact_float32_casts would recompute them in float64 on the PyTorch side
+    # (7e-8 apart), so there the function runs outside of it: both sides read the model's weights.
+    import sys
+    from torch.overrides import _pop_mode_temporarily
+    mod, fn = sys.modules[type(visual).__module__], "get_vision_interpolation_indices_and_weights"
+    original = getattr(mod, fn, None)
+
+    def in_float32(*a, **k):
+        with _pop_mode_temporarily():
+            return original(*a, **k)
+    try:
+        if original is not None:
+            setattr(mod, fn, in_float32)
+        with torch.no_grad(), ir.reference.exact_float32_casts():
+            want = m64(x64)
+    finally:
+        if original is not None:
+            setattr(mod, fn, original)
+    assert _rel(ir.run(prog, x64)[0], want) < 1e-10

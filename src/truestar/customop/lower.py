@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from typing import Dict, List, Optional, Sequence
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
 from ..ir.core import Program, Value
@@ -27,7 +27,11 @@ _KDTYPE = {torch.float16: "float16", torch.bfloat16: "bfloat16", torch.float32: 
 
 
 class NotLowerable(Exception):
-    """The program uses something the kernel layer cannot express. Carries the reason."""
+    """The program uses something the kernel layer cannot express. Carries the reason.
+
+    Args:
+        reason: what the kernel layer cannot express (str).
+    """
 
 
 class _Graph(Graph):
@@ -76,7 +80,7 @@ def _size(d, op: str):
         if d < 1:
             raise NotLowerable(f"{op}: a dim of size {d} (the kernel layer needs sizes of at least 1)")
         return d
-    if isinstance(d, sympy.Symbol):
+    if is_a(d, "Symbol"):
         return kir.Sym(str(d))
     raise NotLowerable(f"{op}: the symbolic dim {d} is an expression, the kernel layer binds plain symbols only")
 
@@ -135,7 +139,15 @@ class Lowered:
 
 
 def lower(program: Program) -> Lowered:
-    """Map every node of ``program`` onto the kernel graph, or raise NotLowerable naming the op."""
+    """Map every node of ``program`` onto the kernel graph, or raise NotLowerable naming the op.
+
+    Args:
+        program: the IR program.
+    Returns:
+        A Lowered holding the kernel graph, its outputs and the input order.
+    Raises:
+        NotLowerable: when a node, dtype or control flow op has no kernel layer form.
+    """
     g = _Graph()
     env: Dict[int, KTensor] = {}
     names: List[str] = []

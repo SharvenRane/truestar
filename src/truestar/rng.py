@@ -388,7 +388,11 @@ def generate_batch(dist, shape, dtype, key, site, streams=(), p=None, low=0, hig
     index as one more stream. That is what ``vmap`` gives each element of a ``random`` op
     (``random_batched``, truestar/ir/random_batched.py). Vectorized over rows and elements with the
     torch implementation: the per row keys ``fold(K, k) = mix(mix(K) ^ k)`` are one ``_mix_t`` over
-    ``arange(rows)``, so no Python loop over the batch."""
+    ``arange(rows)``, so no Python loop over the batch.
+
+    ``key`` may be an int64 tensor of ``shape[0]`` keys, one per row: row k is then
+    ``generate(dist, shape[1:], dtype, key[k], site, list(streams) + [0])``, what row 0 of a batch
+    drawn with that key alone holds."""
     shape = tuple(int(d) for d in shape)
     check_params(dist, dtype, p, low, high)
     if not shape:
@@ -396,8 +400,15 @@ def generate_batch(dist, shape, dtype, key, site, streams=(), p=None, low=0, hig
     n, inner = shape[0], shape[1:]
     m = math.prod(inner)
     dev = torch.device(device)
-    K = stream_key(as_u64(int(key)), site, streams)
-    rows = _mix_t(torch.arange(n, dtype=torch.int64, device=dev) ^ as_i64(mix(K)))   # fold(K, k)
+    if isinstance(key, torch.Tensor) and key.dim() == 1:
+        if key.numel() != n:
+            raise ValueError(f"a key per row needs {n} keys, got {key.numel()}")
+        rows = key.to(dev, torch.int64)
+        for d in [site_id(site)] + [as_u64(int(s)) for s in streams] + [0]:
+            rows = _mix_t(_mix_t(rows) ^ as_i64(d))                                  # fold(key[k], d)
+    else:
+        K = stream_key(as_u64(int(key)), site, streams)
+        rows = _mix_t(torch.arange(n, dtype=torch.int64, device=dev) ^ as_i64(mix(K)))   # fold(K, k)
     out = torch.empty(n * m, dtype=dtype, device=dev)
     if m == 0 or n == 0:
         return out.reshape(shape)
@@ -533,7 +544,7 @@ def generate_numba(dist, shape, dtype, K, p=None, low=0, high=None, start: int =
     bits = FLOAT_BITS.get(dtype, 53)
     run(buf, np.uint64(start), np.uint64(K), mode, bits, 2.0 ** -bits,
         np.asarray(COEFS64, dtype=np.float64), np.asarray(COEFS32, dtype=np.float32),
-        np.uint64(bernoulli_threshold(p) if dist == "bernoulli" else 0), int(low), int((high or 1) - low))
+        np.uint64(bernoulli_threshold(p) if dist == "bernoulli" else 0), int(low), int(high - low) if high is not None else 0)
     t = torch.from_numpy(buf)
     if t.dtype != dtype:
         t = t.to(dtype)
@@ -717,14 +728,17 @@ def _triton_kernel():
                 tl.store(out + at, zt, mask=ok)
             tl.debug_barrier()   # the list is rewritten by the next block
 
-    @triton.jit
-    def _kernel(out, n, start, k_hi, k_lo, c, t_hi, t_lo, low, span, MODE: tl.constexpr,
+    @triton.jit(do_not_specialize=["k_hi", "k_lo", "t_hi", "t_lo", "span"])   # a value of 1 would become a constexpr int
+    def _kernel(out, n, start, k_hi, k_lo, c, t_hi, t_lo, low, span, kp, MODE: tl.constexpr,
                 BITS: tl.constexpr, F64: tl.constexpr, NLOG: tl.constexpr, OUT_DTYPE: tl.constexpr,
-                BLOCK: tl.constexpr):
+                BLOCK: tl.constexpr, DEVKEY: tl.constexpr = False):
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
         keep = offs < n
-        K = (k_hi.to(tl.uint64) << 32) | k_lo.to(tl.uint64)
+        if DEVKEY:   # the key as an int64 on the device (a compiled step's key input, no host read)
+            K = tl.load(kp).to(tl.uint64, bitcast=True)
+        else:
+            K = (k_hi.to(tl.uint64) << 32) | k_lo.to(tl.uint64)
         h = _tk_mixu((offs + start).to(tl.uint64) ^ K)
         if MODE == 0:
             if BITS <= 24:   # exact in float32: no float64 work on the GPU
@@ -794,11 +808,30 @@ def generate_triton(dist, shape, dtype, K, p=None, low=0, high=None, device="cud
         return out.reshape(shape)
     block, warps = NORMAL_LAUNCH[False] if dist == "normal" else (1024, 4)
     thresh = bernoulli_threshold(p) if dist == "bernoulli" else 0
+    dev_key = isinstance(K, torch.Tensor)
+    kh, kl = (0, 0) if dev_key else (K >> 32, K & 0xFFFFFFFF)
     kernel[((n + block - 1) // block,)](
-        out, n, start, K >> 32, K & 0xFFFFFFFF, coef, thresh >> 32, thresh & 0xFFFFFFFF, int(low),
-        int((high or 1) - low), MODE=mode, BITS=bits, F64=f64, NLOG=NLOG64 if f64 else NLOG32,
-        OUT_DTYPE=half_out or tl_of[dtype], BLOCK=block, num_warps=warps, enable_fp_fusion=False)
+        out, n, start, kh, kl, coef, thresh >> 32, thresh & 0xFFFFFFFF, int(low),
+        int(high - low) if high is not None else 0, K if dev_key else coef, MODE=mode, BITS=bits, F64=f64,
+        NLOG=NLOG64 if f64 else NLOG32, OUT_DTYPE=half_out or tl_of[dtype], BLOCK=block, num_warps=warps,
+        enable_fp_fusion=False, DEVKEY=dev_key)
     return out.reshape(shape)
+
+
+def stream_key_tensor(key: torch.Tensor, site: Union[str, int], streams: Sequence[torch.Tensor] = ()) -> torch.Tensor:
+    """stream_key computed on the key's device from int64 tensors (wrapping int64 arithmetic,
+    the same 64 bits): a compiled step derives its draw key without reading the key on the host."""
+    def fold_t(k, d):
+        return _mix_t(_mix_t(k) ^ d)
+    k = fold_t(key.reshape(()).to(torch.int64), as_i64(site_id(site)))
+    for s in streams:
+        k = fold_t(k, s.reshape(()).to(torch.int64))
+    return k
+
+
+def device_key_ok(dist: str, dtype: torch.dtype) -> bool:
+    """Whether generate_triton takes a device key for this draw (every draw but float64 normals)."""
+    return not (dist == "normal" and dtype == torch.float64)
 
 
 # ----------------------------------------------------------------------------- entry point

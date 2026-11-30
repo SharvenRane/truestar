@@ -38,7 +38,13 @@ def _check_index(i: int, n: int) -> int:
 
 class ArraySource:
     """In memory arrays (numpy or torch) of the same length; sample ``i`` is ``(a[i], b[i], ...)``,
-    or ``a[i]`` for one array."""
+    or ``a[i]`` for one array.
+
+    Args:
+        arrays: one or more numpy arrays or torch tensors of the same length.
+    Raises:
+        TS1381: when no array is given or the lengths differ.
+    """
 
     def __init__(self, *arrays: Any):
         if not arrays:
@@ -59,10 +65,22 @@ class ArraySource:
         return self._pack([a[i] for a in self.arrays])
 
     def get_batch(self, indices: np.ndarray):
+        """Read the samples at ``indices`` in one step.
+
+        Args:
+            indices: integer positions of the samples, in the order wanted.
+        Returns:
+            A contiguous numpy array ``a[indices]``, or a tuple of them for several arrays.
+        """
         idx = np.asarray(indices, dtype=np.int64)
         return self._pack([np.ascontiguousarray(a[idx]) for a in self.arrays])
 
     def fingerprint(self) -> str:
+        """A short hash of the layout of the arrays, not their contents.
+
+        Returns:
+            16 hex characters, from the dtype and shape of every array.
+        """
         h = hashlib.sha256()
         for a in self.arrays:
             h.update(f"{a.dtype.str}{a.shape}".encode())
@@ -71,7 +89,14 @@ class ArraySource:
 
 class MemmapSource(ArraySource):
     """Arrays on disk read through numpy memory maps: ``.npy`` files (``MemmapSource("x.npy",
-    "y.npy")``) or raw files given as ``(path, dtype, shape)``. Only the rows a batch needs are read."""
+    "y.npy")``) or raw files given as ``(path, dtype, shape)``. Only the rows a batch needs are read.
+
+    Args:
+        files: paths of ``.npy`` files, or tuples ``(path, dtype, shape)`` for raw files.
+        offset: byte offset where the data starts in a raw file (int, default 0).
+    Raises:
+        TS1381: when a file does not exist.
+    """
 
     def __init__(self, *files: Any, offset: int = 0):
         self.files = []
@@ -103,6 +128,11 @@ class MemmapSource(ArraySource):
         self._open()
 
     def fingerprint(self) -> str:
+        """A short hash of the array layout and the size of every file.
+
+        Returns:
+            16 hex characters.
+        """
         h = hashlib.sha256(ArraySource.fingerprint(self).encode())
         for path, _, _ in self.files:
             h.update(str(os.path.getsize(path)).encode())
@@ -118,7 +148,18 @@ class FolderSource:
     """The files under ``root`` matching ``suffixes`` (all files when empty), in the byte order of
     their UTF-8 relative paths with ``/`` separators, which is the same on every OS. Sample ``i`` is
     ``reader(path)`` (the file's bytes by default); with ``labels=True`` it is ``(reader(path),
-    label)`` where the label is the index of the file's top level folder among the sorted folders."""
+    label)`` where the label is the index of the file's top level folder among the sorted folders.
+
+    Args:
+        root: folder to scan (str).
+        suffixes: file name endings to keep, case insensitive (default empty, every file).
+        reader: function from a path to a sample (default reads the file's bytes).
+        labels: whether a sample is ``(reader(path), label)`` with the label the index of the top level folder
+            (default False).
+    Raises:
+        TS1381: when the folder does not exist, has no matching files, or ``labels`` is True and there are no sub
+            folders.
+    """
 
     def __init__(self, root: str, suffixes: Sequence[str] = (), reader: Callable[[str], Any] = _read_bytes,
                  labels: bool = False):
@@ -148,6 +189,15 @@ class FolderSource:
         return len(self.files)
 
     def path(self, i: int) -> str:
+        """The absolute path of sample ``i``'s file.
+
+        Args:
+            i: sample index; negative values count from the end.
+        Returns:
+            Path string under ``root``.
+        Raises:
+            TS1381: when ``i`` is out of range.
+        """
         return os.path.join(self.root, *self.files[_check_index(i, len(self))].split("/"))
 
     def __getitem__(self, i: int):
@@ -158,6 +208,11 @@ class FolderSource:
         return x
 
     def fingerprint(self) -> str:
+        """A short hash of the file list.
+
+        Returns:
+            16 hex characters, from the sorted relative paths of the files.
+        """
         h = hashlib.sha256()
         for r in self.files:
             h.update(r.encode("utf-8") + b"\0")
@@ -167,7 +222,15 @@ class FolderSource:
 class LinesSource:
     """One sample per line of a text file (UTF-8). ``parse`` maps the line (without its line
     ending) to a sample; ``JsonLinesSource`` parses each line as JSON. Line offsets are indexed once;
-    a read seeks to the line, so the file is never held in memory."""
+    a read seeks to the line, so the file is never held in memory.
+
+    Args:
+        path: text file (str, UTF-8).
+        parse: function from a line without its ending to a sample (default None, the line as text).
+        skip_empty: whether lines of zero bytes are skipped (default True).
+    Raises:
+        TS1381: when the file does not exist.
+    """
 
     CHUNK = 1 << 22
 
@@ -219,6 +282,11 @@ class LinesSource:
         return self.parse(line) if self.parse is not None else line
 
     def fingerprint(self) -> str:
+        """A short hash of the file size and the number of samples.
+
+        Returns:
+            16 hex characters.
+        """
         return hashlib.sha256(f"{self._size}:{len(self)}".encode()).hexdigest()[:16]
 
     def __del__(self):
@@ -231,7 +299,14 @@ class LinesSource:
 
 
 class JsonLinesSource(LinesSource):
-    """A JSONL file: sample ``i`` is ``json.loads`` of line ``i``."""
+    """A JSONL file: sample ``i`` is ``json.loads`` of line ``i``.
+
+    Args:
+        path: JSON lines file (str).
+        skip_empty: whether empty lines are skipped (default True).
+    Raises:
+        TS1381: when the file does not exist.
+    """
 
     def __init__(self, path: str, skip_empty: bool = True):
         super().__init__(path, json.loads, skip_empty)

@@ -42,6 +42,7 @@ from .codes import Issue
 from .opdrill import OpResult
 from .compare import (
     DIVERGENT,
+    DIVERGENT_CAP,
     DIVERGENT_FACTOR,
     DTYPE_FLOOR,
     OK,
@@ -57,6 +58,24 @@ _STACK_KINDS = ("inductor", "ort", "trt", "truestar")  # Backend.kind of compile
 
 @dataclass
 class LayerResult:
+    """The check verdict for one module: its ``isolated`` and ``propagated`` error against the reference
+    (``Diff``), the ``threshold`` it was judged by and its ``status``; ``key`` and ``name`` identify it.
+
+    Args:
+        key: the key that identifies the module in the model.
+        name: the module's qualified name.
+        type_name: the class name of the module.
+        is_leaf: True when the module has no child modules.
+        isolated: the error (a Diff) of the module replayed alone, or None when it was not replayed or diverged.
+        propagated: the error (a Diff) of the module's output as it comes out of the whole run, or None.
+        threshold: the error bound this module was judged by.
+        status: the verdict for this module.
+        replayed: True (default) when the module was replayed alone.
+        error: the error text when the module raised, "" by default.
+        bias: a dict with the result of the lean test (errors that lean one way), or None.
+        ill_conditioned: a dict describing an ill conditioned module, or None.
+    """
+
     key: str
     name: str
     type_name: str
@@ -70,8 +89,18 @@ class LayerResult:
     # Lean test of the isolated replay (truestar.bias, TS961): the worst output's LeanResult as a
     # dict, None when the module was not replayed or diverged.
     bias: Optional[Dict[str, Any]] = None
+    # Conditioning test (TS015): set when the module's own error is explained by the rounding its
+    # float64 math amplifies (see _ill_conditioned); the status is then at most SUSPECT.
+    ill_conditioned: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The module verdict as a JSON compatible dict.
+
+        Returns:
+            A dict with key, name, type, leaf, status, replayed, threshold, error, bias and ill_conditioned, and
+            ``isolated`` and ``propagated`` as dicts of rel_err, max_abs, nonfinite_mismatch, shape_mismatch, note,
+            local_err and local_at (None when that error was not measured).
+        """
         def d(x: Optional[Diff]):
             return None if x is None else {
                 "rel_err": x.rel_err,
@@ -95,11 +124,36 @@ class LayerResult:
             "propagated": d(self.propagated),
             "error": self.error,
             "bias": self.bias,
+            "ill_conditioned": self.ill_conditioned,
         }
 
 
 @dataclass
 class BackendResult:
+    """The check of one backend: its ``status``, the per module ``layers`` in execution order, the
+    ``first_divergent`` module (and ATen op) to blame, the ``output`` error, repro paths and ``issues``.
+
+    Args:
+        backend: the Backend that was checked.
+        status: the verdict of this backend, "ok" by default.
+        layers: a LayerResult per module in execution order (default empty).
+        first_divergent: the first module whose own code diverges, or None.
+        first_divergent_op: the ATen op inside that module to blame, or None.
+        output: the error (a Diff) of the final output against the reference, or None.
+        decisions: how many argmax decisions of [N, C] logits were compared (default 0).
+        flips: how many of them came out differently from the reference (default 0).
+        tie_flips: how many of the flips were near ties, within the noise of the dtype (default 0).
+        repro_path: the path of a repro script for the first divergent module, or None.
+        op_repro_path: the path of a repro script for the first divergent op, or None.
+        notes: remarks for this backend, a list of strings (default empty).
+        error: the error text when the backend run itself failed, "" by default.
+        issues: issues found on this backend (default empty).
+        blame_source: a dict locating the blamed module's source, or None.
+        stack: a dict describing the compiler or runtime stack of this backend, or None.
+        extra: further facts of the backend, a dict (default empty).
+        precision: a dict about the precision of the run, or None.
+    """
+
     backend: Backend
     status: str = OK
     layers: List[LayerResult] = field(default_factory=list)  # in execution (start) order
@@ -128,16 +182,30 @@ class BackendResult:
 
     @property
     def codes(self) -> List[str]:
+        """The distinct issue codes of this backend, in the order they were raised."""
         return _unique(i.code for i in self.issues)
 
     def add(self, code: str, message: str) -> None:
+        """Record an issue against this backend.
+
+        Args:
+            code: the TS code of the issue.
+            message: what went wrong, in words.
+        """
         self.issues.append(Issue(code, message, self.backend.name))
 
     @property
     def checked(self) -> List[LayerResult]:
+        """The layers that were replayed alone (``replayed`` is True), in execution order."""
         return [l for l in self.layers if l.replayed]
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a JSON compatible dict: status, first divergent module and op, output error, issues, layers.
+
+        Returns:
+            A dict. ``first_divergent`` is the module key (or None), ``output`` holds rel_err, max_abs, nonfinite_mismatch,
+            local_err and local_at, and ``extra`` appears only when the backend recorded extra facts.
+        """
         return {
             "backend": self.backend.as_dict(),
             "status": self.status,
@@ -170,6 +238,19 @@ class BackendResult:
 
 @dataclass
 class CheckReport:
+    """What ``truestar.check`` returns: one BackendResult per backend compared with the ``reference``, the
+    backends ``skipped`` with a reason, and report level ``issues``. ``status`` is the worst backend status.
+
+    Args:
+        model_name: the name of the checked model.
+        dtype: the torch dtype the model was checked in.
+        reference: the name of the backend every other backend is compared with.
+        results: one BackendResult per backend that ran.
+        skipped: (backend name, reason) pairs for backends that did not run.
+        notes: report level remarks, a list of strings (default empty).
+        issues: report level issues, not tied to one backend (default empty).
+    """
+
     model_name: str
     dtype: torch.dtype
     reference: str
@@ -180,17 +261,26 @@ class CheckReport:
 
     @property
     def all_issues(self) -> List[Issue]:
+        """Report level issues followed by the issues of every backend result."""
         return list(self.issues) + [i for r in self.results for i in r.issues]
 
     @property
     def codes(self) -> List[str]:
+        """The distinct issue codes of the whole report, in the order they were raised."""
         return _unique(i.code for i in self.all_issues)
 
     @property
     def status(self) -> str:
+        """The worst status over the backend results; OK when there are none."""
         return worst(*[r.status for r in self.results]) if self.results else OK
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON compatible dict: model, dtype, reference, status, skipped, codes, issues, results.
+
+        Returns:
+            A dict with ``dtype`` as a name without the "torch." prefix and ``skipped`` as a list of backend and
+            reason pairs.
+        """
         return {
             "model": self.model_name,
             "dtype": str(self.dtype).replace("torch.", ""),
@@ -204,9 +294,21 @@ class CheckReport:
         }
 
     def to_json(self) -> str:
+        """The report as indented JSON text.
+
+        Returns:
+            ``json.dumps`` of ``as_dict()`` with indent 2; values JSON cannot encode are written with ``str``.
+        """
         return json.dumps(self.as_dict(), indent=2, default=str)
 
     def to_text(self, top: int = 5) -> str:
+        """The report as human readable text.
+
+        Args:
+            top: how many of the worst modules to list per backend (default 5).
+        Returns:
+            The rendered text.
+        """
         from .report import render_text
 
         return render_text(self, top=top)
@@ -320,6 +422,79 @@ class NoiseFloor:
         return self._memo[k]
 
 
+# Conditioning test (TS015). Every backend gets the inputs and weights rounded to the model dtype,
+# and a correct kernel then gives the exact answer for data moved by about one rounding of the
+# arithmetic it computes in (backward error analysis). That arithmetic is float32 for float32 and
+# narrower dtypes (float16 and bfloat16 kernels accumulate in float32), float64 for float64, and
+# TF32 for matmuls and convolutions run in TF32. So the exact float64 math on inputs and weights
+# rounded to the model dtype and then moved by one unit roundoff of that arithmetic shows the error
+# no correct run avoids. A flagged module whose own error is within ILL_FACTOR times that is ill
+# conditioned, not shown to be wrong. ILL_FACTOR matches the 10x of the calibrated noise floor.
+ILL_FACTOR = 10.0
+ILL_SEEDS = 3
+TF32_UNIT_ROUNDOFF = 2.0 ** -11
+
+
+def _unit_roundoff(dtype: torch.dtype, tf32: bool) -> float:
+    """Unit roundoff of the arithmetic a correct kernel computes `dtype` in."""
+    u = float(torch.finfo(torch.float64 if dtype == torch.float64 else torch.float32).eps) / 2.0
+    return max(u, TF32_UNIT_ROUNDOFF) if tf32 else u
+
+
+def _arith_name(dtype: torch.dtype, tf32: bool) -> str:
+    return "TF32" if tf32 else ("float64" if dtype == torch.float64 else "float32")
+
+
+def _perturbed(t: torch.Tensor, dtype: torch.dtype, u: float, g: torch.Generator) -> torch.Tensor:
+    """t rounded to dtype, in float64, each element moved by a relative amount in [-u, u]. Zeros,
+    infinities and NaN stay as they are; integer and bool tensors are returned unchanged."""
+    if not t.is_floating_point():
+        return t
+    x = t.detach().to("cpu").to(dtype).to(torch.float64)
+    r = torch.rand(x.shape, generator=g, dtype=torch.float64) * 2.0 - 1.0
+    return x * (1.0 + u * r)
+
+
+def _ill_conditioned(base: nn.Module, c: Call, dtype: torch.dtype, u: float,
+                     iso: Diff, thr: float) -> Optional[Dict[str, Any]]:
+    """Evidence that module call `c` amplifies rounding: a dict when the backend's own error `iso`
+    is within ILL_FACTOR times the error of the exact float64 math on data moved by one rounding,
+    None otherwise (also when that cannot be measured). Needs a float64 reference."""
+    if iso is None or iso.nonfinite_mismatch or iso.shape_mismatch:
+        return None
+    if not all(t.dtype == torch.float64 for t in c.outputs if t.is_floating_point()):
+        return None  # degraded reference (TS003): no exact math to compare with
+    if not (iso.rel_err == iso.rel_err and iso.rel_err < float("inf")):
+        return None
+    rel, loc = 0.0, 0.0
+    try:
+        for seed in range(ILL_SEEDS):
+            g = torch.Generator().manual_seed(seed)
+            mod = copy.deepcopy(_module_by_name(base, c.name)).to(torch.float64)
+            with torch.no_grad():
+                for t in list(mod.parameters()) + list(mod.buffers()):
+                    if t.is_floating_point():
+                        t.copy_(_perturbed(t, dtype, u, g))
+            moved = copy.copy(c)
+            moved.args = map_tensors(c.args, lambda t: _perturbed(t, dtype, u, g))
+            moved.kwargs = map_tensors(c.kwargs, lambda t: _perturbed(t, dtype, u, g))
+            d = diff_lists(_replay(mod, moved, "cpu", torch.float64), c.outputs)
+            if d.nonfinite_mismatch or d.shape_mismatch:
+                return None  # an amplification that cannot be put in numbers proves nothing
+            rel, loc = max(rel, d.rel_err), max(loc, d.local_err)
+    except Exception:
+        return None
+    if not (rel > 0.0 and rel < float("inf")):
+        return None
+    if iso.rel_err > ILL_FACTOR * rel:
+        return None
+    if iso.local_status(thr) != OK and iso.local_err > ILL_FACTOR * loc:
+        return None  # one slice is off by more than the conditioning explains
+    return {"unit_roundoff": u, "perturbed_rel_err": rel, "perturbed_local_err": loc,
+            "amplification": rel / u, "own_rel_err": iso.rel_err, "factor": ILL_FACTOR,
+            "seeds": ILL_SEEDS}
+
+
 def _decisions(out: torch.Tensor, ref: torch.Tensor, threshold: float) -> Tuple[int, int, int]:
     """(decisions, flips, near tie flips) for [N, C] logits; (0, 0, 0) otherwise."""
     if out.ndim != 2 or out.shape[1] < 2 or out.shape != ref.shape:
@@ -402,6 +577,42 @@ def check(
         drill_ops: trace the blamed module at the ATen op level to name the op at fault.
         stack_options: per stack backend name, options for its runner (test and study hooks such
             as an injected fault; see truestar.stacks). Never needed for normal use.
+        model_name: the name shown in the report; default None, the model's class name.
+        train: False (default) checks eval mode; True checks training mode as described under ``model``.
+            Refused on compiler and runtime (stack) backends.
+        seed: the dropout key seed in training mode, default 0.
+    Returns:
+        A ``CheckReport``: ``results`` (one ``BackendResult`` per checked backend, each with
+        ``status`` "ok", "suspect" or "divergent", the per module ``layers``, ``first_divergent``,
+        ``output`` error, ``codes`` and ``issues``), ``skipped`` (backend, reason) pairs,
+        ``reference`` ("CPU float64", or the model dtype when float64 could not run), ``status``
+        (the worst backend status), ``codes``, and ``to_text()``, ``to_json()`` and ``as_dict()``.
+        A model that fails on a backend gives a divergent result with TS002, not an exception.
+    Raises:
+        TS001 (BackendUnavailable): when a backend named in ``backends`` is not available here, or
+            when ``train=True`` is asked of a compiler or runtime backend.
+        TS005 (ReferenceFailed): when the model cannot run on the CPU at all, so there is no reference.
+    Example:
+        import torch
+        import truestar
+
+        class MLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc1 = torch.nn.Linear(16, 32)
+                self.act = torch.nn.GELU()
+                self.fc2 = torch.nn.Linear(32, 5)
+
+            def forward(self, x):
+                return self.fc2(self.act(self.fc1(x)))
+
+        torch.manual_seed(0)
+        report = truestar.check(MLP(), torch.randn(8, 16), backends=["cpu"])
+        cpu = report.results[0]
+        assert report.reference == "CPU float64"
+        assert cpu.backend.name == "cpu" and cpu.status == "ok", report.to_text()
+        assert report.status == "ok" and "TS010" not in report.codes
+        assert isinstance(report.to_json(), str)
     """
     args = (inputs,) if isinstance(inputs, torch.Tensor) else tuple(inputs)
     kwargs = dict(kwargs or {})
@@ -570,6 +781,26 @@ def _lean(outs, refs, thr: float) -> Optional[Dict[str, Any]]:
     return None if best is None else best.as_dict()
 
 
+def _report_lifted(res: "BackendResult", tdt: torch.dtype) -> None:
+    """TS016: modules whose own error is over DIVERGENT_CAP and over twice their noise floor, not
+    DIVERGENT only because that measured noise floor lifted the threshold (compare.lifted_by_noise).
+    The status stays: a correct run of the module in this precision is within 10x of it."""
+    from .compare import lifted_by_noise
+
+    hit = [l for l in res.layers if l.replayed and l.isolated is not None
+           and l.status != DIVERGENT and lifted_by_noise(l.isolated.rel_err, l.threshold, tdt)]
+    if not hit:
+        return
+    parts = [f"module {l.key} ({l.type_name}) own error {l.isolated.rel_err:.1e} vs threshold "
+             f"{l.threshold:.1e} (noise floor {l.threshold / 10:.1e})" for l in hit[:5]]
+    more = f"; {len(hit) - 5} more" if len(hit) > 5 else ""
+    tag = str(tdt).replace("torch.", "")
+    res.add("TS016", "threshold lifted by the noise floor: " + "; ".join(parts) + more
+            + f". Over {DIVERGENT_CAP:g} relative error is divergent in any precision, but a "
+            f"correct {tag} run of these modules is already far off float64, so the check can "
+            "only say the backend is within 10x of it: compute them in a wider dtype to judge.")
+
+
 def _report_lean(res: BackendResult, ref_by_key) -> None:
     """TS961 for every replayed module whose own errors lean and none of whose children's do (a
     parent inherits its children's lean)."""
@@ -648,7 +879,7 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
             results[c.key] = LayerResult(c.key, c.name, c.type_name, c.is_leaf, None, prop, thr, OK,
                                          replayed=False)
             continue
-        iso, err, lean = None, "", None
+        iso, err, lean, ill = None, "", None, None
         try:
             outs = _replay(_module_by_name(dev_model, c.name), c, b.device, dtype, ctx())
             iso = diff_lists(outs, c.outputs)
@@ -660,26 +891,53 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             status = DIVERGENT
+        if status != OK and not err:
+            tf32 = _uses_tf32(b, c, op_counting)
+            ill = _ill_conditioned(base, c, dtype, _unit_roundoff(tdt, tf32), iso, thr)
+            if ill is not None:
+                ill["arithmetic"] = _arith_name(tdt, tf32)
+            if ill is not None:
+                status = SUSPECT  # amplified rounding: a finding, but not a wrong backend
         results[c.key] = LayerResult(c.key, c.name, c.type_name, c.is_leaf, iso, prop, thr, status,
-                                     True, err, lean)
+                                     True, err, lean, ill)
         res.status = worst(res.status, status)
 
     res.layers = sorted(results.values(), key=lambda l: ref_by_key[l.key].start)
     _report_lean(res, ref_by_key)
+    _report_lifted(res, tdt)
     bad = [l for l in res.layers if l.status != OK]
     divergent = [l for l in bad if l.status == DIVERGENT]
     res.first_divergent = divergent[0] if divergent else (bad[0] if bad else None)
+    ill = [l for l in bad if l.ill_conditioned is not None]
+    if ill:
+        tag = str(dtype).replace("torch.", "")
+        parts = []
+        for l in ill[:5]:
+            e = l.ill_conditioned
+            parts.append(
+                f"module {l.key} ({l.type_name}) own error {l.isolated.rel_err:.1e} vs threshold "
+                f"{l.threshold:.1e}, but its exact float64 output already moves by "
+                f"{e['perturbed_rel_err']:.1e} when its inputs and weights, rounded to {tag}, move "
+                f"by one {e['arithmetic']} rounding (unit roundoff {e['unit_roundoff']:.1e}): an "
+                f"amplification of {e['amplification']:.1e}, and the backend's error is within "
+                f"{e['factor']:g}x of that")
+        more = f"; {len(ill) - 5} more" if len(ill) > 5 else ""
+        res.add("TS015", "ill conditioned, the backend is not shown to be wrong: " + "; ".join(parts)
+                + more + f". No correct {tag} run can do much better: compute these modules in a "
+                "wider dtype or rewrite the formula (for example avoid dividing by a value that "
+                "cancels to near zero).")
     fd = res.first_divergent
     if fd is not None:
         own = fd.isolated.rel_err if fd.isolated is not None else float("nan")
         why = (fd.isolated.explain(fd.threshold) if fd.isolated is not None
                else f"error {own:.2e} vs threshold {fd.threshold:.1e}")
         others = len(bad) - 1
-        res.add(
-            "TS010" if fd.status == DIVERGENT else "TS011",
-            f"module {fd.key} ({fd.type_name}) own {why}"
-            + (f"; {others} more module(s) over threshold" if others else ""),
-        )
+        if fd.ill_conditioned is None:  # an ill conditioned module is reported as TS015 above
+            res.add(
+                "TS010" if fd.status == DIVERGENT else "TS011",
+                f"module {fd.key} ({fd.type_name}) own {why}"
+                + (f"; {others} more module(s) over threshold" if others else ""),
+            )
         if fd.error:
             res.add("TS014", f"module {fd.key} raised when replayed on {b.name}: {fd.error}")
         ideal = noise.get(fd.key) if b.sim else None
@@ -703,6 +961,11 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
     res.output = diff_lists(out_flat, ref_flat)
     model_tf32 = b.tf32 and (not op_counting or any(c.tf32_ops > 0 for c in ref_calls))
     out_status = res.output.status(threshold_for(tdt, model_tf32, None))
+    if out_status == DIVERGENT and bad and not divergent and all(l.ill_conditioned for l in bad):
+        # Every module over threshold is ill conditioned and none is wrong: the output error is
+        # that amplified rounding carried forward, reported as TS015 above.
+        out_status = SUSPECT
+        res.status = worst(res.status, SUSPECT)
     if out_status == DIVERGENT:
         res.status = worst(res.status, DIVERGENT)
         if res.first_divergent is None:

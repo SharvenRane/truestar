@@ -3,7 +3,7 @@
 ``CompiledTrainStep`` owns the carried values (params, optimizer state) as device tensors and calls the
 compiled step program once per step, donating them, so the update writes the new values over the old
 buffers (docs/MEMORY.md, Donation). With ``graph=True`` the step is replayed from one CUDA graph after
-its checked first call: the host cost of issuing every kernel disappears (docs/TRAINING.md, Compiled).
+its checked first call: the host cost of issuing every kernel disappears (docs/history/TRAINING_LOG.md, Compiled).
 
     cs = CompiledTrainStep(step, "cuda", "float32", graph=True)
     for x, y in loader:
@@ -153,14 +153,20 @@ class CompiledTrainStep:
     # -- the graph
 
     def _capture(self, batch, lr) -> None:
-        backup = {n: t.clone() for n, t in self.state.items()}
         static_b = {n: t.clone() for n, t in batch.items()}
         static_lr = self._lr(lr)
         ptrs = {n: t.data_ptr() for n, t in self.state.items()}
-        # a plain call on a copy of the state, for the bitwise comparison with the first replay
+        # a plain call on a copy of the state, for the bitwise comparison with the first replay. Its
+        # results wait on the host, and the copy that restores the state is made only afterwards, so
+        # the capture holds one extra copy of the state on the GPU at a time, not two (a 124M param
+        # model carries 1.5 GiB of params and moments).
         ref_state = {n: t.clone() for n, t in self.state.items()}
         ref_head = self._plain(static_b, static_lr, ref_state)
         torch.cuda.synchronize()
+        ref_state = {n: t.cpu() for n, t in ref_state.items()}
+        ref_head = [t.cpu() for t in ref_head]
+        torch.cuda.empty_cache()       # the plain calls' cached blocks: the graph allocates from its own pool
+        backup = {n: t.clone() for n, t in self.state.items()}
         g = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -198,8 +204,10 @@ class CompiledTrainStep:
         self._g.replay()
         torch.cuda.synchronize()
         self._check_pending()
-        bad = [n for n in self.carried if not _same_bits(state[n], ref_state[n])]
-        bad += [k for k, a, r in zip(("loss", "grad_norm", "nonfinite"), self._head, ref_head) if not _same_bits(a, r)]
+        bad = [n for n in self.carried if not _same_bits(state[n].cpu(), ref_state[n])]
+        bad += [k for k, a, r in zip(("loss", "grad_norm", "nonfinite"), self._head, ref_head)
+                if not _same_bits(a.cpu(), r)]
+        del ref_state
         if bad:
             self._g = None
             raise GraphCaptureError(f"[TS780] the first replay of the captured training step differs bit for bit "

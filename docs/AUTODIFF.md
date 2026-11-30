@@ -527,6 +527,22 @@ pass to carry several cotangents into one node); no custom forward mode rule; ge
 uniform per input, so a rule that is wrong only far outside `domain` passes; the check runs on the
 float64 reference interpreter, so it verifies the mathematics, not a low precision kernel.
 
+## Gradient checkpointing of straight line code (added 2026-11-25)
+
+`ops.checkpoint(fn, *args)` inside a native function (fn: a native function, an `nn` layer or an
+`nn.inline` function returning one floating point tensor) becomes one `custom_vjp` node whose
+`fwd` region is fn's body and whose `bwd` region is the reverse mode gradient of `fwd`. The
+backward therefore recomputes fn's forward from fn's inputs instead of keeping its intermediates,
+the trade `torch.utils.checkpoint` makes, as a program transformation (frontend/checkpoint.py).
+Every tensor fn reads (arguments, parameter trees, the random key) is a region input, so random
+ops replay the same keyed bits. Loops keep their own policy (`loop_memory`).
+
+Verified (tests/test_checkpoint_native.py): six residual MLP blocks (32 to 128 to 32) give
+gradients bitwise equal to the unchecked program on the float64 reference and equal to
+torch.autograd with and without `torch.utils.checkpoint` within 1e-12; the compiled CPU float32
+training program plans 0.93 MB at its peak instead of 3.67 MB (B = 512); dropout inside a checkpoint
+gets the gradient of the mask the forward drew. A function returning several tensors is refused.
+
 ## Pain ledger mapping
 
 | Row | How this serves it | Still open |

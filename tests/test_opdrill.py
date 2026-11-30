@@ -5,6 +5,7 @@ import json
 import os
 import runpy
 import sys
+import warnings
 
 import pytest
 import torch
@@ -342,3 +343,147 @@ def test_dtype_independent_module_has_no_code_difference():
     ref, _ = opdrill.trace_ops(copy.deepcopy(block).double(), (x.double(),), {})
     low, _ = opdrill.trace_ops(block, (x,), {})
     assert opdrill.code_difference(ref, low, torch.float32) is None
+
+
+class _CopyUp(nn.Module):
+    """Upcasts with x.to("cpu", torch.float64): a no op in the float64 reference, a real
+    aten._to_copy in the float32 run (the shape of pytorch 197715). non_blocking=True marks this
+    copy, so a fault can target it and not the checker's own conversions; the marker is in the
+    op's arguments, so the fault also fires when the drilldown replays the op alone."""
+
+    def forward(self, x):
+        y = x.to("cpu", torch.float64, non_blocking=True)
+        return (y * 2.0).to(x.dtype)
+
+
+class _CopyNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(8, 6)
+        self.up = _CopyUp()
+        self.out = nn.Linear(6, 3)
+
+    def forward(self, x):
+        return self.out(self.up(self.fc(x)))
+
+
+def test_broken_copy_is_named_not_blamed_on_a_dtype_branch(tmp_path):
+    """A conversion that only the low precision run performs is not a dtype branch. When that copy
+    writes nothing (pytorch 197715), the drilldown names the copy instead of telling the user to
+    look for a branch on the dtype."""
+    torch.manual_seed(0)
+    fault = OpFault("aten._to_copy", "cpu", amount=-1.0,
+                    when=lambda a, k: (k.get("non_blocking") and a[0].dtype == torch.float32
+                                       and k.get("dtype") == torch.float64))
+    with fault:
+        rep = truestar.check(_CopyNet(), torch.randn(4, 8), backends=["cpu"],
+                             repro_dir=str(tmp_path))
+    assert fault.hits > 0
+    cpu = result(rep, "cpu")
+    assert cpu.first_divergent.name == "up", rep.to_text()
+    assert not any("differs by dtype" in n for n in cpu.notes), rep.to_text()
+    op = cpu.first_divergent_op
+    assert op is not None and op.op == "aten._to_copy.default", rep.to_text()
+
+
+def test_conversions_alone_are_not_a_code_difference():
+    torch.manual_seed(0)
+    x = torch.randn(4, 8)
+    ref, _ = opdrill.trace_ops(_CopyUp(), (x.double(),), {})
+    low, _ = opdrill.trace_ops(_CopyUp(), (x,), {})
+    assert opdrill.code_difference(ref, low, torch.float32) is None
+
+
+class _SparseScale(nn.Module):
+    """A SparseCsr tensor through a sparse op (aten.mul on CSR), then a dense matmul."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = nn.Parameter(torch.randn(8, 3))
+
+    def forward(self, x):
+        s = x.to_sparse_csr()
+        return (s * 2.0) @ self.w
+
+
+def _sparse_input():
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(6, 8, generator=g)
+    return x * (torch.rand(6, 8, generator=g) > 0.6)
+
+
+def _sparse_fault():
+    return OpFault("aten.mul.Tensor", "cpu", amount=0.5, skip_float64=True,
+                   when=lambda a, k: a[0].layout == torch.sparse_csr)
+
+
+def test_sparse_csr_op_is_named_not_a_drilldown_failure(tmp_path, monkeypatch):
+    """pytorch 204679, sparse variant: the drilldown failed with "unsupported tensor layout:
+    SparseCsr". Sparse outputs are compared by their dense values, the op is named, and its op
+    repro replays it with the original layout."""
+    torch.manual_seed(0)
+    fault = _sparse_fault()
+    with fault, warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # "Sparse CSR tensor support is in beta state"
+        rep = truestar.check(_SparseScale(), _sparse_input(), backends=["cpu"],
+                             repro_dir=str(tmp_path))
+    assert fault.hits > 0
+    cpu = result(rep, "cpu")
+    assert not any("op drilldown failed" in n for n in cpu.notes), rep.to_text()
+    op = cpu.first_divergent_op
+    assert op is not None and op.op == "aten.mul.Tensor", rep.to_text()
+    path = cpu.op_repro_path
+    assert path and os.path.isfile(path), rep.to_text()
+
+    def exit_code(fault):
+        monkeypatch.setattr(sys, "argv", [path])
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                if fault:
+                    with _sparse_fault():
+                        runpy.run_path(path, run_name="__main__")
+                else:
+                    runpy.run_path(path, run_name="__main__")
+        except SystemExit as e:
+            return e.code
+        return 0
+
+    assert exit_code(fault=True) == 1  # the corrupted sparse op reproduces
+    assert exit_code(fault=False) == 0  # the stock op is correct
+
+
+def test_sparse_csr_model_without_fault_is_clean():
+    torch.manual_seed(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rep = truestar.check(_SparseScale(), _sparse_input(), backends=["cpu"])
+    assert result(rep, "cpu").status == "ok", rep.to_text()
+
+
+class _ScaleThenTanh(nn.Module):
+    def forward(self, x):
+        return torch.tanh(x * 3.0)
+
+
+def test_op_that_cannot_be_checked_is_skipped_with_a_note(monkeypatch):
+    """An op whose comparison or replay raises is skipped with a note; the ops after it are still
+    checked and a wrong one is named, instead of the whole drilldown failing."""
+    real = opdrill._isolate
+
+    def isolate(dev, *a, **k):
+        if dev.name == "aten.mul.Tensor":
+            raise RuntimeError("unsupported tensor layout: Test")
+        return real(dev, *a, **k)
+
+    monkeypatch.setattr(opdrill, "_isolate", isolate)
+    torch.manual_seed(0)
+    with OpFault("aten.mul.Tensor", "cpu", amount=0.5, skip_float64=True), \
+            OpFault("aten.tanh.default", "cpu", amount=0.5, skip_float64=True):
+        rep = truestar.check(_ScaleThenTanh(), torch.randn(4, 8), backends=["cpu"])
+    cpu = result(rep, "cpu")
+    assert not any("op drilldown failed" in n for n in cpu.notes), rep.to_text()
+    assert any("skipped 1 op(s) that could not be compared or replayed: aten.mul.Tensor (op 1: "
+               "RuntimeError: unsupported tensor layout: Test)" in n for n in cpu.notes), rep.to_text()
+    op = cpu.first_divergent_op
+    assert op is not None and op.op == "aten.tanh.default", rep.to_text()

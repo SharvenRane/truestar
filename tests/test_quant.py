@@ -73,7 +73,7 @@ def test_quantize_weight_layout_and_exact_dequantize(spec):
     rel = float((d - w.double()).norm() / w.double().norm())
     assert rel < {"int8": 0.01, "fp8": 0.06}.get(q.fmt.kind, 0.15), rel
     c = q.codes()
-    if q.fmt.kind == "int4":
+    if q.fmt.kind == "int4" and not q.fmt.zp:
         assert int(c.min()) >= -8 and int(c.max()) <= 7
         # layout: byte j of a group holds inputs j (low nibble) and j + G/2 (high nibble)
         G = q.fmt.group
@@ -246,3 +246,21 @@ def test_quant_linear_raises_on_a_kernel_bug():
     ql.inject = "group_scale_shift"
     with pytest.raises(V.QuantKernelMismatchError, match="proj"):
         ql(torch.randn(7, 256, device="cuda", dtype=torch.float16))   # a new shape: checked
+
+
+@cuda
+@pytest.mark.parametrize("dt", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("K", [4096, 1000])
+def test_w8_rows_are_batch_invariant(dt, K):
+    """r1 follow up: every M bucket of the w8 kernel uses BK = 128, so a row's K summation order
+    does not depend on how many rows the batch has: each row computed in batches of 1 to 200
+    (all three tile buckets) has the same bits as computed alone."""
+    from truestar.quant import kernels as Q
+    assert {Q._tiles(m, "w8")[2] for m in (1, 16, 17, 64, 65, 4096)} == {128}
+    x, w = _xw(200, K, 384, dt)
+    qw = F.quantize_weight(w, "int8")
+    alone = torch.cat([Q.matmul_w8(x[i:i + 1], qw) for i in range(0, 200, 23)])
+    for M in (1, 16, 17, 64, 65, 200):
+        y = Q.matmul_w8(x[:M], qw)
+        rows = list(range(0, M, 23))
+        assert torch.equal(y[rows], alone[: len(rows)]), M

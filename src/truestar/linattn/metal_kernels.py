@@ -73,7 +73,8 @@ def _source(delta: bool, has_g: bool, has_s0: bool, dk: int, dv: int, bv: int) -
     nvb = -(-dv // bv)
     flags = (f"#define DELTA {int(delta)}\n#define HAS_G {int(has_g)}\n#define HAS_S0 {int(has_s0)}\n"
              f"#define C {C}\n#define NT {NT}\n#define DK {dk}\n#define DV {dv}\n#define BV {bv}\n#define NVB {nvb}\n")
-    return "#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp math_mode(safe)\n" + flags + r"""
+    from ..kernel.metal_backend import FP_PRAGMAS   # safe math and no contraction, as every Metal kernel
+    return "#include <metal_stdlib>\nusing namespace metal;\n" + FP_PRAGMAS + flags + r"""
 // index of element (b, t, h, c) of a contiguous [B, T, H, D] tensor
 #define IX(b, t, h, c, T, H, D) ((((b) * (T) + (t)) * (H) + (h)) * (D) + (c))
 

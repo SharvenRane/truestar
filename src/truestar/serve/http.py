@@ -7,7 +7,8 @@
     GET  /v1/models             the one model
     GET  /health
 
-Tokens are UTF-8 bytes (ids 0..255; the model's other ids print as <|id|>). A parameter the server does
+Text goes through the engine's tokenizer: a checkpoint's tokenizer.json (serve/pretrained.py), or for
+the random weight presets UTF-8 bytes (ids 0..255; the model's other ids print as <|id|>). A parameter the server does
 not implement is refused by name with TS1404 when it asks for something other than the default
 (n > 1, echo, penalties, logit_bias, ...), never silently ignored. A sampled request without a seed
 gets one, returned in the response (TS1405), so it can be replayed exactly.
@@ -22,7 +23,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
-from .engine import Engine, Request, ServeError, encode, text_of
+from .engine import Engine, Request, ServeError
 
 # parameters accepted only at their default (value -> allowed defaults)
 _INERT = {"n": (1, None), "best_of": (1, None), "echo": (False, None), "presence_penalty": (0, 0.0, None),
@@ -66,7 +67,7 @@ def _sampling(body) -> Tuple[float, float, int, bool]:
     return t, p, seed, assigned
 
 
-def chat_prompt(messages) -> List[int]:
+def chat_prompt(messages, encode=None) -> List[int]:
     """A plain template: <|role|> newline content newline per message, then <|assistant|> newline."""
     if not isinstance(messages, list) or not messages:
         raise ServeError("TS1404", "messages must be a non empty list")
@@ -78,7 +79,7 @@ def chat_prompt(messages) -> List[int]:
     return encode(text + "<|assistant|>\n")
 
 
-def _trim(seq, stops: Tuple[bytes, ...]) -> bytes:
+def _trim(seq, stops: Tuple[bytes, ...], text_of) -> bytes:
     b = text_of(seq.out)
     for s in stops:
         if b.endswith(s):
@@ -91,6 +92,9 @@ class Server:
         self.engine = engine
         self.model_name = model_name
         self.fingerprint = f"truestar-{engine.runner.executor}-deterministic"
+        self.encode = engine.tok.encode
+        self.text_of = engine.tok.decode
+        self.eos = tuple(getattr(engine.tok, "eos_ids", ()))    # a checkpoint's end of text tokens stop a request
 
     # -- request parsing
     def completion_request(self, body) -> Tuple[Request, Dict]:
@@ -100,7 +104,7 @@ class Server:
         if isinstance(p, list) and len(p) == 1 and isinstance(p[0], (str, list)):
             p = p[0]
         if isinstance(p, str):
-            toks = encode(p)
+            toks = self.encode(p)
         elif isinstance(p, list) and all(isinstance(t, int) for t in p):
             toks = list(p)
         else:
@@ -110,7 +114,7 @@ class Server:
         if lp is not None and (not isinstance(lp, int) or not 0 <= lp <= 20):
             raise ServeError("TS1404", "logprobs must be an integer 0..20")
         r = Request(prompt=toks, max_tokens=int(body.get("max_tokens") or 16), temperature=t, top_p=tp, seed=seed,
-                    stop_bytes=_stops(body), top_logprobs=lp or 0)
+                    stop_bytes=_stops(body), top_logprobs=lp or 0, logprobs=lp is not None, stop_ids=self.eos)
         return r, {"seed_assigned": assigned, "logprobs": lp is not None, "stream": bool(body.get("stream"))}
 
     def chat_request(self, body) -> Tuple[Request, Dict]:
@@ -121,8 +125,9 @@ class Server:
         if not isinstance(k, int) or not 0 <= k <= 20:
             raise ServeError("TS1404", "top_logprobs must be an integer 0..20")
         mt = body.get("max_completion_tokens") or body.get("max_tokens") or 16
-        r = Request(prompt=chat_prompt(body.get("messages")), max_tokens=int(mt), temperature=t, top_p=tp,
-                    seed=seed, stop_bytes=_stops(body), top_logprobs=k)
+        r = Request(prompt=chat_prompt(body.get("messages"), self.encode), max_tokens=int(mt), temperature=t,
+                    top_p=tp, seed=seed, stop_bytes=_stops(body), top_logprobs=k, logprobs=bool(body.get("logprobs")),
+                    stop_ids=self.eos)
         return r, {"seed_assigned": assigned, "logprobs": bool(body.get("logprobs")), "stream": bool(body.get("stream"))}
 
     # -- responses
@@ -134,8 +139,9 @@ class Server:
 
     def completion_body(self, seq, info) -> Dict:
         r = seq.req
-        text = _trim(seq, r.stop_bytes)
+        text = _trim(seq, r.stop_bytes, self.text_of)
         lp = None
+        text_of = self.text_of
         if info["logprobs"]:
             toks = [text_of([t]).decode("utf-8", "replace") for t in seq.out]
             offs, o = [], 0
@@ -154,8 +160,9 @@ class Server:
 
     def chat_body(self, seq, info) -> Dict:
         r = seq.req
-        text = _trim(seq, r.stop_bytes)
+        text = _trim(seq, r.stop_bytes, self.text_of)
         lp = None
+        text_of = self.text_of
         if info["logprobs"]:
             lp = {"content": [{"token": text_of([t]).decode("utf-8", "replace"), "token_id": t, "logprob": l,
                                "bytes": list(text_of([t])),
@@ -221,6 +228,10 @@ def make_handler(server: Server):
                     return
                 seq = server.engine.submit(req)
                 seq.done.wait()
+                if seq.finish == "error":
+                    self._send(500, {"error": {"message": f"request {req.rid} failed: {seq.error}",
+                                               "type": "server_error", "code": "TS1436"}})
+                    return
                 self._send(200, (server.chat_body if chat else server.completion_body)(seq, info))
             except ServeError as e:
                 self._error(400, e)
@@ -235,14 +246,18 @@ def make_handler(server: Server):
             self.end_headers()
             self.close_connection = True
             r = seq.req
+            text_of = server.text_of
             sent = 0
+            done_bytes = b""
             obj = "chat.completion.chunk" if chat else "text_completion"
             while True:
                 tok = events.get()
                 if tok is None:
                     break
                 sent += 1
-                piece = text_of([tok]).decode("utf-8", "replace")
+                upto = text_of(seq.out[:sent])          # the text so far: multi byte tokens decode whole
+                piece = upto[len(done_bytes):].decode("utf-8", "replace") if upto.startswith(done_bytes) else                     text_of([tok]).decode("utf-8", "replace")
+                done_bytes = upto
                 if seq.finish == "stop" and r.stop_bytes and any(text_of(seq.out[:sent]).endswith(s) for s in r.stop_bytes):
                     piece = ""
                 if chat:

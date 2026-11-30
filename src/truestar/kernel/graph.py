@@ -335,7 +335,7 @@ class Graph:
                     continue
                 from .triton_backend import Unschedulable, plan
                 try:
-                    plan(ir.canonicalize(k)[0])
+                    plan(ir.canonicalize(k)[0], fused=be == "triton")
                 except Unschedulable as e:
                     prods = self._inlined_producers(root, mat)
                     heavy = [p for p in prods if p.op in HEAVY]

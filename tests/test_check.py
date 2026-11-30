@@ -288,6 +288,21 @@ def test_diff_detects_nan_and_shape():
     assert same_nan.status(1e-4) == OK
 
 
+def test_nonfinite_mismatch_reports_inf_not_zero():
+    # Real bug run 202532: a NaN/Inf mismatch printed "relative error 0.0e+00", which reads as if
+    # nothing differs. Every printout of the error must say inf.
+    for bad in (float("inf"), float("nan")):
+        d = diff_tensors(torch.tensor([1.0, bad]), torch.tensor([1.0, 2.0]))
+        assert d.nonfinite_mismatch and d.status(1e-4) == DIVERGENT
+        assert d.rel_err == float("inf") and d.max_abs == float("inf")
+    # reference non finite where the run is finite: also unbounded
+    d = diff_tensors(torch.tensor([3.0, 1.0]), torch.tensor([float("inf"), 1.0]))
+    assert d.nonfinite_mismatch and d.rel_err == float("inf")
+    # same NaN/Inf in the same places: still compared on the finite part only
+    d = diff_tensors(torch.tensor([1.0, float("inf")]), torch.tensor([1.0, float("inf")]))
+    assert not d.nonfinite_mismatch and d.rel_err == 0.0
+
+
 def test_cli_runs_and_writes_json(tmp_path):
     f = tmp_path / "model.py"
     f.write_text(

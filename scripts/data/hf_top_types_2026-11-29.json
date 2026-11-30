@@ -1,0 +1,1145 @@
+{
+"source": "huggingface.co/api/models?sort=downloads&filter=transformers&limit=1000 (the 1000 most downloaded transformers models, downloads of the last 30 days), fetched 2026-11-29",
+"types": [
+{
+"type": "bert",
+"downloads": 409658193,
+"models": 97,
+"example": "sentence-transformers/all-MiniLM-L6-v2"
+},
+{
+"type": "qwen3",
+"downloads": 83362035,
+"models": 41,
+"example": "Qwen/Qwen3-14B"
+},
+{
+"type": "qwen3_5",
+"downloads": 59802628,
+"models": 58,
+"example": "Qwen/Qwen3.8-27B-FP8"
+},
+{
+"type": "xlm-roberta",
+"downloads": 50087570,
+"models": 27,
+"example": "BAAI/bge-reranker-v2-m3"
+},
+{
+"type": "wav2vec2",
+"downloads": 41994366,
+"models": 31,
+"example": "jonatasgrosman/wav2vec2-large-xlsr-53-japanese"
+},
+{
+"type": "qwen2",
+"downloads": 36225345,
+"models": 40,
+"example": "Qwen/Qwen2.5-7B-Instruct"
+},
+{
+"type": "gpt2",
+"downloads": 35335832,
+"models": 6,
+"example": "openai-community/gpt2"
+},
+{
+"type": "gemma4",
+"downloads": 29666651,
+"models": 30,
+"example": "google/gemma-4-31B-it"
+},
+{
+"type": "clip",
+"downloads": 28252384,
+"models": 7,
+"example": "openai/clip-vit-base-patch32"
+},
+{
+"type": "roberta",
+"downloads": 28200754,
+"models": 30,
+"example": "FacebookAI/roberta-base"
+},
+{
+"type": "llama",
+"downloads": 26631642,
+"models": 38,
+"example": "dphn/dolphin-2.9.1-yi-1.5-34b"
+},
+{
+"type": "t5",
+"downloads": 25452592,
+"models": 18,
+"example": "google-t5/t5-small"
+},
+{
+"type": "florence2",
+"downloads": 24091568,
+"models": 3,
+"example": "microsoft/Florence-2-base"
+},
+{
+"type": "mpnet",
+"downloads": 22121885,
+"models": 5,
+"example": "sentence-transformers/all-mpnet-base-v2"
+},
+{
+"type": "whisper",
+"downloads": 20176772,
+"models": 11,
+"example": "openai/whisper-base"
+},
+{
+"type": "vit",
+"downloads": 18612468,
+"models": 10,
+"example": "google/vit-base-patch16-224"
+},
+{
+"type": "qwen3_5_moe",
+"downloads": 17593234,
+"models": 32,
+"example": "Qwen/Qwen3.6-35B-A3B"
+},
+{
+"type": "modernbert",
+"downloads": 13234899,
+"models": 11,
+"example": "ibm-granite/granite-embedding-small-english-r2"
+},
+{
+"type": "deberta-v2",
+"downloads": 12876244,
+"models": 18,
+"example": "microsoft/mdeberta-v3-base"
+},
+{
+"type": "deepseek_v32",
+"downloads": 12588083,
+"models": 1,
+"example": "deepseek-ai/DeepSeek-V3.2"
+},
+{
+"type": "nomic_bert",
+"downloads": 12072471,
+"models": 2,
+"example": "nomic-ai/nomic-embed-text-v1.5"
+},
+{
+"type": "distilbert",
+"downloads": 11337791,
+"models": 11,
+"example": "distilbert/distilbert-base-uncased"
+},
+{
+"type": "qwen2_5_vl",
+"downloads": 10276997,
+"models": 13,
+"example": "Qwen/Qwen2.5-VL-7B-Instruct"
+},
+{
+"type": "clap",
+"downloads": 9392801,
+"models": 4,
+"example": "laion/clap-htsat-fused"
+},
+{
+"type": "qwen3_vl",
+"downloads": 9031173,
+"models": 9,
+"example": "Qwen/Qwen3-VL-8B-Instruct"
+},
+{
+"type": "siglip",
+"downloads": 8033756,
+"models": 11,
+"example": "google/siglip2-giant-opt-patch16-384"
+},
+{
+"type": "gpt_oss",
+"downloads": 8001649,
+"models": 4,
+"example": "openai/gpt-oss-20b"
+},
+{
+"type": "gte",
+"downloads": 7326362,
+"models": 4,
+"example": "Alibaba-NLP/gte-multilingual-base"
+},
+{
+"type": "dinov2",
+"downloads": 7202351,
+"models": 4,
+"example": "facebook/dinov2-base"
+},
+{
+"type": "qwen3_moe",
+"downloads": 7007113,
+"models": 9,
+"example": "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+},
+{
+"type": "bart",
+"downloads": 6310679,
+"models": 6,
+"example": "facebook/bart-large-mnli"
+},
+{
+"type": "glm5_next",
+"downloads": 5864710,
+"models": 1,
+"example": "zai-org/GLM-5.3-Flash"
+},
+{
+"type": "opt",
+"downloads": 5395334,
+"models": 3,
+"example": "facebook/opt-125m"
+},
+{
+"type": "unlimited_ocr",
+"downloads": 5162750,
+"models": 1,
+"example": "baidu/Unlimited-OCR"
+},
+{
+"type": "nemotron_h",
+"downloads": 5043848,
+"models": 12,
+"example": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+},
+{
+"type": "wavlm",
+"downloads": 4685631,
+"models": 3,
+"example": "microsoft/wavlm-large"
+},
+{
+"type": "gemma3",
+"downloads": 4529004,
+"models": 8,
+"example": "google/gemma-3-4b-it"
+},
+{
+"type": "gemma4_unified",
+"downloads": 4062578,
+"models": 8,
+"example": "google/gemma-4-12B-it"
+},
+{
+"type": "gpt_neox",
+"downloads": 3581210,
+"models": 5,
+"example": "EleutherAI/pythia-160m"
+},
+{
+"type": "esm",
+"downloads": 3543235,
+"models": 4,
+"example": "biohub/esm2_t33_650M_UR50D"
+},
+{
+"type": "deepseek_v3",
+"downloads": 2586501,
+"models": 3,
+"example": "deepseek-ai/DeepSeek-R1"
+},
+{
+"type": "glm_ocr",
+"downloads": 2390742,
+"models": 1,
+"example": "zai-org/GLM-OCR"
+},
+{
+"type": "moondream1",
+"downloads": 2362387,
+"models": 1,
+"example": "vikhyatk/moondream2"
+},
+{
+"type": "marian",
+"downloads": 2243775,
+"models": 7,
+"example": "Helsinki-NLP/opus-mt-en-ru"
+},
+{
+"type": "deepseek_v4",
+"downloads": 2190316,
+"models": 4,
+"example": "deepseek-ai/DeepSeek-V4-Flash"
+},
+{
+"type": "musicgen",
+"downloads": 2150995,
+"models": 2,
+"example": "facebook/musicgen-medium"
+},
+{
+"type": "grounding-dino",
+"downloads": 2006736,
+"models": 2,
+"example": "IDEA-Research/grounding-dino-base"
+},
+{
+"type": "mistral",
+"downloads": 1994313,
+"models": 5,
+"example": "mistralai/Mistral-7B-Instruct-v0.2"
+},
+{
+"type": "smolvlm",
+"downloads": 1900288,
+"models": 2,
+"example": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+},
+{
+"type": "camembert",
+"downloads": 1832623,
+"models": 2,
+"example": "almanach/camembert-base"
+},
+{
+"type": "glm_moe_dsa",
+"downloads": 1814853,
+"models": 3,
+"example": "zai-org/GLM-5.2"
+},
+{
+"type": "blip",
+"downloads": 1807480,
+"models": 3,
+"example": "Salesforce/blip-image-captioning-base"
+},
+{
+"type": "phi3",
+"downloads": 1777411,
+"models": 7,
+"example": "trl-internal-testing/tiny-Phi3ForCausalLM-3"
+},
+{
+"type": "deepseek_vl_v2",
+"downloads": 1772137,
+"models": 1,
+"example": "deepseek-ai/DeepSeek-OCR"
+},
+{
+"type": "qwen2_vl",
+"downloads": 1732601,
+"models": 4,
+"example": "Qwen/Qwen2-VL-2B-Instruct"
+},
+{
+"type": "audio-spectrogram-transformer",
+"downloads": 1699121,
+"models": 1,
+"example": "MIT/ast-finetuned-audioset-10-10-0.4593"
+},
+{
+"type": "sam3_video",
+"downloads": 1675720,
+"models": 1,
+"example": "facebook/sam3"
+},
+{
+"type": "qwen4_exp",
+"downloads": 1663388,
+"models": 5,
+"example": "Qwen/Qwen3.8-Flash-Next"
+},
+{
+"type": "gemma2",
+"downloads": 1588506,
+"models": 4,
+"example": "hugging-quants/gemma-2-9b-it-AWQ-INT4"
+},
+{
+"type": "dinov3_vit",
+"downloads": 1543035,
+"models": 3,
+"example": "facebook/dinov3-vitl16-pretrain-lvd1689m"
+},
+{
+"type": "inkling2_loop",
+"downloads": 1522997,
+"models": 4,
+"example": "lmstudio-community/Inkling-2-Mini-MLX-8bit"
+},
+{
+"type": "table-transformer",
+"downloads": 1509085,
+"models": 2,
+"example": "microsoft/table-transformer-structure-recognition"
+},
+{
+"type": "owlv2",
+"downloads": 1432615,
+"models": 1,
+"example": "google/owlv2-base-patch16-ensemble"
+},
+{
+"type": "deepseek_v41",
+"downloads": 1357910,
+"models": 2,
+"example": "deepseek-ai/DeepSeek-V4.1-Flash"
+},
+{
+"type": "minicpmv4_7",
+"downloads": 1351696,
+"models": 2,
+"example": "openbmb/MiniCPM-V-4.7-35B-A3B"
+},
+{
+"type": "internvl_chat",
+"downloads": 1339395,
+"models": 2,
+"example": "OpenGVLab/InternVL2-1B"
+},
+{
+"type": "m2m_100",
+"downloads": 1336908,
+"models": 4,
+"example": "facebook/nllb-200-distilled-600M"
+},
+{
+"type": "qwen3_vl_moe",
+"downloads": 1331665,
+"models": 3,
+"example": "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8"
+},
+{
+"type": "siglip2",
+"downloads": 1323475,
+"models": 2,
+"example": "google/siglip2-base-patch16-naflex"
+},
+{
+"type": "bloom",
+"downloads": 1254455,
+"models": 2,
+"example": "bigscience/bloomz-560m"
+},
+{
+"type": "segformer",
+"downloads": 1200524,
+"models": 5,
+"example": "mattmdjaga/segformer_b2_clothes"
+},
+{
+"type": "rt_detr",
+"downloads": 1164945,
+"models": 2,
+"example": "PekingU/rtdetr_r101vd_coco_o365"
+},
+{
+"type": "depth_anything",
+"downloads": 1146585,
+"models": 1,
+"example": "depth-anything/Depth-Anything-V2-Small-hf"
+},
+{
+"type": "qwen3_next",
+"downloads": 1038877,
+"models": 3,
+"example": "Qwen/Qwen3-Coder-Next-FP8"
+},
+{
+"type": "albert",
+"downloads": 1036198,
+"models": 3,
+"example": "albert/albert-base-v2"
+},
+{
+"type": "vision-encoder-decoder",
+"downloads": 995955,
+"models": 4,
+"example": "microsoft/trocr-base-printed"
+},
+{
+"type": "glm4_moe_lite",
+"downloads": 974001,
+"models": 1,
+"example": "zai-org/GLM-4.7-Flash"
+},
+{
+"type": "idefics3",
+"downloads": 973583,
+"models": 3,
+"example": "ibm-granite/granite-docling-258M"
+},
+{
+"type": "nemotron_parse",
+"downloads": 966254,
+"models": 1,
+"example": "nvidia/NVIDIA-Nemotron-Parse-2.0"
+},
+{
+"type": "longformer",
+"downloads": 964417,
+"models": 2,
+"example": "allenai/longformer-base-4096"
+},
+{
+"type": "wav2vec2-bert",
+"downloads": 920064,
+"models": 1,
+"example": "facebook/w2v-bert-2.0"
+},
+{
+"type": "vibevoice",
+"downloads": 905918,
+"models": 2,
+"example": "microsoft/VibeVoice-ASR"
+},
+{
+"type": "timm_wrapper",
+"downloads": 834348,
+"models": 1,
+"example": "Freepik/nsfw_image_detector"
+},
+{
+"type": "electra",
+"downloads": 795954,
+"models": 4,
+"example": "cross-encoder/ms-marco-electra-base"
+},
+{
+"type": "yolos",
+"downloads": 756524,
+"models": 1,
+"example": "hustvl/yolos-small"
+},
+{
+"type": "qwen3_asr",
+"downloads": 735201,
+"models": 2,
+"example": "Qwen/Qwen3-ASR-0.6B-hf"
+},
+{
+"type": "xlm-token",
+"downloads": 709887,
+"models": 2,
+"example": "segment-any-text/sat-3l-sm"
+},
+{
+"type": "llava",
+"downloads": 678721,
+"models": 1,
+"example": "llava-hf/llava-1.5-7b-hf"
+},
+{
+"type": "sam",
+"downloads": 672147,
+"models": 2,
+"example": "facebook/sam-vit-base"
+},
+{
+"type": "hubert",
+"downloads": 666027,
+"models": 3,
+"example": "facebook/hubert-large-ll60k"
+},
+{
+"type": "internvl",
+"downloads": 650811,
+"models": 1,
+"example": "OpenGVLab/InternVL3_5-GPT-OSS-20B-A4B-Preview-HF"
+},
+{
+"type": "diffusion_gemma",
+"downloads": 649164,
+"models": 2,
+"example": "google/diffusiongemma-26B-A4B-it"
+},
+{
+"type": "unlimited-ocr",
+"downloads": 640043,
+"models": 1,
+"example": "baidu/Unlimited-OCR-2"
+},
+{
+"type": "minicpm_sala",
+"downloads": 638463,
+"models": 1,
+"example": "cyankiwi/MiniCPM-SALA-AWQ-8bit"
+},
+{
+"type": "layoutlmv3",
+"downloads": 606825,
+"models": 1,
+"example": "microsoft/layoutlmv3-base"
+},
+{
+"type": "hunyuan_vl",
+"downloads": 600659,
+"models": 1,
+"example": "tencent/HunyuanOCR"
+},
+{
+"type": "mask2former",
+"downloads": 587847,
+"models": 2,
+"example": "facebook/mask2former-swin-large-ade-semantic"
+},
+{
+"type": "gpt_neo",
+"downloads": 583184,
+"models": 2,
+"example": "roneneldan/TinyStories-1M"
+},
+{
+"type": "kimi_k25",
+"downloads": 581838,
+"models": 2,
+"example": "moonshotai/Kimi-K2.7-Code"
+},
+{
+"type": "miewid",
+"downloads": 580234,
+"models": 1,
+"example": "conservationxlabs/miewid-msv3"
+},
+{
+"type": "jina_embeddings_v5_omni",
+"downloads": 575485,
+"models": 1,
+"example": "jinaai/jina-embeddings-v5-omni-small"
+},
+{
+"type": "clip_text_model",
+"downloads": 566281,
+"models": 1,
+"example": "peft-internal-testing/tiny-clip-text-2"
+},
+{
+"type": "parakeet_tdt",
+"downloads": 555905,
+"models": 1,
+"example": "nvidia/parakeet-tdt-0.6b-v3"
+},
+{
+"type": "granite",
+"downloads": 540149,
+"models": 2,
+"example": "ibm-granite/granite-4.1-3b"
+},
+{
+"type": "sam2_video",
+"downloads": 538498,
+"models": 2,
+"example": "facebook/sam2.1-hiera-large"
+},
+{
+"type": "kimi_k3",
+"downloads": 536950,
+"models": 1,
+"example": "moonshotai/Kimi-K3"
+},
+{
+"type": "higgs_audio_v2_tokenizer",
+"downloads": 533587,
+"models": 1,
+"example": "eustlb/higgs-audio-v2-tokenizer"
+},
+{
+"type": "convbert",
+"downloads": 530617,
+"models": 1,
+"example": "YituTech/conv-bert-base"
+},
+{
+"type": "fnet",
+"downloads": 529511,
+"models": 1,
+"example": "google/fnet-base"
+},
+{
+"type": "pp_doclayout_v3",
+"downloads": 527490,
+"models": 1,
+"example": "PaddlePaddle/PP-DocLayoutV3_safetensors"
+},
+{
+"type": "speecht5",
+"downloads": 516465,
+"models": 1,
+"example": "microsoft/speecht5_tts"
+},
+{
+"type": "embedding_gemma2",
+"downloads": 511915,
+"models": 1,
+"example": "google/embeddinggemma-2"
+},
+{
+"type": "mistral3",
+"downloads": 479950,
+"models": 1,
+"example": "lightonai/LightOnOCR-2-1B"
+},
+{
+"type": "mbart",
+"downloads": 447577,
+"models": 2,
+"example": "facebook/mbart-large-50-many-to-many-mmt"
+},
+{
+"type": "plamo",
+"downloads": 431469,
+"models": 1,
+"example": "pfnet/plamo-embedding-1b"
+},
+{
+"type": "seamless_m4t_v2",
+"downloads": 423696,
+"models": 1,
+"example": "facebook/seamless-m4t-v2-large"
+},
+{
+"type": "nemotron_labs_diffusion",
+"downloads": 415781,
+"models": 2,
+"example": "nvidia/Nemotron-Labs-Diffusion-3B"
+},
+{
+"type": "mobilebert",
+"downloads": 414614,
+"models": 1,
+"example": "google/mobilebert-uncased"
+},
+{
+"type": "glm4_moe",
+"downloads": 401638,
+"models": 1,
+"example": "zai-org/GLM-4.5-Air"
+},
+{
+"type": "nemotron3_5_asr",
+"downloads": 387971,
+"models": 1,
+"example": "nvidia/nemotron-3.5-asr-streaming-0.6b"
+},
+{
+"type": "vjepa2",
+"downloads": 387128,
+"models": 1,
+"example": "facebook/vjepa2-vitl-fpc64-256"
+},
+{
+"type": "swinv2",
+"downloads": 384292,
+"models": 1,
+"example": "microsoft/swinv2-tiny-patch4-window16-256"
+},
+{
+"type": "gradium_phonon_tts",
+"downloads": 381516,
+"models": 1,
+"example": "gradium/phonon-31m-en"
+},
+{
+"type": "vits",
+"downloads": 367351,
+"models": 1,
+"example": "facebook/mms-tts-hat"
+},
+{
+"type": "qwen3_5_text",
+"downloads": 366477,
+"models": 2,
+"example": "nineninesix/gepard-1.0"
+},
+{
+"type": "minimax_m3_vl",
+"downloads": 366365,
+"models": 1,
+"example": "MiniMaxAI/MiniMax-M3"
+},
+{
+"type": "chatglm",
+"downloads": 363513,
+"models": 1,
+"example": "zai-org/chatglm2-6b"
+},
+{
+"type": "layoutlm",
+"downloads": 361836,
+"models": 1,
+"example": "impira/layoutlm-document-qa"
+},
+{
+"type": "IndicTrans",
+"downloads": 352963,
+"models": 1,
+"example": "ai4bharat/indictrans2-en-indic-dist-200M"
+},
+{
+"type": "gemma3_text",
+"downloads": 350755,
+"models": 2,
+"example": "google/gemma-3-1b-it"
+},
+{
+"type": "llama_bidirec",
+"downloads": 350365,
+"models": 1,
+"example": "nvidia/llama-nemotron-embed-1b-v2"
+},
+{
+"type": "vitpose",
+"downloads": 334077,
+"models": 1,
+"example": "usyd-community/vitpose-base-simple"
+},
+{
+"type": "exaone",
+"downloads": 329823,
+"models": 1,
+"example": "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct"
+},
+{
+"type": "qwen3_omni_moe",
+"downloads": 323608,
+"models": 1,
+"example": "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+},
+{
+"type": "clipseg",
+"downloads": 312658,
+"models": 1,
+"example": "CIDAS/clipseg-rd64-refined"
+},
+{
+"type": "oneformer",
+"downloads": 301866,
+"models": 1,
+"example": "shi-labs/oneformer_cityscapes_swin_large"
+},
+{
+"type": "blip-2",
+"downloads": 296670,
+"models": 1,
+"example": "Salesforce/blip2-opt-2.7b"
+},
+{
+"type": "zaya1_vl",
+"downloads": 292570,
+"models": 1,
+"example": "Zyphra/ZAYA1-VL-8B"
+},
+{
+"type": "plbart",
+"downloads": 290517,
+"models": 1,
+"example": "uclanlp/plbart-base"
+},
+{
+"type": "t5gemma",
+"downloads": 287737,
+"models": 1,
+"example": "google/t5gemma-2b-2b-ul2-it"
+},
+{
+"type": "dinov2_with_registers",
+"downloads": 284652,
+"models": 1,
+"example": "facebook/dinov2-with-registers-base"
+},
+{
+"type": "gemma4_assistant",
+"downloads": 279222,
+"models": 1,
+"example": "google/gemma-4-26B-A4B-it-assistant"
+},
+{
+"type": "phi3_v",
+"downloads": 268180,
+"models": 1,
+"example": "microsoft/Phi-3.5-vision-instruct"
+},
+{
+"type": "smollm3",
+"downloads": 266879,
+"models": 1,
+"example": "webAI-Official/TwIL-LM3"
+},
+{
+"type": "gemma3n",
+"downloads": 252453,
+"models": 1,
+"example": "unsloth/gemma-3n-E4B-it"
+},
+{
+"type": "jina_clip",
+"downloads": 249514,
+"models": 1,
+"example": "jinaai/jina-clip-v1"
+},
+{
+"type": "vitmatte",
+"downloads": 248232,
+"models": 1,
+"example": "hustvl/vitmatte-small-composition-1k"
+},
+{
+"type": "nemotron",
+"downloads": 246312,
+"models": 1,
+"example": "nvidia/Nemotron-Mini-4B-Instruct"
+},
+{
+"type": "moss-audio-tokenizer",
+"downloads": 246030,
+"models": 1,
+"example": "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"
+},
+{
+"type": "esmfold2",
+"downloads": 245591,
+"models": 1,
+"example": "biohub/ESMFold2"
+},
+{
+"type": "layoutlmv2",
+"downloads": 238971,
+"models": 1,
+"example": "microsoft/layoutlmv2-base-uncased"
+},
+{
+"type": "esmc",
+"downloads": 233385,
+"models": 1,
+"example": "biohub/ESMC-300M"
+},
+{
+"type": "jina_embeddings_v3",
+"downloads": 228066,
+"models": 1,
+"example": "jinaai/jina-embeddings-v3-hf"
+},
+{
+"type": "efficientnet",
+"downloads": 225337,
+"models": 1,
+"example": "chriamue/bird-species-classifier"
+},
+{
+"type": "longt5",
+"downloads": 225297,
+"models": 1,
+"example": "pszemraj/long-t5-tglobal-base-sci-simplify"
+},
+{
+"type": "gliner2",
+"downloads": 224135,
+"models": 1,
+"example": "fastino/gliner2.5-base-v1"
+},
+{
+"type": "nemotron3_diarization",
+"downloads": 217693,
+"models": 1,
+"example": "nvidia/Nemotron-3-Diarization"
+},
+{
+"type": "convnextv2",
+"downloads": 207399,
+"models": 1,
+"example": "facebook/convnextv2-base-22k-384"
+},
+{
+"type": "chinese_clip",
+"downloads": 206250,
+"models": 1,
+"example": "OFA-Sys/chinese-clip-vit-base-patch16"
+},
+{
+"type": "mt5",
+"downloads": 205229,
+"models": 1,
+"example": "google/mt5-large"
+},
+{
+"type": "nvembed",
+"downloads": 204371,
+"models": 1,
+"example": "nvidia/NV-Embed-v2"
+},
+{
+"type": "ministral3",
+"downloads": 202918,
+"models": 1,
+"example": "nvidia/Nemotron-3-Embed-1B-BF16"
+},
+{
+"type": "kimi_k2",
+"downloads": 202148,
+"models": 1,
+"example": "moonshotai/Kimi-K2-Instruct"
+},
+{
+"type": "minimax_m2",
+"downloads": 202127,
+"models": 1,
+"example": "MiniMaxAI/MiniMax-M2.5"
+},
+{
+"type": "SegformerForSemanticSegmentation",
+"downloads": 202019,
+"models": 1,
+"example": "briaai/RMBG-1.4"
+},
+{
+"type": "detr",
+"downloads": 200601,
+"models": 1,
+"example": "TahaDouaji/detr-doc-table-detection"
+},
+{
+"type": "qwen2_5_omni",
+"downloads": 196634,
+"models": 1,
+"example": "Qwen/Qwen2.5-Omni-7B"
+},
+{
+"type": "parler_tts",
+"downloads": 196118,
+"models": 1,
+"example": "ai4bharat/indic-parler-tts"
+},
+{
+"type": "hifigan",
+"downloads": 194213,
+"models": 1,
+"example": "microsoft/speecht5_hifigan"
+},
+{
+"type": "rt_detr_v2",
+"downloads": 190915,
+"models": 1,
+"example": "PekingU/rtdetr_v2_r18vd"
+},
+{
+"type": "GLiClass",
+"downloads": 189541,
+"models": 1,
+"example": "heman10x/rlcd-modernbert-151m"
+},
+{
+"type": "dots_ocr",
+"downloads": 188807,
+"models": 1,
+"example": "dots-studio/dots.ocr"
+},
+{
+"type": "molformer",
+"downloads": 180284,
+"models": 1,
+"example": "ibm-research/MoLFormer-XL-both-10pct"
+},
+{
+"type": "muse_spark",
+"downloads": 180209,
+"models": 1,
+"example": "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
+},
+{
+"type": "minicpm",
+"downloads": 179513,
+"models": 1,
+"example": "BAAI/bge-reranker-v2-minicpm-layerwise"
+},
+{
+"type": "inkling_mm_model",
+"downloads": 178428,
+"models": 1,
+"example": "thinkingmachines/Inkling"
+},
+{
+"type": "llava_onevision",
+"downloads": 175120,
+"models": 1,
+"example": "llava-hf/llava-onevision-qwen2-0.5b-ov-hf"
+},
+{
+"type": "phi",
+"downloads": 173281,
+"models": 1,
+"example": "microsoft/phi-2"
+},
+{
+"type": "granite_speech_nar",
+"downloads": 172437,
+"models": 1,
+"example": "ibm-granite/granite-speech-4.1-2b-nar"
+},
+{
+"type": "paligemma",
+"downloads": 169785,
+"models": 1,
+"example": "google/paligemma-3b-pt-224"
+},
+{
+"type": "openai_privacy_filter",
+"downloads": 168931,
+"models": 1,
+"example": "OpenMed/privacy-filter-nemotron-v2"
+},
+{
+"type": "cost_wise_gemma",
+"downloads": 165739,
+"models": 1,
+"example": "BAAI/bge-reranker-v2.5-gemma2-lightweight"
+},
+{
+"type": "minicpmv4_6",
+"downloads": 165270,
+"models": 1,
+"example": "openbmb/MiniCPM-V-4.6"
+},
+{
+"type": "llama4",
+"downloads": 164847,
+"models": 1,
+"example": "meta-llama/Llama-Guard-4-12B"
+},
+{
+"type": "minicpmo",
+"downloads": 164703,
+"models": 1,
+"example": "openbmb/MiniCPM-o-4_5"
+},
+{
+"type": "olmo",
+"downloads": 163621,
+"models": 1,
+"example": "katuni4ka/tiny-random-olmo-hf"
+},
+{
+"type": "qwen3_5_moe_text",
+"downloads": 163028,
+"models": 1,
+"example": "Bahushruth/Qwen3.6-35B-A3B-abliterated-v4"
+},
+{
+"type": "olmo2",
+"downloads": 161506,
+"models": 1,
+"example": "allenai/OLMo-2-0425-1B"
+},
+{
+"type": "LUAR",
+"downloads": 161414,
+"models": 1,
+"example": "rrivera1849/LUAR-MUD"
+},
+{
+"type": "nemotron_h_puzzle",
+"downloads": 160755,
+"models": 1,
+"example": "nvidia/NVIDIA-Nemotron-Labs-3-Puzzle-75B-A9B-NVFP4"
+}
+]
+}

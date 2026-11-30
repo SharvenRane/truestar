@@ -1,7 +1,7 @@
 """``linear_attention``: the verified chunked recurrence as one differentiable op.
 
-* Implementation: the Triton kernels (triton_kernels.py) for CUDA tensors whose decay is none or
-  scalar; the chunked PyTorch form (chunked.py) for CPU tensors and per key channel decay. The
+* Implementation: the Triton kernels (triton_kernels.py) for CUDA tensors (decay none, scalar or,
+  since 2026-11-25, per key channel); the chunked PyTorch form (chunked.py) for CPU tensors. The
   choice is never silent: ``impl="triton"`` refuses (TS1061) what the kernels do not run,
   ``impl="chunked"`` forces the PyTorch form, ``impl=None`` picks the kernels when they run the
   call, and ``last_call()`` names the implementation, the launch config and whether this call was
@@ -100,11 +100,24 @@ def _check(name, o, S, q, k, v, g, beta, rule, scale, s0, tol, cfg, impl):
     return errors
 
 
+class _NoCtx:
+    """Stands in for the autograd context when no input needs a gradient."""
+
+    def save_for_backward(self, *a):
+        pass
+
+
 class _KernelFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, g, beta, s0, rule, scale, cfg, allow_tf32):
-        o, S = TK.forward(q, k, v, g, beta, rule=rule, scale=scale, initial_state=s0, cfg=cfg,
-                          allow_tf32=allow_tf32)
+        if cfg.get("STEP"):
+            o, S = TK.step_forward(q, k, v, g, beta, rule=rule, scale=scale, initial_state=s0, cfg=cfg)
+        elif cfg.get("PASSES") == 2:
+            o, S = TK.forward2(q, k, v, g, beta, rule=rule, scale=scale, initial_state=s0, cfg=cfg,
+                               allow_tf32=allow_tf32)
+        else:
+            o, S = TK.forward(q, k, v, g, beta, rule=rule, scale=scale, initial_state=s0, cfg=cfg,
+                              allow_tf32=allow_tf32)
         ctx.save_for_backward(q, k, v, g, beta, s0)
         ctx.rule, ctx.scale, ctx.chunk = rule, scale, cfg["CHUNK"]
         return o, S
@@ -154,13 +167,24 @@ def _chunked_backward(ctx, do, dS):
 def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Optional[float] = None,
                      initial_state: Optional[torch.Tensor] = None, chunk: Optional[int] = None,
                      deterministic: Optional[bool] = None, impl: Optional[str] = None,
-                     allow_tf32: bool = False, output_final_state: bool = False):
+                     allow_tf32: bool = False, output_final_state: bool = False,
+                     passes: Optional[int] = None, carry: Optional[str] = None):
     """Chunked linear attention / state space recurrence (reference.py has the math and shapes).
 
     Returns ``o`` [B, T, H, dv] in v's dtype, or ``(o, final_state)`` with
     ``output_final_state=True`` (float32, float64 for float64 inputs). ``scale`` defaults to 1
     (Mamba 2 and the delta rule models fold their scale into q). Any chunk size gives the same
-    result in exact arithmetic; ``deterministic`` pins it to triton_kernels.DET_CHUNK."""
+    result in exact arithmetic; ``deterministic`` pins it to triton_kernels.DET_CHUNK.
+
+    ``passes`` (Triton only): 1 = the one pass kernel, 2 = the two pass prefill (pass 1 carries the
+    state chunk to chunk, pass 2 writes every chunk's outputs in parallel; ``carry`` picks what pass
+    1 leaves for pass 2, ``"proj"`` (the default) or ``"state"``), None = triton_kernels.TWO_PASS_MIN_T
+    decides from T. Both give the same result in exact arithmetic and are checked against float64
+    alike."""
+    if passes not in (None, 1, 2):
+        raise LinAttnError(f"[TS1061] passes must be 1, 2 or None, got {passes!r}")
+    if carry is not None and carry not in TK.CARRIES:
+        raise LinAttnError(f"[TS1061] carry must be one of {TK.CARRIES} or None, got {carry!r}")
     B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
     kind = decay_kind(g, k)
     scale = 1.0 if scale is None else float(scale)
@@ -196,10 +220,29 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
         if q.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             raise LinAttnError(f"[TS1061] the Triton kernels take float32, float16 or bfloat16, got {q.dtype}; "
                                "float64 runs in the chunked form (impl='chunked')")
-        cfg = TK.config(B, H, dk, dv, deterministic=deterministic, chunk=chunk)
-        TK.check_config(cfg, dk, dv, deterministic)
-        o, S = _KernelFn.apply(q, k, v, g, beta, initial_state, rule, scale, cfg, allow_tf32)
+        if passes is None:
+            passes = 2 if (0 < TK.TWO_PASS_MIN_T <= T or carry is not None) else 1
+        if passes == 1 and carry is not None:
+            raise LinAttnError("[TS1061] carry is an option of the two pass prefill; got it with passes=1")
+        if passes == 2:
+            cfg = TK.two_pass_config(dk, dv, deterministic=deterministic, chunk=chunk, allow_tf32=allow_tf32,
+                                     carry=carry)
+            TK.check_two_pass_config(cfg, dk, dv, deterministic)
+        elif T <= TK.STEP_MAX_T and chunk is None:
+            # decode: the step kernel (no chunk to pad to); the choice depends on the dims only
+            cfg = TK.step_config(dk, dv)
+        else:
+            cfg = TK.config(B, H, dk, dv, deterministic=deterministic, chunk=chunk)
+            TK.check_config(cfg, dk, dv, deterministic)
+        if torch.is_grad_enabled() and any(x is not None and x.requires_grad
+                                           for x in (q, k, v, g, beta, initial_state)):
+            o, S = _KernelFn.apply(q, k, v, g, beta, initial_state, rule, scale, cfg, allow_tf32)
+        else:   # nothing to differentiate: the same kernels without the autograd node (decode)
+            o, S = _KernelFn.forward(_NoCtx(), q, k, v, g, beta, initial_state, rule, scale, cfg, allow_tf32)
         c = cfg["CHUNK"]
+    elif passes == 2 or carry is not None:
+        raise LinAttnError(f"[TS1061] passes=2 and carry are options of the Triton kernels; this call runs "
+                           f"impl={impl!r}")
     elif impl == "metal":
         cfg = MK.config(dk, dv)
         o, S = _MetalFn.apply(q, k, v, g, beta, initial_state, rule, scale, cfg, False)
@@ -212,7 +255,7 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
         o, S = chunked(q, k, v, g, beta, rule=rule, chunk=c, scale=scale, initial_state=initial_state)
 
     mode = KV.verify_mode()
-    sig = _signature(impl, q, k, v, g, beta, rule, initial_state, cfg)
+    sig = _signature(impl, q, k, v, g, beta, rule, initial_state, cfg) + (bool(allow_tf32 and impl == "triton"),)
     checked, errors = False, {}
     if mode == "all" or (mode == "first" and sig not in _verified):
         tol = tolerance(v.dtype, T, dk, c, allow_tf32 and impl == "triton")

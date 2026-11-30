@@ -31,11 +31,15 @@ from . import verify as V
 class QuantLinear(nn.Module):
     """nn.Linear on a quantized kernel. Activations run in the model's float16 or bfloat16."""
 
-    def __init__(self, lin: nn.Linear, spec, name: str = "", verify: bool = True):
+    def __init__(self, lin: Optional[nn.Linear], spec, name: str = "", verify: bool = True,
+                 qw: Optional[F.QuantWeight] = None, bias: Optional[torch.Tensor] = None):
         super().__init__()
-        self.qw = F.quantize_weight(lin.weight.detach(), spec)
-        self.bias = None if lin.bias is None else nn.Parameter(lin.bias.detach().clone(),
-                                                               requires_grad=False)
+        if qw is None:
+            qw = F.quantize_weight(lin.weight.detach(), spec)
+            bias = lin.bias
+        self.qw = qw
+        self.bias = None if bias is None else nn.Parameter(bias.detach().clone(),
+                                                           requires_grad=False)
         self.name = name
         self.verify = verify
         self.raise_on_error = True
@@ -55,7 +59,7 @@ class QuantLinear(nn.Module):
         super()._apply(fn, *args, **kwargs)
         probe = fn(torch.zeros(1))
         if probe.device != self.qw.data.device:
-            for k in ("data", "scale", "tensor_scale"):
+            for k in ("data", "scale", "tensor_scale", "zero", "perm"):
                 t = getattr(self.qw, k)
                 if t is not None:
                     setattr(self.qw, k, t.to(probe.device))
@@ -112,6 +116,12 @@ def _linears(model: nn.Module, skip: Iterable[str]) -> List[str]:
 def _set(model: nn.Module, name: str, mod: nn.Module):
     parent, _, leaf = name.rpartition(".")
     setattr(model.get_submodule(parent) if parent else model, leaf, mod)
+
+
+def from_quant_weight(qw: F.QuantWeight, bias: Optional[torch.Tensor] = None, name: str = "",
+                      verify: bool = True) -> QuantLinear:
+    """A QuantLinear on an already quantized weight (an imported checkpoint, `quant/ckpt.py`)."""
+    return QuantLinear(None, qw.fmt, name, verify, qw=qw, bias=bias)
 
 
 def quantize_model(model: nn.Module, spec, skip: Sequence[str] = ("lm_head",),

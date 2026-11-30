@@ -291,7 +291,8 @@ def test_check_config_rejects_bad_configs():
 # every config the tuner may pick, across shapes, dtypes and masks
 
 
-@pytest.mark.parametrize("dtype,mask", [(torch.float16, "causal"), (torch.float16, "window"),
+@pytest.mark.parametrize("dtype,mask", [(torch.float16, "causal"),
+                                        pytest.param(torch.float16, "window", marks=pytest.mark.slow),
                                         (torch.float16, "none"), (torch.bfloat16, "causal"),
                                         (torch.float32, "causal")])
 def test_every_attention_candidate_is_correct(dtype, mask):
@@ -379,9 +380,11 @@ def test_every_reduction_candidate_is_correct(n):
         close(K.compile(kern, "cuda", _config=cfg)(x=xt), ref, 1e-5)
 
 
-@pytest.mark.parametrize("dtype,tf32", [(torch.float16, False), (torch.bfloat16, False),
-                                        (torch.float32, False), (torch.float32, True)])
-@pytest.mark.parametrize("m", [300, 5])
+@pytest.mark.parametrize("m,dtype,tf32", [
+    pytest.param(m, dt, tf32, id=f"{m}-dtype{i}-{tf32}", marks=[pytest.mark.slow] if (m, i) == (300, 2) else [])
+    for i, (dt, tf32) in enumerate([(torch.float16, False), (torch.bfloat16, False),
+                                    (torch.float32, False), (torch.float32, True)])
+    for m in (300, 5)])   # one case is in the slow tier (.test_durations)
 def test_every_contraction_candidate_is_correct(dtype, tf32, m):
     g = Graph()
     name = str(dtype).replace("torch.", "")
@@ -431,7 +434,8 @@ def test_contraction_default_config_follows_operands_and_tf32(monkeypatch):
             assert progs >= 64 and (small["BM"] <= 32 or small["SPLIT_K"] > 1)
             p.deterministic = True
             det = tb.default_config(p, env)
-            assert det["SPLIT_K"] == 1 and det["BM"] <= 32
+            # no split K; the 33-64 row bucket tile fills the SMs by a narrow BN (2026-11-28)
+            assert det["SPLIT_K"] == 1 and tb._programs(64, 2048, det["BM"], det["BN"]) >= 64
             assert all(c["SPLIT_K"] == 1 for c in tb.candidates(p, env))
             assert tb.check_config(p, env, dict(det, SPLIT_K=2)) is not None
             p.deterministic = False

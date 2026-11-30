@@ -1,0 +1,109 @@
+{
+ "args": {
+  "model": "mlp",
+  "dim": 1024,
+  "depth": 12,
+  "heads": 12,
+  "vocab": 50304,
+  "ctx": 1024,
+  "batch": 512,
+  "worlds": "1,2",
+  "arms": "",
+  "reps": 20,
+  "check_steps": 3,
+  "out": "/kaggle/working/mlp_dist4.json",
+  "device": "cuda",
+  "threads": 2,
+  "join_timeout": 2400.0
+ },
+ "torch": "2.11.0+cu130",
+ "w1": {
+  "ts_single": {
+   "ms": 3.128007000000821,
+   "p10_ms": 2.85395699998503,
+   "p90_ms": 4.466390000004594,
+   "n": 40,
+   "peak_mb_per_gpu": 225.72900390625,
+   "first_call_s": 21.548854785999993,
+   "errors": [],
+   "tokens_per_s": 163682.49815293433
+  },
+  "torch_single": {
+   "ms": 2.692069500000116,
+   "p10_ms": 2.53795799997647,
+   "p90_ms": 2.8004479999879095,
+   "n": 40,
+   "peak_mb_per_gpu": 58.2294921875,
+   "first_call_s": 0.3343835340000112,
+   "errors": [],
+   "tokens_per_s": 190188.25479801986
+  },
+  "device": "Tesla T4",
+  "mode": "cuda",
+  "world": 1,
+  "wall_s": 33.356769323349
+ },
+ "w2": {
+  "ts": {
+   "ms": 6.085731499993585,
+   "p10_ms": 5.833031999998184,
+   "p90_ms": 6.462717000005114,
+   "n": 40,
+   "peak_mb_per_gpu": 238.9140625,
+   "first_call_s": 4.656158081000001,
+   "errors": [],
+   "tokens_per_s": 84131.21742234926,
+   "speedup_vs_ts_single": 0.5139903066712881
+  },
+  "ts_nooverlap": {
+   "ms": 5.472554500002502,
+   "p10_ms": 5.3693109999812805,
+   "p90_ms": 5.640787000004366,
+   "n": 40,
+   "peak_mb_per_gpu": 150.86572265625,
+   "first_call_s": 0.8894558030000042,
+   "errors": [],
+   "tokens_per_s": 93557.77087277356,
+   "speedup_vs_ts_single": 0.5715807855361497
+  },
+  "ts_native": {
+   "ms": 4.7304244999963885,
+   "p10_ms": 4.595472000005429,
+   "p90_ms": 4.894663999976956,
+   "n": 40,
+   "peak_mb_per_gpu": 98.798828125,
+   "first_call_s": 0.8729116069999918,
+   "errors": [],
+   "tokens_per_s": 108235.52939073245,
+   "speedup_vs_ts_single": 0.661252917154308
+  },
+  "ddp": {
+   "ms": 3.6234555000049795,
+   "p10_ms": 3.448919999982536,
+   "p90_ms": 4.137697000004437,
+   "n": 40,
+   "peak_mb_per_gpu": 58.2041015625,
+   "first_call_s": 0.20914648099997635,
+   "errors": [],
+   "tokens_per_s": 141301.58352967116,
+   "speedup_vs_torch_single": 0.7429564127381767
+  },
+  "fsdp2": {
+   "ms": 12.059436500010179,
+   "p10_ms": 11.572838999995838,
+   "p90_ms": 19.262171000008266,
+   "n": 40,
+   "peak_mb_per_gpu": 15.30615234375,
+   "first_call_s": 0.2093857870000022,
+   "errors": [],
+   "tokens_per_s": 42456.37845512664,
+   "speedup_vs_torch_single": 0.22323344046779
+  },
+  "bitwise_vs_one_gpu_accumulate": true,
+  "max_abs_diff": 0.0,
+  "device": "Tesla T4",
+  "mode": "cuda",
+  "world": 2,
+  "wall_s": 20.709810972213745
+ }
+}

@@ -11,7 +11,15 @@ bound derived from float64, no rtol or atol):
   is moved by one up and down, and all of them to odd sizes, so tails, ragged blocks and masks at
   the last tile run. A shape the reference rejects is skipped; one the candidate rejects is TS201.
 * values: large magnitudes, a large offset (cancellation), small values, a constant tensor (ties)
-  and NaN in one element, on the first floating input.
+  and NaN in one element, on the first floating input; and driven outputs: the first floating
+  input moved by gradient steps on the float64 reference until its mean output is half and three
+  quarters of an output RMS lower and half an RMS higher, so the functions after a reduction
+  that keeps its outputs in one range (a LogSumExp, a norm) run in other ranges too.
+* output dtypes: each output must have the dtype the reference returns on the same inputs
+  (TS208); shapes must be equal too. No cast is applied before the compare.
+* BatchNorm in train mode: a reference whose BatchNorm layers are in train mode is run that way
+  (batch statistics), and on the example inputs the running statistics the call leaves in the
+  candidate's tensors of the same names are checked as well (TS209).
 * strides: every input with two or more dims as a transposed and as a sliced (step 2) view with the
   same values (TS204 when only the strided run is wrong).
 * dtypes: the example dtype, plus any listed (`DTYPES` in ref.py or --dtypes).
@@ -27,8 +35,11 @@ kernel launches (Triton, CUDA) are not ATen ops; then the report says so and the
 (a tail, a diagonal, one index) is the blame.
 
 File contract. ref.py: `reference(*inputs)` (or a KernelBench `Model` with `get_init_inputs()`)
-and `get_inputs()`; optional `DTYPES`. cand.py: `kernel(*inputs)` or `candidate(*inputs)` (or a
-KernelBench `ModelNew`).
+and `get_inputs()`; optional `DTYPES` and `MODE`. cand.py: `kernel(*inputs)` or
+`candidate(*inputs)` (or a KernelBench `ModelNew`). A `Model` with BatchNorm layers is a train
+mode task, as a new nn.Module is (and as KernelBench runs it): `task_modes` puts it and the
+`ModelNew` in train mode with the layers that draw random numbers there (dropout, RReLU) in eval
+mode. `MODE = "eval"` in ref.py or `--eval-mode` runs both in eval mode.
 """
 
 from __future__ import annotations
@@ -36,6 +47,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
+import math
 import os
 import sys
 import time
@@ -47,9 +59,42 @@ from torch import nn
 
 from .codes import Issue
 from .compare import DIVERGENT, OK, SUSPECT, worst
-from .tolerance import LAMBDA_RMS, CloseReport, _fn64, clear_cache, derive
+from .tolerance import (LAMBDA_RMS, CloseReport, Exceedance, _fn64, _ulp, clear_cache, derive,
+                        tf32_flags)
 
 FAMILIES = ("large", "offset", "small", "constant", "special")
+
+# ----------------------------------------------------------------------------- numerics policy
+# Both values are the owner's call (2026-11-27), final defaults.
+#
+# (a) TF32 on a float32 task. "fail": a candidate that uses TF32 (its source switches TF32 matmuls
+#     or convolutions on, a Triton tl.dot keeps its TF32 default, a CUDA source uses TF32 tensor
+#     core types, or a TF32 flag is on while it runs on CUDA) is TS1301, divergent, and float16 or
+#     bfloat16 compute that makes the errors lean is TS1301, divergent, too. The check runs the
+#     candidate with torch's TF32 flags off (cuDNN convolutions default to TF32 in torch) and derives
+#     the bound for IEEE float32. "warn" restores the earlier rule (TS1301 suspect, and only when
+#     the lean test fires). The only opt out is explicit: check_kernel(allow_tf32=True), or
+#     `truestar kernel --allow-tf32`, which derives the bound for TF32 as torch's flags stand.
+TF32_ON_FLOAT32 = "fail"
+# (b) Bounded exceedance (truestar.tolerance.Exceedance): 1 element per million (at least 1) may be
+#     up to 1.5x its bound, never on tile edges, heads, tails or the diagonal; every excused
+#     element is named in a note. None turns it off; check_kernel(exceedance=None) or
+#     `truestar kernel --strict-bound` turns it off for one check.
+EXCEEDANCE: Optional[Exceedance] = Exceedance(per_million=1.0, minimum=1, cap=1.5, tile=16)
+# Task degeneracy (TS1302): the float64 reference is rerun on DEGENERACY_DRAWS keyed perturbations
+# of the inputs and the reference's weights; when no output element moves by more than
+# DEGENERACY_ULPS float32 ulps (plus as many of the output's RMS times float32 unit roundoff), a
+# constant would pass the check, so a pass says nothing: the report is suspect, not ok.
+DEGENERACY_DRAWS = 2
+DEGENERACY_ULPS = 4.0
+# Driven outputs (driven_variants): the mean output is moved by these fractions of the example
+# output's RMS (down, then up) with at most DRIVEN_STEPS gradient steps of DRIVEN_STEP times the
+# input's norm each, inside DRIVEN_BUDGET_S seconds; a target that is not reached gives no variant.
+DRIVEN_DOWN = (0.5, 0.75)
+DRIVEN_UP = (0.5,)
+DRIVEN_STEPS = 40
+DRIVEN_STEP = 0.25
+DRIVEN_BUDGET_S = 20.0
 
 
 class KernelFileError(Exception):
@@ -167,6 +212,288 @@ def family_variants(inputs) -> List[Variant]:
         sp[sp.numel() // 2] = float("nan")
         out.append(Variant("NaN in one element", "family", put(sp.reshape(xd.shape))))
     return out
+
+
+def driven_variants(reference, inputs, device=None, down: Sequence[float] = DRIVEN_DOWN,
+                    up: Sequence[float] = DRIVEN_UP, steps: int = DRIVEN_STEPS,
+                    budget_s: float = DRIVEN_BUDGET_S) -> List[Variant]:
+    """Inputs on which the reference's outputs sit in another range than on the example inputs.
+
+    The other value families scale or shift the input; a reduction such as a LogSumExp over 512
+    values or a norm then still hands the next function values in one narrow range (every GELU
+    input above 6, where the erf and the tanh GELU agree to float32). Here the first floating
+    input is moved along the gradient of the float64 reference's summed output, by `steps`
+    normalized steps of DRIVEN_STEP times its norm at most, and the point where the mean output
+    crosses each target (the example's mean minus `down` and plus `up` fractions of its output
+    RMS) is found by bisection on the last step. The reference in float64 is the truth on any
+    input it accepts, so the search only chooses where to look. No variant for a reference that
+    is not differentiable in that input, has no floating output, or does not reach a target."""
+    fl = _floating(inputs)
+    if not fl or not (down or up):
+        return []
+    i = fl[0]
+    dev = torch.device(device) if device is not None else inputs[i].device
+    x0 = inputs[i].detach().to(device=dev, dtype=torch.float64)
+    if x0.numel() == 0 or not bool(torch.isfinite(x0).all()):
+        return []
+    rest = tuple(t.detach().to(device=dev, dtype=torch.float64) if isinstance(t, torch.Tensor)
+                 and t.is_floating_point() else (t.to(dev) if isinstance(t, torch.Tensor) else t)
+                 for t in inputs)
+    t_end = time.perf_counter() + budget_s
+
+    def floats(f64, x):
+        new = list(_clone(rest))
+        new[i] = x
+        return [o for o in _outputs(f64(*new)) if o.is_floating_point() and o.numel()]
+
+    def mean_at(f64, x) -> float:
+        with torch.no_grad():
+            outs = floats(f64, x)
+        return float(sum(o.sum() for o in outs)) / sum(o.numel() for o in outs)
+
+    out: List[Variant] = []
+    try:
+        f64 = _fn64(reference, dev)
+        with torch.no_grad():
+            outs = floats(f64, x0.clone())
+        if not outs:
+            return []
+        n = sum(o.numel() for o in outs)
+        m0 = float(sum(o.sum() for o in outs)) / n
+        rms = math.sqrt(float(sum(o.pow(2).sum() for o in outs)) / n)
+        if not (math.isfinite(m0) and math.isfinite(rms)) or rms == 0.0:
+            return []
+        step = DRIVEN_STEP * float(x0.norm())
+        if not step > 0.0:
+            step = DRIVEN_STEP * math.sqrt(x0.numel())
+        for sign, fracs, word in ((-1.0, down, "down"), (1.0, up, "up")):
+            todo = sorted(fracs)
+            x = x0.clone()
+            for _ in range(steps):
+                if not todo or time.perf_counter() > t_end:
+                    break
+                xg = x.clone().requires_grad_(True)
+                with torch.enable_grad():
+                    total = sum(o.sum() for o in floats(f64, xg))
+                    if not isinstance(total, torch.Tensor) or not total.requires_grad:
+                        return out
+                    (g,) = torch.autograd.grad(total, xg, allow_unused=True)
+                if g is None:
+                    return out
+                gn = float(g.norm())
+                if not (gn > 0.0 and math.isfinite(gn)):
+                    break
+                move = (sign * step / gn) * g
+                m_new = mean_at(f64, x + move)
+                if not math.isfinite(m_new):
+                    break
+                while todo and sign * (m_new - m0) >= todo[0] * rms:
+                    frac = todo.pop(0)
+                    target = m0 + sign * frac * rms
+                    lo, hi = 0.0, 1.0  # at lo the mean is still on the example's side
+                    for _b in range(10):
+                        mid = 0.5 * (lo + hi)
+                        if sign * (mean_at(f64, x + mid * move) - target) >= 0:
+                            hi = mid
+                        else:
+                            lo = mid
+                    xv = (x + hi * move).to(inputs[i].dtype)
+                    if bool(torch.isfinite(xv).all()):
+                        new = list(inputs)
+                        new[i] = xv.to(inputs[i].device)
+                        out.append(Variant(f"outputs driven {word} by {frac:g} of their rms",
+                                           "family", tuple(new)))
+                x = x + move
+    except Exception as exc:
+        if _out_of_memory(exc) and dev.type == "cuda":
+            torch.cuda.empty_cache()
+        return out
+    return out
+
+
+# ----------------------------------------------------------------------------- task mode
+
+_BatchNorm = nn.modules.batchnorm._BatchNorm
+_RANDOM_IN_TRAIN = (nn.modules.dropout._DropoutNd, nn.RReLU)
+
+
+def is_train_task(model) -> bool:
+    """A module whose train mode differs from its eval mode in a way a check can follow: it has
+    a BatchNorm layer (batch statistics against running statistics)."""
+    return isinstance(model, nn.Module) and any(isinstance(m, _BatchNorm) for m in model.modules())
+
+
+def set_task_mode(model, train: bool):
+    """Put a task's module in the mode the check runs it in. train: train mode, as a new
+    nn.Module is, except the layers that draw random numbers there (dropout, RReLU), which stay
+    in eval mode because no reference with random outputs can be checked. Else eval mode."""
+    if not isinstance(model, nn.Module):
+        return model
+    model.eval()
+    if train:
+        model.train()
+        for m in model.modules():
+            if isinstance(m, _RANDOM_IN_TRAIN):
+                m.eval()
+    return model
+
+
+def task_modes(reference, candidate, inputs, mode: Optional[str] = None) -> str:
+    """Set the mode of a reference module and its candidate; returns "train" or "eval".
+
+    mode None: train when the reference has a BatchNorm layer (is_train_task) and two runs of it
+    in that mode on `inputs` give the same bits (a functional dropout or an RNN dropout that
+    follows `self.training` would make it random; then both run in eval mode, with a warning).
+    "eval" and "train" force the mode."""
+    if mode not in (None, "train", "eval"):
+        raise KernelFileError(f"MODE must be 'train' or 'eval', not {mode!r}")
+    train = is_train_task(reference) if mode is None else mode == "train"
+    set_task_mode(reference, train)
+    if train and mode is None:
+        try:
+            with torch.no_grad():
+                a, b = (_outputs(copy.deepcopy(reference)(*_clone(inputs))) for _ in range(2))
+            same = len(a) == len(b) and all(_same(p, q) for p, q in zip(a, b))
+        except Exception as exc:
+            if _out_of_memory(exc):
+                raise
+            same = True  # the check itself reports a reference that does not run
+        if not same:
+            import warnings
+
+            warnings.warn("truestar kernel: the reference has BatchNorm layers but is random in "
+                          "train mode (a dropout that follows self.training), so it is checked "
+                          "in eval mode", stacklevel=2)
+            train = False
+            set_task_mode(reference, False)
+    set_task_mode(candidate, train)
+    return "train" if train else "eval"
+
+
+def _bn_layers(model) -> List[Tuple[str, nn.Module]]:
+    """(name, layer) of the BatchNorm layers that update running statistics when called."""
+    if not isinstance(model, nn.Module):
+        return []
+    return [(n, m) for n, m in model.named_modules() if isinstance(m, _BatchNorm) and m.training
+            and m.track_running_stats and m.running_mean is not None]
+
+
+def _stat_names(model) -> List[str]:
+    return [f"{n}.{s}" if n else s for n, _ in _bn_layers(model)
+            for s in ("running_mean", "running_var")]
+
+
+class _RunningStats(nn.Module):
+    """The running statistics one train mode call leaves in each BatchNorm layer of `model`, as
+    a function of the inputs: (running_mean, running_var) per layer, in _stat_names order. A layer
+    the call does not reach keeps its statistics, so the list always has one value per name.
+
+    They are rebuilt from each layer's input with plain ops (mean, the unbiased variance, the
+    momentum update), so `truestar.tolerance.derive` gives them a bound like any other output,
+    and from the statistics the layers hold before the call, which are put back after it (a
+    function of the inputs alone, as derive needs)."""
+
+    def __init__(self, model: nn.Module, names: Optional[Sequence[str]] = None):
+        """``names``: the statistics to return (of _stat_names, in that order); None for all."""
+        super().__init__()
+        self.model = model
+        self.names = None if names is None else set(names)
+        self.called: set = set()     # the layers the last forward called
+
+    def forward(self, *inputs):
+        layers = _bn_layers(self.model)
+        got: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        saved = [(m, {k: b.detach().clone() for k, b in m.named_buffers(recurse=False)})
+                 for _, m in layers]
+
+        def pre(name):
+            def hook(mod, args):
+                x = args[0]
+                dims = [d for d in range(x.dim()) if d != 1]
+                shape = [1, -1] + [1] * (x.dim() - 2)
+                n = x.numel() // max(1, x.shape[1])
+                mean = x.mean(dims)
+                var = (x - mean.reshape(shape)).pow(2).sum(dims) / max(1, n - 1)
+                mom = mod.momentum
+                if mom is None:  # cumulative moving average
+                    mom = 1.0 / (float(mod.num_batches_tracked) + 1.0)
+                got[name] = ((1.0 - mom) * mod.running_mean + mom * mean,
+                             (1.0 - mom) * mod.running_var + mom * var)
+            return hook
+
+        hooks = [m.register_forward_pre_hook(pre(n)) for n, m in layers]
+        try:
+            self.model(*inputs)
+        finally:
+            for h in hooks:
+                h.remove()
+            with torch.no_grad():
+                for m, bufs in saved:
+                    for k, b in m.named_buffers(recurse=False):
+                        b.copy_(bufs[k])
+        # one value per name of _stat_names, so each statistic is paired with the candidate's tensor
+        # of its name: a layer the forward did not call keeps its statistics
+        self.called = set(got)
+        held = {id(m): bufs for m, bufs in saved}
+        return [t for n, m in layers for s, t in zip(
+                    ("running_mean", "running_var"),
+                    got.get(n, (held[id(m)]["running_mean"], held[id(m)]["running_var"])))
+                if self.names is None or (f"{n}.{s}" if n else s) in self.names]
+
+
+class _TrainStats:
+    """The train mode state of one check: which running statistics the reference's BatchNorm
+    layers update, the candidate's tensors of the same names (buffers, or parameters that take no
+    gradient), and the candidate's state before the check, which `reset` puts back before every
+    candidate call so each one starts from the reference's statistics."""
+
+    def __init__(self, reference, candidate, input_sets=()):
+        self.names = _stat_names(reference)
+        self.active = bool(self.names)
+        self.cand: Optional[List[torch.Tensor]] = None
+        self.saved: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        self.why = ""
+        if not self.active:
+            return
+        if not isinstance(candidate, nn.Module):
+            self.why = "the candidate is not an nn.Module"
+            return
+        pool = {n: p for n, p in candidate.named_parameters() if not p.requires_grad}
+        pool.update(dict(candidate.named_buffers()))
+        ref = dict(reference.named_buffers())
+        if input_sets and any(n not in pool for n in self.names):
+            # a layer the reference calls on none of the checked inputs leaves nothing to compare:
+            # a candidate without it is still judged on the layers that run
+            probe, called = _RunningStats(reference), set()
+            try:
+                with torch.no_grad():
+                    for xs in input_sets:
+                        probe(*_clone(xs))
+                        called |= probe.called
+            except Exception as exc:  # noqa: BLE001 (the check itself reports a reference that does not run)
+                if _out_of_memory(exc):
+                    raise
+            else:
+                self.names = [n for n in self.names if n in pool or n.rpartition(".")[0] in called]
+        found = [pool.get(n) for n in self.names]
+        missing = [n for n, t in zip(self.names, found) if t is None or t.shape != ref[n].shape]
+        if missing:
+            self.why = (f"the candidate has no tensor named {missing[0]} of the reference's shape"
+                        + (f" (and {len(missing) - 1} more)" if len(missing) > 1 else ""))
+        else:
+            with torch.no_grad():  # start from the reference's statistics
+                for n, t in zip(self.names, found):
+                    t.copy_(ref[n].to(device=t.device, dtype=t.dtype))
+            self.cand = found
+        self.saved = [(t, t.detach().clone()) for t in pool.values()]
+
+    def reset(self) -> None:
+        with torch.no_grad():
+            for t, v in self.saved:
+                t.copy_(v)
+
+    def read(self) -> List[torch.Tensor]:
+        return [t.detach().clone() for t in self.cand or []]
 
 
 def _transposed(t: torch.Tensor) -> torch.Tensor:
@@ -292,6 +619,16 @@ class KernelReport:
     seconds: float = 0.0
     notes: List[str] = field(default_factory=list)
     candidate_source: Optional[Dict[str, Any]] = None
+    symbolic: Optional[Dict[str, Any]] = None  # truestar.symeq verdict (TS1570 to TS1572)
+    policy: Dict[str, Any] = field(default_factory=dict)  # the numerics policy this check used
+    degeneracy: Optional[Dict[str, Any]] = None  # task_degeneracy's result (TS1302)
+    base_dtypes: List[torch.dtype] = field(default_factory=list)  # floating, example in and out
+
+    @property
+    def task(self) -> str:
+        """cannot_distinguish when the task is degenerate (TS1302), else ok."""
+        return "cannot_distinguish" if self.degeneracy and self.degeneracy.get("degenerate") \
+            else "ok"
 
     @property
     def numerics(self) -> str:
@@ -318,8 +655,11 @@ class KernelReport:
         return c
 
     def to_text(self) -> str:
+        head = self.status.upper()
+        if self.task == "cannot_distinguish":
+            head += " (THE TASK CANNOT DISTINGUISH A CORRECT KERNEL FROM A CONSTANT)"
         lines = [f"truestar kernel: {self.candidate_name} against {self.reference_name} on "
-                 f"{self.device}: {self.status.upper()}"]
+                 f"{self.device}: {head}"]
         c = self.counts()
         lines.append(f"  {len(self.variants)} input variants: "
                      + ", ".join(f"{k} {v}" for k, v in sorted(c.items()))
@@ -334,8 +674,19 @@ class KernelReport:
         for v in self.variants:
             if v.status not in (OK,):
                 lines.append(f"    {v.status:9s} {v.kind:6s} {v.name}: {v.message[:220]}")
+        if self.symbolic is not None:
+            sy = self.symbolic
+            lines.append(f"  exact arithmetic [{sy['code']}]: {sy['verdict'].replace('_', ' ')}"
+                         f" ({sy['seconds']:.2f} s): {sy['reason'][:300]}")
         for n in self.notes:
             lines.append(f"  note: {n}")
+        if self.policy:
+            ex = self.policy.get("exceedance")
+            lines.append("  policy: TF32 on a float32 task " + str(self.policy["tf32_on_float32"])
+                         + "; bounded exceedance " + ("off" if not ex else
+                                                      f"{ex['per_million']:g} per million up to "
+                                                      f"{ex['cap']:g}x away from edges")
+                         + "; degeneracy check " + ("on" if self.policy["degeneracy"] else "off"))
         return "\n".join(lines)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -346,7 +697,8 @@ class KernelReport:
                 "first_failure": None if self.first_failure is None else self.first_failure.as_dict(),
                 "blamed_op": None if self.blamed_op is None else self.blamed_op.as_dict(),
                 "op_note": self.op_note, "seconds": round(self.seconds, 3),
-                "notes": list(self.notes)}
+                "notes": list(self.notes), "symbolic": self.symbolic, "policy": self.policy,
+                "task": self.task, "degeneracy": self.degeneracy}
 
 
 def _call(fn, inputs, device: torch.device):
@@ -383,10 +735,71 @@ def _lean(tol, out) -> str:
     return ""
 
 
-_LOW_PRECISION = (("TF32", r"allow_tf32\s*=\s*True|"
-                           r"set_float32_matmul_precision\(\s*['\"](high|medium)"),
-                  ("float16", r"\.half\(\)|__half|at::Half|torch\.float16|__float2half|half2"),
+_TF32_PY = (r"\.\s*allow_tf32\s*=\s*True|tl\s*\.\s*dot\s*\([^)]*allow_tf32\s*=\s*True|"
+            r"set_float32_matmul_precision\s*\(\s*['\"](high|medium)"
+            r"|fp32_precision\s*=\s*['\"]tf32|input_precision\s*=\s*['\"]tf32")
+_TF32_CUDA = r"precision::tf32|__float_to_tf32|\.tf32\b|cvt\.rna\.tf32"
+_TF32 = _TF32_PY + "|" + _TF32_CUDA
+_LOW_PRECISION = (("TF32", _TF32),
+                  ("float16", r"\.half\(\)|__half|at::Half|torch\.float16|__float2half|half2"),
                   ("bfloat16", r"torch\.bfloat16|__nv_bfloat16|at::BFloat16|__float2bfloat16"))
+
+
+def _candidate_code(candidate) -> str:
+    """The part of the candidate's source file its call can run, or "": the file's module level
+    statements and the top level functions, classes and Triton kernels the candidate reaches by
+    name, transitively. The tl.dot rule of tf32_in_source reads this: a tl.dot's precision is
+    per call site, so a file that holds several kernels is judged on the ones this candidate
+    launches (a float32 softmax beside a float16 matmul whose tl.dot keeps Triton's TF32 default is
+    not a TF32 candidate). A candidate that is not a top level function or module class of its
+    file (a closure, a lambda), or a file that does not parse, gives the whole file."""
+    import ast
+
+    src = _source(candidate)
+    text = _file_text(candidate)
+    if not text:
+        return ""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return text
+    defs = {n.name: n for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    start = src["qualname"].split(".")[0]
+    if isinstance(candidate, nn.Module):
+        start = type(candidate).__qualname__.split(".")[0]
+    if start not in defs or "<locals>" in src["qualname"]:
+        return text
+    keep, todo = set(), [start]
+    while todo:
+        name = todo.pop()
+        if name in keep:
+            continue
+        keep.add(name)
+        todo.extend(n.id for n in ast.walk(defs[name]) if isinstance(n, ast.Name) and n.id in defs)
+    lines = text.splitlines()
+    parts = []
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name not in keep:
+            continue
+        first = min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])])
+        parts.append("\n".join(lines[first - 1:n.end_lineno]))
+    return "\n".join(parts)
+
+
+def _file_text(candidate) -> str:
+    src = _source(candidate)
+    try:
+        return open(src["file"], encoding="utf-8", errors="replace").read() if src else ""
+    except OSError:
+        return ""
+
+
+def _source_text(candidate) -> str:
+    """The candidate's source file without whole line comments (# and //), or ""."""
+    text = _file_text(candidate)
+    return "\n".join(ln for ln in text.splitlines()
+                     if not ln.lstrip().startswith(("#", "//")))
 
 
 def _reduced_precision_in_source(candidate) -> str:
@@ -394,13 +807,207 @@ def _reduced_precision_in_source(candidate) -> str:
     bfloat16 compute), or "" (a source scan; no source, no verdict)."""
     import re
 
-    src = _source(candidate)
-    try:
-        text = open(src["file"], encoding="utf-8", errors="replace").read() if src else ""
-    except OSError:
-        return ""
+    text = _source_text(candidate)
     found = [name for name, pat in _LOW_PRECISION if re.search(pat, text)]
     return " and ".join(found)
+
+
+def _code_view(text: str) -> Tuple[str, str]:
+    """(code, strings) of a Python source: code is every token but comments and string literals
+    with whitespace in them (docstrings, embedded CUDA or test text), which go to strings instead;
+    a one word literal ("tf32", "ieee") stays in the code. Not Python: (text, text)."""
+    import io
+    import tokenize
+
+    code, strs = [], []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                continue
+            if tok.type == tokenize.STRING and any(c.isspace() for c in tok.string):
+                strs.append(tok.string)
+                code.append('""')
+                continue
+            code.append(tok.string)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return text, text
+    return " ".join(code), "\n".join(strs)
+
+
+def tf32_in_source(text: str, dot_text: Optional[str] = None) -> str:
+    """Why a candidate source computes float32 matmuls or convolutions in TF32, or "": in its
+    Python code (not comments, docstrings or other text), a TF32 flag or precision set on, or a
+    Triton tl.dot that keeps Triton's TF32 default for float32 operands (no input_precision="ieee"
+    or allow_tf32=False, TRITON_F32_DEFAULT not "ieee"); anywhere, including embedded CUDA source,
+    a TF32 type or instruction. ``dot_text``, when given, is the code the tl.dot rule reads instead
+    of ``text`` (the kernels the candidate launches, _candidate_code); a flag anywhere in ``text``
+    still counts: it is process wide."""
+    import re
+
+    code, strs = _code_view(text)
+    m = re.search(_TF32_PY, code) or re.search(_TF32_CUDA, code + "\n" + strs)
+    if m:
+        return f"its source asks for TF32 ({m.group(0).strip()})"
+    if dot_text is not None:
+        code = _code_view(dot_text)[0]
+    if re.search(r"\btl\s*\.\s*dot\s*\(", code) and not re.search(
+            r"input_precision\s*=\s*['\"]ieee|allow_tf32\s*=\s*False", code) and os.environ.get(
+            "TRITON_F32_DEFAULT", "").lower() != "ieee":
+        return ("its Triton tl.dot keeps the TF32 default for float32 operands (no "
+                "input_precision=\"ieee\")")
+    return ""
+
+
+class _Precision:
+    """The TF32 side of the numerics policy for one check. Strict (the default): on CUDA, torch's
+    TF32 flags are off while the check runs and are restored after; a flag found on after a
+    candidate call (the candidate switched it on) or a TF32 matmul flag already on when the check
+    starts (the candidate's import, or the caller) is TF32 evidence, and so is the source scan.
+    cuDNN's TF32 default is not evidence: torch sets it, not the candidate."""
+
+    def __init__(self, candidate, device: torch.device, allow_tf32: bool):
+        self.allow = bool(allow_tf32)
+        self.cuda = device.type == "cuda"
+        self.evidence: List[str] = []
+        self.saved = None
+        why = tf32_in_source(_file_text(candidate), _candidate_code(candidate))
+        if why:
+            self.evidence.append(why)
+
+    def __enter__(self):
+        if self.allow or not self.cuda:
+            return self
+        mm, _ = tf32_flags()
+        if mm:
+            self.evidence.append("a TF32 matmul flag was on when the check started (set by the "
+                                 "candidate's import or the caller)")
+        self.saved = self._read()
+        self._off()
+        return self
+
+    def __exit__(self, *exc):
+        if self.saved is not None:
+            self._write(self.saved)
+        return False
+
+    @staticmethod
+    def _read():
+        def get(f):
+            try:
+                return f()
+            except Exception:
+                return None
+        return (get(lambda: torch.backends.cuda.matmul.allow_tf32),
+                get(torch.get_float32_matmul_precision),
+                get(lambda: torch.backends.cudnn.allow_tf32))
+
+    @staticmethod
+    def _write(state):
+        mm, prec, conv = state
+        for f in (lambda: setattr(torch.backends.cuda.matmul, "allow_tf32", bool(mm)) if mm
+                  is not None else None,
+                  lambda: torch.set_float32_matmul_precision(prec) if prec else None,
+                  lambda: setattr(torch.backends.cudnn, "allow_tf32", bool(conv)) if conv
+                  is not None else None):
+            try:
+                f()
+            except Exception:
+                pass
+
+    def _off(self):
+        self._write((False, "highest", False))
+
+    def after_call(self) -> None:
+        """After a candidate call: a TF32 flag it switched on is evidence; switch it off again."""
+        if self.allow or not self.cuda:
+            return
+        mm, conv = tf32_flags()
+        if mm or conv:
+            which = " and ".join(w for w, on in (("matmul", mm), ("convolution", conv)) if on)
+            msg = f"the candidate switched TF32 {which} on while it ran"
+            if msg not in self.evidence:
+                self.evidence.append(msg)
+            self._off()
+
+    @property
+    def tf32_arg(self) -> Optional[bool]:
+        """derive's tf32 argument: IEEE float32 unless TF32 is explicitly allowed."""
+        return None if self.allow else False
+
+
+def _float_dtypes(ts) -> List[torch.dtype]:
+    return [t.dtype for t in ts if isinstance(t, torch.Tensor) and t.is_floating_point()]
+
+
+def task_degeneracy(reference, inputs, device: torch.device, seed: int = 0,
+                    draws: int = DEGENERACY_DRAWS) -> Optional[Dict[str, Any]]:
+    """Whether the task can tell a correct kernel from a constant one: the float64 reference is
+    rerun on `draws` keyed perturbations (every floating input redrawn with its mean and std, and
+    each floating parameter of an nn.Module reference moved by half its mean magnitude). It is
+    degenerate when no output element moves by more than DEGENERACY_ULPS float32 ulps of its value
+    plus DEGENERACY_ULPS times the output's RMS times float32 unit roundoff (integer outputs: any
+    change), NaN staying NaN. None when the reference rejects every perturbation."""
+    def run(fn, xs):
+        xs = tuple(t.to(device=device, dtype=torch.float64) if isinstance(t, torch.Tensor)
+                   and t.is_floating_point() else t for t in xs)
+        with torch.no_grad():
+            return [o.detach() for o in _outputs(fn(*_clone(xs)))]
+
+    try:
+        base = run(_fn64(reference, device), inputs)
+    except Exception as exc:
+        if _out_of_memory(exc):
+            raise
+        return None
+    tried, worst = 0, 0.0
+    for d in range(draws):
+        g = torch.Generator().manual_seed(seed * 1000003 + 7919 * (d + 1))
+        new = tuple(_regen(t, tuple(t.shape), g) if isinstance(t, torch.Tensor)
+                    and t.is_floating_point() else t for t in inputs)
+        ref = _fn64(reference, device)
+        if isinstance(ref, nn.Module):
+            with torch.no_grad():
+                for prm in ref.parameters():
+                    if prm.is_floating_point() and prm.numel():
+                        scale = float(prm.abs().mean())
+                        scale = scale if scale > 0 and scale == scale else 1.0
+                        noise = torch.randn(tuple(prm.shape), generator=g, dtype=torch.float64)
+                        prm.add_((0.5 * scale * noise).to(prm.device))
+        try:
+            outs = run(ref, new)
+        except Exception as exc:
+            if _out_of_memory(exc):
+                raise
+            continue
+        tried += 1
+        if len(outs) != len(base):
+            return {"degenerate": False, "draws": tried, "max_change": float("inf")}
+        for b, o in zip(base, outs):
+            if b.shape != o.shape:
+                return {"degenerate": False, "draws": tried, "max_change": float("inf")}
+            if not b.is_floating_point():
+                if not torch.equal(b, o):
+                    return {"degenerate": False, "draws": tried, "max_change": float("inf")}
+                continue
+            if not torch.equal(torch.isnan(b), torch.isnan(o)):
+                return {"degenerate": False, "draws": tried, "max_change": float("inf")}
+            fin = torch.isfinite(b) & torch.isfinite(o)
+            if not torch.equal(fin, torch.isfinite(b)) or not torch.equal(
+                    torch.where(fin, 0.0, b.nan_to_num(0.0)), torch.where(fin, 0.0, o.nan_to_num(0.0))):
+                return {"degenerate": False, "draws": tried, "max_change": float("inf")}
+            if not bool(fin.any()):
+                continue
+            bf, of = b[fin], o[fin]
+            rms = float(bf.pow(2).mean().sqrt())
+            allow = DEGENERACY_ULPS * (_ulp(torch.maximum(bf.abs(), of.abs()), torch.float32)
+                                       + rms * 2.0 ** -24)
+            change = (of - bf).abs() / allow.clamp_min(1e-300)
+            worst = max(worst, float(change.max()))
+            if worst > 1.0:
+                return {"degenerate": False, "draws": tried, "max_change": worst}
+    if tried == 0:
+        return None
+    return {"degenerate": True, "draws": tried, "max_change": worst}
 
 
 def _nan_semantics(reference, inputs, out, device) -> str:
@@ -428,9 +1035,53 @@ def _out_of_memory(exc: BaseException) -> bool:
         exc, MemoryError) or "out of memory" in str(exc).lower()
 
 
+def _task_dtypes(reference, inputs, memo: Optional[Dict[Any, Any]]) -> Optional[List[torch.dtype]]:
+    """The dtype of each output of the reference run on the inputs as given (not widened): the
+    task's output contract. None when the reference does not run in the inputs' own precision
+    (a float16 dtype variant of a float32 module). One run per set of input dtypes."""
+    key = tuple(str(t.dtype) if isinstance(t, torch.Tensor) else type(t).__name__ for t in inputs)
+    if memo is not None and key in memo:
+        return memo[key]
+    fn = reference
+    if isinstance(reference, nn.Module) and _bn_layers(reference):
+        fn = copy.deepcopy(reference)  # a train mode call moves the running statistics
+    try:
+        with torch.no_grad():
+            got = [o.dtype for o in _outputs(fn(*_clone(inputs)))]
+    except Exception:
+        got = None
+    if memo is not None:
+        memo[key] = got
+    return got
+
+
+def _dtype_mismatch(outs, want: Optional[List[torch.dtype]], ref64=None) -> str:
+    """"" or which output has another dtype than the task's. Without the task's dtypes (want is
+    None) the float64 reference's outputs still fix the integer and boolean ones."""
+    def name(dt):
+        return str(dt).replace("torch.", "")
+    if want is not None:
+        if len(want) != len(outs):
+            return ""  # the count is the numeric check's verdict
+        bad = [(i, o.dtype, w) for i, (o, w) in enumerate(zip(outs, want)) if o.dtype != w]
+    elif ref64 is not None and len(ref64) == len(outs):
+        bad = [(i, o.dtype, r.dtype) for i, (o, r) in enumerate(zip(outs, ref64))
+               if not r.is_floating_point() and o.dtype != r.dtype]
+    else:
+        return ""
+    if not bad:
+        return ""
+    i, got, w = bad[0]
+    return (f"output {i} is {name(got)} where the task returns {name(w)} (the reference on the "
+            f"same inputs)" + (f"; {len(bad) - 1} more output(s) differ in dtype"
+                               if len(bad) > 1 else ""))
+
+
 def _judge(reference, candidate, v: Variant, device: torch.device, report: KernelReport,
-           base_ok: Dict[str, bool],
-           lean: bool = False) -> Tuple[VariantResult, Optional[CloseReport]]:
+           base_ok: Dict[str, bool], lean: bool = False, prec: Optional[_Precision] = None,
+           exceedance: Optional[Exceedance] = None, stats: Optional[_TrainStats] = None,
+           dtype_memo: Optional[Dict[Any, Any]] = None
+           ) -> Tuple[VariantResult, Optional[CloseReport]]:
     t0 = time.perf_counter()
     inputs = tuple(t.to(device) if isinstance(t, torch.Tensor) else t for t in v.inputs)
     if v.kind == "stride":  # keep the layout: build it on the device
@@ -448,26 +1099,64 @@ def _judge(reference, candidate, v: Variant, device: torch.device, report: Kerne
                              message=f"the reference rejects it ({type(exc).__name__}: "
                                      f"{str(exc)[:120]})", seconds=time.perf_counter() - t0), None
     before = _clone(inputs)
+    if stats is not None and stats.active:
+        stats.reset()
     try:
         with torch.no_grad():
             out = _call(candidate, inputs, device)
     except Exception as exc:
         if _out_of_memory(exc):
             raise
+        if prec is not None:
+            prec.after_call()
         return VariantResult(v.name, v.kind, DIVERGENT, "TS201",
                              f"the candidate raised where the reference runs: "
                              f"{type(exc).__name__}: {str(exc)[:200]}",
                              seconds=time.perf_counter() - t0), None
+    if prec is not None:
+        prec.after_call()
+    if v.kind == "base":
+        report.base_dtypes = _float_dtypes(before) + _float_dtypes(_outputs(out))
     mutated = [i for i, (a, b) in enumerate(zip(before, inputs)) if not _same(a, b)]
     if mutated:
         return VariantResult(v.name, v.kind, DIVERGENT, "TS206",
                              f"the candidate wrote into input(s) {mutated}",
                              seconds=time.perf_counter() - t0), None
+    want = _task_dtypes(reference, before, dtype_memo)
+    wrong_dtype = _dtype_mismatch(_outputs(out), want)
+    if wrong_dtype:  # before the bound: `like=out` would derive it for the candidate's dtype
+        return VariantResult(v.name, v.kind, DIVERGENT, "TS208", wrong_dtype,
+                             seconds=time.perf_counter() - t0), None
     clear_cache()
-    tol = derive(reference, before, like=out, device=device)
-    rep = tol.check(out, explain=True, fn=reference, inputs=before)
+    tol = derive(reference, before, like=out, device=device,
+                 tf32=None if prec is None else prec.tf32_arg)
+    if want is None:
+        wrong_dtype = _dtype_mismatch(_outputs(out), None, tol.reference)
+        if wrong_dtype:
+            return VariantResult(v.name, v.kind, DIVERGENT, "TS208", wrong_dtype,
+                                 seconds=time.perf_counter() - t0), None
+    rep = tol.check(out, explain=True, fn=reference, inputs=before, exceedance=exceedance)
+    if rep.ok and stats is not None and stats.cand is not None and v.kind in ("base", "extra"):
+        got = stats.read()
+        clear_cache()
+        tol_s = derive(_RunningStats(reference, stats.names), before, like=got, device=device,
+                       tf32=None if prec is None else prec.tf32_arg)
+        rep_s = tol_s.check(got, explain=False)
+        if not rep_s.ok:
+            ws = rep_s.worst
+            which = stats.names[ws.index] if ws is not None and ws.index < len(stats.names) \
+                else "a running statistic"
+            return VariantResult(v.name, v.kind, DIVERGENT, "TS209",
+                                 f"the output is right, but {which} after the train mode call is "
+                                 f"not what the reference's BatchNorm leaves: " + rep_s.message(),
+                                 worst_ulps=None if ws is None else ws.max_ulps,
+                                 worst_ratio=None if ws is None else ws.worst_ratio,
+                                 seconds=time.perf_counter() - t0), rep
     if rep.ok:
         w = rep.worst
+        excused = rep.excused_note()
+        if excused:
+            report.notes.append(f"{v.name}: {excused}")
         varied = all(t.numel() < 2 or bool(t.amax() != t.amin()) for t in before
                      if isinstance(t, torch.Tensor) and t.is_floating_point())
         msg = _lean(tol, out) if lean and v.kind == "base" and varied else ""
@@ -475,8 +1164,10 @@ def _judge(reference, candidate, v: Variant, device: torch.device, report: Kerne
             wide = all(o.dtype in (torch.float32, torch.float64)
                        for o in _outputs(out) if o.is_floating_point())
             low = _reduced_precision_in_source(candidate) if wide else ""
-            if low:  # the lean is what the source asks for: its own verdict, not a wrong number
-                return VariantResult(v.name, v.kind, SUSPECT, "TS1301",
+            if low:  # the lean is what the source asks for: a precision verdict
+                strict = TF32_ON_FLOAT32 == "fail" and not (
+                    low == "TF32" and prec is not None and prec.allow)
+                return VariantResult(v.name, v.kind, DIVERGENT if strict else SUSPECT, "TS1301",
                                      f"the errors lean one way and the source computes in {low}: "
                                      + msg, worst_ulps=None if w is None else w.max_ulps,
                                      worst_ratio=None if w is None else w.worst_ratio,
@@ -539,8 +1230,13 @@ _CODE_TEXT = {
     "TS204": "wrong only on non contiguous inputs",
     "TS205": "leaves output elements unwritten",
     "TS206": "writes into its inputs",
+    "TS208": "returns another dtype than the task's",
+    "TS209": "leaves other BatchNorm running statistics than the reference after a train mode call",
     "TS1300": "errors within the tolerance lean one way",
-    "TS1301": "errors lean one way, from the reduced precision its source asks for",
+    "TS1301": "computes a float32 task in reduced precision (TF32, float16 or bfloat16)",
+    "TS1302": "the task cannot distinguish: its float64 reference barely moves when the inputs "
+              "and weights do, so a constant output would pass",
+    "TS1570": "not equivalent in exact arithmetic",
 }
 
 
@@ -598,16 +1294,35 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
                  device=None, dtypes: Optional[Sequence[torch.dtype]] = None,
                  shapes: bool = True, families: bool = True, strides: bool = True,
                  repeats: int = 2, extra_variants: Sequence[tuple] = (), drill_ops: bool = True,
-                 lean: bool = True,
+                 lean: bool = True, symbolic: bool = True, symbolic_budget_s: float = 30.0,
                  reference_name: str = "reference", candidate_name: str = "candidate",
-                 seed: int = 0) -> KernelReport:
+                 seed: int = 0, allow_tf32: bool = False,
+                 exceedance: Optional[Exceedance] = EXCEEDANCE,
+                 degeneracy: bool = True, driven: bool = True) -> KernelReport:
     """Check `candidate` against `reference` over many inputs built from `example_inputs`.
 
     Both take the same positional inputs. Returns a KernelReport; status is ok, suspect
     (every number within tolerance, but nondeterministic, TS203, or NaN handled differently from
     float64 while every finite element is right, TS202) or divergent (a wrong number).
     `report.numerics` is the verdict on the numbers alone. `lean` (on by default) adds the lean
-    test on the example input (TS1300, divergent)."""
+    test on the example input (TS1300, divergent). `symbolic` (on by default) adds the exact
+    arithmetic check of truestar.symeq on the example input: NOT EQUIVALENT (TS1570) makes the
+    report divergent even when every number is within the tolerance (a fault below dtype
+    resolution); EQUIVALENT (TS1571) and UNKNOWN (TS1572) are recorded in `report.symbolic`.
+
+    Numerics policy (see TF32_ON_FLOAT32, EXCEEDANCE and DEGENERACY_* at the top of the module):
+    on a float32 task, TF32 is TS1301, divergent, unless `allow_tf32=True` (then the bound is
+    derived for TF32 as torch's flags stand); `exceedance` (default EXCEEDANCE, None for the
+    strict bound) excuses a bounded number of elements slightly over their bound away from tile
+    edges, heads, tails and the diagonal, each named in a note; `degeneracy` (default on) reruns
+    the float64 reference on perturbed inputs and weights, and a pass on a task whose reference
+    does not move is suspect (TS1302), not ok.
+
+    Each output must have the dtype the reference returns on the same inputs (TS208). A reference
+    module whose BatchNorm layers are in train mode is checked in that mode, and on the example
+    inputs the running statistics the candidate's tensors of the same names hold after the call
+    are checked too (TS209); `task_modes` sets the mode of a pair of modules. `driven` (on with
+    `families`) adds the driven output variants (driven_variants)."""
     t0 = time.perf_counter()
     base = tuple(example_inputs) if not isinstance(example_inputs, torch.Tensor) \
         else (example_inputs,)
@@ -624,21 +1339,93 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
         variants += shape_variants(base, seed)
     if families:
         variants += family_variants(base)
+        if driven:
+            variants += driven_variants(reference, base, dev)
     if strides:
         variants += stride_variants(base)
     if dtypes:
         variants += dtype_variants(base, dtypes)
     base_ok: Dict[str, bool] = {}
     first_rep = None
+    report.policy = {"tf32_on_float32": "allowed by the caller" if allow_tf32 else TF32_ON_FLOAT32,
+                     "exceedance": None if exceedance is None else exceedance.as_dict(),
+                     "degeneracy": bool(degeneracy)}
+    prec = _Precision(candidate, dev, allow_tf32)
+    stats = _TrainStats(reference, candidate,
+                        [v.inputs for v in variants if v.kind in ("base", "extra")])
+    if stats.active:
+        report.notes.append(
+            "BatchNorm in train mode (batch statistics): " + (
+                "the running statistics the call leaves are checked on the example inputs"
+                if stats.cand is not None else
+                f"the running statistics are not checked, {stats.why}"))
+    try:
+        with prec:
+            first_rep = _run_variants(reference, candidate, variants, dev, report, base_ok, lean,
+                                      prec, exceedance, repeats, stats)
+    finally:
+        stats.reset()
+    fl32 = bool(report.base_dtypes) and all(d == torch.float32 for d in report.base_dtypes)
+    if prec.evidence and fl32 and not allow_tf32:
+        strict = TF32_ON_FLOAT32 == "fail"
+        res = VariantResult("float32 task, TF32 policy", "precision",
+                            DIVERGENT if strict else SUSPECT, "TS1301",
+                            "TF32 on a float32 task: " + "; ".join(prec.evidence)
+                            + (" (TF32_ON_FLOAT32 = 'fail'; allow_tf32=True or --allow-tf32 "
+                               "opts out)" if strict else ""))
+        report.variants.append(res)
+        report.status = worst(report.status, res.status)
+        if strict and report.first_failure is None:
+            report.first_failure = res
+        report.add("TS1301", f"{_CODE_TEXT['TS1301']}: {res.message[:400]}")
+    elif allow_tf32:
+        report.notes.append("TF32 allowed by the caller: the bound is derived for TF32 where "
+                            "torch's flags allow it")
+    if symbolic:
+        _symbolic(reference, candidate, base, dev, report, symbolic_budget_s)
+    if degeneracy:
+        try:
+            report.degeneracy = task_degeneracy(reference, base, dev, seed)
+        except Exception as exc:
+            if _out_of_memory(exc):
+                raise
+            report.degeneracy = None
+        if report.degeneracy and report.degeneracy["degenerate"]:
+            msg = (f"{_CODE_TEXT['TS1302']} (no element moved by more than "
+                   f"{DEGENERACY_ULPS:g} float32 ulps over {report.degeneracy['draws']} keyed "
+                   f"perturbations)")
+            report.status = worst(report.status, SUSPECT)
+            report.add("TS1302", msg)
+    if report.first_failure is not None and drill_ops and first_rep is not None:
+        try:
+            report.blamed_op, report.op_note = blame_op(candidate, reference, first_rep.inputs, dev)
+        except Exception as exc:
+            report.op_note = f"op blame failed: {type(exc).__name__}: {exc}"
+    skipped = [v for v in report.variants if v.status == "skipped"]
+    if skipped:
+        report.notes.append(f"{len(skipped)} variant(s) skipped because the reference rejects "
+                            f"them (first: {skipped[0].name}: {skipped[0].message})")
+    report.candidate_source = _source(candidate)
+    report.seconds = time.perf_counter() - t0
+    return report
+
+
+def _run_variants(reference, candidate, variants, dev, report: KernelReport, base_ok, lean,
+                  prec: _Precision, exceedance, repeats: int,
+                  stats: Optional[_TrainStats] = None) -> Optional[Variant]:
+    """Judge every variant, then the determinism repeat; the first failing variant."""
+    first_rep = None
+    dtype_memo: Dict[Any, Any] = {}
     for v in variants:
         if v.kind == "stride":
             v.inputs = tuple(t.to(dev) if isinstance(t, torch.Tensor) and t.device != dev else t
                              for t in v.inputs)
-        res, rep = _judge(reference, candidate, v, dev, report, base_ok, lean=lean)
+        res, rep = _judge(reference, candidate, v, dev, report, base_ok, lean=lean, prec=prec,
+                          exceedance=exceedance, stats=stats, dtype_memo=dtype_memo)
         if v.kind == "base":
             base_ok["base"] = res.status == OK
         report.variants.append(res)
-        if res.status == SUSPECT:  # TS202, TS1301
+        if res.status == SUSPECT:  # TS202, TS1301 when TF32 is allowed or the policy is "warn"
             report.status = worst(report.status, SUSPECT)
             report.add(res.code, f"{_CODE_TEXT.get(res.code, res.code)} on {v.name}: "
                                  f"{res.message[:400]}")
@@ -653,9 +1440,15 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
     for v in variants[:2] if repeats >= 2 else []:
         try:
             with torch.no_grad():
-                outs = [_outputs(_call(candidate, _clone(v.inputs), dev)) for _ in range(repeats)]
+                outs = []
+                for _ in range(repeats):
+                    if stats is not None and stats.active:
+                        stats.reset()  # each run from the same running statistics
+                    outs.append(_outputs(_call(candidate, _clone(v.inputs), dev)))
         except Exception:
+            prec.after_call()
             continue
+        prec.after_call()
         differ = any(not _same(a, b) for o in outs[1:] for a, b in zip(outs[0], o))
         if differ:
             res = VariantResult(f"{v.name}, run {repeats} times", "repeat", SUSPECT, "TS203",
@@ -665,18 +1458,28 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
             report.status = worst(report.status, SUSPECT)
             report.add("TS203", f"nondeterministic on {v.name}: {res.message}")
             break
-    if report.first_failure is not None and drill_ops and first_rep is not None:
-        try:
-            report.blamed_op, report.op_note = blame_op(candidate, reference, first_rep.inputs, dev)
-        except Exception as exc:
-            report.op_note = f"op blame failed: {type(exc).__name__}: {exc}"
-    skipped = [v for v in report.variants if v.status == "skipped"]
-    if skipped:
-        report.notes.append(f"{len(skipped)} variant(s) skipped because the reference rejects "
-                            f"them (first: {skipped[0].name}: {skipped[0].message})")
-    report.candidate_source = _source(candidate)
-    report.seconds = time.perf_counter() - t0
-    return report
+    return first_rep
+
+
+def _symbolic(reference, candidate, base, dev, report: KernelReport, budget_s: float) -> None:
+    """The exact arithmetic check (truestar.symeq) on the example inputs."""
+    from .symeq import NOT_EQUIVALENT, check_equivalence
+
+    try:
+        r = check_equivalence(reference, candidate, _clone(base), budget_s=budget_s)
+    except Exception as exc:  # never let the extra check break the numeric verdict
+        report.symbolic = {"verdict": "unknown", "code": "TS1572", "seconds": 0.0, "trials": 0,
+                           "reason": f"the check failed: {type(exc).__name__}: {exc}"[:300]}
+        return
+    report.symbolic = r.as_dict()
+    if r.verdict == NOT_EQUIVALENT:
+        report.status = DIVERGENT
+        w = r.witness or {}
+        extra = ""
+        if "reference_value" in w:
+            extra = (f" (there the reference gives {w['reference_value']:.9g}, the candidate "
+                     f"{w['candidate_value']:.9g})")
+        report.add("TS1570", f"{_CODE_TEXT['TS1570']} on example inputs: {r.reason}{extra}")
 
 
 def _source(fn) -> Optional[Dict[str, Any]]:
@@ -718,8 +1521,10 @@ def _dtype_list(v) -> List[torch.dtype]:
     return [getattr(torch, str(x).strip().replace("torch.", "")) for x in items if str(x).strip()]
 
 
-def load_pair(ref_path: str, cand_path: str, device=None):
-    """(reference, candidate, example inputs, dtypes from ref.py) from the two files."""
+def load_pair(ref_path: str, cand_path: str, device=None, mode: Optional[str] = None):
+    """(reference, candidate, example inputs, dtypes from ref.py, device) from the two files.
+    mode: "train" or "eval" for a `Model` and `ModelNew` pair (default: `MODE` in ref.py, else
+    what task_modes chooses: train when the Model has BatchNorm layers)."""
     ref = _load(ref_path, "ref")
     cand = _load(cand_path, "cand")
     if not hasattr(ref, "get_inputs"):
@@ -751,6 +1556,10 @@ def load_pair(ref_path: str, cand_path: str, device=None):
                     candidate.load_state_dict(reference.state_dict(), strict=False)
                 except Exception:
                     pass
+                if hasattr(ref, "Model") and not hasattr(ref, "reference"):
+                    task_modes(reference, candidate,
+                               tuple(t.to(dev) if isinstance(t, torch.Tensor) else t
+                                     for t in inputs), mode or getattr(ref, "MODE", None))
         else:
             raise KernelFileError(f"{cand_path} must define kernel(*inputs), candidate(*inputs) "
                                   f"or a class ModelNew")
@@ -790,6 +1599,16 @@ def next_actions(report: KernelReport, ref_path=None, cand_path=None) -> List[Di
             acts.append({"kind": "inspect_op", "op": report.blamed_op.op, "command": None,
                          "description": f"{report.blamed_op.op} is wrong on its own inputs: "
                                         f"{report.blamed_op.message[:300]}"})
+    if "TS1570" in report.codes:
+        w = (report.symbolic or {}).get("witness") or {}
+        acts.append({"kind": "inspect_candidate", "file": src.get("file"), "line": src.get("line"),
+                     "command": None, "code": "TS1570", "variant": "example inputs",
+                     "description": "The candidate computes another function than the reference "
+                                    "in exact arithmetic (rounding taken as the identity), even "
+                                    "if every number is within the tolerance: look for a "
+                                    "constant, a scale or a tile/tail path that differs. First "
+                                    f"differing element: output {w.get('output')} at "
+                                    f"{tuple(w.get('element') or ())}."})
     if "TS203" in report.codes:
         acts.append({"kind": "make_deterministic", "command": None,
                      "description": "The candidate gives different bits for the same inputs. Look "
@@ -814,11 +1633,18 @@ def cli(a) -> int:
     failure = None
     with quiet:
         try:
-            reference, candidate, inputs, dts, dev = load_pair(a.reference, a.candidate, a.device)
+            reference, candidate, inputs, dts, dev = load_pair(
+                a.reference, a.candidate, a.device,
+                mode="eval" if getattr(a, "eval_mode", False) else None)
             dts = _dtype_list(a.dtypes) or dts
             report = check_kernel(reference, candidate, inputs, device=dev, dtypes=dts,
                                   shapes=not a.no_shapes, repeats=a.repeats,
                                   lean=not getattr(a, "no_lean", False),
+                                  symbolic=not getattr(a, "no_symbolic", False),
+                                  allow_tf32=getattr(a, "allow_tf32", False),
+                                  exceedance=None if getattr(a, "strict_bound", False)
+                                  else EXCEEDANCE,
+                                  degeneracy=not getattr(a, "no_degeneracy", False),
                                   reference_name=os.path.basename(a.reference),
                                   candidate_name=os.path.basename(a.candidate))
         except KernelFileError as exc:

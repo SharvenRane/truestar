@@ -40,11 +40,20 @@ EVIDENCE_KEY = "truestar_export"
 
 
 class ExportError(Exception):
-    """Export was refused. The message says why, where in the user's code, and what to try."""
+    """Export was refused. The message says why, where in the user's code, and what to try.
+
+    Args:
+        message: why the export was refused, where in the user's code, and what to try.
+    """
 
 
 class VerificationError(ExportError):
-    """The imported program disagrees with PyTorch. No artifact was written."""
+    """The imported program disagrees with PyTorch. No artifact was written.
+
+    Args:
+        message: the text of the error.
+        checks: the list of check records (dicts) that were run, with their results.
+    """
 
     def __init__(self, message: str, checks: List[Dict[str, Any]]):
         super().__init__(message)
@@ -53,6 +62,17 @@ class VerificationError(ExportError):
 
 @dataclass
 class ExportResult:
+    """An exported program: the file ``path`` (None when not written), the IR ``program`` and its hash, the
+    ``evidence`` of the export checks, and the serialized ``artifact`` bytes. ``to_text`` summarizes it.
+
+    Args:
+        path: the file that was written, or None when nothing was written.
+        program: the IR Program that was exported.
+        program_hash: the hash of the program.
+        evidence: the evidence of the export checks, a dict.
+        artifact: the serialized artifact as bytes (default empty).
+    """
+
     path: Optional[str]
     program: ir.Program
     program_hash: str
@@ -60,6 +80,12 @@ class ExportResult:
     artifact: bytes = field(repr=False, default=b"")
 
     def to_text(self) -> str:
+        """A short report of the export: file, program hash, input and output types, symbol ranges, checks and warnings.
+
+        Returns:
+            The text, with one line per check (shapes, max relative error, PASS or FAIL) and per branch the export
+            saw, and the torch and truestar versions at the end.
+        """
         ev = self.evidence
         lines = [f"exported {ev['model']} -> {self.path or '(not written)'}",
                  f"  program hash {self.program_hash}",
@@ -101,7 +127,14 @@ def _as_args(args: Any) -> Tuple[Any, ...]:
 
 
 def inputs_sha256(inputs: Sequence[torch.Tensor]) -> str:
-    """sha256 over dtype, shape and raw bytes of every input, in order."""
+    """sha256 over dtype, shape and raw bytes of every input, in order.
+
+    Args:
+        inputs: the input tensors, in order.
+
+    Returns:
+        The hex sha256 digest as a str.
+    """
     h = hashlib.sha256()
     for t in inputs:
         t = t.detach().cpu().contiguous()
@@ -248,6 +281,10 @@ def _draft_guard_frames(model, args, dynamic_shapes) -> List[Tuple[str, str]]:
 def _explain_export_failure(exc: Exception, name: str, model, args, dynamic_shapes) -> ExportError:
     msg = str(exc)
     kind = type(exc).__name__
+    from ..ir.importer import vmap_export_failure
+    why = vmap_export_failure(exc)
+    if why is not None:
+        return ExportError(f"export refused: {name}: {why}\nNo artifact was written.")
     if "data-dependent" in msg or "DataDependent" in kind:
         where = _user_frame_from_message(msg)
         if where is None:
@@ -323,6 +360,53 @@ def _resize_axis(x: torch.Tensor, axis: int, new: int, gen: torch.Generator) -> 
         std = x.detach().double().std().item() if x.numel() > 1 else 1.0
         y = (y.double() + torch.randn(y.shape, generator=gen, dtype=torch.float64) * (0.05 * (std or 1.0))).to(x.dtype)
     return y
+
+
+def _tensor_paths(obj: Any, prefix: str) -> List[Tuple[str, torch.Tensor]]:
+    """Every tensor inside ``obj`` with its path: ``name``, ``name.key`` (dict), ``name.0`` (list or
+    tuple), ``name.field`` (dataclass or NamedTuple)."""
+    if isinstance(obj, torch.Tensor):
+        return [(prefix, obj)]
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        kids = [(f.name, getattr(obj, f.name)) for f in dataclasses.fields(obj)]
+    elif isinstance(obj, dict):
+        kids = [(str(k), v) for k, v in obj.items()]
+    elif isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        kids = list(zip(obj._fields, obj))
+    elif isinstance(obj, (list, tuple)):
+        kids = [(str(i), v) for i, v in enumerate(obj)]
+    else:
+        return []
+    return [tp for k, v in kids for tp in _tensor_paths(v, f"{prefix}.{k}")]
+
+
+def _normalize_dynamic(dynamic_dims: Optional[Dict[str, Dict[int, Any]]]):
+    """``{"x": {1: "T"}, "extras.0": {2: ("S", 1, 512)}}`` -> (paths with symbol names, symbol ranges).
+    A value is a symbol name or ``(name, min, max)`` (max None: no upper bound)."""
+    out: Dict[str, Dict[int, str]] = {}
+    declared: Dict[str, Tuple[int, Optional[int]]] = {}
+    seen: List[str] = []
+    for path, axes in (dynamic_dims or {}).items():
+        if not isinstance(axes, dict):
+            raise ExportError(f"dynamic_dims[{path!r}] must map axes to symbol names, got {type(axes).__name__}")
+        for ax, v in axes.items():
+            if isinstance(v, str):
+                sym, rng = v, None
+            elif isinstance(v, (tuple, list)) and len(v) == 3 and isinstance(v[0], str):
+                sym, rng = v[0], (v[1], v[2])
+                lo, hi = rng
+                if not isinstance(lo, int) or isinstance(lo, bool) or lo < 1 or                         (hi is not None and (not isinstance(hi, int) or isinstance(hi, bool) or hi < lo)):
+                    raise ExportError(f"dynamic_dims[{path!r}][{ax}]: the range of {sym} is [{lo}, {hi}]; it needs "
+                                      "1 <= min <= max (max may be None)")
+                if declared.setdefault(sym, rng) != rng:
+                    raise ExportError(f"symbol {sym} is given two ranges, {list(declared[sym])} and {list(rng)}")
+            else:
+                raise ExportError(f"dynamic_dims[{path!r}][{ax}] must be a symbol name or (name, min, max), got {v!r}")
+            if sym not in seen:
+                seen.append(sym)
+            out.setdefault(path, {})[int(ax)] = sym
+    ranges = {sym: declared.get(sym, (1, None)) for sym in seen}
+    return out, ranges
 
 
 def _register_dataclasses(model, args, kwargs) -> None:
@@ -419,8 +503,14 @@ def _verify_branches(shipped: ir.Program, imported: ir.Program, rec: _BranchReco
 def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, kwargs: Optional[Dict[str, Any]] = None,
            dynamic_batch: bool = True, max_batch: Optional[int] = None,
            dynamic_dims: Optional[Dict[str, Dict[int, str]]] = None, second_batch: Optional[int] = None,
-           tolerance: float = DEFAULT_TOLERANCE, decompose: bool = False, name: Optional[str] = None) -> ExportResult:
+           tolerance: float = DEFAULT_TOLERANCE, decompose: bool = False, name: Optional[str] = None,
+           weights: Sequence[str] = (), sizes: Optional[Dict[str, Optional[int]]] = None, reference_fn=None,
+           executors: Sequence[str] = ()) -> ExportResult:
     """Export ``model`` called as ``model(*args, **kwargs)`` to a verified artifact.
+
+    A native function (``@truestar.native``) is exported from its own IR with no torch.export:
+    ``weights``, ``sizes``, ``reference_fn`` and ``executors`` apply to it (see
+    ``truestar.export.native.export_native``), and the torch.export options do not.
 
     args, kwargs: the example call. Arguments may be tensors or nested tuples, lists, dicts,
       NamedTuples and dataclasses of tensors; the structure of inputs and outputs is stored in the
@@ -428,25 +518,85 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
     dynamic_batch: keep dim 0 of every input tensor symbolic as ``B`` (in [1, max_batch], or with no
       upper bound when max_batch is None). Every input tensor must then have the same dim 0 size, at
       least 2 (torch.export specializes size 1 dims).
-    dynamic_dims: more symbolic dims, by forward parameter name: ``{"x": {1: "T"}}``. Each is
-      verified at a second length too.
+    dynamic_dims: more symbolic dims, by argument path: ``{"x": {1: "T"}}``. The path is a forward
+      parameter name, or reaches into a nested argument with ``.`` (a dict key, a list or tuple index, a
+      dataclass or NamedTuple field): ``{"batch.ids": {1: "T"}, "extras.0": {2: "S"}}``. A value is a
+      symbol name or ``(name, min, max)`` (max None for no bound); a symbol used on several tensors is
+      one symbol. Each is verified at a second size too, inside its range.
     second_batch: batch size for the second check (default: 7, or a nearby size inside the range).
     tolerance: maximum relative error (per output, against its largest magnitude) between the IR
       reference and PyTorch, both in float64.
     output: path to write. None runs every check and returns the bytes without writing.
 
-    Branches (``torch.cond``) are verified on both sides: a side no check takes is run on the
-    operands that reached it and compared with torch's own captured branch.
+    Args:
+        model: the ``torch.nn.Module`` to export.
+        args: the example call; a tensor, or a tuple or list of arguments. Arguments may be tensors or nested
+            tuples, lists, dicts, NamedTuples and dataclasses of tensors; the structure of inputs and outputs is
+            stored in the artifact and ``load(path)(...)`` takes and returns the same structure.
+        output: default None; the path to write. None runs every check and returns the bytes without writing.
+        kwargs: default None; keyword arguments of the example call.
+        dynamic_batch: default True; keep dim 0 of every input tensor symbolic as ``B`` (in [1, max_batch], or with
+            no upper bound when max_batch is None). Every input tensor must then have the same dim 0 size, at
+            least 2 (torch.export specializes size 1 dims).
+        max_batch: default None; the upper bound of ``B``.
+        dynamic_dims: default None; more symbolic dims, by forward parameter name: ``{"x": {1: "T"}}``. Each is
+            verified at a second length too.
+        second_batch: default None, which picks 7 or a nearby size inside the range; the batch size of the second
+            check.
+        tolerance: default ``DEFAULT_TOLERANCE``; the maximum relative error (per output, against its largest
+            magnitude) between the IR reference and PyTorch, both in float64.
+        decompose: default False; run torch's decompositions to core ATen ops before import.
+        name: default None, the model's class name; the name recorded in the artifact.
+    Returns:
+        An ``ExportResult``: ``path`` (None when not written), ``program`` and ``program_hash``, ``evidence`` (the
+        model name and the list of checks with their ``max_rel_error``), the serialized ``artifact`` bytes, and
+        ``to_text()``.
+    Raises:
+        ExportError: and writes nothing, when the example call is not a structure of tensors or has no tensor, does
+            not match ``forward``, names a ``dynamic_dims`` argument that is not a tensor, or the model cannot be
+            imported.
+        VerificationError: (an ExportError) when the imported program disagrees with PyTorch beyond ``tolerance``.
+    Example:
+        import torch
+        from truestar.export import DEFAULT_TOLERANCE, ExportError, export
 
-    Raises ExportError (or VerificationError) and writes nothing when anything fails.
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 3)).eval()
+        result = export(model, torch.randn(4, 8))             # no output path: every check runs, nothing is written
+        assert result.path is None and len(result.artifact) > 0 and result.program_hash
+        assert result.evidence["model"] == "Sequential" and result.evidence["checks"]
+        assert all(c["max_rel_error"] <= DEFAULT_TOLERANCE for c in result.evidence["checks"])
+        try:
+            export(model, torch.randn(4, 8), dynamic_dims={"y": {1: "T"}})
+        except ExportError as e:
+            assert "dynamic_dims names 'y'" in str(e), e
+        else:
+            raise AssertionError("a dynamic dim of a missing argument was accepted")
     """
     from .. import pytree
     from ..ir import importer, reference
+    from .native import export_native, is_native
 
+    if is_native(model):
+        torch_only = [k for k, v in (("dynamic_dims", dynamic_dims), ("max_batch", max_batch),
+                                     ("second_batch", second_batch), ("decompose", decompose or None),
+                                     ("dynamic_batch", None if dynamic_batch else False)) if v is not None]
+        if torch_only:
+            raise ExportError(f"{', '.join(torch_only)} apply to torch.export; a native function keeps the "
+                              "symbolic dims of its signature (use sizes= for the second check sizes)")
+        return export_native(model, args, output, kwargs=kwargs, weights=weights, sizes=sizes,
+                             reference_fn=reference_fn, executors=executors, tolerance=tolerance, name=name)
+    if weights or sizes or reference_fn is not None or executors:
+        raise ExportError("weights, sizes, reference_fn and executors apply to native functions (@truestar.native); "
+                          f"{type(model).__name__} is exported through torch.export")
+    if not isinstance(model, torch.nn.Module):
+        raise ExportError(f"[TS023] export takes a torch.nn.Module or a @truestar.native function, got "
+                          f"{type(model).__name__}; wrap a plain function in a Module, or decorate it with "
+                          "@truestar.native and pass weights= (docs/EXPORT.md)")
     args = _as_args(args)
     kwargs = dict(kwargs or {})
     name = name or type(model).__name__
-    dynamic_dims = {k: dict(v) for k, v in (dynamic_dims or {}).items()}
+    dynamic_dims, dim_ranges = _normalize_dynamic(dynamic_dims)
     try:
         leaves, call_spec = pytree.flatten(_call_tree(args, kwargs), _is_tensor)
     except pytree.StructureError as e:
@@ -457,15 +607,27 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         bound = inspect.signature(model.forward).bind(*args, **kwargs)
     except TypeError as e:
         raise ExportError(f"export refused: the example call does not match {name}.forward: {e}") from None
+    tensor_at = {pth: t for k, v in bound.arguments.items() for pth, t in _tensor_paths(v, k)}
+    dyn_by_id: Dict[int, Dict[int, str]] = {}
     for pname, axes in dynamic_dims.items():
-        if not isinstance(bound.arguments.get(pname), torch.Tensor):
+        t = tensor_at.get(pname)
+        if t is None:
             raise ExportError(f"dynamic_dims names {pname!r}, which is not a tensor argument of {name}.forward "
-                              f"(arguments: {list(bound.arguments)})")
-        for ax in axes:
-            nd = bound.arguments[pname].dim()
+                              f"(tensors: {list(tensor_at)})")
+        for ax, sym in axes.items():
+            nd = t.dim()
             if not -nd <= ax < nd or (dynamic_batch and ax % nd == 0):
-                raise ExportError(f"dynamic_dims {pname}:{ax} is not an axis of {pname} {list(bound.arguments[pname].shape)}"
+                raise ExportError(f"dynamic_dims {pname}:{ax} is not an axis of {pname} {list(t.shape)}"
                                   + (" other than the batch axis 0" if dynamic_batch else ""))
+            lo, hi = dim_ranges[sym]
+            size = t.shape[ax % nd]
+            if size < lo or (hi is not None and size > hi):
+                raise ExportError(f"dynamic_dims {pname}:{ax} is {size} in the example, outside the range "
+                                  f"[{lo}, {'inf' if hi is None else hi}] of {sym}")
+            if size < 2:
+                raise ExportError(f"dynamic_dims {pname}:{ax} is {size} in the example, and torch.export "
+                                  "specializes size 1 dims; give an example size of 2 or more")
+            dyn_by_id.setdefault(id(t), {})[ax % nd] = sym
 
     dims: Dict[str, Any] = {}
     batch_size = None
@@ -484,7 +646,8 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
                               else torch.export.Dim(BATCH_SYMBOL, min=1))
     for axes in dynamic_dims.values():
         for sym in axes.values():
-            dims.setdefault(sym, torch.export.Dim(sym, min=1))
+            lo, hi = dim_ranges[sym]
+            dims.setdefault(sym, torch.export.Dim(sym, min=lo) if hi is None else torch.export.Dim(sym, min=lo, max=hi))
     named_axes: Dict[int, Dict[int, str]] = {}  # id(tensor) -> axis -> symbol name
 
     def spec_of(pname):
@@ -492,8 +655,7 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
             if not isinstance(t, torch.Tensor):
                 return None
             axes = {0: BATCH_SYMBOL} if dynamic_batch else {}
-            if isinstance(bound.arguments.get(pname), torch.Tensor) and t is bound.arguments[pname]:
-                axes.update({ax % t.dim(): sym for ax, sym in dynamic_dims.get(pname, {}).items()})
+            axes.update(dyn_by_id.get(id(t), {}))
             named_axes[id(t)] = axes
             return {ax: dims[sym] for ax, sym in axes.items()} or None
         return one
@@ -517,39 +679,51 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
 
     _register_dataclasses(model, args, kwargs)
     torch._dynamo.reset()  # a Dynamo cache left by eager control flow can specialize a dim
-    try:
-        from ..ir.hf_linattn import lowered
-        from ..ir.importer import _export_tracking_constants
+    from ..moe.coverage import lowered as moe_lowered
+    # covered MoE experts export in their static form and stay lifted while the program is
+    # imported (truestar.moe), as in ir.import_module; the eager checks below run the model's own
+    # forward again
+    with moe_lowered(model):
+        try:
+            from ..ir.hf_linattn import lowered
+            from ..ir.hf_vision import lowered as vision_lowered
+            from ..ir.importer import _export_tracking_constants
 
-        # small tensors built from constants keep their values (per image sizes, ir/importer.py);
-        # Mamba 2 SSD and Gated DeltaNet layers lower to linear_attention (P60)
-        with lowered(model):
-            ep = _export_tracking_constants(model, args, dynamic_shapes, kwargs)
-    except Exception as e:  # torch.export raises many exception types
-        raise _explain_export_failure(e, name, model, args, dynamic_shapes) from None
-    if decompose:
-        ep = ep.run_decompositions()
-    try:
-        in_spec = pytree.from_torch_spec(ep.call_spec.in_spec)
-        out_spec = pytree.from_torch_spec(ep.call_spec.out_spec)
-        out_node = next(n for n in ep.graph.nodes if n.op == "output").args[0]
-        out_node = out_node if isinstance(out_node, (list, tuple)) else [out_node]
-        out_spec = pytree.none_leaves(out_spec, [i for i, o in enumerate(out_node) if o is None])
-    except pytree.StructureError as e:
-        raise ExportError(f"export refused: {e}") from None
-    ordered = pytree.match(in_spec, _call_tree(args, kwargs), _is_tensor)  # torch's input order
-    user = [s.arg.name for s in ep.graph_signature.input_specs if s.kind.name == "USER_INPUT"]
-    if len(user) != len(ordered):
-        raise ExportError(f"internal error: torch.export kept {len(user)} of {len(ordered)} input tensors")
-    dim_names = {(ph, ax): sym for ph, t in zip(user, ordered) for ax, sym in named_axes.get(id(t), {}).items()}
-    importer.TORCH_REGIONS.clear()
-    try:
-        prog = ir.import_exported(ep, name=name, dim_names=dim_names)
-    except ir.IRError as e:
-        branches = _control_flow_sites(ep)
-        extra = "".join(f"\n  captured control flow: torch.{op} at {where}" for op, where in branches)
-        raise ExportError(f"export refused: truestar cannot import {name}:\n{e}{extra}\n"
-                          "No artifact was written.") from None
+            # small tensors built from constants keep their values (per image sizes, ir/importer.py);
+            # Mamba 2 SSD, Gated DeltaNet and Kimi Delta Attention layers lower to linear_attention
+            # (P60)
+            with lowered(model), vision_lowered(model):
+                ep = _export_tracking_constants(model, args, dynamic_shapes, kwargs)
+        except Exception as e:  # torch.export raises many exception types
+            raise _explain_export_failure(e, name, model, args, dynamic_shapes) from None
+        if decompose:
+            ep = ep.run_decompositions()
+        try:
+            in_spec = pytree.from_torch_spec(ep.call_spec.in_spec)
+            out_spec = pytree.from_torch_spec(ep.call_spec.out_spec)
+            out_node = next(n for n in ep.graph.nodes if n.op == "output").args[0]
+            out_node = out_node if isinstance(out_node, (list, tuple)) else [out_node]
+            out_spec = pytree.none_leaves(out_spec, [i for i, o in enumerate(out_node) if o is None])
+        except pytree.StructureError as e:
+            raise ExportError(f"export refused: {e}") from None
+        ordered = pytree.match(in_spec, _call_tree(args, kwargs), _is_tensor)  # torch's input order
+        user = [s.arg.name for s in ep.graph_signature.input_specs if s.kind.name == "USER_INPUT"]
+        if len(user) != len(ordered):
+            raise ExportError(f"internal error: torch.export kept {len(user)} of {len(ordered)} input tensors")
+        dim_names = {(ph, ax): sym for ph, t in zip(user, ordered) for ax, sym in named_axes.get(id(t), {}).items()}
+        importer.TORCH_REGIONS.clear()
+        try:
+            prog = ir.import_exported(ep, name=name, dim_names=dim_names)
+        except ir.IRError as e:
+            branches = _control_flow_sites(ep)
+            extra = "".join(f"\n  captured control flow: torch.{op} at {where}" for op, where in branches)
+            raise ExportError(f"export refused: truestar cannot import {name}:\n{e}{extra}\n"
+                              "No artifact was written.") from None
+
+    if prog.key is not None:
+        raise ExportError(f"export refused: {name} draws random numbers (rand, randn or randint). ir.import_module "
+                          "imports them as keyed draws (docs/RANDOM.md); an artifact with a key input is not "
+                          "supported yet. Pass the noise in as an input.\nNo artifact was written.")
 
     # Verify the program as parsed back from its own bytes: what is checked is what ships.
     blob = serialize.dumps(prog)
@@ -632,7 +806,12 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         raise VerificationError("\n".join(lines), checks)
 
     from .. import __version__
+    from .probe import make_probe
+    probe, probe_record = make_probe(shipped, ordered, batch_slicable=dynamic_batch)
     warnings = sorted({f"{c['name']}: {c['weak']}" for c in checks if c["weak"]}) + branch_warnings
+    if probe is None:
+        warnings.append(f"no device probe stored: {probe_record['reason']}; load(..., verify_device=True) is "
+                        "not available for this file")
     evidence = {
         "warnings": warnings,
         "verified": True,
@@ -645,15 +824,17 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         "batch_symbol": BATCH_SYMBOL if dynamic_batch else None,
         "batch_range": batch_range,
         "dynamic_dims": {p: {str(ax): s for ax, s in a.items()} for p, a in dynamic_dims.items()},
+        "dim_ranges": {sym: list(r) for sym, r in sorted(dim_ranges.items())},
         "io": {"inputs": in_spec, "outputs": out_spec, "arg_names": list(bound.arguments)[:len(args)]},
         "graph": "core_aten" if decompose else "export",
+        "device_probe": probe_record,
         "program_hash": phash,
         "torch_version": torch.__version__,
         "truestar_version": __version__,
         "python_version": platform.python_version(),
         "created_utc": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat(),
     }
-    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence})
+    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, [probe] if probe else None)
     if serialize.loads(artifact, verify=False).program_hash != phash:
         raise ExportError("internal error: the artifact's program hash changed after verification")
     path = None

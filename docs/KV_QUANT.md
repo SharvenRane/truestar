@@ -50,6 +50,30 @@ block of 64, 32 or 16 keys lies in one V group) to P V. A KV block is read once 
 group, against once per query head before. Per channel keys and single row calls keep the one
 row kernel. Both are checked against float64 at the first call.
 
+One row kernel launch (`row_launch`, since 2026-11-25, shapes only, outside deterministic mode):
+for head dims up to 128 and more than 64 keys, 128 keys per inner step, 4 warps, 2 stages and
+chunks for about 1024 programs (before: 64 keys, the Triton default stages, about 256 programs).
+Deterministic mode keeps its launch, so its bits still depend on the context length only; head dim
+256 keeps the old launch (not measured). Measured with `scripts/sweep_kvq_rows.py` on one Modal
+NVIDIA L4 (fp8, 8 query heads = 8 KV heads of 128, groups of 32, 36 launches, CUDA graphs of 20
+calls, median of 3 interleaved rounds; `results/perfmm/kvq_rows_sweep_l4.txt`); the chosen launch
+was within 1% of the fastest of the 36 in 5 of 6 cases (2.6% off in the sixth: 49.28 us against 48.05 us at batch 1, 16384 keys):
+
+| batch, keys | before us | after us | gain |
+|---|---|---|---|
+| 1, 1024 | 8.40 | 7.48 | 11% |
+| 1, 4096 | 18.28 | 14.28 | 22% |
+| 1, 16384 | 64.59 | 49.28 | 24% |
+| 8, 1024 | 31.03 | 21.91 | 29% |
+| 8, 4096 | 317.6 | 273.1 | 14% |
+| 8, 16384 | 1230.9 | 1046.2 | 15% |
+
+On the shared RTX 5070 Ti the same sweep agreed for batch 1 (128 keys per step 19% to 20% faster)
+and was within its noise at batch 8 (those cases run near the card's memory bandwidth). FlashInfer
+was not re-measured: its decode kernels compile at first use and the cloud image has no nvcc
+(`flashinfer-cubin` stops at 0.6.13 against `flashinfer-python` 0.7.5), so whether the 4% to 30%
+gap to its fp8 decode is closed is open; the gains above are of the same size as that gap.
+
 ## Error bound against the unquantized cache
 
 `error_bound(q, kc, vc, k, v)` returns, per query row and output column, a proven upper bound on the

@@ -195,7 +195,7 @@ def latent_attention(q_nope, q_rope, cc, rc, lat, kr, pos, w_uk, w_uv, scale: fl
                        w_uk.stride(0), w_uk.stride(1), w_uv.stride(0), w_uv.stride(1),
                        out.stride(0), out.stride(1), out.stride(2),
                        float(scale) * 1.4426950408889634, BR=BR, BDR=max(16, _pow2(dr)), BD=16, BV=16, BN=BN,
-                       num_warps=4 if BR <= 128 else 8)
+                       num_warps=4 if BR <= 128 else 8, enable_fp_fusion=False)
     return out
 
 

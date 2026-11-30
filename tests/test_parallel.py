@@ -157,8 +157,66 @@ def test_every_fault_is_caught_and_only_by_its_own_finding():
         r = _run("tp=2,dp=2,ga=4,sp=1", sp=True, faults=[fault], clip=0.5)
         assert r.status == "divergent" and r.first().code == code, (fault, r.to_text())
     # ga_mean_of_means needs uneven counts (its own test); shard_stale_params needs shard=1 or 2
-    # (tests/test_multigpu.py::test_missing_parameter_gather_after_a_sharded_update_is_named)
-    assert set(want) | {"ga_mean_of_means", "shard_stale_params"} == set(FAULTS)
+    # (tests/test_multigpu.py::test_missing_parameter_gather_after_a_sharded_update_is_named);
+    # pp_input_grad_dropped needs pipeline stages (test_pipeline_stage_faults_are_named)
+    assert set(want) | {"ga_mean_of_means", "shard_stale_params", "pp_input_grad_dropped"} == set(FAULTS)
+
+
+PP_CLEAN = [("pp=2", "sgd", 0.0), ("pp=2,dp=2,ga=2", "adamw", 0.5), ("pp=3,ga=4", "sgd", 1.0),
+            ("pp=4,dp=2,ga=2", "adamw", 0.5), ("pp=5,ga=3", "sgd", 0.5)]
+
+
+@pytest.mark.parametrize("layout,opt,clip", PP_CLEAN)
+def test_pipeline_stage_layouts_are_clean(layout, opt, clip):
+    """pp: the children of an nn.Sequential as stages on the schedule of truestar.pipeline_step, with dp
+    replicas of every stage and ga micro batches: the single device step in float64."""
+    model = M.stack()
+    B = 8 if "ga=3" not in layout else 6
+    r = parallel_check(model, M.tiny_inputs(B=B), layout, optimizer=opt, clip=clip)
+    assert r.status == "ok", r.to_text()
+    assert r.codes == ["TS690"] and "stages" in r.findings[0].message, r.to_text()
+    assert all(v < 1e-10 for v in r.worst.values()), r.worst
+    n = sum(1 for _ in model.parameters())
+    assert r.compared["parameter gradients"] == n and r.compared["updated weights"] == n
+    assert r.compared["module outputs"] > 0 and r.compared["output gradients"] > 0
+    lay = parse_layout(layout)
+    assert sum(1 for c in r.findings if c.code == "TS690") == 1 and lay.world == lay.dp * lay.pp
+
+
+def test_pipeline_stage_faults_are_named():
+    want = {"dp_sum_of_means": "TS682", "dp_average_twice": "TS683", "ga_divided_twice": "TS683",
+            "clip_local_norm": "TS687"}
+    for fault, code in want.items():
+        r = parallel_check(M.stack(), M.tiny_inputs(), "pp=2,dp=2,ga=2", clip=0.5, faults=[fault])
+        assert r.status == "divergent" and r.first().code == code, (fault, r.to_text())
+    # a stage that sends zeros back: the first module of the stage after the link is blamed
+    r = parallel_check(M.stack(), M.tiny_inputs(), "pp=2,ga=2", faults=["pp_input_grad_dropped"])
+    f = r.first()
+    assert f.code == "TS685" and f.module == "3", r.to_text()      # stages 0,1,2 | 3,4 of five children
+    with pytest.raises(LayoutError, match="not built for pipeline stages"):
+        parallel_check(M.stack(), M.tiny_inputs(), "pp=2", faults=["missing_tp_sync"])
+    with pytest.raises(LayoutError, match="needs pp of at least 2"):
+        parallel_check(M.stack(), M.tiny_inputs(), "dp=2", faults=["pp_input_grad_dropped"])
+    with pytest.raises(LayoutError, match="children of an nn.Sequential"):
+        parallel_check(M.tiny(), M.tiny_inputs(), "pp=2")
+    with pytest.raises(LayoutError, match="fewer than the stages"):
+        parallel_check(M.stack(), M.tiny_inputs(), "pp=6")
+    with pytest.raises(LayoutError, match="faults are injected into the stage loop"):
+        parallel_check(M.stack(), M.tiny_inputs(), "pp=2", ranks="devices", device="cpu",
+                       faults=["pp_input_grad_dropped"], model_file=os.path.join(HERE, "parallel_stack_file.py"))
+
+
+@pytest.mark.parametrize("layout,opt,clip", [("pp=2", "sgd", 0.0), ("pp=2,ga=2", "adamw", 0.5),
+                                             ("pp=2,dp=2,ga=2", "sgd", 0.5), ("pp=3,ga=4", "adamw", 0.0)])
+def test_pipeline_stages_on_device_ranks_run_the_native_step_through_the_bridge(layout, opt, clip):
+    """pp with ranks devices (TS680 before cover4b): every rank runs truestar.pipeline_step on the
+    model taken through the torch.nn bridge; loss, clipping norm and every updated weight equal the
+    single device torch step."""
+    r = parallel_check(M.stack(), M.tiny_inputs(), layout, ranks="devices", device="cpu", optimizer=opt, clip=clip,
+                       model_file=os.path.join(HERE, "parallel_stack_file.py"), timeout=240)
+    assert r.status == "ok", r.to_text()
+    assert r.compared["updated weights"] >= len(list(M.stack().parameters()))
+    assert abs(r.loss_parallel - r.loss_reference) <= 1e-12 * abs(r.loss_reference)
 
 
 def test_a_model_that_reads_the_sequence_length_from_its_shard_fails_by_name():
@@ -178,7 +236,8 @@ def test_a_model_that_reads_the_sequence_length_from_its_shard_fails_by_name():
 
 
 def test_layout_errors_are_refused_by_name():
-    for bad, part in [("tp=2,pp=2", "pipeline parallel is not built"), ("tp=0", "at least 1"),
+    for bad, part in [("tp=2,pp=2", "combined with tp, sp or shard are not built"), ("tp=0", "at least 1"),
+                      ("dp=2,pp=2,shard=1", "combined with tp, sp or shard"),
                       ("sp=1", "needs tp"), ("tq=2", "unknown layout key"), ("tp=2,tp=2", "given twice")]:
         with pytest.raises(LayoutError, match=part):
             parse_layout(bad)
@@ -244,6 +303,21 @@ def test_gloo_processes_give_the_same_verdicts_as_threads(tmp_path):
     assert bad.first().code == "TS685" and bad.first().module == "blocks.1.mlp.gate_up", bad.to_text()
 
 
+@needs_gloo
+def test_gloo_processes_run_pipeline_stages(tmp_path):
+    """Four gloo processes, two stages times two replicas: activations and input gradients sent with
+    gloo's point to point calls; clean, and a dropped input gradient named as with threads."""
+    f = os.path.join(HERE, "parallel_stack_file.py")
+    from truestar.cli import _load
+
+    model, x, _ = _load(f)
+    ok = parallel_check(model, x, "pp=2,dp=2,ga=2", ranks="gloo", model_file=f, optimizer="adamw", clip=0.5)
+    assert ok.status == "ok" and ok.codes == ["TS690"], ok.to_text()
+    assert all(v < 1e-10 for v in ok.worst.values()), ok.worst
+    bad = parallel_check(model, x, "pp=2,dp=2,ga=2", ranks="gloo", model_file=f, faults=["pp_input_grad_dropped"])
+    assert bad.first().code == "TS685" and bad.first().module == "3", bad.to_text()
+
+
 def _cli(*argv):
     env = dict(os.environ, PYTHONPATH=SRC + os.pathsep + HERE, PYTHONIOENCODING="utf-8")
     return subprocess.run([sys.executable, "-m", "truestar", *argv], capture_output=True, text=True, env=env,
@@ -262,3 +336,28 @@ def test_cli_clean_and_faulty():
     p = _cli("parallel", f, "--layout", "tp=2,pp=2", "--format", "agent")
     assert p.returncode == 2, p.stdout + p.stderr
     assert json.loads(p.stdout)["issues"][0]["code"] == "TS680"
+
+
+def test_the_native_pp_diagnosis_names_a_wrong_weight_loss_and_norm():
+    """_diagnose_native_pp (the devices pp path): a perturbed updated weight is TS687 at its module, a
+    wrong loss TS682, a wrong clipping norm TS687; equal records are clean."""
+    from truestar.parallel.check import _diagnose_native_pp
+    from truestar.parallel.runtime import RankRecord
+
+    lay = parse_layout("pp=2")
+    ref = RankRecord(0, 0, 0)
+    ref.loss, ref.clip_norm = 1.5, 2.0
+    w = {"0.weight": torch.ones(2, 2, dtype=torch.float64), "3.bias": torch.zeros(2, dtype=torch.float64)}
+    ref.updated = dict(w)
+
+    def recs(scale=1.0, loss=1.5, norm=2.0):
+        a, b = RankRecord(0, 0, 0), RankRecord(1, 0, 0)
+        a.updated, a.owner, a.clip_norm = {"0.weight": w["0.weight"] * scale}, {"0.weight": ("0", None, "weight")}, norm
+        b.updated, b.owner, b.clip_norm, b.loss = {"3.bias": w["3.bias"]}, {"3.bias": ("3", None, "bias")}, norm, loss
+        return [a, b]
+
+    assert _diagnose_native_pp(ref, recs(), lay)[0] == []
+    f = _diagnose_native_pp(ref, recs(scale=1.001), lay)[0]
+    assert [x.code for x in f] == ["TS687"] and f[0].module == "0"
+    assert [x.code for x in _diagnose_native_pp(ref, recs(loss=1.6), lay)[0]] == ["TS682"]
+    assert [x.code for x in _diagnose_native_pp(ref, recs(norm=2.1), lay)[0]] == ["TS687"]

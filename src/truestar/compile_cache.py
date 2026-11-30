@@ -1,5 +1,5 @@
-"""Persistent compile cache: what a new process needs to reach its first result without compiling,
-tuning or verifying again (docs/COMPILER.md, Compile cache).
+"""Persistent compile cache: what a new process needs to reach its first result without compiling
+or tuning again; its first call is still verified (docs/COMPILER.md, Compile cache).
 
 Everything lives under one directory, ``TRUESTAR_CACHE_DIR`` (default ``~/.cache/truestar/kernels``)::
 
@@ -17,11 +17,16 @@ the IR program with its weights (``ir.serialize.program_hash``), the compile opt
 values, shapes and dtypes of that call, the ``update`` spec, the verify mode and device rule, the
 cuDNN and matmul precision flags, the Truestar sources of the compiler, kernel and IR packages (a
 content hash, not the version number), Truestar's codegen and tuning versions, torch, Triton and
-CUDA versions and the GPU. A later process makes the same call on the same inputs, runs it without
-the checks and accepts the record only when its outputs are bitwise equal to the recorded ones AND
-it launched exactly the recorded kernel binaries: same inputs, same binaries, same bits, so every
-check would see what it saw. Any difference (other inputs, a retuned config, other outputs) runs the
-full verification, as without the cache. A call on inputs not seen before is always verified.
+CUDA versions and the GPU.
+
+A record never replaces the float64 verification in a new process (owner decision 2026-11-28): the
+first call of a program in a process is verified against float64 even when a record for its key is
+on disk. The record is then compared with what the verified call did (the kernel binaries it ran
+and its output bits, or the canary's for a signature keyed record): equal, the call is reported as
+rechecked (TS1355); different, TS1354 and the record is rewritten. Only a record this process has
+itself verified (``checked_here``) may stand for a later first call in this process (another
+compile of the same program), accepted as before on the same binaries and the same bits: that is
+the one verification per process, not a skip of it.
 
 Safe by construction: every write goes to a temporary file renamed over the target (atomic on one
 file system); every record carries a format version and a sha256 of its content, and a record that
@@ -43,8 +48,9 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-FORMAT = 1
+FORMAT = 2
 DEFAULT_MAX_MB = 4096
+CANARY_INT_BYTES = 1 << 20      # integer and bool inputs kept in a record for the canary, at most
 
 
 class CompileCacheWarning(UserWarning):
@@ -56,10 +62,37 @@ _triton_installed: Optional[str] = None
 _src_digest: Optional[str] = None
 _hash_memo: Dict[int, Tuple[Any, tuple, str]] = {}
 _trimmed = False
+# keys of the program records a verified call of THIS process wrote or rechecked: only these may
+# stand for a later first call in this process (kernel.compiler.clear_memory_cache forgets them,
+# as a new process would not have them)
+_checked_here: set = set()
+
+
+def checked_here(key: str) -> bool:
+    """True when a verified call of this process wrote or rechecked the record of ``key``."""
+    return key in _checked_here
+
+
+def mark_checked(key: str) -> None:
+    _checked_here.add(key)
+
+
+def forget_process() -> None:
+    """Forget which records this process has verified (what a new process starts from)."""
+    _checked_here.clear()
 
 
 def enabled() -> bool:
     return os.environ.get("TRUESTAR_COMPILE_CACHE", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def keying() -> str:
+    """How a program record is keyed: "signature" (the default: the input shapes and dtypes, a
+    hit is trusted after the canary run reproduces the recorded bits) or "inputs"
+    (``TRUESTAR_COMPILE_CACHE=inputs``: the input values too, a hit only for a call on inputs a
+    verified call has seen)."""
+    v = os.environ.get("TRUESTAR_COMPILE_CACHE", "1").strip().lower()
+    return "inputs" if v in ("inputs", "values") else "signature"
 
 
 def root() -> Path:
@@ -133,8 +166,31 @@ def environment(device: str) -> Dict[str, Any]:
         env["triton"] = None
     if device in ("cuda", "gpu", "rocm", "hip") and torch.cuda.is_available():
         i = torch.cuda.current_device()
-        env["gpu"] = [torch.cuda.get_device_name(i), list(torch.cuda.get_device_capability(i))]
+        p = torch.cuda.get_device_properties(i)
+        env["gpu"] = [torch.cuda.get_device_name(i), list(torch.cuda.get_device_capability(i)),
+                      int(p.multi_processor_count)]
+        env["driver"] = driver_version()
     return env
+
+
+_driver: List[Any] = []
+
+
+def driver_version() -> Optional[int]:
+    """The CUDA driver's version number (cuDriverGetVersion), or None when it cannot be read."""
+    if not _driver:
+        v = None
+        try:
+            import ctypes
+            import sys
+            lib = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+            n = ctypes.c_int(0)
+            if lib.cuDriverGetVersion(ctypes.byref(n)) == 0:
+                v = int(n.value)
+        except (OSError, AttributeError):
+            v = None
+        _driver.append(v)
+    return _driver[0]
 
 
 def _identity(prog) -> tuple:
@@ -185,23 +241,193 @@ def _flags() -> Dict[str, Any]:
     import torch
     from .kernel import verify
     return {"verify_device": verify.verify_device(), "gpu_mb": os.environ.get("TRUESTAR_VERIFY_GPU_MB"),
+            "headroom_mb": os.environ.get("TRUESTAR_VERIFY_HEADROOM_MB"),
             "cudnn": [torch.backends.cudnn.enabled, torch.backends.cudnn.benchmark,
                       torch.backends.cudnn.deterministic, torch.backends.cudnn.allow_tf32],
             "matmul": str(torch.get_float32_matmul_precision()),
-            "library": os.environ.get("TRUESTAR_LIBRARY"), "tune": os.environ.get("TRUESTAR_TUNE")}
+            # the library slot is Lumen's float32 GEMM since wt/gemm32 (cuBLAS before 2026-11-28, Triton
+            # only until gemm32): a record from an older slot is never reused
+            "library": "lumen",
+            # Lumen tile kernels on or off
+            "lumen": "on" if os.environ.get("TRUESTAR_LUMEN", "0") == "1" else "off", "tune": os.environ.get("TRUESTAR_TUNE"),
+            # Lumen decode attention on or off (lumen/decode.py): other kernels than the Triton decode, other bits
+            "lumen_decode": "on" if os.environ.get("TRUESTAR_LUMEN_DECODE", "0") == "1" else "off",
+            # kernels with several outputs on, off or forced: another set of kernels (compiler/lower.py)
+            "multi_output": os.environ.get("TRUESTAR_MULTI_OUTPUT"),
+            "attention_lse": os.environ.get("TRUESTAR_ATTENTION_LSE"),
+            # view fusion and row outputs on or off: another set of kernels (compiler/lower.py)
+            "view_fusion": os.environ.get("TRUESTAR_VIEW_FUSION"),
+            "row_outputs": os.environ.get("TRUESTAR_ROW_OUTPUTS"),
+            "fuse_skip": os.environ.get("TRUESTAR_FUSE_SKIP"),
+            "row_fusion": os.environ.get("TRUESTAR_ROW_FUSION"),
+            # default on (2026-11-29): unset reads as "1", so programs cached when unset meant off miss
+            "native_conv_grad": os.environ.get("TRUESTAR_NATIVE_CONV_GRAD", "1"),
+            # decode step fusions (twin contractions, row statistic prologues): another set of kernels
+            "decode_fusion": os.environ.get("TRUESTAR_DECODE_FUSION"),
+            # IR lowering choices (ir/attention_grad.py, ir/fused_ce.py): another set of ops, other bits
+            "fused_attention_grad": "off" if os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD", "1") == "0" else "on",
+            "linear_ce": "off" if os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower()
+            in ("0", "off", "false", "no") else "on",
+            # which tuning candidates finish decides the launch config, which can sum in another order
+            "tune_budget": os.environ.get("TRUESTAR_TUNE_BUDGET"), "tune_workers": os.environ.get("TRUESTAR_TUNE_WORKERS"),
+            # contraction tiles of the frozen K walk or of before 2026-11-28 (kernel/triton_backend.py)
+            "frozen_walk": "off" if os.environ.get("TRUESTAR_FROZEN_WALK", "1") == "0" else "on",
+            # grouped kernels or one cuBLAS matmul per expert (moe/routed.py)
+            "moe_method": os.environ.get("TRUESTAR_MOE_METHOD", "").strip().lower() or "tiles",
+            # Metal backend (cannot run off a Mac): every choice that picks another kernel, keyed as set
+            "metal": [os.environ.get(k) for k in ("TRUESTAR_METAL_SIMDGROUP", "TRUESTAR_METAL_ATTENTION",
+                                                  "TRUESTAR_METAL_ATT_GROUP", "TRUESTAR_METAL_ATT_TILE")],
+            # the optimizer update inside the weight gradient kernel on or off (compiler/lower.py)
+            "wgrad_update": os.environ.get("TRUESTAR_WGRAD_UPDATE"),
+            # programmatic dependent launch: other launches, other kernel binaries (kernel/compiler.py)
+            "pdl": os.environ.get("TRUESTAR_PDL")}
 
 
-def verify_key(cp, inputs, update: Dict[int, int], mode: str) -> Optional[str]:
-    """The program record key of this first call, or None when it may not be cached."""
+def input_signature(inputs: Iterable[Any]) -> List[Any]:
+    """dtype and shape of every input (the values are not part of it)."""
+    import torch
+    return [[str(t.dtype), list(t.shape)] if isinstance(t, torch.Tensor) else repr(t) for t in inputs]
+
+
+def verify_key(cp, inputs, update: Dict[int, int], mode: str, keyed: str = "inputs") -> Optional[str]:
+    """The program record key of this first call, or None when it may not be cached. ``keyed``:
+    "signature" (shapes and dtypes of the inputs) or "inputs" (their values too)."""
     o = cp.opts
     if not enabled() or o.hidden or o.checks:
         return None
     text = json.dumps({"env": environment(o.device), "program": program_hash(cp.program),
                        "opts": repr(o), "verify": mode, "update": sorted(update.items()),
-                       "flags": _flags(), "inputs": tensor_digest(inputs),
+                       "end_to_end": [getattr(cp, "end_to_end", "auto"), "noise3"],   # noise3: winners, routes
+                       "flags": _flags(), "keyed": keyed,
+                       "inputs": input_signature(inputs) if keyed == "signature" else tensor_digest(inputs),
                        "budget": [cp.memory_budget, cp.memory_dims, cp.recompute]},
                       sort_keys=True, default=repr)
     return hashlib.sha256(text.encode()).hexdigest()[:40]
+
+
+# ----------------------------------------------------------------------------- canary
+#
+# A signature keyed record written or rechecked by this process is trusted on a later first call
+# in this process with other input values only after a canary run (a record from another process
+# is never trusted: the call is verified, then the canary is compared): the program, run without checks on inputs made from the record (floating inputs generated
+# from their position by integer arithmetic, integer and bool inputs as the verified call had
+# them), must launch exactly the recorded kernel binaries and give exactly the recorded output
+# bits. Programs whose behaviour could depend on the canary's made up float values beyond the
+# bits (control flow regions, sampling ops that require valid probabilities, float values turned
+# into integers that could index memory) are keyed on their input values instead. So are programs
+# that take decisions on float values (a comparison, an argmax, a max pool winner, a topk route):
+# their verdict adjudicates the decisions of the call it judged, near ties and far flips, and says
+# nothing about the decisions other values lead to.
+
+_SAMPLING_OPS = frozenset({"multinomial", "bernoulli", "searchsorted", "bucketize", "histc", "nonzero",
+                           "unique"})
+_INDEX_FROM_FLOAT_OK = frozenset({"argmax", "argmin", "topk", "sort", "argsort"})
+# ops whose result is an order of float values (which element is first, largest, or where a value
+# falls): a record made on one input's order says nothing about another's, so a program with one
+# on float inputs is keyed on its input values (torch's argsort, msort, kthvalue and median import
+# as sort or topk; the names that are not IR ops are listed so a later op of that name is covered)
+ORDER_OPS = frozenset({"sort", "argsort", "msort", "argmax", "argmin", "topk", "kthvalue", "median",
+                       "searchsorted", "bucketize", "unique"})
+
+
+def canary_ok(prog, inputs, kinds) -> bool:
+    """True when a signature keyed record (with a canary) may stand for this program and call."""
+    import torch
+    from .compiler.lower import kind_of
+    from .compiler.runtime import _DECISION_OPS, _ONE_INPUT_DECISION_OPS
+    decisions = frozenset(_DECISION_OPS + _ONE_INPUT_DECISION_OPS) | ORDER_OPS
+    ints = 0
+    for t, k in zip(inputs, kinds):
+        if not isinstance(t, torch.Tensor):
+            return False
+        if k != "f":
+            ints += t.numel() * t.element_size()
+    if ints > CANARY_INT_BYTES:
+        return False
+    for n in prog.nodes:
+        if n.op in _SAMPLING_OPS:
+            return False
+        if n.op in decisions and any(x is not None and kind_of(x.type.dtype) == "f" for x in n.inputs):
+            return False          # the verdict depends on the values: judged again for every new input
+        if any(type(a).__name__ == "Program" for a in n.attrs.values()):
+            return False          # a control flow region: a made up value could change the trip count
+        if n.op in _INDEX_FROM_FLOAT_OK:
+            continue
+        if any(kind_of(o.type.dtype) == "i" for o in n.outputs) and \
+                any(x is not None and kind_of(x.type.dtype) == "f" for x in n.inputs):
+            return False          # a float turned into an integer (a cast that could feed an index)
+    return True
+
+
+def pack_ints(inputs, kinds) -> Dict[str, str]:
+    """The integer and bool inputs of this call, as base64 of their bytes (host order)."""
+    import base64
+    import torch
+    out = {}
+    for i, (t, k) in enumerate(zip(inputs, kinds)):
+        if k != "f":
+            c = t.detach().cpu().contiguous()
+            out[str(i)] = base64.b64encode(c.reshape(-1).view(torch.uint8).numpy().tobytes()).decode()
+    return out
+
+
+def canary_inputs(args, kinds, ints: Dict[str, str]) -> List[Any]:
+    """Fresh tensors with the shapes, dtypes and devices of ``args``: floating ones filled from
+    their element index by integer arithmetic (the same values on every run, no random number
+    generator involved, every value in [-1, 1)), integer and bool ones from ``ints``."""
+    import base64
+    import torch
+    out = []
+    for i, (t, k) in enumerate(zip(args, kinds)):
+        if k != "f":
+            raw = base64.b64decode(ints[str(i)])
+            buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8) if raw else torch.empty(0, dtype=torch.uint8)
+            out.append(buf.view(t.dtype).reshape(t.shape).to(t.device))
+            continue
+        n = t.numel()
+        idx = torch.arange(n, dtype=torch.int64, device=t.device)
+        v = (idx * 2654435761 + 97 * (i + 1)) % 4093       # a prime: no period of a power of two size
+        val = (v.to(torch.float32) - 2046.0) / 2048.0         # exact in float32, in [-1, 1)
+        out.append(val.to(t.dtype).reshape(t.shape))
+    return out
+
+
+_FP_CHUNK = 1 << 22
+
+
+def fingerprint(ts: Iterable[Any]) -> str:
+    """A fingerprint of the bits of every tensor, computed on the tensor's own device: dtype,
+    shape and two position weighted sums of the bit patterns (integers, exact, modulo 2^64, so
+    the order of the reduction does not matter). Any single element that differs changes both
+    sums (the weights are odd). Only the sums travel to the host."""
+    import torch
+    heads: List[str] = []
+    sums: List[Any] = []          # one int64 pair per nonempty tensor, still on its device
+    for t in ts:
+        if not isinstance(t, torch.Tensor):
+            heads.append(repr(t))
+            continue
+        t = t.detach()
+        heads.append(f"{t.dtype}|{tuple(t.shape)}")
+        flat = t.contiguous().reshape(-1)
+        if not flat.numel():
+            continue
+        if t.dtype == torch.bool:
+            bits = flat.to(torch.uint8)
+        else:
+            bits = flat.view({1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[flat.element_size()])
+        acc = None
+        for s in range(0, bits.numel(), _FP_CHUNK):
+            b = bits[s:s + _FP_CHUNK].to(torch.int64)
+            w = torch.arange(s, s + b.numel(), dtype=torch.int64, device=b.device)
+            pair = torch.stack(((b * (2 * w + 1)).sum(), (b * ((w * 40503) % 65536 * 2 + 1)).sum()))
+            acc = pair if acc is None else acc + pair
+        sums.append(acc)
+    h = hashlib.sha256("\n".join(heads).encode())
+    if sums:            # one read back for all of them
+        dev = sums[0].device
+        h.update(repr(torch.stack([s.to(dev) for s in sums]).tolist()).encode())
+    return h.hexdigest()
 
 
 # ----------------------------------------------------------------------------- records
@@ -257,9 +483,26 @@ def store(key: str, body: Dict[str, Any]) -> None:
     path = d / f"{key}.json"
     tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(rec, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    replace(tmp, path)
     stats.stores += 1
     trim_once()
+
+
+def replace(tmp: Path, path: Path, tries: int = 20) -> None:
+    """os.replace, retried: on Windows replacing a file that another process has open for reading
+    (a concurrent load of the same record) fails with PermissionError for that moment."""
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.005 * (i + 1))
 
 
 class Stats:
@@ -269,6 +512,7 @@ class Stats:
     def reset(self):
         self.hits = self.misses = self.rejected = self.stores = self.mismatched = 0
         self.evicted = 0
+        self.rechecks = 0       # a record from another process, verified again and found equal
 
 
 stats = Stats()

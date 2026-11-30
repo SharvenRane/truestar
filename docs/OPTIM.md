@@ -184,6 +184,26 @@ Found, not fixed: `train.emulate_precision` does not round float32 values, becau
 interpreter's `cast` keeps float32 and wider exact (only 16 bit casts round). Float16 and bfloat16
 emulation is unaffected; float32 emulation is a no op today.
 
+## Adafactor and parameter groups (added 2026-11-25)
+
+`optim.Adafactor(lr=1e-2, beta2_decay=-0.8, eps1=None, eps2=1e-3, d=1.0, weight_decay=0.0)` is
+torch.optim.Adafactor's algorithm. A parameter of rank 2 or more keeps a row statistic [..., m, 1]
+and a column statistic [..., 1, n] instead of a full second moment: a 300 x 200 matrix carries 500
+numbers of state where Adam carries 120000. Optimizers now declare `slot_shape(slot, shape)`, and the
+step program and `init` use it, so a slot need not have the parameter's shape.
+
+`optim.param_groups(base, {"0.w": {"lr_scale": 0.1}, "*.b": {"weight_decay": 0.0}})` is torch's
+param_groups by parameter path: the first matching pattern picks `base` with those fields replaced
+and multiplies the scheduled learning rate by `lr_scale`. Groups must keep `base`'s slots (refused
+otherwise); the learning rate schedule is shared and scaled per group. Optimizers now expose
+`for_leaf(path)`, which the step program and the eager `update` call per parameter, computing the
+per step scalars once per group.
+
+Verified (tests/test_optim_groups.py): 30 compiled training steps equal torch.optim.Adafactor (two
+configurations) and torch.optim.AdamW with three param_groups within 1e-12 relative in float64;
+the eager update equals the compiled one within 1e-13; 20 compiled CPU float32 steps stay within 1e-4
+of float64 with no fallback steps. EMA does not wrap ParamGroups (refused).
+
 ## Limits (2026-11-24)
 
 * Speed: slower than eager PyTorch, above. The step is one program, but the compiler's kernel

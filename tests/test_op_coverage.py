@@ -24,7 +24,7 @@ import test_forward as tf
 from truestar import ir
 from truestar.ir.autodiff import grad
 from truestar.ir.vmap import vmap
-from truestar.testing_ops import current_ops, nn_layers
+from truestar.testing_ops import core_ops, current_ops, nn_layers
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -32,7 +32,8 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 F64 = torch.float64
 # the torch.nn layers and losses, and the ops and patterns of the 2025 to 2026 families
 # (coverage refresh: diff, floor, bucketize, std, string conv padding, attention sinks, ...)
-LAYERS = dict(nn_layers() + current_ops())
+# and the core ATen ops of coverage 2 (atan, round, scatter, sort statistics, torch's decompositions)
+LAYERS = dict(nn_layers() + current_ops() + core_ops())
 NAMES = sorted(LAYERS)
 VALUE_TOL = 1e-10
 GRAD_TOL = 1e-10
@@ -150,9 +151,22 @@ _KINKS = {   # piecewise layers: keep finite differences off the corners
     # coverage refresh: the steps of bucketize (its boundaries), floor(3 x) and the sign switch
     "bucketize": [-1.0, -0.25, 0.0, 0.5, 1.5], "bucketize_right": [-1.0, -0.25, 0.0, 0.5, 1.5],
     "floor": [k / 3.0 for k in range(-15, 16)], "bitwise_not": [0.0], "sum_of_bool": [0.0],
+    # coverage 2: the steps of round(3 x), trunc(3 x) and frac(3 x), the edges of searchsorted, the sign switches
+    "round": [(k + 0.5) / 3.0 for k in range(-15, 16)], "trunc": [k / 3.0 for k in range(-15, 16)],
+    "frac": [k / 3.0 for k in range(-15, 16)], "searchsorted": [-1.0, -0.25, 0.0, 0.5, 1.5],
+    # coverage 3: the jumps of (8 x).long()
+    "int_bits": [k / 8.0 for k in range(-40, 41)], "int_shifts": [k / 8.0 for k in range(-40, 41)],
+    "isnan": [0.0], "isinf": [0.0], "isfinite": [0.0], "nan_to_num": [-1.0, 1.0], "nanmean": [-1.0],
+    # coverage 4
+    "rrelu_eval": [0.0],
 }
 _NOT_SMOOTH = {"MaxPool1d", "MaxPool3d", "AdaptiveMaxPool1d", "EmbeddingBag_mean", "EmbeddingBag_sum", "Embedding",
-               "L1Loss", "SmoothL1Loss", "HuberLoss", "PairwiseDistance"}
+               "L1Loss", "SmoothL1Loss", "HuberLoss", "PairwiseDistance",
+               # coverage 2: order statistics and extremes, where a tie moves the winner
+               "argsort", "msort", "kthvalue", "median", "scatter_reduce_amax", "scatter_reduce_amin", "fmax",
+               "cdist_p1", "clamp_tensor", "logical_xor", "bitwise_xor", "copysign",
+               # coverage 4: running extremes and unpooling (a tie moves the winner)
+               "cummax", "max_unpool2d"}
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -163,7 +177,8 @@ def test_forward_mode_matches_finite_differences_and_reverse_mode(name):
     args = list(a64)
     if name in _KINKS:
         from test_autodiff import away_from
-        args[0] = away_from(args[0], _KINKS[name], margin=0.05)
+        # the jumps of int_bits and int_shifts are 0.125 apart
+        args[0] = away_from(args[0], _KINKS[name], margin=0.03 if name.startswith("int_") else 0.05)
     if name in _NOT_SMOOTH:
         # max and abs based layers: distinct, well separated entries so no window or sign is near a tie
         x = args[0]

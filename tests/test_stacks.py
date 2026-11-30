@@ -113,6 +113,7 @@ def test_ort_cpu_clean_model_needs_one_compile():
     assert r.output.rel_err < 1e-5
 
 
+@pytest.mark.slow
 def test_ort_cpu_exporter_fault_named_at_module_and_op(tmp_path):
     _need("ort:cpu")
     torch.manual_seed(0)
@@ -191,6 +192,40 @@ def test_ort_cuda_silent_cpu_fallback_reported():
     assert "TS400" in r.codes and r.status == "suspect"
     msg = [i.message for i in r.issues if i.code == "TS400"][0]
     assert "Det" in msg and "module det" in msg
+
+
+def test_an_ort_cuda_provider_that_is_listed_but_cannot_load_is_unavailable(monkeypatch):
+    """onnxruntime-gpu 1.29 beside torch cu128's CUDA 12 libraries lists CUDAExecutionProvider but
+    cannot load it (it needs cublas64_13.dll): every session runs on the CPU. ort:cuda must be
+    unavailable with that reason, in both the stack check and conform, not run and report every
+    node as a CPU fallback (TS400)."""
+    pytest.importorskip("onnx")
+    import types
+
+    import truestar.stacks as ST
+    from truestar.conform import runtimes as R
+
+    class Session:
+        def __init__(self, data, so=None, providers=None):
+            self.providers = ["CPUExecutionProvider"]       # the CUDA provider failed to load
+
+        def get_providers(self):
+            return self.providers
+
+    fake = types.SimpleNamespace(__version__="1.29.0", SessionOptions=lambda: types.SimpleNamespace(),
+                                 InferenceSession=Session,
+                                 get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setattr(ST, "_cuda_ok", lambda: True)
+    monkeypatch.setattr(ST, "_ORT_CUDA_LOAD", {})
+    b, why = probe("ort:cuda")
+    assert b is None and "cannot load" in why
+    assert "cannot load" in (R.make("ort:cuda").unavailable() or "")
+    Session.__init__ = lambda self, data, so=None, providers=None: setattr(
+        self, "providers", ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(ST, "_ORT_CUDA_LOAD", {})
+    b, why = probe("ort:cuda")
+    assert b is not None and b.device == "cuda:0" and why == ""
 
 
 def test_ort_cuda_clean_model_has_no_fallback():

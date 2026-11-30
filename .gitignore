@@ -11,6 +11,5 @@ site/
 .api_brief_*.md
 .api_agent_*_report.md
 
-# raw run output and local scratch, never published
+# raw run output, never committed (scripts/fetch_heldout.py, METR tasks have no license)
 results/heldout_metr/
-0

@@ -28,19 +28,30 @@ class Row:
 
 @dataclasses.dataclass(frozen=True)
 class Summary:
+    """Parameter table of a layer, as :func:`summary` returns it: ``name`` and one Row per tensor. ``params``
+    counts trained elements, ``state`` carried ones, ``bytes`` the storage of all of them.
+
+    Args:
+        name: label of the table, usually the layer's class name (str).
+        rows: one Row per parameter or state tensor (tuple of Row).
+    """
+
     name: str
     rows: Tuple[Row, ...]
 
     @property
     def params(self) -> int:
+        """Number of trained elements over all rows."""
         return sum(r.count for r in self.rows if r.trained)
 
     @property
     def state(self) -> int:
+        """Number of carried (not trained) elements over all rows."""
         return sum(r.count for r in self.rows if not r.trained)
 
     @property
     def bytes(self) -> int:
+        """Storage in bytes of every parameter and state tensor."""
         return sum(r.bytes for r in self.rows)
 
     def by_child(self) -> List[Tuple[str, int]]:
@@ -92,7 +103,35 @@ def _rows(layer: Layer, which: str, prefix: str = "") -> List[Row]:
 
 def summary(layer: Layer, name: str = None) -> Summary:
     """Every parameter and state entry of ``layer`` with its shape, dtype and size, from the config
-    alone (nothing is drawn)."""
+    alone (nothing is drawn).
+
+    Args:
+        layer: a truestar.nn layer.
+        name: the title printed first (default None, which means the class name of ``layer``).
+    Returns:
+        A :class:`Summary`: ``rows`` (one per tensor: ``path``, ``shape``, ``dtype``, ``count``, ``bytes``,
+        ``trained``), ``params`` (trained elements), ``state`` (carried elements such as running statistics),
+        ``bytes``, ``by_child()``, and ``str(summary)`` as a table.
+    Raises:
+        TypeError: when ``layer`` is not a truestar.nn layer.
+    Example:
+        from truestar import nn
+
+        net = nn.Sequential(nn.Linear(4, 8), nn.BatchNorm(8), nn.ReLU())
+        s = nn.summary(net, "net")
+        assert s.params == 4 * 8 + 8 + 8 + 8 == net.num_params()
+        assert s.state == 16 and s.bytes == 4 * (s.params + s.state)
+        assert s.by_child() == [("0", 40), ("1", 16)]
+        text = str(s)
+        assert text.startswith("net") and "0.w" in text and "(state)" in text
+
+        try:
+            nn.summary("not a layer")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("a non layer must be refused")
+    """
     if not isinstance(layer, Layer):
         raise TypeError(f"summary takes a truestar.nn layer, got {type(layer).__name__}")
     rows = _rows(layer, "params") + _rows(layer, "state")
@@ -100,7 +139,13 @@ def summary(layer: Layer, name: str = None) -> Summary:
 
 
 def count(tree: Any) -> Tuple[int, int]:
-    """(elements, bytes) over every tensor leaf of a tree (parameters, optimizer state, a checkpoint)."""
+    """(elements, bytes) over every tensor leaf of a tree (parameters, optimizer state, a checkpoint).
+
+    Args:
+        tree: nested containers of tensors, such as a parameter tree, an optimizer state or a checkpoint.
+    Returns:
+        The pair ``(elements, bytes)`` of ints summed over every tensor leaf.
+    """
     leaves, _ = pytree.flatten(tree, lambda x: isinstance(x, torch.Tensor))
     return sum(t.numel() for t in leaves), sum(t.numel() * t.element_size() for t in leaves)
 

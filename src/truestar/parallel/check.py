@@ -61,6 +61,17 @@ def _rel(a: Optional[torch.Tensor], b: Optional[torch.Tensor], floor: float = 0.
 
 @dataclasses.dataclass
 class Finding:
+    """One problem the layout check found: an issue ``code`` and ``message``, plus the ``module``,
+    ``collective`` and relative ``error`` it concerns when known.
+
+    Args:
+        code: the issue code.
+        message: what the check found.
+        module: the module the finding concerns, or None (default).
+        collective: the collective operation it concerns, or None (default).
+        error: the relative error that was measured, or None (default).
+    """
+
     code: str
     message: str
     module: Optional[str] = None
@@ -68,6 +79,11 @@ class Finding:
     error: Optional[float] = None
 
     def as_dict(self) -> dict:
+        """The finding as a JSON compatible dict: the issue fields plus module, collective and error.
+
+        Returns:
+            A dict with code, message, module, collective and error (the "backend" key is dropped).
+        """
         d = Issue(self.code, self.message).as_dict()
         d.pop("backend", None)
         d.update({"module": self.module, "collective": self.collective, "error": self.error})
@@ -76,6 +92,28 @@ class Finding:
 
 @dataclasses.dataclass
 class ParallelReport:
+    """Result of the parallel layout check: the ``layout`` and ``plan``, how the ranks ran (``ranks``), the
+    ``findings``, reference and parallel losses, worst errors and timings. ``status`` is "divergent" or "ok".
+
+    Args:
+        layout: the Layout that was checked.
+        plan: the plan that was used, a dict from module name to the style's text.
+        plan_source: where the plan came from: "given", "found automatically: MLP up and down projections only", or
+            "none".
+        ranks: how the ranks ran, "threads", "gloo" or "devices".
+        findings: the Finding records, empty when the layout agrees.
+        loss_reference: the loss of the single device step.
+        loss_parallel: the loss under the layout, as rank 0 saw it.
+        compared: how many values of each kind were compared, a dict.
+        worst: the worst relative error of each kind, a dict.
+        timings: seconds spent in "reference", "parallel" and "diagnosis", a dict.
+        collectives: how many collective operations rank 0 ran.
+        faults: the faults that were injected, a list of names.
+        model_name: the name of the model, "model" by default.
+        sources: where each module's source was found, a dict (default empty).
+        devices: for real ranks, one line per rank (default empty).
+    """
+
     layout: Layout
     plan: Dict[str, str]
     plan_source: str
@@ -94,20 +132,33 @@ class ParallelReport:
 
     @property
     def real(self) -> bool:
+        """True when the ranks ran on real devices, False when they were simulated on the CPU."""
         return self.ranks == "devices"
 
     @property
     def status(self) -> str:
+        """"divergent" when a finding is neither a note nor a warning (TS690, TS820, TS825 are), else "ok"."""
         return "divergent" if any(f.code not in ("TS690", "TS820", "TS825") for f in self.findings) else "ok"
 
     @property
     def codes(self) -> List[str]:
+        """The distinct finding codes, sorted."""
         return sorted({f.code for f in self.findings})
 
     def first(self) -> Optional[Finding]:
+        """The first finding that makes the layout divergent.
+
+        Returns:
+            A ``Finding``, or None when only notes and warnings (TS690, TS820, TS825) were raised.
+        """
         return next((f for f in self.findings if f.code not in ("TS690", "TS820", "TS825")), None)
 
     def to_text(self) -> str:
+        """The report as readable text: layout, plan, losses, worst errors, each divergent finding and the timings.
+
+        Returns:
+            The rendered text, with an OK or DIVERGENT verdict line before the timing line.
+        """
         kind = "real ranks" if self.real else "simulated ranks"
         lines = [f"truestar parallel: {self.model_name}, layout {self.layout.text()}, "
                  f"{self.layout.world} {kind} ({self.ranks}), one step, float64 both arms"]
@@ -142,6 +193,14 @@ class ParallelReport:
         return "\n".join(lines)
 
     def to_agent(self, model_file: Optional[str] = None) -> dict:
+        """The report as the JSON compatible document of ``--format agent``.
+
+        Args:
+            model_file: path of the checked model file, used to name it and to build the rerun command (default None).
+        Returns:
+            A dict with the status and exit code (1 when divergent, else 0), layout, plan, losses, worst errors,
+            the blamed module and collective, issues, timings and ``next_actions``.
+        """
         from ..agent import _envelope
 
         exit_code = 1 if self.status == "divergent" else 0
@@ -664,6 +723,51 @@ def _diagnose(ref: RankRecord, recs: List[RankRecord], layout: Layout, plan: Pla
     return F, compared, worst
 
 
+def _diagnose_native_pp(ref: RankRecord, recs: List[RankRecord], lay: Layout):
+    """pp on device ranks (the native step): each rank holds its stage's weights only, so the check
+    compares the loss, the clipping norm and every updated weight with the single device step and
+    names the module of the first weight that differs (TS687; a loss that differs is TS682). The native step records no module
+    outputs or gradients; a divergent weight is located by its module, not by its first op."""
+    F: List[Finding] = []
+    compared = {"module outputs": 0, "output gradients": 0, "parameter gradients": 0, "updated weights": 0}
+    worst = {"forward": 0.0, "backward": 0.0, "gradients": 0.0, "update": 0.0}
+    failed = [r for r in recs if r.error]
+    if failed:
+        for r in failed:
+            F.append(Finding("TS689", f"rank {r.rank} (stage {r.rank % lay.pp}, dp {r.dp_rank}) failed under the "
+                                      f"layout: {r.error}"))
+        return F, compared, worst
+    last = [r for r in recs if r.rank % lay.pp == lay.pp - 1]
+    for r in last:
+        e = abs(r.loss - ref.loss) / max(abs(ref.loss), 1e-300)
+        worst["forward"] = max(worst["forward"], e)
+        if e > 1e-9:
+            F.append(Finding("TS682", f"the loss on rank {r.rank} is {r.loss:.12g}, the single device loss {ref.loss:.12g}"))
+            break
+    if ref.clip_norm is not None:
+        for r in recs:
+            if r.clip_norm is not None and abs(r.clip_norm - ref.clip_norm) > 1e-9 * ref.clip_norm:
+                F.append(Finding("TS687", f"the clipping norm on rank {r.rank} is {r.clip_norm:.12g}, the single device "
+                                          f"norm {ref.clip_norm:.12g}"))
+                break
+    seen = set()
+    for r in recs:
+        for pname, got in r.updated.items():
+            want = ref.updated[pname]
+            compared["updated weights"] += 1
+            e = _rel(got, want)
+            worst["update"] = max(worst["update"], e)
+            if e > 1e-9 and pname not in seen:
+                mname = r.owner[pname][0]
+                F.append(Finding("TS687", f"{pname} after the step differs from the single device step on rank "
+                                          f"{r.rank} (relative {e:.3g})", module=mname or None, error=e))
+            seen.add(pname)
+    missing = [n for n in ref.updated if n not in seen]
+    if missing:
+        F.append(Finding("TS687", f"no rank holds {missing[0]} after the step"))
+    return F, compared, worst
+
+
 def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None, plan: Optional[Dict] = None,
                    optimizer: str = "sgd", lr: float = 0.1, clip: float = 0.0, faults: Sequence[str] = (),
                    ranks: str = "threads", model_file: Optional[str] = None, timeout: float = 60.0,
@@ -679,7 +783,38 @@ def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None,
     the gradient buckets ({"bucket_bytes", "overlap"}; default 25 MiB buckets started during backward).
     `dist` ({"master": "host:port", "world": N, "rank": 0}) spreads the ranks over machines; this
     process is rank 0 and every other machine runs `serve_rank`. Raises DevicesUnavailable (TS821) or
-    RendezvousError (TS822) when the ranks cannot start."""
+    RendezvousError (TS822) when the ranks cannot start.
+
+    Args:
+        model: the torch.nn.Module to check; it is copied and run in float64.
+        inputs: a tensor, or a tuple or list of tensors, for one forward call.
+        layout: a Layout, or text that ``parse_layout`` reads.
+        targets: the targets for the loss, or None (default) to draw random float64 targets of the output's shape.
+        loss: the loss object with ``sum`` and ``count`` methods, or None (default) for ``MSE``.
+        plan: a dict from module name to Style (or style text), or None (default) to find the MLP up and down
+            projection pairs automatically when tp is above 1.
+        optimizer: "sgd" (default) or "adamw".
+        lr: the learning rate (default 0.1).
+        clip: the gradient clipping norm; 0.0 (default) means none.
+        faults: names of faults to inject, from FAULTS (default none).
+        ranks: "threads" (default), "gloo" or "devices".
+        model_file: the path of the file that builds the model; required for "gloo" and "devices".
+        timeout: seconds to wait for the ranks (default 60.0).
+        model_name: the name shown in the report, "model" by default.
+        device: for ranks "devices", "cuda" (default) or "cpu".
+        backend: for ranks "devices", "auto" (default), or a torch.distributed backend name.
+        order: the order of the sums over ranks, "fixed" (default) or "native".
+        sync: the gradient bucket settings ``{"bucket_bytes", "overlap"}``, or None (default).
+        dist: ``{"master": "host:port", "world": N, "rank": 0}`` to spread the ranks over machines, or None (default).
+
+    Returns:
+        A ParallelReport; ``status`` is "ok" or "divergent".
+
+    Raises:
+        LayoutError: the layout, plan, fault or ranks mode cannot run (TS680).
+        DevicesUnavailable: the real ranks cannot start (TS821).
+        RendezvousError: the ranks cannot meet (TS822).
+    """
     lay = parse_layout(layout) if isinstance(layout, str) else layout
     unknown = [f for f in faults if f not in FAULTS]
     if unknown:
@@ -689,6 +824,21 @@ def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None,
     if ranks in ("gloo", "devices") and not model_file:
         raise LayoutError(f"ranks={ranks} starts separate processes, which build the model from its file: pass "
                           "model_file")
+    if lay.pp > 1:
+        from .runtime import PP_FAULTS, split_stages
+
+        if ranks == "devices" and faults:
+            raise LayoutError(f"pp={lay.pp} with ranks devices runs the native step (truestar.pipeline_step, through "
+                              "the torch.nn bridge); faults are injected into the stage loop of ranks threads or gloo")
+        if ranks == "devices" and (dist is not None or not device.startswith("cpu")):
+            raise LayoutError(f"pp={lay.pp} with ranks devices runs on this machine's CPU ranks (device='cpu'); "
+                              "GPU and multi machine pipeline ranks are not built in the layout check yet")
+        off = [f for f in faults if f not in PP_FAULTS]
+        if off:
+            raise LayoutError(f"fault {off[0]!r} is not built for pipeline stages; with pp: {', '.join(PP_FAULTS)}")
+        split_stages(model, lay.pp)
+    elif "pp_input_grad_dropped" in faults:
+        raise LayoutError("fault 'pp_input_grad_dropped' needs pp of at least 2")
     if sync is None and ranks == "devices":
         sync = {"bucket_bytes": 25 << 20, "overlap": True}
     inputs = tuple(inputs) if isinstance(inputs, (tuple, list)) else (inputs,)
@@ -759,7 +909,19 @@ def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None,
         recs = _run_gloo(model_file, model.state_dict(), inputs, targets, loss, lay, p, optimizer, lr, clip, faults,
                          timeout)
     t2 = time.perf_counter()
-    findings, compared, worst = _diagnose(ref, recs, lay, p, model, out0, targets, loss)
+    diag_lay, stages_text = lay, ""
+    if lay.pp > 1 and ranks == "devices":
+        findings, compared, worst = _diagnose_native_pp(ref, recs, lay)
+    elif lay.pp > 1:
+        from .runtime import merge_stage_records, split_stages
+
+        # every pipeline joined into one record per dp replica: the diagnosis of a dp x ga layout
+        recs = merge_stage_records(recs, lay)
+        diag_lay = Layout(dp=lay.dp, ga=lay.ga)
+        stages_text = ("; pp=" + str(lay.pp) + " stages " + " | ".join(",".join(g) for g in split_stages(model, lay.pp))
+                       + " on the one forward one backward schedule of truestar.pipeline_step")
+    if not (lay.pp > 1 and ranks == "devices"):
+        findings, compared, worst = _diagnose(ref, recs, diag_lay, p, model, out0, targets, loss)
     t3 = time.perf_counter()
     if ranks == "devices":
         findings.append(Finding("TS820", f"{lay.world} real ranks, one process each: " + "; ".join(devices)))
@@ -770,7 +932,7 @@ def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None,
             findings.append(Finding("TS825", f"{why}: this float64 check is unaffected, but a float32 job on these "
                                               "ranks is not bitwise equal to one device; compare it within tolerance"))
     else:
-        findings.append(Finding("TS690", f"{lay.world} ranks simulated with {ranks} on this CPU"))
+        findings.append(Finding("TS690", f"{lay.world} ranks simulated with {ranks} on this CPU{stages_text}"))
     mods = dict(model.named_modules())
     sources = {f.module: s for f in findings if f.module and f.module in mods for s in [_source(mods[f.module])] if s}
     return ParallelReport(layout=lay, plan={k: v.text() for k, v in p.items()}, plan_source=source, ranks=ranks,

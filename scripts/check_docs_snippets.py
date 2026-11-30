@@ -14,6 +14,9 @@ examples/, so relative example paths resolve and nothing lands in the checkout):
   ``record`` then ``diff`` or ``export`` then ``run`` work. An exit code of 0 or 1 without a Python
   traceback counts as running, since 1 is how a check reports the finding an example demonstrates.
 * the code cells of examples/notebooks/*.ipynb, as one script (``%%writefile`` becomes a file write).
+* the pages in PAGE_SCRIPTS (docs/PORTING.md and docs/tutorials/): every block of the page, in order,
+  as one script, which must exit 0. These pages are tutorials, so a block may not lean on a name the
+  reader supplies.
 
 The GPU is hidden with ``CUDA_VISIBLE_DEVICES=-1``, threads are capped, and each item has a timeout.
 (An empty ``CUDA_VISIBLE_DEVICES=`` is not enough: with torch 2.11 on Windows the CUDA runtime still
@@ -64,6 +67,16 @@ SKIP = [
      "the three function names of a model file, bodies left out"),
     ("docs/KERNEL_CHECK.md", "@truestar.verified_autotune(configs=[...]", "schematic",
      "a Triton kernel outline with `...` for arguments; needs CUDA and Triton"),
+    ("docs/SWITCHING.md", "sched = torch.optim.lr_scheduler.LambdaLR(opt, warmup_then_cosine)", "contrast",
+     "the PyTorch loop the page ports, with the reader's loader; the Truestar side runs as "
+     "examples/switching/train_native.py"),
+    ("docs/history/TRAINING_LOG.md", 'comm = join_from_env(device="cuda")', "hardware",
+     "joins a multi process job from a launcher's environment; the CPU version runs in docs/tutorials/distributed.md"),
+    ("docs/PARALLEL.md", 'comm = join_from_env(device="cuda")', "hardware",
+     "joins a multi process job from a launcher's environment on GPUs; the CPU version runs in docs/tutorials/distributed.md"),
+    ("docs/TRAINING.md", 'comm = join_from_env(device="cuda")', "hardware",
+     "joins a multi process job from a launcher's environment (RANK, WORLD_SIZE, MASTER_ADDR); the CPU "
+     "version runs in docs/tutorials/distributed.md"),
     ("examples/fix_demo.py", "--backends cuda", "gpu", "the simulated bad kernel is a CUDA addmm"),
     ("examples/rl_kernels_pair.py", "--device cuda", "gpu", "the RL kernel set runs on CUDA (Triton)"),
     ("examples/nn_mlp.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
@@ -89,7 +102,7 @@ SETUP = [
     ("docs/PORT_CHECK.md", "port_check(reference_model, candidate_model, inputs)",
      _MLP + "import copy\nreference_model, candidate_model = model, copy.deepcopy(model)\n"
             "inputs = torch.randn(3, 8)\n"),
-    ("docs/EXPORT.md", "export(model.eval(), torch.randn(2, 3, 224, 224)",
+    ("docs/history/EXPORT_LOG.md", "export(model.eval(), torch.randn(2, 3, 224, 224)",
      "import torch\ntorch.manual_seed(0)\nmodel = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, stride=4), "
      "torch.nn.ReLU(), torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten())\n"),
     ("docs/KERNEL_CHECK.md", "check_kernel(reference, my_kernel, (x, w))",
@@ -117,7 +130,8 @@ PY_LANGS = {"python", "py", "python3"}
 CMD = re.compile(r"^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:truestar|python)\s")
 CUDA_ERRORS = ("CUDA is not available", "Torch not compiled with CUDA", "no CUDA GPUs",
                "Found no NVIDIA driver", "needs CUDA", "requires CUDA", "needs a CUDA GPU",
-               "No CUDA GPUs are available")
+               "No CUDA GPUs are available", "No module named 'triton'",
+               "PyTorch is not linked with support for mps devices")
 RESOLVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_docs_resolve.py")
 
 
@@ -206,6 +220,15 @@ def notebook_script(path):
     return "\n\n".join(parts) + "\n"
 
 
+# Pages whose Python blocks are one program, run top to bottom as one script that must pass: no
+# fragments, no sketches, nothing the reader supplies (tests/test_tutorials.py).
+PAGE_SCRIPTS = ("docs/PORTING.md", "docs/tutorials/")
+
+
+def is_page_script(rel):
+    return any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in PAGE_SCRIPTS)
+
+
 def setup_for(item):
     for path, needle, code in SETUP:
         if path == item["rel"] and needle in item["text"]:
@@ -224,14 +247,20 @@ def collect(only=None):
     """Every item to run: dicts with id, kind, rel, text and what to run."""
     items = []
     docs = [os.path.join(ROOT, n) for n in ("README_DRAFT.md", "README.md")]
-    docs += sorted(os.path.join(ROOT, "docs", n) for n in os.listdir(os.path.join(ROOT, "docs"))
-                   if n.endswith(".md"))
+    for d, _, files in sorted(os.walk(os.path.join(ROOT, "docs"))):
+        docs += sorted(os.path.join(d, n) for n in files if n.endswith(".md"))
     for path in docs:
         if not os.path.isfile(path):
             continue
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
         with open(path, encoding="utf-8") as f:
             blocks = extract_blocks(f.read())
+        if is_page_script(rel):
+            if blocks:
+                code = "".join(f"# --- {rel}, block at line {line}\n{c}\n" for line, c in blocks)
+                items.append({"id": rel, "kind": "page", "rel": rel, "text": code, "code": code,
+                              "blocks": len(blocks)})
+            continue
         for n, (line, code) in enumerate(blocks):
             items.append({"id": f"{rel}:{line}", "kind": "doc", "rel": rel, "text": code,
                           "code": code, "before": [c for _, c in blocks[:n]]})
@@ -252,6 +281,11 @@ def collect(only=None):
                 items.append({"id": rel, "kind": "notebook", "rel": rel, "text": code, "code": code,
                               "cwd": nbdir})
     for it in items:
+        m = re.match(r"^docs/cookbook/(\w+)\.md$", it["rel"])
+        if it["kind"] == "doc" and m and m.group(1) != "index" and os.path.isfile(
+                os.path.join(EXAMPLES, "cookbook", m.group(1) + ".py")):
+            # a recipe page shows excerpts of its script, which tests/test_cookbook.py runs whole
+            it["covered_by"] = f"examples/cookbook/{m.group(1)}.py (tests/test_cookbook.py)"
         if it["kind"] == "example" and not it["cmds"]:
             users = [o["id"] for o in items if o["kind"] == "example" and it["rel"] in o["text"]]
             if users:
@@ -312,6 +346,34 @@ def resolve(item, work):
     return doc
 
 
+def last_error_line(err):
+    """The exception line of a traceback: the last line, skipping the fix lines Truestar's own errors
+    end with (``  fix (TSnnn): ...``, docs/ERRORS.md)."""
+    lines = [ln for ln in err.strip().splitlines() if ln.strip()]
+    while lines and lines[-1].startswith("  fix (TS"):
+        lines.pop()
+    return lines[-1] if lines else ""
+
+
+def exception_text(err):
+    """The raised exception's own lines: from the last ``SomethingError:`` line of a traceback to the end."""
+    lines = err.strip().splitlines()
+    for k in range(len(lines) - 1, -1, -1):
+        if re.match(r"^[A-Za-z_][\w.]*(?:Error|Exception|Unavailable)\b", lines[k]):
+            return "\n".join(lines[k:])
+    return last_error_line(err)
+
+
+def _placeholder_path(last, code):
+    """A quoted path in the error that the block passes as a string literal with a folder separator
+    (``models.from_pretrained("path/to/folder")``): the reader supplies it. Else None."""
+    for q in re.findall(r"'([^'\s]+)'", last):
+        if ("/" in q or "\\" in q) and (f'"{q}"' in code or f"'{q}'" in code) and re.search(
+                r"not a local folder|[Nn]o such file|not found|does not exist", last):
+            return q
+    return None
+
+
 def grade_sketch(res, item, err, work):
     """A failing doc block: a sketch with the reader's own objects, a GPU block, or a real failure.
 
@@ -327,7 +389,7 @@ def grade_sketch(res, item, err, work):
     if "syntax" in doc:
         res["reason"] = "not valid Python: " + doc["syntax"]
         return
-    last = err.strip().splitlines()[-1] if err.strip() else ""
+    last = last_error_line(err)
     m = re.match(r"NameError: name '(\w+)' is not defined", last)
     if m:
         name = m.group(1)
@@ -346,6 +408,10 @@ def grade_sketch(res, item, err, work):
         name = os.path.basename(re.match(r"FileNotFoundError: .*'([^']+)'", last).group(1))
         res.update(status="fragment", missing=name,
                    reason=f"reads the reader's file {name!r}; truestar names and keywords resolve")
+    elif _placeholder_path(exception_text(err), item["code"]):
+        name = _placeholder_path(exception_text(err), item["code"])
+        res.update(status="fragment", missing=name,
+                   reason=f"reads the reader's path {name!r}; truestar names and keywords resolve")
     elif any(h in last for h in CUDA_ERRORS):
         res.update(status="gpu", reason="needs CUDA; truestar names and keywords resolve")
 
@@ -398,6 +464,14 @@ def run_item(item, timeout=120.0):
             res.update(status=status, seconds=round(total, 1), rc=last["rc"], tail=last["tail"])
             return res
         cwd = item.get("cwd", work)
+        if item["kind"] == "page":
+            rc, out, err, took = run_code(item["code"], work, timeout)
+            status = "timeout" if rc is None else ("pass" if rc == 0 else "fail")
+            res.update(status=status, rc=rc, seconds=round(took, 1), tail=(out + err)[-1500:])
+            if status == "fail":
+                res["reason"] = "the page's blocks, run in order as one script, fail: " + (
+                    (err.strip().splitlines() or ["?"])[-1][:300])
+            return res
         if item["kind"] == "notebook":
             path = os.path.join(work, "snippet.py")
             with open(path, "w", encoding="utf-8") as f:
@@ -425,7 +499,7 @@ def run_item(item, timeout=120.0):
                     res.update(status="setup",
                                reason=f"runs with a small CPU setup for {res.get('missing')!r}")
                 else:
-                    last = (err.strip().splitlines() or ["?"])[-1][:300]
+                    last = (last_error_line(err) or "?")[:300]
                     if "BackendUnavailable" in last and "cuda" in last:
                         # the block asks for backends=[..., "cuda"]; refusing that here is right
                         res.update(status="gpu", reason="asks for the cuda backend; with a small CPU "

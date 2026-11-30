@@ -29,11 +29,12 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Sequence
 
-import sympy
+from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
-from .core import TensorType, UnsupportedOpError, Value, norm_dim
+from .core import TensorType, UnsupportedOpError, Value, dims_equal, norm_dim
 from .importer import HANDLERS, _describe, _Missing, aten
+from .shapes import _floor_div
 
 # ----------------------------------------------------------------------------- helpers
 
@@ -220,9 +221,10 @@ def _conv_transpose2d(c, x, w, b, stride, padding, output_padding, groups, dilat
     output size (H - 1) s - 2 p + d (k - 1) + output_padding + 1."""
     x, squeeze = _unbatched(c, x, 4)
     s, p, op_, d = _ints(stride, 2), _ints(padding, 2), _ints(output_padding, 2), _ints(dilation, 2)
-    h, wd = _fixed(c, "the spatial sizes of a transposed convolution", x.type.shape[2:])
+    h, wd = x.type.shape[2:]     # either may be symbolic
     kh, kw = w.type.shape[2:]
-    size = [_out_len(h, kh, s[0], p[0], d[0], op_[0]), _out_len(wd, kw, s[1], p[1], d[1], op_[1])]
+    size = [norm_dim(_out_len(h, kh, s[0], p[0], d[0], op_[0])),
+            norm_dim(_out_len(wd, kw, s[1], p[1], d[1], op_[1]))]
     for i in range(2):
         if op_[i] >= s[i]:
             _unsupported(c, f"output_padding {op_[i]} not smaller than the stride {s[i]} is not supported")
@@ -433,9 +435,24 @@ def _source(dst: int, scale: float, align: bool) -> float:
     return dst * scale if align else (dst + 0.5) * scale - 0.5
 
 
-def _nearest_index(in_size: int, out_size: int, factor: Optional[float]) -> torch.Tensor:
-    scale = 1.0 / factor if factor else in_size / out_size
-    return torch.tensor([min(int(math.floor(i * scale)), in_size - 1) for i in range(out_size)], dtype=torch.int64)
+def _nearest_index(in_size: int, out_size: int, factor: Optional[float],
+                   dtype: torch.dtype = torch.float32, spatial_dims: int = 2) -> torch.Tensor:
+    """ATen's (CPU) source index of each output of a nearest upsample: min(floor(i * scale), in - 1),
+    scale = 1 / factor when a scale factor is given, else in / out.
+
+    Measured on torch 2.x CPU for every in < 60, out < 130 (IR-1): float32 and narrower tensors,
+    and float64 ones in 2 and 3 spatial dims or with a scale factor, compute scale and product in
+    float32 (2d float64 still differs on 1 of 7611 pairs, 3d float64 on 18 of 3393: ATen's float64
+    loops are not one formula); a 1d float64 upsample by size rounds the float64 product
+    i * (in / out) to float32 before the floor (all 7611 pairs)."""
+    import numpy as np
+    if dtype == torch.float64 and spatial_dims == 1 and not factor:
+        scale = in_size / out_size
+        src = [np.float32(float(i) * scale) for i in range(out_size)]
+    else:
+        scale = np.float32(1.0 / factor if factor else in_size / out_size)
+        src = [np.float32(i) * scale for i in range(out_size)]
+    return torch.tensor([min(int(np.floor(v)), in_size - 1) for v in src], dtype=torch.int64)
 
 
 def _linear_matrix(in_size: int, out_size: int, factor: Optional[float], align: bool) -> torch.Tensor:
@@ -473,18 +490,78 @@ def _cubic_matrix(in_size: int, out_size: int, factor: Optional[float], align: b
     return m
 
 
+def _whole(v: Optional[float]) -> Optional[int]:
+    """``v`` as an int when it is one (2 or more), else None."""
+    return int(v) if v and float(v).is_integer() and v >= 2 else None
+
+
+def _interp_by_integer(c, y: Value, dim: int, out_size, factor: Optional[float], mode: str, align: bool):
+    """nearest and linear (not align_corners) interpolation of ``dim`` by a whole factor k, up or
+    down, written without a table of the dim's size, so the dim may be symbolic and a long one costs
+    linear work (the matrix form is [out, in]). None when the setting is not one of these.
+
+    Up by k, with x[-1] = x[0] and x[N] = x[N - 1]: output k q + r reads position q + o_r,
+    o_r = (2 r + 1 - k) / (2 k) in (-1/2, 1/2), so it is a fixed blend of x[q - 1], x[q], x[q + 1].
+    Down by k (ATen's scale 1 / factor is exactly k): output i reads position k i + (k - 1) / 2."""
+    if align or not factor or mode not in ("nearest", "linear"):
+        return None
+    size = y.type.shape[dim]
+    up, down = _whole(factor), _whole(1.0 / factor)
+    if up and dims_equal(out_size, sympy.sympify(size) * up):
+        lead, tail = list(y.type.shape[:dim]), list(y.type.shape[dim + 1:])
+        col = _reshape(c, y, lead + [size, 1] + tail)
+        shape = lead + [norm_dim(out_size)] + tail
+        if mode == "nearest":
+            return _reshape(c, _op(c, "expand", col, shape=lead + [size, up] + tail), shape)
+        q = _op(c, "arange", start=0, end=size, step=1, dtype=torch.int64)
+        end = c.const(size - 1, q) if isinstance(size, int) else _op(c, "dim_scalar", expr=norm_dim(size - 1),
+                                                                     dtype=torch.int64)
+        before = _op(c, "index_select", y, _op(c, "maximum", _op(c, "sub", q, c.const(1, q)), c.const(0, q)), dim=dim)
+        after = _op(c, "index_select", y, _op(c, "minimum", _op(c, "add", q, c.const(1, q)), end), dim=dim)
+        o = (2.0 * torch.arange(up, dtype=torch.float64) + 1.0 - up) / (2.0 * up)
+        wshape = [up] + [1] * len(tail)
+        total = None
+        for v, w in ((before, (-o).clamp(min=0.0)), (y, 1.0 - o.abs()), (after, o.clamp(min=0.0))):
+            v = _reshape(c, v, lead + [size, 1] + tail)
+            part = _op(c, "mul", v, _t(c, "interp_weight", w.reshape(wshape), y.type.dtype))
+            total = part if total is None else _op(c, "add", total, part)
+        return _reshape(c, total, shape)
+    if down and mode == "linear" and dims_equal(out_size, _floor_div(size, down)):
+        def pick(off):
+            idx = _op(c, "arange", start=0, end=norm_dim(out_size), step=1, dtype=torch.int64)
+            idx = _op(c, "add", _op(c, "mul", idx, c.const(down, idx)), c.const(off, idx))
+            return _op(c, "index_select", y, idx, dim=dim)
+        if down % 2:
+            return pick((down - 1) // 2)
+        return _op(c, "mul", _op(c, "add", pick(down // 2 - 1), pick(down // 2)), _f(c, 0.5, y))
+    return None
+
+
+_DENSE_INTERP_MAX = 1 << 16     # a fixed size interpolation matrix larger than this takes the structured form
+
+
 def _interp(c, x: Value, out_sizes: Sequence[int], factors, mode: str, align: bool) -> Value:
     n = len(out_sizes)
-    ins = _fixed(c, "the interpolated sizes", x.type.shape[-n:])
+    ins = list(x.type.shape[-n:])
     factors = list(factors) if factors else [None] * n
     y = x
     r = x.type.rank
     for i in range(n):
         dim = r - n + i
+        fixed = isinstance(ins[i], int) and isinstance(out_sizes[i], int)
+        if not fixed or (mode == "linear" and ins[i] * out_sizes[i] > _DENSE_INTERP_MAX):
+            z = _interp_by_integer(c, y, dim, out_sizes[i], factors[i], mode, align)
+            if z is not None:
+                y = z
+                continue
+            if not fixed:
+                _unsupported(c, f"{mode} interpolation of the symbolic size {ins[i]} to {out_sizes[i]} is supported "
+                                "for a whole scale factor (linear also for its reciprocal, align_corners=False) "
+                                "only", "TS861")
         if ins[i] == out_sizes[i] and (mode == "nearest" or not factors[i] or factors[i] == 1.0):
             continue
         if mode == "nearest":
-            idx = _t(c, "nearest_index", _nearest_index(ins[i], out_sizes[i], factors[i]), torch.int64)
+            idx = _t(c, "nearest_index", _nearest_index(ins[i], out_sizes[i], factors[i], x.type.dtype, n), torch.int64)
             y = _op(c, "index_select", y, idx, dim=dim)
             continue
         if mode == "linear_aa":   # antialiased (importer_vision.py)
@@ -507,7 +584,7 @@ def _interp(c, x: Value, out_sizes: Sequence[int], factors, mode: str, align: bo
 def _out_sizes(c, x: Value, a, n: int) -> List[int]:
     fake = c.node.meta.get("val")
     if isinstance(fake, torch.Tensor):
-        return _fixed(c, "the interpolated output sizes", [c.ir_dim(d) for d in fake.shape[-n:]])
+        return [c.ir_dim(d) for d in fake.shape[-n:]]
     return list(a["output_size"])
 
 
@@ -597,7 +674,14 @@ def _index_pad(c, x: Value, pads: Sequence[int], mode: str) -> Value:
         lo, hi = int(pads[2 * i]), int(pads[2 * i + 1])
         if lo == 0 and hi == 0:
             continue
-        (n,) = _fixed(c, f"the padded dims of {mode} padding", [x.type.shape[d]])
+        n = x.type.shape[d]
+        if not isinstance(n, int):
+            if lo < 0 or hi < 0:
+                _unsupported(c, f"negative {mode} padding of a symbolic dim is not supported", "TS861")
+            from .fft import sym_pad
+            from .importer_complex import _ops
+            y = sym_pad(_ops(c), y, d, lo, hi, mode)
+            continue
         if mode == "reflect" and (lo >= n or hi >= n):
             _unsupported(c, f"reflect padding {lo}, {hi} must be smaller than the dim size {n}")
         if mode == "circular" and (lo > n or hi > n or lo < 0 or hi < 0):
@@ -1207,5 +1291,8 @@ def _kl_div(c, a):
 
 
 from . import importer_current  # noqa: E402,F401  (ops of the 2025 to 2026 families)
+from . import importer_special  # noqa: E402,F401  (erfc, lgamma, digamma)
+from . import importer_scans  # noqa: E402,F401  (cummax, logcumsumexp, histc, max_unpool2d, rrelu)
+from . import importer_linalg  # noqa: E402,F401  (inv, solve, det, cholesky, qr, eigvalsh, svdvals, matrix_exp)
 from . import importer_vision  # noqa: E402,F401  (SigLIP2 and Pixtral vision)
 from . import importer_gen  # noqa: E402,F401  (ops of the image generation, detection and segmentation models)

@@ -25,6 +25,7 @@ layout, other. Host gaps are the call span minus GPU busy time.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import math
@@ -41,6 +42,10 @@ import torch.nn.functional as F
 from torch.export import Dim
 
 sys.path.insert(0, os.environ.get("TRUESTAR_SRC") or os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import truestar_bench_det as DET  # noqa: E402
+import truestar_bench_lock as BL  # noqa: E402
 
 MiB = 2 ** 20
 PRESETS = {   # d, layers, heads, ffn, vocab, seq
@@ -194,6 +199,8 @@ def truestar_category(r, phase):
     ops = set(r["ops"])
     ph = [phase.get(v) for v in r["values"]]
     ph = "opt" if "opt" in ph else "bwd" if "bwd" in ph else "fwd"
+    if "attention_grad" in ops:
+        return "attention bwd"
     if ops & {"index", "index_select", "gather", "scatter_add", "embedding"}:
         return "embedding / index"
     if ph == "opt":
@@ -318,6 +325,7 @@ def _is_opt(e):
 
 
 def time_sides(sides, rounds, reps):
+    BL.require("step times")
     times = {k: [] for k in sides}
     for _ in range(rounds):
         for k, f in sides.items():
@@ -329,6 +337,29 @@ def time_sides(sides, rounds, reps):
                 b.synchronize()
                 times[k].append(a.elapsed_time(b))
     return times
+
+
+def _mem_mark(device, collect=True):
+    """Start a peak measurement: returns the bytes allocated now (the other sides' residents)."""
+    if device != "cuda":
+        return 0
+    if collect:
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    return torch.cuda.memory_allocated()
+
+
+def _mem_read(device, base, tag):
+    """{tag}_peak_mib: the peak since the mark above what was allocated at the mark; {tag}_held_mib:
+    what is still allocated above it."""
+    if device != "cuda":
+        return {}
+    torch.cuda.synchronize()
+    return {f"{tag}_peak_mib": round((torch.cuda.max_memory_allocated() - base) / MiB),
+            f"{tag}_held_mib": round((torch.cuda.memory_allocated() - base) / MiB)}
 
 
 def main():
@@ -347,9 +378,18 @@ def main():
     ap.add_argument("--breakdown", action="store_true")
     ap.add_argument("--breakdown-iters", type=int, default=1)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--compact", action="store_true", help="breakdowns without the per kernel lists (short output)")
     ap.add_argument("--unfused-attention", action="store_true",
                     help="TRUESTAR_FUSED_ATTENTION_GRAD=0: the attention backward lowered to its parts (before)")
+    ap.add_argument("--det-baseline", action="store_true",
+                    help="add the informational row 'best deterministic baseline': eager and torch.compile "
+                         "max-autotune under torch.use_deterministic_algorithms, timed in a child process")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="run the torch sides of this process under deterministic settings (what the child of "
+                         "--det-baseline runs; see scripts/truestar_bench_det.py)")
     a = ap.parse_args()
+    if a.deterministic:
+        print(json.dumps({"deterministic": DET.enable()}), flush=True)
     if a.unfused_attention:
         os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = "0"
     torch.backends.cuda.matmul.allow_tf32 = a.tf32
@@ -368,19 +408,29 @@ def main():
     print(json.dumps({"meta": meta}), flush=True)
     tools = a.tools.split(",")
     sides, info, out = {}, {}, []
-    for side in ("truestar", "graph", "truestar_unfused", "graph_unfused"):
+    # the GPU lock is kept but open to test slots while the Truestar sides are built, compiled and
+    # verified against float64 (the long part, on the CPU); the breakdown closes it for its own
+    # span, and it is closed before the torch sides (max-autotune times kernels) and the step times
+    phase = contextlib.ExitStack()
+    ours = ("truestar", "graph", "truestar_unfused", "graph_unfused")
+    if any(s in tools for s in ours):         # closing it again waits for the test slots: only with a reason
+        phase.enter_context(BL.cpu_phase("build, compile and verify the Truestar sides", gpu=a.device == "cuda"))
+    for side in ours:
         if side not in tools:
             continue
         # *_unfused: the attention backward lowered to its parts (the tree before attention_grad)
         os.environ["TRUESTAR_FUSED_ATTENTION_GRAD"] = "0" if (a.unfused_attention or "unfused" in side) else "1"
+        base = _mem_mark(a.device)
         ts = TruestarSide(model, tokens, a.device, a.dtype, side.startswith("graph"), a.group, {})
         t0 = time.perf_counter()
         loss = ts()
         if a.device == "cuda":
             torch.cuda.synchronize()
         info[side] = {"build_s": round(ts.build_s, 1), "compile_s": round(ts.compile_s, 1),
-                      "first_call_s": round(time.perf_counter() - t0, 1), "loss0": float(loss),
-                      "conditioning": len(getattr(ts.cp, "conditioning", []) or [])}
+                      "first_call_s": round(time.perf_counter() - t0, 1), "first_call_lock": BL.phase(),
+                      "loss0": float(loss),
+                      "conditioning": len(getattr(ts.cp, "conditioning", []) or []),
+                      **_mem_read(a.device, base, "first_call")}
         print(json.dumps({"side": side, **info[side]}), flush=True)
         if a.device != "cuda":
             for _ in range(3):
@@ -390,28 +440,48 @@ def main():
                                   "loss": float(loss)}), flush=True)
             continue
         if side.startswith("graph"):
+            base = _mem_mark(a.device, collect=False)
             for _ in range(3):
                 ts()
             torch.cuda.synchronize()
+            info[side].update(_mem_read(a.device, base, "capture"))
         if a.breakdown and side == "truestar":
-            bd = truestar_breakdown(ts, a.breakdown_iters)
+            with BL.timed_region("truestar breakdown", warm=ts):
+                bd = truestar_breakdown(ts, a.breakdown_iters)
+            if a.compact:
+                bd = {k: (v[:25] if k == "groups" else v) for k, v in bd.items() if k != "top"}
             print(json.dumps({"side": side, "breakdown": bd}), flush=True)
             out.append({"side": side, "breakdown": bd})
         sides[side] = ts
+    phase.close()
     if a.device != "cuda":
         return
     dt = getattr(torch, a.dtype)
+    region = contextlib.ExitStack()
+    region.enter_context(BL.timed_region("torch sides and step times"))
     for name, mode in (("eager", None), ("compile", "default"), ("autotune", "max-autotune")):
         if name not in tools:
             continue
+        base = _mem_mark(a.device)
         t0 = time.perf_counter()
-        f, keep = torch_side(model, tokens, mode, dt)
-        loss = f()
-        torch.cuda.synchronize()
-        info[name] = {"first_call_s": round(time.perf_counter() - t0, 1), "loss0": float(loss)}
+        try:
+            f, keep = torch_side(model, tokens, mode, dt)
+            loss = f()
+            torch.cuda.synchronize()
+        except Exception as e:  # noqa: BLE001  under --deterministic a refusal is the result
+            if not a.deterministic:
+                raise
+            msg = " ".join(f"{type(e).__name__}: {e}".split())[:240]
+            print(json.dumps({"side": name, "error": msg}), flush=True)
+            DET.emit({"side": name, "error": msg})
+            continue
+        info[name] = {"first_call_s": round(time.perf_counter() - t0, 1), "first_call_lock": BL.phase(),
+                      "loss0": float(loss), **_mem_read(a.device, base, "first_call")}
         print(json.dumps({"side": name, **info[name]}), flush=True)
         if a.breakdown and name in ("eager", "compile"):
             bd = torch_breakdown(f, max(1, a.breakdown_iters))
+            if a.compact:
+                bd = {k: (v[:8] if k == "top" else v) for k, v in bd.items()}
             print(json.dumps({"side": name, "breakdown": bd}), flush=True)
             out.append({"side": name, "breakdown": bd})
         sides[name] = f
@@ -420,7 +490,13 @@ def main():
         for _ in range(a.warmup):
             f()
     torch.cuda.synchronize()
+    for k, f in sides.items():         # GPU memory of one warm step of each side, above what is held
+        base = _mem_mark(a.device, collect=False)
+        f()
+        torch.cuda.synchronize()
+        info.setdefault(k, {}).update(_mem_read(a.device, base, "step"))
     times = time_sides(sides, a.rounds, a.reps)
+    region.close()
     rows = []
     for k, ts_ in times.items():
         row = {"side": k, "median_ms": round(statistics.median(ts_), 3), "min_ms": round(min(ts_), 3),
@@ -428,7 +504,24 @@ def main():
                **{kk: vv for kk, vv in info.get(k, {}).items() if not kk.startswith("_")}}
         rows.append(row)
         print(json.dumps(row), flush=True)
+        if a.deterministic:
+            DET.emit({**row, "settings": DET.settings()})
+    if a.det_baseline and not a.deterministic:
+        # informational: the gate stays the fastest baseline above
+        r = DET.run_child(__file__, ["--preset", a.preset, "--batch", a.batch, "--dtype", a.dtype, "--rounds", a.rounds,
+                                     "--reps", a.reps, "--warmup", a.warmup, "--tools", "eager,autotune",
+                                     "--deterministic"] + (["--layers", a.layers] if a.layers else [])
+                          + (["--tf32"] if a.tf32 else []))
+        arms = {d["side"]: d for d in r["rows"]}
+        name, ms = DET.best({k: d.get("median_ms") for k, d in arms.items()})
+        row = {"side": DET.COLUMN, "arm": name, "median_ms": ms,
+               "tokens_per_s": ms and round(a.batch * seq / (ms / 1000)), "arms": arms, "error": r["error"]}
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+    print(json.dumps({"lock": BL.summary()}), flush=True)
     print(json.dumps({"peak_mem_mib": round(torch.cuda.max_memory_allocated() / MiB)}), flush=True)
+    print(json.dumps({"memory_mib": {k: {kk: vv for kk, vv in v.items() if kk.endswith("_mib")}
+                                     for k, v in info.items()}}), flush=True)
     if a.json:
         with open(a.json, "a") as fh:
             fh.write(json.dumps({"meta": meta, "rows": rows, "breakdowns": out}) + "\n")

@@ -83,6 +83,14 @@ expects are measured at import, not assumed. If the guard says no, the step allo
 Whether a view covers its storage depends on the shapes, so the plan applies the same conditions
 with its meta tensors: the plan and the runtime agree on every in place launch (a test counts them).
 
+A kernel with several outputs (docs/COMPILER.md, Kernels with several outputs; since 2026-11-28)
+follows the same rules output by output: no reduction in any output, the input has that output's
+shape and dtype and is read by that output's own expression, and every load of it in the
+expression of any output is at the outputs' own index. That is enough because the generated
+program computes every output's block before it stores any of them. An input goes to at most one
+output. A fused optimizer update writes the new param and the new slots over the old ones in one
+launch; the planner counts that launch once and plans each of its outputs.
+
 **Donation, inferred safely.** `cp(inputs, donate=True)` takes the tensors out of the caller's list.
 A donated input that dies is freed, and a kernel elementwise in it may write over it: a training
 step's new params and momentum take the old buffers. A tensor the caller kept a reference to (in
@@ -356,7 +364,7 @@ for as long as the program lives, next to what the caching allocator keeps. A pr
   the executor), and the Trainer does not donate yet.
 * Fixed 2026-11-24: a compiled AdamW step failed its kernel check because the bias correction
   `1 - exp(t ln b2)` cancels in float32 (relative error 2.3e-5 against the 2e-5 bar). Both optimizers
-  now write it as `-expm1(t ln b)`: `truestar.train` (`train/optim.py`, docs/TRAINING.md, Compiled)
+  now write it as `-expm1(t ln b)`: `truestar.train` (`train/optim.py`, docs/history/TRAINING_LOG.md, Compiled)
   with an `expm1` IR op and kernel op, and `truestar.optim` (docs/OPTIM.md) with `ops.expm1`; a
   compiled float32 AdamW step passes its first call check. The donation tests still use SGD with
   momentum.

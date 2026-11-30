@@ -3,7 +3,7 @@ kernels can be checked once per shape bucket, and each result is bitwise the sta
 
 Author: Sharven Rane. 2026-11-24. docs/DYNAMIC_SHAPES.md.
 
-The compiler already keeps symbolic dims symbolic (docs/COMPILER.md, Control flow and symbolic
+The compiler already keeps symbolic dims symbolic (docs/history/COMPILER_LOG.md, Control flow and symbolic
 dims): one Truestar compile, kernels that bind their sizes at call time, tails masked inside the
 kernel. What this module adds:
 
@@ -239,6 +239,13 @@ def _refuse_order_changes(cp, ranges) -> None:
     for _, st in cp.plan.all_steps():
         art = getattr(getattr(st, "ck", None), "art", None)
         p = getattr(art, "plan", None)
+        if getattr(p, "kind", None) == "attention" and art.backend == "triton" \
+                and getattr(art.module, "TS_FP_FUSION", True) is not False:
+            # the compiler's fused multiply adds follow constant folding: a literal key count and a
+            # symbolic one fuse differently (float16 encoder layer: up to 144 of 32768 outputs)
+            raise DynamicShapeError("TS1428", f"kernel {st.name}: attention compiled without its fused multiply "
+                                              f"adds spelled out (a _sched hook turned them off), so the static "
+                                              f"compile of a length may round differently; drop the hook")
         if p is None or getattr(p, "kind", None) != "conv":
             continue
         ch = p.chain[0]

@@ -149,6 +149,20 @@ def contract_groups(a: torch.Tensor, b: torch.Tensor, parts: int, groups: int, l
     return out
 
 
+def group_roots(a: torch.Tensor, b: torch.Tensor, parts: int, groups: int, leaf: str,
+                tile: Tuple[int, int] = (0, 0)) -> torch.Tensor:
+    """The roots of every part's group tree, [parts, M, N]: ptree over dim 1 of contract_groups. With
+    the exact leaf on CUDA float32 the whole tree runs in one Triton launch (tree_kernel.group_roots),
+    bitwise equal to the torch ops; TRUESTAR_TREE_KERNEL=chunk keeps the chunk kernel with the upper
+    levels in torch ops, =0 the torch leaf."""
+    if leaf == "exact":
+        from . import tree_kernel
+
+        if a.shape[1] and tree_kernel.fused_usable(a, b, a.shape[1] // parts // groups):
+            return tree_kernel.group_roots(a, b, parts, groups)
+    return ptree(contract_groups(a, b, parts, groups, leaf, tile), 1)
+
+
 def tree_rows(t: torch.Tensor, groups: int) -> torch.Tensor:
     """Sum of a [M, ...] tensor over its rows by the canonical tree (groups of rows, then groups)."""
     m = t.shape[0]
@@ -186,11 +200,10 @@ class _TreeLinear(torch.autograd.Function):
         x2 = x.reshape(-1, x.shape[-1])
         tm = canon_tile(x2.shape[0], 1)
         if spec.role == "row":
-            local = contract_groups(x2, w.t(), 1, spec.k_groups // spec.tp, spec.leaf, (tm, spec.tn))
-            root = ptree(local[0], 0)
+            root = group_roots(x2, w.t(), 1, spec.k_groups // spec.tp, spec.leaf, (tm, spec.tn))[0]
             y = ptree(spec.gather(root, "row output partial sums"), 0)
         else:
-            y = ptree(contract_groups(x2, w.t(), 1, spec.k_groups, spec.leaf, (tm, spec.tn))[0], 0)
+            y = group_roots(x2, w.t(), 1, spec.k_groups, spec.leaf, (tm, spec.tn))[0]
         if b is not None:
             y = y + b
         return y.reshape(*x.shape[:-1], w.shape[0])
@@ -206,15 +219,14 @@ class _TreeLinear(torch.autograd.Function):
         gx = gw = gb = None
         if ctx.needs_input_grad[0]:
             if spec.role == "column":
-                local = contract_groups(g2, w, spec.parts, spec.n_groups // spec.tp, spec.leaf, (tm, spec.tk))
-                roots = ptree(local, 1)                                     # [P, M, K]
+                roots = group_roots(g2, w, spec.parts, spec.n_groups // spec.tp, spec.leaf, (tm, spec.tk))  # [P, M, K]
                 whole = spec.gather(roots, "column input gradient partial sums (backward)")
                 gx = ptree(ptree(whole, 0), 0)
             else:
-                gx = ptree(ptree(contract_groups(g2, w, spec.parts, spec.n_groups, spec.leaf, (tm, spec.tk)), 1), 0)
+                gx = ptree(group_roots(g2, w, spec.parts, spec.n_groups, spec.leaf, (tm, spec.tk)), 0)
             gx = gx.reshape(x.shape)
         if ctx.needs_input_grad[1]:
-            gw = ptree(contract_groups(g2.t().contiguous(), x2, 1, mg, spec.leaf, (spec.tn, spec.tk))[0], 0)
+            gw = group_roots(g2.t().contiguous(), x2, 1, mg, spec.leaf, (spec.tn, spec.tk))[0]
         if ctx.has_bias and ctx.needs_input_grad[2]:
             gb = tree_rows(g2, mg)
         return gx, gw, gb, None

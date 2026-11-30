@@ -12,7 +12,7 @@ Cases (models are defined here, random weights, nothing downloaded):
 * ``decode1``, ``decode8``, ``decode32``: the same block, one new token per sequence against a
   KV cache of capacity 1024 holding 511 positions, at batch 1, 8 and 32.
 
-Method (docs/QUALITY_BAR.md, the P38 entry; <research>/ADVERSARIAL_REVIEW.md 1.9):
+Method (docs/QUALITY_BAR.md, the P38 entry; the adversarial review in the research notes, item 1.9):
 
 * Every tool runs in the same process, interleaved round by round; each round times ``--reps``
   single calls with a CUDA event pair around each call, after a warm up. The L2 cache (48 MB) is

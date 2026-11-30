@@ -30,27 +30,54 @@ that returns a tensor, or a tuple, list or dict of tensors."""
 
 
 class CaptureError(RuntimeError):
-    """The function cannot be recorded into a CUDA graph, or a call does not fit the capture."""
+    """The function cannot be recorded into a CUDA graph, or a call does not fit the capture.
+
+    Args:
+        message: what went wrong, a str.
+    """
 
 
 class HostSyncError(CaptureError):
-    """The function waits for the GPU on the host (.item(), .cpu(), data dependent shapes...)."""
+    """The function waits for the GPU on the host (.item(), .cpu(), data dependent shapes...).
+
+    Args:
+        message: what went wrong, a str.
+    """
 
 
 class InputMutationError(CaptureError):
-    """The function writes to its inputs; a replay would write to the static copies instead."""
+    """The function writes to its inputs; a replay would write to the static copies instead.
+
+    Args:
+        message: what went wrong, a str.
+    """
 
 
 class BucketError(CaptureError, ValueError):
-    """A call's shapes, dtypes or devices are outside what was captured."""
+    """A call's shapes, dtypes or devices are outside what was captured.
+
+    Args:
+        message: what went wrong, a str.
+    """
 
 
 class CaptureMismatchError(CaptureError, AssertionError):
-    """A replay is not bitwise equal to the eager run on the same inputs."""
+    """A replay is not bitwise equal to the eager run on the same inputs.
+
+    Args:
+        message: what went wrong, a str.
+    """
 
 
 def bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Same shape, dtype and bytes (NaN equals NaN with the same payload, -0.0 differs from 0.0)."""
+    """Same shape, dtype and bytes (NaN equals NaN with the same payload, -0.0 differs from 0.0).
+
+    Args:
+        a: a tensor.
+        b: a tensor to compare with a.
+    Returns:
+        True when shape, dtype and bytes are the same, a bool.
+    """
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
     if a.numel() == 0:
@@ -111,7 +138,25 @@ class _Entry:
 
 
 class CapturedFunction:
-    """Result of `capture`. Call it like the original function."""
+    """Result of `capture`. Call it like the original function.
+
+    Args:
+        fn: the executor, a callable of tensors, to record.
+        example_args: a tensor, a tuple or list of tensors, or a dict of tensors passed by name; all CUDA tensors on one device.
+        dynamic: a dict from input position or name to the dim whose size changes between calls, default None; needs buckets.
+        buckets: sizes of the dynamic dims, default None.
+        pad: round the dynamic size up to the next bucket and slice the outputs, default False.
+        out_dim: the dim sliced when pad is set, an int, default 0.
+        outputs: "copy" (default) or "static".
+        warmup: eager runs before the capture, an int of at least 2, default 2.
+        check: compare the first replay of each size with the eager run bitwise, default True.
+        share_pool: buckets share one memory pool, default True.
+        static: positions or names of inputs bound by address, default none.
+        Use capture, which builds it.
+    Raises:
+        CaptureError: no CUDA device is available.
+        ValueError: outputs is not "copy" or "static", or warmup is below 2.
+    """
 
     def __init__(self, fn: Executor, example_args, dynamic: Optional[Dict] = None,
                  buckets: Optional[Sequence[int]] = None, pad: bool = False, out_dim: int = 0,
@@ -471,11 +516,18 @@ class CapturedFunction:
 
     @property
     def num_graphs(self) -> int:
+        """Number of CUDA graphs captured so far, one per bucket (one without dynamic dims)."""
         return len(self._entries)
 
     def static_inputs(self, size: Optional[int] = None) -> List[torch.Tensor]:
         """The static input buffers of a bucket. Writing new values into them and passing them
-        back skips the input copies."""
+        back skips the input copies.
+
+        Args:
+            size: the bucket size, an int; default None (the single graph of a capture without buckets).
+        Returns:
+            the list of static input tensors of that bucket.
+        """
         return self._entries[size].static_in
 
     def memory(self) -> Dict[Optional[int], Dict[str, int]]:
@@ -484,6 +536,11 @@ class CapturedFunction:
                 for k, e in self._entries.items()}
 
     def describe(self) -> str:
+        """One line per captured graph.
+
+        Returns:
+            str: for each bucket (or "static"), its input and output counts and the MiB held and reserved.
+        """
         lines = []
         for k, e in sorted(self._entries.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
             lines.append(f"bucket {k if k is not None else 'static'}: {len(e.static_in)} inputs, "
@@ -517,6 +574,28 @@ def capture(fn: Executor, example_args, *, dynamic: Optional[Dict[Union[int, str
 
     Raises HostSyncError, InputMutationError, CaptureError or CaptureMismatchError when fn cannot
     be captured faithfully, and BucketError when a later call does not fit what was captured.
+
+    Args:
+        fn: the executor, a callable of tensors, to record.
+        example_args: a tensor, a tuple or list of tensors, or a dict of tensors passed by name; all CUDA tensors on one device.
+        dynamic: a dict from input position or name to the dim whose size changes between calls, default None; needs buckets.
+        buckets: sizes of the dynamic dims, default None; one graph per bucket.
+        pad: round the dynamic size up to the next bucket and slice the outputs, default False.
+        out_dim: the dim sliced when pad is set, an int, default 0.
+        outputs: "copy" (default, fresh tensors) or "static" (the graph's own buffers).
+        warmup: eager runs before the capture, an int of at least 2, default 2.
+        check: compare the first replay of each size with the eager run bitwise, default True.
+        share_pool: buckets share one memory pool, default True.
+        static: positions or names of inputs bound by address, default none.
+    Returns:
+        a CapturedFunction.
+    Raises:
+        HostSyncError: fn waits for the GPU on the host.
+        InputMutationError: fn writes to its inputs.
+        CaptureError: no CUDA device, or fn cannot be recorded.
+        CaptureMismatchError: a replay is not bitwise equal to the eager run.
+        BucketError: a later call does not fit what was captured.
+        ValueError: outputs is not "copy" or "static", or warmup is below 2.
     """
     return CapturedFunction(fn, example_args, dynamic=dynamic, buckets=buckets, pad=pad,
                             out_dim=out_dim, outputs=outputs, warmup=warmup, check=check,

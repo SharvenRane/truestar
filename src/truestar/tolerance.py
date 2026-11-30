@@ -32,11 +32,14 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
+import itertools
 import math
 import time
 import types
 import weakref
 from collections import OrderedDict
+from collections.abc import Sequence as _SequenceABC
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -180,15 +183,92 @@ def policy_for(dtype: torch.dtype, device: Union[str, torch.device] = "cpu",
     elif tf32 is not None:
         tf_mm = tf_conv = bool(tf32)
     else:
-        tf_mm = cuda and (torch.backends.cuda.matmul.allow_tf32
-                          or torch.get_float32_matmul_precision() != "highest")
-        tf_conv = cuda and bool(torch.backends.cudnn.allow_tf32)
+        mm, conv = tf32_flags()
+        tf_mm, tf_conv = cuda and mm, cuda and conv
     rpr = False
     if cuda and dtype == torch.float16:
         rpr = bool(torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction)
     elif cuda and dtype == torch.bfloat16:
         rpr = bool(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
     return Policy(dtype, acc, tf_mm, tf_conv, rpr)
+
+
+def tf32_flags() -> Tuple[bool, bool]:
+    """(TF32 matmuls, TF32 convolutions) as torch's flags stand now. Reads the legacy flags
+    (allow_tf32, the float32 matmul precision) and the fp32_precision ones; torch raises on a read
+    once both kinds were set, so each read is guarded and any one that says TF32 counts."""
+    def read(get) -> bool:
+        try:
+            return bool(get())
+        except Exception:
+            return False
+
+    m, c = torch.backends.cuda.matmul, torch.backends.cudnn
+    mm = (read(lambda: m.allow_tf32) or read(lambda: torch.get_float32_matmul_precision() != "highest")
+          or read(lambda: getattr(m, "fp32_precision", "") == "tf32"))
+    conv = read(lambda: c.allow_tf32) or read(
+        lambda: getattr(getattr(c, "conv", None), "fp32_precision", "") == "tf32")
+    return mm, conv
+
+
+@dataclass(frozen=True)
+class Exceedance:
+    """Bounded exceedance, a named policy that `Tolerance.check` applies only when asked.
+
+    At most `per_million` elements per million of an output (and at least `minimum`) may be over
+    their bound, each by at most `cap` times it, and only where a kernel bug does not sit: never on
+    a tile edge (index 0 or tile - 1 modulo `tile`, in any dim or in the flat index), the first or
+    last index of a dim, the partial last tile of a dim, or within one of the diagonal of the last
+    two dims. Any excused element on one of those places, any over the cap, more than allowed, a
+    non finite mismatch or an RMS error over LAMBDA_RMS keeps the strict verdict. Every excused
+    element is named, with its ratio, in the report. Default values: the owner's call
+    (2026-11-27)."""
+
+    per_million: float = 1.0
+    minimum: int = 1
+    cap: float = 1.5
+    tile: int = 16
+
+    def allowed(self, n: int) -> int:
+        return max(int(self.minimum), int(math.floor(n * self.per_million / 1e6))) if n > 0 else 0
+
+    def describe(self) -> str:
+        return (f"bounded exceedance: at most {self.per_million:g} per million elements (at least "
+                f"{self.minimum}) up to {self.cap:g}x their bound, never on tile edges (every "
+                f"{self.tile}), heads, tails or the diagonal")
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"per_million": self.per_million, "minimum": self.minimum, "cap": self.cap,
+                "tile": self.tile}
+
+
+def _guarded(flat: torch.Tensor, shape: Tuple[int, ...], tile: int) -> torch.Tensor:
+    """For flat element indices of a tensor of `shape`: True where an excused element may not sit
+    (see Exceedance)."""
+    flat = flat.to(torch.int64)
+    n = 1
+    for s in shape:
+        n *= s
+
+    def edge(i: torch.Tensor, size: int) -> torch.Tensor:
+        r = i % tile
+        g = (i == 0) | (i == size - 1) | (r == 0) | (r == tile - 1)
+        if size % tile:
+            g |= i >= size - size % tile
+        return g
+
+    hit = edge(flat, max(1, n))
+    idx = []
+    stride = n
+    for s in shape:
+        stride //= max(1, s)
+        i = (flat // max(1, stride)) % max(1, s)
+        idx.append(i)
+        if s > 1:
+            hit |= edge(i, s)
+    if len(shape) >= 2 and shape[-1] > 1 and shape[-2] > 1:
+        hit |= (idx[-1] - idx[-2]).abs() <= 1
+    return hit
 
 
 def lowest_precision(dtypes) -> torch.dtype:
@@ -246,6 +326,261 @@ _BATCH_NORM = {"aten.native_batch_norm", "aten._native_batch_norm_legit",
 _VAR = {"aten.var", "aten.std", "aten.var_mean", "aten.std_mean", "aten.norm",
         "aten.linalg_vector_norm"}
 
+# The error model memo (derive(memo=True)): the sigma of an op call from the first run, reused by
+# the others. Only contractions and reductions are kept (their sigma costs several times the op:
+# chunked partial sums, |x| |w| products); an elementwise sigma is a multiple of |out|, as cheap to
+# recompute as to read back. The kept tensors are capped at TRUESTAR_VERIFY_MEMO_MB (default 1024)
+# per derivation; calls past the cap recompute their sigma in every run from that run's own
+# inputs, the rule derive(memo=False) applies to every call (docs/VERIFY_COST.md). Before the cap
+# the memo of a resnet18 training step at batch 32 held about 20 GB (one tensor per op call).
+_MEMO_PACKETS = _MATMUL | _CONV | _SUM | _NORM | _BATCH_NORM | _VAR | _SOFTMAX
+MEMO_MB = 1024
+_RECOMPUTE = object()
+
+
+# ----------------------------------------------------------------------------- memory guard
+
+RESERVE_MB = 1024  # TRUESTAR_VERIFY_RESERVE_MB: host memory the derivation leaves free
+GUARD_MIN_BYTES = 1 << 22  # op results of at least this size trigger a guard check
+GUARD_INTERVAL = 0.005     # seconds between two guard checks (each reads the host memory)
+
+
+class VerifyMemoryError(MemoryError):
+    """[TS1650] The float64 derivation (derive, the end to end bound of a compiled program) would
+    not fit in memory: its estimate or its growth passed the host memory left free
+    (TRUESTAR_VERIFY_RESERVE_MB), the budget TRUESTAR_VERIFY_MEM_MB, or an allocation failed. It
+    stops with this error before the allocator or the operating system takes the process down.
+    `needed` and `available` are in bytes (0 when unknown)."""
+
+    code = "TS1650"
+
+    def __init__(self, message: str, needed: int = 0, available: int = 0):
+        super().__init__(f"[TS1650] {message}")
+        self.needed, self.available = int(needed), int(available)
+
+
+def _env_mb(name: str, default: Optional[float]) -> Optional[int]:
+    import os
+    v = os.environ.get(name)
+    if v is None or not v.strip():
+        return None if default is None else int(default * 2 ** 20)
+    try:
+        return int(max(0.0, float(v)) * 2 ** 20)
+    except ValueError:
+        return None if default is None else int(default * 2 ** 20)
+
+
+_GUARD: Dict[str, Any] = {"depth": 0}
+
+
+def _host_available() -> Optional[int]:
+    """Bytes of host memory available. psutil when installed, else the system's own query
+    (Windows GlobalMemoryStatusEx, Linux /proc/meminfo): without one the TS1650 host guards were
+    silently off (a G14 environment without psutil, 2026-11-28). None only when no query works."""
+    try:
+        import psutil
+        return int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        pass
+    import sys
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes as w
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", w.DWORD), ("load", w.DWORD)] + [
+                    (n, ctypes.c_uint64) for n in ("phys", "phys_free", "commit", "commit_free", "virt",
+                                                   "virt_free", "ext")]
+            st = Status()
+            st.length = ctypes.sizeof(st)
+            if ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.phys_free)
+            return None
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _rss() -> Optional[int]:
+    """This process's resident set in bytes: psutil, else the system's own query (as above)."""
+    try:
+        import psutil
+        return int(psutil.Process().memory_info().rss)
+    except Exception:  # noqa: BLE001
+        pass
+    import sys
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes as w
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", w.DWORD), ("faults", w.DWORD), ("sizes", ctypes.c_size_t * 8)]
+            c = Counters()
+            c.cb = ctypes.sizeof(c)
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentProcess.restype = w.HANDLE
+            k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD]
+            if k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
+                return int(c.sizes[1])      # WorkingSetSize
+            return None
+        import os
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@contextlib.contextmanager
+def _memory_guard():
+    """While derive runs: _guard_memory checks the host memory left (TRUESTAR_VERIFY_RESERVE_MB,
+    default 1024) and the process growth since the start (TRUESTAR_VERIFY_MEM_MB, default no
+    limit), and an allocation failure of the CPU allocator becomes VerifyMemoryError. Nested
+    derivations share the outermost guard."""
+    outer = _GUARD["depth"] == 0
+    if outer:
+        _GUARD.update(reserve=_env_mb("TRUESTAR_VERIFY_RESERVE_MB", RESERVE_MB),
+                      budget=_env_mb("TRUESTAR_VERIFY_MEM_MB", None), start=_rss() or 0)
+    _GUARD["depth"] += 1
+    try:
+        yield
+    except VerifyMemoryError:
+        raise
+    except torch.cuda.OutOfMemoryError:
+        raise                      # the device is full: callers fall back to the CPU
+    except (MemoryError, RuntimeError) as e:
+        if isinstance(e, MemoryError) or _alloc_failure(e):
+            avail = _host_available() or 0
+            raise VerifyMemoryError(
+                f"float64 verification ran out of host memory: {str(e).splitlines()[0][:200]} "
+                f"({avail / 2 ** 30:.1f} GB available). {_MEMORY_HELP}", 0, avail) from e
+        raise
+    finally:
+        _GUARD["depth"] -= 1
+
+
+_MEMORY_HELP = ("Run the first call on a machine with more memory, or on a CUDA device "
+                "(TRUESTAR_VERIFY_DEVICE=gpu), lower TRUESTAR_VERIFY_MEMO_MB or "
+                "TRUESTAR_VERIFY_BLOCK_MB, or set TRUESTAR_VERIFY=0 to skip verification "
+                "(docs/VERIFY_COST.md).")
+
+
+def _alloc_failure(e: BaseException) -> bool:
+    s = str(e).lower()
+    return ("not enough memory" in s or "can't allocate memory" in s or "cannot allocate memory" in s
+            or "defaultcpuallocator" in s or "out of memory" in s and "cuda" not in s)
+
+
+def _guard_memory(extra: int = 0) -> None:
+    """Raise VerifyMemoryError when the host has less than the reserve left (after `extra` more
+    bytes), or the process grew past TRUESTAR_VERIFY_MEM_MB since derive started. A no op outside
+    derive."""
+    if not _GUARD["depth"]:
+        return
+    now = time.perf_counter()
+    if not extra and now - _GUARD.get("last", 0.0) < GUARD_INTERVAL:
+        return
+    _GUARD["last"] = now
+    reserve, budget = _GUARD.get("reserve") or 0, _GUARD.get("budget")
+    avail = _host_available()
+    if avail is not None and reserve and avail - extra < reserve:
+        raise VerifyMemoryError(
+            f"float64 verification stopped before the host runs out of memory: "
+            f"{avail / 2 ** 30:.2f} GB available{f', {extra / 2 ** 30:.2f} GB more needed' if extra else ''}, "
+            f"reserve {reserve / 2 ** 30:.2f} GB (TRUESTAR_VERIFY_RESERVE_MB). {_MEMORY_HELP}",
+            extra, avail)
+    if budget:
+        rss = _rss()
+        if rss is not None and rss + extra - _GUARD.get("start", 0) > budget:
+            raise VerifyMemoryError(
+                f"float64 verification passed its memory budget: the process grew "
+                f"{(rss + extra - _GUARD.get('start', 0)) / 2 ** 30:.2f} GB, budget "
+                f"{budget / 2 ** 30:.2f} GB (TRUESTAR_VERIFY_MEM_MB). {_MEMORY_HELP}",
+                rss + extra - _GUARD.get("start", 0), budget)
+
+
+def _nbytes64(obj) -> int:
+    return sum(t.numel() * 8 for t in flatten_tensors(obj) if isinstance(t, torch.Tensor))
+
+
+def _preflight(args, kwargs, likes, device) -> None:
+    """The derivation holds at least four float64 copies of the outputs (reference, rounded run,
+    the sum of squares that becomes sigma, the run in flight) and one of the inputs on top of what
+    the program itself needs: refuse at once when the host cannot hold that (CPU derivations)."""
+    if torch.device(device).type != "cpu" or not likes:
+        return
+    need = 4 * _nbytes64(likes) + _nbytes64((args, kwargs)) + block_budget_bytes()
+    _guard_memory(need)
+
+
+def _guarded_run_mode():
+    """A dispatch mode for the plain float64 runs of derive that checks memory after each large
+    op result (the error model mode checks on its own)."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class GuardMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.numel() * out.element_size() >= GUARD_MIN_BYTES:
+                _guard_memory()
+            return out
+    return GuardMode()
+
+
+def memo_budget_bytes(device=None) -> int:
+    """TRUESTAR_VERIFY_MEMO_MB (default 1024); on a CUDA device also at most a quarter of its free
+    memory, so the memo never pushes the derivation off a shared GPU."""
+    import os
+    try:
+        b = int(float(os.environ.get("TRUESTAR_VERIFY_MEMO_MB", MEMO_MB)) * 2 ** 20)
+    except ValueError:
+        b = MEMO_MB * 2 ** 20
+    if device is not None and torch.device(device).type == "cuda":
+        try:
+            b = min(b, torch.cuda.mem_get_info(torch.device(device))[0] // 4)
+        except Exception:  # noqa: BLE001
+            pass
+    return max(0, b)
+
+
+class _Memo(list):
+    """The error model memo with its byte count (see _MEMO_PACKETS). `clean_used` counts the
+    bytes of the clean pass sigmas (_CLEAN_SIGMA), which are kept past the budget."""
+
+    def __init__(self, budget: int):
+        super().__init__()
+        self.budget, self.used, self.recomputed, self.clean_used = budget, 0, 0, 0
+
+
+def _memo_keep(memo, func, val):
+    """What the memo keeps for this call's sigma: the tensor, or _RECOMPUTE.
+
+    A sum's or norm's sigma (_CLEAN_SIGMA) is always kept, whatever the budget, also under
+    derive(memo=False): it comes from the clean pass, whose tier tests see the exact terms, and no
+    later run can recompute it (their terms carry the model's noise; a constant no longer looks
+    constant, held out KB level 2 task 65)."""
+    if val is None or not isinstance(val, torch.Tensor):
+        return val
+    packet = str(func.overloadpacket)
+    if packet in _CLEAN_SIGMA:
+        memo.clean_used = getattr(memo, "clean_used", 0) + val.numel() * val.element_size()
+        return val
+    if packet not in _MEMO_PACKETS:
+        return _RECOMPUTE
+    size = val.numel() * val.element_size()
+    budget = getattr(memo, "budget", None)
+    if budget is not None and memo.used + size > budget:
+        memo.recomputed += 1
+        return _RECOMPUTE
+    if budget is not None:
+        memo.used += size
+    return val
+
 
 def _reduced_count(x: torch.Tensor, dims, keepdim_unused=None) -> int:
     if dims is None or (isinstance(dims, (list, tuple)) and len(dims) == 0):
@@ -279,7 +614,8 @@ def _independent(n_nz: torch.Tensor, s1: torch.Tensor, s2: torch.Tensor,
     return (n_nz >= 2) & (torch.sqrt(var) >= 2.0 * u_acc * smax)
 
 
-def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float) -> torch.Tensor:
+def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float,
+                       want_sq: bool = False):
     """Accumulation error of sum_k x[..., k] y[..., k, :], in two tiers.
 
     Rigorous (running error analysis, Wilkinson; Higham, Accuracy and Stability, sec. 3.3):
@@ -295,22 +631,197 @@ def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float) -> torch.
 
     The probabilistic tier is used where `_independent` says its assumption holds; elsewhere R
     (a constant tensor, where every step rounds the same way, needs it: held out sums, means and
-    cumsums of a constant failed the probabilistic bound by 1.2x to 6x)."""
+    cumsums of a constant failed the probabilistic bound by 1.2x to 6x).
+
+    Memory: every quantity of an output element depends only on its row of x and its column of y,
+    so the output is computed in tiles (rows of x, columns of y) whose float64 working set stays
+    within block_budget_bytes() (TRUESTAR_VERIFY_BLOCK_MB); the same numbers as one tile up to
+    float64 rounding. `want_sq`: also return sum_k (x_k y_k)^2 (the TF32 and split K terms of
+    _matmul_sigma), which the tier test computes anyway."""
+    m, k, n = x.shape[-2], x.shape[-1], y.shape[-1]
+    batch = torch.broadcast_shapes(x.shape[:-2], y.shape[:-2])
+    nbatch = max(1, math.prod(batch))
+    elems = max(1, block_budget_bytes() // (8 * _TILE_ARRAYS))
+    # operand copies of a tile (|x|, x != 0, x * x over the whole K) stay within the budget too
+    ops = max(1, block_budget_bytes() // (8 * 4))
+    xb_n, yb_n = max(1, math.prod(x.shape[:-2])), max(1, math.prod(y.shape[:-2]))
+    tn = max(1, min(n, ops // max(1, yb_n * k), elems // nbatch))
+    tm = max(1, min(m, ops // max(1, xb_n * k), elems // max(1, nbatch * tn)))
+    if tm >= m and tn >= n:
+        return _partial_sum_tile(x, y, u_acc, want_sq)
+    sig = torch.empty(batch + (m, n), dtype=x.dtype, device=x.device)
+    sq = torch.empty_like(sig) if want_sq else None
+    for m0 in range(0, m, tm):
+        for n0 in range(0, n, tn):
+            r = _partial_sum_tile(x[..., m0:m0 + tm, :], y[..., :, n0:n0 + tn], u_acc, want_sq)
+            if want_sq:
+                sig[..., m0:m0 + tm, n0:n0 + tn] = r[0]
+                sq[..., m0:m0 + tm, n0:n0 + tn] = r[1]
+            else:
+                sig[..., m0:m0 + tm, n0:n0 + tn] = r
+            del r
+            _guard_memory()
+    return (sig, sq) if want_sq else sig
+
+
+SIGMA_BLOCK_ELEMENTS = 1 << 24   # chunk partial products held at once by _partial_sum_sigma_blocked
+BLOCK_MB = 256       # TRUESTAR_VERIFY_BLOCK_MB: float64 working set of one sigma block
+_TILE_ARRAYS = 10    # output sized float64 arrays a tile holds at once (running sums, bounds, buffers)
+
+
+def block_budget_bytes() -> int:
+    """TRUESTAR_VERIFY_BLOCK_MB (default 256, at least 1): the float64 working set one sigma block
+    (a tile of a contraction's output, a row block of a sum) may hold."""
+    import os
+    try:
+        b = float(os.environ.get("TRUESTAR_VERIFY_BLOCK_MB", BLOCK_MB))
+    except ValueError:
+        b = BLOCK_MB
+    return int(max(1.0, b) * 2 ** 20)
+
+
+def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: bool):
+    """_partial_sum_sigma on one output tile: the chunks one by one with the running sum and both
+    bounds updated in place (no output sized temporary per chunk), or, when the tile is small, a
+    block of chunks at once (_partial_sum_sigma_blocked)."""
     k = x.shape[-1]
-    s = None
-    acc = lin = smax = None
-    for k0 in range(0, k, CHUNK):
-        xb, yb = x[..., k0:k0 + CHUNK], y[..., k0:k0 + CHUNK, :]
-        p = xb @ yb
+    if k == 0:   # an empty sum is exactly 0
+        z = torch.zeros(torch.broadcast_shapes(x.shape[:-2], y.shape[:-2]) + (x.shape[-2], y.shape[-1]),
+                        dtype=x.dtype, device=x.device)
+        return (z, z.clone()) if want_sq else z
+    per = max(1, math.prod(torch.broadcast_shapes(x.shape[:-2], y.shape[:-2]))) * x.shape[-2] * y.shape[-1]
+    cap = min(SIGMA_BLOCK_ELEMENTS, max(1, block_budget_bytes() // (8 * _TILE_ARRAYS)))
+    if k > CHUNK and cap // per >= 2:
+        s, acc, lin, smax = _partial_sum_sigma_blocked(x, y, cap)
+    else:
+        s = acc = lin = smax = p = a = t = None
+        for k0 in range(0, k, CHUNK):
+            xb, yb = x[..., k0:k0 + CHUNK], y[..., k0:k0 + CHUNK, :]
+            w = float(xb.shape[-1])
+            if s is None:
+                s = torch.matmul(xb, yb)
+                p, a, t = torch.empty_like(s), torch.empty_like(s), torch.empty_like(s)
+                acc, lin = torch.zeros_like(s), torch.zeros_like(s)
+            else:
+                torch.matmul(xb, yb, out=p)
+                s.add_(p)
+            torch.matmul(xb.abs(), yb.abs(), out=a)
+            torch.abs(s, out=t)
+            smax = t.clone() if smax is None else torch.maximum(smax, t, out=smax)
+            a.add_(t)                                    # |s_b| + a_b
+            lin.add_(a, alpha=w)
+            acc.addcmul_(a, a, value=w)
+        del p, a, t
+    nz = torch.matmul((x != 0).to(x.dtype), (y != 0).to(y.dtype))
+    sq = torch.matmul(x * x, y * y)
+    ok = _independent(nz, s, sq, smax, u_acc)
+    del nz, s, smax
+    sig = torch.where(ok, acc.sqrt_().mul_(u_acc), lin.mul_(u_acc))
+    return (sig, sq) if want_sq else sig
+
+
+def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
+    """The chunk loop of _partial_sum_tile with a block of chunks evaluated together: the chunk
+    products of a block are one batched matmul and the running sums one cumsum (the sequential sum
+    of the loop: the block starts from the previous block's last running sum), instead of a Python
+    loop of small matmuls (651 such calls took half of a resnet18 step's derivation on the CPU).
+    At most `cap` chunk products are held at once. Returns (s, acc, lin, smax): the final running
+    sum, sum_b w_b m_b^2, sum_b w_b m_b and max_b |s_b| (m_b = |s_b| + a_b)."""
+    k = x.shape[-1]
+    nb = -(-k // CHUNK)
+    pad = nb * CHUNK - k
+    if pad:
+        x = torch.nn.functional.pad(x, (0, pad))
+        y = torch.nn.functional.pad(y.transpose(-1, -2), (0, pad)).transpose(-1, -2)
+    X = x.reshape(*x.shape[:-1], nb, CHUNK).movedim(-2, -3)          # (..., nb, M, CHUNK)
+    Y = y.reshape(*y.shape[:-2], nb, CHUNK, y.shape[-1])             # (..., nb, CHUNK, N)
+    lens = torch.full((nb,), float(CHUNK), dtype=x.dtype, device=x.device)
+    if pad:
+        lens[-1] = CHUNK - pad
+    out_shape = torch.broadcast_shapes(X.shape[:-3], Y.shape[:-3]) + (X.shape[-2], Y.shape[-1])
+    per = max(1, math.prod(out_shape))
+    step = max(1, (cap or SIGMA_BLOCK_ELEMENTS) // per)
+    s = acc = lin = smax = None
+    for b0 in range(0, nb, step):
+        xb, yb = X[..., b0:b0 + step, :, :], Y[..., b0:b0 + step, :, :]
+        p = xb @ yb                                                  # (..., nbb, M, N)
         a = xb.abs() @ yb.abs()
-        s = p if s is None else s + p
-        m = s.abs() + a
-        acc = m.pow(2) * xb.shape[-1] if acc is None else acc + m.pow(2) * xb.shape[-1]
-        lin = m * xb.shape[-1] if lin is None else lin + m * xb.shape[-1]
-        smax = s.abs() if smax is None else torch.maximum(smax, s.abs())
-    nz = (x != 0).to(x.dtype) @ (y != 0).to(y.dtype)
-    ok = _independent(nz, s, (x * x) @ (y * y), smax, u_acc)
-    return torch.where(ok, u_acc * torch.sqrt(acc), u_acc * lin)
+        if s is not None:
+            p = torch.cat([s.unsqueeze(-3), p], -3)
+        run = torch.cumsum(p, -3)
+        if s is not None:
+            run = run[..., 1:, :, :]
+        m = run.abs() + a
+        w = lens[b0:b0 + step].reshape(-1, 1, 1)
+        acc_b, lin_b = (m.pow(2) * w).sum(-3), (m * w).sum(-3)
+        smax_b = run.abs().amax(-3)
+        s = run[..., -1, :, :].clone()
+        acc = acc_b if acc is None else acc + acc_b
+        lin = lin_b if lin is None else lin + lin_b
+        smax = smax_b if smax is None else torch.maximum(smax, smax_b)
+        del p, a, run, m
+    return s, acc, lin, smax
+
+
+DUP_MAX = 0.5  # the probabilistic tier needs at most this share of nonzero terms to repeat a value
+
+
+def _repeat_share(t: torch.Tensor) -> torch.Tensor:
+    """Per row of t [..., K]: the share of nonzero terms equal to another term of the row. A value
+    added again and again (a conv of a constant gives each channel one value) rounds the same way
+    each time, so those steps' errors are correlated, not independent."""
+    if t.shape[-1] < 2:
+        return torch.zeros(t.shape[:-1], dtype=t.dtype, device=t.device)
+    v = torch.sort(t, -1).values
+    same = (v[..., 1:] == v[..., :-1]) & (v[..., 1:] != 0)
+    nz = (t != 0).sum(-1).clamp_min(1)
+    return same.sum(-1).to(t.dtype) / nz.to(t.dtype)
+
+
+def _running_sigma(t: torch.Tensor, u_acc: float) -> torch.Tensor:
+    """Accumulation error of sum_k t[..., k], per row, for terms given one by one (sums, means and
+    the statistics of a norm), in two tiers. With the terms at hand the running sums s_k are one
+    cumsum, so no chunk checkpoints are needed (unlike _partial_sum_sigma's matmul).
+
+    Rigorous: R = u_acc sum_k |s_k|, the running error bound of a sequential sum in this order
+    (Wilkinson; proved as T5 in proofs/lean-analysis/TruestarAnalysis/RunningBound.lean, to first
+    order: the exact factor is (1 + u_acc)^(K - 1)).
+
+    Probabilistic, used where its assumption holds: P + B, with P = u_acc sqrt(sum_k s_k^2)
+    (Higham and Mary 2019) and B the sum of |t_k| over the terms below one ulp, 2 u_acc
+    (|s_k| + |t_k|), of the running sum. Round to nearest drops such a term or rounds it up by
+    less than itself, with a sign the term sets, not at random (a sum of squares loses its small
+    squares: held out layer and group norms of 0.5 to 4 million terms were 6x to 45x over P
+    alone); a step's error is never above |t_k| (the old sum is a candidate), so B bounds that
+    part with no assumption. The test: `_independent`, and at most DUP_MAX of the nonzero terms
+    repeat a value (a repeated value rounds alike at every step). Never above R.
+
+    Rows are independent: a tensor of many rows goes through in row blocks within
+    block_budget_bytes() (the sort of _repeat_share and the cumsum hold several copies)."""
+    k = t.shape[-1] if t.dim() else 1
+    rows = t.numel() // max(1, k)
+    tr = max(1, block_budget_bytes() // (8 * 12 * max(1, k)))
+    if t.dim() >= 2 and rows > tr:
+        flat = t.reshape(rows, k)
+        out = torch.empty(rows, dtype=t.dtype, device=t.device)
+        for r0 in range(0, rows, tr):
+            out[r0:r0 + tr] = _running_sigma_rows(flat[r0:r0 + tr], u_acc)
+            _guard_memory()
+        return out.reshape(t.shape[:-1])
+    return _running_sigma_rows(t, u_acc)
+
+
+def _running_sigma_rows(t: torch.Tensor, u_acc: float) -> torch.Tensor:
+    s = torch.cumsum(t, -1)
+    sa = s.abs()
+    rig = u_acc * sa.sum(-1)
+    prob = u_acc * torch.sqrt((s * s).sum(-1))
+    ta = t.abs()
+    small = (ta * (ta < 2.0 * u_acc * (sa + ta))).sum(-1)
+    nz = (t != 0).sum(-1).to(t.dtype)
+    ok = _independent(nz, s[..., -1], (t * t).sum(-1), sa.amax(-1), u_acc)
+    ok = ok & (_repeat_share(t) <= DUP_MAX)
+    return torch.where(ok, torch.minimum(prob + small, rig), rig)
 
 
 def _matmul_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Policy,
@@ -329,11 +840,14 @@ def _matmul_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Polic
     if x.dim() == 1:
         x = x.unsqueeze(0)
     yy = y.unsqueeze(-1) if y.dim() == 1 else y
-    sig = _partial_sum_sigma(x, yy, pol.u_acc)
+    want = bool(tf32 or pol.reduced_precision_reduction)
+    sig = _partial_sum_sigma(x, yy, pol.u_acc, want_sq=want)
+    if want:
+        sig, sq = sig
     if packet == "aten.addbmm":
         sig = torch.sqrt(sig.pow(2).sum(0))
-    if tf32 or pol.reduced_precision_reduction:
-        sq = torch.sqrt((x * x) @ (yy * yy))
+    if want:
+        sq = sq.sqrt_()
         if packet == "aten.addbmm":
             sq = torch.sqrt(sq.pow(2).sum(0))
         if tf32:
@@ -370,28 +884,31 @@ def _sum_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Policy) 
         dim = args[1] if len(args) > 1 else kwargs["dim"]
         sig = math.sqrt(x.shape[dim]) * pol.u_acc * torch.cumsum(x.abs(), dim)
         if x.dim() > 0 and x.shape[dim] > 1:
-            # The two tiers of _partial_sum_sigma along the scan: the running bound at position
-            # i is u_acc sum_{j <= i} |s_j|; the assumption test is per scanned row.
+            # The two tiers of _running_sigma along the scan: the running bound at position i is
+            # u_acc sum_{j <= i} |s_j|; the probabilistic one also charges, up to i, the terms
+            # below one ulp of the running sum; the assumption test is per scanned row.
             run = torch.cumsum(x, dim)
+            rabs = torch.cumsum(run.abs(), dim)
+            small = torch.cumsum(x.abs() * (x.abs() < 2.0 * pol.u_acc * (run.abs() + x.abs())), dim)
             nz = (x != 0).to(x.dtype).sum(dim, keepdim=True)
             ok = _independent(nz, x.sum(dim, keepdim=True), (x * x).sum(dim, keepdim=True),
                               run.abs().amax(dim, keepdim=True), pol.u_acc)
-            sig = torch.where(ok, sig, pol.u_acc * torch.cumsum(run.abs(), dim))
+            ok = ok & (_repeat_share(x.movedim(dim, -1)).unsqueeze(-1).movedim(-1, dim) <= DUP_MAX)
+            sig = torch.where(ok, sig + small, pol.u_acc * rabs)
         return sig
     dims = args[1] if len(args) > 1 else kwargs.get("dim")
     if packet == "aten.logsumexp":
         k = _reduced_count(x, dims)
         return (TRANSCENDENTAL_ULPS * pol.u + math.sqrt(k) * pol.u_acc) * (out.abs() + 1.0)
     if packet in ("aten.sum", "aten.mean") and x.dim() > 0:
-        # Running sums over the reduced dims, as for a matmul (_partial_sum_sigma).
+        # Running sums over the reduced dims (_running_sigma).
         if dims is None or (isinstance(dims, (list, tuple)) and len(dims) == 0):
             rd = list(range(x.dim()))
         else:
             rd = sorted({d % x.dim() for d in ([dims] if isinstance(dims, int) else dims)})
         keep = [d for d in range(x.dim()) if d not in rd]
-        xt = x.permute(keep + rd).reshape([x.shape[d] for d in keep] + [1, -1])
-        ones = torch.ones(xt.shape[-1], 1, dtype=x.dtype, device=x.device)
-        sig = _partial_sum_sigma(xt, ones, pol.u_acc)
+        xt = x.permute(keep + rd).reshape([x.shape[d] for d in keep] + [-1])
+        sig = _running_sigma(xt, pol.u_acc)
         if packet == "aten.mean":
             sig = sig / max(1, xt.shape[-1])
         return sig.reshape(out.shape) if sig.numel() == out.numel() else sig.reshape(-1)[0]
@@ -403,50 +920,67 @@ def _sum_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Policy) 
     return math.sqrt(k) * pol.u_acc * absout
 
 
+def _stats_sigma(xr: torch.Tensor, eps: float, u_acc: float, rms: bool = False) -> torch.Tensor:
+    """Error of the normalized value x_hat = (x - mean) rsqrt(var + eps) per element of xr [R, K]
+    (one normalization group per row), for a stable algorithm in the accumulation precision: two
+    pass or Welford (the one pass E[x^2] - E[x]^2 cancels and is a fault, see
+    kernelbench.ln_one_pass). First order, both sums with the two tier running bound
+    (_running_sigma):
+
+    * mean: d_mu = E(sum x) / K + u_acc |mu|;
+    * variance: d_v = E(sum d^2) / K + 3 u_acc v (d = x - mu, d^2 and the division each round);
+    * rsqrt of the rounded variance: relative 0.5 d_v / (v + eps) (rsqrt's own few ulps and the
+      products after it are the TRANSCENDENTAL_ULPS u_acc |out| _op_sigma adds);
+    * x_hat: r (d_mu + u_acc |d|) + |d| r (that relative error).
+
+    RMS norm (rms=True) has no mean: v = mean(x^2), d = x."""
+    k = xr.shape[-1]
+    if rms:
+        d, dmu = xr, 0.0
+    else:
+        mu = xr.mean(-1, keepdim=True)
+        dmu = _running_sigma(xr, u_acc).unsqueeze(-1) / k + u_acc * mu.abs()
+        d = xr - mu
+    sq = d * d
+    v = sq.mean(-1, keepdim=True)
+    dv = _running_sigma(sq, u_acc).unsqueeze(-1) / k + 3.0 * u_acc * v
+    r = torch.rsqrt(v + eps)
+    rel = 0.5 * dv / (v + eps)
+    return r * (dmu + u_acc * d.abs()) + d.abs() * r * rel
+
+
 def _norm_sigma(packet: str, args, out: torch.Tensor, pol: Policy) -> torch.Tensor:
-    """Layer and group norm: the mean and variance carry sqrt(K) u_acc relative error each, and the
-    mean's error is |mean| / std times larger on the output (two pass, or Welford)."""
+    """Layer, group and RMS norm: _stats_sigma over each normalization group, times |weight|."""
     x = args[0]
-    if packet == "aten.native_layer_norm":
-        nshape = list(args[1])
-        dims = list(range(x.dim() - len(nshape), x.dim()))
-        w = args[2] if len(args) > 2 else None
-    elif packet == "aten.native_group_norm":
-        n, c = x.shape[0], x.shape[1]
+    if packet == "aten.native_group_norm":
+        # (input, weight, bias, N, C, HxW, group, eps)
+        n = x.shape[0]
         g = args[6] if len(args) > 6 else 1
-        xs = x.reshape(n, g, -1)
-        mu = xs.mean(-1, keepdim=True).abs()
-        sd = xs.std(-1, keepdim=True, correction=0).clamp_min(1e-300)
-        k = xs.shape[-1]
-        rel = ((mu / sd) + 1.0).expand_as(xs).reshape(x.shape)
+        eps = args[7] if len(args) > 7 else 1e-5
+        sig = _stats_sigma(x.reshape(n * g, -1), eps, pol.u_acc).reshape(x.shape)
         w = args[1]
-        sig = math.sqrt(k) * pol.u_acc * rel
         if isinstance(w, torch.Tensor):
             sig = sig * w.abs().reshape([1, -1] + [1] * (x.dim() - 2))
         return sig
-    else:  # _fused_rms_norm(input, normalized_shape, weight, eps)
-        nshape = list(args[1])
-        dims = list(range(x.dim() - len(nshape), x.dim()))
+    nshape = list(args[1])
+    rows = x.reshape([-1] + [int(math.prod(nshape))]) if nshape else x.reshape(-1, 1)
+    if packet == "aten.native_layer_norm":  # (input, normalized_shape, weight, bias, eps)
         w = args[2] if len(args) > 2 else None
-        k = 1
-        for d in dims:
-            k *= x.shape[d]
-        sig = math.sqrt(k) * pol.u_acc * out.abs()
-        return sig
-    k = 1
-    for d in dims:
-        k *= x.shape[d]
-    mu = x.mean(dims, keepdim=True).abs()
-    sd = x.std(dims, keepdim=True, correction=0).clamp_min(1e-300)
-    sig = math.sqrt(k) * pol.u_acc * ((mu / sd) + 1.0).expand_as(x)
+        eps = args[4] if len(args) > 4 else 1e-5
+        sig = _stats_sigma(rows, eps, pol.u_acc)
+    else:  # _fused_rms_norm(input, normalized_shape, weight, eps)
+        w = args[2] if len(args) > 2 else None
+        eps = args[3] if len(args) > 3 and args[3] is not None else torch.finfo(torch.float32).eps
+        sig = _stats_sigma(rows, eps, pol.u_acc, rms=True)
+    sig = sig.reshape(x.shape)
     if isinstance(w, torch.Tensor):
         sig = sig * w.abs()
     return sig
 
 
 def _batch_norm_sigma(packet: str, args, kwargs, out: torch.Tensor, pol: Policy) -> torch.Tensor:
-    """Training mode: the batch mean and variance over every dim but 1 carry the layer norm error
-    (_norm_sigma). Otherwise an affine map of the running statistics: the subtraction of the
+    """Training mode: the batch statistics over every dim but 1 (_stats_sigma, one row per
+    channel). Otherwise an affine map of the running statistics: the subtraction of the
     running mean is the step that loses precision, relative to |x| + |running mean|."""
     a = list(args)
     x, w = a[0], (a[1] if len(a) > 1 else None)
@@ -458,17 +992,22 @@ def _batch_norm_sigma(packet: str, args, kwargs, out: torch.Tensor, pol: Policy)
         training = bool(a[5]) if len(a) > 5 else bool(kwargs.get("training", True))
     shape = [1, -1] + [1] * (x.dim() - 2)
     wa = w.abs().reshape(shape) if isinstance(w, torch.Tensor) else 1.0
+    eps = a[-1] if isinstance(a[-1], float) else kwargs.get("eps", 1e-5)
     if training or len(a) < 5 or not isinstance(a[3], torch.Tensor):
-        dims = [d for d in range(x.dim()) if d != 1]
-        k = 1
-        for d in dims:
-            k *= x.shape[d]
-        mu = x.mean(dims, keepdim=True).abs()
-        sd = x.std(dims, keepdim=True, correction=0).clamp_min(1e-300)
-        return math.sqrt(k) * pol.u_acc * ((mu / sd) + 1.0).expand_as(x) * wa
+        xc = x.movedim(1, 0)
+        sig = _stats_sigma(xc.reshape(x.shape[1], -1), eps, pol.u_acc).reshape(xc.shape)
+        return sig.movedim(0, 1) * wa
     rm, rv = a[3].reshape(shape), a[4].reshape(shape)
-    eps = a[-1] if isinstance(a[-1], float) else 1e-5
     return pol.u * (x.abs() + rm.abs()) / torch.sqrt(rv + eps) * wa
+
+
+def _out_round(mag: torch.Tensor, pol: Policy) -> torch.Tensor:
+    """One rounding of a result computed in the accumulation precision to a narrower output
+    dtype (softmax and norms of half types: PyTorch and the policy compute them in float32 and
+    round once); nothing extra when the two are the same."""
+    if pol.u <= pol.u_acc:
+        return torch.zeros_like(mag)
+    return pol.u * mag
 
 
 def _op_sigma(func, args, kwargs, out: torch.Tensor, pol: Policy,
@@ -492,11 +1031,14 @@ def _op_sigma(func, args, kwargs, out: torch.Tensor, pol: Policy,
         k = x.shape[dim] if x.dim() else 1
         probs = packet in ("aten._softmax", "aten.softmax", "aten._safe_softmax")
         base = out.abs() if probs else (out.abs() + 1.0)
-        return (TRANSCENDENTAL_ULPS * pol.u + math.sqrt(k) * pol.u_acc) * base
+        return ((TRANSCENDENTAL_ULPS * pol.u_acc + math.sqrt(k) * pol.u_acc) * base
+                + _out_round(base, pol))
     if packet in _NORM:
-        return _norm_sigma(packet, args, out, pol) + TRANSCENDENTAL_ULPS * local
+        return (_norm_sigma(packet, args, out, pol) + TRANSCENDENTAL_ULPS * pol.u_acc * out.abs()
+                + _out_round(out.abs(), pol))
     if packet in _BATCH_NORM:
-        return _batch_norm_sigma(packet, args, kwargs, out, pol) + TRANSCENDENTAL_ULPS * local
+        return (_batch_norm_sigma(packet, args, kwargs, out, pol)
+                + TRANSCENDENTAL_ULPS * pol.u_acc * out.abs() + _out_round(out.abs(), pol))
     if packet in _VAR:
         x = args[0]
         k = max(1, x.numel() // max(1, out.numel()))
@@ -548,13 +1090,195 @@ def _leaves(out) -> List[torch.Tensor]:
     return []
 
 
+_DEFER = object()  # a memo entry the first perturbed run fills (see _error_mode's `clean`)
+# Ops whose sigma the clean pass sets (their tier tests look at the terms); every other op's sigma
+# comes from the first perturbed run as before: the correctly rounded exactness rule must see the
+# rounded inputs a real kernel has, not exact values that may happen to be representable.
+_CLEAN_SIGMA = _SUM | _NORM | _BATCH_NORM
+
+
+PREFETCH_MB = 64   # TRUESTAR_VERIFY_PREFETCH_MB: CPU noise drawn ahead of the error model run (0: off)
+PREFETCH_MIN_BYTES = 1 << 24  # a run drawing less than this draws for itself (the thread costs more)
+
+
+class _NoisePrefetch:
+    """The normal draws of one CPU error model run, made ahead on a second thread.
+
+    torch's CPU normal generator is one serial stream (mt19937) and took about half of a CPU
+    derivation. Every error model run after the first draws the same sequence of shapes from the
+    same generator (the program is deterministic: _check_deterministic), so a thread draws them in
+    that order, ahead of the run, while the run computes: the very same numbers, in the very same
+    order, as drawing each one when the run needs it. The generator state is saved before each
+    draw; when a run asks for a shape out of the plan, the thread stops and the generator goes back
+    to the state of the first draw the run did not use, so the stream stays exact in every case.
+    At most `max_bytes` of drawn noise wait at once."""
+
+    def __init__(self, g: torch.Generator, shapes: List[Tuple[int, ...]], max_bytes: int):
+        import threading
+        from collections import deque
+        self.g, self.shapes, self.max_bytes = g, shapes, max(1, int(max_bytes))
+        self.q, self.queued, self.next, self.stop = deque(), 0, 0, False
+        self.done = False
+        self.error: Optional[BaseException] = None
+        self.fail_state = None
+        self.cond = threading.Condition()
+        self.thread = threading.Thread(target=self._work, name="truestar-noise", daemon=True)
+        self.thread.start()
+
+    def _work(self) -> None:
+        try:
+            state = self.g.get_state()
+            for j, shape in enumerate(self.shapes):
+                size = 8 * max(1, math.prod(shape))
+                with self.cond:
+                    while not self.stop and self.q and self.queued + size > self.max_bytes:
+                        self.cond.wait()
+                    if self.stop:
+                        return
+                state = self.g.get_state()
+                t = torch.randn(shape, generator=self.g, dtype=torch.float64)
+                with self.cond:
+                    self.q.append((j, state, t))
+                    self.queued += size
+                    self.cond.notify_all()
+        except BaseException as e:  # noqa: BLE001 (the run then draws for itself)
+            self.error = e
+            self.fail_state = state
+        finally:
+            with self.cond:
+                self.done = True
+                self.cond.notify_all()
+
+    def take(self, shape: Tuple[int, ...]) -> Optional[torch.Tensor]:
+        """The next draw if it has this shape, else None (the stream is rewound and the caller
+        draws for itself from then on)."""
+        if self.next >= len(self.shapes):
+            self.close()
+            return None
+        with self.cond:
+            while not self.q and not self.done:
+                self.cond.wait()
+            if not self.q:
+                item = None
+            else:
+                item = self.q[0]
+                if tuple(item[2].shape) == tuple(shape):
+                    self.q.popleft()
+                    self.queued -= 8 * max(1, item[2].numel())
+                    self.next += 1
+                    self.cond.notify_all()
+                    return item[2]
+        self.close()
+        return None
+
+    def close(self) -> None:
+        """Stop the thread and put the generator where the run left it: at the state before the
+        first draw the run did not take."""
+        if self.thread is None:
+            return
+        with self.cond:
+            self.stop = True
+            self.cond.notify_all()
+        self.thread.join()
+        self.thread = None
+        if self.q:
+            self.g.set_state(self.q[0][1])
+        elif self.fail_state is not None:
+            self.g.set_state(self.fail_state)
+        self.q.clear()
+        self.queued = 0
+        self.next = len(self.shapes)       # from here on the run draws for itself
+
+
+NOISE_CHUNK = 1 << 16  # normal draws per independent stream in TRUESTAR_VERIFY_NOISE=fast
+_NOISE_POOL: List[Any] = []
+
+
+def noise_mode() -> str:
+    """TRUESTAR_VERIFY_NOISE: ``exact`` (default) draws the CPU error model noise from torch's
+    generator, one serial stream (the numbers every earlier release drew); ``fast`` draws it from
+    counter keyed PCG64 streams (NumPy, NOISE_CHUNK draws each) on several threads: other numbers
+    of the same distribution, deterministic for a seed whatever the thread count. CUDA noise is
+    torch's either way."""
+    import os
+    v = os.environ.get("TRUESTAR_VERIFY_NOISE", "exact").strip().lower()
+    return "fast" if v == "fast" else "exact"
+
+
+class _FastNoise:
+    """Standard normal draws for TRUESTAR_VERIFY_NOISE=fast. A draw of at most NOISE_CHUNK numbers
+    comes from one sequential PCG64 stream of the derivation; a larger one is split into chunks of
+    NOISE_CHUNK, chunk c of large draw j from its own stream keyed (seed, j, c), filled in
+    parallel."""
+
+    def __init__(self, seed: int):
+        import numpy as np
+        self.np, self.seed, self.j = np, int(seed) % (2 ** 63), 0
+        self.small = np.random.Generator(np.random.PCG64(np.random.SeedSequence([self.seed, 0])))
+
+    @staticmethod
+    def _pool():
+        if not _NOISE_POOL:
+            import os
+            from concurrent.futures import ThreadPoolExecutor
+            try:
+                n = int(os.environ.get("TRUESTAR_VERIFY_NOISE_THREADS", "0"))
+            except ValueError:
+                n = 0
+            n = n if n > 0 else max(1, min(8, os.cpu_count() or 1))
+            _NOISE_POOL.append(ThreadPoolExecutor(max_workers=n, thread_name_prefix="truestar-noise"))
+        return _NOISE_POOL[0]
+
+    def draw(self, shape: Tuple[int, ...]) -> torch.Tensor:
+        np = self.np
+        n = max(0, math.prod(shape))
+        out = np.empty(n, dtype=np.float64)
+        if n <= NOISE_CHUNK:
+            if n:
+                self.small.standard_normal(out=out)
+        else:
+            j, self.j = self.j, self.j + 1
+            seed = self.seed
+
+            def fill(c: int) -> None:
+                g = np.random.Generator(np.random.PCG64(np.random.SeedSequence([seed, 1, j, c])))
+                g.standard_normal(out=out[c * NOISE_CHUNK:(c + 1) * NOISE_CHUNK])
+            list(self._pool().map(fill, range(-(-n // NOISE_CHUNK))))
+        return torch.from_numpy(out).view(shape)
+
+
+def prefetch_budget_bytes() -> int:
+    import os
+    try:
+        return int(max(0.0, float(os.environ.get("TRUESTAR_VERIFY_PREFETCH_MB", PREFETCH_MB))) * 2 ** 20)
+    except ValueError:
+        return PREFETCH_MB * 2 ** 20
+
+
 def _error_mode(pol: Policy, gen: Dict[str, torch.Generator], seed: int,
-                unknown: Dict[str, int], memo: Optional[list] = None):
+                unknown: Dict[str, int], memo: Optional[list] = None, clean: bool = False,
+                noise_plan: Optional[dict] = None):
     """Float64 math where each op result gets a random N(0, sigma) error, sigma from _op_sigma.
 
     `memo` holds the sigma of each op call from the first run, in call order; later runs reuse it
-    (their inputs differ only by rounding size noise), so the error model costs one sigma pass."""
+    (their inputs differ only by rounding size noise), so the error model costs one sigma pass.
+    `clean`: add no error, only fill `memo` for the reductions in _CLEAN_SIGMA (derive does this
+    first, so their tier tests see the exact values a correct kernel's terms round from: a
+    constant stays a constant, where rounding size noise would make its terms look
+    independent).
+
+    `noise_plan` (shared by derive's runs): the first run records the shapes of its CPU normal
+    draws; later runs draw them ahead on a second thread (_NoisePrefetch), the same numbers."""
     calls = [0]
+    fast = noise_mode() == "fast"
+    record: Optional[list] = None
+    pf: List[Optional[_NoisePrefetch]] = [None]
+    if noise_plan is not None and not clean:
+        if noise_plan.get("shapes") is None:
+            record = []
+        elif (noise_plan["shapes"] and "cpu" in gen and prefetch_budget_bytes() > 0
+              and 8 * sum(math.prod(sh) for sh in noise_plan["shapes"]) >= PREFETCH_MIN_BYTES):
+            pf[0] = _NoisePrefetch(gen["cpu"], noise_plan["shapes"], prefetch_budget_bytes())
 
     def sigma(func, args, kwargs, t, first: bool):
         i = calls[0]
@@ -562,27 +1286,55 @@ def _error_mode(pol: Policy, gen: Dict[str, torch.Generator], seed: int,
         if memo is not None and i < len(memo):
             name, shape, val = memo[i]
             if name == str(func) and shape == tuple(t.shape):
-                return val
-        if first:
+                if val is _DEFER:
+                    val = (_op_sigma(func, args, kwargs, t, pol, unknown) if first
+                           else TRANSCENDENTAL_ULPS * pol.u * t.abs())
+                    memo[i] = (name, shape, _memo_keep(memo, func, val))
+                    return val
+                if val is not _RECOMPUTE:
+                    return val
+        if clean and str(func.overloadpacket) not in _CLEAN_SIGMA:
+            val = _DEFER
+        elif first:
             val = _op_sigma(func, args, kwargs, t, pol, unknown)
         else:
             val = TRANSCENDENTAL_ULPS * pol.u * t.abs()
         if memo is not None and i == len(memo):
-            memo.append((str(func), tuple(t.shape), val))
-        return val
+            memo.append((str(func), tuple(t.shape), val if val is _DEFER else _memo_keep(memo, func, val)))
+        return None if val is _DEFER else val
     from torch.utils._python_dispatch import TorchDispatchMode
 
     def noise_like(t: torch.Tensor) -> torch.Tensor:
         key = str(t.device)
+        if record is not None:
+            record.append(tuple(t.shape) if key == "cpu" and t.dtype == torch.float64 else None)
+        if key == "cpu" and t.dtype == torch.float64 and fast:
+            if "fast:cpu" not in gen:
+                gen["fast:cpu"] = _FastNoise(seed)
+            return gen["fast:cpu"].draw(tuple(t.shape))
+        if pf[0] is not None:
+            if key == "cpu" and t.dtype == torch.float64:
+                n = pf[0].take(tuple(t.shape))
+                if n is not None:
+                    return n
+            pf[0].close()
+            pf[0] = None
         if key not in gen:
             gen[key] = torch.Generator(device=t.device).manual_seed(seed)
         return torch.randn(t.shape, generator=gen[key], dtype=t.dtype, device=t.device)
 
     def perturb(t: torch.Tensor, sig) -> torch.Tensor:
-        if sig is None:
+        if sig is None or clean:
             return t
-        sig = torch.nan_to_num(sig, nan=0.0, posinf=0.0, neginf=0.0)
-        return t + sig.expand_as(t) * noise_like(t) if sig.shape != t.shape else t + sig * noise_like(t)
+        # sig is the error model's own tensor (fresh from _op_sigma or the memo, which only feeds
+        # this): cleaned in place. The noise tensor takes the product and the sum in place, the
+        # same numbers as t + sig * noise (both operations commute) without two more temporaries.
+        sig = torch.nan_to_num_(sig, nan=0.0, posinf=0.0, neginf=0.0)
+        if not t.is_contiguous():   # keep the layout of t + ... (strides follow the operands)
+            return t + sig.expand_as(t) * noise_like(t) if sig.shape != t.shape else t + sig * noise_like(t)
+        n = noise_like(t)
+        n.mul_(sig.expand_as(t) if sig.shape != t.shape else sig)
+        return n.add_(t)
 
     class ErrorModelMode(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -592,6 +1344,8 @@ def _error_mode(pol: Policy, gen: Dict[str, torch.Generator], seed: int,
             leaves = _leaves(out)
             if not any(t.dtype == torch.float64 for t in leaves):
                 return out
+            if any(t.numel() * t.element_size() >= GUARD_MIN_BYTES for t in leaves):
+                _guard_memory()
             if any(r.alias_info is not None for r in schema.returns):
                 if schema.is_mutable:  # in place: perturb the written tensor in place
                     for t in leaves:
@@ -614,7 +1368,18 @@ def _error_mode(pol: Policy, gen: Dict[str, torch.Generator], seed: int,
                 return type(out)(res)
             return out
 
-    return ErrorModelMode()
+    class Mode(ErrorModelMode):
+        def __exit__(self, *exc):
+            try:
+                return super().__exit__(*exc)
+            finally:
+                if pf[0] is not None:
+                    pf[0].close()
+                    pf[0] = None
+                if record is not None and noise_plan is not None:
+                    # only an all CPU float64 sequence is drawn ahead
+                    noise_plan["shapes"] = [] if any(r is None for r in record) else record
+    return Mode()
 
 
 def _math_sdpa():
@@ -653,8 +1418,12 @@ class Tolerance:
         return (lam * sig + _nan0((rnd - ref).abs()) + _ulp(ref, out_dt)
                 + _abs_floor(ref, self.policy))
 
-    def check(self, out, explain: bool = True, fn=None, inputs=None, kwargs=None) -> "CloseReport":
-        return _check(self, out, explain, fn, inputs, kwargs)
+    def check(self, out, explain: bool = True, fn=None, inputs=None, kwargs=None,
+              exceedance: Optional[Exceedance] = None) -> "CloseReport":
+        """Judge `out`. `exceedance` (an Exceedance, default None: strict) excuses a bounded
+        number of elements slightly over their bound away from tile edges, heads, tails and the
+        diagonal; each excused element is named in the report."""
+        return _check(self, out, explain, fn, inputs, kwargs, exceedance)
 
 
 def _nan0(t: torch.Tensor) -> torch.Tensor:
@@ -738,6 +1507,91 @@ def _sig(x) -> Tuple:
     return ("V", repr(x))
 
 
+def _module_sig(fn) -> Tuple:
+    if not isinstance(fn, nn.Module):
+        return ()
+    return (fn.training,) + tuple(
+        (n, t.data_ptr(), t._version, tuple(t.shape), str(t.dtype))
+        for n, t in itertools.chain(fn.named_parameters(), fn.named_buffers())
+    )
+
+
+_UNCACHEABLE = object()
+_STATE_DEPTH = 3
+
+
+def _state_sig(obj, depth: int = 0, seen=None):
+    """A signature of the state a callable can read besides its arguments (audit H1): tensors by
+    identity, address and version, modules by _module_sig, plain values by repr, containers and
+    nested callables recursively. _UNCACHEABLE when some state cannot be summarized (an object
+    of unknown type, or nesting past _STATE_DEPTH): such a callable is not cached."""
+    if seen is None:
+        seen = set()
+    if obj is None or isinstance(obj, (bool, int, float, complex, str, bytes, torch.dtype,
+                                       torch.device, type, types.ModuleType,
+                                       types.BuiltinFunctionType)):
+        return ("V", repr(obj))
+    if isinstance(obj, torch.Tensor):
+        return ("T", id(obj)) + _sig(obj)
+    if id(obj) in seen:
+        return ("R", id(obj))
+    if depth > _STATE_DEPTH:
+        return _UNCACHEABLE
+    seen = seen | {id(obj)}
+    if isinstance(obj, nn.Module):
+        return ("M", id(obj)) + _module_sig(obj)
+    if isinstance(obj, (list, tuple)):
+        parts = tuple(_state_sig(v, depth + 1, seen) for v in obj)
+    elif isinstance(obj, dict):
+        try:
+            items = sorted(obj.items(), key=lambda kv: repr(kv[0]))
+        except Exception:  # noqa: BLE001
+            return _UNCACHEABLE
+        parts = tuple((repr(k), _state_sig(v, depth + 1, seen)) for k, v in items)
+    elif isinstance(obj, types.MethodType):
+        parts = (_state_sig(obj.__self__, depth + 1, seen),
+                 _state_sig(obj.__func__, depth + 1, seen))
+    elif isinstance(obj, functools.partial):
+        parts = (_state_sig(obj.func, depth + 1, seen), _state_sig(obj.args, depth + 1, seen),
+                 _state_sig(obj.keywords, depth + 1, seen))
+    elif isinstance(obj, types.FunctionType):
+        cells = []
+        for c in obj.__closure__ or ():
+            try:
+                cells.append(c.cell_contents)
+            except ValueError:  # an empty cell
+                cells.append(None)
+        g = obj.__globals__
+        names = sorted(n for n in obj.__code__.co_names if n in g)
+        parts = (_state_sig(cells, depth + 1, seen),
+                 _state_sig(obj.__defaults__, depth + 1, seen),
+                 _state_sig(obj.__kwdefaults__, depth + 1, seen),
+                 tuple((n, _state_sig(g[n], depth + 1, seen)) for n in names))
+    elif callable(obj) and type(obj).__module__.split(".")[0] == "torch":
+        return ("V", repr(obj))  # the library's own functions and op overloads
+    else:
+        return _UNCACHEABLE
+    if _has_uncacheable(parts):
+        return _UNCACHEABLE
+    return (type(obj).__name__,) + parts
+
+
+def _has_uncacheable(t) -> bool:
+    for v in t:
+        if v is _UNCACHEABLE or (isinstance(v, tuple) and _has_uncacheable(v)):
+            return True
+    return False
+
+
+def _fn_sig(fn):
+    """The cache key part for fn: _module_sig for a module (its parameters, buffers and mode), else
+    the state the callable reads (_state_sig: closure cells, defaults, the globals its code names,
+    a bound method's object, a partial's arguments). _UNCACHEABLE turns the cache off for fn."""
+    if isinstance(fn, nn.Module):
+        return _module_sig(fn)
+    return _state_sig(fn)
+
+
 def _as_tuple(inputs) -> tuple:
     if isinstance(inputs, torch.Tensor):
         return (inputs,)
@@ -763,7 +1617,8 @@ def _fn64(fn, device):
 
 
 def _run(fn, args, kwargs) -> List[torch.Tensor]:
-    with torch.no_grad(), _math_sdpa():
+    guard = _guarded_run_mode() if _GUARD["depth"] else contextlib.nullcontext()
+    with torch.no_grad(), _math_sdpa(), guard:
         return [t for t in flatten_tensors(fn(*args, **kwargs))]
 
 
@@ -783,7 +1638,8 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
             CUDA, off on CPU). accumulate: accumulation dtype inside one reduction (default:
             float32 for half types). memo: keep every op's sigma from the first error model run
             for the others (faster; holds one sigma tensor per op call, so a large training step
-            may not fit on its device without it).
+            may not fit on its device without it). With memo=False the sigmas of sums and norms
+            from the clean pass are still kept (their tier tests need the exact terms).
     """
     t0 = time.perf_counter()
     args = _as_tuple(inputs)
@@ -798,47 +1654,313 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
                                   if t.is_floating_point()])
     pol = policy_for(dtype, device, tf32, accumulate)
     key = None
-    if cache:
-        key = (id(fn), _sig(args), _sig(kwargs), pol, str(device), samples, seed)
+    fsig = _fn_sig(fn) if cache else _UNCACHEABLE
+    if fsig is not _UNCACHEABLE:
+        key = (id(fn), fsig, _sig(args), _sig(kwargs), pol, str(device), samples, seed)
         # a hit must be the very fn and input tensors the entry was derived for: a new tensor at a
         # freed one's address has the same signature (the entry was dropped when the old one died)
         hit = _cache_get(key, fn, (args, kwargs))
         if hit is not None:
             return hit
-    a64, k64 = _widen((args, kwargs), device)
+    with _memory_guard():
+        _preflight(args, kwargs, likes, device)
+        info: dict = {}
+        try:
+            tol = _derive_runs(fn, args, kwargs, device, pol, samples, seed, memo, t0, likes, info=info)
+        except torch.cuda.OutOfMemoryError:
+            # a device hold that did not fit after all: once more with the held tensors on the host, before
+            # the caller gives up on the device
+            if device.type != "cuda" or _offload_mode() != "auto" or info.get("hold") == "host":
+                raise
+            torch.cuda.empty_cache()
+            tol = _derive_runs(fn, args, kwargs, device, pol, samples, seed, memo, t0, likes, True, info)
+    if key is not None:
+        _cache_put(key, fn, (args, kwargs), tol)
+    return tol
+
+
+def _fresh64(obj, device):
+    """A new float64 copy of the inputs on `device` (other tensors copied as they are): what fn gets
+    for each run. Widening is exact, so every run sees the same values as a widened master copy
+    and its clones did, without holding that master copy for the whole derivation."""
+    def f(t: torch.Tensor):
+        if t.is_floating_point():
+            return t.detach().to(device=device, dtype=torch.float64, copy=True)
+        return t.detach().to(device, copy=True)
+    return map_tensors(obj, f)
+
+
+class _Compact(_SequenceABC):
+    """The rounded run's outputs, each kept in the working dtype when that holds it exactly (every
+    op of the rounded run rounds its result to it, so a float output usually is), widened back to
+    float64 on access: the same values in half the memory for float32."""
+
+    def __init__(self, items: List[torch.Tensor], dtype: torch.dtype):
+        self._items = []
+        for r in items:
+            if r.is_floating_point() and r.dtype == torch.float64 and dtype in (torch.float32, torch.float16,
+                                                                                torch.bfloat16):
+                n = r.to(dtype)
+                w = n.to(torch.float64)
+                if bool(((w == r) | (torch.isnan(w) & torch.isnan(r))).all()) and bool(
+                        (torch.signbit(w) == torch.signbit(r)).all()):
+                    r = n
+                del w
+            self._items.append(r)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        t = self._items[i]
+        return t.to(torch.float64) if t.is_floating_point() and t.dtype != torch.float64 else t
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+
+class _Differs:
+    """Where a second float64 run differs from the reference: flat indices and its values there
+    (the whole run is not kept when the two agree almost everywhere)."""
+
+    __slots__ = ("idx", "vals", "shape", "dtype")
+
+    def __init__(self, idx, vals, shape, dtype):
+        self.idx, self.vals, self.shape, self.dtype = idx, vals, shape, dtype
+
+
+def _differences(r: torch.Tensor, o: torch.Tensor):
+    """None when o equals r bitwise up to NaN, a _Differs for a few differing places, else o."""
+    if o.shape != r.shape or o.dtype != r.dtype or not r.is_floating_point():
+        return o
+    same = (o == r) | (torch.isnan(o) & torch.isnan(r))
+    if bool(same.all()):
+        return None
+    idx = torch.nonzero(~same.reshape(-1)).reshape(-1)
+    if idx.numel() * 2 > r.numel():
+        return o
+    return _Differs(idx, o.reshape(-1)[idx].clone(), o.shape, o.dtype)
+
+
+def _offload_mode() -> str:
+    import os
+    mode = os.environ.get("TRUESTAR_VERIFY_OFFLOAD", "auto").strip().lower()
+    if mode in ("0", "off", "no", "false"):
+        return "off"
+    return "on" if mode in ("1", "on", "yes", "true") else "auto"
+
+
+def _room_to_hold(free: int, total: int, rest: int, peak: int, memo_cap: int, block: int) -> bool:
+    """Can a CUDA derivation keep its held tensors on the device? ``free``: bytes the device can still hand out
+    (free memory plus torch's unused cache), after the reference run. ``rest``: the held tensors still to come (the
+    rounded run and the sum of squares that becomes sigma); ``peak``: what the reference run needed beyond what
+    was held before it (its inputs, its values and its outputs); an error model run needs that and its memo
+    (``memo_cap``) and one sigma block (``block``). 25% on the run's peak, and the reserve of the GPU room rule
+    (the larger of 1 GB and a tenth of the card) stay free."""
+    need = rest + int(1.25 * peak) + memo_cap + block + max(1 << 30, total // 10)
+    return need <= free
+
+
+def _hold_plan(device, likes, force_host: bool = False):
+    """(where derive keeps the tensors it holds across runs, whether that is decided after the reference
+    run). The held tensors are the reference, the rounded run, the sum of squares that becomes sigma, and
+    one run in flight. On the run's own device unless that is a CUDA device and the held tensors would take
+    more than a quarter of its free memory: then ``auto`` (TRUESTAR_VERIFY_OFFLOAD, default) runs the
+    reference on the device first, measures its peak and keeps everything there when the whole derivation
+    fits (``_room_to_hold``), else on the host (the runs stay on the device; each run's outputs go to the host
+    one at a time and are used there with the same IEEE arithmetic, so sigma is the same; only the final
+    check's reductions run on the host). ``1`` always hosts for CUDA, ``0`` never; ``force_host`` is the
+    retry after a device hold ran out of memory."""
+    if torch.device(device).type != "cuda":
+        return None, False
+    mode = _offload_mode()
+    if mode == "off":
+        return None, False
+    held = 3 * _nbytes64(likes)
+    if mode == "auto" and not force_host:
+        if not held:
+            return None, False
+        try:
+            free = torch.cuda.mem_get_info(torch.device(device))[0]
+        except Exception:  # noqa: BLE001
+            return None, False
+        if held <= free // 4:
+            return None, False
+    avail = _host_available()
+    reserve = _env_mb("TRUESTAR_VERIFY_RESERVE_MB", RESERVE_MB) or 0
+    if avail is not None and avail - held < reserve:
+        return None, False
+    if mode == "auto" and not force_host:
+        return None, True
+    return torch.device("cpu"), False
+
+
+def _sqrt_exact_(a: torch.Tensor, held: bool) -> torch.Tensor:
+    """``a.sqrt_()``, correctly rounded where torch is not: torch 2.11's CPU float64 sqrt (the AVX512
+    path) is one ulp off on about 1.2% of elements (838 of 65536 on the G14, 2026-11-29), while CUDA's
+    and NumPy's are exact. A CUDA derivation whose sigma is held on the host (``held``) takes NumPy's,
+    so it gives the sigma of the same derivation held on the device, bit for bit. A CPU derivation
+    keeps torch's, as before."""
+    if held and a.device.type == "cpu" and a.dtype == torch.float64 and a.is_contiguous():
+        import numpy as np
+        x = a.numpy()
+        np.sqrt(x, out=x)
+        return a
+    return a.sqrt_()
+
+
+def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int, memo: bool,
+                 t0: float, likes=(), force_host: bool = False, info: Optional[dict] = None) -> Tolerance:
+    """The float64 runs of derive. Memory: the reference, the rounded run (compact), the sum of
+    squares that becomes sigma, and one run in flight (its own fresh inputs and outputs); the
+    second reference run keeps only where it differs, and every run's inputs and outputs are
+    dropped as soon as they are used. A large CUDA derivation keeps the held tensors on the host
+    (_hold_plan)."""
+    cell = [None]
+    cell[0], defer = _hold_plan(device, likes, force_host)
+
+    def keep(ts):
+        return ts if cell[0] is None else [t.to(cell[0]) for t in ts]
     f64 = _fn64(fn, device)
-    ref = _run(f64, a64, k64)
+    if defer:       # a large CUDA derivation: measure the reference run, then place the held tensors
+        dev = torch.device(device)
+        torch.cuda.synchronize(dev)
+        base = torch.cuda.memory_allocated(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
+        ref = _run(f64, *_fresh64((args, kwargs), device))
+        peak = max(0, torch.cuda.max_memory_allocated(dev) - base)
+        free = torch.cuda.mem_get_info(dev)[0] + max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
+        total = torch.cuda.get_device_properties(dev).total_memory
+        if not _room_to_hold(free, total, 2 * _nbytes64(likes), peak, memo_budget_bytes(device) if memo else 0,
+                             block_budget_bytes()):
+            cell[0] = torch.device("cpu")
+        ref = keep(ref)
+    else:
+        ref = keep(_run(f64, *_fresh64((args, kwargs), device)))
+    hold = cell[0]
+    if info is not None:
+        info["hold"] = "host" if hold is not None else "device"
     from .gradcheck import _rounding_mode
 
     if pol.dtype == torch.float64:
         rounded = [r.clone() for r in ref]
     else:
-        ar, kr = map_tensors((a64, k64), lambda t: t.to(pol.dtype).to(torch.float64)
-                             if t.is_floating_point() else t)
+        ar, kr = map_tensors(_fresh64((args, kwargs), device),
+                             lambda t: t.to(pol.dtype).to(torch.float64) if t.is_floating_point() else t)
         with _rounding_mode(pol.dtype, pol.tf32_conv, pol.tf32_mm):
-            rounded = _run(f64, ar, kr)
+            rounded = keep(_run(f64, ar, kr))
+        del ar, kr
+        rounded = _Compact(rounded, pol.dtype)
     unknown: Dict[str, int] = {}
-    # sigma of a bool or integer output is 0: it has no rounding (an accumulator of its own dtype could
-    # not hold the float squares: a bool output, such as a non finite flag, raised here)
     acc = [torch.zeros_like(r, dtype=torch.float64) if not r.is_floating_point() else torch.zeros_like(r)
            for r in ref]
     gen: Dict[str, torch.Generator] = {}
-    memo_list: Optional[list] = [] if memo else None
+    # memo=False is a memo with no budget: every sigma is recomputed in each run except the clean
+    # pass sigmas of sums and norms, which only the clean pass can set (see _memo_keep).
+    memo_list: list = _Memo(memo_budget_bytes(device) if memo else 0)
+    with _error_mode(pol, gen, seed * 1000003, unknown, memo_list, clean=True):
+        again = keep(_run(f64, *_fresh64((args, kwargs), device)))  # no error: a second float64 run (audit H2)
+    if len(again) == len(ref):
+        again = [_differences(r, o) for r, o in zip(ref, again)]
+    plan: dict = {}
     for s in range(samples):
-        with _error_mode(pol, gen, seed * 1000003 + s, unknown, memo_list):
-            outs = _run(f64, a64, k64)
+        with _error_mode(pol, gen, seed * 1000003 + s, unknown, memo_list, noise_plan=plan):
+            outs = _run(f64, *_fresh64((args, kwargs), device))
+        seen = set()
         for i, (o, r) in enumerate(zip(outs, ref)):
-            acc[i] += _nan0(o - r).pow(2) if o.is_floating_point() else 0
-    sigma = [torch.sqrt(a / max(1, samples)) for a in acc]
+            if hold is not None:    # one output at a time: the device copy is freed as soon as the host has it
+                o = o.to(hold) if o.device != hold else o.clone()
+                outs[i] = None
+            if not o.is_floating_point():
+                acc[i] += 0
+                continue
+            try:
+                key = o.untyped_storage().data_ptr()
+            except Exception:  # noqa: BLE001
+                key = None
+            if (key is not None and key not in seen and o.is_contiguous() and o.dtype == r.dtype
+                    and o.shape == r.shape and o.dtype == torch.float64):
+                seen.add(key)
+                d = torch.nan_to_num_(o.sub_(r), nan=0.0, posinf=0.0, neginf=0.0)
+                acc[i] += d.mul_(d)        # (o - r)^2, in the run's own output tensor
+            else:
+                acc[i] += _nan0(o - r).pow(2)
+        outs = o = d = None
+        _guard_memory()
+    n = max(1, samples)
+    sigma = [_sqrt_exact_(a.div_(n), hold is not None) if a.is_floating_point() else torch.sqrt(a / n)
+             for a in acc]
+    del acc
+    _check_deterministic(ref, again, sigma)
+    del again
     notes = []
     if unknown:
         notes.append("ops without an error rule (taken as 4 ulp elementwise or a plain "
                      "reduction): " + ", ".join(f"{k} x{v}" for k, v in sorted(unknown.items())))
-    tol = Tolerance(pol, device, ref, rounded, sigma, samples, time.perf_counter() - t0,
-                    {k: v for k, v in unknown.items()}, notes)
-    if key is not None:
-        _cache_put(key, fn, (args, kwargs), tol)
-    return tol
+    return Tolerance(pol, device, ref, rounded, sigma, samples, time.perf_counter() - t0,
+                     {k: v for k, v in unknown.items()}, notes)
+
+
+class NondeterministicReferenceError(ValueError):
+    """derive: two float64 runs of fn on the same inputs differ by more than rounding can explain
+    (random numbers, dropout in training mode, state that fn updates): a tolerance derived from
+    such runs would absorb that difference and pass almost anything (audit H2)."""
+
+
+# Two float64 runs of a deterministic fn may still differ by float64 rounding (atomics on a GPU),
+# far below the derived sigma of any narrower dtype; a difference over sigma / 4 plus 2^-30 of the
+# output's largest magnitude is not rounding.
+_NONDET_SIGMA_FRACTION = 0.25
+_NONDET_REL = 2.0 ** -30
+
+
+def _check_deterministic(ref, again, sigma) -> None:
+    """`again`: the second float64 run, each output as a tensor, None (equal to the reference
+    bitwise) or a _Differs (only where it differs, see _differences)."""
+    if len(again) != len(ref):
+        raise NondeterministicReferenceError(
+            f"fn returned {len(ref)} tensors on one float64 run and {len(again)} on another")
+    for i, (r, o, sg) in enumerate(zip(ref, again, sigma)):
+        if o is None:
+            continue
+        if o.shape != r.shape or o.dtype != r.dtype:
+            raise NondeterministicReferenceError(
+                f"output {i} of fn has shape {tuple(r.shape)} {r.dtype} on one float64 run and "
+                f"{tuple(o.shape)} {o.dtype} on another")
+        if not r.is_floating_point():
+            if not torch.equal(o, r):
+                raise NondeterministicReferenceError(
+                    f"output {i} of fn ({r.dtype}) differs between two runs on the same inputs")
+            continue
+        if isinstance(o, _Differs):
+            idx = o.idx
+            rv, ov = r.reshape(-1)[idx], o.vals
+            sgv = sg.reshape(-1)[idx] if sg.shape == r.shape else sg.expand_as(r).reshape(-1)[idx]
+        else:
+            same = (o == r) | (torch.isnan(o) & torch.isnan(r))
+            if bool(same.all()):
+                continue
+            idx = torch.nonzero(~same.reshape(-1)).reshape(-1)
+            rv, ov = r.reshape(-1)[idx], o.reshape(-1)[idx]
+            sgv = sg.reshape(-1)[idx] if sg.shape == r.shape else sg.expand_as(r).reshape(-1)[idx]
+            del same
+        # the elements where the runs agree add 0 to the difference and never pass the limit
+        d = torch.nan_to_num((ov - rv).abs(), nan=math.inf)
+        fin = r[torch.isfinite(r)]
+        scale = float(fin.abs().max()) if fin.numel() else 0.0
+        del fin
+        lim = _NONDET_SIGMA_FRACTION * torch.nan_to_num(sgv, nan=0.0) + _NONDET_REL * scale
+        over = d > lim
+        if bool(over.any()):
+            raise NondeterministicReferenceError(
+                f"fn is not deterministic: output {i} differs between two float64 runs on the same "
+                f"inputs at {int(over.sum())} of {r.numel()} elements (largest difference "
+                f"{float(d.max()):.3e}, output scale {scale:.3e}), more than rounding explains. "
+                "A tolerance derived from it would absorb that difference: fix the random seed "
+                "inside fn, put the module in eval mode, or pass a deterministic reference.")
 
 
 def clear_cache() -> None:
@@ -867,6 +1989,7 @@ class OutputReport:
     unresolved: int = 0  # elements the working dtype cannot represent (rounded run overflows)
     location: str = ""
     detail: str = ""
+    excused: List[Tuple[Tuple[int, ...], float]] = field(default_factory=list)  # (index, ratio)
 
     def as_dict(self) -> Dict[str, Any]:
         def num(x):
@@ -879,7 +2002,8 @@ class OutputReport:
                 "rms_ratio": num(self.rms_ratio), "bad": self.bad, "total": self.total,
                 "nonfinite_mismatch": self.nonfinite_mismatch,
                 "shape_mismatch": self.shape_mismatch, "unresolved": self.unresolved,
-                "location": self.location, "detail": self.detail}
+                "location": self.location, "detail": self.detail,
+                "excused": [{"index": list(i), "ratio": num(r)} for i, r in self.excused]}
 
 
 @dataclass
@@ -892,6 +2016,22 @@ class CloseReport:
     derive_seconds: float = 0.0
     check_seconds: float = 0.0
     notes: List[str] = field(default_factory=list)
+    exceedance: Optional[Exceedance] = None
+
+    def excused_note(self) -> str:
+        """The excused elements under the bounded exceedance policy, or ""."""
+        parts = []
+        for o in self.outputs:
+            if o.excused:
+                tag = f"output {o.index}" if len(self.outputs) > 1 else "output"
+                where = ", ".join(f"{list(i)} at {r:.3f}x" for i, r in o.excused[:8])
+                more = f" and {len(o.excused) - 8} more" if len(o.excused) > 8 else ""
+                parts.append(f"{tag}: {len(o.excused)} of {o.total} elements over their bound "
+                             f"excused ({where}{more})")
+        if not parts:
+            return ""
+        cap = self.exceedance.cap if self.exceedance is not None else float("nan")
+        return "; ".join(parts) + f" under the bounded exceedance policy (cap {cap:g}x)"
 
     @property
     def worst(self) -> Optional[OutputReport]:
@@ -906,7 +2046,9 @@ class CloseReport:
             extra = "" if w is None else (f" (worst element {w.worst_ratio:.2f} of its bound, "
                                           f"{w.max_ulps:.1f} ulp, RMS {w.rms_ratio:.2f} of a "
                                           f"correct kernel's)")
-            return f"close to float64 within the derived tolerance{extra}"
+            note = self.excused_note()
+            return f"close to float64 within the derived tolerance{extra}" + (
+                f"; {note}" if note else "")
         parts = []
         for o in self.outputs:
             if o.ok:
@@ -945,10 +2087,12 @@ class CloseReport:
                 "outputs": [o.as_dict() for o in self.outputs], "hint": self.hint,
                 "consistent_with_noise": self.consistent_with_noise,
                 "derive_seconds": self.derive_seconds, "check_seconds": self.check_seconds,
-                "notes": list(self.notes), "message": self.message()}
+                "notes": list(self.notes), "message": self.message(),
+                "exceedance": None if self.exceedance is None else self.exceedance.as_dict()}
 
 
-def _check(tol: Tolerance, out, explain: bool, fn, inputs, kwargs) -> CloseReport:
+def _check(tol: Tolerance, out, explain: bool, fn, inputs, kwargs,
+           exceedance: Optional[Exceedance] = None) -> CloseReport:
     t0 = time.perf_counter()
     outs = [t for t in flatten_tensors(out)]
     reports: List[OutputReport] = []
@@ -959,19 +2103,20 @@ def _check(tol: Tolerance, out, explain: bool, fn, inputs, kwargs) -> CloseRepor
                            check_seconds=time.perf_counter() - t0, notes=list(tol.notes),
                            consistent_with_noise=False)
     for i, (o, ref) in enumerate(zip(outs, tol.reference)):
-        reports.append(_check_one(i, o, ref, tol))
+        reports.append(_check_one(i, o, ref, tol, exceedance))
     ok = all(r.ok for r in reports)
     noise = all(r.rms_ratio <= 1.0 and not r.nonfinite_mismatch and not r.shape_mismatch
                 for r in reports)
     rep = CloseReport(ok, tol.policy, reports, consistent_with_noise=noise,
-                      derive_seconds=tol.seconds, notes=list(tol.notes))
+                      derive_seconds=tol.seconds, notes=list(tol.notes), exceedance=exceedance)
     if not ok and explain and fn is not None and inputs is not None:
         rep.hint = _explain(fn, inputs, out, tol, kwargs)
     rep.check_seconds = time.perf_counter() - t0
     return rep
 
 
-def _check_one(i: int, o: torch.Tensor, ref: torch.Tensor, tol: Tolerance) -> OutputReport:
+def _check_one(i: int, o: torch.Tensor, ref: torch.Tensor, tol: Tolerance,
+               exceedance: Optional[Exceedance] = None) -> OutputReport:
     shape = tuple(ref.shape)
     if tuple(o.shape) != shape:
         return OutputReport(i, shape, False, shape_mismatch=True,
@@ -1016,7 +2161,17 @@ def _check_one(i: int, o: torch.Tensor, ref: torch.Tensor, tol: Tolerance) -> Ou
         rep.rms_ratio = num / den if den > 0 else (0.0 if num == 0 else math.inf)
         if rep.bad:
             rep.location = _locate(bad, shape)
-    rep.ok = rep.bad == 0 and rep.nonfinite_mismatch == 0 and rep.rms_ratio <= LAMBDA_RMS
+        if (exceedance is not None and rep.bad and not nonfinite
+                and rep.rms_ratio <= LAMBDA_RMS
+                and rep.bad <= exceedance.allowed(int(use.sum()))):
+            flat_bad = torch.nonzero(bad.reshape(-1)).reshape(-1)
+            r_bad = ratio.reshape(-1)[flat_bad]
+            if bool((r_bad <= exceedance.cap).all()) and not bool(
+                    _guarded(flat_bad.cpu(), shape, exceedance.tile).any()):
+                rep.excused = [(tuple(int(v) for v in torch.unravel_index(f.cpu(), shape))
+                                if shape else (), float(r)) for f, r in zip(flat_bad, r_bad)]
+    rep.ok = (rep.bad == len(rep.excused) and rep.nonfinite_mismatch == 0
+              and rep.rms_ratio <= LAMBDA_RMS)
     if nonfinite and not rep.location:
         rep.location = _locate(nf_bad, shape)
     return rep
@@ -1089,7 +2244,27 @@ def _explain(fn, inputs, out, tol: Tolerance, kwargs) -> str:
 def close_report(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
                  accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
                  explain: bool = True, memo: bool = True) -> CloseReport:
-    """Compare `out` with fn(*inputs) under a derived tolerance; never raises on a mismatch."""
+    """Compare `out` with fn(*inputs) under a derived tolerance; never raises on a mismatch.
+
+    Args:
+        fn: the function (or module) that computes the intended result from torch tensors; it is run in float64.
+        inputs: a tensor or a sequence of positional arguments, in the candidate's precision.
+        out: the candidate output to judge, a tensor or a sequence of tensors.
+        dtype: the working precision, or None (default) for the lowest floating precision among the inputs and
+            ``out``.
+        tf32: True or False forces TF32 for float32 matmuls and convolutions; None (default) follows torch's flags on
+            CUDA and is off on CPU.
+        accumulate: the accumulation dtype inside one reduction; None (default) is float32 for half types.
+        samples: how many error model runs derive the tolerance (default 8).
+        seed: the seed of those runs (default 0).
+        kwargs: keyword arguments for ``fn``, a dict, or None (default).
+        explain: True (default) names a policy (such as TF32 or half precision accumulation) that would explain a
+            failure.
+        memo: True (default) keeps every op's sigma from the first error model run for the others; False saves memory.
+
+    Returns:
+        A CloseReport with ``ok``, the derived policy and a report per output.
+    """
     tol = derive(fn, inputs, like=out, dtype=dtype, tf32=tf32, accumulate=accumulate,
                  samples=samples, seed=seed, kwargs=kwargs, memo=memo)
     return tol.check(out, explain=explain, fn=fn, inputs=inputs, kwargs=kwargs)
@@ -1098,14 +2273,50 @@ def close_report(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] 
 def assert_close(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
                  accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
                  msg: Optional[str] = None) -> CloseReport:
-    """Assert that `out` is what a correct implementation of `fn` returns on `inputs`.
+    """Assert that ``out`` is what a correct implementation of ``fn`` returns on ``inputs``.
 
-    No rtol or atol: the tolerance is derived per element from a float64 run of fn, a correctly
-    rounded run and an error model of the working precision (see the module docstring). Raises
-    ToleranceError (an AssertionError) naming the bad elements, their error in ulps, where they sit,
-    and a policy that would explain them. Returns the CloseReport when it passes.
+    No rtol or atol: the tolerance is derived per element from a float64 run of ``fn``, a correctly rounded run and an
+    error model of the working precision (see the module docstring). A correct kernel passes, and a wrong one fails
+    with a message naming the bad elements, their error in ulps, where they sit, and a policy that would explain them.
 
-        truestar.assert_close(torch.nn.functional.softmax, (x, -1), my_softmax(x))
+    Args:
+        fn: a function of torch tensors (or an nn.Module) that computes the intended result. It is run in float64.
+        inputs: a tensor or a sequence of positional arguments, in the candidate's precision.
+        out: the candidate's output, a tensor or a sequence of tensors.
+        dtype: default None, the lowest floating precision among the inputs and ``out``; the working precision.
+        tf32: default None; force TF32 on or off for float32 matmuls and convolutions (torch's flags on CUDA,
+            off on CPU).
+        accumulate: default None; the accumulation dtype inside one reduction (float32 for half types).
+        samples: default 8; the number of error model runs used to derive the tolerance.
+        seed: default 0; the seed of those runs.
+        kwargs: default None; keyword arguments for ``fn``.
+        msg: default None; a prefix for the failure message.
+    Returns:
+        The ``CloseReport`` when it passes (``ok``, ``policy``, ``outputs``, ``worst``).
+    Raises:
+        ToleranceError: (an AssertionError) when ``out`` is further off than a correct implementation can be; its
+            ``report`` holds the full ``CloseReport``.
+    Example:
+        import torch
+        import truestar
+        from truestar.tolerance import ToleranceError
+
+        torch.manual_seed(0)
+        x = torch.randn(8, 32)
+
+        def softmax(t):
+            return torch.softmax(t, -1)
+
+        good = softmax(x)
+        report = truestar.assert_close(softmax, x, good)
+        assert report.ok
+        bad = good * 1.001                      # a 0.1% scale error is thousands of float32 ulps
+        try:
+            truestar.assert_close(softmax, x, bad, msg="softmax")
+        except ToleranceError as e:
+            assert not e.report.ok and str(e).startswith("softmax:"), e
+        else:
+            raise AssertionError("a wrong result passed")
     """
     rep = close_report(fn, inputs, out, dtype=dtype, tf32=tf32, accumulate=accumulate,
                        samples=samples, seed=seed, kwargs=kwargs)

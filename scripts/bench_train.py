@@ -15,6 +15,7 @@ Sides:
   eager         model(x), loss.backward(), torch.optim with fused=True (the fastest eager optimizer)
   compile       the same step function under torch.compile (default mode)
   autotune      the same under torch.compile(mode="max-autotune") (CUDA graphs on)
+  eager_cl, autotune_cl   eager and max-autotune with the model and batch in channels last memory
   graph         the Truestar step replayed from one CUDA graph (compare with autotune: graphs on
                 both sides); no peak is reported for graph replays (their pool is reserved at capture)
 
@@ -137,9 +138,9 @@ class TruestarStep:
             from truestar.train.compiled import CompiledTrainStep
         except ImportError:      # a tree from before CompiledTrainStep (the before rows): same calls, by hand
             CompiledTrainStep = _OldStep
-        # AdamW's first step is ill conditioned in float32 (each update divides by |g|): opt in to the
-        # end to end allowance against an independent float32 evaluation (TS782, docs/TRAINING.md)
-        extra = {"accept_ill_conditioned": True} if opt_kind == "adamw" and CompiledTrainStep is not _OldStep else {}
+        # default verification: the noise verdict judges the step's first call (docs/history/TRAINING_LOG.md, Verified
+        # by default); AdamW needed accept_ill_conditioned=True before 2026-11-27
+        extra = {}
         self.cs = CompiledTrainStep(self.step, "cuda", "float32", graph=graph, **extra)
         self.cp = self.cs.cp
         self.compile_s = time.perf_counter() - t0
@@ -181,8 +182,11 @@ class _OldStep:
         return outs[:3]
 
 
-def torch_step(model, x, y, loss_fn, opt_kind, mode=None):
+def torch_step(model, x, y, loss_fn, opt_kind, mode=None, cl=False):
     m = copy.deepcopy(model).cuda().eval()
+    if cl:          # channels last weights and batch (cuDNN's NHWC kernels)
+        m = m.to(memory_format=torch.channels_last)
+        x = x.contiguous(memory_format=torch.channels_last)
     opt = torch_opt(opt_kind, m.parameters())
 
     def step():
@@ -317,11 +321,12 @@ def main():
             info[side]["copied_back"] = len(ts.cs.copied_back)
         sides[side] = ts
         keep.append(ts)
-    for name, mode in (("eager", None), ("compile", "default"), ("autotune", "max-autotune")):
+    for name, mode in (("eager", None), ("compile", "default"), ("autotune", "max-autotune"),
+                       ("eager_cl", None), ("autotune_cl", "max-autotune")):
         if name not in tools:
             continue
         t0 = time.perf_counter()
-        f, m, opt = torch_step(model, x, y, loss_fn, a.opt, mode)
+        f, m, opt = torch_step(model, x, y, loss_fn, a.opt, mode, cl=name.endswith("_cl"))
         f()
         torch.cuda.synchronize()
         info[name] = {"first_call_s": round(time.perf_counter() - t0, 2)}
@@ -334,7 +339,7 @@ def main():
     # CUDA graph replays (graph, and torch.compile max-autotune with its CUDA graph trees) allocate
     # nothing: their memory is a private pool reserved at capture, which max_memory_allocated does not
     # see. No number is reported for them; the graph replays the truestar side's exact schedule.
-    for k in ("graph", "autotune"):
+    for k in ("graph", "autotune", "autotune_cl"):
         if k in peaks:
             peaks[k] = None
     with ClockSampler() as cs:

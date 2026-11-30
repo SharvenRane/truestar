@@ -1,0 +1,61 @@
+name: no-torch
+
+# Phase D0 (docs/RUNTIME_NATIVE.md): install Truestar into a fresh environment WITHOUT torch and
+# check that `import truestar` and the torch free entry points never import it (sys.modules check,
+# plus a blocker that names the import chain), then run the native runtime tests (CPU parts; the
+# CUDA parts skip on runners without a GPU). Runs on push to ci/no-torch-** branches or by hand.
+on:
+  push:
+    branches: ["ci/no-torch-**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: no-torch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  notorch:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fresh venv with Truestar and no torch
+        run: |
+          python -m venv "$RUNNER_TEMP/nt"
+          if [ -x "$RUNNER_TEMP/nt/bin/python" ]; then PY="$RUNNER_TEMP/nt/bin/python"; else PY="$RUNNER_TEMP/nt/Scripts/python.exe"; fi
+          echo "PY=$PY" >> "$GITHUB_ENV"
+          "$PY" -m pip install --upgrade pip
+          # the package's declared dependencies still list torch until phase D7: install without them
+          "$PY" -m pip install --no-deps .
+          "$PY" -m pip install "numpy>=1.22" "sympy>=1.12" pytest
+          if "$PY" -m pip show torch; then echo "torch is installed, the check would mean nothing"; exit 1; fi
+
+      - name: import truestar does not import torch
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$PY" -c "import truestar, sys; assert 'torch' not in sys.modules; print(truestar.__file__)"
+          "$PY" -c "import sys, truestar.runtime.tensor, truestar.runtime.alloc, truestar.runtime.cpu, truestar.runtime.dlpack, truestar.runtime.cuda, truestar.runtime.triton_launch, truestar.kernel; assert 'torch' not in sys.modules"
+
+      - name: no-torch tests
+        run: |
+          "$PY" -m pytest tests/test_no_torch_import.py tests/test_runtime_native.py -q -rs -p no:cacheprovider

@@ -21,18 +21,21 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Debuggers",
     "Topic :: Software Development :: Testing",
 ]
 # numpy: the kernel layer's float64 reference and verification (torch does not require it)
-# torch: oldest tested 2.11 (development), 2.14.1 in ci.yml, newest tested 2.15.0 (full CPU suite);
+# torch: oldest tested 2.8 (the CPU matrix in compat-matrix.yml, docs/COMPATIBILITY.md; 2.7 and
+# older fail there), 2.11 in development, 2.14.1 in ci.yml, newest tested 2.15.0 (full CPU suite);
 # the exclusive upper bound is the next minor after the newest tested. Raise it once the suite
 # passes on 2.16.
 # sympy: symbolic shapes, imported when truestar loads (torch also requires it).
-dependencies = ["torch>=2.11,<2.16", "numpy>=1.22", "sympy>=1.12"]
+dependencies = ["torch>=2.8,<2.16", "numpy>=1.22", "sympy>=1.12"]
 
 [project.urls]
 Homepage = "https://github.com/SharvenRane/truestar"
@@ -57,6 +60,8 @@ onnx = ["onnx>=1.15", "onnxruntime>=1.17"]
 litert = ["ai-edge-litert>=1.2"]
 serving = ["safetensors>=0.4"]
 executorch = ["executorch"]
+# The test suite's optional comparisons: scikit-learn for the metrics tests (tests/test_nn_metrics.py).
+test = ["pytest>=8", "pytest-xdist", "pytest-timeout", "numba>=0.60", "scikit-learn>=1.3"]
 
 [project.scripts]
 truestar = "truestar.cli:main"
@@ -72,5 +77,24 @@ where = ["src"]
 "truestar.webnn" = ["page.js"]
 "truestar.conform" = ["llamacpp_driver.cpp"]
 
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = [
+    "E501",   # line length handled by formatter
+    "E741",   # ambiguous variable name (common in math heavy code)
+    "UP015",  # redundant open mode
+    "SIM108", # ternary instead of if/else
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["truestar"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: tests measured at 20 seconds or more in .test_durations (deselect with -m 'not slow')",
+]

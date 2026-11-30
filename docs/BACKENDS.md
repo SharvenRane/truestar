@@ -199,3 +199,30 @@ paused and no reboot pending, so the bring your own packages are what ran.
 * Polygraphy and the Inductor accuracy minifier were not run on the injected faults: the faults
   are injected in process (a patched lowering, a custom translation table, a builder hook) and both
   tools rebuild in their own process from files.
+
+## The CPU executor's own speed
+
+`CompiledExecutor("cpu")` runs Truestar's numba kernels (kernel/cpu_backend.py). Contractions
+that are a plain product of two loads (matmul, linear, attention scores, standard convolutions)
+run in the shared kernels of kernel/cpu_shared.py; other bodies get generated tiled loop nests.
+Every element keeps its float64 accumulator and summation order, so the bits are those of the
+plain loop nests from before; NaN results are the one canonical quiet NaN (0x7FC00000).
+`TRUESTAR_CPU_TILE=0` brings back the plain loop nests and their cache keys.
+
+Measured on the OVH box (16 core x86_64, Linux), 2 threads for torch and numba alike, median of 21
+interleaved rounds, commit 523fd42f, `scripts/bench_cpu.py --ab` through
+`tools/ovh_test.sh wt/cpuexec -n 0 -s --timeout 3000 scripts/bench_cpu_pytest.py -k <case>`.
+Old = the same commit with `TRUESTAR_CPU_TILE=0`. Same output hash for old and new on every row.
+torch.compile CPU did not compile on this box (Inductor C++ compile error), so it has no column.
+
+| case | torch eager ms | Truestar old ms | Truestar new ms | cold compile + first call s, old / new | same, warm toolchain, old / new |
+|---|---|---|---|---|---|
+| MLP forward, batch 64, 256-1024-1024-10 | 1.01 | 17.7 | 6.3 | 1.3 / 5.1 | 1.0 / 1.5 |
+| MLP train step, AdamW, same sizes | 4.90 | 213 | 17.3 | 23.4 / 34.3 | 22.4 / 24.3 |
+| Llama style decode, batch 1, 4 layers, dim 256 | 1.22 | 3.33 | 1.80 | 10.4 / 18.4 | 9.0 / 13.4 |
+| resnet18 forward, batch 1, 3x64x64 | 5.06 | 145 | 11.0 | 10.6 / 16.4 | 9.6 / 9.6 |
+
+Cold = a fresh checkout: nothing cached, including the three shared kernels, whose first compile
+(about 4 to 8 s) happens once per machine; numba caches them in the package after that, like any
+JIT cache. Warm toolchain = a second compile into an empty Truestar kernel cache in the same
+process (what a later process sees once the shared kernels are cached).

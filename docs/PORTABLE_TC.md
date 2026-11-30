@@ -23,7 +23,7 @@ truestar fingerprint --arms truestar_det,truestar_portable --json fp.json
 
 ## Why
 
-The cross chip run of 2026-11-24 (<research>/xchip, commit 97fd571) found every
+The cross chip run of 2026-11-24 (`<research>/xchip`, commit 97fd571) found every
 float32 fingerprint row bitwise equal on A10G, L4, L40S, H100 and an RTX 5060 laptop, and every
 half precision and TF32 row split into two groups: Ampere and Ada (sm_86, sm_89) against Hopper and
 Blackwell (sm_90, sm_120). The probe (`scripts/xchip_mma_probe.py`) located it in one instruction:
@@ -81,7 +81,7 @@ accumulator now starts at C and every value read from it is converted to an inte
 | code | when |
 |---|---|
 | TS1330 | a backend other than CUDA Triton (cpu, metal) |
-| TS1331 | ROCm, or an NVIDIA GPU below sm_80 |
+| TS1331 | an NVIDIA GPU below sm_80 (AMD GPUs: every K block on the int8 engine, docs/CROSS_VENDOR.md) |
 | TS1332 | a dot product K block outside 16 to 128 (head dimensions above 128 in attention) |
 | TS1333 | `library=` ops with `compile_program` (they run vendor kernels) |
 
@@ -190,6 +190,8 @@ slower than what the tuner finds: portable over FMA 0.67x to 1.37x on L4, 0.71x 
 cores). A two pass prototype (`scripts/tcexact_twopass_bench.py`: digitize each operand once, then a
 pure int8 matmul; same bits, checked) reached 1.11x to 1.35x of that FMA kernel on H100 and 0.63x to
 1.10x on L4: there the six int8 products per product, not the digit cutting, set the floor.
+
+An Ozaki scheme II (CRT) form of this mode needs 7 int8 GEMMs per product against these 6 and was measured slower except at 4096 cubed on H100, so it is not offered; docs/OZAKI2.md.
 
 ## Limits
 

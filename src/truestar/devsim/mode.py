@@ -13,7 +13,9 @@
 
 View ops pass through untouched (they compute nothing and must keep aliasing); on a profile that
 fuses GELU into the linear layer before it (``sim:hexagon``) a view of a linear layer's result also
-carries its unrounded accumulator, and any in place write drops it. In place ops are
+carries its unrounded accumulator, and any in place write drops it. The same profile folds a
+multiply or divide by a constant into the softmax after it, so that product is kept unrounded for
+a softmax that reads it. In place ops are
 computed out of place on float64 copies and written back. Random ops pass through, so a model
 draws the same numbers with and without the simulation. Forward only: autograd is not simulated.
 
@@ -45,11 +47,13 @@ _LINEAR = {"addmm", "mm"}
 NOTE_FITTED = "TS1140"
 NOTE_UNMEASURED = "TS1141"
 _HEXAGON_UNMEASURED = {
-    "_softmax": "on the device softmax is 1.7x to 2.0x further from float64 than correct float16; "
-                "computed here as correct float16",
-    "_scaled_dot_product_flash_attention_for_cpu": "on the device attention is 1.7x to 2.0x "
-                "further from float64 than correct float16; computed here as correct float16",
+    "_log_softmax": "log_softmax was not measured on the device (softmax was, and differs from "
+                    "correct float16); computed here as correct float16",
 }
+# A multiply or divide by one constant: with ``fuse_scale_softmax`` the unrounded result is kept
+# for a softmax that reads it (the constant becomes the softmax's own scale on the device).
+_SCALE = {"mul", "div"}
+_ATTENTION = "_scaled_dot_product_flash_attention_for_cpu"
 # Ops a GPU runs on its matrix units that the tensor core profiles do not route through the unit
 # model (reported as TS1096 when a model uses them).
 _TC_UNMODELLED = {"convolution", "_scaled_dot_product_flash_attention_for_cpu",
@@ -121,28 +125,38 @@ class SimMode(TorchDispatchMode):
         self.p = profile
         self.notes: Set[str] = notes if notes is not None else set()
         self.count = 0
-        # id(result of a linear layer) -> (weak reference to it, its unrounded float64 value)
+        # id(result of a linear layer, or of a multiply by a constant) -> (weak reference to it,
+        # its unrounded float64 value, "linear" or "scale")
         self._wide: Dict[int, Any] = {}
 
-    def _keep_wide(self, t: Any, wide: Any) -> None:
+    def _keep_wide(self, t: Any, wide: Any, kind: str = "linear") -> None:
         if not (isinstance(t, torch.Tensor) and isinstance(wide, torch.Tensor)):
             return
         key = id(t)
-        self._wide[key] = (weakref.ref(t, lambda _r, k=key, d=self._wide: d.pop(k, None)), wide)
+        self._wide[key] = (weakref.ref(t, lambda _r, k=key, d=self._wide: d.pop(k, None)), wide,
+                           kind)
 
     def _forget_wide(self, t: Any) -> None:
         """An in place write to ``t`` makes every kept value on its storage stale."""
         if not self._wide or not isinstance(t, torch.Tensor):
             return
         ptr = t.untyped_storage().data_ptr()
-        for key, (ref, _) in list(self._wide.items()):
+        for key, (ref, _, _) in list(self._wide.items()):
             kept = ref()
             if kept is None or kept.untyped_storage().data_ptr() == ptr:
                 self._wide.pop(key, None)
 
-    def _wide_of(self, t: Any) -> Optional[torch.Tensor]:
+    def _wide_of(self, t: Any, kind: str = "linear") -> Optional[torch.Tensor]:
         hit = self._wide.get(id(t)) if isinstance(t, torch.Tensor) else None
-        return hit[1] if hit is not None and hit[0]() is t else None
+        return hit[1] if hit is not None and hit[0]() is t and hit[2] == kind else None
+
+    @staticmethod
+    def _by_constant(args) -> bool:
+        """True for ``tensor * c`` or ``tensor / c`` with c a number or a one element tensor."""
+        if len(args) != 2 or not _is_float(args[0]) or args[0].numel() <= 1:
+            return False
+        c = args[1]
+        return isinstance(c, (int, float)) or (isinstance(c, torch.Tensor) and c.numel() == 1)
 
     # -- helpers
 
@@ -188,6 +202,8 @@ class SimMode(TorchDispatchMode):
                 got = K.convolution(a, p, sdt, self.notes)
             elif name in ("sum", "mean") and not plain_acc and "self" in a and _is_float(a["self"]):
                 got = K.reduce_sum(a, p, sdt, mean=name == "mean")
+            elif name == "_softmax" and "softmax_hexagon" in p.overrides:
+                got = HX.softmax(a["self"], int(a["dim"]))
             elif name in ("_softmax", "_log_softmax") and stepwise:
                 got = K.softmax(a, p, sdt, log=name == "_log_softmax")
             elif name == "logsumexp" and (stepwise or "logsumexp" in p.overrides):
@@ -209,7 +225,7 @@ class SimMode(TorchDispatchMode):
                 got = K.var_like(name, a, p, sdt)
             elif name == "linalg_vector_norm" and stepwise:
                 got = K.vector_norm(a, p, sdt)
-            elif name == "_scaled_dot_product_flash_attention_for_cpu" and stepwise:
+            elif name == _ATTENTION and (stepwise or "softmax_hexagon" in p.overrides):
                 got = K.attention(a, p, sdt)
             if got is not None:
                 return got
@@ -232,10 +248,13 @@ class SimMode(TorchDispatchMode):
                     except Exception:  # a view the float64 copy cannot take: no fusion
                         pass
             return out
-        if (torch.Tag.nondeterministic_seeded in getattr(func, "tags", ())
-                or not any(_is_float(t) for t in _leaves((args, kwargs)))):
-            return func(*args, **kwargs)
         name = func.overloadpacket.__name__
+        seeded = torch.Tag.nondeterministic_seeded in getattr(func, "tags", ())
+        if seeded and name == _ATTENTION:
+            # tagged random for its dropout argument; without dropout it is plain arithmetic
+            seeded = float(_bind(func, args, kwargs).get("dropout_p") or 0.0) != 0.0
+        if seeded or not any(_is_float(t) for t in _leaves((args, kwargs))):
+            return func(*args, **kwargs)
         declared = self._declared(func, args, kwargs)
         if declared is None:  # no meta kernel: take the dtypes from a real run
             declared = [t.dtype for t in _leaves(func(*[_map(x, torch.clone) for x in args],
@@ -256,6 +275,19 @@ class SimMode(TorchDispatchMode):
                 self.notes.add(f"{NOTE_FITTED}: aten.gelu: the curve fitted to Snapdragon NPU "
                                "outputs; its input is not a linear layer's output, so it reads "
                                "the float16 input (fusion there was not measured)")
+        elif name == "_softmax" and "softmax_hexagon" in ov and args:
+            wide = self._wide_of(args[0], "scale") if "fuse_scale_softmax" in ov else None
+            if wide is not None:
+                a64[0] = wide
+                self.notes.add(f"{NOTE_FITTED}: aten._softmax: the normaliser fitted to Snapdragon "
+                               "NPU outputs, with the constant scale before it folded in")
+            else:
+                self.notes.add(f"{NOTE_FITTED}: aten._softmax: the normaliser fitted to Snapdragon "
+                               "NPU outputs")
+        elif name == _ATTENTION and "softmax_hexagon" in ov:
+            self.notes.add(f"{NOTE_FITTED}: aten.{name}: the softmax normaliser fitted to "
+                           "Snapdragon NPU outputs (measured op by op: matmul, scale, softmax, "
+                           "matmul; the fused form is assumed to match)")
         elif "gelu_hexagon" in ov and name in _HEXAGON_UNMEASURED:
             self.notes.add(f"{NOTE_UNMEASURED}: aten.{name}: {_HEXAGON_UNMEASURED[name]}")
         out = self._compute(name, func, a64, k64, sdt)
@@ -295,6 +327,8 @@ class SimMode(TorchDispatchMode):
         result = _map(out, finish)
         if name in _LINEAR and "fuse_linear_gelu" in self.p.overrides:
             self._keep_wide(result, out)  # unrounded, for a GELU fused after this linear layer
+        elif name in _SCALE and "fuse_scale_softmax" in self.p.overrides and self._by_constant(args):
+            self._keep_wide(result, out, "scale")  # unrounded, for a softmax that reads it
         return result
 
 

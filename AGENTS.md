@@ -92,6 +92,12 @@ model files you pass. Arguments and results per tool: [docs/AGENT_INTERFACE.md](
 ## Rules for agents working in this repo
 
 * Python: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider` runs the suite; it must stay green.
+* While iterating, add `-m "not slow"`: the 40 tests measured at 20 seconds or more carry
+  `pytest.mark.slow` and are half of the suite's time. `.test_durations` holds the measured times
+  (pytest-split balances the CI slices with it); refresh it with `--store-durations` after a full run.
+* A refactor that should not change any kernel: `PYTHONPATH=src python scripts/kernel_diff.py compare
+  <base ref>` builds the generated kernel manifest of the base and of your tree on the CPU and compares
+  them. IDENTICAL means no GPU tests and no benchmark are needed; otherwise it lists the changed kernels.
 * Read docs/QUALITY_BAR.md before adding a feature: every feature needs a pain ledger row and must not
   bring in a false alarm or a silent fallback.
 * Never put code, data or weights from a private source into this repo.

@@ -64,6 +64,7 @@ def move(o, device):
 
 def rel_err(a, b):
     a, b = a.detach().cpu().double(), b.detach().cpu().double()
+    a, b = [t.to_dense() if t.layout != torch.strided else t for t in (a, b)]  # sparse layouts
     if not torch.equal(torch.isfinite(a), torch.isfinite(b)):
         return float("inf")
     m = torch.isfinite(b)
@@ -171,6 +172,7 @@ with ctx:
 outs = [out] if isinstance(out, torch.Tensor) else [t for t in out if isinstance(t, torch.Tensor)]
 def rel(a, b):
     a, b = a.detach().cpu().double(), b.double()
+    a, b = [t.to_dense() if t.layout != torch.strided else t for t in (a, b)]  # sparse layouts
     if not torch.equal(a.isfinite(), b.isfinite()): return float("inf")
     m = b.isfinite(); d, n = (a - b)[m].norm().item(), b[m].norm().item()
     return 0.0 if d == 0 else (d / n if n else float("inf"))

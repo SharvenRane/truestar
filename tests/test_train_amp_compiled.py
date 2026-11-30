@@ -53,18 +53,23 @@ def _short(dtype):
     return str(dtype).replace("torch.", "")
 
 
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("dtype", LOW, ids=_short)
+@pytest.mark.parametrize("dtype,device", [
+    pytest.param(t, d, id=f"{_short(t)}-{d}",
+                 marks=[pytest.mark.slow] if (t, d) == (torch.float16, "cpu") else [])
+    for d in DEVICES for t in LOW])   # one case is in the slow tier (.test_durations)
 def test_mixed_step_keeps_float32_masters_and_runs_low_precision_contractions(device, dtype):
     cs = CompiledTrainStep(_step(_mlp(), T.SGD(1e-2, momentum=0.9), dtype), device)
     assert cs.cp.opts.mixed and cs.cp.opts.dtype == _short(dtype)
     kinds = [s.kind for _, s in cs.cp.plan.all_steps()]
     assert "fallback" not in kinds, cs.cp.report
+    copies = set(cs.step_def.weight_copies.values())    # empty unless the step asks for copies
     for n, t in cs.carried_state().items():
-        assert t.dtype == torch.float32, (n, t.dtype)   # params, momentum, step, loss scale: islands
+        # params, momentum, step, loss scale: float32 islands; a weight's copy: the policy dtype
+        assert t.dtype == (dtype if n in copies else torch.float32), (n, t.dtype)
     # the linear kernels read the policy's low precision casts of the master weights
     casts = [n for _, s in cs.cp.plan.all_steps() if s.kind == "kernel" for n in s.nodes if n.op == "cast"]
-    assert any(n.output.type.dtype == dtype and n.inputs[0].name == "0.weight" for n in casts)
+    # the forward casts the master weight (or, with weight copies, the copy is made from the new weight)
+    assert any(n.output.type.dtype == dtype and n.inputs[0].name.startswith("0.weight") for n in casts)
     x, y = _batch()
     loss, norm, nonfinite = cs(x.to(device), y.to(device), lr=1e-2)
     assert loss.dtype == torch.float32 and not bool(nonfinite)
@@ -282,3 +287,201 @@ def test_bfloat16_weights_with_keyed_stochastic_rounding(device):
     assert la[-1] < la[0]
     for k, (u, v) in enumerate(zip(la, lm)):
         assert abs(u - v) <= 3e-2 * max(1.0, abs(v)), (k, u, v)
+
+
+# ----------------------------------------------------------------------------- speed work (2026-11-25)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradient_cast_up_is_read_as_16_bits_by_every_reader(device):
+    """A 16 bit weight gradient cast up to its float32 master's dtype is read by the optimizer
+    update, the gradient norm and the non finite check. No kernel of its own: each reader casts the
+    16 bit gradient itself (half the bytes), and the step still verifies end to end."""
+    cs = CompiledTrainStep(_step(_mlp(), T.SGD(1e-2, momentum=0.9), torch.bfloat16), device)
+    x, y = _batch()
+    cs(x.to(device), y.to(device), lr=1e-2)
+    alone = [s for _, s in cs.cp.plan.all_steps() if s.kind == "kernel"
+             and all(n.op == "cast" for n in s.nodes) and s.nodes[-1].output.type.dtype == torch.float32]
+    assert not alone, [s.name for s in alone]
+    readers = [s for _, s in cs.cp.plan.all_steps() if s.kind == "kernel"
+               and any(n.op == "cast" and n.output.name.startswith("d_cast") for n in s.nodes)]
+    # three readers per gradient; since 2026-11-28 the update kernel of a matrix parameter on CUDA
+    # also stores the row sums and row flags, so one kernel holds all three reads (_row_groups)
+    fused = [s for s in readers if {"sum", "any"} <= {n.op for n in s.nodes}]
+    assert len(readers) >= 3 and (device != "cuda" or fused)
+
+
+class _HeadMSE(T.MSE):
+    """MSE over every position but the last: the loss slices its float32 input, so the gradient pads
+    the dropped position with zeros (a cat with a constant full, both float32 islands)."""
+
+    def targets(self, outputs):
+        t = outputs[self.output].type
+        return [("target", t.dtype, (t.shape[0], t.shape[1] - 1) + tuple(t.shape[2:]))]
+
+    def emit(self, e, outputs, targets):
+        x = outputs[self.output]
+        x = e.op("slice", x, dim=1, start=0, end=x.type.shape[1] - 1, step=1, name="head_pred")
+        return super().emit(e, [x], targets)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", LOW, ids=_short)
+def test_float32_island_cat_is_a_kernel(device, dtype):
+    """A slice of a float32 island value pads its gradient back with zeros: cat of the gradient and a
+    constant full, both float32 islands of a 16 bit program. Both rules refused islands, so the cat
+    ran as a torch copy step and the full as its own step; both are kernels now and the step still
+    verifies end to end."""
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 24)).eval()
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 8, 16),), dynamic_shapes=({0: Dim("B", max=16)},))
+    st = T.build_train_step(prog, _HeadMSE(), T.SGD(1e-2, momentum=0.9), params=model,
+                            amp=T.AutocastPolicy.cuda(dtype))
+    cs = CompiledTrainStep(st, device)
+    g = torch.Generator().manual_seed(1)
+    x, y = torch.randn(4, 8, 16, generator=g), torch.randn(4, 7, 24, generator=g)
+    for _ in range(2):
+        cs(x.to(device), y.to(device), lr=1e-2)
+    assert cs.cp.verified
+    kinds = {(type(s).__name__, s.nodes[0].op if s.nodes else "") for _, s in cs.cp.plan.all_steps()}
+    assert ("ImplStep", "cat") not in kinds
+    assert any(s.kind == "kernel" and {"cat", "full"} <= {n.op for n in s.nodes} for _, s in cs.cp.plan.all_steps())
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_causal_lm_loss_reads_the_logits_in_place(device):
+    """CausalLM gives the last position the ignore index instead of slicing it off: the logits are
+    read as [B T, V] without a copy and the gradient needs no zero padding (no slice, no cat of the
+    logits' size). Loss and gradients equal torch's next token cross entropy in float64."""
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 24)).double().eval()
+    g = torch.Generator().manual_seed(2)
+    x, tok = torch.randn(3, 9, 16, generator=g).double(), torch.randint(0, 24, (3, 9), generator=g)
+    tok[1, 4] = -100
+    prog = ir.import_module(copy.deepcopy(model), (x,))
+    from truestar.train.losses import attach_loss
+    lp, _ = attach_loss(prog, T.CausalLM())
+    assert not any(n.op == "slice" and n.output.type.rank == 3 for n in lp.nodes)
+    assert not any(n.op == "cat" and n.output.type.dtype.is_floating_point for n in lp.nodes)
+    got = ir.run(lp, x, tok)[0]
+    out = model(x)
+    ref = F.cross_entropy(out[:, :-1].reshape(-1, 24), tok[:, 1:].reshape(-1))
+    assert abs(got.item() - ref.item()) < 1e-13
+    fm = copy.deepcopy(model).float()
+    fprog = ir.import_module(copy.deepcopy(fm), (x.float(),))
+    cs = CompiledTrainStep(T.build_train_step(fprog, T.CausalLM(), T.SGD(1e-2), params=fm), device)
+    cs(x.float().to(device), tok.to(device), lr=1e-2)
+    assert cs.cp.verified
+
+
+def test_cotangent_takes_its_values_dtype():
+    """A bfloat16 value read by a float32 add gets a bfloat16 cotangent (torch's autograd casts on
+    every edge): the backward matmuls of a mixed encoder layer run in 16 bits, and attention_grad,
+    which takes one dtype, builds at all."""
+    torch.manual_seed(0)
+    layer = nn.TransformerEncoderLayer(32, 4, 64, dropout=0.0, batch_first=True).eval()
+    prog = ir.import_module(copy.deepcopy(layer), (torch.randn(2, 8, 32),), dynamic_shapes=({0: Dim("B", max=16)},))
+    st = T.build_train_step(prog, T.MSE(), T.SGD(1e-2), params=layer, amp=T.AutocastPolicy.cuda(torch.bfloat16))
+    mm = [n for n in st.program.nodes if n.op == "matmul" and n.output.name.startswith("d_")]
+    assert mm
+    for n in mm:
+        assert {x.type.dtype for x in n.inputs if x is not None} == {torch.bfloat16}, n.output.name
+    assert any(n.op == "attention_grad" for n in st.program.nodes)
+
+
+def test_full_reduction_is_not_recomputed_by_every_program():
+    """A sum over every element read by an elementwise kernel over a large output is refused as one
+    kernel (it was recomputed per program: 53 ms for a mean's gradient over 2 x 256 x 512)."""
+    from truestar import kernel as K
+    from truestar.kernel.triton_backend import Unschedulable, plan
+    n = 4096
+    buf = K.Buffer("x", (n,), "float32")
+    i, r = K.axis("i", n), K.axis("r", n)
+    total = K.reduce_sum(r, K.Load(buf, (r,)))
+    k = K.kernel("k", [K.output("o", (i,), K.Load(buf, (i,)) / total, "float32")])
+    with pytest.raises(Unschedulable, match="recomputed by every program"):
+        plan(k)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_float16_mean_over_more_than_65504_elements(device):
+    """A mean over [B, 256, 512] divides by 131072 B: the constant is a float32 island value and
+    must not saturate to float16's 65504 (that doubled every gradient of a float16 step)."""
+    torch.manual_seed(0)
+    model = nn.Linear(512, 512).eval()
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 256, 512),), dynamic_shapes=({0: Dim("B", max=4)},))
+    st = T.build_train_step(prog, T.MSE(), T.SGD(1e-3), params=model, amp=T.AutocastPolicy.cuda(torch.float16))
+    cs = CompiledTrainStep(st, device)
+    g = torch.Generator().manual_seed(1)
+    x, y = torch.randn(1, 256, 512, generator=g), torch.randn(1, 256, 512, generator=g)
+    _, norm, _ = cs(x.to(device), y.to(device), lr=1e-3)
+    m = copy.deepcopy(model)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=False):
+        F.mse_loss(m(x), y).backward()
+    want = torch.sqrt(sum((p.grad.double() ** 2).sum() for p in m.parameters())).item()
+    assert abs(norm.item() - want) <= 1e-2 * want, (norm.item(), want)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_small_error_on_every_element_is_refused_by_the_rms_bar(device, monkeypatch):
+    """A fault after every region check passed: every element of an updated master weight moves by
+    half its largest element bar (an offset of a wrong weight decay or learning rate). Each element
+    stays within that bar, which covers the few elements a correct evaluation can land far off (an
+    AdamW sign that cancels to noise), so it was accepted; the root mean square of the element errors
+    is far over what the declared precision evaluations show, so it is refused (TS1480)."""
+    from truestar.compiler import compile_program
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")     # both calls run their end to end check
+    step = _step(_mlp(), T.AdamW(1e-3), torch.bfloat16)
+    cp = compile_program(step.program, device, "bfloat16", mixed=True)
+    x, y = _batch()
+    cp(_inputs(step, x, y, device))
+    assert cp.verified
+    k = [v.name for v in step.program.outputs].index("2.weight_new")
+    b = cp.mixed_bounds[k]
+    assert b["error"] <= b["bar"] / 2, b
+    cp2 = compile_program(step.program, device, "bfloat16", mixed=True)
+
+    def offset(outs):
+        outs[k] = outs[k] + 0.5 * b["bar"] * outs[k].abs().max()
+        return outs
+    _corrupt(cp2, offset)
+    with pytest.raises(ProgramMismatchError, match=r"TS1480[\s\S]*2\.weight_new[\s\S]*root mean square") as e:
+        cp2(_inputs(step, x, y, device))
+    assert e.value.error <= b["bar"]           # every element within the largest element bar
+    assert b["rms_bar"] < b["bar"] / 4, b
+
+
+def test_random_neighbour_rounding_flips_a_cancelling_sum_that_directed_rounding_keeps():
+    """emulate_precision(rounding="random"): every 16 bit value to one of its two neighbours, the
+    upper one with probability its distance over the spacing, the same draw on every run. A sum of
+    two bfloat16 values that cancels rounds to 0 under round to nearest and toward zero alike (both
+    terms move the same way), and lands on either side under independent random roundings."""
+    from truestar.ir import reference as iref
+    from truestar.train.amp import emulate_precision
+
+    class Cancel(nn.Module):
+        def forward(self, a, b):
+            return (a.to(torch.bfloat16) + b.to(torch.bfloat16)).float()
+
+    a = torch.full((4096,), 1.0 + 2.0 ** -9)
+    b = torch.full((4096,), -(1.0 + 2.0 ** -10))
+    prog = ir.import_module(Cancel(), (a, b))
+    saved = iref.COMPUTE_DTYPE
+    iref.COMPUTE_DTYPE = torch.float32
+    try:
+        near = iref.run(emulate_precision(prog), a, b)[0]
+        rtz = iref.run(emulate_precision(prog, rounding="toward_zero"), a, b)[0]
+        r1 = iref.run(emulate_precision(prog, rounding="random", seed=1), a, b)[0]
+        r1b = iref.run(emulate_precision(prog, rounding="random", seed=1), a, b)[0]
+        r2 = iref.run(emulate_precision(prog, rounding="random", seed=2), a, b)[0]
+    finally:
+        iref.COMPUTE_DTYPE = saved
+    assert bool((near == 0).all()) and bool((rtz == 0).all())
+    assert torch.equal(r1, r1b) and not torch.equal(r1, r2)            # a pure function of the seed
+    step = 2.0 ** -7                                                   # bfloat16 spacing above 1
+    assert set(torch.unique(r1).tolist()) == {-step, 0.0, step}         # one neighbour each way, either sign
+    # unbiased: a rounds up with probability 1/4, b (away from zero) with probability 1/8
+    assert abs(float((r1 > 0).double().mean()) - 0.25 * 0.875) < 0.03
+    assert abs(float((r1 < 0).double().mean()) - 0.75 * 0.125) < 0.03
+    with pytest.raises(ir.IRError, match="rounding"):
+        emulate_precision(prog, rounding="up")

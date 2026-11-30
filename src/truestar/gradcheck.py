@@ -899,17 +899,57 @@ def grad_check(
 ) -> GradReport:
     """Compare every module's own backward pass on every backend against a float64 CPU reference.
 
+    The model is copied and run forward and backward on each backend; each module's gradients are compared with the
+    reference, and the first module whose gradient is wrong is named, with the ATen op in its backward when
+    ``drill_ops`` is on.
+
     Args:
         model: any nn.Module; copied, never modified, run in eval mode (dropout off), or with
             ``train=True`` in training mode (truestar.trainmode): batch statistics, running
             statistic updates compared with the forward, dropout masks keyed by ``seed`` and module
             so every backend draws the same ones (and the backward goes through the same mask).
         inputs: a tensor or a sequence of positional arguments.
-        loss_fn: loss_fn(outputs, targets) -> scalar, where outputs is the flat list of output
+        kwargs: default None; keyword arguments for forward.
+        backends: default None, every backend available here; names like ["cpu", "cuda"].
+        loss_fn: default None; loss_fn(outputs, targets) -> scalar, where outputs is the flat list of output
             tensors and targets fixed random tensors of the same shapes. Default: mean squared error.
-        steps: when 3 or more, also run that many SGD steps (learning rate `lr`) on each side and
+        steps: default 0; when 3 or more, also run that many SGD steps (learning rate ``lr``) on each side and
             flag gradient norm ratios that drift over the steps.
-        drill_ops: name the ATen op in the blamed module's backward.
+        lr: default 1e-2; the learning rate of those steps.
+        repro_dir: default None; where to write a standalone repro for each divergent backend.
+        model_name: default None, the model's class name; the name shown in the report.
+        drill_ops: default True; name the ATen op in the blamed module's backward.
+        seed: default 0; the dropout key seed in training mode.
+        train: default False; True checks training mode as described under ``model``.
+    Returns:
+        A ``GradReport``: ``results`` (one ``GradBackendResult`` per checked backend, with ``status`` "ok", "suspect" or
+        "divergent", the per module ``layers``, ``first_divergent`` and ``codes``), ``skipped`` (backend, reason)
+        pairs, ``reference``, ``loss`` (what loss was used), ``status`` (the worst backend status), ``codes``,
+        and ``to_text()``, ``to_json()`` and ``as_dict()``.
+    Raises:
+        TS001 (BackendUnavailable): when a backend named in ``backends`` is not available here.
+        TS005 (ReferenceFailed): when forward and backward cannot run on the float64 CPU reference, or the loss does
+            not depend on any trainable parameter or input.
+        ValueError: when the model has no floating output to put a loss on.
+    Example:
+        import torch
+        import truestar
+
+        class MLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc1 = torch.nn.Linear(16, 32)
+                self.act = torch.nn.GELU()
+                self.fc2 = torch.nn.Linear(32, 5)
+
+            def forward(self, x):
+                return self.fc2(self.act(self.fc1(x)))
+
+        torch.manual_seed(0)
+        report = truestar.grad_check(MLP(), torch.randn(8, 16), backends=["cpu"])
+        cpu = report.results[0]
+        assert cpu.backend.name == "cpu" and cpu.status == "ok", report.to_text()
+        assert report.status == "ok" and report.codes == [] and "mean squared error" in report.loss
     """
     from .trainmode import TrainMode
 
@@ -1212,6 +1252,21 @@ def _check_backend(res: GradBackendResult, base, ref_model, calls, upstream, ref
             f"{str(dtype).replace('torch.', '')} can resolve on these inputs, since a correctly "
             f"rounded run is equally off (first: {l.key} {t.label}); they were checked against that "
             f"rounded run instead (own error there {t.diff.rel_err:.1e}).")
+    from .compare import DIVERGENT_CAP, lifted_by_noise
+    lifted = [(l, t) for l in res.layers for t in l.tensors
+              if t.status != DIVERGENT and not t.diff.note.startswith(_ROUNDED_NOTE)
+              and lifted_by_noise(t.diff.rel_err, t.threshold, dtype)]
+    if lifted:
+        parts = [f"module {l.key} ({l.type_name}) gradient of {t.label}: own error "
+                 f"{t.diff.rel_err:.1e} vs threshold {t.threshold:.1e} (noise floor "
+                 f"{t.threshold / 10:.1e})" for l, t in lifted[:5]]
+        more = f"; {len(lifted) - 5} more" if len(lifted) > 5 else ""
+        tag = str(dtype).replace("torch.", "")
+        res.add("TS189", "gradient threshold lifted by the noise floor: " + "; ".join(parts) + more
+                + f". Over {DIVERGENT_CAP:g} relative error is divergent in any precision, but a "
+                f"correct {tag} backward of these modules is already far off float64, so the check "
+                "can only say the backend is within 10x of it: compute them in a wider dtype to "
+                "judge.")
     bad = [l for l in res.layers if l.status != OK]
     # Gradients flow from the last module in forward order to the first: the earliest bad module
     # in backward order is where the corruption starts.

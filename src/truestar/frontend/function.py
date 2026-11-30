@@ -37,6 +37,21 @@ from .translate import FunctionSource, RandomSites, Scope, T, Translator, is_num
 from .types import TensorSpec
 
 STATS = {"compiles": 0}
+_SOURCE_MODE = [0]  # above 0: calls of native functions run their Python source (see source_mode)
+
+
+class source_mode:
+    """Within this context every call of a native function runs its Python source eagerly through
+    PyTorch instead of its compiled program, nested helpers included. The export checks use it to
+    compute the float64 reference of a whole native model from its source."""
+
+    def __enter__(self):
+        _SOURCE_MODE[0] += 1
+        return self
+
+    def __exit__(self, *exc):
+        _SOURCE_MODE[0] -= 1
+        return False
 
 
 def compile_count() -> int:
@@ -53,20 +68,41 @@ class Executor:
     ``prepare(program)`` is called once per compiled program and returns a callable that takes the
     input tensors and returns the list of output tensors. A code generator compiles kernels in
     ``prepare``; the reference executor just closes over the program.
+
+    Args:
+        No constructor arguments; subclasses set ``name`` and implement ``prepare``.
     """
 
     name = "executor"
 
     def prepare(self, program: Program) -> Callable[[Sequence[torch.Tensor]], List[torch.Tensor]]:
+        """Make a callable that runs one program; subclasses implement it.
+
+        Args:
+            program: the IR ``Program`` to run.
+        Returns:
+            A callable that takes the input tensors and returns the list of output tensors.
+        """
         raise NotImplementedError
 
 
 class ReferenceExecutor(Executor):
-    """Runs the float64 reference interpreter. Outputs are float64 for floating point results."""
+    """Runs the float64 reference interpreter. Outputs are float64 for floating point results.
+
+    Args:
+        No constructor arguments.
+    """
 
     name = "reference"
 
     def prepare(self, program: Program):
+        """A runner that executes the program with the float64 reference interpreter.
+
+        Args:
+            program: the IR ``Program`` to run.
+        Returns:
+            A callable that takes the input tensors and returns the list of output tensors.
+        """
         def run(inputs):
             return reference.run(program, *inputs)
         return run
@@ -76,7 +112,14 @@ _DEFAULT: List[Executor] = [ReferenceExecutor()]
 
 
 def set_default_executor(executor: Executor) -> Executor:
-    """Set the executor used by functions created without an explicit one. Returns the old one."""
+    """Set the executor used by functions created without an explicit one. Returns the old one.
+
+    Args:
+        executor: the Executor that functions created without an explicit one will use.
+
+    Returns:
+        The Executor that was the default before.
+    """
     old = _DEFAULT[0]
     _DEFAULT[0] = executor
     return old
@@ -87,7 +130,18 @@ def set_default_executor(executor: Executor) -> Executor:
 
 @dataclass
 class Signature:
-    """The typed signature of one compiled program."""
+    """The typed signature of one compiled program.
+
+    Args:
+        name: the name of the program.
+        params: (name, TensorType) pairs of the tensor inputs.
+        static: the values of the static parameters, a dict.
+        outputs: the TensorType of each output.
+        symbols: each symbol's (low, high) range, high None for no bound.
+        returns_tuple: True when the function returns a tuple.
+        in_trees: the structure of structured parameters, a dict (default empty).
+        out_tree: the structure of the returned value, or None (default).
+    """
 
     name: str
     params: List[Tuple[str, TensorType]]
@@ -111,6 +165,12 @@ class Signature:
         return f"{self.name}({ps}{st}) -> {outs}"
 
     def to_dict(self) -> Dict[str, Any]:
+        """The signature as a JSON compatible dict.
+
+        Returns:
+            A dict with name, params (name and type text), static (value reprs), outputs (type text) and symbols
+            (each as a [low, high] pair, high None when unbounded).
+        """
         return {
             "name": self.name,
             "params": [{"name": n, "type": str(t)} for n, t in self.params],
@@ -122,6 +182,17 @@ class Signature:
 
 @dataclass
 class Compiled:
+    """One compiled specialization of a native function: its IR ``program``, the ``signature`` it was compiled
+    for, the ``run`` callable prepared by the executor, and its random key input and site names.
+
+    Args:
+        program: the IR Program.
+        signature: the Signature it was compiled for.
+        run: the callable the executor prepared, taking a list of input tensors.
+        key_input: True when the program reads the derived random key as its last input (default False).
+        sites: the names of its random sites in program order (default empty).
+    """
+
     program: Program
     signature: Signature
     run: Callable
@@ -192,7 +263,16 @@ def _leaf_specs(tree):
 
 
 class NativeFunction:
-    """A Python function compiled from source to Truestar IR."""
+    """A Python function compiled from source to Truestar IR.
+
+    Args:
+        fn: the typed Python function.
+        dims: symbol ranges, ``{"B": (lo, hi)}`` with ``hi`` None for no upper bound; None (default) gives every
+            symbol [1, inf].
+        executor: the Executor that runs the compiled programs, or None (default) for the process default.
+        eager: True (default) compiles at construction when every static parameter has a default.
+        seed: the seed of the function's random ops (default 0).
+    """
 
     def __init__(self, fn, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = None,
                  executor: Optional[Executor] = None, eager: bool = True, seed: int = 0):
@@ -275,6 +355,7 @@ class NativeFunction:
 
     @property
     def executor(self) -> Executor:
+        """The executor that runs this function: the one passed at decoration, else the process default."""
         return self._executor or _DEFAULT[0]
 
     def _key(self, static: Dict[str, Any]) -> Tuple:
@@ -394,6 +475,23 @@ class NativeFunction:
         parameter. domain={"x": (lo, hi)} sets where inputs are drawn (default (-2, 2)),
         sizes=[{"N": 5}] the symbol values (default 3 and 2). unverified="reason" skips the
         numeric check for a rule that differs on purpose. Raises CustomGradientError for a wrong rule.
+
+        Args:
+            fn: the gradient function ``fn(<primal args by name>, g, out=None)``; omit it to use the method as a
+                decorator.
+            unverified: a reason string that skips the numeric check for a rule that differs on purpose; None
+                (default) checks.
+            domain: where each input is drawn, ``{"x": (lo, hi)}``; default (-2, 2) for every input.
+            sizes: the symbol values to check at, such as ``[{"N": 5}]``; default 3 and 2.
+            seed: the seed of the check's random inputs (default 0).
+
+        Returns:
+            The native function itself, with the gradient attached (or a decorator that does this, when ``fn`` is
+            omitted).
+
+        Raises:
+            CustomGradientError: the rule disagrees with the function.
+            InputError: ``unverified`` is not a non empty string, or the function already has a custom gradient.
         """
         if unverified is not None and not (isinstance(unverified, str) and unverified.strip()):
             raise InputError("unverified= must be a non empty reason string", function=self.name,
@@ -422,7 +520,14 @@ class NativeFunction:
         return all(self.py_signature.parameters[n].default is not inspect.Parameter.empty for n in self.static_params)
 
     def grad_report(self, **static):
-        """What registration checked for the custom gradient (None without one)."""
+        """What registration checked for the custom gradient (None without one).
+
+        Args:
+            static: values for the static (non tensor) arguments; those left out use their defaults.
+
+        Returns:
+            The GradReport of the registration check, or None when the function has no custom gradient.
+        """
         if self._custom_grad is None:
             return None
         full = self._default_static()
@@ -432,7 +537,17 @@ class NativeFunction:
 
 
     def specialize(self, **static) -> Compiled:
-        """Compile (or fetch from the cache) for these static argument values."""
+        """Compile (or fetch from the cache) for these static argument values.
+
+        Args:
+            static: values for the static (non tensor) arguments; those left out use their defaults.
+
+        Returns:
+            The Compiled specialization.
+
+        Raises:
+            InputError: a static argument has no value and no default.
+        """
         full = self._default_static()
         full.update(static)
         missing = [n for n in self.static_params if full.get(n, inspect.Parameter.empty) is inspect.Parameter.empty]
@@ -443,17 +558,33 @@ class NativeFunction:
 
     @property
     def program(self) -> Program:
+        """The IR program of the default specialization (compiled on first use)."""
         return self.specialize().program
 
     @property
     def signature(self) -> Signature:
+        """The typed ``Signature`` of the default specialization (compiled on first use)."""
         return self.specialize().signature
 
     def ir_text(self, **static) -> str:
+        """The IR of the function as text.
+
+        Args:
+            **static: values for the static (non tensor) arguments; those left out use their defaults.
+        Returns:
+            The program's text form.
+        """
         return self.specialize(**static).program.to_text()
 
     def key_for(self, call: int) -> int:
-        """The random key of call number ``call`` (0 based): ``rng.call_key(seed, call)``."""
+        """The random key of call number ``call`` (0 based): ``rng.call_key(seed, call)``.
+
+        Args:
+            call: the call number, counted from 0.
+
+        Returns:
+            The random key (an int) of that call.
+        """
         from .. import rng
 
         return rng.call_key(self.seed, call)
@@ -464,6 +595,8 @@ class NativeFunction:
         return self.specialize().sites
 
     def __call__(self, *args, **kwargs):
+        if _SOURCE_MODE[0]:
+            return self.python(*args, **kwargs)
         try:
             bound = self.py_signature.bind(*args, **kwargs)
         except TypeError as e:
@@ -551,10 +684,61 @@ def function(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = 
              executor: Optional[Executor] = None, eager: bool = True, seed: int = 0):
     """Compile a typed Python function to Truestar IR from its source.
 
-    ``dims`` gives symbol ranges, for example ``dims={"B": (1, 4096)}``. ``executor`` overrides the
-    default (the float64 reference interpreter). ``eager=False`` defers the first compile to the
-    first call (shape errors then surface at that call instead of at the decorator). ``seed`` is the
-    program seed of its random ops: call n draws with key ``rng.call_key(seed, n)`` (docs/RANDOM.md).
+    Works as ``@truestar.native``, ``@truestar.native(dims=..., executor=...)`` or ``native(f)``.
+    The body is read from source and translated, never run in Python, so a shape error is raised at
+    the decorator with the line that caused it. Parameters annotated ``Tensor[...]`` (or a dict,
+    NamedTuple or dataclass of them) are tensor inputs; every other parameter is static and part of
+    the compile key. One compile serves every value of a symbolic dim (docs/FRONTEND.md).
+
+    Args:
+        fn: the typed Python function; omit it to get a decorator that takes the options below.
+        dims: symbol ranges, ``{"B": (lo, hi)}`` with ``hi`` None for no upper bound; default None
+            (every symbol in [1, inf]).
+        executor: the ``Executor`` that runs the compiled programs, for example
+            ``truestar.compiler.CompiledExecutor("cpu")``; default None, the process default (the
+            float64 reference interpreter unless ``set_default_executor`` changed it).
+        eager: True (default) compiles at decoration when every static parameter has a default;
+            False defers the first compile to the first call.
+        seed: program seed of the function's random ops, default 0; call n draws with key
+            ``rng.call_key(seed, n)`` (docs/RANDOM.md).
+    Returns:
+        A ``NativeFunction`` (or, without ``fn``, a decorator that makes one). Calling it with
+        tensors returns the output tensor, tuple or structure the function returns; it also has
+        ``signature``, ``ir_text()``, ``specialize(**static)``, ``compile_count`` and ``grad`` (a
+        decorator for a custom gradient).
+    Raises:
+        FrontendShapeError: when the body's shapes do not agree, raised at decoration (or at the
+            first call with ``eager=False``), naming the line.
+        UnsupportedConstructError: when the body uses a construct the translator refuses (``try``,
+            ``lambda``, comprehensions, a branch on a symbolic dim, ...).
+        FrontendNameError: when the body uses a name that is not defined.
+        InputError: at a call, when the arguments do not match the signature (dtype, fixed dim,
+            inconsistent symbol, structure, or a tensor passed for a static parameter).
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, ops
+        from truestar.frontend import InputError
+
+        @truestar.native(dims={"B": (1, 64)})
+        def layer(x: Tensor["B", 4, "f64"], w: Tensor[4, 3, "f64"], b: Tensor[3, "f64"]) -> Tensor["B", 3, "f64"]:
+            return ops.tanh(x @ w + b)
+
+        g = torch.Generator().manual_seed(0)
+        w = torch.randn(4, 3, dtype=torch.float64, generator=g)
+        b = torch.randn(3, dtype=torch.float64, generator=g)
+        for batch in (1, 5):
+            x = torch.randn(batch, 4, dtype=torch.float64, generator=g)
+            y = layer(x, w, b)
+            assert y.shape == (batch, 3)
+            assert torch.allclose(y, torch.tanh(x @ w + b), rtol=1e-12, atol=1e-12)
+        assert layer.compile_count == 1          # one program for every batch size
+        assert str(layer.signature).startswith("layer(")
+        try:
+            layer(torch.randn(2, 5, dtype=torch.float64), w, b)
+            raise AssertionError("a wrong fixed dim must be refused")
+        except InputError:
+            pass
     """
     def wrap(f):
         return NativeFunction(f, dims=dims, executor=executor, eager=eager, seed=seed)
@@ -584,6 +768,15 @@ class GradFunction:
     tensors gives a dict of gradients. Loops and branches in ``fn`` are differentiated as written
     (one program for every length, see docs/AUTODIFF.md); ``loop_memory`` picks how loops keep what
     their backward needs ("auto", "store", "recompute", "sqrt").
+
+    Args:
+        fn: the native function.
+        wrt: the name of one tensor parameter, or a list of names.
+        loop_memory: "auto" (default), "store", "recompute" or "sqrt".
+
+    Raises:
+        TypeError: ``fn`` is not a native function.
+        InputError: ``wrt`` is empty or names no tensor parameter of ``fn``.
     """
 
     def __init__(self, fn: "NativeFunction", wrt, loop_memory: str = "auto"):
@@ -623,7 +816,14 @@ class GradFunction:
         return hit
 
     def program(self, **static) -> Program:
-        """The gradient program (forward and backward in one IR program)."""
+        """The gradient program (forward and backward in one IR program).
+
+        Args:
+            static: values for the static (non tensor) arguments of ``fn``; those left out use their defaults.
+
+        Returns:
+            The gradient IR Program.
+        """
         c = self.fn.specialize(**static)
         return self._prepared(c, self.fn._key({**self.fn._default_static(), **static}))[0]
 
@@ -654,7 +854,48 @@ class GradFunction:
 
 
 def grad(fn: "NativeFunction", wrt, loop_memory: str = "auto") -> GradFunction:
-    """Gradients of a native function's scalar result: ``value, g = truestar.grad(loss, wrt="params")(...)``."""
+    """Gradients of a native function's scalar result: ``value, g = truestar.grad(loss, wrt="params")(...)``.
+
+    The first result of ``fn`` must be a float scalar (a loss). Loops and branches are differentiated
+    as written, one gradient program for every length (docs/AUTODIFF.md). A gradient has the
+    structure of its parameter: a dict of tensors gives a dict of gradients.
+
+    Args:
+        fn: a ``@truestar.native`` function whose first result is a float scalar.
+        wrt: the name of one tensor parameter of ``fn``, or a list or tuple of names.
+        loop_memory: how loops keep what their backward needs: "auto" (default), "store",
+            "recompute" or "sqrt".
+    Returns:
+        A ``GradFunction``. Calling it with the arguments of ``fn`` returns ``(value, grads)``:
+        ``value`` is what ``fn`` returns, ``grads`` the gradient of the first result for the one
+        name in ``wrt`` (a str), or a tuple of gradients in ``wrt`` order (a list). Its
+        ``program(**static)`` is the forward and backward IR program.
+    Raises:
+        TypeError: when ``fn`` is not a native function.
+        InputError: when ``wrt`` names no tensor parameter of ``fn``, when the first result of ``fn``
+            is not a float scalar, or when a call's arguments do not match the signature.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, ops
+
+        @truestar.native
+        def loss(w: Tensor[3, 2, "f64"], x: Tensor["B", 3, "f64"]) -> Tensor["f64"]:
+            return ops.sum(ops.tanh(x @ w) ** 2)
+
+        w = torch.randn(3, 2, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        x = torch.randn(5, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+        value, gw = truestar.grad(loss, wrt="w")(w, x)
+
+        wt = w.clone().requires_grad_(True)
+        want = (torch.tanh(x @ wt) ** 2).sum()
+        want.backward()
+        assert abs(float(value) - float(want)) < 1e-12
+        assert gw.shape == w.shape and torch.allclose(gw, wt.grad, rtol=1e-10, atol=1e-12)
+
+        value, (gw2, gx) = truestar.grad(loss, wrt=["w", "x"])(w, x)
+        assert gx.shape == x.shape and torch.allclose(gw2, gw, rtol=1e-12, atol=1e-14)
+    """
     return GradFunction(fn, wrt, loop_memory)
 
 
@@ -663,7 +904,18 @@ class ValueAndGrad:
     """``truestar.value_and_grad(fn, wrt, has_aux=False)``, JAX's convention on top of
     ``truestar.grad``: without ``has_aux`` ``fn`` must return only its scalar loss and a call gives
     ``(loss, grads)``; with ``has_aux`` ``fn`` returns ``(loss, aux)`` (aux any structure of tensors,
-    not differentiated) and a call gives ``((loss, aux), grads)``."""
+    not differentiated) and a call gives ``((loss, aux), grads)``.
+
+    Args:
+        fn: the native function; it returns the scalar loss, or ``(loss, aux)`` with ``has_aux``.
+        wrt: the name of one tensor parameter, or a list of names.
+        has_aux: True when ``fn`` returns ``(loss, aux)`` (default False).
+        loop_memory: how loops keep what their backward needs: "auto" (default), "store", "recompute" or "sqrt".
+
+    Raises:
+        TypeError: ``fn`` is not a native function.
+        InputError: ``wrt`` names no tensor parameter of ``fn``.
+    """
 
     def __init__(self, fn: "NativeFunction", wrt, has_aux: bool = False, loop_memory: str = "auto"):
         self.grad_fn = GradFunction(fn, wrt, loop_memory)
@@ -676,6 +928,13 @@ class ValueAndGrad:
                          file=fn.src.file, line=fn.src.line_of(fn.src.tree))
 
     def program(self, **static) -> Program:
+        """The program that computes the value and the gradients together.
+
+        Args:
+            **static: values for the static (non tensor) arguments; those left out use their defaults.
+        Returns:
+            The IR ``Program``.
+        """
         return self.grad_fn.program(**static)
 
     def __call__(self, *args, **kwargs):
@@ -691,7 +950,53 @@ class ValueAndGrad:
 
 def value_and_grad(fn: "NativeFunction", wrt, has_aux: bool = False, loop_memory: str = "auto") -> ValueAndGrad:
     """``loss, g = truestar.value_and_grad(f, wrt="p")(...)``; with ``has_aux=True``,
-    ``(loss, aux), g = ...`` (see ``ValueAndGrad``)."""
+    ``(loss, aux), g = ...`` (see ``ValueAndGrad``).
+
+    JAX's convention on top of ``truestar.grad``: without ``has_aux`` the function returns only its
+    scalar loss; with ``has_aux`` it returns ``(loss, aux)``, where ``aux`` is any structure of
+    tensors that is returned but not differentiated.
+
+    Args:
+        fn: a ``@truestar.native`` function returning a float scalar loss, or ``(loss, aux)``.
+        wrt: the name of one tensor parameter of ``fn``, or a list or tuple of names.
+        has_aux: False (default) when ``fn`` returns only the loss, True when it returns ``(loss, aux)``.
+        loop_memory: how loops keep what their backward needs: "auto" (default), "store",
+            "recompute" or "sqrt".
+    Returns:
+        A ``ValueAndGrad``. Calling it with the arguments of ``fn`` returns ``(loss, grads)``, or
+        ``((loss, aux), grads)`` with ``has_aux``; ``grads`` is one gradient (``wrt`` a str) or a
+        tuple of gradients in ``wrt`` order.
+    Raises:
+        TypeError: when ``fn`` is not a native function.
+        InputError: when ``wrt`` names no tensor parameter of ``fn``; at a call, when ``fn`` returns
+            more than its loss without ``has_aux``, or not a pair with ``has_aux``, or when the
+            arguments do not match the signature.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, ops
+
+        @truestar.native
+        def loss_only(w: Tensor[3, 2, "f64"], x: Tensor["B", 3, "f64"]) -> Tensor["f64"]:
+            return ops.sum(ops.tanh(x @ w) ** 2)
+
+        @truestar.native
+        def loss_aux(w: Tensor[3, 2, "f64"], x: Tensor["B", 3, "f64"]):
+            y = ops.tanh(x @ w)
+            return ops.sum(y ** 2), {"y": y, "mean": ops.mean(y)}
+
+        w = torch.randn(3, 2, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        x = torch.randn(5, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+        loss, g = truestar.value_and_grad(loss_only, wrt="w")(w, x)
+        (loss2, aux), g2 = truestar.value_and_grad(loss_aux, wrt="w", has_aux=True)(w, x)
+
+        wt = w.clone().requires_grad_(True)
+        y = torch.tanh(x @ wt)
+        (y ** 2).sum().backward()
+        assert abs(float(loss) - float((y ** 2).sum())) < 1e-12 and abs(float(loss2) - float(loss)) < 1e-12
+        assert torch.allclose(g, wt.grad, rtol=1e-10, atol=1e-12) and torch.allclose(g2, g, rtol=1e-12, atol=1e-14)
+        assert torch.allclose(aux["y"], y.detach(), rtol=1e-12, atol=1e-14)
+    """
     return ValueAndGrad(fn, wrt, has_aux, loop_memory)
 
 # ----------------------------------------------------------------------------- emitting into a builder

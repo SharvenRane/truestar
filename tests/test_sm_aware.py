@@ -72,6 +72,20 @@ def test_seventy_sms_give_exactly_the_measured_defaults(limits):
         M, N, Kd = (int(v) for v in shape.split("x"))
         p = plan(N, Kd, variant.split("-")[0], tf32="tf32" in variant, det=variant.endswith("-det"))
         env = {p.m.size.name: M}
+        if not variant.endswith("-det"):
+            # since 2026-11-29 the default mode walks K as deterministic mode does (batch invariant
+            # rows, tests/test_batch_invariance.py): its default is the deterministic entry, and the
+            # measured class config it launched before is heuristic_config
+            assert tb.heuristic_config(p, env) == default, key
+            default, cands = table[f"{variant}-det {shape}"]
+        if M > 64:      # symbolic rows above the buckets take the frozen walk now (FROZEN_ABOVE_BUCKETS)
+            c = tb.default_config(p, env)
+            assert c == tb._fit_walk(p, dict(tb._contraction_heuristic(p, env), **tb.frozen_walk(p, env))), key
+            continue
+        small = tb._small_m_config(p, env, M, tb.frozen_walk(p, env))
+        if small is not None:   # the small row count rule (tests/test_small_m_rule.py) replaces the bucket tile
+            assert tb.default_config(p, env) == small, key
+            continue            # its candidates are built around that config
         assert tb.default_config(p, env) == default, key
         assert tb.candidates(p, env) == cands, key
 
@@ -98,19 +112,19 @@ def test_few_sms_follow_the_26_sm_measurements(limits, shape, cfg):
     limits(26)
     M, N, Kd = shape
     p = plan(N, Kd)
-    c = tb.default_config(p, {p.m.size.name: M})
+    c = tb.heuristic_config(p, {p.m.size.name: M})
     assert (c["BM"], c["BN"], c["BK"], c["num_warps"], c["num_stages"], c["SPLIT_K"]) == cfg
 
 
 @pytest.mark.parametrize("det,shape,cfg", [
     # 58 SMs (an L4): (M, N, K) -> (BM, BN, BK, warps, stages, SPLIT_K), the L4 sweep's best tile
     # wherever the 70 SM rules do not split K; where they split, their config is kept
-    (True, (1, 4096, 4096), (16, 32, 64, 2, 3, 1)),     # K chunks, one program per tile
+    (True, (1, 4096, 4096), (16, 64, 64, 1, 2, 4)),     # the small row count rule (2026-11-29): split along the K chunks
     (True, (4096, 4096, 4096), (128, 256, 16, 8, 3, 1)),   # K chunks: 128 x 256 measured best on the L4
-    (True, (16, 1024, 16384), (16, 64, 64, 2, 3, 4)),   # K chunks split across programs: 70 SM rule
-    (True, (64, 2048, 2048), (64, 128, 16, 4, 3, 4)),
+    (True, (16, 1024, 16384), (16, 16, 64, 2, 3, 1)),   # the row bucket tile: 64 programs without a K split
+    (True, (64, 2048, 2048), (64, 16, 64, 1, 3, 1)),     # the 33-64 row bucket tile, frozen BK 64
     (True, (128, 256, 8192), (64, 128, 16, 4, 3, 16)),
-    (True, (64, 2048, 1024), (64, 16, 32, 1, 3, 1)),     # K 1024: one chain, the 58 SM tile
+    (True, (64, 2048, 1024), (64, 16, 64, 1, 3, 1)),     # K 1024: one chain, the 58 SM tile (BK frozen at 64)
     (True, (512, 1024, 256), (128, 64, 16, 4, 3, 1)),   # a wave of 128 x 64 tiles: 70 SM rule
     (True, (1024, 1024, 1024), (256, 128, 16, 8, 3, 1)),
     (True, (8192, 256, 1024), (64, 128, 16, 4, 3, 1)),
@@ -122,7 +136,15 @@ def test_mid_sms_follow_the_58_sm_measurements(limits, det, shape, cfg):
     limits(58)
     M, N, Kd = shape
     p = plan(N, Kd, det=det)
-    c = tb.default_config(p, {p.m.size.name: M})
+    env = {p.m.size.name: M}
+    if not det:
+        c = tb.heuristic_config(p, env)
+    elif M > 64:    # above the buckets: the measured tile on the frozen walk (FROZEN_ABOVE_BUCKETS)
+        c = tb.default_config(p, env)
+        assert c == tb._fit_walk(p, dict(tb._contraction_heuristic(p, env), **tb.frozen_walk(p, env)))
+        return
+    else:
+        c = tb.default_config(p, env)
     assert (c["BM"], c["BN"], c["BK"], c["num_warps"], c["num_stages"], c["SPLIT_K"]) == cfg
 
 
@@ -147,14 +169,18 @@ def test_few_sms_half_and_tf32_follow_the_26_sm_measurements(limits, dtype, tf32
     limits(26)
     M, N, Kd = shape
     p = plan(N, Kd, dtype, tf32)
-    c = tb.default_config(p, {p.m.size.name: M})
+    c = tb.heuristic_config(p, {p.m.size.name: M})
     assert (c["BM"], c["BN"], c["BK"], c["num_warps"], c["num_stages"], c["SPLIT_K"]) == cfg
-    p.deterministic = True                 # without split K the tall K rules give way
+    assert p.deterministic                 # every contraction: without split K the tall K rules give way
     d = tb.default_config(p, {p.m.size.name: M})
     assert d["SPLIT_K"] == 1
     if cfg[5] > 1:
         limits(70)
-        assert d == tb.default_config(p, {p.m.size.name: M})
+        d70 = tb.default_config(p, {p.m.size.name: M})
+        if M > 64:      # the measured tile of each GPU on the one frozen walk
+            assert (d["BK"], d["KTAIL"], d["SPLIT_K"]) == (d70["BK"], d70["KTAIL"], d70["SPLIT_K"])
+        else:   # a row bucket: the tile fills this GPU's SMs, the K walk is the same on both
+            assert (d["BK"], d["KTAIL"], d["SPLIT_K"]) == (d70["BK"], d70["KTAIL"], d70["SPLIT_K"])
 
 
 @pytest.mark.parametrize("sms", [8, 26, 47, 70, 132])
@@ -203,6 +229,7 @@ def test_shared_memory_budget_follows_the_device(limits):
 
 def test_split_k_workspace_stays_a_small_share_of_gpu_memory(limits):
     p = plan(4096, 16384)
+    p.deterministic, p.kchunk = False, 0   # the generic split rule (heuristic_config's)
     env = {p.m.size.name: 2048}
     limits(26, memory=8 * 1024 ** 3)
     roomy = tb._split_k(p, env, 128, 256, 10 ** 6)
@@ -261,6 +288,8 @@ def test_mid_sm_deterministic_tiles_keep_the_bits(limits, shape):
     mid = tb.default_config(p, env)
     limits(70)
     ref = tb.default_config(p, env)
+    if mid == ref:      # a row bucket takes one tile on both; compare with the 70 SM tile of before
+        ref = tb._cfg(32, 64, 32, 2, 4) if M > 16 else tb._cfg(16, 64, 64, 2, 3)
     assert mid != ref and mid["SPLIT_K"] == ref["SPLIT_K"] == 1
     outs = [K.compile(kern, "cuda", deterministic=True, _config=c)(x=x, w=w, b=b) for c in (mid, ref)]
     assert torch.equal(outs[0], outs[1])
@@ -329,8 +358,70 @@ def test_the_tuner_skips_a_refused_candidate_with_its_reason(monkeypatch, tmp_pa
     safe = tb._cfg(16, 64, 64, 2, 3)
     ck = K.compile(kern, "cuda", tune=True)
     monkeypatch.setattr(tb, "candidates", lambda p_, env: [safe, cfg])
+    monkeypatch.setattr(tb, "order_candidates", lambda p_, env: [safe, cfg])   # every contraction tunes in order
     before = len(tune.stats.log)
     ck(x=x, w=w, b=b)
     rec = tune.stats.log[before]
     assert any("TS700" in why for _, why in rec["failed"])
     assert ck.launch_configs()[0][1] == safe
+
+
+def _folded_plan(det):
+    """[B, T, C] @ W^T: the batch axes fold into M (most transformer linears)."""
+    g = Graph()
+    x = g.input("x", (K.sym("B"), K.sym("T"), 512), "float32")
+    w = g.input("w", (256, 512), "float32")
+    (_, kern), = g.fuse({"y": x @ g.transpose(w, 0, 1)})
+    return tb.generate(ir.canonicalize(kern)[0], {"deterministic": True} if det else {})[1]
+
+
+def test_folded_contractions_keep_their_tiles_on_few_and_mid_sm_gpus(limits, monkeypatch):
+    """K-01: a folded contraction never takes the few SM (or mid SM) strict float32 tiles, whose
+    bits were measured equal on plain [M, K] contractions only; its deterministic default is the
+    same config on every SM count, and it is not config free for the order check."""
+    def refuse(*a, **k):
+        raise AssertionError("a folded contraction took the few/mid SM tiles")
+    p = _folded_plan(det=True)
+    assert p.fold
+    for M in (1, 16, 64, 300):
+        env = {"s0": 4, "s1": M}
+        limits(tb.REF_SMS)
+        ref = tb.default_config(p, env)
+        with monkeypatch.context() as m:
+            m.setattr(tb, "_few_sm_ieee", refuse)
+            m.setattr(tb, "_mid_sm_ieee", refuse)
+            for sms in (20, 26, 40, 47, 56, 132):
+                limits(sms)
+                assert tb.default_config(p, env) == ref, (M, sms)
+                assert tb.default_config(_folded_plan(det=False), env)["BM"] >= 16
+        assert tb.bits_follow_config(p, env)
+    # The same strict float32 shape without folded axes does follow the SM class, by one rule on
+    # every GPU: outside deterministic mode, and above the 64 row buckets in it, the tiles measured
+    # for the class (_few_sm_ieee below FEW_SMS, the reference rules on 70 SMs). Up to 64 rows a
+    # deterministic plain contraction takes the row bucket table on 26 SMs exactly as on 70: the
+    # _few_sm_ieee tiles walk K by BK 16 or 32 and the 70 SM ones by 16, 32 or 64, depending on the
+    # rows, and BK can change the bits (BK 64 against 32 on sm_120), so a class tile there would tie
+    # a row's bits to its batch and to the GPU. The table fills this GPU's SMs through BN and BM.
+    det, fast = plan(256, 512, det=True), plan(256, 512)
+    assert not det.fold and not fast.fold
+    orig = tb._few_sm_ieee
+    called = []
+    monkeypatch.setattr(tb, "_few_sm_ieee", lambda *a, **k: called.append(1) or orig(*a, **k))
+
+    def few(p, M, sms):
+        limits(sms)
+        called.clear()
+        c = tb.default_config(p, {p.m.size.name: M})
+        return bool(called), c
+    frozen = tb.frozen_walk(det, {})
+    for M in (1, 16, 64, 65, 300):
+        # the default mode takes the deterministic rule since 2026-11-29 (batch invariant rows)
+        assert few(fast, M, 26)[1] == few(det, M, 26)[1] and few(fast, M, 70)[1] == few(det, M, 70)[1]
+        (c26, small), (c70, big) = few(det, M, 26), few(det, M, 70)
+        assert c26 == (M > 64) and not c70, M
+        if M <= 64:
+            for c in (small, big):
+                assert (c["BK"], c["KTAIL"], c["SPLIT_K"]) == (frozen["BK"], frozen["KTAIL"], 1)
+            n26, n70 = (tb._programs(M, 256, c["BM"], c["BN"]) for c in (small, big))
+            assert n26 <= n70       # one rule scaled by the SM count: fewer, larger tiles on fewer SMs
+    assert few(det, 64, 26)[1] != few(det, 64, 70)[1]

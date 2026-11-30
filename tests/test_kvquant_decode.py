@@ -53,7 +53,7 @@ def test_none_is_the_dense_step_unchanged(model):
         Q.make_decode_step(model, "int16")
 
 
-@pytest.mark.parametrize("fmt", ["int8", "fp8"])
+@pytest.mark.parametrize("fmt", [pytest.param("int8", marks=pytest.mark.slow), "fp8"])
 def test_compiled_quantized_decode(model, prefilled, fmt):
     from truestar.compiler import compile_program
     ids0, kc, vc, n = prefilled

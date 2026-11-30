@@ -139,12 +139,11 @@ check_bounds()
 
 
 def check_device(device_index: Optional[int] = None) -> None:
-    """Refuse a GPU this mode was not proven for: ROCm or below sm_80 (TS1331)."""
+    """Refuse a GPU this mode was not proven for: NVIDIA below sm_80 (TS1331). AMD GPUs take the
+    int8 engine for every K block, integer arithmetic that needs no alignment window."""
     import torch
     if getattr(torch.version, "hip", None):
-        raise PortableTensorCoreError(
-            "TS1331", "portable tensor cores are proven for NVIDIA sm_80 and newer only; AMD matrix "
-                      "cores were not measured")
+        return     # AMD: every block runs on the int8 engine (triton_source(hip=True)), no window
     if torch.cuda.is_available():
         cap = torch.cuda.get_device_capability(device_index)
         if tuple(cap) < MIN_CAPABILITY:
@@ -198,12 +197,48 @@ def _tsx_f32(i):
 
 
 @triton.jit
+def _tsx_cnt(x, y):
+    # (BM, BN) count of k with x[m, k] and y[k, n] both set (0/1 float16 operands, exact)
+    return tl.dot(x.to(tl.float16), y.to(tl.float16), out_dtype=tl.float32)
+
+
+@triton.jit
+def _tsx_special(a, b, s):
+    # the IEEE value of every output a row or column of which holds an inf or a NaN: each such
+    # output has a non finite product, so the finite products do not change it: NaN when a
+    # product is NaN (a NaN operand, or inf * 0) or products of both infinite signs occur, else
+    # the sign of the infinite products
+    ia = tl.abs(a) == float("inf")
+    ib = tl.abs(b) == float("inf")
+    pa = a > 0.0
+    na = a < 0.0
+    pb = b > 0.0
+    nb = b < 0.0
+    za = a == 0.0
+    zb = b == 0.0
+    pos = (_tsx_cnt(ia & pa, pb) + _tsx_cnt(ia & na, nb) + _tsx_cnt(pa & ~ia, ib & pb)
+           + _tsx_cnt(na & ~ia, ib & nb))
+    neg = (_tsx_cnt(ia & pa, nb) + _tsx_cnt(ia & na, pb) + _tsx_cnt(pa & ~ia, ib & nb)
+           + _tsx_cnt(na & ~ia, ib & pb))
+    zero_inf = _tsx_cnt(ia, zb) + _tsx_cnt(za, ib)
+    a_nan = tl.max((a != a).to(tl.int32), axis=1) != 0
+    b_nan = tl.max((b != b).to(tl.int32), axis=0) != 0
+    nan = a_nan[:, None] | b_nan[None, :] | (zero_inf > 0.0) | ((pos > 0.0) & (neg > 0.0))
+    s = tl.where(pos > 0.0, float("inf"), s)
+    s = tl.where(neg > 0.0, float("-inf"), s)
+    return tl.where(nan, float("nan"), s)
+
+
+@triton.jit
 def _tsx_xdot_e(a, b, TF32: tl.constexpr, INT8: tl.constexpr):
     a = a.to(tl.float32)
     b = b.to(tl.float32)
     if TF32:
         a = _tsx_tf32(a)
         b = _tsx_tf32(b)
+    # after the TF32 rounding, which can carry a value near the float32 maximum to inf
+    a_bad = tl.max(((a - a) != 0.0).to(tl.int32), axis=1)
+    b_bad = tl.max(((b - b) != 0.0).to(tl.int32), axis=0)
     ea = _tsx_exp(tl.max(tl.abs(a), axis=1) * 1.0078125)
     eb = _tsx_exp(tl.max(tl.abs(b), axis=0) * 1.0078125)
     a0, a1, a2 = _tsx_digits(a * _tsx_p2(7 - ea)[:, None])
@@ -237,7 +272,10 @@ def _tsx_xdot_e(a, b, TF32: tl.constexpr, INT8: tl.constexpr):
         i2 = tl.dot(a2, b0, f).to(tl.int32, bitcast=True) - 1262485504
     s = _tsx_f32(i2) * 0.0078125 + _tsx_f32(i1)
     s = s * 0.0078125 + _tsx_f32(i0)
-    return s * _tsx_p2(ea - 7)[:, None] * _tsx_p2(eb - 7)[None, :]
+    s = s * _tsx_p2(ea - 7)[:, None] * _tsx_p2(eb - 7)[None, :]
+    if tl.max(a_bad, axis=0) + tl.max(b_bad, axis=0) > 0:   # rare: only a block with inf or NaN
+        s = _tsx_special(a, b, s)
+    return s
 
 
 @triton.jit
@@ -248,8 +286,16 @@ def _tsx_xdot(a, b, KB: tl.constexpr, TF32: tl.constexpr):
 '''
 
 
-def triton_source() -> str:
-    """The Triton helpers a portable tensor core module defines (``_tsx_xdot`` and its parts)."""
+def triton_source(hip: bool = False) -> str:
+    """The Triton helpers a portable tensor core module defines (``_tsx_xdot`` and its parts).
+
+    ``hip=True`` (an AMD target) uses the int8 engine for K blocks of 16 too: the fp16 engine's
+    exactness rests on the NVIDIA alignment window (TC_FRAC_BITS_MIN), which was never measured on
+    AMD matrix cores, while the int8 engine is integer arithmetic on any GPU. Same digits, so the
+    same bits as the fp16 engine (and as emulate_matmul)."""
+    if hip:
+        return TRITON_SOURCE.replace("return _tsx_xdot_e(a, b, TF32, KB >= 32)",
+                                     "return _tsx_xdot_e(a, b, TF32, KB >= 16)")
     return TRITON_SOURCE
 
 
@@ -318,7 +364,31 @@ def emulate_block(a: np.ndarray, b: np.ndarray, tf32: bool = False) -> np.ndarra
     s = ((f2 * w).astype(_F32) + f1).astype(_F32)
     s = ((s * w).astype(_F32) + f0).astype(_F32)
     with np.errstate(over="ignore", under="ignore"):
-        return ((s * _p2(ea - TOP)[:, None]).astype(_F32) * _p2(eb - TOP)[None, :]).astype(_F32)
+        s = ((s * _p2(ea - TOP)[:, None]).astype(_F32) * _p2(eb - TOP)[None, :]).astype(_F32)
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        s = ieee_special(a, b, s)
+    return s
+
+
+def ieee_special(a: np.ndarray, b: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """``s`` with the IEEE value of a @ b at every output whose row of ``a`` or column of ``b``
+    holds an inf or a NaN (``_tsx_special`` computes the same on the device). Such an output has a
+    non finite product, so the finite products cannot change it: NaN when a product is NaN (a
+    NaN operand, or inf * 0) or both infinite signs occur, else the sign of the infinite ones."""
+    def cnt(x, y):
+        return x.astype(np.int64) @ y.astype(np.int64)
+    with np.errstate(invalid="ignore"):
+        ia, ib = np.isinf(a), np.isinf(b)
+        pa, na, pb, nb = a > 0, a < 0, b > 0, b < 0
+        pos = cnt(ia & pa, pb) + cnt(ia & na, nb) + cnt(pa & ~ia, ib & pb) + cnt(na & ~ia, ib & nb)
+        neg = cnt(ia & pa, nb) + cnt(ia & na, pb) + cnt(pa & ~ia, ib & nb) + cnt(na & ~ia, ib & pb)
+        zero_inf = cnt(ia, b == 0) + cnt(a == 0, ib)
+    nan = np.isnan(a).any(axis=1)[:, None] | np.isnan(b).any(axis=0)[None, :] | (zero_inf > 0)         | ((pos > 0) & (neg > 0))
+    s = s.copy()
+    s[pos > 0] = np.inf
+    s[neg > 0] = -np.inf
+    s[nan] = np.nan
+    return s
 
 
 def emulate_matmul(a: np.ndarray, b: np.ndarray, kb: int = PORTABLE_BK, tf32: bool = False) -> np.ndarray:

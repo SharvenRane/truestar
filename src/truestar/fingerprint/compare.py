@@ -19,7 +19,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from .run import SCHEMA
 
 ENV_KEYS = ("gpu", "capability", "sm_count", "gpu_memory_mib", "driver", "cuda_runtime", "cudnn", "torch",
-            "triton", "torchvision", "numpy", "python", "platform", "cpu", "truestar")
+            "triton", "torchvision", "numpy", "python", "platform", "cpu", "truestar",
+            "enable_fp_fusion", "triton_default_fp_fusion", "TRITON_DEFAULT_FP_FUSION",
+            "fpstrict_hook", "fpstrict_key")
 
 
 class FingerprintFileError(Exception):

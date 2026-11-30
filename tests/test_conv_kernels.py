@@ -108,6 +108,96 @@ def test_conv_kernel_matches_float64(device, stride, pad, dil):
     assert rel_err(y, ref) < 2e-5
 
 
+def _conv_bias_kernel(C, O, H, W, KH, KW):
+    """relu(conv(x, w) + b), no padding: a convolution with a bias epilogue."""
+    N = K.sym("N")
+    OH, OW = H - KH + 1, W - KW + 1
+    x, w, b = K.buffer("x", (N, C, H, W)), K.buffer("w", (O, C, KH, KW)), K.buffer("b", (O,))
+    n, o, i, j = K.axis("n", N), K.axis("o", O), K.axis("i", OH), K.axis("j", OW)
+    c, u, v = K.axis("c", C), K.axis("u", KH), K.axis("v", KW)
+    xl = K.Load(x, (n, c, K.strided([(i, 1), (u, 1)]), K.strided([(j, 1), (v, 1)])), pad=0.0)
+    e = K.reduce_sum(c, K.reduce_sum(u, K.reduce_sum(v, xl * w[o, c, u, v])))
+    return K.kernel("convb", [K.output("y", (n, o, i, j), K.relu(e + b[o]))])
+
+
+CONV_K_CASES = {"1x1_c32": (32, 24, 6, 5, 1, 1),     # tap loop, one channel block at BK 32 and 64
+                "1x1_c48": (48, 16, 5, 5, 1, 1),     # one block at BK 64 only
+                "flat_k30": (5, 7, 9, 8, 3, 2)}      # flat K 30: one slab at BK 32 and 64
+
+
+@needs_gpu
+@pytest.mark.parametrize("det", [False, True])
+@pytest.mark.parametrize("case", sorted(CONV_K_CASES))
+def test_conv_bits_do_not_follow_the_k_block(case, det):
+    """A convolution with a bias whose K loop is one trip (a 1x1 convolution with at most BK
+    channels, or a flat K at most BK): Triton folds the bias into the dot's accumulator there, so
+    the sum started from the bias with BK 32 and from zero with BK 16, and the bits followed BK.
+    The K sum starts from the opaque zero (triton_backend._acc_zero), in both modes."""
+    C, O, H, W, KH, KW = CONV_K_CASES[case]
+    k = _conv_bias_kernel(C, O, H, W, KH, KW)
+    assert tb.plan(k).kind == "conv"
+    g = torch.Generator().manual_seed(3)
+    ins = {"x": torch.randn(3, C, H, W, generator=g).cuda(),
+           "w": (torch.randn(O, C, KH, KW, generator=g) / math.sqrt(C * KH * KW)).cuda(),
+           "b": torch.randn(O, generator=g).cuda()}
+    probe = K.compile(k, "cuda", tune=False, deterministic=det)
+    ref = probe(**ins)
+    p, env = probe.art.plan, next(iter(probe._fast.values())).env
+    d = tb.default_config(p, env)
+    seen = 0
+    for bk in (16, 32, 64):
+        c = dict(d, BK=bk)
+        if tb.check_config(p, env, c) is not None:
+            continue
+        assert torch.equal(K.compile(k, "cuda", _config=c, deterministic=det)(**ins), ref), c
+        seen += 1
+    assert seen == 3
+    want = F.relu(F.conv2d(ins["x"].double().cpu(), ins["w"].double().cpu(), ins["b"].double().cpu()))
+    assert rel_err(ref, want) < 2e-5
+
+
+def test_conv_starts_its_k_sum_from_the_opaque_zero():
+    """No GPU needed: the generated conv source, default and deterministic."""
+    from truestar.kernel import ir as kir
+    for det in (False, True):
+        src = tb.generate(kir.canonicalize(_conv_bias_kernel(32, 24, 6, 5, 1, 1))[0], {"deterministic": det})[0]
+        starts = [ln.strip() for ln in src.splitlines() if ln.strip().startswith("acc = tl.zeros")]
+        assert starts and all(ln.endswith("+ pid.to(tl.float32) * 0.0") for ln in starts), (det, starts)
+
+
+def _f64_concat_cos_kernel():
+    """y[l] = cos(a[l] if l < 16 else a[l - 16]) in float64: the rotary cos of float64 angles, whose
+    concatenation reads through strided loads, as in a float64 island of a float32 program."""
+    from truestar.kernel import ir as kir
+    a = K.buffer("a", (32,), "float64")
+    lane = K.axis("l", 32)
+    lo = K.Load(a, (lane,))
+    hi = K.Load(a, (K.strided([(lane, 1)], -16),), pad=0.0)
+    cat = kir.Where(kir.Binary("lt", lane, kir.Const(16.0)), lo, hi)
+    return K.kernel("cos64", [K.output("y", (lane,), kir.Unary("cos", cat), "float64")])
+
+
+def test_a_float64_kernel_does_its_strided_loads_in_float64():
+    """No GPU needed: a strided load converts to the kernel's math dtype like an ordinary load. It
+    converted to float32 always, so a float64 island read through a concatenation (the rotary cos
+    of float64 angles) took a float32 cos: 1.67e-05 off float64 at position 2100 (TS1600 bar 1e-09)."""
+    from truestar.kernel import ir as kir
+    src = tb.generate(kir.canonicalize(_f64_concat_cos_kernel())[0], {})[0]
+    loads = [ln.split("=")[0].strip() for ln in src.splitlines() if "tl.load(" in ln]
+    assert len(loads) == 2 and "sv" in src          # one ordinary load, one strided (masked) load
+    for v in loads:
+        assert f"{v}.to(tl.float64)" in src and f"{v}.to(tl.float32)" not in src, src
+
+
+@needs_gpu
+def test_a_float64_kernel_takes_a_float64_cos_through_strided_loads():
+    a = torch.arange(32, dtype=F64).cuda() * 65.625 + 0.1     # angles up to 2035 rad
+    y = K.compile(_f64_concat_cos_kernel(), "cuda")(a=a).cpu()
+    a = a.cpu()
+    want = torch.cos(torch.cat([a[:16], a[:16]]))
+    assert y.dtype == F64 and (y - want).abs().max().item() < 1e-13   # float32 math: about 1e-04
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_exact_division_reads_only_where_it_divides(device):
     """y[h] = g[(h + 1) / 2] where exact: the gather form of a stride 2 transposed read."""
@@ -295,7 +385,8 @@ GRAD_CASES = {
 
 @pytest.mark.parametrize("device,dtype", [c for c in CONFIGS if c[1] != "bfloat16"])
 @pytest.mark.parametrize("case", sorted(GRAD_CASES))
-def test_gradient_ops_compile_to_truestar_kernels(device, dtype, case):
+def test_gradient_ops_compile_to_truestar_kernels(device, dtype, case, monkeypatch):
+    monkeypatch.setenv("TRUESTAR_NATIVE_CONV_GRAD", "0")   # the kernel rules (the native kernels: below)
     build, shapes = GRAD_CASES[case]
     b = Builder(case)
     vals = [b.input(f"x{i}", torch.float32, s) for i, s in enumerate(shapes)]
@@ -311,9 +402,12 @@ def test_gradient_ops_compile_to_truestar_kernels(device, dtype, case):
 @needs_gpu
 @pytest.mark.parametrize("case", ["conv2d_weight_grad_wide", "conv2d_weight_grad", "conv2d_input_grad_s2",
                                   "conv2d_input_grad_s2_k4_p2"])
-def test_gradient_kernels_are_bitwise_deterministic(case):
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_gradient_kernels_are_bitwise_deterministic(case, native, monkeypatch):
     """The split weight gradient adds its partial sums in a fixed order and the parity input
-    gradient drops only zero terms: two calls give the same bits, and a fresh compile too."""
+    gradient drops only zero terms: two calls give the same bits, and a fresh compile too. Both for
+    the kernel rules and for the native kernels (compiler/conv_bwd.py)."""
+    monkeypatch.setenv("TRUESTAR_NATIVE_CONV_GRAD", native)
     build, shapes = GRAD_CASES[case]
     b = Builder(case)
     vals = [b.input(f"x{i}", torch.float32, s) for i, s in enumerate(shapes)]
@@ -336,7 +430,11 @@ def test_training_conv_splits_depend_on_shapes_only():
 
 
 @needs_gpu
-def test_resnet_block_backward_compiles_without_library_kernels():
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_resnet_block_backward_compiles_without_library_kernels(native, monkeypatch):
+    """No torch library kernel: with the native conv gradients on, the only library steps are
+    Truestar's own conv gradient kernels."""
+    monkeypatch.setenv("TRUESTAR_NATIVE_CONV_GRAD", native)
     torchvision = pytest.importorskip("torchvision")
     torch.manual_seed(0)
     model = torchvision.models.resnet18(num_classes=10).eval()
@@ -354,7 +452,12 @@ def test_resnet_block_backward_compiles_without_library_kernels():
     want = torch.autograd.grad(m(xr), [xr] + [dict(m.named_parameters())[n] for n in names], v.double())
     for o, w in zip(outs[1:], want):
         assert rel_err(o, w) < 2e-4
-    assert cp.report.library == [] and cp.report.fallbacks == []
+    lib = cp.report.library
+    assert cp.report.fallbacks == []
+    if native == "0":
+        assert lib == []
+    else:
+        assert len(lib) == 8 and all(e["impl"].startswith("truestar conv2d_") for e in lib)
 
 
 # ----------------------------------------------------------------------------- the checks catch breaks

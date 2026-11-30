@@ -1,5 +1,5 @@
 """Data parallel, sharded state and the gradient sync beyond 2 ranks (ledger row P66): 1, 3 and 4 real
-gloo processes on the CPU, each the same DeviceComm a GPU job uses (docs/TRAINING.md, Multi GPU).
+gloo processes on the CPU, each the same DeviceComm a GPU job uses (docs/history/TRAINING_LOG.md, Multi GPU).
 
 Bitwise where the design promises it (fixed order sums against one process that adds the same per
 replica pieces in rank order; sharded state against replicated state), within 1e-12 against the
@@ -20,10 +20,28 @@ needs_gloo = pytest.mark.skipif(not (torch.distributed.is_available() and torch.
                                 reason="needs torch.distributed with gloo")
 
 
+def _rank_entry(target, *args):
+    """Run one rank and end its process with os._exit: its exit code is the rank's own verdict. A
+    rank that returned normally used to abort now and then under load (exit -6, "terminate called
+    without an active exception", no Python frame: in the interpreter's teardown, after leave()),
+    when C++ static destruction met a gloo thread still joinable. Skipping that teardown is what
+    parallel.realranks does for real rank processes too."""
+    import traceback
+    code = 0
+    try:
+        target(*args)
+    except BaseException:  # noqa: BLE001 - printed, and the exit code says the rank failed
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def _spawn(target, world, d, *args, timeout=240):
     import torch.multiprocessing as mp
 
-    ps = [mp.get_context("spawn").Process(target=target, args=(r, world, d) + args) for r in range(world)]
+    ps = [mp.get_context("spawn").Process(target=_rank_entry, args=(target, r, world, d) + args) for r in range(world)]
     for p in ps:
         p.start()
     for p in ps:
@@ -34,6 +52,8 @@ def _spawn(target, world, d, *args, timeout=240):
 
 
 def _join(rank, world, d):
+    import faulthandler
+    faulthandler.enable(all_threads=True)       # a rank that aborts prints where (stderr is kept)
     from truestar.parallel.comm import file_init_method
     from truestar.parallel.devices import DeviceComm, join
 
@@ -244,3 +264,68 @@ def test_reduce_scatter_that_does_not_split_is_refused_on_simulated_ranks():
     for t in ts:
         t.join(20)
     assert all(e and "TS1211" in e and "10 entries" in e for e in errs), errs
+
+
+# ----------------------------------------------------------------------------- fused bucket sums, compiled executor
+
+
+def _compiled_rank(rank, world, d, overlap, acc):
+    sys.path.insert(0, HERE)
+    import test_multigpu as T
+    from truestar.parallel.devices import leave
+
+    comm = _join(rank, world, d)
+    truestar, optim, net, loss, _ = T._native()
+    g = torch.Generator().manual_seed(3)
+    data = [(torch.randn(24, 8, generator=g), torch.randint(0, 3, (24,), generator=g)) for _ in range(4)]
+    step = truestar.train_step(loss, optim.AdamW(lr=1e-2), clip=1.0, executor="cpu", data_parallel=comm,
+                               accumulate=acc, bucket_bytes=200, check_replicas=1, overlap=overlap)
+    ts = step.init(net.init(seed=0))
+    losses = []
+    for x, y in data:
+        ts, r = step(ts, x.chunk(world)[rank], y.chunk(world)[rank])
+        losses.append(r.loss)
+    plan = step._grad_run.plan
+    ready = getattr(plan, "_ready_at", None)
+    early = None if ready is None else sorted({i for i, js in enumerate(ready) if js})
+    torch.save({"params": ts.params, "losses": losses, "early": early, "steps": len(plan._ops),
+                "buckets": len(step._sums.buckets)}, os.path.join(d, f"r{rank}.pt"))
+    leave()
+
+
+@needs_gloo
+@pytest.mark.parametrize("world,overlap,acc", [(2, True, 1), (3, True, 1), (2, False, 1), (2, True, 2)])
+def test_fused_bucket_sums_on_the_compiled_executor_are_the_single_process_step(tmp_path, world, overlap, acc):
+    """The compiled step with the fused bucket sums (several buckets, the loss in the last one), started
+    from the backward pass's launch loop or after it: bitwise the one process compiled step with
+    world * acc micro batches for acc 1 (the same left to right sum), replicas identical every step
+    (check_replicas=1), and with overlap the gradients are reported at several points of the loop."""
+    codes = _spawn(_compiled_rank, world, str(tmp_path), overlap, acc)
+    assert codes == [0] * world, codes
+    got = [torch.load(os.path.join(str(tmp_path), f"r{r}.pt"), weights_only=False) for r in range(world)]
+    sys.path.insert(0, HERE)
+    import test_multigpu as T
+
+    truestar, optim, net, loss, _ = T._native()
+    g = torch.Generator().manual_seed(3)
+    data = [(torch.randn(24, 8, generator=g), torch.randint(0, 3, (24,), generator=g)) for _ in range(4)]
+    step = truestar.train_step(loss, optim.AdamW(lr=1e-2), clip=1.0, executor="cpu", accumulate=world * acc)
+    ts = step.init(net.init(seed=0))
+    ref_losses = []
+    for x, y in data:
+        ts, r = step(ts, x, y)
+        ref_losses.append(r.loss)
+    for gg in got[1:]:
+        assert all(torch.equal(a, b) for a, b in zip(T._leaves(gg["params"]), T._leaves(got[0]["params"])))
+    assert got[0]["buckets"] >= 2
+    if acc == 1:
+        assert all(torch.equal(a, b) for a, b in zip(T._leaves(got[0]["params"]), T._leaves(ts.params)))
+        assert got[0]["losses"] == ref_losses
+    else:   # per replica micro batch sums first: another association, so float32 rounding apart
+        for a, b in zip(T._leaves(got[0]["params"]), T._leaves(ts.params)):
+            assert float((a - b).abs().max()) <= 1e-4 * float(b.abs().max())
+    if overlap:
+        assert got[0]["early"] is not None and len(got[0]["early"]) >= 2, got[0]["early"]
+        assert got[0]["early"][0] < got[0]["steps"] - 1
+    else:
+        assert got[0]["early"] is None

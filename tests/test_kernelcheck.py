@@ -57,6 +57,7 @@ def test_bugs_a_single_allclose_misses_are_named(name, code, kind):
         assert rep.first_failure.code == code and rep.first_failure.kind == kind, rep.to_text()
 
 
+@pytest.mark.slow
 def test_rates_against_single_input_allclose():
     """On every CPU case, one draw: no correct kernel rejected and no bug accepted (the two below
     the per element bound, a float16 scale of 1e-3 and the bfloat16 tail tile scaled by 1 + 2^-7,
@@ -160,6 +161,7 @@ def test_triton_kernels_on_the_gpu(name, code):
         assert code in rep.codes, rep.to_text()
 
 
+@pytest.mark.slow
 def test_lean_verdict_catches_the_bf16_tail_tile_scale_and_no_correct_kernel():
     """--lean (TS1300, the TS960 statistic): the bfloat16 last row tile scaled by 1 + 2^-7, which
     the per element bound passes, is caught; no correct CPU case fires."""
@@ -214,16 +216,20 @@ def _kernel_from_source(tmp_path, name, text):
 
 
 def test_lean_from_reduced_precision_in_the_source_is_its_own_verdict(tmp_path):
-    """A float32 matmul whose errors lean (scaled by 1 + 2^-20, inside the size bound): TS1301,
-    suspect, when its source asks for TF32; TS1300, divergent, when it does not."""
+    """A float32 matmul whose errors lean (scaled by 1 + 2^-20, inside the size bound) and whose
+    source switches TF32 on: TS1301, divergent under the strict float32 policy, suspect with the
+    explicit allow_tf32 opt out; TS1300, divergent, when the source does not ask for TF32."""
     body = "def kernel(a, b):\n    return (a @ b) * (1 + 2 ** -20)\n"
-    tf32 = _kernel_from_source(tmp_path, "cand_tf32",
-                               "# torch.backends.cuda.matmul.allow_tf32 = True\n" + body)
+    tf32 = _kernel_from_source(tmp_path, "cand_tf32", "import torch\n\n\ndef _fast():\n"
+                               "    torch.backends.cuda.matmul.allow_tf32 = True\n\n\n" + body)
     plain = _kernel_from_source(tmp_path, "cand_plain", body)
     g = torch.Generator().manual_seed(3)
     x = (torch.randn(256, 512, generator=g), torch.randn(512, 128, generator=g))
     ref = lambda a, b: a @ b  # noqa: E731
-    rep = check_kernel(ref, tf32, x, shapes=False, strides=False, families=False)
+    rep = check_kernel(ref, tf32, x, shapes=False, strides=False, families=False, symbolic=False)
+    assert "TS1301" in rep.codes and rep.numerics == "divergent", rep.to_text()
+    rep = check_kernel(ref, tf32, x, shapes=False, strides=False, families=False, symbolic=False,
+                       allow_tf32=True)
     assert "TS1301" in rep.codes and rep.numerics == "ok", rep.to_text()
     rep = check_kernel(ref, plain, x, shapes=False, strides=False, families=False)
     assert "TS1300" in rep.codes and rep.numerics == "divergent", rep.to_text()

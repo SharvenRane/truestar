@@ -125,7 +125,9 @@ def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
         for c in checks:
             bad = f"({v} != {v})" if c == "nan" else f"(tl.abs({v}.to(tl.float32)) == float('inf'))"
             em.line(f"tl.store(p_chk + {_checks.SLOT[c]} + {zero}, 1, mask={bad}{sel})")
-    return v if raw else em.var(f"{v}.to(tl.float32)")
+    # the kernel's math dtype, as an ordinary load: float64 in a kernel that writes a float64 island
+    # output (the rotary cos and sin of float64 angles read through a concatenation), else float32
+    return v if raw else em.var(f"{v}.to({getattr(em, 'cdt', 'tl.float32')})")
 
 
 # =========================================================================== plans
@@ -317,7 +319,9 @@ def gen_conv(k: Kernel, p: ConvPlan, opts) -> str:
     dt = _dot_dtype(p.a, p.b)
     prec = "" if dt != "float32" else (", input_precision=\"tf32\"" if opts.get("allow_tf32")
                                        else ", input_precision=\"ieee\"")
-    em.line("acc = tl.zeros((BM, BN), tl.float32)")
+    # an opaque zero: Triton would fold a bias into the dot's accumulator when the K loop is one
+    # trip, and the bits would then follow BK (triton_backend._acc_zero)
+    em.line(f"acc = {tb._acc_zero(opts)}")
     if tap_mode(p):
         # one loop over (kernel tap, channel block): the tap's spatial offsets and padding masks are
         # per row of the tile, only scalars are divided, and the channel slab is contiguous K
@@ -495,7 +499,24 @@ def default_config(p, env) -> Dict:
     return _cc(64, bn, 16, 4, 2)
 
 
+# Tile configs (BM, BN, BK, warps, stages) the tuner may time, per operand class, in priority order.
+# ieee: the order of how often each won the searches of resnet18 at batch 2 (RTX 5070 Ti and L4,
+# 2026-11-25): 32 x 64 x 32 with 2 warps won 9 of 15, 64 x 32 x 32 five, the default the stem.
+CONV_GRID = {
+    "ieee": ((32, 64, 32, 2, 3), (64, 32, 32, 4, 2), (128, 64, 32, 4, 2), (128, 128, 16, 8, 2),
+             (64, 64, 16, 4, 2), (128, 64, 16, 4, 2), (64, 128, 16, 4, 2)),
+    "tensor": ((128, 128, 32, 8, 3), (128, 64, 32, 4, 3), (64, 64, 32, 4, 3), (64, 128, 32, 4, 3),
+               (128, 64, 64, 4, 3), (64, 64, 64, 4, 3), (64, 32, 64, 4, 3), (32, 64, 64, 4, 3),
+               (128, 32, 32, 4, 4)),
+}
+# candidates besides the default after pruning: each costs one Triton compile and a timing. The
+# tensor core classes keep more (no sweep has ranked them yet).
+CONV_CANDIDATES_MAX = 3
+CONV_CANDIDATES_MAX_TENSOR = 6
+
+
 def candidates(p, env) -> List[Dict]:
+    """The default, then the grid's tiles worth timing for this shape (_prune), without duplicates."""
     d = default_config(p, env)
     out = [d]
     if p.kind == "window":
@@ -503,15 +524,9 @@ def candidates(p, env) -> List[Dict]:
             out.append(dict(BLOCK=blk, num_warps=w))
     else:
         cls = conv_class(p)
-        if cls == "ieee":
-            grid = ((128, 128, 16, 8, 2), (128, 64, 16, 4, 2), (64, 64, 16, 4, 2), (64, 128, 16, 4, 2),
-                    (128, 64, 32, 4, 2), (64, 32, 32, 4, 2), (32, 64, 32, 2, 3))
-        else:
-            grid = ((128, 128, 32, 8, 3), (128, 64, 32, 4, 3), (64, 64, 32, 4, 3), (64, 128, 32, 4, 3),
-                    (128, 64, 64, 4, 3), (64, 64, 64, 4, 3), (64, 32, 64, 4, 3), (32, 64, 64, 4, 3),
-                    (128, 32, 32, 4, 4))
-        for g in grid:
-            out.append(_cc(*g))
+        grid = CONV_GRID["ieee" if cls == "ieee" else "tensor"]
+        cap = CONV_CANDIDATES_MAX if cls == "ieee" else CONV_CANDIDATES_MAX_TENSOR
+        out += _prune(p, env, [_cc(*g) for g in grid if _cc(*g) != d], cap)
     seen, uniq = set(), []
     for c in out:
         key = tuple(sorted(c.items()))
@@ -519,6 +534,27 @@ def candidates(p, env) -> List[Dict]:
             seen.add(key)
             uniq.append(c)
     return uniq
+
+
+def _prune(p, env, grid: List[Dict], cap: int) -> List[Dict]:
+    """At most ``cap`` tiles of ``grid`` in its order, dropping a tile that gives fewer than half a
+    wave of programs while another fills one (it would starve the SMs) and a tile whose rows or
+    columns are more than half padding while a smaller one is not (the work of a tile that wins
+    elsewhere, wasted here)."""
+    from . import triton_backend as tb
+    M, N = _prod(p.ms, env), _prod(p.ns, env)
+    nb = max(1, _prod(p.batch, env))
+    progs = [-(-M // c["BM"]) * -(-N // c["BN"]) * nb for c in grid]
+    fills = any(n >= tb._waves(64) for n in progs)
+    keep = []
+    for c, n in zip(grid, progs):
+        if fills and n < tb._waves(32):
+            continue
+        if c["BM"] >= 2 * max(16, 1 << max(0, M - 1).bit_length()) or \
+                c["BN"] >= 2 * max(16, 1 << max(0, N - 1).bit_length()):
+            continue
+        keep.append(c)
+    return (keep or grid)[:cap]
 
 
 KEYS = {"conv": ("BM", "BN", "BK", "GROUP", "num_warps", "num_stages"),

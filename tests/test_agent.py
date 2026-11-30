@@ -115,7 +115,10 @@ def test_codes_are_stable_and_documented():
                 "TS021": "usage_error"}
     for c, s in expected.items():
         assert codes.slug(c) == s
-    doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "AGENT_INTERFACE.md"), encoding="utf-8").read()
+    # beside tests/, not through src/: the installed wheel checks run a copy of tests/ with no src/
+    # (and on Linux and macOS a path through a missing directory does not resolve)
+    doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "AGENT_INTERFACE.md"),
+               encoding="utf-8").read()
     for c in codes.CODES:
         assert c in doc, f"{c} missing from docs/AGENT_INTERFACE.md"
     with pytest.raises(ValueError):
@@ -615,6 +618,7 @@ def test_mcp_invariance_check_finds_batch_dependence(client, tmp_path):
     assert bad["isError"] is True
 
 
+@pytest.mark.slow
 def test_mcp_record_then_diff_round_trip(client, tmp_path):
     model = _example(tmp_path, "record_diff_model.py")
     rec = str(tmp_path / "before.tsrec")

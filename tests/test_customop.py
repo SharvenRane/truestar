@@ -235,6 +235,7 @@ def test_same_source_eager_and_compiled_with_backward(case):
             assert rel(a, b) < 1e-6
 
 
+@pytest.mark.slow
 @needs_gpu
 def test_inductor_on_cuda_fullgraph_with_backward():
     op, _, shapes = CASES["softcap_attention"]

@@ -399,6 +399,210 @@ def _triton_scatter():
     return ts_scatter_add
 
 
+def _triton_scatter_rows():
+    if "r" in _K:
+        return _K["r"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def ts_rows_count(pi, istride, pcount, pflag, M, N, BLK: tl.constexpr):
+        # how many source rows land on each output row (integer atomics: exact in any order)
+        m = tl.program_id(0) * BLK + tl.arange(0, BLK)
+        mm = m < M
+        j = tl.load(pi + m.to(tl.int64) * istride, mask=mm, other=0).to(tl.int64)
+        bad = mm & ((j < -N) | (j >= N))
+        j = tl.where(j < 0, j + N, j)
+        j = tl.minimum(tl.maximum(j, 0), N - 1)
+        tl.atomic_add(pcount + j, tl.full((BLK,), 1, tl.int32), mask=mm)
+        fz = tl.zeros((BLK,), dtype=tl.int64)
+        tl.store(pflag + fz, (fz + 1).to(tl.int8), mask=bad)
+
+    @triton.jit
+    def ts_rows_place(pi, istride, pcount, poff, pcur, pperm, M, N, BLK: tl.constexpr, BR: tl.constexpr):
+        # one program: exclusive offsets of the counts, then every source row placed in increasing
+        # order (its rank among the equal ids before it), so each output row's list is in source order
+        run = tl.zeros((), tl.int32)
+        for r0 in range(0, N, BR):
+            r = r0 + tl.arange(0, BR)
+            c = tl.load(pcount + r, mask=r < N, other=0)
+            ex = tl.cumsum(c, axis=0) - c + run
+            tl.store(poff + r, ex, mask=r < N)
+            tl.store(pcur + r, ex, mask=r < N)
+            run += tl.sum(c, axis=0)
+        tl.store(poff + N, run)
+        tl.debug_barrier()
+        k = tl.arange(0, BLK)
+        for m0 in range(0, M, BLK):
+            m = m0 + k
+            mm = m < M
+            j = tl.load(pi + m.to(tl.int64) * istride, mask=mm, other=-1).to(tl.int64)
+            j = tl.where(j < 0, j + N, j)
+            j = tl.where(mm, tl.minimum(tl.maximum(j, 0), N - 1), -1 - k.to(tl.int64))
+            same = j[:, None] == j[None, :]
+            before = tl.sum((same & (k[None, :] < k[:, None])).to(tl.int32), axis=1)
+            after = tl.sum((same & (k[None, :] > k[:, None])).to(tl.int32), axis=1)
+            jc = tl.maximum(j, 0)
+            base = tl.load(pcur + jc, mask=mm, other=0)
+            tl.store(pperm + base + before, m.to(tl.int32), mask=mm)
+            tl.debug_barrier()
+            tl.store(pcur + jc, base + before + 1, mask=mm & (after == 0))
+            tl.debug_barrier()
+
+    @triton.jit
+    def ts_rows_sum(po, px, ps, pperm, poff, C, xs0, xs1, ss0, ss1, os0,
+                    F64: tl.constexpr, BCOL: tl.constexpr):
+        # one program per (output row, column block): the input row plus the source rows that land
+        # on it, in increasing source order: the same additions, in the same order, as the column
+        # walker (ts_scatter_add), so the same bits
+        r = tl.program_id(0).to(tl.int64)
+        col = (tl.program_id(1) * BCOL + tl.arange(0, BCOL)).to(tl.int64)
+        cm = col < C
+        cur = tl.load(px + r * xs0 + col * xs1, mask=cm, other=0.0)
+        if F64:
+            acc = cur.to(tl.float64)
+        else:
+            acc = cur.to(tl.float32)
+        lo = tl.load(poff + r)
+        hi = tl.load(poff + r + 1)
+        for q in range(lo, hi):
+            m = tl.load(pperm + q).to(tl.int64)
+            v = tl.load(ps + m * ss0 + col * ss1, mask=cm, other=0.0)
+            if F64:
+                acc = acc + v.to(tl.float64)
+            else:
+                acc = acc + v.to(tl.float32)
+        tl.store(po + r * os0 + col, acc.to(po.dtype.element_ty), mask=cm)
+
+    _K["r"] = (ts_rows_count, ts_rows_place, ts_rows_sum)
+    return _K["r"]
+
+
+ROWS_MAX_M = 1 << 16    # the placement pass is one program: longer indices keep the column walker
+
+
+def scatter_rows_workspace(n_rows: int, m: int) -> int:
+    """Bytes of the one int32 workspace of the row scatter (counts, offsets, cursors, the order)."""
+    return (3 * n_rows + 1 + m) * 4
+
+
+def scatter_rows_applies(x_shape, i_shape, i_stride, src_shape) -> bool:
+    return (len(x_shape) == 2 and len(i_shape) == 2 and 256 <= i_shape[0] <= ROWS_MAX_M
+            and i_shape[1] == x_shape[1] and src_shape[1] >= i_shape[1]
+            and (i_shape[1] == 1 or i_stride[1] == 0) and x_shape[0] > 0)
+
+
+def _scatter_rows(x, i, src, out, flag) -> bool:
+    """The scatter of whole rows (an embedding's gradient: ``dim`` 0, one id per source row, the
+    same along the columns). Truestar's kernels count the ids, place the source rows in increasing
+    order per output row (counting sort, one int32 workspace), then sum each output row in one
+    program per row: the same bits as the column walker, with a program per output row instead of
+    per column. False when this form does not apply."""
+    import triton
+    if not scatter_rows_applies(tuple(x.shape), tuple(i.shape), tuple(i.stride()), tuple(src.shape)):
+        return False
+    N, C = x.shape
+    M = i.shape[0]
+    ws = torch.zeros(scatter_rows_workspace(N, M) // 4, dtype=torch.int32, device=x.device)
+    count, off, cur, perm = ws[:N], ws[N:2 * N + 1], ws[2 * N + 1:3 * N + 1], ws[3 * N + 1:]
+    cnt, place, ssum = _triton_scatter_rows()
+    BLK = 128
+    cnt[(triton.cdiv(M, BLK),)](i, i.stride(0), count, flag, M, N, BLK=BLK, num_warps=4,
+                                enable_fp_fusion=False)
+    place[(1,)](i, i.stride(0), count, off, cur, perm, M, N, BLK=BLK, BR=1024, num_warps=8,
+                enable_fp_fusion=False)
+    BCOL = min(1024, max(32, _np2(C)))
+    ssum[(N, triton.cdiv(C, BCOL))](out, x, src, perm, off, C, x.stride(0), x.stride(1), src.stride(0),
+                                    src.stride(1), out.stride(0), F64=x.dtype == torch.float64, BCOL=BCOL,
+                                    num_warps=max(1, min(8, BCOL // 128)),
+                                    enable_fp_fusion=False)
+    return True
+
+
+def _triton_index_copy():
+    if "ic" in _K:
+        return _K["ic"]
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def ts_index_check(pi, pflag, M, N, istride, BLK: tl.constexpr):
+        # program r: is index[r] in range, and does no other row name the same slot
+        r = tl.program_id(0)
+        j = tl.load(pi + r * istride).to(tl.int64)
+        bad = (j < -N) | (j >= N)
+        j = tl.where(j < 0, j + N, j)
+        dup = tl.zeros((BLK,), dtype=tl.int1)
+        for m0 in range(0, M, BLK):
+            mm = (m0 + tl.arange(0, BLK)).to(tl.int64)
+            live = mm < M
+            o = tl.load(pi + mm * istride, mask=live, other=0).to(tl.int64)
+            o = tl.where(o < 0, o + N, o)
+            dup = dup | (live & (mm != r) & (o == j))
+        fz = tl.zeros((BLK,), dtype=tl.int64)
+        tl.store(pflag + fz, (fz + 1).to(tl.int8), mask=dup | bad)
+
+    @triton.jit
+    def ts_index_copy(px, pi, ps, pflag, N, C, istride, BC: tl.constexpr):
+        # program (r, cb) copies columns [cb * BC, (cb + 1) * BC) of source row r to row index[r],
+        # only when ts_index_check (launched before, same stream) found every index valid
+        r = tl.program_id(0)
+        cb = tl.program_id(1)
+        ok = tl.load(pflag) == 0
+        j = tl.load(pi + r * istride).to(tl.int64)
+        j = tl.where(j < 0, j + N, j)
+        j = tl.minimum(tl.maximum(j, 0), N - 1)      # an address inside x even when nothing is stored
+        col = (cb * BC + tl.arange(0, BC)).to(tl.int64)
+        cm = (col < C) & ok
+        v = tl.load(ps + r * C + col, mask=cm)
+        tl.store(px + j * C + col, v, mask=cm)
+
+    _K["ic"] = (ts_index_check, ts_index_copy)
+    return _K["ic"]
+
+
+INDEX_COPY_MAX_ROWS = 4096   # rows one native index_copy checks pairwise for repeats (M squared compares)
+
+
+def index_copy_on() -> bool:
+    """TRUESTAR_NATIVE_INDEX_COPY=0 keeps the torch index_copy_ and its separate index checks."""
+    import os
+    return os.environ.get("TRUESTAR_NATIVE_INDEX_COPY", "1") != "0"
+
+
+def index_copy_rows(x: torch.Tensor, d: int, i: torch.Tensor, src: torch.Tensor):
+    """``x.index_copy_(0, i, src)`` by two Truestar kernels on CUDA, or None when the torch step must
+    run it. Returns a 1 element int8 flag, nonzero when an index was out of range or repeated. The
+    first kernel checks the range and the repeats (every row's index against every other, so no
+    sort) into the flag; the second reads the flag on the device and copies only when it is zero, so
+    a bad call writes nothing at all (``x`` may be the KV pool other sequences share) and no host
+    sync is needed. The torch step issued about thirteen small launches around the copy (measured
+    on a decode step: compares, reductions, a sort). Entries are copied as bits; with valid indices every row is written once, so the result
+    is the torch one bit for bit. Takes a contiguous ``x`` and ``src`` of one dtype, rows along dim
+    0, a one dim integer index of up to INDEX_COPY_MAX_ROWS entries."""
+    if not index_copy_on() or d != 0 or x.device.type != "cuda" or not _have("triton"):
+        return None
+    if i.device != x.device or src.device != x.device or i.dim() != 1 or src.dtype != x.dtype:
+        return None
+    if i.dtype not in (torch.int64, torch.int32):
+        return None
+    M = i.shape[0]
+    if M == 0 or M > INDEX_COPY_MAX_ROWS or x.dim() < 1 or tuple(src.shape) != (M,) + tuple(x.shape[1:]):
+        return None
+    if not x.is_contiguous() or not src.is_contiguous() or x.numel() == 0:
+        return None
+    import triton
+    C = x.numel() // x.shape[0]
+    flag = torch.zeros(1, dtype=torch.int8, device=x.device)
+    BC = min(1024, max(16, _np2(C)))
+    BLK = min(256, max(16, _np2(M)))
+    check, copy = _triton_index_copy()
+    check[(M,)](i, flag, M, x.shape[0], i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
+    copy[(M, triton.cdiv(C, BC))](_bits(x), i, _bits(src), flag, x.shape[0], C, i.stride(0), BC=BC,
+                                  num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False)
+    return flag
+
+
 def _np2(v: int) -> int:
     p = 1
     while p < v:
@@ -434,7 +638,7 @@ def _gather_triton(p: Plan, x: torch.Tensor, idx, out: torch.Tensor, flag: torch
     i1 = idx[1] if len(idx) > 1 else flag
     i2 = idx[2] if len(idx) > 2 else flag
     _triton_gather()[grid](_bits(x), _bits(out), flag, i0, i1, i2, pm, rows, C, K=len(idx), ROWIDX=rowidx,
-                           BR=BR, BC=BC, num_warps=nw)
+                           BR=BR, BC=BC, num_warps=nw, enable_fp_fusion=False)
 
 
 _META = {}
@@ -481,7 +685,8 @@ def _arg_triton(x, out, largest, dim) -> None:
         BO //= 2
     grid = (triton.cdiv(total, BO),)
     _triton_arg()[grid](x, out, pm, total, N, LARGEST=bool(largest), F64=x.dtype == torch.float64,
-                        BO=BO, BN=BN, num_warps=8 if BO * BN >= 4096 else 4)
+                        BO=BO, BN=BN, num_warps=8 if BO * BN >= 4096 else 4,
+                        enable_fp_fusion=False)
 
 
 # ----------------------------------------------------------------------------- numba
@@ -763,6 +968,8 @@ def scatter_add(attrs, args, backend: str):
     for v in S:
         cols *= v
     M = i.shape[d]
+    if backend == "triton" and d == 0 and _scatter_rows(x, i, src, out, flag):
+        return out, flag, i
     if M > 64 * max(cols, 1):
         # one lane walks each column in order: a long index over few columns (token counts over a
         # vocabulary) is slower than torch's deterministic scatter (measured 0.55x on an L4)
@@ -779,7 +986,7 @@ def scatter_add(attrs, args, backend: str):
                 BCOL = min(256, max(32, _np2(cols)))
                 _triton_scatter()[(triton.cdiv(cols, BCOL),)](out, i, src, flag, pm, cols, M,
                                                                F64=x.dtype == torch.float64, BCOL=BCOL,
-                                                               num_warps=max(1, min(8, BCOL // 32)))
+                                                               num_warps=max(1, min(8, BCOL // 32)), enable_fp_fusion=False)
         else:
             import numpy as np
             _gather_numba(copy, x, [], out, flag)

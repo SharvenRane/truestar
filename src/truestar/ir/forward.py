@@ -389,6 +389,13 @@ def _cast(e, n, ts):
     return [e.op("cast", ts[0], dtype=n.attrs["dtype"])]
 
 
+@jvp_rule("debug_print")
+def _debug_print(e, n, ts):
+    """The identity: the primal is printed, its tangent passes through unprinted (as the reverse rule
+    passes the cotangent)."""
+    return [ts[0]]
+
+
 @jvp_rule("softmax")
 def _softmax(e, n, ts):
     """dy = y (t - sum(t y)) along the softmax dim."""
@@ -439,6 +446,17 @@ def _div(e, n, ts):
     parts = [None if ta is None else e.op("div", ta, b),
              None if tb is None else e.op("neg", e.op("div", e.op("mul", y, tb), b))]
     return [_total(e, parts, y)]
+
+
+@jvp_rule("atan2")
+def _atan2(e, n, ts):
+    """d atan2(y, x) = (x ty - y tx) / (x^2 + y^2)."""
+    y, x = n.inputs
+    ty, tx = ts
+    den = e.op("add", e.op("mul", x, x), e.op("mul", y, y))
+    parts = [None if ty is None else e.op("div", e.op("mul", ty, x), den),
+             None if tx is None else e.op("neg", e.op("div", e.op("mul", tx, y), den))]
+    return [_total(e, parts, n.output)]
 
 
 @jvp_rule("pow")
@@ -554,6 +572,8 @@ for _op in ("sum", "mean", "permute", "reshape", "expand", "select", "slice", "f
 for _op in ("select_dynamic", "index_select", "gather", "index"):
     JVP_RULES[_op] = _linear_rule([0])
 JVP_RULES["pad"] = _linear_rule([0], value=0.0)
+JVP_RULES["fft"] = _linear_rule([0])   # the DFT is linear (ir/fft.py)
+JVP_RULES["rfft"] = JVP_RULES["irfft"] = _linear_rule([0])
 JVP_RULES["all_reduce"] = _linear_rule([0])  # a sum (or mean) across ranks: linear
 for _op in ("slice_scatter", "select_scatter"):
     JVP_RULES[_op] = _linear_rule([0, 1])

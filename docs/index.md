@@ -1,8 +1,19 @@
 # Truestar docs
 
-Start with [GETTING_STARTED.md](GETTING_STARTED.md): one runnable example per command, on CPU.
+Start with [GETTING_STARTED.md](GETTING_STARTED.md): its first section takes a new machine to a verified
+compiled training step and a call to the server in ten minutes on a CPU (`examples/quickstart.py`),
+then one runnable example per checking command.
 
-Coming from PyTorch: [SWITCHING.md](SWITCHING.md) writes a training loop and an inference script in
+Environment switches: you need none. [SWITCHES.md](SWITCHES.md) lists every `TRUESTAR_*` variable
+Truestar reads, with its default, its owner and what it does to the bits; `truestar switches` shows
+the ones set in your shell.
+
+Coming from PyTorch: [PORTING.md](PORTING.md) puts each PyTorch idiom next to its Truestar form,
+every block run by the tests. Task by task (train, fine tune, serve, distributed, export): the
+[tutorials](tutorials/index.md). Every public name: the [API reference](api/index.md), generated from
+the docstrings. Every error code with its fix: [ERRORS.md](ERRORS.md), or `truestar explain TS861`.
+
+[SWITCHING.md](SWITCHING.md) writes a training loop and an inference script in
 Truestar's own API and brings an existing model in once through the importer. Short recipes, each
 a script that runs on a CPU in under a minute: [the cookbook](cookbook/index.md).
 
@@ -14,6 +25,7 @@ a script that runs on a CPU in under a minute: [the cookbook](cookbook/index.md)
 | [GRAD_CHECK.md](GRAD_CHECK.md) | `truestar check --backward` | which module's own backward is wrong, and does the gradient norm drift over steps |
 | [RECORD_DIFF.md](RECORD_DIFF.md) | `truestar record`, `truestar diff` | what an upgrade of torch, CUDA, cuDNN, Triton or the driver changed, and whether a precision flag explains it |
 | [INVARIANCE.md](INVARIANCE.md) | `truestar invariance` | does a row's result depend on the rest of its batch, and which op and flag are involved |
+| [DETERMINISM_COST.md](DETERMINISM_COST.md) | `scripts/bench_determinism.py` | what bitwise and batch invariant results cost in Truestar, PyTorch, torch.compile, vLLM and SGLang, and whether each mode keeps its promise |
 | [PORT_CHECK.md](PORT_CHECK.md) | `truestar port` | does a second implementation compute the same model, and where it does not |
 | [CONFORM.md](CONFORM.md) | `truestar conform`, `truestar conform replay` | does the deployed .onnx, .tflite, .pte or .tsx file compute the model in its own runtime, where not, converter or runtime, which nodes left the device, and what an upgrade changed |
 | [CONFORM_LLAMACPP.md](CONFORM_LLAMACPP.md) | `truestar conform llamacpp` | does the llama.cpp build you run compute the GGUF (or the checkpoint it came from) in every format and setting, engine error apart from quantization, near ties apart from bugs |
@@ -58,8 +70,9 @@ These are Python APIs, used from code rather than from the command line.
 ## Background
 
 * [DESIGN.md](DESIGN.md): the plan, the evidence behind it and the architecture.
+* [STRATEGY.md](STRATEGY.md): the reasoning behind the design.
 * [QUALITY_BAR.md](QUALITY_BAR.md): the pain ledger, the rules every feature must pass, and the dated status log.
 * [PAIN_RESEARCH_2.md](PAIN_RESEARCH_2.md): the second round of research into problems people report, with sources.
+* [IDEA_LOG.md](IDEA_LOG.md): dated ideas and decisions.
+* [LAUNCH_CHECKLIST.md](LAUNCH_CHECKLIST.md): what is ready for 0.1.0 and the owner steps left before it goes public.
 * [upstream/](upstream/): drafts of upstream bug reports, filed only after confirmation on real hardware.
-
-Paths that start with `<research>/` (and `<repo>`, `<home>` in raw output) point to the author's unpublished research notes and raw files; they are kept so each claim stays traceable.

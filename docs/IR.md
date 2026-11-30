@@ -45,7 +45,7 @@ docs/QUALITY_BAR.md). Ops marked *LLM* were added later the same day for decoder
 | Activations | `relu`, `gelu` (exact and tanh), `hardswish`, `hardsigmoid`, `silu`, `sigmoid`, `tanh`, `clamp` |
 | Elementwise | `add`, `sub`, `mul`, `div`, `neg`, `exp`, `sqrt`, `rsqrt`, `where`; *new* `pow`, `cos`, `sin`, `log`, `abs`, `reciprocal`, `erf`, `fmod`, `remainder`, `maximum`, `minimum` |
 | Dtype | *new* `cast` (float to int truncates toward zero, anything to bool is `!= 0`) |
-| Comparison and logic | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `logical_and`, `logical_or`, `logical_not` |
+| Comparison and logic | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `logical_and`, `logical_or`, `logical_not`; on integer tensors `bitwise_and`, `bitwise_or`, `bitwise_xor`, `shift_left`, `shift_right`; `require` (the identity on a bool tensor, raises when an entry is False) |
 | Reductions | `mean`, `sum`, `any`, `softmax`, *new* `vector_norm` (any order, inf, 0), *new* `cumsum`, *LLM* `amax`, `amin` (any dims, NaN propagates), *LLM* `argmax`, `argmin` (first index of ties) |
 | Ordering | *LLM* `sort` (stable, NaN last; defines values and indices), *LLM* `topk` (values and indices, along a fixed size dim), *LLM* `flip` |
 | Sampling | *LLM* `multinomial` (inverse CDF from a counter based generator, `seed` attribute, optional run time offset); `random` (keyed uniform, normal, bernoulli, randint: a key operand, stream operands, a `site` attribute; the same bits on every backend, docs/RANDOM.md) |
@@ -188,6 +188,81 @@ serializer cover them with no new rule. Dropout reads the program input `Program
 graph's `_native_batch_norm_legit_functional` with BUFFER_MUTATION outputs. resnet18 in training mode
 matches PyTorch float64 to 1.0e-12 per step over 20 SGD steps (loss, gradients, weights, running
 statistics; `scripts/train_mode_resnet18.py`).
+
+### Complex numbers and the FFT (added 2026-11-28, `fft.py`, `importer_complex.py`)
+
+The IR has no complex dtype. A complex tensor of shape `S` is a real tensor of shape `S + (2,)`, real
+part first: the layout of `torch.view_as_real`. complex64 has float32 parts, complex128 float64
+parts. Pass a complex program input as `torch.view_as_real(z)` and read a complex output with
+`torch.view_as_complex`. Autodiff, forward mode, vmap, the compiler and the serializer see real
+tensors only. The gradient of a real loss is PyTorch's (`d loss / d re + i d loss / d im`).
+
+Four ops were added:
+
+* `fft(x) inverse=bool`: the unnormalized DFT of `[..., n, 2]` along dim 2 from the end. Its vector
+  Jacobian product is the same op with `inverse` flipped; its tangent is the op on the tangent.
+* `rfft(x)`: the `n // 2 + 1` one sided bins of a real `[..., n]`; the imaginary parts of bin 0 and
+  (even n) bin n / 2 are exactly +0. `irfft(z) n=int`: its unnormalized inverse, which ignores them.
+* `atan2(y, x)`, for `torch.angle`.
+
+The reference runs a mixed radix Cooley Tukey transform in float64 (smallest prime factor first, a
+direct sum for a prime length), every sum in index order, quarter and half turn twiddles exact. It
+does not call `torch.fft`. Real transforms, n dimensional transforms, norms, `stft` and `istft` are
+built from `fft` and existing ops. The overlap add of `istft` is a fixed chain of shifted adds.
+
+The compiler writes an `fft` of a fixed length as matmul stages (radix at most 16, one DFT matrix up
+to length 64), so it runs on Truestar's matmul kernels with no fallback. A prime length above 64, or
+a prime factor above 16, costs a dense matrix of that size (length 1009: 2018 by 2018 entries).
+The same holds inside control flow regions. A symbolic transform length keeps the float64 fallback.
+`rfft` and `irfft` up to length 64 are one matmul with a real `[n, 2 bins]` matrix, a quarter of the
+complex one; a longer even length transforms the n / 2 complex points `x[2j] + i x[2j + 1]` and
+splits (or packs) the spectrum, half the work; a longer odd length uses the complex form.
+
+Any length. The signal length of `stft`, the frame count and `length` of `istft`, the dim of
+`unfold`, of reflect, replicate and circular padding, of a transposed convolution, and of nearest
+and linear interpolation by a whole factor (linear also by its reciprocal) may be symbolic: the
+index tables are computed by the program. A signal too short for its reflect or circular padding
+fails the run with an index out of range, as PyTorch raises. `istft` checks its window for every
+frame count at import. Sizes that torch.export records as float arithmetic,
+`int(0.1 * float(10 T))` from `interpolate(scale_factor=0.1)`, are replaced by the integer form
+after comparing the two for every T of the declared range (a range needs a max); PyTorch really
+does round across an integer for some factors (`int((1 / 161) * 161.0)` is 0) and that is refused.
+Guards that torch.export cannot prove for such sizes are exported as asserts, and the importer
+proves each for the whole range or refuses. `ir.specialize(prog, T=100)` fixes symbolic dims of an
+imported program, and the result compiles like a static import.
+
+Accuracy of float32 stage tables. `fft.error_bound(op, n)` is a first order worst case for
+`|computed - exact| / |exact|` in the 2 norm: a radix p stage adds `sqrt(2p) u` for its rounded
+table and `sqrt(2p) 2p u` for float32 sums in any order, u = 2^-24. Measured on random inputs, n
+from 2 to 4096, all three ops: float32 tables with exact arithmetic are off by at most 3.5e-8
+(0.6 u, bound 3.8e-6 at the prime 1009, else 1.8e-6). From n = 20: float32 tables and float32 sums 7e-8 to
+2.6e-7 (under 5 u); float32 tables with float64 sums 2.5e-8 to 7.3e-8; float64 tables with float64
+sums 2.1e-8 to 6.4e-8. So a float64 table gains 7 to 26 percent when sums are exact and nothing
+measurable when they are float32: tables stay float32.
+
+The phase of a symmetric frame. With `center=True` and reflect padding, frame 0 of an `stft` is
+symmetric about its middle, so its exact spectrum is real and `angle` of every negative bin sits on
+the branch cut: the sign of a rounding error picks +pi or -pi. PyTorch float32 and float64 disagree
+by 2 pi somewhere in frame 0 for 176 of 200 random signals (n_fft 20, hop 5), and so do any two
+implementations. A model that feeds those angles to a network (Kokoro does) changes by 7 to 45
+percent between precisions on random weights. The IR computes `atan2` of what it is given.
+
+Imported, in the export graph and the core ATen graph: `fft`, `ifft`, `rfft`, `irfft` and their 2D
+and n dimensional forms with `n`, `s`, `dim` and `norm`; `stft` and `istft` (below); `hann_window`;
+complex add, sub, mul, div, neg, conj, abs, angle, exp, polar, real, imag, casts, views, slices, cat,
+sums; complex buffers; `unfold`; `index_put` with `accumulate=True` and one rank 1 integer index
+(`scatter_add`). Any other op on a complex value is refused by name.
+
+Refused: `istft` with `onesided=False` or `return_complex=True`, `stft` with `align_to_window=True`,
+`hfft` and `ihfft`, a symbolic transform length. `istft` refuses a window whose overlap
+added square vanishes at a kept sample, as PyTorch raises; this is checked only when the window is a
+constant, a window computed at run time divides by zero there.
+
+One known difference: `torch.istft` with a float32 window on float64 data sums its window envelope in
+float32 (2.8e-8 relative, reproduced bitwise by hand). The reference squares the same window values
+in float64, which equals PyTorch given that window as float64.
+
+Tests: `tests/test_fft.py`.
 
 ### Reference interpreter (`reference.py`)
 
