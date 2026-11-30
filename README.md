@@ -29,7 +29,7 @@ laptops. What sets it apart is one rule applied everywhere: a result is only as 
 from the exact answer, so every compiled program, training steps included, is checked against
 float64 on its first call, and the parts that promise identical bits across devices prove it.
 
-This page describes version 0.2.0, the version `pip install truestar` gives. Rows marked **0.2**
+This page describes version 0.2.1, the version `pip install truestar` gives. Rows marked **0.2**
 are new in this release ([CHANGELOG](CHANGELOG.md)). Every number here links to the doc it comes
 from, and losses are listed next to the wins.
 

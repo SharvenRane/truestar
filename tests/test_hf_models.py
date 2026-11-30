@@ -11,6 +11,7 @@ transformers = pytest.importorskip("transformers")
 from truestar import ir  # noqa: E402
 from truestar.ir.core import UnsupportedOpError  # noqa: E402
 from truestar import testing_hf  # noqa: E402
+from truestar.moe import stable_topk  # noqa: E402
 from truestar.testing_hf import MODELS, build  # noqa: E402
 
 # the 2025 to 2026 families this transformers knows (all 28 on 5.24), minus the measured gaps and those whose
@@ -79,7 +80,7 @@ def test_import_matches_pytorch_float64_at_two_batch_sizes(name):
             m64, prog = _import(name, batch)
         _, xs = build(name, batch=batch, seed=seed)
         xs = tuple(x.double() if x.is_floating_point() else x for x in xs)
-        with torch.no_grad(), ir.reference.exact_float32_casts():
+        with torch.no_grad(), ir.reference.exact_float32_casts(), stable_topk():   # moe.TIE_RULE, as the IR's topk
             want = m64(*xs)
         got = ir.run(prog, *xs)
         got = got if isinstance(got, (list, tuple)) else [got]
@@ -113,7 +114,7 @@ def test_export_writes_a_verified_artifact_that_runs(name, tmp_path):
     _, xs = build(name, batch=2 if name in FIXED else 3, seed=4)
     got = runner(*xs)
     got = got if isinstance(got, (list, tuple)) else [got]
-    with torch.no_grad():
+    with torch.no_grad(), stable_topk():
         want = model(*xs)
     # the artifact runs the float64 reference; the model here is float32
     assert _rel(got[0], want[0]) < 1e-4
@@ -186,7 +187,7 @@ def test_one_training_step_gradient_matches_torch_autograd(name):
     cot = torch.randn(out0.shape, generator=torch.Generator().manual_seed(8), dtype=torch.float64)
     got = ir.run(grad(prog, wrt=names, of=[0], seed="input"), *xs, cot)[len(prog.outputs):]
     m64.zero_grad(set_to_none=True)
-    with ir.reference.exact_float32_casts():
+    with ir.reference.exact_float32_casts(), stable_topk():
         m64(*xs)[0].backward(cot)
     # Gemma 3n at these inputs: torch's own float64 gradient has NaN entries (2 to 1024 per weight
     # in the last layer's AltUp and Laurel and the per layer inputs); Truestar's must have NaN at

@@ -82,6 +82,12 @@ NEXT = {
 }
 
 # exact class names seen in transformers 5.24 (the sweep of docs/MODEL_COVERAGE.md)
+# token sparse indexers imported as they are (cover4, 2026-11-29): the indexer's top k is an IR topk,
+# which the end to end verdict records and adjudicates as a route (compiler/runtime.py
+# _ROUTE_DECISION_OPS: a selection changed on a near tie of the scores is named and replayed, one
+# changed away from a near tie is refused), as the router of a mixture of experts
+SPARSE_ADJUDICATED = {"DeepseekV32Indexer", "GlmMoeDsaIndexer"}
+
 EXACT = {
     "GptOssMLP": "moe", "GptOssExperts": "moe", "GptOssTopKRouter": "moe",
     "Qwen3MoeSparseMoeBlock": "moe", "Qwen3NextSparseMoeBlock": "moe", "Qwen3_5MoeSparseMoeBlock": "moe",
@@ -164,6 +170,8 @@ def refusal_for(modules: Iterable[Tuple[str, str]], lifted: Iterable[Tuple[str, 
         if kind is None or (kind in ("linear", "ssm") and (path, short) in lifted):
             continue
         if kind == "moe" and is_lifted(path):   # lowered by truestar.moe.lowered
+            continue
+        if kind == "sparse" and short in SPARSE_ADJUDICATED:   # its top k is a route the verdict judges
             continue
         if kind in ("linear", "ssm") and short not in EXACT and _container_or_norm(path, short, lifted):
             continue

@@ -395,6 +395,16 @@ IMPORTED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
                                  use_qk_norm=False, attention_chunk_size=4),
     # Kimi Delta Attention (per channel decay) around an MLA layer without RoPE
     "kimi_linear": _auto_lm("kimi_linear", num_local_experts=4, **_KIMI),
+    # DeepSeek Sparse Attention (cover4, 2026-11-29): the indexer keeps the 4 best of the keys per
+    # query, a top k the verdict adjudicates as a route; MLA and routed experts as DeepSeek V3
+    "deepseek_v32": _auto_lm("deepseek_v32", experts="eager", n_routed_experts=4, num_experts_per_tok=2,
+                             moe_intermediate_size=16, first_k_dense_replace=1, kv_lora_rank=8, q_lora_rank=8,
+                             qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=8, n_group=1, topk_group=1,
+                             num_key_value_heads=4, index_n_heads=2, index_head_dim=16, index_topk=4),
+    "glm_moe_dsa": _auto_lm("glm_moe_dsa", experts="eager", n_routed_experts=4, num_experts_per_tok=2,
+                            moe_intermediate_size=16, first_k_dense_replace=1, kv_lora_rank=8, q_lora_rank=8,
+                            qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=8, n_group=1, topk_group=1,
+                            num_key_value_heads=4, index_n_heads=2, index_head_dim=16, index_topk=4),
     # group limited routing: 8 experts in 4 groups, the 2 best groups, then the top 2 experts in them
     "kimi_linear_groups": _auto_lm("kimi_linear", num_local_experts=8, n_group=4, topk_group=2, **_KIMI),
     # Mamba 2 SSD, ungated ReLU squared experts, attention and MLP blocks
@@ -482,6 +492,16 @@ MOE_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
     "deepseek_v3": _auto_lm("deepseek_v3", experts="eager", n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
                             first_k_dense_replace=1, kv_lora_rank=8, q_lora_rank=8, qk_rope_head_dim=8,
                             qk_nope_head_dim=8, v_head_dim=8, n_group=1, topk_group=1, num_key_value_heads=4),
+    # DeepSeek Sparse Attention (cover4, 2026-11-29): the indexer keeps the 4 best of the keys per
+    # query, a top k the verdict adjudicates as a route; MLA and routed experts as DeepSeek V3
+    "deepseek_v32": _auto_lm("deepseek_v32", experts="eager", n_routed_experts=4, num_experts_per_tok=2,
+                             moe_intermediate_size=16, first_k_dense_replace=1, kv_lora_rank=8, q_lora_rank=8,
+                             qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=8, n_group=1, topk_group=1,
+                             num_key_value_heads=4, index_n_heads=2, index_head_dim=16, index_topk=4),
+    "glm_moe_dsa": _auto_lm("glm_moe_dsa", experts="eager", n_routed_experts=4, num_experts_per_tok=2,
+                            moe_intermediate_size=16, first_k_dense_replace=1, kv_lora_rank=8, q_lora_rank=8,
+                            qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=8, n_group=1, topk_group=1,
+                            num_key_value_heads=4, index_n_heads=2, index_head_dim=16, index_topk=4),
     # group limited routing: 8 experts in 4 groups, the 2 best groups, then the top 2 experts in them
     "deepseek_v3_groups": _auto_lm("deepseek_v3", experts="eager", n_routed_experts=8, num_experts_per_tok=2,
                                    moe_intermediate_size=16, first_k_dense_replace=1, kv_lora_rank=8,

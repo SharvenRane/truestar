@@ -52,6 +52,7 @@ from transformers import AutoConfig, AutoModel, AutoModelForCausalLM  # noqa: E4
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES  # noqa: E402
 
 from truestar import ir  # noqa: E402
+from truestar.moe import stable_topk  # noqa: E402  (torch's topk with the IR's documented tie rule)
 
 transformers.logging.set_verbosity_error()
 
@@ -296,7 +297,7 @@ def run(mt, kind):
         w = Wrap(model, keys, extra).eval().double()
         xs = tuple(x.double() if x.is_floating_point() else x for x in xs)
         try:
-            with torch.no_grad(), ir.reference.exact_float32_casts():
+            with torch.no_grad(), ir.reference.exact_float32_casts(), stable_topk():
                 want = w(*xs)
         except ValueError as e:      # a vision language model counts its image tokens: put them in the text
             m = re.search(r"features: (\d+)", str(e))
@@ -308,7 +309,7 @@ def run(mt, kind):
             ids = torch.randint(3, 40, (xs[i].shape[0], per + 4), generator=torch.Generator().manual_seed(1))
             ids[:, 1:1 + per] = int(tok)
             xs = xs[:i] + (ids,) + xs[i + 1:]
-            with torch.no_grad(), ir.reference.exact_float32_casts():
+            with torch.no_grad(), ir.reference.exact_float32_casts(), stable_topk():
                 want = w(*xs)
         if not want:
             raise RuntimeError("no float tensor output")

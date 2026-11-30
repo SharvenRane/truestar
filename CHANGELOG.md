@@ -4,6 +4,12 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.2.1 (2026-11-30)
+
+- Attention: float32 attention forward defaults (head dim up to 64, prefill), new fixed tiles for deterministic mode (tuning off), forward rises from 0.62x to about 0.90x of deterministic SDPA for full masks and from 0.46x to 0.65x to 0.81x for causal; default tuned mode is unchanged; AMD keeps its tile.
+- Models: DeepSeek V3.2 and GLM 5.2 import (DSA indexer, ties adjudicated per sequence).
+- Compatibility: rows confirmed on the 0.2.0 wheel.
+
 ## 0.2.0 (2026-11-30)
 
 - Model coverage: 58 of the 80 most downloaded Hugging Face architectures import and match float64 (93.1% of downloads, was 42 and 80.0%). New: Qwen 3.5 MoE (Gated DeltaNet), image placeholder count checks (`torch._check` of an `.item()`), MLA head widths and multimodal rotary splits; `aten.broadcast_to` lowers as expand; ops whose output size is a count of their input (`nonzero`, `masked_select`) import as a chain of compiled programs.

@@ -32,6 +32,7 @@ import torch
 
 from .. import ir
 from ..ir import serialize
+from ..moe.routing import stable_topk
 
 DEFAULT_TOLERANCE = 1e-9  # relative to the largest output magnitude; measured agreement is about 1e-15
 DEFAULT_MAX_BATCH = 1024  # only the default size scale for picking the second batch; the batch is unbounded
@@ -772,7 +773,9 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         # float32 casts inside the model stay float64, as in the reference interpreter (see
         # ir.reference.exact_float32_casts); the count is kept in the evidence
         casts = ir.reference.exact_float32_casts()
-        with torch.no_grad(), casts:
+        # torch.topk promises no order among equal scores (a ReLU indexer has many exact zeros); the IR's
+        # topk follows moe.TIE_RULE per row, so the float64 reference takes the same rule
+        with torch.no_grad(), casts, stable_topk():
             want = pytree.flatten(m64(*x64[0], **x64[1]), _is_tensor)[0]  # None entries carry no tensor
         problem = ""
         reference.COND_TRACE = recorder

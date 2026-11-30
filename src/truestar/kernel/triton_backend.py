@@ -2978,6 +2978,17 @@ def _sm_count() -> int:
     return 70
 
 
+def _nvidia_target() -> bool:
+    """True when launches are planned for an NVIDIA GPU: no AMD target compiled ahead of time
+    (target_limits) and not a ROCm build of torch. The float32 attention tiles below were measured on
+    NVIDIA; on RDNA3 the 128 x 32 tile spills registers (kernel/rocm.py, tests/test_rocm.py), so AMD
+    keeps the tile it had."""
+    if _TARGET_LIMITS.get() is not None:
+        return False
+    import torch
+    return not getattr(torch.version, "hip", None)
+
+
 def _attention_blocks(p, env: Dict[str, int], split: bool = False) -> Dict:
     NI = att_rows(p, env)
     bd, bcs = _att_dims(p, env)
@@ -2991,6 +3002,22 @@ def _attention_blocks(p, env: Dict[str, int], split: bool = False) -> Dict:
     # measured on an RTX 5070 Ti (fp16, causal, S 2048 to 8192): head dim 64 is best at 64 x 64
     # blocks with 4 warps and 3 stages, head dim 128 at 128 x 64 with 8 warps and 2 stages
     if not half:
+        if wide <= 64 and NI > DECODE_ROWS and _nvidia_target():
+            # float32 prefill, head dim up to 64: measured 2026-11-29 on an RTX 5070 Ti (tuning off, every
+            # tile checked against float64 and bitwise, deterministic SDPA as the baseline, S 512 to
+            # 4096). A full mask is fastest at 128 x 32 with 3 stages at every length (0.90x to 0.93x of
+            # deterministic SDPA, against 0.62x for 64 x 32); a causal mask prefers a tile that grows
+            # with the keys (0.65x, 0.70x, 0.81x at 512, 1024, 2048 keys, against 0.46x). The choice
+            # follows the mask and the key count only, never the batch or the GPU, so a row has the same
+            # bits whatever it is batched with. 4096 keys and up keep the 2048 tile until measured.
+            if p.hi_off is None:
+                return dict(BM=128, BN=32, num_warps=4, num_stages=3, LPT=True, SPLIT=True)
+            nj = _sz(p.j.size, env)
+            if nj <= 512:
+                return dict(BM=32, BN=32, num_warps=4, num_stages=2, LPT=True, SPLIT=True)
+            if nj <= 1024:
+                return dict(BM=64, BN=64, num_warps=4, num_stages=3, LPT=True, SPLIT=True)
+            return dict(BM=128, BN=64, num_warps=8, num_stages=2, LPT=True, SPLIT=True)
         return dict(BM=64, BN=32, num_warps=4, num_stages=2, LPT=True, SPLIT=True)
     if wide <= 64:
         return dict(BM=64, BN=64, num_warps=4, num_stages=3, LPT=True, SPLIT=True)

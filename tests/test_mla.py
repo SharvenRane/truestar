@@ -180,9 +180,11 @@ def test_token_sparse_selection_is_refused_first():
                 "SomeNewDsaIndexer"):
         assert classify(cls) == "sparse", cls
     assert classify("DeepseekV3Attention") is None
-    mods = [("model.layers.1.mlp", "DeepseekV32MoE"), ("model.layers.0.self_attn.indexer", "DeepseekV32Indexer")]
+    mods = [("model.layers.1.mlp", "DeepseekV32MoE"), ("model.layers.0.self_attn.indexer", "DeepseekV4Indexer")]
     code, what, cls, path = refusal_for(mods)
-    assert (code, cls, path) == ("TS1202", "DeepseekV32Indexer", "model.layers.0.self_attn.indexer")
+    assert (code, cls, path) == ("TS1202", "DeepseekV4Indexer", "model.layers.0.self_attn.indexer")
+    # DeepSeek V3.2's and GLM 5.2's indexers are imported since cover4, their top k adjudicated as a route
+    assert refusal_for([("model.layers.0.self_attn.indexer", "DeepseekV32Indexer")]) is None
 
 
 # ----------------------------------------------------------------------------- Hugging Face DeepSeek V3
@@ -269,10 +271,10 @@ def test_hf_refusals_moe_sparse_and_other_mla_variants():
             num_attention_heads=4, num_key_value_heads=4, q_lora_rank=24, kv_lora_rank=16, qk_nope_head_dim=8,
             qk_rope_head_dim=4, v_head_dim=6, first_k_dense_replace=2, n_routed_experts=4, num_experts_per_tok=2,
             n_group=1, topk_group=1, index_topk=4, index_n_heads=2, index_head_dim=8))
-        for fn in (lambda: from_hf(v32), lambda: ir.import_module(v32, (torch.zeros(1, 4, dtype=torch.long),))):
-            with pytest.raises(UnsupportedOpError) as e:
-                fn()
-            assert e.value.code == "TS1202" and "DeepseekV32Indexer at model.layers.0.self_attn.indexer" in str(e.value)
+        with pytest.raises(UnsupportedOpError) as e:      # the native MLA model has no indexer
+            from_hf(v32)
+        assert e.value.code == "TS1202" and "DeepseekV32Indexer at model.layers.0.self_attn.indexer" in str(e.value)
+        # ir.import_module imports it since cover4, its top k a route: tests/test_dsa_indexer.py
     if hasattr(transformers, "DeepseekV2Config"):
         v2 = transformers.DeepseekV2ForCausalLM(transformers.DeepseekV2Config(
             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,

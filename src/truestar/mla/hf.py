@@ -37,6 +37,16 @@ def _check(hf) -> None:
     from ..ir.refusals import check_module
 
     check_module(hf, type(hf).__name__)      # TS940 MoE, TS1202 token sparse selection, ...
+    from ..ir.core import UnsupportedOpError
+    from ..ir.refusals import classify
+    for path, m in hf.named_modules():       # the native MLA model has no indexer (import_module takes it)
+        if classify(type(m).__name__) == "sparse":
+            err = UnsupportedOpError(f"[TS1202] truestar.mla cannot build {type(hf).__name__}: it has token sparse "
+                                     f"attention selection ({type(m).__name__} at {path}); the native MLA model "
+                                     "has no indexer, so nothing was built. truestar.ir.import_module imports it, "
+                                     "its top k adjudicated as a route")
+            err.code = "TS1202"
+            raise err
     hc = hf.config
     if getattr(hf, "model", None) is None or not hasattr(hf.model, "layers"):
         raise MLAUnsupported(f"{type(hf).__name__}: expected a causal LM with .model.layers")
