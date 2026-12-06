@@ -45,6 +45,7 @@ import os
 import threading
 import time
 import warnings
+import weakref
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -60,6 +61,8 @@ class CompileCacheWarning(UserWarning):
 _lock = threading.Lock()
 _triton_installed: Optional[str] = None
 _src_digest: Optional[str] = None
+# id(program): (a weak reference to the program, _identity, hash). Weak: a strong one kept every
+# program compiled in the process alive, with its weights, until 65 had piled up
 _hash_memo: Dict[int, Tuple[Any, tuple, str]] = {}
 _trimmed = False
 # keys of the program records a verified call of THIS process wrote or rechecked: only these may
@@ -205,7 +208,7 @@ def program_hash(prog) -> str:
     """ir.serialize.program_hash (structure and weights), memoized per Program object while its
     nodes and weights are unchanged (an in place edit of a weight bumps its version counter)."""
     hit = _hash_memo.get(id(prog))
-    if hit is not None and hit[0] is prog and hit[1] == _identity(prog):
+    if hit is not None and hit[0]() is prog and hit[1] == _identity(prog):
         return hit[2]
     from .ir.serialize import program_hash as ph
     h = ph(prog)
@@ -217,7 +220,18 @@ def remember_hash(prog, h: str) -> None:
     """Record a program hash already computed (ir.serialize.loads checked it against the file)."""
     if len(_hash_memo) > 64:
         _hash_memo.clear()
-    _hash_memo[id(prog)] = (prog, _identity(prog), h)
+    key = id(prog)
+
+    def gone(ref, key=key):
+        # the program was freed: drop its entry (unless a newer program with the same id took it)
+        hit = _hash_memo.get(key)
+        if hit is not None and hit[0] is ref:
+            _hash_memo.pop(key, None)
+    try:
+        ref = weakref.ref(prog, gone)
+    except TypeError:          # an object that takes no weak reference: not memoized
+        return
+    _hash_memo[key] = (ref, _identity(prog), h)
 
 
 def tensor_digest(ts: Iterable[Any]) -> str:

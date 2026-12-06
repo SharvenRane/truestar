@@ -388,7 +388,31 @@ class CompiledExecutor(Executor):
 
 # ----------------------------------------------------------------------------- export runner seam
 
-_EXPORT_CACHE: Dict[Tuple[int, str, str], Tuple[Program, CompiledProgram]] = {}
+class _CompiledOn(dict):
+    """The compiled forms of one Program, by (device, dtype), kept on the program itself so they are
+    freed with it. A module level cache keyed by id(program) held every program a process had run
+    through the export runner, with its weights, for as long as the process lived (A12). A copy of
+    the program, or a pickled one, starts without them."""
+
+    def __copy__(self):
+        return _CompiledOn()
+
+    def __deepcopy__(self, memo):
+        return _CompiledOn()
+
+    def __reduce__(self):
+        return (_CompiledOn, ())
+
+
+_ON = "_ts_export_compiled"
+
+
+def _compiled_on(program: Program) -> "_CompiledOn":
+    memo = program.__dict__.get(_ON)
+    if not isinstance(memo, _CompiledOn):
+        memo = _CompiledOn()
+        program.__dict__[_ON] = memo
+    return memo
 
 
 def export_executor(device: str, dtype: str = "float32") -> Callable[[Program, Sequence[torch.Tensor]], List]:
@@ -404,14 +428,14 @@ def export_executor(device: str, dtype: str = "float32") -> Callable[[Program, S
         attribute that returns the CompiledProgram.
     """
     def run(program: Program, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
-        key = (id(program), device, dtype)
-        hit = _EXPORT_CACHE.get(key)
-        if hit is None or hit[0] is not program:
+        memo = _compiled_on(program)
+        hit = memo.get((device, dtype))
+        if hit is None or hit[0] is not program:      # a shallow copy shares the holder, not the entry
             hit = (program, compile_program(program, device, dtype))
-            _EXPORT_CACHE[key] = hit
+            memo[(device, dtype)] = hit
         return hit[1](list(inputs))
 
-    run.compiled = lambda program: _EXPORT_CACHE[(id(program), device, dtype)][1]
+    run.compiled = lambda program: _compiled_on(program)[(device, dtype)][1]
     return run
 
 

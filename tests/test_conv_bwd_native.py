@@ -1214,14 +1214,18 @@ def _grad_node(op, dtypes):
     return NS(op=op, inputs=tuple(vals[:2]), output=vals[2], attrs=attrs)
 
 
-@pytest.mark.skipif(CB.triton is None, reason="needs Triton: without it conv_grad_native refuses before the dtype rule")
 @pytest.mark.parametrize("op", ["conv2d_weight_grad", "conv2d_input_grad"])
 def test_mixed_precision_takes_the_native_kernel_and_portable_tensor_cores_keep_the_rule(op, monkeypatch):
     """CPU side of the rule. Fails before (mixed=True was refused outright): a mixed program's 16 bit
     gradient, and its float32 island one, run the native kernel; operands stored in two dtypes, and
     portable tensor cores (same_bits included, mixed or not), keep the kernel rule."""
+    import types
     from truestar.compiler.lower import Options, conv_grad_native
     monkeypatch.delenv("TRUESTAR_NATIVE_CONV_GRAD", raising=False)
+    if CB.triton is None:
+        # a CPU box without Triton: native_reason answers "Triton is not installed" before the rule
+        # under test; a stand in module lets the rule itself be checked on such a box too
+        monkeypatch.setattr(CB, "triton", types.ModuleType("triton"))
     bf, f32 = torch.bfloat16, torch.float32
     mixed = Options(device="cuda", dtype="bfloat16", mixed=True)
     assert conv_grad_native(_grad_node(op, (bf, bf, bf)), mixed) is None

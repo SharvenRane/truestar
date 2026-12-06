@@ -4569,13 +4569,16 @@ def prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] = 
     return fn, grid, extra, _no_fusion(module, meta)
 
 
+def _cdiv(a: int, b: int) -> int:
+    """Ceiling division of two ints, the value triton.cdiv gives (a launch plan needs no Triton)."""
+    return -(-a // b)
+
+
 def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] = None,
              tickets: bool = True):
     """Everything about a launch that depends only on sizes: (function, grid, extra int args,
     meta kwargs). The caller passes pointers, then strides, symbol values and the extra args.
     config is a launch config (see candidates); None uses default_config."""
-    import triton  # imported here so planning and codegen work without a GPU stack
-
     cfg = default_config(p, env) if config is None else portable_pin(p, config)
     why = check_config(p, env, cfg)
     if why is not None:
@@ -4589,27 +4592,27 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
         lanes = sz(p.lane.size) if p.lane is not None else 1
         if kind == "tile_pointwise":
             br, bc = cfg["BR"], cfg["BC"]
-            grid = (triton.cdiv(rows, br), triton.cdiv(lanes, bc))
+            grid = (_cdiv(rows, br), _cdiv(lanes, bc))
             return module.kern, grid, [rows, lanes], dict(BR=br, BC=bc,
                                                           num_warps=cfg["num_warps"])
         if kind == "tile_single":
             bc = max(16, _pow2(sz(p.rsize)))
             br = cfg["BR"]
-            return (module.kern, (triton.cdiv(rows, br), 1), [rows, lanes],
+            return (module.kern, (_cdiv(rows, br), 1), [rows, lanes],
                     dict(BR=br, BC=bc, num_warps=cfg["num_warps"]))
-        return (module.kern_loop, (triton.cdiv(rows, looped_rows(p)), 1), [rows, lanes],
+        return (module.kern_loop, (_cdiv(rows, looped_rows(p)), 1), [rows, lanes],
                 dict(BR=1, BC=cfg["BC"], num_warps=cfg["num_warps"]))
     if p.kind == "contraction":
         M, N = _msize(p, env), sz(p.n.size)
         nb = _prod(p.batch, env)
-        tiles = triton.cdiv(M, cfg["BM"]) * triton.cdiv(N, cfg["BN"])
+        tiles = _cdiv(M, cfg["BM"]) * _cdiv(N, cfg["BN"])
         split = cfg["SPLIT_K"]
         return module.kern, (tiles, nb, split), [], dict(cfg)
     NI = att_rows(p, env)
     nb = _prod(p.batch, env)
     bd, bcs = _att_dims(p, env)
-    nm = triton.cdiv(NI, cfg["BM"])
-    nch = triton.cdiv(sz(p.j.size), cfg["KV_CHUNK"]) if cfg["KV_CHUNK"] else 1
+    nm = _cdiv(NI, cfg["BM"])
+    nch = _cdiv(sz(p.j.size), cfg["KV_CHUNK"]) if cfg["KV_CHUNK"] else 1
     grid = (nb, nm, nch) if cfg["LPT"] else (nm, nb, nch)
     tk = kv_tickets(p, env, cfg) if tickets else 0
     meta = dict(cfg, BD=bd, FUSE=1 if tk else 0, KV_ALL=1 if kv_all(p, env, cfg) else 0,

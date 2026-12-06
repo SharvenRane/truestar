@@ -42,6 +42,7 @@ NOT_TRITON = {
     ("kernel/roundonce.py", "ALGORITHMS"): "Python algorithm table",
     ("kernel/triton_backend.py", "brk"): "source text hook table (code generation)",
     ("kernel/triton_backend.py", "self.opts['_break']"): "source text hook table (code generation)",
+    ("compile_cache.py", "hit"): "the program hash memo: hit[0]() calls a weak reference",
     ("kvquant/__init__.py", "IMPLS"): "implementation table",
     ("tpu/same_bits.py", "CASES"): "JAX case table of the TPU same_bits path (the module names triton only in comments)",
 }

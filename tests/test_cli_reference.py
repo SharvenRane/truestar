@@ -56,7 +56,7 @@ def test_a_flag_added_to_the_parser_makes_the_page_stale(monkeypatch, tmp_path):
         return p
 
     monkeypatch.setattr(g, "_parser", with_extra)
-    assert g.problems(str(out)) == [f"stale page {os.path.relpath(str(out), g.ROOT)}"]
+    assert g.problems(str(out)) == [f"stale page {g._shown(str(out))}"]
     assert "--brand-new-flag" in g.render()
 
 

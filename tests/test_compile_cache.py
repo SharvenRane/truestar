@@ -814,3 +814,27 @@ def test_a_quantized_program_is_never_vouched_for_by_a_canary(cache):
     assert cp.compile_cache["keyed"] == "inputs" and cp.compile_cache["verify"] == "stored"
     assert CC.stats.hits == 0
     assert CC.tensor_digest(outs) == CC.tensor_digest(_unchecked(prog, b2))
+
+
+def test_a_dropped_program_is_freed_with_its_weights(cache, monkeypatch):
+    """A12 leak check: compile_cache's hash memo held every compiled Program (and its weights) until
+    65 had piled up, so a process that reloads a model kept one copy of the weights per reload.
+    The memo now holds a weak reference: a dropped program and its compiled form are freed, and a
+    live program still hits the memo (the hash is not computed again)."""
+    import gc
+    import weakref
+    from truestar.ir import serialize
+    prog, x = _program()
+    cp = compile_program(prog, "cpu", "float32")
+    cp([x])
+    w = next(iter(prog.param_data.values()))
+    refs = (weakref.ref(prog), weakref.ref(w))
+    calls = []
+    real = serialize.program_hash
+    monkeypatch.setattr(serialize, "program_hash", lambda p: calls.append(1) or real(p))
+    h = CC.program_hash(prog)
+    assert CC.program_hash(prog) == h and calls == []        # memoized while the program lives
+    del prog, cp, w
+    gc.collect()
+    assert [r() is None for r in refs] == [True, True]
+    assert not any(hit[0]() is None for hit in CC._hash_memo.values())    # its entry went with it

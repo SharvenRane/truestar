@@ -329,3 +329,31 @@ def test_native_export_stores_a_probe_and_verifies_on_its_device(tmp_path):
     assert load(str(tmp_path / "n.tstar"), verify_device=True).device_report.passed
     pytest.importorskip("numba")
     assert load(str(tmp_path / "n.tstar"), executor="cpu", verify_device=True).device_report.passed
+
+
+# ----------------------------------------------------------------------------- reloads free their programs
+
+
+def test_a_dropped_runner_frees_its_program_and_a_runner_compiles_once(monkeypatch):
+    """A12 leak check: the compiled executor cached each program it ran in a module level dict keyed
+    by id(program), so every artifact a process loaded stayed alive with its weights. The compiled
+    form now lives on the program: one runner compiles once, a dropped one is freed, and a copy of
+    the program does not carry the compiled form."""
+    import copy
+    import gc
+    import weakref
+    from truestar.compiler import executor as X
+    want = json.load(open(os.path.join(DATA, "mlp_v1.json")))
+    x = torch.tensor(want["input"], dtype=torch.float32)
+    made = []
+    real = X.compile_program
+    monkeypatch.setattr(X, "compile_program", lambda *a, **k: made.append(1) or real(*a, **k))
+    r = load(os.path.join(DATA, "mlp_v1.tsx"), executor="cpu")
+    a, b = r(x)[0], r(x)[0]
+    assert len(made) == 1 and torch.equal(a, b)
+    c = copy.deepcopy(r.program)
+    assert not c.__dict__.get(getattr(X, "_ON", "_ts_export_compiled"))
+    ref = weakref.ref(r.program)
+    del r, c
+    gc.collect()
+    assert ref() is None

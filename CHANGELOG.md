@@ -192,6 +192,10 @@ except:
 
 ### Fixed
 
+- A dropped compiled program stayed in memory: the compile cache's program hash memo held a strong
+  reference to each Program (until 65 piled up), and the compiled export executor kept every loaded
+  artifact's program in a module dict. Each reload of a model kept a copy of its weights (about 10 MB per
+  reload of a 1.3M parameter model). Both now let the program go; a runner still compiles once.
 - CPU kernel bits depended on the machine: the generated CPU kernels called the platform's C library
   for exp, expm1, log, tanh, erf, sin and cos (the Windows C library's erf(-5.855) is -1.0 where
   glibc's is -0.9999999999999999, and glibc versions differ among themselves), so the CPU goldens

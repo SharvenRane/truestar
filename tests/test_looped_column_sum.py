@@ -89,7 +89,7 @@ def test_a_looped_column_sum_runs_four_rows_per_program():
 
 
 def test_the_looped_column_launch_takes_a_quarter_of_the_programs():
-    triton = pytest.importorskip("triton")
+    # the launch plan is host code: it runs on a CPU box without Triton (the grid as triton.cdiv gives it)
     for k, rows in ((_colsum(8192, 512, "bfloat16"), 512), (_colsum(5000, 37, "float32"), 37)):
         ck = kir.canonicalize(k)[0]
         p = tb.plan(ck)
@@ -97,7 +97,7 @@ def test_the_looped_column_launch_takes_a_quarter_of_the_programs():
         class M:
             kern_loop = object()
         fn, grid, args, meta = tb.prepare(M, ck, p, {})
-        assert grid == (triton.cdiv(rows, 4), 1) and meta["BR"] == 1, (k.name, grid)
+        assert grid == ((rows + 3) // 4, 1) and meta["BR"] == 1, (k.name, grid)
 
 
 def _run(k, x, nrows, monkeypatch):

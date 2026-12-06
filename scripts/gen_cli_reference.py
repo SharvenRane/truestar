@@ -200,15 +200,24 @@ def render():
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _shown(path):
+    """path relative to the checkout when it is on the same drive, else as given (a Windows temp folder
+    on C: next to a checkout on D: has no relative path)."""
+    try:
+        return os.path.relpath(path, ROOT)
+    except ValueError:
+        return path
+
+
 def problems(out=OUT):
     """Every reason the committed page is not what this script writes, as strings."""
     found = []
     text = render()
     if not os.path.isfile(out):
-        return [f"missing page {os.path.relpath(out, ROOT)}"]
+        return [f"missing page {_shown(out)}"]
     with open(out, encoding="utf-8", newline="") as f:
         if f.read().replace("\r\n", "\n") != text:
-            found.append(f"stale page {os.path.relpath(out, ROOT)}")
+            found.append(f"stale page {_shown(out)}")
     return found
 
 
