@@ -31,29 +31,31 @@ REF = {"exp": mpmath.exp, "expm1": mpmath.expm1, "log": mpmath.log, "tanh": mpma
 
 
 def _inputs(name: str, n: int, seed: int) -> np.ndarray:
+    # built with exact operations only (uniform draws, ldexp, nextafter): the same inputs on every
+    # system, so a golden over them compares the functions alone (10.0 ** u calls the C library)
     rng = np.random.default_rng(seed)
     if name == "exp":
         xs = [rng.uniform(-745.0, 709.7, n), rng.uniform(-2.0, 2.0, n // 2)]
         edges = [CM.LO, CM.HI, 709.782712893384, -708.3964185322641, -745.1332191019411, 0.0]
     elif name == "expm1":
         xs = [rng.uniform(-50.0, 50.0, n), rng.uniform(-1.0, 1.0, n // 2),
-              rng.uniform(-0.4, 0.4, n // 2) * 10.0 ** -rng.integers(0, 12, n // 2)]
+              np.ldexp(rng.uniform(-0.4, 0.4, n // 2), -rng.integers(0, 40, n // 2))]
         edges = [CM.EXPM1_SMALL, -CM.EXPM1_SMALL, 40.0, -40.0, 709.0, 2.0 ** -54]
     elif name == "log":
-        xs = [10.0 ** rng.uniform(-307.0, 308.0, n), rng.uniform(0.5, 2.0, n // 2),
+        xs = [np.ldexp(rng.uniform(1.0, 2.0, n), rng.integers(-1020, 1023, n)), rng.uniform(0.5, 2.0, n // 2),
               np.ldexp(rng.uniform(1.0, 2.0, n // 4), rng.integers(-1074, -1022, n // 4))]
         edges = [CM.SQRT_HALF_2, CM.SQRT_HALF_2 / 2, 1.0, 2.0, 5e-324, 1.7976931348623157e308]
     elif name == "tanh":
         xs = [rng.uniform(-25.0, 25.0, n), rng.uniform(-1.0, 1.0, n // 2),
-              rng.uniform(-1.0, 1.0, n // 2) * 10.0 ** -rng.integers(0, 12, n // 2)]
+              np.ldexp(rng.uniform(-1.0, 1.0, n // 2), -rng.integers(0, 40, n // 2))]
         edges = [22.0, -22.0, 2.0 ** -28, 0.17, 0.5]
     elif name == "erf":
         xs = [rng.uniform(-7.0, 7.0, n), rng.uniform(-1.0, 1.0, n // 2),
-              rng.uniform(-0.6, 0.6, n // 2) * 10.0 ** -rng.integers(0, 12, n // 2)]
+              np.ldexp(rng.uniform(-0.6, 0.6, n // 2), -rng.integers(0, 40, n // 2))]
         edges = [CM.ERF_SMALL, CM.ERF_ONE, 5.855, -5.855, 0.75, 3.0, 5.9]
     else:
         xs = [rng.uniform(-100.0, 100.0, n), rng.uniform(-1.6e6, 1.6e6, n // 2),
-              rng.uniform(-1.0, 1.0, n // 2) * 10.0 ** rng.uniform(6.0, 308.0, n // 2)]
+              np.ldexp(rng.uniform(-1.0, 1.0, n // 2), rng.integers(20, 1023, n // 2))]
         # the double closest to a multiple of pi/2 (its remainder is about 2^-61), pi/2, pi, the
         # switch between the two reductions
         edges = [6381956970095103 * 2.0 ** 797, 1.5707963267948966, 3.141592653589793, CM.CW_MAX,

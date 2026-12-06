@@ -310,8 +310,9 @@ SWITCHES: Dict[str, Switch] = {
         "0 brings back the plain loop nests for timing."),
     "TRUESTAR_CPU_VEXP": S(
         "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
-        "Linux x86_64 glibc only: the CPU executor's flat loops compute exp vectorized (kernel/cpu_vexp.py, "
-        "a lane is kept only when it is certain to be the C library's bits, else math.exp), the erf GELU of "
+        "64 bit x86 and arm: the CPU executor's flat loops compute exp vectorized (kernel/cpu_vexp.py, the bits of "
+        "Truestar's own kernel/cpu_math.exp: a lane is kept only when it is certain to be them, else the scalar "
+        "function), the erf GELU of "
         "float32 values the same way, move erf, tanh, expm1, cos and sin out of the loop, which then stores branch free, "
         "same bits; 0 keeps the scalar loops for timing."),
     "TRUESTAR_LINATTN_DECODE": S(
