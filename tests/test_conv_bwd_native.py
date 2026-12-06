@@ -1214,6 +1214,7 @@ def _grad_node(op, dtypes):
     return NS(op=op, inputs=tuple(vals[:2]), output=vals[2], attrs=attrs)
 
 
+@pytest.mark.skipif(CB.triton is None, reason="needs Triton: without it conv_grad_native refuses before the dtype rule")
 @pytest.mark.parametrize("op", ["conv2d_weight_grad", "conv2d_input_grad"])
 def test_mixed_precision_takes_the_native_kernel_and_portable_tensor_cores_keep_the_rule(op, monkeypatch):
     """CPU side of the rule. Fails before (mixed=True was refused outright): a mixed program's 16 bit

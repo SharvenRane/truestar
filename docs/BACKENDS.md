@@ -213,18 +213,24 @@ as one integer store per element without a branch (kernel/cpu_bits.py). An optim
 param and moments are one loop nest, one pass over the param (docs/COMPILER.md, On the CPU).
 `TRUESTAR_CPU_TILE=0` brings back the plain loop nests and their cache keys.
 
-**Vector math in the flat loops (kernel/cpu_vexp.py), Linux x86_64 with glibc 2.28 or later.** An
-exp in a flat loop over at least 128 elements (softmax, the GELU backward, SiLU arguments) runs for
-the whole row in a vectorized exp of Truestar's own that keeps a lane only when its rounding is
-certain to be the C library's result (glibc's stated error bounds: 0.511 ulp for exp, 0.502 for
-expf), and calls `math.exp` for the rest (about 4 percent of float64 lanes, 2 percent of float32
-lanes on real arguments). torch's erf GELU of a float32 value, rounded to float32, runs the same way
-(gelu32: an erfc fit of Truestar's own, a lane kept only when its float32 rounding is certain;
-0.15 percent of N(0, 1) inputs fall back). erf, tanh, expm1, cos and sin are called in a loop of
-their own, and such a loop stores branch free, so LLVM vectorizes the loop itself. Same bits:
-tests/test_cpu_vexp.py compares the vector exp with the C library on 12.6 million float64 inputs, and
-the float32 exp and the GELU on every float32 input.
-`TRUESTAR_CPU_VEXP=0`, and every other platform, keep the scalar loops and their cache keys.
+**Transcendental functions of Truestar's own (kernel/cpu_math.py).** The generated kernels never
+call the C library: exp, expm1, log, tanh, erf, sin and cos are Truestar's float64 functions, made
+of correctly rounded IEEE operations and constants derived from exact arithmetic, so a CPU kernel
+gives the same bits on Linux, Windows and macOS, x86_64 and arm64 (the Windows C library's erf, for
+one, rounds erf(-5.855) to -1.0 where the correctly rounded value is -0.9999999999999999). Error
+bounds and method per function: the module docstring and docs/SEMANTICS.md SEM-ELEM-9.
+
+**Vector math in the flat loops (kernel/cpu_vexp.py), 64 bit x86 and arm.** An exp in a flat loop
+over at least 128 elements (softmax, the GELU backward, SiLU arguments) runs for the whole row in a
+vectorized form of cpu_math.exp: in float64 every lane in range is the scalar function itself
+(branch free), in float32 a cheaper lane is kept only when its float32 rounding is certain to be the
+scalar function's (about 0.02 percent of the lanes fall back to it). torch's erf GELU of a float32
+value, rounded to float32, runs the same way (gelu32: an erfc fit of Truestar's own, a lane kept
+only when its float32 rounding is certain; 0.15 percent of N(0, 1) inputs fall back to cpu_math.erf).
+erf, tanh, expm1, cos and sin are called in a loop of their own, and such a loop stores branch
+free, so LLVM vectorizes the loop itself. Same bits: tests/test_cpu_vexp.py compares the vector exp
+with the scalar function on 12.6 million float64 inputs, and the float32 exp and the GELU on every
+float32 input. `TRUESTAR_CPU_VEXP=0` keeps the scalar loops and their cache keys.
 
 **Calls from several threads (kernel/cpu_threads.py).** numba runs the parallel loops on one of three
 threading layers. TBB and OpenMP take launches from several Python threads at once; numba's own

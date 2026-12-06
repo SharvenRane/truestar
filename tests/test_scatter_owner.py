@@ -43,8 +43,12 @@ def _walker(x, i, src, monkeypatch):
     return got
 
 
-def _same_three_ways(x, ids, src, monkeypatch, cols=None):
-    """Owner rows, column walker and torch give the same bits; returns the owner result."""
+def _same_three_ways(x, ids, src, monkeypatch, cols=None, two_nans=None):
+    """Owner rows, column walker and torch give the same bits; returns the owner result.
+
+    two_nans: a bool mask of the outputs where two NaN operands meet. Which payload torch keeps there
+    depends on its build (its Windows build adds the two operands the other way round), so at those
+    positions the caller checks Truestar's value itself and torch is compared everywhere else."""
     C = x.shape[1] if cols is None else cols
     i = ids[:, None].expand(ids.shape[0], C)
     info = {}
@@ -53,6 +57,8 @@ def _same_three_ways(x, ids, src, monkeypatch, cols=None):
     assert int(flag[0]) == 0
     w = _walker(x, i, src, monkeypatch)
     want = x.clone().scatter_add_(0, i.to(torch.int64) % x.shape[0], src)
+    if two_nans is not None:
+        want = torch.where(two_nans, out, want)
     assert torch.equal(_bits(out), _bits(want))
     if w is not None:       # the walker declines an index over 64 times its columns (the torch step)
         assert torch.equal(_bits(out), _bits(w[0]))
@@ -111,7 +117,9 @@ def test_strided_operands_and_a_partial_index(monkeypatch):
 def test_nan_payloads_infinities_and_negative_zero_keep_their_bits(monkeypatch):
     """Two NaN payloads, +inf and -inf (their sum is NaN), -0 + -0 (stays -0), a -0 row that no id
     names (stays -0) and +0 + -0: the owner form adds them in the walker's order with its operands,
-    so every bit pattern, the NaN payload included, is the walker's and torch's."""
+    so every bit pattern, the NaN payload included, is the walker's, and torch's wherever torch's
+    own build fixes it. Where two NaNs meet (row 1, column 1) the sum is the first operand quieted:
+    the running sum, nan_b with its quiet bit set (0x7FE00002), on x86 and arm64 alike."""
     def f(v):
         return torch.tensor(v, dtype=torch.int32).view(F32)
     nan_a, nan_b = f(0x7FC00001), f(0x7FA00002)            # a quiet and a signalling payload
@@ -127,7 +135,10 @@ def test_nan_payloads_infinities_and_negative_zero_keep_their_bits(monkeypatch):
     src[3, 2], src[8, 2] = float("inf"), 1.0               # row 2: inf + 1
     src[4, 1] = nan_b                                      # row 3: x's NaN in column 0, another in 1
     src[7, 3] = 0.0                                        # row 4, column 3: +0 (x) + +0; columns 0 to 2: +0 + -0
-    out = _same_three_ways(x, ids, src, monkeypatch)
+    two_nans = torch.zeros(6, 4, dtype=torch.bool)
+    two_nans[1, 1] = True
+    out = _same_three_ways(x, ids, src, monkeypatch, two_nans=two_nans)
+    assert out[1, 1:2].view(torch.int32).item() == 0x7FE00002
     neg0 = torch.full((4,), -0x80000000, dtype=torch.int32)
     assert torch.equal(out[5].view(torch.int32), neg0) and torch.equal(out[0].view(torch.int32), neg0)
     assert torch.isnan(out[1, 0]) and torch.isnan(out[1, 1]) and out[2, 2] == float("inf")

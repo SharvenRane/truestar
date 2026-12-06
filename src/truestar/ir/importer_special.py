@@ -21,6 +21,7 @@ the reflection cancel and the error is absolute (about 1e-15 of the larger term)
 from __future__ import annotations
 
 import math
+from decimal import Context, Decimal
 
 from .core import Value
 from .importer import aten
@@ -173,7 +174,7 @@ def _lgamma(c, a):
     ar = _op(c, "abs", _where(c, pole, f(0.25), p.r))
     near = _op(c, "lt", ar, f(1e-8))
     sine = _where(c, near, ar, _op(c, "sin", _op(c, "mul", ar, f(math.pi))))
-    refl = _op(c, "sub", _op(c, "sub", _where(c, near, f(0.0), f(math.log(math.pi))), _op(c, "log", sine)), g1)
+    refl = _op(c, "sub", _op(c, "sub", _where(c, near, f(0.0), f(float(Context(prec=40).ln(Decimal(math.pi))))), _op(c, "log", sine)), g1)
     r = _where(c, p.neg, refl, pos)
     # the ends, each an expression with the value and the derivative of the function there: x * x at
     # inf (inf, inf) and at nan; 1 / y^2 of y = 0 at a pole of the negative axis and at -inf (inf,

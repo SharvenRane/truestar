@@ -394,6 +394,23 @@ def test_cpu_nan_bits_are_position_independent(unary_cpu):
         assert bits(out[k][px]) == bits(perm[k]), UNARY_NAMES[k]
 
 
+@pytest.mark.semantics("SEM-ELEM-9")
+def test_cpu_math_bits_are_the_same_everywhere():
+    """kernel/cpu_math.py, the exp, expm1, log, tanh, erf, sin and cos the CPU kernels call (no C
+    library function): its float64 results on seeded inputs over each function's range and edges,
+    recorded once; CI compares them on Linux and Windows."""
+    import numpy as np
+    from truestar.kernel import cpu_math as CM
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # tests/: test_cpu_math
+    from test_cpu_math import _inputs
+    for name in sorted(CM.FUNCTIONS):
+        xs = _inputs(name, 1000, 7)
+        out = np.array([CM.FUNCTIONS[name](float(x)) for x in xs], dtype=np.float64)
+        sh.golden(f"elementwise/cpu_math_{name}", torch.from_numpy(xs), torch.from_numpy(out))
+
+
 _THREADS_SCRIPT = """
 import sys
 sys.path.insert(0, sys.argv[1])

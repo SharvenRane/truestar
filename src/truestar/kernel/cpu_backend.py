@@ -80,38 +80,34 @@ MULTI_VERSION = "1"
 
 
 def _vexp_platform() -> bool:
-    """Linux x86_64 with glibc 2.28 or later: the C library whose exp and expf error bounds
-    kernel/cpu_vexp.py relies on (tests/test_cpu_vexp.py checks the bits on this platform)."""
+    """A 64 bit x86 or arm machine: kernel/cpu_vexp.py gives the bits of kernel/cpu_math.py, which
+    are the same on every system (no C library call), so the vector loops run on every OS."""
     import platform
-    import sys
-    if sys.platform != "linux" or platform.machine() != "x86_64":
-        return False
-    lib, ver = platform.libc_ver()
-    try:
-        return lib == "glibc" and tuple(int(p) for p in ver.split(".")[:2]) >= (2, 28)
-    except ValueError:
-        return False
+    return platform.machine().lower() in ("x86_64", "amd64", "arm64", "aarch64")
 
 
 _VEXP_PLATFORM = _vexp_platform()
 
 
 def vexp_enabled() -> bool:
-    """exp in the generated kernels' flat loops runs vectorized (kernel/cpu_vexp.py, the same bits);
-    TRUESTAR_CPU_VEXP=0 brings back the scalar math.exp in the loop."""
+    """exp in the generated kernels' flat loops runs vectorized (kernel/cpu_vexp.py, the bits of
+    kernel/cpu_math.exp); TRUESTAR_CPU_VEXP=0 brings back the scalar cpu_math.exp in the loop."""
     return _VEXP_PLATFORM and os.environ.get("TRUESTAR_CPU_VEXP", "1") != "0"
 
 
-def _vexp_digest() -> str:
-    """A short hash of kernel/cpu_vexp.py, in the cache key of a kernel that calls it (numba's disk
-    cache never sees a change in it)."""
+def _digest(name: str) -> str:
+    """A short hash of a file of this package, in the cache key of a kernel that calls it (numba's
+    disk cache never sees a change in it)."""
     import hashlib
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_vexp.py"), "rb") as fh:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as fh:
         return hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()[:10]
 
 
-VEXP_VERSION = "1." + _vexp_digest()
-VEXP_MIN = 128        # a flat loop of fewer static elements keeps the scalar math.exp
+VEXP_VERSION = "2." + _digest("cpu_vexp.py") + "." + _digest("cpu_math.py")
+# Truestar's own exp, expm1, log, tanh, erf, sin and cos (kernel/cpu_math.py), called by every
+# generated kernel in place of the C library: in the key of every numba kernel (compiler._key_text)
+MATH_VERSION = "1." + _digest("cpu_math.py")
+VEXP_MIN = 128        # a flat loop of fewer static elements keeps the scalar cpu_math.exp
 
 
 def tile_enabled() -> bool:
@@ -133,6 +129,7 @@ NAN_RULE_VERSION = "2"
 HEADER = '''import math
 import numba
 import numpy as np
+from truestar.kernel import cpu_math as _cm   # Truestar's own exp, log, tanh, erf, sin, cos, expm1
 OS_BITS = 39   # kernel/ordersum.PRECISION_BITS (tests/test_ordersum.py checks they match)
 OS_SHIFT = OS_BITS - 24
 
@@ -159,12 +156,12 @@ def _min(a, b):
 
 @numba.njit(inline="always")
 def _sigmoid(x):
-    return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
+    return 1.0 / (1.0 + _cm.exp(-x)) if x >= 0 else _cm.exp(x) / (1.0 + _cm.exp(x))
 
 
 @numba.njit(inline="always")
 def _sigmoid_e(x, e):
-    # _sigmoid(x) given e = math.exp(-abs(x)): the exp(-x) of x >= 0 and the exp(x) below it are
+    # _sigmoid(x) given e = _cm.exp(-abs(x)): the exp(-x) of x >= 0 and the exp(x) below it are
     # that value (exp of the same number), and the rest is _sigmoid's arithmetic
     return 1.0 / (1.0 + e) if x >= 0 else e / (1.0 + e)
 
@@ -201,7 +198,7 @@ def _rnd_float16(x):
 
 @numba.njit(inline="always")
 def _log(x):
-    return math.log(x) if x > 0 else (-math.inf if x == 0 else math.nan)
+    return _cm.log(x) if x > 0 else (-math.inf if x == 0 else math.nan)
 
 
 @numba.njit(inline="always")
@@ -327,12 +324,12 @@ def _nsqrt(x):
 
 @numba.njit
 def _nsin(x):
-    return _nunary(math.sin(x), x)
+    return _nunary(_cm.sin(x), x)
 
 
 @numba.njit
 def _ncos(x):
-    return _nunary(math.cos(x), x)
+    return _nunary(_cm.cos(x), x)
 
 
 '''
@@ -499,11 +496,11 @@ class _Gen:
             return f"{e.buffer.name}[{ix}]"
         if isinstance(e, Unary):
             x = self.ex(e.x)
-            code = {"neg": f"(-{x})", "exp": f"math.exp({x})", "log": f"_log({x})",
+            code = {"neg": f"(-{x})", "exp": f"_cm.exp({x})", "log": f"_log({x})",
                     "sqrt": f"_bsqrt({x})", "rsqrt": f"_rsqrt({x})", "sigmoid": f"_sigmoid({x})",
-                    "tanh": f"math.tanh({x})", "abs": f"abs({x})", "not": f"(not {x})",
-                    "erf": f"math.erf({x})", "cos": f"math.cos({x})", "sin": f"math.sin({x})",
-                    "expm1": f"math.expm1({x})",
+                    "tanh": f"_cm.tanh({x})", "abs": f"abs({x})", "not": f"(not {x})",
+                    "erf": f"_cm.erf({x})", "cos": f"_cm.cos({x})", "sin": f"_cm.sin({x})",
+                    "expm1": f"_cm.expm1({x})",
                     # the rounding of a float32 store, for a value fused into this kernel (ir.UNARY_OPS)
                     "round32": f"np.float32({x})",
 
@@ -517,7 +514,7 @@ class _Gen:
                     code = f"_ro_{e.op}({x})"
                 elif e.op == "sqrt":
                     code = f"np.float32(math.sqrt(np.float64(np.float32({x}))))"
-            if self.nan_raw and e.op in ("sqrt", "sin", "cos") and code.startswith(("_sqrt(", "_bsqrt(", "math.")):
+            if self.nan_raw and e.op in ("sqrt", "sin", "cos") and code.startswith(("_sqrt(", "_bsqrt(", "_cm.")):
                 self.nan_used = True
                 code = f"_n{e.op}({x})"
             if e.op in self.opts.get("_break", {}):
@@ -713,7 +710,7 @@ class _Gen:
             else:
                 self.line(f"{buf} = np.empty({size}, dtype={dt})")
                 self.line(f"for {lv} in range({size}):")
-                self.line(f"    {buf}[{lv}] = math.{n.op}({arg})")
+                self.line(f"    {buf}[{lv}] = _cm.{n.op}({arg})")
                 self.values[n] = (lambda buf=buf: f"{buf}[{self.loopvar[j]}]")
             if n.op != "sigmoid":   # _sigmoid_e is a float64 value, as _sigmoid (no certain type)
                 self.vtypes[n] = t

@@ -241,9 +241,11 @@ def midpoint_rows(count, n, seed, long_float64_error=False):
         T, emax = exact_total(m)
         L = emax - 126 - O.PRECISION_BITS
         if long_float64_error:
-            # a float64 step of the total is 2**(p - 52) grid steps; go a few of them either way
+            # a float64 step of the total is 2**(p - 52) grid steps; go 1/16 to 8 of them either way.
+            # With 512 bit vectors (8 lanes, several accumulators) the fast pass's partial sums are
+            # short and round less, so only the sub step offsets show the wrong side there
             step = T.bit_length() - 53
-            extras = [s * 2.0 ** (L + step + j) for j in range(0, 4) for s in (1, -1)]
+            extras = [s * 2.0 ** (L + step + j) for j in range(-4, 4) for s in (1, -1)]
         else:
             # one grid step either side, and the true sum off the midpoint by terms the grid drops
             extras = [2.0 ** L, -(2.0 ** L), 2.0 ** (L - 3), -(2.0 ** (L - 3))]

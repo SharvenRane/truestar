@@ -34,7 +34,7 @@ and a whole attention block are each one kernel.
 | `Dim(size)` | the value of a size (an int, or a symbol bound at call time) |
 | `Index(axis)` | the current index along an axis, as a number |
 | `Load(buffer, index, pad=None)` | element of an input; each index entry is an `Axis`, an `int` (0 for a broadcast dim) or a strided index (below) |
-| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `math.expm1` in numba, `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below) |
+| `Unary(op, x)` | `neg exp log sqrt rsqrt sigmoid tanh abs not erf cos sin expm1` (`expm1` added 2026-11-24: `np.expm1`, `torch.expm1`, `cpu_math.expm1` in numba (Truestar's own, kernel/cpu_math.py), `libdevice.expm1` in Triton), and `round32` (2026-11-28, section 4b: the rounding of a float32 store; `np.float32` in numba, nothing in a float32 Triton, Metal or Lumen kernel, the identity in the float64 references), and `rnd_bfloat16 rnd_float16` (2026-11-28, below) |
 | `Binary(op, a, b)` | `add sub mul div maximum minimum`, comparisons `lt le gt ge eq ne`, logic `and or` |
 | `Where(c, a, b)` | select |
 | `Reduce(op, axis, body)` | `sum max min` of body over axis |

@@ -132,9 +132,15 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
   are computed in float32 and rounded once to the executor dtype at each store: `+`, `-`, `*`, `/`,
   `sqrt` and `abs` of 16 bit values give the float64 reference rounded once to the executor dtype. A
   `cast` to the other 16 bit dtype rounds the executor's value to nearest even in that dtype.
-- **[SEM-ELEM-9]** On the compiled CPU float32 executor the transcendental ops use the platform's
-  libm through numba (`math.exp`, `math.tanh`, `math.erf`, `math.log`, `math.cos`, `math.sin`,
-  `math.expm1`), not round once math. They are not correctly rounded; on finite results they stay
+- **[SEM-ELEM-9]** On the compiled CPU float32 executor the transcendental ops use Truestar's own
+  float64 functions (`kernel/cpu_math.py`: exp, expm1, log, tanh, erf, sin, cos; sigmoid through its
+  exp), not round once math and not the platform's C library. They use only correctly rounded IEEE
+  operations, exact bit manipulation and constants derived from exact arithmetic, so they give the
+  same bits on every x86_64 and arm64 system (golden `elementwise/cpu_math_*`, recorded once and
+  checked on Linux and Windows). Their float64 error bounds, measured against mpmath at 120 bits
+  (tests/test_cpu_math.py): exp 0.51 ulp (1 ulp for subnormal results), expm1, log, sin and cos
+  1 ulp, tanh and erf 2 ulp; a float32 argument gives the float64 result rounded once to float32.
+  They are not correctly rounded; on finite results they stay
   within 4 float32 ulps of the float64 reference for `exp`, `expm1`, `log`, `tanh`, `sigmoid`,
   `silu`, `cos`, `sin` and `rsqrt` (for `x` in [-80, 80], positive arguments over 70 binades for
   `rsqrt`), within 32 ulps for `gelu` with `approximate="tanh"`, and within 32 ulps for exact `gelu`

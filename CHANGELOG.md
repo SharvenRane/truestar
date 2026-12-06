@@ -192,6 +192,19 @@ except:
 
 ### Fixed
 
+- CPU kernel bits depended on the machine: the generated CPU kernels called the platform's C library
+  for exp, expm1, log, tanh, erf, sin and cos (the Windows C library's erf(-5.855) is -1.0 where
+  glibc's is -0.9999999999999999, and glibc versions differ among themselves), so the CPU goldens
+  changed between Linux and Windows and between Linux machines. These are now Truestar's own float64
+  functions (kernel/cpu_math.py: correctly rounded IEEE operations and exactly derived constants;
+  exp 0.51 ulp, expm1, log, sin and cos 1 ulp, tanh and erf 2 ulp against mpmath), the same bits on
+  every x86_64 and arm64 system, recorded in new goldens checked on Linux and Windows. The vector exp
+  of the flat CPU loops now gives these bits and runs on every 64 bit x86 and arm machine, not only
+  Linux with glibc. The CPU goldens `elementwise/unary_random`, `elementwise/chain` and
+  `general/tanh_sum` moved once; GPU kernels are unchanged. The log constants the importer and the
+  optimizer schedules fold (ln 2, ln 10, ln pi, ln of a decay base) now come from exact decimal
+  arithmetic too.
+
 - Training steps whose linear weight gradient has a left factor stored [K, M] with more than 256 rows
   (dW = dY^T X on the Lumen library slot) summed in another order from the second call on: the first
   call copied the factor to row order, later bound launches read it in place. Every call now makes the

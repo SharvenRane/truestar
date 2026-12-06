@@ -1058,7 +1058,8 @@ class _Run:
     __slots__ = ("fn", "grid", "grid3", "args", "tslots", "meta", "tail", "bins")
 
     def __init__(self, fn, grid, args, meta):
-        self.fn, self.grid, self.args, self.meta = fn, tuple(grid), tuple(args), dict(meta)
+        # every plan launch pins fp fusion off (tests/test_fp_fusion_lint.py), whatever its caller passed
+        self.fn, self.grid, self.args, self.meta = fn, tuple(grid), tuple(args), dict(meta, enable_fp_fusion=False)
         self.grid3 = self.grid + (1,) * (3 - len(self.grid))
         self.tslots = tuple((i, a) for i, a in enumerate(self.args) if isinstance(a, str))
         names = getattr(fn, "arg_names", None)        # None: a stand in (the tests' launch counters)

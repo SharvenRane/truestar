@@ -31,7 +31,13 @@ def _cxx():
     """A C++ compiler and Python.h (inductor's CPU build needs both), found without the scripts."""
     import shutil
     import sysconfig
-    cc = next((n for n in (os.environ.get("CXX") or "", "g++", "clang++", "cl") if n and shutil.which(n)), None)
+    if sys.platform == "win32":
+        # inductor on Windows builds with CXX or else cl (MSVC) and nothing else: a g++ on PATH
+        # (the runners' MinGW) does not count
+        want = os.environ.get("CXX") or "cl"
+        cc = want if shutil.which(want) else None
+    else:
+        cc = next((n for n in (os.environ.get("CXX") or "", "g++", "clang++") if n and shutil.which(n)), None)
     dirs = [sysconfig.get_paths().get("include") or ""] + (os.environ.get("CPATH") or "").split(os.pathsep)
     return cc if any(d and os.path.isfile(os.path.join(d, "Python.h")) for d in dirs) else None
 

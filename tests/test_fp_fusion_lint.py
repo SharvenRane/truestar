@@ -27,11 +27,13 @@ PINNED = {
     ("runtime/triton_launch.py", "pmeta"): "from triton_backend.split_k_epilogue (_no_fusion)",
     ("autotune.py", "current"): "setdefault('enable_fp_fusion', False) just above",
     ("compiler/fused_ce.py", "meta"): "_launch's callers pass dict(..., enable_fp_fusion=False)",
+    ("compiler/conv_bwd.py", "self.meta"): "_Run.__init__ sets enable_fp_fusion=False in it",
 }
 
 # (file, the subscripted callee): subscript calls that are not Triton launches
 NOT_TRITON = {
     ("compiler/gather_native.py", "_numba_kernels()"): "numba CPU kernel tuple",
+    ("compiler/conv_bwd.py", "k"): "the C launcher of a binary compiled by self.fn[...] (pinned) in _Run",
     ("compiler/lower.py", "rules or RULES"): "lowering rule table (or the caller's own)",
     ("compiler/runtime.py", "iref.IMPLS"): "reference implementation table",
     ("kernel/compiler.py", "make_launch(c)"): "tuple of Python closures",

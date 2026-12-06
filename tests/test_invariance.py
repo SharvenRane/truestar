@@ -427,8 +427,22 @@ class ThreadSensitive(nn.Module):
         return x * 1.0
 
 
-@pytest.mark.skipif(torch.get_num_threads() < 2, reason="needs more than one CPU thread")
-def test_a_flag_is_reported_as_a_fix_only_when_rerun_shows_it():
+@pytest.fixture
+def two_torch_threads():
+    """At least 2 torch CPU threads for the test, put back after: an earlier test in the same
+    worker may leave torch at 1 thread (seen on the Windows CI runners), and the skip marker below
+    is read at collection, before that."""
+    before = torch.get_num_threads()
+    if before < 2:
+        torch.set_num_threads(2)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(before)
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 2 or torch.get_num_threads() < 2, reason="needs more than one CPU thread")
+def test_a_flag_is_reported_as_a_fix_only_when_rerun_shows_it(two_torch_threads):
     torch.manual_seed(0)
     threads = torch.get_num_threads()
     rep = inv.invariance(InvMLP(mid=ThreadSensitive()), torch.randn(4, 32), backends=["cpu"],

@@ -206,6 +206,8 @@ def _numba_kernel():
     import numba
     import numpy as np
 
+    from truestar.kernel import cpu_math as _cm
+
     @numba.njit(cache=False)
     def paged_attn(q, kp, vp, table, pos, layer, blk, scale, out):
         n, h, d = q.shape
@@ -226,8 +228,8 @@ def _numba_kernel():
                         t += q[r, hh, c] * kp[row, layer, kh, c]
                     t = t * sc
                     mn = max(m, t)
-                    a = np.float32(np.exp(m - mn))
-                    e = np.float32(np.exp(t - mn))
+                    a = _cm.exp(m - mn)        # float32 in, float32 out (kernel/cpu_math.py)
+                    e = _cm.exp(t - mn)
                     l = l * a + e
                     for c in range(d):
                         acc[c] = acc[c] * a + e * vp[row, layer, kh, c]

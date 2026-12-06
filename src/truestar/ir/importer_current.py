@@ -34,6 +34,7 @@ An op or setting that cannot be lowered exactly raises with the reason; nothing 
 from __future__ import annotations
 
 import math
+from decimal import Context, Decimal
 
 import torch
 
@@ -353,7 +354,7 @@ from . import importer_text  # noqa: E402,F401  (text, retrieval, speech and vis
 #   torch's dtype, so they are the bits the model sees in PyTorch.
 # * ``cdist`` and ``pdist`` (p of 1, 2 or inf): norms of the differences, pair by pair.
 
-_LN2 = math.log(2.0)
+_LN2 = float(Context(prec=40).ln(Decimal(2)))   # not the C library: the same constant everywhere
 _BIG = 1.0e8          # above it sqrt(1 + a^2) is a in float64 and log(2a) is the function
 _EXP_SAFE = 700.0     # exp(700) is finite in float64
 
@@ -536,7 +537,7 @@ def _atanh(c, a):
 def _log_base(base: float):
     def fn(c, a):
         x = _floatv(c, c.tensor(a["self"]))
-        return _op(c, "div", _op(c, "log", x), _f(c, math.log(base), x))
+        return _op(c, "div", _op(c, "log", x), _f(c, float(Context(prec=40).ln(Decimal(base))), x))
     return fn
 
 

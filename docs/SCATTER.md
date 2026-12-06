@@ -33,7 +33,9 @@ The additions and their order are the column walker's, so the bits are the same.
 the two and torch bit for bit on random ids, 3 distinct ids over 1000 positions, a single id,
 mostly empty segments, negative ids, every integer index type, strided operands, an index
 narrower than `x`, NaN payloads (a quiet and a signalling one), +inf with -inf and -0 terms, and 1
-against 2 threads (tests/test_scatter_owner.py). An id outside `[-rows, rows)` sets the same flag
+against 2 threads (tests/test_scatter_owner.py). Where two NaNs meet, the sum is the first operand
+(the running sum) quieted, on every platform; torch's Windows build adds the two the other way
+round and keeps the second payload, so there the test checks Truestar's value directly. An id outside `[-rows, rows)` sets the same flag
 as before and the call raises TS504 naming the op.
 
 **One sort per id vector and call.** The order depends on the ids alone, so every row scatter of

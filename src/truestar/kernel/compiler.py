@@ -249,6 +249,8 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
         text += f"\ncpu_product=v{cpu_backend.PRODUCT_VERSION}"
         # the canonical NaN stores of the plain loop nests (cpu_backend.NAN_STORE_VERSION)
         text += f"\ncpu_nan_store=v{cpu_backend.NAN_STORE_VERSION}"
+        # Truestar's own transcendental functions (kernel/cpu_math.py) in place of the C library's
+        text += f"\ncpu_math=v{cpu_backend.MATH_VERSION}"
         if cpu_backend.NAN_RULE:
             # the NaN rule helpers (cpu_backend.NAN_RULE, arm64): other NaN bits than the plain
             # source; off on x86_64, whose keys stay the ones from before
@@ -262,9 +264,9 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
                 # same bits as the loop nest per output generated before it
                 text += f"\ncpu_multi=v{cpu_backend.MULTI_VERSION}"
             if cpu_backend.vexp_enabled() and opts.get("math") != "round_once":
-                # flat loops with vector math (kernel/cpu_vexp.py: exp vectorized, other C library
-                # calls moved out of the loop, branch free stores): another program, the same bits;
-                # with TRUESTAR_CPU_VEXP=0 (or off Linux glibc x86_64) the key from before
+                # flat loops with vector math (kernel/cpu_vexp.py: exp vectorized, the other
+                # cpu_math calls moved out of the loop, branch free stores): another program, the
+                # same bits; with TRUESTAR_CPU_VEXP=0 the key from before
                 text += f"\ncpu_vexp=v{cpu_backend.VEXP_VERSION}"
     return text
 

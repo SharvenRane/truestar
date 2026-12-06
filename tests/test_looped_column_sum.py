@@ -89,7 +89,7 @@ def test_a_looped_column_sum_runs_four_rows_per_program():
 
 
 def test_the_looped_column_launch_takes_a_quarter_of_the_programs():
-    import triton
+    triton = pytest.importorskip("triton")
     for k, rows in ((_colsum(8192, 512, "bfloat16"), 512), (_colsum(5000, 37, "float32"), 37)):
         ck = kir.canonicalize(k)[0]
         p = tb.plan(ck)

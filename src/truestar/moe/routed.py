@@ -502,7 +502,7 @@ def plan(idx: torch.Tensor, E: int, BM: int):
     BLOCK = 1024
     _plan_kernel[(triton.cdiv(N, BLOCK),)](
         sorted_e, order, offsets, scr, te, tr, inv, bad, N, E, maxt, BM, N.bit_length(), E.bit_length(),
-        BE=triton.next_power_of_2(E + 1), BT=64, BLOCK=BLOCK, num_warps=4)
+        BE=triton.next_power_of_2(E + 1), BT=64, BLOCK=BLOCK, num_warps=4, enable_fp_fusion=False)
     return order, inv, offsets, te, tr, bad.view(torch.bool)
 
 
@@ -568,7 +568,7 @@ def _k_major(wt: torch.Tensor) -> torch.Tensor:
     out = torch.empty(E, K, N, device=wt.device, dtype=wt.dtype)
     if wt.numel():
         _transpose_kernel[(triton.cdiv(N, 64), triton.cdiv(K, 64), E)](wt, out, N, K, N * K, BR=64, BC=64,
-                                                                        num_warps=8)
+                                                                        num_warps=8, enable_fp_fusion=False)
     LAUNCHES[("copy", "transpose")] = LAUNCHES.get(("copy", "transpose"), 0) + 1
     return out.transpose(1, 2)
 

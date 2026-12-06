@@ -1,15 +1,15 @@
-"""kernel/cpu_vexp.py: the vectorized exp of the generated CPU kernels returns the C library's bits.
+"""kernel/cpu_vexp.py: the vectorized exp of the generated CPU kernels returns cpu_math.exp's bits.
 
-vexp (float64) and vexp32 (float32) are compared with numba's math.exp (the C library's exp and
-expf) bit for bit: about 1.2 million float64 and 1 million float32 inputs here, 12 million float64
+vexp (float64) and vexp32 (float32) are compared with Truestar's scalar exp (kernel/cpu_math.py,
+float64 and its float32 form) bit for bit: about 1.2 million float64 and 1 million float32 inputs here, 12 million float64
 inputs and every one of the 2^32 float32 inputs in the slow tier. The inputs cover the whole range
 (uniform, and log uniform in magnitude), dense sweeps around the fast range's ends and the overflow,
 underflow and subnormal thresholds, the neighbours of 0, integers and halves, and NaN (with payloads
 and sign), infinities, zeros, subnormals and the largest doubles. The fallback fraction (lanes that
-went to math.exp) is printed and bounded.
+went to the scalar exp) is printed and bounded.
 
 gelu32 (torch's erf GELU of a float32 value, rounded to float32) is compared with the scalar
-expression through the C library's erf on 1.0e6 float32 inputs, and on every float32 input in the
+expression through cpu_math.erf on 1.0e6 float32 inputs, and on every float32 input in the
 slow tier.
 
 Then the generated kernels: with vector math on, a flat loop computes exp through vexp / vexp32,
@@ -29,10 +29,11 @@ torch = pytest.importorskip("torch")
 
 from truestar import kernel as K  # noqa: E402
 from truestar.kernel import cpu_backend as CB  # noqa: E402
+from truestar.kernel import cpu_math as CM  # noqa: E402
 from truestar.kernel import ir  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not CB._VEXP_PLATFORM,
-                                reason="vector exp is validated on Linux x86_64 glibc 2.28+ only")
+                                reason="vector exp runs on 64 bit x86 and arm machines only")
 
 
 def _vx():
@@ -43,7 +44,7 @@ def _vx():
 @numba.njit(cache=False)
 def _scalar(a, out):
     for i in range(a.size):
-        out[i] = math.exp(a[i])
+        out[i] = CM.exp(a[i])
 
 
 def _inputs64(n_random: int, seed: int) -> np.ndarray:
@@ -87,15 +88,14 @@ def _compare64(xs: np.ndarray):
     inside = (xs >= V.LO) & (xs <= V.HI)
     frac = float(np.isnan(fast[inside]).mean())
     print(f"vexp: {xs.size} inputs, all bits equal; fallback {frac:.4f} of {int(inside.sum())} in range")
-    # the fast lanes are what the test proves: every one equals the C library's value
+    # the fast lanes are what the test proves: every one equals the scalar function's value
     lanes = ~np.isnan(fast)
     assert (fast[lanes].view(np.uint64) == ref[lanes].view(np.uint64)).all()
     return frac
 
 
 def test_vexp_float64_bits_1m():
-    # the fallback here is large by design: a quarter of the inputs are tiny (exp(x) next to 1,
-    # inside the window of uncertainty) or sit on the sweeps; real arguments: the test below
+    # the fallback is the inputs outside [LO, HI] only: NaN, infinities and the edge sweeps
     _compare64(_inputs64(420_000, 1))
 
 
@@ -110,14 +110,14 @@ def test_vexp_softmax_range_fallback_is_small():
     xs = np.random.default_rng(5).uniform(-20.0, 0.0, 1 << 18)
     fast = np.empty_like(xs)
     V.vexp_fast_only(xs, fast, xs.size)
-    assert float(np.isnan(fast).mean()) < 0.06      # about 2 (E - 1/2) = 4 percent
+    assert float(np.isnan(fast).mean()) == 0.0      # every lane in range is the scalar function's
 
 
 
 def test_vexp_masked_scores_take_no_fallback():
-    """A masked softmax score is -inf: exp(-inf) is +0 in the C library (C99 F.9.3.1), so the fast
-    pass gives it (no math.exp call) in both widths, bit for bit the C library's, while NaN, +inf
-    and the other values outside the fast range still fall back."""
+    """A masked softmax score is -inf: exp(-inf) is +0 (C99 F.9.3.1), so the fast pass gives it (no
+    scalar call) in both widths, bit for bit the scalar function's, while NaN, +inf and the other
+    values outside the fast range still fall back."""
     V = _vx()
     xs = np.random.default_rng(6).uniform(-8.0, 0.0, 256)
     xs[64:] = -math.inf
@@ -138,7 +138,7 @@ def test_vexp_masked_scores_take_no_fallback():
 def _compare32(xs: np.ndarray):
     V = _vx()
     ref, got, fast = np.empty_like(xs), np.empty_like(xs), np.empty_like(xs)
-    _scalar(xs, ref)                       # numba: expf for a float32 array
+    _scalar(xs, ref)                       # cpu_math.exp of a float32: float32(exp64(x))
     V.vexp32(xs, got, xs.size)
     V.vexp32_fast_only(xs, fast, xs.size)
     same = ref.view(np.uint32) == got.view(np.uint32)
@@ -187,7 +187,7 @@ def test_vexp32_every_float32():
 def _gelu_scalar(a, out):
     for i in range(a.size):
         x = a[i]
-        out[i] = np.float32((0.5 * x) * (1.0 + math.erf(x * 0.7071067811865475)))
+        out[i] = np.float32((0.5 * x) * (1.0 + CM.erf(x * 0.7071067811865475)))
 
 
 def _compare_gelu(xs):
@@ -389,11 +389,11 @@ def test_flat_loop_gelu_backward_uses_vexp32_same_bits(monkeypatch):
     pdf = ir.round32(ir.round32(ir.exp(ir.round32(ir.round32(xv * xv) * -0.5))) * 0.3989422804014327)
     k = K.kernel("gelu_bwd", [K.output("y", (i, j), g[i, j] * ir.round32(cdf + ir.round32(xv * pdf)))])
     old, new = _both(k, monkeypatch)
-    assert "math.exp(" in old.art.source and "_vx." not in old.art.source
+    assert "_cm.exp(" in old.art.source and "_vx." not in old.art.source
     src = new.art.source
-    assert "_vx.vexp32(" in src and "math.erf(_vx.as32(" in src and "_vx.nan_bits32(" in src, src
+    assert "_vx.vexp32(" in src and "_cm.erf(_vx.as32(" in src and "_vx.nan_bits32(" in src, src
     body = src[src.index("def kern"):]
-    assert "math.exp(" not in body
+    assert "_cm.exp(" not in body
     for m in (1, 5):
         ins = {"g": _rows((m, N), 20 + m), "x": _rows((m, N), 30 + m)}
         a, b = old(**ins), new(**ins)
@@ -436,16 +436,16 @@ def test_flat_loop_gelu_uses_gelu32_same_bits(monkeypatch):
         return (0.5 * v) * (1.0 + ir.erf(v * 0.7071067811865475))
 
     # one output per kernel: a flat loop each (a kernel with several outputs on the same axes is one
-    # fused loop nest, cpu_backend.emit_fused, which keeps math.erf: checked for its bits below)
+    # fused loop nest, cpu_backend.emit_fused, which keeps cpu_math.erf: checked for its bits below)
     ky = K.kernel("gelu_y", [K.output("y", (i, j), gelu(xv))])
     kz = K.kernel("gelu_z", [K.output("z", (i, j), ir.round32(gelu(xv)) * w[i, j])])
     for k, n in ((ky, "y"), (kz, "z")):
         old, new = _both(k, monkeypatch)
-        assert "math.erf(" in old.art.source and "_vx." not in old.art.source
+        assert "_cm.erf(" in old.art.source and "_vx." not in old.art.source
         src = new.art.source
         assert src.count("_vx.gelu32(") == 1, src
         body = src[src.index("def kern"):]
-        assert "math.erf(" not in body
+        assert "_cm.erf(" not in body
         for m in (1, 6):
             ins = {"x": _rows((m, N), 40 + m), "w": _rows((m, N), 50 + m)}
             ins = {name: v for name, v in ins.items() if name in {t.name for t in k.inputs}}

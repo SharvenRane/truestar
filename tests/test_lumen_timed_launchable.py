@@ -14,6 +14,10 @@ import pytest
 from truestar.lumen import driver, gemm_f32 as g32
 from truestar.lumen.errors import LumenError
 
+# the prebuild worker processes run only off Windows (gemm_f32 skips them where os.name is "nt":
+# the pool waits on its pipes with select, which Windows has only for sockets)
+posix_workers = pytest.mark.skipif(__import__("os").name == "nt", reason="prebuild worker processes are not used on Windows")
+
 L40S = 101376           # CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, sm_89
 H100 = 232448           # sm_90
 
@@ -61,6 +65,7 @@ def test_a_larger_limit_keeps_the_deep_block_and_no_limit_keeps_all(optin):
     assert [c for c in full if c not in kept] == [g32.SgemmConfig(32, 16, 128, 4, 2, 2, body="v2")]
 
 
+@posix_workers
 def test_prefetch_tune_hands_the_workers_only_launchable_schedules(optin, monkeypatch):
     optin(L40S)
     import torch
@@ -154,6 +159,7 @@ def _echo_pool(n):
     return pool
 
 
+@posix_workers
 def test_a_free_worker_takes_the_next_prebuild_before_this_one_ends():
     """Two workers, a slow and a fast schedule: the worker the fast one frees takes the next
     queued prebuild's schedule (more()) at once, not after the slow one ends."""
@@ -171,6 +177,7 @@ def test_a_free_worker_takes_the_next_prebuild_before_this_one_ends():
     assert order == [1, 2, 0]
 
 
+@posix_workers
 def test_the_prebuild_stream_sets_each_event_when_its_own_schedules_are_over(monkeypatch):
     import queue
     import threading

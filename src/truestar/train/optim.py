@@ -29,6 +29,7 @@ squares)``, ``coef = min(max_norm / (total + 1e-6), 1)``, every gradient times `
 from __future__ import annotations
 
 import math
+from decimal import Context, Decimal
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -37,6 +38,12 @@ from ..ir.core import IRError, Program, TensorType, Value
 from .edit import Editor
 
 StateSpec = Tuple[str, TensorType, float]  # name, type, initial fill value
+
+
+def _ln(x: float) -> float:
+    """log(x) of a positive float from exact decimal arithmetic: the same constant on every system
+    (the C library's log may differ in the last place)."""
+    return float(Context(prec=40).ln(Decimal(x)))
 
 
 def _scalar_type(dtype=torch.float64) -> TensorType:
@@ -119,7 +126,7 @@ class Optimizer:
         """base ** t for a 0 dim step count t, as exp(t * ln base)."""
         if base <= 0.0:
             return e.op("mul", t, e.const(0.0, t.type.dtype))  # only base 0 reaches here (betas are in [0, 1))
-        return e.op("exp", e.op("mul", t, e.const(math.log(base), t.type.dtype)))
+        return e.op("exp", e.op("mul", t, e.const(_ln(base), t.type.dtype)))
 
     @staticmethod
     def _one_minus_pow(e: Editor, base: float, t: Value, name: str) -> Value:
@@ -128,7 +135,7 @@ class Optimizer:
         float32 step then fails its kernel check against float64. expm1 keeps them."""
         if base <= 0.0:
             return e.op("sub", e.const(1.0, t.type.dtype), e.op("mul", t, e.const(0.0, t.type.dtype)), name=name)
-        return e.op("neg", e.op("expm1", e.op("mul", t, e.const(math.log(base), t.type.dtype))), name=name)
+        return e.op("neg", e.op("expm1", e.op("mul", t, e.const(_ln(base), t.type.dtype))), name=name)
 
 
 def _check_beta(name, b):
