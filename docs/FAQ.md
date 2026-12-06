@@ -6,12 +6,14 @@ the dated status log in [QUALITY_BAR.md](QUALITY_BAR.md) or from the files in
 
 ## What is Truestar, in one paragraph?
 
-A checker for PyTorch models. `truestar check model.py` runs the model once in float64 on the CPU
+A checker and a compiler for PyTorch models. `truestar check model.py` runs the model once in float64 on the CPU
 as a reference, then replays every module alone on each backend (CPU float32, CUDA, MPS, or a
 compiler or runtime such as Inductor, ONNX Runtime or TensorRT) with the reference inputs. It
 reports the first module whose own error is over its threshold, the ATen op inside it, the line in
-your code, and writes a repro script that needs only PyTorch. The rest of the repository (an IR, a
-compiler, kernels) is experimental and outside the launch scope.
+your code, and writes a repro script that needs only PyTorch. Truestar also compiles models itself
+(an IR, a compiler and its own kernels): every compiled program is checked against float64 on its first
+call per input shape signature (`TRUESTAR_VERIFY=all` checks every call), and the README feature table
+says which parts are shipped, library or experimental.
 
 ## Why not just use torch.compile?
 
@@ -88,16 +90,16 @@ the broad one (changed 2026-11-30). Two different things are easy to mix up:
 1. **`truestar check`** does not need bitwise equality. It asks whether each backend is within a
    stated bound of float64, and names where it is not. That works on any backend PyTorch runs on.
 2. **The compiled executor** gives bitwise equal outputs across GPUs only where it was measured:
-   * float32, `deterministic=True`, TF32 off, PyTorch 2.11, Triton 3.7.1, measured on the 0.2 code (commits a73d121 and 9a9ad96; 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows): an RTX 5070 Ti and a Tesla
+   * float32, `deterministic=True`, TF32 off, PyTorch 2.11, Triton 3.7.1, measured on the 0.2 code ( 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows): an RTX 5070 Ti and a Tesla
      T4 agreed on an MLP, a TransformerEncoderLayer and a Llama style decode step at batch 1, 7, 64
      and 256 (12 of 12 rows; eager PyTorch and torch.compile differed in every row), and a second
-     run (commit 9a9ad96) agreed across A10G, L4, L40S, H100 and an RTX 5060 laptop on the MLP and
+     run agreed across A10G, L4, L40S, H100 and an RTX 5060 laptop on the MLP and
      transformer float32 rows ([CROSS_CHIP](CROSS_CHIP.md));
    * float16, bfloat16 and TF32 split Ampere and Ada from Hopper and Blackwell, because the tensor
      cores align products differently; the opt in portable tensor cores give 48 of 48 such rows equal
      on A10G, L4 and H100 ([PORTABLE_TC](PORTABLE_TC.md));
    * across vendors, the cross vendor mode gave the same bits on an RTX 5060 and a Radeon 780M for 19
-     of 19 kernel cases and 6 of 6 whole programs, at 1.5x to 27x the cost ([CROSS_VENDOR](CROSS_VENDOR.md)).
+     of 19 kernel cases and 6 of 6 whole programs, at 1.5x to 27.6x the cost ([CROSS_VENDOR](CROSS_VENDOR.md)).
 
 What it does not mean: not tested on AMD datacenter GPUs, Apple or Intel GPUs or TPUs, not across
 PyTorch versions (only 2.11) or Triton versions (3.6.0 against 3.7.1 changed bits), not with tuned

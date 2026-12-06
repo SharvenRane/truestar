@@ -7,7 +7,7 @@ All notable changes are listed here. Versions follow semantic versioning
 ## 0.3.0 (2026-12-06)
 
 Speed figures for this release: the README "Measured" table, one row per official group (official
-pass of 2026-12-06 on one NVIDIA L40S (sm_89), commit 7b001cff; raw rows in results/bench/2026-12-06_7b001cff/).
+pass of 2026-12-06 on one NVIDIA L40S (sm_89), development commit 7b001cff, named in the raw files; it is not in the public history, and its src/ tree is the one tagged v0.3.0; raw rows in results/bench/2026-12-06_7b001cff/).
 On the project's internal 100 point scorecard (RANKING_0.3.0_FINAL method) this release scores 74.7:
 28.6 measured, from the 11 benchmark groups worth 42 points, and 46.1 judged, for the 9 groups that
 have no benchmark (judged at 44.5 before this release). PyTorch 2.11 is at 83.0 on the same

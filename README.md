@@ -214,7 +214,7 @@ wins no row (wins, ties and losses over the 40 bfloat16 and float16 rows, the ba
 kernel: 0 / 4 / 36), so every attention win below is a win over the deterministic baseline only.
 
 The rows below come from the official pass of 2026-12-06 on one NVIDIA L40S, sm_89 (clock locked at
-1500 MHz, Linux, PyTorch 2.11.0+cu128, Triton 3.6.0, CUDA 12.8, commit 7b001cff),
+1500 MHz, Linux, PyTorch 2.11.0+cu128, Triton 3.6.0, CUDA 12.8, development commit 7b001cff, named in the raw files; it is not in the public history, and its src/ tree is the one tagged v0.3.0),
 every group with Truestar's first call float64 check on and the baselines in the same process. The
 GEMM rows ran at a lower lock, TF32 at 1200 MHz and half and float32 at 900 MHz, where the card held
 the locked clock under sustained GEMM load; the CPU rows ran with 2 threads. Only
@@ -233,8 +233,8 @@ the best baseline's time (or peak memory for A2) over Truestar's (above 1: Trues
 | S6 | small batch launch | eager, torch.compile reduce-overhead | 7 / 2 / 0 of 9 rows | 1.05x to 1.72x (geomean 1.33x) |
 | S7 | CPU executor | torch eager and torch.compile on the same CPU | 0 / 0 / 4 of 4 rows | 0.26x to 0.82x (geomean 0.47x) |
 | S8 | mixture of experts, forward and training | Hugging Face eager, grouped_mm, torch.compile | 16 / 7 / 1 of 24 rows | 0.94x to 2.22x (geomean 1.32x) |
-| A1 | cold compile and warm start | torch.compile default and max-autotune | 4 / 0 / 4 of 8 rows | 0.57x to 2.07x (geomean 1.09x) |
-| A2 | peak memory (a TS420 refusal counts as a loss) | eager under `torch.no_grad()`, eager, `torch.utils.checkpoint` per layer | 15 / 2 / 0 of 17 rows | 1.00x to 12.69x (geomean 2.67x) |
+| A1 | cold compile and warm start | torch.compile default and max-autotune | 4 / 0 / 4 of 8 rows: cold start 0 / 0 / 4 (0.57x to 0.92x, Truestar slower), warm start 4 / 0 / 0 (1.29x to 2.07x) | 0.57x to 2.07x (geomean 1.09x) |
+| A2 | peak memory only, time not judged (a TS420 refusal counts as a loss); 8 of the 15 wins split the batch into slices, which trades time for memory | eager under `torch.no_grad()`, eager, `torch.utils.checkpoint` per layer | 15 / 2 / 0 of 17 rows | 1.00x to 12.69x (geomean 2.67x) |
 | A8 | data loader | torch DataLoader | 12 / 0 / 0 of 12 rows | 1.19x to 17.26x (geomean 4.63x) |
 
 No row of this pass was refused or failed to compile.
@@ -248,7 +248,7 @@ measured; their judgment rose from 44.5 to 46.1 for this release, and without th
 would be 73.1. PyTorch 2.11 is at 83.0 on the same scorecard, itself a judged figure. Truestar does
 not beat PyTorch overall.
 
-The fair benchmark of 2026-11-24 (commit 95d84e1) that this section quoted until 0.2.1 is retired:
+The fair benchmark of 2026-11-24 (0.2 development code) that this section quoted until 0.2.1 is retired:
 its matmul 4096^3 float32 tie with cuBLAS (0.99x) is contradicted by the locked pass of 2026-11-29, where
 the large float32 squares were 0.78x to 0.94x of cuBLAS, and its attention row was never confirmed
 with a profiler.
@@ -264,9 +264,8 @@ with a profiler.
 * **Same bits across GPUs, where measured (0.2 code).** float32 with `deterministic=True` and TF32 off,
   PyTorch 2.11 and Triton 3.7.1: on the 0.2 code, compiled outputs were bitwise identical on an RTX 5070 Ti and a Tesla T4
   for an MLP, a TransformerEncoderLayer and a Llama style decode step at batch 1, 7, 64 and 256 (12
-  of 12 rows; eager PyTorch and torch.compile differed in every row), and in a second run (commit
-  9a9ad96) across A10G, L4, L40S, H100 and an RTX 5060 laptop for the MLP and transformer float32
-  rows. These rows were measured on the 0.2 code (commits a73d121 and 9a9ad96); 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows. Not the same without more work: float16, bfloat16 and TF32 split Ampere and Ada from Hopper
+  of 12 rows; eager PyTorch and torch.compile differed in every row), and in a second run across A10G, L4, L40S, H100 and an RTX 5060 laptop for the MLP and transformer float32
+  rows. These rows were measured on the 0.2 code; 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows. Not the same without more work: float16, bfloat16 and TF32 split Ampere and Ada from Hopper
   and Blackwell (portable tensor cores close that, below), another Triton version changed bits, and
   convolutions follow cuDNN's choice. Across vendors, the cross vendor mode gave the same bits on an
   RTX 5060 and a Radeon 780M for 19 of 19 kernel cases and 6 of 6 whole programs, at 1.5x to 27.6x the

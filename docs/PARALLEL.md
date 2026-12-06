@@ -377,8 +377,11 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
 
 ## Limits
 
-* Real ranks: two GPUs in one machine (T4 x2, NCCL) and two machines with one GPU each (gloo over
-  wireless network) were run; more than two GPUs, NVLink, InfiniBand and multi node NCCL were not. Gloo reduce
+* Real ranks: two GPUs in one machine (T4 x2, NCCL), four A10G GPUs in one machine (NCCL over PCIe,
+  data parallel at world 1, 2 and 4 with bitwise equal replicas:
+  [results/multigpu_scaling/smoke_a10gx4.log](../results/multigpu_scaling/smoke_a10gx4.log)) and two
+  machines with one GPU each (gloo over wireless network) were run; more than four GPUs, NVLink,
+  InfiniBand and multi node NCCL were not. Gloo reduce
   scatter is an all reduce and a slice.
 * The layout arm is Truestar's own: a user's Megatron, FSDP or DeepSpeed step is not run. The
   check tells whether the model and its plan compose into the single device program, and shows on
