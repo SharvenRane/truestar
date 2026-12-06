@@ -288,7 +288,6 @@ def test_topk_refusals():
 
 
 @pytest.mark.semantics("SEM-TOPK-6")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-2: eager ops.topk uses torch.topk, whose tie order differs")
 def test_topk_eager_matches_compiled_on_ties():
     x = torch.tensor([[-0.0, 0.0, -0.0, 0.0]])
     def f(x):

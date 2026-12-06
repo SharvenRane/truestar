@@ -55,6 +55,6 @@ def test_no_test_monkeypatches_a_backend_flag():
     hits = []
     for f in sorted(os.listdir(HERE)):
         if f.endswith(".py"):
-            with open(os.path.join(HERE, f)) as fh:
+            with open(os.path.join(HERE, f), encoding="utf-8") as fh:
                 hits += [f"{f}:{i}" for i, line in enumerate(fh, 1) if pat.search(line)]
     assert not hits, f"use the backend_flags fixture of tests/_backend_flags.py: {hits}"

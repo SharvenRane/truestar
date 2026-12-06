@@ -1667,8 +1667,14 @@ def topk(x, k: int, dim: int = -1, largest: bool = True):
         assert torch.equal(values.double(), want.values)
         assert torch.equal(indices.long(), want.indices)
     """
-    out = torch.topk(x, k, dim=dim, largest=largest, sorted=True)
-    return out.values, out.indices
+    # the first k of a stable sort, as the native function (SEM-TOPK-2, SEM-TOPK-6): torch.topk
+    # promises no order among equal values and its order changed with the build and thread count
+    from ..compiler.runtime import _stable_sort
+    d = dim % x.dim() if x.dim() else 0
+    values, indices = _stable_sort(x, d, bool(largest))
+    if x.dim() == 0:
+        return values.clone(), indices.clone()
+    return values.narrow(d, 0, k).contiguous(), indices.narrow(d, 0, k).contiguous()
 
 
 @_op("gather")

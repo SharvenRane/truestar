@@ -948,8 +948,7 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
   (`FrontendShapeError`); a symbolic `dim` (`UnsupportedConstructError`, code
   `unsupported_construct`: k cannot be proved to fit).
 - **[SEM-TOPK-6]** Called outside a compiled function (`f.python()`), `ops.topk` gives the same
-  indices as the native function, ties included.
-  Deviation: BUG-IDX-2 (see reports-fixall/BUGS.md)
+  indices as the native function, ties included: it takes the first k of the stable sort of SEM-TOPK-2.
 
 ### reshape
 
@@ -1388,7 +1387,6 @@ Rules the code does not follow yet. Each has a strict expected failure test that
 | BUG-CON-4 | adaptive pools with output_size 0 raise a raw RuntimeError |
 | BUG-CON-5 | eager ops.attention gives 0 for a fully masked row, the native function NaN |
 | BUG-IDX-1 | a constant beyond the executor range is saturated in the program but not in the check's reference |
-| BUG-IDX-2 | eager ops.topk does not use the native tie order |
 | BUG-IDX-3 | the first call of a compiled program raises a plain IRError, not TS504, for some bad indices |
 | BUG-IDX-4 | ops.transpose wraps an out of range dim |
 | BUG-IDX-5 | bad static arguments raise raw Python or torch errors instead of a named refusal |

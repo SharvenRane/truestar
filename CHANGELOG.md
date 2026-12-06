@@ -192,6 +192,9 @@ except:
 
 ### Fixed
 
+- Eager `ops.topk` (outside a compiled function) now gives the native tie order, the first k of a
+  stable sort (SEM-TOPK-6, BUG-IDX-2 closed); it called torch.topk, whose order among equal values
+  changed with the torch build and thread count.
 - A dropped compiled program stayed in memory: the compile cache's program hash memo held a strong
   reference to each Program (until 65 piled up), and the compiled export executor kept every loaded
   artifact's program in a module dict. Each reload of a model kept a copy of its weights (about 10 MB per
