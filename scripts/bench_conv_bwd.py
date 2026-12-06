@@ -36,6 +36,8 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight)
 
 from truestar.compiler import conv_bwd as CB  # noqa: E402
 
@@ -146,8 +148,12 @@ def ir_side(kind, mode, x, g, w, geo):
     return lambda: cp(list(args))[0]
 
 
-def time_sides(sides, rounds, reps):
+def time_sides(sides, rounds, reps, raw=None):
+    """{side: (median, 25th, 75th percentile)} in ms; with ``raw`` (a dict) it also fills
+    {side: [[ms of each call in round 0], [round 1], ...]} (the truestar_bench_stop.Row raw layout)."""
     times = {k: [] for k in sides}
+    if raw is not None:
+        raw.update({k: [] for k in sides})
     names = list(sides)
     for _ in range(rounds):
         t0 = time.perf_counter()
@@ -157,13 +163,17 @@ def time_sides(sides, rounds, reps):
         torch.cuda.synchronize()
         random.shuffle(names)
         for k in names:
+            this = []
             for _ in range(reps):
                 a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 a.record()
                 sides[k]()
                 b.record()
                 b.synchronize()
-                times[k].append(a.elapsed_time(b))
+                this.append(a.elapsed_time(b))
+            times[k] += this
+            if raw is not None:
+                raw[k].append(this)
     out = {}
     for k, ts in times.items():
         ts = sorted(ts)
@@ -270,7 +280,11 @@ def main():
                         sides["residue_default"] = native_side(kind, mode, x, g, w, geo, impl="residue")
                     sides["cudnn"] = cudnn_side(kind, mode, x, g, w, geo, False, False)
                     sides["cudnn_bench"] = cudnn_side(kind, mode, x, g, w, geo, True, False)
-                    res = time_sides(sides, 3, 5)
+                    pre = BS.gate_case(f"{mode} {kind} {layer[0]} sweep", tf32=mode == "tf32")
+                    raw = {}
+                    res = time_sides(sides, 3, 5, raw=raw)
+                    gate = {} if pre is None else {"preflight": pre, "precision_state": BS.precision_state()}
+                    gate.update(raw=raw, raw_unit="ms")
                     resid = res.pop("residue_default", (float("nan"),))[0]
                     flags("fp32")
                     cud = min(res.pop("cudnn")[0], res.pop("cudnn_bench")[0])
@@ -282,7 +296,8 @@ def main():
                                                        (float("nan"),))[0], 4),
                            "residue_default_ms": round(resid, 4),
                            "compile_s": round(t1 - t0, 1), "timed_s": round(time.perf_counter() - t1, 1),
-                           "all": {k: round(v[0], 4) for k, v in sorted(res.items(), key=lambda kv: kv[1][0])}}
+                           "all": {k: round(v[0], 4) for k, v in sorted(res.items(), key=lambda kv: kv[1][0])},
+                           **gate}
                     print(json.dumps(row), flush=True)
                     rows.append(row)
                     continue
@@ -308,7 +323,11 @@ def main():
                 o2 = sides["truestar"]()
                 same_as_base = bool(torch.equal(o1, sides["truestar_base"]())) if a.base else None
                 same_as_res = bool(torch.equal(o1, sides["truestar_residue"]())) if "truestar_residue" in sides else None
-                res = time_sides(sides, a.rounds, a.reps)
+                pre = BS.gate_case(f"{mode} {kind} {layer[0]}", tf32=mode == "tf32")
+                raw = {}
+                res = time_sides(sides, a.rounds, a.reps, raw=raw)
+                gate = {} if pre is None else {"preflight": pre, "precision_state": BS.precision_state()}
+                gate.update(raw=raw, raw_unit="ms")
                 flags("fp32")
                 row = {"mode": mode, "kind": kind, "layer": layer[0], "count": layer[7], "batch": a.batch,
                        "bitwise_repeat": bool(torch.equal(o1, o2)), "bitwise_vs_base": same_as_base,
@@ -318,7 +337,7 @@ def main():
                        "err_vs_f64": {k: float(f"{v:.3e}") for k, v in errs.items()},
                        "vs_cudnn": round(res["cudnn"][0] / res["truestar"][0], 2),
                        "vs_cudnn_best": round(min(res["cudnn"][0], res["cudnn_bench"][0]) / res["truestar"][0], 2),
-                       "vs_cudnn_det": round(res["cudnn_det"][0] / res["truestar"][0], 2)}
+                       "vs_cudnn_det": round(res["cudnn_det"][0] / res["truestar"][0], 2), **gate}
                 print(json.dumps(row), flush=True)
                 rows.append(row)
     if not a.sweep:

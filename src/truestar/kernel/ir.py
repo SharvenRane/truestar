@@ -28,14 +28,22 @@ def lowest_precision(dtypes: Iterable[str]) -> str:
 
 
 class IRError(ValueError):
-    """A kernel was built wrong (bad shapes, unknown op, repeated axis)."""
+    """A kernel was built wrong (bad shapes, unknown op, repeated axis).
+
+    Args:
+        message: what is wrong, a str.
+    """
 
 
 # --------------------------------------------------------------------------- sizes and axes
 
 
 class Sym:
-    """A symbolic size, bound from input shapes when the kernel is called."""
+    """A symbolic size, bound from input shapes when the kernel is called.
+
+    Args:
+        name: the symbol name, a Python identifier; raises IRError otherwise.
+    """
 
     __slots__ = ("name",)
 
@@ -66,7 +74,12 @@ def _check_size(s) -> Size:
 
 
 class Axis:
-    """A named iteration axis with a size."""
+    """A named iteration axis with a size.
+
+    Args:
+        name: the axis name, a str.
+        size: a positive int or a Sym; raises IRError otherwise.
+    """
 
     __slots__ = ("name", "size", "_hash")
 
@@ -89,7 +102,15 @@ class Term:
     """One integer term of a strided index: ``coeff * (((axis * mul) // div) % mod)``.
 
     ``mod`` 0 means no modulo. Axes are never negative, so floor division and modulo of a term
-    behave the same in every backend."""
+    behave the same in every backend. Raises IRError for a non Axis or a non int field.
+
+    Args:
+        axis: the Axis the term reads.
+        coeff: the int multiplier of the whole term, default 1.
+        mul: the int multiplier of the axis value, at least 1, default 1.
+        div: the int floor divisor, at least 1, default 1.
+        mod: the int modulus, 0 for none, default 0.
+    """
 
     __slots__ = ("axis", "coeff", "mul", "div", "mod", "_hash")
 
@@ -104,6 +125,7 @@ class Term:
         self._hash = hash(("Term", axis, coeff, mul, div, mod))
 
     def key(self):
+        """The term without its coefficient, ``(axis, mul, div, mod)``; terms with equal keys add up."""
         return (self.axis, self.mul, self.div, self.mod)
 
     def __eq__(self, other):
@@ -114,15 +136,24 @@ class Term:
         return self._hash
 
     def value_at(self, i: int) -> int:
+        """The term's int value when its axis is ``i``.
+
+        Args:
+            i: the axis value, an int.
+        """
         v = (i * self.mul) // self.div
         if self.mod:
             v %= self.mod
         return self.coeff * v
 
     def bounds(self) -> Optional[Tuple[int, int]]:
-        """(lowest, highest) value over the axis, or None when the axis size is symbolic."""
+        """(lowest, highest) value over the axis, or None when the axis size is symbolic (a modulo
+        term is bounded by its modulus at any axis size)."""
         if not isinstance(self.axis.size, int):
-            return None
+            if not self.mod:
+                return None
+            hi_in = self.mod - 1
+            return (min(0, self.coeff * hi_in), max(0, self.coeff * hi_in))
         hi_in = ((self.axis.size - 1) * self.mul) // self.div
         if self.mod:
             hi_in = min(hi_in, self.mod - 1)
@@ -130,6 +161,11 @@ class Term:
         return (min(lo, hi), max(lo, hi))
 
     def text(self, name: str) -> str:
+        """The term as source text, e.g. ``2*(i*3)//4``.
+
+        Args:
+            name: the text to write for the axis.
+        """
         s = name if self.mul == 1 else f"{name}*{self.mul}"
         if self.div != 1:
             s = f"({s})//{self.div}"
@@ -145,7 +181,14 @@ class Strided:
     convolution reads ``g[(i + pad - tap * dilation) / stride]`` only where the division is exact.
     The index is valid when it is exactly divisible by ``exact`` and inside the buffer dim; a load
     with a strided index that may be invalid must give a ``pad`` value, which is what it reads
-    there (zero padding, minus infinity for max pooling). Build with ``K.strided``."""
+    there (zero padding, minus infinity for max pooling). Build with ``K.strided``. Terms over the
+    same axis, mul, div and mod are merged and zero terms dropped. Raises IRError for a bad field.
+
+    Args:
+        terms: a sequence of Term objects.
+        offset: the int added to the sum of terms, default 0.
+        exact: the positive int divisor the sum must divide exactly, default 1.
+    """
 
     __slots__ = ("terms", "offset", "exact", "_hash")
 
@@ -172,6 +215,7 @@ class Strided:
         return self._hash
 
     def axes(self) -> Tuple[Axis, ...]:
+        """Every axis the terms read, in order of first appearance."""
         out: List[Axis] = []
         for t in self.terms:
             if t.axis not in out:
@@ -179,6 +223,8 @@ class Strided:
         return tuple(out)
 
     def numerator_bounds(self) -> Optional[Tuple[int, int]]:
+        """(lowest, highest) of the sum of terms plus offset, before the exact division; None when a
+        term has no bound (a symbolic axis size without a modulo)."""
         lo = hi = self.offset
         for t in self.terms:
             b = t.bounds()
@@ -189,14 +235,59 @@ class Strided:
         return lo, hi
 
     def always_valid(self, size) -> bool:
-        """True when the index is provably exact and inside [0, size) for every axis value."""
-        if self.exact != 1 or not isinstance(size, int):
+        """True when the index is provably exact and inside [0, size) for every axis value.
+
+        Args:
+            size: the buffer dim, an int or a Sym.
+        """
+        if self.exact != 1:
             return False
+        if not isinstance(size, int):
+            return self._always_valid_symbolic(size)
         b = self.numerator_bounds()
         return b is not None and b[0] >= 0 and b[1] < size
 
+    def _always_valid_symbolic(self, size: "Sym") -> bool:
+        """The same proof for a symbolic buffer dim: one plain term over an axis whose size is the
+        dim itself (coefficient 1) or a window size of it (WINDOW_SIZES, coefficient the stride),
+        the other terms fixed. A static compile drops the pad of such a load at every size, so the
+        symbolic one must too, or the two read the window in another precision (shapes03)."""
+        sym = [t for t in self.terms if not isinstance(t.axis.size, int)]
+        if len(sym) != 1:
+            return False
+        t = sym[0]
+        if (t.mul, t.mod) != (1, 0) or t.coeff < 1:
+            return False
+        if t.div != 1:
+            # the outer dim of a merged reduction axis: axis < size * div (a Derived product size),
+            # so axis // div < size; nothing else may be added
+            r = WINDOW_SIZES.get(t.axis.size.name, {}).get(size.name)
+            return (t.coeff == 1 and r is not None and (r.mul, r.add, r.div, r.plus) == (t.div, 0, 1, 0)
+                    and self.offset == 0 and len(self.terms) == 1)
+        lo = hi = self.offset
+        for o in self.terms:
+            if o is t:
+                continue
+            b = o.bounds()
+            lo, hi = lo + b[0], hi + b[1]
+        if lo < 0:
+            return False
+        if t.axis.size == size:
+            # index <= coeff * (size - 1) + hi < size for every size when coeff is 1 and hi <= 0
+            return t.coeff == 1 and hi <= 0
+        r = WINDOW_SIZES.get(t.axis.size.name, {}).get(size.name)
+        if r is None or r.plus != 1 or r.div != t.coeff or r.mul != 1:
+            return False
+        # axis < (size + add) // div + 1, so coeff * axis <= size + add: the index stays below size
+        # for every size when add + hi <= -1
+        return r.add + hi <= -1
+
     def rename(self, f) -> "Strided":
-        """The same index with every axis mapped through f (an Axis, or an int to fix it)."""
+        """The same index with every axis mapped through f.
+
+        Args:
+            f: a callable taking an Axis and returning an Axis, or an int to fix that axis at.
+        """
         terms, off = [], self.offset
         for t in self.terms:
             a = f(t.axis)
@@ -207,6 +298,11 @@ class Strided:
         return Strided(terms, off, self.exact)
 
     def text(self, nm) -> str:
+        """The index as source text, e.g. ``(i*2 + r - 1)`` or ``(...)/2`` with an exact divisor.
+
+        Args:
+            nm: a callable taking an Axis and returning the text to write for it.
+        """
         parts = [t.text(nm(t.axis)) for t in self.terms]
         if self.offset or not parts:
             parts.append(str(self.offset))
@@ -219,7 +315,16 @@ class Strided:
 
 def strided(terms, offset: int = 0, exact: int = 1):
     """A strided index from ``[(axis, coeff), ...]`` or Term objects, plus an offset and an exact
-    divisor. An index that is just one axis comes back as that Axis."""
+    divisor. An index that is just one axis comes back as that Axis.
+
+    Args:
+        terms: a list of Term objects or tuples ``(axis, coeff, mul, div, mod)`` (trailing fields optional).
+        offset: the int added to the sum, default 0.
+        exact: the positive int divisor the sum must divide exactly, default 1.
+
+    Returns:
+        a Strided, or an Axis when the index is that axis alone.
+    """
     ts = [t if isinstance(t, Term) else Term(t[0], *t[1:]) for t in terms]
     s = Strided(ts, offset, exact)
     if (len(s.terms) == 1 and s.offset == 0 and s.exact == 1
@@ -257,7 +362,14 @@ REDUCE_OPS = ("sum", "max", "min", "osum")
 
 
 class Expr:
-    """Base class. Subclasses set `_key` (a tuple of plain values and child nodes)."""
+    """Base class of expression nodes. Subclasses set `_key` (a tuple of plain values and child nodes).
+
+    Nodes compare and hash structurally. Arithmetic, comparison, ``&``, ``|`` and ``~`` operators
+    build new nodes; ``==`` stays structural equality (use ``eq``), and truth testing raises IRError.
+
+    Args:
+        The class takes no arguments; build a subclass or use the builder functions.
+    """
 
     __slots__ = ("_key", "_hash", "_free")
 
@@ -301,6 +413,7 @@ class Expr:
     def __invert__(self): return Unary("not", self)
 
     def children(self) -> Tuple["Expr", ...]:
+        """The child expression nodes, in key order."""
         return tuple(k for k in self._key if isinstance(k, Expr))
 
     def __repr__(self):
@@ -308,6 +421,12 @@ class Expr:
 
 
 class Const(Expr):
+    """A constant: a bool stays a bool, any other value becomes a float. -0.0 and 0.0 are distinct nodes.
+
+    Args:
+        value: a bool, int or float.
+    """
+
     __slots__ = ("value",)
 
     def __init__(self, value):
@@ -321,7 +440,11 @@ class Const(Expr):
 
 
 class Dim(Expr):
-    """The value of a size (an int or a symbol bound at call time)."""
+    """The value of a size (an int or a symbol bound at call time).
+
+    Args:
+        size: a positive int or a Sym.
+    """
 
     __slots__ = ("size",)
 
@@ -331,7 +454,11 @@ class Dim(Expr):
 
 
 class Index(Expr):
-    """The current index along an axis, as a number."""
+    """The current index along an axis, as a number.
+
+    Args:
+        axis: the Axis; raises IRError otherwise.
+    """
 
     __slots__ = ("axis",)
 
@@ -343,21 +470,32 @@ class Index(Expr):
 
 
 class Buffer:
-    """A named input buffer with a shape and a dtype."""
+    """A named input buffer with a shape and a dtype. ``buf[i, j]`` builds a Load.
 
-    __slots__ = ("name", "shape", "dtype", "_hash")
+    Args:
+        name: the buffer name, a str.
+        shape: a sequence of sizes, each a positive int or a Sym.
+        dtype: one of float16, bfloat16, float32, float64, default float32; raises IRError otherwise.
+    """
 
-    def __init__(self, name: str, shape: Sequence[Size], dtype: str = "float32"):
+    __slots__ = ("name", "shape", "dtype", "vec", "_hash")
+
+    def __init__(self, name: str, shape: Sequence[Size], dtype: str = "float32", vec: int = 0):
+        """``vec``: when not 0, the Triton backend loads the buffer along its last dim in vectors of
+        at most ``vec`` elements (a 16 bit buffer read by a kernel that reduces float32 values:
+        the block then gets the register layout of a float32 load, compiler/lower.py
+        _same_width_loads). Part of the kernel's text, so of its cache key."""
         if dtype not in DTYPES:
             raise IRError(f"unsupported dtype {dtype!r}; supported: {', '.join(DTYPES)}")
         self.name = name
         self.shape = tuple(_check_size(s) for s in shape)
         self.dtype = dtype
-        self._hash = hash(("Buffer", name, self.shape, dtype))
+        self.vec = int(vec)
+        self._hash = hash(("Buffer", name, self.shape, dtype) + ((self.vec,) if self.vec else ()))
 
     def __eq__(self, other):
         return (isinstance(other, Buffer) and other.name == self.name
-                and other.shape == self.shape and other.dtype == self.dtype)
+                and other.shape == self.shape and other.dtype == self.dtype and other.vec == self.vec)
 
     def __hash__(self):
         return self._hash
@@ -368,21 +506,39 @@ class Buffer:
         return Load(self, idx)
 
     def __repr__(self):
-        return f"{self.name}{list(self.shape)}:{self.dtype}"
+        return f"{self.name}{list(self.shape)}:{self.dtype}" + (f"/vec{self.vec}" if self.vec else "")
 
 
 class Load(Expr):
     """Element of an input buffer. With a strided index that can fall outside the buffer (or is
-    not exactly divisible), ``pad`` is the value read there; it is required in that case."""
+    not exactly divisible), ``pad`` is the value read there; it is required in that case. Raises
+    IRError for a wrong index count, an axis whose size is not the buffer dim, a repeated axis or a
+    constant index out of range.
 
-    __slots__ = ("buffer", "index", "pad")
+    Args:
+        buffer: the Buffer read.
+        index: one entry per buffer dim: an Axis, an int, or a Strided.
+        pad: the float read where a strided index is invalid, default None.
+        inside: dims of a strided index already proven inside the buffer, default ().
+    """
 
-    def __init__(self, buffer: Buffer, index: Sequence[IndexAtom], pad: Optional[float] = None):
+    __slots__ = ("buffer", "index", "pad", "inside")
+
+    def __init__(self, buffer: Buffer, index: Sequence[IndexAtom], pad: Optional[float] = None,
+                 inside: Iterable[int] = ()):
+        """``inside``: dims of a strided index already proven inside the buffer for every size (a
+        copy of a load under new names passes its ``inside``: the proof over a symbolic size reads
+        the size's window rule by name, which renaming loses)."""
         index = tuple(index)
         needs_pad = False
+        proven = set(int(d) for d in inside)
         for k, (a, s) in enumerate(zip(index, buffer.shape)):
-            if isinstance(a, Strided) and not a.always_valid(s):
-                needs_pad = True
+            if isinstance(a, Strided) and k not in proven:
+                if a.always_valid(s):
+                    proven.add(k)
+                else:
+                    needs_pad = True
+        self.inside = frozenset(proven)
         if pad is not None:
             pad = float(pad)
         if needs_pad and pad is None:
@@ -412,6 +568,7 @@ class Load(Expr):
 
     @property
     def is_strided(self) -> bool:
+        """True when some index entry is a Strided."""
         return any(isinstance(a, Strided) for a in self.index)
 
     def axes(self) -> Tuple[Axis, ...]:
@@ -424,6 +581,7 @@ class Load(Expr):
         return tuple(out)
 
     def children(self):
+        """No children: a load is a leaf. Returns ()."""
         return ()
 
 
@@ -461,6 +619,14 @@ class Where(Expr):
 
 
 class Reduce(Expr):
+    """A reduction of ``body`` over ``axis``. Raises IRError for an unknown op or a non Axis.
+
+    Args:
+        op: one of sum, max, min, osum (the order free sum).
+        axis: the Axis reduced over.
+        body: the expression reduced, an Expr or a number.
+    """
+
     __slots__ = ("op", "axis", "body")
 
     def __init__(self, op: str, axis: Axis, body):
@@ -498,36 +664,111 @@ def as_expr(x) -> Expr:
 
 
 def sym(name: str) -> Sym:
+    """A symbolic size, ``Sym(name)``.
+
+    Args:
+        name: the symbol name, a Python identifier.
+    """
     return Sym(name)
 
 
 def axis(name: str, size: Size) -> Axis:
+    """An iteration axis, ``Axis(name, size)``.
+
+    Args:
+        name: the axis name, a str.
+        size: a positive int or a Sym.
+    """
     return Axis(name, size)
 
 
 def buffer(name: str, shape: Sequence[Size], dtype: str = "float32") -> Buffer:
+    """An input buffer, ``Buffer(name, shape, dtype)``.
+
+    Args:
+        name: the buffer name, a str.
+        shape: a sequence of sizes, each a positive int or a Sym.
+        dtype: float16, bfloat16, float32 or float64, default float32.
+    """
     return Buffer(name, shape, dtype)
 
 
 def const(v) -> Const:
+    """A constant node, ``Const(v)``.
+
+    Args:
+        v: a bool, int or float.
+    """
     return Const(v)
 
 
 def index(a: Axis) -> Index:
+    """The current index along an axis as a number, ``Index(a)``.
+
+    Args:
+        a: the Axis.
+    """
     return Index(a)
 
 
 def dim(s: Size) -> Expr:
+    """The value of a size: a Const for an int, a Dim for a Sym.
+
+    Args:
+        s: a positive int or a Sym.
+    """
     return Const(s) if isinstance(s, int) else Dim(s)
 
 
-def exp(x): return Unary("exp", x)
-def log(x): return Unary("log", x)
-def sqrt(x): return Unary("sqrt", x)
-def rsqrt(x): return Unary("rsqrt", x)
-def sigmoid(x): return Unary("sigmoid", x)
-def tanh(x): return Unary("tanh", x)
-def abs_(x): return Unary("abs", x)
+def exp(x):
+    """Elementwise e to the power x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("exp", x)
+def log(x):
+    """Elementwise natural logarithm of x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("log", x)
+def sqrt(x):
+    """Elementwise square root of x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("sqrt", x)
+def rsqrt(x):
+    """Elementwise reciprocal square root, 1 / sqrt(x).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("rsqrt", x)
+def sigmoid(x):
+    """Elementwise logistic sigmoid, 1 / (1 + exp(-x)).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("sigmoid", x)
+def tanh(x):
+    """Elementwise hyperbolic tangent of x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("tanh", x)
+def abs_(x):
+    """Elementwise absolute value of x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("abs", x)
 
 
 def rnd(x, dtype: str):
@@ -537,23 +778,76 @@ def rnd(x, dtype: str):
     return Unary("rnd_" + dtype, x)
 def erf(x): return Unary("erf", x)
 def round32(x): return Unary("round32", x)
-def maximum(a, b): return Binary("maximum", a, b)
-def minimum(a, b): return Binary("minimum", a, b)
-def relu(x): return Binary("maximum", x, Const(0.0))
-def eq(a, b): return Binary("eq", a, b)
-def ne(a, b): return Binary("ne", a, b)
-def where(c, a, b): return Where(c, a, b)
+def maximum(a, b):
+    """Elementwise larger of a and b.
+
+    Args:
+        a: an Expr or a number.
+        b: an Expr or a number.
+    """
+    return Binary("maximum", a, b)
+def minimum(a, b):
+    """Elementwise smaller of a and b.
+
+    Args:
+        a: an Expr or a number.
+        b: an Expr or a number.
+    """
+    return Binary("minimum", a, b)
+def relu(x):
+    """Elementwise maximum(x, 0.0).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Binary("maximum", x, Const(0.0))
+def eq(a, b):
+    """Elementwise a == b, a boolean expression (``==`` on nodes is structural equality).
+
+    Args:
+        a: an Expr or a number.
+        b: an Expr or a number.
+    """
+    return Binary("eq", a, b)
+def ne(a, b):
+    """Elementwise a != b, a boolean expression.
+
+    Args:
+        a: an Expr or a number.
+        b: an Expr or a number.
+    """
+    return Binary("ne", a, b)
+def where(c, a, b):
+    """Elementwise a where c is true, else b.
+
+    Args:
+        c: the condition, a boolean Expr.
+        a: the value where c holds, an Expr or a number.
+        b: the value elsewhere, an Expr or a number.
+    """
+    return Where(c, a, b)
 
 
 NEG_INF = float("-inf")
 
 
 def reduce_sum(ax: Axis, body) -> Reduce:
+    """Sum of body over axis ax.
+
+    Args:
+        ax: the Axis reduced over.
+        body: the expression reduced, an Expr or a number.
+    """
     return Reduce("sum", ax, body)
 
 
 def order_free_sum(ax: Axis, body) -> Reduce:
-    """Sum whose float32 result has the same bits for every summation order (docs/ORDER_FREE_SUM.md)."""
+    """Sum whose float32 result has the same bits for every summation order (docs/ORDER_FREE_SUM.md).
+
+    Args:
+        ax: the Axis reduced over.
+        body: the expression summed, an Expr or a number.
+    """
     return Reduce("osum", ax, body)
 
 
@@ -586,10 +880,22 @@ def substitute_reduces(e: Expr, fn) -> Expr:
 
 
 def reduce_max(ax: Axis, body) -> Reduce:
+    """Maximum of body over axis ax.
+
+    Args:
+        ax: the Axis reduced over.
+        body: the expression reduced, an Expr or a number.
+    """
     return Reduce("max", ax, body)
 
 
 def reduce_min(ax: Axis, body) -> Reduce:
+    """Minimum of body over axis ax.
+
+    Args:
+        ax: the Axis reduced over.
+        body: the expression reduced, an Expr or a number.
+    """
     return Reduce("min", ax, body)
 
 
@@ -597,7 +903,13 @@ def softmax_weight(score, over: Axis, tag: str = "") -> Expr:
     """exp(s - max_r s) / sum_r exp(s - max_r s), where `score` depends on axis `over`.
 
     This is the canonical softmax form the attention scheduler recognizes; the graph level
-    softmax op produces the same form.
+    softmax op produces the same form. The max and the sum run over two new axes named
+    ``{over.name}_mx{tag}`` and ``{over.name}_sm{tag}``.
+
+    Args:
+        score: the expression, an Expr that depends on ``over``.
+        over: the Axis the softmax normalizes over.
+        tag: a suffix for the two new axis names, default "".
     """
     r1 = Axis(f"{over.name}_mx{tag}", over.size)
     r2 = Axis(f"{over.name}_sm{tag}", over.size)
@@ -607,6 +919,17 @@ def softmax_weight(score, over: Axis, tag: str = "") -> Expr:
 
 
 class Output:
+    """One kernel output: ``expr`` evaluated at every point of ``axes``. Raises IRError for a repeated
+    axis, a non Axis, an expression that uses an axis that is neither an output axis nor reduced, or
+    an unsupported dtype.
+
+    Args:
+        name: the output name, a str.
+        axes: a sequence of distinct Axis objects, the output dims in order.
+        expr: the expression, an Expr or a number.
+        dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+    """
+
     __slots__ = ("name", "axes", "expr", "dtype")
 
     def __init__(self, name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None):
@@ -631,6 +954,7 @@ class Output:
 
     @property
     def shape(self):
+        """The output shape: the size of each axis, a tuple of ints and Syms."""
         return tuple(a.size for a in self.axes)
 
     def __repr__(self):
@@ -638,7 +962,14 @@ class Output:
 
 
 class Kernel:
-    """A fused kernel: outputs computed from input buffers."""
+    """A fused kernel: outputs computed from input buffers. Inputs are the buffers loaded, in order of
+    first appearance. Raises IRError for no outputs, duplicate output names, two different buffers
+    with one name, or a name used as both input and output.
+
+    Args:
+        name: the kernel name, a str.
+        outputs: a non empty sequence of Output objects.
+    """
 
     def __init__(self, name: str, outputs: Sequence[Output]):
         if not outputs:
@@ -660,8 +991,22 @@ class Kernel:
         if clash:
             raise IRError(f"kernel {name}: names used as both input and output: {sorted(clash)}")
         self.inputs: List[Buffer] = list(bufs.values())  # order of first appearance
+        # sizes no input dim carries, each computed at call time from one that does (derive_size):
+        # the output height of a strided convolution over a symbolic image height, for example
+        self.derived: Dict[str, "Derived"] = {}
+
+    def derive_size(self, name: str, rule: "Derived") -> None:
+        """Bind symbol ``name`` at call time as ``(src + add) // div + plus``, ``src`` a symbol an
+        input dim carries or another derived symbol.
+
+        Args:
+            name: the symbol name, a str.
+            rule: the Derived rule that computes it.
+        """
+        self.derived[name] = rule
 
     def symbols(self) -> List[Sym]:
+        """Every Sym the kernel uses (input shapes, expressions, output axes), in order of first appearance."""
         if getattr(self, "_symbols", None) is None:
             self._symbols = self._find_symbols()
         return list(self._symbols)
@@ -683,6 +1028,7 @@ class Kernel:
         return list(seen.values())
 
     def reduces(self) -> List[Reduce]:
+        """Every distinct Reduce node in the outputs, in walk order."""
         out, seen = [], set()
         for o in self.outputs:
             for n in walk(o.expr):
@@ -692,8 +1038,11 @@ class Kernel:
         return out
 
     def to_text(self) -> str:
+        """The kernel as text: a header with the inputs, derived sizes, then one line per output."""
         lines = [f"kernel {self.name}("
                  + ", ".join(repr(b) for b in self.inputs) + ")"]
+        for nm in sorted(getattr(self, "derived", None) or {}):
+            lines.append(f"  size {nm} = {self.derived[nm]!r}")
         for o in self.outputs:
             lines.append(f"  {o.name}:{o.dtype}[{', '.join(repr(a) for a in o.axes)}] = "
                          f"{to_text(o.expr)}")
@@ -704,10 +1053,78 @@ class Kernel:
 
 
 def kernel(name: str, outputs: Sequence[Output]) -> Kernel:
+    """A kernel, ``Kernel(name, outputs)``.
+
+    Args:
+        name: the kernel name, a str.
+        outputs: a non empty sequence of Output objects.
+    """
     return Kernel(name, outputs)
 
 
+class Derived:
+    """A size computed from another at call time: ``(src * mul + add) // div + plus`` (floor
+    division). The output size of a strided window (convolution, pooling) over a symbolic input size
+    has this form (mul 1), so a kernel binds it from its input's shape (shapes03,
+    docs/DYNAMIC_SHAPES.md); so has the length of a reduction over neighbouring dims merged into one
+    axis, a symbolic outer size times the static inner count (``mul``)."""
+
+    __slots__ = ("src", "add", "div", "plus", "mul")
+
+    def __init__(self, src: str, add: int, div: int, plus: int, mul: int = 1):
+        if int(div) < 1:
+            raise IRError(f"a derived size needs a positive divisor, got {div}")
+        if int(mul) < 1:
+            raise IRError(f"a derived size needs a positive factor, got {mul}")
+        self.src, self.add, self.div, self.plus, self.mul = str(src), int(add), int(div), int(plus), int(mul)
+
+    def value(self, src_value: int) -> int:
+        return (int(src_value) * self.mul + self.add) // self.div + self.plus
+
+    def __eq__(self, other):
+        return isinstance(other, Derived) and (self.src, self.add, self.div, self.plus, self.mul) == \
+            (other.src, other.add, other.div, other.plus, other.mul)
+
+    def __hash__(self):
+        return hash((self.src, self.add, self.div, self.plus, self.mul))
+
+    def __repr__(self):
+        src = self.src if self.mul == 1 else f"{self.src} * {self.mul}"
+        return f"({src} + {self.add}) // {self.div} + {self.plus}"
+
+
+# symbol name -> its window size rule, for the in bounds proof of Strided (filled by
+# compiler/lower.window_size; a symbol name stands for one dim expression, so a rule holds everywhere)
+WINDOW_SIZES: Dict[str, Dict[str, Derived]] = {}
+
+
+def bind_derived(k: "Kernel", env: Dict[str, int]) -> Dict[str, int]:
+    """Add every derived size of ``k`` to ``env`` (symbol name -> value), sources first; returns env."""
+    todo = dict(getattr(k, "derived", None) or {})
+    while todo:
+        ready = [nm for nm, r in todo.items() if r.src in env]
+        if not ready:
+            raise IRError(f"kernel {k.name}: derived sizes {sorted(todo)} have no bound source "
+                          f"{sorted({r.src for r in todo.values()})}")
+        for nm in ready:
+            v = todo.pop(nm).value(env[k.derived[nm].src])
+            if v < 1:
+                raise IRError(f"kernel {k.name}: derived size {nm} = {v} is not positive")
+            if nm in env and env[nm] != v:
+                raise IRError(f"kernel {k.name}: size {nm} is {env[nm]} from an input dim but {v} by its rule")
+            env[nm] = v
+    return env
+
+
 def output(name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None) -> Output:
+    """A kernel output, ``Output(name, axes, expr, dtype)``.
+
+    Args:
+        name: the output name, a str.
+        axes: a sequence of distinct Axis objects, the output dims in order.
+        expr: the expression, an Expr or a number.
+        dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+    """
     return Output(name, axes, expr, dtype)
 
 
@@ -803,7 +1220,7 @@ def substitute(e: Expr, mapping: Dict) -> Expr:
             r = Index(ax(n.axis))
         elif isinstance(n, Load):
             r = Load(n.buffer, tuple(a.rename(ax) if isinstance(a, Strided) else ax(a) for a in n.index),
-                     n.pad)
+                     n.pad, n.inside)
         elif isinstance(n, Unary):
             r = Unary(n.op, go(n.x))
         elif isinstance(n, Binary):
@@ -909,7 +1326,7 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
 
     def b_(b):
         if b.name not in bufs:
-            bufs[b.name] = Buffer(f"b{len(bufs)}", [s_(x) for x in b.shape], b.dtype)
+            bufs[b.name] = Buffer(f"b{len(bufs)}", [s_(x) for x in b.shape], b.dtype, b.vec)
         return bufs[b.name]
 
     memo: Dict[Expr, Expr] = {}
@@ -925,7 +1342,8 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
             r = Index(a_(n.axis))
         elif isinstance(n, Load):
             nb = b_(n.buffer)
-            r = Load(nb, tuple(a.rename(a_) if isinstance(a, Strided) else a_(a) for a in n.index), n.pad)
+            r = Load(nb, tuple(a.rename(a_) if isinstance(a, Strided) else a_(a) for a in n.index), n.pad,
+                     n.inside)
         elif isinstance(n, Unary):
             r = Unary(n.op, go(n.x))
         elif isinstance(n, Binary):
@@ -948,6 +1366,10 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
         oa = [a_(a) for a in o.axes]
         outs.append(Output(f"o{i}", oa, go(o.expr), o.dtype))
     ck = Kernel("canonical", outs)
+    for nm, r in (getattr(k, "derived", None) or {}).items():
+        if nm in syms:
+            src = syms[r.src].name if r.src in syms else s_(Sym(r.src)).name
+            ck.derive_size(syms[nm].name, Derived(src, r.add, r.div, r.plus, r.mul))
     in_map = {name: b.name for name, b in bufs.items()}
     out_map = {o.name: f"o{i}" for i, o in enumerate(k.outputs)}
     return ck, in_map, out_map

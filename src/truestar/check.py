@@ -92,12 +92,15 @@ class LayerResult:
     # Conditioning test (TS015): set when the module's own error is explained by the rounding its
     # float64 math amplifies (see _ill_conditioned); the status is then at most SUSPECT.
     ill_conditioned: Optional[Dict[str, Any]] = None
+    # Derived per element and per slice bound (truestar.checkbound, TS017): the verdict dict, or
+    # None when the module was not judged by it.
+    bound: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         """The module verdict as a JSON compatible dict.
 
         Returns:
-            A dict with key, name, type, leaf, status, replayed, threshold, error, bias and ill_conditioned, and
+            A dict with key, name, type, leaf, status, replayed, threshold, error, bias, ill_conditioned and bound, and
             ``isolated`` and ``propagated`` as dicts of rel_err, max_abs, nonfinite_mismatch, shape_mismatch, note,
             local_err and local_at (None when that error was not measured).
         """
@@ -125,6 +128,7 @@ class LayerResult:
             "error": self.error,
             "bias": self.bias,
             "ill_conditioned": self.ill_conditioned,
+            "bound": self.bound,
         }
 
 
@@ -353,6 +357,14 @@ def _run(model: nn.Module, args: Tuple, kwargs: Dict, keep_inputs: bool, count_o
     with torch.no_grad(), (ctx or contextlib.nullcontext()),             Recorder(model, keep_inputs=keep_inputs, count_ops=count_ops) as rec:
         out = model(*args, **kwargs)
     return out, rec.calls, rec.op_counting
+
+
+def _keep64_enabled() -> bool:
+    """TRUESTAR_CHECK_KEEP64 (default on): keep the reference in float64 through the model's own
+    narrowing casts (truestar.keep64, TS018)."""
+    import os
+
+    return os.environ.get("TRUESTAR_CHECK_KEEP64", "on").strip().lower() not in ("off", "0", "false", "no")
 
 
 def _module_by_name(model: nn.Module, name: str) -> nn.Module:
@@ -647,13 +659,42 @@ def _check(base, args, kwargs, name, dtype, chosen, skipped, notes, issues, repr
     # 1. Reference run in float64 on CPU.
     reference = "CPU float64"
     ref_dtype = torch.float64
+    from .keep64 import KeepFloat64
+
+    keep = KeepFloat64(dtype)
+    keep_failed = ""
     try:
-        ref_model = copy.deepcopy(base).to(torch.float64)
-        if tm is not None:
-            tm.attach(ref_model)
-        ref_out, ref_calls, op_counting = _run(
-            ref_model, _cast_inputs(args, "cpu", torch.float64),
-            _cast_inputs(kwargs, "cpu", torch.float64), keep_inputs=True, count_ops=True)
+        def ref_run(ctx):
+            ref_model = copy.deepcopy(base).to(torch.float64)
+            if tm is not None:
+                tm.attach(ref_model)
+            return _run(ref_model, _cast_inputs(args, "cpu", torch.float64),
+                        _cast_inputs(kwargs, "cpu", torch.float64), keep_inputs=True,
+                        count_ops=True, ctx=ctx)
+
+        if _keep64_enabled():
+            try:
+                ref_out, ref_calls, op_counting = ref_run(keep)
+            except Exception as exc:  # never lose the float64 reference to the mode itself
+                keep_failed = f"{type(exc).__name__}: {exc}"
+                keep = KeepFloat64(dtype)
+                ref_out, ref_calls, op_counting = ref_run(None)
+        else:
+            ref_out, ref_calls, op_counting = ref_run(None)
+        if keep_failed:
+            issues.append(Issue("TS018", "keeping the model's casts in float64 failed ("
+                                + keep_failed[:200] + "); the float64 reference was rerun without "
+                                "keeping them, so it is float32 math after those casts"))
+        elif keep.kept or keep.narrowed:
+            kept = ", ".join(f"{k} x{v}" for k, v in sorted(keep.kept.items()))
+            msg = (f"the model's own casts would narrow the float64 reference ({kept}); the "
+                   "reference kept those values in float64" if kept else "")
+            if keep.narrowed:
+                nar = ", ".join(f"{k} x{v}" for k, v in sorted(keep.narrowed.items()))
+                msg += ("; " if msg else "") + (
+                    f"the model's code needs a narrower dtype at {nar} (in place ops, out= buffers, "
+                    "views of the bits): the reference is that dtype at those values")
+            issues.append(Issue("TS018", msg))
     except Exception as exc:  # some ops have no float64 kernel
         reference = f"CPU {str(dtype).replace('torch.', '')}"
         ref_dtype = dtype
@@ -781,6 +822,29 @@ def _lean(outs, refs, thr: float) -> Optional[Dict[str, Any]]:
     return None if best is None else best.as_dict()
 
 
+def _bound_only(l: "LayerResult") -> bool:
+    """True when the module passed the fixed floors and only the derived bound flagged it (TS017)."""
+    return l.status == SUSPECT and l.bound is not None and not l.bound["ok"]
+
+
+def _derived_bound(base: nn.Module, c: Call, outs, dtype: torch.dtype, b, tf32: bool,
+                   res: "BackendResult") -> Optional[Dict[str, Any]]:
+    """The derived bound verdict (truestar.checkbound) of a replayed module, or None when it cannot
+    be judged (an op without an error model, or the derivation failed: noted, never a finding)."""
+    from . import checkbound
+
+    mod = _module_by_name(base, c.name)
+    if not checkbound.judged_on(mod, torch.device(b.device).type):
+        return None
+    try:
+        return checkbound.judge(_module_by_name(base, c.name), _cast_inputs(c.args, "cpu", dtype),
+                                _cast_inputs(c.kwargs, "cpu", dtype), outs, dtype,
+                                torch.device(b.device).type, tf32)
+    except Exception as exc:  # the extra test must never break a check
+        res.notes.append(f"derived bound skipped on {c.key}: {type(exc).__name__}: {exc}")
+        return None
+
+
 def _report_lifted(res: "BackendResult", tdt: torch.dtype) -> None:
     """TS016: modules whose own error is over DIVERGENT_CAP and over twice their noise floor, not
     DIVERGENT only because that measured noise floor lifted the threshold (compare.lifted_by_noise).
@@ -860,6 +924,10 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
         res.status = worst(res.status, SUSPECT)
 
     # Isolated replay, children before parents (ref_calls is in completion order).
+    from . import checkbound
+
+    use_bound = (checkbound.enabled() and b.kind == "torch" and not b.sim and tm is None
+                 and getattr(noise, "enabled", False))
     base_floor = DTYPE_FLOOR.get(tdt, 1e-4)
     bad_inside: Dict[str, bool] = {}
     results: Dict[str, LayerResult] = {}
@@ -869,8 +937,10 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
             n = None  # a noise floor this large means the CPU itself is off; do not hide it
         thr = threshold_for(tdt, _uses_tf32(b, c, op_counting), n)
         prop = diff_lists(got_by_key[c.key].outputs, c.outputs) if c.key in got_by_key else None
-        inner_bad = any(results[k].status != OK or bad_inside.get(k, False) for k in c.children
-                        if k in results)
+        # A child flagged only by the derived bound (TS017) passed the fixed floors: the parent is
+        # still replayed, so a divergence in the parent's own code is named (review 03, H3).
+        inner_bad = any((results[k].status != OK and not _bound_only(results[k]))
+                        or bad_inside.get(k, False) for k in c.children if k in results)
         bad_inside[c.key] = inner_bad
         # A parent whose output diverges while everything inside it matched must be replayed even
         # if the reference saw no own ops (for example a branch that only runs on this device).
@@ -879,7 +949,7 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
             results[c.key] = LayerResult(c.key, c.name, c.type_name, c.is_leaf, None, prop, thr, OK,
                                          replayed=False)
             continue
-        iso, err, lean, ill = None, "", None, None
+        iso, err, lean, ill, bnd = None, "", None, None, None
         try:
             outs = _replay(_module_by_name(dev_model, c.name), c, b.device, dtype, ctx())
             iso = diff_lists(outs, c.outputs)
@@ -898,11 +968,25 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
                 ill["arithmetic"] = _arith_name(tdt, tf32)
             if ill is not None:
                 status = SUSPECT  # amplified rounding: a finding, but not a wrong backend
+        elif status == OK and not err and use_bound and (
+                c.is_leaf or (c.own_ops > 0 and not inner_bad
+                              and all(results[k].status == OK for k in c.children if k in results))):
+            # within the fixed floors: judge it by the derived bound of a correct kernel (TS017)
+            bnd = _derived_bound(base, c, outs, dtype, b, _uses_tf32(b, c, op_counting), res)
+            if bnd is not None and not bnd["ok"]:
+                status = SUSPECT
         results[c.key] = LayerResult(c.key, c.name, c.type_name, c.is_leaf, iso, prop, thr, status,
-                                     True, err, lean, ill)
+                                     True, err, lean, ill, bnd)
         res.status = worst(res.status, status)
 
     res.layers = sorted(results.values(), key=lambda l: ref_by_key[l.key].start)
+    over_bound = [l for l in res.layers if l.bound is not None and not l.bound["ok"]]
+    if over_bound:
+        parts = [checkbound.describe(l.key, l.type_name, l.bound, dtype) for l in over_bound[:5]]
+        more = f"; {len(over_bound) - 5} more" if len(over_bound) > 5 else ""
+        res.add("TS017", "within the fixed threshold but over the derived per element bound of a "
+                "correct kernel (float64 math on the same rounded inputs, docs/TOLERANCE.md): "
+                + "; ".join(parts) + more)
     _report_lean(res, ref_by_key)
     _report_lifted(res, tdt)
     bad = [l for l in res.layers if l.status != OK]
@@ -932,7 +1016,8 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
         why = (fd.isolated.explain(fd.threshold) if fd.isolated is not None
                else f"error {own:.2e} vs threshold {fd.threshold:.1e}")
         others = len(bad) - 1
-        if fd.ill_conditioned is None:  # an ill conditioned module is reported as TS015 above
+        by_bound = fd.bound is not None and not fd.bound["ok"]
+        if fd.ill_conditioned is None and not by_bound:  # TS015 and TS017 are reported above
             res.add(
                 "TS010" if fd.status == DIVERGENT else "TS011",
                 f"module {fd.key} ({fd.type_name}) own {why}"
@@ -1007,6 +1092,10 @@ def _check_backend(res: BackendResult, base: nn.Module, args, kwargs, dtype, ref
         res.notes.append("No repro written in training mode: a standalone repro would draw PyTorch's own "
                          "dropout masks and change the module's statistics; rerun the check with train=False "
                          "to get one for an eval mode finding.")
+    elif repro_dir and fd is not None and fd.bound is not None and not fd.bound["ok"]:
+        res.notes.append(f"No repro written for {fd.key}: it is within the fixed threshold a repro "
+                         "tests, and over the derived bound only (TS017); "
+                         "truestar.assert_derived_close(module, inputs, out) reproduces that verdict.")
     elif repro_dir and fd is not None and not fd.error:
         from .repro import write_op_repro, write_repro
 

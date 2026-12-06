@@ -63,7 +63,12 @@ def kernel_ready(class_name: str) -> bool:
 def refusal_lifted(kind: str, class_name: Optional[str] = None) -> bool:
     """True when a refused layer of this kind (``"linear"`` or ``"ssm"``) and class may be imported:
     its kernel is ready and the importer registered a lowering for the class (truestar.ir.hf_linattn
-    registers Mamba 2 SSD and Gated DeltaNet when imported). False otherwise."""
+    registers Mamba 2 SSD and Gated DeltaNet when imported). False otherwise.
+
+    Args:
+        kind: the refusal kind, ``"linear"`` or ``"ssm"``.
+        class_name: the layer's class name, looked up in ``LAYERS``; None returns False.
+    """
     if kind not in ("linear", "ssm") or class_name is None:
         return False
     spec = LAYERS.get(class_name)

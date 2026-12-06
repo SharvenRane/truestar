@@ -199,3 +199,50 @@ def test_bfloat16_moe_with_a_biased_router_is_refused(device):
     with pytest.raises(ProgramMismatchError, match="not a near tie") as e:
         cp([x.to(device)])
     assert e.value.op == "topk" and e.value.stage == "end_to_end"
+
+
+def _adjudicate_topk(x64, x32, nat, got, k=2):
+    """CompiledProgram._noise_flip on one topk node, fed the float64 and float32 scores and the two
+    route choices directly: what the end to end verdict decides for a run that took ``got`` where
+    float64 took ``nat`` (the sort tie tests do the same for sort)."""
+    b = Builder("topk_adj")
+    x = b.input("x", torch.float64, tuple(x64.shape))
+    v, i = b.op_multi("topk", x, k=k, dim=-1, largest=True, sorted=True)
+    prog = b.build([v, i])
+    cp = compile_program(prog, "cpu", "float32")
+    n = next(nd for nd in prog.nodes if nd.op == "topk")
+    o = n.outputs[1]
+    cap64 = {id(n.inputs[0]): x64, id(o): nat}
+    cap32 = {id(n.inputs[0]): x32}
+    return cp._noise_flip(n, {id(o): got}, cap64, cap32, {})
+
+
+def test_a_large_imprecise_score_does_not_widen_the_band_of_two_small_ones():
+    """The topk band was the row's largest float32 error: the 1e6 score (its float32 evaluation 1 off)
+    let the run route to 1.0 instead of 3.0, three times apart and computed exactly. Each place is
+    now judged by its own two scores' errors, as sort is."""
+    x64 = torch.tensor([[1e6, 1.0, 3.0, 0.5]], dtype=torch.float64)
+    x32 = x64.clone()
+    x32[0, 0] += 1.0                                   # the large score's own rounding
+    nat = torch.tensor([[0, 2]])                       # float64: 1e6, then 3
+    got = torch.tensor([[0, 1]])                       # planted: 1 instead of 3
+    f = _adjudicate_topk(x64, x32, nat, got)
+    assert f is not None and not f["near"], f
+
+
+def test_topk_indices_that_repeat_or_leave_the_row_are_refused():
+    x64 = torch.tensor([[1e6, 1.0, 3.0, 0.5]], dtype=torch.float64)
+    nat = torch.tensor([[0, 2]])
+    for got, why in ((torch.tensor([[0, 0]]), "distinct"), (torch.tensor([[0, 7]]), "outside")):
+        f = _adjudicate_topk(x64, x64.clone(), nat, got)
+        assert f is not None and not f["near"] and why in f.get("detail", ""), f
+
+
+def test_a_true_topk_near_tie_is_still_near_with_a_large_score_in_the_row():
+    u = 2.0 ** -23
+    x64 = torch.tensor([[1e6, 1.0 + 1.4 * u, 1.0 + 1.2 * u, 0.5]], dtype=torch.float64)
+    x32 = torch.tensor([[1e6 + 1.0, 1.0 + u, 1.0 + u, 0.5]], dtype=torch.float64)
+    nat = torch.tensor([[0, 1]])
+    got = torch.tensor([[0, 2]])
+    f = _adjudicate_topk(x64, x32, nat, got)
+    assert f is not None and f["near"], f

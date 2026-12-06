@@ -19,7 +19,7 @@ import math
 from numbers import Number
 from typing import Any, Dict, List
 
-import sympy
+from .._sympy import sympy
 import torch
 
 from . import fft as F
@@ -291,7 +291,7 @@ def _norm_scale(E, z, normalization: int, total: int):
         return E.op("mul", z, E.const(1.0 / math.sqrt(total), z))
     if normalization == 2:
         return E.op("mul", z, E.const(1.0 / total, z))
-    raise UnsupportedOpError(f"unknown FFT normalization {normalization}")
+    raise UnsupportedOpError(f"unknown FFT normalization {normalization}", code="TS860")
 
 
 def _sizes(shape, dims):
@@ -299,7 +299,7 @@ def _sizes(shape, dims):
     for d in dims:
         n = shape[d]
         if not isinstance(n, int):
-            raise UnsupportedOpError(f"FFT along a symbolic dim ({n}) needs a fixed size")
+            raise UnsupportedOpError(f"FFT along a symbolic dim ({n}) needs a fixed size", code="TS861")
         total *= n
     return total
 

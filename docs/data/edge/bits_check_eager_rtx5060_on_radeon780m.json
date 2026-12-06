@@ -1,0 +1,40 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "bits check",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.15.0+rocm10.2.0",
+ "status": "changed",
+ "exit_code": 1,
+ "recorded": "08462fd55f970f5482c4fbd6091035c965e489b29aca18a6f4c5edd51c518392",
+ "current": "3f1ef7e540fae7bd92dda5163bfdfaa5c1b231f29fd595faacd4957f4806e252",
+ "engine": "eager",
+ "device": "cuda",
+ "ack_file": "BITS_ACK.txt",
+ "first_divergent": {
+  "name": "blocks.0.n1.out0",
+  "status": "different",
+  "shape": [
+   8,
+   64,
+   64
+  ],
+  "dtype": "float32",
+  "n_diff": 12891,
+  "numel": 32768,
+  "max_ulp": 4167,
+  "max_abs": 7.152557373046875e-07,
+  "max_rel": 0.00037972672980014636,
+  "first_index": [
+   0,
+   0,
+   8
+  ],
+  "a_value": -0.009057378396391869,
+  "b_value": -0.009057370945811272,
+  "err_a": null,
+  "err_b": null,
+  "note": ""
+ },
+ "current_dump": "eager_nv.current.pt"
+}

@@ -20,7 +20,7 @@ import tempfile
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-JOB = os.path.join(os.path.dirname(HERE), "tests", "launch_job.py")
+JOB = os.path.join(HERE, "launch_job.py")   # under scripts/: packed with src and scripts (Kaggle v5 had no tests/)
 
 
 class _Keep:

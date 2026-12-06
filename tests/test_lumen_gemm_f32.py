@@ -289,6 +289,31 @@ def test_default_schedules_assemble_without_register_spills():
                 assert info["spill_stores"] == 0 and info["flags"] == "-O3 --fmad=false", (kind, name)
 
 
+def test_sm90_kernels_ask_for_the_full_register_budget_and_others_are_unchanged():
+    # ptxas held the tf32 mid schedule (bias plus residual) to 128 registers on sm_90 and spilled
+    # 4 bytes: TS1605 on the H100 (2026-12-05). Only sm_90 names .maxnreg 255; a set maxreg still wins
+    for kind in ("fma", "tf32"):
+        for name, cfg in CONFIGS[kind].items():
+            for bl in ("kn", "nk"):
+                lines = g32.generate(cfg, kind, bl, FULL, "sm_90").splitlines()
+                i = lines.index(f".maxntid {cfg.threads}, 1, 1")
+                assert lines[i + 1] == ".maxnreg 255", (kind, name, bl)
+                for arch in ("sm_80", "sm_89", "sm_120"):
+                    assert ".maxnreg" not in g32.generate(cfg, kind, bl, FULL, arch), (kind, name, bl, arch)
+    own = g32.SgemmConfig(64, 64, 16, 4, 4, 2, maxreg=128)
+    text = g32.generate(own, "fma", "kn", FULL, "sm_90")
+    assert re.findall(r"^\.maxnreg \d+$", text, re.M) == [".maxnreg 128"]
+
+
+def test_the_tf32_mid_schedule_assembles_without_spills_on_sm90():
+    if gemm.ptxas() is None:
+        pytest.skip("no pinned ptxas on this machine")
+    for bl in ("kn", "nk"):
+        _, info = gemm.assemble(g32.generate(g32.TCONFIGS["mid"], "tf32", bl, g32.Epilogue(bias=True, residual=True),
+                                             "sm_90"), "sm_90")
+        assert info["spill_stores"] == 0, bl
+
+
 def test_nothing_routes_here_unless_asked(monkeypatch):
     import torch
     from truestar import lumen
@@ -495,3 +520,197 @@ def test_split_combine_validator_rejects_seeded_miscompiles():
             gemm_validate.check_combine(text, epi)
     with pytest.raises(ValidationError):       # GELU declared, kernel without it
         gemm_validate.check_combine(ptx, g32.Epilogue(bias=True, residual=True, gelu=True))
+
+
+# ---------------------------------------------------------------------------- small M schedules
+
+@pytest.mark.parametrize("cfg", list(getattr(g32, "AUTO_SMALL", ())) or [None], ids=str)
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_small_m_schedules_validate_with_every_epilogue(cfg, bl):
+    """The decode schedules (8 row blocks, M <= SMALL_M) are the validated kernel family: the
+    declared ORDER_FMA chain and epilogue for M = 1 .. 8, ragged K and a second block of N."""
+    assert cfg is not None, "no small M schedules (AUTO_SMALL)"
+    assert cfg.BM == g32.SMALL_M and g32.default_v2(1, 4096, 70) == g32.AUTO_SMALL[0]
+    try:
+        cfg.check(bl)
+    except Unsupported as e:        # a layout the schedule's body does not read (the timing loop skips it)
+        assert cfg != g32.AUTO_SMALL[0] and bl == "kn" and "groups of 4 columns" in str(e), str(e)
+        cfg.check("nk")
+        return
+    assert g32.default_v2(9, 4096, 70) != g32.AUTO_SMALL[0] and g32.default_v2(4, 4096, 70, "km").TM % 4 == 0
+    for epi in EPIS[:-1] + [GELU]:
+        gemm_validate.check32(g32.generate(cfg, "fma", bl, epi, "sm_120"), cfg, "fma", bl, epi)
+    for M in (1, 3, 8):
+        for K in (4, cfg.BK + 4, cfg.BK * (cfg.stages + 2) + 12):
+            ptx = g32.generate(cfg, "fma", bl, EPIS[2], "sm_120")
+            gemm_validate.check32(ptx, cfg, "fma", bl, EPIS[2], sizes=(M, cfg.BN + 4, K), ctaid=1)
+
+
+# ---------------------------------------------------------------------------- the GEMV (M <= 8)
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+@pytest.mark.parametrize("mr", [1, 2, 3, 5, 8])
+def test_gemv_validates_with_every_epilogue(mr, bl):
+    """The one thread per column GEMV is the declared ORDER_FMA chain and epilogue on every thread
+    of two blocks (the second ragged), for the main loop, the tail and both together."""
+    from truestar.lumen import gemv_f32 as gv
+    cfg = gv.GemvConfig(mr)
+    for epi in EPIS:
+        gv.check(gv.generate(cfg, bl, epi), cfg, bl, epi)
+    ptx = gv.generate(cfg, bl, FULL)
+    for K in (4, 16, 20, 64, 76):
+        gv.check(ptx, cfg, bl, FULL, sizes=(cfg.threads + 4, K))
+
+
+def test_gemv_validator_catches_planted_errors():
+    """Real bug sizes: two fused multiply adds of a chain swapped (k order), a +1 start, a k group
+    read from the wrong offset, a missing relu, an unrounded multiply then add: each refused."""
+    from truestar.lumen import gemv_f32 as gv
+    cfg = gv.GemvConfig(2)
+    good = gv.generate(cfg, "nk", FULL)
+    gv.check(good, cfg, "nk", FULL)
+    lines = good.splitlines()
+    fm = [i for i, s in enumerate(lines) if "fma.rn.f32" in s and lines[i].split()[1].rstrip(",") == "%f1"]
+    swapped = list(lines)
+    swapped[fm[0]], swapped[fm[1]] = lines[fm[1]], lines[fm[0]]
+    bads = ["\n".join(swapped),
+            good.replace("mov.f32 %f1, 0f00000000;", "mov.f32 %f1, 0f3F800000;", 1),
+            good.replace("+32];", "+48];", 1),
+            good.replace("selp.f32", "mov.f32", 1),
+            good.replace("    fma.rn.f32", "    fma.rz.f32", 1)]
+    for bad in bads:
+        assert bad != good
+        with pytest.raises((ValidationError, KeyError)):
+            gv.check(bad, cfg, "nk", FULL)
+    with pytest.raises(Unsupported):
+        gv.generate(cfg, "nk", g32.Epilogue(bias=True, gelu=True))
+    with pytest.raises(Unsupported):
+        gv.GemvConfig(9).check()
+
+
+# ---------------------------------------------------------------------------- TF32 fragment pipeline
+
+FRAGPIPE = [gemm.GemmConfig(64, 128, 32, 2, 2, 4, fragpipe=True), gemm.GemmConfig(16, 64, 32, 1, 2, 4, fragpipe=True),
+            gemm.GemmConfig(128, 128, 16, 2, 2, 4, fragpipe=True), gemm.GemmConfig(16, 64, 64, 1, 2, 4, fragpipe=True)]
+
+
+def _mma_lines(t):
+    return [l.strip() for l in t.split("\n") if l.strip().startswith(g32.MMA_TF32)]
+
+
+@pytest.mark.parametrize("cfg", FRAGPIPE, ids=str)
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_tf32_fragpipe_validates(cfg, bl):
+    for epi in (g32.PLAIN, g32.Epilogue(bias=True, relu=True), FULL):
+        t = g32.generate(cfg, "tf32", bl, epi, "sm_89")
+        assert gemm_validate.check32(t, cfg, "tf32", bl, epi)["chain_nodes"] > 0
+    # other CTAs of a ragged grid; K = 0 (the pre-loop barrier only), whole tiles (no tail), one chunk
+    M, N = 2 * cfg.BM + 5, 3 * cfg.BN - 12
+    gemm_validate.check32(t, cfg, "tf32", bl, FULL, sizes=(M, N, cfg.BK + 4), ctaid=-(-M // cfg.BM) * -(-N // cfg.BN) - 1)
+    for K in (0, 3 * cfg.BK, 4):
+        gemm_validate.check32(t, cfg, "tf32", bl, FULL, sizes=(cfg.BM, cfg.BN, K))
+    # a schedule change only: the mmas of fragpipe off, in its order, on the same accumulators (the
+    # odd steps of a full tile read the second fragment set; the ragged tail reads set 0, as off)
+    plain = g32.generate(gemm.GemmConfig(cfg.BM, cfg.BN, cfg.BK, cfg.WM, cfg.WN, cfg.stages), "tf32", bl, FULL, "sm_89")
+    on, off = _mma_lines(t), _mma_lines(plain)
+    assert [l.split("}")[0] for l in on] == [l.split("}")[0] for l in off]
+    assert on[len(on) // 2:] == off[len(off) // 2:] and on[len(on) // 2:] != on[:len(on) // 2]
+    assert "_F" in t.split("\n")[4]
+
+
+def test_tf32_fragpipe_rejects_a_missing_barrier_or_wait():
+    cfg = FRAGPIPE[0]
+    t = g32.generate(cfg, "tf32", "kn", g32.PLAIN, "sm_89")
+    L = t.split("\n")
+    loop = L.index("LUMEN_LOOP:")
+    bars = [i for i, l in enumerate(L) if l.strip() == "bar.sync 0;"]
+    wait = [i for i, l in enumerate(L) if l.strip() == f"cp.async.wait_group {cfg.stages - 2};" and i > loop][0]
+    pre, inl = [i for i in bars if i < loop][-1], [i for i in bars if i > loop][0]
+    loose = list(L)
+    loose[wait] = f"    cp.async.wait_group {cfg.stages - 1};"
+    for bad, msg in (([l for i, l in enumerate(L) if i != pre], "same barrier epoch"),
+                     ([l for i, l in enumerate(L) if i != inl], "same barrier epoch"),
+                     (loose, "before its cp.async was waited for")):
+        with pytest.raises(ValidationError, match=msg):
+            gemm_validate.check32("\n".join(bad), cfg, "tf32", "kn", g32.PLAIN)
+
+
+def test_tf32_fragpipe_off_keeps_the_loop_shape():
+    for name, cfg in g32.TCONFIGS.items():
+        if cfg.fragpipe:            # the pipelined defaults (12-04) have their own loop shape
+            continue
+        for bl in ("kn", "nk"):
+            L = [l.strip() for l in g32.generate(cfg, "tf32", bl, FULL, "sm_89").split("\n")]
+            i = L.index("LUMEN_LOOP:")
+            # wait, barrier, then the copies of the next tile; one barrier in the loop, one in the tail
+            assert L[i + 1:i + 3] == [f"cp.async.wait_group {cfg.stages - 2};", "bar.sync 0;"], name
+            assert L[:i].count("bar.sync 0;") == 0 and L.count("bar.sync 0;") == 2, name
+    on = gemm.GemmConfig(64, 64, 16, 2, 2, 4, fragpipe=True)
+    L = [l.strip() for l in g32.generate(on, "tf32", "kn", FULL, "sm_89").split("\n")]
+    i = L.index("LUMEN_LOOP:")
+    assert L[:i].count("bar.sync 0;") == 1 and L[i + 1] != f"cp.async.wait_group {on.stages - 2};"
+
+
+def test_tf32_fragpipe_refuses_the_spilling_warp_tile():
+    for cfg in (gemm.GemmConfig(128, 128, 32, 2, 2, 3, fragpipe=True), gemm.GemmConfig(128, 256, 32, 2, 4, 3, fragpipe=True)):
+        with pytest.raises(Unsupported, match="spills registers"):
+            g32.generate(cfg, "tf32", "kn")
+    g32.generate(gemm.GemmConfig(128, 128, 32, 2, 2, 3), "tf32", "kn")      # fragpipe off: unchanged
+
+
+def test_tf32_fragpipe_assembles_without_register_spills():
+    if gemm.ptxas() is None:
+        pytest.skip("no pinned ptxas on this machine")
+    for cfg in FRAGPIPE:
+        for bl in ("kn", "nk"):
+            _, info = gemm.assemble(g32.generate(cfg, "tf32", bl, FULL, "sm_89"), "sm_89")
+            assert info["spill_stores"] == 0, (str(cfg), bl)
+
+
+def test_tf32_decode_default_keeps_enough_k_in_flight():
+    """A 16 row TF32 GEMM is memory bound: its speed follows the K a block keeps in flight. The
+    default before 12-05 held 32 x 4 = 128 (0.90x cuBLAS at M = 1, N 11008, K 4096 on the L40S); now
+    at least 512 (0.99x), and it still validates in both layouts with an epilogue."""
+    d = g32.TCONFIGS["decode"]
+    assert d.BM == 16 and d.BK * d.stages >= 512
+    assert g32.pick_config("tf32", 1, 11008, 4096) == d
+    for bl in ("kn", "nk"):
+        g32.check_tf32(d, bl)
+        ptx = g32.generate(d, "tf32", bl, g32.Epilogue(bias=True, relu=True), "sm_89")
+        gemm_validate.check32(ptx, d, "tf32", bl, g32.Epilogue(bias=True, relu=True))
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_small_m_list_has_the_deep_k_blocks_and_they_validate(bl):
+    """M <= SMALL_M rows are memory bound: AUTO_SMALL (the autotune's list there) holds 8 row blocks
+    with 256 K in flight (12-05: 0.999x cuBLAS at M = 1, N 11008, K 4096 against 0.949x). Same bits:
+    validated like every schedule."""
+    deep = [c for c in g32.AUTO_SMALL if c.BK * c.stages >= 384]
+    assert deep
+    for c in deep:
+        try:
+            c.check(bl)
+        except Unsupported:
+            continue
+        ptx = g32.generate(c, "fma", bl, g32.Epilogue(bias=True, relu=True), "sm_89")
+        gemm_validate.check32(ptx, c, "fma", bl, g32.Epilogue(bias=True, relu=True))
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_mid_m_shapes_time_the_deep_k_blocks_and_they_validate(bl):
+    """SMALL_M < M <= MID_M rows (batch 64 through the launch rows' MLP) are bound by the weight's
+    reads: autotune times AUTO_MID (16 and 32 row blocks, 64 to 256 K in flight) before AUTO, and
+    every one is the validated family (same bits), refused only where its body cannot read the layout."""
+    mid = getattr(g32, "AUTO_MID", ())
+    assert mid and all(c in g32.auto_list(64, 2048, 2048) for c in mid)
+    assert g32.auto_list(g32.MID_M + 1, 2048, 2048) == g32.AUTO
+    assert any(c.BK * c.stages >= 256 for c in mid)
+    for c in mid:
+        try:
+            c.check(bl)
+        except Unsupported as e:
+            assert bl == "kn" and "groups of 4 columns" in str(e), str(e)
+            continue
+        for epi in (g32.PLAIN, g32.Epilogue(bias=True, relu=True)):
+            ptx = g32.generate(c, "fma", bl, epi, "sm_89")
+            gemm_validate.check32(ptx, c, "fma", bl, epi)

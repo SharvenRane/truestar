@@ -60,12 +60,12 @@ class MemoryBudgetError(IRError):
 def parse_bytes(v) -> int:
     """``6 * 2**30``, ``"6 GiB"``, ``"512MB"``, ``"1.5G"`` as a number of bytes."""
     if isinstance(v, bool):
-        raise TypeError("a memory size cannot be a bool")
+        raise TypeError("[TS1825] a memory size cannot be a bool")
     if isinstance(v, (int, float)):
         return int(v)
     m = re.fullmatch(r"\s*([0-9.]+)\s*([kmgt]?)(i?)b?\s*", str(v).lower())
     if not m:
-        raise ValueError(f"cannot read {v!r} as a memory size; use bytes or a string like '6 GiB'")
+        raise ValueError(f"[TS1825] cannot read {v!r} as a memory size; use bytes or a string like '6 GiB'")
     num, unit, binary = float(m.group(1)), m.group(2), m.group(3)
     base = 1024 if (binary or unit) else 1
     if unit and not binary:
@@ -543,8 +543,11 @@ def _dev_bytes(t: torch.Tensor, on_device: bool, device: str) -> int:
     return block_bytes(t.numel() * t.element_size(), device) if on_device else 0
 
 
-def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.Tensor]) -> Tuple[List[StepFacts], Dict[int, torch.Tensor]]:
-    """Facts per step at these symbol values, from meta tensors only: nothing touches a device."""
+def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.Tensor],
+            aligned_inputs=()) -> Tuple[List[StepFacts], Dict[int, torch.Tensor]]:
+    """Facts per step at these symbol values, from meta tensors only: nothing touches a device.
+    ``aligned_inputs``: positions of inputs known to start on a 16 byte boundary (the plan was asked
+    for real tensors, input_alignment); every other input's offset is unknown to the plan."""
     from . import runtime as R
     from .lower import kind_of
     opts = plan.opts
@@ -552,13 +555,23 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
     wdt = opts.torch_dtype
     env: Dict[int, torch.Tensor] = {}
     ondev: Dict[int, bool] = {}
+    # slots whose storage offset the plan cannot know: the program's inputs (a caller may pass
+    # a slice 4 bytes into a buffer), views of them, and constants whose real pointer is off 16
+    # bytes (their metas start at offset 0). A step that copies a misaligned operand (the library
+    # slot's aligned copies) plans that copy for these as a bound; planned buffers' offsets are known.
+    loose: set = set()
     for i, t in enumerate(plan.template):
         if t is not None:
             env[i] = torch.empty_strided(tuple(t.shape), t.stride(), dtype=t.dtype, device="meta")
             ondev[i] = t.device.type == dev
-    for s, m in zip(plan.in_slots, metas):
+            if not t.is_meta and t.numel() and t.data_ptr() % 16:
+                loose.add(i)
+    known = set(aligned_inputs)
+    for k, (s, m) in enumerate(zip(plan.in_slots, metas)):
         env[s] = m
         ondev[s] = True
+        if k not in known:
+            loose.add(s)
     facts: List[StepFacts] = []
 
     def shape_of(idx):
@@ -567,11 +580,16 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
     def fresh(slot, t, on=True):
         env[slot] = t
         ondev[slot] = on
+        loose.discard(slot)
         return (slot, _dev_bytes(t, on, dev), None)
 
     def view(slot, t, src):
         env[slot] = t
         ondev[slot] = ondev.get(src, True)
+        if src in loose:
+            loose.add(slot)
+        else:
+            loose.discard(slot)
         return (slot, 0, src)
 
     for st in plan.steps:
@@ -589,13 +607,13 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             for slot, dt, sizes in zip(st.outs, st.out_dtypes, st.outs_sizes):
                 shape = tuple(eval_ksize(x, bindings) for x in sizes) or (1,)
                 f.writes.append(fresh(slot, _meta(shape, dt or wdt)))
-            _kernel_workspace(st, env, dev, f)
+            _kernel_workspace(st, env, dev, f, loose)
         elif isinstance(st, R.KernelStep):
             shape = tuple(eval_ksize(x, bindings) for x in st.out_sizes) or (1,)
             f.writes.append(fresh(st.out, _meta(shape, st.out_dtype or wdt)))
             if st.true_slot is not None:
                 f.writes.append(fresh(st.true_slot, _meta(shape if st.out_sizes else (), torch.bool)))
-            _kernel_workspace(st, env, dev, f)
+            _kernel_workspace(st, env, dev, f, loose)
         elif isinstance(st, R.AdapterStep):
             f.writes.append(fresh(st.dst, torch.empty(env[st.src].shape, dtype=st.dtype, device="meta")))
         elif isinstance(st, R.ImplStep):
@@ -653,16 +671,22 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             for slot, r in zip(st.outs, res):
                 f.writes.append(fresh(slot, r.contiguous()))
             f.note = "index range checks"
+            if st.node.op in R.CE_TARGET_OPS:     # the targets' range check, freed before the loss runs
+                tslot = st.in_slots[3] if st.node.op == "linear_cross_entropy" else st.in_slots[1]
+                f.extra = R.ce_target_check_bytes(env[tslot].numel(), dev)
             if st.node.op == "linear_cross_entropy" and dev == "cuda":   # its block workspace (fused_ce.py)
                 from .fused_ce import linear_workspace_bytes
-                f.extra = sum(block_bytes(b, dev) for b in linear_workspace_bytes(
+                f.extra = max(f.extra, sum(block_bytes(b, dev) for b in linear_workspace_bytes(
                     env[st.in_slots[0]], env[st.in_slots[1]], bool(st.node.attrs.get("grads", False)),
-                    st.node.attrs.get("out_dtype")))
+                    st.node.attrs.get("out_dtype"), tf32=bool(getattr(opts, "allow_tf32", False)),
+                    logits_dtype=st.node.attrs.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)))))
                 f.note = "linear cross entropy workspace"
             if st.node.op == "attention_grad" and dev == "cuda":   # its workspace (attention_bwd.py)
                 from .attention_bwd import workspace_bytes
                 f.extra = sum(block_bytes(b, dev) for b in workspace_bytes(
-                    *(env[s_] for s_ in st.in_slots[:5]), has_lse=getattr(st, "lse_slot", None) is not None))
+                    *(env[s_] for s_ in st.in_slots[:5]), has_lse=getattr(st, "lse_slot", None) is not None,
+                    tf32=bool(getattr(opts, "allow_tf32", False)),
+                    portable=bool(getattr(opts, "same_bits", False) or getattr(opts, "portable_tensor_cores", False))))
                 f.note = "attention backward workspace"
             if st.node.op == "scatter_add" and dev == "cuda" and st.attrs.get("dim", 0) % max(1, env[st.in_slots[0]].dim()) == 0:
                 from .gather_native import scatter_rows_applies, scatter_rows_workspace
@@ -670,6 +694,17 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
                 if scatter_rows_applies(tuple(x.shape), tuple(i.shape), tuple(i.stride()), tuple(q.shape)):
                     f.extra = block_bytes(scatter_rows_workspace(x.shape[0], i.shape[0]), dev)
                     f.note = "embedding gradient workspace"
+            if st.node.op == "scatter_add" and dev == "cpu" and getattr(st, "native", None) == "numba" \
+                    and st.attrs.get("dim", 0) % max(1, env[st.in_slots[0]].dim()) == 0:
+                from .gather_native import owner_on
+                from .scatter_owner import applies, workspace_bytes
+                x, i, q = (env[s_] for s_ in st.in_slots[:3])
+                if owner_on() and applies(tuple(x.shape), tuple(i.shape), tuple(i.stride()), tuple(q.shape)) \
+                        and i.shape[0] <= 64 * i.shape[1]:     # a longer index keeps the torch step
+                    # the id order of compiler/scatter_owner.py (kept to the end of the call for the
+                    # scatters that read the same ids)
+                    f.extra = block_bytes(workspace_bytes(x.shape[0], i.shape[0]), dev)
+                    f.note = "embedding gradient id order"
         elif isinstance(st, R.RandomStep):
             shape = shape_of(st.shape_idx)
             declared = st.node.output.type.dtype
@@ -991,6 +1026,22 @@ def _step_entry(step, live: int) -> Dict[str, Any]:
     return {"name": step.name, "kind": step.kind, "ops": step.ops(), "source": src, "live": live}
 
 
+def input_alignment(cp, dims_or_inputs, metas) -> set:
+    """Positions of the inputs that reach the program on a 16 byte boundary, when the plan is asked
+    for real tensors: those already there, and those the call copies to the executor's device or
+    precision first (a fresh allocation). Empty for a dict of dims (offsets unknown)."""
+    if isinstance(dims_or_inputs, dict):
+        return set()
+    dev = cp.opts.torch_device.type
+    out = set()
+    for k, (t, m) in enumerate(zip(dims_or_inputs, metas)):
+        if not isinstance(t, torch.Tensor):
+            continue
+        if t.device.type != dev or t.dtype != m.dtype or t.numel() == 0 or t.data_ptr() % 16 == 0:
+            out.add(k)
+    return out
+
+
 def input_metas(cp, dims_or_inputs) -> Tuple[Dict[str, int], List[torch.Tensor]]:
     """(symbol values, meta tensors of the inputs in their working form) from a dims dict or tensors."""
     from ..ir import reference as iref
@@ -1002,7 +1053,7 @@ def input_metas(cp, dims_or_inputs) -> Tuple[Dict[str, int], List[torch.Tensor]]
         values = {str(k): int(v) for k, v in dims_or_inputs.items()}
         missing = [s for s in cp.table.symbols if s not in values]
         if missing:
-            raise ValueError(f"plan_memory needs a value for every symbol of {prog.name}; missing: "
+            raise ValueError(f"[TS1826] plan_memory needs a value for every symbol of {prog.name}; missing: "
                              f"{', '.join(missing)}")
         bind = {symbol(k): v for k, v in values.items()}
         shapes = [tuple(eval_dim(d, bind) for d in v.type.shape) for v in prog.inputs]
@@ -1020,10 +1071,11 @@ def input_metas(cp, dims_or_inputs) -> Tuple[Dict[str, int], List[torch.Tensor]]
     return values, metas
 
 
-def _kernel_workspace(st, env, dev, f) -> None:
+def _kernel_workspace(st, env, dev, f, loose=frozenset()) -> None:
     """The float32 workspace a CUDA contraction or attention launch allocates and frees inside its
     call (split K partials, split KV chunks) as the step's extra bytes; a note where the config is
-    only chosen at the first launch (a tuning search or a library duel)."""
+    only chosen at the first launch (a tuning search or a library duel). ``loose``: slots whose
+    storage offset is unknown to the plan (dry_run)."""
     ask = getattr(st.ck, "planned_workspace_elems", None)
     if dev != "cuda" or ask is None:
         return
@@ -1032,11 +1084,15 @@ def _kernel_workspace(st, env, dev, f) -> None:
         return
     scalar = set(getattr(st, "scalar_ins", None) or ())
     got = {n: (env[s].reshape(1) if i in scalar else env[s]) for i, (n, s) in enumerate(zip(names, st.in_slots))}
-    elems = ask(got)
+    unknown = {n for n, s in zip(names, st.in_slots) if s in loose}
+    elems = ask(got, unknown) if unknown else ask(got)
     if elems is None:
         f.note = "kernel workspace chosen at the first launch"
-    elif elems:
-        f.extra = block_bytes(4 * elems, dev)
+    else:
+        if type(elems).__name__ == "WorkspaceBound":
+            f.note = "kernel workspace bounded until the first launch"
+        if elems:
+            f.extra = block_bytes(4 * int(elems), dev)
 
 
 def plan_memory(cp, dims_or_inputs=None, donate: bool = False, rounding: bool = True) -> MemoryPlan:
@@ -1052,13 +1108,15 @@ def _plan_memory(cp, dims_or_inputs=None, donate: bool = False) -> MemoryPlan:
     """The planned device memory of one call of ``cp`` (a CompiledProgram). ``dims_or_inputs`` is a
     dict of symbol values or the input tensors; None uses the largest declared value of every
     symbol. Nothing is launched and no device memory is touched. Inputs are assumed to arrive on the
-    executor's device in its precision."""
+    executor's device in its precision. Given dims, an input's storage offset is unknown, so a step
+    that would copy a misaligned input (the library slot) holds that copy as a bound; given the
+    tensors, their alignment is read (input_alignment) and the plan is exact for them."""
     if dims_or_inputs is None:
         dims_or_inputs = max_dims(cp)
     values, metas = input_metas(cp, dims_or_inputs)
     plan = cp.plan
     dims = plan.table.evaluate(tuple(values[s] for s in plan.table.symbols))
-    facts, env = dry_run(plan, dims, values, metas)
+    facts, env = dry_run(plan, dims, values, metas, input_alignment(cp, dims_or_inputs, metas))
     cov = covers_of(env)
     clone = cp._clone
     dev = cp.opts.torch_device.type
@@ -1097,6 +1155,10 @@ def _plan_memory(cp, dims_or_inputs=None, donate: bool = False) -> MemoryPlan:
             notes.append(f"{n} random steps: the keyed generator's own temporaries are not planned")
         elif nt == "index range checks":
             notes.append(f"{n} index steps: their range check temporaries are not planned")
+        elif nt == "kernel workspace bounded until the first launch":
+            notes.append(f"{n} kernels: a split K or split KV workspace whose config a tuning search "
+                         f"picks at the first launch is planned at the largest of its candidates (an "
+                         f"upper bound); plan again after a call at this shape for the exact peak")
         elif nt == "kernel workspace chosen at the first launch":
             notes.append(f"{n} kernels: a split K or split KV workspace whose config is chosen at the "
                          f"first launch (a tuning search or a library duel) is not planned; plan again "
@@ -1138,7 +1200,7 @@ def max_dims(cp) -> Dict[str, int]:
         lo, hi = cp.program.symbols.get(s, (1, None))
         hi = _finite(hi)
         if hi is None:
-            raise ValueError(f"symbol {s} of {cp.program.name} has no upper bound: pass memory_dims={{'{s}': ...}} "
+            raise ValueError(f"[TS1826] symbol {s} of {cp.program.name} has no upper bound: pass memory_dims={{'{s}': ...}} "
                              f"(or the inputs) to plan memory")
         out[s] = int(hi)
     return out

@@ -42,13 +42,24 @@ def step():
     return T.build_train_step(prog, T.CausalLM(), T.AdamW(LR, betas=(0.9, 0.95), weight_decay=0.1), params=m), toks
 
 
+def _forget_verified(KC):
+    """What a new process knows about checks: nothing (every program and kernel record this process
+    verified is forgotten). The loaded kernels stay: recompiling them every call kept about 0.46 GB of
+    numba compiler objects per call alive for the life of the process (OVH 12-01: 4.0 GB after this
+    file's 6 tests), which under four workers in one 8 GB scope ran the others out of memory."""
+    from truestar import compile_cache
+    KC._verified.clear()
+    KC._checked_errors.clear()
+    compile_cache.forget_process()       # each call builds new kernel objects: their launches start unverified
+
+
 def _first_call(st, toks, monkeypatch, plant=None):
     """One checked first call; ``plant(prog, outs) -> outs`` changes the outputs the verdict sees. No
     record of an earlier call in this process or on disk may stand in for the check."""
     from truestar.kernel import compiler as KC
     monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(pytest.importorskip("tempfile").mkdtemp(prefix="noise_")))
-    KC.clear_memory_cache()
+    _forget_verified(KC)
     if plant is not None:
         real = R.CompiledProgram._noise_verdict
 
@@ -172,7 +183,9 @@ def test_a_lean_between_the_noise_bar_and_the_derived_bound_is_accepted_and_name
     derived RMS limit reaching 2 where the error reaches the noise bar), the derived bound opens nothing:
     1% under both limits passes on the noise bar alone, 1% over both is refused."""
     st, toks, i, name, measured, t_noise, t_derived = _gap(step, monkeypatch)
-    assert t_derived >= t_noise * (1 - 1e-6), f"derived bound {t_derived:.4g}x under the noise bar {t_noise:.4g}x"
+    # Since the exchangeable chunk model of tolerance._partial_sum_sigma (12-01) the derived bound of a float32
+    # step can sit UNDER the noise bar (OVH: 6.5x against 13.1x the rounding): then it opens no gap and the noise
+    # bar alone decides, as on the G14 before.
     if t_derived > t_noise * 1.001:
         cs = _first_call(st, toks, monkeypatch, _plant(i, (t_noise + t_derived) / 2, measured))
         got = [d for d in cs.cp.derived_accepts if d["output"] == name and "noise_bar" in d]
@@ -189,7 +202,11 @@ def test_a_lean_between_the_noise_bar_and_the_derived_bound_is_accepted_and_name
 @pytest.mark.parametrize("over", [1.5, 3.0])
 def test_a_lean_above_the_derived_bound_is_refused(step, monkeypatch, over):
     """1.5x and 3x this machine's derived limit for a lean of every element: refused, naming the
-    derived bound."""
+    derived bound; where the derived limit is under the noise bar, 1.5x and 3x the noise bar are refused."""
     st, toks, i, name, measured, t_noise, t_derived = _gap(step, monkeypatch)
-    with pytest.raises(R.ProgramMismatchError, match="derived from the program"):
-        _first_call(st, toks, monkeypatch, _plant(i, over * t_derived, measured))
+    if t_derived > t_noise * 1.001:
+        with pytest.raises(R.ProgramMismatchError, match="derived from the program"):
+            _first_call(st, toks, monkeypatch, _plant(i, over * t_derived, measured))
+    else:       # the derived bound opens no gap over the noise bar: over both limits is refused
+        with pytest.raises(R.ProgramMismatchError):
+            _first_call(st, toks, monkeypatch, _plant(i, over * t_noise, measured))

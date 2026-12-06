@@ -32,7 +32,10 @@ Two formats get their own, tighter or wider, derived bound:
   with u = 2^-24. No accumulation term, no sqrt(K): any error beyond the scale and output
   roundings is a bug.
 * `fp8_e4m3:b128`: each 128 wide K step is a float32 dot product (the accumulation term above),
-  then two scale multiplies and one add per step, which add 3 u S to the accumulation term.
+  then times its activation scale and one fused multiply add with its weight scale per step
+  (fma(dot * sa, sb, acc): two roundings since 2026-12-01, three before: two multiplies and an
+  add; the two scales are never multiplied on their own, whose product can be subnormal where
+  the result is not); the bound keeps 3 u S on the accumulation term.
 """
 
 from __future__ import annotations
@@ -57,7 +60,11 @@ SCALE_AMBIGUITY = 2.0 ** -21     # NVFP4 block scales: two float32 divisions bef
 
 class QuantKernelMismatchError(AssertionError):
     """A quantized kernel disagrees with the exact dequantized float64 reference (TS460 / TS461).
-    Never ignored silently."""
+    Never ignored silently.
+
+    Args:
+        check: the failing ``KernelCheck``; kept as ``.check``, its ``message()`` is the error text.
+    """
 
     def __init__(self, check: "KernelCheck"):
         self.check = check
@@ -69,7 +76,21 @@ class QuantKernelMismatchError(AssertionError):
 
 @dataclass
 class KernelCheck:
-    """Verdict (a) for one call of a quantized matmul."""
+    """Verdict (a) for one call of a quantized matmul.
+
+    Args:
+        fmt: the format spec.
+        shape: (M, N, K) of the call.
+        ratio: largest error over its bound (the check fails above 1).
+        worst_case_ratio: largest error over the rigorous worst case bound.
+        rel_err: max |y - ref| / max |ref|.
+        worst_at: (m, n) of the largest ratio.
+        nonfinite: outputs that are not finite where the reference is.
+        quantizer_mismatches: activation codes or scales that differ from the format's rule.
+        quantizer_ambiguous: NVFP4 block scales at a double rounding tie (allowed).
+        layer: the layer name, or empty.
+        diagnosis: lines from ``diagnose`` naming what the kernel gets wrong.
+    """
 
     fmt: str
     shape: Tuple[int, int, int]          # M, N, K
@@ -85,14 +106,17 @@ class KernelCheck:
 
     @property
     def matmul_ok(self) -> bool:
+        """True when the error is within its bound everywhere and no output is spuriously non finite."""
         return self.ratio <= 1.0 and self.nonfinite == 0
 
     @property
     def ok(self) -> bool:
+        """True when the matmul is within its bound and the activation quantizer matched the format."""
         return self.matmul_ok and self.quantizer_mismatches == 0
 
     @property
     def code(self) -> Optional[str]:
+        """TS461 for a quantizer mismatch, else TS460 for a matmul over its bound, else None."""
         if self.quantizer_mismatches:
             return "TS461"
         if not self.matmul_ok:
@@ -100,6 +124,7 @@ class KernelCheck:
         return None
 
     def message(self) -> str:
+        """One line naming the failure (with the diagnosis), or the ratio when the check passed."""
         M, N, K = self.shape
         where = f"{self.layer}: " if self.layer else ""
         if self.quantizer_mismatches:
@@ -117,9 +142,11 @@ class KernelCheck:
         return f"{where}{self.fmt} kernel within {self.ratio:.3g} of its bound"
 
     def issue(self) -> Optional[Issue]:
+        """An ``Issue`` with ``code`` and ``message()``, or None when the check passed."""
         return Issue(self.code, self.message()) if self.code else None
 
     def as_dict(self) -> Dict:
+        """The fields plus ``ok`` and ``code``, JSON ready."""
         return {"layer": self.layer, "format": self.fmt, "shape": list(self.shape),
                 "ratio": self.ratio, "worst_case_ratio": self.worst_case_ratio,
                 "rel_err": self.rel_err, "worst_at": list(self.worst_at),
@@ -142,7 +169,12 @@ def check_quantizer(x: torch.Tensor, act: F.QuantAct) -> Tuple[int, int]:
     Scales: FP8 per row amax / max as a correctly rounded float32; MXFP4 E8M0 exactly; NVFP4
     the tensor scale exactly and each E4M3 block scale except within 2^-21 of an E4M3 midpoint
     (two float32 divisions may round there either way). Element codes: exactly the format's
-    round to nearest even of x / (the scale the kernel stored), no window."""
+    round to nearest even of x / (the scale the kernel stored), no window.
+
+    Args:
+        x: the activations [M, K] the quantizer was given.
+        act: the quantizer's output (codes and scales).
+    """
     fmt = act.fmt
     x64 = x.to(F.F64)
     M, K = x.shape
@@ -199,7 +231,15 @@ def check_quantizer(x: torch.Tensor, act: F.QuantAct) -> Tuple[int, int]:
 
 def check_matmul(x: torch.Tensor, qw: F.QuantWeight, y: torch.Tensor,
                  act: Optional[F.QuantAct] = None, layer: str = "") -> KernelCheck:
-    """Verdict (a) for y = kernel(x, qw). Runs the float64 reference on y's device."""
+    """Verdict (a) for y = kernel(x, qw). Runs the float64 reference on y's device.
+
+    Args:
+        x: the activations [M, K] given to the kernel.
+        qw: the quantized weight [N, K].
+        y: the kernel output [M, N].
+        act: the quantized activations the kernel used; None for weight only formats (x is exact).
+        layer: the layer name recorded in the check.
+    """
     N, K = qw.shape
     M = x.shape[0]
     xd = act.dequantize() if act is not None else x.to(F.F64)
@@ -223,12 +263,25 @@ def check_matmul(x: torch.Tensor, qw: F.QuantWeight, y: torch.Tensor,
 
 
 def gamma(n: int, u: float = U32) -> float:
-    """gamma_n = n u / (1 - n u): the relative error of n roundings (Higham, Lemma 3.1)."""
+    """gamma_n = n u / (1 - n u): the relative error of n roundings (Higham, Lemma 3.1).
+
+    Args:
+        n: number of roundings.
+        u: unit roundoff; float32's 2^-24 by default.
+    """
     return n * u / (1 - n * u)
 
 
 def bound(fmt: F.Format, K: int, ref: torch.Tensor, S: torch.Tensor, out_dtype):
-    """(tol, worst) per output element for a kernel of format `fmt` (module docstring)."""
+    """(tol, worst) per output element for a kernel of format `fmt` (module docstring).
+
+    Args:
+        fmt: the format.
+        K: the dot product length.
+        ref: the float64 reference output [M, N].
+        S: ``|x| @ |W|^T`` [M, N] in float64.
+        out_dtype: the kernel output dtype (float16, bfloat16 or float32).
+    """
     u = U_OUT[out_dtype]
     fl = FLOOR_OUT[out_dtype]
     if fmt.kind == "int8_dyn":
@@ -239,6 +292,10 @@ def bound(fmt: F.Format, K: int, ref: torch.Tensor, S: torch.Tensor, out_dtype):
     # more to the activation dtype (u, the output dtype here) before the dot: at most
     # (u + 2 u32) |w| per weight, so (u + 2 u32) S over the dot product
     wround = (u + 2.0 * U32) if fmt.kind == "nf4" else 0.0
+    # affine (quant/affine.py): (u - z) * s / D in float32, three roundings, then the cast to the
+    # activation dtype: at most (u + 3 u32) |w| per weight (the u32 squared terms sit in (1 + u))
+    if fmt.kind == "affine":
+        wround = u + 3.0 * U32
     tol = u * ref.abs() + ((LAMBDA * math.sqrt(K) + extra) * U32 + wround) * S * (1 + u) + fl
     worst = u * ref.abs() + ((K * 2.0 + extra) * U32 + wround) * S * (1 + u) + fl
     return tol, worst
@@ -251,7 +308,17 @@ def effective_weight(qw: F.QuantWeight, run: Callable[[torch.Tensor], torch.Tens
                      dtype=torch.float16, chunk: int = 1024) -> torch.Tensor:
     """The weight a kernel actually multiplies with, read column by column: row k of the input
     is the unit vector e_k, so output row k is W[:, k] as the kernel sees it (one exact product,
-    one scale, one rounding to `dtype`). Unit vectors quantize exactly in every format here."""
+    one scale, one rounding to `dtype`). Unit vectors quantize exactly in every format here.
+
+    Args:
+        qw: the quantized weight [N, K].
+        run: the kernel as a function of an input [rows, K] in ``dtype``.
+        dtype: the activation dtype of the unit vectors.
+        chunk: unit vectors per call.
+
+    Returns:
+        The float64 effective weight [N, K].
+    """
     N, K = qw.shape
     dev = qw.data.device
     cols = []
@@ -269,7 +336,16 @@ def diagnose(qw: F.QuantWeight, run: Callable[[torch.Tensor], torch.Tensor],
 
     Reports which channels and which groups or blocks hold wrong values, and for each pattern
     whether a whole group is off by one factor (a wrong scale: index, group size or boundary) or
-    the right values sit at the wrong inputs (element order: nibbles, packing)."""
+    the right values sit at the wrong inputs (element order: nibbles, packing).
+
+    Args:
+        qw: the quantized weight [N, K].
+        run: the kernel as a function of an input [rows, K] in ``dtype``.
+        dtype: the activation dtype.
+
+    Returns:
+        Lines of text; the details are for the first wrong channel.
+    """
     N, K = qw.shape
     Wd = _deq(qw)
     We = effective_weight(qw, run, dtype)
@@ -421,7 +497,15 @@ def _ranges(xs: List[int]) -> str:
 
 def verify_kernel(x: torch.Tensor, qw: F.QuantWeight, inject: Optional[str] = None,
                   layer: str = "", diagnose_on_fail: bool = True) -> KernelCheck:
-    """Run the kernel for qw's format on x and return verdict (a), with a diagnosis on failure."""
+    """Run the kernel for qw's format on x and return verdict (a), with a diagnosis on failure.
+
+    Args:
+        x: activations [M, K] on the weight's device.
+        qw: the quantized weight [N, K].
+        inject: a kernel bug to compile in (tests only); None for the real kernel.
+        layer: the layer name recorded in the check.
+        diagnose_on_fail: fill ``diagnosis`` when the matmul check fails.
+    """
     y, act = Q.quantized_matmul(x, qw, inject=inject, return_act=True)
     chk = check_matmul(x, qw, y, act, layer)
     if not chk.matmul_ok and diagnose_on_fail:
@@ -435,7 +519,15 @@ def verify_kernel(x: torch.Tensor, qw: F.QuantWeight, inject: Optional[str] = No
 
 def quantize_act_ref(x: torch.Tensor, fmt: F.Format) -> torch.Tensor:
     """The format's activation quantization in float64 (what a correct quantizer computes, with
-    float64 scales), dequantized: used by the float64 format reference model."""
+    float64 scales), dequantized: used by the float64 format reference model.
+
+    Args:
+        x: activations [..., K]; the last dim is quantized per row, block or group as the format says.
+        fmt: the format (int8_dyn, fp8, NVFP4 or MXFP4 activations).
+
+    Returns:
+        The dequantized values in float64, shaped as ``x``.
+    """
     x64 = x.to(F.F64)
     shp = x64.shape
     x2 = x64.reshape(-1, shp[-1])
@@ -468,7 +560,16 @@ def quantize_act_ref(x: torch.Tensor, fmt: F.Format) -> torch.Tensor:
 
 
 def layer_format_loss(x: torch.Tensor, w: torch.Tensor, qw: F.QuantWeight) -> float:
-    """Relative L2 change of one layer's output caused by the format alone (float64)."""
+    """Relative L2 change of one layer's output caused by the format alone (float64).
+
+    Args:
+        x: the layer's input [..., K].
+        w: the unquantized weight [N, K].
+        qw: its quantized weight.
+
+    Returns:
+        ``||x_q W_q^T - x W^T|| / ||x W^T||``, with x_q the format's activation rounding when it has one.
+    """
     x64 = x.to(F.F64).reshape(-1, w.shape[1])
     xq = quantize_act_ref(x64, qw.fmt) if qw.fmt.activations else x64
     y = x64 @ w.to(F.F64).T

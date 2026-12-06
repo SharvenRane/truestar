@@ -37,7 +37,7 @@ function: `torch_op(fn=None, *, name=None, static=None, dims=None, kernels=True,
 ```text
 Register a native function as a PyTorch custom op. Works as ``torch_op(f)``, ``@torch_op`` or
 ``@torch_op(name=..., static=..., dims=...)``, on a plain typed function or an existing
-``@truestar.function``. ``static`` fixes the values of non tensor parameters. ``kernels=False``
+``@truestar.native``. ``static`` fixes the values of non tensor parameters. ``kernels=False``
 forces the reference interpreter (reported as slow).
 
 Registration builds the schema from the typed signature, the fake (meta) implementation from the

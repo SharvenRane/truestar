@@ -179,18 +179,20 @@ def test_operands_lumen_refuses_after_binding_take_the_triton_launch():
 
 @cuda
 def test_a_call_lumen_refuses_after_the_duel_allocates_the_step_reservation():
-    """A duelled library slot step reserves max(Lumen split partials, Triton workspace) from the
-    shapes alone; a later call whose pointers Lumen refuses (A not 16 byte aligned) takes the Triton
-    fallback, which allocates that same reservation (the memory plan holds), with correct values."""
+    """A library slot step reserves max(Lumen split partials, Triton workspace) from the shapes
+    alone for a call Lumen refuses after all (the Triton fallback, _alt, allocates that same
+    reservation); a later call 4 bytes off the 16 byte alignment gives correct values. Since the
+    route rule (R21-H4) these operands run on Lumen, whose plan holds only its own call (no split
+    here), never more than the reservation."""
     kern, ins = _linear("lp_resv", 64, 128, bias=True)
     fn = K.compile(kern, "cuda", library=True)
     args = _inputs(ins, 32, 64, 128)
-    fn(*args)                                          # the duel and the verified first call
+    fn(*args)                                          # the verified first call
     L = next(iter(fn._fast.values()))
     if not L.reserved:
         pytest.skip("the library slot was not in play for this kernel")
     plan_ws = fn.planned_workspace_elems({n: a for n, a in zip(ins, args)})
-    assert plan_ws == L.reserve
+    assert plan_ws == (0 if L.lib is not None else L.reserve), (plan_ws, L.reserve, L.lib)
     big = torch.randn(32 * 128 + 1, device="cuda")
     x = big[1:].view(32, 128)                          # 4 bytes past a 16 byte boundary
     ref = x.double() @ args[1].double().T + args[2].double()
@@ -345,7 +347,10 @@ def test_verify_all_between_program_calls_checks_every_kernel(monkeypatch):
 
 def test_call_env_reads_the_switches(monkeypatch):
     monkeypatch.delenv("TRUESTAR_LUMEN", raising=False)
+    monkeypatch.delenv("TRUESTAR_VERIFY_SAMPLE", raising=False)
     monkeypatch.setenv("TRUESTAR_VERIFY", "all")
-    assert KC._call_env() == ("all", False)
+    assert KC._call_env() == ("all", False, False)
     monkeypatch.setenv("TRUESTAR_LUMEN", "1")
-    assert KC._call_env("first") == ("first", True)
+    assert KC._call_env("first") == ("first", True, False)
+    monkeypatch.setenv("TRUESTAR_VERIFY_SAMPLE", "0.5")      # later calls take __call__ to be sampled
+    assert KC._call_env("first") == ("first", True, True)

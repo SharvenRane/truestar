@@ -2,7 +2,7 @@
 even when the compile cache holds a record (docs/COMPILER.md, Verification, "What is verified, and
 what is not").
 
-    python D:/dev/truestar-research/tools/gpulock.py -- python scripts/bench_cache_recheck.py \\
+    python <research>/tools/gpulock.py -- python scripts/bench_cache_recheck.py \\
         --before <src of the trusted record build> --after src --reps 20 --out results.json
 
 For each case a cold process fills a cache directory of its own per source tree; then ``--reps``
@@ -110,7 +110,7 @@ def run_child(src, cache, case, shift):
     import truestar_bench_lock as BL
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([os.path.abspath(src), HERE]),
                TRUESTAR_CACHE_DIR=cache)
-    env.setdefault("TRITON_CACHE_DIR", "E:/cache/triton")
+    env.setdefault("TRITON_CACHE_DIR", "<cache>/triton")
     env.pop("TRUESTAR_COMPILE_CACHE", None)
     env.pop("TRUESTAR_VERIFY", None)
     cmd = [sys.executable, os.path.abspath(__file__), "--child", "--case", case, "--shift", str(shift)]

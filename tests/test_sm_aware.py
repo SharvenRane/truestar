@@ -4,8 +4,9 @@
   candidate is the one main chose before: a frozen table of 168 cases (strict float32, TF32,
   float16, bfloat16, each also deterministic) in tests/data/contraction_defaults_70sm.json.
 * Below FEW_SMS SMs strict float32 follows the 26 SM measurements (scripts/sweep_contraction.py).
-* Deterministic mode never splits K, on any SM count, so its bits stay independent of the GPU's
-  size; configs without split K give the same bits whatever the tile.
+* Deterministic mode splits K only along its fixed K chunks (strict float32, and half precision
+  since codegen 17), on any SM count, so its bits stay independent of the GPU's size; configs
+  without split K give the same bits whatever the tile.
 * Shared memory budget, split K workspace and local memory follow the device's limits.
 """
 
@@ -85,6 +86,10 @@ def test_seventy_sms_give_exactly_the_measured_defaults(limits):
         small = tb._small_m_config(p, env, M, tb.frozen_walk(p, env))
         if small is not None:   # the small row count rule (tests/test_small_m_rule.py) replaces the bucket tile
             assert tb.default_config(p, env) == small, key
+            continue            # its candidates are built around that config
+        split = tb._decode_split(p, env, default["BM"], default["BN"])
+        if split > 1:           # half precision decode rows run along the K chunks (codegen 17): the
+            assert tb.default_config(p, env) == dict(default, SPLIT_K=split), key   # table's tile
             continue            # its candidates are built around that config
         assert tb.default_config(p, env) == default, key
         assert tb.candidates(p, env) == cands, key
@@ -193,8 +198,9 @@ def test_deterministic_mode_splits_k_only_into_its_fixed_chunks(limits, sms):
             p = plan(N, Kd, dtype, tf32, det=True)
             env = {p.m.size.name: M}
             cfgs = [tb.default_config(p, env)] + tb.candidates(p, env)
-            if dtype == "float32" and not tf32 and Kd > tb.DET_K_MIN:
-                assert p.kchunk == tb.DET_K_CHUNK
+            if not tf32 and Kd > tb.DET_K_MIN:
+                # strict float32 and (codegen 17) half precision: K chunks fixed by K alone
+                assert p.kchunk == (tb.DET_K_CHUNK if dtype == "float32" else tb.HALF_K_CHUNK)
                 assert all(c["SPLIT_K"] <= -(-Kd // p.kchunk) for c in cfgs)
                 assert all(tb.check_config(p, env, c) is None for c in cfgs)
             else:

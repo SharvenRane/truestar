@@ -1,4 +1,4 @@
-"""Command line: truestar check model.py, truestar export model.py -o model.tsx, truestar run model.tsx,
+"""Command line: truestar check model.py, truestar export model.py -o model.tstar, truestar run model.tstar,
 truestar record model.py -o run.tsrec, truestar diff run.tsrec --replay, truestar range model.py --target fp16,
 truestar compile model.py --precision auto --max-flips 0
 
@@ -23,6 +23,8 @@ EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
 class ModelFileError(Exception):
     """The model file is missing, fails to import, or lacks the required functions (TS020)."""
+
+    code = "TS020"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -112,7 +114,7 @@ def _load_sized(path: str, name: str):
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = _Parser(prog="truestar", description="The same answer on every chip.")
+    p = _Parser(prog="truestar", description="Check ML results against float64 and find where they change across backends and chips.")
     sub = p.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
     c = sub.add_parser("check", help="compare a model across every backend on this machine")
     c.add_argument("model", help="python file defining get_model() and get_inputs()")
@@ -142,15 +144,20 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="run the special value battery (the only probe today)")
     pr.add_argument("--backends", help="comma separated (default: every real backend here and "
                                        "every sim:* profile)")
-    pr.add_argument("--dtype", default="float32", choices=("float32", "float16", "bfloat16"))
+    pr.add_argument("--dtype", default="float32", choices=("float32", "float16", "bfloat16"),
+                    help="dtype the special values are probed in")
     pr.add_argument("--json", dest="json_path", help="also write the JSON here")
-    pr.add_argument("--format", choices=("text", "agent"), default="text")
+    pr.add_argument("--format", choices=("text", "agent"), default="text",
+                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     from .fix.cli import add_parser as _add_fix
 
     _add_fix(sub)
     from .rangecheck.cli import add_parser as _add_range
 
     _add_range(sub)
+    from .roundmodel.cli import add_parser as _add_roundmodel  # docs/ROUNDING_MODEL.md
+
+    _add_roundmodel(sub)
     from .precplan.cli import add_parser as _add_compile  # docs/PRECISION.md
 
     _add_compile(sub)
@@ -184,18 +191,30 @@ def _build_parser() -> argparse.ArgumentParser:
     from .orderprobe import add_parser as _add_orderprobe  # docs/ORDERPROBE.md
 
     _add_orderprobe(sub)
+    cw = sub.add_parser("convert-weights", help="convert a weights or inputs file to safetensors, checked in "
+                        "float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md)")
+    cw.add_argument("src", help="weights or inputs file to convert (safetensors, .npy, .npz or a torch.save file)")
+    cw.add_argument("dst", help="safetensors file to write")
+    cw.add_argument("--allow-pickle", action="store_true",
+                    help="read a pickle file (.pt, .bin) you trust, in a separate process")
+    from .manifest import add_parsers as _manifest_parsers  # manifest, certify (docs/RELEASES.md)
+
+    _manifest_parsers(sub)
     b = sub.add_parser("backends", help="list the backends on this machine as JSON")
     b.add_argument("--sims", action="store_true",
                    help="also list every simulated backend (sim:*) with its rules and sources")
     b.set_defaults(format="agent")
     cc = sub.add_parser("cache", help="the persistent compile cache: info (JSON) or clear")
-    cc.add_argument("action", choices=("info", "clear", "trim"))
+    cc.add_argument("action", choices=("info", "clear", "trim"),
+                    help="info: size and entries as JSON; clear: delete every entry; trim: delete least "
+                         "recently used entries until the cache is under 90%% of its cap")
     cc.set_defaults(format="agent")
     k = sub.add_parser("codes", help="list every truestar code as JSON")
     k.set_defaults(format="agent")
     ex = sub.add_parser("explain", help="what a TS code means and how to fix it (docs/ERRORS.md)")
     ex.add_argument("code", nargs="+", help="one or more codes, for example TS861")
-    ex.add_argument("--format", choices=("text", "agent"), default="text")
+    ex.add_argument("--format", choices=("text", "agent"), default="text",
+                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     sw = sub.add_parser("switches", help="the TRUESTAR_* environment switches set here, and what each does "
                         "to the bits (JSON; docs/SWITCHES.md)")
     sw.add_argument("--all", action="store_true", help="also list every switch Truestar reads")
@@ -204,12 +223,12 @@ def _build_parser() -> argparse.ArgumentParser:
     m.add_argument("--impl", choices=("auto", "sdk", "builtin"), default="auto",
                    help="auto uses the official mcp package when installed, else the builtin one")
     m.set_defaults(format="text")
-    e = sub.add_parser("export", help="export a model to a verified .tsx artifact, or with --to to a deployable "
+    e = sub.add_parser("export", help="export a model to a verified .tstar artifact, or with --to to a deployable "
                                       "file verified in its own runtime")
     e.add_argument("model", help="python file defining get_model() and get_inputs()")
-    e.add_argument("-o", "--output", required=True, help="artifact path, e.g. model.tsx or model.onnx")
-    e.add_argument("--to", choices=("tsx", "onnx", "litert", "tflite", "coreml", "executorch", "pte"), default="tsx",
-                   help="file format (default tsx); onnx, litert, coreml and executorch run the written file in "
+    e.add_argument("-o", "--output", required=True, help="artifact path, e.g. model.tstar or model.onnx")
+    e.add_argument("--to", choices=("tstar", "onnx", "litert", "tflite", "coreml", "executorch", "pte"), default="tstar",
+                   help="file format (default tstar); onnx, litert, coreml and executorch run the written file in "
                         "its runtime and refuse it when it fails (docs/EXPORT.md, Deploy targets)")
     e.add_argument("--runtime", default=None, help="runtime that verifies the file (default: ort:cpu, "
                                                    "tflite:interp, pte:cpu)")
@@ -239,7 +258,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--keras-backends", default="jax,torch", help="keras: backends to run (default jax,torch)")
     pc.add_argument("--json", dest="json_path", help="also write the agent JSON here")
     pc.add_argument("--top", type=int, default=5, help="modules to list")
-    pc.add_argument("--format", choices=("text", "agent"), default="text")
+    pc.add_argument("--format", choices=("text", "agent"), default="text",
+                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     kc = sub.add_parser("kernel", help="check a kernel against a reference over many inputs "
                                        "with derived tolerances")
     kc.add_argument("reference", help="python file defining reference(*inputs) (or a KernelBench "
@@ -264,7 +284,10 @@ def _build_parser() -> argparse.ArgumentParser:
                     "layers and its ModelNew in eval mode (running statistics); by default "
                     "they run in train mode, as a new nn.Module does")
     kc.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    kc.add_argument("--format", choices=("text", "agent"), default="text")
+    kc.add_argument("--format", choices=("text", "agent"), default="text",
+                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    from .edge_cli import add_parsers as _edge_parsers  # verify, firstdiff, bits, bisect, migrate-check, evalcert
+    _edge_parsers(sub)
     v = sub.add_parser("invariance", help="check that a row's result does not depend on the batch")
     v.add_argument("model", help="python file defining get_model() and get_inputs()")
     v.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
@@ -276,15 +299,19 @@ def _build_parser() -> argparse.ArgumentParser:
     v.add_argument("--train", action="store_true",
                    help="training mode: keyed dropout masks drawn per row; training batch norm is batch dependent")
     v.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    v.add_argument("--format", choices=("text", "agent"), default="text")
-    r = sub.add_parser("run", help="run a .tsx artifact (no model code needed)")
-    r.add_argument("artifact")
-    r.add_argument("inputs", nargs="?", help=".pt file holding a tensor or a list of tensors")
+    v.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    r = sub.add_parser("run", help="run a .tstar artifact (no model code needed)")
+    r.add_argument("artifact", help=".tstar file written by truestar export")
+    r.add_argument("inputs", nargs="?", help="a .safetensors file holding a tensor, a list or a dict of tensors "
+                   "(safeload.save_structured); a .pt file only with --allow-pickle")
+    r.add_argument("--allow-pickle", action="store_true",
+                   help="read a .pt inputs file you trust, in a separate process (refused by default, TS1980)")
     r.add_argument("-o", "--output", help="save the outputs here")
     r.add_argument("--info", action="store_true", help="print the signature and verification evidence")
     r.add_argument("--executor", default=None,
                    help="reference (default), cpu, cuda, cpu:float16 or cuda:float16 (see docs/COMPILER.md)")
-    from .recdiff.cli import add_parsers as _recdiff_parsers  # record, diff (docs/RECORD_DIFF.md)
+    from .recdiff.cli import add_parsers as _recdiff_parsers  # record, diff, splice (docs/RECORD_DIFF.md, docs/DEBUGGER.md)
     _add_rlpair_parser(sub)  # rlpair (docs/RL_PAIR.md)
 
     _recdiff_parsers(sub)
@@ -307,7 +334,8 @@ def _add_profile_parser(sub) -> None:
                    help="also run the calls under torch.profiler and compare counts and totals")
     r.add_argument("--top", type=int, default=15, help="steps and lines to list in the text table")
     r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    r.add_argument("--format", choices=("text", "agent"), default="text")
+    r.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _add_rlpair_parser(sub) -> None:
@@ -327,14 +355,15 @@ def _add_rlpair_parser(sub) -> None:
     r.add_argument("--strict", action="store_true",
                    help="exit 0 only for bitwise identical logprobs and a batch invariant sampler")
     r.add_argument("--kernels", choices=("default", "rl"), default="default",
-                   help="rl: run trainer and sampler on the batch and position invariant RL kernel "
-                        "set (truestar.rlkernels, CUDA) and name any op whose kernel differs")
+                   help="rl was removed in 0.3 (Truestar does not run inside PyTorch) and is refused "
+                        "with the native path: truestar.onpolicy on CompiledExecutor(policy_invariant=True)")
     r.add_argument("--tp", type=int, default=None,
                    help="also compare the trainer at TP 1 with the pair file's tp_logits(model, "
                         "tokens, tp) bitwise (a one device simulation)")
     r.add_argument("--top", type=int, default=5, help="worst positions and modules to list")
     r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    r.add_argument("--format", choices=("text", "agent"), default="text")
+    r.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _wants_agent(argv) -> bool:
@@ -442,11 +471,38 @@ def main(argv=None) -> int:
         from .kernelcheck import cli as kernel_cli
 
         return kernel_cli(a)
+    if a.cmd == "verify":
+        from .verify import run as verify_run
+
+        return verify_run(a)
+    if a.cmd == "firstdiff":
+        from .firstdiff import run as firstdiff_run
+
+        return firstdiff_run(a)
+    if a.cmd in ("bits", "bisect"):
+        from .bits import run as bits_run
+
+        return bits_run(a)
+    if a.cmd == "migrate-check":
+        from .migrate import run as migrate_run
+
+        return migrate_run(a)
+    if a.cmd == "evalcert":
+        from .evalcert import run as evalcert_run
+
+        return evalcert_run(a)
     if a.cmd == "run":
         from .export.runner import main as run_main
         rargs = [a.artifact] + ([a.inputs] if a.inputs else []) + (["-o", a.output] if a.output else [])
         rargs += ["--info"] if a.info else []
+        rargs += ["--allow-pickle"] if a.allow_pickle else []
         return run_main(rargs + (["--executor", a.executor] if a.executor else []))
+    if a.cmd == "convert-weights":
+        from .interop.safeload import main as convert_main
+        return convert_main([a.src, a.dst] + (["--allow-pickle"] if a.allow_pickle else []))
+    if a.cmd in ("manifest", "certify"):
+        from .manifest import run_cli as manifest_cli
+        return manifest_cli(a)
     if a.cmd == "invariance":
         from .invariance import run_cli
 
@@ -455,14 +511,20 @@ def main(argv=None) -> int:
         from .rlpair import run_cli as rlpair_cli
 
         return rlpair_cli(a)
-    if a.cmd in ("record", "diff"):
-        from .recdiff.cli import run_diff, run_record
+    if a.cmd in ("record", "diff", "splice"):
+        from .recdiff.cli import run_diff, run_record, run_splice
 
+        if a.cmd == "splice":
+            return run_splice(a)
         return run_record(a) if a.cmd == "record" else run_diff(a)
     if a.cmd == "range":
         from .rangecheck.cli import run as range_run
 
         return range_run(a)
+    if a.cmd == "roundmodel":
+        from .roundmodel.cli import run as roundmodel_run
+
+        return roundmodel_run(a)
     if a.cmd == "compile":
         from .precplan.cli import run as compile_run
 
@@ -596,19 +658,19 @@ def _parse_dynamic(items) -> dict:
     for item in items:
         name, sep, axes = item.partition(":")
         if not sep or not name or not axes:
-            raise ValueError(f"--dynamic {item!r}: write ARG:AXIS[=NAME][,AXIS[=NAME]...], for example x:1=T")
+            raise ValueError(f"[TS021] --dynamic {item!r}: write ARG:AXIS[=NAME][,AXIS[=NAME]...], for example x:1=T")
         for part in axes.split(","):
             ax, _, sym = part.partition("=")
             try:
                 ax = int(ax)
             except ValueError:
-                raise ValueError(f"--dynamic {item!r}: axis {ax!r} is not an integer") from None
+                raise ValueError(f"[TS021] --dynamic {item!r}: axis {ax!r} is not an integer") from None
             val = sym or re.sub(r"\W", "_", f"{name}_{ax}")
             m = re.fullmatch(r"(\w+)\[(\d+)\.\.(\d*)\]", sym)
             if m:
                 val = (m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else None)
             elif sym and not re.fullmatch(r"\w+", sym):
-                raise ValueError(f"--dynamic {item!r}: {sym!r} is not a symbol name or NAME[MIN..MAX]")
+                raise ValueError(f"[TS021] --dynamic {item!r}: {sym!r} is not a symbol name or NAME[MIN..MAX]")
             out.setdefault(name, {})[ax] = val
     return out
 
@@ -723,7 +785,7 @@ def _export(a) -> int:
         print("error: --weights and --size apply to a native function (@truestar.native); get_model() returned "
               f"a {type(model).__name__}", file=sys.stderr)
         return EXIT_USAGE
-    if a.to != "tsx":
+    if a.to != "tstar":
         return _export_to(a, model, inputs, kwargs)
     try:
         res = export(model, inputs, a.output, kwargs=kwargs, dynamic_batch=not a.static_batch,
@@ -731,7 +793,8 @@ def _export(a) -> int:
                      tolerance=DEFAULT_TOLERANCE if a.tolerance is None else a.tolerance,
                      decompose=a.decompose, name=os.path.splitext(os.path.basename(a.model))[0])
     except ExportError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        code = getattr(exc, "code", "TS2180")
+        print(f"error: {exc}" if str(exc).startswith(f"[{code}]") else f"error: {code}: {exc}", file=sys.stderr)
         return 1
     print(res.to_text())
     return 0
@@ -741,8 +804,8 @@ def _export_native(a, model, inputs, kwargs) -> int:
     """``truestar export`` of a native function: its own IR, no torch.export (docs/EXPORT.md)."""
     from .export import DEFAULT_TOLERANCE, ExportError, export
 
-    if a.to != "tsx":
-        print("error: a native function exports to .tsx; --to targets go through torch.export", file=sys.stderr)
+    if a.to != "tstar":
+        print("error: a native function exports to .tstar; --to targets go through torch.export", file=sys.stderr)
         return EXIT_USAGE
     flags = [f for f, on in (("--static-batch", a.static_batch), ("--max-batch", a.max_batch is not None),
                              ("--dynamic", bool(a.dynamic)), ("--second-batch", a.second_batch is not None),
@@ -765,7 +828,8 @@ def _export_native(a, model, inputs, kwargs) -> int:
                      tolerance=DEFAULT_TOLERANCE if a.tolerance is None else a.tolerance,
                      name=os.path.splitext(os.path.basename(a.model))[0])
     except ExportError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        code = getattr(exc, "code", "TS2180")
+        print(f"error: {exc}" if str(exc).startswith(f"[{code}]") else f"error: {code}: {exc}", file=sys.stderr)
         return 1
     print(res.to_text())
     return 0
@@ -777,11 +841,11 @@ def _export_to(a, model, inputs, kwargs) -> int:
     from .export.deploy import DeployError, export_to
 
     if kwargs:
-        print("error: TS1419: deploy targets take positional tensor inputs; get_kwargs() exports to .tsx only",
+        print("error: TS1419: deploy targets take positional tensor inputs; get_kwargs() exports to .tstar only",
               file=sys.stderr)
         return EXIT_USAGE
     if a.dynamic:
-        print("error: TS1419: --dynamic is for .tsx; deploy targets keep only the batch symbolic (onnx)",
+        print("error: TS1419: --dynamic is for .tstar; deploy targets keep only the batch symbolic (onnx)",
               file=sys.stderr)
         return EXIT_USAGE
     try:

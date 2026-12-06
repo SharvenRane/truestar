@@ -14,7 +14,7 @@ import torch
 from truestar.parallel import launch as L
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-JOB = os.path.join(HERE, "launch_job.py")
+JOB = os.path.join(os.path.dirname(HERE), "scripts", "launch_job.py")
 
 needs_gloo = pytest.mark.skipif(not (torch.distributed.is_available() and torch.distributed.is_gloo_available()),
                                 reason="needs torch.distributed with gloo")
@@ -120,3 +120,36 @@ def test_two_nodes_meet_at_one_master_and_train_the_same_job(tmp_path):
         t.join(300)
     assert all(res[r][-1].failed_rank is None for r in (0, 1))
     _same(_final(one), _final(two))
+
+
+def test_gpu_check_job_ships_with_scripts():
+    """scripts/launch_gpu_check.py runs from a tree packed with src and scripts only (the Kaggle 2x T4
+    driver): its job file must live under scripts/. Kaggle v5 had it under tests/ and every rank exited 2."""
+    import importlib.util
+
+    root = os.path.dirname(HERE)
+    spec = importlib.util.spec_from_file_location("launch_gpu_check", os.path.join(root, "scripts", "launch_gpu_check.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    job = os.path.abspath(m.JOB)
+    assert os.path.dirname(job) == os.path.join(root, "scripts") and os.path.isfile(job), job
+
+
+def test_last_complete_skips_a_folder_a_replica_never_finished(tmp_path):
+    """A replica crashed after its peer wrote its part of step 3: the resume must read step 2. On 2 x T4
+    the job marked step 3 complete after a GPU collective that did not hold the host (Kaggle 2026-11-30,
+    TS1700 on both restarts); last_complete reads only the parts on disk."""
+    root = tmp_path / "ck"
+    for step, ranks in (("0001", (0, 1)), ("0002", (0, 1)), ("0003", (0,))):
+        (root / step).mkdir(parents=True)
+        for r in ranks:
+            (root / step / f"replica-{r:05d}-of-00002.safetensors").write_bytes(b"x")
+    assert L.last_complete(str(root)) == str(root / "0002")
+    (root / "0003" / "replica-00001-of-00002.safetensors").write_bytes(b"x")
+    assert L.last_complete(str(root)) == str(root / "0003")
+    # parts of two worlds in one folder (an elastic restart wrote into it) are not one checkpoint
+    (root / "0004").mkdir()
+    for f in ("replica-00000-of-00002", "replica-00000-of-00001"):
+        (root / "0004" / (f + ".safetensors")).write_bytes(b"x")
+    assert L.last_complete(str(root)) == str(root / "0003")
+    assert L.last_complete(str(tmp_path / "none")) is None

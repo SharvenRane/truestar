@@ -1,0 +1,342 @@
+{
+ "header": {
+  "device": "cuda",
+  "torch": "2.11.0+cu128",
+  "transformers": "5.24.0",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "baseline_kernels": {
+   "mamba_ssm": false,
+   "causal_conv1d": false,
+   "fla": false
+  },
+  "rounds": 12,
+  "warm_s": 0.5,
+  "tf32": false
+ },
+ "rows": [
+  {
+   "model": "qwen3_next_class",
+   "batch": 1,
+   "prompt": 16,
+   "new": 64,
+   "notes": {
+    "truestar": {
+     "tokens_equal_transformers": true,
+     "bitwise_repeat": true
+    },
+    "transformers_compiled": {
+     "failed": "InternalTorchDynamoError: RuntimeError: Error: accessing tensor output of CUDAGraphs that has been overwritten by a subsequent run. Stack trace: File \"<local_path>\", line 909, in forward"
+    },
+    "transformers_compiled_nocg": {
+     "tokens_equal_transformers": true
+    }
+   },
+   "timed": true,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|transformers": {
+      "ratio": 1.318,
+      "verdict": "WIN",
+      "rounds": 12,
+      "t_lo": 1.21,
+      "t_hi": 1.42623,
+      "boot_lo": 1.20139,
+      "boot_hi": 1.45515,
+      "geo_ratio": 1.31367,
+      "half_width": 0.10056,
+      "decisive": false
+     },
+     "truestar|transformers_compiled_nocg": {
+      "ratio": 1.30113,
+      "verdict": "WIN",
+      "rounds": 12,
+      "t_lo": 1.18434,
+      "t_hi": 1.5608,
+      "boot_lo": 1.18477,
+      "boot_hi": 1.598,
+      "geo_ratio": 1.3596,
+      "half_width": 0.16137,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "transformers": [
+      [
+       0.5276008000073489
+      ],
+      [
+       0.5163227000157349
+      ],
+      [
+       0.5178899000165984
+      ],
+      [
+       0.5224112000141758
+      ],
+      [
+       0.5978731000213884
+      ],
+      [
+       0.6070989999861922
+      ],
+      [
+       0.5120568999846
+      ],
+      [
+       0.5310070999839809
+      ],
+      [
+       0.5622160999919288
+      ],
+      [
+       0.5169033999845851
+      ],
+      [
+       0.5174655999871902
+      ],
+      [
+       0.5452436000050511
+      ]
+     ],
+     "truestar": [
+      [
+       0.39566979999653995
+      ],
+      [
+       0.3938468999986071
+      ],
+      [
+       0.3971464000060223
+      ],
+      [
+       0.46819340001093224
+      ],
+      [
+       0.3931728000170551
+      ],
+      [
+       0.42765920000965707
+      ],
+      [
+       0.3952387000026647
+      ],
+      [
+       0.3980564000084996
+      ],
+      [
+       0.4420181000023149
+      ],
+      [
+       0.4126624000200536
+      ],
+      [
+       0.3986138999753166
+      ],
+      [
+       0.4051360999874305
+      ]
+     ],
+     "transformers_compiled_nocg": [
+      [
+       0.5151741000008769
+      ],
+      [
+       0.51235090001137
+      ],
+      [
+       0.511017200013157
+      ],
+      [
+       0.7999950000084937
+      ],
+      [
+       0.5181018999719527
+      ],
+      [
+       0.52408520001336
+      ],
+      [
+       0.556546999985585
+      ],
+      [
+       0.6053214999847114
+      ],
+      [
+       0.510999999998603
+      ],
+      [
+       0.5184687000000849
+      ],
+      [
+       0.6686446999956388
+      ],
+      [
+       0.5151913000154309
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_linattn_decode_model.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T02:48:35+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 62.81,
+      "temp_c": 47.0,
+      "util_pct": 8.0,
+      "python_gpu_procs": [
+       "42736, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T20:48:35-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_linattn_decode_model.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T02:49:17+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 70.89,
+      "temp_c": 50.0,
+      "util_pct": 28.0,
+      "python_gpu_procs": [
+       "42736, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T20:49:17-06:00"
+    }
+   },
+   "arms": {
+    "transformers": {
+     "median_s": 0.5250060000107624,
+     "min_s": 0.5120568999846,
+     "max_s": 0.6070989999861922,
+     "p25_s": 0.5174655999871902,
+     "p75_s": 0.5622160999919288,
+     "tokens_per_s": 121.9033687209061,
+     "speedup_vs_transformers": 1.0
+    },
+    "truestar": {
+     "median_s": 0.3983351499919081,
+     "min_s": 0.3931728000170551,
+     "max_s": 0.46819340001093224,
+     "p25_s": 0.39566979999653995,
+     "p75_s": 0.42765920000965707,
+     "tokens_per_s": 160.66872331327053,
+     "speedup_vs_transformers": 1.3180006836490012
+    },
+    "transformers_compiled_nocg": {
+     "median_s": 0.5182852999860188,
+     "min_s": 0.510999999998603,
+     "max_s": 0.7999950000084937,
+     "p25_s": 0.5151741000008769,
+     "p75_s": 0.6053214999847114,
+     "tokens_per_s": 123.48411193936323,
+     "speedup_vs_transformers": 1.0129671824088486
+    }
+   }
+  }
+ ]
+}

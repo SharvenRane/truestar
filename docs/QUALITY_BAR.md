@@ -13,7 +13,7 @@ its acceptance test passes against the named baseline, and the test stays in the
 |---|---|---|---|---|---|
 | P1 | Silent wrong results off NVIDIA | pytorch#193487, pytorch#201476, ROCm/TheRock#8379 | `truestar check` cross backend comparison | Rediscovers each listed bug from the user's model alone, names the op, emits a repro that reproduces on stock PyTorch | **Partly solved**: `truestar fix` swaps a blamed ATen op for a verified decomposition; module level device branches are only detected (TS093); the listed upstream bugs are not yet rediscovered on physical hardware |
 | P2 | INT8 / FP16 prediction flips hidden by unchanged accuracy | arXiv 2609.16085, WebGPU label flip report | Per input decision flip counts, not only cosine or PSNR | Reports flips on a quantized model where aggregate accuracy is unchanged | **Partly solved**: solved in simulation by `truestar fix --int8`; on the phone NPU it is detected only |
-| P3 | Divergence found only at the final output | export-validator README, Qualcomm accuracy debugger docs | Automatic bisection to the first diverging op | First bad op found in O(log n) runs on a model with an injected fault at a known layer | **Detected only**: names the first diverging module and op; the remedy comes from P1 |
+| P3 | Divergence found only at the final output | export-validator README, Qualcomm accuracy debugger docs | Automatic bisection to the first diverging op | First bad op found in O(log n) runs on a model with an injected fault at a known layer | **Detected only**: names the first diverging module and op; `truestar splice` (docs/DEBUGGER.md) finds the layer and op of an injected rsqrt fault in at most ceil(log2 L) + 4 replays for L = 16 to 32 on CPU (tests/test_debugger_splice.py); cross vendor splice not yet run; the remedy comes from P1 |
 | P4 | Each vendor has its own checker | Polygraphy, QAIRT, Core AI Debugger, ExecuTorch Inspector | One tool, one report format, every backend present on the machine | Same command and same report on CUDA, ROCm, MPS, CPU (and NPU / WebGPU when added) | **Partly solved**: one report on CUDA, CPU, hosted MPS, one hosted phone NPU and local WebGPU (ONNX Runtime WebGPU EP on D3D12 and Vulkan, two GPUs, docs/WEBGPU.md); ROCm, Metal WebGPU and browsers untested |
 | P5 | Graph breaks and guard recompiles | pytorch#174704, forum threads | Whole program AOT compile, native control flow | Zero graph breaks by construction on models that break `torch.compile`; shape changes within declared symbolic dims never recompile | **Partly solved**: 0 compiles across batch 1, 7, 64 and loop lengths with compiled execution; Triton block size buckets for a symbolic reduced axis open |
 | P6 | Compile time of minutes to hours | pytorch#108971, jax#33364 | Incremental compile, cache keyed on IR | Recompile after a one layer edit finishes in seconds; cold compile time tracked in CI and never regresses | **Partly solved**: recompile after an edit 0.17 to 0.84 s; slower than torch.compile on the transformer; not tracked in CI |
@@ -27,16 +27,16 @@ its acceptance test passes against the named baseline, and the test stays in the
 | P14 | LLM outputs depend on batch, TP and GPU (N2) | docs/PAIN_RESEARCH_2.md | Invariance check plus batch invariant kernels as a verified property | Non invariant op named; Truestar kernels bitwise identical across batch 1, 2, 7, 64 at under 20% overhead | **Detected only**: checker met (`truestar invariance`); invariant reference ops are bitwise identical but 2.8x to 146x slower per op (tree linear up to 478x), so they do not count as a fix; compiled invariant kernels not built |
 | P15 | Trainer and sampler disagree in RL (N3) | docs/PAIN_RESEARCH_2.md | `truestar rlpair`: pair check with per position module and op blame (docs/RL_PAIR.md), then one kernel set for prefill, decode and training forward | Bitwise equal logprobs at TP 1 and 2; swapped kernel named | **Partly solved**: `truestar.rlkernels` (docs/RL_KERNELS.md) gives bitwise equal per token logprobs for the training forward, prefill and token by token decode at batch 1, 3 and 8 with padding (float32, bfloat16), TP 1 equal to a one device TP 2 simulation, `truestar rlpair --kernels rl` verifies it and names a swapped kernel (TS185); costs 1.04x to 5.5x per op (training forward 2.0x in float32, 0.60x in bfloat16 against an eager math attention); real multi GPU TP, real engines and pretrained models not run |
 | P16 | Ports and engines compute a different model (N4) | docs/PAIN_RESEARCH_2.md | `truestar port`: two implementation check with weight inferred module map (docs/PORT_CHECK.md) | Three injected port bugs named at the right module; correct port clean | **Detected only**: three injected port bugs named at the right module, correct port clean (tests/test_portcheck.py); no remedy |
-| P17 | Custom ops need C++ builds tied to versions (N5) | docs/PAIN_RESEARCH_2.md | `@truestar.function` ops registered as torch ops, no toolchain | Under 2 s cold, opcheck passes, zero graph breaks, same source on two torch versions, Linux and Windows | **Partly solved**: registration under 2 s, opcheck, zero graph breaks and gradients on CPU and CUDA verified; first call not under 2 s; second torch version and Linux not run |
+| P17 | Custom ops need C++ builds tied to versions (N5) | docs/PAIN_RESEARCH_2.md | `@truestar.native` ops registered as torch ops, no toolchain | Under 2 s cold, opcheck passes, zero graph breaks, same source on two torch versions, Linux and Windows | **Partly solved**: registration under 2 s, opcheck, zero graph breaks and gradients on CPU and CUDA verified; first call not under 2 s; second torch version and Linux not run |
 | P18 | Wrong gradients from trusted low precision kernels (N6) | docs/PAIN_RESEARCH_2.md | `truestar check --backward`: per module backward replay against float64 (docs/GRAD_CHECK.md) | Backward only fault blamed while forward check is OK; clean BF16 model OK | **Detected only**: passing on CPU and CUDA (tests/test_gradcheck.py); FP8 not tested; no remedy for kernels. Hand written backwards in the native front end are checked and refused at registration (`@fn.grad`, docs/AUTODIFF.md) |
-| P19 | AI and hand written kernels pass a one input allclose and are still wrong; tolerances are guessed; autotune keeps a fast wrong config (R1, R6, R7) | `<research>/PAIN_RESEARCH_3.md` (YAKK, arXiv 2608.12700, executorch#13347, triton wrong result issues) | `truestar kernel` and MCP `verify_kernel` (docs/KERNEL_CHECK.md) on `truestar.assert_close` (derived tolerances, docs/TOLERANCE.md); `@truestar.verified_autotune` | No correct kernel rejected and more bugs caught than a one input allclose and `torch.testing.assert_close` defaults, on Truestar's correct and broken kernel set; wrong autotune config removed, under 20% tuning overhead | **Partly solved**: 0 of 69 correct runs rejected, 76 of 81 wrong runs caught (one input allclose at 1e-2: 47 of 81); a wrong autotune config removed at +5% overhead (tests/test_tolerance.py, test_kernelcheck.py, test_autotune.py); the YAKK and METR kernel sets not yet run |
+| P19 | AI and hand written kernels pass a one input allclose and are still wrong; tolerances are guessed; autotune keeps a fast wrong config (R1, R6, R7) | `<research>/PAIN_RESEARCH_3.md` (YAKK, arXiv 2608.12700, executorch#13347, triton wrong result issues) | `truestar kernel` and MCP `verify_kernel` (docs/KERNEL_CHECK.md) on `truestar.assert_derived_close` (derived tolerances, docs/TOLERANCE.md); `@truestar.verified_autotune` | No correct kernel rejected and more bugs caught than a one input allclose and `torch.testing.assert_close` defaults, on Truestar's correct and broken kernel set; wrong autotune config removed, under 20% tuning overhead | **Partly solved**: 0 of 69 correct runs rejected, 76 of 81 wrong runs caught (one input allclose at 1e-2: 47 of 81); a wrong autotune config removed at +5% overhead (tests/test_tolerance.py, test_kernelcheck.py, test_autotune.py); the YAKK and METR kernel sets not yet run |
 | P20 | Same seed, other random numbers on another device; training mode forward never checked | PyTorch randomness notes ("not reproducible between CPU and GPU executions, even when using identical seeds"), pytorch#62467, #79496, #158398; checkers replayed in eval mode only | Keyed counter based random ops bitwise identical on every backend (truestar.rng, IR `random`, front end ops); training batch norm with state in and out; `--train` in check, grad_check and invariance (docs/RANDOM.md) | 1e8 draws per distribution bitwise equal on Triton and numba, 1e7 against the reference path, while PyTorch differs in every draw for one seed; KS, moments and independence tests; training only batch norm faults caught in training mode and invisible in eval; resnet18 training steps match torch float64 | **Solved** for keyed draws on this CPU and GPU (0 of 1e8 differ) and for training mode checks (5 injected faults caught, clean models OK); normal draws 1.9x slower than `torch.randn` on CUDA; MPS and ROCm not run |
 | P21 | fp16 only runtimes (Neural Engine, WebGPU f16, TensorRT fp16) overflow quietly where the trained model never did (research round 3, R3) | onnxruntime#31626, PR #32294, onnxruntime#26732, executorch#15833, coremltools#2359 | `truestar range --target fp16`: float64 peaks of every value and hidden intermediate, static interval proofs, target emulation judged against a range unlimited twin, remedies verified by emulation (docs/RANGE.md) | bge small and Gemma 3 style overflows found on CPU at the right op against PyTorch's own float16 kernels, remedy brings cosine to at least 0.9999 under fp16 emulation, clean models clean; baseline: run in fp16 and compare final cosine, which cannot name the op | **Solved in emulation**: 6 of 6 causes found, 0 false positives on 9 model and target pairs; exact rescale verified (cosine 0.999996 and 1.000000); no real Neural Engine, WebGPU or TensorRT run |
 | P22 | Compilers and runtimes silently change results, and their checkers perturb the engine or give up (R2, gap item 1) | PyTorch `module: correctness (silent)` label: 503 of 1,062 issues since 2025 also carry `oncall: pt2`; pytorch#179520, #173793, #188541; the torch.compile troubleshooting page says the minifier often does not work; Polygraphy marks every tensor as an output; ORT provider fallback is silent | Inductor, ONNX Runtime and TensorRT as `truestar check` backends (docs/BACKENDS.md): verdict from the unmodified engine, localization by module descent in separate engines only after a mismatch, op drilldown, Inductor kernel origins, ORT node placement | One injected fault per stack named at the right module and op in one run; zero false alarms on resnet18 and a TransformerEncoderLayer on every stack; overhead over the stack alone measured | **Detected only**: 5 of 5 faults named (Inductor miscompile, exporter fault on ORT CPU, ORT CUDA fallback, TensorRT FP32 layer precision, TensorRT FP16 overflow); 0 false alarms in 10 clean runs; pytorch issue repros in pinned torch versions, `cpu+inductor` (no C++ compiler here) and the minifier and Polygraphy on the same faults not run; no remedy |
 | P29 | INT8 outputs differ by 1 LSB across libraries and NPUs and nobody can say which rounding each op used | CMSIS-NN#214, LiteRT#11747, docs/NPU.md (4.44% of S24 NPU conv1 elements) | `truestar intref`: exact integer reference per library convention, per op verdict, C golden vectors (docs/INTREF.md) | Names the convention per op on CMSIS-NN#214 style inputs where float fake quantization cannot; explains the NPU.md differences with zero new device jobs | **Partly solved**: per op verdicts on the cited cases and on ONNX Runtime kernels; NPU differences shown not to be rounding (float16 input quantization fits); TFLite, TFLM and boards not run, NPU per element match needs the quantized model |
 | P28 | A model breaks on a device nobody on the team owns: float16 datapaths, vendor op formulations, size cliffs, NaN and inf rules | coremltools#2687, #2690, openvino#39703, #22613, onnxsim#1742, arXiv 2606.22283, arXiv 2511.11601 | `--backends sim:*` device numerics profiles with cited rules, `--sweep`, `truestar probe --specials` (docs/DEVICES.md) | Each readable cited case reproduced with the issue's own numbers; clean models clean on every profile; first failing size found by bisection | **Detected only**: 6 of 6 readable cases reproduced in simulation (tests/test_devsim.py), 0 device specific false positives on 6 clean models, no device confirmation, no remedy |
 | P25 | Low precision kernel bugs hidden in format loss: FP8 and FP4 models score badly on one kernel path and nobody can tell the format's loss from a kernel bug | vllm#36094, vllm#64106, vllm#37030, triton#11633, AMD ROCm NVFP4 to MXFP4 blog (`<research>` PAIN_RESEARCH_3 R4, GAP_COMPETITORS 5) | `truestar.quant`: formats as exact float64 tables, quantized kernels, verdict (a) kernel against the exact dequantized reference with a diagnosis, verdict (b) format loss from float64 references only (docs/QUANT.md) | Injected scale index, group boundary, nibble order and accumulator bugs named at the right layer as TS460 while format loss is unchanged; correct kernels of every format pass; baseline: the quantized model against the float16 model | **Partly solved**: kernels for INT8, INT4, FP8 and NVFP4 / MXFP4 (native on sm_120) pass verdict (a) on every layer of a trained model; 11 injected bugs named; INT4 decode linears 3.5x Truestar float16; no CLI flag, one GPU, no published checkpoint decoded |
-| P24 | vmap refuses data dependent control flow and random ops, and lacks batching rules; forward mode lacks per op rules | torch.func UX limitations page, pytorch#200456, `NotImplementedError` for forward AD of CPU flash attention (measured 2026-11-24), jax#2947, jax#8409 | `truestar.ir.vmap`, `jvp`, `jacfwd`, `jacrev`, `hessian`, `linearize` as IR passes (docs/TRANSFORMS.md) | vmap equals the per element loop on every op, including cond, while and random ops that torch.func refuses; every forward rule passes finite differences and the dot product test against the reverse rule; Hessian of a transformer layer matches torch.func | **Partly solved**: 301 vmap cases equal the per element loop (worst 3.4e-16), 102 forward programs pass finite differences, 89 pass the dot product test (worst 1.3e-14); a few forward rules missing (fmod, remainder, vector_norm, group_norm, rms_norm, adaptive_max_pool2d) |
+| P24 | `torch.func.vmap` refuses data dependent control flow and random ops, and lacks batching rules; forward mode lacks per op rules | torch.func UX limitations page, pytorch#200456, `NotImplementedError` for forward AD of CPU flash attention (measured 2026-11-24), jax#2947, jax#8409 | `truestar.ir.batched`, `pushforward`, `jacobian`, `hessian`, `linearize` as IR passes (docs/TRANSFORMS.md) | batched equals the per element loop on every op, including cond, while and random ops that torch.func refuses; every forward rule passes finite differences and the dot product test against the reverse rule; Hessian of a transformer layer matches torch.func | **Partly solved**: 301 batched cases equal the per element loop (worst 3.4e-16), 102 forward programs pass finite differences, 89 pass the dot product test (worst 1.3e-14); a few forward rules missing (fmod, remainder, vector_norm, group_norm, rms_norm, adaptive_max_pool2d) |
 | P23 | Peak memory unknown until the OOM; fragmentation; activation checkpointing that silently corrupts gradients (N8, pytorch#201158) | docs/PAIN_RESEARCH_2.md N8; GAP_PYTORCH_JAX R5, R6; GAP_COMPETITORS item 7 | Static memory planner with liveness, in place reuse and donation; `memory_budget` refused before the first launch (TS420); recompute under a budget, verified bitwise (TS421) (docs/MEMORY.md) | Planned peak equals measured `requested_bytes` on MLP, transformer, attention and training programs; an over budget program refused before launch naming the line; recompute gradients bit identical with measured peak under the budget, against torch.utils.checkpoint | **Partly solved**: exact on programs whose allocations Truestar owns (tests/test_memory.py); resnet18 off by cuDNN workspace (42 to 99 MiB); recompute meets 35% of the peak but stops above what torch.utils.checkpoint reaches; fragmentation not addressed (no static arena; the caching allocator still places blocks) |
 | P27 | Compiled code hides where a NaN, an Inf or a zero division came from, and where GPU time goes (N11, N13) | `detect_anomaly` 1.4x to 2x per step (nantrace) and blind to forward NaN with a finite gradient; pytorch#192021 (profiler drops kernel events silently) | Compiled in checks (`CompiledExecutor(sentinels=...)`, docs/COMPILER.md, Sentinels) and `truestar profile` (docs/PROFILE.md) | Each class caught on an injected fault with op, line and first element; 0 false alarms on MLP, transformer, resnet18 with every class; overhead per class against `detect_anomaly` and no checks; per step times sum to the call within 5% and every launch accounted for (tests/test_sentinels.py, tests/test_profile.py) | **Partly solved**: every class named on injected faults, no false alarm on the three models; nan and div cost 0.8% to 15% of wall time with the deferred read against 7x to 12x for `detect_anomaly`, under the 3% target only on the MLP, resnet18 and its training step; profile within 2.5% of the call on three models, every launch accounted for; CPU overhead, ROCm and Nsight not measured |
 | P34 | Parallel training (tensor, data, sequence parallel, gradient accumulation) silently computes another step than one device: wrong scaling, a missing sync, accumulation divided twice, a wrong split (research round 3, R5) | Megatron-LM#7452, #5974, #1754, pytorch#149768, #168092, #162692, verl#4710, transformers#34694, #35204, #37197, #35856, #40564 | `truestar parallel --layout tp=N,dp=N,ga=N,sp=0/1`: one step single device and under the layout on simulated ranks, both float64, pieces reassembled and compared in causal order, blame at a module or a collective (docs/PARALLEL.md) | Each injected bug class named at the right module or collective in one step; 0 false alarms on correct layouts; baseline: the step 1 loss, which names nothing | **Detected only, in simulation**: 10 of 10 injected faults named in one step (0.1 to 0.4 s on threads), the step 1 loss sees 4; 0 of 88 correct runs flagged (worst 3.7e-11 against 1e-9); since P39 the same check also runs on real ranks (2 T4s with NCCL: 14 of 14 clean, 11 of 11 faults named; 2 machines with gloo); the layout arm is Truestar's own, a third party step (Megatron, FSDP) is not run; pipeline, FSDP and ZeRO sharding not built |
@@ -51,7 +51,7 @@ its acceptance test passes against the named baseline, and the test stays in the
 | P40 | Apple GPUs have no verified compiled path: Metal code from compilers (MLX compile, tinygrad, PyTorch's MPS kernels) is trusted, not checked, and a cross backend check can only run the vendor's eager kernels on a Mac | `<research>/GAP_COMPETITORS.md` item 3 (ROCm, then Metal) and 2.15 (MLX shapeless compile bakes shapes silently), GAP_DEVICES_FRAMEWORKS.md (Metal vs CPU, llama.cpp#23241) | Metal backend of the kernel IR (docs/METAL.md): Metal Shading Language generated from the IR, compiled at run time by `torch.mps.compile_shader`, launched on the MPS tensors, every kernel checked against float64 on its first call; a `metal` device in the compiled executor; `truestar check --backends metal` | Every loop shape compiles and matches float64 on a Mac in float32, float16 and bfloat16; an MLP and a small transformer compiled end to end within the error of MPS eager; a broken kernel refused on its first call; bitwise equal run to run; baseline: MPS eager accuracy and speed | **Partly solved** (2026-11-25, a real Mac mini M2, docs/METAL.md section 5): 109 Metal tests pass on the GPU (4 failed on main before a contraction fix); accuracy at MPS eager's level for every model; attention now a SIMD group matrix shape (loops 322.8 ms, now 2.63 ms on a 512 token causal head batch; 3.9x MPS SDPA), the 128 token encoder 6.58 to 1.27 ms; order free sums and round once math (soft float64 on the bits) run on Metal with the CPU's bits; the decode step 1.27x faster than MPS eager, the MLP and encoder 1.2x to 2.1x slower, 1.8x to 3.8x slower than mx.compile; no implicit GEMM convolution, no autotuning, no sentinels |
 | P52 | Low precision and new optimizer training fails late and nobody can tell format loss from a bug: an FP8 or FP4 backward kernel is wrong, a stale softmax delta breaks FP8 attention, Muon's bf16 iteration is trusted unmeasured, attention logits overflow fp16 or fp8 only after training has started | PAIN_RESEARCH_2 N6; arXiv 2609.37852 (Delta-Matching); NVFP4 pretraining and Quartet II (arXiv 2601.22813); ICML 2026 rank aware logit bounds (PMLR 306); torch.optim.Muon (PyTorch 2.10) | `truestar.optim.Muon` with an orthogonality verdict against float64; `truestar.lpgemm` (three verified GEMMs per linear, W / W^T invariant, gradient error planner); `truestar.invariants` (softmax, softmax gradient and gate rows); `truestar.logitbound` (per head bound with a reachable input) (docs/TRAIN_NUMERICS.md) | Injected Muon faults (wrong steps, sign, f32 coefficient typo) are TS1040 while torch's and Truestar's bf16 iterations pass; injected FP8 and NVFP4 kernel bugs are TS1042 with format loss unchanged; per channel W scales are TS1043; a stale delta in an attention backward is TS1048 while the clean program and torch's half precision softmax backward pass; a weight set whose constructed input overflows fp16 is TS1053 and the overflow happens | **Partly solved**: all four acceptance tests pass (tests/test_muon.py, test_lpgemm.py, test_invariants.py, test_logitbound.py); open: bf16 Muon verdict only catches faults above about 14x the rounding, lpgemm is a verification harness (float64 quantizers, 28 ms per verified fp8 step against 1.5 ms f32), no MXFP8 on main, invariant checks are extra outputs not in kernel flags, RoPE bound uses the product form |
 | P43 | Compiled kernels and compilers are written and tuned for NVIDIA; on AMD GPUs they do not compile, spill registers on wave32 parts, or need a separate port, and nobody can check them before renting the GPU | Owner goal (hardware breadth, 2026-11-24); ROCm/TheRock#8379 (row P1); Triton's AMD backend allows TF32 on gfx942 only (Triton 3.7.1 source) | One kernel IR and one Triton emitter for NVIDIA and AMD: `K.compile(..., "rocm")`, `CompiledExecutor("rocm")`, `rocm+inductor`, ahead of time AMD builds without the GPU (`truestar.kernel.rocm.build`, docs/ROCM.md) | Every loop shape compiles for gfx942, gfx1100 and gfx1103 with no spill and LDS within the target (compile only, tests/test_rocm.py); on an AMD GPU every kernel test passes against float64, deterministic results are bitwise stable and the benchmark is recorded (scripts/rocm_validate.py) | **Partly solved**: 57 of 57 default launches compile for the three targets on Windows and Linux with no ROCm installed, none spills after relief; never run on an AMD GPU, so nothing about values or speed is verified |
-| P42 | A framework that covers fewer ops and layers than PyTorch fails on the first model that uses one: an unsupported op at import, a missing gradient rule at the first training step, a silent CPU fallback in the compiled program, or a gradient that differs from torch's at a convention (padding rows, clamp bounds) | The op coverage sweep at 7aca8a9 (scripts/op_coverage.py, results/op_coverage/before.json): 67 of 170 models of the torchvision zoo, 15 Hugging Face configs and 92 torch.nn layers and losses refused at import, 53 of 161 ATen ops unknown, 88 of 161 with a reverse rule for every IR op they produce, 10 ops on the float64 CPU fallback in 17 of the compiled models; BERT's embedding gradient 0.36 off and mobilenet_v2's 0.35 off against torch | Every ATen op of the list lowered onto IR ops that have a float64 reference, reverse, forward and batching rules and compiled steps (ir/importer_extra.py, ir/grad_rules_extra.py, compiler/coverage_rules.py); the gradient only conventions written with `frozen`; the layers in truestar.nn (nn/layers_more.py) (docs/MODEL_COVERAGE.md, docs/NN.md) | Every model of the list imports and matches PyTorch float64 (1e-10), compiles on CUDA with no CPU fallback, and one training step's gradient equals torch.autograd in float64 (1e-8); every new rule passes finite differences, the forward dot product test and the vmap per element test; every new truestar.nn layer matches torch.nn in float64 (1e-12) eagerly, compiled and in its gradient; baseline: the same sweep at 7aca8a9 | **Solved on the list**: 170 of 170 import (was 103), 161 of 161 ATen ops with every rule (import was 108, reverse 88), 0 CPU fallbacks (was 10 ops in 17 models), 169 of 170 training steps equal to torch (the one left is torch's float32 1/6 in its float64 hardsigmoid backward); 10 ops still run part of their work as torch steps on the device (gathers, argmax); no pretrained weights, no models over 100M params, the torchvision zoo compiled on CUDA only |
+| P42 | A framework that covers fewer ops and layers than PyTorch fails on the first model that uses one: an unsupported op at import, a missing gradient rule at the first training step, a silent CPU fallback in the compiled program, or a gradient that differs from torch's at a convention (padding rows, clamp bounds) | The op coverage sweep at 7aca8a9 (scripts/op_coverage.py, results/op_coverage/before.json): 67 of 170 models of the torchvision zoo, 15 Hugging Face configs and 92 torch.nn layers and losses refused at import, 53 of 161 ATen ops unknown, 88 of 161 with a reverse rule for every IR op they produce, 10 ops on the float64 CPU fallback in 17 of the compiled models; BERT's embedding gradient 0.36 off and mobilenet_v2's 0.35 off against torch | Every ATen op of the list lowered onto IR ops that have a float64 reference, reverse, forward and batching rules and compiled steps (ir/importer_extra.py, ir/grad_rules_extra.py, compiler/coverage_rules.py); the gradient only conventions written with `frozen`; the layers in truestar.nn (nn/layers_more.py) (docs/MODEL_COVERAGE.md, docs/NN.md) | Every model of the list imports and matches PyTorch float64 (1e-10), compiles on CUDA with no CPU fallback, and one training step's gradient equals torch.autograd in float64 (1e-8); every new rule passes finite differences, the forward dot product test and the batched per element test; every new truestar.nn layer matches torch.nn in float64 (1e-12) eagerly, compiled and in its gradient; baseline: the same sweep at 7aca8a9 | **Solved on the list**: 170 of 170 import (was 103), 161 of 161 ATen ops with every rule (import was 108, reverse 88), 0 CPU fallbacks (was 10 ops in 17 models), 169 of 170 training steps equal to torch (the one left is torch's float32 1/6 in its float64 hardsigmoid backward); 10 ops still run part of their work as torch steps on the device (gathers, argmax); no pretrained weights, no models over 100M params, the torchvision zoo compiled on CUDA only |
 | P37 | Compiled training is slower than eager in Truestar and needs more memory: a whole step program 2.3x slower than eager, conv backward 3.5x, the autodiff pass stores more than PyTorch (256 against 181 MiB on a six layer transformer); compiled AdamW did not run at all | docs/MEMORY.md and the conv status entry (2026-11-24); owner goal: the best general ML framework | `CompiledTrainStep` (donation every step, verified CUDA graph replay, TS780, TS781), training ops as kernels, `expm1` bias correction, relu gradient from its output, deterministic split conv weight gradient, `param_group` flat optimizer (docs/history/TRAINING_LOG.md, Compiled) | MLP, six layer transformer and resnet18 training steps at two batch sizes faster than eager and level with torch.compile default and max-autotune, peak memory at or below eager, every kernel still float64 checked on its first call | **Partly solved**: faster than eager and torch.compile default on the MLP (batch 64) and the transformer (batch 8) with the graph, 1.4x to 6.6x faster than before; resnet18 2x slower than eager; max-autotune 1.7x faster on the transformer; memory below eager on MLP and resnet18, above on the transformer in one run; batch 16 transformer refused by the end to end near tie check (eager float32 is as far off) |
 | P48 | A serving engine's prefix cache or chunked prefill silently changes the answer: the cached prefix run gives other bits than one full prefill of the same sequence, and nobody can tell rounding from a wrong path (research LIVE_RESEARCH_2026_11, ranked 2) | `<research>/LIVE_RESEARCH_2026_11.md` (prefix caching, its sources) | `truestar prefixcheck` and `truestar.prefixcheck.compare`: bitwise or the first token and layer that differ, each run's error against float64, TS702 to TS704 (docs/PREFIX_CHECK.md); the same check on Truestar's dense, paged, decode and quantized caches (scripts/prefix_check_llama.py) | Dense, paged and token by token decode caches bitwise equal to the full prefill in deterministic float32 at every split; where they cannot be (split KV, quantized prefix) the step and the size of the difference are named and a less accurate path is told apart from rounding; files from any engine checked | **Partly solved**: dense, paged and decode caches bitwise at every split (lengths 96 to 2200, float32); the fused attention kernel's split KV decode differs from the prefill row from 2048 keys (3e-5, named, no accuracy loss); int8 and fp8 prefixes named (fp8 flagged TS703); float16 waits for the island fix (laptop-fp16decode); no external engine's files run yet |
 | P47 | "Verified against float64" checks only the size of errors: a kernel whose errors are small but all lean one way (truncation, round toward zero accumulation, a biased exp or softmax) passes, yet that bias is what made low precision flash attention training explode; and nobody can say in which order a backend adds, so bit differences between correct backends or GPUs (the README's eager transformer row) stay unexplained | Qiu and Yao, ICLR 2026, arXiv 2510.04212; arXiv 2506.20752; Xie et al., USENIX ATC 2025 (FPRev); `<research>/LIVE_RESEARCH_2026_11.md` items 1.1 and 1.2 (ranked 6 and 7); README_DRAFT.md "Same model, two GPUs" | Lean test in kernel verification (TS960, TF32 reported as TS966) and in `truestar check` (TS961), docs/BIAS.md; `truestar orderprobe` recovers, describes and replays the summation tree (TS962 to TS965), docs/ORDERPROBE.md | Injected biased kernels that pass the size check are refused (truncating store, round toward zero accumulation, biased exp, a truncating module in check); zero firings on correct kernels and modules (CPU battery 806 outputs, GPU kernel tests 199, zoo 796 modules on CPU and on CUDA); recovered trees replay the backend's float32 bits | **Done on one PC** (2026-11-24 status entry): the cause of the two GPU eager difference is inferred (cuBLAS split K of 2 and 4 on 70 SMs), the second GPU not probed |
@@ -60,7 +60,7 @@ its acceptance test passes against the named baseline, and the test stays in the
 | P45 | Phone and NPU numerics are only simulated (`sim:*`): nobody knows whether a profile's arithmetic is what real Hexagon hardware computes, which precision a runtime really used, or whether an "npu" run ran on the NPU at all | Owner goal (real devices, 2026-11-24); docs/NPU.md (INT8 flips on S24/S25); Qualcomm AI Hub docs (TFLite `allow_fp32_as_fp16` and HTP float16 defaults, CPU fallback always on) | A fixed battery with every intermediate tensor as an output (`truestar.conform.qaihub_battery`), run on hosted devices, and `truestar conform qaihub DIR`: file based judgement of saved outputs against float64, float32 eager and `sim:ieee-f16` per tap, INT8 layers replayed with intref from the device's own input (docs/QAIHUB.md) | On 3 or more Snapdragon generations and runtimes: every run's real precision named, every accelerator run that fell back named, each tap set against the simulated prediction, INT8 judged per layer; baseline: the simulated profiles alone | **Partly solved**: 4 devices (v81 phone, v73 laptop, two v68 boards), 25 jobs; convs bitwise equal to `sim:ieee-f16` on 94% to 100% of elements; GELU (Erf) 6.2x correct float16 and not modelled by any profile; 4 of the 8 float accelerator runs that completed were silently on the CPU in float32; INT8 on the NPU one step off on 1% to 4.6% of elements per layer, never more; TFLite INT8 from per channel QDQ fails to compile; no GPU result, one sample; the float Hexagon profile is fitted in P59 (`sim:hexagon`) |
 | P53 | 2025 to 2026 models (Qwen3 Next, Qwen3.5, Kimi Linear, Mamba 2 hybrids) run linear attention and SSM recurrences in chunks; libraries pick chunk 64 or 16 and get other bits, nobody reports how rounding grows along the chunk chain, and Truestar refused these layers (TS941, TS942) and ran Mamba only as the sequential scan | `<research>/LIVE_RESEARCH_2026_11.md` 5.2 (Qwen FlashQLA, the flash linear attention GDN layer, arXiv 2503.14376, Megatron falling back to a torch GDN path for determinism) | `truestar.linattn.linear_attention`: chunked Triton kernels with the chunk size as a pinned reduction order parameter, float64 sequential reference, `chunk_invariance` and `chain_error` reports (docs/LINEAR_ATTENTION.md) | Float64 chunked equals the recurrence for every chunk size and its gradients equal the recurrence's; float32 within tolerance of float64; deterministic outputs bitwise equal on 26 and 70 SM GPUs; faster than the sequential scan and the eager chunked form (tests/test_linattn.py, scripts/bench_linattn.py) | **Partly solved**: kernels for the add and delta rules with none or scalar decay are verified, bitwise across a 26 and a 70 SM GPU, and faster than both baselines (docs/LINEAR_ATTENTION.md section 7); per channel decay runs only in the chunked PyTorch form; no fused backward; no importer lowering, so the models are still refused |
 | P44 | Accelerators nobody has locally (Google TPU) compute float32 differently: JAX's DEFAULT matmul precision on TPU is one bfloat16 pass, and no float64 reference sits next to the device | JAX `jax.lax.Precision` docs (DEFAULT, HIGH bf16_3x, HIGHEST); Kaggle TPU v5e-8 free quota | `truestar conform tpu DIR` (docs/TPU.md): a fixed seeded battery of 18 cases run on the device as one file, outputs judged here against float64 by effective bits, rel L2, ulp and bitwise stability (TS900 to TS906) | TPU v5e default precision cases named as reduced precision and highest cases clean; local CPU and GPU runs clean except known TF32 and XLA tanh; planted faults named; baseline: allclose at 1e-5 | **Detected only, TPU not yet run**: locally TF32 flagged (14.3 bits vs 16), XLA CPU tanh 4.5 ulp flagged, all float32 paths 23 to 24 bits, every case bitwise stable; 5 planted fault kinds named in tests; the Kaggle TPU kernel is queued (batch TPU sessions wait 10 to 24 h), so no TPU number yet |
-| P60 | Truestar had verified chunked linear attention and SSD kernels (P53) but still refused every Mamba 2 SSD and Gated DeltaNet family at import (TS941, TS942): Mamba 2, Falcon H1, Qwen3.5, Bamba and Zamba 2 could not be checked, compiled or trained at all | the owner's task (2026-11-24); the P46 sweep on transformers 5.24 (0 of these import) | importer lowerings of the layers' chunk functions onto `torch.ops.truestar.linear_attention` (`ir/hf_linattn.py`), the IR op with float64 reference, reverse, forward and vmap rules and a compiled library step on the linattn kernels (`ir/linattn_ops.py`); refusal kept, with the reason, for every uncovered layer or call (TS941, TS942, TS1150) | the five families import, match PyTorch float64 (1e-10), train one step equal to torch.autograd (1e-10), compile with no CPU fallback; refused variants stay refused; baseline: main 9a9ad96 refuses all five | **Solved on the list, CPU**: 5 of 5 import (was 0), fp64 error at most 6.4e-16, gradients at most 5.4e-16, CPU compile with no fallback; CUDA compiles 4 of 5 at the test shape (Falcon H1 refused loudly by the kernel check, TS1060); not faster than eager at these test widths (0.25x to 2.5x CPU, 0.45x to 1.18x CUDA, docs/LINEAR_ATTENTION.md section 10) |
+| P60 | Truestar had verified chunked linear attention and SSD kernels (P53) but still refused every Mamba 2 SSD and Gated DeltaNet family at import (TS941, TS942): Mamba 2, Falcon H1, Qwen3.5, Bamba and Zamba 2 could not be checked, compiled or trained at all | the owner's task (2026-11-24); the P46 sweep on transformers 5.24 (0 of these import) | importer lowerings of the layers' chunk functions onto `torch.ops.truestar.linear_attention` (`ir/hf_linattn.py`), the IR op with float64 reference, reverse, forward and batching rules and a compiled library step on the linattn kernels (`ir/linattn_ops.py`); refusal kept, with the reason, for every uncovered layer or call (TS941, TS942, TS1150) | the five families import, match PyTorch float64 (1e-10), train one step equal to torch.autograd (1e-10), compile with no CPU fallback; refused variants stay refused; baseline: main 9a9ad96 refuses all five | **Solved on the list, CPU**: 5 of 5 import (was 0), fp64 error at most 6.4e-16, gradients at most 5.4e-16, CPU compile with no fallback; CUDA compiles 4 of 5 at the test shape (Falcon H1 refused loudly by the kernel check, TS1060); not faster than eager at these test widths (0.25x to 2.5x CPU, 0.45x to 1.18x CUDA, docs/LINEAR_ATTENTION.md section 10) |
 | P61 | Core ML decides per operation where a model runs and how precisely: a Neural Engine request is silently served by the CPU, small models ignore the GPU request, and float16 arithmetic differs by unit, with no API that reports any of it | Mac mini M2 study 2026-11-25 (`<research>/mac_real/coreml/`); Apple MLComputePlan documentation; the Snapdragon study of P45 (`<research>/qaihub/REPORT.md`) for the method | `truestar conform coreml DIR` on runs saved by `python -m truestar.conform.coreml collect DIR` (docs/COREML.md): per run error against float64, float32, sim:ieee-f16 and sim:mali-fp16, and the compute plan's placement against the requested unit | A FLOAT32 program asked for the Neural Engine is named as running on the CPU (TS1161); a unit beyond correct float16 is named with its ratio to a float16 accumulator (TS1163); a planned fallback the unit supports is TS1160; baseline: a successful prediction, which says nothing | **Detected, one Mac** (2026-11-25, M2, macOS 26.6.2): GPU float16 0.74x to 1.09x sim:ieee-f16 on every model; CPU and Neural Engine 8.7x to 11.2x on the 2048 term MLP (TS1163); FLOAT32 on CPU_AND_NE all CPU on every model (TS1161); no remedy beyond choosing the unit |
 | P56 | Device breadth without the hardware owner: Windows ML picks a vendor EP per PC and falls back to the CPU EP silently, LiteRT's NPU path falls back to XNNPACK while `is_fully_accelerated()` says True, WebNN maps one graph to a different native stack per OS, and a 1 LSB difference on Snapdragon cannot be told from a kernel bug because QAIRT's range modes are not modelled | `<research>/LIVE_RESEARCH_2026_11.md` items 6.1, 6.2, 6.3, 6.5; Windows ML supported EPs page; LiteRT NPU and Intel pages ("is_fully_accelerated() alone is not sufficient"); W3C WebNN CRD 2026-10-21; QAIRT quantization page | `winml:<ep>` and `webnn[:device]` check backends on the shared ONNX path (per module error against float64, residency, op drilldown, repro); `tflite:npu` conform runtime reading LiteRT's own log and AOT dispatch partitions; `truestar.intref.qairt` range modes, `attribute` and `simulate` (docs/BACKENDS.md, docs/CONFORM.md, docs/WEBGPU.md, docs/INTREF.md) | Every EP present on the machine runs a clean model with per layer errors and names a CPU fallback (TS1120, TS1121); an NPU request that ran on the CPU is TS1125 on a real run; WebNN localizes a wrong op translation to its module; each QAIRT mode applied to device like data is named (TS1130) and a one step difference is not called a kernel bug (TS1131); baseline: final output allclose, which names nothing | **Partly solved, one PC**: NvTensorRtRtx (TF32 GEMMs found, 2.79e-4, equal to torch TF32) and WebGPU EPs run with per layer errors; DirectML, QNN, OpenVINO, VitisAI and AMD EPs not available here; LiteRT NPU request ran on XNNPACK with is_fully_accelerated() True (TS1125), no real NPU or AOT file; WebNN on cpu, gpu, npu device types in Chrome 158 headless, all under 1.7e-7, native stack not identifiable; QAIRT tf and symmetric follow the doc examples, enhanced and adjusted are hypotheses, no QNN job compared yet |
 | P55 | A tensor parallel step trains another model than one device does in its last bits (partial sums added in another order), so training and rollout or a TP 2 and a TP 4 run disagree; and activation memory is planned by a greedy checkpoint choice with no offload | arXiv 2511.17826 (TBIK, ICML 2026), NCCL issue 1497, PyTorch selective activation checkpointing and torch_remat devlog 2026-11-19, Poolside C2C offload 2026-03-18 (research items 4.4 and 4.5) | `truestar.parallel.tree`: one canonical reduction tree for every linear contraction, the ranks walk subtrees and finish it; `recompute="mincut"`, `"offload"`, `"mincut+offload"` in the compiler (docs/PARALLEL.md, docs/MEMORY.md) | tp 2 and 4 float32 training step bitwise equal to one device on CPU, CUDA and across two machines (plain step: every run differs); min cut meets every budget the greedy pass meets with bitwise equal gradients and planned equal to measured peak, with less recompute work | **Solved for tp and the exact leaf** (2026-11-24): bitwise in every measured run, 21x to 174x slower per linear layer (tiled leaf 5x to 8x, bitwise on CPU only); min cut and offload measured in docs/MEMORY.md |
@@ -73,6 +73,14 @@ its acceptance test passes against the named baseline, and the test stays in the
 | P64 | MoE models were refused (TS940), and where they run, a token can reach different experts per chip with no warning | transformers 5.24 Mixtral, Qwen3 MoE, OLMoE and DeepSeek V3 MoE blocks; routers' top k decided at a near tie | routed top k MoE (Mixtral, Qwen3 MoE, OLMoE, DeepSeek V3 incl. group limited) import, compile and train (`truestar.moe`, docs/MOE.md); one tie rule on every device (larger score first, equal scores to the lower expert); grouped experts checked against float64 on the first call (TS1181); the near tie router report names the token and layer whose expert choice the working precision cannot decide (TS1182, TS1183); what stays refused names why (TS940) | 5 of 5 configs import and train equal to float64 (forward <= 4.4e-16, gradients <= 6.5e-16; before: 5 of 5 refused); grouped experts bitwise across runs on CPU and an L4; a router set 1e-9 apart flags 8 of 8 tokens; baselines: transformers' eager experts and grouped_mm | **Partly solved**: correct on tiny random configs; compiled path runs every expert on every token (E/k times the work); grouped kernel 1.6x slower than grouped_mm at the small L4 size; gpt-oss, Llama 4, per expert modules and capacity dropping stay refused; the report is a Python API only |
 | P65 | DeepSeek V2 and V3 style models use multi head latent attention (one compressed latent and one shared RoPE key per token instead of per head K and V); Truestar could not import a Hugging Face DeepSeek V3 (expand_kv's `new_empty` was unsupported), had no latent cache decode, and the weight absorbed decode serving engines use was unchecked; DeepSeek V3.2's token sparse selection was not refused by name | DeepSeek V2 and V3 technical reports (MLA, decoupled RoPE, absorption); transformers 5.24.1 `DeepseekV3Attention` and the V3.2 and V4 indexers | `truestar.mla`: latent cache prefill and decode steps (expanded and absorbed), `from_hf`, `prove_absorption` (TS1201), `compile_steps`; `torch.empty` imports as NaN; TS1202 refuses token sparse selection, TS1200 other MLA variants (docs/MLA.md) | HF DeepSeek V3 imports and matches float64 (2.1e-16); five HF variants match in both modes within 1e-13 and decode the same greedy tokens; a wrong absorption (heads rolled in W_uk or W_uv) is TS1201 at layer 0; compiled float32 tokens equal float64; latent cache 4.44x smaller than per head K and V; two compiles bitwise equal; baselines: HF eager, the eager step, the eager step in a CUDA graph | **Partly solved**: correct and verified on tiny and small random configs (tests/test_mla.py 20 of 20 on an L4, transformers 5.24.1); dense layers only (MoE still TS940); compiled decode is 2x slower than eager PyTorch without graphs and 1.2x to 1.4x slower than eager in a CUDA graph on one L4 config (host bound, GPU time per step equal); default compile mode not bitwise across processes in 1 of 4 containers, `deterministic=True` was in 2 of 2; no paged latent cache, no pretrained checkpoint |
 | P66 | Multi GPU beyond 2 ranks: the canonical tree refused any tp that is not a power of two, and a data parallel step over unequal replica batches trained silently on the wrong mean | a batch of 16 over 3 ranks (6, 6, 4); tp=3 refused with TS1102; NCCL needs equal reduce scatter pieces | tree tp for any tp = W * 2^a (W the odd factor); unequal replica batches refused on every replica (TS1210), uneven reduce scatters on every backend (TS1211); each gloo rank on its own GPU (`cuda:r`) | tree tp 3, 4, 6, 8 bitwise equal to the one device step on CPU; dp, shard and tp layouts at 3 and 4 real gloo ranks within 1e-9 in float64; native dp bitwise at 1, 3, 4 ranks; the two refusals fail on the previous code | **Partly solved, CPU only**: the 4 x L4 run is pending (Modal app ap-cTmcf1LooMe9DzCIef1S6y, result not collected); IR level `data_parallel=True` and torch.nn pieces do not check equal shards; CPU silu, gelu and sigmoid stride dependence breaks the bitwise claim for silu gates |
+| P67 | After its first call a compiled program runs unchecked: a recompute handed a stale or reused buffer (pytorch#201158), a GEMM that goes wrong only on later values, or a checkpoint resumed on a machine that computes the step differently gives wrong numbers silently; and the float64 reference of a big GEMM is the slow part of the first call | docs/COMPILER.md, What is verified and what is not; docs/VERIFY_COST.md (resnet18 first call); docs/MEMORY.md (TS421 runs on check runs only) | Opt in checks beyond the first call: sampled O(n^2) projections of GEMM kernels that hand an inconsistent call to the full float64 check (`TRUESTAR_VERIFY_SAMPLE`), a hash of every recomputed value on later calls (`TRUESTAR_RECOMPUTE_HASH=1`, TS1950), canary hashes saved with a training checkpoint and checked at load (TS1951, TS1952); an opt in first call prefilter (`TRUESTAR_VERIFY_PROJECT`) that accepts only an integer valued GEMM proven exact by a modular check and defers every float GEMM (docs/VERIFY_COST.md, Projection checks) | Seeded faults (an element, a row, a column, a sign flip, an off by one) never accepted and the verdict equal to the full check's; a corrupted later recompute refused where today it returns the wrong result; a perturbed canary step refused naming the layer; 0 escalations and 0 refusals on clean GEMMs; cost against the full float64 reference measured | **Partly solved, opt in**: tests/test_projcheck.py and tests/test_checks_later.py pass on the CPU; the GPU tests and the L40S cost are owed (OWED_GPU.md); a float GEMM is never accepted on its first call, so the first call cost is cut only for integer valued GEMMs |
+| P67 | Exact integer contractions pick their accumulator from the dtype's worst case or use int64 everywhere, and a fixed int32 accumulator is trusted on a comment: the int8 W8A8 kernel would have wrapped silently past 133,143 columns; nothing refuses an operand outside the range a width was chosen for | the gpu4pyscf Hessian block of issue 1007 (a silent integer wrap); AV1 and JPEG AI declare register widths instead of handling overflow; the 0.4 plan item 2 | range contracts (`kernel/accwidth.py`, docs/ACC_WIDTH.md): per channel L1 norms of the weight certified once, the width (int32, int32 chunks added in int64, int64) chosen ahead of time, a per call operand check through a sticky flag that refuses (TS1340), never wraps or clips; the int8 W8A8 kernel refuses a call its int32 accumulator could not hold (TS1341); Lean T10 proves the rule at the Python constants | int32 results equal int64 and Python integer results on the tcexact twin, the CRT twin and random contractions; a weight set exactly at the int32 limit fits and one past it is chunked (the raw int32 sum wraps there); the chunk rule exhaustive on narrow registers; an operand above its bound refuses; CPU int32 against the previous int64 paths 7.0x to 12.6x (CPU dev box only, not a ranking number) | **Partly solved, CPU only**: the CPU twins run int32 under the contract with unchanged bits; the W8A8 kernel guard and its GPU tests are owed (OWED_GPU.md), the Lean build of T10 is owed, no GPU kernel width was changed, the device flag is designed and not built; the norms measured are of a randomly initialized 94M decoder, not a trained model |
+| P74 | Same bits across vendors costs up to 11x on AMD: every portable float16, bfloat16 and TF32 dot runs on the int8 engine because nothing said whether an AMD matrix unit keeps the fp16 engine's integer sums exact, and a guessed answer would be a silent wrong result | docs/CROSS_VENDOR.md (11.2x mlp_float16 on the 780M against 3.6x on the RTX 5060); MMA-Sim arXiv 2511.10909 and Leeds arXiv 2609.14845 publish bit level CDNA3 models | The CDNA3 FP16 and BF16 MFMA rule as a unit model (`unit_for("cdna3", ...)`), the window lemma per instruction (`kernel/tcwindow.py`, Lean T1L), a probe record format and script (`scripts/tc_probe_amd.py`); the route leaves the int8 engine only with the lemma, a reviewed confirming record and an owner switch, else refuses by name (TS1334 to TS1338, docs/TENSOR_CORE_MODELS.md section 7) | The CDNA3 model reproduces every hand computed published case (16 cases in exact Fraction arithmetic) and a scalar reading of Leeds Algorithm 1 on 600 random dots; the digit chains are exact through it while narrowed widths lose bits; RDNA3 and CDNA4 refuse; default kernels unchanged (kernel_diff IDENTICAL against 61a79c69); baseline: the int8 engine everywhere | **Detected only (decision ready, not used)**: no device record exists (MI300X probe owed), the owner switch is off, the speed of the fp16 engine on AMD is not measured, RDNA3 (the 780M, where the 11x is) has no public model and stays on int8; Lean T1L not built |
+| P72 | A neural network verifier proves a property of real arithmetic or of a float32 evaluation in an order it guesses, so its proof does not cover the bits that run, and an error bound checked one run at a time can be wrong and still pass every run | Szász et al., ICML 2025 (networks that exploit the deployed float order fool every verifier tested); arXiv 2603.13334 (CIFAR-10 loses 27.22 points of certified rate to float effects); BISON verification (slope testing of claimed growth) | `truestar roundmodel` and `truestar.roundmodel`: the CPU executor's rounding model as versioned JSON (exact products, binary64 accumulation in a published order, named rounding points), checked bit for bit by a standard library evaluator before it is written; one op documents for the exact tensor core blocks and order free sums; interval enclosures over declared input ranges under the exported model; `truestar.slopecheck`: a K sweep per stated bound (TS1962) | ReLU MLPs: the evaluator reading only the exported model, weights and inputs reproduces every CPU output bit, the generic float32 model differs in 215 of 256 outputs; at 20 class edge points the exported model proves the run's class at 19 (one exact tie), the any order float32 bound at 0; every stated bound passes its sweep to K = 262144 while a seeded bound that grows like sqrt(n) passes every run and fails the slope (+0.508) | **Partly solved, CPU only, not a certification**: CPU executor in float32, linear, matmul, sums, add, sub, mul, neg, reshape and ReLU only; GPU programs are not exported; the exact block descriptor against the GPU kernel and the sliced float64 slope test are owed GPU tests (OWED_GPU.md) |
+| P73 | A float32 GEMM's error bound is either an estimate (probable, derived from runs) or a worst case evaluated in float64 with no account of its own roundings or of underflow, so no per call guarantee of the product exists at the cost of the call | Rump, JCAM 2012 (bounding a product's error with one product of absolute values in the working precision) | `truestar.gemmbound.enclose_matmul`: opt in, one float32 GEMM of absolute values per call, a rigorous elementwise radius under a stated model (`any_order_float32` or `cpu_executor`), underflow and the radius's own float64 evaluation included; a `truestar.slopecheck` tier | no entry outside its radius against rational arithmetic on Gaussian, positive, wide, underflowing and adversarial operands for a sequential dot, torch's matmul and the compiled CPU executor; adversarial rows meet 0.79 of it; within 1.004 of opbounds' worst case bound to K = 65536 | **Solved under its model, CPU only**: holds only when the computed product follows the named model (no TF32, no Strassen); no TF32 or float16 accumulation model; the check on a GPU's own GEMM is an owed GPU test (OWED_GPU.md) |
+| P80 | A batch invariant server pays twice for its promise: every batch size it meets is a new shape to compile, check and record as a graph, or it pads to powers of two and computes up to half its rows as padding; fixed size buckets with graph replay are how fast engines avoid that, but nobody shows that the pad rows cannot change a live row's answer | CoRun, arXiv 2608.14376 (15% to 324% over batch invariant kernels; fact checked in the 0.4 plan, round 3, insert 13b) | `truestar serve --decode-buckets 1,8,32` and `Engine(buckets=...)` (serve/buckets.py): every step padded to the smallest declared size, pad rows that write only scratch slots and read only scratch blocks, live rows selected before any reduction; `serve --check --decode-buckets` checks it per pad content and layout; TS1439 refuses a bad declaration (docs/SERVE.md, Decode buckets) | Every live row's logits bytes at every step equal across bucket sets, zero, random and NaN pads and front, back and spread layouts, and equal the unbucketed engine's; a planted reduction across the batch is caught by the NaN pad; the default path keeps its power of two padding and kernel_diff shows no kernel changed; on CUDA one graph per bucket and a speed A/B against the unbucketed path | **Partly solved**: the CPU proof holds bitwise (tests/test_serve_buckets.py); the CUDA graph per bucket test and the speed A/B are written and owed to the L40S (OWED_GPU.md); on the CPU dev box the same bits with 142 pad rows against 410 and no step time change (CPU dev box only, not a ranking number) |
+| P67 | Exact or order free reductions cost a full exact pass on every element even though almost every result is decided long before the last bit: the CPU order free sum ran its integer path on every row | docs/ORDER_FREE_SUM.md (exact path 2.2 ms against 0.27 ms for torch.sum on 4096 x 1024, CPU dev box); plan item 3b (Rump, BIT 1999; geometry filtered predicates) | `certsum.certified_order_free_sum`: a fast float64 pass plus a proven order independent bound decides a row when the bound cannot straddle a rounding boundary, the exact integer path runs only for the others, counts recorded (docs/ORDER_FREE_SUM.md, Certify or fall back) | Bits equal to the exact path on every row of exhaustive small domains, rows built onto rounding midpoints, randomized sets with specials, subnormals and cancellation, with tests showing each part of the bound is needed; faster than the exact path on Gaussian rows; baseline: the exact integer path and torch.sum | **Partly solved** (2026-12-06, CPU only): 0 mismatches over 3.2 million rows; 1.9x to 4.4x faster than the exact path on Gaussian rows, still 1.9x to 4.5x slower than torch.sum; rows that cancel almost completely always fall back and cost 1.25x to 1.6x the exact path; no Triton form, not used by `compile(order_free=True)` |
+| P76 | A checkpoint trained on hardware that truncates its accumulation (H100 fp8 keeps 13 fraction bits) loses accuracy when one layer runs with correct rounding, and nothing in the file says so: every loader silently runs it in its own arithmetic | Evo 2, arXiv 2610.39415 (AUROC 0.434 without the truncating accumulation, 0.869 with one projection emulating it); docs/TENSOR_CORE_MODELS.md (the unit models) | a reference arithmetic profile stored with the weights (`truestar.arith_profile`, versioned JSON, docs/ARITH_PROFILE.md): at load each declared Linear runs a bit exact CPU emulation of the declared unit model, or the load is refused by name (TS1104 malformed or unknown, TS1105 unvalidated, TS1106 a backend or path that cannot honour it) | the emulated layer equals `unit_matmul` bit for bit on 8 validated units and equals the matching `sim:` profile; a toy detector whose decision depends on the truncation fires on the plain layer and stays silent on the declared one, as the unit model says; every refusal loads nothing; a file without a profile loads bit identical (tests/test_arithprofile.py) | **Partly solved, CPU only**: the H100 fp8 unit is published, not validated, so it loads only by opt in (TS1094); no GPU path honours a profile; the H100 and sm_120 runs in OWED_GPU.md are pending |
 
 **Solves versus detects (2026-11-24).** Most rows above detect a problem and hand over a repro;
 the owner asked for problems to be solved. Status per row:
@@ -88,7 +96,7 @@ the owner asked for problems to be solved. Status per row:
 | P29 | explains, partly solves | `truestar intref` names the convention per op and writes golden vectors with per layer tolerances a board can check against; for the NPU it rules out rounding and points at float16 input quantization (remedy to try: feed quantized input), not yet confirmed on the device |
 | P31 | detects, and solves the precision case | `truestar conform` names the module and says converter or runtime; for a runtime that computes in float16 the remedy is verified by rerunning with float32 forced (`tflite:gpu-f32` ok on the same file); converter and kernel faults are detected only |
 | P25 | solves for its own kernels | `truestar.quant` kernels are verified against the exact format on every new shape and pass; a third party kernel can be checked (`verify.check_matmul`) and its bug named, but not fixed |
-| P15 | solves on the RL kernel set | `truestar.rlkernels`: one invariant kernel set for the training forward, prefill and decode, bitwise equal logprobs, checked by `truestar rlpair --kernels rl`; TP only as a one device simulation; other kernels are still only detected |
+| P15 | solves on Truestar's own programs | `truestar.onpolicy` on `CompiledExecutor(policy_invariant=True)`: the native trainer and sampler give bitwise equal logprobs (docs/ONPOLICY.md); TP 1, 2 and 4 equal with real gloo ranks; `truestar rlpair` checks other stacks from outside (the 0.2 in torch kernel mode was removed in 0.3) |
 | P19 | solves for autotuning, detects for kernels | `verified_autotune` removes a wrong config and uses the fastest right one; `truestar kernel` names the broken property and leaves the fix to the author |
 | P39 | partly solves, 2 GPUs | data parallel, tensor parallel and sharded state run on real GPUs and are verified against one GPU (bitwise on the same reduction tree); more GPUs and interconnects are not run |
 | P36 | partly solves | correctness and simplicity are solved and measured against torch.nn and torch.optim; speed is not (the compiled step is slower than eager PyTorch today) |
@@ -96,6 +104,8 @@ the owner asked for problems to be solved. Status per row:
 | P46 | solves on the measured list, refuses the rest by name | current dense and vision families import, compile and train equal to torch on transformers 5.24; MoE, chunked linear attention and chunked SSM layers are refused with TS940 to TS942 naming the layer |
 | P50 | detects the variant trap, solves rounding | FP8 variant mismatches are named (TS1000) and not converted; keyed SR and the `floor_adj` MX scale are the remedy for irreproducible SR and clipped maxima, verified exactly |
 | P53 | solves for its own kernels | the chunked recurrence is verified against float64 on every new signature and pinned to one reduction order; the models need an importer lowering before the refusal lifts (`truestar.linattn.refusal_lifted`) |
+| P72 | gives a verifier the arithmetic, not a proof | the exported rounding model is checked against the run's bits on the inputs given; enclosures and radii are interval bounds under it, not certificates; slope tests catch a bound that grows too slowly over the swept sizes |
+| P73 | solves under its stated model | the radius holds for every input whose product follows the model; it is the worst case bound made rigorous, not a tighter one; outside the model (TF32, Strassen) it claims nothing |
 | P60 | solves on the measured list, refuses the rest with the reason | Mamba 2, Falcon H1, Qwen3.5, Bamba and Zamba 2 import, compile and train equal to torch on transformers 5.24; other linear attention layers, cache calls and transformers 4.x stay refused (TS941, TS942, TS1150) |
 | P55 | solves for tp layouts, slowly | the tp step is bitwise the one device step by construction (exact leaf); the speed cost is the open part (no fused tree kernel); dp, ga and sp are not covered (batch invariance of every op) |
 | P20 | solves | Truestar's own random ops give the same bits everywhere (the remedy is to draw with them); training mode faults are detected, with no remedy |
@@ -135,6 +145,19 @@ A feature is done only when all of these hold:
 * Failures that could not be tested (missing hardware) are listed by name, never implied as passing.
 
 ## 4. Status log
+
+### 2026-12-06: owner computes gather for CPU row scatters (P54, docs/SCATTER.md)
+
+A CPU `scatter_add` of whole rows (an embedding gradient) runs as one stable counting sort of the
+ids and one owner per output row adding its rows in increasing position: the column walker's
+additions in its order, bit for bit equal to it and to torch's CPU `scatter_add_` (35 tests in
+tests/test_scatter_owner.py and tests/test_scatter_owner_order_free.py). Every row scatter of one
+call that reads the same ids sorts them once. Embedding gradient of a 32768 row vocabulary, dev
+CPU numbers: 1.30x to 10.39x the column walker at 2 and 8 threads; a whole compiled embedding
+gradient 110.8 to 52.1 ms (2 threads). A long index over few columns keeps the torch step (owner
+0.89x there at 8 threads). The order free variant (`TRUESTAR_SCATTER_ORDER=order_free`, float32) is
+opt in with its own goldens. No false alarm: the bits are unchanged. No silent fallback: the step
+entry names the form that ran. Not done: the CUDA graph replay timing of the GPU sort.
 
 ### 2026-11-24: training numerics (P52, docs/TRAIN_NUMERICS.md)
 
@@ -339,7 +362,7 @@ Not verified:
 * Tests can fail: off by one source line fails the user source test; TS010 reported as TS011 fails
   the blame test; removing the repro marker check fails both MCP rejection tests.
 * 56 tests pass on CPU + RTX 5070 Ti. Not tested: MCP with a real agent client, MPS / ROCm.
-### 2026-11-24: native front end (`@truestar.function`)
+### 2026-11-24: native front end (`@truestar.native`)
 
 Built `src/truestar/frontend/` (see docs/FRONTEND.md): typed Python functions translated from
 their AST, never traced, into the IR. Added IR ops `cond`, `loop` (regions with explicit captures,
@@ -474,7 +497,7 @@ Green on run 45341273728 (commit a15896e), all four jobs:
   code 86. On Windows gloo keeps blocking until the watchdog. The tests now accept either ending for
   a waiting rank, as long as it fails and its diagnosis was triggered by the collective's error. No
   change to `src/truestar` was needed; no packaging fix was needed either.
-* The workflow had to run on push to `wt/ci` for this proof, because GitHub only dispatches a
+* The workflow had to run on push to a test branch for this proof, because GitHub only dispatches a
   workflow that already exists on the default branch. That temporary trigger was removed afterwards.
 
 Not verified:
@@ -487,7 +510,7 @@ Not verified:
 * No LICENSE file and no license metadata in the wheel yet, while never introduce #11 says Apache
   2.0 at launch. Left for the owner to add before any public release.
 
-### 2026-11-24: export path (P7, `truestar export`, `.tsx` artifacts)
+### 2026-11-24: export path (P7, `truestar export`, `.tstar` artifacts)
 
 Built `truestar.ir.serialize` (versioned single file format), `truestar.export` (exporter, runner)
 and `truestar export` / `truestar run` (see docs/EXPORT.md). 41 new tests in tests/test_export.py;
@@ -691,7 +714,7 @@ Built losses, optimizers, mixed precision and data parallel gradient averaging a
 training step builder that composes forward, loss, backward, all reduce, clipping, the update and
 loss scaling into one program per step (see docs/TRAINING.md). A small trainer runs it through an
 executor (default the reference interpreter) with a warmup cosine schedule, logging, NaN and Inf
-attribution and `.tsx` checkpoints. Three ops added through the IR registries from
+attribution and `.tstar` checkpoints. Three ops added through the IR registries from
 `train/ops.py`: `cast`, `log_softmax`, `all_reduce`. 46 new tests, CPU, torch 2.11; full suite
 493 passed, 1 skipped.
 
@@ -873,7 +896,7 @@ Not verified or not built:
 ### 2026-11-24: P17 native functions as PyTorch custom ops (`truestar.torch_op`)
 
 Built `src/truestar/customop/` (see docs/CUSTOM_OPS.md): `truestar.torch_op(fn)` registers an
-`@truestar.function` through `torch.library.custom_op` with a schema from the typed signature, a
+`@truestar.native` through `torch.library.custom_op` with a schema from the typed signature, a
 fake implementation derived from the IR shape rules (symbols bound to SymInts, checks through
 `torch._check`), and an autograd formula from `truestar.ir.grad` registered as a second custom op
 so AOTAutograd can trace it. Execution goes through `customop.execute`: registered executors
@@ -1162,7 +1185,7 @@ Not verified or not built:
 
 Built `src/truestar/compiler/` (see docs/COMPILER.md): the tensor IR is lowered to the kernel layer,
 fused, and run through Triton (GPU) or numba (CPU), behind both execution seams
-(`@truestar.function(executor=CompiledExecutor("cuda"))`, `export.load(path, executor="cuda")`),
+(`@truestar.native(executor=CompiledExecutor("cuda"))`, `export.load(path, executor="cuda")`),
 in float32, float16 or bfloat16. 98 new test cases; full suite 433 passed, 3 skipped on CPU plus
 RTX 5070 Ti (torch 2.11, triton 3.7.1).
 
@@ -1323,7 +1346,7 @@ Built per docs/LLM.md (rows P5, P7, P15). Nine new IR ops: `flip`, `sort`, `topk
 multi query attention, `repeat_interleave`, sliding windows, temperature and cumsum top p filtering
 lower onto existing ops. torch 2.11, CPU, float64.
 
-* **KV cache decoding, native:** one `@truestar.function` serves the prompt and every decode step
+* **KV cache decoding, native:** one `@truestar.native` serves the prompt and every decode step
   (symbolic batch, token count and cache capacity, positions as data written with `index_copy`).
   Greedy decoding for 16 tokens matches a plain `torch.nn` Llama style model (RMSNorm, rotary, GQA,
   SwiGLU, tied head; random weights) that recomputes the whole sequence: tokens equal, logits within
@@ -1500,7 +1523,7 @@ than 3.7.1, an idle GPU.
 
 ### 2026-11-24: launch prep for 0.1.0 (local only, nothing published)
 
-Branch `wt/polish`. CPU only: every run below had the GPU hidden (`CUDA_VISIBLE_DEVICES=-1`) or
+CPU only: every run below had the GPU hidden (`CUDA_VISIBLE_DEVICES=-1`) or
 used CPU torch.
 
 * **Missing numba (never introduce #6):** the CPU kernel paths raised a raw `ModuleNotFoundError`
@@ -1536,9 +1559,9 @@ used CPU torch.
   folder next to the tests) 720 passed, 149 skipped in 7 min 37 s; every skip needs CUDA, Triton
   or a GPU except one marked slow on the scalar CPU path.
 * **Docs site, not deployed:** `mkdocs.yml` (mkdocs 1.6.1, builtin readthedocs theme;
-  STRATEGY.md, IDEA_LOG.md and upstream/ excluded) builds with `mkdocs build --strict`;
+  internal planning pages and upstream/ excluded) builds with `mkdocs build --strict`;
   `.readthedocs.yaml`; `.github/workflows/docs.yml` runs on manual dispatch only. CHANGELOG.md and
-  docs/LAUNCH_CHECKLIST.md list what is ready and the owner steps left (PyPI name, trademark,
+  a launch checklist list what is ready and the owner steps left (PyPI name, trademark,
   public repo, Pages or Read the Docs, tag and upload). None of them was done.
 * **README:** the status section said no compiled executor exists (it does, behind
   `truestar run --executor`); a Measured section quotes only numbers from this log, losses
@@ -1671,7 +1694,8 @@ Not verified: other GPUs, an idle GPU (the times above share the GPU with anothe
 Built `truestar.rlkernels` (docs/RL_KERNELS.md): Triton kernels for matmul, attention (training
 forward, prefill and decode against a KV cache in one kernel), RMSNorm and LayerNorm, softmax and
 log_softmax and sums, with constant tiles, fixed order chunked reductions, chunks anchored at the
-first unmasked key, and a 4 segment binary tree for weight contractions. `rl_mode()` routes a
+first unmasked key, and a 4 segment binary tree for weight contractions. A mode inside PyTorch
+(removed in 0.3: Truestar does not run inside PyTorch; docs/ONPOLICY.md is the native path) routed a
 plain PyTorch model to them and refuses reductions it has no invariant kernel for (no fallback).
 `truestar rlpair --kernels rl` and `--tp N` verify it; new codes TS185 (kernel swapped, op named),
 TS186 (TP mismatch), TS187 (not bitwise with the same kernels). RTX 5070 Ti, torch 2.11, CUDA
@@ -1706,7 +1730,7 @@ rotary, SwiGLU; random weights).
   2 (now runtime flags); Triton's alignment specialization gave an unaligned view its own binary
   with another `tl.sum` order (now off for reducing kernels, tested). Every kernel is compared
   with float64 PyTorch (float32 within 2e-5, bfloat16 within 2e-2 relative).
-* **Training:** routed calls carry the eager backward; gradients of the model under `rl_mode`
+* **Training:** routed calls carry the eager backward; gradients of the model under that mode
   within 1e-3 relative of eager. Gradients are not claimed bitwise invariant.
 * **Tests can fail:** permanent broken cases (unanchored attention, sequential TP partials, a K
   split chosen by row count, a swapped kernel, a TP mismatch). Manual breaks, restored: Triton's
@@ -1719,7 +1743,7 @@ end, sliding window masks (not invariant with the per tile anchor), pretrained c
 engines (vLLM, SGLang), CPU (no CPU path by design).
 ### 2026-11-24: sort and topk gradients, paged KV cache, Hugging Face coverage
 
-Branch wt/opsgap. torch 2.11, transformers 4.48.0, Triton 3.7.1, RTX 5070 Ti shared with other jobs.
+torch 2.11, transformers 4.48.0, Triton 3.7.1, RTX 5070 Ti shared with other jobs.
 Rows served: P5, P7, P15 (one decode program), never introduce #1 and #3.
 
 * **Sort and topk gradients (docs/AUTODIFF.md).** New IR op `scatter_add` (src added at indexed
@@ -1774,7 +1798,7 @@ an idle GPU for the benchmark, in place pool updates and a fused paged attention
 
 ### 2026-11-24: custom gradients verified at registration, DLPack, safetensors
 
-Branch `wt/interop`. Research items R9 and R15 (custom gradients, DLPack and safetensors interop).
+Research items R9 and R15 (custom gradients, DLPack and safetensors interop).
 Docs: docs/AUTODIFF.md (custom gradients section), docs/INTEROP.md (new). Everything below was run
 on CPU; the DLPack CUDA tests (zero copy, stream handles, a consumer stream waiting on pending
 producer work) and the CUDA load rows ran on the RTX 5070 Ti.
@@ -1785,7 +1809,7 @@ producer work) and the CUDA load rows ran on the RTX 5070 Ti.
   (entrywise, bar 1e-8, when every op has a rule) and with fourth order finite differences along
   three random directions per input (bar 1e-6, kink directions redrawn), at two sizes of each
   symbolic dim. A wrong rule raises `CustomGradientError` naming every wrong input and both errors;
-  `unverified="reason"` is the explicit opt out. The program becomes one new IR op `custom_vjp`
+  `unverified="reason"` is the explicit opt out. The program becomes one new IR op `custom_grad`
   (regions `fwd` and `bwd`); `grad` inlines `bwd`, `torch_op` registers it as the backward, the
   compiled executor and the kernel path run the `fwd` region (both forward and backward ran on the
   kernel path in a test).
@@ -1817,7 +1841,7 @@ producer work) and the CUDA load rows ran on the RTX 5070 Ti.
   with the record rerun: 0.20 s, logits identical to `from_pretrained`; a transposed 768 x 768
   `c_proj` weight refused (error 0.51) while `load_state_dict` accepts it.
 * Tests: tests/test_custom_grad.py 16, tests/test_dlpack.py 18, tests/test_safetensors.py 15, plus a
-  `custom_vjp` finite difference case in tests/test_autodiff.py. Tests can fail: with the gradient
+  `custom_grad` finite difference case in tests/test_autodiff.py. Tests can fail: with the gradient
   bars at 1e9, 4 tests fail; with safetensors duplicate detection and the record rerun disabled, 3
   fail; without the negative stride check the DLPack test would take the test process down.
 * Full suite in the worktree with the GPU hidden (`CUDA_VISIBLE_DEVICES=-1`): 782 passed, 153 skipped in 8 min 28 s (skip reasons not listed in this run); the CUDA DLPack and safetensors tests ran separately with the GPU visible (all pass).
@@ -1828,7 +1852,7 @@ Hugging Face GPT2 file into the native decoder of docs/LLM.md (needs a name map)
 
 ### 2026-11-24: low precision range check (`truestar range`, P21, research R3) and precision manifest (R8)
 
-Branch `wt/range`, CPU only (torch 2.11, transformers 4.48, 2 threads on a shared PC). Docs:
+CPU only (torch 2.11, transformers 4.48, 2 threads on a shared PC). Docs:
 docs/RANGE.md. Code: `src/truestar/rangecheck/`, `src/truestar/precision_probe.py`.
 
 Redesign, not a copy of today's practice (export, run in fp16, add intermediates as graph outputs,
@@ -1888,7 +1912,7 @@ tested with simulated kernels only).
 
 ### 2026-11-24: gradients through control flow, torch.export control flow, pytrees
 
-Branch `wt/ctrlflow`. CPU only, float64 reference unless stated. Pain rows P5 (one program for every
+CPU only, float64 reference unless stated. Pain rows P5 (one program for every
 loop length, now also for training), P7 (branchy and looping models export, nothing baked in) and
 P9 (structure mismatches named by leaf). Owner rule: each feature redesigned, not copied.
 
@@ -1943,11 +1967,11 @@ Not verified or not built:
 
 ### 2026-11-24: derived tolerances, kernel check, verified autotune, near tie parents (P19, P18)
 
-Branch `wt/tolerance`. CPU plus RTX 5070 Ti (shared with other agents), torch 2.11, CUDA 12.8,
+CPU plus RTX 5070 Ti (shared with other agents), torch 2.11, CUDA 12.8,
 Triton 3.7.1, Windows. Owner's rule applied: each part is a redesign measured against the tool
 people use today.
 
-* **R6, `truestar.assert_close(fn, inputs, out)`** (docs/TOLERANCE.md): no rtol or atol. Per element
+* **R6, `truestar.assert_derived_close(fn, inputs, out)`** (docs/TOLERANCE.md): no rtol or atol. Per element
   bound from float64, the rounded run the backward check already uses, and 8 error model runs (each
   op result perturbed by what a correct kernel can be off: one or four ulps, running sum
   accumulation error for reductions, TF32 operands and cuBLAS reduced precision split K per the
@@ -2153,7 +2177,7 @@ before the producer finished.
 
 ### 2026-11-24: keyed random ops and training mode (P20, docs/RANDOM.md)
 
-Branch `wt/rng`. Built per GAP_PYTORCH_JAX items 1 and 2 (R1, R2). torch 2.11, RTX 5070 Ti, CUDA 12.8,
+Built per GAP_PYTORCH_JAX items 1 and 2 (R1, R2). torch 2.11, RTX 5070 Ti, CUDA 12.8,
 Windows.
 
 * **Generator (`truestar.rng`):** every value is a pure function of (key, site, element index) via
@@ -2212,7 +2236,7 @@ Not verified: MPS, ROCm and other GPU models (the same tests run there; not run 
 checkpoint, randint above 2**31, channel dropout keying (refused instead), an eager fused dropout kernel.
 ### 2026-11-24: integer INT8 reference with rounding conventions (`truestar intref`, P29)
 
-Branch `wt/int8ref`. Research gap items 2 and 13 (docs/INTREF.md). CPU only, no device jobs, no
+Research gap items 2 and 13 (docs/INTREF.md). CPU only, no device jobs, no
 cloud accounts; the NPU data is the AI Hub job cache from the docs/NPU.md study.
 
 * **Exact integer reference.** `truestar.intref` computes conv, fully connected, matmul, add, mul,
@@ -2263,7 +2287,7 @@ softmax tables; depthwise multiplier layout, int4 weights; Hexagon requantizatio
 description found; web search was limited this session).
 ### 2026-11-24: simulated device numerics, size sweep, special value probe (P28)
 
-Branch `wt/devsim`. Gap research items 1, 5 and 9 (devices and frameworks). Docs: docs/DEVICES.md
+Gap research items 1, 5 and 9 (devices and frameworks). Docs: docs/DEVICES.md
 (new). Codes TS520 to TS525. Everything below ran on the CPU; the probe also ran on the RTX 5070 Ti.
 
 * **Simulated backends (`--backends sim:*`).** Eight profiles: `sim:ane`, `sim:webgpu-f16`,
@@ -2324,7 +2348,7 @@ autograd under simulation; scalar arguments rounded to storage; transposed and 3
 pools other than global average and fused transformer fast paths on a float16 accumulator.
 ### 2026-11-24: quantized kernels with two verdicts (`truestar.quant`, P25)
 
-Branch `wt/quant`. Research items GAP_COMPETITORS 5 and PAIN_RESEARCH_3 R4. torch 2.11, Triton
+Research items GAP_COMPETITORS 5 and PAIN_RESEARCH_3 R4. torch 2.11, Triton
 3.7.1, RTX 5070 Ti (sm_120) shared with other jobs. Docs: docs/QUANT.md. Codes TS460 to TS464.
 
 * **Formats as data.** INT8, INT4 (groups 32, 64, 128), FP8 E4M3 and E5M2 (channel or tensor
@@ -2377,16 +2401,16 @@ row wise `torch._scaled_mm` (refused on this GPU by torch 2.11), a published NVF
 decoded byte for byte (no downloads), other GPUs and the Hopper FP8 accumulator, end to end decode
 with CUDA graphs through a whole model, pretrained models, static activation scales, INT4 zero
 points and GPTQ or AWQ calibration.
-### 2026-11-24: vmap and forward mode as IR passes (P24)
+### 2026-11-24: batching and forward mode as IR passes (P24)
 
-Built `truestar.ir.vmap` and `truestar.ir.forward` (`jvp`, `jacfwd`, `jacrev`, `hessian`,
+Built `truestar.ir.batched` and `truestar.ir.forward` (`pushforward`, `jacobian`, `hessian`,
 `linearize`), docs/TRANSFORMS.md. Program to program: no batched tensor type, no dual numbers, one
 program for every batch size. Measured on this machine (CPU, torch 2.11, float64 unless stated):
 
-* **vmap equals the per element loop.** 301 cases: the 89 reverse mode corpus programs with all
+* **batched equals the per element loop.** 301 cases: the 89 reverse mode corpus programs with all
   inputs batched, only the first batched and the batch on the last axis, plus 34 cases for the rest
   (batched indices, per element weights, cond with a per element predicate, while loops with per
-  element trip counts, custom_vjp, sampling). Worst 3.4e-16, bar 1e-12. Every node's batched type is
+  element trip counts, custom_grad, sampling). Worst 3.4e-16, bar 1e-12. Every node's batched type is
   checked as it is emitted; that check found a wrong attention rule during development.
 * **Cases torch.func.vmap refuses** (`scripts/transforms_compare.py`): `if` and `while` on data,
   random ops without a flag, `torch._foreach_add` (pytorch#200456). Truestar runs the first two
@@ -2395,7 +2419,7 @@ program for every batch size. Measured on this machine (CPU, torch 2.11, float64
   program (a loop that only ends for its own branch) terminates when the batch agrees; JAX always
   runs both branches.
 * **Speed, best of 21 on a shared machine:** per sample gradients of an MLP at batch 64: Truestar
-  vmap 0.52 to 0.70 ms against a Truestar loop of 6.3 to 8.5 ms; torch.func.vmap 0.59 to 1.59 ms
+  batched 0.52 to 0.70 ms against a Truestar loop of 6.3 to 8.5 ms; torch.func.vmap 0.59 to 1.59 ms
   against a torch loop of 6.4 to 6.7 ms. Branchy function at batch 256: 1.7 to 1.9 ms against a 33 to
   35 ms loop; torch.func refuses it. The vmapped program compiles unchanged
   (`CompiledExecutor("cpu", "float32")`, 1.2 ms, 1.2e-7 from the reference).
@@ -2404,31 +2428,31 @@ program for every batch size. Measured on this machine (CPU, torch 2.11, float64
   accuracy, and that loop equals `torch.func.jvp` exactly); dot product test `<J t, c> = <t, J^T c>`
   on all 89 corpus programs, every one of the 45 ops with both rules, worst 1.3e-14, bar 1e-12. Loops
   carry tangents as extra carried values: nothing stored per iteration.
-* **Jacobian family.** `jacfwd`, `jacrev` and `hessian` match torch.func to 1e-12; `jacfwd` with a
+* **Jacobian family.** `jacobian` (both modes) and `hessian` match torch.func to 1e-12; `jacobian(mode="forward")` with a
   symbolic batch serves two sizes from one program. Hessian of a TransformerEncoderLayer: 1.0e-15
   against `torch.func.hessian`, which itself raises `NotImplementedError` on that stock layer on the
   CPU (no forward AD for the CPU flash attention kernel; `jacrev(jacrev)` raises too) until the math
-  attention backend is selected by hand. MLP 16, 32, 16 at input [8, 16]: `jacfwd` 0.17 to 0.33 ms
+  attention backend is selected by hand. MLP 16, 32, 16 at input [8, 16]: `jacobian(mode="forward")` 0.17 to 0.33 ms
   against 0.88 to 1.44 ms, `hessian` 0.57 to 0.78 ms against 2.5 to 3.3 ms (call overhead dominates
   at this size; larger models not timed). `linearize` gives a linear program with no primal node,
-  equal to `jvp` to 1e-14.
+  equal to `pushforward` to 1e-14.
 * **Tests can fail:** a softmax batching rule that does not move its dim, a conv rule that mixes
   elements and a mistyped sum rule are caught; a forward tanh rule with `1 - y` and a softmax rule
   missing the `sum(t y)` term fail both finite differences and the dot product test.
-* Tests: tests/test_vmap.py 318, tests/test_forward.py 115. The first full suite run found that
+* Tests: tests/test_batched.py 318, tests/test_forward.py 115. The first full suite run found that
   importing `truestar.train` registers `log_softmax` and `all_reduce`, which the classification test
-  refused as unclassified; both now have vmap and forward rules.
+  refused as unclassified; both now have batched and forward rules.
 
 Not verified or not done: forward rules for `fmod`, `remainder`, `vector_norm`, `group_norm`,
-`rms_norm`, `adaptive_max_pool2d`; sharing the primal between the vmaps of `jacfwd` (no common
+`rms_norm`, `adaptive_max_pool2d`; sharing the primal between the vmaps of `jacobian(mode="forward")` (no common
 subexpression pass); timing on larger models and on the GPU; JAX not installed (its behavior is
 quoted from its docs and issues); the keyed `random` op of the rng branch is not on main, so its
-vmap rule is not written (it would be refused by name, never batched with one shared stream). Found
+batched rule is not written (it would be refused by name, never batched with one shared stream). Found
 on the way, not fixed: the reference `cumsum` of a rank 0 tensor raises `ZeroDivisionError`.
 
 ### 2026-11-24: compilers and runtimes as check backends (P22)
 
-Branch wt/backends. Research items: gap analysis item 1 and pain research round 3 R2, both with
+Research items: gap analysis item 1 and pain research round 3 R2, both with
 their redesign sections. Docs: docs/BACKENDS.md (new). torch 2.11; Inductor with Triton 3.7.1 (ml
 venv) and 3.6.0 (cv venv); ONNX Runtime 1.20.1 CPU (ml) and 1.29.0 GPU (cv); TensorRT 10.16.1; RTX
 5070 Ti shared with other jobs. Rows served: P22 (new), P4, never introduce #1 and #2.
@@ -2480,15 +2504,15 @@ idle GPU for timings.
 quoted from its docs and issues). (The keyed `random` op was not on main when this entry was
 written; its rule is the next entry.) Found on the way, not fixed: the reference `cumsum` of a rank 0 tensor raises `ZeroDivisionError`.
 
-### 2026-11-24: vmap of the keyed random op (P24, after the rng merge)
+### 2026-11-24: batched of the keyed random op (P24, after the rng merge)
 
 * Merging main brought the keyed `random` op (docs/RANDOM.md), and `test_every_ir_op_has_a_batching_rule`
   refused it as unclassified, as designed. Rule: element k draws exactly the op with k appended to its
-  streams (`fold(K, k)`, the scheme's own rule for a loop index), so vmap of a random function equals a
+  streams (`fold(K, k)`, the scheme's own rule for a loop index), so batched of a random function equals a
   loop over the batch. Vectorized: a new op `random_batched` (row k is `random(key, *streams, k)`) with
   `truestar.rng.generate_batch`, one `mix` over `arange` for the row keys, no Python loop; a new op name
   so that a consumer that does not know it fails instead of drawing one shared stream. The compiler's
-  random step runs it on the CPU and CUDA. A batched key or stream and vmap of vmap use the exact per
+  random step runs it on the CPU and CUDA. A batched key or stream and `batched` of `batched` use the exact per
   element loop with the same rule.
 * Verified for uniform, normal (float32 and float64), bernoulli and randint: each row bitwise equal to the
   op alone with the extra stream and to the python definition; rows independent (correlation below 0.02
@@ -2496,12 +2520,12 @@ written; its rule is the next entry.) Found on the way, not fixed: the reference
   reference runs, the Triton kernel row by row and the compiled executor on CPU and CUDA give the same
   bits (RTX 5070 Ti). A native function with `ops.dropout` and `ops.normal` vmaps to two
   `random_batched` nodes with the key unbatched.
-* Tests: tests/test_vmap.py 337 (13 new, 5 of them on CUDA), tests/test_forward.py 117. The merge also
-  brought 2 new reverse mode corpus programs: vmap now checks 307 cases against the loop (worst 3.4e-16)
+* Tests: tests/test_batched.py 337 (13 new, 5 of them on CUDA), tests/test_forward.py 117. The merge also
+  brought 2 new reverse mode corpus programs: batched now checks 307 cases against the loop (worst 3.4e-16)
   and the dot product test 91 programs (worst 1.3e-14).
 ### 2026-11-24: WebGPU as a local check backend (`truestar check --backends webgpu`)
 
-Branch `wt/webgpu`. Gap research item 4 with items 6 (residency) and 8 (observer guard). Docs:
+Gap research item 4 with items 6 (residency) and 8 (observer guard). Docs:
 docs/WEBGPU.md. Codes TS560 to TS566. Machine: Windows 11, RTX 5070 Ti and AMD Radeon integrated
 GPU, onnxruntime 1.29.0, onnxruntime-ep-webgpu 0.6.0, wgpudawn 0.33.0.0, torch 2.11 (cv venv).
 
@@ -2556,7 +2580,7 @@ rediscovered (float16 ResNet18 at 224 px is clean; inputs above 2048 px not run)
 layer norm do not accumulate in float16 here, MatMul does for the shapes above.
 ### 2026-11-24: static memory planner and verified recomputation (P23)
 
-Branch `wt/memplan`. Research items R5 and R6 (GAP_PYTORCH_JAX) and item 7 (GAP_COMPETITORS).
+Research items R5 and R6 (GAP_PYTORCH_JAX) and item 7 (GAP_COMPETITORS).
 Docs: docs/MEMORY.md (new). RTX 5070 Ti, torch 2.11, CUDA 12.8, float32, GPU shared with other jobs.
 
 * **Planner.** `cp.memory_plan({"B": 64})` plans one call from a meta tensor dry run and the IR
@@ -2589,7 +2613,7 @@ Docs: docs/MEMORY.md (new). RTX 5070 Ti, torch 2.11, CUDA 12.8, float32, GPU sha
   attention probabilities and the layer norm's centred input). Recompute stops at 89.5 MiB, above
   checkpointing's 63.6. Recompute compile time 5.4 s to 8.8 s. No static arena, so fragmentation is not
   addressed.
-* **Tests.** tests/test_memory.py, 24 tests. Full suite with the GPU visible, after merging main (7deab07): 2129 passed, 2 failed, 4 skipped (2 CPU loop nest cases with no GPU loop shape, 1 slow scalar CPU path, 1 float16 case below tolerance on the CPU reference too) in 20 min. The 2 failures also fail on main itself: `test_ir_ops.py::test_op_matches_pytorch_float64[einsum]` (torch.export specializes B to 2) and `test_vmap.py::test_every_ir_op_has_a_batching_rule` (the `random` op has no batching rule). Tests can fail: guard always yes fails 4, planner that
+* **Tests.** tests/test_memory.py, 24 tests. Full suite with the GPU visible, after merging main (7deab07): 2129 passed, 2 failed, 4 skipped (2 CPU loop nest cases with no GPU loop shape, 1 slow scalar CPU path, 1 float16 case below tolerance on the CPU reference too) in 20 min. The 2 failures also fail on main itself: `test_ir_ops.py::test_op_matches_pytorch_float64[einsum]` (torch.export specializes B to 2) and `test_batched.py::test_every_ir_op_has_a_batching_rule` (the `random` op has no batching rule). Tests can fail: guard always yes fails 4, planner that
   forgets frees fails 12, recompute bitwise check skipped fails 1. Building them found a real
   disagreement: the static schedule planned a write over an expand view (which does not cover its
   storage); the guard refused it, the plan counted it. The walk now mirrors the guard.
@@ -2602,7 +2626,7 @@ take a `torch.export.Dim` without an upper bound.
 
 ### 2026-11-24: sentinels (compiled in runtime checks) and `truestar profile` (P27)
 
-Branch `wt/sentinels`. Research items R13 and R14 (GAP_PYTORCH_JAX.md) and competitor item 14
+Research items R13 and R14 (GAP_PYTORCH_JAX.md) and competitor item 14
 (GAP_COMPETITORS.md). New row P27; never introduce #2 (no false alarms), #4 (overhead measured)
 and #6 (no cryptic errors). Docs: docs/COMPILER.md (Sentinels), docs/PROFILE.md (new),
 docs/AGENT_INTERFACE.md (codes TS500 to TS504, TS510 to TS512). RTX 5070 Ti shared with other
@@ -2661,7 +2685,7 @@ jobs, torch 2.11, CUDA 12.8, Triton 3.7.1, Windows.
   fourth, `test_dlpack.py::test_cuda_consumer_stream_waits_for_the_producer`, failed under the
   full suite's load and passed 6 of 6 runs alone, with and without this branch; it is a timing
   sensitive two stream test from the interop branch and was not changed.
-* After merging main (41adc00) into `wt/sentinels`: the sentinels, profile, codes, region check,
+* After merging main (41adc00) into the feature branch: the sentinels, profile, codes, region check,
   runtime, compiler and kernel test files 394 passed, 4 skipped; full suite with the GPU visible
   (22 min 25 s) 2158 passed, 8 skipped, 1 failed. The failure,
   `test_ir_ops.py::test_op_matches_pytorch_float64[einsum]` (torch.export reports a violated
@@ -2694,7 +2718,7 @@ read may cost less), Nsight Systems as a third timing reference.
 
 ### 2026-11-24: parallel layouts against the single device step (`truestar parallel`, P34, research R5)
 
-Branch wt/parallel. Research item R5 with its redesign part. Docs: docs/PARALLEL.md (new). Codes
+Research item R5 with its redesign part. Docs: docs/PARALLEL.md (new). Codes
 TS680 to TS690. torch 2.11 CPU; every rank simulated (threads in one process, or gloo CPU
 processes); the one GPU on this machine is not used.
 
@@ -2733,7 +2757,7 @@ pipeline, vocabulary and expert parallel; bfloat16 effects of a layout.
 
 ### 2026-11-24: training spike shadow and replay (`truestar replay`, P35, research R9)
 
-Branch wt/parallel. Research item R9 with its redesign part. Docs: docs/SPIKES.md (new). Codes
+Research item R9 with its redesign part. Docs: docs/SPIKES.md (new). Codes
 TS691 to TS697. torch 2.11, float16 and bfloat16 training on the CPU.
 
 * **Redesign against rewind and skip.** The watch keeps a checkpoint every few steps, every batch,
@@ -2765,7 +2789,7 @@ replay.
 
 ### 2026-11-24: conformance of a deployed artifact (`truestar conform`, P31)
 
-Branch wt/conform. Research items: gap analysis (GAP_DEVICES_FRAMEWORKS) items 3, 6, 8 and 10 with
+Research items: gap analysis (GAP_DEVICES_FRAMEWORKS) items 3, 6, 8 and 10 with
 their redesign sections. Docs: docs/CONFORM.md (new), docs/AGENT_INTERFACE.md (codes TS620 to
 TS639). Installed: ai-edge-litert 2.4.0 (plus backports.strenum) into the ml and cv venvs, torch
 and numpy unchanged. cv venv: torch 2.11, onnxruntime-gpu 1.29.0, onnxruntime-ep-webgpu 0.6.0,
@@ -2773,7 +2797,7 @@ executorch 1.2.0; ml venv: onnxruntime 1.20.1. RTX 5070 Ti shared with other job
 
 * **Command.** `truestar conform model.py ARTIFACT` for .onnx (`ort:cpu`, `ort:cuda`,
   `ort:webgpu`), .tflite (`tflite:interp`, `tflite:ref`, `tflite:cpu`, `tflite:gpu`,
-  `tflite:gpu-f32`), .pte (`pte:cpu`) and .tsx (`tsx:reference`, `tsx:cpu`, `tsx:cuda`). Core ML
+  `tflite:gpu-f32`), .pte (`pte:cpu`) and .tstar (`tstar:reference`, `tstar:cpu`, `tstar:cuda`). Core ML
   is refused with the reason (TS620): no Windows wheel of coremltools 9.0 and `predict()` needs
   macOS. `truestar conform replay BUNDLE ARTIFACT` is the upgrade baseline.
 * **Redesign against the quickstart's one input allclose.** The verdict comes from the unmodified
@@ -2820,7 +2844,7 @@ localization below the outputs.
 
 ### 2026-11-24: engines and other frameworks as port candidates (P32, gap items 11 and 12)
 
-Branch wt/port2. Research items: GAP_DEVICES_FRAMEWORKS.md items 11 and 12 with their redesign
+Research items: GAP_DEVICES_FRAMEWORKS.md items 11 and 12 with their redesign
 sections. Docs: docs/PORT_ENGINES.md (new). Installed into the ml venv (torch 2.11.0+cu128 and
 numpy 2.2.6 pinned, nothing else changed): llama-cpp-python 0.3.38 (CPU wheel), gguf 0.19.0 (tests
 only, to cross check the decoders), jax 0.6.2, jaxlib 0.6.2, flax 0.10.7, keras 3.12.4 and their
@@ -2940,7 +2964,7 @@ first call cost (unchanged: attention S8192 is 155 s here against 72 to 83 s on 
 Triton compile and search).
 ### 2026-11-24: localized faults in `truestar check` and per element kernel verification
 
-Branch wt/checkrows. Adversarial review (`<research>` ADVERSARIAL_REVIEW.md) findings 4.1 and
+Adversarial review (`<research>` ADVERSARIAL_REVIEW.md) findings 4.1 and
 4.2, ranked fixes 2 and 9. Never introduce #2 (no false alarms) and #3 (no silent wrong results of
 our own). RTX 5070 Ti shared with other jobs, torch 2.11, ml venv.
 
@@ -2995,7 +3019,7 @@ held out kernel sets of review item 1.7.
 
 ### 2026-11-24: native convolution and pooling kernels (strided indices, conv and window shapes)
 
-Branch `wt/conv`. Research item 6 of the competitor gap list (native convolution and pooling) with
+Research item 6 of the competitor gap list (native convolution and pooling) with
 its redesign: implicit GEMM on a kernel family of its own, fused epilogues, every kernel verified.
 Docs: docs/KERNEL_IR.md (strided indices, conv and window shapes), docs/history/COMPILER_LOG.md (convolution
 rules), docs/AUTODIFF.md (gradient ops). RTX 5070 Ti shared with another agent's matmul benchmarks,
@@ -3135,7 +3159,7 @@ gradient (no kernel rule or no gradient rule); split K for deep layers and the w
 channels_last activations end to end (kernels read any strides, but the compiler writes NCHW);
 batch norm in training mode inside a conv epilogue.
 
-After the merge with main (matmul2 split K, TF32 following torch, forward mode and vmap passes),
+After the merge with main (matmul2 split K, TF32 following torch, forward mode and batching passes),
 one rerun of `scripts/bench_conv.py --models resnet18 --batches 64` (same method, ms):
 
 | precision | eager | torch.compile | Truestar | Truestar, graph | before the merge (Truestar, torch.compile) |
@@ -3148,12 +3172,12 @@ Truestar held within 1% in every precision, still 23 kernels and 0 library kerne
 moved by factors of 1.27 to 1.63 between the two runs on the shared GPU, and in this run it is ahead in fp16
 (Truestar 1.21x slower), so the claim above that resnet18 at batch 64 is at or below torch.compile
 holds for fp32 and tf32 in both runs and for fp16 in the first run only. The merge also needed
-forward mode and batching rules for the three gradient ops (bilinear tangents; the vmap batch joins
+forward mode and batching rules for the three gradient ops (bilinear tangents; the batch `batched` adds joins
 the op's batch dim, or the channels with the groups multiplied); tests/test_forward.py and
-tests/test_vmap.py run them on the same corpus cases (474 passed).
+tests/test_batched.py run them on the same corpus cases (474 passed).
 
 After the second merge with main (memory planner and recompute, WebGPU backend, opt_einsum off
-while tracing): the targeted runs (conv, compiler, kernel, runtime, region, forward, vmap, memory,
+while tracing): the targeted runs (conv, compiler, kernel, runtime, region, forward, batched, memory,
 IR op and code uniqueness tests) gave 1201 passed, 4 skipped; the full suite with the GPU visible
 gave 2311 passed, 1 failed, 13 skipped in 37 min 39 s. The failure is the 60 s budget of
 tests/test_examples.py::test_fault_demo_blames_the_cuda_only_layer, which took 61.1 s under the full
@@ -3173,12 +3197,12 @@ Tests after this merge: tests/test_conv_kernels.py, test_sentinels.py, test_memo
 test_codes_unique.py and the compiler, kernel, runtime and region test files gave 581 passed, 1
 failed, 4 skipped; the failure was tests/test_kernel_tune.py::test_tuning_picks_a_config_and_a_second_process_reuses_it,
 whose subprocess got "CUDA device busy" on the shared GPU, and it passed in two reruns. The full
-suite (already running when the coordinator asked for targeted runs only) then gave 2455 passed, 0
+suite (already running when the maintainer asked for targeted runs only) then gave 2455 passed, 0
 failed, 17 skipped in 34 min 19 s with the GPU visible.
 
 ### 2026-11-24: precision planner (`truestar compile --precision auto`, P33)
 
-Branch `wt/precplan`. Research item GAP_COMPETITORS 4 with its Redesign section. Docs:
+Research item GAP_COMPETITORS 4 with its Redesign section. Docs:
 docs/PRECISION.md (new). Codes TS660 to TS670. RTX 5070 Ti shared with other suites the whole time
 (up to 15.8 of 16 GB used by other jobs), torch 2.11, Triton 3.7.1.
 
@@ -3207,7 +3231,7 @@ docs/PRECISION.md (new). Codes TS660 to TS670. RTX 5070 Ti shared with other sui
   budget unreachable that float32 met (the most accurate plan is now gated last).
 * **Tests can fail:** tests/test_precplan.py 16 tests; range skipped, kernel verdict ignored, held
   out gate disabled, tie groups or merging removed each fail their test (restored).
-  tests/test_examples.py gains the precision example. Not run: the full suite (coordinator runs it
+  tests/test_examples.py gains the precision example. Not run: the full suite (the maintainer runs it
   after merging).
 
 Not verified or not done: per node precision in the compiled executor (plans run as PyTorch
@@ -3217,7 +3241,7 @@ planning times (130 s and 437 s were measured under contention, the ViT one befo
 fixes), an MCP tool, other GPUs.
 ### 2026-11-24: a native layer library, optimizers and one program training steps (P36)
 
-Branch wt/nnlib. Docs: docs/NN.md and docs/OPTIM.md (new), docs/FRONTEND.md, docs/COMPILER.md,
+Docs: docs/NN.md and docs/OPTIM.md (new), docs/FRONTEND.md, docs/COMPILER.md,
 docs/MEMORY.md, docs/AGENT_INTERFACE.md (codes TS760 to TS766). torch 2.11, numba 0.68.1, ml venv,
 RTX 5070 Ti shared with other jobs. Nothing installed.
 
@@ -3306,7 +3330,7 @@ SM count; decode runs one program per batch and head, which a split over keys wo
 
 ### 2026-11-24: transformer inference against eager PyTorch and torch.compile (P38)
 
-Branch `wt/xfmrperf`. New: `kernel/library.py`, `compiler/graphs.py`, `scripts/bench_xfmr.py`,
+New: `kernel/library.py`, `compiler/graphs.py`, `scripts/bench_xfmr.py`,
 tests/test_xfmr_perf.py (21), codes TS800 to TS802. Docs: docs/history/COMPILER_LOG.md (Transformer inference
 speed), docs/KERNEL_IR.md, docs/LLM.md, docs/RUNTIME.md. RTX 5070 Ti, torch 2.11.0+cu128, Triton
 3.7.1, Windows. **Every number here is provisional** until the dedicated fair rerun on an idle GPU:
@@ -3420,8 +3444,8 @@ SwiGLU intermediate under 3 MB, so they were not built); cuBLAS for bf16 and fp1
 float32 kernels have the cuBLAS form); paged KV attention reading the block table directly.
 ### 2026-11-24: cross chip fingerprint on three GPUs (`truestar fingerprint`, P41)
 
-Branch wt/fpchip. Research items: ADVERSARIAL_REVIEW.md section 2 and fix items 1, 7 and 12;
-LAUNCH_STRATEGY.md section 6 item 1. Docs: docs/CROSS_CHIP.md (new, the claim wording and the table),
+Research items: ADVERSARIAL_REVIEW.md section 2 and fix items 1, 7 and 12;
+Docs: docs/CROSS_CHIP.md (new, the claim wording and the table),
 docs/KERNEL_IR.md 6b, docs/AGENT_INTERFACE.md (TS740 to TS750). GPUs: RTX 5070 Ti (shared with other
 jobs for the first runs), Kaggle Tesla T4 through the private kernel sharvenrane/truestar-fingerprint-t4,
 RTX 5060 Laptop through the first script's files only.
@@ -3459,7 +3483,7 @@ RTX 5060 Laptop through the first script's files only.
   fingerprint from another GPU; the 11 that existed at commit a73d121 also passed on the T4). Counting
   attention, softmax rows and loops as config free makes the pin test fail; restored. Touched test
   files: tests/test_fingerprint.py and tests/test_codes_unique.py, 15 passed, 1 skipped; a full suite
-  run on commit 335fc92 gave 2263 passed, 18 skipped (the coordinator runs the full split suite after
+  run on commit 335fc92 gave 2263 passed, 18 skipped (the maintainer runs the full split suite after
   merging).
 
 Not verified: Ampere, Ada, Hopper and datacenter Blackwell, AMD, Apple, Intel, CPU rows, other drivers on
@@ -3467,7 +3491,7 @@ one GPU, torch other than 2.11.0, the new cases on the 5060 Laptop, the per kern
 and bfloat16 differences.
 ### 2026-11-24: real multi GPU ranks: data parallel, tensor parallel, sharded state (P39)
 
-Branch wt/multigpu. Docs: docs/PARALLEL.md (Real ranks), docs/TRAINING.md (Multi GPU),
+Docs: docs/PARALLEL.md (Real ranks), docs/TRAINING.md (Multi GPU),
 docs/AGENT_INTERFACE.md (codes TS820 to TS825). Hardware: Kaggle GPU T4 x2 (private kernel
 sharvenrane/truestar-multigpu-t4x2, two Tesla T4, NCCL 2.28.9, torch 2.11.0+cu130, versions 1 and
 2), and the desktop RTX 5070 Ti with the laptop RTX 5060 over the wireless network (gloo, torch 2.11.0+cu128). All
@@ -3522,7 +3546,7 @@ pipeline parallel, data parallel with batch norm statistics or dropout on the na
 loss scaling with data parallel, the native step on a large model.
 ### 2026-11-24: Metal backend for the kernel IR (P40)
 
-Branch wt/metal. A third code generator next to Triton and numba: `kernel/metal_backend.py` writes
+A third code generator next to Triton and numba: `kernel/metal_backend.py` writes
 Metal Shading Language from the kernel IR (no code from MLX, PyTorch's MPS kernels or tinygrad), and
 `torch.mps.compile_shader` compiles it at run time and launches it on the MPS tensors in torch's
 command stream. Chosen over PyObjC (`pyobjc-framework-Metal` installs cleanly, but needs the
@@ -3572,14 +3596,14 @@ for training steps (the native training tests, sentinels), resnet18 and other co
 Metal (the `loops` shape will be slow), anything above 32 bit sizes.
 ### 2026-11-24: AMD GPU target (ROCm, HIP) for the kernel IR (P43, docs/ROCM.md)
 
-Branch wt/rocm. No AMD GPU was used: the laptop's Radeon 780M was busy and not cleared for use, and
+No AMD GPU was used: the laptop's Radeon 780M was busy and not cleared for use, and
 no cloud account was touched. Everything below is compile only.
 
 * Triton 3.7.1 carries its AMD backend in the Windows wheel of the ml venv and in the Linux wheel,
   and lowers to an AMDGPU code object with no ROCm installed:
   `triton.compile(ASTSource(fn, signature, constexprs, attrs), target=GPUTarget("hip", arch, wave))`.
-  On the CPU server a venv `/srv/truestar/venv-rocm` was made for it (Triton 3.7.1 only; torch and
-  numpy come from `/srv/truestar/venv` through a .pth file). No ROCm build of torch was installed.
+  On the CPU server a separate venv was made for it (Triton 3.7.1 only; torch and
+  numpy come from the main venv through a .pth file). No ROCm build of torch was installed.
 * `truestar.kernel.rocm`: a target table (gfx942 MI300X: wave 64, 304 CUs, MFMA, xf32; gfx1100 RX
   7900 XTX: wave 32, 96 CUs, WMMA; gfx1103 Radeon 780M: wave 32, 12 CUs, WMMA; 64 KiB of LDS per
   workgroup; scratch per lane from LLVM's largest scratch per wave), `current_target()` from the
@@ -3731,7 +3755,7 @@ Not verified: the compiled executor does not choose the quantized cache yet (a l
 channel scales; GPUs other than this one; head dims other than 128 in the benchmark.
 ### 2026-11-24: op and layer coverage against PyTorch (P42)
 
-Branch wt/coverage. Docs: docs/MODEL_COVERAGE.md (the measurement and the per op and per model
+Docs: docs/MODEL_COVERAGE.md (the measurement and the per op and per model
 tables), docs/IR.md, docs/AUTODIFF.md, docs/TRANSFORMS.md, docs/COMPILER.md, docs/NN.md,
 docs/AGENT_INTERFACE.md (codes TS860, TS861). torch 2.11, torchvision 0.26, transformers 4.48, ml
 venv, RTX 5070 Ti. Nothing installed, nothing downloaded.
@@ -3759,7 +3783,7 @@ venv, RTX 5070 Ti. Nothing installed, nothing downloaded.
   `minimum`, `fmod`, `remainder`, `cos`, `sin`, `log`, `abs`, `reciprocal`; lowerings for
   `group_norm`, `rms_norm`, `vector_norm`, `adaptive_max_pool2d`; a forward rule for `fmod` and
   `remainder`; a new op `frozen` (no derivative). 31 new finite difference cases, each also in the
-  forward mode dot product test and the vmap test.
+  forward mode dot product test and the batched test.
 * **Compiler** (`compiler/coverage_rules.py`): kernels for `triu`, `tril`, constant `pad`, `flip`,
   `slice_scatter`, `select_scatter`, `pow` with any constant exponent, float `maximum` and `minimum`
   (NaN propagates); norms compiled through their lowerings; integer casts, `argmax`, `argmin` and
@@ -3777,8 +3801,8 @@ venv, RTX 5070 Ti. Nothing installed, nothing downloaded.
   multiplies by float32 1/6 (3e-8 relative).
 * **Tests run** (the rule of this branch: touched files plus the shared list): test_codes_unique,
   test_ir_ops, test_hf_models (67, with a training step test per model and no fallback asserted),
-  test_vmap, test_forward, test_autodiff, test_op_coverage (new, 381: every layer's value, gradient,
-  vmap and forward mode), test_compiler_coverage (new, 25), test_compiler_elementwise_more,
+  test_batched, test_forward, test_autodiff, test_op_coverage (new, 381: every layer's value, gradient,
+  batching and forward mode), test_compiler_coverage (new, 25), test_compiler_elementwise_more,
   test_nn_more (new, 25): 1307 passed, 7 skipped. Three existing tests were changed because they asserted
   a refusal that is now support (reflect padding, pow with exponent 1.7, `fmod` without a forward
   rule); each now checks the support and keeps a refusal of what is still unsupported. The autodiff classification test lists the four new lowerings.
@@ -3828,7 +3852,7 @@ Not verified: a trained model's keys (all data random), prefill through the quan
 runs the float dense step), sequences of different lengths in one batch, other GPUs.
 ### 2026-11-24: compiled training speed and memory (P37, `CompiledTrainStep`)
 
-Branch `wt/trainperf` (on `wt/conv`). Docs: docs/TRAINING.md (Compiled, with every table),
+Docs: docs/TRAINING.md (Compiled, with every table),
 docs/history/COMPILER_LOG.md (Training programs; ill conditioned outputs under Verification), docs/MEMORY.md
 (donated input first), docs/AUTODIFF.md (store what the backward reads), docs/KERNEL_IR.md
 (`expm1`). Codes TS780, TS781, TS782. RTX 5070 Ti shared with other jobs, torch 2.11, Triton 3.7.1,
@@ -3845,7 +3869,7 @@ float32), so it could not run.
 Changes:
 
 * `log_softmax`, `erf`, `expm1` lowering rules; `expm1` added to the kernel IR (all four backends)
-  and to the IR (shape, reference, gradient, forward rule, vmap, importer, finite difference case);
+  and to the IR (shape, reference, gradient, forward rule, batched, importer, finite difference case);
   Adam's `1 - b^t` is `-expm1(t ln b)`.
 * The relu gradient reads `y > 0` from its output, so the input is not stored (TinyLM gradient
   program peak 4.12 to 3.47 MiB, the six layer LM step 128 to 104 MiB).
@@ -3909,7 +3933,7 @@ tests/test_train.py (op set and the broken bias correction break follow `expm1`)
 a time: test_train_compiled 10 passed; test_conv_kernels 124; test_memory 25; test_autodiff 132;
 test_autodiff_cf 93; test_codes_unique 3; test_compiler 95 (2 skipped); test_compiler_elementwise_more
 8; test_compiler_tf32 11; test_kernel 141 (1 skipped); test_kernel_gpu_verify 14; test_kernel_tune 43;
-test_kernelcheck 22; test_forward 123; test_vmap 355; test_train 46; test_train_ir 9.
+test_kernelcheck 22; test_forward 123; test_batched 355; test_train 46; test_train_ir 9.
 
 Tests can fail (manual breaks, restored, measured before the allowance became opt in): without the
 allowance the ill conditioned AdamW test fails (ProgramMismatchError); with the copy back inside the
@@ -4098,7 +4122,7 @@ caches, the split KV decode named; with test_codes_unique and test_agent, 38 pas
 
 ### 2026-11-24: lean test on rounding errors and the summation order probe (P47)
 
-Branch wt/numprobe. Research items: LIVE_RESEARCH_2026_11.md 1.2 (rank 7) and 1.1 (rank 6). Docs:
+Research items: LIVE_RESEARCH_2026_11.md 1.2 (rank 7) and 1.1 (rank 6). Docs:
 docs/BIAS.md and docs/ORDERPROBE.md (new), docs/COMPILER.md Verification, docs/AGENT_INTERFACE.md
 (TS960 to TS966; TS960 to TS979 reserved, none used on origin/main or any wt/* branch before).
 
@@ -4140,9 +4164,9 @@ matmuls and layer norms in the probe case.
 
 ### 2026-11-24: coverage refresh to current transformers and the 2025 to 2026 families (P46)
 
-Branch wt/cov26 from e96cd2c. Docs: docs/MODEL_COVERAGE.md ("Current models" and the regenerated
+Docs: docs/MODEL_COVERAGE.md ("Current models" and the regenerated
 tables), docs/AGENT_INTERFACE.md (TS940 to TS942). Research item: LIVE_RESEARCH_2026_11.md 5.1
-(ranked 9). Run on the Linux server in a new venv `/srv/truestar/venv-cov26` (transformers 5.24.0,
+(ranked 9). Run on the Linux server in a new venv (transformers 5.24.0,
 the latest stable release, torch 2.11.0 CPU, torchvision 0.26.0, numba 0.68.1, Python 3.12; CPU
 only, nice 19). The Windows envs were checked and not changed (`ml`, `ts`: transformers 4.48.0;
 `cv`: 5.17.0). Nothing downloaded; every model is a config built in code with random weights.
@@ -4199,7 +4223,7 @@ tie routing report, 4.3, and chunk size invariance, 5.2).
 
 ### 2026-11-24: MX formats, FP8 variant trap, keyed stochastic rounding (P50)
 
-Branch wt/lpfmt. Details and every number in docs/QUANT.md (last section); data in
+Details and every number in docs/QUANT.md (last section); data in
 results/lowp/study.json from scripts/lowp_study.py.
 
 * MXFP8 / MXFP4 tables equal ml_dtypes on every code; three scale rules (OCP v1.0 floor,
@@ -4221,7 +4245,7 @@ results/lowp/study.json from scripts/lowp_study.py.
 
 ### 2026-11-24: first real NPU numerics through Qualcomm AI Hub (P45, docs/QAIHUB.md)
 
-Branch wt/qaihub. A fixed battery (float MLP, residual conv net and transformer encoder layer with 13
+A fixed battery (float MLP, residual conv net and transformer encoder layer with 13
 taps in one ONNX file; a QDQ INT8 MLP with 3 taps) ran on a Galaxy S26, a Galaxy S21, a Snapdragon X
 Elite laptop and a Dragonwing RB3 Gen 2 board through TFLite, QNN DLC and ONNX Runtime with the QNN
 EP. 25 AI Hub jobs (7 compiles, 18 inferences). `truestar conform qaihub DIR` judges a saved results
@@ -4363,7 +4387,7 @@ no measured gain, and the launch deadline. Revisit on a GPU where one decode ker
 a microsecond (a larger SM count at batch 1), where the gaps are a larger share.
 ### 2026-11-25: sim:hexagon fitted to real Snapdragon outputs (P59, docs/DEVICES.md section 7)
 
-Branch wt/hexsim. The P45 battery outputs (S26 v81 TFLite and DLC NPU, X Elite v73 DLC and ORT QNN
+The P45 battery outputs (S26 v81 TFLite and DLC NPU, X Elite v73 DLC and ORT QNN
 NPU) fitted into a `sim:hexagon` profile and measured against them.
 
 * GELU on the HTP is fused into the linear layer before it (fed the accumulator, the fitted curve
@@ -4398,48 +4422,94 @@ NPU) fitted into a `sim:hexagon` profile and measured against them.
 Branches that could not edit this file reported these updates; numbers are theirs, measured on the
 branch (reports under `<research>/<branch>/REPORT.md`).
 
-* P7 (wt/lossimp): 63 of 63 torchvision classifiers export with a real check; googlenet's random init
+* P7: 63 of 63 torchvision classifiers export with a real check; googlenet's random init
   gave the same output for every input, so `scripts/export_zoo.py` now measures batch norm statistics
   on random inputs for such a model (float64 error 4.9e-14, runner error 1.6e-5).
-* P11 (wt/ci): `.github/workflows/install-check.yml`: fresh venv, CPU torch, wheel, quickstart and CPU
+* P11: `.github/workflows/install-check.yml`: fresh venv, CPU torch, wheel, quickstart and CPU
   smoke on windows-latest, ubuntu-latest, macos-latest (macOS 26 arm64), Python 3.12. Not run on
   GitHub yet. The `mcp` extra is pinned below 2 (mcp 2.3.0 removed the API `truestar mcp` uses).
-* P20 (wt/lossrng): keyed normal draws 1.15x to 1.9x (float32) and 1.32x (float64) the time of
+* P20: keyed normal draws 1.15x to 1.9x (float32) and 1.32x (float64) the time of
   torch.randn on A10G, L4, T4 at 1e8 draws; bits unchanged (0 of 1e8 differ). Float32 parity needs a
   cheaper, versioned bit definition (owner decision).
-* P24 (wt/lossrng): the six forward rules are on main (e37a50b), not missing; the remaining gap is the
+* P24: the six forward rules are on main (e37a50b), not missing; the remaining gap is the
   reverse rule for `slice` with a step over a symbolic dim.
-* P32 (wt/servecpp): `truestar conform llamacpp`: official build v1.0.0, CPU; 0 of 9,216 clean
+* P32: `truestar conform llamacpp`: official build v1.0.0, CPU; 0 of 9,216 clean
   positions over tolerance in 128 runs; 4 of 4 engine setting faults and 16 of 16 conversion faults
   caught with the right blame; threads never change bits, flash attention and Q4_K_M batch do;
-  detected only (TS1310 to TS1319). (wt/servegpu): serving engines change answers under batching,
+  detected only (TS1310 to TS1319). Serving engines change answers under batching,
   prefix caching and chunked prefill, and nothing showed by how much or whether a token flip is a
   tie: `truestar conform vllm` and `sglang` on an L4: both engines change bits under all three, every
   flip is a near tie, a planted rope_theta is caught (TS1320 to TS1329). TensorRT-LLM refused by name
   (TS1321).
-* P42 (wt/lossnative): 0 of 161 ops with a torch step on the device (was 10); native gathers 1.3x to
+* P42: 0 of 161 ops with a torch step on the device (was 10); native gathers 1.3x to
   3.6x the torch step on an L4. On the CPU the cross entropy class pick (0.73x) and the adaptive max
   pool tap read (0.68x) are slower than the torch step they replace (owner decision: keep native or
   send back); `scatter_add` with an index over 64 times its column count stays on the torch step.
-* P45 (wt/lossimp): per channel INT8 TFLite written directly (`qaihub_battery.int8_tflite_bytes`) and
+* P45: per channel INT8 TFLite written directly (`qaihub_battery.int8_tflite_bytes`) and
   run locally (LiteRT CPU equals the intended integer arithmetic on 8,352 of 8,352 values); conform
-  reads quantized tensors as real numbers; the device run on AI Hub is pending. (wt/hexsim): P59.
-* P46 (wt/lossimp): 28 of 28 current families on transformers 5.24; SigLIP2 and Pixtral vision at a
+  reads quantized tensors as real numbers; the device run on AI Hub is pending; see P59.
+* P46: 28 of 28 current families on transformers 5.24; SigLIP2 and Pixtral vision at a
   fixed batch.
-* P64 (wt/moe), P65 (wt/mla), P66 (wt/tp4): ledger rows above.
+* P64, P65, P66: ledger rows above.
 
 Other branch findings:
 
-* wt/errmsg: a refusal named what is wrong but not what to type next, and four codes exist that
+* a refusal named what is wrong but not what to type next, and four codes exist that
   nothing emits (TS464, TS566, TS1044, TS1045, now marked reserved in docs/AGENT_INTERFACE.md).
   `scripts/audit_codes.py` lists every code's raise sites, docs row, tests and message grade; eight
   refusals reworded (tests/test_error_messages.py, 8 tests fail on the old text and pass on the new).
-* wt/docsrun: docs showed code that does not run: `scripts/check_docs_snippets.py` ran 99 items on
+* docs showed code that does not run: `scripts/check_docs_snippets.py` ran 99 items on
   the CPU; 6 of 71 blocks failed on a missing import at 9a9ad96, 0 after.
-* wt/switchdocs: 10 cookbook recipes and 3 switching examples run on the CPU under 60 s each (16
+* 10 cookbook recipes and 3 switching examples run on the CPU under 60 s each (16
   tests). Speculative decoding on the native KV cache is bitwise equal to greedy on the compiled CPU
   executor (24 of 24 logit rows), not on the float64 reference executor (1 of 24); CUDA not
   measured. Three fixes found by the recipes (memory plan with gather, two spurious warnings).
-* wt/covgen: the Euler scheduler step stays a documented gap, not a Truestar refusal: torch.export
+* the Euler scheduler step stays a documented gap, not a Truestar refusal: torch.export
   itself stops on `EulerDiscreteScheduler.step`'s Python branch on a tensor value before anything
   reaches Truestar (tests/test_vision_models.py keeps it failing as documented).
+
+### 2026-12-05: AMD CDNA3 matrix core rule and the window lemma per instruction (P74, docs/TENSOR_CORE_MODELS.md section 7)
+
+The CDNA3 FP16 and BF16 MFMA rule (groups of 8, products cut toward zero to 24 fraction bits, c
+added late with round down cuts at 32 and 31 bits, round to nearest even) is encoded from the two
+papers and checked on hand computed cases. The window lemma says the fp16 engine of portable tensor
+cores is exact on every CDNA3 FP16 and BF16 instruction; RDNA3, CDNA4 and unknown archs refuse
+(TS1334). The route needs a confirming probe record and an owner switch, neither exists, so no AMD
+block leaves the int8 engine and no kernel changed. Not done: the MI300X and 780M probe runs, any
+speed number, the Lean build.
+### 2026-12-05: bounds a verifier can use (P72, docs/ROUNDING_MODEL.md)
+
+* Rounding model: `truestar roundmodel` exports the CPU executor's arithmetic for a float32 model
+  (linear, matmul, last dim sums, add, sub, mul, neg, reshape, ReLU) and writes it only after the standard
+  library evaluator, reading the exported model, weights and inputs alone, reproduces every output
+  bit. ReLU MLPs at three shapes: 0 bits differ; the generic float32 model differs in 215 of 256,
+  5 of 5 and 19 of 21 outputs. Any other op is refused by name (TS1960); a wrong descriptor is
+  caught (TS1961). The exact tensor core block and order free sum descriptors equal their NumPy and
+  torch definitions; against the GPU kernel they are owed (OWED_GPU.md).
+* Slope tests: every stated bound tier (order free sum, opbounds worst and probable, the derived
+  tolerance, the CPU contraction) passes a K sweep to 262144 (65536 for the derived tolerance); a
+  seeded order free bound growing like sqrt(n), and a probable bound without its sqrt(n), pass every
+  run of the sweep and fail the slope (+0.508, +0.449). The derived tolerance against a sequential
+  float32 dot is the closest to its limit (top ratio slope +0.05, worst ratio 0.61 at K = 65536).
+* Declared ranges: on a trained (8, 24, 24, 3) ReLU MLP the exported model proves the run's class
+  at 19 of 20 class edge points (the twentieth is an exact tie) where the any order float32 bound
+  proves none; away from the edges its radii are about 1e-5 larger. Not a certification.
+* Per call GEMM enclosure (P73, plan insert 16a): `truestar.gemmbound.enclose_matmul`, one float32
+  GEMM of absolute values, a rigorous radius under `any_order_float32` or `cpu_executor`; no entry
+  outside it against rational arithmetic, adversarial rows reach 0.79 of it, within 1.004 of
+  opbounds' worst case bound up to K = 65536, about sqrt(K) above the probable one; its slope tier
+  passes to K = 262144. Opt in, no default path changes.
+* Never introduce: no false alarm (every honest tier passes, four seeds of the fast sweep), no
+  silent fallback (unsupported ops are refused, never approximated; nothing is written on a
+  mismatch). CPU dev box only.
+### 2026-12-06: certify or fall back for the order free sum (P67)
+
+`truestar.kernel.certsum.certified_order_free_sum` (opt in, CPU, numba): the bits of
+`ordersum.order_free_sum` for every input, decided per row by a float64 pass and a proven bound,
+with the exact integer path only for rows the bound cannot decide (docs/ORDER_FREE_SUM.md).
+tests/test_certsum.py: 0 mismatches against the torch, NumPy and kernel IR definitions on exhaustive
+pairs and triples of a small domain, midpoint rows built by exact integer arithmetic, 16 randomized
+sets and the order free sum's hard rows; removing either part of the bound gives wrong bits on the
+built rows. scripts/bench_certsum.py (CPU dev box only, not a ranking number): fallback rate 0.07%
+to 9.4% on Gaussian rows, 100% on cancelling halves; 0.50 to 0.79 ms against 2.15 to 2.18 ms for
+the exact path on 4 million terms. Defaults unchanged.

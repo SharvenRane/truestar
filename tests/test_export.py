@@ -41,7 +41,7 @@ def randomize_norms(model: nn.Module, seed: int = 0) -> nn.Module:
 
 
 def tv(name: str) -> nn.Module:
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.get_model(name, weights=None)).eval()
 
@@ -318,7 +318,7 @@ def test_export_keeps_batch_dynamic_through_a_three_operand_einsum(tmp_path):
     specialize the batch to the example size; the exporter traces with the search off."""
     torch.manual_seed(0)
     model = _ThreeOperandEinsum().eval()
-    path = tmp_path / "einsum.tsx"
+    path = tmp_path / "einsum.tstar"
     assert torch.backends.opt_einsum.enabled
     res = export(model, torch.randn(2, 5, 6), str(path))
     assert torch.backends.opt_einsum.enabled  # the setting is restored for the user
@@ -334,7 +334,7 @@ def test_export_keeps_batch_dynamic_through_a_three_operand_einsum(tmp_path):
 def test_export_dynamic_batch_preserved(tmp_path):
     """P7: export at batch 2, run at batch 7 and 1, same answers as PyTorch."""
     model = tv("resnet18")
-    path = tmp_path / "r18.tsx"
+    path = tmp_path / "r18.tstar"
     res = export(model, torch.randn(2, 3, 64, 64), str(path))
     assert [str(v.type) for v in res.program.inputs] == ["f32[B, 3, 64, 64]"]
     assert res.evidence["batch_range"] == [1, None]  # unbounded since 2026-11-24 (was [1, 1024])
@@ -354,7 +354,7 @@ def test_export_dynamic_batch_preserved(tmp_path):
                                   "squeezenet1_1", "mnasnet0_5"])
 def test_torchvision_classifier_exports_and_round_trips(name, tmp_path):
     model = tv(name)
-    path = tmp_path / f"{name}.tsx"
+    path = tmp_path / f"{name}.tstar"
     res = export(model, torch.randn(2, 3, 64, 64), str(path))
     assert all(c["passed"] and c["max_rel_error"] < 1e-12 for c in res.evidence["checks"])
     run = load(str(path))
@@ -369,10 +369,10 @@ def test_googlenet_exports_with_an_input_dependent_check(tmp_path):
     """googlenet's init (std 0.01 convolutions, default batch norm statistics) gives the same output
     for every input, so its export check was WEAK; with batch norm statistics measured on random
     inputs (as scripts/export_zoo.py does) it exports with no warning and round trips."""
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     model = torchvision.models.get_model("googlenet", weights=None).eval()
-    res = export(model, torch.randn(2, 3, 64, 64), str(tmp_path / "weak.tsx"))
+    res = export(model, torch.randn(2, 3, 64, 64), str(tmp_path / "weak.tstar"))
     assert res.evidence["warnings"]                       # the cause: input independent outputs
     for bn in model.modules():
         if isinstance(bn, nn.BatchNorm2d):
@@ -383,7 +383,7 @@ def test_googlenet_exports_with_an_input_dependent_check(tmp_path):
         for _ in range(4):
             model(torch.randn(8, 3, 64, 64))
     model.eval()
-    path = tmp_path / "googlenet.tsx"
+    path = tmp_path / "googlenet.tstar"
     res = export(model, torch.randn(2, 3, 64, 64), str(path))
     assert res.evidence["warnings"] == []
     assert all(c["passed"] and c["max_rel_error"] < 1e-12 for c in res.evidence["checks"])
@@ -397,7 +397,7 @@ def test_googlenet_exports_with_an_input_dependent_check(tmp_path):
 def test_evidence_is_recorded(tmp_path):
     model = small_cnn()
     x = torch.randn(2, 3, 16, 16)
-    path = tmp_path / "m.tsx"
+    path = tmp_path / "m.tstar"
     res = export(model, x, str(path))
     ev = S.load(str(path)).metadata["truestar_export"]
     assert ev == res.evidence and ev["verified"] is True
@@ -422,7 +422,7 @@ def test_disagreeing_program_is_never_written(tmp_path, monkeypatch):
     """Never ship an unverified artifact: a wrong reference relu makes export refuse and write nothing."""
     orig = reference.IMPLS["relu"]
     monkeypatch.setitem(reference.IMPLS, "relu", lambda attrs, args, shape: orig(attrs, args, shape) * 1.001)
-    path = tmp_path / "bad.tsx"
+    path = tmp_path / "bad.tstar"
     with pytest.raises(VerificationError, match="disagrees with PyTorch") as e:
         export(small_cnn(), torch.randn(2, 3, 16, 16), str(path))
     assert not path.exists() and not list(tmp_path.iterdir())
@@ -438,7 +438,7 @@ def test_disagreement_only_at_another_batch_is_caught(tmp_path, monkeypatch):
         return out if shape[0] <= 2 else out + 1.0
 
     monkeypatch.setitem(reference.IMPLS, "linear", wrong_beyond_2)
-    path = tmp_path / "bad.tsx"
+    path = tmp_path / "bad.tstar"
     with pytest.raises(VerificationError) as e:
         export(small_cnn(), torch.randn(2, 3, 16, 16), str(path))
     assert [c["passed"] for c in e.value.checks] == [True, False]
@@ -470,7 +470,7 @@ class CondBranch(nn.Module):
 
 
 def test_value_branch_is_refused_naming_the_line(tmp_path):
-    path = tmp_path / "v.tsx"
+    path = tmp_path / "v.tstar"
     with pytest.raises(ExportError) as e:
         export(ValueBranch(), torch.full((2, 3), 3.0), str(path))
     msg = str(e.value)
@@ -479,7 +479,7 @@ def test_value_branch_is_refused_naming_the_line(tmp_path):
 
 
 def test_batch_branch_is_refused_naming_the_line(tmp_path):
-    path = tmp_path / "b.tsx"
+    path = tmp_path / "b.tstar"
     with pytest.raises(ExportError) as e:
         export(BatchBranch(), torch.full((2, 3), 3.0), str(path))
     msg = str(e.value)
@@ -497,7 +497,7 @@ def test_hard_coded_batch_is_refused():
 def test_captured_branch_is_exported_correctly_or_refused(tmp_path):
     """torch.cond is captured by torch.export and, since 2026-11-24, imported as an IR cond: both
     sides run correctly after export (the refusal path this test also allowed is gone)."""
-    path = tmp_path / "c.tsx"
+    path = tmp_path / "c.tstar"
     res = export(CondBranch(), torch.full((2, 3), 3.0), str(path))
     assert res.evidence["branches"][0]["other_side"]["passed"]
     run = load(str(path))
@@ -507,7 +507,7 @@ def test_captured_branch_is_exported_correctly_or_refused(tmp_path):
 
 def test_static_batch_is_fixed_and_enforced(tmp_path):
     model = small_cnn()
-    path = tmp_path / "s.tsx"
+    path = tmp_path / "s.tstar"
     res = export(model, torch.randn(2, 3, 16, 16), str(path), dynamic_batch=False)
     assert str(res.program.inputs[0].type) == "f32[2, 3, 16, 16]" and len(res.evidence["checks"]) == 1
     with pytest.raises(ir.ShapeError):
@@ -520,7 +520,7 @@ def test_batch_of_one_example_is_rejected():
 
 
 def test_runner_checks_input_dtype_and_range(tmp_path):
-    path = tmp_path / "m.tsx"
+    path = tmp_path / "m.tstar"
     export(small_cnn(), torch.randn(2, 3, 16, 16), str(path), max_batch=8)
     run = load(str(path))
     with pytest.raises(ir.IRError, match="float64 but the artifact declares f32"):
@@ -609,7 +609,7 @@ def test_artifact_runs_in_a_fresh_process_without_the_model_class(tmp_path):
     src.write_text(MODEL_SRC)
     mod = _load_module(str(src), "secretnet_model_src")
     model = mod.get_model()
-    path = tmp_path / "secret.tsx"
+    path = tmp_path / "secret.tstar"
     export(model, mod.get_inputs(), str(path))
     x = torch.randn(5, 3, 12, 12)
     with torch.no_grad():
@@ -632,11 +632,12 @@ def test_artifact_runs_in_a_fresh_process_without_the_model_class(tmp_path):
 def test_cli_export_and_run(tmp_path, capsys):
     src = tmp_path / "cli_model.py"
     src.write_text(MODEL_SRC)
-    path = tmp_path / "cli.tsx"
+    path = tmp_path / "cli.tstar"
     assert cli_main(["export", str(src), "-o", str(path)]) == 0
     assert "check second_batch" in capsys.readouterr().out
-    torch.save([torch.randn(6, 3, 12, 12)], tmp_path / "in.pt")
-    assert cli_main(["run", str(path), str(tmp_path / "in.pt"), "-o", str(tmp_path / "out.pt")]) == 0
+    from truestar.interop.safeload import save_structured
+    save_structured([torch.randn(6, 3, 12, 12)], str(tmp_path / "in.safetensors"))
+    assert cli_main(["run", str(path), str(tmp_path / "in.safetensors"), "-o", str(tmp_path / "out.pt")]) == 0
     assert "output 0: float32[6, 3]" in capsys.readouterr().out
     assert torch.load(tmp_path / "out.pt", weights_only=True)[0].shape == (6, 3)
     bad = tmp_path / "branchy.py"
@@ -652,9 +653,9 @@ def test_cli_export_and_run(tmp_path, capsys):
         def get_inputs():
             return torch.ones(2, 3)
     '''))
-    assert cli_main(["export", str(bad), "-o", str(tmp_path / "no.tsx")]) == 1
+    assert cli_main(["export", str(bad), "-o", str(tmp_path / "no.tstar")]) == 1
     assert "if x.sum() > 0:" in capsys.readouterr().err
-    assert not (tmp_path / "no.tsx").exists()
+    assert not (tmp_path / "no.tstar").exists()
 
 
 def test_vacuous_checks_are_flagged_not_hidden():
@@ -675,7 +676,7 @@ import truestar  # noqa: E402
 from truestar import Tensor, ops  # noqa: E402
 
 
-@truestar.function
+@truestar.native
 def native_branch(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 4]:
     h = x @ w
     if h.sum() > 0:
@@ -687,7 +688,7 @@ def native_branch(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 4]:
     return h * k
 
 
-@truestar.function
+@truestar.native
 def native_loop(x: Tensor["B", "T", 8], wx: Tensor[8, 16], wh: Tensor[16, 16]) -> Tensor["B", 16]:
     h = ops.zeros((x.shape[0], 16), dtype=x.dtype)
     for t in range(1, x.shape[1]):
@@ -752,7 +753,7 @@ def test_native_symbolic_loop_round_trips():
 
 def test_native_program_runs_in_a_fresh_process(tmp_path):
     """A native function with a loop and a data dependent if, saved and run with no front end source."""
-    path = tmp_path / "native.tsx"
+    path = tmp_path / "native.tstar"
     S.save(native_loop.program, str(path))
     torch.manual_seed(2)
     x, wx, wh = torch.randn(2, 6, 8), torch.randn(8, 16), 0.2 * torch.randn(16, 16)

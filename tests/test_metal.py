@@ -200,6 +200,39 @@ def test_source_is_generated_for_every_shape(name, simd):
         assert "threadgroup_barrier" in src and "atomic" not in src
 
 
+@pytest.mark.parametrize("simd", [True, False])
+def test_float32_contraction_takes_the_triton_k_walk(simd):
+    """A float32 contraction over a constant K above triton_backend.DET_K_MIN sums K in chunks of
+    DET_K_CHUNK, each from zero, the chunk sums added left to right (triton_backend.det_k_chunk, the
+    rule every CUDA and ROCm contraction follows); K up to DET_K_MIN keeps one chain. Each term is a
+    fused multiply add in both paths, as in the SIMD group matrices and Triton's float32 dot."""
+    from truestar.kernel import triton_backend as tb
+    long_src, _ = mb.generate(_canon(k_matmul(Kd=2 * tb.DET_K_CHUNK + tb.DET_K_MIN, epilogue=False)),
+                              {"simdgroup": simd})
+    short_src, _ = mb.generate(_canon(k_matmul(Kd=tb.DET_K_MIN, epilogue=False)), {"simdgroup": simd})
+    assert f"ts_k0 % {tb.DET_K_CHUNK} == 0" in long_src and "% 512 == 0" not in short_src
+    assert ("ts_t0" in long_src) == simd and ("ts_tot" in long_src) == (not simd)
+    if not simd:
+        assert "fma(ts_av, ts_B[" in long_src and "fma(ts_av, ts_B[" in short_src
+
+
+def test_conv_chain_is_one_fused_multiply_add_chain():
+    """The loops shape of a convolution sums its whole chain (channels and taps) into one accumulator
+    with a fused multiply add per term, as Triton's implicit GEMM does (metal_backend._conv_chain);
+    nested sums with an accumulator each gave a float32 conv other bits than CUDA and ROCm."""
+    src, p = mb.generate(_canon(k_conv1d()), {})
+    assert p.shape == "loops" and p.via == "conv"
+    assert src.count(" = fma(float(") == 1
+    assert src.count("float acc") == 1, src
+
+
+def test_metal_kernel_keys_carry_the_metal_source_version():
+    from truestar.kernel import compiler as kc
+    k = k_matmul()
+    assert kc.kernel_key(k, "metal") != kc.kernel_key(k, "cpu")
+    assert f"metal=v{mb.SOURCE_VERSION}" in kc._key_text(_canon(k), "metal", {})
+
+
 def _fp_pragmas_lead(src):
     """Safe math, then contraction off, at file scope before the first function or macro."""
     lines = [ln.strip() for ln in src.splitlines()]
@@ -346,6 +379,24 @@ def _run_twice(ck, ins):
                            b[n].cpu().view(-1).view(torch.int16 if b[n].element_size() == 2 else torch.int32)), \
             f"{n} not bitwise reproducible"
     return a
+
+
+@needs_metal
+def test_big_metal_kernel_is_checked_by_the_threaded_float64_interpreter(monkeypatch):
+    """MPS has no float64, so a Metal kernel's first call check runs on the host. A big one takes the
+    torch float64 interpreter there (BLAS, threads), as a CPU kernel or a CUDA check that left the GPU
+    does, not the NumPy one row at a time (a 4096 square float16 linear took over 20 minutes in it on
+    the M1)."""
+    k = k_matmul(M=256, N=256, Kd=256, epilogue=False)
+    ck = K.compile(k, "metal")
+
+    def numpy_ref(*a, **kw):
+        raise AssertionError("the NumPy reference checked a big Metal kernel")
+    monkeypatch.setattr(reference, "run_reference", numpy_ref)
+    ins = {"a": rnd(256, 256), "b": rnd(256, 256)}
+    y = ck(**_mps(ins, k))
+    want = torch.tanh(ins["a"].float().double()) @ ins["b"].float().double()     # k_matmul: tanh prologue
+    assert (y.cpu().double() - want).abs().max().item() < 1e-4 * want.abs().max().item()
 
 
 @needs_metal
@@ -574,19 +625,21 @@ def test_cli_check_metal_clean_model(tmp_path):
 
 
 @needs_metal
-def test_cli_check_metal_refuses_loudly_where_float32_cannot_be_verified():
-    """examples/check_model.py loses its digits in any float32 run. The compiled executor checks
-    each kernel against float64 and refuses the cancelling variance kernel instead of returning its
-    result, so the metal backend is reported as failed (TS002) with the reason, never as ok."""
+def test_cli_check_metal_reports_the_float32_cancellation_as_divergent():
+    """examples/check_model.py loses its digits in any float32 run. The compiled executor accepts
+    the output within the bound derived from the program (TS784, as the CPU executor does,
+    tests/test_derived_accept_named.py); `truestar check` compares it with float64 and reports metal
+    as divergent (TS010) and blames norm, never ok. Until the derived bound ran on host copies its
+    crash on MPS (TS1655) left the fixed bar, which refused the run (TS002): a false alarm."""
     ex = os.path.join(os.path.dirname(__file__), "..", "examples", "check_model.py")
     code, doc = _cli(ex, "--backends", "cpu,metal")
     b = {x["name"]: x for x in doc["backends"]}
     m = b["metal"]
     msgs = [i["message"] for i in doc["issues"] if i.get("backend") == "metal"]
     print("cli metal example:", code, m["status"], m.get("codes"), [x[:300] for x in msgs])
-    assert code == 1 and m["status"] == "divergent" and "TS002" in m["codes"]
-    assert b["cpu"]["blamed_module"]["name"] == "norm"
-    assert any("does not match" in x for x in msgs)
+    assert code == 1 and m["status"] == "divergent" and "TS010" in m["codes"] and "TS002" not in m["codes"]
+    assert b["cpu"]["blamed_module"]["name"] == "norm" and m["blamed_module"]["name"] == "norm"
+    assert not any("TS1655" in x for x in msgs)
 
 
 def test_no_combined_float64_copy_off_a_device():
@@ -605,3 +658,231 @@ def test_no_combined_float64_copy_off_a_device():
             if bad.search(code) and not (p.name == "verify.py" and p.parent.name == "kernel"):
                 hits.append(f"{p.relative_to(root)}:{n}: {line.strip()}")
     assert not hits, "\n".join(hits)
+
+
+@needs_metal
+def test_random_draws_on_mps_have_the_host_bits():
+    """MPS has no float64: rng.generate_torch and generate_batch on MPS drew in float64 on the
+    device and raised TypeError, so every Metal program with rand, randn, normal or dropout failed
+    at its first call. The draw now runs on the host and is copied: the CPU bits, on MPS."""
+    from truestar import rng
+    for dist, dt, kw in (("uniform", torch.float32, {}), ("normal", torch.float32, {}),
+                         ("uniform", torch.float16, {}), ("bernoulli", torch.bool, {"p": 0.3}),
+                         ("randint", torch.int64, {"low": -5, "high": 9})):
+        cpu = rng.generate(dist, (3, 37), dt, 11, "s", [2], device="cpu", backend="torch", **kw)
+        mps = rng.generate(dist, (3, 37), dt, 11, "s", [2], device="mps", backend="torch", **kw)
+        assert mps.device.type == "mps" and mps.dtype == dt and torch.equal(mps.cpu(), cpu), dist
+        cb = rng.generate_batch(dist, (4, 5), dt, 11, "s", [2], device="cpu", **kw)
+        mb_ = rng.generate_batch(dist, (4, 5), dt, 11, "s", [2], device="mps", **kw)
+        assert mb_.device.type == "mps" and torch.equal(mb_.cpu(), cb), dist
+        keys = torch.tensor([3, -7, 1 << 40, 0], dtype=torch.int64)
+        kb = rng.generate_batch(dist, (4, 5), dt, keys, "s", device="cpu", **kw)
+        assert torch.equal(rng.generate_batch(dist, (4, 5), dt, keys.to("mps"), "s", device="mps", **kw).cpu(), kb)
+
+
+@needs_metal
+def test_compiled_random_and_dropout_run_on_metal():
+    """A compiled program with randn, rand (a float64 draw too) and dropout on Metal returns the
+    CPU executor's draws."""
+    import truestar
+    from truestar import Tensor, ops
+    from truestar.compiler import CompiledExecutor
+
+    def f(x):
+        return (ops.randn([64], "f32", key=5, name="z") * 0.5 + x, ops.rand([16], "f32", key=3, name="u"),
+                ops.rand([16], "f64", key=4, name="w"),     # a float64 draw rounded to the working float32
+                ops.dropout(x, 0.5, key=9, name="d"))
+    f.__annotations__ = {"x": Tensor[(64, "f32")]}
+    x = torch.linspace(-1, 1, 64)
+    cpu = truestar.native(executor=CompiledExecutor("cpu", "float32"))(f)(x)
+    met = truestar.native(executor=CompiledExecutor("metal", "float32"))(f)(x)
+    for c, m in zip(cpu, met):
+        assert m.device.type == "mps" and torch.equal(m.cpu(), c)
+
+
+@needs_metal
+def test_quant_linear_on_metal_is_the_host_reference_rounded_once():
+    """quant.native.run on an MPS tensor converted it to float64 on the device (TypeError). The
+    float64 reference now runs on host copies and is rounded once: the CPU bits, on MPS."""
+    from truestar.quant import formats as F
+    from truestar.quant import native as QN
+    w = rnd(24, 64).float()
+    qw = F.quantize_weight(w, "int8")
+    x, b = rnd(5, 64).float(), rnd(24).float()
+    want = QN.run(x, qw, b)
+    got = QN.run(x.to("mps"), qw.to("mps"), b.to("mps"))
+    assert got.device.type == "mps" and got.dtype == torch.float32 and torch.equal(got.cpu(), want)
+    assert torch.equal(want, QN.reference(x, qw, b).float())
+
+
+@needs_metal
+def test_derived_bound_runs_on_host_copies_for_metal():
+    """An output over the fixed end to end bar is judged by the bound derived from the program. On
+    Metal that derivation ran on the MPS tensors, crashed converting them to float64 (TS1655) and
+    the fixed bar refused a correct cancellation: a false alarm. It now runs on host copies and
+    accepts the output within its derived bound (TS784), as on the CPU executor."""
+    import warnings
+    import truestar
+    from truestar import Tensor
+    from truestar.compiler import CompiledExecutor
+
+    def f(x):
+        return (x + 3.0e5) - 3.0e5
+    f.__annotations__ = {"x": Tensor[(4, "f32")]}
+    x = torch.tensor([0.1234567, 0.7654321, -0.3333333, 0.9876543])
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        got = truestar.native(executor=CompiledExecutor("metal", "float32"))(f)(x)
+    msgs = [str(m.message) for m in w]
+    assert not any("TS1655" in m for m in msgs), msgs
+    assert any("TS784" in m for m in msgs), msgs
+    assert torch.equal(got.cpu(), (x + 3.0e5) - 3.0e5)
+
+
+@needs_metal
+def test_close_report_takes_an_mps_output():
+    """tolerance._check_one widened an MPS output to float64 in one combined copy, which raises on
+    torch 2.15: the output is copied first, then widened on the host."""
+    from truestar import tolerance as TL
+    x = rnd(8, 8).float()
+    out = torch.tanh(x.to("mps")) * 2.0
+    rep = TL.close_report(lambda t: torch.tanh(t) * 2.0, x, out)
+    assert rep.ok
+    rep = TL.close_report(lambda t: torch.tanh(t) * 2.0, x.to("mps"), out)    # inputs on MPS too
+    assert rep.ok
+    bad = out.clone()
+    bad[3, 4] += 0.01
+    assert not TL.close_report(lambda t: torch.tanh(t) * 2.0, x.to("mps"), bad).ok
+
+
+@needs_metal
+def test_float_to_integer_and_bool_casts_on_metal_are_the_reference_conversion():
+    """A cast step on MPS saturated out of range values (3e9 to int32 gave 2^31 - 1, 128.0 to int8
+    gave 127) and flushed a float32 subnormal in x != 0 (bool(2^-149) False), so the first call
+    check refused every program with such a cast. The step now widens the float32 values on the
+    host and casts them with the reference implementation: the reference interpreter's values."""
+    import truestar
+    from truestar import Tensor, ops
+    from truestar.compiler import CompiledExecutor
+    inf, nan = float("inf"), float("nan")
+    x = torch.tensor([0.0, -0.0, 2.7, -2.7, -0.5, 127.9, 128.0, 255.5, -129.0, 3e9, -3e9, 1e20, inf, -inf, nan,
+                      0.1, 3.0e38])
+    x = torch.cat([x, torch.tensor([1, 0x7fffff, -2147483647], dtype=torch.int32).view(torch.float32)])
+
+    def f(x):
+        return (ops.cast(x, "i32"), ops.cast(x, "i64"), ops.cast(x, "bool"), ops.cast(x, torch.int8),
+                ops.cast(x, torch.uint8), ops.cast(x, "i16"))
+    f.__annotations__ = {"x": Tensor[(x.numel(), "f32")]}
+    ref = truestar.native(f)(x)
+    got = truestar.native(executor=CompiledExecutor("metal", "float32"))(f)(x)
+    for g_, r in zip(got, ref):
+        assert g_.device.type == "mps" and g_.dtype == r.dtype and torch.equal(g_.cpu(), r), r.dtype
+    assert got[2].cpu()[-3:].tolist() == [True, True, True]          # subnormals are not 0
+
+
+@needs_metal
+@pytest.mark.parametrize("op", ["log", "sqrt", "rsqrt"])
+def test_log_sqrt_rsqrt_of_float32_subnormals(op):
+    """The M1 GPU reads a float32 subnormal as 0 in compares and arithmetic, so log(2^-149) gave -inf
+    (float64 -103.28), sqrt of a subnormal 0 and rsqrt inf (the first call check refused the log
+    kernel). Classified on the bits, each result is within 2 float32 ulps of float64 (normal
+    results) and a negative subnormal gives NaN; other values take the earlier expressions."""
+    import numpy as np
+    k = k_unary(op)
+    ck = K.compile(k, "metal")
+    mags = torch.tensor([1, 2, 3, 0x1234, 0x400000, 0x7ffffe, 0x7fffff], dtype=torch.int32)
+    sub = torch.cat([mags, mags | torch.tensor(-2 ** 31, dtype=torch.int32)]).view(torch.float32)
+    x = torch.cat([sub, torch.tensor([0.0, -0.0, 1.17549435e-38, 2.5, -2.5, float("inf"), float("nan")])])
+    y = ck(x=x.reshape(1, -1).to("mps")).cpu().reshape(-1)
+    f = {"log": np.log, "sqrt": np.sqrt, "rsqrt": lambda v: 1.0 / np.sqrt(v)}[op]
+    with np.errstate(all="ignore"):
+        want = torch.from_numpy(f(x.double().numpy()))
+    w32 = want.float()
+    assert torch.equal(torch.isnan(y), torch.isnan(w32)), (y, w32)
+    assert bool(torch.isnan(y[7:14]).all())                          # negative subnormals
+    fin = torch.isfinite(w32)
+    assert torch.equal(y[~fin & ~torch.isnan(w32)], w32[~fin & ~torch.isnan(w32)])
+    ulp = (torch.nextafter(w32[fin].abs(), torch.tensor(math.inf)) - w32[fin].abs()).double()
+    err = ((y[fin].double() - want[fin]).abs() / ulp)
+    assert err.max().item() <= 2.0, err
+
+
+@needs_metal
+def test_compares_max_and_min_see_float32_subnormals():
+    """The M1 GPU reads a float32 subnormal as 0 in a float compare, so x != 0 was False for
+    2^-149 (any() of a row of subnormals False), relu(2^-149) gave 0 and max(0, 2^-149) gave 0.
+    Compares, max and min now order the bits: every output equals the float64 reference rounded to
+    float32, bit for bit, on subnormals, zeros of both signs, normals, infinities and NaN."""
+    import numpy as np
+    M, N = K.sym("M"), K.sym("N")
+    x, w = K.buffer("x", (M, N), "float32"), K.buffer("w", (M, N), "float32")
+    i, j = K.axis("i", M), K.axis("j", N)
+    a, b = x[i, j], w[i, j]
+    outs = [K.output(f"c_{op}", (i, j), K.where(kir.Binary(op, a, b), 1.0, 0.0), "float32")
+            for op in ("lt", "le", "gt", "ge", "eq", "ne")]
+    outs += [K.output("mx", (i, j), K.maximum(a, b), "float32"), K.output("mn", (i, j), K.minimum(a, b), "float32"),
+             K.output("relu", (i, j), kir.relu(a), "float32")]
+    ck = K.compile(K.kernel("cmp_sub", outs), "metal")
+    bits = [1, 2, 0x7fffff, 0x80000001, 0x807fffff, 0, 0x80000000, 0x00800000, 0x3f800000, 0xbf800000,
+            0x7f800000, 0xff800000, 0x7fc00000]
+    vals = torch.tensor([v - (1 << 32) if v >= 1 << 31 else v for v in bits], dtype=torch.int32).view(torch.float32)
+    xs, ws = torch.meshgrid(vals, vals, indexing="ij")
+    xs, ws = xs.reshape(1, -1).contiguous(), ws.reshape(1, -1).contiguous()
+    got = ck(x=xs.to("mps"), w=ws.to("mps"))
+    got = [got[o.name].cpu().reshape(-1) for o in outs]
+    X, W = xs.reshape(-1).double().numpy(), ws.reshape(-1).double().numpy()
+    with np.errstate(invalid="ignore"):
+        cmp = [np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal]
+        want = [torch.from_numpy(f(X, W).astype(np.float32)) for f in cmp]
+    for k, (g_, w_) in enumerate(zip(got[:6], want)):
+        assert torch.equal(g_, w_), k
+    xr, wr = xs.reshape(-1), ws.reshape(-1)
+    for g_, big in ((got[6], True), (got[7], False)):
+        for e, (p, q) in enumerate(zip(xr.tolist(), wr.tolist())):
+            if math.isnan(p) or math.isnan(q):
+                assert math.isnan(g_[e].item())
+                continue
+            if p == q == 0.0:      # -0 < +0
+                sp, sq = math.copysign(1, p), math.copysign(1, q)
+                want_bits = (p if (sp > sq) == big else q) if sp != sq else p
+            else:
+                want_bits = max(p, q) if big else min(p, q)
+            assert torch.tensor(want_bits, dtype=torch.float32).view(torch.int32) == g_[e].view(torch.int32), (p, q)
+    relu = got[8]
+    want_relu = torch.where(xr > 0, xr, torch.zeros(()))
+    want_relu = torch.where(torch.isnan(xr), xr, want_relu)
+    assert torch.equal(torch.isnan(relu), torch.isnan(want_relu))
+    fin = ~torch.isnan(xr)
+    assert torch.equal(relu[fin].view(torch.int32), want_relu[fin].view(torch.int32))
+
+
+@needs_metal
+def test_sort_and_topk_on_metal_order_subnormals_as_the_reference():
+    """torch.sort on MPS ties +-2^-149 with +-0 (the GPU reads subnormals as 0 in a float compare),
+    so a stable sort put a subnormal among the zeros (a corpus row of order [5, 1, 2, 3, 0, 4] gave [5, 0, 1, 2,
+    3, 4]) and the first call check refused the program. The sort step on MPS sorts an integer key
+    of the bits: the reference interpreter's values and indices, NaN payloads kept."""
+    import truestar
+    from truestar import Tensor, ops
+    from truestar.compiler import CompiledExecutor
+
+    def f(x):
+        va, ia = ops.sort(x, dim=-1)
+        vd, idd = ops.sort(x, dim=-1, descending=True)
+        tl, til = ops.topk(x, 3, dim=-1)
+        ts, tis = ops.topk(x, 3, dim=-1, largest=False)
+        return va, ia, vd, idd, tl, til, ts, tis
+    sub = torch.tensor([1, -2147483647, 0x7fffff, 0x7fc00123, 0xffc00456 - (1 << 32)], dtype=torch.int32).view(torch.float32)
+    rows = torch.tensor([[2.0 ** -149, -0.0, 0.0, -2.0 ** -149, 1.0, -1.0],
+                         [0.0, 2.0 ** -149, -0.0, 0.0, -2.0 ** -149, 0.0],
+                         [float("nan"), 3.0, float("inf"), -float("inf"), 0.0, 2.0 ** -149]])
+    x = torch.cat([rows, torch.cat([sub, torch.tensor([0.0])]).reshape(1, -1)])
+    f.__annotations__ = {"x": Tensor[(4, 6, "f32")]}
+    ref = truestar.native(f)(x)
+    got = truestar.native(executor=CompiledExecutor("metal", "float32"))(f)(x)
+    for k, (g_, r) in enumerate(zip(got, ref)):
+        g_ = g_.cpu()
+        if r.is_floating_point():
+            assert torch.equal(g_.view(torch.int32), r.float().view(torch.int32)), k
+        else:
+            assert torch.equal(g_, r), k

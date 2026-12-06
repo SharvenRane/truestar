@@ -76,7 +76,13 @@ def main() -> int:
     ap.add_argument("--formats", default=",".join(FORMATS))
     ap.add_argument("--lean", action="store_true")
     ap.add_argument("--shapes", default="")
+    ap.add_argument("--w4-big", type=int, default=-1,
+                    help="int4 at M >= kernels.W4_BIG_M: index into kernels.W4_BIG_CANDIDATES "
+                         "(-1: the default tile); same bits, timing only")
     args = ap.parse_args()
+    if args.w4_big >= 0:
+        Q.W4_BIG = Q.W4_BIG_CANDIDATES[args.w4_big]
+        print(f"int4 tile at M >= {Q.W4_BIG_M}: {Q.W4_BIG}", flush=True)
     ms = [int(v) for v in args.ms.split(",")]
     fmts = [s for s in args.formats.split(",") if s]
     torch.manual_seed(0)

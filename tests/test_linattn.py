@@ -261,6 +261,32 @@ def test_value_block_and_warps_do_not_change_bits():
             assert torch.equal(o, outs[0][0]) and torch.equal(s, outs[0][1]), rule
 
 
+def test_tf32_tile_depends_on_dims_and_precision_only():
+    # the TF32 dots run 16 value columns on 2 warps at key widths 64 and 128 (2x faster at 128,
+    # 2026-11-30); strict float32 keeps 32 columns and 4 or 8 warps; nothing reads the batch or the GPU
+    for B, H in ((1, 1), (4, 32)):
+        assert TK.config(B, H, 128, 128, deterministic=True, allow_tf32=True) == \
+            {"CHUNK": 16, "BK": 128, "BV": 16, "num_warps": 2}
+        assert TK.config(B, H, 64, 64, deterministic=True, allow_tf32=True)["BV"] == 16
+        assert TK.config(B, H, 128, 128, deterministic=True) == {"CHUNK": 16, "BK": 128, "BV": 32, "num_warps": 8}
+        # a per key channel decay keeps its tile: there the tile sets the order of the sums over the channels
+        assert TK.config(B, H, 128, 128, deterministic=True, allow_tf32=True, decay="channel")["BV"] == 32
+
+
+@needs_cuda
+@pytest.mark.parametrize("rule,kind", [("delta", "scalar"), ("add", "scalar"), ("add", "none")])
+def test_tf32_tile_changes_no_bits(rule, kind):
+    q, k, v, g, beta, s0 = make(2, 70, 2, 128, 128, rule, kind, dtype=torch.float32, device="cuda", s0=True)
+    outs = []
+    for bv, w in ((16, 2), (32, 8), (64, 4)):
+        cfg = {"CHUNK": 16, "BK": 128, "BV": bv, "num_warps": w}
+        outs.append(TK.forward(q, k, v, g, beta, rule=rule, scale=1.0, initial_state=s0, cfg=cfg, allow_tf32=True))
+    for o, s in outs[1:]:
+        assert torch.equal(o, outs[0][0]) and torch.equal(s, outs[0][1])
+    o = LA.linear_attention(q, k, v, g, beta, rule=rule, initial_state=s0, allow_tf32=True)
+    assert LA.last_call()["config"]["BV"] == 16 and torch.equal(o, outs[0][0])
+
+
 @needs_cuda
 def test_deterministic_bitwise_across_sm_counts_batches_and_runs():
     from truestar.kernel.triton_backend import target_limits
@@ -331,10 +357,18 @@ def test_decode_step_gradients_against_float64(monkeypatch):
 
 
 @needs_cuda
-def test_decode_runs_the_chunk_kernels_by_default():
+def test_decode_runs_the_step_kernel_by_default_and_the_chunk_kernels_in_trainer_mode():
+    # since 2026-12-01 the fast decode mode (the default) runs a one token call on the step kernel;
+    # the trainer mode (keyword or truestar.options) keeps the chunk kernels
+    import truestar
     q, k, v, g, beta, s0 = make(2, 1, 3, 16, 16, "delta", "scalar", dtype=torch.float32, device="cuda", s0=True)
     LA.linear_attention(q, k, v, g, beta, rule="delta", initial_state=s0)
+    assert LA.last_call()["config"].get("STEP") == 1 and LA.last_call()["decode"] == "fast"
+    LA.linear_attention(q, k, v, g, beta, rule="delta", initial_state=s0, decode="trainer")
     assert "STEP" not in LA.last_call()["config"] and LA.last_call()["config"]["CHUNK"] == TK.DET_CHUNK
+    with truestar.options(linattn_decode="trainer"):
+        LA.linear_attention(q, k, v, g, beta, rule="delta", initial_state=s0)
+    assert "STEP" not in LA.last_call()["config"] and LA.last_call()["decode"] == "trainer"
 
 
 @needs_cuda
@@ -754,8 +788,8 @@ def test_metal_value_block_width_does_not_change_bits(monkeypatch):
 
 # ----------------------------------------------------------------------------- the IR op with a state
 # linear_attention_state (ir/linattn_ops.py, docs/LINEAR_ATTENTION.md section 13): two results, the
-# output and the state after the last step. Its reverse, forward and vmap rules are checked by
-# finite differences in tests/test_autodiff.py, test_forward.py and test_vmap.py; here the op
+# output and the state after the last step. Its reverse, forward and batching rules are checked by
+# finite differences in tests/test_autodiff.py, test_forward.py and test_batched.py; here the op
 # itself, compiled.
 
 

@@ -6,6 +6,10 @@
     report = truestar.recdiff.diff_replay(truestar.recdiff.load("before.tsrec"), model)
     print(report.to_text())
 
+    # run A recorded on the trusted backend or build; this environment is run B
+    rep = truestar.recdiff.splice_bisect(truestar.recdiff.load("a.tsrec"), model, device="cpu")
+    print(rep.first, rep.replays)               # the first culprit layer, ceil(log2 L) + 4
+
 Names are imported on first use, so `truestar codes` and `truestar mcp` (which build the command
 line parser, and so import truestar.recdiff.cli) never load torch.
 """
@@ -17,6 +21,9 @@ _LAZY = {
     "differences": "fingerprint", "fingerprint": "fingerprint",
     "Recording": "record", "RecordTooLarge": "record", "load": "record", "record": "record",
     "RecordError": "store",
+    "Culprit": "splice", "SpliceError": "splice", "SpliceReport": "splice",
+    "find_layers": "splice", "splice_bisect": "splice",
+    "NonfiniteWatch": "provenance", "origin_kind": "provenance", "describe_backward": "provenance",
 }
 __all__ = sorted(_LAZY)
 

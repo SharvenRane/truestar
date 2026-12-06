@@ -1,0 +1,380 @@
+{
+ "label": "CPU dev box only, not a ranking number",
+ "machine": "x86_64",
+ "cpu_count": 16,
+ "numba_threads": "2",
+ "torch_threads": 2,
+ "torch": "2.15.0+cpu",
+ "date": "2026-12-06",
+ "rows": [
+  {
+   "shape": [
+    4096,
+    1024
+   ],
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.000732421875,
+   "counts": {
+    "rows": 4096,
+    "certified": 4093,
+    "recounted": 66,
+    "fallback": 3,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.000732421875
+   },
+   "ms": {
+    "exact numba": 2.178477996494621,
+    "certified": 0.5417599968495779,
+    "torch.sum": 0.26765499933389947,
+    "kernel IR osum": 36.887469002977014,
+    "torch definition": 292.0604159953655
+   }
+  },
+  {
+   "shape": [
+    4096,
+    1024
+   ],
+   "data": "wide exponents",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.06201171875,
+   "counts": {
+    "rows": 4096,
+    "certified": 3842,
+    "recounted": 28,
+    "fallback": 254,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.06201171875
+   },
+   "ms": {
+    "exact numba": 2.2165049958857708,
+    "certified": 0.6993520000833087
+   }
+  },
+  {
+   "shape": [
+    4096,
+    1024
+   ],
+   "data": "cancelling halves",
+   "bits_equal_definition": true,
+   "fallback_rate": 1.0,
+   "counts": {
+    "rows": 4096,
+    "certified": 0,
+    "recounted": 0,
+    "fallback": 4096,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 1.0
+   },
+   "ms": {
+    "exact numba": 2.1754100016551092,
+    "certified": 2.8096800015191548
+   }
+  },
+  {
+   "shape": [
+    4096,
+    1024
+   ],
+   "data": "softmax terms",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.00341796875,
+   "counts": {
+    "rows": 4096,
+    "certified": 4082,
+    "recounted": 21,
+    "fallback": 14,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.00341796875
+   },
+   "ms": {
+    "exact numba": 2.2116219988674857,
+    "certified": 0.5401009984780103
+   }
+  },
+  {
+   "shape": [
+    1024,
+    4096
+   ],
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.00390625,
+   "counts": {
+    "rows": 1024,
+    "certified": 1020,
+    "recounted": 24,
+    "fallback": 4,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.00390625
+   },
+   "ms": {
+    "exact numba": 2.179319999413565,
+    "certified": 0.5027740044170059,
+    "torch.sum": 0.26752300618682057,
+    "kernel IR osum": 37.004483994678594,
+    "torch definition": 310.46019799396163
+   }
+  },
+  {
+   "shape": [
+    1024,
+    4096
+   ],
+   "data": "wide exponents",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.1337890625,
+   "counts": {
+    "rows": 1024,
+    "certified": 887,
+    "recounted": 11,
+    "fallback": 137,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.1337890625
+   },
+   "ms": {
+    "exact numba": 2.1837599997525103,
+    "certified": 0.8337680046679452
+   }
+  },
+  {
+   "shape": [
+    1024,
+    4096
+   ],
+   "data": "cancelling halves",
+   "bits_equal_definition": true,
+   "fallback_rate": 1.0,
+   "counts": {
+    "rows": 1024,
+    "certified": 0,
+    "recounted": 0,
+    "fallback": 1024,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 1.0
+   },
+   "ms": {
+    "exact numba": 2.1752330067101866,
+    "certified": 2.7759849981521256
+   }
+  },
+  {
+   "shape": [
+    1024,
+    4096
+   ],
+   "data": "softmax terms",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.0166015625,
+   "counts": {
+    "rows": 1024,
+    "certified": 1007,
+    "recounted": 10,
+    "fallback": 17,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.0166015625
+   },
+   "ms": {
+    "exact numba": 2.213200001278892,
+    "certified": 0.5226430002949201
+   }
+  },
+  {
+   "shape": [
+    64,
+    65536
+   ],
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.09375,
+   "counts": {
+    "rows": 64,
+    "certified": 58,
+    "recounted": 7,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.09375
+   },
+   "ms": {
+    "exact numba": 2.1468909981194884,
+    "certified": 0.7847460001357831,
+    "torch.sum": 0.26517400692682713,
+    "kernel IR osum": 36.68171999743208,
+    "torch definition": 304.7884140032693
+   }
+  },
+  {
+   "shape": [
+    64,
+    65536
+   ],
+   "data": "wide exponents",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.421875,
+   "counts": {
+    "rows": 64,
+    "certified": 37,
+    "recounted": 1,
+    "fallback": 27,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.421875
+   },
+   "ms": {
+    "exact numba": 2.14738400245551,
+    "certified": 1.5717930000391789
+   }
+  },
+  {
+   "shape": [
+    64,
+    65536
+   ],
+   "data": "cancelling halves",
+   "bits_equal_definition": true,
+   "fallback_rate": 1.0,
+   "counts": {
+    "rows": 64,
+    "certified": 0,
+    "recounted": 0,
+    "fallback": 64,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 1.0
+   },
+   "ms": {
+    "exact numba": 2.162661992770154,
+    "certified": 2.6959879978676327
+   }
+  },
+  {
+   "shape": [
+    64,
+    65536
+   ],
+   "data": "softmax terms",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.09375,
+   "counts": {
+    "rows": 64,
+    "certified": 58,
+    "recounted": 2,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.09375
+   },
+   "ms": {
+    "exact numba": 2.1782699986943044,
+    "certified": 0.7538780046161264
+   }
+  },
+  {
+   "shape": [
+    16384,
+    128
+   ],
+   "data": "gaussian",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.00421142578125,
+   "counts": {
+    "rows": 16384,
+    "certified": 16315,
+    "recounted": 74,
+    "fallback": 69,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.00421142578125
+   },
+   "ms": {
+    "exact numba": 1.1864690022775903,
+    "certified": 0.6204059973242693,
+    "torch.sum": 0.1381760012009181,
+    "kernel IR osum": 18.6632839977392,
+    "torch definition": 121.8594310048502
+   }
+  },
+  {
+   "shape": [
+    16384,
+    128
+   ],
+   "data": "wide exponents",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.0107421875,
+   "counts": {
+    "rows": 16384,
+    "certified": 16208,
+    "recounted": 29,
+    "fallback": 176,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.0107421875
+   },
+   "ms": {
+    "exact numba": 1.1837209967779927,
+    "certified": 0.6281370006036013
+   }
+  },
+  {
+   "shape": [
+    16384,
+    128
+   ],
+   "data": "cancelling halves",
+   "bits_equal_definition": true,
+   "fallback_rate": 1.0,
+   "counts": {
+    "rows": 16384,
+    "certified": 0,
+    "recounted": 0,
+    "fallback": 16384,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 1.0
+   },
+   "ms": {
+    "exact numba": 1.1881710015586577,
+    "certified": 1.9152800014126115
+   }
+  },
+  {
+   "shape": [
+    16384,
+    128
+   ],
+   "data": "softmax terms",
+   "bits_equal_definition": true,
+   "fallback_rate": 0.0003662109375,
+   "counts": {
+    "rows": 16384,
+    "certified": 16378,
+    "recounted": 20,
+    "fallback": 6,
+    "special": 0,
+    "zero": 0,
+    "fallback_rate": 0.0003662109375
+   },
+   "ms": {
+    "exact numba": 1.1830119983642362,
+    "certified": 0.550981996639166
+   }
+  }
+ ],
+ "sweep": {
+  "rows": 3197808,
+  "fallback_rows": 25461,
+  "mismatches": 0
+ }
+}

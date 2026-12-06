@@ -1,4 +1,4 @@
-"""Inference gap rows (gap wave 1, branch wt/gapinfer): launch cost of ordinary calls, the fair bench
+"""Inference gap rows (gap wave 1): launch cost of ordinary calls, the fair bench
 MLP float32 and resnet18 bfloat16 forwards, against PyTorch eager, eager CUDA graphs and
 torch.compile max-autotune in this process, and JAX jit in a separate process on the same GPU.
 
@@ -14,7 +14,8 @@ compared bitwise, and so are the lean launch path's outputs against Triton's JIT
 
 Rows:
   launch  ordinary calls with automatic graphs off (``graphs="off"``: every kernel launched from
-          Python), lean launch on and off, against eager: MLP 1024, 2048 x3, 1000 (ReLU) at batch
+          Python), lean launch on and off, and the automatic graph call, against eager, eager CUDA
+          graph and torch.compile max-autotune: MLP 1024, 2048 x3, 1000 (ReLU) at batch
           3 and 64, and the coverage families of testing_hf at batch 3 (needs transformers)
   mlp     fair bench MLP 1024-4096-4096-1024 GELU tanh, batch 512, float32 (TF32 off)
   resnet  fair bench resnet18 batch 32 at 224, bfloat16, BN eval
@@ -41,6 +42,16 @@ sys.path.insert(0, HERE)
 import truestar_bench_stop as ST  # noqa: E402
 
 LAST_STOP = {}
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def pin_fp32():
@@ -129,8 +140,44 @@ def small_mlp():
                                torch.nn.Linear(2048, 1000)).eval()
 
 
+def launch_tools(cp, cpa, eager, xc):
+    """The timed sides of one launch row: Truestar's ordinary call (graphs off) with the lean launch
+    on and off, its automatic graph call, and the baselines the spec requires of an inference row
+    (benchspec.REQUIRED["infer"]): eager, eager in a CUDA graph and torch.compile max-autotune, the
+    compile built for this batch before any timing. Returns (tools, the compiled side's output)."""
+
+    def ts_lean():
+        cp(xc)
+
+    def ts_jit():
+        lean_toggle(False)
+        cp(xc)
+        lean_toggle(True)
+
+    def eag():
+        with torch.no_grad():
+            return eager(*xc)
+    _fresh_compile()
+    # the eager graph is captured before torch.compile records its CUDA graph trees (as fair_row does)
+    eg = eager_graph(eag)
+    cm = torch.compile(eager, mode="max-autotune", dynamic=False)
+
+    def cfwd():
+        with torch.no_grad():
+            return cm(*xc)
+    c_out = cfwd()       # kept out of the graph's output pool: the next replay overwrites it
+    c_out = c_out[0] if isinstance(c_out, (tuple, list)) else getattr(c_out, "last_hidden_state", c_out)
+    c_out = c_out.detach().clone()
+    cfwd()
+    tools = {"truestar_ordinary_lean": ts_lean, "truestar_ordinary_jit": ts_jit,
+             "truestar_auto_graphs": lambda: cpa(xc), "eager": eag, "eager_graph": eg,
+             "compile_maxat": cfwd}
+    return tools, c_out
+
+
 def launch_case(name, model, x_example, xs_by_batch, dyn_max, rounds):
-    """Rows of one model: ordinary Truestar (graphs off) lean on and off, auto graphs, eager."""
+    """Rows of one model: ordinary Truestar (graphs off) lean on and off, auto graphs, against eager,
+    eager CUDA graph and torch.compile max-autotune."""
     from truestar import ir
     from truestar.compiler import compile_program
     m64 = copy.deepcopy(model).double()
@@ -159,23 +206,12 @@ def launch_case(name, model, x_example, xs_by_batch, dyn_max, rounds):
         cpa(xc)
         cpa(xc)
 
-        def ts_lean():
-            cp(xc)
-
-        def ts_jit():
-            lean_toggle(False)
-            cp(xc)
-            lean_toggle(True)
-
-        def eag():
-            with torch.no_grad():
-                eager(*xc)
-        tools = {"truestar_ordinary_lean": ts_lean, "truestar_ordinary_jit": ts_jit,
-                 "truestar_auto_graphs": lambda: cpa(xc), "eager": eag}
+        tools, c_out = launch_tools(cp, cpa, eager, xc)
+        err_c = rel_err(c_out, ref)
         t = interleaved(tools, rounds=rounds)
         ts = interleaved(tools, rounds=rounds, sync_each=True)
         row = {"case": name, "batch": batch, "kernels": cp.num_kernels, "bitwise_reruns_and_lean_vs_jit": bit,
-               "err_truestar": err_ts, "err_eager": err_e, "times": t, "stop": dict(LAST_STOP),
+               "err_truestar": err_ts, "err_eager": err_e, "err_compile_maxat": err_c, "times": t, "stop": dict(LAST_STOP),
                "ordinary_lean_vs_eager": t["eager"]["median_ms"] / t["truestar_ordinary_lean"]["median_ms"],
                "ordinary_jit_vs_eager": t["eager"]["median_ms"] / t["truestar_ordinary_jit"]["median_ms"],
                "times_synced": ts,
@@ -220,6 +256,7 @@ def row_launch(args):
 
 
 def fair_row(workload, cfg, args):
+    _fresh_compile()
     import fb_models as M
     from truestar import ir
     from truestar.compiler import compile_program

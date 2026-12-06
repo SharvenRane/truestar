@@ -1,0 +1,163 @@
+name: release
+
+# Signed release (prepared 2026-11-30, docs/RELEASES.md). Runs only on a pushed vX.Y.Z tag, after the
+# owner's yes, never by hand; the pypi environment REQUIRES the owner as reviewer before any upload. Nothing in it holds a token: PyPI accepts the upload through Trusted
+# Publishing (OIDC) and signs it with PEP 740 attestations (Sigstore, tied to this workflow).
+#   1. build: sdist and wheel from the tag; the version must match the tag.
+#   2. sbom: the wheel installed into a fresh venv with CPU torch; a CycloneDX 1.6 SBOM of that venv
+#      (reproducible output), plus a run manifest and a bit equality certificate of the CPU quickstart
+#      model made with the installed wheel.
+#   3. attest: GitHub build provenance for the dists, the SBOM and the certificate.
+#   4. pypi: upload with attestations (environment "pypi", trusted publisher set up on pypi.org first).
+#   5. github-release: the dists, the SBOM, the manifest and the certificate as release assets.
+# Every action is pinned to a commit (tests/test_manifest.py checks it).
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]   # strict semver only: a stray v tag publishes nothing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BUILD_VERSION: "1.6.1"
+  CYCLONEDX_VERSION: "9.0.1"
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONIOENCODING: utf-8
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-tags: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Version matches the tag
+        run: python scripts/check_version_tag.py
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install "build==$BUILD_VERSION"
+          python -m build
+          ls -l dist
+          sha256sum dist/* | tee dist/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist
+          path: dist/
+
+  sbom:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Fresh venv with the wheel (what pip install truestar gives, CPU torch)
+        run: |
+          python -m venv "$RUNNER_TEMP/rel"
+          "$RUNNER_TEMP/rel/bin/python" -m pip install --index-url "$TORCH_INDEX" torch
+          "$RUNNER_TEMP/rel/bin/python" -m pip install "$(ls dist/*.whl)[cpu-kernels]"
+      - name: CycloneDX SBOM of that venv
+        run: |
+          python -m venv "$RUNNER_TEMP/sbomtool"
+          "$RUNNER_TEMP/sbomtool/bin/python" -m pip install "cyclonedx-bom==$CYCLONEDX_VERSION"
+          mkdir -p evidence
+          "$RUNNER_TEMP/sbomtool/bin/cyclonedx-py" environment --of JSON --sv 1.6 --output-reproducible \
+            -o evidence/truestar-sbom.cdx.json "$RUNNER_TEMP/rel/bin/python"
+      - name: Run manifest and bit equality certificate with the installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          cp "$GITHUB_WORKSPACE/examples/cpu_check.py" model.py
+          "$RUNNER_TEMP/rel/bin/truestar" manifest -o "$GITHUB_WORKSPACE/evidence/manifest.json"
+          "$RUNNER_TEMP/rel/bin/truestar" certify model.py --device cpu --runs 3 \
+            -o "$GITHUB_WORKSPACE/evidence/bitcert-cpu.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: evidence
+          path: evidence/
+
+  attest:
+    needs: [build, sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: evidence
+          path: evidence
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+            evidence/truestar-sbom.cdx.json
+            evidence/bitcert-cpu.json
+
+  pypi:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Only the wheel and the sdist go to PyPI
+        run: rm -f dist/SHA256SUMS && ls -l dist
+      - name: Publish to PyPI with PEP 740 attestations (Trusted Publishing, no token)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          attestations: true
+
+  github-release:
+    needs: pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: evidence
+          path: evidence
+      - name: Release with the dists, SBOM, manifest and certificate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Truestar ${TAG#v}" \
+            --notes "Signed release: PyPI attestations, build provenance (gh attestation verify), CycloneDX SBOM, run manifest and bit equality certificate. See docs/RELEASES.md." \
+            dist/* evidence/*

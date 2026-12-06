@@ -1,7 +1,11 @@
 # Portable tensor cores: exact tensor core blocks
 
-Author: Sharven Rane
 Date: 2026-11-24
+
+Prior art: exact integer digit splitting for bits that do not depend on the hardware is not new here;
+Mojolearn's int15i64 profile (published October 31, 2026, before this page) is the closest earlier
+work. What this page adds is the int8 digit form on NVIDIA tensor cores and AMD WMMA for float16,
+bfloat16 and TF32, with a Lean 4 proof of exactness for any instruction shape.
 
 Portable tensor cores are an opt in mode in which float16, bfloat16 and TF32 dot products still run
 on the tensor cores but give the same bits on every NVIDIA generation from sm_80 on. Code:
@@ -68,8 +72,16 @@ argument holds for any group size, instruction shape and order, because it bound
 cases included, through the bit accurate models of V100, A100, Ada, H100, B200 and sm_120 and gets
 the exact integers on each; a unit with a 10 bit window loses bits on the same kind of input.
 
+On AMD the fp16 engine is decided per instruction: the CDNA3 FP16 and BF16 MFMA rule, published by
+two groups, keeps every integer of these chains (T1L in docs/PROOFS.md), but the route uses it only
+with a confirming probe record from the device and the owner switch on; neither exists today
+(docs/TENSOR_CORE_MODELS.md section 7).
+
 The int8 engine needs no window: `mma.sync ... s32.s8.s8.s32` and its wgmma form are integer
-arithmetic. Its sums stay below 2^22, far from int32 overflow (`satfinite` never triggers).
+arithmetic. Its sums stay below 2^22, far from int32 overflow (`satfinite` never triggers). The bound is
+an instance of the accumulator range contract of [ACC_WIDTH.md](ACC_WIDTH.md) (`tc_digit_k_ok` in
+T10), and the NumPy twin now forms its digit products in int32 under that contract too, checking
+every digit per call (TS1340 refuses one outside its range); its bits are unchanged.
 
 A pitfall found on the way: Triton folds `x + tl.dot(a, b)` (zero accumulator) into
 `tl.dot(a, b, x)`. In a first draft that moved a fractional float32 value into the tensor core
@@ -84,6 +96,7 @@ accumulator now starts at C and every value read from it is converted to an inte
 | TS1331 | an NVIDIA GPU below sm_80 (AMD GPUs: every K block on the int8 engine, docs/CROSS_VENDOR.md) |
 | TS1332 | a dot product K block outside 16 to 128 (head dimensions above 128 in attention) |
 | TS1333 | `library=` ops with `compile_program` (they run vendor kernels) |
+| TS1334 to TS1338 | the window lemma per AMD matrix instruction (kernel/tcwindow.py) refuses the fp16 engine: no published model (RDNA3, CDNA4), no probe record, a failed condition, an unknown property, a record that does not confirm. Never raised by default: the AMD route does not ask while its owner switch is off, and every AMD block stays on the int8 engine (docs/TENSOR_CORE_MODELS.md section 7) |
 
 The mode implies `deterministic=True` (no split K) and pins the K block of contraction and
 convolution kernels to 64; the tuner still chooses BM, BN, warps and stages, which do not change the

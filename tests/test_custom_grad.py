@@ -12,7 +12,7 @@ from truestar import ir
 from truestar.frontend import CustomGradientError, FrontendShapeError
 from truestar.ir import reference, serialize
 from truestar.ir.autodiff import grad
-from truestar.ir.custom_vjp import has_custom_vjp, inline_custom_vjp
+from truestar.ir.custom_grad import has_custom_grad, inline_custom_grad
 
 F64 = torch.float64
 
@@ -25,7 +25,7 @@ def rel_err(a, b) -> float:
 # ----------------------------------------------------------------------------- a correct rule
 
 
-@truestar.function
+@truestar.native
 def softplus(x: Tensor["N"]) -> Tensor["N"]:
     # the textbook form; exp overflows in the branch that is not taken for large x
     return ops.where(x > 20.0, x, ops.log(1.0 + ops.exp(x)))
@@ -52,7 +52,7 @@ def test_correct_rule_is_verified_by_finite_differences():
 def test_rule_is_what_grad_differentiates_and_survives_where_autograd_gives_nan():
     x = torch.tensor([-3.0, 0.5, 1000.0], dtype=torch.float32)
     prog = softplus.program
-    assert [n.op for n in prog.nodes] == ["custom_vjp"]
+    assert [n.op for n in prog.nodes] == ["custom_grad"]
     gp = grad(prog, ["x"], seed="ones")
     y, gx = ir.run(gp, x)
     assert rel_err(gx, torch.sigmoid(x.double())) < 1e-12
@@ -64,7 +64,7 @@ def test_rule_is_what_grad_differentiates_and_survives_where_autograd_gives_nan(
 
 
 def test_rule_with_autodiff_available_is_checked_entrywise():
-    @truestar.function
+    @truestar.native
     def gated(x: Tensor["B", 4], w: Tensor[4]) -> Tensor["B", 4]:
         return x * ops.tanh(x * w)
 
@@ -81,12 +81,12 @@ def test_rule_with_autodiff_available_is_checked_entrywise():
 
 
 def test_call_inside_another_function_uses_the_rule():
-    @truestar.function
+    @truestar.native
     def loss(a: Tensor["N"], w: Tensor["N"]) -> Tensor[()]:
         return softplus(a * w - 0.5).sum()
 
     prog = loss.program
-    assert prog.op_counts().get("custom_vjp") == 1
+    assert prog.op_counts().get("custom_grad") == 1
     gp = grad(prog, ["w"])
     a, w = torch.randn(7, dtype=F64), torch.randn(7, dtype=F64)
     _, gw = ir.run(gp, a, w)
@@ -99,7 +99,7 @@ def test_call_inside_another_function_uses_the_rule():
 
 
 def test_sign_error_is_refused_naming_the_input():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["N"]) -> Tensor["N"]:
         return ops.tanh(x)
 
@@ -116,7 +116,7 @@ def test_sign_error_is_refused_naming_the_input():
 
 
 def test_missing_term_is_refused_only_for_the_wrong_input():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["N"], y: Tensor["N"]) -> Tensor["N"]:
         return x * ops.exp(y) + y * y
 
@@ -124,12 +124,12 @@ def test_missing_term_is_refused_only_for_the_wrong_input():
         @f.grad
         def _(x, y, g):
             return g * ops.exp(y), g * x * ops.exp(y)   # forgot the 2 y term of y
-    msg = str(ei.value)
+    msg = str(ei.value).split("\n  fix (TS")[0]      # the message, without the fix line of its code
     assert "wrong for y (" in msg and "x (" not in msg
 
 
 def test_missing_term_is_refused_by_finite_differences_alone():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["N"]) -> Tensor["N"]:
         return ops.log(1.0 + x * x)     # the refusal names finite differences (log also has an autodiff rule)
 
@@ -140,7 +140,7 @@ def test_missing_term_is_refused_by_finite_differences_alone():
 
 
 def test_wrong_broadcast_is_refused_before_anything_runs():
-    @truestar.function
+    @truestar.native
     def affine(x: Tensor["B", 8], b: Tensor[8]) -> Tensor["B", 8]:
         return x + b
 
@@ -155,7 +155,7 @@ def test_wrong_broadcast_is_refused_before_anything_runs():
 
 
 def test_signature_errors():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["N"]) -> Tensor["N"]:
         return x * x
 
@@ -174,7 +174,7 @@ def rule_without_g(x):
 
 
 def test_wrong_number_of_gradients():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["N"], y: Tensor["N"]) -> Tensor["N"]:
         return x * y
 
@@ -188,7 +188,7 @@ def test_wrong_number_of_gradients():
 
 
 def test_straight_through_estimator_needs_unverified_reason():
-    @truestar.function
+    @truestar.native
     def binarize(x: Tensor["N"]) -> Tensor["N"]:
         return ops.where(x > 0.0, ops.ones_like(x), ops.zeros_like(x))
 
@@ -210,7 +210,7 @@ def test_straight_through_estimator_needs_unverified_reason():
 
 
 def test_domain_for_restricted_inputs():
-    @truestar.function
+    @truestar.native
     def lg(x: Tensor["N"]) -> Tensor["N"]:
         return ops.log(x)
 
@@ -230,12 +230,12 @@ def test_domain_for_restricted_inputs():
 
 def test_executors_and_serialization():
     prog = softplus.program
-    flat = inline_custom_vjp(prog)
-    assert has_custom_vjp(prog) and not has_custom_vjp(flat)
+    flat = inline_custom_grad(prog)
+    assert has_custom_grad(prog) and not has_custom_grad(flat)
     x = torch.randn(5, dtype=F64)
     assert torch.equal(ir.run(prog, x)[0], ir.run(flat, x)[0])
     art = serialize.loads(serialize.dumps(prog))
-    assert [n.op for n in art.program.nodes] == ["custom_vjp"]
+    assert [n.op for n in art.program.nodes] == ["custom_grad"]
     g1 = ir.run(grad(art.program, ["x"], seed="ones"), x)[1]
     assert rel_err(g1, torch.sigmoid(x)) < 1e-12
 
@@ -252,7 +252,7 @@ def test_torch_op_backward_uses_the_rule():
 
 
 def test_verification_cost_under_one_second():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor["B", 16], w: Tensor[16, 16]) -> Tensor["B", 16]:
         return ops.tanh(x @ w)
 
@@ -270,7 +270,7 @@ def test_compiled_paths_run_the_primal_and_the_rule():
     pytest.importorskip("numba")
     from truestar.compiler import CompiledExecutor
 
-    @truestar.function(executor=CompiledExecutor("cpu"))
+    @truestar.native(executor=CompiledExecutor("cpu"))
     def f(x: Tensor["B", 16], w: Tensor[16, 16]) -> Tensor["B", 16]:
         return ops.tanh(x @ w)
 

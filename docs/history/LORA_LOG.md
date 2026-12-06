@@ -2,7 +2,7 @@
 
 > History: the dated log this page held until 2026-11-29, kept as written (measurements, design notes, decisions). The current guide is [../LORA.md](../LORA.md). Numbers here are from their dates and may be superseded.
 
-Author: Sharven Rane. First written 2026-11-24. Codes TS1370 to TS1377.
+First written 2026-11-24. Codes TS1370 to TS1377.
 Code: `src/truestar/lora/__init__.py`, the Llama decoder and Hugging Face importer
 `src/truestar/nn/llama.py`; tests `tests/test_lora.py`; benchmark `scripts/bench_lora.py`.
 Built on truestar.nn (docs/NN.md), truestar.optim and `train_step` (docs/OPTIM.md) and the weight

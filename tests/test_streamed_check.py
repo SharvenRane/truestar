@@ -16,11 +16,11 @@ from truestar import kernel as K  # noqa: E402
 from truestar.kernel import compiler, reference, verify  # noqa: E402
 
 
-def _mm(n_cols=96):
+def _mm(n_cols=96, add=0.25):
     M = K.sym("M")
     x, w = K.buffer("x", (M, 48)), K.buffer("w", (48, n_cols))
     i, j, r = K.axis("i", M), K.axis("j", n_cols), K.axis("r", 48)
-    return K.kernel("mm", [K.output("y", (i, j), K.reduce_sum(r, x[i, r] * w[r, j]) + 0.25)])
+    return K.kernel("mm", [K.output("y", (i, j), K.reduce_sum(r, x[i, r] * w[r, j]) + add)])
 
 
 def _ins(rows=40, n_cols=96, seed=0, dtype=torch.float32):
@@ -103,6 +103,7 @@ def test_a_check_that_does_not_fit_whole_streams_on_the_gpu(monkeypatch):
     never runs, and a wrong kernel is still refused."""
     def no_cpu(*a, **kw):
         raise AssertionError("the NumPy reference ran")
+    real_numpy = reference.run_reference
     monkeypatch.setattr(reference, "run_reference", no_cpu)
     monkeypatch.setenv("TRUESTAR_VERIFY_DEVICE", "gpu")
     rows, cols = 4096, 2048
@@ -117,7 +118,132 @@ def test_a_check_that_does_not_fit_whole_streams_on_the_gpu(monkeypatch):
         k2 = _mm(cols)
         k2 = K.kernel("mm_wrong", k2.outputs)
         fn2 = K.compile(k2, "cuda", _break={"add": lambda x_, y_: f"({x_}) + ({y_}) * 1.02"})
-        with pytest.raises(AssertionError, match="NumPy reference ran"):
-            fn2(**ins)      # the stream does not pass it, so the whole check runs (on the CPU here)
+        # the stream does not pass it: the whole check runs, its reference in torch on the host (its
+        # derived second measure, which only a failing size compare calls, may use NumPy)
+        monkeypatch.setattr(reference, "run_reference", real_numpy)
+        hosted = []
+        real_torch = reference.run_reference_torch
+        monkeypatch.setattr(reference, "run_reference_torch",
+                            lambda k_, i_, d_: hosted.append(str(d_)) or real_torch(k_, i_, d_))
+        with pytest.raises(verify.KernelMismatchError):
+            fn2(**ins)
+        assert "cpu" in hosted
+    finally:
+        verify.set_gpu_room(prev)
+
+
+@pytest.mark.parametrize("cap", [48 * 7, 48 * 96 * 5, 1 << 24])
+def test_block_count_is_the_number_of_blocks(cap):
+    k = _mm()
+    ins = _ins()
+    env = reference.bind_sizes(k, {n: tuple(v.shape) for n, v in ins.items()})
+    ev = reference.device_inputs(ins, "cpu")
+    for o in k.outputs:
+        assert reference.block_count(o, env, cap) == sum(1 for _ in reference.reference_blocks(o, ev, env, "cpu", cap))
+
+
+@pytest.mark.skipif(not _cuda_triton(), reason="needs CUDA and Triton")
+def test_a_stream_of_too_many_blocks_checks_whole_in_torch_on_the_host(monkeypatch):
+    """2026-11-30: a training step's tight room cut resnet18 b32's weight gradient checks into tens
+    of thousands of blocks (169 s of kernel checks). A stream over STREAM_MAX_BLOCKS is not run: the
+    whole check runs in the torch float64 interpreter on the host (before: the one threaded NumPy
+    reference when the stream did not decide). A wrong kernel is still refused."""
+    def no_numpy(*a, **kw):
+        raise AssertionError("the NumPy reference ran")
+    streamed, hosted = [], []
+    real_stream, real_torch = verify.check_streamed, reference.run_reference_torch
+    real_numpy = reference.run_reference
+    monkeypatch.setattr(reference, "run_reference", no_numpy)
+    monkeypatch.setattr(verify, "check_streamed", lambda *a, **kw: streamed.append(1) or real_stream(*a, **kw))
+    monkeypatch.setattr(reference, "run_reference_torch",
+                        lambda k, i, d: hosted.append(str(d)) or real_torch(k, i, d))
+    monkeypatch.setenv("TRUESTAR_VERIFY_DEVICE", "gpu")
+    monkeypatch.setattr(verify, "STREAM_MAX_BLOCKS", 2)
+    rows, cols = 4096, 2048
+    whole = 8 * (rows * 48 + 48 * cols + 5 * rows * cols)
+    prev = verify.set_gpu_room(lambda nbytes, dev: nbytes < whole // 4)
+    try:
+        ins = {n: v.cuda() for n, v in _ins(rows, cols, seed=3).items()}
+        fn = K.compile(_mm(cols, 0.375), "cuda")      # not the kernel another test verified in this process
+        fn(**ins)
+        assert not streamed and "cpu" in hosted and getattr(fn, "streamed_checks", 0) == 0
+        fn2 = K.compile(K.kernel("mm_wrong2", _mm(cols, 0.375).outputs), "cuda",
+                        _break={"add": lambda x_, y_: f"({x_}) + ({y_}) * 1.02"})
+        monkeypatch.setattr(reference, "run_reference", real_numpy)    # the derived measure may use it
+        hosted.clear()
+        with pytest.raises(verify.KernelMismatchError):
+            fn2(**ins)
+        assert not streamed and "cpu" in hosted
+    finally:
+        verify.set_gpu_room(prev)
+
+
+def test_an_operand_without_the_block_axis_does_not_shrink_the_blocks():
+    """The [4096, 48] x [48, 2048] product at the G19 test's room: the weight [48, 2048] is held once
+    beside every block, so blocks take about 200 rows (2026-11-30: 5 rows, 820 blocks per pass)."""
+    k, ins = _mm(2048), _ins(4096, 2048)
+    env = reference.bind_sizes(k, {n: tuple(v.shape) for n, v in ins.items()})
+    (o,) = k.outputs
+    assert reference.block_count(o, env, 1 << 19) <= 21
+    ev = reference.device_inputs(ins, "cpu")
+    whole = reference.TorchEvaluator(ev, env, "cpu").output(o)
+    got = torch.empty_like(whole)
+    for sl, b in reference.reference_blocks(o, ev, env, "cpu", 1 << 19):
+        got[sl] = b
+    assert torch.equal(got, whole)
+
+
+def test_a_stream_that_runs_out_of_memory_retries_smaller_then_hands_over(monkeypatch):
+    """the block estimate does not count every index array, so a stream may still run
+    out of device memory: it is retried at a quarter of the block size, and when that is still out
+    of memory (or would exceed STREAM_MAX_BLOCKS) the caller's whole host check decides."""
+    k = _mm()
+    ins = _ins()
+    good = _exact(k, ins)
+    tol = verify.tolerance(k, {"M": 40})
+    seen = []
+    real = verify.check_streamed
+
+    def flaky(k_, outs, inputs, device, tol_, n):
+        seen.append(n)
+        if n > 1 << 17:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (planted)")
+        return real(k_, outs, inputs, device, tol_, n)
+    monkeypatch.setattr(verify, "check_streamed", flaky)
+    assert verify.check_streamed_within_memory(k, good, ins, "cpu", tol, 1 << 19)
+    assert seen == [1 << 19, 1 << 17]
+
+    def always(*a, **kw):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory (planted)")
+    monkeypatch.setattr(verify, "check_streamed", always)
+    assert verify.check_streamed_within_memory(k, good, ins, "cpu", tol, 1 << 19) is False
+
+    def other(*a, **kw):
+        raise ValueError("not a memory error")
+    monkeypatch.setattr(verify, "check_streamed", other)
+    with pytest.raises(ValueError):
+        verify.check_streamed_within_memory(k, good, ins, "cpu", tol, 1 << 19)
+
+
+@pytest.mark.skipif(not _cuda_triton(), reason="needs CUDA and Triton")
+def test_a_first_call_whose_stream_runs_out_of_memory_is_checked_on_the_host(monkeypatch):
+    """Before: an out of memory inside the streamed check left the kernel's first call with the error.
+    Now the whole check runs in torch on the host and a correct kernel passes."""
+    def oom(*a, **kw):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory (planted)")
+    hosted = []
+    real_torch = reference.run_reference_torch
+    monkeypatch.setattr(verify, "check_streamed", oom)
+    monkeypatch.setattr(reference, "run_reference_torch",
+                        lambda k_, i_, d_: hosted.append(str(d_)) or real_torch(k_, i_, d_))
+    monkeypatch.setenv("TRUESTAR_VERIFY_DEVICE", "gpu")
+    rows, cols = 4096, 2048
+    whole = 8 * (rows * 48 + 48 * cols + 5 * rows * cols)
+    prev = verify.set_gpu_room(lambda nbytes, dev: nbytes < whole // 4)
+    try:
+        ins = {n: v.cuda() for n, v in _ins(rows, cols, seed=4).items()}
+        fn = K.compile(_mm(cols, 0.625), "cuda")
+        fn(**ins)
+        assert "cpu" in hosted and getattr(fn, "streamed_checks", 0) == 0
     finally:
         verify.set_gpu_room(prev)

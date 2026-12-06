@@ -11,7 +11,7 @@ The result ``[T, H]`` has x's dtype::
 * Reverse mode: ``moe_experts_grad(x, idx, w, gate_up, down, dout) act=`` defines four values,
   the cotangents of x, w, gate_up and down (idx has none), emitted once per node; its reference is
   torch.autograd through the float64 definition.
-* Forward mode and vmap: the static form as IR ops (every expert on every token, a mask keeps the
+* Forward mode and batching: the static form as IR ops (every expert on every token, a mask keeps the
   routed ones; the importer's form before 2026-11-27), registered as the op's lowering. Reverse mode
   keeps the op whole (``grad_rules.KEEP_WHOLE``) so its gradient is the routed backward.
 * Compiled (compiler/runtime.py, an index step): both ops run truestar.moe.routed (Triton on CUDA,
@@ -114,7 +114,7 @@ def _f64(args):
 @reference.impl("moe_experts")
 def _ref(attrs, args, shape):
     # float64 math, given back in the interpreter's compute dtype (float64, or float32 in a float32 run)
-    return definition(*_f64(args[:5]), attrs["act"]).to(reference.COMPUTE_DTYPE)
+    return definition(*_f64(args[:5]), attrs["act"]).to(reference.compute_dtype())
 
 
 @reference.impl("moe_experts_grad")
@@ -125,11 +125,11 @@ def _ref_grad(attrs, args, shape):
         leaves = [t.requires_grad_(True) for t in (x.clone(), w.clone(), gu.clone(), dn.clone())]
         o = definition(leaves[0], idx, leaves[1], leaves[2], leaves[3], attrs["act"])
         gs = torch.autograd.grad(o, leaves, do, allow_unused=True)
-    return [(torch.zeros_like(t) if g is None else g).to(reference.COMPUTE_DTYPE) for g, t in zip(gs, leaves)]
+    return [(torch.zeros_like(t) if g is None else g).to(reference.compute_dtype()) for g, t in zip(gs, leaves)]
 
 
 # ----------------------------------------------------------------------------- derivative rules
-# Called at the end of grad_rules.py, vmap.py and importer.py, so each registry gets the rule when it
+# Called at the end of grad_rules.py, batching.py and importer.py, so each registry gets the rule when it
 # is loaded and this module never imports them at its own import (no cycle).
 
 
@@ -203,7 +203,7 @@ def register_grad(grad_rule, lowering, keep_whole: set) -> None:
     keep_whole.add("moe_experts")
 
 
-def register_vmap(loop_fallback: set) -> None:
+def register_batching(loop_fallback: set) -> None:
     loop_fallback.update(("moe_experts", "moe_experts_grad"))
 
 

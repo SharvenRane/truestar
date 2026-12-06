@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from ..codes import CodedError
 from ..ir import Program, run as _run
 
 PROBE_MAX_BYTES = 256 * 1024     # storage budget of one probe (inputs plus float64 outputs), not a numeric bar
@@ -60,8 +61,11 @@ def make_probe(program: Program, inputs: Sequence[torch.Tensor], batch_slicable:
                                              + ("" if batch_slicable else " and the batch is not the leading dim of every input")}
 
 
-class DeviceVerificationError(Exception):
-    """A device does not reproduce an artifact's stored probe. The message lists every check."""
+class DeviceVerificationError(CodedError, Exception):
+    """TS2168: a device does not reproduce an artifact's stored probe, or the artifact has none. The
+    message lists every check."""
+
+    code = "TS2168"
 
 
 class DeviceReport:

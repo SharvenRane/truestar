@@ -16,13 +16,13 @@ Only local folders are read; nothing is downloaded (TS1397).
 from .config import (DENSE, FAMILIES, MOE, DecoderConfig, MLASpec, ModelLoadError, MoESpec, RopeSpec, decoder_config,
                      read_config)
 from .decoder import (DecoderAttention, DecoderBlock, DecoderLM, DecoderMLP, DecoderNorm, Experts, LatentAttention,
-                      RopeTable, RotateHalf, ScoreAttention, SparseMoE)
+                      RopeTable, RotateHalf, ScoreAttention, SparseMoE, TreeLinear)
 from .loader import LoadInfo, build_model, from_hf, from_pretrained, name_map
 from .runner import PretrainedLM, check_mask, masked_functions, native_functions, positions
 
 __all__ = ["DENSE", "FAMILIES", "MOE", "DecoderConfig", "MLASpec", "ModelLoadError", "MoESpec", "RopeSpec",
            "decoder_config", "read_config", "DecoderAttention", "DecoderBlock", "DecoderLM", "DecoderMLP",
-           "DecoderNorm", "Experts", "LatentAttention", "RopeTable", "RotateHalf", "ScoreAttention", "SparseMoE",
+           "DecoderNorm", "Experts", "LatentAttention", "RopeTable", "RotateHalf", "ScoreAttention", "SparseMoE", "TreeLinear",
            "LoadInfo", "build_model", "from_hf", "from_pretrained", "name_map", "PretrainedLM", "check_mask",
            "masked_functions", "native_functions", "positions"]
 

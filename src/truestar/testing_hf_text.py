@@ -42,6 +42,8 @@ from torch import nn
 
 import transformers  # noqa: F401  (ImportError here when transformers is not installed)
 
+from .ir.hf_cache import cache_keyword, output_cache
+
 VOCAB = 96
 SEQ = 6
 PREFIX = 3          # decoder prefix length before the decode step
@@ -86,8 +88,8 @@ class TextWrap(nn.Module):
         out = self.model(**enc_kwargs, decoder_input_ids=prefix, use_cache=True)
         enc = out.encoder_last_hidden_state
         step = torch.full((b, 1), STEP_TOKEN, dtype=torch.long, device=dev)
-        nxt = self.model(encoder_outputs=(enc,), decoder_input_ids=step, past_key_values=out.past_key_values,
-                         use_cache=True)
+        cache = {cache_keyword(self.model): output_cache(out)}   # cache on 5.25, past_key_values before
+        nxt = self.model(encoder_outputs=(enc,), decoder_input_ids=step, use_cache=True, **cache)
         return (nxt.logits, out.logits)
 
     # ------------------------------------------------------------------ vision language
@@ -130,8 +132,8 @@ class TextWrap(nn.Module):
             skw["token_type_ids"] = torch.zeros((b, 1), dtype=torch.long, device=dev)
         if f in ("qwen2_vl", "qwen2_5_vl", "qwen3_vl"):
             skw["mm_token_type_ids"] = torch.zeros((b, 1), dtype=torch.int32, device=dev)
-        nxt = m(input_ids=step, past_key_values=out.past_key_values, use_cache=True,
-                cache_position=torch.tensor([n], device=dev), **skw)
+        skw[cache_keyword(m)] = output_cache(out)
+        nxt = m(input_ids=step, use_cache=True, cache_position=torch.tensor([n], device=dev), **skw)
         return (nxt.logits, out.logits)
 
     def forward(self, x, y=None):

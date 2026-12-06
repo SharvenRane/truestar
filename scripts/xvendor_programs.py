@@ -1,6 +1,7 @@
 """Whole programs in the cross vendor mode: same bits on NVIDIA and AMD, and what the mode costs.
 
-    python scripts/xvendor_programs.py run out.json [--reps 20]
+    python scripts/xvendor_programs.py run out.json [--rounds 5] [--reps 20] [--only mlp] [--device cpu|metal]
+    python scripts/bench_run.py --result out.json -- scripts/xvendor_programs.py run out.json   # gated
     python scripts/xvendor_programs.py compare a.json b.json
 
 Models: the day one MLP and two layer causal transformer (src/truestar/dayone.py), weights and
@@ -9,18 +10,30 @@ every platform), in float32, float16 and bfloat16. Arms, each a compile_program 
 * det: ``deterministic=True``;
 * same_bits: ``same_bits=True`` (docs/CROSS_VENDOR.md).
 Per model, dtype and arm: sha256 of the batch 8 output, the error against float64, run to run
-equality, and the median time of 20 calls at batch 32 (eager PyTorch on the same GPU too). One
-warm process per side: the timings of one run are comparable with each other.
+equality, and the median time of the calls at batch 32 (eager PyTorch on the same GPU too, a copy
+of the model). One warm process per side: the timings of one run are comparable with each other.
+
+Timing (a gate script of the bench pass, benchspec.GATE): after 3 warm up calls per side, ``--rounds``
+rounds (default 5, benchspec.MIN_ROUNDS) in which det, same_bits and eager each run ``--reps`` calls
+(default 20), the side order shuffled per round, every call synchronized and timed. Each case keeps its
+raw samples, ``raw``: {side: [[ms of each call in round 0], [round 1], ...]} (the
+truestar_bench_stop.Row layout), and inside the bench gate a per case preflight (benchspec.gate_case,
+key ``preflight``). The bits (sha, err64, run_to_run) are taken before any timing, as before.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
+import random
 import statistics
 import sys
 import time
 import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ARMS = {"det": dict(deterministic=True), "same_bits": dict(same_bits=True)}
 DTYPES = ("float32", "float16", "bfloat16")
@@ -32,28 +45,55 @@ def _sha(t) -> str:
     return hashlib.sha256(t.view(-1).view(torch.uint8).numpy().tobytes()).hexdigest()[:16]
 
 
-def _median_ms(fn, reps: int) -> float:
+def _sync():
     import torch
-    for _ in range(3):
-        fn()
     torch.cuda.synchronize()
-    ts = []
-    for _ in range(reps):
-        t = time.perf_counter()
-        fn()
-        torch.cuda.synchronize()
-        ts.append(time.perf_counter() - t)
-    return round(1e3 * statistics.median(ts), 4)
 
 
-def run(path: str, reps: int = 20, only=None) -> dict:
+def _mps_sync():
+    import torch
+    torch.mps.synchronize()
+
+
+def time_rounds(sides, rounds: int, reps: int, sync=_sync, seed: int = 0) -> dict:
+    """Raw samples {side: [[ms per call] per round]}: 3 warm up calls per side, then ``rounds`` rounds
+    of ``reps`` synchronized calls per side, the side order shuffled per round."""
+    for fn in sides.values():
+        for _ in range(3):
+            fn()
+    sync()
+    raw = {k: [] for k in sides}
+    order = list(sides)
+    rng = random.Random(seed)
+    for _ in range(rounds):
+        rng.shuffle(order)
+        for k in order:
+            fn, ts = sides[k], []
+            for _ in range(reps):
+                t = time.perf_counter()
+                fn()
+                sync()
+                ts.append(1e3 * (time.perf_counter() - t))
+            raw[k].append(ts)
+    return raw
+
+
+def median_ms(rounds_) -> float:
+    return round(statistics.median(v for r in rounds_ for v in r), 4)
+
+
+def run(path: str, reps: int = 20, only=None, rounds: int = 5, device: str = "cuda") -> dict:
+    """Measure every case and write ``path`` (one JSON object). ``device="cpu"`` is a dry run of the
+    same code without a GPU (tests); the gate pass runs on "cuda" (also ROCm through torch.cuda).
+    ``device="metal"``: Truestar's Metal kernels on an Apple GPU, tensors on "mps"."""
     import torch
     from truestar import ir
     from truestar.compiler import compile_program
     from truestar.dayone import models
     from truestar.fingerprint.models import portable_init, portable_normal
 
-    out = {"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
+    tdev = "mps" if device == "metal" else device      # the torch device of the inputs
+    out = {"gpu": torch.cuda.get_device_name(0) if device == "cuda" else device, "torch": torch.__version__,
            "hip": getattr(torch.version, "hip", None), "cases": {}}
     for mi, (name, model, shape) in enumerate(models()):
         if name == "cnn" or (only and name not in only):
@@ -70,28 +110,41 @@ def run(path: str, reps: int = 20, only=None) -> dict:
         for dt in DTYPES:
             key = f"{name}_{dt}"
             rec = {"weights": wsha, "inputs": _sha(x8)}
+            sides = {}
             for arm, kw in ARMS.items():
                 try:
-                    cp = compile_program(prog, "cuda", dt, **kw)
-                    y = cp([x8.cuda()])[0]
-                    y2 = cp([x8.cuda()])[0]
+                    cp = compile_program(prog, device, dt, **kw)
+                    y = cp([x8.to(tdev)])[0]
+                    y2 = cp([x8.to(tdev)])[0]
                     err = ((y.detach().cpu().double() - ref).abs().max() / ref.abs().max()).item()
-                    xg = xb.cuda()
                     rec[arm] = {"sha": _sha(y), "err64": err, "run_to_run": bool(torch.equal(y, y2)),
-                                "fallbacks": len(getattr(cp.report, "fallbacks", []) or []),
-                                "ms_b32": _median_ms(lambda: cp([xg]), reps)}
+                                "fallbacks": len(getattr(cp.report, "fallbacks", []) or [])}
+                    sides[arm] = (lambda cp=cp, xg=xb.to(tdev): cp([xg]))
                 except Exception as e:
                     rec[arm] = {"error": f"{type(e).__name__}: {str(e)[:400]}"}
                     traceback.print_exc()
-            try:
+            em = copy.deepcopy(model).to(tdev).to(getattr(torch, dt)).eval()     # eager: a copy of the model
+            xe = xb.to(tdev).to(getattr(torch, dt))
+
+            def eager(em=em, xe=xe):
                 with torch.no_grad():
-                    em = model.cuda().to(getattr(torch, dt))
-                    xe = xb.cuda().to(getattr(torch, dt))
-                    rec["eager_ms_b32"] = _median_ms(lambda: em(xe), reps)
-            finally:
-                model.float().cpu()
+                    return em(xe)
+            sides["eager"] = eager
+            import benchspec as BS
+            pre = BS.gate_case(key, tf32=False)      # inside the gate: refuse a busy or shared GPU, record
+            sync = _sync if device == "cuda" else _mps_sync if device == "metal" else (lambda: None)
+            raw = time_rounds(sides, rounds, reps, sync=sync)
+            for arm in ARMS:
+                if arm in raw:
+                    rec[arm]["ms_b32"] = median_ms(raw[arm])
+            rec["eager_ms_b32"] = median_ms(raw["eager"])
+            rec["rounds"], rec["reps"] = rounds, reps
+            rec["raw"], rec["raw_unit"] = raw, "ms"
+            if pre is not None:
+                rec["preflight"] = pre
+            del em, xe, sides
             out["cases"][key] = rec
-            print(key, json.dumps(rec), flush=True)
+            print(key, json.dumps({k: v for k, v in rec.items() if k != "raw"}), flush=True)
     with open(path, "w") as fh:
         json.dump(out, fh, indent=1)
     return out
@@ -113,7 +166,10 @@ def compare(a: dict, b: dict) -> dict:
 def main(argv):
     if argv[:1] == ["run"]:
         reps = int(argv[argv.index("--reps") + 1]) if "--reps" in argv else 20
-        run(argv[1], reps)
+        rounds = int(argv[argv.index("--rounds") + 1]) if "--rounds" in argv else 5
+        device = argv[argv.index("--device") + 1] if "--device" in argv else "cuda"
+        only = set(argv[argv.index("--only") + 1].split(",")) if "--only" in argv else None
+        run(argv[1], reps, only=only, rounds=rounds, device=device)
         return 0
     if argv[:1] == ["compare"]:
         a, b = (json.load(open(p)) for p in argv[1:3])

@@ -1,4 +1,8 @@
-"""On disk format for Truestar IR programs (``.tsx`` files).
+"""On disk format for Truestar IR programs (``.tstar`` files).
+
+The reader goes by the magic below, never by the file extension, so files written before 0.3 (named
+``.tsx`` then) load unchanged; an op renamed since (``custom_vjp``, now ``custom_grad``) is read under its
+current name.
 
 One file holds the whole program: inputs with their symbolic dims, params with their weights, every
 node with its op name, typed attributes and source location, the outputs, and free form metadata
@@ -90,11 +94,15 @@ SUPPORTED_ATTR_TYPES = ("None", "bool", "int", "float", "str", "list", "tuple", 
 
 
 class SerializeError(IRError):
-    """The program holds something the format cannot store. Raised, never skipped."""
+    """TS2165: the program holds something the format cannot store. Raised, never skipped."""
+
+    code = "TS2165"
 
 
 class ArtifactError(IRError):
-    """A file is not a valid artifact: wrong magic, unknown version, corrupted, or inconsistent."""
+    """TS2168: a file is not a valid artifact: wrong magic, unknown version, corrupted, or inconsistent."""
+
+    code = "TS2168"
 
 
 @dataclass
@@ -349,6 +357,7 @@ def _short(v: Any) -> str:
 class _Decoder:
     def __init__(self, data: memoryview):
         self.data = data
+        self.renamed = False   # a node was read under a newer op name (_OP_RENAMED)
 
     def tensor(self, j: Dict[str, Any], what: str) -> torch.Tensor:
         dtype = _dtype_of(j["dtype"], what)
@@ -401,7 +410,9 @@ class _Decoder:
             attrs = {k: self.attr(a, f"attribute {k!r} of {what}", scopes) for k, a in nj["attrs"]}
             out = define(nj["output"], "op", what)
             extra = tuple(define(v, "op", what) for v in nj.get("extra_outputs", []))
-            nodes.append(Node(nj["op"], ins, attrs, out, nj.get("source", ""), extra))
+            op = _op_name(nj["op"])
+            self.renamed |= op != nj["op"]
+            nodes.append(Node(op, ins, attrs, out, nj.get("source", ""), extra))
         outputs = [ref(n, "program outputs") for n in j["outputs"]]
         prog = Program(name, inputs, params, param_data, nodes, outputs, symbols)
         prog.state = [(t, int(i), int(o)) for t, i, o in j.get("state", [])]
@@ -442,10 +453,19 @@ class _Decoder:
                             "a newer truestar")
 
 
+# IR ops renamed since files were first written: an older file is read with the current name (the
+# file stays readable; the old name is not an op of this version).
+_OP_RENAMED = {"custom_vjp": "custom_grad"}   # 0.3
+
+
+def _op_name(op: str) -> str:
+    return _OP_RENAMED.get(op, op)
+
+
 def _ops_in(j: Dict[str, Any], acc: set) -> set:
     """Every op name in a program JSON, including nested programs in attributes."""
     for nj in j["nodes"]:
-        acc.add(nj["op"])
+        acc.add(_op_name(nj["op"]))
         for _, a in nj["attrs"]:
             _ops_in_attr(a, acc)
     return acc
@@ -593,8 +613,9 @@ def loads(blob: bytes, verify: bool = True) -> Artifact:
             prog.verify()
         except IRError as e:
             raise ArtifactError(f"artifact program failed verification: {e}") from None
-        from .. import compile_cache    # the hash was just checked: the compile cache need not recompute it
-        compile_cache.remember_hash(prog, phash)
+        if not dec.renamed:   # the file's hash names the program as read; a renamed op changes its hash
+            from .. import compile_cache    # the hash was just checked: the compile cache need not recompute it
+            compile_cache.remember_hash(prog, phash)
     return Artifact(prog, header["metadata"], phash, version, probes)
 
 
@@ -629,7 +650,7 @@ def write_bytes(blob: bytes, path: str) -> str:
     path = os.path.abspath(path)
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".tsx-", dir=d)
+    fd, tmp = tempfile.mkstemp(prefix=".tstar-", dir=d)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(blob)

@@ -2,7 +2,7 @@
 
 > History: the dated log this page held until 2026-11-29, kept as written (measurements, design notes, decisions). The current guide is [../EXPORT.md](../EXPORT.md). Numbers here are from their dates and may be superseded.
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain P7: export bakes in Python branches, freezes the batch size and fails on stock CNNs, while
 TorchScript is deprecated and ExecuTorch is not ready to replace it. Truestar's answer is "export is
@@ -128,7 +128,7 @@ that raise, loads the artifact, runs batch 5 (exported at batch 2) and matches e
 
 ## Native front end programs
 
-Programs written with `@truestar.function` (docs/FRONTEND.md) carry real control flow: `cond` with
+Programs written with `@truestar.native` (docs/FRONTEND.md) carry real control flow: `cond` with
 `then_branch` and `else_branch` regions, `loop` with a `body` region and a symbolic `trip_count`,
 and nodes with several outputs (`extra_outputs`). These serialize through the same generic path:
 regions are `program` attributes encoded recursively, extra outputs are stored next to the output,

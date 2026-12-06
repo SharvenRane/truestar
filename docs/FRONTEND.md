@@ -1,6 +1,6 @@
 # Truestar native front end
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain rows served: P5 (graph breaks and guard recompiles) and P9 (shape errors found late).
 Code in `src/truestar/frontend/`, tests in `tests/test_frontend.py`, comparison script in
@@ -15,7 +15,7 @@ import torch
 import truestar
 from truestar import Tensor, ops
 
-@truestar.function
+@truestar.native
 def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
     h = ops.zeros((x.shape[0], 32))
     for t in range(x.shape[1]):          # a loop over a symbolic length
@@ -36,7 +36,7 @@ time, before any data exists, so a shape mismatch is raised when the module is i
 
 `Tensor["B", 128, "f32"]` declares a symbolic dim `B`, a fixed dim of 128 and a dtype (default
 f32). Dims can be small expressions (`"2*B"`). Symbol ranges are optional:
-`@truestar.function(dims={"B": (1, 4096)})`.
+`@truestar.native(dims={"B": (1, 4096)})`.
 
 ## How Python constructs are translated
 
@@ -58,7 +58,7 @@ f32). Dims can be small expressions (`"2*B"`). Symbol ranges are optional:
 | `while` on tensor data | IR `loop` with a `cond` region |
 | `while` on a compile time value | unrolled at compile time |
 | `assert` on compile time facts | checked at compile time |
-| calls to another `@truestar.function` | inlined |
+| calls to another `@truestar.native` | inlined |
 | `ops.rand`, `randn`, `normal`, `bernoulli`, `randint`, `rand_like`, `randn_like`, `dropout` (and `F.dropout`) | IR `random` ops keyed by the function's seed and call count and by their site; `key=` and `name=` override (docs/RANDOM.md) |
 | `ops.batch_norm(..., training=True)` | primitive ops returning `(y, new_running_mean, new_running_var)`; the inputs are never mutated |
 | `h: Tensor["B", 64] = ...` and the return annotation | checked against the inferred type |
@@ -97,7 +97,7 @@ class Out(NamedTuple):
     y: Tensor["B", 3]
     norm: Tensor[()]
 
-@truestar.function
+@truestar.native
 def layer(p: Params, x: Tensor["B", 4], extra: {"scale": Tensor[()], "shift": [Tensor[3], Tensor[3]]}) -> Out:
     h = (x @ p.w + p.b) * extra["scale"] + extra["shift"][0] - extra["shift"][1]
     for k, v in {"a": h, "b": h * 2.0}.items():   # dict literals and items() resolve at compile time
@@ -167,7 +167,7 @@ dtype of every value a node defines, including each carried value of a loop.
 
 ## Layers, optimizers and training steps (added 2026-11-24)
 
-`@truestar.native` is the Truestar name of the decorator; `@truestar.function` stays as an alias.
+`@truestar.native` is the Truestar name of the decorator; `@truestar.native` stays as an alias.
 On top of the front end: `truestar.nn` (layers whose `forward` is native source, inlined when called
 inside a native function, docs/NN.md), `truestar.optim` (optimizers as native subset rules over
 trees) and `truestar.train_step` / `truestar.fit` (one IR program per training step, docs/OPTIM.md).
@@ -209,7 +209,7 @@ type, plus a fix when the fix is obvious:
 
 ```
 shape mismatch in matmul: inner dims differ: 32 vs 64
-  at D:\dev	ruestar-wt-frontend\scripts/frontend_vs_torch_compile.py:148 in buggy
+  at scripts/frontend_vs_torch_compile.py:148 in buggy
   148 |             h = h @ w
   h: f32[B, 32]
   w: f32[64, 32]
@@ -233,7 +233,7 @@ Calling a compiled function checks the arguments against the typed signature (dt
 symbol consistent and in range) and runs the program through an executor. The default executor is
 the float64 reference interpreter, so outputs come back as float64. The seam for a code generator
 is `truestar.frontend.Executor`: `prepare(program)` is called once per compiled program and returns
-a callable that runs it. Pass one per function (`@truestar.function(executor=...)`) or globally
+a callable that runs it. Pass one per function (`@truestar.native(executor=...)`) or globally
 (`set_default_executor`). A test plugs in a counting executor and sees one `prepare` for three
 batch sizes.
 
@@ -309,6 +309,12 @@ bar: 1e-10. Both branches of every data dependent `if` are
 exercised, loops run with lengths from 1 to 17 and zero trip loops, and `while` loops run with
 data that exits after 0 to several iterations.
 
+A Python float constant enters a native function with its exact double value (`x * 0.1` uses the
+double 0.1, and a compiled float32 op rounds its result once), while eager PyTorch rounds the
+constant to float32 first. So a compiled float32 result and `f.python(...)` in float32 can differ in
+the last bit (x = 3.0742283 gives 0x3e9d6686 compiled and 0x3e9d6687 eager; docs/SEMANTICS.md,
+SEM-ELEM-5).
+
 ## Limits (2026-11-24)
 
 * The default executor is the float64 reference interpreter: correct and slow. Since 2026-11-24
@@ -316,7 +322,7 @@ data that exits after 0 to several iterations.
   the same program through verified kernels, see docs/COMPILER.md.
 * Autodiff of a native function goes through its IR program (`truestar.ir.grad`, `truestar.torch_op`); hand written rules through `@fn.grad`.
 * Gradients: `truestar.grad` (since 2026-11-24), on the float64 reference interpreter by default.
-* Random ops: `@truestar.function(seed=...)` sets the program seed; call n draws with
+* Random ops: `@truestar.native(seed=...)` sets the program seed; call n draws with
   `f.key_for(n)`; `f.calls` is the call counter (settable, for replay) and `f.sites` the site names.
   `torch.rand` and the other global generator calls are refused with the keyed op to use.
 * No `.to()`, no scatter other than `ops.index_copy`, no in place updates of a slice inside a loop

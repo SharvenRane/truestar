@@ -43,7 +43,10 @@ from torch import nn
 
 from .core import Program, UnsupportedOpError
 
-KINDS = ("keys", "values", "conv", "recurrent")
+# "tail" and "count": the anchored decode's tail and tail length of a recurrent layer (decode mode
+# "trainer"), which transformers' cache does not hold; they follow their recurrent slot
+KINDS = ("keys", "values", "conv", "recurrent", "tail", "count")
+ANCHOR_KINDS = ("tail", "count")
 # the cache layer classes whose whole state is the tensors of KINDS
 _KV_LAYERS = ("DynamicLayer",)
 _LINEAR_LAYERS = ("LinearAttentionLayer",)
@@ -131,7 +134,7 @@ def build_cache(config, slots: Sequence[Slot], tensors: Sequence[torch.Tensor]):
             layer.is_recurrent_states_initialized[slot.index] = True
             layer.has_previous_state[slot.index] = True
         else:
-            raise ValueError(f"unknown cache slot kind {slot.kind!r} (known: {KINDS})")
+            raise ValueError(f"[TS023] unknown cache slot kind {slot.kind!r} (known: {KINDS})")
     return cache
 
 
@@ -147,30 +150,106 @@ def positions(ids: torch.Tensor, past) -> torch.Tensor:
     return (torch.arange(ids.shape[1], device=ids.device) + past).unsqueeze(0).expand(ids.shape[0], -1)
 
 
+# the keyword a forward takes its cache by, newest first: transformers 5.25 names it ``cache`` on every
+# model (``past_key_values`` and ``cache_params`` still accepted with a FutureWarning, removed in 5.40);
+# older releases name it ``past_key_values`` (attention caches) or ``cache_params`` (Mamba style)
+CACHE_KEYWORDS = ("cache", "past_key_values", "cache_params")
+
+
+def cache_keyword(model: nn.Module) -> str:
+    """The keyword ``model.forward`` takes a cache by (one of CACHE_KEYWORDS), read from its
+    signature. A forward with none of them by name (``**kwargs`` only) gets ``cache``.
+
+    Args:
+        model: a transformers model, or any module whose forward takes a cache.
+    """
+    import inspect
+    params = inspect.signature(model.forward).parameters
+    return next((k for k in CACHE_KEYWORDS if k in params), CACHE_KEYWORDS[0])
+
+
+def output_cache(out):
+    """The cache a transformers model output holds, or None: its ``cache`` field (5.25), else
+    ``past_key_values`` or ``cache_params`` (older releases). On 5.25 those two are properties that
+    warn and return ``cache``, so they are not read there.
+
+    Args:
+        out: the model output.
+    """
+    got = getattr(out, "cache", None)
+    for k in CACHE_KEYWORDS[1:]:
+        if got is None and not isinstance(getattr(type(out), k, None), property):
+            got = getattr(out, k, None)
+    return got
+
+
 def _forward(model, ids, cache, past=0):
     kw = {"position_ids": positions(ids, past)} if takes_positions(model) else {}
     if cache is not None:
-        kw["cache"] = cache
+        kw[cache_keyword(model)] = cache
     out = model(input_ids=ids, use_cache=True, **kw)
-    got = getattr(out, "cache", None)
-    if got is None:
-        got = getattr(out, "past_key_values", None)
+    got = output_cache(out)
     if got is None:
         _refuse(f"{type(model).__name__} returned no cache with use_cache=True")
     return out.logits, got
 
 
-class Prefill(nn.Module):
-    """``forward(ids) -> (logits, *states)``: the model on a prompt with an empty cache."""
+def _anchored(on: bool, inputs=None):
+    from . import hf_linattn
+    if on:
+        return hf_linattn.anchored_frame(inputs)
+    return contextlib.nullcontext({"outputs": [], "inputs": None, "taken": 0})
 
-    def __init__(self, model: nn.Module):
+
+def with_anchors(slots: Sequence[Slot], tensors: Sequence[torch.Tensor], pairs) -> Tuple[List[Slot], List]:
+    """The cache's slots and tensors with each recurrent slot followed by its anchored tail and tail
+    length (``pairs``, one per recurrent layer call in layer order)."""
+    rec = [s for s in slots if s.kind == "recurrent"]
+    if len(pairs) != len(rec):
+        _refuse(f"{len(pairs)} anchored recurrence call(s) for {len(rec)} recurrent state(s) in the cache (a layer "
+                "whose recurrence is not one lowered call per forward)")
+    out_s, out_t, it = [], [], iter(pairs)
+    for s, t in zip(slots, tensors):
+        out_s.append(s)
+        out_t.append(t)
+        if s.kind == "recurrent":
+            tail, n = next(it)
+            out_s += [Slot(s.layer, "tail", s.index), Slot(s.layer, "count", s.index)]
+            out_t += [tail, n]
+    return out_s, out_t
+
+
+def split_anchors(slots: Sequence[Slot], tensors: Sequence[torch.Tensor]):
+    """(cache slots, cache tensors, [(tail, length)] in recurrent slot order)."""
+    cs, ct, pairs, tail = [], [], [], None
+    for s, t in zip(slots, tensors):
+        if s.kind == "tail":
+            tail = t
+        elif s.kind == "count":
+            pairs.append((tail, t))
+        else:
+            cs.append(s)
+            ct.append(t)
+    return cs, ct, pairs
+
+
+class Prefill(nn.Module):
+    """``forward(ids) -> (logits, *states)``: the model on a prompt with an empty cache. With
+    ``anchored`` (decode mode "trainer") each recurrent state is the boundary state of the anchored
+    decode, followed by its tail and tail length."""
+
+    def __init__(self, model: nn.Module, anchored: bool = False):
         super().__init__()
         self.model = model
+        self.anchored = anchored
         self.slots: List[Slot] = []
 
     def forward(self, ids):
-        logits, cache = _forward(self.model, ids, None)
+        with _anchored(self.anchored) as frame:
+            logits, cache = _forward(self.model, ids, None)
         self.slots, tensors = read_cache(cache)
+        if self.anchored:
+            self.slots, tensors = with_anchors(self.slots, tensors, frame["outputs"])
         return (logits, *tensors)
 
 
@@ -182,22 +261,29 @@ class Step(nn.Module):
         super().__init__()
         self.model = model
         self.slots = list(slots)
+        self.anchored = any(s.kind in ANCHOR_KINDS for s in self.slots)
 
     def forward(self, ids, *states):
-        cache = build_cache(self.model.config, self.slots, states)
+        cslots, cstates, pairs = split_anchors(self.slots, states)
+        cache = build_cache(self.model.config, cslots, cstates)
         past = 0
         if takes_positions(self.model):
             # the tokens so far are counted by the KV length, the only place the cache keeps them
-            lengths = [t.shape[-2] for s, t in zip(self.slots, states) if s.kind == "keys"]
+            lengths = [t.shape[-2] for s, t in zip(cslots, cstates) if s.kind == "keys"]
             if not lengths:
                 _refuse(f"{type(self.model).__name__} takes position_ids but its cache has no attention keys "
                         "to count the tokens so far with")
             past = lengths[0]
-        logits, cache = _forward(self.model, ids, cache, past)
+        with _anchored(self.anchored, pairs) as frame:
+            logits, cache = _forward(self.model, ids, cache, past)
         slots, tensors = read_cache(cache)
-        if slots != self.slots:
+        if slots != cslots:
             _refuse(f"the cache after a step holds {[s.name for s in slots]}, not the states it was given "
-                    f"({[s.name for s in self.slots]})")
+                    f"({[s.name for s in cslots]})")
+        if self.anchored:
+            if frame["taken"] != len(pairs):
+                _refuse(f"{frame['taken']} of the {len(pairs)} anchored states were read by the step")
+            slots, tensors = with_anchors(slots, tensors, frame["outputs"])
         return (logits, *tensors)
 
 
@@ -250,8 +336,28 @@ class CachedDecoder:
     step: Program
     slots: List[Slot]
     compiled: Dict[str, Any] = field(default_factory=dict)
+    decode: str = "fast"
 
-    def compile(self, device: str = "cpu", dtype: str = "float32", **options) -> "CachedDecoder":
+    def compile(self, device: str = "cpu", dtype: str = "float32", *, policy_invariant: bool = False,
+                **options) -> "CachedDecoder":
+        """Compile both programs (``compile_program`` options). ``policy_invariant=True`` compiles them on
+        ``CompiledExecutor(device, dtype, policy_invariant=True)`` (docs/ONPOLICY.md), whose sampled
+        logits equal the trainer's whole sequence forward bitwise; a decoder with recurrent layers
+        must then have been imported in decode mode "trainer" (TS1875)."""
+        if policy_invariant:
+            if self.decode != "trainer" and any(s.kind == "recurrent" for s in self.slots):
+                err = UnsupportedOpError(
+                    "[TS1875] a policy invariant compile of a cached decoder imported in decode mode "
+                    f"{self.decode!r}: its recurrent layers decode from the running state, whose sums run in "
+                    "another order than the trainer's whole sequence call, so the sampler's logits would not "
+                    "be the trainer's. Import it with import_decoder(..., decode='trainer') (or inside "
+                    "truestar.options(linattn_decode='trainer')).")
+                err.code = "TS1875"
+                raise err
+            from ..compiler import CompiledExecutor
+            ex = CompiledExecutor(device, dtype, policy_invariant=True, **options)
+            self.compiled = {"prefill": ex.prepare(self.prefill), "step": ex.prepare(self.step)}
+            return self
         from ..compiler import compile_program
         self.compiled = {"prefill": compile_program(self.prefill, device, dtype, **options),
                          "step": compile_program(self.step, device, dtype, **options)}
@@ -272,7 +378,7 @@ class CachedDecoder:
     def run_step(self, ids: torch.Tensor, states: Sequence[torch.Tensor]) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """(logits [B, 1, V], the states after this token) for one token per row and the states before it."""
         if len(states) != len(self.slots):
-            raise ValueError(f"run_step takes {len(self.slots)} states ({[s.name for s in self.slots]}), got "
+            raise ValueError(f"[TS023] run_step takes {len(self.slots)} states ({[s.name for s in self.slots]}), got "
                              f"{len(states)}")
         out = self._run("step", [ids, *states])
         return out[0], out[1:]
@@ -282,7 +388,7 @@ class CachedDecoder:
         the last position's logits (the first maximum on a tie, as torch.argmax). With
         ``return_logits`` also the logits each new token was chosen from, [B, max_new_tokens, V]."""
         if max_new_tokens < 0:
-            raise ValueError(f"max_new_tokens must not be negative, got {max_new_tokens}")
+            raise ValueError(f"[TS023] max_new_tokens must not be negative, got {max_new_tokens}")
         logits, states = self.run_prefill(ids)
         tokens, chosen = [ids], []
         last = logits[:, -1]
@@ -300,29 +406,75 @@ class CachedDecoder:
         return out
 
 
+class Trainer(nn.Module):
+    """``forward(ids) -> logits``: the trainer's forward of a whole sequence, no cache, the model called
+    as the cached programs call it (position ids counted from 0 when the forward takes them, no mask)."""
+
+    def __init__(self, model: nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(self, ids):
+        kw = {"position_ids": positions(ids, 0)} if takes_positions(self.model) else {}
+        return self.model(input_ids=ids, use_cache=False, **kw).logits
+
+
+def import_trainer(model: nn.Module, ids: torch.Tensor, name: Optional[str] = None, max_batch: int = 64,
+                   max_length: int = 4096, **kw) -> Program:
+    """The trainer's program of ``model``: the logits [B, T, V] of a whole sequence ``ids`` [B, T]
+    without a cache (each recurrent layer one ``linear_attention`` call over the sequence). Compiled on
+    the same ``CompiledExecutor(policy_invariant=True)`` as a decoder imported with
+    ``decode="trainer"``, its logits are bitwise the sampled ones (tests/test_hf_anchored.py)."""
+    from .importer import import_module
+
+    if ids.dim() != 2 or ids.shape[0] < 2 or ids.shape[1] < 2:
+        raise ValueError(f"[TS023] import_trainer needs example ids [B, T] with B and T of at least 2, "
+                         f"got {tuple(ids.shape)}")
+    B = torch.export.Dim("B", min=1, max=max_batch)
+    T = torch.export.Dim("T", min=2, max=max_length)
+    with symbolic_lengths(model):
+        return import_module(Trainer(model).eval(), (ids,), dynamic_shapes=({0: B, 1: T},),
+                             name=f"{name or type(model).__name__}_train", **kw)
+
+
 def import_decoder(model: nn.Module, ids: torch.Tensor, name: Optional[str] = None,
-                   max_batch: int = 64, max_length: int = 4096, **kw) -> CachedDecoder:
+                   max_batch: int = 64, max_length: int = 4096, decode: Optional[str] = None,
+                   **kw) -> CachedDecoder:
     """Import a transformers causal LM for generation with a cache.
 
     ``model`` is the transformers model itself (its forward takes ``input_ids``, ``cache`` and
     ``use_cache``); ``ids`` [B, T] is an example prompt with B and T of at least 2 (torch.export
     specializes a dim of size 1). The model is run once on the example to find the cache's tensors.
+
+    ``decode`` (None: ``truestar.linattn.decode_mode()``, the switch TRUESTAR_LINATTN_DECODE):
+    ``"fast"`` keeps transformers' recurrent state and runs each step from it; ``"trainer"`` runs
+    every recurrent layer as the anchored decode (``linear_attention_anchored``): its recurrent slot
+    holds the state at the last chunk boundary, and two more slots, ``tail`` and ``count``, hold the
+    inputs since that boundary and their number, so on CUDA every sampled logit is bitwise the
+    trainer's whole sequence forward (with ``compile(..., policy_invariant=True)``).
     Returns a ``CachedDecoder``."""
+    from ..linattn.op import decode_mode
     from .importer import import_module
 
+    decode = decode_mode(decode)
+
     if ids.dim() != 2 or ids.shape[0] < 2 or ids.shape[1] < 2:
-        raise ValueError(f"import_decoder needs example ids [B, T] with B and T of at least 2, got {tuple(ids.shape)}")
+        raise ValueError(f"[TS023] import_decoder needs example ids [B, T] with B and T of at least 2, "
+                         f"got {tuple(ids.shape)}")
     name = name or type(model).__name__
     B = torch.export.Dim("B", min=1, max=max_batch)
-    pre = Prefill(model).eval()
-    with torch.no_grad():
+    pre = Prefill(model, anchored=decode == "trainer").eval()
+    from .hf_linattn import lowered
+    # in decode mode "trainer" the example runs the lowered layers too: the anchored tails and counts
+    # exist only where the lowerings run (transformers' own functions keep its plain state)
+    with torch.no_grad(), (lowered(model) if pre.anchored else contextlib.nullcontext()):
         example = pre(ids)
     slots = list(pre.slots)
     # a prompt shorter than a convolution state is padded by the cache in a Python branch on the
     # length, so the prefill program covers prompts of at least the widest convolution state
     min_prompt = max([t.shape[-1] for s, t in zip(slots, example[1:]) if s.kind == "conv"], default=1)
     if ids.shape[1] <= min_prompt:
-        raise ValueError(f"import_decoder needs an example prompt longer than the model's convolution state "
+        raise ValueError(f"[TS023] import_decoder needs an example prompt longer than the model's convolution state "
                          f"({min_prompt} tokens), got {ids.shape[1]}")
     T = torch.export.Dim("T", min=min_prompt, max=max_length)
     with symbolic_lengths(model):
@@ -336,4 +488,4 @@ def import_decoder(model: nn.Module, ids: torch.Tensor, name: Optional[str] = No
     with symbolic_lengths(model):
         step = import_module(step_model, step_args, dynamic_shapes=_step_shapes(slots, B, S), name=f"{name}_step",
                              **kw)
-    return CachedDecoder(prefill, step, slots)
+    return CachedDecoder(prefill, step, slots, decode=decode)

@@ -1,0 +1,42 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "cc": [
+  12,
+  0
+ ],
+ "torch": "2.11.0+cu128",
+ "codegen": "22",
+ "cases": {
+  "pointwise_float32": {
+   "inputs": "8e0ad841cfacbcb3",
+   "sha": "c78eaef6302d9646",
+   "run_to_run": true
+  },
+  "softmax_float32": {
+   "inputs": "087636d026798ec8",
+   "sha": "0c7e90d43908d46c",
+   "run_to_run": true
+  },
+  "linear_1024_float32": {
+   "inputs": "d83ccf3e8944f774",
+   "sha": "0371dc7e79afbe6f",
+   "run_to_run": true
+  },
+  "attention_d64_float32": {
+   "inputs": "b9f010eb45f945f0",
+   "sha": "eb60507a4b2c536c",
+   "run_to_run": true
+  },
+  "exp_div_float32": {
+   "inputs": "0c401a979ad4bf87",
+   "sha": "1502bd44a866fa19",
+   "run_to_run": true
+  },
+  "exp_scaled_float32": {
+   "inputs": "087636d026798ec8",
+   "sha": "083cd420d7cd4878",
+   "run_to_run": true
+  }
+ },
+ "triton": "3.7.1"
+}

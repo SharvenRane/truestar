@@ -102,7 +102,7 @@ def test_a_record_this_process_verified_stands_for_another_compile_here(cache):
 @pytest.mark.parametrize("var,value", [("TRUESTAR_LUMEN", "1"), ("TRUESTAR_LUMEN_DECODE", "1")])
 def test_a_record_written_without_a_route_switch_is_not_reused_with_it(cache, monkeypatch, var, value):
     """TRUESTAR_LUMEN=1 (Lumen tile kernels) chooses other launches at the first call (the cuBLAS
-    slot's TRUESTAR_LIBRARY was removed in wt/gemm32); a program record written without
+    slot's TRUESTAR_LIBRARY was removed in); a program record written without
     the switch must not serve a process that has it, nor the reverse. _new_process_like forgets
     this process's verified records (kernel.compiler.clear_memory_cache), so the third compile is
     a new process: it finds the first record intact and rechecks it (TS1355), never a hit."""
@@ -114,6 +114,30 @@ def test_a_record_written_without_a_route_switch_is_not_reused_with_it(cache, mo
     cp2, _ = _new_process_like(prog, x)
     assert cp2.compile_cache["verify"] == "stored"           # its own key: written, not reused
     monkeypatch.delenv(var)
+    cp3, _ = _new_process_like(prog, x)
+    _rechecked_once(cp3, [x])
+
+
+def test_the_check_headroom_does_not_split_the_cache_key(cache, monkeypatch):
+    """TRUESTAR_VERIFY_HEADROOM_MB only decides whether a check's float64 run fits beside the program
+    on its GPU (runtime.gpu_room), the same float64 math on either side; the compiled program and its
+    kernels do not depend on it, and the default already moves checks with the free memory of the
+    moment, which no key can hold. In the key it made every call under another headroom a needless
+    miss: a record written with it unset must serve a process that sets it, and the
+    reverse, each found and rechecked (TS1355) rather than stored under a key of its own."""
+    monkeypatch.delenv("TRUESTAR_VERIFY_HEADROOM_MB", raising=False)
+    base = CC._flags()
+    monkeypatch.setenv("TRUESTAR_VERIFY_HEADROOM_MB", "256")
+    assert CC._flags() == base
+    monkeypatch.delenv("TRUESTAR_VERIFY_HEADROOM_MB")
+    prog, x = _program()
+    cp1, out1 = _new_process_like(prog, x)
+    assert cp1.compile_cache["verify"] == "stored"
+    monkeypatch.setenv("TRUESTAR_VERIFY_HEADROOM_MB", "256")
+    cp2, out2 = _new_process_like(prog, x)
+    _rechecked_once(cp2, [x])
+    assert _bits(out2) == _bits(out1)
+    monkeypatch.delenv("TRUESTAR_VERIFY_HEADROOM_MB")
     cp3, _ = _new_process_like(prog, x)
     _rechecked_once(cp3, [x])
 
@@ -632,7 +656,7 @@ def test_an_exported_artifact_rechecks_its_first_call_after_a_restart(cache, tmp
     from truestar.export import runner as R
     torch.manual_seed(0)
     x = torch.randn(4, 16)
-    path = str(tmp_path / "net.tsx")
+    path = str(tmp_path / "net.tstar")
     export(_Net().eval(), x, path)
 
     def first_call():
@@ -645,7 +669,7 @@ def test_an_exported_artifact_rechecks_its_first_call_after_a_restart(cache, tmp
     cp, out2 = first_call()
     _rechecked_once(cp, [x])
     assert _bits(out1) == _bits(out2)
-    # the warm start path of scripts/bench_warm_start.py: load the .tsx, compile_program, first call
+    # the warm start path of scripts/bench_warm_start.py: load the .tstar, compile_program, first call
     from truestar.ir import serialize
     K.clear_memory_cache()
     cp = compile_program(serialize.load(path).program, "cpu", "float32")
@@ -754,3 +778,39 @@ def test_a_record_never_vouches_for_another_inputs_order(cache, how):
     assert cp.end_to_end_verify_seconds > 0 and CC.stats.hits == 0
     ref = _unchecked(prog, [b])
     assert CC.tensor_digest(outs) == CC.tensor_digest(ref)
+
+
+# ----------------------------------------------------------------------------- quantized leaves are keyed on values
+
+
+def _quant_prog():
+    b = ir.Builder("qlin_cache")
+    x = b.input("x", torch.float32, (3, 64))
+    d = b.input("qdata", torch.uint8, (8, 32))
+    s = b.input("qscale", torch.float16, (8, 2))
+    z = b.input("qzero", torch.uint8, (8, 2))
+    return b.build([b.op("quant_linear", x, d, s, z, None, None, spec="int4:g32:zp")])
+
+
+def _quant_inputs(seed):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randn(3, 64, generator=g), torch.randint(0, 256, (8, 32), generator=g).to(torch.uint8),
+            (torch.rand(8, 2, generator=g) * 0.1 + 0.01).half(), torch.randint(0, 16, (8, 2), generator=g).to(torch.uint8)]
+
+
+def test_a_quantized_program_is_never_vouched_for_by_a_canary(cache):
+    """The canary fills float inputs with made up values in [-1, 1): for a quant_linear's scales that is
+    negative scales and overflowing outputs, so a canary cannot tell a changed implementation from
+    the recorded one. A program with one is keyed on its input values: a
+    compile in the same process on other values is verified, never a canary hit."""
+    prog = _quant_prog()
+    a, b2 = _quant_inputs(0), _quant_inputs(1)
+    K.clear_memory_cache()
+    cp = compile_program(prog, "cpu", "float32")
+    cp(a)
+    assert cp.compile_cache["keyed"] == "inputs" and cp.compile_cache["verify"] == "stored"
+    cp = compile_program(prog, "cpu", "float32")             # the same process, other values
+    outs = cp(b2)
+    assert cp.compile_cache["keyed"] == "inputs" and cp.compile_cache["verify"] == "stored"
+    assert CC.stats.hits == 0
+    assert CC.tensor_digest(outs) == CC.tensor_digest(_unchecked(prog, b2))

@@ -14,10 +14,11 @@ itself is read (``inspect_capsule``) and checked:
   PyTorch returns is writable and a write would change memory its owner declared read only;
 * zero copy: after import the tensor's data pointer must equal the capsule's.
 
-Streams (CUDA): the consumer stream is passed to the producer as the standard says, so the producer
+Streams (CUDA, ROCm): the consumer stream is passed to the producer as the standard says, so the producer
 orders its pending work before ours. By default it is the current torch stream on the producer's
-device (the legacy default stream is sent as 1, since 0 is not allowed); ``stream=-1`` tells the
-producer not to synchronize; an int or a ``torch.cuda.Stream`` names another stream.
+device (on CUDA the legacy default stream is sent as 1, since 0 is not allowed; on ROCm the default
+stream is 0, and 1 and 2 are not allowed); ``stream=-1`` tells the producer not to synchronize; an int
+or a ``torch.cuda.Stream`` names another stream.
 
 ``to_dlpack(tensor)`` is the export side: the same checks on a torch tensor, then its capsule.
 Truestar functions return torch tensors, which other libraries take with their own ``from_dlpack``.
@@ -97,6 +98,8 @@ class DLPackError(ValueError):
         suggestion: how to fix it, a str, default empty; added to the message as a "fix:" line.
     """
 
+    ts_code = "TS2176"    # the TS code (docs/ERRORS.md); ``code`` stays the slug that names the kind
+
     def __init__(self, code: str, message: str, suggestion: str = ""):
         self.code = code
         self.message = message
@@ -107,9 +110,9 @@ class DLPackError(ValueError):
         """The error as a JSON ready dict.
 
         Returns:
-            dict with "code", "message" and "suggestion".
+            dict with "code" (the slug), "ts_code" (TS2176), "message" and "suggestion".
         """
-        return {"code": self.code, "message": self.message, "suggestion": self.suggestion}
+        return {"code": self.code, "ts_code": self.ts_code, "message": self.message, "suggestion": self.suggestion}
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,11 @@ def inspect_capsule(capsule) -> DLPackInfo:
 # --------------------------------------------------------------------------- import
 
 
+def _gpu_kind() -> str:
+    """The DLPack device kind of this PyTorch's "cuda" tensors: "rocm" on a HIP build, else "cuda"."""
+    return "rocm" if getattr(torch.version, "hip", None) else "cuda"
+
+
 def _consumer_stream(stream, dev_type: str, dev_id: int):
     if dev_type not in ("cuda", "rocm"):
         if stream not in (None,):
@@ -216,9 +224,18 @@ def _consumer_stream(stream, dev_type: str, dev_id: int):
                                                    "which has no streams", "leave stream=None")
         return None
     if isinstance(stream, int):
+        if stream < -1:
+            raise DLPackError("dlpack_bad_stream", f"stream {stream}: DLPack takes -1 (no synchronization) or a "
+                                                   "stream number of at least 0", "pass -1, 0 or a stream handle")
         if stream == 0 and dev_type == "cuda":
             raise DLPackError("dlpack_bad_stream", "stream 0 is ambiguous for CUDA and not allowed by DLPack",
                               "pass 1 (legacy default), 2 (per thread default) or a stream handle")
+        if stream in (1, 2) and dev_type == "rocm":
+            # the array API standard, __dlpack__ stream on ROCm: None, 0 (the default stream) or a number > 2;
+            # "Using 1 and 2 is not supported" (they are CUDA's legacy and per thread default streams)
+            raise DLPackError("dlpack_bad_stream", f"stream {stream} is not allowed by DLPack on ROCm (1 and 2 are "
+                                                   "CUDA's legacy and per thread default streams)",
+                              "pass 0 (the ROCm default stream), a stream handle above 2, or -1")
         return stream
     if stream is None:
         if not torch.cuda.is_available():
@@ -237,8 +254,9 @@ def _consumer_stream(stream, dev_type: str, dev_id: int):
 
 
 def _stream_object(handle: int, dev: int) -> "torch.cuda.Stream":
-    """The torch stream for a DLPack CUDA stream handle (1: legacy default, 2: per thread default)."""
-    if handle == 1:
+    """The torch stream for a DLPack stream handle (CUDA 1: legacy default, 2: per thread default; ROCm 0:
+    the default stream)."""
+    if handle == (0 if _gpu_kind() == "rocm" else 1):
         return torch.cuda.default_stream(dev)
     cur = torch.cuda.current_stream(dev)
     if int(cur.cuda_stream) == handle:
@@ -307,7 +325,7 @@ def import_with_info(obj: Any, *, name: str = "tensor", expect=None, device=None
         # first version did) let the consumer read the tensor before its pending kernels finished.
         if t.is_cuda:
             dev = t.device.index if t.device.index is not None else torch.cuda.current_device()
-            _sync_consumer(t, _consumer_stream(stream, "cuda", dev), dev)
+            _sync_consumer(t, _consumer_stream(stream, _gpu_kind(), dev), dev)
         elif stream is not None:
             _consumer_stream(stream, "cpu", 0)  # raises: a CPU tensor has no stream
     else:
@@ -430,10 +448,8 @@ def to_dlpack(t: torch.Tensor, *, stream=None, versioned: bool = True):
     if t.is_conj() or t.is_neg():
         raise DLPackError("dlpack_lazy_view", "the tensor is a lazy conjugate or negative view",
                           "export t.resolve_conj().resolve_neg()")
-    if t.device.type == "cuda" and stream is None:
-        stream = _consumer_stream(None, "cuda", t.device.index or 0)
-    elif isinstance(stream, torch.cuda.Stream):
-        stream = _consumer_stream(stream, "cuda", t.device.index or 0)
+    if t.device.type == "cuda" and (stream is None or isinstance(stream, (int, torch.cuda.Stream))):
+        stream = _consumer_stream(stream, _gpu_kind(), t.device.index or 0)
     if versioned:
         try:
             return t.__dlpack__(stream=stream, max_version=(1, 0))

@@ -1,6 +1,5 @@
 # Round once elementwise math
 
-Author: Sharven Rane
 Date: 2026-11-24
 
 Round once math is an opt in mode in which `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` give
@@ -93,11 +92,16 @@ sigmoid (-0.0011178852). The exhaustive sweep found them and mpmath settled them
 with their exact answer in `roundonce.EXCEPTIONS` and selected by exact comparison. None of them is
 a float16 or bfloat16 value.
 
-Every NaN result is the format's canonical quiet NaN (0x7FC00000 in float32, 0x7E00 in float16,
-0x7FC0 in bfloat16). Without that, NaN bits did differ: the cast of a NaN from float64 to float16
-kept payload bits on one device and not the other (all 2,046 float16 NaN inputs), and LLVM may
+Every NaN result of a Truestar elementwise kernel is the format's canonical quiet NaN (0x7FC00000 in
+float32, 0x7E00 in float16, 0x7FC0 in bfloat16). Without that, NaN bits did differ: the cast of a
+NaN from float64 to float16 kept payload bits on one device and not the other (all 2,046 float16 NaN inputs), and LLVM may
 replace one NaN by another in a float select, so the Triton path sets the canonical NaN on the
 integer bits.
+
+The rule holds for elementwise kernels only. On the CPU executor the index steps (`gather`, `index_select`,
+`embedding`, `index_copy`, `sort`, `topk`) and the layout ops keep a NaN's sign and payload, and so
+do the `amax` and `amin` reductions, which return the first NaN of the slice (docs/SEMANTICS.md,
+SEM-INDEXING-1 and SEM-AMAX-2).
 
 ### One description, three evaluators
 
@@ -122,6 +126,102 @@ The kernel IR's float32 arithmetic around these functions is unchanged: a round 
 the kernel's float32 value, computes in float64 and returns the correctly rounded float32. A kernel
 whose output is float16 or bfloat16 then rounds that float32 once more when it stores (see "What
 does not work").
+
+### Certified float32 pairs (Triton exp, log, erf and tanh, since 0.3.1)
+
+The float64 sequences above run at the float64 rate, 1/64 of float32 on consumer GPUs, and attention
+evaluates exp once per score. The Triton forms of exp and log (`roundonce.triton_source`) therefore
+evaluate in float32 first and use the float64 sequence only where they cannot certify the answer:
+
+* **The pair.** The value is computed as h + l, two float32 numbers, using only operations IEEE 754
+  rounds correctly on every vendor (float32 + - *, fused multiply add `tl.fma`, `tl.math.div_rn`,
+  floor, comparisons, selection) and integer bit steps. exp: k = floor(x / ln 2 + 1/2), r = x - k ln 2
+  as a pair with ln 2 split in three float32 parts (the first of 16 bits, so k times it and the
+  subtraction are exact), Taylor series to r^12 with the terms from r^7 on in plain float32 and
+  the rest as pairs (error free products by fused multiply add, fast two sums), then 2^k as two
+  exact scalings. log: x = m 2^e from the bits, m in [sqrt 2 / 2, sqrt 2], s = (m - 1)/(m + 1) as a
+  pair (correctly rounded quotient, exact remainder by fused multiply add), log m = 2 s Q(s^2) with
+  Q to z^9 (z^4 on in float32), plus e ln 2 by two sums.
+  erf (GELU's exact form): below |x| = 0.75 the series 2/sqrt(pi) a sum (-1)^n a^(2n) / (n! (2n+1))
+  to n = 14 (n = 8 on in float32); from 0.75 to 4 the Taylor series of degree 16 at the nearest
+  of the centres 1.0, 1.5, ..., 4.0 (coefficients 0 to 8 as pairs, selected per element), with
+  the coefficients derived at import from erf(c) (positive series) and Hermite polynomials times
+  e^(-c^2) in decimal arithmetic; erf is +-1 from 4 on. tanh (GELU's tanh form): below 0.25 its
+  series a sum tau_k a^(2k) from Bernoulli numbers (tau_0..tau_4 as pairs); from 0.25 to 10,
+  (1 - E) / (1 + E) with E = e^(-2a) from the exp pair and a pair division; +-1 from 10 on.
+  For erf and tanh, +-0 takes the float64 helper: its Triton form returns +0 for -0 (the
+  exhaustive sweep found this one input), and the fast form keeps those bits.
+* **The certificate.** If |l| + bound |h| is below half the float32 spacing on l's side of h (the
+  spacing halves below a power of two), every value within the error bound of h + l rounds to h, so
+  h is the correctly rounded float32, which is what the float64 sequence returns. bound is 2^-43
+  for exp and 2^-42 for log, erf and tanh (`roundonce.FAST_BOUND`). These bounds are **measured**, not proven by
+  hand: they are the largest pair error over all 2^32 inputs times a margin of at least 4.
+  **The proof that the bits are equal is the exhaustive sweep below**, which is valid for the
+  generated source and Triton version it ran with (IEEE float32 operations, no fused multiply add
+  contraction: the module launches with `enable_fp_fusion=False`).
+* **The fallback.** Any element outside the certified range (exp: x outside [-87, 88.5], where the
+  result would be subnormal or near overflow; it returns +0 for x <= -104 and +inf for x >= 89
+  directly; log: x not a positive normal float32, with log 1 = 0, log 0 = -inf and log inf = inf
+  set directly), NaN, or not certified takes the float64 sequence. A block with at most
+  `FALLBACK_SINGLES` (8) such elements evaluates the float64 sequence once per distinct input value
+  (a loop over the smallest uncertified bit pattern left, its result written to every element with
+  that input); a block with more runs it over the whole block, as before (0.3.0, 12-03: one
+  uncertified erf input made a whole 128 x 64 GELU epilogue tile run float64 erf). Each element gets
+  the float64 sequence's value on its own input on either path, and whether an element is certified
+  depends on its input alone, so the bits never depend on the block, the path, the launch or the
+  vendor. The exhaustive sweeps run every block through this code.
+
+No intermediate of a certified element is a float32 subnormal, so a device that flushes float32
+subnormals still gives the same bits; Triton's AMD backend keeps them anyway ("ieee" denormal mode).
+
+**Proof, all 2^32 float32 inputs** (`tests/test_roundonce_fast.py::test_all_float32_inputs`,
+named only with TRUESTAR_RO_EXHAUSTIVE=1): every bit pattern through the fast `_ro_exp` / `_ro_log`
+and through the float64 helper, bits compared, plus the pair's error against the float64 value
+(unpatched algorithm, a few 2^-53) at every certified range input. Each sweep is recorded in
+`docs/data/roundonce_fast_sweep.json` with the SHA256 of the generated helper source (per Triton
+dialect) and the Triton version; `test_sweep_record_matches_this_source` (a default test) fails when
+the source or the installed Triton version has no 0 difference record, and the release checklist
+reruns the sweep whenever Triton differs from the recorded versions.
+
+| function | GPU | differences | certified range inputs | not certified | largest pair error | bound |
+|---|---|---|---|---|---|---|
+| exp | RTX 5060 Laptop | **0** of 2^32 | 2,237,595,650 | 1,549 (1 in 1.4 million) | 2^-46.07 | 2^-43 |
+| log | RTX 5060 Laptop | **0** of 2^32 | 2,130,706,431 | 11,650 (1 in 183,000) | 2^-44.60 | 2^-42 |
+| exp, log | RTX 5070 Ti | **0** and **0** | the same | 1,549 and 11,650 | 2^-46.07 and 2^-44.60 | the same |
+| exp, log | Radeon 780M (ROCm, gfx1103) | **0** and **0** | the same | 1,549 and 11,650 | 2^-46.07 and 2^-44.60 | the same |
+| erf | RTX 5060 Laptop and Radeon 780M | **0** on each | 704,643,072 | 3,610 (1 in 195,000) | 2^-45.50 | 2^-42 |
+| tanh | RTX 5060 Laptop and Radeon 780M | **0** on each | 725,614,592 | 1,554 (1 in 467,000) | 2^-44.70 | 2^-42 |
+
+The three GPUs certify exactly the same inputs and measure the same largest error, as they must:
+the pair is IEEE float32 arithmetic. The same run on the 780M also passed the cross vendor tests
+against the committed RTX 5060 hashes (tests/test_xvendor.py: cases, programs, causal float32
+attention). Every float16 and bfloat16 input through a compiled kernel is checked too
+(test_half_inputs_keep_the_canonical_nan): a first version returned 0x7FFFFFFF for every NaN
+there on NVIDIA. The kernel adds a zero block after the function (its broadcast); that add folds
+into the float64 helper's last step, a select whose NaN arm is a constant, but it ran on the GPU
+after the fast form's branch, and an NVIDIA add returns 0x7FFFFFFF for a NaN. The fast form now
+ends with the same select.
+
+**Speed** (RTX 5070 Ti, clock locked 2392 MHz, through the GPU lock, two interleaved runs per arm,
+before = 0.3.0 release head 91dcc840, after = this change; PROVISIONAL, a short A/B, not a gated
+bench row; float32, ms, median; the output SHA256 is equal before and after in every row):
+
+| case | before | after | speedup |
+|---|---|---|---|
+| round once exp kernel, 2^24 elements | 2.89 to 2.96 ms (5.7 G/s) | 0.199 ms (84.5 G/s; native 93.8) | 14.6x |
+| round once log kernel, 2^24 elements | 2.73 to 3.07 ms | 0.208 to 0.211 ms | 13 to 15x |
+| round once attention, 128 heads x 64 x 64, d 16 | 0.254 | 0.096 | 2.6x |
+| round once attention, 32 x 1024 x 1024, d 64 | 9.96 to 10.54 | 3.07 to 3.44 | 3.1x |
+| round once attention, 8 x 4096 x 4096, d 64 | 40.0 to 42.6 | 12.2 to 12.9 | 3.3x |
+| same_bits day one transformer (scripts/xvendor_programs.py), batch 32, fp32 / fp16 / bf16 | 1.48 / 1.31 to 1.36 / 1.31 to 1.32 | 1.28 / 1.23 to 1.25 / 1.18 | 1.16x / 1.04 to 1.10x / 1.11x |
+
+The whole day one transformer gains only 1.04x to 1.16x: at its size (batch 32, 64 tokens) the
+attention exp was not the main cost. A G14 A/B in one process (RTX 5060 Laptop,
+scripts/xvendor_programs.py, median of 20 calls, two interleaved runs per arm, PROVISIONAL) gives:
+transformer float32 4.19 ms (float64 functions) -> 3.75 ms (exp and log pairs), 1.12x; float16
+3.55 -> 3.10, 1.15x; bfloat16 3.56 -> 3.08, 1.16x; output SHA256 equal in every arm. The erf and tanh
+pairs are not measured in this model yet (the A/B's arms with and without them shared one kernel
+key), so their effect, and how much of the model's time the transcendental functions take, is open.
 
 ### Pitfalls found on the way
 
@@ -185,7 +285,8 @@ second (median of 5 rounds of 20 launches; this consumer GPU runs float64 at 1/6
 | rsqrt | 2^26 | 95.0 | 87.0 | 14.98 | |
 | sigmoid | 2^26 | 94.9 | 93.8 | 4.82 | |
 
-Round once kernels are 6 (rsqrt) to 77 (erf) times slower than native here: native elementwise ops
+These rows are the float64 sequences; since 0.3.1 the Triton exp and log are certified float32
+pairs at about 0.9 of native speed ("Certified float32 pairs" above). Round once kernels are 6 (rsqrt) to 77 (erf) times slower than native here: native elementwise ops
 are memory bound, the float64 sequences are compute bound at the 1/64 rate. On a GPU with full rate
 float64 (data center parts) the gap is far smaller; not measured. The torch evaluator, one kernel
 per step, is 10 to 70 times slower again and is meant for checking, not for speed. All numbers per

@@ -10,14 +10,14 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from truestar import kernelbench
+from truestar import kernelcases
 from truestar.kernelcheck import check_kernel
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 EX = os.path.join(ROOT, "examples")
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-CASES = {c.name: c for c in kernelbench.cases()}
+CASES = {c.name: c for c in kernelcases.cases()}
 
 
 def _inputs(case, draw=0, device="cpu"):
@@ -63,7 +63,7 @@ def test_rates_against_single_input_allclose():
     the per element bound, a float16 scale of 1e-3 and the bfloat16 tail tile scaled by 1 + 2^-7,
     are caught by the lean verdict); the KernelBench style allclose accepts at least a third."""
     ff = fp = base_fp = n_bad = 0
-    for c in kernelbench.cases():
+    for c in kernelcases.cases():
         x = _inputs(c)
         rep = check_kernel(c.reference, c.candidate, x)
         out, ref = c.candidate(*x), c.reference(*x)
@@ -151,9 +151,9 @@ def test_cli_agent_json_and_text():
                                        ("triton_rowsum_atomic", "TS203"),
                                        ("triton_softmax_edge", "TS200")])
 def test_triton_kernels_on_the_gpu(name, code):
-    from truestar import kernelbench_triton
+    from truestar import kernelcases_triton
 
-    c = next(c for c in kernelbench_triton.cases() if c.name == name)
+    c = next(c for c in kernelcases_triton.cases() if c.name == name)
     rep = check_kernel(c.reference, c.candidate, _inputs(c, device="cuda"))
     if code is None:
         assert rep.status == "ok", rep.to_text()
@@ -161,12 +161,29 @@ def test_triton_kernels_on_the_gpu(name, code):
         assert code in rep.codes, rep.to_text()
 
 
+@needs_cuda
+def test_an_unwritten_tile_is_ts205_whatever_the_cache_holds():
+    """Fails before: blocks an earlier test freed stay in the caching allocator, and the candidate's
+    output (192 x 200 float16, 76800 bytes) was carved from one of them instead of a NaN filled one,
+    so the tile the floor grid kernel never writes held stale finite values: TS200 / TS202 / TS203
+    in the shared GPU suite, TS205 alone. Planted: 64 freed blocks of exactly that size holding 0.5."""
+    from truestar import kernelcases_triton
+
+    c = next(c for c in kernelcases_triton.cases() if c.name == "triton_mm_floor_grid_fp16")
+    ins = _inputs(c, device="cuda")
+    stale = [torch.full((192, 200), 0.5, dtype=torch.float16, device="cuda") for _ in range(64)]
+    torch.cuda.synchronize()
+    del stale
+    rep = check_kernel(c.reference, c.candidate, ins)
+    assert "TS205" in rep.codes and "TS203" not in rep.codes, rep.to_text()
+
+
 @pytest.mark.slow
 def test_lean_verdict_catches_the_bf16_tail_tile_scale_and_no_correct_kernel():
     """--lean (TS1300, the TS960 statistic): the bfloat16 last row tile scaled by 1 + 2^-7, which
     the per element bound passes, is caught; no correct CPU case fires."""
     fired = []
-    for c in kernelbench.cases():
+    for c in kernelcases.cases():
         if not (c.correct or c.name in ("mm_last_row_tile_scale_bf16", "mm_scale_1e-3_fp16")):
             continue
         rep = check_kernel(c.reference, c.candidate, _inputs(c), lean=True, drill_ops=False)

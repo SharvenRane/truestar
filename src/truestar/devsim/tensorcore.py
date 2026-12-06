@@ -17,8 +17,12 @@ group* of ``group`` products and the accumulator ``c`` is computed as:
    round to nearest even (``"rne"``); a zero result is +0 whatever the signs.
 
 A dot product longer than one group runs the groups in order, the rounded result of one group
-being the ``c`` of the next, as one warp's chain of MMA instructions does. Two variants come from
-the paper: ``pair_split`` (Hopper and B200 fp8 through ``mma.sync``: the 32 products go through
+being the ``c`` of the next, as one warp's chain of MMA instructions does. AMD CDNA3 (MI300A,
+MI300X) adds ``c`` in a second stage instead (``c_stage="late_rd"``, after Khattak, Mikaitis and
+Graziani, arXiv 2609.14845 section 4.3, Algorithm 1, and Xie et al., arXiv 2511.10909 section IV,
+TR-FDPA): the products alone are aligned and cut toward zero, their sum and ``c`` are then aligned
+to the larger exponent with round down cuts, normalized, cut down again and rounded to nearest
+even (``_fused_late``). Two variants come from the NVIDIA paper: ``pair_split`` (Hopper and B200 fp8 through ``mma.sync``: the 32 products go through
 the fp16 unit as two interleaved halves of alternating pairs) and ``late_c`` (in that variant
 ``c`` is added after both halves, rounded to nearest even).
 
@@ -58,6 +62,18 @@ FORMATS: Dict[str, Fmt] = {f.name: f for f in (
 )}
 
 _NEG = -(1 << 20)  # exponent of "no term"
+
+# AMD CDNA3 (gfx942: MI300A, MI300X) FP16 and BF16 MFMA, as published. Leeds: Khattak, Mikaitis and
+# Graziani, "Accurate Models of AMD Matrix Cores", arXiv 2609.14845 v2 (read 2026-12-05). MMA-Sim:
+# Xie et al., arXiv 2511.10909 v3 (read 2026-12-05). Plain literals: scripts/gen_lean_constants.py
+# reads them with ast for the Lean instance (proofs/lean/TruestarProofs/TCWindowLate.lean).
+CDNA3_GROUP = 8              # products per fused step: Leeds 4.3.1 (N_FMA = 8), MMA-Sim Table III (L_max 8)
+CDNA3_PROD_FRAC_BITS = 24    # products aligned to their largest exponent, cut toward zero: Leeds 4.3.1, Table 3 (2,24); MMA-Sim Table III (F 24)
+CDNA3_DOT_FRAC_BITS = 32     # product sum aligned to a larger c, rounded down: Leeds 4.3.1, Table 3 (24,32,RD); MMA-Sim Alg. 10 line 16
+CDNA3_NORM_FRAC_BITS = 31    # normalized sum rounded down to 31 fraction bits: Leeds Alg. 1 line 13; MMA-Sim Alg. 10 line 18 (E8M31)
+CDNA3_NORM_MIN_EXP = -126    # the normalization is subnormal aware: Leeds 4.3.2 (last test)
+CDNA3_C_ZERO_EXP = -126      # exponent read from c = 0: Leeds 4.3.2 item 3, Table 3 (e_c=0)
+CDNA3_PRODUCT_INF_EXP = 128  # a product of magnitude 2**128 or more is infinite: Leeds 4.3.2, Table 3; MMA-Sim IV-B
 
 
 class UnmodelledFormat(ValueError):
@@ -124,6 +140,12 @@ class MatrixUnit:
     pair_split: bool = False  # fp8 through the fp16 unit as two interleaved halves
     late_c: bool = False  # c added after the products, rounded to nearest even
     chunk: int = 0  # products per instruction for pair_split (0: same as group)
+    c_stage: str = "fused"  # "fused": c aligned with the products (NVIDIA); "late_rd": the CDNA3
+    # second stage (products first, then c, round down cuts, see _fused_late)
+    dot_frac_bits: int = 0  # late_rd: fraction bits of the product sum aligned to a larger c
+    norm_frac_bits: int = 0  # late_rd: fraction bits kept after normalizing the two stage sum
+    norm_min_exp: int = -126  # late_rd: lowest exponent of that normalization (subnormal aware)
+    product_inf_exp: Optional[int] = None  # late_rd: |product| >= 2**this is infinite
 
     def with_acc(self, acc: str, final: str) -> "MatrixUnit":
         return replace(self, acc=acc, final=final, name=f"{self.name}/{acc}")
@@ -148,6 +170,8 @@ def _fused(pn, ps, pe, pfb, cn, cs, ce, cfb, unit: MatrixUnit, acc: Fmt,
     """One fused group. Products: arrays [..., g] (negative, significand, exponent) whose value is
     ``sig * 2**(exp - pfb)``; c: arrays [...] with value ``sig * 2**(exp - cfb)``. Returns float64
     values in the accumulator format."""
+    if unit.c_stage == "late_rd":
+        return _fused_late(pn, ps, pe, pfb, cn, cs, ce, cfb, unit, acc)
     nz = ps != 0
     pexp = np.where(nz, pe, _NEG)
     top = pexp.max(-1)
@@ -164,6 +188,62 @@ def _fused(pn, ps, pe, pfb, cn, cs, ce, cfb, unit: MatrixUnit, acc: Fmt,
     if unit.final == "via32":  # truncated to fp32 first, then to nearest even (fp16 output)
         return _plus_zero(round_to(round_to(val, FORMATS["fp32"], "rz"), acc, "rne"))
     return _plus_zero(round_to(val, acc, unit.final))
+
+
+def _floor_shift(v: np.ndarray, sh) -> np.ndarray:
+    """Signed integers ``v * 2**sh`` with the bits below 2**0 rounded toward minus infinity."""
+    sh = np.asarray(sh, dtype=np.int64)
+    left = np.clip(sh, 0, 40)
+    right = np.clip(-sh, 0, 62)
+    out = np.right_shift(np.left_shift(v, left), right)  # arithmetic shift of int64: floor
+    return np.where(-sh > 62, np.where(v < 0, -1, 0), out)
+
+
+def _fused_late(pn, ps, pe, pfb, cn, cs, ce, cfb, unit: MatrixUnit, acc: Fmt) -> np.ndarray:
+    """One fused step of the CDNA3 FP16 and BF16 rule (Leeds arXiv 2609.14845 Algorithm 1 with
+    section 4.3.1 and 4.3.2; MMA-Sim arXiv 2511.10909 Algorithm 10). Arguments as ``_fused``.
+
+    1. ``e_dot``: the largest exponent of the nonzero products (a zero product reads no exponent:
+       Leeds 4.3.2 item 3); the products are put on the grid ``2**(e_dot - frac_bits)``, cut toward
+       zero (sign magnitude) and added exactly into ``T``.
+    2. ``c`` reads its exponent ``e_c`` (``-126`` for zero and subnormal ``c``).
+       If ``e_dot >= e_c``: ``c`` is put on the products' grid rounding down (toward minus
+       infinity) and ``S = T + c'`` is rounded to nearest even into the accumulator.
+       Else: ``T`` is put on the grid ``2**(e_c - dot_frac_bits)`` rounding down, ``S = T' + c``
+       is normalized (its leading exponent, at least ``norm_min_exp``), rounded down to
+       ``norm_frac_bits`` fraction bits, then rounded to nearest even.
+    3. A product of magnitude ``2**product_inf_exp`` or more is an infinity (an output with
+       infinite products of both signs is NaN)."""
+    nz = ps != 0
+    pexp = np.where(nz, pe, _NEG)
+    edot = pexp.max(-1)
+    has_p = edot > _NEG
+    base = np.where(has_p, edot - unit.frac_bits, 0)  # exponent of the products' grid unit
+    t = np.where(has_p, _shift(ps, (pe - pfb) - base[..., None], pn, "rz").sum(-1), 0)
+    csg = np.where(cn, -cs, cs)
+    first = has_p & (edot >= ce)
+    with np.errstate(over="ignore", invalid="ignore"):
+        # e_dot >= e_c: c joins the products' grid, rounded down; then nearest even
+        s1 = t + _floor_shift(csg, (ce - cfb) - base)
+        v1 = np.ldexp(s1.astype(np.float64), np.clip(base, -1074, 1023).astype(np.int32))
+        # e_dot < e_c: the product sum joins c's grid, rounded down; normalize, round down again
+        g2 = ce - unit.dot_frac_bits
+        s2 = _floor_shift(t, base - g2) + _floor_shift(csg, (ce - cfb) - g2)
+        _, e2 = np.frexp(s2.astype(np.float64))  # s2 < 2**40: exact in float64
+        lead = np.where(s2 != 0, e2.astype(np.int64) - 1 + g2, unit.norm_min_exp)
+        gn = np.maximum(lead, unit.norm_min_exp) - unit.norm_frac_bits
+        sn = _floor_shift(s2, g2 - gn)
+        v2 = np.ldexp(sn.astype(np.float64), np.clip(gn, -1074, 1023).astype(np.int32))
+    out = _plus_zero(round_to(np.where(first, v1, v2), acc, unit.final))
+    if unit.product_inf_exp is not None:
+        with np.errstate(over="ignore"):
+            mag = np.ldexp(ps.astype(np.float64), np.clip(pe - pfb, -1074, 1023).astype(np.int32))
+        big = mag >= 2.0 ** unit.product_inf_exp
+        if big.any():
+            pos = (big & ~pn).any(-1)
+            neg = (big & pn).any(-1)
+            out = np.where(pos & neg, np.nan, np.where(pos, np.inf, np.where(neg, -np.inf, out)))
+    return out
 
 
 def _plus_zero(x: np.ndarray) -> np.ndarray:
@@ -326,6 +406,18 @@ GENERATIONS: Dict[str, Dict[str, MatrixUnit]] = {
                  e4m3=MatrixUnit("", _FP8, "fp32", 32, 25),
                  e5m2=MatrixUnit("", _FP8, "fp32", 32, 25)),
 }
+# AMD CDNA3 (gfx942: MI300A, MI300X), FP16 and BF16 inputs, FP32 accumulator: products in groups
+# of 8 cut to 24 fraction bits, c added in a second stage with round down cuts (32 bits for the
+# product sum, 31 after normalization), round to nearest even at the end. Subnormal inputs and
+# outputs are kept (Leeds 4.3.1). The constants and their sources are above.
+_CDNA3 = dict(cut="rz", final="rne", c_stage="late_rd", dot_frac_bits=CDNA3_DOT_FRAC_BITS,
+              norm_frac_bits=CDNA3_NORM_FRAC_BITS, norm_min_exp=CDNA3_NORM_MIN_EXP,
+              product_inf_exp=CDNA3_PRODUCT_INF_EXP)
+GENERATIONS["cdna3"] = _gen("cdna3",
+                            fp16=MatrixUnit("", _F16, "fp32", CDNA3_GROUP, CDNA3_PROD_FRAC_BITS, **_CDNA3),
+                            bf16=MatrixUnit("", _B16, "fp32", CDNA3_GROUP, CDNA3_PROD_FRAC_BITS, **_CDNA3))
+assert CDNA3_C_ZERO_EXP == FORMATS["fp32"].emin  # split() reads emin from c = 0, as published
+
 # Blackwell workstation and consumer (sm_120: RTX PRO 6000 in the paper, RTX 5070 Ti measured
 # here): the paper reports B200's features with fp8 through mma.sync mapped to QMMA. Replaced by
 # the measured parameters below when they differ.
@@ -343,6 +435,8 @@ def unit_for(gen: str, fmt: str, acc: str = "fp32") -> MatrixUnit:
     u = units[fmt]
     if acc == "fp32":
         return u
+    if acc == "fp16" and u.c_stage != "fused":
+        raise UnmodelledFormat(f"{gen} has no fp16 accumulator path for {fmt} (FP32 output only)")
     if acc == "fp16":
         return u.with_acc("fp16", "rne")
     raise UnmodelledFormat(f"no {acc} accumulator path")

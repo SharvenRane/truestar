@@ -60,15 +60,17 @@ def test_files_and_the_command(tmp_path):
     torch.save({"logits": a, "layers": {"l0": torch.zeros(2)}}, tmp_path / "full.pt")
     torch.save({"logits": b, "layers": {"l0": torch.zeros(2)}}, tmp_path / "cached.pt")
     np.savez(tmp_path / "same.npz", logits=a.numpy(), **{"layers/l0": np.zeros(2)})
-    rep = PC.check_files(str(tmp_path / "full.pt"), str(tmp_path / "cached.pt"))
+    rep = PC.check_files(str(tmp_path / "full.pt"), str(tmp_path / "cached.pt"), allow_pickle=True)
     assert rep.first_token == 2
-    assert PC.check_files(str(tmp_path / "full.pt"), str(tmp_path / "same.npz")).bitwise
+    assert PC.check_files(str(tmp_path / "full.pt"), str(tmp_path / "same.npz"), allow_pickle=True).bitwise
     env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
     run = lambda *x: subprocess.run([sys.executable, "-m", "truestar", "prefixcheck", *x],  # noqa: E731
                                     capture_output=True, text=True, env=env)
-    p = run(str(tmp_path / "full.pt"), str(tmp_path / "same.npz"))
+    p = run(str(tmp_path / "full.pt"), str(tmp_path / "same.npz"))          # pickle refused by default
+    assert p.returncode == 2 and "TS1980" in p.stderr
+    p = run(str(tmp_path / "full.pt"), str(tmp_path / "same.npz"), "--allow-pickle")
     assert p.returncode == 0 and "BITWISE" in p.stdout
-    p = run(str(tmp_path / "full.pt"), str(tmp_path / "cached.pt"), "--format", "agent")
+    p = run(str(tmp_path / "full.pt"), str(tmp_path / "cached.pt"), "--format", "agent", "--allow-pickle")
     assert p.returncode == 1 and '"TS702"' in p.stdout
     p = run(str(tmp_path / "full.pt"), str(tmp_path / "missing.pt"))
     assert p.returncode == 2

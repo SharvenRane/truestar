@@ -21,7 +21,8 @@ def _type_dict(t: Any) -> Dict[str, Any]:
 
 
 class FrontendError(IRError):
-    """Base class. ``code`` is a stable machine readable identifier.
+    """Base class. ``code`` is a stable machine readable identifier of the kind; ``ts_code`` is the TS
+    code (TS2173, TS023 for a call that does not fit the signature), which ``to_dict`` carries too.
 
     Args:
         message: what is wrong.
@@ -37,6 +38,7 @@ class FrontendError(IRError):
     """
 
     code = "frontend_error"
+    ts_code = "TS2173"      # the TS code (docs/ERRORS.md); ``code`` stays the slug that names the kind
 
     def __init__(self, message: str, *, code: Optional[str] = None, function: str = "",
                  file: str = "", line: Optional[int] = None, col: Optional[int] = None,
@@ -90,13 +92,15 @@ class FrontendError(IRError):
         """The error as a JSON compatible dict.
 
         Returns:
-            A dict with schema, error (the class name), code, message, function, file, line, col, source_line, op,
+            A dict with schema, error (the class name), code, ts_code (the TS code), message, function, file,
+            line, col, source_line, op,
             operands (name, type, dtype and shape of each) and suggestion.
         """
         return {
             "schema": SCHEMA,
             "error": type(self).__name__,
             "code": self.code,
+            "ts_code": self.ts_code,
             "message": self.message,
             "function": self.function,
             "file": self.file,
@@ -162,6 +166,7 @@ class InputError(FrontendError, ShapeError):
     """
 
     code = "input_mismatch"
+    ts_code = "TS023"
 
 
 def to_dicts(errors: List[FrontendError]) -> List[Dict[str, Any]]:

@@ -122,7 +122,7 @@ class _Writer:
         m = S.ModelT()
         m.version = 3
         m.operatorCodes = self.code_list
-        m.subgraphs = [sg]
+        m.subgraphs = [sg] + list(getattr(self, "extra_subgraphs", ()))  # loop bodies and conditions (WHILE)
         m.buffers = self.buffers
         m.description = "written by truestar.conform.tflite_build"
         sig = S.SignatureDefT()

@@ -16,16 +16,19 @@ from truestar.ir import reference as iref
 def _loop_sigma(x, y, u):
     """The plain chunk loop of _partial_sum_sigma (its definition)."""
     s = acc = lin = smax = None
+    ex = 0.0
     for k0 in range(0, x.shape[-1], TL.CHUNK):
         xb, yb = x[..., k0:k0 + TL.CHUNK], y[..., k0:k0 + TL.CHUNK, :]
         p, a = xb @ yb, xb.abs() @ yb.abs()
+        s0 = torch.zeros_like(p) if s is None else s
+        ex = ex + TL._chunk_square_sum(float(xb.shape[-1]), s0, p, (xb * xb) @ (yb * yb))
         s = p if s is None else s + p
         m = s.abs() + a
         acc = m.pow(2) * xb.shape[-1] if acc is None else acc + m.pow(2) * xb.shape[-1]
         lin = m * xb.shape[-1] if lin is None else lin + m * xb.shape[-1]
         smax = s.abs() if smax is None else torch.maximum(smax, s.abs())
     ok = TL._independent((x != 0).to(x.dtype) @ (y != 0).to(y.dtype), s, (x * x) @ (y * y), smax, u)
-    return torch.where(ok, u * torch.sqrt(acc), u * lin)
+    return torch.where(ok, u * torch.sqrt(torch.minimum(acc, ex)), u * lin)
 
 
 @pytest.mark.parametrize("xs,ys", [((70, 1000), (1000, 45)), ((2, 3, 40, 70), (3, 70, 33)),
@@ -165,7 +168,9 @@ def test_a_derivation_past_the_host_reserve_raises_ts1650(monkeypatch):
     with pytest.raises(TL.VerifyMemoryError, match=r"\[TS1650\]") as e:
         TL.derive(fn, ins, like=got, cache=False)
     assert e.value.code == "TS1650" and e.value.available > 0
-    monkeypatch.delenv("TRUESTAR_VERIFY_RESERVE_MB")
+    # the growth budget alone: no host reserve, so a loaded host (0.3 to 1.25 GB available on the
+    # shared CPU test box) cannot trip the reserve check before the budget check this part is about
+    monkeypatch.setenv("TRUESTAR_VERIFY_RESERVE_MB", "0")
     monkeypatch.setenv("TRUESTAR_VERIFY_MEM_MB", "0.001")               # growth budget
     monkeypatch.setattr(TL, "GUARD_INTERVAL", 0.0)
     with pytest.raises(TL.VerifyMemoryError, match="TRUESTAR_VERIFY_MEM_MB"):
@@ -180,6 +185,7 @@ def test_a_failed_allocation_becomes_ts1650(monkeypatch):
         raise RuntimeError("[enforce fail at alloc_cpu.cpp:121] data. DefaultCPUAllocator: not enough "
                            "memory: you tried to allocate 1073741824 bytes.")
     monkeypatch.setattr(TL, "_running_sigma", boom)
+    monkeypatch.setenv("TRUESTAR_VERIFY_RESERVE_MB", "0")    # the allocation failure, not the host reserve
     with pytest.raises(TL.VerifyMemoryError, match="out of host memory"):
         TL.derive(fn, ins, like=got, cache=False)
 
@@ -214,6 +220,24 @@ def test_cuda_derivation_held_on_the_host_gives_the_same_sigma(monkeypatch):
     ra, rb = a.check(got, explain=False), b.check(got, explain=False)
     assert [o.ok for o in ra.outputs] == [o.ok for o in rb.outputs]
     assert [o.max_err for o in ra.outputs] == [o.max_err for o in rb.outputs]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("samples", [3, 5, 6])
+def test_cuda_host_held_sigma_is_the_device_sigma_for_any_sample_count(monkeypatch, samples):
+    """sigma = sqrt(sum of squares / samples). torch's CUDA division by a Python number multiplies by
+    the rounded reciprocal, while the CPU divides: with 8 samples (the default, a power of two) both are
+    exact, with 3, 5 or 6 the host held sigma was one ulp off the device held one on some elements."""
+    fn, ins, _ = _mlp_step(width=128)
+    ins = tuple(t.cuda() for t in ins)
+    got = tuple(o.float() for o in fn(*ins))
+    monkeypatch.setenv("TRUESTAR_VERIFY_OFFLOAD", "0")
+    a = TL.derive(fn, ins, like=got, cache=False, samples=samples)
+    monkeypatch.setenv("TRUESTAR_VERIFY_OFFLOAD", "1")
+    b = TL.derive(fn, ins, like=got, cache=False, samples=samples)
+    assert b.sigma[0].device.type == "cpu" and a.sigma[0].device.type == "cuda"
+    differ = [i for i, (x, y) in enumerate(zip(a.sigma, b.sigma)) if not torch.equal(x.cpu(), y)]
+    assert not differ, f"sigma tensors {differ} of {len(a.sigma)} differ between device and host held"
 
 
 def test_fast_noise_is_deterministic_and_keeps_the_verdicts(monkeypatch):

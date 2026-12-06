@@ -47,6 +47,19 @@ import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight, child refusals)
+
+GATE_CASES = []   # inside the bench gate: one preflight record per timed region (benchspec.gate_case)
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def _bl():
@@ -69,6 +82,9 @@ def cpu_phase(note):
 
 @contextlib.contextmanager
 def timed_region(note, warm=None):
+    pre = BS.gate_case(note)        # inside the gate: refuses a busy or shared GPU before this case
+    if pre is not None:
+        GATE_CASES.append({"case": note, "preflight": pre})
     BL = _bl()
     if BL is None:
         yield
@@ -83,7 +99,10 @@ def q(xs, f):
 
 
 def stats(v):
-    return {"median_us": statistics.median(v), "p10_us": q(v, 0.1), "p90_us": q(v, 0.9), "samples": len(v)}
+    """Summary of one tool's per round samples (us per call), with the raw samples kept (``raw``: one
+    list per round, the truestar_bench_stop.Row layout; here one mean per call per round)."""
+    return {"median_us": statistics.median(v), "p10_us": q(v, 0.1), "p90_us": q(v, 0.9), "samples": len(v),
+            "raw": [[float(x)] for x in v], "raw_unit": "us"}
 
 
 def interleaved(tools, rounds, warm_s=0.3, sample_s=0.02, mode="pipelined"):
@@ -226,6 +245,7 @@ def row_decode(args):
     from truestar.compiler import compile_program
     rows = []
     for B, N in ((1, 1024), (1, 4096), (8, 1024), (8, 4096)):
+        _fresh_compile()
         with cpu_phase(f"decode B{B} N{N}"):
             cp = compile_program(decode_program(B, N), "cuda", "bfloat16")
             off = compile_program(decode_program(B, N), "cuda", "bfloat16", graphs="off")
@@ -272,6 +292,7 @@ def row_mlp(args):
                             dynamic_shapes=({0: torch.export.Dim("B", min=1, max=512)},))
     eager = _copy.deepcopy(m).float().cuda().eval()
     for batch in (3, 64):
+        _fresh_compile()
         with cpu_phase(f"mlp B{batch}"):
             cp = compile_program(prog, "cuda", "float32")
             off = compile_program(prog, "cuda", "float32", graphs="off")
@@ -375,7 +396,10 @@ def run_ab(args):
             print(f"== rep {r} tree {t}", flush=True)
             ctx = BL.hand_over(f"hostpath {os.path.basename(t)}") if BL is not None else contextlib.nullcontext()
             with ctx:
-                subprocess.run(cmd, env=env, check=True)
+                p = subprocess.run(cmd, env=env)
+            BS.check_child(p.returncode, f"tree {t} rep {r}")
+            if p.returncode:
+                raise subprocess.CalledProcessError(p.returncode, cmd)
             with open(js) as f:
                 out[t].append(json.load(f))
     if args.json:
@@ -398,6 +422,9 @@ def main(argv=None):
     for r in args.rows.split(","):
         got = {"ladder": row_ladder, "decode": row_decode, "mlp": row_mlp, "profile": row_profile}[r](args)
         res["rows"] += got if isinstance(got, list) else [got]
+    if GATE_CASES:
+        res["gate_cases"] = GATE_CASES
+        res["precision_state"] = BS.precision_state()
     if args.json:
         with open(args.json, "w") as f:
             json.dump(res, f, indent=1)

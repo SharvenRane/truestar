@@ -1,4 +1,4 @@
-"""Derived tolerances (`truestar.assert_close`, R6): correct kernels pass, wrong ones fail with a
+"""Derived tolerances (`truestar.assert_derived_close`, R6): correct kernels pass, wrong ones fail with a
 named reason, against hand picked tolerances that do one or the other."""
 
 import math
@@ -7,8 +7,8 @@ import pytest
 import torch
 
 import truestar
-from truestar import kernelbench
-from truestar.tolerance import (LAMBDA_RMS, ToleranceError, clear_cache, close_report, derive,
+from truestar import kernelcases
+from truestar.tolerance import (ToleranceError, clear_cache, close_report, derive,
                                 policy_for)
 
 pytest_plugins = ["truestar.pytest_plugin"]
@@ -19,7 +19,7 @@ def _inputs(case, draw=0):
     return case.make_inputs(case.dims, case.dtype, g)
 
 
-VISIBLE = [c for c in kernelbench.cases() if not c.needs]
+VISIBLE = [c for c in kernelcases.cases() if not c.needs]
 # A constant off by 1e-3 in float16 is about one to two ulps: within what a correct float16 kernel
 # that rounds twice shows, so it is out of reach by design (docs/TOLERANCE.md). The bfloat16 last
 # row tile scaled by 1 + 2^-7 is about one bfloat16 ulp: a measured miss (docs/KERNEL_CHECK.md,
@@ -90,7 +90,7 @@ def test_failure_message_names_location_ulps_and_cause():
     case = next(c for c in VISIBLE if c.name == "mm_fp16_accumulation")
     x = _inputs(case)
     with pytest.raises(ToleranceError) as ei:
-        truestar.assert_close(case.reference, x, case.candidate(*x))
+        truestar.assert_derived_close(case.reference, x, case.candidate(*x))
     msg = str(ei.value)
     assert "ulp of float16" in msg and "float16 accumulation" in msg
     assert "Not reordering noise" in msg
@@ -160,11 +160,11 @@ def test_tuple_outputs_module_and_shape_mismatch():
 def test_derived_reference_is_cached_per_input_signature():
     clear_cache()
     a, b = torch.randn(64, 2048), torch.randn(2048, 64)
-    t1 = derive(kernelbench.mm_ref, (a, b))
-    t2 = derive(kernelbench.mm_ref, (a, b))
+    t1 = derive(kernelcases.mm_ref, (a, b))
+    t2 = derive(kernelcases.mm_ref, (a, b))
     assert t1 is t2
     a.add_(0)  # an in place write bumps the version: derive again
-    assert derive(kernelbench.mm_ref, (a, b)) is not t1
+    assert derive(kernelcases.mm_ref, (a, b)) is not t1
 
 
 def test_cache_never_serves_another_tensor_at_the_same_address():
@@ -233,7 +233,7 @@ def test_cancellation_inputs_do_not_false_fail():
     seq = torch.zeros(16, 8)
     for k0 in range(k):
         seq = seq + a[:, k0:k0 + 1] * b[k0:k0 + 1]
-    rep = close_report(kernelbench.mm_ref, (a, b), seq)
+    rep = close_report(kernelcases.mm_ref, (a, b), seq)
     assert rep.ok, rep.message()
 
 
@@ -246,11 +246,34 @@ def test_pytest_fixture(assert_derived_close):
         assert_derived_close(lambda t: torch.softmax(t, -1), (x,), bad)
 
 
-def test_lambda_rms_is_the_documented_limit():
-    assert LAMBDA_RMS == 2.0 and math.isfinite(LAMBDA_RMS)
+# the whole output rule as documented (tolerance.py module docstring, docs/TOLERANCE.md): RMS error at most
+# 2 times the RMS of sigma
+RMS_CONTRACT = 2.0
+
+
+def test_lambda_rms_is_the_limit_the_check_applies():
+    """The whole output rule decides on its own: errors of 0.9 RMS_CONTRACT floors on every element
+    pass, 1.1 fail, while every element stays far inside its own bound (ADVERSARIAL_REVIEW T5: the
+    old test asserted the constant and could not catch a change in the rule). The plants use the
+    documented value, not the constant: planted from LAMBDA_RMS they moved with it, so a 4x looser
+    rule still passed (mutant tolerance_lambda_rms_4x, tests/mutants.py, 2026-12-01)."""
+    from truestar.tolerance import Tolerance, policy_for
+
+    ref = torch.ones(64, 64, dtype=torch.float64)
+    sig = torch.full_like(ref, 1e-3)  # far above float32 ulps, so the floor is about sigma
+    tol = Tolerance(policy_for(torch.float32), torch.device("cpu"), [ref], [ref.clone()], [sig], 8, 0.0)
+    for factor, ok in ((0.9, True), (1.1, False)):
+        out = (ref + factor * RMS_CONTRACT * 1e-3).to(torch.float32)
+        rep = tol.check(out, explain=False)
+        r = rep.outputs[0]
+        assert r.bad == 0, r  # no element over its own bound: the rms rule alone decides
+        assert rep.ok is ok and (r.rms_ratio > RMS_CONTRACT) is (not ok), (factor, r.rms_ratio)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0),
+                    reason="TF32 needs sm_80 or newer: below it cuBLAS computes float32 in IEEE and "
+                           "the 'TF32 is wrong under the IEEE policy' half has nothing to see")
 def test_cuda_tf32_and_cublas_pass_under_the_device_policy():
     g = torch.Generator().manual_seed(0)
     a = torch.randn(256, 2048, generator=g).cuda()
@@ -259,12 +282,12 @@ def test_cuda_tf32_and_cublas_pass_under_the_device_policy():
     torch.backends.cuda.matmul.allow_tf32 = True
     try:
         out = a @ b
-        assert close_report(kernelbench.mm_ref, (a, b), out).ok
+        assert close_report(kernelcases.mm_ref, (a, b), out).ok
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old
-    assert not close_report(kernelbench.mm_ref, (a, b), out).ok  # IEEE policy: TF32 is wrong
+    assert not close_report(kernelcases.mm_ref, (a, b), out).ok  # IEEE policy: TF32 is wrong
     h = (a.half(), b.half())
-    assert close_report(kernelbench.mm_ref, h, h[0] @ h[1]).ok
+    assert close_report(kernelcases.mm_ref, h, h[0] @ h[1]).ok
 
 
 def _repro():
@@ -359,7 +382,7 @@ def test_repeated_terms_keep_the_clean_tier_without_the_memo(mode, monkeypatch):
 
 def test_one_pass_instance_norm_with_a_large_mean_is_refused():
     """Held out KB level 2 task 17 at x / 128: the conv bias makes |mean| / std 25 to 50, and the
-    one pass variance cancels (the kernelbench.ln_one_pass fault). The same input through a
+    one pass variance cancels (the kernelcases.ln_one_pass fault). The same input through a
     two pass kernel with the same sequential sums passes."""
     rp = _repro()
     ref, cand, x = rp.norm_cases(small=True)["instance norm, one pass, x / 128"]
@@ -427,8 +450,8 @@ def test_cache_sees_state_a_closure_reads():
     scale[0] = 3.0                       # a mutable default
     assert not close_report(ref2, (x,), out2).ok
     clear_cache()
-    t = derive(kernelbench.mm_ref, (x, w))   # a state free function is still cached
-    assert derive(kernelbench.mm_ref, (x, w)) is t
+    t = derive(kernelcases.mm_ref, (x, w))   # a state free function is still cached
+    assert derive(kernelcases.mm_ref, (x, w)) is t
 
 
 def test_unknown_closure_state_turns_the_cache_off():

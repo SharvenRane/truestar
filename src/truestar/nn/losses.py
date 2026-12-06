@@ -91,6 +91,15 @@ def cross_entropy(logits, targets, ignore_index=None, label_smoothing=0.0):
     n = 1
     for d in targets.shape:
         n = n * d
+    if label_smoothing == 0.0:
+        # one op (fused_cross_entropy) with its own gradient rule: a training step takes a linear
+        # head into it (ir/fused_ce.py fuse_linear_heads), so neither the [n, C] log probabilities
+        # nor their gradient are held. Without ignore_index the rows of torch's default -100 are left
+        # out, which gather could not read anyway.
+        skip = -100
+        if ignore_index is not None:
+            skip = ignore_index
+        return ops._cross_entropy_rows(ops.reshape(logits, [n, C]), ops.reshape(targets, [n]), skip)
     logp = ops.reshape(ops.log_softmax(logits, dim=-1), [n, C])
     t = ops.reshape(targets, [n])
     if ignore_index is None:

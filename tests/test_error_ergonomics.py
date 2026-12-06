@@ -69,7 +69,7 @@ def test_export_of_a_plain_function_says_what_it_takes():
     from truestar.export import ExportError, export
 
     with pytest.raises(ExportError, match=r"TS023.*torch.nn.Module or a @truestar.native"):
-        export(lambda t: t, torch.randn(2, 2), "unused.tsx")
+        export(lambda t: t, torch.randn(2, 2), "unused.tstar")
 
 
 def test_a_misspelled_public_name_offers_the_nearest_ones():

@@ -38,6 +38,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight)
 B = 256
 SIZES = {"numeric": 100_000, "image": 20_000, "image_aug": 50_000}
 CASES = tuple(SIZES)
@@ -132,6 +134,16 @@ def cell(impl, case, workers, epochs):
     print(json.dumps({"rates": [n / s for s in times]}))
 
 
+def raw_rounds(rates):
+    """The rates as raw samples for benchspec, one row per case and worker count with its sides:
+    {case/workers: {impl: [[samples/s of one epoch], ...]}}, one list per timed epoch (the
+    truestar_bench_stop.Row raw layout per side)."""
+    out = {}
+    for (impl, case, w), v in rates.items():
+        out.setdefault(f"{case}/{w}", {})[impl] = [[float(x)] for x in v]
+    return out
+
+
 def digests(case, workers):
     import torch
 
@@ -208,12 +220,16 @@ def main():
     impls = [k for k in ("before", "after") if k in trees] + ["torch"]
     rates = {(i, c, w): [] for i in impls for c in cases for w in ws}
     keys = list(rates)
+    gates = []
     for r in range(a.rounds):
         order = keys[r % len(keys):] + keys[:r % len(keys)]
         if r % 2:
             order = order[::-1]
         for i, c, w in order:
             src = trees.get(i, here)
+            pre = BS.gate_case(f"{i} {c} workers {w} round {r}")   # inside the gate: per timed cell
+            if pre is not None:
+                gates.append({"case": f"{i}/{c}/{w}/{r}", "preflight": pre})
             rates[(i, c, w)] += run(src, "--cell", i, c, str(w), "--epochs", str(a.epochs))["rates"]
     med = {k: statistics.median(v) for k, v in rates.items()}
 
@@ -239,7 +255,10 @@ def main():
                        "before": base_sha if a.base else None, "batch": B, "sizes": SIZES,
                        "rounds": a.rounds, "epochs": a.epochs, "determinism": det,
                        "rates": {"/".join(map(str, k)): v for k, v in rates.items()},
-                       "median": {"/".join(map(str, k)): v for k, v in med.items()}}, f, indent=1)
+                       "raw": raw_rounds(rates),
+                       "raw_unit": "samples/s",
+                       "median": {"/".join(map(str, k)): v for k, v in med.items()},
+                       **({"gate_cases": gates} if gates else {})}, f, indent=1)
 
 
 if __name__ == "__main__":

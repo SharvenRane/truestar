@@ -1,6 +1,6 @@
 # llama.cpp conformance (`truestar conform llamacpp`)
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain row P32 (docs/QUALITY_BAR.md), the engine half. `truestar port reference.py gguf:model.gguf`
 (docs/PORT_ENGINES.md) taps every graph node of llama-cpp-python's bundled engine. This command

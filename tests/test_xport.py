@@ -120,7 +120,9 @@ def test_cli_agent_json(tmp_path):
     ref.write_text(f"import sys\nsys.path.insert(0, {TESTS!r})\nimport torch, engine_models as em\n"
                    "def get_model():\n    return em.build()\n"
                    "def get_inputs():\n    return torch.tensor([em.reference_tokenize(em.PROMPT)])\n", encoding="utf-8")
-    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (os.path.join(ROOT, "src"),
+                                                            os.environ.get("PYTHONPATH")) if p),
+               PYTHONIOENCODING="utf-8")
     bad = cand(tmp_path, "xport_flax", theta=500000.0)
     p = subprocess.run([sys.executable, "-m", "truestar", "port", str(ref), "jax:" + bad, "--format", "agent"],
                        cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=600)

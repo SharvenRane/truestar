@@ -11,8 +11,8 @@ meaning) and the runtime (what it computes) judged separately ([CONFORM.md](../C
 from truestar.conform import conform
 from truestar.export import export
 
-export(model, x, "classifier.tsx")      # refused unless the file matches the model
-rep = conform(model, x, "classifier.tsx", runtimes=["tsx:reference", "tsx:cpu"])
+export(model, x, "classifier.tstar")      # refused unless the file matches the model
+rep = conform(model, x, "classifier.tstar", runtimes=["tstar:reference", "tstar:cpu"])
 print(rep.to_text())
 ```
 
@@ -21,19 +21,19 @@ before it is returned, as a runtime that quietly switches to half precision woul
 `fault_outputs` hook of `conform`'s `options`, used by its tests). Output:
 
 ```
-truestar conform: .../classifier.tsx (tsx, 6 nodes, sha256 306c53796e85), 8 samples, 0 modules named in the file
-  tsx:reference   OK         0/512 flipped  max rel 2.6e-08
+truestar conform: .../classifier.tstar (tstar, 6 nodes, sha256 306c53796e85), 8 samples, 0 modules named in the file
+  tstar:reference   OK         0/512 flipped  max rel 2.6e-08
       residency: all 6 nodes on cpu (single executor, no partitioning)
-  tsx:cpu         OK         0/512 flipped  max rel 7.3e-08
+  tstar:cpu         OK         0/512 flipped  max rel 7.3e-08
       residency: all 6 nodes on cpu (single executor, no partitioning)
 status: ok
 
 the same runtime, returning float16 rounded results:
-truestar conform: .../classifier.tsx (tsx, 6 nodes, sha256 306c53796e85), 8 samples, 0 modules named in the file
-  tsx:cpu         SUSPECT    0/512 flipped  max rel 0.00022
+truestar conform: .../classifier.tstar (tstar, 6 nodes, sha256 306c53796e85), 8 samples, 0 modules named in the file
+  tstar:cpu         SUSPECT    0/512 flipped  max rel 0.00022
       precision: declared float32, observed float16
       file in float64 vs model: rel 4.1e-16; runtime vs file: rel 0.00022
-      [TS627] the error (0.00022) is what a correct float16 implementation shows (0.00058): tsx:cpu computes this float32 file in float16
+      [TS627] the error (0.00022) is what a correct float16 implementation shows (0.00058): tstar:cpu computes this float32 file in float16
 status: suspect
 ```
 
@@ -43,9 +43,9 @@ instead. The file itself is exact (4.1e-16 against the model), so the fault is t
 From the command line, with a model file that defines `get_model()` and `get_inputs()`:
 
 ```
-truestar conform model.py model.tsx
+truestar conform model.py model.tstar
 truestar conform model.py model.tflite --runtimes tflite:interp,tflite:gpu
-truestar conform replay model.tsx.tsgold model.tsx         # after a runtime, SDK or driver upgrade
+truestar conform replay model.tstar.tsgold model.tstar         # after a runtime, SDK or driver upgrade
 ```
 
 The same check covers ONNX Runtime (`ort:cpu`, `ort:cuda`), LiteRT (`tflite:*`) and ExecuTorch
@@ -56,5 +56,5 @@ here and why the rest cannot.
 
 * The reference is a PyTorch module (what `truestar export` takes). A native function saved with
   `truestar.ir.serialize.save` has no model to judge it against yet.
-* A `.tsx` file names no modules, so blame stops at the whole file; ONNX and LiteRT files are
+* A `.tstar` file names no modules, so blame stops at the whole file; ONNX and LiteRT files are
   localized to the module ([CONFORM.md](../CONFORM.md)).

@@ -57,11 +57,19 @@ FLOOR_DEFAULT = 4.0
 
 
 class KernelMismatchError(AssertionError):
-    """A compiled kernel disagrees with the float64 reference. Never silently ignored."""
+    """A compiled kernel disagrees with the float64 reference. Never silently ignored.
+
+    Args:
+        message: the report of the outputs that disagree, a str.
+    """
 
 
 class KernelBiasError(KernelMismatchError):
-    """A compiled kernel's errors are within the size tolerance but lean one way (TS960)."""
+    """A compiled kernel's errors are within the size tolerance but lean one way (TS960).
+
+    Args:
+        message: the report of the bias, a str.
+    """
 
     code = "TS960"
 
@@ -95,7 +103,19 @@ def rounded_dtypes(k: ir.Kernel) -> List[str]:
 
 def tolerance(k: ir.Kernel, env: Optional[Dict[str, int]] = None,
               allow_tf32: bool = False) -> float:
-    """Tolerance for k given bound sizes env (symbols without a value count as 1024)."""
+    """Tolerance for k given bound sizes env (symbols without a value count as 1024).
+
+    The base tolerance of the lowest precision dtype among inputs, outputs and inline roundings
+    (BASE_TOL; TF32_TOL for float32 with allow_tf32), times max(1, log2(longest reduction) / 4).
+
+    Args:
+        k: the Kernel.
+        env: symbol name -> size, default None (every symbol counts as 1024).
+        allow_tf32: use the TF32 base tolerance for a float32 kernel, default False.
+
+    Returns:
+        the tolerance, a float.
+    """
     dtypes = [b.dtype for b in k.inputs] + [o.dtype for o in k.outputs] + rounded_dtypes(k)
     prec = ir.lowest_precision(dtypes)
     base = BASE_TOL[prec]
@@ -110,6 +130,21 @@ def tolerance(k: ir.Kernel, env: Optional[Dict[str, int]] = None,
     return base * growth
 
 
+def _sizes_of(new: ir.Kernel, k: ir.Kernel) -> ir.Kernel:
+    """``new``, a kernel built from ``k``'s nodes, with the derived sizes of ``k`` that it uses (and the
+    derived sizes those are computed from). A size no input dim carries (dfloor_..., the output height
+    of a strided window over a symbolic height) is bound only by its rule, so a kernel rebuilt
+    without it failed to bind its sizes (ShapeError: not the size of any input dim)."""
+    rules = getattr(k, "derived", None) or {}
+    todo = [s.name for s in new.symbols()]
+    while todo:
+        nm = todo.pop()
+        if nm in rules and nm not in new.derived:
+            new.derive_size(nm, rules[nm])
+            todo.append(rules[nm].src)
+    return new
+
+
 def output_kernels(k: ir.Kernel) -> Dict[str, ir.Kernel]:
     """{output name: the kernel that computes that output alone}. A one output kernel is itself.
     Each output of a kernel with several outputs is judged as its own kernel would be: by the
@@ -119,7 +154,8 @@ def output_kernels(k: ir.Kernel) -> Dict[str, ir.Kernel]:
         return {k.outputs[0].name: k}
     memo = k.__dict__.get("_output_kernels")
     if memo is None:
-        memo = k.__dict__["_output_kernels"] = {o.name: ir.Kernel(k.name, [o]) for o in k.outputs}
+        memo = k.__dict__["_output_kernels"] = {o.name: _sizes_of(ir.Kernel(k.name, [o]), k)
+                                                     for o in k.outputs}
     return memo
 
 
@@ -142,16 +178,20 @@ def _where(i: int, shape) -> str:
     return "[" + ", ".join(str(x) for x in reversed(idx)) + "]"
 
 
-def compare(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAULT, mag=None, _keep=None) -> OutputCheck:
+def compare(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAULT, mag=None, _keep=None,
+            stored=None) -> OutputCheck:
     """Compare one output with its reference. Torch tensors on one device are compared there
     (compare_torch, the same rules); anything else goes through NumPy on the CPU. `floor` is the
     element floor as a fraction of rms(ref) (module docstring). `mag`, when given, has the output's
-    shape and holds each element's sum of term magnitudes; it raises that element's denominator."""
+    shape and holds each element's sum of term magnitudes; it raises that element's denominator.
+    `stored`: the dtype the output was stored in, when ``out`` was widened before the call (default
+    the dtype of ``out``); an infinity that is the reference correctly rounded to it passes."""
+    stored = out if stored is None else stored
     if _both_device_tensors(out, ref):
-        return compare_torch(name, out, ref, tol, floor, mag, _keep)
+        return compare_torch(name, out, ref, tol, floor, mag, _keep, stored=stored)
     if _numel(out) > 2 * CHUNK_ELEMENTS:     # host memory: chunks of float64, not six whole copies
-        return compare_chunked(name, out, ref, tol, floor, chunk=CHUNK_ELEMENTS, mag=mag)
-    return compare_numpy(name, out, ref, tol, floor, mag, _keep)
+        return compare_chunked(name, out, ref, tol, floor, chunk=CHUNK_ELEMENTS, mag=mag, stored=stored)
+    return compare_numpy(name, out, ref, tol, floor, mag, _keep, stored=stored)
 
 
 def _compare_finite(name: str, o, r, tol: float, floor: float, mag, keep) -> Optional[OutputCheck]:
@@ -215,7 +255,7 @@ def magnitude_kernel(k: ir.Kernel) -> Optional[ir.Kernel]:
         return r
 
     outs = [ir.Output(o.name, o.axes, go(o.expr), o.dtype) for o in k.outputs]
-    return ir.Kernel(f"{k.name}.magnitude", outs) if found[0] else None
+    return _sizes_of(ir.Kernel(f"{k.name}.magnitude", outs), k) if found[0] else None
 
 
 def _both_device_tensors(out, ref) -> bool:
@@ -227,15 +267,42 @@ def _both_device_tensors(out, ref) -> bool:
             and out.device == ref.device and out.device.type != "cpu")
 
 
+_STORED_MAX = {"float32": 3.4028234663852886e38, "float16": 65504.0, "bfloat16": 3.3895313892515355e38}
+
+
+def _overflow_bar(stored) -> Optional[float]:
+    """Where round to nearest of a float64 value to the dtype ``stored`` gives an infinity: half an
+    ulp past its largest finite value (the tie rounds away, the largest value's significand being
+    odd). ``stored``: a dtype name, a torch dtype, a NumPy dtype, or an array or tensor whose dtype is
+    taken; None (or float64 and integer dtypes) gives None."""
+    if stored is None:
+        return None
+    dt = getattr(stored, "dtype", stored)
+    name = str(dt).replace("torch.", "")
+    fmax = _STORED_MAX.get(name)
+    if fmax is None:
+        return None
+    top = 2.0 ** math.frexp(fmax)[1]
+    return (fmax + top) / 2
+
+
+def _rounded_overflow(o, r, bar, tol, xp):
+    """Where ``o`` (widened to float64) is an infinity that is ``r`` correctly rounded: ``r`` finite,
+    of the infinity's sign and within ``tol`` of the bar past which rounding overflows. docs/TOLERANCE.md
+    and docs/VERIFY.md: such an output passes (BUG-ELEM-2, BUG-RED-4)."""
+    return xp.isinf(o) & xp.isfinite(r) & (xp.abs(r) * (1 + tol) >= bar) & ((o > 0) == (r > 0))
+
+
 def compare_torch(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAULT, mag=None,
-                  _keep=None) -> OutputCheck:
+                  _keep=None, stored=None) -> OutputCheck:
     """compare_numpy on torch tensors, step for step, in float64 on their device. An output of more
     than two chunks is compared a chunk at a time on the same device (compare_chunked): the same
     verdict with a working set of a few chunks instead of about eight float64 copies of it (the
     lean test of the same output then slices too, without the kept errors)."""
     import torch
     if out.numel() > 2 * CHUNK_ELEMENTS:
-        return compare_chunked(name, out, ref, tol, floor, chunk=CHUNK_ELEMENTS, mag=mag, device=ref.device)
+        return compare_chunked(name, out, ref, tol, floor, chunk=CHUNK_ELEMENTS, mag=mag, device=ref.device,
+                               stored=out if stored is None else stored)
     if tuple(out.shape) != tuple(ref.shape):
         return OutputCheck(name, math.inf, tol,
                            f"shape {tuple(out.shape)} != reference {tuple(ref.shape)}")
@@ -243,7 +310,12 @@ def compare_torch(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAULT,
     fast = _compare_finite(name, out.detach(), ref, tol, floor, mag, _keep)
     if fast is not None:
         return fast
+    bar = _overflow_bar(out if stored is None else stored)
     out = out.detach().to(torch.float64)
+    if bar is not None:
+        ovf = _rounded_overflow(out, ref, bar, tol, torch)
+        if bool(ovf.any().item()):
+            out = torch.where(ovf, ref, out)
     nan_o, nan_r = torch.isnan(out), torch.isnan(ref)
     n = int((nan_o != nan_r).sum().item())
     if n:
@@ -284,7 +356,7 @@ def _flat_tensor(x):
 
 
 def compare_chunked(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAULT,
-                    chunk: int = CHUNK_ELEMENTS, mag=None, device=None) -> OutputCheck:
+                    chunk: int = CHUNK_ELEMENTS, mag=None, device=None, stored=None) -> OutputCheck:
     """compare_numpy for a large output, ``chunk`` elements at a time: the same rules, the same
     verdict, the same worst element (the first of equal ones), holding about four chunks of float64
     instead of six float64 copies of the whole output. A KV pool of 680 MB in float64 took about
@@ -302,6 +374,7 @@ def compare_chunked(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAUL
     r_all = ref if hasattr(ref, "flat_chunk") else _flat_tensor(ref)    # a RowPatch: read by chunk
     m_all = None if mag is None else _flat_tensor(mag)
     n = o_all.numel()
+    bar = _overflow_bar(o_all if stored is None else stored)
 
     def piece(t, lo):
         if hasattr(t, "flat_chunk"):
@@ -311,6 +384,8 @@ def compare_chunked(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAUL
     big = sumsq = 0.0
     for lo in range(0, n, chunk):
         o, r = piece(o_all, lo), piece(r_all, lo)
+        if bar is not None:
+            o = torch.where(_rounded_overflow(o, r, bar, tol, torch), r, o)
         nan_bad += int((o.isnan() != r.isnan()).sum())
         if nan_bad or inf_bad:
             continue        # NaN differences are counted over the whole output, as compare_numpy does
@@ -335,6 +410,8 @@ def compare_chunked(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAUL
     worst, at = -1.0, 0
     for lo in range(0, n, chunk):
         o, r = piece(o_all, lo), piece(r_all, lo)
+        if bar is not None:
+            o = torch.where(_rounded_overflow(o, r, bar, tol, torch), r, o)
         fin = ~(r.isnan() | r.isinf())
         r0 = torch.where(fin, r, torch.zeros_like(r))
         diff = torch.where(fin, o - r0, torch.zeros_like(r)).abs()
@@ -348,10 +425,26 @@ def compare_chunked(name: str, out, ref, tol: float, floor: float = FLOOR_DEFAUL
     return OutputCheck(name, worst, tol, at=_where(at, shape))
 
 
+def _f64_array(x) -> np.ndarray:
+    """``x`` as a float64 NumPy array. A torch tensor is widened in torch first (exact): NumPy has no
+    bfloat16, and a bfloat16 output whose check left the GPU for room reached NumPy as it was
+    (2026-12-01, a causal attention capped at 1.2x eager's peak, tests/test_memory_rows.py)."""
+    if _have_torch():
+        import torch
+        if isinstance(x, torch.Tensor):
+            return x.detach().cpu().to(torch.float64).numpy()     # copied, then widened on the host
+    return np.asarray(x, dtype=np.float64)
+
+
 def compare_numpy(name: str, out: np.ndarray, ref: np.ndarray, tol: float,
-                  floor: float = FLOOR_DEFAULT, mag=None, _keep=None) -> OutputCheck:
-    out = np.asarray(out, dtype=np.float64)
-    ref = np.asarray(ref, dtype=np.float64)
+                  floor: float = FLOOR_DEFAULT, mag=None, _keep=None, stored=None) -> OutputCheck:
+    bar = _overflow_bar(out if stored is None else stored)
+    out = _f64_array(out)
+    ref = _f64_array(ref)
+    if bar is not None and out.shape == ref.shape:
+        ovf = _rounded_overflow(out, ref, bar, tol, np)
+        if ovf.any():
+            out = np.where(ovf, ref, out)
     if out.shape != ref.shape:
         return OutputCheck(name, math.inf, tol, f"shape {out.shape} != reference {ref.shape}")
     # torch on the CPU: the same element math in fewer passes and on several threads (the NumPy
@@ -396,6 +489,12 @@ def _have_torch() -> bool:
     return _TORCH_OK[0]
 
 
+def _as_tensor(a):
+    """A torch tensor for an output or reference that may be a NumPy array (for diverge's scan)."""
+    import torch
+    return a if isinstance(a, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(a))
+
+
 def _cpu_tensor(a: np.ndarray):
     """A float64 NumPy array as a CPU tensor sharing its memory (a copy only when it is read only)."""
     import torch
@@ -405,8 +504,9 @@ def _cpu_tensor(a: np.ndarray):
 
 
 def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float, magnitude=None,
-                  tf32: bool = False, rounded=None):
-    """Raise KernelMismatchError naming every output over ``tol``. ``magnitude``: a callable that
+                  tf32: bool = False, rounded=None, sumsq=None, lengths=None):
+    """Raise KernelMismatchError naming every output over ``tol``; else return the output closest to
+    its bar ({"error", "tolerance", "value", "ratio"}, or None). ``magnitude``: a callable that
     returns the outputs of ``magnitude_kernel(k)`` on the same inputs; it is called only when an
     output fails without a NaN, infinity or shape difference, and that output is measured again
     against the magnitude of its sums' terms. ``rounded``: a callable returning the rounded run
@@ -414,17 +514,48 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
     ``tol`` (no NaN, infinity or shape difference) that is within ``tol`` of the rounded run passes:
     the kernel computes the formula as a correct float32 kernel does, and the formula cancels.
 
+    ``sumsq``, ``lengths``: for a float32 output that is one sum (``sum_bound_outputs``), a callable that
+    returns the outputs of ``sumsq_kernel(k)`` (the sum of the squares of the terms) and {output name:
+    number of terms}: that output is then judged element by element against ``sum_bound`` (a probabilistic
+    rounding bound from its own terms and the order of its accumulation) instead of the fixed tolerance. A float32
+    sum of computed terms (``computed_sum_outputs``) is judged by the fixed tolerance as before AND by that bound
+    plus the sum of its terms' own error bounds (``term_error_expr``), which no rescue lifts.
+
     ``tol``: one number for every output, or {output name: tolerance} (``output_tolerances``: each
     output of a kernel with several outputs against its own bound). The element floor is each
     output's own too (``output_kernels``)."""
     bad = []
+    worst = None      # returned: the output closest to its bar (truestar profile's error column)
+    seen: Dict[str, OutputCheck] = {}
     keep = {} if bias_mode() != "off" and not getattr(k, "directed_rounding", False) else None
     for o in k.outputs:
         kp = keep.setdefault(o.name, {}) if keep is not None and o.dtype in _FLOAT_OUT else None
-        c = compare(o.name, outs[o.name], refs[o.name], _tol_of(tol, o.name), _floor_of(k, o.name), _keep=kp)
+        c = compare(o.name, outs[o.name], refs[o.name], _tol_of(tol, o.name), _floor_of(k, o.name), _keep=kp,
+                    stored=o.dtype)
+        seen[o.name] = c
         if not c.ok:
             bad.append(c)
+        elif c.error == c.error:
+            ratio = 0.0 if c.error == 0 else (c.error / c.tol if c.tol > 0 else math.inf)
+            if worst is None or ratio > worst["ratio"]:
+                worst = {"error": c.error, "tolerance": c.tol, "value": o.name, "ratio": ratio}
     f32_math = not any(o.dtype == "float64" for o in k.outputs)
+    own, also = [], []
+    if sumsq is not None and lengths:
+        # a float32 sum is judged by its own rounding bound alone: the fixed tolerance is a hundred or more
+        # times the rounding of a sum, and the rescues below (derived run, magnitude of the terms) are looser
+        def judged(outputs):
+            return [o for o in outputs if o.name in lengths and not seen[o.name].detail
+                    and _numel(refs[o.name]) <= SUM_BOUND_MAX_ELEMENTS]
+        own, comp = judged(sum_bound_outputs(k)), judged(computed_sum_outputs(k))
+        sq = sumsq() if own or comp else None
+        if own:
+            bad = [c for c in bad if c.name not in {o.name for o in own}]
+            bad += _outside_sum_bound(own, outs, refs, seen, sq, lengths)
+        if comp:
+            # a sum of computed terms: the fixed tolerance and its rescues judge it as before, and its derived
+            # bound (additions plus each term's own error) judges it too, after the rescues (which never lift it)
+            also = _outside_sum_bound(comp, outs, refs, seen, sq, lengths, computed=True)
     if bad and rounded is not None and f32_math and not any(c.detail for c in bad):
         derived = rounded()            # (rounded run, sigma) per output, docs/TOLERANCE.md
         if derived is not None:
@@ -440,25 +571,46 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
             again = []
             for c in bad:
                 c2 = compare(c.name, outs[c.name], refs[c.name], _tol_of(tol, c.name), _floor_of(k, c.name),
-                             mags[c.name])
+                             mags[c.name], stored=next((o.dtype for o in k.outputs if o.name == c.name), None))
                 if not c2.ok:
                     again.append(OutputCheck(c.name, c.error, c.tol,
                                              f"relative error {c.error:.3g} at element {c.at} > tolerance "
                                              f"{c.tol:.3g}, and {c2.error:.3g} at element {c2.at} against the "
                                              f"magnitude of its sums' terms", c.at))
             bad = again
+    if also:
+        bad += [c for c in also if c.name not in {b.name for b in bad}]
     if bad:
-        parts = []
-        for c in bad:
-            why = c.detail or (f"relative error {c.error:.3g} at element {c.at} > tolerance "
-                               f"{c.tol:.3g}")
-            parts.append(f"output {c.name}: {why}")
-        raise KernelMismatchError(
-            f"kernel {k.name!r} on {backend} does not match the float64 reference: "
-            + "; ".join(parts)
-            + f".\n{k.to_text()}\nThis is a bug in the Truestar code generator; the result was "
-              f"not used. Set TRUESTAR_VERIFY=0 only to debug.")
+        _refuse(k, backend, bad, outs, refs)
     check_lean(k, backend, outs, refs, tol, magnitude, tf32, _errors=keep)
+    if rounded is not None and f32_math:
+        # last: a lean (TS960) names its cause better than a size bound does
+        late = _outside_derived(k, outs, refs, seen, rounded)
+        if late:
+            _refuse(k, backend, late, outs, refs)
+    return worst
+
+
+def _refuse(k: ir.Kernel, backend: str, bad: List[OutputCheck], outs: Dict, refs: Dict):
+    from . import diverge
+    parts, where, info = [], [], None
+    for c in bad:
+        why = c.detail or (f"relative error {c.error:.3g} at element {c.at} > tolerance "
+                           f"{c.tol:.3g}")
+        parts.append(f"output {c.name}: {why}")
+        try:          # shape, dtype and the first divergent element, with both numbers
+            info = diverge.first_divergence(_as_tensor(outs[c.name]), _as_tensor(refs[c.name]), c.tol)
+        except Exception:  # noqa: BLE001 (detail only: the mismatch is raised anyway)
+            info = None
+        if info:     # the check compares float64 copies: name the dtype the kernel stores
+            info["dtype"] = next((o.dtype for o in k.outputs if o.name == c.name and o.dtype), info["dtype"])
+            where.append("\n  where: " + diverge.describe(c.name, info))
+    hint = diverge.fix_hint("kernel", info if len(bad) == 1 else None, k.name)
+    raise KernelMismatchError(
+        f"kernel {k.name!r} on {backend} does not match the float64 reference: "
+        + "; ".join(parts) + "." + "".join(where)
+        + f"\n{k.to_text()}\n  {hint}\nThis is a bug in the Truestar code generator; the result was "
+          f"not used. Set TRUESTAR_VERIFY=0 only to debug.")
 
 
 def split_product_epilogue(k: ir.Kernel):
@@ -495,7 +647,8 @@ def split_product_epilogue(k: ir.Kernel):
         if ir.contains_reduce(e):
             return None                  # a reduction of its own: not an epilogue of the product
         rest.append(ir.Output(x.name, x.axes, e, x.dtype))
-    return ir.Kernel(f"{k.name}:product", [o]), ir.Kernel(f"{k.name}:epilogue", rest), o.name, buf.name
+    return (_sizes_of(ir.Kernel(f"{k.name}:product", [o]), k), _sizes_of(ir.Kernel(f"{k.name}:epilogue", rest), k),
+            o.name, buf.name)
 
 
 def _tol_of(tol, name: str) -> float:
@@ -552,6 +705,460 @@ def _within_derived(out, ref, rounded, sigma, dtype: str = "float32") -> bool:
         return True
     lim = 2.0 * float(np.sqrt(np.mean((sigma + ulp / 2 + dr) ** 2)))
     return float(np.sqrt(np.mean(err ** 2))) <= lim
+
+
+SUM_BOUND_MAX_ELEMENTS = 1 << 24    # larger outputs keep the fixed tolerance (the bound is made in NumPy)
+SUM_FAMILY_ALPHA = 1e-6             # chance that a correct sum anywhere in the output exceeds its bound
+
+
+_TRUNCATING = ("float16", "bfloat16")
+
+
+def _reads_16bit(e: ir.Expr) -> bool:
+    return any(isinstance(n, ir.Load) and n.buffer.dtype in _TRUNCATING for n in ir.walk(e))
+
+
+def sum_bound_outputs(k: ir.Kernel) -> List[ir.Output]:
+    """Outputs of k that are exactly one float32 sum over one axis (a product, a plain reduction) of float32 terms.
+
+    A sum whose terms read a float16 or bfloat16 buffer is left out (it keeps the fixed tolerance): the tensor
+    cores add 16 bit products into float32 by truncation (round toward zero), not round to nearest, so with terms
+    of one sign the error grows linearly in K instead of as sqrt(K), outside ``sum_bound``'s mean zero model
+    (on the G14 four correct one sign fp16/bf16 products at K 1024 to 16384 were refused, up to 4.5x
+    over the bound).
+
+    A sum whose terms are computed (more than one multiply of loads, for example an LSTM projection's sum over
+    sigmoid(a) * tanh(c) * w) is left out too: the bound models the roundings of the additions only, not the
+    terms' own (a correct fused projection was 1.26x over it on the PC, shapes03b at m196). Such a sum keeps the
+    fixed tolerance and the derived run that rounds every node (``_within_derived``), and when its term error is
+    modelled (``computed_sum_outputs``) it is also held to the sum bound plus that error."""
+    return [o for o in k.outputs if o.dtype == "float32" and isinstance(o.expr, ir.Reduce) and o.expr.op == "sum"
+            and not _reads_16bit(o.expr) and _exact_terms(o.expr.body)]
+
+
+_EXACT_UNARY = ("neg", "abs", "not", "round32")
+
+
+def _exact_terms(body) -> bool:
+    """True when a sum's term rounds at most once, in one multiply (fused into the accumulating add): a load,
+    a product of two loads, either under selections (where, comparisons, max and min, which are exact)."""
+    rounds = [n for n in set(ir.walk(body))
+              if (isinstance(n, ir.Binary) and n.op in ("add", "sub", "mul", "div"))
+              or (isinstance(n, ir.Unary) and n.op not in _EXACT_UNARY)]
+    return len(rounds) == 0 or (len(rounds) == 1 and isinstance(rounds[0], ir.Binary) and rounds[0].op == "mul")
+
+
+def computed_sum_outputs(k: ir.Kernel) -> List[ir.Output]:
+    """Outputs of k that are one float32 sum over one axis of COMPUTED float32 terms (not ``_exact_terms``: a
+    projection fused with an LSTM cell, sigmoid(a) * tanh(c) * w) whose term error ``term_error_expr`` models.
+    Besides the fixed tolerance (and its rescues), such an output is held to the derived bound of its sum: the
+    rounding bound of the additions (``sum_bound_chunks``) plus the sum over its terms of each term's own
+    error bound (``_outside_sum_bound``)."""
+    return [o for o in k.outputs if o.dtype == "float32" and isinstance(o.expr, ir.Reduce) and o.expr.op == "sum"
+            and not _reads_16bit(o.expr) and not _exact_terms(o.expr.body)
+            and term_error_expr(o.expr.body) is not None]
+
+
+def bounded_sum_outputs(k: ir.Kernel) -> List[ir.Output]:
+    """``sum_bound_outputs`` (judged by the sum bound alone) then ``computed_sum_outputs`` (judged by the sum bound
+    plus their terms' own error, on top of the fixed tolerance)."""
+    return sum_bound_outputs(k) + computed_sum_outputs(k)
+
+
+# Per op error of a correct float32 kernel, relative to the result (docs/TOLERANCE.md, Method; the op model of
+# reference.ErrorModelEvaluator and tolerance.TRANSCENDENTAL_ULPS): IEEE add, sub, mul, div (div_rn on Triton)
+# and sqrt round to nearest, at most u = 2^-24. A transcendental function is at most TRANSCENDENTAL_ULPS (4) ulps
+# off, and one ulp is up to 2 u (opbounds.bound_elementwise), so 8 u. Two more terms follow from how the GPU
+# evaluates them: exp(x) is ex2(x log2 e), and the rounding of x log2 e moves the result by |x| u relative
+# (sigmoid(x) = 1 / (1 + exp(-x)) carries it times 1 - sigmoid(x)); log(x) is lg2(x) ln 2 with an absolute
+# error, so its bound is 8 u (|log x| + 1).
+# Two more, (a probe at x log2 e just above 64 found tl.exp and tl.sigmoid 1.05x over the bound without
+# them): log2 e rounded to float32 is off by _LOG2E_REL relative, which moves ex2(x L) by |x| _LOG2E_REL one way
+# (exp keeps it for any backend that multiplies by the float32 constant; Triton's own exp no longer does, CODEGEN 22,
+# and tl.sigmoid still does), and tl.sigmoid divides with Triton's approximate float32 division, up to 2 ulps (4 u).
+# sigmoid's bound is built from those parts: (1 - sigmoid(x)) times exp's bound, plus the add's u and the division's.
+_TERM_MONOTONE = ("exp", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "erf", "expm1")
+_LOG2E_REL = abs(float(np.float32(math.log2(math.e))) - math.log2(math.e)) / math.log2(math.e)
+_DIV_APPROX = 4.0 * 2.0 ** -24
+_TERM_PERIODIC = ("cos", "sin")
+
+
+class _NotModelled(Exception):
+    pass
+
+
+def term_error_expr(body: ir.Expr) -> Optional[ir.Expr]:
+    """An IR expression, evaluated in float64 by the reference, that bounds |t_hat - t| for each term of a float32
+    sum whose term is ``body``: t its float64 value, t_hat what a correct float32 kernel computes. A worst case, no
+    independence assumed (a transcendental whose errors lean one way is covered): each node's bound is its
+    operands' bounds carried through it (exactly for a monotone function: the larger of |f(x + e) - f(x)| and
+    |f(x - e) - f(x)|; |a| e_b + |b| e_a + e_a e_b for a product; (e_a + |a / b| e_b) / (|b| - e_b) for a
+    quotient), plus the node's own rounding (the per op table above) of its result grown by that bound. Loads of
+    float32 buffers, indices and float32 constants are exact.
+
+    None when the body holds what the model does not cover (a nested reduction, a selection or comparison on a
+    rounded value, which one rounding can flip, a 16 bit read): such a sum keeps the fixed tolerance and the derived
+    run alone. Elements whose bound is not finite (a divisor its error can reach, a log or square root at zero) are
+    judged by those alone too."""
+    try:
+        e = _TermError().err(body)
+    except _NotModelled:
+        return None
+    return ir.Const(0.0) if e is None else e
+
+
+class _TermError:
+    def __init__(self):
+        self.memo: Dict[ir.Expr, Optional[ir.Expr]] = {}
+
+    def err(self, n: ir.Expr) -> Optional[ir.Expr]:
+        """The error bound expression of node n, or None when n is exact."""
+        if n not in self.memo:
+            self.memo[n] = self._err(n)
+        return self.memo[n]
+
+    def _exact(self, n: ir.Expr) -> None:
+        if self.err(n) is not None:
+            raise _NotModelled(n)
+
+    def _err(self, n: ir.Expr) -> Optional[ir.Expr]:
+        if isinstance(n, ir.Const):
+            if isinstance(n.value, bool) or not math.isfinite(n.value):
+                return None
+            d = abs(float(np.float32(n.value)) - n.value)
+            return None if d == 0 else ir.Const(d)
+        if isinstance(n, (ir.Index, ir.Dim)):
+            return None
+        if isinstance(n, ir.Load):
+            if n.buffer.dtype in _TRUNCATING:
+                raise _NotModelled(n)
+            if n.buffer.dtype == "float64":          # read into a float32 kernel: one rounding
+                return _sum(_mul(_U, ir.Unary("abs", n)), ir.Const(_TINY))
+            return None
+        if isinstance(n, ir.Where):
+            self._exact(n.cond)
+            ea, eb = self.err(n.a), self.err(n.b)
+            return None if ea is None and eb is None else ir.Where(n.cond, _z(ea), _z(eb))
+        if isinstance(n, ir.Unary):
+            return self._unary(n)
+        if isinstance(n, ir.Binary):
+            return self._binary(n)
+        raise _NotModelled(n)                        # a nested Reduce, a Placeholder
+
+    def _unary(self, n: ir.Unary) -> Optional[ir.Expr]:
+        from ..tolerance import TRANSCENDENTAL_ULPS
+        x, ex = n.x, self.err(n.x)
+        ct = 2.0 * TRANSCENDENTAL_ULPS * _U
+        if n.op in ("neg", "abs", "round32"):        # exact (round32 is the identity in a float32 kernel)
+            return ex
+        if n.op == "not":
+            self._exact(x)
+            return None
+        if n.op in ir.ROUND_OPS:
+            from .reference import U16
+            tiny = 2.0 ** -14 if ir.ROUND_OPS[n.op] == "float16" else _TINY
+            return _sum(ex, _mul(U16[ir.ROUND_OPS[n.op]], _sum(ir.Unary("abs", n), ex)), ir.Const(tiny))
+        if n.op in _TERM_MONOTONE:
+            prop = None
+            if ex is not None:
+                up = ir.Unary("abs", ir.Binary("sub", ir.Unary(n.op, ir.Binary("add", x, ex)), n))
+                dn = ir.Unary("abs", ir.Binary("sub", ir.Unary(n.op, ir.Binary("sub", x, ex)), n))
+                prop = ir.Binary("maximum", up, dn)
+            size = _sum(ir.Unary("abs", n), prop)
+            own = _sum(_mul(_U if n.op == "sqrt" else ct, _sum(size, ir.Const(1.0)) if n.op == "log" else size),
+                       ir.Const(_TINY))
+            if n.op == "exp":
+                own = _sum(own, _mul(_U + _LOG2E_REL, ir.Binary("mul", ir.Unary("abs", x), size)))
+            elif n.op == "sigmoid":
+                # 1 / (1 + exp(-x)): exp's relative error times 1 - sigmoid(x), the add's u, the division's 2 ulps
+                rest = ir.Unary("sigmoid", ir.Unary("neg", x))          # 1 - sigmoid(x)
+                e_exp = _sum(ir.Const(ct), _mul(_U + _LOG2E_REL, ir.Unary("abs", x)))
+                own = _sum(ir.Binary("mul", ir.Binary("add", ir.Binary("mul", rest, e_exp), ir.Const(_U + _DIV_APPROX)),
+                                     size), ir.Const(_TINY))
+            return _sum(prop, own)
+        if n.op in _TERM_PERIODIC:
+            prop = None if ex is None else ir.Binary("minimum", ex, ir.Const(2.0))
+            return _sum(prop, _mul(ct, _sum(ir.Unary("abs", n), prop)), ir.Const(_TINY))
+        raise _NotModelled(n)
+
+    def _binary(self, n: ir.Binary) -> Optional[ir.Expr]:
+        if n.op in ir.COMPARE_OPS or n.op in ir.LOGIC_OPS:
+            self._exact(n.a)
+            self._exact(n.b)
+            return None
+        ea, eb = self.err(n.a), self.err(n.b)
+        if n.op in ("maximum", "minimum"):           # exact: moves by at most the larger operand error
+            return None if ea is None and eb is None else ir.Binary("maximum", _z(ea), _z(eb))
+        A, B = ir.Unary("abs", n.a), ir.Unary("abs", n.b)
+        if n.op in ("add", "sub"):
+            prop = _sum(ea, eb)
+        elif n.op == "mul":
+            prop = _sum(_times(B, ea), _times(A, eb), _times(ea, eb))
+        elif n.op == "div":
+            prop = None
+            if ea is not None or eb is not None:
+                num = _sum(ea, _times(ir.Unary("abs", n), eb))
+                if eb is None:
+                    prop = ir.Binary("div", num, B)
+                else:
+                    gap = ir.Binary("sub", B, eb)
+                    prop = ir.Where(ir.Binary("gt", gap, ir.Const(0.0)), ir.Binary("div", num, gap),
+                                    ir.Const(math.inf))
+        else:
+            raise _NotModelled(n)
+        return _sum(prop, _mul(_U, _sum(ir.Unary("abs", n), prop)), ir.Const(_TINY))
+
+
+_U = 2.0 ** -24
+# Underflow: a result below the smallest normal float32 (2^-126) has an absolute error up to 2^-126 where the GPU
+# flushes subnormals to zero (and up to 2^-150 where it does not), which no relative bound covers: each rounding adds
+# it (a float32 sigmoid(-200) is 0, a relative error of 1).
+_TINY = 2.0 ** -126
+
+
+def _z(e: Optional[ir.Expr]) -> ir.Expr:
+    return ir.Const(0.0) if e is None else e
+
+
+def _sum(*parts: Optional[ir.Expr]) -> Optional[ir.Expr]:
+    got = [p for p in parts if p is not None]
+    if not got:
+        return None
+    out = got[0]
+    for p in got[1:]:
+        out = ir.Binary("add", out, p)
+    return out
+
+
+def _times(a: Optional[ir.Expr], b: Optional[ir.Expr]) -> Optional[ir.Expr]:
+    return None if a is None or b is None else ir.Binary("mul", a, b)
+
+
+def _mul(c: float, e: Optional[ir.Expr]) -> Optional[ir.Expr]:
+    return None if e is None else ir.Binary("mul", ir.Const(c), e)
+
+
+def sumsq_kernel(k: ir.Kernel) -> Optional[ir.Kernel]:
+    """k with each ``sum_bound_outputs`` body squared: its outputs are the sums of the squares of the terms."""
+    outs = [ir.Output(o.name, o.axes, ir.Reduce("sum", o.expr.axis, ir.Binary("mul", o.expr.body, o.expr.body)), o.dtype)
+            for o in sum_bound_outputs(k)]
+    return _sizes_of(ir.Kernel(f"{k.name}.sumsq", outs), k) if outs else None
+
+
+def _walk_squares(m, r, q):
+    """E sum_{j=1..m} S_j^2 for the partial sums S_j of m terms with sum r and squares q, each term drawn as in the
+    random walk model (mean r / m, variance q / m - (r / m)^2): the drift part r^2 (m + 1)(2m + 1) / (6m) plus the
+    walk part (m + 1)(q - r^2 / m) / 2. Exact for every m. Until 2026-12-02 only the leading terms
+    m r^2 / 3 + m q / 2 - r^2 / 2 were kept, which is m r^2 / 3 = r^2 / 3 for a one term chunk (an odd K: chunk_size
+    1) instead of r^2: a cancelling 7 term sum (attention P V at T = 7, qwen3_next prefill on transformers 5) had its
+    largest partial sum's step clamped to 0 and a correct kernel, bitwise the sequential float32 FMA sum, was
+    refused at 1.08x. The full expression is never below the old one."""
+    return r * r * (m + 1.0) * (2.0 * m + 1.0) / (6.0 * m) + np.maximum(0.5 * (m + 1.0) * (q - r * r / m), 0.0)
+
+
+def sum_bound(ref: np.ndarray, sq: np.ndarray, n_terms: int, split: int = 1, u: float = 2.0 ** -24) -> np.ndarray:
+    """Per element bound on the rounding error of a float32 sum of ``n_terms`` terms, from the float64 sum ``ref`` and
+    ``sq`` = the sum of the squares of its terms (a probabilistic running error bound, docs/KERNEL_CHECK.md
+    "Rounding bound of a sum"). ``split``: the SPLIT_K of the launch, the number of chunks of K that are each summed in
+    order and then added in order (1: one serial sum).
+
+    Added one after the other the sum makes the error  sum_k d_k s_k  (s_k the partial sums, d_k the roundings,
+    |d_k| <= u, independent, mean zero, variance at most u^2 / 3). Its standard deviation is
+    (u / sqrt 3) sqrt(sum_k s_k^2), and for n exchangeable terms with sum r and squares q,
+    E sum_k s_k^2 = n r^2 / 3 + max(n q / 2 - r^2 / 2, 0)  (the drift r / n per term plus the random walk of the
+    rest). A chunked sum adds the variances of its chunks (each with n / split terms, sum r / split, squares
+    q / split) and of the serial sum of the chunk sums (split terms, squares r^2 / split + q - r^2 / n). The bound
+    is lambda standard deviations, lambda = sqrt(2 ln(2 N / alpha)) for N elements and a family wise alpha. With
+    one chunk and cancellation (r small against sqrt q) it is lambda u sqrt(n q / 6): c u sqrt(K) sqrt(sum (a b)^2);
+    with no cancellation it follows the size of the sum. One ulp of the result is added for the store."""
+    n = max(1, int(ref.size))
+    lam = math.sqrt(2.0 * math.log(2.0 * n / SUM_FAMILY_ALPHA))
+    s_ = max(1, min(int(split), int(n_terms)))
+    kc = n_terms / s_
+
+    def walk(m, r, q):          # E sum of the squared partial sums of m exchangeable terms with sum r, squares q
+        return _walk_squares(m, r, q)
+    qtot = s_ * walk(kc, ref / s_, sq / s_)
+    if s_ > 1:
+        qtot = qtot + walk(float(s_), ref, ref * ref / s_ + sq - ref * ref / n_terms)
+    ulp = np.spacing(np.abs(ref).astype(np.float32)).astype(np.float64)
+    return lam * (u / math.sqrt(3.0)) * np.sqrt(qtot) + ulp
+
+
+CHUNK_TERMS = 32          # the chunk sum bound reads the true running sum every CHUNK_TERMS terms (at most)
+
+
+def chunk_size(n_terms: int, split: int) -> int:
+    """Terms per checkpoint of a sum of n_terms in split ordered parts: a power of two up to CHUNK_TERMS that
+    divides each part, so checkpoints fall on the part boundaries; 0 when the parts are not equal."""
+    if split < 1 or n_terms < 1 or n_terms % split:
+        return 0
+    return math.gcd(n_terms // split, CHUNK_TERMS)
+
+
+CHUNK_MAX_VALUES = 1 << 24   # output elements times chunks one sum's chunk kernel may hold (two float64 arrays)
+
+
+def chunk_lengths_within(lengths: Dict[str, tuple], numel: Dict[str, int]) -> Dict[str, tuple]:
+    """``lengths`` without the sums whose chunk sums would exceed CHUNK_MAX_VALUES values: those keep the fixed
+    tolerance."""
+    out = {}
+    for name, (nk, split) in (lengths or {}).items():
+        c_ = chunk_size(int(nk), int(split))
+        if c_ and numel.get(name, 0) * (int(nk) // c_) <= CHUNK_MAX_VALUES:
+            out[name] = (nk, split)
+    return out
+
+
+def chunked_sumsq_kernel(k: ir.Kernel, lengths: Dict[str, tuple]) -> Optional[ir.Kernel]:
+    """For each ``sum_bound_outputs`` sum in ``lengths`` ({name: (terms, split)}): its partial sums over the
+    consecutive chunks of ``chunk_size`` terms (output ``name``, one more axis) and the sums of the squared terms
+    of each chunk (``name + "__sq"``), so the bound can follow the true running sum (``sum_bound_chunks``); for a
+    ``computed_sum_outputs`` sum also the chunk sums of its terms' error bounds (``name + "__te"``,
+    ``term_error_expr``). A sum whose terms index the reduction axis other than as a plain axis (a strided read,
+    an Index node) is left out and keeps the fixed tolerance."""
+    outs = []
+    computed = {o.name for o in computed_sum_outputs(k)}
+    for o in bounded_sum_outputs(k):
+        if not lengths or o.name not in lengths:
+            continue
+        nk, split = lengths[o.name]
+        c_ = chunk_size(int(nk), int(split))
+        if not c_:
+            continue
+        r, body = o.expr.axis, o.expr.body
+        nodes = list(ir.walk(body))
+        loads = [n for n in nodes if isinstance(n, ir.Load)]
+        if any(isinstance(n, ir.Index) and n.axis == r for n in nodes) or any(
+                isinstance(a, ir.Strided) and any(t.axis == r for t in a.terms) for n in loads for a in n.index):
+            continue
+        b, c = ir.Axis(f"{r.name}__chunk", int(nk) // c_), ir.Axis(f"{r.name}__term", c_)
+        at = ir.strided([(b, c_), (c, 1)])
+        mapping = {n: ir.Load(n.buffer, tuple(at if a == r else a for a in n.index), 0.0)
+                   for n in loads if r in n.index}
+        nb = ir.substitute(body, mapping)
+        axes = tuple(o.axes) + (b,)
+        outs.append(ir.Output(o.name, axes, ir.Reduce("sum", c, nb), o.dtype))
+        outs.append(ir.Output(o.name + "__sq", axes, ir.Reduce("sum", c, ir.Binary("mul", nb, nb)), o.dtype))
+        if o.name in computed:
+            outs.append(ir.Output(o.name + "__te", axes, ir.Reduce("sum", c, term_error_expr(nb)), o.dtype))
+    return _sizes_of(ir.Kernel(f"{k.name}.chunks", outs), k) if outs else None
+
+
+def sum_bound_chunks(cb: np.ndarray, qb: np.ndarray, split: int, chunk: int, n_elements: Optional[int] = None,
+                     u: float = 2.0 ** -24) -> np.ndarray:
+    """Per element bound on the rounding error of a float32 sum from its chunk sums ``cb`` and chunk sums of
+    squared terms ``qb`` (last axis: the chunks in order; ``split`` equal parts each summed in order, then the
+    part sums added in order). As ``sum_bound`` (lambda standard deviations of sum_k d_k s_k, variance u^2/3 per
+    step), with E sum_k s_k^2 taken chunk by chunk from the TRUE running sum s0 entering each chunk:
+    w s0^2 + s0 c (w + 1) + w c^2 / 3 + max(w q / 2 - c^2 / 2, 0) for a chunk of w terms with sum c and squares q
+    (only the order inside a chunk is modelled). ``sum_bound``'s whole sum model assumes the K terms come in a
+    random order; a GPT weight gradient (terms over tokens) broke it: a correct first call was 1.35x over that
+    bound, with the update fused or not."""
+    nb = cb.shape[-1]
+    lead = cb.shape[:-1]
+    w = float(chunk)
+    c = cb.reshape(lead + (split, nb // split))
+    q = qb.reshape(lead + (split, nb // split))
+    s0 = np.cumsum(c, -1) - c
+    cc = c * c
+    t = np.maximum(w * s0 * s0 + s0 * c * (w + 1.0) + _walk_squares(w, c, q), 0.0)
+    tot = t.sum(axis=(-1, -2))
+    if split > 1:
+        tot = tot + (np.cumsum(c.sum(-1), -1) ** 2).sum(-1)
+    ref = cb.sum(-1)
+    n = max(1, int(n_elements if n_elements is not None else ref.size))
+    lam = math.sqrt(2.0 * math.log(2.0 * n / SUM_FAMILY_ALPHA))
+    ulp = np.spacing(np.abs(ref).astype(np.float32)).astype(np.float64)
+    return lam * (u / math.sqrt(3.0)) * np.sqrt(tot) + ulp
+
+
+def _host64(v) -> np.ndarray:
+    return to_host_f64(v).numpy() if hasattr(v, "detach") else np.asarray(v, np.float64)
+
+
+def derived_sum_bound(name: str, ref, sq: Dict, lengths: Dict[str, tuple], computed: bool = False) -> np.ndarray:
+    """Per element bound on |float32 sum - float64 sum| of output ``name`` (``ref``: its float64 value; ``sq``: the
+    outputs of ``chunked_sumsq_kernel``; ``lengths``: {name: (terms, split)}): ``sum_bound_chunks`` for the
+    roundings of the additions, plus, when ``computed``, the sum of the terms' own error bounds
+    (``term_error_expr``, chunk sums in ``name + "__te"``). An element whose term bound is not finite, negative or
+    NaN (a divisor its error can reach, a log at zero) gets an infinite bound: the fixed tolerance alone judges it."""
+    ref = _host64(ref)
+    cb, qb = _host64(sq[name]), _host64(sq[name + "__sq"])
+    nk, split = lengths[name]
+    ok = np.isfinite(ref)[..., None] & np.isfinite(cb) & np.isfinite(qb)
+    bound = sum_bound_chunks(np.where(ok, cb, 0.0), np.where(ok, qb, 0.0), int(split),
+                             chunk_size(int(nk), int(split)), ref.size)
+    if computed:
+        te = _host64(sq[name + "__te"])
+        with np.errstate(invalid="ignore"):
+            bound = bound + np.where(np.isfinite(te) & (te >= 0), te, np.inf).sum(-1)
+    return bound
+
+
+def _outside_sum_bound(own, outs, refs, seen, sq, lengths, computed: bool = False) -> List[OutputCheck]:
+    """The outputs of ``own`` with an element farther from the float64 sum than ``sum_bound_chunks`` (``sq``: the
+    outputs of ``chunked_sumsq_kernel``). ``computed``: ``own`` are ``computed_sum_outputs``, whose bound adds the
+    sum of their terms' error bounds (``name + "__te"``), and which the fixed tolerance judges as well: one not in
+    ``sq`` is left to it here."""
+    bad = []
+    for o in own:
+        if sq is None or o.name not in sq:      # not judged by the bound: the fixed tolerance decides
+            if not computed and not seen[o.name].ok:
+                bad.append(seen[o.name])
+            continue
+        got, ref = _host64(outs[o.name]), _host64(refs[o.name])
+        fin = np.isfinite(ref)
+        nk, split = lengths[o.name]
+        bound = derived_sum_bound(o.name, ref, sq, lengths, computed)
+        what = "rounding bound (its additions and its computed terms' own error)" if computed else "rounding bound"
+        err = np.abs(np.where(fin, got - ref, 0.0))
+        ratio = err / bound
+        i = int(np.argmax(ratio))
+        if ratio.reshape(-1)[i] > 1.0:
+            c = seen[o.name]
+            at = _where(i, ref.shape)
+            bad.append(OutputCheck(o.name, float(ratio.reshape(-1)[i]), 1.0,
+                                   f"error {err.reshape(-1)[i]:.3g} at element {at} is over the {what} of its "
+                                   f"{nk} term sum ({split} chunks), {bound.reshape(-1)[i]:.3g} (relative error "
+                                   f"{c.error:.3g}, fixed tolerance {c.tol:.3g})", at))
+    return bad
+
+
+def _arith_nodes(expr) -> int:
+    """Distinct arithmetic nodes (each rounds its result once) in an output's expression."""
+    return sum(1 for n in set(ir.walk(expr)) if isinstance(n, (ir.Binary, ir.Unary, ir.Where)))
+
+
+def elementwise_screen(o: ir.Output) -> float:
+    """Relative error up to which a float32 elementwise output needs no derived bound: every node of its
+    expression rounds once (u = 2^-24 each) and the result is rounded again, 4 u per node as a margin for
+    a fused multiply add and a transcendental's few ulps. Beyond it the output must also be within the
+    bound derived for this kernel (``_within_derived``): a tolerance 100x the measured rounding never
+    refused a bug of 10x it (docs/KERNEL_CHECK.md)."""
+    return 4.0 * 2.0 ** -24 * (1 + _arith_nodes(o.expr))
+
+
+def _outside_derived(k: ir.Kernel, outs: Dict, refs: Dict, seen: Dict[str, OutputCheck], rounded) -> List[OutputCheck]:
+    """Outputs of a float32 kernel that passed the tolerance but are outside the derived bound: only a
+    kernel without a reduction is held to it (a sum's error depends on an order the model does not
+    know), and only an output whose error is over ``elementwise_screen``."""
+    subs = output_kernels(k)
+    todo = [o for o in k.outputs if o.dtype == "float32" and not list(subs[o.name].reduces())
+            and seen[o.name].error > elementwise_screen(o)]
+    if not todo:
+        return []
+    derived = rounded()
+    if derived is None:
+        return []
+    out = []
+    for o in todo:
+        if not _within_derived(outs[o.name], refs[o.name], *derived[o.name], dtype=o.dtype):
+            c = seen[o.name]
+            out.append(OutputCheck(o.name, c.error, c.tol, f"relative error {c.error:.3g} at element {c.at} is within "
+                                   f"the tolerance {c.tol:.3g} but outside the bound derived for this kernel "
+                                   f"(its rounding model, docs/TOLERANCE.md)", c.at))
+    return out
 
 
 _FLOAT_OUT = ("float64", "float32", "float16", "bfloat16")
@@ -765,11 +1372,13 @@ _job_limit = None           # this process's job object commit limit in bytes (0
 
 def commit_available():
     """Bytes this process can still commit on Windows: what the system has left (RAM plus page file)
-    and what the job object of the process allows. None on other systems."""
+    and what the job object of the process allows. Elsewhere what a cgroup v2 memory limit leaves
+    (a job under a hard cap is killed by the kernel at the cap, 2026-11-30), None without one."""
     global _job_limit
     import sys
     if sys.platform != "win32":
-        return None
+        from ..tolerance import _cgroup_left
+        return _cgroup_left()
     import ctypes
     from ctypes import wintypes as w
     k = ctypes.WinDLL("kernel32")
@@ -825,7 +1434,8 @@ def commit_guard(nbytes: int) -> None:
     if reserve and free - nbytes * 3 // 2 < reserve:
         from ..tolerance import _MEMORY_HELP, VerifyMemoryError
         raise VerifyMemoryError(
-            f"float64 verification stopped before Windows runs out of commit memory (RAM plus page file): "
+            f"float64 verification stopped before the process runs out of memory it may commit (Windows: RAM "
+            f"plus page file; Linux: its cgroup memory limit): "
             f"{free / 2 ** 30:.2f} GB left to commit, {nbytes / 2 ** 30:.2f} GB more needed, reserve "
             f"{reserve / 2 ** 30:.2f} GB (TRUESTAR_VERIFY_COMMIT_RESERVE_MB). Past this point the CPU "
             f"allocator faults instead of raising. A larger page file also helps. {_MEMORY_HELP}", nbytes, free)
@@ -834,14 +1444,23 @@ def commit_guard(nbytes: int) -> None:
 def to_host_f64(t):
     """A tensor as float64 on the CPU, for the reference and the comparison. An MPS tensor is copied
     to the CPU first and widened there: on torch 2.14.1 the combined device and dtype copy
-    ``t.to("cpu", torch.float64)`` from MPS gave values no float32 can hold (docs/METAL.md)."""
+    ``t.to("cpu", torch.float64)`` from MPS gave values no float32 can hold (docs/METAL.md). A CUDA
+    tensor is also copied in its own dtype and widened on the host: the combined copy widens on the
+    GPU first, a float64 temporary twice a float32 tensor's size on the device the check keeps free
+    (2026-11-30: an MLP's first call capped at 1.2x eager's steady peak ran out of GPU memory here,
+    tests/test_memory_rows.py). Every other device that is not the CPU (an Intel XPU, ROCm through
+    its own type, a backend added later) takes the same copy then widen: before a review finding such a
+    tensor came back float64 on its own device, so the reference ran there or failed on mixed devices.
+    Widening is exact, so the values are the same."""
     import torch
     t = t.detach()
-    if t.device.type == "mps":
+    if t.device.type != "cpu":
+        if t.dtype != torch.float64:
+            commit_guard(t.numel() * (8 + t.element_size()))
         return t.cpu().to(torch.float64)
-    if t.device.type != "cpu" or t.dtype != torch.float64:
+    if t.dtype != torch.float64:
         commit_guard(t.numel() * 8)
-    return t.to("cpu", torch.float64)
+    return t.to(torch.float64)
 
 
 def to_device(t, device, dtype=None):
@@ -861,6 +1480,47 @@ def to_device(t, device, dtype=None):
 # ----------------------------------------------------------------------------- streamed check (G19)
 
 STREAM_PASSES = 3   # the float64 reference is computed this many times, a block at a time
+# A stream of more blocks than this (over all outputs and passes) is not run: each block is a few
+# milliseconds of fixed cost, and a training step's room (64 MiB or 15% of its peak) cut resnet18's
+# weight gradient convolutions into tens of thousands of blocks (169 s of kernel checks in a b32
+# AdamW first call, 2026-11-30, PROVISIONAL: one profiled cold process, reports/compile_memory_0.3.md). The whole check then runs in torch on the host (CompiledKernel.check).
+STREAM_MAX_BLOCKS = 192
+
+
+def _out_of_memory(e: BaseException) -> bool:
+    import torch
+    if isinstance(e, torch.cuda.OutOfMemoryError):
+        return True
+    acc = getattr(torch, "AcceleratorError", None)
+    return (acc is not None and isinstance(e, acc) or isinstance(e, RuntimeError)) and "out of memory" in str(e).lower()
+
+
+def check_streamed_within_memory(k: ir.Kernel, outs: Dict, inputs: Dict, device, tol, max_elements: int) -> bool:
+    """check_streamed, and when the device runs out of memory in it (the block estimate counts the
+    block's own arrays, not every index array torch makes beside them) the same stream again at a
+    quarter of the block size, while the stream stays within STREAM_MAX_BLOCKS; else False, so the
+    caller runs the whole check on the host. A pass is still only check_streamed's pass."""
+    n = int(max_elements)
+    while n >= 1 << 16:
+        try:
+            return check_streamed(k, outs, inputs, device, tol, n)
+        except Exception as e:  # noqa: BLE001 (only an out of memory is retried; anything else raises)
+            if not _out_of_memory(e):
+                raise
+            import torch
+            torch.cuda.empty_cache()
+        n //= 4
+        if n < 1 << 16 or stream_blocks(k, inputs, n) > STREAM_MAX_BLOCKS:
+            return False
+    return False
+
+
+def stream_blocks(k: ir.Kernel, inputs: Dict, max_elements: int) -> int:
+    """Blocks a streamed check of ``k`` at ``max_elements`` evaluates: every output's blocks, times
+    STREAM_PASSES."""
+    from . import reference
+    env = reference.bind_sizes(k, {n: tuple(v.shape) for n, v in inputs.items()})
+    return STREAM_PASSES * sum(reference.block_count(o, env, max_elements) for o in k.outputs)
 
 
 def stream_block_elements(k: ir.Kernel, inputs: Dict, device) -> int:

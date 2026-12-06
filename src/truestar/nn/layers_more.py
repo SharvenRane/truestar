@@ -73,7 +73,7 @@ class GroupNorm(Layer):
 
     def __post_init__(self):
         if self.channels % self.groups:
-            raise ValueError(f"channels {self.channels} must be a multiple of groups {self.groups}")
+            raise ValueError(f"[TS1802] channels {self.channels} must be a multiple of groups {self.groups}")
 
     def params(self):
         """The per channel scale and shift, none when not ``affine``.
@@ -192,7 +192,7 @@ class Conv1d(Layer):
 
     def __post_init__(self):
         if self.c_in % self.groups or self.c_out % self.groups:
-            raise ValueError(f"c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
+            raise ValueError(f"[TS1802] c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
 
     def params(self):
         """The convolution weight and optional bias.
@@ -278,9 +278,9 @@ class ConvTranspose2d(Layer):
 
     def __post_init__(self):
         if self.c_in % self.groups or self.c_out % self.groups:
-            raise ValueError(f"c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
+            raise ValueError(f"[TS1802] c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
         if self.output_padding >= self.stride:
-            raise ValueError(f"output_padding {self.output_padding} must be smaller than stride {self.stride}")
+            raise ValueError(f"[TS1802] output_padding {self.output_padding} must be smaller than stride {self.stride}")
 
     def params(self):
         """The transposed convolution weight and optional bias.
@@ -332,7 +332,7 @@ class Upsample(Layer):
 
     def __post_init__(self):
         if self.mode not in ("nearest", "bilinear"):
-            raise ValueError(f"mode must be nearest or bilinear, got {self.mode!r}")
+            raise ValueError(f"[TS1802] mode must be nearest or bilinear, got {self.mode!r}")
 
     def forward(self, x):
         """Enlarge H and W of x by the integer ``scale``.
@@ -550,7 +550,7 @@ class EmbeddingBag(Layer):
 
     def __post_init__(self):
         if self.mode not in ("sum", "mean", "max"):
-            raise ValueError(f"mode must be sum, mean or max, got {self.mode!r}")
+            raise ValueError(f"[TS1802] mode must be sum, mean or max, got {self.mode!r}")
 
     def params(self):
         """The embedding table.
@@ -601,7 +601,7 @@ class Rotary(Layer):
 
     def __post_init__(self):
         if self.head_dim % 2:
-            raise ValueError(f"head_dim must be even, got {self.head_dim}")
+            raise ValueError(f"[TS1802] head_dim must be even, got {self.head_dim}")
 
     def forward(self, x, pos):
         """Rotate pairs of x by angles that grow with the position (rotate half layout).
@@ -698,7 +698,7 @@ class GatedMLP(Layer):
 
     def __post_init__(self):
         if self.act not in ("silu", "gelu", "gelu_tanh"):
-            raise ValueError(f"act must be silu, gelu or gelu_tanh, got {self.act!r}")
+            raise ValueError(f"[TS1802] act must be silu, gelu or gelu_tanh, got {self.act!r}")
 
     def params(self):
         """The gate, up and down projection weights.

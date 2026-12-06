@@ -99,7 +99,7 @@ def branch_torch_cond(x, w):
 
 
 def make_branch():
-    @truestar.function
+    @truestar.native
     def branch(x: Tensor["B", 64], w: Tensor[64, 32]):
         h = x @ w
         if h.sum() > 0:
@@ -121,7 +121,7 @@ def rnn_torch(x, wx, wh):
 
 
 def make_rnn():
-    @truestar.function
+    @truestar.native
     def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]):
         h = ops.zeros((x.shape[0], 32))
         for t in range(x.shape[1]):
@@ -141,7 +141,7 @@ def buggy_torch(x, w):
 
 
 def make_buggy():
-    @truestar.function
+    @truestar.native
     def buggy(x: Tensor["B", 64], w: Tensor[64, 32]):
         h = ops.relu(x @ w)
         if h.mean() > 10.0:
@@ -158,7 +158,7 @@ def mlp_torch(x, w1, w2):
 
 
 def make_mlp():
-    @truestar.function
+    @truestar.native
     def mlp(x: Tensor["B", 64], w1: Tensor[64, 64], w2: Tensor[64, 10]):
         return ops.softmax(ops.relu(x @ w1) @ w2, dim=-1)
     return mlp

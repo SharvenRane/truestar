@@ -70,6 +70,9 @@ class LoadInfo:
         seconds: load time in seconds, a float, default 0.0.
         quant: a quantized folder's format, a str, default "".
         quant_issues: findings of the quantized import (TS465, TS466), a list, default empty.
+        load_check: the float64 check after the load (``truestar.interop.safeload.LoadCheck.as_dict()``:
+            file sha256, tensors and values compared, non finite tensors, seconds), a dict, default empty
+            (the check was off).
     """
 
     source: str
@@ -85,6 +88,7 @@ class LoadInfo:
     seconds: float = 0.0
     quant: str = ""                                      # a quantized folder's format (QuantizedLinear)
     quant_issues: List[Any] = field(default_factory=list)   # its import findings (TS465, TS466)
+    load_check: Dict[str, Any] = field(default_factory=dict)  # the float64 check after the load (safeload.LoadCheck)
 
     def findings(self) -> List[Dict[str, Any]]:
         """The load's notices as report entries.
@@ -256,8 +260,9 @@ QUANT_PREFIX = "__quant__."      # the checkpoint view's names of the native pac
 def quant_targets(cfg: DecoderConfig) -> List[QuantTarget]:
     """Every linear a quantized folder must hold quantized: the attention projections (a fused
     qkv_proj split by rows), the dense MLP projections (a fused gate_up_proj split by rows), and in
-    routed layers every expert's projections and the shared expert's. The router gate stays float;
-    latent attention (MLA) is not covered (refused by the caller)."""
+    routed layers every expert's projections and the shared expert's. The router gate stays float.
+    Latent attention (MLA) quantizes its projections: q_a_proj and q_b_proj (or q_proj),
+    kv_a_proj_with_mqa, kv_b_proj and o_proj; its two norms stay float."""
     P = cfg.prefix
     q, kv = cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim
     out: List[QuantTarget] = []
@@ -268,13 +273,25 @@ def quant_targets(cfg: DecoderConfig) -> List[QuantTarget]:
     for i in range(cfg.depth):
         s, d = f"{P}layers.{i}.", f"l{i}."
         a, da = s + "self_attn.", d + "self_attn."
-        if cfg.fused_qkv:
+        if cfg.mla is not None:
+            m = cfg.mla
+            qk = cfg.heads * (m.nope + m.rope)
+            if m.q_lora:
+                one([a + "q_a_proj"], da + "q_a_proj", m.q_lora, cfg.dim)
+                one([a + "q_b_proj"], da + "q_b_proj", qk, m.q_lora)
+            else:
+                one([a + "q_proj"], da + "q_proj", qk, cfg.dim)
+            one([a + "kv_a_proj_with_mqa"], da + "kv_a_proj_with_mqa", m.kv_lora + m.rope, cfg.dim)
+            one([a + "kv_b_proj"], da + "kv_b_proj", cfg.heads * (m.nope + m.v_dim), m.kv_lora)
+            one([a + "o_proj"], da + "o_proj", cfg.dim, cfg.heads * m.v_dim)
+        elif cfg.fused_qkv:
             out.append(((a + "qkv_proj",), [(da + "q_proj", (0, q)), (da + "k_proj", (q, q + kv)),
                                             (da + "v_proj", (q + kv, q + 2 * kv))], q + 2 * kv, cfg.dim))
         else:
             for n, nn_ in (("q_proj", q), ("k_proj", kv), ("v_proj", kv)):
                 one([a + n], da + n, nn_, cfg.dim)
-        one([a + "o_proj"], da + "o_proj", cfg.dim, q)
+        if cfg.mla is None:
+            one([a + "o_proj"], da + "o_proj", cfg.dim, q)
         mo, dm = s + "mlp.", d + "mlp."
         if cfg.moe is not None and cfg.moe_layers[i]:
             m = cfg.moe
@@ -365,7 +382,10 @@ def _resolve_prefix(cfg: DecoderConfig, names) -> DecoderConfig:
     return cfg
 
 
-def load_params(cfg: DecoderConfig, model: DecoderLM, ck, info: LoadInfo) -> Dict[str, Any]:
+def load_params(cfg: DecoderConfig, model: DecoderLM, ck, info: LoadInfo, check: bool = True) -> Dict[str, Any]:
+    from ..interop import safeload
+    lc = safeload.LoadCheck() if check else None
+    changed: List[str] = []
     want = dict(_leaves(model.spec))
     nm = name_map(cfg)
     missing, unexpected, shapes, twice = [], [], [], []
@@ -402,6 +422,8 @@ def load_params(cfg: DecoderConfig, model: DecoderLM, ck, info: LoadInfo) -> Dic
                 seen.setdefault(d, name)
             continue
         t = raw.torch()
+        if lc is not None:
+            safeload.check_checkpoint_tensor(raw, t, lc, changed)
         info.tensors += 1
         info.bytes += raw.nbytes
         for d, c in dests:
@@ -429,6 +451,18 @@ def load_params(cfg: DecoderConfig, model: DecoderLM, ck, info: LoadInfo) -> Dic
     for d in sorted(set(want) - set(seen)):
         src = [s for s, ds in nm.items() if any(x == d for x, _ in ds)]
         missing.append(f"{CODE_MISSING} {src[0] if src else d}: needed for {d} {list(want[d].shape)}, not in the folder")
+    if lc is not None:
+        safeload.close_check(lc)
+        info.load_check = lc.as_dict()
+        if changed:
+            raise ModelLoadError(safeload.CODE_CHANGED, f"{ck.source}: the loaded tensors are not the values stored "
+                                 f"in the files ({len(changed)} tensor(s), nothing was loaded):", changed,
+                                 "the reader or the file is broken: report it with the file's sha256")
+        if lc.nonfinite:
+            raise ModelLoadError(safeload.CODE_NONFINITE, f"{ck.source} holds NaN or infinity in "
+                                 f"{len(lc.nonfinite)} weight tensor(s) (nothing was loaded):", lc.nonfinite,
+                                 "use a checkpoint with finite weights, or from_pretrained(..., check=False) "
+                                 "to load it anyway")
     problems = missing + unexpected + twice + shapes
     if problems:
         code = CODE_MISSING if missing else CODE_UNEXPECTED if (unexpected or twice) else CODE_SHAPE
@@ -451,10 +485,11 @@ def _default_dtype(ck) -> str:
 class _QuantView:
     """A checkpoint seen with its quantized linears replaced by their native packed leaves."""
 
-    def __init__(self, ck, held: Dict[str, torch.Tensor], drop):
+    def __init__(self, ck, held: Dict[str, torch.Tensor], drop, ignored=()):
         self.ck = ck
         self.held = {k: _Held(v) for k, v in held.items()}
-        self.drop = set(drop)
+        self.drop = set(drop) | set(ignored)
+        self.ignored = list(ignored)
         self.source = ck.source
         self.files = ck.files
 
@@ -472,13 +507,20 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     from ..quant import ckpt as QC
     from ..quant import native as QN
     problems = []
-    if cfg.mla is not None:
-        problems.append("latent attention (MLA) models: quantized latent projections are not implemented")
     names = ck.names()
     keys = [n for n in names if n.rsplit(".", 1)[-1] in ("qweight", "qzeros", "scales", "g_idx",
                                                           "weight_scale", "weight_scale_inv", "input_scale",
                                                           "weight_packed", "weight_shape", "weight_zero_point",
-                                                          "weight_g_idx")]
+                                                          "weight_g_idx", "SCB", "weight_format")]
+    from ..quant.ckpt import HQQ_FIELDS
+    hqq = {n[: -len(".W_q")] for n in names if n.endswith(".W_q")}
+    nameset = set(names)
+    keys += [f"{p}.{f}" for p in hqq for f in HQQ_FIELDS if f"{p}.{f}" in nameset]
+    if str(qc.get("quant_method", "")).lower() == "marlin" or str(qc.get("checkpoint_format", "")).lower() == "marlin":
+        keys += [n for n in names if n.rsplit(".", 1)[-1] in ("B", "s", "workspace")]
+    keys += [n[: -len(".SCB")] + ".weight" for n in names if n.endswith(".SCB")]
+    exl2 = {n[: -len(".q_groups")] for n in names if n.endswith(".q_groups")}
+    keys += [f"{p}.{f}" for p in exl2 for f in QC.EXL2_FIELDS if f"{p}.{f}" in nameset]
     bnb = {n.split(".weight.quant_state.")[0] for n in names if ".weight.quant_state." in n}
     keys += [n for n in names if any(n == f"{p}.weight" or n.startswith(f"{p}.weight.") for p in bnb)]
     fp8 = [n for n in names if n.endswith(".weight") and ck[n].dtype in ("F8_E4M3", "F8_E5M2")]
@@ -489,6 +531,7 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     except QC.QuantImportError as ex:
         raise ModelLoadError(QC.CODE_UNSUPPORTED, f"{ck.source}: the quantized checkpoint cannot be read exactly",
                              [str(ex).splitlines()[0]]) from None
+    imp.weights = QC.unify(imp.weights)
     got = set(imp.weights)
     chosen = []                       # (stored name, native linears, N, K)
     for srcs, dsts, n, k in quant_targets(cfg):
@@ -528,7 +571,22 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
         raise ModelLoadError(QC.CODE_UNSUPPORTED, f"{ck.source}: {ex}") from None
     info_issues.extend(imp.issues)
     drop = [n for n in imp.consumed if not (n.endswith(".bias") and n[: -len(".bias")] in bias)]
-    return dataclasses.replace(cfg, quant=quant), _QuantView(ck, held, drop)
+    qcfg = dataclasses.replace(cfg, quant=quant)
+    return qcfg, _QuantView(ck, held, drop, _zero_biases(qcfg, ck, got, nameset))
+
+
+def _zero_biases(cfg: DecoderConfig, ck, quantized, nameset) -> List[str]:
+    """The bias tensors of quantized linears that the native model has no bias for and that hold only
+    zeros (AutoGPTQ style exporters write one for every linear, TheBloke's GPTQ folders among them):
+    adding zero changes no value, so they are left out and listed in ``LoadInfo.ignored``. A bias with
+    any nonzero (or NaN) entry is kept, and refused as unused (TS1393), never dropped."""
+    nm = name_map(cfg)
+    out = []
+    for p in sorted(quantized):
+        b = f"{p}.bias"
+        if b in nameset and b not in nm and not bool(ck[b].torch().detach().ne(0).any()):
+            out.append(b)
+    return out
 
 
 def _quant_dtype(raw_dtype) -> str:
@@ -536,7 +594,7 @@ def _quant_dtype(raw_dtype) -> str:
 
 
 def _build(cfg: DecoderConfig, ck, dtype: Optional[str], executor, t0: float,
-           quant_config: Optional[Dict[str, Any]] = None):
+           quant_config: Optional[Dict[str, Any]] = None, check: bool = True):
     cfg = _resolve_prefix(cfg, ck.names())
     quant_issues: List[Any] = []
     if quant_config:
@@ -546,18 +604,19 @@ def _build(cfg: DecoderConfig, ck, dtype: Optional[str], executor, t0: float,
     if dtype is None:
         dtype = _default_dtype(ck)
     if dtype not in _DT:
-        raise ValueError(f"dtype must be one of f64, f32, bf16, f16, got {dtype!r}")
+        raise ValueError(f"[TS1801] dtype must be one of f64, f32, bf16, f16, got {dtype!r}")
     dtype = _SHORT[_DT[dtype]]
     model = build_model(cfg, dtype)
     info = LoadInfo(ck.source, cfg.family, dtype, shards=len(ck.files), quant=cfg.quant,
                     quant_issues=quant_issues)
-    params = load_params(cfg, model, ck, info)
+    info.ignored.extend(getattr(ck, "ignored", ()))
+    params = load_params(cfg, model, ck, info, check=check)
     info.seconds = time.perf_counter() - t0
     from .runner import PretrainedLM
     return PretrainedLM(model, params, cfg, info, executor)
 
 
-def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None) -> "PretrainedLM":
+def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, check: bool = True) -> "PretrainedLM":
     """Build the native model of a local Hugging Face folder.
 
     ``dtype``: "f64", "f32", "bf16", "f16"; None takes the checkpoint's float dtype (F64 files give
@@ -575,6 +634,9 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None) ->
         dtype: keyword, "f64", "f32", "bf16" or "f16"; default None, from the checkpoint as above.
         executor: keyword, the ``Executor`` for the compiled programs; default None, the float64
             reference interpreter.
+        check: keyword, the float64 check after the load (``truestar.interop.safeload``): every tensor
+            read is compared with an independent read of the file's bytes in float64, NaN and
+            infinity are refused, and each file's sha256 is kept in ``lm.info.load_check``; default True.
     Returns:
         A ``PretrainedLM``: ``lm(ids)`` gives logits [B, T, vocab] for int64 ids [B, T];
         ``lm.init_cache(B, S)``, ``lm.step(ids, pos, cache)`` and ``lm.generate(ids, n)`` decode
@@ -590,6 +652,12 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None) ->
         TS1393 (ModelLoadError): when the folder holds a tensor the model does not use.
         TS1394 (ModelLoadError): when a tensor's shape differs from the model's.
         TS1395 (SafetensorsError): when the folder's safetensors files or sharded index are inconsistent.
+        TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``); they are
+            never unpickled here (``truestar convert-weights --allow-pickle`` converts a file you trust).
+        TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway).
+        TS1983 (ModelLoadError): when a loaded tensor differs from the file read again in float64.
+        TS1106 (ArithProfileError): when the checkpoint declares a reference arithmetic profile
+            (docs/ARITH_PROFILE.md); the native model cannot emulate it.
         ValueError: when ``dtype`` is not one of the four names.
     Example:
         import json
@@ -641,9 +709,37 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None) ->
                               "it never downloads from the Hub"],
                              "download the model yourself (for example huggingface_hub.snapshot_download) and pass "
                              "the folder")
+    _refuse_pickle_only(path)
     raw = read_config(path)
     cfg = decoder_config(raw)
-    return _build(cfg, stnp.open_checkpoint(path), dtype, executor, t0, raw.get("quantization_config"))
+    ck = stnp.open_checkpoint(path)
+    _refuse_declared_arithmetic(ck, path)
+    return _build(cfg, ck, dtype, executor, t0, raw.get("quantization_config"), check)
+
+
+def _refuse_declared_arithmetic(ck, path: str) -> None:
+    """TS1106 when a shard or the index declares a reference arithmetic profile (docs/ARITH_PROFILE.md): the
+    native model compiles to Truestar kernels, which cannot emulate it, so it is refused, never dropped."""
+    from ..arithprofile import META_KEY, refuse_if_declared
+
+    for meta in [f.metadata for f in ck.files] + [ck.index_metadata]:
+        if META_KEY in meta:
+            refuse_if_declared(meta, f"truestar.models.from_pretrained({path!r})")
+
+
+def _refuse_pickle_only(path: str) -> None:
+    """TS1980 for a folder whose weights are only pickle files (``pytorch_model.bin`` and the like)."""
+    from ..interop.safeload import CODE_PICKLE, PICKLE_SUFFIXES
+    names = os.listdir(path)
+    if any(n.endswith(".safetensors") or n == stnp.INDEX_NAME for n in names):
+        return
+    pick = sorted(n for n in names if n.endswith(PICKLE_SUFFIXES) and not n.startswith("training_args"))
+    if pick:
+        raise ModelLoadError(CODE_PICKLE, f"{path} holds its weights only as pickle files, which Truestar never "
+                             f"unpickles (reading a pickle can run code):", pick,
+                             "convert each file once where you trust it: truestar convert-weights "
+                             f"{pick[0]} model.safetensors --allow-pickle (or download the safetensors version "
+                             "of the model)")
 
 
 class _Held:

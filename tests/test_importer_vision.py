@@ -41,6 +41,46 @@ def test_antialiased_bilinear_matches_torch(size_in, size_out):
     _check(M(), x)
 
 
+@pytest.mark.parametrize("size_in,size_out,factor", [((4, 4), (6, 6), None), ((4, 5), (7, 3), None),
+                                                     ((9, 8), (3, 4), None), ((5, 5), (5, 5), None),
+                                                     ((3, 7), (11, 2), None), ((8, 8), (1, 1), None),
+                                                     ((6, 6), (9, 9), 1.5), ((12, 10), (5, 4), 0.42)])
+def test_antialiased_bicubic_matches_torch(size_in, size_out, factor):
+    """unlimited_ocr resizes its vision position embeddings with it (to 1 x 1 in the probe's config),
+    which was an unsupported op (OD17): the a = -0.5 cubic, widened when downsampling, borders, and
+    scale factors that are not size ratios."""
+    x = torch.randn(2, 3, *size_in, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    kw = dict(scale_factor=factor) if factor else dict(size=size_out)
+    want = F.interpolate(x, mode="bicubic", antialias=True, align_corners=False, **kw)
+    assert tuple(want.shape[-2:]) == size_out
+    mh = aa_matrix(size_in[0], size_out[0], factor, cubic=True)
+    mw = aa_matrix(size_in[1], size_out[1], factor, cubic=True)
+    assert _rel(mh @ x @ mw.T, want) < 1e-14
+
+    class M(torch.nn.Module):
+        def forward(self, x):
+            return F.interpolate(x, mode="bicubic", antialias=True, **kw)
+
+    _check(M(), x)
+
+
+@pytest.mark.parametrize("mode", ["bicubic", "bilinear"])
+def test_antialiased_resize_in_a_float32_region_keeps_its_weights_exact(mode):
+    """unlimited_ocr casts its float64 position embeddings to float32 for the resize and back. The
+    reference keeps float32 casts exact (as exact_float32_casts does on the torch side), so the
+    resize weights must not be rounded to float32 either: rounded, the probe row was 9.7e-9 off."""
+    class M(torch.nn.Module):
+        def forward(self, x):
+            y = F.interpolate(x.permute(0, 3, 1, 2).to(torch.float32), size=(1, 1), mode=mode, antialias=True)
+            return y.to(x.dtype) + 1.0
+
+    x = torch.randn(1, 4, 4, 32, dtype=torch.float64, generator=torch.Generator().manual_seed(2))
+    prog = ir.import_module(M(), (x,))
+    with torch.no_grad(), ir.reference.exact_float32_casts():
+        want = M()(x)
+    assert _rel(ir.run(prog, x)[0], want) < 1e-14
+
+
 def test_sizes_read_from_a_constant_tensor_import():
     """A size read back with .tolist() from a tensor the model builds from constants (SigLIP2's
     spatial_shapes, Pixtral's image_sizes): exported with the value known, sliced exactly."""

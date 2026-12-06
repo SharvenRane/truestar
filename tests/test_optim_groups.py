@@ -142,7 +142,7 @@ def test_bad_groups_refused():
                                  optim.param_groups(optim.AdamW(1e-3), {"*.b": {"weight_decay": 0.0}})],
                          ids=["sgd", "adamw", "adafactor", "groups"])
 def test_init_puts_the_slots_on_the_params_device(opt):
-    """R3-4: Optimizer.init built the slots with torch.zeros(shape, dtype) on the CPU after the
+    """Optimizer.init built the slots with torch.zeros(shape, dtype) on the CPU after the
     Adafactor slot_shape change (features2), so GPU params got CPU state: the first compiled step
     read host slots and the LoRA step replayed from a CUDA graph one step less. "meta" stands in
     for a device other than the CPU."""

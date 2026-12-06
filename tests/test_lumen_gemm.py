@@ -170,3 +170,59 @@ def test_spec_within_float64_bound(arch, dt):
 def test_record_names_the_chips_with_same_bits():
     assert "sm_89" in mma.same_bits_archs("sm_80", "f16")
     assert "sm_120" in mma.same_bits_archs("sm_90", "bf16")
+
+
+# ---------------------------------------------------------------- the fragment pipeline (12-04)
+
+FRAGPIPE = [gemm.GemmConfig(128, 128, 32, 2, 2, 3, fragpipe=True), gemm.GemmConfig(64, 64, 64, 2, 2, 2, fragpipe=True),
+            gemm.GemmConfig(16, 64, 64, 1, 2, 4, fragpipe=True)]
+
+
+@pytest.mark.parametrize("cfg", FRAGPIPE, ids=str)
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+@pytest.mark.parametrize("dt", ["float16", "bfloat16"])
+def test_fragment_pipeline_validates(cfg, bl, dt):
+    """Fragments of step kk + 1 read before the mmas of kk, the next tile's barrier before the last
+    step: the same declared chain (validator, ragged K, the K < BK tail path too)."""
+    ptx = gemm.generate(cfg, dt, bl, dt, "sm_89")
+    gemm_validate.check(ptx, cfg, dt, bl, dt)
+    gemm_validate.check(ptx, cfg, dt, bl, dt, sizes=(cfg.BM, cfg.BN, cfg.BK - 8))
+
+
+def _drop_line(ptx, i):
+    lines = ptx.split("\n")
+    return "\n".join(x for j, x in enumerate(lines) if j != i)
+
+
+@pytest.mark.parametrize("what", ["first barrier", "loop barrier", "loop wait"])
+def test_fragment_pipeline_miscompiles_are_rejected(what):
+    cfg = FRAGPIPE[0]
+    ptx = gemm.generate(cfg, "float16", "nk", "float16", "sm_89")
+    lines = ptx.split("\n")
+    bars = [i for i, x in enumerate(lines) if "bar.sync" in x]
+    waits = [i for i, x in enumerate(lines) if f"cp.async.wait_group {cfg.stages - 2};" in x]
+    if what == "first barrier":
+        bad = _drop_line(ptx, bars[0])
+    elif what == "loop barrier":
+        bad = _drop_line(ptx, bars[1])
+    else:
+        bad = "\n".join(x.replace(f"wait_group {cfg.stages - 2}", f"wait_group {cfg.stages - 1}") if j == waits[1]
+                        else x for j, x in enumerate(lines))
+    with pytest.raises(ValidationError):
+        gemm_validate.check(bad, cfg, "float16", "nk", "float16")
+
+
+def test_fragment_pipeline_off_keeps_the_kernel_and_its_keys():
+    """fragpipe defaults off: the PTX, str and repr of every existing schedule are unchanged (they key
+    the disk caches and the autotune records)."""
+    c = gemm.GemmConfig(128, 128, 32, 2, 2, 4)
+    assert repr(c) == "GemmConfig(BM=128, BN=128, BK=32, WM=2, WN=2, stages=4, group_m=8)"
+    assert str(c) == "BM128_BN128_BK32_W2x2_S4_G8"
+    on = gemm.GemmConfig(128, 128, 32, 2, 2, 4, fragpipe=True)
+    assert str(on).endswith("_F") and "fragpipe=True" in repr(on)
+    ptx = gemm.generate(c, "float16", "kn", "float16", "sm_89")
+    loop = ptx.split("LUMEN_LOOP:")[1].split("\n")
+    assert "cp.async.wait_group 2;" in loop[1] and "bar.sync 0;" in loop[2]
+    assert ptx.count("bar.sync") == 2
+    with pytest.raises(Unsupported):
+        gemm.GemmConfig(64, 64, 48, 2, 2, 3, fragpipe=True).check("nk")

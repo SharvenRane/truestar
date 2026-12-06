@@ -87,7 +87,7 @@ class GPT(nn.Module):
 
 
 def resnet18():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
 
     torch.manual_seed(0)
     return torchvision.models.resnet18(weights=None).eval(), torch.randn(2, 3, 64, 64)

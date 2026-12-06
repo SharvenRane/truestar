@@ -217,8 +217,8 @@ def _reference_runner(program: Program) -> Runner:
 
 
 def _kernel_runner(program: Program, device_type: str) -> Tuple[Runner, int]:
-    from ..ir.custom_vjp import inline_custom_vjp
-    low = lower(inline_custom_vjp(program))  # custom_vjp nodes run their forward region
+    from ..ir.custom_grad import inline_custom_grad
+    low = lower(inline_custom_grad(program))  # custom_grad nodes run their forward region
     backend = "cuda" if device_type == "cuda" else "cpu"
     try:
         compiled = low.graph.compile(low.outputs, backend)

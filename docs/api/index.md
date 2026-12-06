@@ -10,22 +10,66 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 
 | module | for | names | documented |
 |---|---|---|---|
-| [`truestar`](truestar.md) | the top level: native functions, training steps, checking | 26 | 26 |
-| [`truestar.nn`](truestar_nn.md) | layers, initializers, losses and metrics for native models | 88 | 88 |
+| [`truestar`](truestar.md) | the top level: native functions, training steps, checking | 25 | 25 |
+| [`truestar.nn`](truestar_nn.md) | layers, initializers, losses and metrics for native models | 100 | 100 |
 | [`truestar.optim`](truestar_optim.md) | optimizers, learning rate schedules and gradient clipping | 39 | 39 |
-| [`truestar.ops`](truestar_ops.md) | tensor operations inside a native function | 77 | 77 |
-| [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 21 | 21 |
-| [`truestar.compiler`](truestar_compiler.md) | the compiled executor and its verification | 13 | 13 |
-| [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 31 | 31 |
+| [`truestar.ops`](truestar_ops.md) | tensor operations inside a native function | 78 | 78 |
+| [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 23 | 23 |
+| [`truestar.compiler`](truestar_compiler.md) | the compiled executor and its verification | 16 | 16 |
+| [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 32 | 32 |
 | [`truestar.lora`](truestar_lora.md) | LoRA and QLoRA fine tuning | 17 | 17 |
-| [`truestar.serve`](truestar_serve.md) | the LLM server and its engine | 10 | 10 |
-| [`truestar.export`](truestar_export.md) | verified export to a .tsx artifact and its runner | 11 | 11 |
+| [`truestar.serve`](truestar_serve.md) | the LLM server and its engine | 11 | 11 |
+| [`truestar.export`](truestar_export.md) | verified export to a .tstar artifact and its runner | 11 | 11 |
 | [`truestar.parallel`](truestar_parallel.md) | parallel layouts checked against the single device step | 13 | 13 |
 | [`truestar.interop`](truestar_interop.md) | safetensors, DLPack and ONNX import | 18 | 18 |
-| [`truestar.frontend`](truestar_frontend.md) | the native front end: types, executors, errors | 25 | 25 |
+| [`truestar.frontend`](truestar_frontend.md) | the native front end: types, executors, errors | 24 | 24 |
+| [`truestar.ir`](truestar_ir.md) | the tensor IR: programs, import, the float64 reference, transforms | 24 | 24 |
 | [`truestar.train`](truestar_train.md) | training on the IR level (losses, steps, mixed precision) | 31 | 31 |
 | [`truestar.fix`](truestar_fix.md) | verified remedies for a blamed op or layer | 16 | 16 |
 | [`truestar.diag`](truestar_diag.md) | out of memory and hang attribution | 9 | 9 |
 | [`truestar.customop`](truestar_customop.md) | native functions registered as PyTorch custom ops | 13 | 13 |
 | [`truestar.runtime`](truestar_runtime.md) | the native runtime: buffers, plans, launches | 10 | 10 |
-| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 7 | 7 |
+| [`truestar.track`](truestar_track.md) | experiment tracking: fit callbacks, rank 0 logging, MLflow and W&B | 9 | 9 |
+| [`truestar.testing`](truestar_testing.md) | fault injection layers and ops to validate a check setup | 2 | 2 |
+| [`truestar.manifest`](truestar_manifest.md) | run manifests and bit equality certificates | 8 | 8 |
+| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 8 | 8 |
+| [`truestar.recdiff`](truestar_recdiff.md) | record a run, diff it after an upgrade, splice bisection | 26 | 26 |
+| [`truestar.invariance`](truestar_invariance.md) | does a row's result depend on the rest of its batch | 18 | 18 |
+| [`truestar.portcheck`](truestar_portcheck.md) | does a second implementation compute the same model | 16 | 16 |
+| [`truestar.kernelcheck`](truestar_kernelcheck.md) | a kernel against its reference over many inputs | 21 | 21 |
+| [`truestar.rangecheck`](truestar_rangecheck.md) | float16, bfloat16 and float8 range failures before deployment | 8 | 8 |
+| [`truestar.precplan`](truestar_precplan.md) | a precision per layer within a decision flip budget | 8 | 8 |
+| [`truestar.spikes`](truestar_spikes.md) | loss spikes: a float64 shadow of sampled steps and their replay | 8 | 8 |
+| [`truestar.trainreplay`](truestar_trainreplay.md) | training replay: rewind, branch, exact replay | 7 | 7 |
+| [`truestar.conform`](truestar_conform.md) | a deployed .onnx, .tflite, .pte or .tstar file in its own runtime | 13 | 13 |
+| [`truestar.fingerprint`](truestar_fingerprint.md) | bit level hashes of compiled and eager results per GPU | 16 | 16 |
+| [`truestar.rlpair`](truestar_rlpair.md) | RL trainer and sampler logprobs compared | 19 | 19 |
+| [`truestar.changepack`](truestar_changepack.md) | upgrade packs that carry their own revalidation | 13 | 13 |
+| [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 12 | 12 |
+| [`truestar.export.deploy`](truestar_export_deploy.md) | ONNX, LiteRT, Core ML, ExecuTorch, run in their runtime | 5 | 5 |
+| [`truestar.interop.safetensors`](truestar_interop_safetensors.md) | safetensors without the safetensors package | 18 | 18 |
+| [`truestar.interop.safeload`](truestar_interop_safeload.md) | weights loaded with pickle refused, float64 checked | 11 | 11 |
+| [`truestar.parallel.devices`](truestar_parallel_devices.md) | real ranks: one process per device | 17 | 17 |
+| [`truestar.devsim`](truestar_devsim.md) | simulated device numerics | 6 | 6 |
+| [`truestar.quant.model`](truestar_quant_model.md) | quantize a model's linear layers, two verdicts per format | 10 | 10 |
+| [`truestar.quant.verify`](truestar_quant_verify.md) | the two verdicts for a quantized matmul | 11 | 11 |
+| [`truestar.kvquant`](truestar_kvquant.md) | int8 and fp8 KV caches for decode attention | 13 | 13 |
+| [`truestar.moe`](truestar_moe.md) | mixture of experts with deterministic routing | 11 | 11 |
+| [`truestar.mla`](truestar_mla.md) | multi head latent attention with a latent KV cache | 15 | 15 |
+| [`truestar.linattn`](truestar_linattn.md) | chunked linear attention and state space recurrences | 18 | 18 |
+| [`truestar.specdec`](truestar_specdec.md) | speculative decoding bitwise equal to greedy decoding | 4 | 4 |
+| [`truestar.lumen`](truestar_lumen.md) | Truestar's own kernel language and PTX backend | 21 | 21 |
+| [`truestar.kernel`](truestar_kernel.md) | the loop level kernel IR, fusion, backends and float64 verification | 58 | 58 |
+| [`truestar.intref.ops`](truestar_intref_ops.md) | integer reference ops for INT8 conventions | 13 | 13 |
+| [`truestar.intref.match`](truestar_intref_match.md) | which INT8 rounding convention a device used | 9 | 9 |
+| [`truestar.decisions`](truestar_decisions.md) | exact decision certificates | 21 | 21 |
+| [`truestar.errbudget`](truestar_errbudget.md) | error budget profiler and certified low precision allocation | 12 | 12 |
+| [`truestar.invariants`](truestar_invariants.md) | run time checks of identities the math guarantees | 14 | 14 |
+| [`truestar.logitbound`](truestar_logitbound.md) | attention logit overflow proven ahead of time from the weights | 13 | 13 |
+| [`truestar.lpgemm`](truestar_lpgemm.md) | low precision GEMM training, every GEMM verified against float64 | 15 | 15 |
+| [`truestar.onpolicy`](truestar_onpolicy.md) | bitwise on policy RL on Truestar's own programs | 18 | 18 |
+| [`truestar.prefixcheck`](truestar_prefixcheck.md) | does a cached prefix give the bits of one full prefill | 3 | 3 |
+| [`truestar.gpuaudit`](truestar_gpuaudit.md) | GPU health audit by replay and float64 check | 6 | 6 |
+| [`truestar.webgpu`](truestar_webgpu.md) | WebGPU as a truestar check backend | 8 | 8 |
+| [`truestar.webnn`](truestar_webnn.md) | WebNN as a truestar check backend, in a headless browser | 8 | 8 |
+| [`truestar.winml`](truestar_winml.md) | Windows ML execution providers as truestar check backends | 12 | 12 |

@@ -21,7 +21,13 @@ from ...ir.core import Node, Program, Value, is_const
 
 
 class LoweringError(Exception):
-    """An op or attribute this target has no exact lowering for (TS1412). Nothing is written."""
+    """An op or attribute this target has no exact lowering for (TS1412). Nothing is written.
+
+    Args:
+        target: the target format being written.
+        node: the IR node that cannot be lowered, or None; its value, op and source go in the message.
+        reason: why it cannot be lowered.
+    """
 
     code = "TS1412"
 
@@ -51,17 +57,21 @@ class Lowered:
     meta: Dict[str, object] = field(default_factory=dict)  # what a writer learned (ExecuTorch plan)
 
     def is_const(self, v: Optional[Value]) -> bool:
+        """v is a constant of the program (a param or a folded value)."""
         return v is not None and v.name in self.consts
 
     def static(self) -> bool:
+        """Every input dim is an integer."""
         return all(is_const(d) for v in self.inputs for d in v.type.shape)
 
 
 def shape_of(v: Value) -> Tuple:
+    """v's dims as a tuple (integers or sympy expressions)."""
     return tuple(v.type.shape)
 
 
 def static_shape(target: str, v: Value, node: Optional[Node] = None) -> Tuple[int, ...]:
+    """v's dims as integers; a symbolic dim is refused (TS1412) for a static shape target."""
     if not all(is_const(d) for d in v.type.shape):
         raise LoweringError(target, node, f"%{v.name} has a symbolic shape {list(v.type.shape)}; this target "
                                           "needs static shapes (export with --static-batch)")
@@ -69,10 +79,13 @@ def static_shape(target: str, v: Value, node: Optional[Node] = None) -> Tuple[in
 
 
 def symbolic_entries(shape: Sequence) -> List[int]:
+    """The positions of the symbolic dims of ``shape``."""
     return [i for i, d in enumerate(shape) if is_a(d, "Basic") and not d.is_Integer]
 
 
-_NEVER_FOLD = {"random", "random_batched", "multinomial", "cond", "loop", "custom_vjp", "frozen"}
+# ``frozen`` (the identity that carries no derivative) folds like any other op: a deploy program
+# is never differentiated, and an embedding table behind it must stay a constant the writers see
+_NEVER_FOLD = {"random", "random_batched", "multinomial", "cond", "loop", "custom_grad"}
 
 
 def prepare(prog: Program) -> Lowered:
@@ -107,6 +120,7 @@ def prepare(prog: Program) -> Lowered:
 
 
 def pair(v) -> Tuple[int, int]:
+    """An int or a sequence (stride, padding, dilation) as an (h, w) pair."""
     if isinstance(v, (list, tuple)):
         return (int(v[0]), int(v[-1])) if len(v) else (0, 0)
     return int(v), int(v)

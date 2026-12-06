@@ -8,13 +8,14 @@ values share storage, so a pass can reorder or fuse nodes without alias analysis
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
-from ..codes import CodedError
+from ..codes import CODES, CodedError
 
 Dim = Union[int, "sympy.Expr"]   # a string: sympy is imported on first use (truestar._sympy)
 Shape = Tuple[Dim, ...]
@@ -41,29 +42,178 @@ def declared_data(data: torch.Tensor, dtype: torch.dtype, exact_only: bool = Fal
 
 
 def symbol(name: str) -> sympy.Symbol:
-    """A named symbolic dim. Symbolic dims are positive integers."""
+    """A named symbolic dim. Symbolic dims are positive integers.
+
+    Args:
+        name: the symbol name.
+    """
     return sympy.Symbol(name, integer=True, positive=True)
+
+
+def _min_max_pick(e):
+    """The argument a Min or Max takes for every value of its symbols, when its arguments differ by
+    numbers only (Min(15*T + 10, 15*T + 20) is 15*T + 10); None otherwise. Matched by class name, so
+    sympy's Min and Max and torch's own (torch.utils._sympy.functions, which torch.export records for
+    aten.istft output lengths and does not fold) are read alike."""
+    name = type(e).__name__
+    if name not in ("Min", "Max") or not e.args:
+        return None
+    best = e.args[0]
+    for a in e.args[1:]:
+        diff = sympy.expand(a - best)
+        if not diff.is_number:
+            return None
+        if (diff < 0) if name == "Min" else (diff > 0):
+            best = a
+    return best
+
+
+def _fold_min_max(d):
+    if not any(type(x).__name__ in ("Min", "Max") for x in sympy.preorder_traversal(d)):
+        return d
+    return d.replace(lambda x: _min_max_pick(x) is not None, _min_max_pick)
 
 
 def norm_dim(d: Any) -> Dim:
     """Canonical form of a dim: a plain int when it is a constant, else an expanded expression."""
     if isinstance(d, bool):
-        raise TypeError(f"a dim cannot be a bool: {d!r}")
+        raise TypeError(f"[TS023] a dim cannot be a bool: {d!r}")
     if isinstance(d, int):
         return d
     if is_a(d, "Basic"):
-        d = sympy.expand(d)
+        d = sympy.expand(_fold_min_max(d))
         if d.is_Integer:
             return int(d)
         return d
-    raise TypeError(f"a dim must be an int or a sympy expression, got {type(d).__name__}: {d!r}")
+    raise TypeError(f"[TS023] a dim must be an int or a sympy expression, got {type(d).__name__}: {d!r}")
 
 
 def dims_equal(a: Dim, b: Dim) -> bool:
     """True only when the two dims are provably equal for every value of their symbols."""
     if isinstance(a, int) and isinstance(b, int):
         return a == b
-    return sympy.simplify(sympy.sympify(a) - sympy.sympify(b)) == 0
+    if is_a(a, "Basic"):
+        a = norm_dim(a)
+    if is_a(b, "Basic"):
+        b = norm_dim(b)
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    if sympy.simplify(sympy.sympify(a) - sympy.sympify(b)) == 0:
+        return True
+    return _quasi_affine_equal(sympy.sympify(a), sympy.sympify(b))
+
+
+_EXHAUSTIVE_BUDGET = 20000    # a box of symbol values this small is checked point by point (a proof)
+
+
+def _lattice_under_assumptions(e):
+    """Every Min and Max (sympy's or torch's, matched by name) rebuilt as sympy's, which drops an
+    argument its symbols' ASSUMPTIONS rule out. Used only by dims_agree's range proof, after each
+    symbol is shifted to its minimum (Max(2*a, a + 3) with a >= 3 is 2*a). The fold of arguments that
+    differ by a number is norm_dim's (_fold_min_max)."""
+    def lattice(x):
+        return type(x).__name__ in ("Min", "Max")
+    return e.replace(lattice, lambda x: (sympy.Min if type(x).__name__ == "Min" else sympy.Max)(*x.args))
+
+
+def _range_of(s, ranges) -> Tuple[int, Optional[int]]:
+    lo, hi = (ranges or {}).get(str(s), (1, None))
+    lo = 1 if lo is None else int(lo)
+    return max(lo, 0), (None if hi is None or hi == sympy.oo or hi == float("inf") else int(hi))
+
+
+def dims_agree(a: Dim, b: Dim, ranges: Optional[Dict[str, Tuple[int, Optional[int]]]] = None) -> bool:
+    """Whether two dims are the same SIZE for every value of their symbols in ``ranges`` (symbol
+    name -> (min, max or None); a symbol not named ranges over 1, 2, ...). The importer's check of an
+    IR shape rule against the size torch.export recorded uses this, so it compares values, never the
+    way torch happens to write an expression (torch 2.14 writes istft's 15*T as
+    Min(15*T + 10, 15*T + 20) - 10). Only PROOFS count, in order: the proofs of ``dims_equal``
+    (which folds a Min/Max whose arguments differ by a number, norm_dim); the same
+    after each symbol is shifted to start at its minimum (so a Min/Max the range settles reduces); and
+    every point of a bounded box of at most _EXHAUSTIVE_BUDGET points. With no proof the answer is
+    False and the importer raises: a size that agrees on many values but not all (a cap past a
+    million) must never be accepted, and a size torch writes in a new unprovable way shows as a named
+    import refusal, never a silent wrong size.
+    """
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    ea, eb = sympy.sympify(a), sympy.sympify(b)
+    if dims_equal(ea, eb):          # folds Min/Max whose arguments differ by a number (norm_dim)
+        return True
+    syms = sorted((ea - eb).free_symbols, key=str)
+    if not syms:
+        return sympy.simplify(ea - eb) == 0
+    bounds = {s: _range_of(s, ranges) for s in syms}
+    shift = {s: bounds[s][0] + sympy.Symbol(f"_o{i}", integer=True, nonnegative=True) for i, s in enumerate(syms)}
+    sa, sb = _lattice_under_assumptions(ea.xreplace(shift)), _lattice_under_assumptions(eb.xreplace(shift))
+    if sympy.simplify(sa - sb) == 0 or (not sa.has(sympy.Min, sympy.Max) and not sb.has(sympy.Min, sympy.Max)
+                                        and _quasi_affine_equal(sa, sb)):
+        return True
+    import itertools
+    d = ea - eb
+
+    def zero_at(point) -> bool:
+        v = d.xreplace(dict(zip(syms, point)))
+        v = sympy.simplify(v) if not v.is_Number else v
+        return v == 0
+
+    size = 1
+    for s in syms:
+        lo, hi = bounds[s]
+        size = size * (hi - lo + 1) if hi is not None and size else 0
+    if size and size <= _EXHAUSTIVE_BUDGET:
+        return all(zero_at(p) for p in itertools.product(*(range(bounds[s][0], bounds[s][1] + 1) for s in syms)))
+    return False
+
+
+def _quasi_affine_period(e) -> int:
+    """For a dim built from integer symbols, sums, products by rational constants, floor, ceiling
+    and Mod by a positive integer (the output sizes of strided windows and slices): a period P with
+    e(x + P) - e(x) the same for every integer x, in each symbol (the product of every denominator
+    and modulus, a multiple of the least one). 0 when the dim has another form."""
+    if e.is_Symbol or e.is_Integer:
+        return 1
+    if e.is_Rational:
+        return int(e.q)
+    if e.is_Add or e.is_Mul:
+        if e.is_Mul and sum(1 for t in e.args if not t.is_Rational) > 1:
+            return 0              # a product of two sizes is not quasi affine
+        out = 1
+        for t in e.args:
+            p = _quasi_affine_period(t)
+            if not p:
+                return 0
+            out *= p
+        return out
+    if isinstance(e, (sympy.floor, sympy.ceiling)):
+        return _quasi_affine_period(e.args[0])
+    if isinstance(e, sympy.Mod) and e.args[1].is_Integer and int(e.args[1]) > 0:
+        p = _quasi_affine_period(e.args[0])
+        return p * int(e.args[1]) if p else 0
+    return 0
+
+
+def _quasi_affine_equal(a, b) -> bool:
+    """Equality of two quasi affine dims for every integer value of their symbols. Their difference
+    is a linear function plus one periodic in each symbol with period P (above), so it vanishes
+    everywhere when it vanishes on the grid of 2 P consecutive values per symbol: two points a
+    period apart fix each linear coefficient at 0, one period fixes the periodic part. torch.export
+    and the IR shape rules write one size in different forms (floor(floor(H/2 - 1/2)/2) + 1 and
+    floor(H/4 - 1/4) + 1, ceiling(T/2) and floor(T/2 + 1/2)) that simplify does not match (shapes03)."""
+    import itertools
+    pa, pb = _quasi_affine_period(sympy.expand(a)), _quasi_affine_period(sympy.expand(b))
+    syms = sorted((a - b).free_symbols, key=str)
+    if not syms or not pa or not pb:
+        return False
+    from math import lcm
+    period = lcm(pa, pb)
+    if (2 * period) ** len(syms) > 4096:
+        return False
+    d = a - b
+    for point in itertools.product(range(1, 2 * period + 1), repeat=len(syms)):
+        if d.subs(dict(zip(syms, point))) != 0:
+            return False
+    return True
 
 
 def is_const(d: Dim) -> bool:
@@ -76,7 +226,7 @@ def eval_dim(d: Dim, bindings: Dict[sympy.Symbol, int]) -> int:
         return d
     v = sympy.sympify(d).subs(bindings)
     if not v.is_Integer:
-        raise ValueError(f"dim {d} does not evaluate to an integer with {bindings} (got {v})")
+        raise ValueError(f"[TS023] dim {d} does not evaluate to an integer with {bindings} (got {v})")
     return int(v)
 
 
@@ -95,6 +245,14 @@ _DTYPE_NAMES = {
 
 @dataclass(frozen=True)
 class TensorType:
+    """The type of an IR value: a torch ``dtype`` and a ``shape`` whose dims are ints or sympy
+    expressions over the program's symbols. Prints as ``f32[B, 128]``.
+
+    Args:
+        dtype: the element type.
+        shape: the dims, each an int or a sympy expression.
+    """
+
     dtype: torch.dtype
     shape: Shape
 
@@ -103,11 +261,28 @@ class TensorType:
 
     @property
     def rank(self) -> int:
+        """The number of dims in ``shape``."""
         return len(self.shape)
 
     def same_as(self, other: "TensorType") -> bool:
+        """Same dtype, rank and sizes, each size compared as written (``dims_equal``).
+
+        Args:
+            other: the type to compare with.
+        """
         return (self.dtype == other.dtype and self.rank == other.rank
                 and all(dims_equal(a, b) for a, b in zip(self.shape, other.shape)))
+
+    def agrees_with(self, other: "TensorType", ranges=None) -> bool:
+        """Same dtype, rank and sizes, each size compared by value over the symbols' ``ranges``
+        (``dims_agree``), not by how the expression is written.
+
+        Args:
+            other: the type to compare with.
+            ranges: each symbol's (min, max); None uses only what the symbols declare.
+        """
+        return (self.dtype == other.dtype and self.rank == other.rank
+                and all(dims_agree(a, b, ranges) for a, b in zip(self.shape, other.shape)))
 
     def __str__(self) -> str:
         name = _DTYPE_NAMES.get(self.dtype, str(self.dtype).replace("torch.", ""))
@@ -116,7 +291,13 @@ class TensorType:
 
 @dataclass(eq=False)
 class Value:
-    """An SSA value. ``kind`` is "input", "param" (weights and constants) or "op"."""
+    """An SSA value.
+
+    Args:
+        name: the value name, unique in its program.
+        type: its ``TensorType``.
+        kind: "input", "param" (weights and constants) or "op".
+    """
 
     name: str
     type: TensorType
@@ -128,12 +309,22 @@ class Value:
 
     @property
     def ref(self) -> str:
+        """The name as the program text writes it: ``@name`` for a param, ``%name`` otherwise."""
         return ("@" if self.kind == "param" else "%") + self.name
 
 
 @dataclass(eq=False)
 class Node:
-    """One pure op. ``inputs`` may hold None for an absent optional operand (for example no bias)."""
+    """One pure op.
+
+    Args:
+        op: the op name.
+        inputs: the operand values; None for an absent optional operand (for example no bias).
+        attrs: the op's attributes.
+        output: the value it defines.
+        source: where it came from: ATen target, node name or user source line.
+        extra_outputs: the further values a control flow op (``cond``, ``loop``) defines.
+    """
 
     op: str
     inputs: Tuple[Optional[Value], ...]
@@ -153,11 +344,32 @@ class Node:
 
 class IRError(CodedError, Exception):
     """The base of Truestar's compile time and run time errors. When the message names a TS code (or
-    the error has a ``code`` attribute), the printed error ends with that code's fix (docs/ERRORS.md)."""
+    the error has a ``code`` attribute), the printed error ends with that code's fix (docs/ERRORS.md).
+
+    Args:
+        The arguments are those of ``Exception``: the message.
+        code: the TS code of this refusal, keyword only, default None (then the class's ``code``, if any).
+    """
+
+    def __init__(self, *args, code: Optional[str] = None):
+        super().__init__(*args)
+        if code:
+            self.code = code
 
 
 class ShapeError(IRError):
-    """A shape or dtype mismatch found before anything runs. Names the op and every operand type."""
+    """A shape or dtype mismatch found before anything runs. Names the op and every operand type.
+
+    Args:
+        op: the op that does not fit.
+        reason: what does not fit.
+        operands: (label, type) of each operand, printed one per line.
+        source: where the op came from, printed after ``at:``.
+    Attributes:
+        code: TS2172, or the TS code the reason names (a shape rule with a code of its own).
+    """
+
+    code = "TS2172"
 
     def __init__(self, op: str, reason: str, operands: Sequence[Tuple[str, Any]] = (), source: str = ""):
         self.op = op
@@ -165,6 +377,9 @@ class ShapeError(IRError):
         self.operands = list(operands)
         self.source = source
         super().__init__(self._message())
+        named = re.search(r"\bTS\d{3,4}\b", reason)
+        if named and named.group(0) in CODES and type(self).code == ShapeError.code:
+            self.code = named.group(0)
 
     def _message(self) -> str:
         lines = [f"shape error in {self.op}: {self.reason}"]
@@ -175,11 +390,20 @@ class ShapeError(IRError):
         return "\n".join(lines)
 
     def with_source(self, source: str) -> "ShapeError":
+        """A copy of this error that also names where the op came from.
+
+        Args:
+            source: the location to print after ``at:`` (an ATen target, node name or source line).
+        """
         return ShapeError(self.op, self.reason, self.operands, source)
 
 
 class UnsupportedOpError(IRError):
-    """An op (or an op setting) the IR cannot represent. Raised, never skipped."""
+    """An op (or an op setting) the IR cannot represent. Raised, never skipped.
+
+    Args:
+        The arguments are those of ``Exception``: the message.
+    """
 
 
 # ----------------------------------------------------------------------------- program
@@ -187,6 +411,24 @@ class UnsupportedOpError(IRError):
 
 @dataclass
 class Program:
+    """A pure SSA program: ``inputs`` and ``params`` (with their data in ``param_data``), the
+    ``nodes`` in order and the ``outputs``. ``symbols`` holds each symbolic dim's (min, max);
+    training programs also carry ``state``, ``state_init`` and a random ``key`` input
+    (docs/RANDOM.md). ``verify()`` re checks SSA form and every shape rule.
+
+    Args:
+        name: the program name.
+        inputs: the input values, in call order.
+        params: the param values.
+        param_data: each param's tensor, keyed by param name.
+        nodes: the nodes in order.
+        outputs: the returned values, in order.
+        symbols: each symbolic dim's (min, max); max None is unbounded.
+        state: the training state entries (name, input index, output index).
+        state_init: each state entry's starting tensor, keyed by name.
+        key: the name of the random key input, or None.
+    """
+
     name: str
     inputs: List[Value]
     params: List[Value]
@@ -238,6 +480,12 @@ class Program:
                 raise IRError(f"output {v.ref} is never defined")
 
     def to_text(self, show_params: bool = True, _region: str = "") -> str:
+        """The program as text: its signature, symbols, params, one line per node and the return.
+
+        Args:
+            show_params: list each param with its type (the param count is printed either way).
+            _region: internal, the attribute name when printing a control flow sub program.
+        """
         ins = ", ".join(f"%{v.name}: {v.type}" for v in self.inputs)
         outs = ", ".join(str(v.type) for v in self.outputs)
         if _region:
@@ -272,6 +520,7 @@ class Program:
         return self.to_text()
 
     def op_counts(self) -> Dict[str, int]:
+        """How many nodes use each op name, in this program only (sub programs are not counted)."""
         counts: Dict[str, int] = {}
         for n in self.nodes:
             counts[n.op] = counts.get(n.op, 0) + 1
@@ -295,6 +544,9 @@ def _fmt_attr(v: Any) -> str:
 
 class Builder:
     """Builds a program op by op. Every op is shape checked the moment it is added.
+
+    Args:
+        name: the name of the program it builds.
 
     >>> b = Builder("mlp")
     >>> x = b.input("x", torch.float32, ("B", 16))
@@ -322,16 +574,36 @@ class Builder:
         return name
 
     def symbol(self, name: str, lo: int = 1, hi: Optional[int] = None) -> sympy.Symbol:
+        """Declare a symbolic dim and return it. A name declared before keeps its first range.
+
+        Args:
+            name: the symbol name.
+            lo: the smallest value the dim takes.
+            hi: the largest value, or None for no upper bound.
+        """
         self.symbols.setdefault(name, (lo, hi))
         return symbol(name)
 
     def input(self, name: str, dtype: torch.dtype, shape: Sequence[Union[int, str, sympy.Expr]]) -> Value:
+        """Add a program input and return its value.
+
+        Args:
+            name: the input name (made unique if taken).
+            dtype: the input dtype.
+            shape: the dims; a string declares a symbol of that name with range [1, inf).
+        """
         dims = [self.symbol(d) if isinstance(d, str) else d for d in shape]
         v = Value(self._fresh(name), TensorType(dtype, tuple(dims)), "input")
         self.inputs.append(v)
         return v
 
     def param(self, name: str, data: torch.Tensor) -> Value:
+        """Add a param (a weight or constant) holding ``data`` and return its value.
+
+        Args:
+            name: the param name (made unique if taken).
+            data: the tensor; stored detached, its dtype and shape give the type.
+        """
         data = data.detach()
         v = Value(self._fresh(name), TensorType(data.dtype, tuple(data.shape)), "param")
         self.params.append(v)
@@ -340,6 +612,17 @@ class Builder:
 
     def op(self, op: str, *inputs: Optional[Value], name: Optional[str] = None,
            source: str = "", **attrs: Any) -> Value:
+        """Add one op, shape check it now and return its output value.
+
+        Raises ``ShapeError`` (with ``source`` attached) when the operand types do not fit the op.
+
+        Args:
+            op: the op name.
+            *inputs: the operands; None for an absent optional operand.
+            name: the output name (defaults to the op name, made unique).
+            source: where the op came from, kept on the node and in errors.
+            **attrs: the op's attributes.
+        """
         from .shapes import infer
 
         try:
@@ -352,7 +635,15 @@ class Builder:
 
     def op_multi(self, op: str, *inputs: Optional[Value], names: Optional[Sequence[str]] = None,
                  source: str = "", **attrs: Any) -> Tuple[Value, ...]:
-        """Add an op that defines several values (``cond``, ``loop``). Returns them in order."""
+        """Add an op that defines several values (``cond``, ``loop``). Returns them in order.
+
+        Args:
+            op: the op name.
+            *inputs: the operands; None for an absent optional operand.
+            names: a name per output (missing or empty names default to the op name).
+            source: where the op came from, kept on the node and in errors.
+            **attrs: the op's attributes.
+        """
         from .shapes import infer_outputs
 
         try:
@@ -366,6 +657,11 @@ class Builder:
         return outs
 
     def build(self, outputs: Sequence[Value]) -> Program:
+        """Finish the program with these outputs and verify it (``Program.verify``).
+
+        Args:
+            outputs: the values the program returns, in order.
+        """
         prog = Program(self.name, list(self.inputs), list(self.params), dict(self.param_data),
                        list(self.nodes), list(outputs), dict(self.symbols))
         prog.verify()

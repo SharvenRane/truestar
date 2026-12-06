@@ -1,0 +1,34 @@
+{
+ "header": {
+  "device": "cuda",
+  "torch": "2.11.0+cu128",
+  "transformers": "5.24.0",
+  "gpu": "NVIDIA GeForce RTX 5070 Ti",
+  "baseline_kernels": {
+   "mamba_ssm": false,
+   "causal_conv1d": false,
+   "fla": false
+  },
+  "rounds": 12,
+  "warm_s": 0.5,
+  "tf32": false
+ },
+ "rows": [
+  {
+   "model": "qwen3_next_class",
+   "notes": {
+    "truestar": {
+     "failed": "KeyError: 2369576965168"
+    },
+    "transformers_compiled": {
+     "failed": "InternalTorchDynamoError: RuntimeError: Error: accessing tensor output of CUDAGraphs that has been overwritten by a subsequent run. Stack trace: File \"<local_path>\", line 909, in forward"
+    },
+    "transformers_compiled_nocg": {
+     "tokens_equal_transformers": true
+    }
+   },
+   "timed": false,
+   "reason": "the Truestar decode is not token equal to transformers and bitwise stable; nothing timed"
+  }
+ ]
+}

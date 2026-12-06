@@ -72,6 +72,73 @@ def recomputable(st, facts) -> bool:
     return False
 
 
+def _alias_candidates(at_peak, peak_at, steps, producer, io, reads_of, outs, out_slots, out_bytes, work, chain, R):
+    """Candidates for a stored value held over the peak only by views of it: a projection whose
+    output is split into q, k and v by reshapes, permutes and selects, read by the attention
+    backward through those views alone. The views hold no storage and the value's own slot has no
+    reader after the peak, so the walk in apply_recompute finds no candidate for it. Here a view
+    live at the peak is followed up its view steps to the step that wrote the storage; that step
+    is run again together with every view step that derives an alias from it (in their order)
+    before the first reader of any alias after the peak. Each alias is then a view of the new copy,
+    and the stored copy is free after its last read before the peak. The rerun has the bits of the
+    stored value (the producer is a recomputable step, the views are exact) and check runs compare
+    every recomputed value with the stored one (TS421)."""
+    def is_view(st):
+        return type(st) is R.ImplStep and out_bytes(st) == 0
+
+    bases = set()
+    for s in at_peak:
+        i = producer.get(s)
+        hops = 0
+        while i is not None and is_view(steps[i]) and hops < 16:
+            ins = io[i][0]
+            if len(ins) != 1:
+                i = None
+                break
+            s = ins[0]
+            i = producer.get(s)
+            hops += 1
+        if i is not None and not is_view(steps[i]):
+            bases.add(s)
+    out = []
+    for s in bases:
+        i = producer.get(s)
+        if i is None or s in outs or i >= peak_at:
+            continue
+        if any(x in outs for x in io[i][1]):
+            continue
+        alias, views, frontier = {s}, [], [s]
+        while frontier:
+            q = frontier.pop()
+            for r in reads_of.get(q, []):
+                st = steps[r]
+                if not (i < r < peak_at) or not is_view(st) or r in views:
+                    continue
+                if any(o in outs for o in out_slots(st)):
+                    continue
+                views.append(r)
+                for o in out_slots(st):
+                    if o not in alias:
+                        alias.add(o)
+                        frontier.append(o)
+        if not views:
+            continue
+        after = sorted(r for a in alias for r in reads_of.get(a, []) if r > peak_at)
+        if not after:
+            continue
+        rb = after[0]
+        vs = [steps[r] for r in sorted(views)]
+        last = None
+        for depth in (0, 1, 2, 3):
+            prods = chain(i, rb, depth, set(alias)) + vs
+            if last is not None and len(prods) == len(last):
+                break
+            last = prods
+            est = out_bytes(steps[i])
+            out.append((est / sum(work(p) for p in prods), rb, prods))
+    return out
+
+
 def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 2000,
                 exact_per_round: int = 6) -> List[Dict[str, Any]]:
     """Insert recompute steps into ``cp.plan`` until the planned total at ``dims`` fits ``budget``
@@ -84,7 +151,8 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
     from . import runtime as R
     plan = cp.plan
     if not plan.opts.memory_reuse:
-        raise IRError("recompute needs memory_reuse=True: a value that is never freed cannot be recomputed later")
+        raise IRError("recompute needs memory_reuse=True: a value that is never freed cannot be recomputed later",
+                      code="TS1823")
     values, metas = M.input_metas(cp, dims)
     tab = plan.table.evaluate(tuple(values[s] for s in plan.table.symbols))
     base_facts, base_env = M.dry_run(plan, tab, values, metas)
@@ -188,6 +256,8 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
                 if est <= 0:
                     continue
                 cands.append((est / sum(work(p) for p in prods), rb, prods))
+        cands += _alias_candidates(at_peak, peak_at, steps, producer, io, reads_of, outs, out_slots, out_bytes,
+                                   work, chain, R)
         cands.sort(key=lambda c: -c[0])
         best = None
         for k, (_, rb, prods) in enumerate(cands):

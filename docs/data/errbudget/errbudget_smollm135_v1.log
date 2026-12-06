@@ -1,0 +1,24 @@
+error budget profile (fp4): output error added by each unit alone, vs float64
+unit                                          error  share       bf16       fp8       fp4
+model.layers.11.mlp.down_proj             3.388e+00  12.2%   3.70e-02  5.37e-01  3.39e+00  #####
+model.layers.28.mlp.down_proj             2.062e+00   7.4%   2.71e-02  3.67e-01  2.06e+00  ###
+model.layers.29.mlp.down_proj             1.231e+00   4.4%   7.20e-02  4.16e-01  1.23e+00  ##
+model.layers.2.mlp.down_proj              1.093e+00   3.9%   3.44e-02  2.77e-01  1.09e+00  ##
+model.layers.29.mlp.up_proj               1.022e+00   3.7%   1.60e-02  6.13e-01  1.02e+00  #
+model.layers.29.mlp.gate_proj             8.409e-01   3.0%   3.46e-02  2.69e-01  8.41e-01  #
+model.layers.9.mlp.down_proj              8.196e-01   2.9%   2.42e-02  9.21e-02  8.20e-01  #
+lm_head                                   7.436e-01   2.7%   1.60e-02  3.31e-01  7.44e-01  #
+model.layers.27.mlp.up_proj               5.385e-01   1.9%   2.23e-03  4.36e-02  5.38e-01  #
+model.layers.28.mlp.gate_proj             4.606e-01   1.7%   5.53e-02  3.00e-01  4.61e-01  #
+model.layers.11.self_attn.v_proj          4.168e-01   1.5%   2.25e-03  1.29e-01  4.17e-01  #
+model.layers.2.mlp.gate_proj              3.194e-01   1.1%   9.01e-03  2.05e-02  3.19e-01  
+model.layers.10.mlp.up_proj               3.151e-01   1.1%   3.01e-03  1.18e-01  3.15e-01  
+model.layers.0.mlp.up_proj                3.133e-01   1.1%   4.68e-03  5.63e-02  3.13e-01  
+model.layers.11.mlp.up_proj               2.849e-01   1.0%   1.32e-02  1.03e-01  2.85e-01  
+uniform bf16: held out error 6.819e-02 top1 agree 0.9688
+uniform fp8: held out error 1.240e+00 top1 agree 0.7812
+uniform fp4: held out error 3.677e+00 top1 agree 0.5938
+errbudget: budget 5.000e-02 not met: every unit at bf16 still measures 6.723e-02 (validation 0.08531130219965617); raise the budget or profile a higher format
+errbudget: budget 1.000e-01 not met: the plan measures 9.877e-02 (validation 0.0975202847087154, test 0.13908333224165667) after 0 fixes; raise the budget or profile a higher format
+errbudget: budget 2.000e-01 not met: the plan measures 1.950e-01 (validation 0.19432235370571765, test 0.27616241611876186) after 0 fixes; raise the budget or profile a higher format
+Terminated

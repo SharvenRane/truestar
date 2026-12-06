@@ -1,6 +1,6 @@
 # Kernel IR
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/`.
+First written 2026-11-24. Code: `src/truestar/kernel/`.
 
 The kernel IR is the loop level below the tensor IR. A tensor level lowering pass produces kernels
 in this IR; this layer fuses them, generates GPU code (Triton for NVIDIA, Metal Shading Language
@@ -236,7 +236,10 @@ Attention details:
   skipped. Causal attention therefore does half the work, with no block mask from the user.
 * Several softmax terms fuse into one kernel that loads each key and value block once. Differential
   attention, `(softmax(Q1 K1) - lambda * softmax(Q2 K2)) V`, is two terms. FlexAttention's
-  `score_mod` sees one score at a time and cannot express it in one call.
+  `score_mod` sees one score at a time, so it computes the two terms as one call over 2H heads (q1
+  and q2 stacked along heads, v shared) followed by a separate combine; Truestar writes the combined
+  output from the one kernel. No speed comparison is quoted for this until it is measured against
+  that one call form (docs/BENCHMARKING.md).
 * Epilogues such as a gate `o * sigmoid(g)` fuse after the normalization.
 * Schedule (2026-11-24, each rule measured on its own, see the status log in QUALITY_BAR.md):
   query blocks run longest first (LPT: the last query block, which sees the most keys, starts
@@ -272,6 +275,13 @@ Attention details:
   per call like the split K one, so CUDA graph capture works. The merge runs one program per 32
   value columns and loads chunk c + 1 while it merges chunk c (same order, same bits; a batch 1
   merge of 64 chunks went from 18 to 11 us). Paged KV caches reach the kernel already gathered.
+  Leaves per program: the chunk of the rule is a leaf (`kv_leaf`, the `KV_LEAF`
+  constexpr); `KV_CHUNK` may be any whole number of leaves. A program computes each of its leaves'
+  partials from the leaf's own start and stores one record per leaf, or, when it runs every leaf of
+  its rows (`KV_ALL`), merges them itself with the merge's own lines and runs the epilogue (no
+  workspace, no second kernel). The bits are those of one leaf per program for every choice, so the
+  leaves per program follow the batch and the SM count (`kv_span`, `DECODE_KV_PER_SM`;
+  tests/test_kv_leaves.py). The deterministic check accepts any whole number of leaves.
 * Grouped query attention (2026-11-27): q [B, KV, G, T, D] against k, v [B, KV, 1, N, D] (the
   importer's form, docs/LLM.md) is one attention kernel. Before, the planner found two query side
   axes and refused it, and the step ran as three kernels (scores, softmax, values). The query axis
@@ -287,7 +297,13 @@ tiles, and attention, conv and window kernels to one thread per output element w
 
 The CPU backend (`cpu_backend.py`) accepts every kernel: a numba loop nest per output, the
 outermost loop in parallel, each reduction placed at the shallowest loop depth where its axes are
-bound. It is the correctness backend, not a fast one.
+bound. It is the correctness backend, not a fast one. An expression is a graph (a value read
+twice at one index is one node), printed into Python source as a tree; a statement that would print
+more than `SHARE_NODES` (256) nodes first computes every node read from two places, and every node
+that would still print more than `SHARE_CHUNK` (64) nodes, into a local. A local has the numba type
+the inline expression had, so the bits are the same; the source is linear in the graph (Ergo's
+learned residual gates printed one 14k character line before, and numba used over 8 GB on it).
+tests/test_cpu_share.py checks the size and the bits.
 
 ## 6. Cache
 
@@ -480,6 +496,30 @@ been timed yet.
 
 * **Run to run:** every Truestar kernel gives the same bits for the same inputs, shapes and launch
   config. No kernel uses atomics; split K adds its partials in a fixed order in a second kernel.
+  And in either mode the launch config itself never follows a timing where it could change bits
+  (since 2026-12-03, R21-H4), so the same program, inputs, options, GPU model, driver and versions
+  of Truestar, Triton and PyTorch give the same bits in every process, with the tune cache cold,
+  warm, cleared or written by an older version, and with tuning on or off:
+  * a search times only the default and configs that differ from it in order free parameters
+    (`triton_backend.ORDER_FREE`: attention LPT and stages; row reduction BR; contraction and
+    convolution BM, BN, warps, stages and GROUP on the default's K walk), its pick is checked
+    bitwise against the default on the tuning inputs, and a cached config with another order is
+    refused. Pointwise tiles and pooling windows are config free (`CONFIG_FREE_KINDS`) and an order
+    free sum (osum) or an unrolled reduction has the same bits for every config, so those time
+    every candidate. The order setting parameters (BK, KTAIL, SPLIT_K, an attention's BM, BN,
+    warps, SPLIT and KV_CHUNK, a reduction's block columns and warps) are the default's: a rule of
+    the shapes and the GPU's SM count. Before, the default mode timed all of them for attention,
+    convolutions and row reductions.
+  * a float32 contraction's library slot runs Lumen's GEMM by the route rule `library.covers`
+    (Lumen whenever it takes the operands), never by the timed duel that picked it until then; the
+    two sides give other bits (the B64 MLP: Lumen on an RTX 5060, Triton on an RTX 5070 Ti after a
+    codegen bump, both sm_120).
+  * the rest are rules too: Lumen's GEMM schedule is timed but every schedule has the declared
+    order's bits; the NVIDIA relief ladder (sm_80, sm_90) and the AMD one follow the compiled
+    spills; a convolution's weight gradient kernel follows its channel count.
+  Across GPU models, drivers or versions the default mode promises nothing; deterministic mode
+  does where measured (below).
+  Tests: tests/test_tune_bits_rule.py.
 * **Across launch configs and batch sizes:** without split K, a contraction's result is bitwise
   independent of its output tile, warps, stages and program order (BM, BN, num_warps, num_stages,
   GROUP), measured over 72 configs for IEEE float32 and TF32 dots: each output element is
@@ -524,7 +564,7 @@ been timed yet.
   and every BK and KTAIL gives the bits of the plain K order sum (since 2026-11-28, codegen
   version 9; tests/test_detautotune.py checks K blocks 16 to 128, both tail forms, and rows across
   batch sizes). Since codegen version 10 (2026-11-28) the default mode starts from the same opaque
-  zero, so a K block or tail form picked by timing no longer moves the bits of a default mode
+  zero, so a K block or tail form (a timing picked them until 2026-12-03) no longer moves the bits of a default mode
   contraction that runs one program along K (a default mode split cuts K at whole K blocks, so
   with SPLIT_K above 1 both BK and SPLIT_K set the order, by design; measured on K 1064 with 8
   rows, where the default is SPLIT_K 4), and the implicit GEMM convolution does too: its
@@ -539,7 +579,13 @@ been timed yet.
   independent of the batch size, the tile, the SM count and the GPU; whether the chunks run in one
   program or in up to one program each (then added by `kern_splitk` in the same order) is a launch
   choice with the same bits (tests/test_contraction_split.py checks configs, batches, layouts and
-  a float64 emulation of the order).
+  a float64 emulation of the order). Half precision (float16, bfloat16) does the same since codegen
+  17: K above 1024 in chunks of `HALF_K_CHUNK` (1024), each chunk one `tl.dot`
+  accumulator chain over its BK slabs from zero, chunk sums added left to right. Decode rows (up to
+  16, one 16 row tile) then run programs along the chunks (`_decode_split`, `DECODE_SPLIT_PER_SM`
+  programs per SM), a twin contraction too (one partial per sum in each chunk slot); every split has
+  the same bits (tests/test_half_k_chunks.py). Before, a 2048 column bfloat16 weight at batch 1 was
+  read by 32 programs on 70 SMs, and every half precision result changed bits with this version.
 * **Row buckets and the frozen K walk (2026-11-28, deterministic mode).** The K walk of a
   contraction is what decides the order in which one output adds its K products: `BK`, `KTAIL` and
   the deterministic K chunks. Up to 64 rows (folded rows: at every row count) it is a constant of the operand class
@@ -780,6 +826,8 @@ tolerance, for the faults a first call check cannot see.
   compile slower than with one loop (see the status log).
 * The CPU backend widens float16 and bfloat16 to float32 and computes in mixed float32 and float64
   inside its loops (float32 values fused into a kernel are rounded to float32, section 4b);
+  a float16 or bfloat16 store rounds through float32, so a sum or contraction result, formed in
+  float64, is rounded twice to the 16 bit dtype (docs/SEMANTICS.md, SEM-SUM-7 and SEM-MATMUL-6);
   its attention is a plain loop nest (quadratic work per output element).
 * NaN propagation through `max` and `min` reductions on the GPU follows the hardware and can differ
   from the reference; verification reports it as a NaN mismatch.

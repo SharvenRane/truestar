@@ -143,7 +143,7 @@ def test_infinity_analysis_keeps_a_masked_softmax_armed():
 def test_division_by_zero_named_with_line_and_index(device):
     ex = CompiledExecutor(device, sentinels=True)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def norm(x: Tensor["B", 16], w: Tensor[16, 16]) -> Tensor["B", 16]:
         h = x @ w
         y = ops.log(h * h + 1.0)
@@ -166,7 +166,7 @@ def test_division_by_zero_named_with_line_and_index(device):
 def test_nan_origin_is_the_op_not_its_readers(device):
     ex = CompiledExecutor(device, sentinels="nan")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def f(x: Tensor["B", 32]) -> Tensor["B", 32]:
         a = ops.sqrt(x - 0.5)
         b = ops.softmax(a, -1)
@@ -187,7 +187,7 @@ def test_nan_origin_is_the_op_not_its_readers(device):
 def test_inf_and_input_nan(device):
     ex = CompiledExecutor(device, sentinels="nan,inf")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def g(x: Tensor["B", 8]) -> Tensor["B", 8]:
         return ops.exp(x * 100.0) + 1.0
 
@@ -207,7 +207,7 @@ def test_inf_and_input_nan(device):
 def test_overflow_in_float16_named():
     ex = CompiledExecutor("cuda", "float16", sentinels="all")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def sq(x: Tensor["B", 64]) -> Tensor["B", 64]:
         return x * x * 4.0
 
@@ -226,7 +226,7 @@ def test_overflow_in_float16_named():
 def test_nan_inside_a_loop_names_the_iteration(device):
     ex = CompiledExecutor(device, sentinels=True)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def rnn(x: Tensor["B", "T", 8], w: Tensor[8, 8]) -> Tensor["B", 8]:
         h = ops.zeros((x.shape[0], 8))
         for t in range(x.shape[1]):
@@ -344,7 +344,7 @@ def test_breaking_the_flag_code_fails(monkeypatch):
 def test_deferred_read_raises_at_a_later_call_or_read_sentinels():
     ex = CompiledExecutor("cuda", sentinels=True, sentinel_read="deferred")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def f(x: Tensor["B", 16]) -> Tensor["B", 16]:
         return ops.sqrt(x) * 3.0
 
@@ -445,7 +445,7 @@ def test_sentinels_leave_the_device_memory_plan_unchanged():
 def test_sentinels_name_the_op_when_the_planner_reuses_buffers():
     ex = CompiledExecutor("cuda", sentinels=True)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def chain(x: Tensor["B", 64]) -> Tensor["B", 64]:
         a = ops.exp(x) * 0.5
         b = a + 1.0

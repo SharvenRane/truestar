@@ -15,7 +15,6 @@ state of each SSD or Gated DeltaNet layer and the keys and values of each attent
   stale keys each move the logits far above the bar.
 """
 
-import copy
 import os
 
 import pytest
@@ -28,9 +27,11 @@ from truestar.ir import hf_cache, hf_linattn  # noqa: E402
 from truestar.ir.core import UnsupportedOpError  # noqa: E402
 
 LOWERED = sorted(testing_hf.lowered_families())
+# the lowered families plus Qwen3 Next (testing_hf.CACHED_2026): every family decoded here
+CACHED = sorted(testing_hf.cached_families())
 CUDA = torch.cuda.is_available()
 PROMPT, NEW = 7, 12
-pytestmark = pytest.mark.skipif(not LOWERED, reason="needs a transformers with the SSD and Gated DeltaNet module "
+pytestmark = pytest.mark.skipif(not CACHED, reason="needs a transformers with the SSD and Gated DeltaNet module "
                                                     "functions (5.x)")
 
 
@@ -40,8 +41,7 @@ def _rel(got, want):
 
 
 def _model(name, dtype=torch.float32):
-    model, _ = testing_hf.build(name, batch=2)
-    return copy.deepcopy(model.model).to(dtype).eval()
+    return testing_hf.build_cached(name, dtype)
 
 
 _DECODERS = {}
@@ -86,7 +86,7 @@ ATTENTION = [n for n in ("llama", "gpt2", "qwen3")
              if n in testing_hf.MODELS or n in testing_hf.available(testing_hf.MODELS_2026)]
 
 
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
 def test_prefill_and_step_programs_match_transformers_cached_forward_in_float64(name):
     """Batch 3 and a prompt of 5 (the import saw batch 2 and 6 tokens), then 6 single token steps
     from the states: logits and every state tensor against transformers' cache, in float64."""
@@ -123,24 +123,26 @@ def _check_float64(name):
     return dec
 
 
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
 def test_each_recurrent_layer_is_one_state_op_in_both_programs(name):
-    """Every SSD or Gated DeltaNet layer is one linear_attention_state op in the prefill program
-    and one in the step program (the one token function is lowered too), each layer has its
-    recurrent and convolution state among the slots, and the step program's KV length is symbolic."""
+    """Every SSD or Gated DeltaNet layer is one causal_conv_state op and one linear_attention_state
+    op in the prefill program and in the step program (the one token functions are lowered too, and
+    no conv1d, pad or state copy of the plain chain is left), each layer has its recurrent and
+    convolution state among the slots, and the step program's KV length is symbolic."""
     m64, dec = _decoder(name)
     layers = len(hf_linattn.lowerable(m64))
     for prog in (dec.prefill, dec.step):
         counts = prog.op_counts()
         assert counts.get("linear_attention_state") == layers > 0
-        assert "linear_attention" not in counts
+        assert counts.get("causal_conv_state") == layers
+        assert "linear_attention" not in counts and "conv2d" not in counts
     kinds = [s.kind for s in dec.slots]
     assert kinds.count("recurrent") == kinds.count("conv") == layers
     assert set(dec.prefill.symbols) == {"B", "T"}
     assert set(dec.step.symbols) == ({"B", "S"} if "keys" in kinds else {"B"})
 
 
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
 @pytest.mark.parametrize("kind", ["recurrent", "conv", "keys"])
 def test_a_stale_state_moves_the_logits_far_above_the_bar(name, kind):
     """The comparison above can fail: a step from a zeroed recurrent state, a zeroed convolution
@@ -164,7 +166,7 @@ def test_a_stale_state_moves_the_logits_far_above_the_bar(name, kind):
     assert _rel(logits, want[1]) > 1e-8, (name, kind, _rel(logits, want[1]))
 
 
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
 def test_reference_decode_matches_transformers_generate_in_float64(name):
     """The whole loop against ``generate`` itself (which builds its own inputs for the model):
     equal tokens and the logits of every new token under 1e-10 in float64."""
@@ -219,19 +221,38 @@ def _decode_check(name, device):
     return compiled
 
 
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
+def test_prefill_and_step_programs_have_the_weights_dtype(name):
+    """The step program's own dtype is its weights' (float64 here), as the prefill's is, though
+    its state inputs may be float32 (Falcon H1 and Mamba 2 keep the SSM state in float32): before,
+    the Falcon H1 step program was taken as float32 and every float64 value in it compiled as a
+    float64 island (falcon_h1_step:%mul_7)."""
+    from truestar.compiler.lower import nominal_float
+    _, dec = _decoder(name)
+    assert nominal_float(dec.prefill) == torch.float64
+    assert nominal_float(dec.step) == torch.float64
+
+
+@pytest.mark.parametrize("name", CACHED)
 def test_compiled_cpu_decode_equals_transformers_cached_generate_token_for_token(name):
     _decode_check(name, "cpu")
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")
-@pytest.mark.parametrize("name", LOWERED)
+@pytest.mark.parametrize("name", CACHED)
 def test_compiled_cuda_decode_equals_transformers_cached_generate_token_for_token(name):
     if name in testing_hf.LOWERED_CUDA_GAPS:      # refused loudly by the kernel's own check, never a quiet result
         from truestar.compiler.runtime import ProgramMismatchError
         _, dec = _decoder(name)
         compiled = hf_cache.CachedDecoder(dec.prefill, dec.step, dec.slots).compile("cuda", "float32")
         with pytest.raises(ProgramMismatchError, match="TS1060"):
+            compiled.generate(testing_hf._ids(3, seq=PROMPT, seed=5).cuda(), NEW)
+        return
+    if name in testing_hf.LOWERED_CUDA_DECODE_GAPS:   # the step program's own check refuses, loudly
+        from truestar.compiler.runtime import ProgramMismatchError
+        _, dec = _decoder(name)
+        compiled = hf_cache.CachedDecoder(dec.prefill, dec.step, dec.slots).compile("cuda", "float32")
+        with pytest.raises(ProgramMismatchError, match="does not match its float64 reference"):
             compiled.generate(testing_hf._ids(3, seq=PROMPT, seed=5).cuda(), NEW)
         return
     _decode_check(name, "cuda")
@@ -355,17 +376,24 @@ def test_import_decoder_refuses_an_example_prompt_no_longer_than_the_convolution
 
 
 def test_the_export_patches_are_undone():
-    """``repeat_kv`` and the scan functions are replaced during the two exports only."""
+    """``repeat_kv``, the scan and convolution functions and the cache's convolution update are
+    replaced during the two exports only."""
     if "qwen3_5" not in LOWERED:
         pytest.skip("needs a transformers with the Qwen3.5 module functions (5.x)")
     import sys
+    from transformers.cache_utils import LinearAttentionLayer
     from transformers.integrations import sdpa_attention
 
     m64, _ = _decoder("qwen3_5")
     mod = sys.modules[type(m64.model.layers[0].linear_attn).__module__]
-    before = (sdpa_attention.repeat_kv, getattr(mod, hf_linattn.GDN_FN), getattr(mod, hf_linattn.GDN_STEP_FN))
+
+    def now():
+        return (sdpa_attention.repeat_kv, LinearAttentionLayer.update_conv_state,
+                *[getattr(mod, f) for f in (hf_linattn.GDN_FN, hf_linattn.GDN_STEP_FN, hf_linattn.CONV_FN,
+                                            hf_linattn.CONV_STEP_FN)])
+    before = now()
     hf_cache.import_decoder(m64, testing_hf._ids(2, seq=6, seed=4))
-    assert (sdpa_attention.repeat_kv, getattr(mod, hf_linattn.GDN_FN), getattr(mod, hf_linattn.GDN_STEP_FN)) == before
+    assert now() == before and hf_linattn.pending_updates() == 0
     x = torch.randn(2, 2, 5, 4)
     assert torch.equal(hf_cache._repeat_kv(x, 3), sdpa_attention.repeat_kv(x, 3))
 
@@ -401,3 +429,58 @@ def test_zz_report_measured_stale_state_effects(capsys):
         print()
         for (name, kind), v in sorted(STALE.items()):
             print(f'  stale {kind} state, {name}: logits move by {v:.1e}')
+
+
+# ----------------------------------------------------------------------------- Qwen3 Next at real widths (opt in)
+
+CLASS = os.environ.get("TRUESTAR_QWEN3_NEXT_CLASS", "")
+
+
+@pytest.mark.skipif(CLASS not in ("cpu", "cuda"), reason="set TRUESTAR_QWEN3_NEXT_CLASS=cpu or cuda (about 7 GB "
+                    "resident with 8 experts: OVH under tsrun 8G, or a GPU of 8 GB; TRUESTAR_QWEN3_NEXT_CLASS_EXPERTS)")
+def test_qwen3_next_class_config_decodes_like_transformers():
+    """testing_hf.QWEN3_NEXT_CLASS (scripts/qwen3_next_class_check.py): one conv state op and one
+    linear attention state op per Gated DeltaNet layer, float64 against transformers' cached forward
+    (on the CPU run; the CUDA run trusts it), then compiled float32 greedy decode token for token
+    with the gap check, bitwise repeatable, a row alone equal, no fallback."""
+    import argparse
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "qwen3_next_class_check.py")
+    spec = importlib.util.spec_from_file_location("qwen3_next_class_check", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    out = script.check(argparse.Namespace(device=CLASS, experts=int(os.environ.get(
+        "TRUESTAR_QWEN3_NEXT_CLASS_EXPERTS", "8")), prompt=7, steps=3, new=12, skip_float64=CLASS == "cuda"))
+    assert all(o["causal_conv_state"] == o["linear_attention_state"] == 3 and o["conv2d"] == 0 for o in out["ops"])
+    if CLASS == "cpu":
+        assert out["float64"] < 1e-10, out
+    assert out["tokens_equal"] and out["bitwise_repeat"] and out["row_alone_equal"], out
+    assert out["gap_over_error"] > 4, out
+    assert not any(out["fallbacks"].values()), out
+
+
+def test_nested_lowered_restores_every_level():
+    """Review 03 L3: ``lowered`` nests. Inside an outer ``lowered`` an inner one (an export inside an
+    export) leaves the outer patches in place when it exits, and the outer exit restores
+    transformers' own functions and cache update (one global slot used to restore None there)."""
+    if "qwen3_5" not in LOWERED:
+        pytest.skip("needs a transformers with the Qwen3.5 module functions (5.x)")
+    import sys
+    from transformers.cache_utils import LinearAttentionLayer
+
+    m64, _ = _decoder("qwen3_5")
+    mod = sys.modules[type(m64.model.layers[0].linear_attn).__module__]
+    names = (hf_linattn.GDN_FN, hf_linattn.GDN_STEP_FN, hf_linattn.CONV_FN, hf_linattn.CONV_STEP_FN)
+
+    def now():
+        return (LinearAttentionLayer.update_conv_state, *[getattr(mod, f) for f in names])
+    before = now()
+    with hf_linattn.lowered(m64):
+        patched = now()
+        assert patched[0] is not before[0] and patched[3] is hf_linattn.conv_fn
+        with hf_linattn.lowered(m64):
+            assert now() == patched
+        assert now() == patched                      # the outer level is still lowered
+        # and still works: a cached export inside the outer level after the inner one exited
+        hf_cache.import_decoder(m64, testing_hf._ids(2, seq=6, seed=4))
+    assert now() == before and hf_linattn.pending_updates() == 0

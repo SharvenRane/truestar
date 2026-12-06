@@ -89,6 +89,25 @@ class OutputInfo:
 
 @dataclass
 class Program:
+    """A tile kernel as a node graph with explicit rounding points, read by the PTX generator and the spec emulator.
+
+    Nodes are deduplicated: ``node`` returns the id of an equal node when one exists.
+
+    Args:
+        kind: ``"pointwise"`` or ``"rowreduce"``.
+        name: the kernel name.
+        rows: sizes of the row axes, row major.
+        lane: size of the lane axis; None means one value per row.
+        rsize: extent of every reduction.
+        inputs: ``(name, shape, dtype)`` per input buffer.
+        symbols: size symbols passed to the kernel as integers.
+        nodes: the node list; a node id is its index.
+        reduces: reduce node ids, in dependency order.
+        outputs: one ``OutputInfo`` per output.
+        loads: ``{load node id: LoadInfo}``.
+        red: ``{reduce node id: ReduceInfo}``.
+    """
+
     kind: str                         # pointwise | rowreduce
     name: str
     rows: Tuple[ir.Size, ...]         # sizes of the row axes, row major
@@ -106,6 +125,15 @@ class Program:
     # ---- construction
     def node(self, op: str, args: Sequence[int], attr: Tuple = (), ty: str = "f32",
              space: Optional[str] = None) -> int:
+        """Add a node (or find the equal one) and return its id.
+
+        Args:
+            op: the operation name.
+            args: ids of the operand nodes.
+            attr: constant attributes of the op.
+            ty: result type, ``"f32"``, ``"i32"`` or ``"pred"``.
+            space: ``"scalar"``, ``"row"`` or ``"elem"``; None is the widest space of the operands.
+        """
         args = tuple(args)
         if space is None:
             order = {"scalar": 0, "row": 1, "elem": 2}
@@ -120,6 +148,13 @@ class Program:
         return nid
 
     def const(self, v, ty: str = "f32") -> int:
+        """Add a scalar constant node and return its id; float constants are rounded to float32
+        and keyed by their bits, so -0.0 and +0.0 stay apart.
+
+        Args:
+            v: the value.
+            ty: ``"f32"``, ``"pred"`` or ``"i32"``.
+        """
         if ty == "f32":
             v = f32(float(v))
             # keep -0.0 and +0.0 apart in the CSE key
@@ -129,6 +164,11 @@ class Program:
         return self.node("const", (), (int(v),), "i32", "scalar")
 
     def const_value(self, nid: int):
+        """The value of a const node (a Python float for f32), or None when the node is not a constant.
+
+        Args:
+            nid: the node id.
+        """
         n = self.nodes[nid]
         if n.op != "const":
             return None
@@ -137,6 +177,7 @@ class Program:
         return n.attr[0]
 
     def uses(self) -> List[int]:
+        """Use count per node id: operands of nodes, reduction operands and output values."""
         u = [0] * len(self.nodes)
         for n in self.nodes:
             for a in n.args:
@@ -148,6 +189,7 @@ class Program:
         return u
 
     def native_ops(self) -> List[str]:
+        """Sorted names of the ops in the program that run as native approximations (``NATIVE_OPS``)."""
         return sorted({n.op for n in self.nodes if n.op in NATIVE_OPS})
 
     def describe(self) -> str:
@@ -249,8 +291,8 @@ class _Lower:
                 return P.node("sub", (P.const(0.0), x))
             if op == "abs":
                 return P.node("abs", (x,))
-            if op == "exp":
-                return P.node("ex2_approx", (P.node("mul", (x, P.const(LOG2E))),))
+            if op == "exp":                    # Triton's _ts_exp (CODEGEN 22, triton_backend.EXP_SOURCE)
+                return self.exp_two_part(x)
             if op == "sqrt":                   # float32 compute: tl.math.sqrt_rn (OP-06)
                 return P.node("sqrt_rn", (x,))
             if op == "rsqrt":
@@ -299,6 +341,23 @@ class _Lower:
             return P.node("select", (c, a, b), (), P.nodes[a].ty)
         raise Unsupported("TS1600", f"cannot lower {type(e).__name__}")
 
+    def exp_two_part(self, x: int) -> int:
+        """exp(x) as the Triton backend computes a float32 kernel expression's exp since CODEGEN 22
+        (triton_backend.EXP_SOURCE): p = x * L_HI; r = fma(x, L_HI, 0 - p) (the product's
+        exact rounding error); q = p + fma(x, L_LO, r); ex2.approx of q, or of p where q is NaN (x infinite
+        or NaN). L_HI + L_LO is log2 e in two float32 parts. Every kernel whose math is float32 takes it,
+        float16 and bfloat16 inputs included (their math is float32 too); sigmoid keeps tl.sigmoid's plain
+        product below, as Triton does. Lumen launches round every op to nearest with no contraction, as
+        Truestar's Triton launches do (fpstrict), so the bits are Triton's."""
+        from ..kernel.triton_backend import LOG2E_HI, LOG2E_LO
+        P = self.P
+        hi, lo = P.const(LOG2E_HI), P.const(LOG2E_LO)
+        p = P.node("mul", (x, hi))
+        r = P.node("fma", (x, hi, P.node("sub", (P.const(0.0), p))), (False, False))
+        q = P.node("add", (p, P.node("fma", (x, lo, r), (False, False))))
+        ok = P.node("cmp", (q, q), ("eq", "f32"), "pred")
+        return P.node("ex2_approx", (P.node("select", (ok, q, p)),))
+
     def mul(self, a: int, b: int) -> int:
         """x * 1.0 is x and x * 2.0 is x + x (exact identities the Triton path also applies)."""
         P = self.P
@@ -334,7 +393,16 @@ class _Lower:
 
 
 def lower_tile(k: ir.Kernel, plan) -> Program:
-    """Program for a kernel the Triton scheduler maps to the tile loop shape."""
+    """Program for a kernel the Triton scheduler maps to the tile loop shape.
+
+    Args:
+        k: the canonicalized kernel IR kernel.
+        plan: the Triton scheduler's plan of ``k``; its ``kind`` must be ``"tile"``.
+
+    Raises:
+        Unsupported: TS1600 for another loop shape, float64 outputs, per row outputs of a row
+            reduction, an unrolled short reduction, and other forms the lowering does not cover.
+    """
     if plan.kind != "tile":
         raise Unsupported("TS1600", f"loop shape {plan.kind} has no Lumen tile lowering")
     if any(o.dtype == "float64" for o in k.outputs):
@@ -371,7 +439,7 @@ def for_mode(P: Program, looped: bool, arch: str = "sm_120", fusion: Optional[bo
     """A copy of P for one loop structure, contracted the way the Triton backend's launches are.
 
     ``fusion`` defaults to the Triton backend's pin (triton_backend.FP_FUSION): every Truestar
-    Triton launch passes enable_fp_fusion=False (R1-4), so no multiply or division is fused into
+    Triton launch passes enable_fp_fusion=False, so no multiply or division is fused into
     an add and the copy is not contracted. With fusion on (the Triton default before the pin) the
     contraction is the explicit pass below: in a looped row kernel a row value is computed once
     per row, outside the loops over the row's blocks, so a multiply (or division) of row values

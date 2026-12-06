@@ -145,9 +145,24 @@ GPU = torch.cuda.is_available()
 EXPECTED = ROOT / "docs" / "cross_chip" / ("xvendor_rtx5060.json" if getattr(torch.version, "hip", None) else "xvendor_radeon780m.json")
 
 
+def _skip_below_floor():
+    """The same bits mode refuses an NVIDIA GPU below sm_80 with TS1331 (docs/PORTABLE_TC.md): there is no
+    other vendor comparison to make on a T4. Check that refusal, then skip (AWS T4 12-03: every case
+    failed on the refusal before)."""
+    if getattr(torch.version, "hip", None):
+        return
+    if tuple(torch.cuda.get_device_capability()) >= tcexact.MIN_CAPABILITY:
+        return
+    with pytest.raises(tcexact.PortableTensorCoreError) as e:
+        tcexact.check_device()
+    assert "TS1331" in str(e.value)
+    pytest.skip(f"same bits mode refused on this GPU as documented: {e.value}")
+
+
 @pytest.mark.skipif(not GPU, reason="needs a CUDA or ROCm GPU")
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_same_bits_as_the_other_vendor(name):
+    _skip_below_floor()
     import sys
     sys.path.insert(0, str(ROOT / "scripts"))
     import xvendor_bits
@@ -284,6 +299,7 @@ PROG_EXPECTED = ROOT / "docs" / "cross_chip" / ("xvendor_programs_rtx5060.json" 
 @pytest.mark.skipif(not GPU, reason="needs a CUDA or ROCm GPU")
 @pytest.mark.parametrize("name", ["mlp", "transformer"])
 def test_program_same_bits_as_the_other_vendor(name):
+    _skip_below_floor()
     import sys
     if not PROG_EXPECTED.exists():
         pytest.skip(f"{PROG_EXPECTED.name} not committed yet")
@@ -295,3 +311,124 @@ def test_program_same_bits_as_the_other_vendor(name):
         assert (rec["weights"], rec["inputs"]) == (want[key]["weights"], want[key]["inputs"]), key
         assert rec["same_bits"]["run_to_run"], key
         assert rec["same_bits"]["sha"] == want[key]["same_bits"]["sha"], (key, rec["same_bits"], want[key]["same_bits"])
+
+
+def _metal_ok():
+    from truestar.kernel import metal_backend
+    return metal_backend.available()
+
+
+@pytest.mark.skipif(not _metal_ok(), reason="needs an Apple GPU (Metal)")
+def test_program_cases_run_on_metal_with_the_portable_inputs():
+    """scripts/xvendor_programs.py --device metal: the Metal kernels on MPS tensors, the same
+    weights and inputs hashes as the committed GPU files (so its output hashes can sit next to theirs),
+    run to run equal, within float32 rounding of float64."""
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import xvendor_programs
+    want = json.loads((ROOT / "docs" / "cross_chip" / "xvendor_programs_rtx5060.json").read_text())["cases"]
+    got = xvendor_programs.run(os.path.join(tempfile.mkdtemp(), "p.json"), reps=1, rounds=1, only={"mlp"},
+                               device="metal")["cases"]
+    rec = got["mlp_float32"]
+    assert (rec["weights"], rec["inputs"]) == (want["mlp_float32"]["weights"], want["mlp_float32"]["inputs"])
+    assert rec["det"]["run_to_run"] and rec["det"]["err64"] < 1e-5, rec["det"]
+
+
+# the kernel cases whose bits a Metal GPU shares with the NVIDIA and AMD GPUs (Apple M1, 2026-12-05):
+# float32 contractions with the K chunks of det_k_chunk, the float32 conv as one chain in Triton's
+# implicit GEMM order, the max pool window, and in the same_bits arm
+# (round once math, order free sums) the pointwise, softmax and row sum kernels
+METAL_SAME = {"det": ["linear_1024_float32", "linear_m16_k8192_float32", "linear_m16_k8192_float32_det",
+                      "conv3x3_float32", "maxpool3x3_s2_float32"],
+              "same_bits": ["pointwise_float32", "softmax_float32", "pointwise_float16", "softmax_float16",
+                            "row_sum_16384_float32", "linear_1024_float32", "linear_m16_k8192_float32"]}
+
+
+@pytest.mark.skipif(not _metal_ok(), reason="needs an Apple GPU (Metal)")
+@pytest.mark.parametrize("simd", ["1", "0"])
+def test_metal_kernels_have_the_committed_cross_vendor_bits(simd, monkeypatch):
+    """scripts/xvendor_bits.py --backend metal: the cases of METAL_SAME give the committed hashes of
+    the RTX 5060 and the Radeon 780M (equal to each other), with SIMD group matrices on and off."""
+    import sys
+    monkeypatch.setenv("TRUESTAR_METAL_SIMDGROUP", simd)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import xvendor_bits
+    want = json.loads((ROOT / "docs" / "cross_chip" / "xvendor_rtx5060.json").read_text())["cases"]
+    amd = json.loads((ROOT / "docs" / "cross_chip" / "xvendor_radeon780m.json").read_text())["cases"]
+    names = set(METAL_SAME["det"]) | set(METAL_SAME["same_bits"])
+    got = xvendor_bits.run(os.path.join(tempfile.mkdtemp(), "b.json"), names, backend="metal")["cases"]
+    for arm, cases in METAL_SAME.items():
+        for name in cases:
+            rec = got[name]
+            assert rec["inputs"] == want[name]["inputs"], name
+            assert rec[arm]["run_to_run"], (name, arm)
+            assert rec[arm]["sha"] == want[name][arm]["sha"] == amd[name][arm]["sha"], (name, arm, rec[arm])
+
+
+# ----------------------------------------------------------------------------- causal float32 key block
+
+CAUSAL32 = {name: (k, shapes) for name, k, shapes, _ in rocm_cases.causal_float32_cases()}
+
+
+@pytest.mark.parametrize("name", sorted(CAUSAL32))
+def test_same_bits_float32_attention_key_block_is_vendor_free(monkeypatch, name):
+    """In the same bits modes the float32 key block (the online softmax order) is the same for an
+    NVIDIA and an AMD target at every key count; the default mode keeps its vendor tuned tiles. Before
+    the fix causal float32 past 512 keys took BN 64 on NVIDIA and 32 on AMD."""
+    k, shapes = CAUSAL32[name]
+    ck, _, _ = ir.canonicalize(k)
+    env = {"s0": shapes["q"][2]}        # the canonical kernel's key count symbol
+    for flag in ("round_once", "portable"):
+        bn = {}
+        for nv in (True, False):
+            monkeypatch.setattr(tb, "_nvidia_target", lambda nv=nv: nv)
+            q = tb.plan(ck)
+            setattr(q, flag, True)
+            bn[nv] = tb._attention_default(q, env)["BN"]
+        assert bn[True] == bn[False] == tb.SAME_BITS_F32_BN, (flag, bn)
+
+
+CAUSAL32_EXPECTED = ROOT / "docs" / "cross_chip" / (
+    "xvendor_causal32_rtx5060.json" if getattr(torch.version, "hip", None) else "xvendor_causal32_radeon780m.json")
+
+
+@pytest.mark.skipif(not GPU, reason="needs a CUDA or ROCm GPU")
+@pytest.mark.parametrize("name", sorted(CAUSAL32))
+def test_causal_float32_attention_same_bits_as_the_other_vendor(name):
+    _skip_below_floor()
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import xvendor_bits
+    want = json.loads(CAUSAL32_EXPECTED.read_text())["cases"][name]
+    got = xvendor_bits.run(os.path.join(tempfile.mkdtemp(), "xv.json"), {name}, extra=True)["cases"][name]
+    assert got["inputs"] == want["inputs"], "other inputs: the portable draw changed"
+    assert "sha" in got["same_bits"], got["same_bits"]
+    assert got["same_bits"]["run_to_run"]
+    assert got["same_bits"]["sha"] == want["same_bits"]["sha"], (name, got["same_bits"], want["same_bits"])
+
+
+@pytest.mark.skipif(not GPU or getattr(torch.version, "hip", None) is not None, reason="needs an NVIDIA GPU")
+def test_same_bits_cases_skip_on_ts1331_below_sm80(monkeypatch):
+    """A T4 (sm_75) refuses the same bits mode with TS1331 by design: the vendor comparisons skip on that
+    refusal instead of failing (before: 24 failures on an AWS T4, 12-03). Simulated capability; the
+    skip comes before anything compiles."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    for call in (lambda: test_same_bits_as_the_other_vendor("pointwise_float32"),
+                 lambda: test_program_same_bits_as_the_other_vendor("mlp"),
+                 lambda: test_causal_float32_attention_same_bits_as_the_other_vendor(sorted(CAUSAL32)[0])):
+        with pytest.raises(pytest.skip.Exception) as e:
+            call()
+        assert "TS1331" in str(e.value)
+
+
+def test_xvendor_bits_causal32_takes_the_backend(monkeypatch):
+    """`xvendor_bits.py run-causal32 out.json --backend metal`: the backend option, not two case names."""
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import xvendor_bits
+    seen = []
+    monkeypatch.setattr(xvendor_bits, "run", lambda path, only=None, backend="cuda", extra=False:
+                        seen.append((path, only, backend, extra)))
+    xvendor_bits.main(["run-causal32", "o.json", "--backend", "metal"])
+    xvendor_bits.main(["run", "o.json", "pointwise_float32"])
+    assert seen == [("o.json", None, "metal", True), ("o.json", {"pointwise_float32"}, "cuda", False)]

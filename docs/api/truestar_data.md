@@ -12,11 +12,13 @@ saved position. ``StreamLoader`` streams records from shard files with the same 
 ``FolderSource`` (a folder of files), ``LinesSource`` and ``JsonLinesSource`` (text and JSONL).
 ```
 
-21 public names, 21 with a docstring.
+23 public names, 23 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
 | [`Loader`](#loader) | class | Batches of ``source`` for one data parallel rank. |
+| [`BucketLoader`](#bucketloader) | class | Batches of ``source`` for one data parallel rank where every batch holds items of one bucket. |
+| [`bucket_plan`](#bucket_plan) | function | The global batches of one epoch: a list of ``(bucket id, item indices)``, each of |
 | [`StreamLoader`](#streamloader) | class | Batches from a stream of records in shard files, the same on every machine and resumable. |
 | [`json_lines`](#json_lines) | function | The records of a JSON lines file, one parsed object per non empty line (UTF-8). |
 | [`npy_rows`](#npy_rows) | function | The rows of a ``.npy`` file as a read only memory map (a sequence, so a resume seeks). |
@@ -201,6 +203,161 @@ Raises:
     TS1382: when ``state`` is not a loader state or its settings differ from this loader's (an elastic resume
         with ``drop_last=True`` and another world size too).
     TS1383: when the dataset length or fingerprint changed.
+```
+
+## BucketLoader
+
+class: `BucketLoader(source, batch_size, buckets, *, seed=0, shuffle=True, rank=0, world=1, transform=None, collate=None, workers=0, mode='thread', prefetch=2, pin_memory=False, device=None, as_torch=True, shared_memory=True)`
+
+```text
+Batches of ``source`` for one data parallel rank where every batch holds items of one bucket.
+
+``buckets`` gives each item's bucket key: a sequence of ``len(source)`` keys (an int, a string or a
+tuple such as ``(frames, height, width)``) or a function ``key(i)`` called once per item at
+construction. ``batch_size`` is an int or a dict ``{key: per rank batch size}`` (larger batches
+for small resolutions keep the tokens per step near constant). Every rank serves the same number
+of batches per epoch, and step k of every rank comes from the same bucket. Workers, shared memory,
+pinned memory, transforms and the per sample keys are those of ``Loader``.
+
+Args:
+    source: the data, as for ``Loader``.
+    batch_size: per rank batch size, an int or a dict from bucket key to an int (every key needed).
+    buckets: the bucket key of every item, a sequence or a function of the index.
+    seed: keys the plan and every sample's transform key; default 0.
+    shuffle: True (default) shuffles items within buckets and batches across buckets.
+    rank: this data parallel rank, in [0, world); default 0.
+    world: the number of data parallel ranks, at least 1; default 1.
+    transform: ``transform(sample, key)``; default None.
+    collate: ``collate(samples)``; default None.
+    workers: worker threads or processes; default 0.
+    mode: "thread" (default) or "process".
+    prefetch: batches in flight per worker; default 2.
+    pin_memory: False (default); True pins the tensors when CUDA is available.
+    device: where to move each batch; default None.
+    as_torch: True (default) gives torch tensors.
+    shared_memory: True (default; process workers only) passes batches through shared memory.
+Returns:
+    The loader. ``len(loader)`` is the batches per epoch (the same on every rank), ``keys`` the
+    sorted bucket keys, ``batch_keys(epoch)`` the bucket key of every batch of an epoch,
+    ``dropped(epoch)`` how many items an epoch leaves out, and ``state_dict`` / ``load_state_dict``
+    save and resume the position (global batches served).
+Raises:
+    TS1380 (DataError): for a bad setting, a bucket list of the wrong length, or a batch size dict
+        missing a key.
+    TS1382 (DataError): from ``load_state_dict``, when the saved position has other settings.
+    TS1383 (DataError): from ``load_state_dict``, when the dataset or its buckets changed.
+Example:
+    import numpy as np
+    from truestar.data import ArraySource, BucketLoader
+
+    x = np.arange(20, dtype=np.float32)
+    keys = [(16, 16) if i % 2 else (8, 32) for i in range(20)]
+    loader = BucketLoader(ArraySource(x), {(8, 32): 4, (16, 16): 2}, keys, seed=3, world=2, rank=0)
+    assert len(loader) == 1 + 2                     # 10 items // (2 x 4) and 10 // (2 x 2): whole batches only
+    epoch = list(loader)
+    assert [len(b) for b in epoch] == [{(8, 32): 4, (16, 16): 2}[k] for k in loader.batch_keys(0)]
+    for b, k in zip(epoch, loader.batch_keys(0)):  # one bucket per batch
+        assert all((keys[int(i)] == k) for i in b.tolist())
+    other = BucketLoader(ArraySource(x), {(8, 32): 4, (16, 16): 2}, keys, seed=3, world=2, rank=1)
+    assert len(other) == len(loader)                # equal step counts on every rank
+```
+
+### BucketLoader.plan
+
+method: `plan(self, epoch=None)`
+
+```text
+The global batches of ``epoch`` (default: the current one), as ``(bucket id, item indices)``.
+
+Args:
+    epoch: epoch number (int, default None, the current epoch).
+Returns:
+    A list of ``(bucket id, int64 array of world * batch size indices)``.
+```
+
+### BucketLoader.batch_keys
+
+method: `batch_keys(self, epoch=None)`
+
+```text
+The bucket key of every batch of ``epoch``, in order (the same list on every rank).
+
+Args:
+    epoch: epoch number (int, default None, the current epoch).
+Returns:
+    A list of bucket keys.
+```
+
+### BucketLoader.dropped
+
+method: `dropped(self, epoch=None)`
+
+```text
+How many items ``epoch`` does not serve (each bucket's rest after its last whole global batch).
+
+Args:
+    epoch: epoch number (int, default None, the current epoch).
+Returns:
+    An int.
+```
+
+### BucketLoader.epoch_size
+
+property
+
+```text
+Items served per epoch across all ranks.
+```
+
+### BucketLoader.bucket_fingerprint
+
+method: `bucket_fingerprint(self)`
+
+```text
+sha256 over the bucket keys, the bucket of every item and the batch sizes (hex, 16 chars).
+```
+
+### BucketLoader.state_dict
+
+method: `state_dict(self)`
+
+```text
+The position as plain JSON: the loader's state plus the bucket identity.
+```
+
+### BucketLoader.load_state_dict
+
+method: `load_state_dict(self, state, elastic=False)`
+
+```text
+Continue from ``state`` (from ``state_dict``): the next batch is the one the uninterrupted loader
+would serve. Another world size is refused (the plan depends on it).
+
+Args:
+    state: a dict from ``state_dict``.
+    elastic: must be False (default); a bucketed plan is not re sharded.
+Raises:
+    TS1382: when ``state`` is not a bucket loader state or its settings differ.
+    TS1383: when the dataset or its buckets changed.
+```
+
+## bucket_plan
+
+function: `bucket_plan(bucket_ids, sizes, seed, epoch, world, shuffle=True)`
+
+```text
+The global batches of one epoch: a list of ``(bucket id, item indices)``, each of
+``world * sizes[bucket id]`` items.
+
+Args:
+    bucket_ids: int64 array, the bucket id of every item (ids index ``sizes``).
+    sizes: per rank batch size of each bucket id.
+    seed: the loader's seed (int).
+    epoch: epoch number (int).
+    world: number of data parallel ranks (int).
+    shuffle: shuffle items within buckets and batches across buckets (default True).
+Returns:
+    The list of global batches in the order they are served.
 ```
 
 ## StreamLoader

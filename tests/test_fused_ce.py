@@ -1,10 +1,10 @@
-"""fused_cross_entropy (EW-12, R1-2): the reference, the lowering, the CPU fallback and the CUDA
+"""fused_cross_entropy (EW-12): the reference, the lowering, the CPU fallback and the CUDA
 kernel agree with torch and with each other.
 
 Covered: an ignored target in row 0 (the kernel once loaded logits[row*stride - 100]), every row
 ignored under "mean" (0/0 = NaN, as torch), an ignore_index that is a class, int32 targets,
 non contiguous logits, row offsets past 2**31 elements, float64 logits kept float64, -inf and NaN
-logits, class counts past one chunk, forward mode (jvp) and a Hessian through the lowering, and
+logits, class counts past one chunk, forward mode (pushforward) and a Hessian through the lowering, and
 the reverse pass keeping the op whole.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ from truestar import ir
 from truestar import train as T
 from truestar.compiler import compile_program
 from truestar.compiler.fused_ce import fused_cross_entropy
-from truestar.ir.forward import hessian, jvp
+from truestar.ir.forward import hessian, pushforward
 
 F64 = torch.float64
 CUDA = torch.cuda.is_available()
@@ -54,7 +54,7 @@ def test_reference_lowering_and_cpu_fallback_match_torch(case, reduction):
     assert abs(got.item() - want.item()) <= 1e-14 * abs(want.item())
     assert abs(ref.item() - want.item()) <= 1e-14 * abs(want.item())
     # the lowering (forward mode reads it) computes the same loss
-    (low,) = ir.run(jvp(prog, ["x"]), x, t, torch.zeros_like(x))[:1]
+    (low,) = ir.run(pushforward(prog, ["x"]), x, t, torch.zeros_like(x))[:1]
     assert abs(low.item() - want.item()) <= 1e-14 * abs(want.item())
 
 
@@ -67,13 +67,13 @@ def test_every_row_ignored_mean_is_nan_like_torch():
     assert fused_cross_entropy(x, t, "sum", -100).item() == 0.0
 
 
-def test_jvp_and_hessian_of_cross_entropy_match_torch():
+def test_pushforward_and_hessian_of_cross_entropy_match_torch():
     g = torch.Generator().manual_seed(1)
     x = torch.randn(5, 7, generator=g, dtype=F64)
     v = torch.randn(5, 7, generator=g, dtype=F64)
     t = torch.tensor([0, 3, -100, 6, 2])
     prog = _prog(5, 7, "mean")
-    loss, tan = ir.run(jvp(prog, ["x"]), x, t, v)
+    loss, tan = ir.run(pushforward(prog, ["x"]), x, t, v)
     _, want_tan = torch.func.jvp(lambda a: F.cross_entropy(a, t), (x,), (v,))
     assert abs(tan.item() - want_tan.item()) <= 1e-12 * abs(want_tan.item())
     out = ir.run(hessian(prog, ["x"]), x, t)

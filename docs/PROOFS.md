@@ -4,7 +4,7 @@ Truestar's exactness and determinism claims rest on a few small theorems. They a
 in Lean 4 (no `sorry`; the axioms used are Lean's standard `propext`, `Classical.choice` and
 `Quot.sound`, no `native_decide`).
 
-* `proofs/lean/`: Lean core only (no mathlib). T1, T2, T3, T6, T8 (uniqueness half only), T9, the instantiation at the
+* `proofs/lean/`: Lean core only (no mathlib). T1, T1L, T2, T3, T6, T8 (uniqueness half only), T9, T10, the instantiation at the
   Python constants, and the cross check executable.
 * `proofs/lean-analysis/`: needs real numbers, so it uses mathlib (pinned to commit
   `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, the `v4.36.0` tag). T4, T5 and T7 (T7 in real arithmetic; its rounding bound is not done).
@@ -23,8 +23,9 @@ PATH it also builds, runs the cross check, and checks that weakened constants fa
 
 ## The constants link: the build fails if a constant is weakened
 
-`scripts/gen_lean_constants.py` reads the constants of `src/truestar/kernel/tcexact.py` (with
-`ast`, no import) and writes `proofs/lean/TruestarProofs/Constants.lean`.
+`scripts/gen_lean_constants.py` reads the constants of `src/truestar/kernel/tcexact.py` and the
+`CDNA3_*` widths of `src/truestar/devsim/tensorcore.py` (with `ast`, no import) and writes
+`proofs/lean/TruestarProofs/Constants.lean`.
 `TruestarProofs/Instances.lean` instantiates the theorems at those values and discharges every
 side condition with `decide`, so `lake build` fails when:
 
@@ -36,9 +37,20 @@ side condition with `decide`, so `lake build` fails when:
 | `MAX_KB` above 128, `PORTABLE_BK` above `MAX_KB` | `block_consts_ok` (T3's block sum bound is for 128 columns) |
 | `TOP_MAX` not 127, `LOW_MAX` not 64, `DIGIT_BITS` not 7, `DIGITS` not 3 | `digit_consts_ok` |
 | `SUM_BITS` such that `2,605,056 >= 2^SUM_BITS` | `sum_bits_ok` |
+| in `devsim/tensorcore.py`: `CDNA3_PROD_FRAC_BITS` below `TC_FRAC_BITS_MIN`, `CDNA3_DOT_FRAC_BITS` or `CDNA3_NORM_FRAC_BITS` below 23, `CDNA3_NORM_MIN_EXP` above 23 | `cdna3_shared_window`, `cdna3_widths_ok`, `cdna3_floor_ok` (`AmdInstances.lean`) |
 
 `tests/test_lean_constants.py` fails if the generated file is stale or differs from the imported
 module's values.
+
+The same script writes `proofs/lean/TruestarProofs/AccConstants.lean` from `kernel/accwidth.py` and
+`kernel/ozaki2.py`; `AccWidth.lean` (T10) checks them with `decide`:
+
+| change | why the build fails |
+|---|---|
+| `INT32_MAX` not `2^31 - 1`, `INT64_MAX` not `2^63 - 1` | `int32_limit_ok`, `int64_limit_ok` |
+| `INT8_MAG` not 128 (it must cover -128) | `int8_mag_ok` |
+| ozaki2 `MAX_K` with `MAX_K * 128 * 128 > 2^31 - 1`, or `RESIDUE_MAG` raised so | `crt_k_ok` |
+| tcexact `MAX_KB * TOP_MAX * TOP_MAX > 2^31 - 1` | `tc_digit_k_ok` |
 
 Note on the window: the proof itself holds from 23 fraction bits (at `E = 23` the grid is
 `2^0 = 1`, so integers lose nothing; `tcexact.py`'s docstring says the same for sm_70). 24 is the
@@ -79,6 +91,30 @@ holds for every split of every permutation of the products into groups.
 order); `chain_window` (every intermediate accumulator is `C` plus the partial sum, inside
 `[2^23, 2^24)`); `Inst.fp16_engine_exact` (all of it at the constants of tcexact.py, for every
 digit weight `w` and every K block of at most `MAX_KB` columns whose digits satisfy T3).
+
+## T1L: the exact window on a unit that adds c after the products (`TCWindowLate.lean`, `AmdInstances.lean`)
+
+**Plain words.** AMD CDNA3's FP16 and BF16 MFMA (MI300A, MI300X) do not align `c` with the products:
+they sum the products alone, then join `c` in a second stage with two round down cuts
+(docs/TENSOR_CORE_MODELS.md section 7). The fp16 engine's chains are still exact there: every
+product is an integer below `2^14`, every accumulator value an integer in `[2^23, 2^24)`, and every
+stage's grid is at most one integer.
+
+**Hardware model (the assumptions).** One step cuts the products toward zero to `pF` fraction bits
+below their largest exponent `E` and adds them into `t`; if `c`'s exponent is at most `E`, `c` is cut
+toward minus infinity to the same grid and `t + c` is rounded once; else `t` is cut toward minus
+infinity to `tF` bits below `c`'s exponent, added to `c`, cut toward minus infinity to `nF` bits
+below the sum's leading exponent (at least a floor) and rounded once. Steps chain. The theorem
+assumes `pF, tF, nF >= 23` and a floor at most `2^23` (CDNA3: 24, 32, 31, -126, Khattak, Mikaitis and
+Graziani arXiv 2609.14845 Algorithm 1; Xie et al. arXiv 2511.10909 Algorithm 10), exponents never
+above the true ones, and a final rounding that returns integers below `2^24` unchanged.
+
+**Statements.** `late_group_exact`, `late_chain_exact`, `late_chain_exact_perm` (any grouping and
+order), and `Inst.cdna3_fp16_engine_exact` (at the CDNA3 constants, for every digit weight and K
+block of at most `MAX_KB` columns). The Python side runs the same claim through the bit level model
+(`tests/test_amd_matrix_model.py`) and decides it per instruction (`kernel/tcwindow.py`). **Owed:**
+Lean is not installed on the box where T1L was written: `lake build` has not been run on it (see
+OWED_GPU.md); `TcCheck` does not yet cross check the late model against the Python simulator.
 
 ## T2: determinism under a fixed reduction order (`Determinism.lean`)
 
@@ -141,7 +177,7 @@ adds in another order has other partial sums: the rule is checked against that o
 code's first order rule `u sum_k |s_k|` times any `c >= (1 + u)^n` is a bound; the check
 multiplies sigma by at least 8, and `(1 + 2^-24)^n <= 8` for `n` up to 3.4e7);
 `partial_le_checkpoint` and `chunk_sum_le` (inside a chunk, `|s_k| <= |s_end| + a`, so
-`n_b (|s_end| + a)` bounds the chunk's share, as `_partial_sum_sigma` charges it);
+`n_b (|s_end| + a)` bounds the chunk's share, as `_partial_sum_sigma` charges it in its rigorous tier);
 `err_eq_sum_steps`, `nearest_step_le`, `split_small` (the error is the sum of step errors; with
 round to nearest onto a set holding the old sum a step's error is at most its term; so the terms
 the probabilistic tier charges in full, those below one ulp of the running sum, bound their part
@@ -186,6 +222,28 @@ a given reconstruction formula produces those residues).
 e4m3fnuz is half of e4m3fn on every code except 0x7F, 0xFF, 0x80, and positive e4m3fn codes are
 strictly increasing. The decoders are compared with torch's float8 dtypes on all 256 codes by the
 cross check.
+
+## T10: the narrowest exact accumulator (`AccWidth.lean`)
+
+**Plain words.** If every activation is at most `A` in magnitude, every partial sum of a chunk of
+products `a_k w_k`, over any subset of its terms and in any order, is at most `A * sum |w_k|`
+(the triangle inequality). So when `A * sum |w_k| <= 2^31 - 1` an int32 accumulator returns the
+exact integer whatever reduction tree the hardware uses, and chunk totals added in int64 are exact
+within `2^63 - 1`. That is the rule `kernel/accwidth.py` applies to choose a width ahead of time
+(docs/ACC_WIDTH.md).
+
+**Model.** int32 and int64 addition are wrapping `BitVec` additions; a reduction is any `Tree` of
+T2 over the chunk's terms. **Statements.** `term_le`, `dot_abs_le` (the triangle inequality),
+`l1_sublist`, `partial_le` (every partial sum, any `Subperm` of the chunk), `wrap_tree` (wrapping
+addition along any tree is the sum modulo `2^n`), `chunk_int32_exact`, `combine_int64_exact`, and the
+instances at the generated constants (`int32_limit_ok`, `int64_limit_ok`, `int8_mag_ok`,
+`int8_covers`, `crt_k_ok`, `tc_digit_k_ok`).
+
+**Assumed, not proved.** That the accumulator a kernel uses is a wrapping (or a never saturating)
+int32 adder; `tests/test_accwidth.py` runs torch's CPU int32 matmul at the boundary (a weight set
+exactly at `2^31 - 1` and one past it). **Status.** Written where Lean is not installed: `lake build`
+of `AccWidth.lean` has not been run yet (owed, OWED_GPU.md); the Python side of every instance is
+checked by `tests/test_lean_constants.py`.
 
 ## Cross check against the Python simulator
 

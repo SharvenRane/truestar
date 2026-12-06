@@ -1,6 +1,6 @@
 """Edge values of the coverage 4 lowerings (ir/importer_scans.py, ir/importer_linalg.py,
 ir/export_twins.py, the keyed bernoulli and randperm, detach as ``frozen``). Values, gradients,
-vmap and forward mode of the smooth cases are in tests/test_op_coverage.py (core_ops)."""
+batching and forward mode of the smooth cases are in tests/test_op_coverage.py (core_ops)."""
 
 import math
 
@@ -322,11 +322,194 @@ def test_singular_and_not_positive_definite_stop_the_program():
             ir.run(prog, bad)
 
 
-def test_eigenvectors_and_large_matrices_are_refused_with_the_reason():
+def test_eigenvectors_are_refused_with_the_reason():
     with pytest.raises(UnsupportedOpError, match="eigenvectors"):
         ir.import_module(_Call(lambda a: torch.linalg.eigh(a).eigenvectors), (_sym(3, 1),))
-    with pytest.raises(UnsupportedOpError, match="capped"):
-        ir.import_module(_Call(torch.linalg.inv), (torch.eye(65, dtype=F64),))
+
+
+def _well(n, seed, lead=()):
+    """A well conditioned n by n matrix: n^-1/2 randn plus 3 I."""
+    a = torch.randn(*lead, n, n, generator=torch.Generator().manual_seed(seed), dtype=F64) / math.sqrt(n)
+    return a + 3 * torch.eye(n, dtype=F64)
+
+
+def _spd(n, seed):
+    a = torch.randn(n, n, generator=torch.Generator().manual_seed(seed), dtype=F64) / math.sqrt(n)
+    return a @ a.mT + torch.eye(n, dtype=F64)
+
+
+# past the old 64 row cap of the unrolled programs (TS861 there): one loop per algorithm now
+_PAST_CAP = [
+    ("inv_80", torch.linalg.inv, _well(80, 21, (2,))),
+    ("det_70", torch.linalg.det, _well(70, 22, (2,))),
+    ("solve_72", lambda a: torch.linalg.solve(a, a[..., :3] * 2.0), _well(72, 23)),
+    ("cholesky_96", torch.linalg.cholesky, _spd(96, 24)),
+    ("qr_tall_Q_100x70", lambda a: torch.linalg.qr(a).Q, torch.randn(100, 70, generator=torch.Generator().manual_seed(25), dtype=F64)),
+    ("qr_wide_R_66x90", lambda a: torch.linalg.qr(a).R, torch.randn(66, 90, generator=torch.Generator().manual_seed(26), dtype=F64)),
+    ("eigvalsh_80", torch.linalg.eigvalsh, _sym(80, 27)),
+    ("eigvalsh_odd_65", torch.linalg.eigvalsh, _sym(65, 28)),
+    ("svdvals_40x50", torch.linalg.svdvals, torch.randn(40, 50, generator=torch.Generator().manual_seed(29), dtype=F64)),
+    ("expm_96", torch.linalg.matrix_exp, torch.randn(96, 96, generator=torch.Generator().manual_seed(30), dtype=F64) / 4),
+]
+
+
+@pytest.mark.parametrize("name,fn,x", _PAST_CAP, ids=[p[0] for p in _PAST_CAP])
+def test_linalg_past_the_old_row_cap_matches_torch_float64(name, fn, x):
+    got, want = _run(fn, x), fn(x)
+    assert got.shape == want.shape
+    err = (got - want).abs().max()
+    assert (err <= 1e-12 * want.abs().max().clamp_min(1.0)).item(), (name, err)
+
+
+@pytest.mark.parametrize("fn,small,large", [
+    (torch.linalg.inv, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+    (torch.linalg.det, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+    (torch.linalg.cholesky, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+    (lambda a: torch.linalg.qr(a).Q, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+    (torch.linalg.eigvalsh, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+    (torch.linalg.matrix_exp, torch.eye(4, dtype=F64), torch.eye(48, dtype=F64)),
+], ids=["inv", "det", "cholesky", "qr", "eigvalsh", "matrix_exp"])
+def test_linalg_program_size_does_not_grow_with_the_matrix(fn, small, large):
+    """Each algorithm is a loop over its index: the same nodes at 4 and at 48 rows (the unrolled
+    programs grew with n squared or cubed and were capped at 64 rows)."""
+    def size(p):
+        total = 0
+        for n in p.nodes:
+            total += 1
+            for k in ("body", "cond"):
+                if isinstance(n.attrs.get(k), ir.Program):
+                    total += size(n.attrs[k])
+        return total
+    a = size(ir.import_module(_Call(fn), (small,)))
+    b = size(ir.import_module(_Call(fn), (large,)))
+    assert a == b, (a, b)
+    assert any(n.op == "loop" for n in ir.import_module(_Call(fn), (small,)).nodes)
+
+
+def _orth(n, seed):
+    q, _ = torch.linalg.qr(torch.randn(n, n, generator=torch.Generator().manual_seed(seed), dtype=F64))
+    return q
+
+
+def _from_spectrum(ev, seed):
+    q = _orth(len(ev), seed)
+    a = q @ torch.diag(torch.tensor(ev, dtype=F64)) @ q.mT
+    return (a + a.mT) / 2
+
+
+# 12 fixed sweeps of the sorted pair rotation left rand 200 off by 0.354
+# (of 40) and graded 80 off by 1395, silently. Now: small angle rotations until converged, else TS505.
+_SPECTRA = {
+    "rand_128": lambda: _sym(128, 3),
+    "rand_200": lambda: _sym(200, 4),
+    "cluster_96": lambda: _from_spectrum([1.0 + 1e-9 * (i % 3) for i in range(90)] + [2.0, 3.0, -5.0, 7.0, 0.0, 1e-12], 5),
+    "graded_80": lambda: _from_spectrum([10.0 ** (-8 + 16 * i / 79) for i in range(80)], 6),
+    "rank1_100": lambda: (lambda v: v @ v.mT)(torch.randn(100, 1, generator=torch.Generator().manual_seed(7), dtype=F64)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SPECTRA))
+def test_eigvalsh_converges_on_large_clustered_and_graded_spectra(name):
+    a = _SPECTRA[name]()
+    prog = ir.import_module(_Call(torch.linalg.eigvalsh), (a,))
+    got, again = ir.run(prog, a)[0], ir.run(prog, a)[0]
+    want = torch.linalg.eigvalsh(a)
+    assert torch.equal(got.view(torch.int64), again.view(torch.int64))
+    err = (got - want).abs().max().item()
+    assert err <= 1e-12 * max(want.abs().max().item(), 1.0), (name, err)
+
+
+def test_svdvals_of_a_270_row_embedding_converges():
+    a = torch.randn(150, 120, generator=torch.Generator().manual_seed(8), dtype=F64)
+    got, want = _run(torch.linalg.svdvals, a), torch.linalg.svdvals(a)
+    assert (got - want).abs().max().item() <= 1e-12 * want.abs().max().item()
+
+
+def test_eigvalsh_that_does_not_converge_stops_the_program(monkeypatch):
+    """A spectrum is converged or not returned: NaN entries never converge, and a sweep cap too small
+    for the matrix (forced here) refuses instead of returning the unconverged diagonal."""
+    from truestar.ir import importer_linalg as L
+
+    a = _sym(40, 9)
+    bad = a.clone()
+    bad[3, 5] = bad[5, 3] = NAN
+    prog = ir.import_module(_Call(torch.linalg.eigvalsh), (a,))
+    with pytest.raises(RuntimeRequirementError, match="did not converge"):
+        ir.run(prog, bad)
+    monkeypatch.setattr(L, "jacobi_sweep_cap", lambda n: 1)
+    prog = ir.import_module(_Call(torch.linalg.eigvalsh), (a,))
+    with pytest.raises(RuntimeRequirementError, match="did not converge in 1 sweeps"):
+        ir.run(prog, a)
+
+
+@pytest.mark.parametrize("name", ["eigvalsh", "svdvals"])
+def test_compiled_cpu_float32_eigenvalues_are_batch_invariant(name):
+    """Each matrix stops when it converged and is then frozen, so row 0 has the same bits alone and in
+    a batch of 3 (the while loop runs until the slowest matrix converged)."""
+    from truestar.compiler import compile_program
+
+    fn = {"eigvalsh": lambda t: torch.linalg.eigvalsh(t + t.mT), "svdvals": torch.linalg.svdvals}[name]
+    x = torch.randn(3, 40, 40, generator=torch.Generator().manual_seed(9), dtype=F64)
+    cp3 = compile_program(ir.import_module(_Call(fn), (x,)), "cpu", "float32")
+    cp1 = compile_program(ir.import_module(_Call(fn), (x[:1],)), "cpu", "float32")
+    a, b = cp3([x.float()])[0], cp3([x.float()])[0]
+    one = cp1([x[:1].float().contiguous()])[0]
+    assert torch.equal(a, b) and torch.equal(a[0], one[0])
+    assert ((a.double() - fn(x)).abs().max() <= 1e-4 * fn(x).abs().max()).item()
+
+
+def test_singular_pivot_past_the_old_cap_still_stops_the_program():
+    bad = _well(70, 31)
+    bad[5] = 0.0      # a zero row stays exactly zero through the elimination: a zero pivot at the end
+    prog = ir.import_module(_Call(torch.linalg.inv), (_well(70, 32),))
+    with pytest.raises(RuntimeRequirementError, match="singular"):
+        ir.run(prog, bad)
+
+
+_COMPILED_PAST_CAP = {
+    "inv": lambda t: torch.linalg.inv(t / 9.0 + 3 * torch.eye(t.shape[-1], dtype=t.dtype)),
+    "det": lambda t: torch.linalg.det(t / 9.0 + torch.eye(t.shape[-1], dtype=t.dtype)),
+    "cholesky": lambda t: torch.linalg.cholesky(t @ t.mT / 80.0 + torch.eye(t.shape[-1], dtype=t.dtype)),
+    "matrix_exp": lambda t: torch.linalg.matrix_exp(t / 20.0),
+    "eigvalsh": lambda t: torch.linalg.eigvalsh(t + t.mT),
+    "qr": lambda t: torch.linalg.qr(t).R,
+}
+
+
+def _compiled_past_cap(name, device, **kw):
+    from truestar.compiler import compile_program
+
+    fn = _COMPILED_PAST_CAP[name]
+    x = torch.randn(2, 80, 80, generator=torch.Generator().manual_seed(33), dtype=F64)
+    prog = ir.import_module(_Call(fn), (x,))
+    cp = compile_program(prog, device, "float32", **kw)
+    xf = x.float().to(device)
+    got = cp([xf])[0]
+    again = cp([xf])[0]
+    want = fn(x)
+    assert torch.equal(got, again), name               # bitwise on a rerun
+    assert ((got.double().cpu() - want).abs().max() <= 1e-3 * want.abs().max()).item(), name
+    assert cp.report.fallbacks == [], cp.report.fallbacks
+
+
+@pytest.mark.parametrize("name", sorted(_COMPILED_PAST_CAP))
+def test_compiled_cpu_float32_runs_the_linalg_loops_past_the_old_cap(name):
+    _compiled_past_cap(name, "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("name", sorted(_COMPILED_PAST_CAP))
+def test_compiled_cuda_float32_runs_the_linalg_loops_past_the_old_cap(name):
+    _compiled_past_cap(name, "cuda")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_compiled_cuda_matrix_exp_second_call_with_automatic_graphs():
+    """matrix_exp's 1 norm require (a host read) at the top of the program broke the automatic CUDA
+    graph of the second call and the call after failed (cudaErrorStreamCaptureInvalidated, integ-next
+    c4034a66, already at 3 by 3). The plan's host reads now keep it on ordinary calls
+    (tests/test_graph_host_reads.py)."""
+    _compiled_past_cap("matrix_exp", "cuda")
 
 
 _COMPILED = {

@@ -24,7 +24,10 @@ def add_parser(sub) -> None:
     p.add_argument("--reference", help="float64 reference logits, to tell rounding from a less accurate path")
     p.add_argument("--tolerance", type=float, default=None, help="TS703 extra relative error allowed")
     p.add_argument("--json", dest="json_path", help="also write the report as JSON here")
-    p.add_argument("--format", choices=("text", "agent"), default="text")
+    p.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    p.add_argument("--allow-pickle", action="store_true",
+                   help="read .pt files you trust (in a separate process); refused by default (TS1980)")
 
 
 def run(a) -> int:
@@ -32,7 +35,8 @@ def run(a) -> int:
 
     from . import DEFAULT_TOL, check_files
     try:
-        rep = check_files(a.full, a.cached, a.reference, a.tolerance if a.tolerance is not None else DEFAULT_TOL)
+        rep = check_files(a.full, a.cached, a.reference, a.tolerance if a.tolerance is not None else DEFAULT_TOL,
+                          allow_pickle=getattr(a, "allow_pickle", False))
     except (FileNotFoundError, ValueError, KeyError, RuntimeError) as exc:
         msg = f"{type(exc).__name__}: {exc}"
         if a.format == "agent":

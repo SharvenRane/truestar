@@ -1,4 +1,4 @@
-"""R3-2: pool reuse across streams.
+"""pool reuse across streams.
 
 A block used on a side stream (a launch on a stream other than the one the memory was taken for)
 must not be handed out again before that side stream's work is done. Fake streams and events make

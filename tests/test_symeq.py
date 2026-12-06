@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from truestar import kernelbench as kb
+from truestar import kernelcases as kb
 from truestar.symeq import EQUIVALENT, NOT_EQUIVALENT, UNKNOWN, check_equivalence
 
 

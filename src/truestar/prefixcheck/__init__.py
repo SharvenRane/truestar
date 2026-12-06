@@ -43,6 +43,21 @@ DEFAULT_TOL = 1e-3   # TS703: allowed extra relative error of the cached run aga
 
 @dataclass
 class PrefixReport:
+    """Result of :func:`compare`.
+
+    Args:
+        bitwise: the logits have the same dtype and bits.
+        max_abs: largest absolute logit difference.
+        first_token: first token (along the second to last axis) that differs, or None when bitwise.
+        tokens: number of tokens compared.
+        first_layer: first layer whose tensors differ, in the order given, or None.
+        layer_diffs: largest absolute difference per layer.
+        error_full: full prefill's error relative to the reference's largest value, or None.
+        error_cached: cached run's error relative to the reference's largest value, or None.
+        tolerance: allowed extra relative error of the cached run (TS703).
+        issues: ``{"code", "message"}`` dicts (TS704, TS702, TS703).
+    """
+
     bitwise: bool
     max_abs: float
     first_token: Optional[int]          # first token (along the second to last axis) that differs
@@ -56,15 +71,18 @@ class PrefixReport:
 
     @property
     def codes(self) -> List[str]:
+        """The codes of ``issues``, in order."""
         return [i["code"] for i in self.issues]
 
     def to_dict(self) -> Dict[str, Any]:
+        """Plain data for JSON."""
         return {"bitwise": self.bitwise, "max_abs_difference": self.max_abs, "first_token": self.first_token,
                 "tokens": self.tokens, "first_layer": self.first_layer, "layer_max_abs": self.layer_diffs,
                 "error_full_vs_reference": self.error_full, "error_cached_vs_reference": self.error_cached,
                 "tolerance": self.tolerance, "issues": self.issues}
 
     def to_text(self) -> str:
+        """Readable report: verdict, first differing token and layer, reference errors, issues."""
         lines = [f"prefix cache check: {'BITWISE' if self.bitwise else 'DIVERGENT'} over {self.tokens} tokens"]
         if not self.bitwise:
             lines.append(f"  first token that differs: {self.first_token}, largest difference {self.max_abs:.3e}")
@@ -85,7 +103,19 @@ def _rel(a: torch.Tensor, ref: torch.Tensor) -> float:
 def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict[str, torch.Tensor]] = None,
             cached_layers: Optional[Dict[str, torch.Tensor]] = None, reference: Optional[torch.Tensor] = None,
             tolerance: float = DEFAULT_TOL) -> PrefixReport:
-    """Compare a full prefill's logits with a cached prefix run's, at the same new tokens."""
+    """Compare a full prefill's logits with a cached prefix run's, at the same new tokens.
+
+    Args:
+        full: logits of the full prefill ``[..., tokens, vocab]``.
+        cached: logits of the cached prefix run, same shape (ValueError otherwise).
+        full_layers: per layer tensors of the full run, keyed by layer name in model order, or None.
+        cached_layers: the cached run's tensors under the same names, or None.
+        reference: float64 reference logits, or None.
+        tolerance: allowed extra relative error of the cached run before TS703.
+
+    Returns:
+        :class:`PrefixReport` with TS704 when bitwise, else TS702 and possibly TS703.
+    """
     if tuple(full.shape) != tuple(cached.shape):
         raise ValueError(f"the two runs' logits have different shapes {tuple(full.shape)} and {tuple(cached.shape)}")
     f, c = full.detach().cpu(), cached.detach().cpu()
@@ -120,29 +150,55 @@ def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict
     return rep
 
 
-def _load(path: str) -> Dict[str, Any]:
+def _load(path: str, allow_pickle: bool = False) -> Dict[str, Any]:
     if not os.path.exists(path):
         raise FileNotFoundError(path)
-    if path.endswith(".npz"):
-        import numpy as np
-        z = np.load(path)
-        out: Dict[str, Any] = {"logits": torch.from_numpy(z["logits"])}
-        layers = {k[len("layers/"):]: torch.from_numpy(z[k]) for k in z.files if k.startswith("layers/")}
+    from ..interop import safeload
+    t = safeload.load_tensors(path, allow_pickle=allow_pickle, allow_nonfinite=True)
+    if t.format == "npz":
+        out: Dict[str, Any] = {"logits": t["logits"]}
+        layers = {k[len("layers/"):]: v for k, v in t.items() if k.startswith("layers/")}
         if layers:
             out["layers"] = layers
         return out
-    d = torch.load(path, map_location="cpu", weights_only=True)
-    if isinstance(d, torch.Tensor):
-        return {"logits": d}
+    if t.format == "safetensors":   # a save_structured dump keeps its nesting in the metadata
+        from ..interop.safetensors_np import read_header
+        if "truestar.structure" in read_header(path)[1]:
+            d = safeload.load_structured(path)
+            if isinstance(d, torch.Tensor):
+                return {"logits": d}
+            if not isinstance(d, dict) or "logits" not in d:
+                raise ValueError(f"{path}: no 'logits' entry")
+            return d
+    if set(t) == {"tensor"}:
+        return {"logits": t["tensor"]}
+    # split only on the first "layers." prefix: layer names may hold dots or be numbers
+    d: Dict[str, Any] = {k: v for k, v in t.items() if not k.startswith("layers.")}
+    layers = {k[len("layers."):]: v for k, v in t.items() if k.startswith("layers.")}
+    if layers:
+        d["layers"] = layers
     if "logits" not in d:
         raise ValueError(f"{path}: no 'logits' entry")
     return d
 
 
 def check_files(full_path: str, cached_path: str, reference_path: Optional[str] = None,
-                tolerance: float = DEFAULT_TOL) -> PrefixReport:
-    """``compare`` on files: ``.pt`` (a tensor, or a dict with ``logits`` and optionally a dict
-    ``layers``) or ``.npz`` (``logits`` and ``layers/<name>`` arrays), from any engine."""
-    a, b = _load(full_path), _load(cached_path)
-    ref = _load(reference_path)["logits"] if reference_path else None
+                tolerance: float = DEFAULT_TOL, allow_pickle: bool = False) -> PrefixReport:
+    """``compare`` on files: ``.safetensors`` (``logits`` and ``layers.<name>``, or one tensor), ``.npz``
+    (``logits`` and ``layers/<name>`` arrays), or with ``allow_pickle`` a ``.pt`` file you trust (a tensor, or a
+    dict with ``logits`` and optionally a dict ``layers``; read in a separate process, docs/SAFE_LOADING.md).
+    A pickle file without ``allow_pickle`` is refused with TS1980.
+
+    Args:
+        full_path: file of the full prefill run.
+        cached_path: file of the cached prefix run.
+        reference_path: file of the reference logits, or None.
+        tolerance: allowed extra relative error of the cached run before TS703.
+        allow_pickle: allow ``.pt`` pickle files.
+
+    Returns:
+        :class:`PrefixReport`. Raises FileNotFoundError for a missing file, ValueError when there are no logits.
+    """
+    a, b = _load(full_path, allow_pickle), _load(cached_path, allow_pickle)
+    ref = _load(reference_path, allow_pickle)["logits"] if reference_path else None
     return compare(a["logits"], b["logits"], a.get("layers"), b.get("layers"), ref, tolerance)

@@ -1,4 +1,4 @@
-"""Source to IR translation for ``@truestar.function``.
+"""Source to IR translation for ``@truestar.native``.
 
 The user's function is never executed. Its AST is walked once, statement by statement, by an
 abstract interpreter whose values are either compile time Python values (ints, floats, dims,
@@ -37,7 +37,7 @@ from ..ir.importer import gqa_factor, repeat_heads
 from . import ops as user_ops
 from .errors import (FrontendError, FrontendNameError, FrontendShapeError, StaticValueError,
                      UnsupportedConstructError)
-from .types import DTYPES, TensorSpec
+from .types import DTYPES, TensorSpec, native_dtype_of
 
 MAX_UNROLL = 10000
 MAX_INLINE_DEPTH = 32
@@ -265,7 +265,7 @@ class FunctionSource:
 
 _UNARY_OPS = {"relu", "sigmoid", "tanh", "silu", "exp", "sqrt", "rsqrt", "cos", "sin", "log"}
 _LAYER_OPS = ("expm1", "log_softmax", "conv2d", "max_pool2d", "avg_pool2d", "adaptive_avg_pool2d",
-              "adaptive_max_pool2d", "conv_transpose2d", "group_norm")
+              "adaptive_max_pool2d", "conv_transpose2d", "group_norm", "_cross_entropy_rows")
 
 # torch callables accepted as aliases of truestar ops (same argument conventions)
 TORCH_ALIASES = {
@@ -346,19 +346,19 @@ def _build_structure(cls, args, kwargs):
         return cls(*args, **kwargs)
     names = [f.name for f in dataclasses.fields(cls)]
     if len(args) > len(names):
-        raise TypeError(f"{cls.__name__} has {len(names)} fields, got {len(args)} values")
+        raise TypeError(f"[TS1814] {cls.__name__} has {len(names)} fields, got {len(args)} values")
     vals = dict(zip(names, args))
     for k, v in kwargs.items():
         if k not in names:
-            raise TypeError(f"{cls.__name__} has no field {k!r} (fields: {', '.join(names)})")
+            raise TypeError(f"[TS1814] {cls.__name__} has no field {k!r} (fields: {', '.join(names)})")
         if k in vals:
-            raise TypeError(f"field {k!r} given twice")
+            raise TypeError(f"[TS1814] field {k!r} given twice")
         vals[k] = v
     defaults = {f.name: f.default for f in dataclasses.fields(cls) if f.default is not dataclasses.MISSING}
     for n in names:
         if n not in vals:
             if n not in defaults:
-                raise TypeError(f"missing field {n!r}")
+                raise TypeError(f"[TS1814] missing field {n!r}")
             vals[n] = defaults[n]
     obj = object.__new__(cls)
     for n in names:
@@ -431,6 +431,24 @@ class Translator:
 
     def err(self, node, message, cls=FrontendError, **kw):
         return self.src.error(node, message, cls, **kw)
+
+    def same_dtypes(self, op, operands, labels, node):
+        """FrontendShapeError (code ``dtype_mismatch``) when the tensor operands of ``op`` differ in
+        dtype, as matmul and eager torch refuse them (SEM-LINEAR-1, SEM-ATTENTION-1)."""
+        ts = [(t, l) for t, l in zip(operands, labels) if t is not None]
+        if len({t.type.dtype for t, _ in ts}) > 1:
+            raise self.err(node, f"{op} operands have different dtypes ({', '.join(str(t.type) for t, _ in ts)})",
+                           FrontendShapeError, code="dtype_mismatch", op=op, operands=[(l, t.type) for t, l in ts])
+
+    def native_dtype(self, dt, node, where):
+        """The torch dtype a static ``dtype=`` argument names, or a FrontendError (code ``type_error``)
+        carrying TS2190 (a dtype native functions do not compute with) or TS2191 (an unknown name)."""
+        if dt is None:
+            return None
+        try:
+            return native_dtype_of(dt, where)
+        except TypeError as ex:
+            raise self.err(node, str(ex), code="type_error") from None
 
     def unsupported(self, node, what, suggestion=None):
         return self.err(node, f"{what} {'is' if not what.endswith('s') else 'are'} not supported in a "
@@ -1107,6 +1125,13 @@ class Translator:
             return self.emit(scope, "neg", [v], e)
         if isinstance(e.op, ast.UAdd):
             return v
+        if isinstance(e.op, ast.Invert) and v.type.dtype != torch.bool:
+            if v.type.dtype.is_floating_point:   # torch raises TypeError for ~ of a float tensor (SEM-PYOP-5)
+                raise self.err(e, f"~ of a {v.type.dtype} tensor is not defined; use ~ on an integer or bool "
+                                  "tensor, or (x == 0) for a logical not", UnsupportedConstructError)
+            # bitwise not of an integer: every bit flipped, x ^ (all ones) in its own dtype
+            ones = self.const(scope, 255 if v.type.dtype == torch.uint8 else -1, v.type, e)
+            return self.emit(scope, "bitwise_xor", [v, ones], e)
         return self.emit(scope, "logical_not", [self.as_bool(v, e, scope)], e)
 
     def as_bool(self, t: T, node, scope) -> T:
@@ -1252,7 +1277,7 @@ class Translator:
                 if i.type.rank != 0 or i.type.dtype not in (torch.int64, torch.int32):
                     raise self.err(node, f"a tensor index must be an integer scalar, got {i.type}",
                                    FrontendShapeError, op="index",
-                                   suggestion="use ops.where for masking; gather is not supported yet")
+                                   suggestion="use ops.where for masking, ops.gather or ops.index_select to pick by a tensor of indices")
                 x = self.emit(scope, "select_dynamic", [x, i], node, [self.src.segment(node.value), "index"], dim=d)
                 continue
             raise self.unsupported(node, f"indexing with {type(it).__name__}")
@@ -1357,7 +1382,7 @@ class Translator:
         name = getattr(func, "__qualname__", None) or getattr(func, "__name__", None) or repr(func)
         raise self.unsupported(e, f"calls to {name}",
                                suggestion="use the truestar ops namespace (from truestar import ops) or another "
-                                          "@truestar.function")
+                                          "@truestar.native")
 
     def apply_posts(self, obj, r, e, scope):
         """Forward hooks attached to a layer object (``nn.hook``): each ``post(r)`` replaces the
@@ -1473,19 +1498,17 @@ class Translator:
                              label=lbl or self.src.segment(e.args[0]) if e.args else lbl, summary=bool(summ))
         if name in _UNARY_OPS:
             return self.emit(scope, name, [need_t("x")], e, L[:1])
+        if name == "frozen":
+            return self.emit(scope, "frozen", [need_t("x")], e, L[:1])
         if name == "gelu":
             return self.emit(scope, "gelu", [need_t("x")], e, L[:1], approximate=static("approximate"))
-        if name == "abs":
-            x = need_t("x")
-            neg = self.emit(scope, "neg", [x], e)
-            lt = self.emit(scope, "lt", [x, self.const(scope, 0, x.type, e)], e)
-            return self.emit(scope, "where", [lt, neg, x], e)
+        if name == "abs":   # the IR abs op: clears the sign bit, refuses a bool tensor (SEM-ABS-2, SEM-ABS-3)
+            return self.emit(scope, "abs", [need_t("x")], e, L[:1])
         if name == "clamp":
             return self.emit(scope, "clamp", [need_t("x")], e, L[:1], min=static("min"), max=static("max"))
         if name in ("maximum", "minimum"):
-            x, y = self.tensor_pair(scope, a["a"], a["b"], e)
-            c = self.emit(scope, "gt" if name == "maximum" else "lt", [x, y], e, L[:2])
-            return self.emit(scope, "where", [c, x, y], e, ["condition"] + L[:2])
+            x, y = self.tensor_pair(scope, a["a"], a["b"], e)   # NaN propagates, -0 < +0 (SEM-MAXIMUM-2)
+            return self.emit(scope, name, [x, y], e, L[:2])
         if name == "where":
             c = need_t("condition")
             c = self.as_bool(c, e, scope)
@@ -1512,8 +1535,9 @@ class Translator:
             return self.matmul(scope, need_t("a"), need_t("b"), e, L[0], L[1])
         if name == "linear":
             b = a["bias"]
-            return self.emit(scope, "linear", [need_t("x"), need_t("weight"), None if b is None else need_t("bias")],
-                             e, L[:3])
+            ops_ = [need_t("x"), need_t("weight"), None if b is None else need_t("bias")]
+            self.same_dtypes("linear", ops_, L[:3], e)
+            return self.emit(scope, "linear", ops_, e, L[:3])
         if name == "quant_linear":
             opt = [None if a[key] is None else need_t(key) for key in ("zero", "perm", "bias")]
             return self.emit(scope, "quant_linear", [need_t("x"), need_t("data"), need_t("scale")] + opt,
@@ -1529,6 +1553,10 @@ class Translator:
             m = a["mask"]
             q, k, v = need_t("q"), need_t("k"), need_t("v")
             m = None if m is None else need_t("mask")
+            self.same_dtypes("attention", [q, k, v], L[:3], e)
+            if m is not None and m.type.dtype not in (torch.bool, q.type.dtype):
+                raise self.err(e, f"the attention mask must be bool or {q.type.dtype}, got {m.type}", FrontendShapeError,
+                               code="dtype_mismatch", op="attention", operands=[(L[3], m.type)])
             is_causal = bool(static("is_causal"))
             if static("enable_gqa"):
                 try:
@@ -1622,7 +1650,7 @@ class Translator:
         streams = list(self.rng.streams)
 
         def dtype_of(dt):
-            return DTYPES[dt] if isinstance(dt, str) else dt
+            return self.native_dtype(dt, e, f"ops.{name}")
 
         def draw(dist, shape, dt, **kw):
             shape = [shape] if isinstance(shape, int) or is_dim(shape) else list(shape)
@@ -1647,7 +1675,9 @@ class Translator:
                 std, mean = static("std"), static("mean")
                 if std != 1:
                     z = self.emit(scope, "mul", [z, self.const(scope, std, z.type, e)], e)
-                if mean != 0:
+                # z + 0.0 is not the identity: it turns a -0.0 draw into +0.0, as eager z * std + mean
+                # (SEM-RANDN-5); only a mean of -0.0 leaves every draw as it is
+                if not (mean == 0 and math.copysign(1.0, mean) < 0):
                     z = self.emit(scope, "add", [z, self.const(scope, mean, z.type, e)], e)
             return z
         if name == "bernoulli":
@@ -1698,6 +1728,13 @@ class Translator:
                 raise self.err(e, f"dim {d!r} is out of range for {x.type}", FrontendShapeError, op=name,
                                operands=[(L[0], x.type)])
             return self.emit(scope, "log_softmax", [x], e, L[:1], dim=d % max(x.type.rank, 1))
+        if name == "_cross_entropy_rows":     # nn.cross_entropy's loss as one op (ir/fused_ce.py)
+            from ..ir import fused_ce as _fce  # noqa: F401  registers fused_cross_entropy
+            ii = static("ignore_index")
+            if not isinstance(ii, int) or isinstance(ii, bool):
+                raise self.err(e, f"ignore_index must be an int, got {ii!r}", code="type_error")
+            return self.emit(scope, "fused_cross_entropy", [need_t("logits"), need_t("targets")], e, L[:2],
+                             reduction="mean", label_smoothing=0.0, ignore_index=ii)
         if name == "conv2d":
             b = None if a["bias"] is None else need_t("bias")
             return self.emit(scope, "conv2d", [need_t("x"), need_t("weight"), b], e, L[:3],
@@ -1828,7 +1865,7 @@ class Translator:
             return d % r
 
         def dtype_of(dt):
-            return DTYPES[dt] if isinstance(dt, str) else dt
+            return self.native_dtype(dt, e, f"ops.{name}")
 
         if name == "cast":
             return self.emit(scope, "cast", [need_t("x")], e, L[:1], dtype=dtype_of(static("dtype")))

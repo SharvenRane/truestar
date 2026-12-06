@@ -31,11 +31,27 @@ _PROBED: Dict[str, Tuple[Optional[Backend], str]] = {}
 
 
 def is_winml(name: str) -> bool:
+    """True when name (case and surrounding spaces ignored) starts with ``winml:``.
+
+    Args:
+        name: a backend name.
+    """
     return name.strip().lower().startswith(PREFIX + ":")
 
 
 def parse_spec(name: str) -> Tuple[str, int, Dict[str, str]]:
-    """'winml:nvtrtx:0+opt=v' -> ('nvtrtx', 0, {'opt': 'v'})."""
+    """'winml:nvtrtx:0+opt=v' -> ('nvtrtx', 0, {'opt': 'v'}).
+
+    The EP short name is lowercased; the device index defaults to 0; option keys and values keep
+    their case.
+
+    Args:
+        name: a Windows ML backend name.
+
+    Raises:
+        ValueError: name is not a Windows ML backend name, names an unknown EP, has a non numeric
+            device index or an option without "=".
+    """
     parts = name.strip().split("+")
     opts: Dict[str, str] = {}
     for p in parts[1:]:
@@ -58,11 +74,23 @@ def parse_spec(name: str) -> Tuple[str, int, Dict[str, str]]:
 
 
 def worker_python() -> str:
+    """The Python that runs the worker: ``TRUESTAR_WINML_PYTHON`` when set, else this interpreter."""
     return os.environ.get("TRUESTAR_WINML_PYTHON") or sys.executable
 
 
 def WinmlWorkerClient(short: str, index: int, ep_options: Dict[str, str]):
-    """The WebGPU worker client protocol, hosting the Windows ML worker module."""
+    """The WebGPU worker client protocol, hosting the Windows ML worker module.
+
+    Starts truestar.winml.worker under worker_python() with a 900 second call timeout.
+
+    Args:
+        short: the EP short name (one of SHORT).
+        index: the device index.
+        ep_options: options passed to the EP.
+
+    Returns:
+        A truestar.webgpu.client.WorkerClient.
+    """
     from ..webgpu.client import WorkerClient
 
     return WorkerClient(short, index, ep_options, timeout=900.0, module="truestar.winml.worker",
@@ -70,6 +98,17 @@ def WinmlWorkerClient(short: str, index: int, ep_options: Dict[str, str]):
 
 
 def get_worker(name: str):
+    """The live worker for a Windows ML backend name, started on first use.
+
+    A cached worker whose process has exited is replaced. A new worker is sent "hello"; the answer is
+    stored in ``info`` and its "ep" in ``ep_name``.
+
+    Args:
+        name: a Windows ML backend name, parsed by parse_spec.
+
+    Raises:
+        ValueError: name does not parse.
+    """
     short, index, opts = parse_spec(name)
     key = name.strip()
     w = _WORKERS.get(key)
@@ -83,6 +122,7 @@ def get_worker(name: str):
 
 
 def close_workers() -> None:
+    """Close every live Windows ML worker (errors while closing are ignored) and forget them."""
     for w in list(_WORKERS.values()):
         try:
             w.close()
@@ -92,7 +132,14 @@ def close_workers() -> None:
 
 
 def probe(name: str) -> Tuple[Optional[Backend], str]:
-    """(Backend, "") when the named Windows ML EP runs a one node graph here, else (None, reason)."""
+    """(Backend, "") when the named Windows ML EP runs a one node graph here, else (None, reason).
+
+    Returns (None, reason) off Windows, without the onnx package, when the worker does not start or
+    reports the EP unavailable; nothing is raised. Results are cached per name.
+
+    Args:
+        name: a Windows ML backend name.
+    """
     key = name.strip()
     if key in _PROBED:
         return _PROBED[key]
@@ -142,6 +189,14 @@ def probe(name: str) -> Tuple[Optional[Backend], str]:
 
 
 def resolve(name: str) -> Backend:
+    """The Backend for a Windows ML backend name, from probe(name).
+
+    Args:
+        name: a Windows ML backend name.
+
+    Raises:
+        BackendUnavailable: probe found the backend unavailable; the message gives the reason.
+    """
     b, reason = probe(name)
     if b is None:
         raise BackendUnavailable(f"Requested backend not available on this machine: {name}. "
@@ -151,7 +206,13 @@ def resolve(name: str) -> Backend:
 
 def catalog(python: Optional[str] = None) -> Dict:
     """What the Windows ML EP catalog offers on this PC, without downloading anything:
-    {"providers": [(name, state, library path)], "note": str}."""
+    {"providers": [(name, state, library path)], "note": str}.
+
+    Starts a short lived worker (on the webgpu EP name) and reads the catalog from its "hello" answer.
+
+    Args:
+        python: ignored; the worker runs under worker_python().
+    """
     w = WinmlWorkerClient("webgpu", 0, {})
     try:
         info = w.call("hello")
@@ -163,7 +224,14 @@ def catalog(python: Optional[str] = None) -> Dict:
 def ensure_ready(short: str) -> Dict:
     """Make one catalog EP ready: downloads and installs it through Windows Update when it is
     NotPresent (system wide, can take minutes). Returns the catalog after the attempt and the
-    result (status 0 success; diagnostic text and HRESULT otherwise)."""
+    result (status 0 success; diagnostic text and HRESULT otherwise).
+
+    Args:
+        short: the EP short name (one of SHORT).
+
+    Raises:
+        ValueError: short is not one of SHORT.
+    """
     if short not in SHORT:
         raise ValueError(f"unknown Windows ML EP {short!r}")
     w = WinmlWorkerClient(short, 0, {})
@@ -245,6 +313,28 @@ if __name__ == "__main__":
 
 
 def write_repro(folder, stem, backend, data, feeds, expected, threshold, what, expected_from) -> str:
+    """Write a standalone Windows ML repro: the script runs the ONNX graph on the backend's EP, or on
+    the CPU EP when given ``cpu`` as its argument (the control).
+
+    Writes ``{stem}.onnx``, ``{stem}_inputs.npz``, ``{stem}_expected.npz`` (as float64) and the
+    script ``{stem}.py`` into folder, creating it if needed. The script exits 1 when the worst relative
+    error is over threshold
+    and 2 when the EP was not created.
+
+    Args:
+        folder: the folder to write into.
+        stem: the file name stem.
+        backend: the Backend the repro runs on.
+        data: the ONNX model bytes.
+        feeds: input name to numpy array.
+        expected: the expected outputs, in order.
+        threshold: the relative error over which the script exits 1.
+        what: text naming what the repro runs, put in the script's docstring.
+        expected_from: text naming where the expected outputs came from.
+
+    Returns:
+        The path of the script.
+    """
     import numpy as np
 
     os.makedirs(folder, exist_ok=True)
@@ -268,7 +358,24 @@ def write_repro(folder, stem, backend, data, feeds, expected, threshold, what, e
 
 def check_backend(res, base, args, kwargs, dtype, ref_calls, ref_flat, noise, op_counting,
                   repro_dir, model_name, drill_ops: bool = True) -> None:
-    """Fill a check.BackendResult for a Windows ML backend (the shared ONNX path)."""
+    """Fill a check.BackendResult for a Windows ML backend (the shared ONNX path).
+
+    A TS1123 note on the backend (EP run inside another ONNX Runtime package) is added as an issue.
+
+    Args:
+        res: the check.BackendResult to fill; its ``backend`` names the backend.
+        base: the model (an nn.Module) to export and check.
+        args: positional forward arguments.
+        kwargs: keyword forward arguments.
+        dtype: the torch dtype the check runs in.
+        ref_calls: the per module calls recorded on the reference run.
+        ref_flat: the reference outputs as a flat list of CPU tensors.
+        noise: the check's NoiseFloor (CPU replay in the model dtype per module).
+        op_counting: whether op counting worked on the reference run (False replays every parent module).
+        repro_dir: folder for repros, or a false value to write none.
+        model_name: the model name used in repro folder names.
+        drill_ops: whether to drill down to the first divergent ONNX node.
+    """
     from ..webgpu.onnx_check import EpTarget, check_backend as onnx_check_backend
 
     b = res.backend

@@ -115,6 +115,13 @@ def _wrapped(orig, module_digest: str, triton_dir: str):
             stats.hits += 1
             return k
         stats.misses += 1
+        # a worker process compiles it into the same cache (triton_procs: off the GIL), then
+        # Triton's own compile() below finds it there; else it compiles here, as before
+        try:
+            from . import triton_procs
+            triton_procs.compile_in_worker(src, target, options, env_vars, triton_dir)
+        except Exception:  # noqa: BLE001 (a closed or broken worker: compiled here)
+            pass
         k = orig(src, target=target, options=options, _env_vars=env_vars)
         _record(key, k, triton_dir)
         return k

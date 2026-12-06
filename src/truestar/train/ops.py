@@ -68,7 +68,7 @@ def _cast_impl(attrs, args, shape):
     dtype = attrs["dtype"]
     if dtype.is_floating_point:
         # round through the target dtype, then back to the interpreter's float64
-        return x.to(dtype).to(reference.COMPUTE_DTYPE)
+        return x.to(dtype).to(reference.compute_dtype())
     return x.to(dtype)
 
 

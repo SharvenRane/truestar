@@ -80,6 +80,8 @@ class SlicedInfo:
     cpu_checked: bool = False
     cpu_worst_ratio: float = 0.0  # max |ours - cpu| / (our bound + native bound), sampled rows
     notes: Tuple[str, ...] = field(default_factory=tuple)
+    modular_checked: int = 0      # digit weights whose int64 sum the exact modular check confirmed
+    modular_miss_log2: float = 0.0
 
     def as_dict(self) -> Dict:
         return dict(self.__dict__, notes=list(self.notes))
@@ -248,12 +250,9 @@ def _bounds(Ap, Bp, K):
     """Lower and upper bounds on P = |A'| |B'| from one float32 matmul (no TF32)."""
     import torch
 
-    prev = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
+    from ..tf32flags import tf32_flags
+    with tf32_flags(matmul=False):   # process wide flag: the lock keeps other threads out
         P32 = (Ap.abs().to(torch.float32) @ Bp.abs().to(torch.float32)).to(torch.float64)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = prev
     g = gamma(K + 2, U32)        # K float32 roundings of the sum, two of the operands
     slack = K * 2.0 ** -126      # operands below float32's normal range may round up or flush
     return torch.clamp(P32 * (1 - g) - slack, min=0.0), P32 * (1 + g) / (1 - g) + slack
@@ -316,6 +315,9 @@ def sliced_matmul(a, b, slices: Optional[int] = None, check_cpu: Optional[bool] 
     gemms = 0
     if use_triton:
         gemms = _triton_products(da_dig.contiguous(), db_dig, s, C)
+    from . import projcheck
+    modcheck = projcheck.first_call_mode() != "off"     # opt in: every digit sum checked exactly
+    mod_done, mod_miss = 0, 0.0
     for d in (range(s + 1, 1, -1) if not use_triton else ()):   # smallest weight first
         S = torch.zeros((M, N), dtype=torch.int64, device=a.device)
         for p in range(max(1, d - s), min(s, d - 1) + 1):
@@ -324,6 +326,10 @@ def sliced_matmul(a, b, slices: Optional[int] = None, check_cpu: Optional[bool] 
                 k1 = min(K, k0 + K_CHUNK)
                 S += _int_mm_exact(da_dig[p - 1][:, k0:k1].contiguous(), db_dig[q - 1][k0:k1]).to(torch.int64)
                 gemms += 1
+        if modcheck:
+            pairs = list(range(max(1, d - s), min(s, d - 1) + 1))
+            r = check_digit_sum([da_dig[p - 1] for p in pairs], [db_dig[d - p - 1] for p in pairs], S)
+            mod_done, mod_miss = mod_done + 1, max(mod_miss, r.miss_log2) if mod_done else r.miss_log2
         C += S.to(torch.float64) * 2.0 ** (-DIGIT_BITS * d)
     C = torch.ldexp(C, ea + eb)
     ratio = (E / torch.where(native > 0, native, torch.full_like(native, float("inf"))))
@@ -339,13 +345,43 @@ def sliced_matmul(a, b, slices: Optional[int] = None, check_cpu: Optional[bool] 
         nfix = int(idx.shape[0])
         notes.append(f"{nfix} entries recomputed as native float64 dots (bound above native)")
         ratio = torch.where(bad, torch.ones_like(ratio), ratio)
+    if modcheck and use_triton:
+        notes.append("exact modular check not run: the Triton engine adds the digit sums inside its kernel "
+                     "(engine=\"int_mm\" exposes them)")
     info = SlicedInfo(slices=s, gemms=gemms, native_entries=nfix, entries=M * N,
-                      worst_bound_ratio=float(ratio.max()) if M * N else 0.0, notes=tuple(notes))
+                      worst_bound_ratio=float(ratio.max()) if M * N else 0.0, notes=tuple(notes),
+                      modular_checked=mod_done, modular_miss_log2=mod_miss)
     key = (M, N, K, s)
     if check_cpu or (check_cpu is None and key not in _checked_shapes):
         _cpu_check(a, b, C, torch.ldexp(E, ea + eb), torch.ldexp(native, ea + eb), info)
         _checked_shapes.add(key)
     return C, info
+
+
+def check_digit_sum(da_parts, db_parts, S, rng=None):
+    """``S == sum_i da_parts[i] @ db_parts[i]`` exactly, for the int8 digit matrices of one digit weight
+    and their int64 sum (TRUESTAR_VERIFY_PROJECT not off, the ``int_mm`` engine): the exact modular check
+    of kernel/projcheck.py on the host, every entry covered, miss probability below 2**-121. A residue
+    that differs proves the sum wrong; then the sum is recomputed exactly on the CPU in int64, and a
+    difference raises SlicedF64Mismatch (TS1085) naming the entry. Returns the ModularResult."""
+    import numpy as np
+    import torch
+    from . import projcheck
+    A = torch.cat([t.to("cpu", torch.int64) for t in da_parts], dim=1).numpy()
+    B = torch.cat([t.to("cpu", torch.int64) for t in db_parts], dim=0).numpy()
+    Sh = S.to("cpu", torch.int64).numpy()
+    r = projcheck.modular_check(A, B, Sh, rng if rng is not None else np.random.default_rng(
+        [projcheck.seed() & 0xFFFFFFFF, A.shape[0], A.shape[1], B.shape[1]]))
+    if r.equal:
+        return r
+    exact = torch.from_numpy(A) @ torch.from_numpy(B)          # int64 on the CPU: exact
+    bad = (exact != torch.from_numpy(Sh)).nonzero()
+    if bad.numel():
+        i, j = (int(v) for v in bad[0])
+        raise SlicedF64Mismatch(f"[TS1085] sliced float64 matmul: the int8 digit product sum at entry ({i}, {j}) is "
+                                f"{int(Sh[i, j])}, the exact integer sum is {int(exact[i, j])} (found by the exact "
+                                f"modular check, confirmed by an int64 CPU product)")
+    return r
 
 
 def _cpu_check(a, b, C, E, native, info, rows: int = 64):

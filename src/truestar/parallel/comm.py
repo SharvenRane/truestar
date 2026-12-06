@@ -198,7 +198,7 @@ class GlooComm(Comm):
         self._note("send", purpose, (self.rank, dst), t)
         x = t.detach().contiguous()
         if x.dim() > 8 or x.dtype not in _WIRE:
-            raise ValueError(f"send: {x.dtype} with {x.dim()} dims is not supported ({purpose})")
+            raise ValueError(f"[TS1820] send: {x.dtype} with {x.dim()} dims is not supported ({purpose})")
         head = torch.tensor([_WIRE.index(x.dtype), x.dim()] + list(x.shape) + [0] * (8 - x.dim()), dtype=torch.int64)
         dist.send(head, dst)
         dist.send(x, dst)

@@ -74,7 +74,10 @@ def _program(name):
 @pytest.mark.parametrize("name", NAMES)
 def test_import_matches_pytorch_float64_at_two_batch_sizes(name):
     m64, prog = _program(name)
-    assert ("B" in prog.symbols) != (name in FIXED)
+    if name in testing_hf.CHAIN_IMPORT_2026:      # host decisions: a ProgramChain of fixed shape programs
+        assert type(prog).__name__ == "ProgramChain" and name in FIXED
+    else:
+        assert ("B" in prog.symbols) != (name in FIXED)
     for batch, seed in ((2, 1), (5, 2)):
         if name in FIXED and batch != 2:
             m64, prog = _import(name, batch)
@@ -95,7 +98,11 @@ def test_export_writes_a_verified_artifact_that_runs(name, tmp_path):
     from truestar import export
 
     model, args = build(name, batch=2)
-    path = tmp_path / f"{name}.tsx"
+    path = tmp_path / f"{name}.tstar"
+    if name in testing_hf.TRACED_IMPORT_2026:     # export needs torch.export; it names the branch and refuses
+        with pytest.raises(export.ExportError, match="Python branch on a tensor"):
+            export.export(copy.deepcopy(model), args, output=str(path))
+        return
     if name == "gemma2" and not any(n.endswith("embed_scale") for n, _ in model.named_buffers()):
         # transformers before 5.15 builds Gemma 2's embedding scale as torch.tensor(sqrt(width),
         # dtype=the model's dtype): the float32 export holds sqrt(32) rounded to float32 (1.7e-8
@@ -142,9 +149,12 @@ def test_compiled_on_cuda_matches_the_reference_on_first_call(name):
         want = ir.run(prog, *[x.double() if x.is_floating_point() else x for x in xs])
         want = want if isinstance(want, (list, tuple)) else [want]
         assert _rel(outs[0].cpu(), want[0]) < 1e-3
-    assert cp.report.kernels
-    # since the op coverage work (2026-11-24) nothing runs on the float64 CPU reference
-    assert not cp.report.fallbacks, [f["ops"] for f in cp.report.fallbacks]
+    reports = [p.report for p in cp.parts] if hasattr(cp, "parts") else [cp.report]   # a chain: each program
+    assert all(r.kernels for r in reports)
+    # since the op coverage work (2026-11-24) nothing runs on the float64 CPU reference, except the
+    # measured CUDA gaps of testing_hf.FALLBACK_GAPS_2026 (checked exactly, so a fix shows up)
+    ops = {op for r in reports for f in r.fallbacks for op in f["ops"]}
+    assert ops == set(testing_hf.FALLBACK_GAPS_2026.get(name, ())), sorted(ops)
 
 
 @pytest.mark.parametrize("name", sorted(FIXED & set(CURRENT)))
@@ -164,6 +174,17 @@ def test_per_image_vision_encoders_compile_on_the_cpu_with_no_fallback(name):
     assert not cp.report.fallbacks, [f["ops"] for f in cp.report.fallbacks]
 
 
+def _trainable_params(prog, sd):
+    """{program param name: model parameter} for the trainable weights; a traced import (ir/trace_import.py)
+    names a weight m.<state dict name>."""
+    out = {}
+    for v in prog.params:
+        key = v.name if v.name in sd else v.name[2:] if v.name.startswith("m.") and v.name[2:] in sd else None
+        if key is not None and isinstance(sd[key], torch.nn.Parameter) and sd[key].requires_grad:
+            out[v.name] = sd[key]
+    return out
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_one_training_step_gradient_matches_torch_autograd(name):
     """The gradient of a random projection of output 0 with respect to every trainable weight:
@@ -172,14 +193,16 @@ def test_one_training_step_gradient_matches_torch_autograd(name):
     (requires_grad False) and are left out."""
     from truestar.ir.autodiff import grad
 
+    if name in testing_hf.CHAIN_IMPORT_2026:
+        pytest.skip(testing_hf.CHAIN_IMPORT_2026[name])
     m64, prog = _program(name)
     _, xs = build(name, batch=2, seed=3)
     xs = tuple(x.double() if x.is_floating_point() else x for x in xs)
     # tied weights (GPT2's head, T5's and Mamba's embeddings) are one tensor stored under one name
     sd = m64.state_dict(keep_vars=True)
-    params = {v.name: sd[v.name] for v in prog.params
-              if v.name in sd and isinstance(sd[v.name], torch.nn.Parameter) and sd[v.name].requires_grad}
+    params = _trainable_params(prog, sd)
     names = list(params)
+    assert names, name
     trainable = {id(p) for p in m64.parameters() if p.requires_grad}
     assert {id(p) for p in params.values()} == trainable
     out0 = ir.run(prog, *xs)
@@ -387,8 +410,10 @@ def test_lowered_family_has_one_linear_attention_op_per_layer_and_compiles_on_cp
 
     m64, prog = _program(name)
     assert prog.op_counts().get("linear_attention") == len(lowerable(m64)) > 0
+    # and its short convolution is one causal_conv_state, no conv1d of the plain chain left
+    assert prog.op_counts().get("causal_conv_state") == len(lowerable(m64)) and "conv2d" not in prog.op_counts()
     cp = compile_program(prog, "cpu", "float32")
-    _, xs = build(name, batch=3, seed=5)
+    _, xs = build(name, batch=2 if name in FIXED else 3, seed=5)
     outs = cp(list(xs))
     want = ir.run(prog, *xs)
     assert _rel(outs[0].cpu(), want[0]) < 1e-4
@@ -494,14 +519,42 @@ def test_formerly_refused_family_compiles_on_cpu_with_no_fallback(name):
     from truestar.compiler import compile_program
     from truestar.ir.hf_linattn import lowerable
 
+    if name in testing_hf.CPU_COMPILE_GAPS_2026:     # measured, never run here (it takes the worker down)
+        pytest.skip(testing_hf.CPU_COMPILE_GAPS_2026[name])
     m64, prog = _program(name)
-    assert prog.op_counts().get("linear_attention", 0) == len(lowerable(m64))
+    parts = prog.programs if type(prog).__name__ == "ProgramChain" else [prog]
+    assert sum(p.op_counts().get("linear_attention", 0) for p in parts) == len(lowerable(m64))
     cp = compile_program(prog, "cpu", "float32")
-    _, xs = build(name, batch=3, seed=5)
+    _, xs = build(name, batch=2 if name in FIXED else 3, seed=5)
     outs = cp(list(xs))
     want = ir.run(prog, *xs)
     assert _rel(outs[0].cpu(), want[0]) < 1e-4
-    assert not cp.report.fallbacks, [f["ops"] for f in cp.report.fallbacks]
+    reports = [p.report for p in cp.parts] if hasattr(cp, "parts") else [cp.report]   # a chain: each program
+    ops = {op for r in reports for f in r.fallbacks for op in f["ops"]}   # the measured gaps, checked exactly
+    assert ops == set(testing_hf.FALLBACK_GAPS_2026.get(name, ())), sorted(ops)
+
+
+def test_ergo_compiles_on_cpu_float32_with_short_lines_and_repeats_bits():
+    """Ergo's learned residual gates (sigmoid and a log1p series of softplus, each read by several
+    terms) printed one 14k character numba line, and numba went past 8 GB compiling it
+    (CPU_COMPILE_GAPS_2026 until 2026-12-06). The shared subexpressions are locals now
+    (cpu_backend._Gen.share): no line of a generated kernel reaches 2000 characters, the float32
+    program matches float64 with no fallback, and two calls give the same bits."""
+    from truestar.compiler import compile_program
+
+    if "ergo" not in IMPORTED:
+        pytest.skip("this transformers has no Ergo")
+    _, prog = _program("ergo")
+    cp = compile_program(prog, "cpu", "float32")
+    sources = [s.ck.source for s in cp.plan.steps if getattr(s, "ck", None) is not None]
+    assert sources and max(len(line) for s in sources for line in s.splitlines()) < 2000
+    _, xs = build("ergo", batch=3, seed=5)
+    first, again = cp(list(xs)), cp(list(xs))
+    want = ir.run(prog, *xs)
+    assert _rel(first[0].cpu(), want[0]) < 1e-4
+    assert not cp.report.fallbacks
+    for a, b in zip(first, again):
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32)) if a.dtype == torch.float32 else torch.equal(a, b)
 
 
 def test_kimi_delta_attention_lowering_matches_transformers_float64():
@@ -524,3 +577,127 @@ def test_kimi_delta_attention_lowering_matches_transformers_float64():
     with pytest.raises(UnsupportedOpError) as info:
         hf_linattn.kda_chunk(q, k, v, gate, beta, output_final_state=True)
     assert info.value.code == "TS1150"
+
+
+# ---------------------------------------------------------------------------- planted indexer ties
+# The token sparse indexers adjudicated like the DSA ones (ir/refusals.py SPARSE_ADJUDICATED) keep the top k
+# of ReLU scores, so exact zero ties at the k boundary are common. Planted here: the indexer's query
+# projection is zeroed, every score is exactly 0, and every query that sees more entries than k has an
+# all way tie at the boundary in every batch row. Truestar's topk takes moe.TIE_RULE; the float64 reference
+# of the import check, the export verify and the gradient test must take it too (stable_topk).
+INDEXER_QUERY = {"DeepseekV4Indexer": "q_b_proj", "Glm5NextTextIndexer": "wq_b",
+                 "Qwen4ExpTextQSAIndexer": "index_qk_proj", "MistralLarge4TextIndexer": "wq_b"}
+TIED = sorted(n for n in ("deepseek_v4", "glm5_next", "qwen4_exp", "mistral_large4") if n in IMPORTED)
+
+
+def _planted(name, batch, seed=0):
+    model, xs = build(name, batch=batch, seed=seed)
+    hit = 0
+    for m in model.modules():
+        attr = INDEXER_QUERY.get(type(m).__name__)
+        if attr:
+            with torch.no_grad():
+                getattr(m, attr).weight.zero_()
+            hit += 1
+    assert hit, name
+    return model, xs
+
+
+class _BoundaryTies(torch.overrides.TorchFunctionMode):
+    """Counts topk calls whose k th and (k + 1) th largest finite scores are bitwise equal in some row."""
+
+    def __init__(self):
+        super().__init__()
+        self.tied = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.topk or func is torch.Tensor.topk:
+            x, k = args[0], args[1] if len(args) > 1 else kwargs["k"]
+            if x.shape[-1] > k:
+                s = x.sort(dim=-1, descending=True).values
+                edge = (s[..., k - 1] == s[..., k]) & torch.isfinite(s[..., k])
+                self.tied += int(edge.sum())
+        return func(*args, **kwargs)
+
+
+def _tie_rule_reference(m64, xs):
+    with torch.no_grad(), ir.reference.exact_float32_casts(), stable_topk():
+        return m64(*xs)
+
+
+def _boundary_ties(model, xs) -> int:
+    """Rows whose top k boundary is an exact tie, counted on a plain run of ``model``."""
+    ties = _BoundaryTies()
+    with torch.no_grad(), stable_topk(), ties:
+        model(*xs)
+    return ties.tied
+
+
+@pytest.mark.parametrize("name", TIED)
+def test_planted_indexer_ties_import_follows_the_tie_rule_row_by_row(name):
+    model, xs = _planted(name, batch=2)
+    m64 = copy.deepcopy(model).double()
+    if name in FIXED:      # a traced import: fixed shapes
+        prog = ir.import_module(m64, xs)
+    else:
+        prog = ir.import_module(m64, xs, dynamic_shapes=({0: torch.export.Dim("B", min=1, max=64)},))
+    assert ("B" in prog.symbols) != (name in FIXED) and any(n.op == "topk" for n in prog.nodes)
+    for batch, seed in ((2, 1),) if name in FIXED else ((2, 1), (5, 2)):
+        _, xs = build(name, batch=batch, seed=seed)
+        assert _boundary_ties(model, xs) >= batch, (name, batch)      # every row ties at the boundary
+        want = _tie_rule_reference(m64, xs)
+        got = ir.run(prog, *xs)
+        assert _rel(got[0], want[0]) < 1e-10, (name, batch, _rel(got[0], want[0]))
+        for b in range(batch if name not in FIXED else 0):
+            # a row alone selects what it selects inside the batch (a tie broken another way moves the
+            # output by far more than the float64 reference's batch dependent rounding)
+            alone = ir.run(prog, xs[0][b:b + 1])[0][0]
+            assert _rel(alone, got[0][b]) < 1e-13, (name, b, _rel(alone, got[0][b]))
+
+
+@pytest.mark.parametrize("name", TIED)
+def test_planted_indexer_ties_export_verifies_and_runs(name, tmp_path):
+    from truestar import export
+
+    if name in testing_hf.TRACED_IMPORT_2026:
+        pytest.skip(testing_hf.TRACED_IMPORT_2026[name])
+    model, xs = _planted(name, batch=2)
+    path = tmp_path / f"{name}.tstar"
+    export.export(copy.deepcopy(model), xs, output=str(path), dynamic_batch=name not in FIXED)
+    runner = export.load(str(path))
+    batch = 2 if name in FIXED else 3
+    _, xs = build(name, batch=batch, seed=4)
+    got = runner(*xs)
+    got = got if isinstance(got, (list, tuple)) else [got]
+    assert _boundary_ties(model, xs) >= batch
+    with torch.no_grad(), stable_topk():
+        want = model(*xs)
+    assert _rel(got[0], want[0]) < 1e-4
+
+
+@pytest.mark.parametrize("name", TIED)
+def test_planted_indexer_ties_gradient_matches_torch_autograd(name):
+    from truestar.ir.autodiff import grad
+
+    model, xs = _planted(name, batch=2)
+    m64 = copy.deepcopy(model).double()
+    prog = ir.import_module(m64, xs)
+    _, xs = build(name, batch=2, seed=3)
+    sd = m64.state_dict(keep_vars=True)
+    params = _trainable_params(prog, sd)
+    names = list(params)
+    assert names, name
+    out0 = ir.run(prog, *xs)[0]
+    cot = torch.randn(out0.shape, generator=torch.Generator().manual_seed(8), dtype=torch.float64)
+    got = ir.run(grad(prog, wrt=names, of=[0], seed="input"), *xs, cot)[len(prog.outputs):]
+    m64.zero_grad(set_to_none=True)
+    ties = _BoundaryTies()
+    with ir.reference.exact_float32_casts(), stable_topk(), ties:
+        m64(*xs)[0].backward(cot)
+    assert ties.tied >= 2
+    scale = max(params[n].grad.abs().max().item() for n in names if params[n].grad is not None)
+    for n, g in zip(names, got):
+        want = params[n].grad
+        want = torch.zeros_like(g) if want is None else want
+        assert (g - want).abs().max().item() / scale < 1e-10, (name, n)

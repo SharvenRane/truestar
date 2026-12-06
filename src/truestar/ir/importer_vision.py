@@ -14,8 +14,8 @@ a known integer in the graph; these handlers then take:
 * ``floor_divide`` and ``div`` with a rounding mode are in importer_gen.py (constants folded with
   torch.div itself, integers through float64); ``empty`` is in importer.py (NaN until written,
   SigLIP2 writes every element before reading).
-* ``_upsample_bilinear2d_aa``: ``A_h x A_w^T`` with constant matrices holding the triangle filter
-  stretched by the scale when downsampling (support ``max(scale, 1)``), each row normalized to sum
+* ``_upsample_bilinear2d_aa`` and ``_upsample_bicubic2d_aa``: ``A_h x A_w^T`` with constant matrices holding the triangle filter
+  (or the a = -0.5 cubic of support 2) stretched by the scale when downsampling (support ``max(scale, 1)``), each row normalized to sum
   1, as torch's antialiased resize defines it; with no downsampling it is plain bilinear except at
   the borders, where the taps outside the image are dropped and the rest renormalized.
 
@@ -86,35 +86,71 @@ def _assert_scalar(c, a):
     return None
 
 
-def aa_matrix(in_size: int, out_size: int, factor: Optional[float] = None) -> torch.Tensor:
-    """[out, in] float64 weights of torch's antialiased bilinear resize (align_corners=False)."""
+def _cubic_aa(x: float) -> float:
+    """The antialiased bicubic filter of torch's resize (a = -0.5, as PIL's), support 2."""
+    a, x = -0.5, abs(x)
+    if x < 1.0:
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    if x < 2.0:
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * a
+    return 0.0
+
+
+def aa_matrix(in_size: int, out_size: int, factor: Optional[float] = None, cubic: bool = False) -> torch.Tensor:
+    """[out, in] float64 weights of torch's antialiased bilinear (or bicubic) resize (align_corners=False)."""
     scale = 1.0 / factor if factor else in_size / out_size
-    support = max(scale, 1.0)          # the triangle filter's half width (1) stretched when downsampling
+    # the filter's half width (1 for the triangle, 2 for the cubic) stretched by the scale when downsampling
+    support = (2.0 if cubic else 1.0) * max(scale, 1.0)
     inv = 1.0 / scale if scale >= 1.0 else 1.0
     m = torch.zeros((out_size, in_size), dtype=torch.float64)
     for i in range(out_size):
         center = scale * (i + 0.5)
         lo = max(int(center - support + 0.5), 0)
         hi = min(int(center + support + 0.5), in_size)
-        w = [max(0.0, 1.0 - abs((j - center + 0.5) * inv)) for j in range(lo, hi)]
+        w = [_cubic_aa((j - center + 0.5) * inv) if cubic else max(0.0, 1.0 - abs((j - center + 0.5) * inv))
+             for j in range(lo, hi)]
         total = sum(w)
         for j, wj in zip(range(lo, hi), w):
             m[i, j] = wj / total if total != 0.0 else wj
     return m
 
 
-def _aa_handler(c, a):
-    x = c.tensor(a["input"] if "input" in a else a["self"])
-    if a.get("align_corners"):
-        _unsupported(c, "antialiased interpolation with align_corners=True")
-    factors = a.get("scale_factors")
-    if factors is None and ("scales_h" in a or "scales_w" in a):
-        factors = [a.get("scales_h"), a.get("scales_w")]
-    return _interp(c, x, _out_sizes(c, x, a, 2), factors, "linear_aa", False)
+def _aa_handler(mode: str):
+    def fn(c, a):
+        x = c.tensor(a["input"] if "input" in a else a["self"])
+        if a.get("align_corners"):
+            _unsupported(c, "antialiased interpolation with align_corners=True")
+        factors = a.get("scale_factors")
+        if factors is None and ("scales_h" in a or "scales_w" in a):
+            factors = [a.get("scales_h"), a.get("scales_w")]
+        sizes = _out_sizes(c, x, a, 2)
+        wide = _cast_from_float64(c, x)
+        if wide is not None:
+            # a float64 value cast to float32 just before the resize (unlimited_ocr resizes its float64
+            # position embeddings in float32): resize the float64 value and cast after. Under the exact
+            # float32 casts of the reference this is the same function, and the weight table is not
+            # rounded to float32 (rounded, it moved unlimited_ocr's output by 9.7e-9 against torch
+            # float64; kept, 3.2e-16). A compile to float32 runs both orders in float32.
+            return _op(c, "cast", _interp(c, wide, sizes, factors, mode, False), dtype=x.type.dtype)
+        return _interp(c, x, sizes, factors, mode, False)
+    return fn
+
+
+def _cast_from_float64(c, x):
+    """The float64 operand of the cast that made the float32 value x, else None."""
+    if x.type.dtype != torch.float32:
+        return None
+    for n in reversed(c.nodes):
+        if n.output is x:
+            src = n.inputs[0] if n.op == "cast" and n.inputs else None
+            return src if src is not None and src.type.dtype == torch.float64 else None
+    return None
 
 
 for _ov in ("vec", "default"):
-    HANDLERS[f"aten._upsample_bilinear2d_aa.{_ov}"] = _aa_handler
+    HANDLERS[f"aten._upsample_bilinear2d_aa.{_ov}"] = _aa_handler("linear_aa")
+    # unlimited_ocr resizes its vision position embeddings with it (OD17, 12-01)
+    HANDLERS[f"aten._upsample_bicubic2d_aa.{_ov}"] = _aa_handler("cubic_aa")
 
 
 @aten("aten.baddbmm.default")

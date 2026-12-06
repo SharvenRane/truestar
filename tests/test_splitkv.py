@@ -108,15 +108,18 @@ def test_chunks_follow_neither_the_sm_count_nor_the_batch(sms):
     p, pd = plan_of(kern), plan_of(kern, det=True)
     env = {p.i.size.name: 1, p.j.size.name: 8192}
     sms(26)
+    # the leaf (kv_leaf) sets the bits; how many leaves one program runs is a launch choice with
+    # the same bits (tests/test_kv_leaves.py) and may follow the SMs and the batch
+    leaf = lambda q, c: tb.kv_leaf(q, env, c)  # noqa: E731
     few, few_d = tb.default_config(p, env), tb.default_config(pd, env)
     sms(70)
     many, many_d = tb.default_config(p, env), tb.default_config(pd, env)
-    assert few == many and few_d == many_d
-    assert few["KV_CHUNK"] == few_d["KV_CHUNK"] == tb.decode_kv_chunk(8192) == 512
+    assert leaf(p, few) == leaf(p, many) == leaf(pd, few_d) == leaf(pd, many_d) == tb.decode_kv_chunk(8192) == 512
     for b in (1, 32):                                  # and not on the batch either
         for det in (False, True):
             kb = decode_kernel(b, 8, 128, "float16")
-            assert tb.default_config(plan_of(kb, det=det), env)["KV_CHUNK"] == 512
+            q = plan_of(kb, det=det)
+            assert leaf(q, tb.default_config(q, env)) == 512
 
 
 def test_check_config_rules_for_kv_chunk():
@@ -127,8 +130,10 @@ def test_check_config_rules_for_kv_chunk():
     assert tb.check_config(p, env, dict(d, KV_CHUNK=0)) is None
     assert "power of two" in tb.check_config(p, env, dict(d, KV_CHUNK=96))
     assert "power of two" in tb.check_config(p, env, dict(d, KV_CHUNK=32))     # below BN 64
-    assert "deterministic" in tb.check_config(pd, env, dict(d, KV_CHUNK=512))
+    assert "deterministic" in tb.check_config(pd, env, dict(d, KV_CHUNK=128))
     assert tb.check_config(pd, env, dict(d, KV_CHUNK=tb.decode_kv_chunk(4096))) is None
+    # a program may run several whole leaves (kv_leaf): the same bits
+    assert tb.check_config(pd, env, dict(d, KV_CHUNK=4 * tb.decode_kv_chunk(4096))) is None
     env16 = {p.i.size.name: 1, p.j.size.name: 16384}       # the chunk follows the key count
     assert tb.check_config(pd, env16, dict(d, KV_CHUNK=1024)) is None
     assert "deterministic" in tb.check_config(pd, env16, dict(d, KV_CHUNK=256))

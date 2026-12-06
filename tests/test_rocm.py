@@ -180,7 +180,7 @@ def test_rocm_refused_without_hip():
 @compile_only
 @pytest.mark.parametrize("name,arch", [
     pytest.param(n, a, marks=[pytest.mark.slow] if (n, a) == ("linear_1024_float32", "gfx1103") else [])
-    for a in ("gfx942", "gfx1100", "gfx1103") for n in CASES])   # one case is in the slow tier (.test_durations)
+    for a in ("gfx942", "gfx950", "gfx1100", "gfx1103") for n in CASES])   # one case is in the slow tier (.test_durations)
 def test_every_loop_shape_compiles_for_amd(name, arch):
     k, shapes, kw = CASES[name]
     b = rocm.build(k, arch, shapes, **kw)
@@ -394,3 +394,8 @@ def test_ensure_c_compiler_never_overrides_cc(monkeypatch):
     assert rocm.ensure_c_compiler() is None
     import os
     assert os.environ["CC"] == "my-compiler"
+
+
+def test_mi355x_target_carries_the_rocm_spec_values():
+    t = rocm.target("gfx950")
+    assert (t.wave, t.cus, t.lds, t.memory, t.matrix, t.xf32) == (64, 256, 160 * 1024, 288 * 1024 ** 3, "mfma", False)

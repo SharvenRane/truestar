@@ -107,11 +107,17 @@ def test_planned_peak_equals_measured(name, reuse):
     from truestar.compiler import compile_program
     _, shape, prog = _prog(name)
     cp = compile_program(prog, "cuda", "float32", memory_reuse=reuse, graphs="off")  # measures the ordinary call's own allocations
+    # one call at another batch size decides the library duels (their key ignores the batch), so the
+    # plans below know each linear's side whatever the tune cache held before (a fresh
+    # cache's first launch picked the side after the plan, which held the bound of both sides)
+    cp([torch.randn(2, *shape, device="cuda")])
     for b in (1, 7, 33):
         x = torch.randn(b, *shape, device="cuda")
-        planned = cp.memory_plan({"B": b})              # before any launch at this batch size
-        requested = cp.memory_plan({"B": b}, rounding=False)
+        planned = cp.memory_plan([x])                   # before any launch at this batch size; the
+        requested = cp.memory_plan([x], rounding=False)  # tensors give the input's alignment
         assert planned.notes == []
+        bound = cp.memory_plan({"B": b}, rounding=False)    # dims: input offsets unknown, a bound
+        assert bound.peak_bytes >= requested.peak_bytes, (name, b, bound.peak_bytes, requested.peak_bytes)
         cp([x])
         cp([x])
         peak, req, _ = _measure(lambda: cp([x]))
@@ -119,6 +125,35 @@ def test_planned_peak_equals_measured(name, reuse):
         assert planned.peak_bytes <= peak <= planned.peak_bytes + 2 ** 20, (name, b, peak, planned.peak_bytes)
         if not reuse:
             assert planned.peak_bytes == planned.hold_peak_bytes
+
+
+@gpu
+@pytest.mark.parametrize("side", [0, 1])
+def test_plan_before_a_launch_follows_the_decided_duel(monkeypatch, tmp_path, side):
+    """test_memory's attention plans depended on the tune cache. Its qkv and out linears are
+    library slot steps whose side (Lumen or Triton) a timed duel decides at the first launch and the
+    tune cache keeps; the Triton side holds the step's reservation, the library side only its call.
+    Fails before with the library side (side 1): a plan made before a launch at a new batch size, by
+    the same program or by a fresh compile reading the stored choice, held the reservation (58112
+    planned vs 32768 measured at B 1). After: a decided duel gives its side to the plan; with the
+    input tensors (alignment known) planned == measured for both sides, from a fresh cache dir."""
+    from truestar.compiler import compile_program
+    from truestar.kernel import compiler as KC
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(KC.CompiledKernel, "_route_choice",
+                        lambda self, got, L, form, canon, mats: ({"LIB": side}, {}))
+    _, shape, prog = _prog("attention")
+    first = compile_program(prog, "cuda", "float32", graphs="off")
+    first([torch.randn(2, *shape, device="cuda")])         # decides the duels, stored in tmp_path
+    fresh = compile_program(prog, "cuda", "float32", graphs="off")    # reads them from the cache
+    for cp in (first, fresh):
+        for b in (1, 7):
+            x = torch.randn(b, *shape, device="cuda")
+            requested = cp.memory_plan([x], rounding=False)          # before any launch at b
+            cp([x])
+            cp([x])
+            _, req, _ = _measure(lambda: cp([x]))
+            assert req == requested.peak_bytes, (side, cp is fresh, b, req, requested.peak_bytes)
 
 
 @gpu
@@ -132,7 +167,7 @@ def test_reuse_gives_the_same_bits(name):
     for _ in range(2):                    # the checked first call and a plain call
         a, b = reuse([x]), hold([x])
         assert all(torch.equal(p, q) for p, q in zip(a, b))
-    mp = reuse.memory_plan({"B": 9})
+    mp = reuse.memory_plan([x])          # the input's alignment known: no copy bound on a library step
     assert mp.peak_bytes <= mp.hold_peak_bytes
     if name in ("transformer", "attention"):
         assert mp.peak_bytes < mp.hold_peak_bytes
@@ -319,7 +354,12 @@ def _lm():
     return gp, [x, y] + params
 
 
-RECOMPUTE_SHARE = 0.57
+# 2026-11-30: 0.57 -> 0.62. Since the 0.2.1 merge (b8dad776) the step's peak without recompute went
+# from 3.04 to 3.17 MiB (CPU plan: 3192320 -> 3324928 bytes) and the recompute plan's floor from 2.39
+# to about 2.51 MiB on the PC (the peak at a linear's data gradient, values the recompute cannot drop),
+# so 57% of the peak (2.48 MiB in all) fell under the floor (TS420 on integ-next 5be9cd9a). 60% asks
+# the recompute plan for 60% of the step's peak on the PC (0.60 left 2.50 against 2.51 MiB), still a cut only recompute makes.
+RECOMPUTE_SHARE = 0.62
 
 
 @pytest.mark.slow
@@ -423,7 +463,7 @@ def test_plan_without_data_covers_index_steps():
     # the `node` the index range check records, so memory_plan raised AttributeError on any
     # program with a gather.
     import truestar
-    from truestar import Tensor
+    from truestar import Tensor, ops
     from truestar import nn as tnn
     from truestar.compiler import compile_program
 
@@ -431,9 +471,144 @@ def test_plan_without_data_covers_index_steps():
 
     @truestar.native
     def loss(p: net.spec, x: Tensor["B", 16], y: Tensor["B", "i64"]) -> Tensor[()]:
-        return tnn.cross_entropy(net(p, x), y)
+        # the gather chain nn.cross_entropy emitted before 2026-12-01 (it is one fused op now)
+        logp = ops.log_softmax(net(p, x), dim=-1)
+        return ops.mean(-ops.gather(logp, 1, ops.reshape(y, [y.shape[0], 1])))
 
     prog = loss.program
     assert any(n.op == "gather" for n in prog.nodes)
     plan = compile_program(prog, "cpu", "float32").memory_plan({"B": 8})
     assert plan.peak_bytes > 0
+
+
+
+@gpu
+def test_library_left_factor_copy_is_planned(monkeypatch):
+    """A linear on a permuted [S, B, E] activation in the library slot (Lumen's float32 GEMM) copies
+    its left factor in row order inside the call (library.views). Fails before: the planner counted
+    only the slot's reserve, so the step measured exactly that copy (S * B * E * 4 bytes) above its
+    plan (the TinyLM in_proj, 64 KiB at B 8). After: the copy sits in the step's reservation, which
+    the plan already counts: planned requested peak == measured."""
+    from truestar.compiler import compile_program
+    from truestar.ir.core import Builder
+    from truestar.kernel import compiler as KC
+    monkeypatch.setattr(KC.CompiledKernel, "_route_choice",
+                        lambda self, got, L, form, canon, mats: ({"LIB": 1}, {}))
+    # the forced choice must not reach the persistent tune cache: tune.store writes even with the
+    # compile cache off, and its key is shared by every 64 -> 192 linear (test_memory attention's qkv
+    # loaded LIB from it and its plan made before the duel no longer matched, 2026-12-01)
+    monkeypatch.setattr(KC.tune, "store", lambda key, cfg, record: None)
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    b = Builder("libcopy")
+    x = b.input("x", torch.float32, ("B", 32, 64))
+    w = b.param("w", torch.randn(192, 64, generator=torch.Generator().manual_seed(0)))
+    t = b.op("permute", x, dims=[1, 0, 2])
+    y = b.op("linear", t, w, None)
+    prog = b.build([y])
+    cp = compile_program(prog, "cuda", "float32", graphs="off")
+    x8 = torch.randn(8, 32, 64, device="cuda")
+    cp([x8])
+    cp([x8])
+    requested = cp.memory_plan({"B": 8}, rounding=False)
+    _, req, _ = _measure(lambda: cp([x8]))
+    assert req == requested.peak_bytes, (req, requested.peak_bytes, req - requested.peak_bytes)
+
+
+@gpu
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("permuted", [True, False])
+@pytest.mark.parametrize("B", [8, 5])
+def test_library_step_plans_what_its_call_allocates(monkeypatch, permuted, B, offset):
+    """A linear the duel gave to the library slot (Lumen's float32 GEMM) allocates only Lumen's split
+    partials and, for a left factor without a 2D view, its row order copy (library.run since
+   ); the aligned copy of a misaligned operand is made only then. Fails before (base
+    a03446c7): the plan held the step's whole reservation (library.reserve_elems: split partials, the
+    left factor, the bias and an output sized residual), 197376 bytes over the measured peak at B 8
+    with the copy, 262912 without it. Fails at e41e77ab: the plan read alignment
+    from the planner's meta tensors (offset 0), so an input passed 4 bytes into a buffer (offset 1)
+    measured its left factor copy above the plan (262144 vs 196608 at B 8). After: exact where the
+    left factor is copied in row order (always aligned); a program input read in place gets its
+    aligned copy planned as a bound, so the plan equals the misaligned call and holds that one copy
+    over an aligned call; never below the measured peak."""
+    from truestar.compiler import compile_program
+    from truestar.ir.core import Builder
+    from truestar.kernel import compiler as KC
+    monkeypatch.setattr(KC.CompiledKernel, "_route_choice",
+                        lambda self, got, L, form, canon, mats: ({"LIB": 1}, {}))
+    # the forced choice must not reach the persistent tune cache: tune.store writes even with the
+    # compile cache off, and its key is shared by every 64 -> 192 linear (test_memory attention's qkv
+    # loaded LIB from it and its plan made before the duel no longer matched, 2026-12-01)
+    monkeypatch.setattr(KC.tune, "store", lambda key, cfg, record: None)
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    b = Builder("libplan")
+    x = b.input("x", torch.float32, ("B", 32, 64))
+    w = b.param("w", torch.randn(192, 64, generator=torch.Generator().manual_seed(1)))
+    bias = b.param("bias", torch.randn(192, generator=torch.Generator().manual_seed(2)))
+    t = b.op("permute", x, dims=[1, 0, 2]) if permuted else x
+    y = b.op("linear", t, w, bias)
+    prog = b.build([y])
+    cp = compile_program(prog, "cuda", "float32", graphs="off")
+    store = torch.randn(B * 32 * 64 + offset, device="cuda")
+    xb = store[offset:].view(B, 32, 64)
+    assert (xb.data_ptr() % 16 != 0) == bool(offset)
+    cp([xb])
+    cp([xb])
+    requested = cp.memory_plan({"B": B}, rounding=False)
+    _, req, _ = _measure(lambda: cp([xb]))
+    bound = 0 if permuted or offset else B * 32 * 64 * 4     # the planned copy an aligned call skips
+    assert req <= requested.peak_bytes, (req, requested.peak_bytes, req - requested.peak_bytes)
+    assert requested.peak_bytes - req == bound, (req, requested.peak_bytes, requested.peak_bytes - req, bound)
+
+
+@gpu
+@pytest.mark.parametrize("K,N", [(1024, 1024), (4096, 512)])
+def test_plan_before_tuning_bounds_the_call_and_is_exact_after(monkeypatch, tmp_path, K, N):
+    """a contraction whose launch config a tuning search picks at the first launch
+    (split K partials) was planned without its workspace before that launch (only a note), 1048576
+    planned vs 3149824 measured at K = N = 1024, 524288 vs 5244928 at 4096 x 512: the plan of a never
+    launched program was not an upper bound. After: the step holds the largest workspace of the
+    search's candidates before the first launch (an upper bound, with a note saying so), and the
+    chosen config's exactly after it. Fresh tune cache (TRUESTAR_CACHE_DIR), so the search is
+    pending; natural duels and searches, nothing forced."""
+    from truestar.compiler import compile_program
+    from truestar.ir.core import Builder
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    b = Builder(f"tuneplan_{K}_{N}")
+    x = b.input("x", torch.float32, ("B", 32, K))
+    w = b.param("w", torch.randn(N, K, generator=torch.Generator().manual_seed(1)))
+    bias = b.param("bias", torch.randn(N, generator=torch.Generator().manual_seed(2)))
+    y = b.op("linear", x, w, bias)
+    cp = compile_program(b.build([y]), "cuda", "float32", graphs="off")
+    xb = torch.randn(8, 32, K, device="cuda")
+    before = cp.memory_plan([xb], rounding=False)
+    before_dims = cp.memory_plan({"B": 8}, rounding=False)
+    cp([xb])
+    cp([xb])
+    after = cp.memory_plan([xb], rounding=False)
+    _, req, _ = _measure(lambda: cp([xb]))
+    assert req <= before.peak_bytes, ("before", req, before.peak_bytes, before.notes)
+    assert req <= before_dims.peak_bytes, ("before dims", req, before_dims.peak_bytes)
+    assert req == after.peak_bytes, ("after", req, after.peak_bytes, after.notes)
+    assert not any("bounded" in n or "first launch" in n for n in after.notes), after.notes
+
+
+@gpu
+def test_recompute_training_grad_with_accept_ill_conditioned():
+    """A training gradient program with relu near-ties compiles with accept_ill_conditioned=True."""
+    from truestar import train as T
+    from truestar.compiler import compile_program
+    torch.manual_seed(0)
+    model = nn.Sequential(
+        nn.TransformerEncoderLayer(256, 4, 1024, dropout=0.0, batch_first=True),
+        nn.Linear(256, 512),
+    ).eval()
+    names = [n for n, _ in model.named_parameters()]
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 128, 256),),
+                            dynamic_shapes=({0: Dim("B", max=64)},))
+    gp, _, _ = T.step.loss_and_grad(prog, T.CausalLM(), names)
+    cp = compile_program(gp, "cuda", "float32", accept_ill_conditioned=True)
+    x = torch.randn(4, 128, 256, device="cuda")
+    y = torch.randint(0, 512, (4, 128), device="cuda")
+    params = [dict(model.named_parameters())[n].detach().cuda() for n in names]
+    outs = cp([x, y] + params)
+    assert len(outs) > 0

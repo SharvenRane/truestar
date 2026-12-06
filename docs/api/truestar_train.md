@@ -941,7 +941,7 @@ Returns:
 
 ## build_train_step
 
-function: `build_train_step(model, loss, optimizer, params, *, clip_grad_norm=None, amp=None, scaler='auto', data_parallel=False, name=None, param_group=False, weights='float32', sr_seed=0, weight_copies=False)`
+function: `build_train_step(model, loss, optimizer, params, *, clip_grad_norm=None, amp=None, scaler='auto', data_parallel=False, name=None, param_group=False, weights='float32', sr_seed=0, weight_copies=False, monitor=True)`
 
 ```text
 Compose forward, loss, gradient and update into one program.
@@ -974,6 +974,12 @@ Args:
       that passed its own float64 bar. Needs a policy with float32 master weights and no param group
       or data parallel average. Off by default while a step with copies cannot always be replayed
       from a CUDA graph (TS780: a copy moved to another buffer during capture, 2026-11-29).
+    monitor: True (default) computes ``grad_norm`` and the non finite flag over every gradient.
+      False (no loss scaler, no clipping: they read both) checks the loss alone for the flag and
+      returns ``grad_norm`` as NaN (not computed). Nothing then reads a weight gradient but its
+      update, so the compiled step updates each weight in the epilogue of the kernel that
+      computes its gradient and stores no gradient (docs/MEMORY.md, Training steps without
+      gradient monitoring). The new params and state have the bits of the monitored step.
 ```
 
 ## Constant
@@ -1127,20 +1133,25 @@ Returns:
 
 ### Trainer.checkpoint_bytes
 
-method: `checkpoint_bytes(self, loader=None)`
+method: `checkpoint_bytes(self, loader=None, canary=None)`
 
 ```text
 The checkpoint of this trainer, with ``loader``'s position when given.
 
 Args:
     loader: a loader whose position is saved, default None.
+    canary: a batch (opt in, default None). The step is run once on it from the saved state
+        without applying it, and a sha256 of every output's bits (the loss, the gradient norm and
+        each new param and state tensor, so one hash per layer) is saved with the batch, the
+        learning rate and where it ran (``canary_hashes``). ``load(..., check_canary=True)``
+        reruns that step and compares. Without it the bytes are those of before.
 Returns:
     the checkpoint as bytes.
 ```
 
 ### Trainer.save
 
-method: `save(self, path, loader=None)`
+method: `save(self, path, loader=None, canary=None)`
 
 ```text
 Write the checkpoint atomically (temporary file, flush, rename).
@@ -1148,13 +1159,25 @@ Write the checkpoint atomically (temporary file, flush, rename).
 Args:
     path: the file to write, a str.
     loader: a loader whose position is saved, default None.
+    canary: a batch whose step output hashes are saved with it (``checkpoint_bytes``), default None.
 Returns:
     path.
 ```
 
+### Trainer.canary_hashes
+
+method: `canary_hashes(self, inputs)`
+
+```text
+{output name: sha256 of its bits} of one step run on ``inputs`` (not applied).
+
+Args:
+    inputs: the step's batch tensors, in the order ``train_step`` takes them.
+```
+
 ### Trainer.load
 
-method: `load(self, path_or_bytes, loader=None)`
+method: `load(self, path_or_bytes, loader=None, check_canary=False)`
 
 ```text
 Restore params, optimizer state, step count, history and seed from a checkpoint written by
@@ -1164,8 +1187,10 @@ would have taken.
 Args:
     path_or_bytes: a checkpoint path or its bytes.
     loader: a loader whose position is restored, default None.
+    check_canary: rerun the canary step saved with the checkpoint (``save(..., canary=batch)``) on the
+        loaded state and compare its output hashes before anything is restored, default False.
 Raises:
-    DataError: code TS1388 when the checkpoint was written by a different step program, other param or state names, or other shapes or dtypes; code TS1389 when its seed differs from the trainer's, or a loader is passed and the checkpoint has no loader position.
+    DataError: code TS1388 when the checkpoint was written by a different step program, other param or state names, or other shapes or dtypes; code TS1389 when its seed differs from the trainer's, or a loader is passed and the checkpoint has no loader position; with check_canary, code TS1951 when the canary step gives other bits and TS1952 when the checkpoint has no canary or it was recorded elsewhere.
 ```
 
 ## WarmupCosine

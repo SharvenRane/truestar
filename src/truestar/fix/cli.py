@@ -27,7 +27,8 @@ def add_parser(sub) -> None:
     f.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
     f.add_argument("--mechanism", choices=("mode", "library"), default="mode",
                    help="mode: dispatch mode (default); library: kernel override on the device key")
-    f.add_argument("--format", choices=("text", "json", "agent"), default="text")
+    f.add_argument("--format", choices=("text", "json", "agent"), default="text",
+                   help="text: a report for people; json: the report as JSON; agent: one JSON document")
     f.add_argument("--json", dest="json_path", help="also write the full JSON report here")
     f.add_argument("--repro-dir", default="truestar_repro", help="where repros are written")
     f.add_argument("--reps", type=int, default=20, help="timed forward runs for the cost (0: skip)")

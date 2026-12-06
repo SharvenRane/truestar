@@ -1,6 +1,6 @@
 # Memory planner and recomputation
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 The compiler knows every value's size from its shape type and every value's readers from the
 program, and IR values never alias or change. So the memory a compiled call needs can be planned
@@ -222,7 +222,8 @@ times up to twice as long, so read the times as rough.
 | PyTorch eager | | 180.87 | | 8.3 | |
 | PyTorch eager, `torch.utils.checkpoint` per layer | | 63.62 | | 15.0 (+81%) | |
 
-* **Every budget met, planned equal to measured, gradients bit identical to the run without recompute**
+* **Measured on the RTX 5070 Ti before 2026-12-05 (the 2026-12-05 L40S rows below supersede the 50% and
+  35% budgets, now TS420): every budget met, planned equal to measured, gradients bit identical to the run without recompute**
   (and every recomputed value compared bitwise on the first call). The research target was measured
   peak within 10% of the budget: all three are within 0.5% under it.
 * **Memory saved against time added:** the 35% budget saves 65% of the peak (256 to 89.5 MiB) for
@@ -238,11 +239,70 @@ times up to twice as long, so read the times as rough.
   89.5 MiB: below that, the peak sits on values no deterministic step can recompute cheaply (the
   loss part and the last layer's backward). Recompute compile time is 5.4 s to 8.8 s.
 
+Measured again 2026-12-05 (L40S, torch 2.11, `accept_ill_conditioned=True` as the bench passes it).
+The step's peak without recompute is now 176.82 MiB planned, against 255.98 MiB above, because the
+autodiff and fused cross entropy changes since then store less. The shares of the table are shares
+of that smaller peak:
+
+| budget (share of 176.82 MiB) | result |
+|---|---|
+| 75% | fits: 128.76 MiB planned, 130.80 MiB measured, 25 values recomputed, gradients bitwise equal |
+| 60% | fits: 104.69 MiB planned, 41 values recomputed |
+| 55% | fits: 96.69 MiB planned, 70 values recomputed |
+| 50% (88.41 MiB) | TS420: the best plan needs 90.51 MiB |
+| 35% (61.89 MiB) | TS420: the best plan needs 90.51 MiB |
+
+So 50% and 35% are now below the pass's floor of about 90.5 MiB, the same floor as the 89.5 MiB
+above. That is a limit of the pass, not a planner shortfall: the greedy pass (`recompute="greedy"`)
+stops at the same 90.51 MiB, and the plan is exact (the same peak before and after a call at this
+shape). At the floor the peak sits at the weight gradient of layers.5.linear1, with the attention
+inputs of the earlier layers live.
+
+Measured again 2026-12-06: those attention inputs were the floor. Each layer's input projection
+writes one buffer that reshapes, permutes and selects split into q, k and v, and the attention
+backward reads the views alone, so the pass saw no candidate for it (the buffer has no reader of its
+own after the peak). The pass now follows a view live at the peak up to the step that wrote its
+storage, and runs that step again with the view steps before the first reader of any view
+(tests/test_recompute_alias.py). On the same LM at B=16, after the linear cross entropy fix below
+(the peak without recompute is 178.86 MiB planned and measured):
+
+| budget (share of 178.86 MiB) | result |
+|---|---|
+| 75% (134.14 MiB) | fits: 132.85 MiB planned, 132.88 MiB measured, 24 values recomputed, gradients bitwise equal |
+| 50% (89.43 MiB) | fits: 88.69 MiB planned, 88.69 MiB measured, 62 values recomputed, gradients bitwise equal |
+| 35% (62.60 MiB) | fits: 58.69 MiB planned, 58.69 MiB measured, 118 values recomputed, gradients bitwise equal |
+| lowest (`memory_budget="min"`) | 44.51 MiB planned, 46.55 MiB measured, 210 values recomputed, gradients bitwise equal, 17.6 ms a step against 11.8 |
+
+Before that fix every call measured 2.0 MiB over its plan, so the 50% plan fit and the run did not:
+the head's linear cross entropy ran its weight gradient block on Lumen split along the block's 2048
+rows, and the split partials were a 4 MiB temporary per block that the plan did not see. They are
+now one buffer for every block, counted in the step's workspace
+(tests/test_linear_ce.py::test_the_planned_peak_covers_the_lumen_weight_gradient_split); the bits
+are the same (the same partials, combined in the same order).
+
+## The lowest peak (2026-12-06)
+
+`memory_budget="min"` with `recompute=True` and `memory_dims` runs the greedy recompute pass until
+nothing more lowers the planned peak at `memory_dims`, and makes that total the program's budget:
+a call at a larger shape is refused before any launch (TS420) like with any budget. Every
+recomputed value is checked bitwise on check runs (TS421), as at any budget: `compile_program(step, "cuda", "float32", recompute=True,
+memory_budget="min", memory_dims={"B": 16})`.
+
+It is the counterpart of checkpointing every layer with `torch.utils.checkpoint`: on the LM above
+46.55 MiB against 63.6 MiB for PyTorch eager checkpointed per layer, at 17.6 ms a step against
+11.8 ms without recompute (tests/test_recompute_alias.py).
+
+On the same day the 75% row read "gradients not bitwise equal". The cause was not the recompute: a
+library slot step's later calls handed Lumen a left factor stored [K, M] in place, while its first
+call copied it to row order (library._km_copy), so a weight gradient with more than 256 rows summed
+in another order after the first call. The bound launch now makes the same copy
+(tests/test_batch_invariance.py::test_a_transposed_activation_keeps_row_order_bits_on_every_call).
+
 ## Min cut recompute and host offload (ledger row P55)
 
-Added 2026-11-24. Code: `src/truestar/compiler/remat.py`, the four offload steps in
-`src/truestar/compiler/runtime.py`; tests `tests/test_remat.py`; benchmark `scripts/bench_remat.py`,
-results `results/remat/remat.json`. Research item 4.5 (sources: PyTorch selective activation
+Added 2026-11-24. Code: `src/truestar/compiler/mincut_offload.py`, the four offload steps in
+`src/truestar/compiler/runtime.py`; tests `tests/test_mincut_offload.py`; benchmark `scripts/bench_mincut_offload.py`,
+results `results/mincut_offload/mincut_offload.json`. Research item 4.5 (sources: PyTorch selective activation
 checkpointing and memory budget API, 2025-03-05; torch_remat in TorchTitan, devlog 2026-11-19; Poolside
 C2C activation offload, 2026-03-18).
 
@@ -250,7 +310,7 @@ C2C activation offload, 2026-03-18).
 cp = compile_program(train_program, "cuda", "float32", memory_budget=budget, memory_dims={"B": 16},
                      recompute="mincut")            # or "offload", "mincut+offload"; True stays the greedy pass
 cp.recompute_report      # each value: TS1110 (recomputed, with its work) or TS1111 (offloaded)
-cp.remat_summary         # cuts tried, planned peak, total recompute work
+cp.recompute_summary         # cuts tried, planned peak, total recompute work
 ```
 
 **Min cut.** b is the step at the planned peak. Every value written before b is two nodes joined by an
@@ -307,7 +367,7 @@ under about 20% are noise.
   26.6 against 28.4 in an earlier run with other CPU work going on.
 * **Planned equals measured** on the LM within 0.12 MiB; on resnet18 the measured peak is 0.6 to 1.1 MiB
   over the plan (allocated bytes, which include the caching allocator's rounding; requested bytes equal
-  the plan exactly in tests/test_remat.py on the small LM, not measured here for resnet18).
+  the plan exactly in tests/test_mincut_offload.py on the small LM, not measured here for resnet18).
 * **Offload alone** meets the 75% and 50% LM budgets and the 75% resnet budget with nothing recomputed,
   but here it is slower than recompute at 50% (42.5 ms): 25 copies of up to 4 MiB each way over PCIe,
   with 4 steps of lookahead, do not hide behind kernels this short. It is the option for values no step
@@ -319,7 +379,53 @@ under about 20% are noise.
   "mincut+offload" adds nothing when the min cut fits already. The LM programs run with `verify="off"`
   in the benchmark because on origin/main e96cd2c this LM's training program fails its end to end
   float64 check before any recompute (`d_matmul_59`, relative error 0.00754 against 0.00153); the per
-  value recompute and reload checks run in tests/test_remat.py on the small LM, which passes it.
+  value recompute and reload checks run in tests/test_mincut_offload.py on the small LM, which passes it.
+
+## Batch splitting (2026-12-06)
+
+A program whose rows are independent along its batch symbol (inference: an MLP, a transformer
+layer, a CNN, attention over each sequence) can run on blocks of rows, each block's outputs copied
+into the full outputs. Its peak is then the outputs plus one block's working set:
+
+```python
+from truestar.compiler import compile_program, split_batch
+
+cp = compile_program(prog, "cuda", "float32", deterministic=True)
+run = split_batch(cp)          # rows="auto": the batch in 8 blocks; rows=16 for blocks of 16
+out = run([x])
+```
+
+* **Same bits.** `deterministic=True` makes every contraction independent of the batch size (no
+  split K), so a block of rows has the bits it has in the whole batch. `split_batch` refuses a
+  program compiled without it (TS422). The first call at each batch and block size also runs the
+  rows of two blocks together and compares them bit for bit with the split result: a program that
+  mixes rows (a mean over the batch) raises TS423 and returns nothing.
+* **Structure.** Every output needs the batch symbol as an axis of its own; a gradient or a loss
+  summed over the batch has none and is refused (TS422), as is a shape naming the symbol inside an
+  expression at an input or output.
+* **Measured** (scripts/bench_memory.py, part plan, side `truestar_split`, L40S, float32, peak
+  above the inputs): MLP 1024-2048x2-1000 at B64 1.00 MiB unsplit, 0.37 MiB split; a
+  TransformerEncoderLayer d256 seq128 at B64 48.0 MiB, 14.0 MiB; resnet18 224px at B64 245 MiB,
+  31 MiB. A batch of 1 has nothing to split. Blocks are smaller GEMMs, so a split call is slower;
+  the bench reports peaks only for these rows.
+
+## Training steps without gradient monitoring (2026-12-06)
+
+`build_train_step` outputs the loss, the global gradient norm and a non finite flag over every
+gradient. The norm and the flag read every weight gradient, so the compiled step stores each one,
+even though the optimizer update already runs in the epilogue of the kernel that computes it
+(`TRUESTAR_WGRAD_UPDATE`). With `monitor=False` (no loss scaler, no clipping: both read the norm or
+the flag) the flag checks the loss alone and `grad_norm` is NaN (not computed); nothing else reads a
+weight gradient, so none is stored:
+
+```python
+step = T.build_train_step(prog, T.MSE(), T.SGD(1e-3, momentum=0.9), params=model, monitor=False)
+```
+
+The loss, the new params and the new state are bitwise equal to the monitored step's
+(tests/test_train_monitor_off.py). Measured (scripts/bench_memory.py, part donate, an MLP
+1024-4096-1024 with SGD and momentum at B64, donated, L40S): 32.75 MiB monitored, 2.0 MiB without
+monitoring, against 18.5 MiB for eager PyTorch with the optimizer step in backward.
 
 ## Tests that prove the tests work
 
@@ -369,4 +475,5 @@ for as long as the program lives, next to what the caching allocator keeps. A pr
   compiled float32 AdamW step passes its first call check. The donation tests still use SGD with
   momentum.
 * Random steps: the keyed generator's own temporaries are not planned (listed in the notes).
-* Measured only on the RTX 5070 Ti under Windows, with the GPU shared.
+* Measured on the RTX 5070 Ti under Windows with the GPU shared, and on 2026-12-05 on an L40S under
+  Linux (the recompute rows above).

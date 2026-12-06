@@ -1,4 +1,4 @@
-"""Every Triton launch in src/truestar passes enable_fp_fusion=False (R1-4).
+"""Every Triton launch in src/truestar passes enable_fp_fusion=False.
 
 Triton 3.7 defaults enable_fp_fusion to True: the compiler may contract a*b+c into one rounding
 wherever it likes, so a change of block size or tile shape changes which products fuse and the
@@ -25,8 +25,8 @@ PINNED = {
     ("runtime/triton_launch.py", "meta"): "dict(meta, enable_fp_fusion=False) just above",
     ("runtime/triton_launch.py", "L.meta"): "from triton_backend.prepare (_no_fusion)",
     ("runtime/triton_launch.py", "pmeta"): "from triton_backend.split_k_epilogue (_no_fusion)",
-    ("rlkernels/kernels.py", "_LAUNCH"): "module constant {'enable_fp_fusion': False}",
     ("autotune.py", "current"): "setdefault('enable_fp_fusion', False) just above",
+    ("compiler/fused_ce.py", "meta"): "_launch's callers pass dict(..., enable_fp_fusion=False)",
 }
 
 # (file, the subscripted callee): subscript calls that are not Triton launches
@@ -41,6 +41,7 @@ NOT_TRITON = {
     ("kernel/triton_backend.py", "brk"): "source text hook table (code generation)",
     ("kernel/triton_backend.py", "self.opts['_break']"): "source text hook table (code generation)",
     ("kvquant/__init__.py", "IMPLS"): "implementation table",
+    ("tpu/same_bits.py", "CASES"): "JAX case table of the TPU same_bits path (the module names triton only in comments)",
 }
 
 

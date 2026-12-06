@@ -122,7 +122,7 @@ def test_the_gradient_is_the_models_and_its_program_raises_too(model):
 def test_the_exported_artifact_raises(model, tmp_path):
     from truestar import export
     text, pixels = _inputs()
-    path = tmp_path / "m.tsx"
+    path = tmp_path / "m.tstar"
     export.export(model, (text, pixels), output=str(path), dynamic_batch=False)
     runner = export.load(str(path))
     runner(text, pixels)

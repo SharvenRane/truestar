@@ -67,11 +67,13 @@ converted to an integer first. ``check_bounds`` asserts the numbers; tests/test_
 the digits through every generation's model.
 
 ``emulate_block`` and ``emulate_matmul`` are the same algorithm in NumPy (float32 arithmetic,
-int64 dot products): the CPU twin of the GPU kernels, bit for bit.
+exact integer dot products, int32 under the range contract of kernel/accwidth.py): the CPU twin of
+the GPU kernels, bit for bit.
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import numpy as np
@@ -286,13 +288,21 @@ def _tsx_xdot(a, b, KB: tl.constexpr, TF32: tl.constexpr):
 '''
 
 
-def triton_source(hip: bool = False) -> str:
+def triton_source(hip: bool = False, amd_arch: Optional[str] = None) -> str:
     """The Triton helpers a portable tensor core module defines (``_tsx_xdot`` and its parts).
 
     ``hip=True`` (an AMD target) uses the int8 engine for K blocks of 16 too: the fp16 engine's
-    exactness rests on the NVIDIA alignment window (TC_FRAC_BITS_MIN), which was never measured on
-    AMD matrix cores, while the int8 engine is integer arithmetic on any GPU. Same digits, so the
-    same bits as the fp16 engine (and as emulate_matmul)."""
+    exactness rests on the matrix unit's alignment window (TC_FRAC_BITS_MIN), and on AMD that is
+    decided per instruction by kernel/tcwindow.py, which needs a published model AND a confirming
+    probe record from the device; ``tcwindow.fp16_engine_allowed(amd_arch)`` is False while its
+    owner switch is off (today), so every AMD block stays on the int8 engine. Where it is True the
+    fp16 engine takes every K block (the lemma covers blocks up to MAX_KB). Same digits either way,
+    so the same bits as the fp16 engine (and as emulate_matmul)."""
+    if hip and amd_arch:
+        from . import tcwindow
+        if tcwindow.fp16_engine_allowed(amd_arch):
+            return TRITON_SOURCE.replace("return _tsx_xdot_e(a, b, TF32, KB >= 32)",
+                                         "return _tsx_xdot_e(a, b, TF32, False)")
     if hip:
         return TRITON_SOURCE.replace("return _tsx_xdot_e(a, b, TF32, KB >= 32)",
                                      "return _tsx_xdot_e(a, b, TF32, KB >= 16)")
@@ -347,6 +357,40 @@ def block_digits(a: np.ndarray, axis: int):
     return digits(t), e
 
 
+@lru_cache(maxsize=None)
+def acc_plan(kb: int):
+    """The accumulator of one digit product of a K block of kb columns (kernel/accwidth.py): a
+    static range contract, |digit| <= TOP_MAX on both sides, so kb * 127**2 <= 2,080,768 for kb <=
+    MAX_KB and one int32 holds it (the GPU int8 engine accumulates in int32 for the same reason)."""
+    from . import accwidth
+    return accwidth.static_plan(kb, TOP_MAX, TOP_MAX, note="tcexact digit product")
+
+
+def digit_sums(da, db):
+    """(I_0, I_1, I_2) as int64 NumPy arrays: the exact integer digit sums of one block, each
+    digit product an int32 matmul under ``acc_plan`` (every digit is checked against TOP_MAX per
+    call: TS1340 refuses a digit outside it, nothing wraps), the products of one weight added in
+    int64. Same integers as int64 products (tests/test_accwidth.py)."""
+    from . import accwidth
+    import torch
+
+    kb = da[0].shape[1]
+    plan = acc_plan(kb)
+    if plan.width != "int32":    # MAX_KB keeps every block in int32 (check_bounds)
+        raise accwidth.AccumulatorWidthError(f"a K block of {kb} columns is outside int32")
+    flag = accwidth.OverflowFlag()
+    plan.check_operand(max(int(np.abs(d).max(initial=0)) for d in da), flag, "A digit")
+    plan.check_operand(max(int(np.abs(d).max(initial=0)) for d in db), flag, "B digit", plan.weight_max)
+    ta = [torch.from_numpy(np.ascontiguousarray(d, dtype=np.int32)) for d in da]
+    tb = [torch.from_numpy(np.ascontiguousarray(d, dtype=np.int32)) for d in db]
+
+    def mm(p, q):
+        return (ta[p] @ tb[q]).to(torch.int64)
+
+    return ((mm(0, 0)).numpy(), (mm(0, 1) + mm(1, 0)).numpy(),
+            (mm(0, 2) + mm(1, 1) + mm(2, 0)).numpy())
+
+
 def emulate_block(a: np.ndarray, b: np.ndarray, tf32: bool = False) -> np.ndarray:
     """One exact block (a [M, KB], b [KB, N], float16/bfloat16/float32 values) as float32, exactly
     as ``_tsx_xdot`` computes it (either engine)."""
@@ -357,15 +401,21 @@ def emulate_block(a: np.ndarray, b: np.ndarray, tf32: bool = False) -> np.ndarra
         a, b = round_tf32(a), round_tf32(b)
     da, ea = block_digits(a, 1)
     db, eb = block_digits(b, 0)
-    f0 = (da[0] @ db[0]).astype(_F32)
-    f1 = (da[0] @ db[1] + da[1] @ db[0]).astype(_F32)
-    f2 = (da[0] @ db[2] + da[1] @ db[1] + da[2] @ db[0]).astype(_F32)
+    finite = np.isfinite(a).all() and np.isfinite(b).all()
+    if not finite:
+        # a row or column with an inf or a NaN has no digits (they are not numbers); every output
+        # it touches is replaced by ieee_special below, so zero digits there change no bit
+        ra = np.isfinite(a).all(axis=1)[:, None]
+        cb = np.isfinite(b).all(axis=0)[None, :]
+        da = [np.where(ra, d, 0) for d in da]
+        db = [np.where(cb, d, 0) for d in db]
+    f0, f1, f2 = (f.astype(_F32) for f in digit_sums(da, db))
     w = _F32(2.0 ** -DIGIT_BITS)
     s = ((f2 * w).astype(_F32) + f1).astype(_F32)
     s = ((s * w).astype(_F32) + f0).astype(_F32)
     with np.errstate(over="ignore", under="ignore"):
         s = ((s * _p2(ea - TOP)[:, None]).astype(_F32) * _p2(eb - TOP)[None, :]).astype(_F32)
-    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+    if not finite:
         s = ieee_special(a, b, s)
     return s
 

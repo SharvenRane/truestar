@@ -20,6 +20,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
+# Below sm_89 the float8 KV formats (fp8, and int4 and nvfp4 with E4M3 block scales) are refused with
+# TS1890 before anything compiles (tests/test_fp8_cast_route.py): their decode cases skip there.
+_NO_FP8 = torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9)
+
+
+@pytest.fixture(autouse=True)
+def _float8_decode_needs_sm89(request):
+    cs = getattr(request.node, "callspec", None)
+    if _NO_FP8 and cs is not None and cs.params.get("fmt") in ("fp8", "int4", "nvfp4"):
+        pytest.skip("float8 KV decode needs sm_89; below it TS1890 (tests/test_fp8_cast_route.py)")
+
 import llama_kvquant_decode as Q  # noqa: E402
 import llama_paged_decode as P  # noqa: E402
 from truestar import kvquant as KQ  # noqa: E402

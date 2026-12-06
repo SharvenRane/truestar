@@ -158,7 +158,19 @@ def _fp_fusion() -> Dict[str, Any]:
             "fpstrict_hook": hook, "fpstrict_key": key}
 
 
+def _cudnn():
+    """cuDNN version, or None (also when CUDA is built in but no GPU is visible: cudnn.version()
+    raises then)."""
+    try:
+        return torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None
+    except (RuntimeError, ValueError):
+        return None
+
+
 def environment() -> dict:
+    """The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton,
+    torchvision), driver, platform, CPU, the floating point fusion settings, and GPU 0 (name, compute
+    capability, SM count, memory in MiB; None without CUDA)."""
     import numpy
 
     import truestar
@@ -166,7 +178,7 @@ def environment() -> dict:
     env = {"truestar": truestar.__version__, "git": _git(), "python": platform.python_version(),
            "platform": platform.platform(), "cpu": platform.processor() or platform.machine(),
            "torch": torch.__version__, "numpy": numpy.__version__, "cuda_runtime": torch.version.cuda,
-           "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None,
+           "cudnn": _cudnn(),
            "driver": _driver()}
     try:
         import triton
@@ -182,7 +194,7 @@ def environment() -> dict:
         env["torchvision"] = None
     env.update(_fp_fusion())
     env["TRITON_DEFAULT_FP_FUSION"] = os.environ.get("TRITON_DEFAULT_FP_FUSION")
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
         p = torch.cuda.get_device_properties(0)
         env.update(gpu=p.name, capability=f"{p.major}.{p.minor}", sm_count=p.multi_processor_count,
                    gpu_memory_mib=p.total_memory // (1 << 20))
@@ -368,7 +380,19 @@ def run(cases: Optional[Sequence[str]] = None, dtypes: Optional[Sequence[str]] =
     legacy cases always run at batch 4 in float32 with the truestar_det and eager arms only).
     ``data_dir`` holds the weights and inputs files (default: a ``truestar_fingerprint`` folder in
     the temp directory). ``fresh_cache=True`` compiles and tunes into an empty kernel cache, so no
-    launch config comes from an earlier process."""
+    launch config comes from an earlier process.
+
+    Args:
+        cases: case names to run (keys of ``CASES``); None runs every case.
+        dtypes: dtypes to run (entries of ``DTYPES``); None runs every dtype of each case.
+        batches: batch sizes to run; None runs every batch size of each case.
+        arms: arms to run (keys of ``ARMS``); None runs the default arms.
+        data_dir: the folder for the weights and inputs files.
+        fresh_cache: compile and tune into an empty, temporary kernel cache.
+        log: a callable that receives progress lines, or None for no progress output.
+
+    Raises RuntimeError without a CUDA GPU and ValueError for an unknown case, dtype or arm.
+    """
     if not torch.cuda.is_available():
         raise RuntimeError("truestar fingerprint needs a CUDA GPU")
     was_init = torch.cuda.is_initialized()
@@ -446,6 +470,12 @@ def issues(doc: dict) -> List[dict]:
 
 
 def to_text(doc: dict) -> str:
+    """A human readable summary of one fingerprint: the machine, one line per group with the first 8 hex
+    digits of each batch's first output hash (``!`` when two calls differed), and the issues.
+
+    Args:
+        doc: the fingerprint document from :func:`run` or :func:`load`.
+    """
     env = doc["env"]
     git = env.get("git") or {}
     lines = [f"truestar fingerprint: {env.get('gpu')} (sm_{str(env.get('capability')).replace('.', '')}, "

@@ -1,6 +1,6 @@
 # Decoder LLMs in the IR and the native front end
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain rows served: P7 (export bakes in shapes: one decode program for every position), P5 (no
 recompiles across positions, batch sizes and cache sizes), P15 (prefill and decode are the same
@@ -14,7 +14,7 @@ example in `examples/llama_kv_decode.py`.
   2 KV heads, SwiGLU, lm head tied to the embedding; random weights) imports through `torch.export`
   as a prefill graph and as a decode step graph, in the export graph and in the core ATen graph, and
   matches PyTorch float64.
-* The same model written natively (`@truestar.function`) runs the prompt and every decode step with
+* The same model written natively (`@truestar.native`) runs the prompt and every decode step with
   one compiled program and decodes greedily token for token like the PyTorch model.
 * The ops a sampler needs (sort, top k, cumsum based top p filtering, temperature, argmax,
   multinomial with a seed) exist as IR ops or lower onto them.
@@ -93,7 +93,7 @@ so one program serves them all.
 Native (`examples/llama_kv_decode.py`):
 
 ```python
-@truestar.function
+@truestar.native
 def forward(ids: Tensor["B", "T", "i64"], pos: Tensor["T", "i64"],
             k_cache: Tensor[L, "B", HKV, "S", HD, "f64"], v_cache: ..., embed: ..., ...):
     ...

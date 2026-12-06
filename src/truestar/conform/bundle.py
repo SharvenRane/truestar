@@ -103,6 +103,23 @@ def _run_cut(rt, art, u, ins64, loc) -> List[np.ndarray]:
 
 @dataclass
 class ReplayResult:
+    """One runtime rerun on a golden bundle, against what it recorded.
+
+    Args:
+        runtime: the runtime name.
+        verdict: ``identical``, ``changed`` (still within the float64 tolerance), ``regressed`` (now
+            beyond it), ``unavailable`` or ``failed``.
+        conformant: every output within the bundle's float64 tolerance.
+        max_change: largest absolute change against the recorded outputs (inf on a shape change).
+        rel_change: largest relative change against the recorded outputs.
+        decisions_moved: row argmax changes of 2D outputs against the recording.
+        worst_rel_err: largest relative error against the float64 expected outputs.
+        fingerprint_changes: ``(key, recorded, current, kind)`` of the runtime fingerprint.
+        first_changed_module: the earliest changed module with no changed module inside it, or None.
+        modules: per recorded module, whether its own output changed and its own error before and now.
+        issues: ``(code, message)`` pairs.
+    """
+
     runtime: str
     verdict: str  # identical, changed, regressed, unavailable, failed
     conformant: bool = True
@@ -116,6 +133,7 @@ class ReplayResult:
     issues: List[Tuple[str, str]] = field(default_factory=list)
 
     def as_dict(self):
+        """The result as a JSON ready dict."""
         from ..codes import Issue
         from .core import _num
 
@@ -131,6 +149,21 @@ class ReplayResult:
 
 def replay(bundle_path: str, artifact_path: str, runtimes: Optional[Sequence[str]] = None,
            options: Optional[Dict[str, Dict[str, Any]]] = None) -> Tuple[List[ReplayResult], List[Tuple[str, str]]]:
+    """Rerun the runtimes recorded in a golden bundle on the same artifact and say what changed.
+
+    Args:
+        bundle_path: the golden bundle written by `conform`.
+        artifact_path: the artifact; it must have the sha256 the bundle records, else TS635 and no results.
+        runtimes: runtime names to rerun (default every runtime the bundle recorded).
+        options: per runtime options and test hooks, as for `conform`.
+
+    Returns:
+        ``(results, issues)``: one `ReplayResult` per runtime, and ``(code, message)`` pairs about the
+        bundle as a whole.
+
+    Raises:
+        GoldenError: the bundle is missing, damaged or of an unknown version.
+    """
     from ..recdiff.fingerprint import differences
     from .core import _rel
 

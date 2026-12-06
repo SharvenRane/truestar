@@ -4,6 +4,7 @@ Each example runs through the real command line in a fresh process, from a tempo
 so repros, recordings and artifacts never land in the checkout.
 """
 
+import json
 import os
 import re
 import shutil
@@ -17,20 +18,108 @@ import torch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 EXAMPLES = os.path.join(ROOT, "examples")
-BUDGET_S = 60.0
+BUDGET_S = 60.0         # wall seconds an example may take on a machine where it gets its CPUs
+MAX_SLOWDOWN = 3.0      # the most the budget stretches on a loaded machine: past it, a failure
+SPIN_S = 0.02           # CPU seconds of one share sample
+SAMPLE_EVERY_S = 0.5
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 
 
+def _spin_ratio():
+    """Wall seconds over CPU seconds of a SPIN_S busy loop on this thread: 1.0 when the thread runs
+    whenever it is ready, 1.6 when it waits for a CPU 0.6 s per second of work (a box running 1.6
+    ready threads per core: the shared CPU test box with four suites at once)."""
+    w0, c0 = time.perf_counter(), time.thread_time()
+    while time.thread_time() - c0 < SPIN_S:
+        pass
+    return (time.perf_counter() - w0) / max(time.thread_time() - c0, 1e-9)
+
+
+def _load_share():
+    """The one minute run queue length per logical CPU (os.getloadavg), 0 where it is not available.
+
+    The spin ratio sees only waiting for a CPU. A box with free logical CPUs whose cores and memory
+    are shared with other suites gives a spin ratio of 1.0 and still runs the cold cache quickstart
+    at 64 s against 34 to 42 s alone (CPU test box, 64 logical CPUs, four suites): the work runs
+    slower, it does not wait. 1 plus this share is the estimate for that case; it is about 1.0 on an
+    idle machine."""
+    try:
+        return os.getloadavg()[0] / (os.cpu_count() or 1)
+    except (AttributeError, OSError):
+        return 0.0
+
+
+class _CpuShare:
+    """While the example runs, a thread of this process samples _spin_ratio and _load_share every
+    SAMPLE_EVERY_S (4% of one core). ``slowdown`` is the larger of the median spin ratio and 1 plus
+    the median load share, at least 1 and at most MAX_SLOWDOWN: how much longer the same work takes
+    here and now than on a machine where it gets its CPUs.
+
+    Why a ratio measured during the run and not a fixed budget: the quickstart takes 34 to 42 s alone
+    on the shared CPU test box and 63 to 76 s while other suites load it (docs/FLAKY_TESTS.md), and
+    wall time is what the docs promise. The ratio is measured, not assumed: on an idle machine it is 1.0
+    and the budget is the 60 s of the promise, so a real regression still fails there."""
+
+    def __init__(self):
+        import threading
+        self.samples, self.loads, self._stop = [], [], threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.samples.append(_spin_ratio())
+            self.loads.append(_load_share())
+            self._stop.wait(SAMPLE_EVERY_S)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+
+    @property
+    def slowdown(self):
+        s = sorted(self.samples) or [1.0]
+        load = sorted(self.loads) or [0.0]
+        return min(MAX_SLOWDOWN, max(1.0, s[len(s) // 2], 1.0 + load[len(load) // 2]))
+
+
 def run(tmp_path, *argv, env=None, module=True):
-    """Run `python -m truestar argv` (or `python argv` with module=False) in tmp_path."""
-    e = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8", **(env or {}))
+    """Run `python -m truestar argv` (or `python argv` with module=False) in tmp_path, within BUDGET_S
+    wall seconds stretched by the CPU share measured during the run (_CpuShare)."""
+    e = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
+    e.update(env or {})
     cmd = [sys.executable] + (["-m", "truestar"] if module else []) + list(argv)
-    t0 = time.perf_counter()
-    p = subprocess.run(cmd, cwd=tmp_path, env=e, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=300)
-    took = time.perf_counter() - t0
-    assert took < BUDGET_S, f"{argv} took {took:.1f} s"
+    with _CpuShare() as share:
+        t0 = time.perf_counter()
+        p = subprocess.run(cmd, cwd=tmp_path, env=e, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
+        took = time.perf_counter() - t0
+    budget = BUDGET_S * share.slowdown
+    assert took < budget, (f"{argv} took {took:.1f} s, budget {budget:.1f} s ({BUDGET_S:g} s times the "
+                           f"measured slowdown {share.slowdown:.2f} of this machine during the run)")
     return p
+
+
+def test_the_budget_stretches_by_the_measured_slowdown_only(tmp_path, monkeypatch):
+    """A child that takes 0.6 s against a 0.4 s budget fails on an idle machine (ratio 1.0), passes
+    when the machine was measured 3x slower during the run, and fails again past MAX_SLOWDOWN."""
+    monkeypatch.setattr(sys.modules[__name__], "BUDGET_S", 0.4)
+    child = ("-c", "import time; time.sleep(0.6)")
+    monkeypatch.setattr(sys.modules[__name__], "_spin_ratio", lambda: 1.0)
+    monkeypatch.setattr(sys.modules[__name__], "_load_share", lambda: 0.0)
+    with pytest.raises(AssertionError, match="slowdown 1.00"):
+        run(tmp_path, *child, module=False)
+    monkeypatch.setattr(sys.modules[__name__], "_load_share", lambda: 1.9)   # busy cores, no queue
+    assert run(tmp_path, *child, module=False).returncode == 0
+    monkeypatch.setattr(sys.modules[__name__], "_load_share", lambda: 0.0)
+    monkeypatch.setattr(sys.modules[__name__], "_spin_ratio", lambda: 3.0)
+    assert run(tmp_path, *child, module=False).returncode == 0
+    monkeypatch.setattr(sys.modules[__name__], "MAX_SLOWDOWN", 1.2)
+    with pytest.raises(AssertionError, match="slowdown 1.20"):
+        run(tmp_path, *child, module=False)
 
 
 def ex(name):
@@ -42,9 +131,11 @@ def test_every_example_is_tested():
               "record_diff_model.py", "invariance_model.py", "port_reference.py",
               "port_candidate.py", "export_model.py", "native_function.py", "custom_op.py",
               "fix_demo.py", "llama_kv_decode.py", "rl_kernels_pair.py", "llama_paged_decode.py",
-              "range_model.py", "kernel_reference.py", "kernel_candidate.py", "device_softplus.py",
+              "range_model.py", "roundmodel_mlp.py", "kernel_reference.py", "kernel_candidate.py", "device_softplus.py",
               "size_cliff.py", "parallel_model.py", "spike_demo.py", "precision_model.py", "nn_mlp.py",
-              "nn_cnn.py", "nn_gpt.py", "llama_kvquant_decode.py", "quickstart.py"}
+              "nn_cnn.py", "nn_gpt.py", "llama_kvquant_decode.py", "quickstart.py", "compiled_native.py",
+              "rng_keyed.py", "referee_dispute.py", "changepack_upgrade.py", "train_replay.py",
+              "evalcert_mlp.py", "exact_dp_train.py", "splice_model.py"}
     assert {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} == tested
 
 
@@ -112,6 +203,24 @@ def test_record_then_diff(tmp_path):
     assert "First module whose own result changed: norm#0 (Norm)" in moved.stdout
 
 
+def test_splice_finds_the_broken_rsqrt_layer_and_the_repro_reproduces(tmp_path):
+    p = run(tmp_path, "record", ex("splice_model.py"), "-o", "good.tsrec", "--backend", "cpu")
+    assert p.returncode == 0, p.stdout + p.stderr
+    same = run(tmp_path, "splice", "good.tsrec", "--backend", "cpu")
+    assert same.returncode == 0 and "Verdict: MATCH" in same.stdout, same.stdout + same.stderr
+    bad_build = {"PYTHONPATH": SRC + os.pathsep + ex("splice_bad_build")}
+    bad = run(tmp_path, "splice", "good.tsrec", "--backend", "cpu", "--format", "agent",
+              env=bad_build)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    doc = json.loads(bad.stdout)
+    assert doc["first_culprit"]["layer"] == "layers.13" and doc["codes"] == ["TS2110"]
+    assert doc["replays"] <= 9 and doc["expected_replays_one_culprit"] == 9
+    assert doc["blamed_op"]["op"] == "aten.rsqrt.default"
+    script = doc["op_repro"]["path"]
+    assert run(tmp_path, script, module=False, env=bad_build).returncode == 1
+    assert run(tmp_path, script, module=False).returncode == 0
+
+
 def test_invariance_names_the_batch_dependent_module(tmp_path):
     p = run(tmp_path, "invariance", ex("invariance_model.py"), "--backends", "cpu")
     assert p.returncode == 1, p.stdout + p.stderr
@@ -135,12 +244,12 @@ def test_kernel_names_the_shape_a_single_allclose_misses(tmp_path):
 
 
 def test_export_then_run(tmp_path):
-    p = run(tmp_path, "export", ex("export_model.py"), "-o", "small_cnn.tsx")
+    p = run(tmp_path, "export", ex("export_model.py"), "-o", "small_cnn.tstar")
     assert p.returncode == 0, p.stdout + p.stderr
     assert "check second_batch: shapes [[7, 3, 16, 16]]" in p.stdout
-    mk = run(tmp_path, ex("export_model.py"), "inputs.pt", module=False)
+    mk = run(tmp_path, ex("export_model.py"), "inputs.safetensors", module=False)
     assert mk.returncode == 0, mk.stderr
-    r = run(tmp_path, "run", "small_cnn.tsx", "inputs.pt", "-o", "outputs.pt")
+    r = run(tmp_path, "run", "small_cnn.tstar", "inputs.safetensors", "-o", "outputs.safetensors")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "output 0: float32[3, 10]" in r.stdout
     # The artifact's output matches the model it came from, without its code.
@@ -149,12 +258,13 @@ def test_export_then_run(tmp_path):
         import export_model
     finally:
         sys.path.remove(EXAMPLES)
-    outs = torch.load(tmp_path / "outputs.pt")
+    from truestar.interop.safeload import load_structured
+    outs = load_structured(str(tmp_path / "outputs.safetensors"))
     out = outs[0] if isinstance(outs, (list, tuple)) else outs
     with torch.no_grad():
-        want = export_model.get_model()(torch.load(tmp_path / "inputs.pt"))
+        want = export_model.get_model()(load_structured(str(tmp_path / "inputs.safetensors")))
     torch.testing.assert_close(out, want, rtol=1e-5, atol=1e-5)
-    info = run(tmp_path, "run", "small_cnn.tsx", "--info")
+    info = run(tmp_path, "run", "small_cnn.tstar", "--info")
     assert info.returncode == 0 and "B in [1, inf]" in info.stdout  # unbounded since 2026-11-24
 
 
@@ -214,17 +324,25 @@ def test_fix_demo_finds_and_verifies_a_remedy(tmp_path):
 
 
 def test_llama_kv_decode_runs(tmp_path):
+    """The native decoder's 16 cached steps give the torch.nn model's tokens, logits within 1e-12
+    of its float64 full recomputation, with no compile during the calls (docs/MODEL_ZOO.md)."""
     p = run(tmp_path, ex("llama_kv_decode.py"), module=False)
     assert p.returncode == 0, p.stdout + p.stderr
+    m = re.search(r"tokens equal: (\w+), logits max relative error ([0-9.e+-]+), compiles during the 16 calls: (\d+)",
+                  p.stdout)
+    assert m, p.stdout
+    assert m.group(1) == "True" and float(m.group(2)) < 1e-12 and m.group(3) == "0", p.stdout
+
+
+def test_rlpair_refuses_the_removed_rl_kernels(tmp_path):
+    """--kernels rl ran the pair inside PyTorch (rl_mode, removed in 0.3): refused, naming the native path."""
+    p = run(tmp_path, "rlpair", ex("rl_kernels_pair.py"), "--device", "cpu", "--kernels", "rl", "--strict")
+    assert p.returncode != 0, p.stdout + p.stderr
+    assert "policy_invariant=True" in p.stdout + p.stderr, p.stdout + p.stderr
 
 
 @needs_cuda
-def test_rlpair_on_the_rl_kernels_is_bitwise(tmp_path):
-    p = run(tmp_path, "rlpair", ex("rl_kernels_pair.py"), "--device", "cuda", "--kernels", "rl",
-            "--strict", "--tp", "2")
-    assert p.returncode == 0, p.stdout + p.stderr
-    assert "status: IDENTICAL" in p.stdout
-    assert "TP 1 vs TP 2 bitwise" in p.stdout
+def test_rlpair_names_the_gap_on_pytorch_kernels(tmp_path):
     p = run(tmp_path, "rlpair", ex("rl_kernels_pair.py"), "--device", "cuda", "--strict")
     assert p.returncode == 1, p.stdout + p.stderr
     assert "bitwise no" in p.stdout
@@ -243,6 +361,18 @@ def test_range_example_finds_the_residual_overflow_and_rescales(tmp_path):
     assert "TS301 add %add_9 in blocks.9 (Block) overflows" in p.stdout
     assert "range_model.py:33" in p.stdout
     assert "chosen: rescale" in p.stdout
+
+
+def test_roundmodel_example_writes_a_verified_rounding_model(tmp_path):
+    p = run(tmp_path, "roundmodel", ex("roundmodel_mlp.py"), "-o", "mlp.rounding.json")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "independent evaluation equals the compiled CPU bits on the inputs: 12 output elements" in p.stdout
+    for f in ("mlp.rounding.json", "mlp.weights.json", "mlp.inputs.json"):
+        assert (tmp_path / f).is_file()
+    e = os.path.join(SRC, "truestar", "roundmodel", "evaluate.py")
+    q = run(tmp_path, "-I", e, "mlp.rounding.json", "mlp.weights.json", "mlp.inputs.json", module=False)
+    assert q.returncode == 0, q.stderr
+    assert '"imported": []' in q.stdout
 
 
 @needs_cuda
@@ -326,5 +456,69 @@ def test_quickstart_trains_verified_and_serves(tmp_path):
     assert "train: step program verified against float64 on its first call: True" in p.stdout
     assert "serve: step program verified against float64: True; the same request again gives the same bits: True" \
         in p.stdout
-    assert "export: verified .tsx written" in p.stdout and "at batch 5: True" in p.stdout
+    assert "export: verified .tstar written" in p.stdout and "at batch 5: True" in p.stdout
     assert p.stdout.rstrip().endswith("OK")
+
+
+def test_exact_dp_train_same_bits_at_every_world_size(tmp_path):
+    p = run(tmp_path, ex("exact_dp_train.py"), module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "same bits at every world size" in p.stdout
+    hashes = {line.split()[-1] for line in p.stdout.splitlines() if line.startswith("W=")}
+    assert len(hashes) == 1
+
+
+def test_compiled_native_runs_verified_on_cpu(tmp_path):
+    pytest.importorskip("numba")
+    p = run(tmp_path, ex("compiled_native.py"), env={"CUDA_VISIBLE_DEVICES": "-1"}, module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "mlp(x: f32[B, 16], w1: f32[16, 64], w2: f32[64, 4]) -> f32[B, 4]" in p.stdout
+    assert "compiled programs: 1; verified against float64 on its first call: True" in p.stdout
+
+
+def test_rng_keyed_same_bits_on_reference_and_compiled_cpu(tmp_path):
+    pytest.importorskip("numba")
+    p = run(tmp_path, ex("rng_keyed.py"), env={"CUDA_VISIBLE_DEVICES": "-1"}, module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "random sites: noisy/dropout#0, noisy/randn#0" in p.stdout
+    assert "keep the same elements and draw the same noise bits: True" in p.stdout
+    assert "eager randn with key_for(0) gives the same noise bits: True" in p.stdout
+
+
+def test_referee_names_the_one_ulp_cheat(tmp_path):
+    p = run(tmp_path, ex("referee_dispute.py"), env={"CUDA_VISIBLE_DEVICES": "-1"}, module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "cheat passes allclose: True" in p.stdout
+    assert "referee: op 2 (mul) disputed" in p.stdout and "wrong: claimer" in p.stdout
+
+
+def test_changepack_verdicts_and_cli(tmp_path):
+    p = run(tmp_path, ex("changepack_upgrade.py"), module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "same stack: IDENTICAL; reordered sum: BOUNDED; kernel off by 1e-5: REVALIDATE" in p.stdout
+    ok = run(tmp_path, "-m", "truestar.changepack", "compare", "before.json", "after_reorder.json",
+             "--key", "key.txt", module=False)
+    assert ok.returncode == 0 and "**Verdict: BOUNDED**" in ok.stdout, ok.stdout + ok.stderr
+    bad = run(tmp_path, "-m", "truestar.changepack", "compare", "before.json", "after_bad.json",
+              "--key", "key.txt", module=False)
+    assert bad.returncode == 1 and "**Verdict: REVALIDATE**" in bad.stdout, bad.stdout + bad.stderr
+
+
+def test_train_replay_rewinds_replays_and_diffs_a_branch(tmp_path):
+    p = run(tmp_path, ex("train_replay.py"), module=False)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "state hash equals the recorded one: True" in p.stdout
+    assert "replay: 16 of 16 recorded steps, every one reproduced its recorded bits" in p.stdout
+    assert "diff: first divergent step 8 (of 16 common)" in p.stdout and "inputs that differ: lr" in p.stdout
+
+
+def test_evalcert_certificate_on_cpu_reproduces(tmp_path):
+    pytest.importorskip("numba")
+    cpu = {"CUDA_VISIBLE_DEVICES": "-1"}
+    p = run(tmp_path, "evalcert", "run", ex("evalcert_mlp.py"), "-o", "cert.json", "--device", "cpu",
+            "--batch-sizes", "1,3,8", env=cpu)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "WRITTEN cert.json: 40 examples, mode cpu_deterministic" in p.stdout
+    assert "batch sizes [1, 3, 8]: same bits" in p.stdout and "argmax equal 40 of 40" in p.stdout
+    c = run(tmp_path, "evalcert", "check", "cert.json", ex("evalcert_mlp.py"), "--device", "cpu", env=cpu)
+    assert c.returncode == 0 and "REPRODUCED bit for bit" in c.stdout, c.stdout + c.stderr

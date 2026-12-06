@@ -31,7 +31,7 @@ def infer_outputs(op: str, types: Types, attrs: Dict[str, Any]) -> List[TensorTy
     """Types of every value the op defines. Control flow ops (``cond``, ``loop``) define several."""
     fn = RULES.get(op)
     if fn is None:
-        raise UnsupportedOpError(f"IR op {op!r} does not exist. Known IR ops: {sorted(RULES)}")
+        raise UnsupportedOpError(f"IR op {op!r} does not exist. Known IR ops: {sorted(RULES)}", code="TS023")
     out = fn(types, attrs)
     return list(out) if isinstance(out, (tuple, list)) else [out]
 
@@ -114,7 +114,11 @@ def result_dtype(a: TensorType, b: TensorType) -> torch.dtype:
     """PyTorch's promotion rule, including the rule that 0 dim operands do not widen a dtype."""
     pa = torch.empty(() if a.rank == 0 else (1,), dtype=a.dtype)
     pb = torch.empty(() if b.rank == 0 else (1,), dtype=b.dtype)
-    return torch.result_type(pa, pb)
+    try:
+        return torch.result_type(pa, pb)
+    except RuntimeError as ex:        # float8 next to another float dtype: torch defines no promotion
+        raise ShapeError("promotion", f"{a.dtype} and {b.dtype} have no common dtype ({ex}); cast one "
+                         "operand with ops.cast first", [("a", a), ("b", b)]) from None
 
 
 def _ints(op: str, v: Any, n: int, name: str) -> List[int]:
@@ -143,13 +147,25 @@ def _ceil_div(num: Dim, den: int) -> Dim:
 # ----------------------------------------------------------------------------- elementwise
 
 
-@rule("neg", "exp", "sqrt", "rsqrt", "tanh", "relu", "gelu", "hardswish", "hardsigmoid", "silu",
-      "sigmoid", "clamp")
+# transcendental unary ops: an integer or bool input gives the default float dtype, as torch (SEM-UNARY-1)
+FLOAT_RESULT_UNARY = ("exp", "sqrt", "rsqrt", "tanh", "gelu", "silu", "sigmoid")
+
+
+@rule("neg", "relu", "hardswish", "hardsigmoid", "clamp")
 def _unary(types, attrs):
     (t,) = types
     if "approximate" in attrs and attrs["approximate"] not in ("none", "tanh"):
-        raise UnsupportedOpError(f"gelu approximate={attrs['approximate']!r} is not supported")
+        raise UnsupportedOpError(f"gelu approximate={attrs['approximate']!r} is not supported", code="TS860")
+    if (not t.dtype.is_floating_point and t.dtype != torch.bool
+            and any(isinstance(attrs.get(k), float) for k in ("min", "max"))):
+        return TensorType(torch.get_default_dtype(), t.shape)   # clamp of an integer by a float bound (SEM-CLAMP-4)
     return t
+
+
+@rule(*FLOAT_RESULT_UNARY)
+def _float_result_unary(types, attrs):
+    t = _unary(types, attrs)
+    return t if t.dtype.is_floating_point else TensorType(torch.get_default_dtype(), t.shape)
 
 
 @rule("logical_not")
@@ -211,7 +227,8 @@ def _arange(types, attrs):
     if any(is_a(v, "Basic") for v in (start, end, step)):
         # arange(T) or arange(start, T, step) with a symbolic end: n = ceil((end - start) / step)
         if not (isinstance(start, int) and isinstance(step, int) and step > 0):
-            raise UnsupportedOpError("arange with a symbolic end needs an int start and a positive int step")
+            raise UnsupportedOpError("arange with a symbolic end needs an int start and a positive int step",
+                                     code="TS861")
         # floor((end - start + step - 1) / step): the form torch.export records, so the two compare equal
         n = _floor_div(norm_dim(_sym(end) - start + step - 1), step)
         return TensorType(attrs["dtype"], (n,))
@@ -227,7 +244,10 @@ def _reduce(op):
         (t,) = types
         dims = attrs.get("dims")
         dims = list(range(t.rank)) if dims is None or len(dims) == 0 else dims
-        axes = sorted({_axis(op, d, t.rank, t) for d in dims})
+        given = [_axis(op, d, t.rank, t) for d in dims]
+        axes = sorted(set(given))
+        if len(axes) != len(given):     # torch refuses a repeated dim too (SEM-REDUCE-3)
+            raise ShapeError(op, f"dim {list(dims)} names a dim more than once", [("input", t)])
         keep = attrs.get("keepdim", False)
         shape = []
         for i, d in enumerate(t.shape):
@@ -237,6 +257,8 @@ def _reduce(op):
             else:
                 shape.append(d)
         dtype = torch.bool if op == "any" else t.dtype
+        if op == "sum" and not dtype.is_floating_point and not dtype.is_complex:
+            dtype = torch.int64      # integer and bool sums accumulate in int64, as torch.sum does
         if op == "mean" and not dtype.is_floating_point:
             raise ShapeError(op, "mean needs a floating point input", [("input", t)])
         return TensorType(dtype, tuple(shape))
@@ -247,9 +269,16 @@ for _op in ("mean", "sum", "any"):
     RULES[_op] = _reduce(_op)
 
 
+def _need_float(op, x):
+    """softmax and the norms of an integer or bool tensor: refused, as torch refuses them (SEM-SOFTMAX-1)."""
+    if x is not None and not x.dtype.is_floating_point:
+        raise ShapeError(op, f"{op} needs a floating point input, got {x.dtype}", [("x", x)])
+
+
 @rule("softmax")
 def _softmax(types, attrs):
     (t,) = types
+    _need_float("softmax", t)
     _axis("softmax", attrs["dim"], t.rank, t)
     return t
 
@@ -321,6 +350,7 @@ def _batch_norm(types, attrs):
     names = ["x", "weight", "bias", "running_mean", "running_var"]
     _need("batch_norm", types, 1, names)
     x = types[0]
+    _need_float("batch_norm", x)
     if types[3] is None or types[4] is None:
         raise ShapeError("batch_norm", "inference batch norm needs running_mean and running_var",
                          _labels(types, names))
@@ -337,6 +367,7 @@ def _layer_norm(types, attrs):
     names = ["x", "weight", "bias"]
     _need("layer_norm", types, 1, names)
     x = types[0]
+    _need_float("layer_norm", x)
     ns = tuple(attrs["normalized_shape"])
     if x.rank < len(ns) or not all(dims_equal(a, b) for a, b in zip(x.shape[x.rank - len(ns):], ns)):
         raise ShapeError("layer_norm", f"trailing dims of the input do not match normalized_shape {list(ns)}",
@@ -374,8 +405,14 @@ def pool_out(op, size: Dim, k: int, s: int, p: int, d: int, ceil_mode: bool) -> 
     out = norm_dim(_sym(_ceil_div(num, s) if ceil_mode else _floor_div(num, s)) + 1)
     if ceil_mode and isinstance(out, int) and isinstance(size, int) and (out - 1) * s >= size + p:
         out -= 1
-    if ceil_mode and not isinstance(out, int):
-        raise UnsupportedOpError(f"{op} with ceil_mode=True on a symbolic spatial dim is not supported")
+    if ceil_mode and not isinstance(out, int) and p + s - 1 > d * (k - 1):
+        # torch drops a last window that would start past the input plus its padding; for these
+        # (kernel, stride, padding) that happens at some sizes and not others, so the size is not one
+        # rounded quotient. Where it can never happen (p + s - 1 <= d (k - 1): 3 x 3 stride 2 with
+        # padding 1 or 0, 2 x 2 stride 2) the rounded up quotient above is the size at every size.
+        raise UnsupportedOpError(f"{op} with ceil_mode=True on a symbolic spatial dim: kernel {k}, stride {s}, "
+                                 f"padding {p} drop the last window at some sizes and not others; keep this "
+                                 "dim static or use ceil_mode=False", code="TS861")
     return out
 
 
@@ -401,9 +438,8 @@ def _adaptive_avg_pool2d(types, attrs):
     if x.rank not in (3, 4):
         raise ShapeError("adaptive_avg_pool2d", "input must be [N, C, H, W] or [C, H, W]", [("x", x)])
     out = _ints("adaptive_avg_pool2d", attrs["output_size"], 2, "output_size")
-    for i in range(2):
-        if not isinstance(x.shape[x.rank - 2 + i], int):
-            raise UnsupportedOpError("adaptive_avg_pool2d on a symbolic spatial dim is not supported")
+    # the output size is given, so a symbolic input size is fine here; the compiler lowers pooling
+    # to one cell over it (a classifier head) and runs other output sizes through the library
     return TensorType(x.dtype, x.shape[:-2] + tuple(out))
 
 
@@ -474,7 +510,7 @@ def _select(types, attrs):
     if isinstance(size, int) and not -size <= idx < size:
         raise ShapeError("select", f"index {idx} out of range for dim {d} of size {size}", [("x", x)])
     if not isinstance(size, int) and idx < 0:
-        raise UnsupportedOpError("select with a negative index on a symbolic dim is not supported")
+        raise UnsupportedOpError("select with a negative index on a symbolic dim is not supported", code="TS861")
     return TensorType(x.dtype, x.shape[:d] + x.shape[d + 1:])
 
 
@@ -495,13 +531,14 @@ def _slice(types, attrs):
             # a bound that is itself symbolic (diff over a symbolic length builds one): refused here
             # as an unsupported op, not as a failed comparison of symbols
             raise UnsupportedOpError("slice with symbolic bounds is not supported by the IR slice op (the "
-                                     "importer lowers aten.slice with such bounds to a read at computed positions)")
+                                     "importer lowers aten.slice with such bounds to a read at computed positions)",
+                                     code="TS861")
         if start < 0 or (end is not None and end < 0 and end != -1):
-            raise UnsupportedOpError("slice with negative bounds on a symbolic dim is not supported")
+            raise UnsupportedOpError("slice with negative bounds on a symbolic dim is not supported", code="TS861")
         if end is None or end >= 2 ** 62:
             n = _ceil_div(norm_dim(_sym(size) - start), step)
         else:
-            raise UnsupportedOpError("slice with a fixed end on a symbolic dim is not supported")
+            raise UnsupportedOpError("slice with a fixed end on a symbolic dim is not supported", code="TS861")
     return TensorType(x.dtype, x.shape[:d] + (n,) + x.shape[d + 1:])
 
 
@@ -725,12 +762,13 @@ def _group_norm(types, attrs):
     names = ["x", "weight", "bias"]
     _need("group_norm", types, 1, names)
     x = types[0]
+    _need_float("group_norm", x)
     g = attrs["num_groups"]
     if x.rank < 2:
         raise ShapeError("group_norm", "input must be [N, C, ...]", _labels(types, names))
     c = x.shape[1]
     if not isinstance(c, int):
-        raise UnsupportedOpError("group_norm over a symbolic channel dim is not supported")
+        raise UnsupportedOpError("group_norm over a symbolic channel dim is not supported", code="TS861")
     if not isinstance(g, int) or g < 1 or c % g:
         raise ShapeError("group_norm", f"channels {c} are not divisible by num_groups {g}", _labels(types, names))
     for t, n in zip(types[1:], names[1:]):
@@ -744,6 +782,7 @@ def _rms_norm(types, attrs):
     names = ["x", "weight"]
     _need("rms_norm", types, 1, names)
     x, w = types
+    _need_float("rms_norm", x)
     ns = tuple(attrs["normalized_shape"])
     if x.rank < len(ns) or not all(dims_equal(a, b) for a, b in zip(x.shape[x.rank - len(ns):], ns)):
         raise ShapeError("rms_norm", f"trailing dims of the input do not match normalized_shape {list(ns)}",
@@ -781,7 +820,7 @@ def _adaptive_max_pool2d(types, attrs):
     out = _ints("adaptive_max_pool2d", attrs["output_size"], 2, "output_size")
     for i in range(2):
         if not isinstance(x.shape[x.rank - 2 + i], int):
-            raise UnsupportedOpError("adaptive_max_pool2d on a symbolic spatial dim is not supported")
+            raise UnsupportedOpError("adaptive_max_pool2d on a symbolic spatial dim is not supported", code="TS861")
     return TensorType(x.dtype, x.shape[:-2] + tuple(out))
 
 
@@ -800,7 +839,7 @@ def _pad(types, attrs):
         if isinstance(new, int) and new < 0:
             raise ShapeError("pad", f"negative padding removes more than dim {d} holds", [("x", x)])
         if not isinstance(new, int) and (pads[2 * i] < 0 or pads[2 * i + 1] < 0):
-            raise UnsupportedOpError("negative padding on a symbolic dim is not supported")
+            raise UnsupportedOpError("negative padding on a symbolic dim is not supported", code="TS861")
         shape[d] = new
     return TensorType(x.dtype, tuple(shape))
 
@@ -808,7 +847,8 @@ def _pad(types, attrs):
 def _index_dtype(op: str, t: TensorType):
     if t.dtype not in (torch.int64, torch.int32):
         if t.dtype in (torch.bool, torch.uint8):
-            raise UnsupportedOpError(f"{op} with a boolean mask has a data dependent shape and is not supported")
+            raise UnsupportedOpError(f"{op} with a boolean mask has a data dependent shape and is not supported",
+                                     code="TS2170")
         raise ShapeError(op, f"index must be int64 or int32, got {t.dtype}", [("index", t)])
 
 
@@ -954,7 +994,7 @@ def _topk(types, attrs):
     size = x.shape[d] if x.rank else 1
     if not isinstance(size, int):
         raise UnsupportedOpError(f"topk along the symbolic dim {size} is not supported: k={k} cannot be "
-                                 "proved to fit for every value of the dim")
+                                 "proved to fit for every value of the dim", code="TS861")
     if k > size:
         raise ShapeError("topk", f"k={k} is larger than the dim size {size}", [("x", x)])
     shape = list(x.shape)
@@ -1004,7 +1044,7 @@ def _multinomial(types, attrs):
     if not isinstance(n, int) or isinstance(n, bool) or n < 1:
         raise ShapeError("multinomial", f"num_samples must be a positive int, got {n!r}", [("weights", p)])
     if not attrs.get("replacement", True) and n > 1:
-        raise UnsupportedOpError("multinomial without replacement and num_samples > 1 is not supported")
+        raise UnsupportedOpError("multinomial without replacement and num_samples > 1 is not supported", code="TS860")
     return TensorType(torch.int64, p.shape[:-1] + (n,))
 
 
@@ -1016,7 +1056,7 @@ def _amax(types, attrs):
     for d in (range(x.rank) if not dims else dims):
         if x.rank and dims_equal(x.shape[_axis("amax", d, x.rank, x)], 0):
             raise ShapeError("amax/amin", "a max or min over an empty dim is not defined", [("x", x)])
-    return _reduce("sum")([x], {"dims": dims, "keepdim": attrs.get("keepdim", False)})
+    return _reduce("amax")([x], {"dims": dims, "keepdim": attrs.get("keepdim", False)})
 
 
 @rule("random")
@@ -1198,6 +1238,8 @@ def _quant_linear(types, attrs):
         raise ShapeError("quant_linear", f"data must be a static [N, *], got {data}", _labels(types, names))
     n = data.shape[0]
     k = 2 * data.shape[1] if spec.startswith(("int4", "nf4")) else data.shape[1]
+    if spec.startswith("affine"):
+        k = data.shape[1] * 8 // QF.parse(spec).bits
     try:
         want = QN.param_layout(spec, n, k, perm is not None)
     except QF.FormatError as ex:
@@ -1243,3 +1285,4 @@ def _kvq_attention(types, attrs):
         raise ShapeError("kvq_attention", "cache data must be int8 (or fp8 bits as uint8)",
                          _labels(types, names))
     return TensorType(q.dtype, tuple(q.shape))
+

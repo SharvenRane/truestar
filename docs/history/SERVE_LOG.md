@@ -2,9 +2,9 @@
 
 > History: the dated log this page held until 2026-11-28, kept as written (measurements, design notes, decisions). The current guide is [../SERVE.md](../SERVE.md). Numbers here are from their dates and may be superseded.
 
-> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+> Note (2026-11-28): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Code in `src/truestar/serve/` (model, engine, check, http, cli), tests in `tests/test_serve.py`,
 GPU measurements by `scripts/bench_serve.py` (Modal L4). Codes TS1400 to TS1409.
@@ -265,7 +265,7 @@ end, so Truestar is likely still slower at batch 32; that is an estimate, not a 
 ## Batch 32 decode (2026-11-28)
 
 At batch 32 the step was 1.6x to 1.9x slower than vLLM batch invariant and SGLang deterministic
-on an L4 (docs/DETERMINISM_COST.md on wt/gapdet). Three changes in the kernels, none in the engine:
+on an L4. Three changes in the kernels, none in the engine:
 
 * **One tile on a frozen K walk** (docs/KERNEL_IR.md 6b): the step's matrix products walk K the
   same way at every row count of the step, up to `max_rows` (512 by default, decode rows and
@@ -288,7 +288,7 @@ on an L4 (docs/DETERMINISM_COST.md on wt/gapdet). Three changes in the kernels, 
   recorded after the verified first call. The tile is the same at every row count
   (tests/test_bucket_tiles.py).
 
-Lumen E2 (`truestar.lumen.matmul`, wt/lumene2) was not used: it takes float16 and bfloat16
+Lumen E2 (`truestar.lumen.matmul`) was not used: it takes float16 and bfloat16
 operands only and has no epilogue, and the step is strict float32 with residual and SwiGLU
 epilogues; the decode products stay on Truestar's Triton kernels.
 
@@ -426,7 +426,7 @@ samples taken during the timing). Before is d0121d8 with the three switches off,
 the defaults; the design, presets and units are those of the table above (24 interleaved samples per
 cell, 48 for eager, ms per generated token position, median with the first and third quartile; eager
 without logprobs computes no log softmax).
-**The now column is commit 75306b0 of wt/b32decode, not this tree.** There the folded rows of the
+**The now column is commit 75306b0 of a development branch, not this tree.** There the folded rows of the
 step took the row bucket tiles; here they take one tile at every row count (FOLDED_TILE), not timed yet.
 
 | batch | logprobs | before | now | before over now | eager PyTorch generate | eager over now |

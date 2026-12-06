@@ -112,7 +112,7 @@ def test_in_place_torch_index_copy_keeps_the_buffer_when_an_index_is_bad(bad, mo
 @gpu
 def test_what_the_native_index_copy_does_not_take_goes_to_torch(monkeypatch):
     x, i, src = _case(8, 40, (2, 16), torch.float32)
-    assert GN.index_copy_rows(x, 1, i[:2], src[:, :2]) is None                 # another dim
+    assert GN.index_copy_rows(x, 1, i[:2], src[:2]) is None                    # source shape off
     assert GN.index_copy_rows(x[:, :, ::2], 0, i, src[:, :, ::2]) is None      # not contiguous
     assert GN.index_copy_rows(x, 0, i, src.double()) is None                   # another dtype
     assert GN.index_copy_rows(x, 0, i.reshape(2, 4), src) is None
@@ -151,3 +151,88 @@ def test_the_serve_step_writes_its_kv_rows_with_the_native_kernel(monkeypatch):
     bad[1] = bad[0]
     with pytest.raises(ir.IRError, match="index_copy: an index is out of range or repeated"):
         r(ids, torch.zeros(4, 1, dtype=torch.int64), bad, table, kp, vp)
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.int64])
+@pytest.mark.parametrize("shape,d,M", [((1, 4, 1024, 128), 2, 1), ((8, 4, 2048, 128), 2, 1),
+                                       ((2, 3, 40, 16), 2, 5), ((3, 40, 8), 1, 7), ((4, 6, 9), 2, 3),
+                                       ((5, 2, 33), 0, 2)])
+def test_native_index_copy_on_any_dim_equals_torch_bitwise(dtype, shape, d, M):
+    """The KV cache write of a decode block (dim 2 of [B, KV heads, positions, head dim]) takes the
+    native kernel too: before, only dim 0 did and dim 2 ran about 25 small torch launches."""
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(*shape, generator=g).to(dtype).cuda()
+    sshape = list(shape)
+    sshape[d] = M
+    src = torch.randn(*sshape, generator=g).to(dtype).cuda()
+    i = torch.randperm(shape[d], generator=g)[:M].cuda()
+    want = x.clone().index_copy_(d, i, src)
+    flag = GN.index_copy_rows(x, d, i, src)
+    assert flag is not None and int(flag.item()) == 0
+    assert x.cpu().view(torch.uint8).numpy().tobytes() == want.cpu().view(torch.uint8).numpy().tobytes()
+    # a bad or repeated index on another dim writes nothing
+    y = want.clone()
+    j = i.clone()
+    j[0] = shape[d]
+    assert int(GN.index_copy_rows(y, d, j, src).item()) != 0
+    assert torch.equal(y, want)
+    if M > 1:
+        j = i.clone()
+        j[1] = j[0] - shape[d]
+        assert int(GN.index_copy_rows(y, d, j, src).item()) != 0
+        assert torch.equal(y, want)
+
+
+@gpu
+def test_decode_block_kv_cache_write_uses_the_native_kernel(monkeypatch):
+    """A decode block graphed with its caches updated in place writes them through index_copy_rows
+    (dim 2), with the same output and cache bits as the torch path (TRUESTAR_NATIVE_INDEX_COPY=0)."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from truestar import ir
+    from truestar.compiler import compile_program
+
+    class Blk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wk = nn.Linear(64, 2 * 16, bias=False)
+            self.wv = nn.Linear(64, 2 * 16, bias=False)
+            self.wq = nn.Linear(64, 4 * 16, bias=False)
+
+        def forward(self, x, pos, kc, vc):
+            B = x.shape[0]
+            q = self.wq(x).view(B, 1, 4, 16).transpose(1, 2)
+            k = self.wk(x).view(B, 1, 2, 16).transpose(1, 2)
+            v = self.wv(x).view(B, 1, 2, 16).transpose(1, 2)
+            kc = kc.index_copy(2, pos, k)
+            vc = vc.index_copy(2, pos, v)
+            return F.scaled_dot_product_attention(q, kc, vc, enable_gqa=True), kc, vc
+
+    torch.manual_seed(0)
+    m = Blk().eval()
+    ex = [torch.randn(2, 1, 64), torch.tensor([37]), torch.randn(2, 2, 64, 16), torch.randn(2, 2, 64, 16)]
+    prog = ir.import_module(m, tuple(ex), name="kvblk")
+    calls = []
+    real = GN.index_copy_rows
+
+    def spy(x, d, i, src):
+        flag = real(x, d, i, src)
+        calls.append((d, flag is not None))
+        return flag
+
+    def run():
+        xs = [t.cuda().to(torch.bfloat16) if t.is_floating_point() else t.cuda() for t in ex]
+        cp = compile_program(prog, "cuda", "bfloat16")
+        gp = cp.graphed(update={2: 1, 3: 2})
+        o = gp(xs)[0].clone()
+        o2 = gp(xs)[0].clone()
+        return [t.cpu().view(torch.uint8) for t in (o, o2, xs[2], xs[3])]
+
+    monkeypatch.setattr(GN, "index_copy_rows", spy)
+    got = run()
+    assert calls and all(ok for _, ok in calls) and {d for d, _ in calls} == {2}
+    monkeypatch.setenv("TRUESTAR_NATIVE_INDEX_COPY", "0")
+    want = run()
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)

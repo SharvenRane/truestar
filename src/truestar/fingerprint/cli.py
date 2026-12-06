@@ -20,7 +20,8 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 def add_parser(sub) -> None:
     p = sub.add_parser("fingerprint", help="bit level hashes of compiled and eager results on this GPU, or "
                                            "'compare A B' to diff two")
-    p.add_argument("action", nargs="?", default="run", choices=("run", "compare"))
+    p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
+                   help="run: fingerprint this GPU; compare: diff two fingerprint files")
     p.add_argument("files", nargs="*", help="compare: the two fingerprint JSON files")
     p.add_argument("--json", dest="json_path", help="write the fingerprint (or the comparison) here")
     p.add_argument("--cases", help="comma list (default: every case)")
@@ -31,7 +32,8 @@ def add_parser(sub) -> None:
     p.add_argument("--data-dir", help="where the weights and inputs files live (default: in the temp directory)")
     p.add_argument("--fresh-cache", action="store_true",
                    help="compile and tune into an empty kernel cache (no config from an earlier process)")
-    p.add_argument("--format", choices=("text", "agent"), default="text")
+    p.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _envelope(command, status, exit_code, issues, body):

@@ -24,3 +24,18 @@ from .reference import ShapeError, run_reference
 from .verify import KernelBiasError, KernelMismatchError, tolerance
 from .graph import Graph, Tensor, CompiledGraph
 from .triton_backend import Unschedulable
+
+# The user facing names (docs/KERNEL_IR.md). canonicalize, to_order_free, collect_checks, kernel_key and
+# prefetch_enabled stay importable from here for the compiler and tests but are internal helpers.
+__all__ = [
+    "Axis", "Buffer", "Const", "Dim", "Expr", "Index", "IRError", "Kernel", "Load", "NEG_INF", "Output",
+    "Reduce", "Sym", "abs_", "axis", "buffer", "const", "dim", "eq", "exp", "index", "kernel", "log",
+    "maximum", "minimum", "ne", "order_free_sum", "output", "reduce_max", "reduce_min", "reduce_sum", "relu",
+    "rsqrt", "sigmoid", "softmax_weight", "sqrt", "Strided", "strided", "sym", "tanh", "Term", "where",
+    "CompiledKernel", "cache_dir", "clear_memory_cache", "compile", "stats",
+    "TuneCacheWarning", "tune_stats",
+    "ShapeError", "run_reference",
+    "KernelBiasError", "KernelMismatchError", "tolerance",
+    "Graph", "Tensor", "CompiledGraph",
+    "Unschedulable",
+]

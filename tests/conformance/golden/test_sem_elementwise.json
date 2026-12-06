@@ -1,0 +1,15 @@
+{
+ "elementwise/binary_arith": "e6109a9270a0876617df6e4e0da3f900e4854a16caa0512191ede3f23132795f",
+ "elementwise/cast_16": "f9a14b42e8aee9a0d2b77f2a0c57d74a9004c289882f5a30fd9755a9489a8360",
+ "elementwise/cast_from_int": "e40df78fe00db6a5655660a9015a130daf1cb90c5ed59a097f930280142dd04a",
+ "elementwise/cast_int": "c11bf73dd12e5b49cdd012b64d674c9ee24e21eddde3ebb20e2f4573b815a4de",
+ "elementwise/chain": "ce2f3be4022482761abe04748b14a13403c599669d3db2da2c674ac48b3e5dc4",
+ "elementwise/compare": "8c582c396fe2f01e0b030213f1a3506825628dff2da8bd2325c487327fee9278",
+ "elementwise/half_cpu16": "dec3e901088662b624c2dc3dc194ea021a8e4496a4f623addd9147db27d66ab1",
+ "elementwise/half_cpubf16": "ae93d4b4798f9139eb9ad5c57b914965d2eee29948cfc6f156c4832d58c0bc09",
+ "elementwise/maxmin_finite": "f2b4a9b383c4ad41935a6413d02ca6f98a4771c9127d8423e02b9139bea010d6",
+ "elementwise/scalars": "c1259a579dfd0d2f1d3dda26335840696884b9f87db15a2d2e17a40c75fc71ee",
+ "elementwise/unary_random": "7b08a73a5626defc5eb6f9621813e942e2d4d0732926d3e92c9c4e1d5f8536c1",
+ "elementwise/unary_specials": "990029170b84c326ed21912fd813e734716415e4dfff71d90894466b17dfd8cf",
+ "elementwise/where": "bf4ce4a038ffb247c4a927c08acaab75bf1b0ce2849e72b0244d3445cb4c71b2"
+}

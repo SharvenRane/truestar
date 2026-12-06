@@ -18,6 +18,8 @@ See docs/RUNTIME.md for the measurements behind this layer and its memory cost.
 from __future__ import annotations
 
 import bisect
+import contextlib
+import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -29,12 +31,298 @@ Executor = Callable[..., Any]
 that returns a tensor, or a tuple, list or dict of tensors."""
 
 
+
+@contextlib.contextmanager
+def capturing(g, pool=None, stream=None, capture_error_mode: str = "thread_local"):
+    """``torch.cuda.graph(g, pool=pool, stream=stream)`` that leaves CUDA usable when the capture fails.
+    A host read inside a capture invalidates it. torch's exit then raises from ``capture_end`` and never
+    leaves the capture stream, and the next device to host read raises the capture error once more
+    (cudaErrorStreamCaptureInvalidated: the call after a refused recording failed, 2026-12-01; measured
+    on the RTX 5070 Ti, torch 2.11: a synchronize does not clear it, one read does, and work after that
+    read runs). The CUDA generators also stay in capture mode (every later CUDA draw fails). Here a failed
+    capture is ended, the stream is left, the generators get their states from before the capture back,
+    and one throwaway read takes the deferred error; then the failure is raised."""
+    kw = {} if pool is None else {"pool": pool}
+    # thread_local: another thread's host read while this one records neither fails nor breaks the
+    # capture (global, torch's default, made it raise "operation not permitted when stream is
+    # capturing" there and could invalidate this recording); this thread's own reads
+    # still fail the capture, which is what the warm up screen and the drain below handle
+    ctx = torch.cuda.graph(g, stream=stream, capture_error_mode=capture_error_mode, **kw)
+    # the CUDA generators as they were: a failed capture_end never runs their capture epilogue, so they
+    # stay in capture mode and every later CUDA draw in the process fails ("Offset increment outside
+    # graph capture", m244 tip check). A failed capture puts these states back.
+    rng = [(gen, gen.clone_state()) for gen in torch.cuda.default_generators]
+    ctx.__enter__()
+    try:
+        yield
+    except BaseException:
+        _end_failed_capture(ctx, rng)
+        raise
+    try:
+        ctx.cuda_graph.capture_end()
+    except BaseException:
+        _end_failed_capture(ctx, rng, ended=True)
+        raise
+    ctx.stream_ctx.__exit__(None, None, None)
+
+
+def _end_failed_capture(ctx, rng, ended: bool = False) -> None:
+    """After a capture failed: end it (unless capture_end already ran and raised), leave the capture
+    stream, put the CUDA generators' states back and take the deferred capture error. Every step runs
+    even when an earlier one raises."""
+    try:
+        if not ended:
+            try:
+                ctx.cuda_graph.capture_end()
+            except BaseException:  # noqa: BLE001 - the caller's error is the one to report
+                pass
+    finally:
+        try:
+            ctx.stream_ctx.__exit__(None, None, None)
+        finally:
+            for gen, state in rng:
+                try:
+                    gen.graphsafe_set_state(state)
+                except RuntimeError:
+                    pass
+            _drain_capture_error()
+
+
+def _drain_capture_error() -> None:
+    """One throwaway device to host read after a failed capture: it raises the capture's deferred error
+    (taken here) or nothing. Any other error is raised."""
+    try:
+        torch.zeros(1, device=torch.cuda.current_device()).item()
+    except RuntimeError as err:
+        if "captur" not in str(err).lower():
+            raise
+
+
+# ATen ops that read CUDA data on the host: a scalar (item, bool, int), a comparison returned as a Python
+# bool, or a result whose size depends on the data. A copy to the CPU is judged in _HostReadScreen.
+_HOST_READ_OPS = frozenset(["_local_scalar_dense", "is_nonzero", "equal", "nonzero", "masked_select", "unique",
+                            "_unique", "_unique2", "unique_consecutive", "unique_dim"])
+
+
+def _host_read_screen_class():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _HostReadScreen(TorchDispatchMode):
+        """Raises HostSyncError on an op that reads a CUDA value on the host. A dispatch mode is per
+        thread (PyTorch keeps the mode stack in thread local state), so only the thread that runs the
+        warm up is screened: another thread's ``.item()`` meanwhile runs as usual (
+        the process wide sync debug mode made it raise)."""
+
+        def __init__(self, what):
+            super().__init__()
+            self.what = what
+            self.in_flight = []     # (first byte, end byte) of pinned memory an async copy_ in this block writes
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            name = func._schema.name.split("::")[-1]
+            cuda_in = any(isinstance(a, torch.Tensor) and a.is_cuda for a in list(args) + list(kwargs.values()))
+            if cuda_in and (name in _HOST_READ_OPS or (name in ("_to_copy", "copy_", "to") and _to_host(args, kwargs))):
+                raise HostSyncError(f"[TS800] graphed(): {self.what} syncs with the host and cannot be recorded in a "
+                                    f"CUDA graph (aten.{name} reads a CUDA value on the host); it runs as ordinary "
+                                    "calls")
+            if not cuda_in and self.in_flight:
+                hit = _reads_in_flight(func, name, args, kwargs, self.in_flight)
+                if hit:
+                    raise HostSyncError(f"[TS800] graphed(): {self.what} reads pinned host memory that an asynchronous "
+                                        f"copy from the GPU in the same step writes (aten.{name}); the host has not "
+                                        "waited for that copy, and in a CUDA graph the read would see the recording's "
+                                        "value, not the replay's; it runs as ordinary calls")
+            out = func(*args, **kwargs)
+            if cuda_in and name == "copy_" and isinstance(args[0], torch.Tensor) and args[0].device.type == "cpu":
+                self.in_flight.append(_byte_range(args[0]))     # the one host copy _to_host let through
+            return out
+
+    return _HostReadScreen
+
+
+# ops that take a tensor without reading its values: metadata, and the new tensors shaped like it
+_NO_DATA_READ_OPS = frozenset(["is_pinned", "is_same_size", "empty_like", "new_empty", "new_empty_strided",
+                               "new_zeros", "new_ones", "new_full", "zeros_like", "ones_like", "full_like"])
+# ops whose first argument is only written (its old values are never read)
+_PURE_WRITE_OPS = frozenset(["copy_", "fill_", "zero_"])
+
+
+def _byte_range(t: "torch.Tensor") -> Tuple[int, int]:
+    """[first byte, end byte) of the memory a strided tensor covers."""
+    if t.numel() == 0:
+        return (t.data_ptr(), t.data_ptr())
+    span = 1 + sum((s - 1) * abs(st) for s, st in zip(t.shape, t.stride()))
+    return (t.data_ptr(), t.data_ptr() + span * t.element_size())
+
+
+def _reads_in_flight(func, name, args, kwargs, in_flight) -> bool:
+    """True when a host op reads the values of pinned memory an async device to host copy_ in this
+    no_host_sync block writes: its result would be whatever the copy has written so
+    far, and inside a capture the value of the recording. Views of that memory (slicing it to copy into
+    again), pure writes into it (copy_, fill_, zero_ as the destination) and metadata are not reads.
+    Reads that never reach the dispatcher (``tolist()``, ``numpy()``, ``numpy.asarray``) are checked by
+    _check_host_view."""
+    if name in _NO_DATA_READ_OPS:
+        return False
+    if any(r.alias_info is not None and not r.alias_info.is_write for r in func._schema.returns):
+        return False                                    # a view: it reads nothing yet
+    cands = list(args) + list(kwargs.values())
+    for i, a in enumerate(cands):
+        if not isinstance(a, torch.Tensor) or a.device.type != "cpu" or a.numel() == 0:
+            continue
+        if i == 0 and name in _PURE_WRITE_OPS:
+            continue
+        lo, hi = _byte_range(a)
+        if any(lo < e and s < hi for s, e in in_flight):
+            return True
+    return False
+
+
+def _to_host(args, kwargs) -> bool:
+    """A copy whose destination is the CPU and that the host waits for (``_to_copy``/``to`` with device
+    cpu, a blocking ``copy_`` into a CPU tensor). ``copy_(dst, src, non_blocking=True)`` into PINNED host
+    memory is not a host read: it is an asynchronous device to host memcpy that the host never waits
+    for and a CUDA graph records (the compiled program's sentinel flag buffer is written that way,
+    checks._fold_triggers; the event of the call is what the host later waits on). Into pageable
+    memory the same call is staged through the host and cannot be recorded, so it stays a read."""
+    dev = kwargs.get("device")
+    if dev is not None:
+        return torch.device(dev).type == "cpu"
+    if args and isinstance(args[0], torch.Tensor) and len(args) > 1 and isinstance(args[1], torch.Tensor):
+        dst = args[0]
+        if dst.device.type != "cpu":                  # copy_(dst, src): a CUDA src into a CPU dst
+            return False
+        non_blocking = kwargs.get("non_blocking", args[2] if len(args) > 2 else False)
+        return not (bool(non_blocking) and dst.is_pinned())
+    for a in args[1:]:
+        if isinstance(a, (torch.device, str)):
+            try:
+                return torch.device(a).type == "cpu"
+            except (RuntimeError, TypeError):
+                continue
+    return False
+
+
+_SCREEN = []
+
+
+@contextlib.contextmanager
+def no_host_sync(what: str):
+    """Run the block under a screen of host reads, in this thread only: an op that reads a CUDA value on
+    the host (``.item()``, ``bool()``, ``torch.equal``, a copy to the CPU, a data dependent size) raises
+    HostSyncError (TS800) here, outside any capture. A warm up run under it finds the reads a recording of
+    the same steps would meet, before the capture starts: a read inside a capture invalidates it and leaves
+    a capture error pending for later calls. Other threads are not affected (it is a dispatch mode, not
+    torch's process wide sync debug mode)."""
+    if not _SCREEN:
+        _SCREEN.append(_host_read_screen_class())
+    screen = _SCREEN[0](what)
+    stack = _ACTIVE.__dict__.setdefault("stack", [])
+    _enter_host_views()
+    try:
+        with screen:
+            stack.append(screen)
+            try:
+                yield
+            finally:
+                stack.remove(screen)
+    finally:
+        _leave_host_views()
+
+
+# The screens active on each thread (no_host_sync): Tensor.tolist, Tensor.numpy and Tensor.__array__
+# read host memory without reaching the dispatcher, so they ask the innermost one directly.
+_ACTIVE = threading.local()
+
+
+def _check_host_view(t, how: str) -> None:
+    """Raise HostSyncError (TS800) when ``t`` covers pinned bytes that an async copy from the GPU inside
+    an active no_host_sync block of this thread writes.
+
+    Not seen: a numpy array made before the block on the same memory (``fnp = flags.numpy()``, as
+    compiler/graphs keeps for its flag buffer) reads those bytes with no torch call at all, so no screen
+    can refuse it. Every such read in Truestar waits for the copy's stream first."""
+    stack = getattr(_ACTIVE, "stack", None)
+    if not stack or not isinstance(t, torch.Tensor) or t.device.type != "cpu" or t.numel() == 0:
+        return
+    screen = stack[-1]
+    if not screen.in_flight:
+        return
+    lo, hi = _byte_range(t)
+    if any(lo < e and s < hi for s, e in screen.in_flight):
+        raise HostSyncError(f"[TS800] graphed(): {screen.what} reads pinned host memory that an asynchronous copy "
+                            f"from the GPU in the same step writes (Tensor.{how}); the host has not waited for "
+                            "that copy, and in a CUDA graph the read would see the recording's value, not the "
+                            "replay's; it runs as ordinary calls")
+
+
+_HOST_VIEWS = ("tolist", "numpy", "__array__")
+_MISSING = object()
+_VIEWS_LOCK = threading.Lock()
+_VIEWS = {"blocks": 0, "saved": {}}     # open no_host_sync blocks on all threads; torch.Tensor's own entries
+
+
+def _enter_host_views() -> None:
+    """Put the reviewed check in front of Tensor.tolist, Tensor.numpy and Tensor.__array__ (numpy.asarray)
+    when the first no_host_sync block on any thread opens; _leave_host_views gives torch its own methods
+    back when the last one closes, so torch.Tensor is changed only while a screen is open. A thread with
+    no active screen pays one attribute read per call meanwhile."""
+    import functools
+
+    def make(orig, name):
+        @functools.wraps(orig)
+        def wrapper(self, *args, **kwargs):
+            if getattr(_ACTIVE, "stack", None):
+                _check_host_view(self, name)
+            return orig(self, *args, **kwargs)
+        wrapper._truestar_host_view = True
+        return wrapper
+
+    with _VIEWS_LOCK:
+        _VIEWS["blocks"] += 1
+        if _VIEWS["blocks"] > 1:
+            return
+        for name in _HOST_VIEWS:
+            if getattr(getattr(torch.Tensor, name), "_truestar_host_view", False):
+                continue
+            _VIEWS["saved"][name] = torch.Tensor.__dict__.get(name, _MISSING)
+            setattr(torch.Tensor, name, make(getattr(torch.Tensor, name), name))
+
+
+def _leave_host_views() -> None:
+    """Close one block; the last open block restores torch.Tensor's entries. An entry someone replaced
+    while the block ran (their wrapper around ours) is left as it is: removing ours from under it would
+    drop theirs, and ours does nothing outside a block."""
+    with _VIEWS_LOCK:
+        _VIEWS["blocks"] -= 1
+        if _VIEWS["blocks"] > 0:
+            return
+        saved, _VIEWS["saved"] = _VIEWS["saved"], {}
+        for name, orig in saved.items():
+            if not getattr(torch.Tensor.__dict__.get(name), "_truestar_host_view", False):
+                continue
+            if orig is _MISSING:
+                delattr(torch.Tensor, name)
+            else:
+                setattr(torch.Tensor, name, orig)
+
+
 class CaptureError(RuntimeError):
-    """The function cannot be recorded into a CUDA graph, or a call does not fit the capture.
+    """TS2175: the function cannot be recorded into a CUDA graph, or a call does not fit the capture.
 
     Args:
         message: what went wrong, a str.
+        code: the TS code, keyword only, default None (the class's: TS2175, TS2174 for BucketError,
+            TS801 for CaptureMismatchError; ``graphed()`` of a compiled program passes TS800).
     """
+
+    code = "TS2175"
+
+    def __init__(self, *args, code: Optional[str] = None):
+        super().__init__(*args)
+        if code:
+            self.code = code
 
 
 class HostSyncError(CaptureError):
@@ -60,6 +348,8 @@ class BucketError(CaptureError, ValueError):
         message: what went wrong, a str.
     """
 
+    code = "TS2174"
+
 
 class CaptureMismatchError(CaptureError, AssertionError):
     """A replay is not bitwise equal to the eager run on the same inputs.
@@ -67,6 +357,8 @@ class CaptureMismatchError(CaptureError, AssertionError):
     Args:
         message: what went wrong, a str.
     """
+
+    code = "TS801"
 
 
 def bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -165,10 +457,10 @@ class CapturedFunction:
         if not torch.cuda.is_available():
             raise CaptureError("CUDA graphs need a CUDA device; none is available")
         if outputs not in ("copy", "static"):
-            raise ValueError("outputs must be 'copy' (fresh tensors) or 'static' (graph buffers, "
+            raise ValueError("[TS2174] outputs must be 'copy' (fresh tensors) or 'static' (graph buffers, "
                              "overwritten by the next call)")
         if warmup < 2:
-            raise ValueError("warmup must be at least 2: the first run may compile and verify on "
+            raise ValueError("[TS2174] warmup must be at least 2: the first run may compile and verify on "
                              "the host, the second is checked for host syncs")
         self.fn = fn
         self.outputs = outputs
@@ -211,29 +503,29 @@ class CapturedFunction:
                 p = self._position(k)
                 nd = len(self._example[p][0])
                 if not -nd <= d < nd:
-                    raise ValueError(f"dynamic dim {d} is out of range for input {self._label(p)} "
+                    raise ValueError(f"[TS2174] dynamic dim {d} is out of range for input {self._label(p)} "
                                      f"with {nd} dims")
                 self.dyn[p] = d % nd
             sizes = {self._example[p][0][d] for p, d in self.dyn.items()}
             if len(sizes) > 1:
-                raise ValueError(f"dynamic dims must share one size in the example, got {sizes}")
+                raise ValueError(f"[TS2174] dynamic dims must share one size in the example, got {sizes}")
             if not buckets:
-                raise ValueError("dynamic dims need buckets: the sizes to capture one graph each")
+                raise ValueError("[TS2174] dynamic dims need buckets: the sizes to capture one graph each")
             self.buckets = sorted(set(int(b) for b in buckets))
             if self.buckets[0] < 1:
-                raise ValueError("bucket sizes must be positive")
+                raise ValueError("[TS2174] bucket sizes must be positive")
         else:
             if buckets:
-                raise ValueError("buckets given without dynamic dims; say which dims vary with "
+                raise ValueError("[TS2174] buckets given without dynamic dims; say which dims vary with "
                                  "dynamic={input: dim}")
             if pad:
-                raise ValueError("pad=True needs dynamic dims and buckets")
+                raise ValueError("[TS2174] pad=True needs dynamic dims and buckets")
             self.buckets = []
         self.bound = set()
         for k in static:
             p = self._position(k)
             if p in self.dyn:
-                raise ValueError(f"input {self._label(p)} cannot be both dynamic and static")
+                raise ValueError(f"[TS2174] input {self._label(p)} cannot be both dynamic and static")
             self.bound.add(p)
         self._bound_tensors = {p: ex[p] for p in self.bound}
         self._dyn_items = list(self.dyn.items())
@@ -252,10 +544,10 @@ class CapturedFunction:
     def _position(self, k) -> int:
         if isinstance(k, str):
             if not self.names or k not in self.names:
-                raise ValueError(f"dynamic names input {k!r}, which is not an input name")
+                raise ValueError(f"[TS2174] dynamic names input {k!r}, which is not an input name")
             return self.names.index(k)
         if not 0 <= k < len(self._example):
-            raise ValueError(f"dynamic names input #{k}; there are {len(self._example)} inputs")
+            raise ValueError(f"[TS2174] dynamic names input #{k}; there are {len(self._example)} inputs")
         return k
 
     def _run(self, vals: List[torch.Tensor]):
@@ -266,11 +558,11 @@ class CapturedFunction:
     def _collect(self, args, kwargs) -> List[torch.Tensor]:
         if self.names is None:
             if kwargs or len(args) != self._n_in:
-                raise TypeError(f"captured function takes {self._n_in} positional tensors")
+                raise TypeError(f"[TS2174] captured function takes {self._n_in} positional tensors")
             return list(args)
         if args:
             if len(args) > self._n_in:
-                raise TypeError(f"captured function takes {self._n_in} inputs")
+                raise TypeError(f"[TS2174] captured function takes {self._n_in} inputs")
             got = dict(zip(self.names, args))
             got.update(kwargs)
         else:
@@ -278,7 +570,7 @@ class CapturedFunction:
         try:
             return [got[n] for n in self.names]
         except KeyError as e:
-            raise TypeError(f"captured function is missing input {e.args[0]!r}") from None
+            raise TypeError(f"[TS2174] captured function is missing input {e.args[0]!r}") from None
 
     def _call_size(self, vals) -> Optional[int]:
         if self._first_dyn is None:
@@ -375,7 +667,8 @@ class CapturedFunction:
 
         g = torch.cuda.CUDAGraph()
         try:
-            with torch.cuda.graph(g, pool=self._pool):
+            from .recording import collector_paused
+            with collector_paused(), capturing(g, pool=self._pool):
                 gout = self._run(static_in)
         except Exception as err:
             raise CaptureError(f"recording the function into a CUDA graph failed: {err}. Common "

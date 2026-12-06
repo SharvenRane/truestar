@@ -190,7 +190,7 @@ eval_loss = float(loss_d(ts_d.params, x, y))    # training=False: no dropout op 
 ```
 
 Dropout masks are keyed by the seed, the step and the call site, so step 5 draws the same mask after
-a resume and on every chip ([RANDOM.md](RANDOM.md)).
+a resume and on any device ([RANDOM.md](RANDOM.md)).
 
 ## 6. Schedules
 

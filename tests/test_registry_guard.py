@@ -49,7 +49,7 @@ ALLOWED = {
         "every constant exponent and a constant base; the first rule (six exponents) is dead",
     ("truestar.ir.reference.IMPLS", "attention", "truestar.ir.reference"):
         "the same formula over blocks of query rows, so a float64 check of a long sequence fits in host "
-        "memory (each row's sums unchanged; wt/trainnext 8e53308)",
+        "memory (each row's sums unchanged; 8e53308)",
     ("truestar.ir.shapes.RULES", "random_batched", "truestar.ir.random_batched"):
         "the final rule adds the check of one key per row to the shape the first computes",
     ("truestar.testing_hf.MODELS_2026", "dinov3_vit", "truestar.testing_hf"):

@@ -7,7 +7,7 @@ them through a symbolic memory, branches must be uniform. The generator marks wh
 reduction's leaves (the masked operand of element (row, col)) and results live
 (`// @leaf k reg row col`, `// @result k reg row`); the validator trusts the markers only for
 *where* to look. The tree is rebuilt from the instructions between them: every internal node must
-be the declared combine (add.rn.f32, max.f32 or min.f32), every leaf a marked element of the same
+be the declared combine (add.rn.f32, max.NaN.f32 or min.NaN.f32), every leaf a marked element of the same
 row, or the declared neutral constant of a looped chain; the result must equal the declared tree
 up to swapping children (trees.Tree.fingerprint). It also checks that no float add, sub or mul
 lacks an explicit rounding modifier (ptxas may contract those into FMAs).
@@ -364,7 +364,7 @@ def check_tile(prog, sched, ptx: str) -> float:
     declared = T.Tree.of(kind, T.slots_for(kind, ext), ext)
     for k, rid in enumerate(prog.reduces):
         info = prog.red[rid]
-        combine = {"sum": "add.rn.f32", "max": "max.f32", "min": "min.f32"}[info.op]
+        combine = {"sum": "add.rn.f32", "max": "max.NaN.f32", "min": "min.NaN.f32"}[info.op]
         got = _rebuild(m, k, 0, combine, declared.slots, info.neutral)
         if got.fingerprint() != declared.fingerprint():
             raise ValidationError("TS1603", f"kernel {prog.name}: reduction {k} ({info.op}) in the "

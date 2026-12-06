@@ -1,8 +1,7 @@
 # Ozaki scheme II: exact matmuls from one int8 GEMM per modulus
 
-> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+> Note (2026-11-28): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
 
-Author: Sharven Rane
 Date: 2026-11-25
 
 Code: `src/truestar/kernel/ozaki2.py` (method, proofs, CUDA kernels, NumPy twin). Tests:

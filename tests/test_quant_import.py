@@ -161,12 +161,19 @@ def test_awq_import_is_exact_and_order_matters():
 def test_refusals_are_ts464():
     q, z, s = logical(256, 64, 128)
     qw, qz = gptq_pack(q, z, v1=False)
-    for kw in ({"bits": 8}, {"group_size": 256}, {"checkpoint_format": "marlin"}):
+    for kw in ({"bits": 8}, {"group_size": 96}, {"checkpoint_format": "marlin"}):
         with pytest.raises(ckpt.QuantImportError) as e:
             ckpt.from_gptq(qw, qz, s, **kw)
         assert e.value.code == "TS464" and "TS464" in str(e.value)
-    with pytest.raises(ckpt.QuantImportError):
-        ckpt.from_gptq(qw, qz, s.float() * (1 + 2 ** -20), checkpoint_format="gptq_v2")
+    # float32 scales that float16 cannot hold are imported exactly as float32 affine scales (0.3: the
+    # int4 kernels need float16 scales, the affine format holds float16, bfloat16 and float32 ones) ...
+    s32 = s.float() * (1 + 2 ** -20)
+    w, _ = ckpt.from_gptq(qw, qz, s32, checkpoint_format="gptq_v2")
+    assert w.fmt.spec.startswith("affine"), w.fmt.spec
+    # ... and scales that float32 cannot hold either are still refused with TS464
+    with pytest.raises(ckpt.QuantImportError) as e:
+        ckpt.from_gptq(qw, qz, s.double() * (1 + 2 ** -40), checkpoint_format="gptq_v2")
+    assert e.value.code == "TS464"
     bad_gi = torch.zeros(256, dtype=torch.int32)               # every input in group 0
     with pytest.raises(ckpt.QuantImportError):
         ckpt.from_gptq(qw, qz, s, bad_gi, checkpoint_format="gptq_v2")

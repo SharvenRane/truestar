@@ -26,6 +26,13 @@ OPTIONAL: Dict[str, tuple] = {
 
 
 def install_command(extra: str) -> str:
+    """The pip command that installs Truestar with an optional extra.
+
+    Args:
+        extra: the extra's name, a str (for example "cpu-kernels").
+    Returns:
+        the command, a str.
+    """
     return f'pip install "truestar[{extra}]"'
 
 

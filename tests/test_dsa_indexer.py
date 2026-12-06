@@ -89,9 +89,13 @@ def test_a_selection_changed_away_from_a_near_tie_is_refused():
 
 def test_only_the_adjudicated_indexers_are_lifted():
     from truestar.ir.refusals import SPARSE_ADJUDICATED, refusal_for
-    assert SPARSE_ADJUDICATED == {"DeepseekV32Indexer", "GlmMoeDsaIndexer"}
-    assert refusal_for([("model.layers.0.self_attn.indexer", "DeepseekV32Indexer")]) is None
-    got = refusal_for([("model.layers.0.self_attn.indexer", "DeepseekV4Indexer")])
+    # DeepSeek V4, Qwen4 exp QSA and GLM 5 next since import03 (12-01), Mistral Large 4 since hf525
+    # (12-03; planted tie tests in test_hf_models)
+    assert SPARSE_ADJUDICATED == {"DeepseekV32Indexer", "GlmMoeDsaIndexer", "DeepseekV4Indexer",
+                                  "Qwen4ExpTextQSAIndexer", "Glm5NextTextIndexer", "MistralLarge4TextIndexer"}
+    for lifted in SPARSE_ADJUDICATED:
+        assert refusal_for([("model.layers.0.self_attn.indexer", lifted)]) is None
+    got = refusal_for([("model.layers.0.self_attn.indexer", "HYV4Indexer")])
     assert got is not None and got[0] == "TS1202"
 
 
@@ -158,5 +162,5 @@ def test_each_batch_row_follows_the_tie_rule_alone_and_in_the_batch(batch):
 def test_export_verifies_a_batch_with_a_planted_tie_in_one_row(batch, tmp_path):
     from truestar import export
     q, k, v = _batched(batch, seed=3)
-    export.export(_BatchedIndexed(), (q.float(), k.float(), v.float()), output=str(tmp_path / "m.tsx"),
+    export.export(_BatchedIndexed(), (q.float(), k.float(), v.float()), output=str(tmp_path / "m.tstar"),
                   dynamic_batch=True)

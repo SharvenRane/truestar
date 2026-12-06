@@ -90,8 +90,8 @@ def test_random_draws_keep_following_the_call_count():
     def body(v: Tensor["B", 16]):
         return v + ops.randn(v.shape)
 
-    f = truestar.function(seed=5, executor=CompiledExecutor("cuda"))(body)
-    g = truestar.function(seed=5)(body)
+    f = truestar.native(seed=5, executor=CompiledExecutor("cuda"))(body)
+    g = truestar.native(seed=5)(body)
     v = torch.zeros(3, 16)
     got = [f(v.cuda()).cpu() for _ in range(4)]
     ref = [g(v) for _ in range(4)]
@@ -114,3 +114,19 @@ def test_profile_measures_the_ordinary_call_and_restores_the_setting():
     cp = compile_program(mlp_program(), "cuda", "float32")
     prof = profile_program(cp, [x()], iters=3, warmup=1)
     assert prof and cp.auto_graphs is True
+
+
+def test_a_call_with_a_large_working_set_stays_ordinary():
+    """A recording holds the call's whole working set in the graph's pool beside the ordinary call's
+    (CompiledProgram._auto_too_big): above AUTO_GRAPHS_POOL_MB the signature stays on ordinary calls,
+    with the same bits, and nothing is kept for a graph."""
+    prog = mlp_program()
+    cp = compile_program(prog, "cuda", "float32")
+    off = compile_program(prog, "cuda", "float32", graphs="off")
+    cp.AUTO_GRAPHS_POOL_MB = 0
+    ref = off([x(9)])[0]
+    got = [cp([x(9)])[0] for _ in range(4)]
+    assert all(torch.equal(g, ref) for g in got)
+    assert cp.auto_graph_replays == 0 and cp._auto is None
+    (why,) = cp.auto_graph_refusals.values()
+    assert why.startswith("working set"), why

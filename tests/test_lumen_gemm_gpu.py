@@ -9,8 +9,11 @@ import torch
 from truestar.lumen import driver, gemm
 from truestar.lumen.errors import Unsupported
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
-                                reason="needs CUDA and the CUDA driver library")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
+                                 reason="needs CUDA and the CUDA driver library"),
+              pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0),
+                                 reason="Lumen half GEMMs use cp.async and bf16 PTX (sm_80 or newer); "
+                                        "older GPUs refuse them with TS1600 (tests/test_lumen_sm75.py)")]
 
 TD = {"float16": torch.float16, "bfloat16": torch.bfloat16}
 
@@ -113,3 +116,65 @@ def test_not_routed_by_default(monkeypatch):
     a, b, _ = _operands(64, 64, 64, "float16", "kn")
     torch.matmul(a, b)
     assert gemm.stats["compiles"] == before
+
+
+# ---------------------------------------------------------------- the per signature launch (12-04)
+
+def _count_driver_queries(monkeypatch):
+    calls = {"n": 0}
+    real = driver.device_attr
+
+    def counted(*a, **k):
+        calls["n"] += 1
+        return real(*a, **k)
+    monkeypatch.setattr(driver, "device_attr", counted)
+    return calls
+
+
+def test_repeat_call_skips_checks_and_driver_queries_and_keeps_bits(monkeypatch):
+    """A signature seen before launches from its kept record: no driver attribute query (two per
+    call before 12-04, a fifth of the host time), the same bits as the first call and as the spec."""
+    cfg = gemm.GemmConfig(64, 64, 64, 2, 2, 4)
+    a, _, b = _operands(96, 72, 136, "float16", "nk", seed=3)
+    first = torch.full((96, 72), float("nan"), device="cuda").to(torch.float16)
+    gemm.matmul(a, b, b_layout="nk", config=cfg, out=first)
+    calls = _count_driver_queries(monkeypatch)
+    real_check = gemm._check_operand
+    checks = {"n": 0}
+
+    def counted_check(*x, **k):
+        checks["n"] += 1
+        return real_check(*x, **k)
+    monkeypatch.setattr(gemm, "_check_operand", counted_check)
+    out = torch.full_like(first, float("nan"))
+    again = gemm.matmul(a, b, b_layout="nk", config=cfg, out=out)
+    again2 = gemm.matmul(a, b, b_layout="nk", config=cfg, out=out)
+    torch.cuda.synchronize()
+    assert calls["n"] == 0 and checks["n"] == 0
+    assert again is out and again2 is out
+    assert np.array_equal(_bits(first), _bits(out))
+    sp = gemm.spec(a.float().cpu().numpy(), b.float().cpu().numpy(), driver.arch(0), "float16", b_layout="nk")
+    assert np.array_equal(_bits(torch.from_numpy(sp).to(torch.float16)), _bits(out))
+
+
+def test_kept_signature_still_refuses_a_misaligned_operand():
+    """Same shapes and strides, base 2 bytes past a 16 byte boundary: refused on every call, also
+    after the aligned call of that signature was kept."""
+    cfg = gemm.GemmConfig(64, 64, 64, 2, 2, 4)
+    buf = torch.randn(64, 136, device="cuda").to(torch.float16)
+    b = torch.randn(128, 128, device="cuda").to(torch.float16)
+    gemm.matmul(buf[:, :128], b, b_layout="kn", config=cfg)
+    with pytest.raises(Unsupported):
+        gemm.matmul(buf[:, 1:129], b, b_layout="kn", config=cfg)
+
+
+@pytest.mark.parametrize("bad", ["dtype", "shape", "stride"])
+def test_out_of_another_dtype_shape_or_layout_is_refused(bad):
+    """The kernel stores out_dtype elements at out.stride(0): an out of another dtype, shape or a
+    strided last axis was written as the wrong type or out of place before 12-04; now TS1600."""
+    a, b, _ = _operands(64, 64, 64, "float16", "kn", seed=5)
+    out = {"dtype": torch.empty(64, 64, device="cuda"),
+           "shape": torch.empty(64, 72, device="cuda", dtype=torch.float16),
+           "stride": torch.empty(64, 128, device="cuda", dtype=torch.float16)[:, ::2]}[bad]
+    with pytest.raises(Unsupported):
+        gemm.matmul(a, b, config=gemm.GemmConfig(64, 64, 64, 2, 2, 4), out=out)

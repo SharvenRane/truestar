@@ -83,7 +83,7 @@ def main(names):
         note = ""
         if rows_identical(model, x) and measure_batch_norm(model, s):
             note = "; batch norm statistics measured on random inputs (input independent outputs otherwise)"
-        path = os.path.join(out_dir, f"{name}.tsx")
+        path = os.path.join(out_dir, f"{name}.tstar")
         stdout = sys.stdout
         sys.stdout = io.StringIO()
         try:

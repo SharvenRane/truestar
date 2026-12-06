@@ -1,6 +1,8 @@
 """Cross vendor bits of the kernel case matrix (kernel/rocm_cases.py) on this GPU.
 
     python scripts/xvendor_bits.py run out.json            # every case, arms det and same_bits
+    python scripts/xvendor_bits.py run out.json --backend metal   # Apple GPU (MPS tensors)
+    python scripts/xvendor_bits.py run-causal32 out.json [--backend metal]   # the causal float32 cases past 512 keys
     python scripts/xvendor_bits.py compare a.json b.json   # which cases have equal bits per arm
 
 Arms:
@@ -44,39 +46,57 @@ def inputs(k, shapes) -> dict:
     return {n: portable_normal(0, i, tuple(shapes[n])).to(dts[n]) for i, n in enumerate(sorted(shapes))}
 
 
-def run(path: str, only=None) -> dict:
+# backend -> (K.compile backend, torch device). Metal has round once math and order free sums but no
+# portable tensor cores (TS1330), so its same_bits arm drops that option and is recorded as such.
+BACKENDS = {"cuda": ("cuda", "cuda"), "metal": ("metal", "mps")}
+
+
+def _arm_opts(arm: str, backend: str) -> dict:
+    o = dict(ARMS[arm], deterministic=True)
+    if backend == "metal":
+        o.pop("portable_tensor_cores", None)
+    return o
+
+
+def run(path: str, only=None, backend: str = "cuda", extra: bool = False) -> dict:
     import torch
     from truestar import kernel as K
     from truestar.kernel import reference
     from truestar.kernel.rocm_cases import cases
 
+    kb, dev = BACKENDS[backend]
+    gpu = torch.cuda.get_device_name(0) if dev == "cuda" else f"{backend}:{__import__('platform').platform()}"
     out = {"torch": torch.__version__, "hip": getattr(torch.version, "hip", None),
-           "gpu": torch.cuda.get_device_name(0), "cases": {}}
+           "gpu": gpu, "backend": backend, "cases": {}}
     try:
         import triton
         out["triton"] = triton.__version__
     except Exception as e:     # recorded, not fatal: the run then fails per case
         out["triton"] = repr(e)
-    for name, k, shapes, kw in cases():
+    from truestar.kernel.rocm_cases import causal_float32_cases
+    for name, k, shapes, kw in (causal_float32_cases() if extra else cases()):
         if only and name not in only:
             continue
         xs_cpu = inputs(k, shapes)
         rec = {"inputs": _sha([xs_cpu[n] for n in sorted(xs_cpu)])}
-        xs = {n: v.cuda() for n, v in xs_cpu.items()}
-        ref = reference.run_reference_torch(k, xs, xs[next(iter(xs))].device)
+        xs = {n: v.to(dev) for n, v in xs_cpu.items()}
+        # MPS has no float64: the reference of a Metal run is computed on the CPU copies
+        ref = (reference.run_reference_torch(k, xs_cpu, torch.device("cpu")) if dev == "mps"
+               else reference.run_reference_torch(k, xs, xs[next(iter(xs))].device))
         for arm, opts in ARMS.items():
             try:
-                fn = K.compile(k, "cuda", allow_tf32=kw.get("allow_tf32", False), tune=False,
-                               **dict(opts, deterministic=True))
+                fn = K.compile(k, kb, allow_tf32=kw.get("allow_tf32", False), tune=False,
+                               **_arm_opts(arm, backend))
                 y, y2 = fn(**xs), fn(**xs)
                 if not isinstance(y, dict):
                     y, y2 = {k.outputs[0].name: y}, {k.outputs[0].name: y2}
                 err = 0.0
                 for o in sorted(y):
-                    want = ref[o].double()
-                    err = max(err, ((y[o].double() - want).abs().max()
+                    want = ref[o].cpu().double()
+                    err = max(err, ((y[o].cpu().double() - want).abs().max()
                                     / want.abs().max().clamp_min(1e-6)).item())
                 rec[arm] = {"sha": _sha([y[o] for o in sorted(y)]), "err64": err,
+                            "options": _arm_opts(arm, backend),
                             "run_to_run": all(torch.equal(y[o], y2[o]) for o in y),
                             "configs": [str(c) for c in fn.launch_configs()]}
             except Exception as e:
@@ -104,8 +124,14 @@ def compare(a: dict, b: dict) -> dict:
 
 
 def main(argv):
-    if argv[:1] == ["run"]:
-        run(argv[1], set(argv[2:]) or None)
+    if argv[:1] in (["run"], ["run-causal32"]):
+        rest = list(argv[2:])
+        backend = "cuda"
+        if "--backend" in rest:
+            i = rest.index("--backend")
+            backend = rest[i + 1]
+            del rest[i:i + 2]
+        run(argv[1], set(rest) or None, backend, extra=argv[0] == "run-causal32")
         return 0
     if argv[:1] == ["compare"]:
         a, b = (json.load(open(p)) for p in argv[1:3])

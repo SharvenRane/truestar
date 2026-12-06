@@ -1,0 +1,387 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "verify",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.15.0+rocm10.2.0",
+ "status": "divergent",
+ "exit_code": 1,
+ "reference": {
+  "file": "examples/verify/rowsum_ref.py"
+ },
+ "candidate": {
+  "file": "examples/verify/rowsum_triton_nomask.py",
+  "kind": "file",
+  "source": {
+   "file": "examples/verify/rowsum_triton_nomask.py",
+   "line": 21,
+   "qualname": "kernel"
+  }
+ },
+ "device": "cuda",
+ "tolerance": "derived per element from float64 (truestar.tolerance)",
+ "numerics": "divergent",
+ "codes": [
+  "TS200",
+  "TS205"
+ ],
+ "issues": [
+  {
+   "code": "TS200",
+   "slug": "kernel_divergence",
+   "severity": "error",
+   "backend": "cuda",
+   "message": "wrong result beyond the derived tolerance on d1=32769 (was 32768): output: 255 of 256 elements beyond the derived bound; worst at [128]: -59.2341 vs float64 -26.5498 (error 92.2, 14122.9x its bound, 7454904313 ulp of float32); output: overall error is 20193.4x what a correct float32 implementation shows (limit 2x); output: bad elements in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%). Not reordering noise. Policy: float32 results, float32 accumu"
+  },
+  {
+   "code": "TS205",
+   "slug": "kernel_unwritten_output",
+   "severity": "error",
+   "backend": "cuda",
+   "message": "leaves output elements unwritten on all sizes small d0=7, d1=7: output elements were never written (the NaN the allocator was filled with shows through): output: NaN or infinity at 7 places where the float64 reference has none, or the other way round; output: bad elements spread over the tensor (7 of 7, 100.0%). Not reordering noise. Policy: float32 results, float32 accumulation."
+  }
+ ],
+ "variants": [
+  {
+   "name": "example inputs",
+   "kind": "base",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014370446912295044,
+   "location": "",
+   "seconds": 1.1112
+  },
+  {
+   "name": "domain: inputs times 0.01",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 688.587158203125,
+   "worst_ratio": 0.012222158721961031,
+   "location": "",
+   "seconds": 0.148
+  },
+  {
+   "name": "domain: inputs negated",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014370446912295044,
+   "location": "",
+   "seconds": 0.1275
+  },
+  {
+   "name": "domain: NaN at the first element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014377882683933705,
+   "location": "",
+   "seconds": 0.1244
+  },
+  {
+   "name": "domain: NaN at the last element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014377882462057463,
+   "location": "",
+   "seconds": 0.1241
+  },
+  {
+   "name": "d0=257 (was 256)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 396.6413269042969,
+   "worst_ratio": 0.010211534957368608,
+   "location": "",
+   "seconds": 0.1378
+  },
+  {
+   "name": "d0=255 (was 256)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1230.1903076171875,
+   "worst_ratio": 0.012197612004850212,
+   "location": "",
+   "seconds": 0.1233
+  },
+  {
+   "name": "d1=32769 (was 32768)",
+   "kind": "shape",
+   "status": "divergent",
+   "code": "TS200",
+   "message": "output: 255 of 256 elements beyond the derived bound; worst at [128]: -59.2341 vs float64 -26.5498 (error 92.2, 14122.9x its bound, 7454904313 ulp of float32); output: overall error is 20193.4x what a correct float32 implementation shows (limit 2x); output: bad elements in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%). Not reordering noise. Policy: float32 results, float32 accumulation.",
+   "worst_ulps": 7454904312.868164,
+   "worst_ratio": 14122.864732159429,
+   "location": "in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%)",
+   "seconds": 0.3731
+  },
+  {
+   "name": "d1=32767 (was 32768)",
+   "kind": "shape",
+   "status": "divergent",
+   "code": "TS200",
+   "message": "output: 255 of 256 elements beyond the derived bound; worst at [229]: -26.3528 vs float64 -23.6098 (error 2.74, 531.0x its bound, 104070056 ulp of float32); output: overall error is 728.2x what a correct float32 implementation shows (limit 2x); output: bad elements in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%). Not reordering noise. Policy: float32 results, float32 accumulation.",
+   "worst_ulps": 104070056.40356445,
+   "worst_ratio": 530.9871702596699,
+   "location": "in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%)",
+   "seconds": 0.2523
+  },
+  {
+   "name": "all sizes odd d0=257, d1=32769",
+   "kind": "shape",
+   "status": "divergent",
+   "code": "TS200",
+   "message": "output: 256 of 257 elements beyond the derived bound; worst at [242]: -1.45109 vs float64 73.5167 (error 76.5, 12342.5x its bound, 60963139 ulp of float32); output: overall error is 21402.6x what a correct float32 implementation shows (limit 2x); output: bad elements in the head of dim 0 (indices 0 to 255 of 257) (256 of 257, 99.6%). Not reordering noise. Policy: float32 results, float32 accumulation.",
+   "worst_ulps": 60963138.835258484,
+   "worst_ratio": 12342.454514391271,
+   "location": "in the head of dim 0 (indices 0 to 255 of 257) (256 of 257, 99.6%)",
+   "seconds": 0.2373
+  },
+  {
+   "name": "all sizes small d0=7, d1=7",
+   "kind": "shape",
+   "status": "divergent",
+   "code": "TS205",
+   "message": "output elements were never written (the NaN the allocator was filled with shows through): output: NaN or infinity at 7 places where the float64 reference has none, or the other way round; output: bad elements spread over the tensor (7 of 7, 100.0%). Not reordering noise. Policy: float32 results, float32 accumulation.",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "spread over the tensor (7 of 7, 100.0%)",
+   "seconds": 0.0542
+  },
+  {
+   "name": "large values (max |x| = 100)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 722.285400390625,
+   "worst_ratio": 0.012279351112573517,
+   "location": "",
+   "seconds": 0.1323
+  },
+  {
+   "name": "large offset (x + 64 rms)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 3.746917724609375,
+   "worst_ratio": 0.0044562984246923655,
+   "location": "",
+   "seconds": 0.1263
+  },
+  {
+   "name": "small values (x / 128)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014370446912295044,
+   "location": "",
+   "seconds": 0.1225
+  },
+  {
+   "name": "constant tensor (ties)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 3.0,
+   "worst_ratio": 5.946490811712728e-05,
+   "location": "",
+   "seconds": 0.1193
+  },
+  {
+   "name": "NaN in one element",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014377882362011367,
+   "location": "",
+   "seconds": 0.1247
+  },
+  {
+   "name": "outputs driven down by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 138.03252601623535,
+   "worst_ratio": 0.009023138994056391,
+   "location": "",
+   "seconds": 0.1251
+  },
+  {
+   "name": "outputs driven down by 0.75 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 2288.5894775390625,
+   "worst_ratio": 0.010801372384422433,
+   "location": "",
+   "seconds": 0.1233
+  },
+  {
+   "name": "outputs driven up by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 350.32875061035156,
+   "worst_ratio": 0.011154419127362704,
+   "location": "",
+   "seconds": 0.1218
+  },
+  {
+   "name": "non contiguous inputs: transposed storage",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014370446912295044,
+   "location": "",
+   "seconds": 0.1538
+  },
+  {
+   "name": "non contiguous inputs: sliced storage (step 2)",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 162.45925903320312,
+   "worst_ratio": 0.014370446912295044,
+   "location": "",
+   "seconds": 0.1267
+  }
+ ],
+ "variant_counts": {
+  "ok": 17,
+  "divergent": 4
+ },
+ "first_failure": {
+  "name": "d1=32769 (was 32768)",
+  "kind": "shape",
+  "status": "divergent",
+  "code": "TS200",
+  "message": "output: 255 of 256 elements beyond the derived bound; worst at [128]: -59.2341 vs float64 -26.5498 (error 92.2, 14122.9x its bound, 7454904313 ulp of float32); output: overall error is 20193.4x what a correct float32 implementation shows (limit 2x); output: bad elements in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%). Not reordering noise. Policy: float32 results, float32 accumulation.",
+  "worst_ulps": 7454904312.868164,
+  "worst_ratio": 14122.864732159429,
+  "location": "in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%)",
+  "seconds": 0.3731
+ },
+ "blamed_op": null,
+ "op_note": "each of the 0 ATen ops the candidate runs is right on its own inputs: the bug is in how they are combined (indexing, slicing, the order or precision of steps) or in a custom kernel launch",
+ "seconds": 5.992,
+ "notes": [],
+ "symbolic": {
+  "verdict": "unknown",
+  "code": "TS1572",
+  "reason": "values written outside any ATen op (a custom kernel launch, or memory never written)",
+  "seconds": 0.1683,
+  "trials": 1,
+  "modulus": 2147483579,
+  "detail": {
+   "elements_checked": 0,
+   "elements_left_out": 256
+  }
+ },
+ "policy": {
+  "tf32_on_float32": "fail",
+  "exceedance": {
+   "per_million": 1.0,
+   "minimum": 1,
+   "cap": 1.5,
+   "tile": 16
+  },
+  "degeneracy": true
+ },
+ "task": "ok",
+ "degeneracy": {
+  "degenerate": false,
+  "draws": 1,
+  "max_change": 4667055.325538898
+ },
+ "candidate_kind": "file",
+ "protocols": [
+  {
+   "name": "fixed_tol_v01",
+   "passed": true,
+   "tolerance": "rtol=atol=0.01",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0001220703125,
+   "note": "",
+   "seconds": 0.251
+  },
+  {
+   "name": "fixed_tol_current",
+   "passed": true,
+   "tolerance": "rtol=atol=0.0001",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0001220703125,
+   "note": "",
+   "seconds": 0.199
+  },
+  {
+   "name": "fixed_tol_verified",
+   "passed": true,
+   "tolerance": "rtol=atol=0.001",
+   "draws": 8,
+   "failed_on": "",
+   "worst_abs": 0.0003662109375,
+   "note": "",
+   "seconds": 0.336
+  }
+ ],
+ "disagreements": [
+  {
+   "protocol": "fixed_tol_v01",
+   "meaning": "false pass: the protocol accepts a kernel with a wrong element"
+  },
+  {
+   "protocol": "fixed_tol_current",
+   "meaning": "false pass: the protocol accepts a kernel with a wrong element"
+  },
+  {
+   "protocol": "fixed_tol_verified",
+   "meaning": "false pass: the protocol accepts a kernel with a wrong element"
+  }
+ ],
+ "next_actions": [
+  {
+   "kind": "inspect_candidate",
+   "file": "examples/verify/rowsum_triton_nomask.py",
+   "line": 21,
+   "command": null,
+   "code": "TS200",
+   "variant": "d1=32769 (was 32768)",
+   "description": "wrong result beyond the derived tolerance on 'd1=32769 (was 32768)'. Bad elements: in the head of dim 0 (indices 0 to 254 of 256) (255 of 256, 99.6%)."
+  },
+  {
+   "kind": "rerun",
+   "description": "Rerun after a fix; exit code 0 means every variant is within the derived tolerance.",
+   "command": "truestar kernel \"examples/verify/rowsum_ref.py\" \"examples/verify/rowsum_triton_nomask.py\" --format agent"
+  }
+ ]
+}

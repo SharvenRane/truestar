@@ -1,9 +1,9 @@
-"""Truestar: the same answer on every chip."""
+"""Truestar: an ML framework whose compiled programs are checked against float64."""
 
 import sys as _sys
 import types as _types
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "check",
@@ -15,7 +15,6 @@ __all__ = [
     "available_backends",
     "resolve_backends",
     "__version__",
-    "function",
     "native",
     "grad",
     "value_and_grad",
@@ -28,7 +27,7 @@ __all__ = [
     "Tensor",
     "ops",
     "torch_op",
-    "assert_close",
+    "assert_derived_close",
     "close_report",
     "verified_autotune",
     "debug",
@@ -37,21 +36,52 @@ __all__ = [
 
 # Imported on first use, so `truestar mcp` and `truestar codes` start without loading torch
 # (a torch import with CUDA commits gigabytes of memory per process). The native front end
-# (function, Tensor, ops) is lazy too, so `truestar check` does not pay for it.
+# (native, Tensor, ops) is lazy too, so `truestar check` does not pay for it.
 _LAZY = {
     "check": "check", "grad_check": "gradcheck", "CheckReport": "check", "BackendResult": "check", "LayerResult": "check",
     "Backend": "backends", "available_backends": "backends", "resolve_backends": "backends",
-    "function": "frontend", "native": "frontend", "grad": "frontend", "value_and_grad": "frontend",
+    "native": "frontend", "grad": "frontend", "value_and_grad": "frontend",
     "fit": "fitting", "train_step": "fitting", "pipeline_step": "parallel.pipeline", "Tensor": "frontend", "ops": "frontend",
     "torch_op": "customop",
-    "assert_close": "tolerance", "close_report": "tolerance",
+    "assert_derived_close": "tolerance", "close_report": "tolerance",
     "verified_autotune": "autotune",
     "debug": "frontend",
     "options": "switches",
+    "l2_persist": "compiler.l2persist",
 }
 
 
 _SUBPACKAGES = ("nn", "optim", "models")
+
+# Names 0.2 had, for the error text only: the old names are not defined.
+_RENAMED_IN_03 = {"function": "native", "assert_close": "assert_derived_close",
+                  "kernelbench": "kernelcases", "kernelbench_triton": "kernelcases_triton"}
+
+# Modules 0.2 had, for the error text only: importing one raises ModuleNotFoundError naming the new
+# module (a finder that never returns a spec, so no old name ever loads).
+_MODULES_RENAMED_IN_03 = {
+    "truestar.kernelbench": "truestar.kernelcases",
+    "truestar.kernelbench_triton": "truestar.kernelcases_triton",
+    "truestar.ir.vmap": "truestar.ir.batching (the transform is truestar.ir.batched)",
+    "truestar.ir.custom_vjp": "truestar.ir.custom_grad",
+    "truestar.compiler.remat": "truestar.compiler.mincut_offload",
+}
+
+
+class _RenamedModuleFinder:
+    """Last on sys.meta_path: reached only when no other finder found the module."""
+
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        new = _MODULES_RENAMED_IN_03.get(fullname)
+        if new is not None:
+            raise ModuleNotFoundError(f"No module named {fullname!r}: it is {new} since 0.3 "
+                                      "(CHANGELOG.md, Migrating from 0.2)")   # no name=: a from import keeps this text
+        return None
+
+
+if not any(isinstance(f, type) and f.__name__ == "_RenamedModuleFinder" for f in _sys.meta_path):
+    _sys.meta_path.append(_RenamedModuleFinder)
 
 
 def __getattr__(name):
@@ -65,6 +95,9 @@ def __getattr__(name):
         value = getattr(importlib.import_module(f".{_LAZY[name]}", __name__), name)
         globals()[name] = value
         return value
+    if name in _RENAMED_IN_03:
+        raise AttributeError(f"module 'truestar' has no attribute {name!r}: it is "
+                             f"truestar.{_RENAMED_IN_03[name]} since 0.3 (CHANGELOG.md, Migrating from 0.2)")
     import difflib
 
     near = difflib.get_close_matches(name, [n for n in __all__ if not n.startswith("_")], n=3)

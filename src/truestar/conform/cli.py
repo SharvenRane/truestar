@@ -26,7 +26,7 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def add_parser(sub) -> None:
-    p = sub.add_parser("conform", help="check a deployed .onnx, .tflite, .pte or .tsx file against "
+    p = sub.add_parser("conform", help="check a deployed .onnx, .tflite, .pte or .tstar file against "
                                        "the PyTorch model, in its own runtime")
     p.add_argument("model", help="python file with get_model() and get_inputs(), or 'replay', 'runtimes', "
                                    "'vllm' or 'sglang'")
@@ -35,7 +35,10 @@ def add_parser(sub) -> None:
     p.add_argument("--runtimes", default=None, help="comma list, e.g. ort:cpu,ort:webgpu (default: the "
                                                     "format's runtimes that can run here)")
     p.add_argument("--samples", type=int, default=8, help="inputs drawn around get_inputs() (default 8)")
-    p.add_argument("--inputs", default=None, help=".pt file with a list of samples (each a tensor or tuple)")
+    p.add_argument("--inputs", default=None, help="file with a list of samples (each a tensor or tuple): "
+                   ".safetensors from truestar.interop.safeload.save_structured, or .pt with --allow-pickle")
+    p.add_argument("--allow-pickle", action="store_true",
+                   help="read a .pt --inputs file you trust (in a separate process); refused by default (TS1980)")
     p.add_argument("--golden", default=None, help="write the golden bundle here (default: <artifact>.tsgold)")
     p.add_argument("--no-golden", action="store_true", help="do not write a bundle")
     p.add_argument("--no-localize", action="store_true", help="skip module localization")
@@ -43,7 +46,8 @@ def add_parser(sub) -> None:
                                                "(default truestar_serving_<engine>)")
     p.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float16", "float32"),
                    help="vllm, sglang: serving dtype of a run here (default bfloat16)")
-    p.add_argument("--format", choices=("text", "agent"), default="text")
+    p.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     g = p.add_argument_group("llamacpp (truestar conform llamacpp MODEL.gguf|HF_DIR)")
     g.add_argument("--llama-cpp", default=None, help="llama.cpp source tree built with cmake, or install prefix "
                                                      "(default: $TRUESTAR_LLAMA_CPP)")
@@ -314,10 +318,12 @@ def run(a) -> int:
                                   "get_kwargs()")
     inputs = None
     if a.inputs:
-        import torch
+        from ..interop import safeload
 
         try:
-            inputs = torch.load(a.inputs, weights_only=True)
+            inputs = safeload.load_structured(a.inputs, allow_pickle=getattr(a, "allow_pickle", False))
+            if not isinstance(inputs, (list, tuple)):
+                inputs = [inputs]
         except Exception as exc:
             return _usage(a, "TS021", f"--inputs {a.inputs}: {type(exc).__name__}: {exc}")
         if not isinstance(inputs, (list, tuple)) or not inputs:

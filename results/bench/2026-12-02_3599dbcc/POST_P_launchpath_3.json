@@ -1,0 +1,641 @@
+{
+ "torch": "2.11.0+cu128",
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "tree": "src",
+ "rows": [
+  {
+   "B": 1,
+   "median_us": {
+    "eager": 118.29029852976161,
+    "compile_reduce_overhead": 55.91323075350374,
+    "ts_graphs_off": 145.1246323139297,
+    "ts_auto_graph": 133.70167787480574
+   },
+   "host_us": {
+    "eager": 87.57449992117472,
+    "ts_graphs_off": 65.18449998111464
+   },
+   "errs": {
+    "eager": 3.0040712830021885e-07,
+    "compile_reduce_overhead": 2.957384798085489e-07,
+    "truestar": 8.448088276467552e-07
+   },
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 6,
+    "max_rounds": 6,
+    "min_rounds": 6,
+    "looks": [
+     6
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "ts_graphs_off|eager": {
+      "ratio": 0.81509,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.46219,
+      "t_hi": 1.45263,
+      "boot_lo": 0.59238,
+      "boot_hi": 1.13812,
+      "geo_ratio": 0.81938,
+      "half_width": 0.77284,
+      "decisive": false
+     },
+     "ts_graphs_off|compile_reduce_overhead": {
+      "ratio": 0.38528,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.37335,
+      "t_hi": 0.39273,
+      "boot_lo": 0.37403,
+      "boot_hi": 0.38888,
+      "geo_ratio": 0.38292,
+      "half_width": 0.02562,
+      "decisive": true
+     },
+     "ts_auto_graph|eager": {
+      "ratio": 0.88473,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.49581,
+      "t_hi": 1.58701,
+      "boot_lo": 0.63669,
+      "boot_hi": 1.23859,
+      "geo_ratio": 0.88705,
+      "half_width": 0.78908,
+      "decisive": false
+     },
+     "ts_auto_graph|compile_reduce_overhead": {
+      "ratio": 0.41819,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.39997,
+      "t_hi": 0.42965,
+      "boot_lo": 0.4008,
+      "boot_hi": 0.42041,
+      "geo_ratio": 0.41454,
+      "half_width": 0.03644,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "eager": [
+      [
+       89.53830855087706,
+       89.02487557019982,
+       87.75074621639331
+      ],
+      [
+       128.6601990030439,
+       159.5905473437253,
+       158.9089551817774
+      ],
+      [
+       166.52736323422275,
+       165.32487563779625,
+       164.28905467396203
+      ],
+      [
+       165.95572143427063,
+       164.55771155372744,
+       166.48009962712726
+      ],
+      [
+       84.59203987757661,
+       87.95074629134021,
+       86.2129352898777
+      ],
+      [
+       107.92039805647931,
+       84.14378108813506,
+       85.21542293065927
+      ]
+     ],
+     "compile_reduce_overhead": [
+      [
+       56.402769226294296,
+       56.577846139239576,
+       56.171384550487765
+      ],
+      [
+       55.930153824962105,
+       55.896307682045375,
+       55.83138464806745
+      ],
+      [
+       59.10215379956823,
+       55.64184617609359,
+       55.37507697366751
+      ],
+      [
+       56.083384686364575,
+       56.17353850259231,
+       60.45261541238198
+      ],
+      [
+       54.1781538273566,
+       51.57907690423039,
+       54.05384608401129
+      ],
+      [
+       56.065230791528634,
+       55.75446161226584,
+       55.763692362233996
+      ]
+     ],
+     "ts_graphs_off": [
+      [
+       144.6566176823313,
+       144.2860294071793,
+       147.66911772312596
+      ],
+      [
+       145.37426485570475,
+       144.36249993570314,
+       144.45588235770737
+      ],
+      [
+       144.98823528650544,
+       146.17573534076868,
+       144.38235281405093
+      ],
+      [
+       149.9919117657769,
+       145.26102934135398,
+       146.24926488442512
+      ],
+      [
+       146.083088218481,
+       144.22647055813715,
+       144.85073530950638
+      ],
+      [
+       147.23161781576516,
+       144.82647063285935,
+       146.80588248987024
+      ]
+     ],
+     "ts_auto_graph": [
+      [
+       134.23691274779506,
+       136.8832213088445,
+       134.1073825367845
+      ],
+      [
+       133.6577181991865,
+       133.5885905466924,
+       133.36711410814334
+      ],
+      [
+       134.10134241766227,
+       133.23087243663284,
+       133.16912758601643
+      ],
+      [
+       133.74563755042502,
+       133.61543619336447,
+       133.34093960752122
+      ],
+      [
+       136.110067114409,
+       133.54295300594814,
+       136.4704698086685
+      ],
+      [
+       136.46375854349625,
+       134.70671127156524,
+       133.17718114328864
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "07778a5d01dcf5c82606259cd3aa0fcc923ddb7c",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_launchpath.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T08:40:09+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 45.09,
+      "temp_c": 41.0,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "16468, <local_path>"
+      ],
+      "other_gpu_procs": 18
+     },
+     "chicago_time": "2026-12-03T02:40:09-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "07778a5d01dcf5c82606259cd3aa0fcc923ddb7c",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_launchpath.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T08:40:19+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 88.76,
+      "temp_c": 44.0,
+      "util_pct": 37.0,
+      "python_gpu_procs": [
+       "16468, <local_path>"
+      ],
+      "other_gpu_procs": 18
+     },
+     "chicago_time": "2026-12-03T02:40:19-06:00"
+    }
+   }
+  },
+  {
+   "B": 3,
+   "median_us": {
+    "eager": 78.83111701379134,
+    "compile_reduce_overhead": 67.57060930217986,
+    "ts_graphs_off": 144.42518521617683,
+    "ts_auto_graph": 131.4735099432731
+   },
+   "host_us": {
+    "eager": 80.00199988600798,
+    "ts_graphs_off": 64.13499999325722
+   },
+   "errs": {
+    "eager": 2.618802867491106e-07,
+    "compile_reduce_overhead": 2.618802867491106e-07,
+    "truestar": 7.94505792119213e-07
+   },
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 6,
+    "max_rounds": 6,
+    "min_rounds": 6,
+    "looks": [
+     6
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "ts_graphs_off|eager": {
+      "ratio": 0.54583,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.43892,
+      "t_hi": 0.75814,
+      "boot_lo": 0.49482,
+      "boot_hi": 0.71557,
+      "geo_ratio": 0.57685,
+      "half_width": 0.31426,
+      "decisive": false
+     },
+     "ts_graphs_off|compile_reduce_overhead": {
+      "ratio": 0.46786,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.46229,
+      "t_hi": 0.47474,
+      "boot_lo": 0.46253,
+      "boot_hi": 0.47161,
+      "geo_ratio": 0.46847,
+      "half_width": 0.01337,
+      "decisive": true
+     },
+     "ts_auto_graph|eager": {
+      "ratio": 0.5996,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.48384,
+      "t_hi": 0.83248,
+      "boot_lo": 0.5478,
+      "boot_hi": 0.78649,
+      "geo_ratio": 0.63465,
+      "half_width": 0.31171,
+      "decisive": false
+     },
+     "ts_auto_graph|compile_reduce_overhead": {
+      "ratio": 0.51395,
+      "verdict": "LOSS",
+      "rounds": 6,
+      "t_lo": 0.50605,
+      "t_hi": 0.52494,
+      "boot_lo": 0.51107,
+      "boot_hi": 0.51784,
+      "geo_ratio": 0.51541,
+      "half_width": 0.01849,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "eager": [
+      [
+       102.3670212932902,
+       101.42925531638073,
+       101.44680864152875
+      ],
+      [
+       104.186702067617,
+       103.32074468370844,
+       104.94414891581982
+      ],
+      [
+       71.83297875986256,
+       72.02127667272741,
+       71.82127669790482
+      ],
+      [
+       74.99734040701445,
+       76.42021290016697,
+       84.0196807985194
+      ],
+      [
+       72.23404254739549,
+       79.42021283212098,
+       78.2420211954617
+      ],
+      [
+       73.77393627935585,
+       146.48829791769188,
+       74.86755326836112
+      ]
+     ],
+     "compile_reduce_overhead": [
+      [
+       67.36129032878546,
+       67.33333333528944,
+       67.38566306559869
+      ],
+      [
+       67.6763440919606,
+       67.33727601764049,
+       67.32795695026529
+      ],
+      [
+       69.20645158657784,
+       67.41505376176782,
+       69.57240148170393
+      ],
+      [
+       69.65197124985784,
+       67.67311826094611,
+       67.26738353390046
+      ],
+      [
+       68.03082436570183,
+       68.24014328693885,
+       67.8860215431807
+      ],
+      [
+       68.34193544652594,
+       67.37419354852864,
+       67.46810034341362
+      ]
+     ],
+     "ts_graphs_off": [
+      [
+       144.40074080118427,
+       145.9985186725303,
+       144.08888873057785
+      ],
+      [
+       144.58148140908668,
+       144.44962963116942,
+       144.38962960546766
+      ],
+      [
+       145.88592608493786,
+       150.23333339572505,
+       144.6222222444636
+      ],
+      [
+       146.2718519313192,
+       145.75111110591226,
+       144.04740736440377
+      ],
+      [
+       145.78148149195368,
+       144.25185185650156,
+       144.0792592432074
+      ],
+      [
+       144.02962945125722,
+       144.39111109822989,
+       144.1777776495588
+      ]
+     ],
+     "ts_auto_graph": [
+      [
+       132.02119218524768,
+       131.30728466843334,
+       131.21788097786046
+      ],
+      [
+       131.39470197439243,
+       131.24437086031284,
+       131.36953641259612
+      ],
+      [
+       131.94768207721313,
+       131.33841054051473,
+       131.2880794169221
+      ],
+      [
+       132.08675502016155,
+       131.61390720687757,
+       131.54105954828196
+      ],
+      [
+       132.1337746675219,
+       131.4059603382642,
+       134.03377487225495
+      ],
+      [
+       132.0132451048676,
+       131.30198680758724,
+       132.463576190408
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "07778a5d01dcf5c82606259cd3aa0fcc923ddb7c",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_launchpath.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T08:40:19+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 88.76,
+      "temp_c": 44.0,
+      "util_pct": 37.0,
+      "python_gpu_procs": [
+       "16468, <local_path>"
+      ],
+      "other_gpu_procs": 18
+     },
+     "chicago_time": "2026-12-03T02:40:20-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "07778a5d01dcf5c82606259cd3aa0fcc923ddb7c",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_launchpath.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "cudnn.allow_tf32": false,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-03T08:40:30+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 108.15,
+      "temp_c": 47.0,
+      "util_pct": 95.0,
+      "python_gpu_procs": [
+       "16468, <local_path>"
+      ],
+      "other_gpu_procs": 18
+     },
+     "chicago_time": "2026-12-03T02:40:30-06:00"
+    }
+   }
+  }
+ ]
+}

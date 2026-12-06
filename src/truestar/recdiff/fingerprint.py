@@ -98,6 +98,13 @@ def _driver() -> Any:
 
 
 def fingerprint() -> Dict[str, Any]:
+    """The numerics relevant environment of this process.
+
+    Returns:
+        A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy and driver versions, the GPU,
+        the torch precision and algorithm flags, and a few environment variables (None where not set or
+        not available).
+    """
     cuda = torch.cuda.is_available() and torch.cuda.device_count() > 0
     m = torch.backends.cuda.matmul
     cudnn = torch.backends.cudnn
@@ -147,7 +154,12 @@ def fingerprint() -> Dict[str, Any]:
 
 
 def differences(a: Dict[str, Any], b: Dict[str, Any]) -> List[Tuple[str, Any, Any, str]]:
-    """(key, recorded, current, kind) for every key whose value differs, sorted by kind then key."""
+    """(key, recorded, current, kind) for every key whose value differs, sorted by kind then key.
+
+    Args:
+        a: the recorded fingerprint.
+        b: the current fingerprint.
+    """
     order = {PRECISION: 0, VERSION: 1, HARDWARE: 2, ALGORITHM: 3}
     out = [(k, a.get(k), b.get(k), kind(k)) for k in sorted(set(a) | set(b))
            if a.get(k) != b.get(k)]

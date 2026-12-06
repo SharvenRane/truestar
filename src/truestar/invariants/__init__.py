@@ -53,17 +53,33 @@ CODES = {"prob_rows": "TS1047", "softmax_grad_rows": "TS1048", "normalized_rows"
 
 
 def unit(dtype: torch.dtype) -> float:
+    """Unit roundoff of values stored in ``dtype`` (float64 2^-53 down to float8_e5m2 2^-3).
+
+    Args:
+        dtype: storage dtype; a dtype not in the table counts as float32 (2^-24).
+    """
     return _UNIT.get(dtype, 2.0 ** -24)
 
 
 def compute_unit(dtype: torch.dtype) -> float:
     """Arithmetic unit for values stored in ``dtype``: float32 registers below 32 bits (every
-    Truestar kernel and the vendor libraries widen 16 and 8 bit values), the dtype otherwise."""
+    Truestar kernel and the vendor libraries widen 16 and 8 bit values), the dtype otherwise.
+
+    Args:
+        dtype: storage dtype; float64 gives 2^-53, every other dtype 2^-24.
+    """
     return unit(torch.float64) if dtype == torch.float64 else 2.0 ** -24
 
 
 class InvariantError(RuntimeError):
-    """A math identity failed by more than its dtype derived tolerance."""
+    """A math identity failed by more than its dtype derived tolerance.
+
+    ``results`` keeps only the failing results; ``code`` is the first one's code and the message
+    has one line per failing result.
+
+    Args:
+        results: :class:`InvariantResult` list holding at least one failing result.
+    """
 
     def __init__(self, results: List["InvariantResult"]):
         self.results = [r for r in results if not r.ok]
@@ -72,14 +88,31 @@ class InvariantError(RuntimeError):
         super().__init__("\n".join(r.message() for r in self.results))
 
     def issues(self) -> List[Issue]:
+        """One ``truestar.codes.Issue`` (code, message) per failing result."""
         return [Issue(r.code, r.message()) for r in self.results]
 
     def to_dict(self) -> Dict[str, Any]:
+        """Plain data for JSON: the first code and every failing result as :meth:`InvariantResult.as_dict`."""
         return {"code": self.code, "results": [r.as_dict() for r in self.results]}
 
 
 @dataclasses.dataclass
 class InvariantResult:
+    """Outcome of one invariant check over every row of one value.
+
+    Args:
+        kind: ``prob_rows``, ``softmax_grad_rows`` or ``normalized_rows``.
+        name: the checked value (an IR value name or the caller's label).
+        rows: number of rows.
+        checked: rows with only finite entries; rows holding NaN or inf are not judged.
+        worst_residual: residual of the row with the largest residual / tolerance.
+        worst_tolerance: tolerance of that row.
+        worst_ratio: max over rows of residual / tolerance.
+        first_bad_row: index of the first row over its tolerance, or None.
+        bad_rows: number of finite rows over their tolerance.
+        source: source location of the checked op, or empty.
+    """
+
     kind: str
     name: str                    # the checked value (an IR value name or the caller's label)
     rows: int
@@ -93,18 +126,22 @@ class InvariantResult:
 
     @property
     def ok(self) -> bool:
+        """True when no row is over its tolerance."""
         return self.bad_rows == 0
 
     @property
     def code(self) -> str:
+        """The TS code of the kind (TS1047, TS1048 or TS1049)."""
         return CODES[self.kind]
 
     def as_dict(self) -> Dict[str, Any]:
+        """Every field plus ``ok`` and ``code``, plain data for JSON."""
         d = dataclasses.asdict(self)
         d.update(ok=self.ok, code=self.code)
         return d
 
     def message(self) -> str:
+        """One readable line: an ok summary, or the failing rows, worst residual and tolerance."""
         what = {"prob_rows": "probability rows do not sum to 1",
                 "softmax_grad_rows": "softmax gradient rows do not sum to zero",
                 "normalized_rows": "normalized rows (gates) do not sum to 1"}[self.kind]
@@ -142,13 +179,32 @@ def _rows(kind: str, name: str, residual: torch.Tensor, tol: torch.Tensor, finit
 
 
 def prob_tolerance(n: int, store: torch.dtype, compute: Optional[float] = None, check: float = 0.0) -> float:
+    """Tolerance on ``|sum p - 1|`` for a row of ``n`` probabilities: ``2 ((n + 3) u_c + 2 u_s + n check)``.
+
+    Args:
+        n: row length.
+        store: dtype the probabilities are stored in (gives ``u_s``).
+        compute: arithmetic unit ``u_c``; default :func:`compute_unit` of ``store``.
+        check: unit of the arithmetic the row sum itself was taken in (0 for a float64 sum).
+    """
     uc = compute if compute is not None else compute_unit(store)
     return SAFETY * ((n + 3) * uc + 2 * unit(store) + n * check)
 
 
 def prob_rows(p: torch.Tensor, dim: int = -1, *, name: str = "p", compute_unit_: Optional[float] = None,
               raise_on_fail: bool = False) -> InvariantResult:
-    """Rows of probabilities (a softmax output) sum to 1 within the dtype's tolerance."""
+    """Rows of probabilities (a softmax output) sum to 1 within the dtype's tolerance.
+
+    Args:
+        p: probabilities.
+        dim: the dim each row runs along.
+        name: label used in the result and message.
+        compute_unit_: arithmetic unit; default :func:`compute_unit` of ``p.dtype``.
+        raise_on_fail: raise :class:`InvariantError` (TS1047) when a row fails.
+
+    Returns:
+        :class:`InvariantResult`.
+    """
     n = p.shape[dim]
     s = p.detach().to(F64).sum(dim)
     finite = torch.isfinite(p.detach()).all(dim)
@@ -165,7 +221,21 @@ def softmax_grad_rows(ds: torch.Tensor, p: torch.Tensor, dp: torch.Tensor, dim: 
     """``ds`` is the gradient of a softmax's input: ``p (dp - delta)``. Its rows sum to
     ``delta (1 - sum p)``. ``p`` and ``dp`` are the probabilities and their incoming gradient as the
     kernel read them; ``delta`` (keepdim or not) is the kernel's own row value when it exposes one
-    (FlashAttention style kernels store it), else ``sum(p dp)`` in float64 is used."""
+    (FlashAttention style kernels store it), else ``sum(p dp)`` in float64 is used.
+
+    Args:
+        ds: gradient of the softmax input.
+        p: probabilities as the kernel read them.
+        dp: incoming gradient of the probabilities.
+        dim: the softmax dim.
+        name: label used in the result and message.
+        delta: the kernel's own row value ``sum(p dp)``, keepdim or not, or None.
+        compute_unit_: arithmetic unit; default from the wider unit of ``ds`` and ``p``.
+        raise_on_fail: raise :class:`InvariantError` (TS1048) when a row fails.
+
+    Returns:
+        :class:`InvariantResult`.
+    """
     dsd, pd, gd = ds.detach().to(F64), p.detach().to(F64), dp.detach().to(F64)
     n = ds.shape[dim]
     st = ds.dtype if unit(ds.dtype) >= unit(p.dtype) else p.dtype
@@ -192,7 +262,19 @@ def softmax_grad_rows(ds: torch.Tensor, p: torch.Tensor, dp: torch.Tensor, dim: 
 def normalized_rows(w: torch.Tensor, x: Optional[torch.Tensor] = None, dim: int = -1, *, name: str = "w",
                     compute_unit_: Optional[float] = None, raise_on_fail: bool = False) -> InvariantResult:
     """``w = x / sum(x)`` along ``dim`` (router gates after a top k renormalization) sums to 1.
-    Without ``x`` the entries are taken as non negative (sum|x| / |sum x| = 1)."""
+    Without ``x`` the tolerance is scaled by ``sum|w|`` (1 for non negative gates).
+
+    Args:
+        w: normalized rows.
+        x: the values before normalization, or None.
+        dim: the dim each row runs along.
+        name: label used in the result and message.
+        compute_unit_: arithmetic unit; default :func:`compute_unit` of ``w.dtype``.
+        raise_on_fail: raise :class:`InvariantError` (TS1049) when a row fails.
+
+    Returns:
+        :class:`InvariantResult`.
+    """
     n = w.shape[dim]
     s = w.detach().to(F64).sum(dim)
     if x is not None:
@@ -213,6 +295,19 @@ def normalized_rows(w: torch.Tensor, x: Optional[torch.Tensor] = None, dim: int 
 
 @dataclasses.dataclass
 class Site:
+    """One place in a program where an invariant is checked, as found by :func:`find`.
+
+    Args:
+        kind: ``prob_rows``, ``softmax_grad_rows`` or ``normalized_rows``.
+        value: name of the checked value.
+        dim: the row dim.
+        n: static row length.
+        dtype: dtype of the checked value.
+        source: source location of the producing node.
+        operands: role (``p``, ``dp``, ``delta``, ``x``) to value name.
+        outputs: role to index in the instrumented program's outputs, filled by :func:`instrument`.
+    """
+
     kind: str
     value: str                  # the checked value
     dim: int
@@ -232,7 +327,16 @@ def _static_len(t, dim) -> Optional[int]:
 
 
 def find(program: Program) -> List[Site]:
-    """Every softmax output, softmax gradient and x / sum(x) row normalization in ``program``."""
+    """Every softmax output, softmax gradient and x / sum(x) row normalization in ``program``.
+
+    Rows with a dynamic length are skipped.
+
+    Args:
+        program: the IR program to search.
+
+    Returns:
+        list of :class:`Site`, in node order.
+    """
     producer: Dict[int, Node] = {}
     for node in program.nodes:
         for o in node.outputs:
@@ -304,7 +408,13 @@ def find(program: Program) -> List[Site]:
 
 @dataclasses.dataclass
 class Instrumented:
-    """``program`` with the check values as extra outputs after the original ones."""
+    """``program`` with the check values as extra outputs after the original ones.
+
+    Args:
+        program: the instrumented program.
+        original_outputs: number of outputs of the original program.
+        sites: the checked sites, each with its ``outputs`` indices.
+    """
 
     program: Program
     original_outputs: int
@@ -312,7 +422,15 @@ class Instrumented:
 
 
 def instrument(program: Program, sites: Optional[Sequence[Site]] = None) -> Instrumented:
-    """Append, for every site, the float64 row reductions its check needs as program outputs."""
+    """Append, for every site, the float64 row reductions its check needs as program outputs.
+
+    Args:
+        program: the IR program.
+        sites: sites to check; default :func:`find` of ``program``. Their ``outputs`` are set here.
+
+    Returns:
+        :class:`Instrumented`, a new program named ``<name>_invariants``.
+    """
     from ..train.edit import Editor
 
     sites = list(find(program) if sites is None else sites)
@@ -358,7 +476,19 @@ def instrument(program: Program, sites: Optional[Sequence[Site]] = None) -> Inst
 
 def evaluate(inst: Instrumented, outputs: Sequence[torch.Tensor], compute_unit_: Optional[float] = None
              ) -> List[InvariantResult]:
-    """Check every site from the extra outputs of one call of ``inst.program``."""
+    """Check every site from the extra outputs of one call of ``inst.program``.
+
+    When the check sums come back narrower than float64 (a compiled program summing in float32),
+    the tolerance grows by ``n`` units of that dtype.
+
+    Args:
+        inst: the :class:`Instrumented` program.
+        outputs: every output of one call, extra outputs included.
+        compute_unit_: arithmetic unit; default :func:`compute_unit` of each site's dtype.
+
+    Returns:
+        one :class:`InvariantResult` per site, nothing raised.
+    """
     res = []
     for s in inst.sites:
         o = {k: outputs[i].detach().to(F64).cpu() for k, i in s.outputs.items()}
@@ -391,7 +521,15 @@ class Sentinels:
     ``runner`` is a callable taking the input list and returning the output list (a
     ``compile_program`` result); None runs the float64 reference interpreter. ``mode`` "raise" (the
     default) raises ``InvariantError`` and returns nothing from a failing call; "record" keeps the
-    results in ``self.history`` and returns the outputs."""
+    results in ``self.history`` and returns the outputs. Calls return only the original outputs;
+    ``last`` holds the results of the latest call.
+
+    Args:
+        inst: the :class:`Instrumented` program.
+        runner: callable from the input list to the output list, or None for the reference interpreter.
+        mode: ``"raise"`` or ``"record"`` (ValueError otherwise).
+        compute_unit_: arithmetic unit passed to :func:`evaluate`.
+    """
 
     def __init__(self, inst: Instrumented, runner=None, mode: str = "raise", compute_unit_: Optional[float] = None):
         if mode not in ("raise", "record"):

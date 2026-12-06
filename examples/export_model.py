@@ -1,9 +1,9 @@
 """Example for `truestar export` and `truestar run`: a verified artifact that runs without this file.
 
-    truestar export examples/export_model.py -o small_cnn.tsx
-    python examples/export_model.py inputs.pt          # writes a batch of 3 example inputs
-    truestar run small_cnn.tsx inputs.pt -o outputs.pt
-    truestar run small_cnn.tsx --info
+    truestar export examples/export_model.py -o small_cnn.tstar
+    python examples/export_model.py inputs.safetensors          # writes a batch of 3 example inputs
+    truestar run small_cnn.tstar inputs.safetensors -o outputs.safetensors
+    truestar run small_cnn.tstar --info
 
 The export checks the artifact against PyTorch in float64 at the example batch (2) and at a
 second batch (7) and refuses to write anything if they disagree. The batch dim stays symbolic, so
@@ -39,4 +39,5 @@ def get_inputs():
 
 if __name__ == "__main__":
     torch.manual_seed(2)
-    torch.save(torch.randn(3, 3, 16, 16), sys.argv[1] if len(sys.argv) > 1 else "inputs.pt")
+    from truestar.interop.safeload import save_structured
+    save_structured(torch.randn(3, 3, 16, 16), sys.argv[1] if len(sys.argv) > 1 else "inputs.safetensors")

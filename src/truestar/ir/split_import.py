@@ -79,6 +79,9 @@ class ProgramChain:
             if st[0] == "branch":
                 for sub in (st[2], st[3]):
                     out += sub.programs if isinstance(sub, (ProgramChain, _Empty)) else [sub]
+            elif st[0] == "guarded":     # a traced import's options (ir/trace_import.py)
+                for sub, _, _ in st[1]:
+                    out += sub.programs if isinstance(sub, ProgramChain) else [sub]
             else:
                 out.append(st[1])
         return out
@@ -88,6 +91,13 @@ class ProgramChain:
             raise UnsupportedOpError(f"{self.name} takes {len(self.inputs)} inputs, got {len(args)}")
         env = dict(zip(self.inputs, args))
         for st in self.stages:
+            if st[0] == "guarded":      # ("guarded", options, in names, out names): ir/trace_import.py
+                from .trace_import import run_guarded
+
+                def one(sub, xs):
+                    return sub._go(run, xs) if isinstance(sub, ProgramChain) else run(sub, xs)
+                env.update(zip(st[3], run_guarded(st[1], one, [env[n] for n in st[2]], self.name)))
+                continue
             if st[0] == "branch":       # ("branch", selected name, rows >= 1, no rows, in names, out names)
                 sub = st[2] if env[st[1]].shape[0] > 0 else st[3]
                 xs = [env[n] for n in st[4]]
@@ -113,6 +123,10 @@ class ProgramChain:
         """The IR text of every stage, each under a header naming its kind and outputs."""
         parts = []
         for st in self.stages:
+            if st[0] == "guarded":
+                for i, (sub, decs, _) in enumerate(st[1]):
+                    parts.append(f"# stage guarded option {i}, decisions {[d['where'] for d in decs]}\n" + sub.to_text())
+                continue
             parts.append(f"# stage {st[0]} -> {st[3]}\n" + st[1].to_text())
         return "\n".join(parts)
 
@@ -137,7 +151,14 @@ class CompiledChain:
         return self.chain._go(lambda p, xs: by_prog[id(p)](list(xs)), list(inputs))
 
     def graphed(self, *a, **k):
-        """Refused (TS862): the host reads a count between stages, which a CUDA graph cannot capture."""
+        """Refused (TS862): the host reads a count between stages, which a CUDA graph cannot capture.
+        TS1774 for a traced import, whose host checks its decisions after each run."""
+        if any(st[0] == "guarded" for st in self.chain.stages):
+            err = UnsupportedOpError(f"[TS1774] {self.chain.name} is a traced import with decisions (values the model "
+                                     "reads into Python): the host checks them after every run, which a CUDA graph "
+                                     "capture cannot hold; call it without graphed()")
+            err.code = "TS1774"
+            raise err
         err = UnsupportedOpError(f"[TS862] {self.chain.name} holds an op whose output size is a count of its "
                                  "input (nonzero, masked_select, argwhere): the host reads that count between "
                                  "programs, which a CUDA graph cannot capture; call it without graphed()")

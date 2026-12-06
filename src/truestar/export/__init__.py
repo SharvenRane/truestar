@@ -1,12 +1,12 @@
 """Export is compile: the artifact that was verified is the artifact that ships.
 
-* ``export(model, args, "model.tsx")``: torch.export import, float64 verification against PyTorch
+* ``export(model, args, "model.tstar")``: torch.export import, float64 verification against PyTorch
   (example batch and a second batch size), then the artifact with its evidence. Refuses to write
   anything that was not verified.
-* ``export(native_fn, (p, x), "model.tsx", weights=["p"])``: a native Truestar model, exported from
+* ``export(native_fn, (p, x), "model.tstar", weights=["p"])``: a native Truestar model, exported from
   its own IR with no torch.export, checked bit for bit against the native program and in float64
   against its own source run eagerly.
-* ``load("model.tsx")``: a ``Runner`` that executes the artifact with no model class and no
+* ``load("model.tstar")``: a ``Runner`` that executes the artifact with no model class and no
   torch.export.
 
 See docs/EXPORT.md. The file format is documented in ``truestar.ir.serialize``.
@@ -24,7 +24,7 @@ def load(path, **kw):
     torch.export is needed. The file is parsed and its integrity checked before anything runs.
 
     Args:
-        path: a ``.tsx`` file written by ``truestar.export.export``.
+        path: a ``.tstar`` file written by ``truestar.export.export``.
         executor: keyword, the executor name: "reference" (default, the float64 IR interpreter with
             outputs cast to the declared dtypes), "cpu", "cuda", "cpu:float16", "cuda:float16" (the
             compiled executor), or a name added with ``register_executor``.
@@ -59,7 +59,7 @@ def load(path, **kw):
 
         torch.manual_seed(0)
         model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 3)).eval()
-        path = os.path.join(tempfile.mkdtemp(), "mlp.tsx")
+        path = os.path.join(tempfile.mkdtemp(), "mlp.tstar")
         export(model, torch.randn(4, 8), path)        # verified in float64 before it is written
 
         runner = load(path)

@@ -615,11 +615,11 @@ def test_special_functions_at_the_special_points(name):
 @pytest.mark.parametrize("name", ["erfc", "lgamma", "digamma"])
 def test_special_functions_forward_mode_batching_and_the_cpu_kernels(name):
     from truestar.compiler import compile_program
-    from truestar.ir.forward import jvp
+    from truestar.ir.forward import pushforward
     x = torch.cat([torch.linspace(-4.77, 9.03, 23, dtype=F64), torch.tensor([1.0, 2.0, 1.4616321449683623, 30.0])])[None]
     prog, m = _imp(getattr(torch, name), x)
     rev = ir.run(grad(prog, [prog.inputs[0].name], seed="ones"), x)[1]
-    fwd = ir.run(jvp(prog, [prog.inputs[0].name]), x, torch.ones_like(x))[-1]
+    fwd = ir.run(pushforward(prog, [prog.inputs[0].name]), x, torch.ones_like(x))[-1]
     assert (fwd - rev).abs().max().item() <= 1e-12 * rev.abs().max().item()
     cp = compile_program(prog, "cpu", "float32")       # the first call is checked against the reference
     x32 = x.float()

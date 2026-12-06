@@ -1,4 +1,4 @@
-"""Checkpoint files: named tensors plus JSON state in the ``.tsx`` artifact format (docs/EXPORT.md).
+"""Checkpoint files: named tensors plus JSON state in the ``.tstar`` artifact format (docs/EXPORT.md).
 
 A checkpoint is a program with no nodes whose params are the saved tensors in their own dtypes, with
 the JSON state under ``metadata["truestar_checkpoint"]``. The format gives it a sha256 per tensor

@@ -15,7 +15,8 @@ source:
   index formula (half pixel or align corners) and, for bicubic, the cubic convolution weights with
   a = -0.75 and clamped border taps.
 * Reflect, replicate and circular padding are an ``index_select`` per axis with constant indices.
-* Recurrent layers (RNN, LSTM, GRU and their cells) are unrolled over a fixed sequence length.
+* Recurrent layers (RNN, LSTM, GRU and their cells) are unrolled over a fixed sequence length; over a
+  symbolic length the layers are one IR loop each (ir/import_rnn.py).
 * Activations, losses and small layers are compositions; ``log1p`` is a composite accurate near
   zero (a series on a small interval, the direct formula outside), as ``ops.expm1``. ``aten.expm1``
   imports as the ``expm1`` IR op (importer.py: its own reference, gradient and kernel); the
@@ -564,9 +565,9 @@ def _interp(c, x: Value, out_sizes: Sequence[int], factors, mode: str, align: bo
             idx = _t(c, "nearest_index", _nearest_index(ins[i], out_sizes[i], factors[i], x.type.dtype, n), torch.int64)
             y = _op(c, "index_select", y, idx, dim=dim)
             continue
-        if mode == "linear_aa":   # antialiased (importer_vision.py)
+        if mode in ("linear_aa", "cubic_aa"):   # antialiased (importer_vision.py)
             from .importer_vision import aa_matrix
-            mat = aa_matrix(ins[i], out_sizes[i], factors[i])
+            mat = aa_matrix(ins[i], out_sizes[i], factors[i], cubic=mode == "cubic_aa")
         else:
             build = _cubic_matrix if mode == "cubic" else _linear_matrix
             mat = build(ins[i], out_sizes[i], factors[i], align)
@@ -1019,8 +1020,10 @@ def _bags_by_offsets(c, w, idx, offsets, mode, psw, pad):
 # ----------------------------------------------------------------------------- recurrent layers
 
 
-def _cell(c, kind: str, x: Value, h: Value, cstate: Optional[Value], w_ih, w_hh, b_ih, b_hh, hidden: int):
-    """One step. x [B, I], h [B, H]. Gate order as torch.nn: LSTM i, f, g, o; GRU r, z, n."""
+def _cell(c, kind: str, x: Value, h: Value, cstate: Optional[Value], w_ih, w_hh, b_ih, b_hh, hidden: int,
+          w_hr=None):
+    """One step. x [B, I], h [B, H] (or [B, P] with an LSTM projection). Gate order as torch.nn: LSTM
+    i, f, g, o; GRU r, z, n. An LSTM with ``proj_size`` P returns h = (o * tanh(c)) w_hr^T, c [B, H]."""
     def lin(v, w, b):
         return _op(c, "linear", v, w, b)
 
@@ -1040,7 +1043,8 @@ def _cell(c, kind: str, x: Value, h: Value, cstate: Optional[Value], w_ih, w_hh,
         cand = _op(c, "tanh", part(g, 2))
         o = _op(c, "sigmoid", part(g, 3))
         c2 = _op(c, "add", _op(c, "mul", f, cstate), _op(c, "mul", i, cand))
-        return _op(c, "mul", o, _op(c, "tanh", c2)), c2
+        h2 = _op(c, "mul", o, _op(c, "tanh", c2))
+        return (h2 if w_hr is None else lin(h2, w_hr, None)), c2
     if kind == "gru":
         r = _op(c, "sigmoid", _op(c, "add", part(gi, 0), part(gh, 0)))
         z = _op(c, "sigmoid", _op(c, "add", part(gi, 1), part(gh, 1)))
@@ -1058,14 +1062,17 @@ def _rnn(kind: str):
         params = [c.tensor(p) for p in a["params"]]
         has_b, layers, bi, bf = bool(a["has_biases"]), int(a["num_layers"]), bool(a["bidirectional"]), bool(a["batch_first"])
         dirs = 2 if bi else 1
-        per = 4 if has_b else 2
-        if len(params) != layers * dirs * per:
-            _unsupported(c, "recurrent layers with projections (proj_size) are not supported")
         hx = a["hx"]
         if kind == "lstm":
             h0, c0 = c.tensor(hx[0]), c.tensor(hx[1])
         else:
             h0, c0 = c.tensor(hx), None
+        # an LSTM with proj_size P: h0 is [., ., P] while c0 is [., ., H], and each layer and
+        # direction has one more weight, w_hr [P, H], after the others
+        proj = kind == "lstm" and c0.type.shape[-1] != h0.type.shape[-1]
+        per = (4 if has_b else 2) + (1 if proj else 0)
+        if len(params) != layers * dirs * per:
+            _unsupported(c, f"{len(params)} recurrent weights for {layers} layers x {dirs} directions")
         unbatched = x.type.rank == 2
         if unbatched:
             x = _reshape(c, x, [1] + list(x.type.shape)) if bf else _reshape(c, x, [x.type.shape[0], 1, x.type.shape[1]])
@@ -1074,7 +1081,8 @@ def _rnn(kind: str):
                 c0 = _reshape(c, c0, [c0.type.shape[0], 1, c0.type.shape[1]])
         seq = x if bf else _op(c, "permute", x, dims=[1, 0, 2])          # [B, T, F]
         (steps,) = _fixed(c, "the sequence length of a recurrent layer (it is unrolled)", [seq.type.shape[1]])
-        hidden = h0.type.shape[2]
+        hidden = c0.type.shape[2] if proj else h0.type.shape[2]       # the gates' size
+        out_size = h0.type.shape[2]                                     # h's size (P with a projection)
         b = seq.type.shape[0]
         hn, cn = [], []
         layer_in = seq
@@ -1084,6 +1092,7 @@ def _rnn(kind: str):
                 k = (layer * dirs + d) * per
                 w_ih, w_hh = params[k], params[k + 1]
                 b_ih, b_hh = (params[k + 2], params[k + 3]) if has_b else (None, None)
+                w_hr = params[k + per - 1] if proj else None
                 slot = layer * dirs + d
                 h = _op(c, "select", h0, dim=0, index=slot)
                 cs = _op(c, "select", c0, dim=0, index=slot) if c0 is not None else None
@@ -1091,11 +1100,11 @@ def _rnn(kind: str):
                 outs = [None] * steps
                 for t in order:
                     xt = _op(c, "select", layer_in, dim=1, index=t)
-                    h, cs2 = _cell(c, kind, xt, h, cs, w_ih, w_hh, b_ih, b_hh, hidden)
+                    h, cs2 = _cell(c, kind, xt, h, cs, w_ih, w_hh, b_ih, b_hh, hidden, w_hr)
                     cs = cs2 if cs2 is not None else cs
-                    outs[t] = _reshape(c, h, [b, 1, hidden])
+                    outs[t] = _reshape(c, h, [b, 1, out_size])
                 outs_dir.append(outs[0] if steps == 1 else _op(c, "cat", *outs, dim=1))
-                hn.append(_reshape(c, h, [1, b, hidden]))
+                hn.append(_reshape(c, h, [1, b, out_size]))
                 if cs is not None:
                     cn.append(_reshape(c, cs, [1, b, hidden]))
             layer_in = outs_dir[0] if dirs == 1 else _op(c, "cat", *outs_dir, dim=2)
@@ -1104,7 +1113,7 @@ def _rnn(kind: str):
         c_n = (cn[0] if len(cn) == 1 else _op(c, "cat", *cn, dim=0)) if cn else None
         if unbatched:
             out = _reshape(c, out, [steps, out.type.shape[-1]])
-            h_n = _reshape(c, h_n, [h_n.type.shape[0], hidden])
+            h_n = _reshape(c, h_n, [h_n.type.shape[0], out_size])
             c_n = _reshape(c, c_n, [c_n.type.shape[0], hidden]) if c_n is not None else None
         return (out, h_n, c_n) if kind == "lstm" else (out, h_n)
     return handler

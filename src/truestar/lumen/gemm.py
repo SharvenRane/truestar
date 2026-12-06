@@ -42,7 +42,7 @@ from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from . import driver, mma
-from .errors import LumenError, Unsupported
+from .errors import I32_MAX, LumenError, Unsupported, refuse_over_i32, require_sm80_forms
 
 DTYPES = {"float16": "f16", "bfloat16": "bf16"}
 OUT_ESIZE = {"float16": 2, "bfloat16": 2, "float32": 4}
@@ -75,6 +75,16 @@ class GemmConfig:
     WN: int = 2
     stages: int = 4
     group_m: int = 8
+    # fragpipe: the ldmatrix fragments of k step kk + 1 are read (into a second register set) before
+    # the mmas of step kk, and the wait and barrier of the next tile come before the last step's
+    # mmas, so the shared memory latency of a tile's first fragments is hidden behind mmas instead
+    # of after every barrier. Schedule only: the mmas run in the same order on the same operands.
+    fragpipe: bool = False
+
+    def __repr__(self):     # the field list of the dataclass repr; fragpipe only when on (repr keys caches)
+        s = (f"GemmConfig(BM={self.BM}, BN={self.BN}, BK={self.BK}, WM={self.WM}, WN={self.WN}, "
+             f"stages={self.stages}, group_m={self.group_m}")
+        return s + (", fragpipe=True)" if self.fragpipe else ")")
 
     @property
     def warps(self) -> int:
@@ -99,13 +109,15 @@ class GemmConfig:
             raise Unsupported("TS1600", f"{self}: at least 2 pipeline stages")
         if self.warps > 16:
             raise Unsupported("TS1600", f"{self}: at most 16 warps")
+        if self.fragpipe and BK % 32:
+            raise Unsupported("TS1600", f"{self}: the fragment pipeline needs an even number of k steps per tile")
 
     def smem_bytes(self) -> int:
         return self.stages * (self.BM * self.BK + self.BK * self.BN) * 2
 
     def __str__(self):
         return (f"BM{self.BM}_BN{self.BN}_BK{self.BK}_W{self.WM}x{self.WN}_S{self.stages}"
-                f"_G{self.group_m}")
+                f"_G{self.group_m}" + ("_F" if self.fragpipe else ""))
 
 
 def swz_chunk(row: int, chunk: int, L: int, mode: str = "x") -> int:
@@ -467,14 +479,50 @@ def generate(cfg: GemmConfig, dtype: str, b_layout: str, out_dtype: str, arch: s
     KTF, krag = g.reg("r"), g.reg("r")      # full k tiles, K left in the ragged last tile
     g(f"div.u32 {KTF}, {rK}, {BK};")
     g(f"rem.u32 {krag}, {rK}, {BK};")
-    pz = g.reg("p")
-    g(f"setp.eq.u32 {pz}, {KTF}, 0;")
-    g(f"@{pz} bra LUMEN_TAIL;")
     instr = f"mma.sync.aligned.m16n8k16.row.col.f32.{fmt}.{fmt}.f32"
     fA = [[g.reg("r") for _ in range(4)] for _ in range(MI)]
     fB = [[g.reg("r") for _ in range(4)] for _ in range(NI // 2)]
     adA = [g.reg("r") for _ in range(KK)]
     adB = [g.reg("r") for _ in range(len(offB))]
+    if cfg.fragpipe:
+        # tile 0 landed and visible before the first fragment read (and before the ragged tail when
+        # there is no full tile)
+        g(f"cp.async.wait_group {S - 2};")
+        g("bar.sync 0;")
+    pz = g.reg("p")
+    g(f"setp.eq.u32 {pz}, {KTF}, 0;")
+    g(f"@{pz} bra LUMEN_TAIL;")
+
+    def addresses():
+        for kk in range(KK):
+            g(f"add.u32 {adA[kk]}, {rd}, {offA[kk]};")
+        for x, o in zip(adB, offB):
+            g(f"add.u32 {x}, {rd}, {o};")
+
+    def load(kk: int, fa, fb):
+        """ldmatrix of the A and B fragments of k step kk of the tile in stage rd (addresses())."""
+        for mi in range(MI):
+            a = fa[mi]
+            g(f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{a[0]}, {a[1]}, {a[2]}, {a[3]}}}, "
+              f"[{adA[kk]}+{mi * 16 * LA}];")
+        for ni2 in range(NI // 2):
+            b = fb[ni2]
+            if b_layout == "kn":
+                g(f"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
+                  f"{{{b[0]}, {b[1]}, {b[2]}, {b[3]}}}, [{adB[ni2]}+{kk * 16 * LB}];")
+            else:
+                g(f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+                  f"{{{b[0]}, {b[1]}, {b[2]}, {b[3]}}}, [{adB[kk]}+{ni2 * 16 * LB}];")
+
+    def mmas(fa, fb):
+        for mi in range(MI):
+            a = fa[mi]
+            for ni in range(NI):
+                b = fb[ni // 2][(ni % 2) * 2:(ni % 2) * 2 + 2]
+                d = acc[mi][ni]
+                g(f"{instr} {{{d[0]}, {d[1]}, {d[2]}, {d[3]}}}, "
+                  f"{{{a[0]}, {a[1]}, {a[2]}, {a[3]}}}, {{{b[0]}, {b[1]}}}, "
+                  f"{{{d[0]}, {d[1]}, {d[2]}, {d[3]}}};")
 
     def compute(tail: bool):
         """The k steps of the tile in stage rd. In the ragged last tile the steps at or past K
@@ -512,27 +560,63 @@ def generate(cfg: GemmConfig, dtype: str, b_layout: str, out_dtype: str, arch: s
                       f"{{{a[0]}, {a[1]}, {a[2]}, {a[3]}}}, {{{b[0]}, {b[1]}}}, "
                       f"{{{d[0]}, {d[1]}, {d[2]}, {d[3]}}};")
 
-    # ------------------------------------------------------------------ main loop (full tiles)
-    g.label("LUMEN_LOOP")
-    g(f"cp.async.wait_group {S - 2};")
-    g("bar.sync 0;")
-    issue_tile()
-    advance_stage(wr)
-    compute(False)
-    advance_stage(rd)
-    g(f"add.u32 {kt}, {kt}, 1;")
-    pl = g.reg("p")
-    g(f"setp.lt.u32 {pl}, {kt}, {KTF};")
-    g(f"@{pl} bra LUMEN_LOOP;")
+    if not cfg.fragpipe:
+        # -------------------------------------------------------------- main loop (full tiles)
+        g.label("LUMEN_LOOP")
+        g(f"cp.async.wait_group {S - 2};")
+        g("bar.sync 0;")
+        issue_tile()
+        advance_stage(wr)
+        compute(False)
+        advance_stage(rd)
+        g(f"add.u32 {kt}, {kt}, 1;")
+        pl = g.reg("p")
+        g(f"setp.lt.u32 {pl}, {kt}, {KTF};")
+        g(f"@{pl} bra LUMEN_LOOP;")
 
-    # ------------------------------------------------------------------ ragged last tile
-    g.label("LUMEN_TAIL")
-    pt = g.reg("p")
-    g(f"setp.eq.u32 {pt}, {krag}, 0;")
-    g(f"@{pt} bra LUMEN_EPI;")
-    g(f"cp.async.wait_group {S - 2};")
-    g("bar.sync 0;")
-    compute(True)
+        # -------------------------------------------------------------- ragged last tile
+        g.label("LUMEN_TAIL")
+        pt = g.reg("p")
+        g(f"setp.eq.u32 {pt}, {krag}, 0;")
+        g(f"@{pt} bra LUMEN_EPI;")
+        g(f"cp.async.wait_group {S - 2};")
+        g("bar.sync 0;")
+        compute(True)
+    else:
+        # -------------------------------------------------------------- fragment pipeline
+        # Tile kt's first fragments are read before the loop (or at the end of the trip of tile kt - 1);
+        # in the trip of tile kt: the copy of tile kt + S - 1 into the stage of tile kt - 1 (every read
+        # of it came before the last barrier), then for each step kk the fragments of kk + 1 and the
+        # mmas of kk; before the last step's mmas the wait for tile kt + 1, the barrier, and its step 0
+        # fragments. The ragged tail reads its own fragments after the last barrier.
+        fA2 = [fA, [[g.reg("r") for _ in range(4)] for _ in range(MI)]]
+        fB2 = [fB, [[g.reg("r") for _ in range(4)] for _ in range(NI // 2)]]
+        addresses()
+        load(0, fA2[0], fB2[0])
+        g.label("LUMEN_LOOP")
+        issue_tile()
+        advance_stage(wr)
+        for kk in range(KK):
+            nb = (kk + 1) % 2
+            if kk < KK - 1:
+                load(kk + 1, fA2[nb], fB2[nb])
+            else:
+                g(f"cp.async.wait_group {S - 2};")
+                g("bar.sync 0;")
+                advance_stage(rd)
+                addresses()
+                load(0, fA2[nb], fB2[nb])
+            mmas(fA2[kk % 2], fB2[kk % 2])
+        g(f"add.u32 {kt}, {kt}, 1;")
+        pl = g.reg("p")
+        g(f"setp.lt.u32 {pl}, {kt}, {KTF};")
+        g(f"@{pl} bra LUMEN_LOOP;")
+
+        g.label("LUMEN_TAIL")
+        pt = g.reg("p")
+        g(f"setp.eq.u32 {pt}, {krag}, 0;")
+        g(f"@{pt} bra LUMEN_EPI;")
+        compute(True)
 
     # ------------------------------------------------------------------ epilogue
     g.label("LUMEN_EPI")
@@ -629,16 +713,128 @@ def ptxas() -> Optional[Tuple[str, str]]:
     return _PTXAS
 
 
+# ====================================================================== disk cache (2026-11-30)
+#
+# Every Lumen kernel used to be generated, validated and assembled again in every process: 11 timed
+# schedules per float32 GEMM shape, about 0.12 s of validation and 0.1 s of ptxas each, so a small
+# MLP's first result took 5.5 s of library duels and every warm restart paid them again (PROVISIONAL:
+# profiled single processes 2026-11-30, not a locked bench; reports/compile_memory_0.3.md). Both
+# results are pure functions of their inputs, so they are kept on disk next to Triton's binaries
+# (TRUESTAR_CACHE_DIR/lumen):
+#   * a validation is keyed on the exact PTX text, every argument of the validator and the sha256 of
+#     gemm_validate.py's source: the same text under the same validator is the same proof (a changed
+#     validator or generator gives a new key, and only passes are stored);
+#   * a cubin is keyed on the exact PTX text, the arch, the pinned ptxas path and version and its
+#     flags, and is stored with its own sha256, checked on every read.
+# TRUESTAR_LUMEN_DISK_CACHE=0 turns both off. The float64 first call check of the program that
+# launches the kernel is not affected: it runs in every process.
+
+_VALIDATOR_ID: Optional[str] = None
+
+
+def disk_cache_on() -> bool:
+    return os.environ.get("TRUESTAR_LUMEN_DISK_CACHE", "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _disk_dir():
+    from ..kernel.compiler import cache_dir
+    return cache_dir() / "lumen"
+
+
+# Every source a Lumen validation reads (the validator, the generators whose constants it reads:
+# smem_bytes, ORDERS and their kstep, DTYPES, ORDER; the MMA models; the error types). A change to
+# any of them, or to the Truestar or NumPy version, gives every stored pass a new key (
+# 2026-11-30: a pass keyed on gemm_validate.py alone survived an edit of gemm_f32.smem_bytes).
+_PROOF_SOURCES = ("gemm_validate.py", "gemm_f32.py", "gemm.py", "mma.py", "errors.py", "driver.py")
+ASSEMBLE_FLAGS = ("-O3", "--fmad=false")
+
+
+def _validator_id() -> str:
+    global _VALIDATOR_ID
+    if _VALIDATOR_ID is None:
+        import numpy
+        from .. import __version__
+        h = hashlib.sha256(f"truestar {__version__}|numpy {numpy.__version__}|".encode())
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in _PROOF_SOURCES:
+            with open(os.path.join(here, name), "rb") as f:
+                h.update(name.encode() + b"|" + hashlib.sha256(f.read()).digest())
+        _VALIDATOR_ID = h.hexdigest()[:32]
+    return _VALIDATOR_ID
+
+
+def _write_atomic(path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def validated(ptx_text: str, tag: str, run) -> Dict:
+    """``run()`` (a gemm_validate check of ``ptx_text``; it raises on a failure) or, when this exact
+    text passed the same check under the same validator source before, its stored result
+    (``"cached": True``). ``tag`` names the check and all its other arguments."""
+    import json
+    if not disk_cache_on():
+        return run()
+    key = hashlib.sha256(f"{tag}|{_validator_id()}|".encode() + ptx_text.encode()).hexdigest()[:40]
+    path = _disk_dir() / f"v_{key}.json"
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        if d.get("key") == key and d.get("passed") is True:
+            stats["validations_cached"] = stats.get("validations_cached", 0) + 1
+            return dict(d.get("info") or {}, cached=True)
+    except (OSError, ValueError):
+        pass
+    info = run()
+    try:
+        _write_atomic(path, json.dumps({"key": key, "passed": True, "info": info}, default=str).encode())
+    except OSError:
+        pass
+    return info
+
+
 def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
-    """ptx -> cubin with the pinned ptxas, --fmad=false -O3. Fails (TS1605) on register spills."""
+    """ptx -> cubin with the pinned ptxas, --fmad=false -O3. Fails (TS1605) on register spills.
+    A cubin this ptxas made from the same text for the same arch is read back from the disk cache."""
+    import json
     pa = ptxas()
     if pa is None:
         raise LumenError("TS1605", "no ptxas found (Triton's bundled ptxas or TRUESTAR_PTXAS)")
+    path = None
+    if disk_cache_on():
+        key = hashlib.sha256(f"{arch}|{pa[0]}|{pa[1]}|{' '.join(ASSEMBLE_FLAGS)}|".encode() + ptx_text.encode()).hexdigest()[:40]
+        path = _disk_dir() / f"a_{key}"
+        try:
+            with open(str(path) + ".json") as f:
+                d = json.load(f)
+            with open(str(path) + ".cubin", "rb") as f:
+                image = f.read()
+            if d.get("key") == key and d.get("sha256") == hashlib.sha256(image).hexdigest():
+                stats["assembles_cached"] = stats.get("assembles_cached", 0) + 1
+                return image, dict(d["info"])
+        except (OSError, ValueError, KeyError):
+            pass
+    image, info = _assemble(ptx_text, arch, pa)
+    if path is not None:
+        try:
+            from pathlib import Path
+            _write_atomic(Path(str(path) + ".cubin"), image)
+            _write_atomic(Path(str(path) + ".json"), json.dumps(
+                {"key": key, "sha256": hashlib.sha256(image).hexdigest(), "info": info}).encode())
+        except OSError:
+            pass
+    return image, info
+
+
+def _assemble(ptx_text: str, arch: str, pa) -> Tuple[bytes, Dict]:
     with tempfile.TemporaryDirectory(prefix="lumen_") as d:
         src, dst = os.path.join(d, "k.ptx"), os.path.join(d, "k.cubin")
         with open(src, "w") as f:
             f.write(ptx_text)
-        r = subprocess.run([pa[0], f"-arch={arch}", "-O3", "--fmad=false", "-v", src, "-o", dst],
+        r = subprocess.run([pa[0], f"-arch={arch}", *ASSEMBLE_FLAGS, "-v", src, "-o", dst],
                            capture_output=True, text=True)
         if r.returncode != 0:
             raise LumenError("TS1605", f"ptxas failed: {r.stderr.strip()[-2000:]}")
@@ -647,7 +843,7 @@ def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
     log = r.stderr + r.stdout
     regs = re.search(r"Used (\d+) registers", log)
     spill = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", log)
-    info = {"ptxas": pa[1], "flags": "-O3 --fmad=false", "regs": int(regs.group(1)) if regs else None,
+    info = {"ptxas": pa[1], "flags": " ".join(ASSEMBLE_FLAGS), "regs": int(regs.group(1)) if regs else None,
             "spill_stores": int(spill.group(1)) if spill else 0}
     if info["spill_stores"]:
         raise LumenError("TS1605", f"ptxas spilled {info['spill_stores']} bytes of registers")
@@ -692,11 +888,13 @@ def compile_gemm(cfg: GemmConfig, dtype: str, b_layout: str = "kn", out_dtype: O
         return k
     t0 = time.perf_counter()
     text = generate(cfg, dtype, b_layout, out_dtype, arch)
+    require_sm80_forms(text, arch, f"{dtype} GEMM {cfg}")
     t1 = time.perf_counter()
     vinfo = {}
     if validate:
         from . import gemm_validate
-        vinfo = gemm_validate.check(text, cfg, dtype, b_layout, out_dtype)
+        vinfo = validated(text, f"check|{cfg!r}|{dtype}|{b_layout}|{out_dtype}|smem {cfg.smem_bytes()}|{ORDER}",
+                          lambda: gemm_validate.check(text, cfg, dtype, b_layout, out_dtype))
     t2 = time.perf_counter()
     model = mma.resolve(mma.Native(), arch, DTYPES[dtype])
     record = {"order": str(ORDER), "sem": str(model), "config": str(cfg), "arch": arch,
@@ -732,10 +930,14 @@ def compile_gemm(cfg: GemmConfig, dtype: str, b_layout: str = "kn", out_dtype: O
 
 # Default schedules (measured on an L4 and the RTX 5070 Ti, docs/LUMEN.md section 10). Every one
 # gives the same bits as every other: the order does not mention them.
+# 12-04 (L40S, CUDA graph timing, same bits): the fragment pipeline is 3 to 23% faster on every
+# large and mid block measured, and 256 x 128 blocks in raster groups of 16 are the fastest big
+# block (0.94 to 0.96x cuBLAS on 4096 x 11008 x 4096, from 0.85 to 0.87x).
 CONFIGS = {
-    "large": GemmConfig(128, 128, 32, 2, 2, 4),
+    "huge": GemmConfig(256, 128, 32, 4, 2, 3, group_m=16, fragpipe=True),
+    "large": GemmConfig(128, 128, 32, 2, 2, 4, fragpipe=True),
     "wide": GemmConfig(128, 256, 32, 2, 4, 3),
-    "mid": GemmConfig(64, 128, 32, 2, 2, 4),
+    "mid": GemmConfig(64, 128, 32, 2, 2, 4, fragpipe=True),
     "small": GemmConfig(64, 64, 64, 2, 2, 4),
     "decode": GemmConfig(16, 64, 64, 1, 2, 6),
     "decode32": GemmConfig(32, 64, 64, 1, 2, 6),
@@ -752,6 +954,8 @@ def pick_config(M: int, N: int, K: int, sms: int = 58) -> GemmConfig:
         return CONFIGS["decode"]
     if M <= 32:
         return CONFIGS["decode32"]
+    if -(-M // 256) * -(-N // 128) >= 4 * sms:
+        return CONFIGS["huge"]
     tiles = -(-M // 128) * -(-N // 128)
     if tiles >= 2 * sms:
         return CONFIGS["large"]
@@ -763,11 +967,27 @@ def pick_config(M: int, N: int, K: int, sms: int = 58) -> GemmConfig:
 def _check_operand(t, name: str):
     if t.dim() != 2:
         raise Unsupported("TS1600", f"{name}: 2D tensors only (got {t.dim()}D)")
+    refuse_over_i32(t, name)               # element offsets are 32 bit in the PTX
     if t.stride(1) != 1:
         raise Unsupported("TS1600", f"{name}: the last axis must be contiguous")
     if t.stride(0) % 8 or t.data_ptr() % 16:
         raise Unsupported("TS1600", f"{name}: row stride must be a multiple of 8 elements and the "
                                     f"base 16 byte aligned")
+
+
+# The launch of a signature that passed every check of ``matmul`` before (2026-12-04: the checks,
+# the kernel lookup and the stream query were 20 us of host time per call, more than the kernel of
+# a 1024 cubed GEMM). Keyed on everything those checks read except the data pointers: dtypes,
+# devices, shapes, strides, the layout, the output's dtype and the schedule. The pointer checks (16
+# byte aligned operands) run on every call; a miss or a failed pointer check takes the full path.
+_launches: Dict[tuple, tuple] = {}
+_LAUNCHES_MAX = 4096
+
+
+def _signature(a, b, b_layout, out_dtype, config, out, validate):
+    return (a.dtype, b.dtype, a.device, b.device, a.shape, a.stride(), b.shape, b.stride(), b_layout,
+            out_dtype, config, validate,
+            None if out is None else (out.dtype, out.device, out.shape, out.stride()))
 
 
 def matmul(a, b, b_layout: str = "kn", out_dtype: Optional[str] = None,
@@ -776,6 +996,19 @@ def matmul(a, b, b_layout: str = "kn", out_dtype: Optional[str] = None,
     tensors with float32 accumulation in the declared order ORDER; returns C in out_dtype
     (default: the operand dtype; "float32" keeps the accumulator)."""
     import torch
+    sig = _signature(a, b, b_layout, out_dtype, config, out, validate) if config is not None else None
+    hit = _launches.get(sig) if sig is not None else None
+    if hit is not None:
+        k, grid, threads, smem, M, N, K, lda, ldb, odt, di, oal = hit
+        pa, pb = a.data_ptr(), b.data_ptr()
+        if out is None:
+            out = torch.empty((M, N), dtype=odt, device=a.device)
+        pc = out.data_ptr()
+        if not (pa % 16 or pb % 16 or pc % oal):
+            driver.ensure_context(di)
+            k.launcher((grid, 1, 1), (threads, 1, 1), [pa, pb, pc, M, N, K, lda, ldb, out.stride(0)],
+                       torch._C._cuda_getCurrentRawStream(di), smem=smem)
+            return out
     dt = str(a.dtype).replace("torch.", "")
     if dt not in DTYPES or str(b.dtype).replace("torch.", "") != dt:
         raise Unsupported("TS1600", f"Lumen GEMM takes float16 or bfloat16 operands of one dtype "
@@ -791,18 +1024,40 @@ def matmul(a, b, b_layout: str = "kn", out_dtype: Optional[str] = None,
         raise ValueError(f"inner sizes differ: {K} and {K2}")
     if K % 8 or N % 8:
         raise Unsupported("TS1600", f"K and N must be multiples of 8 (got K={K}, N={N})")
+    if M * N > I32_MAX:                    # C offsets are 32 bit in the PTX
+        raise Unsupported("TS1600", f"{M} x {N} outputs do not fit 32 bit offsets")
+    if b.device != a.device:
+        raise Unsupported("TS1600", f"b: on {b.device}, a is on {a.device}")
     out_dtype = out_dtype or dt
+    if out_dtype not in OUT_ESIZE:
+        raise Unsupported("TS1600", f"output dtype {out_dtype}")
     dev = a.device
+    odt = getattr(torch, out_dtype)
+    if out is not None:
+        # the kernel stores out_dtype elements, 2 per store, at row stride out.stride(0): anything
+        # else would be written as the wrong type or out of place
+        refuse_over_i32(out, "out")
+        if out.dtype != odt or tuple(out.shape) != (M, N) or out.device != dev:
+            raise Unsupported("TS1600", f"out must be a [{M}, {N}] {out_dtype} tensor on {dev} "
+                                        f"(got {list(out.shape)} {out.dtype} on {out.device})")
+        if N > 1 and (out.stride(1) != 1 or (M > 1 and out.stride(0) % 2)):
+            raise Unsupported("TS1600", "out: the last axis must be contiguous and the row stride even")
     if out is None:
-        out = torch.empty((M, N), dtype=getattr(torch, out_dtype), device=dev)
+        out = torch.empty((M, N), dtype=odt, device=dev)
     if M == 0 or N == 0:
         return out
-    cfg = config or pick_config(M, N, K, driver.sm_count(dev.index or 0))
-    k = compile_gemm(cfg, dt, b_layout, out_dtype, device=dev.index or 0, validate=validate)
-    driver.ensure_context(dev.index or 0)
+    if out.data_ptr() % (2 * OUT_ESIZE[out_dtype]):
+        raise Unsupported("TS1600", f"out: base not {2 * OUT_ESIZE[out_dtype]} byte aligned")
+    di = dev.index or 0
+    cfg = config or pick_config(M, N, K, driver.sm_count(di))
+    k = compile_gemm(cfg, dt, b_layout, out_dtype, device=di, validate=validate)
+    driver.ensure_context(di)
     k.launcher((k.grid(M, N), 1, 1), (cfg.threads, 1, 1),
                [a.data_ptr(), b.data_ptr(), out.data_ptr(), M, N, K, a.stride(0), b.stride(0),
-                out.stride(0)], torch.cuda.current_stream(dev).cuda_stream, smem=cfg.smem_bytes())
+                out.stride(0)], torch._C._cuda_getCurrentRawStream(di), smem=cfg.smem_bytes())
+    if sig is not None and len(_launches) < _LAUNCHES_MAX:
+        _launches[sig] = (k, k.grid(M, N), cfg.threads, cfg.smem_bytes(), M, N, K, a.stride(0), b.stride(0),
+                          odt, di, 2 * OUT_ESIZE[out_dtype])
     return out
 
 

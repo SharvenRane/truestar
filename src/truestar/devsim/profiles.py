@@ -64,17 +64,54 @@ MATMUL_OPS = frozenset({"mm", "addmm", "bmm", "baddbmm", "mv", "dot", "convoluti
 
 @dataclass(frozen=True)
 class Rule:
+    """One cited behaviour of a device: what it does, where that comes from, and how sure we are.
+
+    Args:
+        what: the behaviour, one sentence.
+        source: a URL or reference for it.
+        status: ``documented``, ``measured``, ``hypothesis`` or ``guess`` (see the module docstring).
+        quote: the numbers or words the rule rests on.
+    """
+
     what: str  # the behaviour, one sentence
     source: str  # url or reference
     status: str  # documented, measured, hypothesis, guess
     quote: str = ""  # the numbers or words the rule rests on
 
     def as_dict(self) -> Dict[str, str]:
+        """The rule as a JSON ready dict with keys what, source, status and quote."""
         return {"what": self.what, "source": self.source, "status": self.status, "quote": self.quote}
 
 
 @dataclass(frozen=True)
 class Profile:
+    """The numerics of one simulated device (a ``sim:`` backend); the fields are listed in the module docstring.
+
+    Raises ValueError on construction when the fields contradict each other (an unknown ``acc``, a
+    storage accumulator without ``storage``, ``low_ops`` without ``low_dtype``, ``acc_block`` < 1,
+    ``tile`` < 0, or ``mma`` with an unknown ``mma_fmt``).
+
+    Args:
+        name: the backend name, for example ``"sim:ane"``.
+        description: one line about the device.
+        storage: the dtype every float op reads and writes; None keeps the model's dtype.
+        low_ops: ATen op names whose float inputs are rounded to ``low_dtype``.
+        low_dtype: the dtype for ``low_ops``.
+        acc: ``"wide"`` (exact sums rounded once) or ``"storage"`` (the running sum rounded to ``storage``).
+        acc_block: with a storage accumulator, the number of elements between roundings.
+        tile: with a wide accumulator, the group size of products rounded to storage first (0: none).
+        ftz: flush subnormal results to zero.
+        saturate: clamp overflow to the largest finite value.
+        nan_to_inf: turn every NaN into +inf.
+        decompose: run layer norm and variance step by step, rounding each step.
+        overrides: names of op formulations that differ from the textbook one.
+        rules: the cited :class:`Rule` behind each field.
+        ir_low_ops: IR op names that match ``low_ops``, for precision emulation in training.
+        mma: a tensor core generation of :mod:`.tensorcore`, or ``"exact"``; None: no matrix unit model.
+        mma_fmt: the matrix unit's input format (fp16, bf16, tf32, e4m3 or e5m2).
+        validated: the matrix unit model was compared bit for bit with the device.
+    """
+
     name: str  # "sim:ane"
     description: str
     storage: Optional[torch.dtype] = None
@@ -125,9 +162,11 @@ class Profile:
 
     @property
     def guesses(self) -> List[Rule]:
+        """The rules of this profile whose status is ``guess`` (no public source)."""
         return [r for r in self.rules if r.status == GUESS]
 
     def as_dict(self) -> Dict:
+        """The profile as a JSON ready dict: every field, dtypes as names, sets sorted, rules as dicts."""
         dt = lambda d: None if d is None else str(d).replace("torch.", "")
         return {"name": self.name, "description": self.description, "storage": dt(self.storage),
                 "low_ops": sorted(self.low_ops), "low_dtype": dt(self.low_dtype), "acc": self.acc,
@@ -586,6 +625,13 @@ def tensor_core_profiles() -> List[Profile]:
 
 
 def get_profile(name: str) -> Profile:
+    """Look up a simulated backend profile by name; case and the ``sim:`` prefix are optional.
+
+    Args:
+        name: the backend name, for example ``"sim:ane"`` or ``"ane"``.
+
+    Raises KeyError for an unknown name (the message lists the known ones).
+    """
     key = name.strip().lower()
     if not key.startswith("sim:"):
         key = "sim:" + key

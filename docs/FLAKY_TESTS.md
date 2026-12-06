@@ -1,0 +1,76 @@
+# Flaky and environment dependent tests
+
+Every test that failed in the 0.4 development suites, with the reason it failed and what was done.
+Source: 59 runs of the shared 64 vCPU CPU test box (pytest `-rfE` summaries), 2 full suites and 3 OOM
+cut suites of a 32 vCPU development box, and the final reports of four other boxes. 746 failure
+records of 282 test ids in all.
+
+## Classes
+
+| class | meaning |
+|---|---|
+| a | environment dependent: a package, a tool or a device is missing or broken on the host |
+| b | load dependent: wall time or host memory taken by other jobs on the same box |
+| c | order or concurrency dependent: passes alone, fails after another test or next to another process |
+| d | failing at the base for a real reason |
+| e | failing on one feature branch (owned by that branch) |
+
+| class | test ids | failure records | fixed here | open |
+|---|---|---|---|---|
+| a | 44 | 137 | 41 | 3 (branch tests, need `importorskip("triton")`) |
+| b | 219 | 505 | 3 | 216 (box concurrency) |
+| c | 1 | 3 | 1 | 0 |
+| d | 3 | 70 | 0 | 3 |
+| e | 16 | 31 | 0 | owned by their branches |
+
+## Table
+
+Run ids are those of the CPU test box queue (`<box>-<time>-<n>`); "dev box" is the 32 vCPU box,
+whose venv has no torchvision.
+
+| test id | class | root cause | status | evidence (run, branch) |
+|---|---|---|---|---|
+| `tests/test_autodiff.py::test_model_gradients_match_torch_autograd[resnet18 and mobilenet_v3_small, 4 ids]` | a | the model builders import torchvision, an optional test dependency | fixed in 1a27e082: `pytest.importorskip("torchvision")` | dev box, wt/v04-docs and wt/v04-selftest suites |
+| `tests/test_ir.py` (11 ids: `test_model_matches_pytorch_float64[resnet18, mobilenet_v2, mobilenet_v3_small]`, `test_symbolic_batch_two_sizes_one_import`, `test_symbol_range_and_input_shape_checked_at_run`, `test_printer_shows_program_and_shapes`, `test_shape_error_at_import_names_op_shapes_and_line`, `test_reference_checks_its_own_output_types`) | a | same, torchvision | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_export.py` (8 ids and 2 setup errors: `test_torchvision_classifier_exports_and_round_trips[6 models]`, `test_googlenet_exports_with_an_input_dependent_check`, `test_export_dynamic_batch_preserved`, `test_round_trip_is_exact`, `test_metadata_must_be_plain_json`) | a | same, torchvision | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_recdiff.py` (4 ids) | a | same, torchvision | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_remote_npu.py::test_default_taps_resnet18_block_level`, `::test_synthetic_task_is_deterministic_and_meaningful` | a | same, torchvision (the synthetic task builds a ResNet18) | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_rangecheck.py::test_resnet50_is_clean_in_float16`, `::test_static_bounds_contain_every_observed_value[resnet18]` | a | same, torchvision | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_gradcheck.py::test_float16_parent_near_tie_mask_flip_is_suspect_not_divergent`, `::test_float16_parent_wrong_backward_on_a_tie_draw_stays_divergent` | a | `scripts/probe_fp16_parent_ties.py` imports torchvision | fixed in 1a27e082 | dev box, both suites |
+| `tests/test_fingerprint.py::test_weights_and_inputs_match_the_pinned_hashes` | a | the resnet18 case needs torchvision | fixed in 1a27e082: the other pins are still checked, then a skip names the unchecked case | dev box, both suites |
+| `tests/test_docs_snippets_all.py::test_docs_item_runs[examples/fault_demo.py]` | a | the example imports torchvision; torchvision was missing from the optional package list of `scripts/check_docs_snippets.py` | fixed in 1a27e082 (a skip, category extra) | dev box, both suites |
+| `tests/test_benchspec.py::test_wrapper_sidecar_and_publish` | a | the GPU machine image ships nvidia-smi without a driver: it prints "NVIDIA-SMI has failed" on stdout and exits 9, so `benchspec.preflight` took the host for a GPU host and refused with "GPU utilization unreadable" | fixed in af1f1ffa: `gpu_listed()` needs a "GPU n:" line; a listed GPU whose utilization is unreadable still refuses (tested) | 25 runs, every branch, base c32fce0c included |
+| `tests/test_bench_baseline_sides.py::test_bench_cpu_torch_compile_side_runs_on_the_cpu` | a | the box exports `NUMBA_NUM_THREADS=1`; the child asks for `--threads 2` and `numba.set_num_threads(2)` raises | fixed in 1a11cb10: the child gets `NUMBA_NUM_THREADS=2` | 20 runs, every branch, base included |
+| `tests/test_conv_bwd_native.py::test_mixed_precision_takes_the_native_kernel_and_portable_tensor_cores_keep_the_rule[2 ids]` | a, e | the test expects the native kernel rule, the box has no Triton and the rule answers "Triton is not installed" | open, owner wt/fixC-r3, wt/fixC-r4, wt/integ030 (the test is not on this base): skip without Triton | 23121147-1796498894-25885 (wt/integ030), 17231466-1796501569-20855 (wt/fixC-r3) |
+| `tests/test_looped_column_sum.py::test_the_looped_column_launch_takes_a_quarter_of_the_programs` | a, e | imports triton | open, owner wt/fixC-r4-bn and the branches that merged it: `pytest.importorskip("triton")` | 17231466-1796496219-7762 (wt/fixC-r4-bn), 6 runs |
+| `tests/test_quant_sm90.py` (5 ids) | a, e | needs Triton | fixed on wt/fixK-h100 in 8ec5942a (module skip) | 72311298-1796511331-15352 |
+| 203 ids in 30 files, most in `test_tolerance.py` (71), `test_kernelcheck*.py` (56), `test_verify_range.py` (17), `test_pool_tie_verdict.py` (10), `test_verify_groups.py`, `test_verifymem.py`, `test_edge_tools.py`, `test_noise_derived.py`, `test_route_tie_verdict.py`, `test_near_tie_diagnosis.py` | b | host memory: the float64 derivation refuses with TS1650 when MemAvailable minus its need (0.25 GB) falls under the 1 GB reserve. Seen at 0.29 to 1.25 GB available, in the runs started while 3 to 6 full suites ran at once on the box (submission bursts at queue times 1796501482 to 1796501571 and 1796504864 to 1796506142). Full suites that ran alone or 2 at a time had 0 TS1650. Cascades of the same cause: `test_edge_tools.py::test_migrate_check_classifies_a_planted_target_change` (CANNOT_JUDGE: the bound could not be derived), `test_kernelcheck.py::test_cli_agent_json_and_text` (exit 2), `test_mutation_job.py::test_control_mutant_survives` (the mutant run hit TS1650), `test_gather_native.py::test_a_wrong_gather_kernel_is_refused_on_first_call[cpu]` | the product guard is right (a refusal, not an OOM kill). Open, owner the CPU test box queue: queue full suites so that 2 or fewer run at once (the full suites that ran 1 or 2 at a time had 0 TS1650) | 482 records in 11 runs: 17231433-1796506055-14659 (103), 17231433-1796506055-26341 (96), 23121147-1796504864-19716 (65), 72314564-1796506116-3848 (57), 17231466-1796501567-17295 (42, wt/base-c32fce0c) |
+| `tests/test_verifymem.py::test_a_derivation_past_the_host_reserve_raises_ts1650`, `::test_a_failed_allocation_becomes_ts1650` | b | they test the growth budget and the allocation failure, but under the 1 GB default reserve a loaded host trips the reserve check before the guard under test (regex mismatch) | fixed in 51d50ce7: those parts run with `TRUESTAR_VERIFY_RESERVE_MB=0`; reproduced with a host reporting 1.1 GB (2 failed before, 2 passed after) | 6 runs, wt/base-c32fce0c included |
+| 15 ids: `test_vision_models.py` (8), `test_cover4_ops.py`, `test_velo.py`, `test_train_amp_compiled.py`, `test_nn_losses.py`, `test_wgrad_update.py`, `test_noise_derived.py`, `test_verify_groups.py` | b | "worker crashed": the kernel OOM killer took the xdist worker, in the same overloaded runs as the TS1650 row (the 3 dev box suites were cut the same way) | open, same owner and remedy as the TS1650 row | 18 records in 9 runs, 17231433-1796501204-7347 (5, wt/v04-verify) |
+| `tests/test_examples.py::test_quickstart_trains_verified_and_serves` | b | 60 s wall budget; the example takes 34 to 42 s alone on the box and 63 to 76 s while other suites load it | fixed in fc4879b0: the budget is 60 s times the slowdown measured during the run (a 20 ms busy loop every 0.5 s, wall over thread CPU time, median, 1.0 to 3.0). On an idle machine the factor is 1.00 and the 60 s promise holds. Pinned to 2 cores with 4 busy loops and a 15 s budget: before 27.0 s failed, after passed (slowdown 3.00). The busy loop alone missed a box with free logical CPUs but busy cores and memory (64.0 s at slowdown 1.00, run 72314086-1796518227-11476), so the factor is now also at least 1 plus the run queue length per logical CPU (`os.getloadavg`), about 0 on an idle machine | 63.0 s (wt/base-c32fce0c), 69.9 s and 76.3 s (wt/v04-debugger), 66.2 s (wt/v04-bounds16), 63.4 s (72314564-1796506116-3848) |
+| `tests/test_benchgate.py::test_outside_the_gate_a_row_does_not_check` | c | the test trapped every `benchspec._run`, but a row's environment record reads git and nvidia-smi; it passed in a full run when an earlier test in the worker had filled the environment cache and a GPU sample less than 2 s old. Alone it fails in `_git` | fixed in 685596e9: it traps `gate_row` and `preflight`, the gate's own checks | 72313073-1796504093-9351, -1796504714-6410, -1796505966-13264 (targeted runs); fails alone at 3ac7775e |
+| `tests/conformance/test_sem_elementwise.py::test_cpu_python_constant_is_exact_double`, `::test_nan_in_nan_out_and_copy_ops_keep_bits` (BUG-GEN-1) | a | not the order: the NaN bits of sqrt, rsqrt, log and division depended on numba's thread count. The CPU test box exports `NUMBA_NUM_THREADS=1`, the goldens were recorded with 2 or more threads; there the file fails alone too, and locally `NUMBA_NUM_THREADS=1` gives the same two hashes. A one axis plain loop `prange` ran some elements in LLVM's vector body, which folds the NaN constant of `_sqrt` into the hardware square root (0xFFC00000, an input payload kept), and the rest in the scalar remainder (0x7FC00000); the split follows the thread count. Only NaN bits differed (2 and 1 elements) | fixed in b6a56428: those outputs store every NaN as 0x7FC00000 through the integer view in every loop form, the kernel key has `cpu_nan_store=v1`; `test_cpu_bits_do_not_depend_on_the_numba_thread_count` runs both programs with 1 and 2 threads (fails before, passes after); BUG-ELEM-11 fixed with it | 72314086-1796527852-7855 (the file alone, wt/v031-zoo), j5 full run (wt/v031-zoo), dev box (wt/v04-selftest, worker gw0) |
+| `tests/test_kernel_cache_share.py` (new, 3 tests) | c | the generated kernel file name hashes the kernel IR, backend and options, not the source. Two processes generating different programs for one key (two checkouts or versions sharing `~/.cache/truestar/kernels`, a patched generator) replaced each other's file between write and import: a process ran the other program in 2, 3, 5 and 7 of 300 loads | fixed in c6f8444d: the key's file is created with a hard link and never replaced; a program that finds another one there gets a file named by its own source digest. 0 of 300 in 3 runs after; `scripts/kernel_diff.py compare 3ac7775e`: IDENTICAL | reproduced on the dev box |
+| `tests/test_readme_claims.py::test_speed_section_is_published_or_labelled_provisional`, `::test_a_win_row_comes_with_its_pass_s_refusals` | d | the README speed section quotes `results/bench/2026-12-02_3599dbcc/`, which has no INDEX.json, and its MoE win does not name the refused rows of its pass | open, owner the release coordinator: publish the pass with `scripts/benchspec.py --publish` or label the section provisional | 24 runs, every branch, base included |
+| `tests/test_fp_fusion_lint.py::test_every_triton_launch_pins_fp_fusion_off` | d | Triton launches without `enable_fp_fusion=False`: moe/routed.py `_plan_kernel` and `_transpose_kernel`, compiler/conv_bwd.py `self.fn` and `k` | open, owner the MoE and conv backward branches (a kernel change: needs the GPU bits check) | 22 runs, every branch, base included |
+| `tests/test_switches.py::test_every_switch_is_listed_and_the_doc_is_current`, `::test_a_stale_doc_is_caught` | e | a new `TRUESTAR_*` switch not registered or docs/SWITCHES.md not regenerated: `TRUESTAR_LU...` (wt/fixC-r3, wt/fixC-r4, wt/integ030), `TRUESTAR_SE...` (wt/v04-selftest), `TRUESTAR_TA...` (box 17231433) | wt/v04-selftest fixed on its branch; the others open for their branches | 9 runs |
+| `tests/test_api_reference.py::test_the_reference_pages_are_current` | e | docs/api not regenerated | wt/v04-gemmverify fixed (a later run passed); wt/v04-verify open | 17231433-1796501204-7347, 72314086-1796514700-2631 |
+| `tests/test_docs_metrics.py::test_documentation_measures` | e | undocumented public symbols over the ceiling (1887 and 1960 against 1886) | open for the branch of box 17231433 | 17231433-1796506055-14659, -26341 |
+| `tests/test_agent.py::test_codes_are_stable_and_documented`, `tests/test_metal.py::test_no_combined_float64_copy_off_a_device` | e | TS2100 to TS2105 missing from AGENT_INTERFACE.md; a `.double().cpu()` in selftest/run.py | fixed on wt/v04-selftest | dev box, wt/v04-selftest suite |
+| `tests/test_compiler.py::test_symbolic_batch_compiles_once[cpu]`, `tests/test_cpu_vexp.py::test_flat_loop_gelu_uses_gelu32_same_bits` | e | a tape regression (166 misses against 164) and a gelu32 structure check | fixed on their branch (312c8840, 2de7b97d) | 72313683-1796506142-5895 |
+| `tests/test_dataio.py::test_checkpoint_file_checksums_versions_and_atomic_write`, `tests/test_launchpath.py::test_call_env_reads_the_switches`, `tests/test_xvspeed.py::test_cache_key_names_the_fast_functions` | e | a code set, a launch environment tuple and a cache key signature changed on the branch without the test | open for wt/v04-verify | 17231433-1796501204-7347, 17231433-1796506055-14659 |
+| GPU tests after a torch 2.15 `monkeypatch` of `torch.backends` flags (about 15 ids) | c | monkeypatch could not undo the flags under torch 2.15 and left TF32 on in the worker; later tests saw 1e-4 errors | fixed on wt/fixK-h100 (24bb602f, a `backend_flags` fixture) | box K report |
+| `tests/test_cookbook.py` (2 recipes) | e | a NumbaPerformanceWarning on every cold compile of a kernel with no parallel loop | fixed on its branch (591428dd) | box E report |
+
+## Rules for tests (from these causes)
+
+* An optional package (torchvision, onnx, transformers, Triton) is a `pytest.importorskip` with the
+  reason, never a failure. A docs item that needs one is listed in `OPTIONAL_MODULES` of
+  `scripts/check_docs_snippets.py`.
+* A wall time budget is checked against the CPU share measured during the run
+  (`tests/test_examples.py`, `_CpuShare`), never a bare number on a shared box.
+* A test of one memory guard turns the other guards off (`TRUESTAR_VERIFY_RESERVE_MB=0` for the
+  budget guard), so the host state cannot answer before the guard under test.
+* A `monkeypatch` that forbids a call traps the function under test, not a helper every record uses.
+* A child process gets the thread pool sizes its own flags ask for (`NUMBA_NUM_THREADS`).
+* On the shared CPU test box, 3 or more concurrent full suites run it out of memory: queue them.

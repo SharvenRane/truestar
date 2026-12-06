@@ -43,16 +43,20 @@ if Q.triton is not None:
     import triton.language as tl
 
     @triton.jit
-    def _quant_tensor_e4m3(x_ptr, s_ptr, q_ptr, R, C, sr, sc, BR: tl.constexpr, BC: tl.constexpr):
-        # codes of x / s (one float32 scale), the quotient rounded to odd first so the cast to
-        # E4M3 (round to nearest even, saturating) is one correct rounding of the exact quotient
+    def _quant_tensor_e4m3(x_ptr, s_ptr, q_ptr, R, C, sr, sc, BR: tl.constexpr, BC: tl.constexpr,
+                           VIA16: tl.constexpr = False):
+        # codes of x / s (one float32 scale): the quotient rounded to odd, then to nearest even on
+        # the E4M3 grid (Q._fp8_grid), one correct rounding of the exact quotient; the cast to
+        # float8 after it is exact on every GPU (VIA16: the route below sm_90, a test hook)
         r = tl.program_id(0) * BR + tl.arange(0, BR)
         c = tl.program_id(1) * BC + tl.arange(0, BC)
         m = (r[:, None] < R) & (c[None, :] < C)
         v = tl.load(x_ptr + r[:, None] * sr + c[None, :] * sc, mask=m, other=0.0).to(tl.float32)
         s = tl.load(s_ptr)
         q = Q._div_odd(v, tl.where(s > 0, s, 1.0))
-        q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+        q = Q._fp8_clamp_grid(q, 448.0)
+        if VIA16:
+            q = q.to(tl.float16)
         tl.store(q_ptr + r[:, None] * C + c[None, :], q.to(tl.float8e4nv), mask=m)
 
     @triton.jit
@@ -70,10 +74,10 @@ if Q.triton is not None:
 
     @triton.jit
     def _quant_dual(a_ptr, R, C, sr, sc, srow_ptr, scol_ptr, q_ptr, qt_ptr, ROW: tl.constexpr,
-                    TCOL: tl.constexpr, BR: tl.constexpr, BC: tl.constexpr):
+                    TCOL: tl.constexpr, BR: tl.constexpr, BC: tl.constexpr, VIA16: tl.constexpr = False):
         # one read of a tile, two E4M3 outputs: a [R, C] with per row (ROW 1) or one (ROW 2) scale,
         # and a^T [C, R] with per column (TCOL 1) or one (TCOL 2) scale; each code the same single
-        # rounding of the exact quotient as the separate quantizers (round to odd, then the cast)
+        # rounding of the exact quotient as the separate quantizers (round to odd, then the grid)
         r = tl.program_id(0) * BR + tl.arange(0, BR)
         c = tl.program_id(1) * BC + tl.arange(0, BC)
         m = (r[:, None] < R) & (c[None, :] < C)
@@ -83,7 +87,9 @@ if Q.triton is not None:
         else:
             s = tl.load(srow_ptr)
         q = Q._div_odd(v, tl.where(s > 0, s, 1.0))
-        q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+        q = Q._fp8_clamp_grid(q, 448.0)
+        if VIA16:
+            q = q.to(tl.float16)
         tl.store(q_ptr + r[:, None] * C + c[None, :], q.to(tl.float8e4nv), mask=m)
         if TCOL != 0:
             if TCOL == 1:
@@ -91,7 +97,9 @@ if Q.triton is not None:
             else:
                 t = tl.load(scol_ptr)
             qt = Q._div_odd(v, tl.where(t > 0, t, 1.0))
-            qt = tl.minimum(tl.maximum(qt, -448.0), 448.0)
+            qt = Q._fp8_clamp_grid(qt, 448.0)
+            if VIA16:
+                qt = qt.to(tl.float16)
             tl.store(qt_ptr + c[:, None] * R + r[None, :], tl.trans(qt).to(tl.float8e4nv),
                      mask=(c[:, None] < C) & (r[None, :] < R))
 
@@ -102,6 +110,7 @@ def dual_quant(a: torch.Tensor, row: str, tcol: Optional[str]):
     scales, as quant_act_fp8) or "tensor" (one scale, as quantize_tensor); ``tcol``: None,
     "col" (a^T per row, so per column of a, as quant_act_fp8(a.t())) or "tensor". Bit for bit
     the codes and scales of those separate passes (tests/test_fp8train.py)."""
+    Q._need_cc(a, "fp8 training quantizer")     # TS1890 below sm_89, before Triton compiles
     R, C = a.shape
     dev = a.device
     rmax = torch.zeros(R, device=dev, dtype=torch.int32)
@@ -124,7 +133,7 @@ def dual_quant(a: torch.Tensor, row: str, tcol: Optional[str]):
     qt = torch.empty((C, R), device=dev, dtype=torch.float8_e4m3fn) if tcol else q
     _quant_dual[grid](a, R, C, a.stride(0), a.stride(1), srow, scol if scol is not None else srow, q, qt,
                       ROW=1 if row == "row" else 2, TCOL={None: 0, "col": 1, "tensor": 2}[tcol],
-                      BR=BR, BC=BC, num_warps=4, enable_fp_fusion=False)
+                      BR=BR, BC=BC, VIA16=Q._CAST_VIA_F16, num_warps=4, enable_fp_fusion=False)
     return q, srow, (qt if tcol else None), scol
 
 
@@ -132,13 +141,15 @@ def quantize_tensor(t: torch.Tensor) -> F.QuantWeight:
     """A 2D tensor [R, C] (any strides) as E4M3 [R, C] with one float32 scale amax / 448
     (correctly rounded), codes the round to nearest even of t / scale, saturating: the format's
     rule, computed on the device."""
+    Q._need_cc(t, "fp8 tensor quantizer")
     R, C = t.shape
     am = t.abs().amax().to(torch.float32).reshape(1)
     s = F.div_f32_rn(am, FMAX).to(torch.float32)
     q = torch.empty((R, C), device=t.device, dtype=torch.float8_e4m3fn)
     BR, BC = 32, 128
     _quant_tensor_e4m3[(triton.cdiv(R, BR), triton.cdiv(C, BC))](t, s, q, R, C, t.stride(0), t.stride(1),
-                                                                  BR=BR, BC=BC, num_warps=4,
+                                                                  BR=BR, BC=BC, VIA16=Q._CAST_VIA_F16,
+                                                                  num_warps=4,
                                                                   enable_fp_fusion=False)
     return F.QuantWeight(_TENSOR, (R, C), q, s)
 

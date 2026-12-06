@@ -118,6 +118,19 @@ class Score:
 
 
 def score(outs: Sequence[torch.Tensor], refs: Sequence[torch.Tensor]) -> Score:
+    """Decision flips and relative error of outputs against their float64 references.
+
+    A row flips when its argmax differs from the reference's or it holds a non finite value (with
+    one column, only a non finite row flips). The relative error is the RMS norm of the difference
+    over the RMS norm of the references, infinite when any row is non finite.
+
+    Args:
+        outs: per batch outputs, 2D (rows, last output dim); cast to float64 on the reference's device.
+        refs: the matching float64 references, same shapes.
+
+    Returns:
+        A Score with ``flips``, ``decisions`` (rows), ``rel_err`` and ``nonfinite_rows``.
+    """
     flips = rows = bad = 0
     num = den = 0.0
     for o, r in zip(outs, refs):
@@ -142,13 +155,23 @@ def score(outs: Sequence[torch.Tensor], refs: Sequence[torch.Tensor]) -> Score:
 
 @dataclass
 class Budget:
-    """`max_flips` as a count on the calibration decisions, or as a share ("0.5%")."""
+    """`max_flips` as a count on the calibration decisions, or as a share ("0.5%").
+
+    Args:
+        value: the count, or the share as a fraction (0.005 for "0.5%").
+        share: True when ``value`` is a share.
+    """
 
     value: float
     share: bool
 
     @classmethod
     def parse(cls, v: Union[int, float, str]) -> "Budget":
+        """A Budget from a whole count (an int, float or string) or a share string ending in "%".
+
+        Args:
+            v: the budget; a negative or fractional count, or a share outside 0% to 100%, raises ValueError.
+        """
         if isinstance(v, str):
             s = v.strip()
             if s.endswith("%"):
@@ -162,10 +185,17 @@ class Budget:
         return cls(float(v), False)
 
     def allowed(self, decisions: int, cal_decisions: int) -> int:
+        """The flips allowed among `decisions`: floor of the share (or count / cal_decisions) times decisions.
+
+        Args:
+            decisions: the number of decisions of the input set being judged.
+            cal_decisions: the number of calibration decisions a count refers to.
+        """
         rate = self.value if self.share else self.value / max(cal_decisions, 1)
         return int(math.floor(rate * decisions + 1e-9))
 
     def text(self) -> str:
+        """The budget as written on the command line: "0.5%" or "3"."""
         return f"{100 * self.value:g}%" if self.share else f"{int(self.value)}"
 
 
@@ -229,6 +259,31 @@ class Measured:
 
 @dataclass
 class PrecisionPlan:
+    """What :func:`plan` returns: the precision per unit, the measurements behind it and the issues found.
+
+    Args:
+        model_name: the model's name (``model_name`` or its class name).
+        device: the CUDA device planned on.
+        gpu: the GPU's name.
+        torch_version: torch.__version__.
+        budget: the flip Budget asked for.
+        allowed_cal: flips allowed on the calibration inputs.
+        allowed_hold: flips allowed on the held out inputs.
+        assign: unit name to precision (for example "fp32", "bf16", "int8w").
+        units: one row per unit with its candidates and the reason for its choice.
+        groups: the tie groups of units that must share an activation dtype.
+        result: the end to end measurement of the chosen plan.
+        baselines: end to end measurements of whole model baselines.
+        search: the search log, one dict per verified candidate plan.
+        verifications: the number of verification runs.
+        seconds: wall time per phase, rounded to milliseconds.
+        fingerprint: names, shapes and a weight checksum of the model (checked by :func:`apply`).
+        issues: the TS coded issues (TS660 to TS670).
+        notes: readable notes.
+        met: False when no plan keeps the budget (the plan is then float32 everywhere).
+        tightened: the number of times the calibration budget was tightened after a held out failure.
+    """
+
     model_name: str
     device: str
     gpu: str
@@ -252,6 +307,7 @@ class PrecisionPlan:
 
     @property
     def codes(self) -> List[str]:
+        """The distinct TS codes of `issues`, in order of first appearance."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -259,12 +315,14 @@ class PrecisionPlan:
         return out
 
     def counts(self) -> Dict[str, int]:
+        """The number of units per precision."""
         c: Dict[str, int] = {}
         for p in self.assign.values():
             c[p] = c.get(p, 0) + 1
         return c
 
     def as_dict(self) -> Dict[str, Any]:
+        """The plan as JSON ready data (schema "truestar.precision_plan/1"); :func:`apply` accepts it."""
         return {
             "schema": "truestar.precision_plan/1",
             "model": self.model_name, "device": self.device, "gpu": self.gpu,
@@ -284,17 +342,32 @@ class PrecisionPlan:
         }
 
     def save(self, path: str) -> None:
+        """Write :meth:`as_dict` as JSON (non finite numbers raise ValueError).
+
+        Args:
+            path: the file to write.
+        """
         import json
 
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.as_dict(), f, indent=2, allow_nan=False)
 
     def to_text(self, top: int = 60) -> str:
+        """The readable report: budget, end to end timings, and why each unit got its precision.
+
+        Args:
+            top: the most units listed; the rest are counted.
+        """
         from .output import plan_text
 
         return plan_text(self, top)
 
     def to_agent(self, model_file: Optional[str] = None) -> Dict[str, Any]:
+        """The ``--format agent`` JSON document, with ``next_actions`` and the plan.
+
+        Args:
+            model_file: the model file the plan was made for, used in suggested commands, or None.
+        """
         from .output import plan_agent
 
         return plan_agent(self, model_file)
@@ -355,12 +428,14 @@ def _graph_time(fn: Callable[[], Any], k: int, repeats: int, spin_s: float = 0.0
         fn()
         fn()
         side.synchronize()
-        g.capture_begin()
-        try:
-            for _ in range(k):
-                fn()
-        finally:
-            g.capture_end()
+        from ..runtime.recording import collector_paused
+        with collector_paused():
+            g.capture_begin()
+            try:
+                for _ in range(k):
+                    fn()
+            finally:
+                g.capture_end()
     cur.wait_stream(side)
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < spin_s:  # clocks up before timing; synchronized, so the
@@ -1129,7 +1204,27 @@ def plan(model: nn.Module, calibration, holdout=None, max_flips: Union[int, floa
 
     `calibration`, `holdout`: forward argument tuples (a tensor, a tuple, or a list of either).
     Without `holdout` the calibration inputs are split in two. `max_flips`: a count on the
-    calibration decisions or a share such as "0.5%".
+    calibration decisions or a share such as "0.5%". Raises PlanError (TS669) without a CUDA device.
+
+    Args:
+        model: the model; put in eval mode.
+        calibration: the inputs the search runs on.
+        holdout: the inputs a finished plan must pass, or None to split `calibration` in two.
+        max_flips: the flip budget (see Budget.parse).
+        precisions: the candidate precisions, which must include "fp32"; None means all of ``PRECISIONS``.
+        device: the CUDA device to time on.
+        reps: timing repeats per measurement (end to end timings use twice as many).
+        rounds: end to end timing rounds (at least 3 are run).
+        refine: the most moves the greedy pass after the bisection tries.
+        use_range: rule out activation dtypes by the float64 range analysis.
+        format_loss: measure each quantized format's own loss against float64.
+        baselines: also time whole model baselines.
+        range_rows: rows of the first calibration batch the range analysis runs on.
+        model_name: the name in the report; None uses the class name.
+        log: a function called with progress lines, or None.
+
+    Returns:
+        The PrecisionPlan.
     """
     t0 = time.perf_counter()
     if not torch.cuda.is_available() or not str(device).startswith("cuda"):
@@ -1216,7 +1311,17 @@ def plan(model: nn.Module, calibration, holdout=None, max_flips: Union[int, floa
 def apply(model: nn.Module, plan_or_doc: Union[PrecisionPlan, Dict[str, Any], str],
           device: str = "cuda", check_fingerprint: bool = True) -> nn.Module:
     """A copy of model running the plan (units wrapped, each in its planned precision). The plan
-    must have been made for this model: names, shapes and a weight checksum are compared."""
+    must have been made for this model: names, shapes and a weight checksum are compared.
+
+    Args:
+        model: the model the plan was made for.
+        plan_or_doc: a PrecisionPlan, its :meth:`PrecisionPlan.as_dict`, or the path of a saved plan.
+        device: the device to run on.
+        check_fingerprint: raise PlanError (TS666) when the model's fingerprint differs from the plan's.
+
+    Returns:
+        A PlannedModel.
+    """
     import json
 
     if isinstance(plan_or_doc, str):
@@ -1237,7 +1342,13 @@ def apply(model: nn.Module, plan_or_doc: Union[PrecisionPlan, Dict[str, Any], st
 
 class PlannedModel(nn.Module):
     """A model running a precision plan. Units are discovered on the first call (as the planner
-    did) and compared with the plan's names; a mismatch raises TS666."""
+    did) and compared with the plan's names; a mismatch raises TS666.
+
+    Args:
+        model: the model to run (kept by reference, not registered as a submodule).
+        assign: unit name to precision.
+        device: the device the inputs are moved to.
+    """
 
     def __init__(self, model: nn.Module, assign: Dict[str, str], device: str = "cuda"):
         super().__init__()
@@ -1247,6 +1358,12 @@ class PlannedModel(nn.Module):
         self._w: Optional[Wrapped] = None
 
     def forward(self, *args, **kwargs):
+        """Run the model with every unit in its planned precision, TF32 off for float32 units.
+
+        Args:
+            *args: the forward arguments; tensors are moved to ``device``.
+            **kwargs: keyword forward arguments, passed unchanged.
+        """
         if self._w is None:
             args0 = _to(tuple(args), self.device)
             w = U.wrap(self._src[0], self.device, lambda m: m(*args0, **kwargs))

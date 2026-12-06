@@ -271,7 +271,7 @@ def test_triton_round_once_modules_launch_without_fusion():
     _, _, _, meta = tb.prepare(fn.art.module, fn.ck, fn.art.plan, env)
     assert meta.get("enable_fp_fusion") is False
     plain = K.compile(_unary_kernel("erf", "float32"), "cuda", tune=False)
-    assert tb.prepare(plain.art.module, plain.ck, plain.art.plan, env)[3].get("enable_fp_fusion") is False  # every launch (R1-4)
+    assert tb.prepare(plain.art.module, plain.ck, plain.art.plan, env)[3].get("enable_fp_fusion") is False  # every launch
     assert plain.art.key != fn.art.key
 
 

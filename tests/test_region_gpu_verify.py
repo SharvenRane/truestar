@@ -130,7 +130,7 @@ def attention_program(kind):
 
 
 def make_rnn(executor):
-    @truestar.function(executor=executor)
+    @truestar.native(executor=executor)
     def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
         h = ops.zeros((x.shape[0], 32))
         for t in range(x.shape[1]):
@@ -196,7 +196,7 @@ def test_native_loop_and_branch_on_the_gpu_reference(on, twin):
 
 def test_interpreter_on_the_gpu_equals_the_cpu_with_control_flow():
     """ir.run(device=cuda): loops, branches, a while loop and return_all, against the CPU run."""
-    @truestar.function
+    @truestar.native
     def newton(x: Tensor["B"], w: Tensor["B", 8]) -> Tensor["B"]:
         y = x
         while ops.any(ops.abs(y * y - x) > 1e-9):

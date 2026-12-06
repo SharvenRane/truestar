@@ -1,6 +1,6 @@
 # Deterministic data loading and exact resume
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Code: `src/truestar/data/` (loader, sources, collate, keyed augmentation, error codes) and
 `src/truestar/train/checkpoint.py` (the checkpoint file). Tests: `tests/test_dataio.py`. Evidence:
@@ -26,9 +26,9 @@ trainer = T.Trainer(step, lr=sched, seed=11)        # fills the step's dropout k
 for batch in loader:                                 # one epoch from the current position
     trainer.train_step(*batch)
     if trainer.step_count % 1000 == 0:
-        trainer.save("run.tsx", loader=loader)       # params, optimizer state, seed, loader position
+        trainer.save("run.tstar", loader=loader)       # params, optimizer state, seed, loader position
 # later, in a new process
-trainer.load("run.tsx", loader=loader)               # the next batch is the one the old run would take
+trainer.load("run.tstar", loader=loader)               # the next batch is the one the old run would take
 ```
 
 ## What decides a batch
@@ -84,7 +84,7 @@ it did) and moves them with `non_blocking`.
 
 ## Checkpoints
 
-A checkpoint is a `.tsx` file (docs/EXPORT.md format version 1, extended, not duplicated): the
+A checkpoint is a `.tstar` file (docs/EXPORT.md format version 1, extended, not duplicated): the
 carried tensors as params of a program with no nodes, and the JSON state under
 `metadata["truestar_checkpoint"]`. Checkpoint version 2 holds the params, the optimizer state, the
 step count, the history, the schedule and configuration, the hash of the step program, the RNG
@@ -156,6 +156,45 @@ assembled from the parts is bit for bit what `gather_state` gave on the saving r
 step from the loaded share equals a step from the share in memory, bit for bit (2 gloo processes,
 replicated, `shard=1`, `shard=2`, then read by one process). A loader saved with another replica
 count resumes as an elastic resume.
+
+## Buckets (multi resolution, added 2026-11-30)
+
+```python
+import numpy as np
+from truestar.data import ArraySource, BucketLoader
+
+sizes = [(1, 64, 64), (17, 64, 96)] * 50                # one bucket key per item: frames, height, width
+keys = [sizes[i] for i in range(100)]
+loader = BucketLoader(ArraySource(np.arange(100)), {(1, 64, 64): 8, (17, 64, 96): 2}, keys, seed=0,
+                      rank=0, world=2)
+assert len(loader) == 3 + 12                             # 50 // (2 x 8) and 50 // (2 x 2) global batches
+```
+```
+
+Code `src/truestar/data/buckets.py`, tests `tests/test_dataio_buckets.py`, bench
+`scripts/bucket_loader_bench.py`. Every batch holds items of one bucket, so a step sees one latent
+shape (and a compiled step with symbolic sizes, docs/NN.md "Flow transformers", serves them
+all from one program). The plan of epoch `e` is a pure function of the seed, `e`, the world size,
+the bucket of every item and the batch sizes:
+
+* buckets are numbered in the sorted order of their keys; bucket `b` lists its items in index order
+  and sorts them by `mix(K_b ^ i)`, `K_b = rng.stream_key(seed, "truestar.data/bucket", [e, b])`;
+* the list is cut into global batches of `world * batch_size(b)` items; the rest of a bucket (fewer
+  items than one global batch) is not served that epoch, a shuffled epoch leaving out other items;
+* the global batches of all buckets are ordered by `mix(K ^ g)`, `K = rng.stream_key(seed,
+  "truestar.data/bucket_order", [e])`, g the batch's place in the bucket major list;
+* rank `r` takes positions `r, r + W, ...` of each global batch.
+
+So every rank takes the same number of steps, and step k of every rank is from the same bucket
+(collective steps never wait on a rank with an extra batch). `batch_size` may differ per bucket
+(larger batches for small resolutions keep tokens per step near constant). Transforms get the
+per sample keys of `Loader`. The position is the number of global batches served; `state_dict()`
+adds the bucket fingerprint (keys, every item's bucket, the batch sizes), and a resume serves
+exactly the batches the uninterrupted run would (tested at every batch boundary of an epoch, through
+JSON, and with process workers). Refused: other buckets (TS1383), a plain `Loader` state, another
+seed or world size, or `elastic=True` (TS1382). Process workers with shared memory, thread workers and
+no workers give the same batches (tested); the shared memory slots size themselves on the first
+batch and grow when a larger bucket comes (the larger batch is pickled once).
 
 ## Streams
 

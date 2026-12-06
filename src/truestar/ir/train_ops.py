@@ -6,7 +6,7 @@ compiler and the serializer cover them with no new rule. What makes them trainin
 hidden parts are explicit values:
 
 * batch norm's running statistics are state in and state out: ``(y, new_mean, new_var)`` from
-  ``(x, weight, bias, mean, var)``. Nothing is mutated, so recompute, vmap or a replayed module cannot
+  ``(x, weight, bias, mean, var)``. Nothing is mutated, so recompute, batching or a replayed module cannot
   apply the update twice;
 * dropout's mask comes from a ``random`` op with an explicit key operand and site, so it is the
   same on every backend (docs/RANDOM.md).
@@ -38,20 +38,21 @@ def batch_norm_train(emit: Emit, const: Const, x: Value, weight: Optional[Value]
     as torch does. Returns ``(y, new_running_mean, new_running_var)``."""
     rank = x.type.rank
     if rank < 2:
-        raise UnsupportedOpError(f"training batch norm needs an input [N, C, ...], got {x.type}")
+        raise UnsupportedOpError(f"training batch norm needs an input [N, C, ...], got {x.type}", code="TS860")
     if (running_mean is None) != (running_var is None):
-        raise UnsupportedOpError("training batch norm needs both running_mean and running_var, or neither")
+        raise UnsupportedOpError("training batch norm needs both running_mean and running_var, or neither",
+                                 code="TS860")
     if running_mean is not None and momentum is None:
         raise UnsupportedOpError("training batch norm with momentum=None (a cumulative average driven by "
-                                 "num_batches_tracked) is not supported; give a float momentum")
+                                 "num_batches_tracked) is not supported; give a float momentum", code="TS860")
     dims = [0] + list(range(2, rank))
     n = sympy.Integer(1)
     for d in dims:
         n = n * sympy.sympify(x.type.shape[d])
     n = sympy.simplify(n)
-    if n.is_Integer and int(n) <= 1 and running_mean is not None:
-        raise UnsupportedOpError(f"training batch norm over {int(n)} value per channel has no unbiased "
-                                 f"variance (input {x.type}); PyTorch refuses it too")
+    if n.is_Integer and int(n) <= 1:     # with or without running statistics, as PyTorch (SEM-BATCH_NORM-5)
+        raise UnsupportedOpError(f"training batch norm over {int(n)} value per channel has no batch "
+                                 f"variance (input {x.type}); PyTorch refuses it too", code="TS860")
     mean_k = emit("mean", [x], dims=dims, keepdim=True)
     d = emit("sub", [x, mean_k])
     var_k = emit("mean", [emit("mul", [d, d])], dims=dims, keepdim=True)
@@ -94,7 +95,7 @@ def dropout(emit: Emit, const: Const, x: Value, p: float, key: Value, streams: S
 
     p = float(p)
     if not 0.0 <= p < 1.0:
-        raise UnsupportedOpError(f"dropout probability must be in [0, 1), got {p}")
+        raise UnsupportedOpError(f"dropout probability must be in [0, 1), got {p}", code="TS860")
     keep = emit("random", [key] + list(streams), dist="bernoulli", shape=list(x.type.shape), dtype=torch.bool,
                 site=rng.site_id(site_name), site_name=site_name, p=1.0 - p)
     if p == 0.0:

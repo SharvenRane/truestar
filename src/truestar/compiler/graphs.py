@@ -53,24 +53,40 @@ also counts DLPack capsules, tensors saved for autograd and NumPy arrays), no ha
 storage object, and its address unchanged. A caller that keeps the outputs of every call (more
 than RING_MAX at once) gets a cloned copy, as ``"copy"`` gives, so a tensor the caller holds never
 changes. ``"static"`` returns the recording's own buffers, which any later replay may overwrite.
+
+Slots with a pool of their own: the copy into a slot's buffers moves every output once more per
+call, and for a program whose outputs are most of its memory (the weight gradients of a training
+step: a Mixtral expert layer's float32 backward at 512 tokens returns 340 MiB, a 1.1 ms copy per
+call on an L40S) that is real time. When the first recording's working set (the size of its memory
+pool, measured when the pool was new to it) is at most its outputs plus OWN_POOL_SLACK of them, and
+the outputs are at least OWN_POOL_MIN bytes (below that the copy takes microseconds and a pool per
+slot would cost a segment each), a slot is recorded in a CUDA graph memory pool of its own instead,
+with no copy: it returns the graph's own output memory. No other recording uses that pool, so only
+this slot's own replays write it, and a slot is replayed only while it is free (as above). An
+output that is not memory of that pool (an input buffer or a constant returned as it is), or that
+shares its storage with an earlier output, is still copied, into memory of that pool. The slot is
+checked bitwise against the first recording as before. A program with a larger working set keeps
+the copying slots (a slot of its own holds a whole working set).
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence
 
+import os
 import sys
 import weakref
 
 import torch
 
-from ..runtime.graphs import BucketError, CaptureError, CaptureMismatchError, HostSyncError, bitwise_equal
+from ..runtime.graphs import (BucketError, CaptureError, CaptureMismatchError, HostSyncError, bitwise_equal,
+                              capturing, no_host_sync)
 
 
 class _Entry:
     __slots__ = ("graph", "static_in", "outs", "host", "pending", "done", "key", "flags", "views", "chk",
                  "bound", "ptrs", "adoptions", "bind", "stab", "tick", "full", "ring", "ring_off", "hand",
-                 "cin", "sin", "fnp", "hnp", "wrefs")
+                 "cin", "sin", "fnp", "hnp", "wrefs", "l2win", "ws", "own_pool", "early")
 
 
 _VM = []
@@ -84,10 +100,31 @@ def _verify_mode():
     return _VM[0]
 
 
+_VCALL: Dict = {}
+
+
+def _call_verify_mode(override) -> str:
+    """runtime.verify_mode(override) for a replay: the parsed mode kept per (override, the
+    TRUESTAR_VERIFY text), so a replay reads the variable but does not parse it again. Changing
+    the variable between calls takes effect on the next call, as before."""
+    raw = os.environ.get("TRUESTAR_VERIFY")
+    k = (override, raw)
+    m = _VCALL.get(k)
+    if m is None:
+        m = _VCALL[k] = _verify_mode()(override)
+        if len(_VCALL) > 64:
+            _VCALL.clear()
+            _VCALL[k] = m
+    return m
+
+
 ADOPT_MIN_BYTES = 0         # every input may be adopted: with all of them bound, no copy launch
 ADOPT_MAX = 3               # bound recordings per signature (a caller whose memory keeps moving)
 RING_MAX = 3                # output slots per recording (outputs="ring"): 2 serve a loop that holds
                             # the last result while it makes the next one
+OWN_POOL_MIN = 16 << 20     # slots in a pool of their own (module docstring, Outputs): outputs of at
+OWN_POOL_SLACK = 1.0        # least this many bytes, a working set at most the outputs plus this share
+                            # of them (each such slot then holds at most twice a copying slot's memory)
 
 _USE = torch._C._storage_Use_Count
 
@@ -118,9 +155,9 @@ class GraphedProgram:
     def __init__(self, cp, static: Sequence[int] = (), update: Optional[Dict[int, int]] = None,
                  outputs: str = "ring", adopt: bool = True):
         if cp.opts.device != "cuda":
-            raise ValueError("graphed(): CUDA graphs need a program compiled for 'cuda'")
+            raise ValueError("[TS1824] graphed(): CUDA graphs need a program compiled for 'cuda'")
         if outputs not in ("ring", "copy", "static"):
-            raise ValueError(f"outputs must be 'ring', 'copy' or 'static', not {outputs!r}")
+            raise ValueError(f"[TS1823] outputs must be 'ring', 'copy' or 'static', not {outputs!r}")
         self.cp = cp
         self.update = {int(i): int(j) for i, j in dict(update or {}).items()}
         self.static = set(int(i) for i in static) | set(self.update)
@@ -134,24 +171,41 @@ class GraphedProgram:
         self.captures = 0
         self.replays = 0
         self.ring_slots = 0                    # output slots recorded (module docstring, Outputs)
+        self.own_pool_slots = 0                # of them, slots in a pool of their own (no output copy)
+        self.slot_copied = 0                   # outputs such slots still copy (an input or constant)
         self.ring_copies = 0                   # replays that cloned because every slot was held
         self.ring_refusals: List[str] = []
+        self._l2 = None                        # TRUESTAR_L2_PERSIST window (compiler/l2persist.py)
+        self._l2_cap = None
+        self._l2_scope: List = []              # windows of open l2_persist blocks (l2persist.l2_persist)
+        self._l2_scope_caps: Dict = {}
+        self._l2_warned: set = set()            # graph keys warned about (TS803)
 
     # ---- calls
     def __call__(self, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
         cp = self.cp
-        if _verify_mode()(cp.verify) == "all":
+        if _call_verify_mode(cp.verify) == "all":
             raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY=all checks every call against float64 on the "
-                                "host; a CUDA graph replays without checks. Use verify='first' or 'off'.")
+                                "host; a CUDA graph replays without checks. Use verify='first' or 'off'.", code="TS800")
+        if os.environ.get("TRUESTAR_VERIFY_SAMPLE", "") not in ("", "0", "0.0"):
+            raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY_SAMPLE samples later calls for a projection "
+                                "check on the host; a CUDA graph replays without checks. Unset it to replay.", code="TS800")
         if cp.follows_tf32 or cp.follows_deterministic:
             want = cp._wanted(cp.opts)
-            if any(getattr(cp.opts, k) != v for k, v in want.items()):
-                cp._switch(want)
+            o = cp.opts
+            for k, v in want.items():
+                if getattr(o, k) != v:
+                    cp._switch(want)
+                    break
         inputs = list(inputs)
-        for i, t in enumerate(inputs):
+        # (shape, dtype, device index): every replay builds it, so no torch.device objects; one pass
+        # over the inputs checks them and builds it (a synced decode step pays each microsecond)
+        sig = []
+        for t in inputs:
             if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                i = len(sig)
                 raise CaptureError(f"graphed(): input {i} must be a CUDA tensor, got "
-                                   f"{getattr(t, 'device', type(t).__name__)}")
+                                   f"{getattr(t, 'device', type(t).__name__)}", code="TS800")
         # (shape, dtype, device index): every replay builds it, so no torch.device objects
         key = (bool(cp.opts.allow_tf32), bool(cp.opts.deterministic),
                tuple([(t.shape, t.dtype, t.get_device()) for t in inputs]))
@@ -170,10 +224,10 @@ class GraphedProgram:
             if want is not None and inputs[i].dtype != want:
                 raise CaptureError(f"[TS802] graphed(): input {i} is bound by address and must already be "
                                    f"{str(want).replace('torch.', '')} (the dtype the program stores it in), "
-                                   f"got {str(inputs[i].dtype).replace('torch.', '')}")
-        before = {i: inputs[i].detach().clone() for i in self.update}
+                                   f"got {str(inputs[i].dtype).replace('torch.', '')}", code="TS802")
+        before = self._keep_updated(inputs, None)
         outs = cp(list(inputs), update=self.update or None)
-        after = {i: inputs[i].detach().clone() for i in self.update}
+        after = self._keep_updated(inputs, outs)
         try:
             e = self._capture(key, inputs, outs, before, after)
         except BaseException as exc:
@@ -190,6 +244,24 @@ class GraphedProgram:
         self._entries[key] = e
         return outs
 
+    def _keep_updated(self, inputs, outs):
+        """GPU copies of the inputs this program updates in place (the recording restores and compares
+        them). A recording whose copies do not fit on the GPU is not made: CaptureError, and the
+        signature runs as ordinary calls (an AdamW step capped near eager's peak, whose first call fits,
+        ran out of memory here on its second call, 2026-12-01, tests/test_memory_rows.py). ``outs``:
+        the verified call already ran and wrote the inputs; its outputs go to the caller."""
+        try:
+            return {i: inputs[i].detach().clone() for i in self.update}
+        except Exception as exc:  # noqa: BLE001
+            from .runtime import device_oom
+            if not device_oom(exc):
+                raise
+            err = CaptureError(f"graphed(): the copies of the inputs {self.cp.program.name!r} updates in place "
+                               f"do not fit on the GPU; the recording is not made")
+            if outs is not None:
+                err.ordinary_outputs = outs
+            raise err from exc
+
     def _arm(self, rt, e_flags):
         """Point the program's sentinels at this graph's own pinned flag buffer."""
         chk = self.cp.checks
@@ -202,6 +274,30 @@ class GraphedProgram:
             step.chk_view = v
         chk.trig, chk.watch_nan, chk.watch_fin = [], [], []
         rt.chk = chk
+
+    def _l2_stream(self, static_in):
+        """The capture stream: None (torch's own) unless TRUESTAR_L2_PERSIST=1 gives a window over
+        the program's constants, then a stream carrying that access policy window."""
+        from . import l2persist
+        if self._l2_scope:                   # an l2_persist block: its window, its limit (no per call changes)
+            w = self._l2_scope[-1]
+            cap = self._l2_scope_caps.get(id(w))
+            if cap is None:
+                cap = torch.cuda.Stream(device=w.device)
+                if not w.set_on(cap):
+                    return None
+                self._l2_scope_caps = {id(w): cap}
+            return cap
+        if not l2persist.enabled():
+            return None
+        if self._l2_cap is None:
+            dev = torch.cuda.current_device()
+            w = l2persist.plan([t for t in self.cp.plan.template if isinstance(t, torch.Tensor)], dev)
+            cap = torch.cuda.Stream(device=dev)
+            if w is None or not w.set_on(cap):
+                return None
+            self._l2, self._l2_cap = w, cap
+        return self._l2_cap
 
     def _flag_buffer(self):
         from ..kernel import checks as kchecks
@@ -235,12 +331,45 @@ class GraphedProgram:
         pending, rt.pending, rt.checked = rt.pending, [], {}
         return outs, pending
 
+    def _early_verdict(self, rt, pending, host, flags) -> dict:
+        """Arm the recording run (rt.after_step) to copy the index verdicts into ``host`` and record an
+        external event in the graph right after the top level step that adds the last of the
+        ``pending`` checks the warm run found. A replay then syncs on that event, not on the end of the
+        graph: the call still raises before it returns when an index is bad (the verdict is complete
+        at that point: every check is a top level step that has run), but its host side turnaround
+        overlaps the steps after the checks (a decode block's projections and MLP, 2026-12-06: the
+        GPU sat idle about 37 us per call of a 425 us batch 8 step on an A10G). Not with compiled in
+        sentinels (``flags``: they need the whole run) or with TRUESTAR_GRAPH_EARLY_VERDICT=0.
+        Returns a dict that holds the event under "event" once the recording placed it."""
+        out: dict = {}
+        if not pending or flags is not None or os.environ.get("TRUESTAR_GRAPH_EARLY_VERDICT", "1") == "0":
+            return out
+        n = len(pending)
+        top = {id(op[0]) for op in self.cp.plan._ops}
+
+        def after(step):
+            if "event" in out or id(step) not in top or len(rt.pending) != n:
+                return
+            iflags = torch.stack([f[0].reshape(()) for f in rt.pending]).to(torch.int32)
+            host[:n].copy_(iflags, non_blocking=True)
+            ev = torch.cuda.Event(external=True)
+            ev.record()
+            out["event"] = ev
+
+        rt.after_step = after
+        return out
+
     def _capture(self, key, inputs, outs1, before, after, bind=frozenset(), share=None) -> _Entry:
         """One recording at this signature, checked bitwise against outs1 and `after`. share: a
         recording whose input buffers this one reads too, recorded as an output slot of it: one
         more step in the graph copies every output (except the updated inputs) into buffers of its
-        own, allocated here outside the pool (module docstring, Outputs)."""
+        own, allocated here outside the pool, or the slot is recorded in a pool of its own and copies
+        only outputs that are not that pool's memory (module docstring, Outputs)."""
         cp = self.cp
+        reads = cp.host_reads()
+        if reads:            # refused before recording: a host read would break the capture (runtime.host_reads)
+            from .runtime import _host_read_refusal
+            raise HostSyncError(_host_read_refusal(cp.program.name, reads), code="TS800")
         dev, dt = cp.opts.torch_device, cp.opts.torch_dtype
         if share is not None:
             static_in = list(share.static_in)
@@ -253,8 +382,9 @@ class GraphedProgram:
                     idt = cp._in_dtypes[i] or dt
                     static_in.append((t.to(dev, idt) if k == "f" else t.to(dev)).detach().clone())
         upd_outs = set(self.update.values())
+        own_pool = share is not None and self._own_pool_fits(share, outs1, upd_outs)
         slot = ({j: torch.empty_like(o) for j, o in enumerate(outs1) if j not in upd_outs}
-                if share is not None else None)
+                if share is not None and not own_pool else None)
         rt = cp._bound[tuple([t.shape for t in inputs])]
         mode = rt.mode
         rt.mode = "off"
@@ -268,45 +398,76 @@ class GraphedProgram:
             restore()
             side = torch.cuda.Stream(device=static_in[0].device if static_in else None)
             side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):          # allocator and Triton warm on the capture stream
+            # allocator and Triton warm on the capture stream; a host read here (one the plan does not
+            # list, such as a random op keyed on the host) refuses the recording before it starts
+            with torch.cuda.stream(side), no_host_sync(f"a step of {cp.program.name!r}"):
                 _, pending = self._run(rt, static_in, flags)
             torch.cuda.current_stream().wait_stream(side)
             torch.cuda.synchronize()
             host = torch.zeros(max(1, len(pending)), dtype=torch.int32, pin_memory=True)
             restore()
-            if bind:     # its own pool: the copying graph's buffers stay untouched by its replays
+            fresh = False
+            if own_pool:   # a slot in a pool of its own (module docstring, Outputs): no other recording
+                pool, fresh = torch.cuda.graph_pool_handle(), True
+            elif bind:     # its own pool: the copying graph's buffers stay untouched by its replays
                 if self._bound_pool is None:
-                    self._bound_pool = torch.cuda.graph_pool_handle()
+                    self._bound_pool, fresh = torch.cuda.graph_pool_handle(), True
                 pool = self._bound_pool
             else:
                 if self._pool is None:
-                    self._pool = torch.cuda.graph_pool_handle()
+                    self._pool, fresh = torch.cuda.graph_pool_handle(), True
                 pool = self._pool
             g = torch.cuda.CUDAGraph()
+            l2cap = self._l2_stream(static_in)      # None, or a stream carrying the L2 window
             try:
-                with torch.cuda.graph(g, pool=pool):
-                    outs_g, pending = self._run(rt, static_in, flags)
-                    if slot:
+                from ..runtime.recording import collector_paused
+                early = self._early_verdict(rt, pending, host, flags)
+                with collector_paused(), capturing(g, pool=pool, stream=l2cap):
+                    try:
+                        outs_g, pending = self._run(rt, static_in, flags)
+                    finally:
+                        rt.after_step = None
+                    if own_pool:
+                        # outputs that are this pool's own memory are returned as they are; any other
+                        # (an input buffer, a constant, a storage an earlier output already has) is
+                        # copied, into memory of this pool
+                        mine = _pool_ranges(pool)
+                        seen = set()
+                        for j in sorted(j for j in range(len(outs_g)) if j not in upd_outs):
+                            o = outs_g[j]
+                            sp = o.untyped_storage().data_ptr()
+                            if sp in seen or not any(a <= sp < b for a, b in mine):
+                                c = torch.empty_like(o)
+                                c.copy_(o)
+                                outs_g[j] = c
+                                sp = c.untyped_storage().data_ptr()
+                                self.slot_copied += 1
+                            seen.add(sp)
+                    elif slot:
                         js = sorted(slot)
                         torch._foreach_copy_([slot[j] for j in js], [outs_g[j] for j in js])
                         for j in js:
                             outs_g[j] = slot[j]
-                    if pending:
+                    if pending and early.get("event") is None:
                         iflags = torch.stack([f[0].reshape(()) for f in pending]).to(torch.int32)
                         host[: len(pending)].copy_(iflags, non_blocking=True)
             except RuntimeError as err:
                 if "captur" in str(err).lower() or "sync" in str(err).lower():
                     raise HostSyncError(f"[TS800] graphed(): a step of {cp.program.name!r} syncs with the host and "
-                                        f"cannot be recorded in a CUDA graph: {err}") from err
+                                        f"cannot be recorded in a CUDA graph: {err}", code="TS800") from err
                 raise
             restore()
             if flags is not None:
                 flags[0].zero_()
-            g.replay()
+            if self._l2 is not None and not _l2_scoped():
+                with self._l2.around():
+                    g.replay()
+            else:
+                g.replay()
             torch.cuda.synchronize()
             if flags is not None and bool(flags[0].any()):
                 raise CaptureMismatchError(f"[TS801] graphed(): a sentinel fired in the recorded graph of "
-                                           f"{cp.program.name!r} but not in the verified call; refused")
+                                           f"{cp.program.name!r} but not in the verified call; refused", code="TS801")
         finally:
             rt.mode = mode
         # the recording must give exactly the first call's results
@@ -315,16 +476,22 @@ class GraphedProgram:
                 continue
             if not bitwise_equal(a, b):
                 raise CaptureMismatchError(f"[TS801] graphed(): the CUDA graph of {cp.program.name!r} gave other bits than "
-                                           f"the verified call for output {j}; refused")
+                                           f"the verified call for output {j}; refused", code="TS801")
         for i, v in after.items():
             if not bitwise_equal(inputs[i], v):
                 raise CaptureMismatchError(f"[TS801] graphed(): the CUDA graph of {cp.program.name!r} updated input {i} "
-                                           f"differently from the verified call; refused")
+                                           f"differently from the verified call; refused", code="TS801")
         e = _Entry()
         e.graph, e.static_in, e.outs, e.key = g, static_in, outs_g, key
+        e.l2win = l2cap is not None          # recorded with an L2 access policy window
         e.host, e.pending = host, [p[1:] for p in pending]
         e.flags, e.chk = flags, self.cp.checks
-        e.done = torch.cuda.Event() if (pending or flags is not None) else None
+        # the index verdicts copied to the host inside the graph right after the last step that checks
+        # an index: a replay waits for that point of the graph only, and the steps after it run on while
+        # the call returns (stream ordered, like any launch); else an event after the whole replay
+        e.early = early.get("event")
+        e.done = e.early if e.early is not None else (
+            torch.cuda.Event() if (pending or flags is not None) else None)
         e.bound, e.ptrs, e.adoptions, e.bind = None, None, 0, frozenset(bind)
         e.stab, e.tick, e.full = None, 0, False
         e.wrefs = None
@@ -336,20 +503,35 @@ class GraphedProgram:
         e.hnp = host.numpy()
         e.ring = [] if (self.outputs == "ring" and share is None) else None
         e.ring_off, e.hand = False, None
+        # the size of this recording's pool when the pool was new to it: its working set
+        e.ws = sum(b - a for a, b in _pool_ranges(pool)) if fresh and share is None else None
+        e.own_pool = own_pool
         if share is None:
             self.captures += 1
         else:
             self.ring_slots += 1
+            self.own_pool_slots += bool(own_pool)
             hand = []
-            for j in sorted(slot):
-                st = slot[j].untyped_storage()
-                hand.append([slot[j], st._cdata, st, None])
-                del st
+            for j in sorted(slot) if slot is not None else [j for j in range(len(outs_g)) if j not in upd_outs]:
+                o = outs_g[j]
+                st = o.untyped_storage()
+                hand.append([o, st._cdata, st, None])
+                del st, o
             del outs_g, slot
             for h in hand:
                 h[3] = _counts(h)
             e.hand = hand
         return e
+
+    @staticmethod
+    def _own_pool_fits(share: _Entry, outs1, upd_outs) -> bool:
+        """A slot of `share` is recorded in a pool of its own (module docstring, Outputs): the working
+        set of `share` (known when its pool was new to it) is at most its outputs plus the slack."""
+        ws = share.ws
+        if ws is None:
+            return False
+        out = sum(o.untyped_storage().nbytes() for j, o in enumerate(outs1) if j not in upd_outs)
+        return out >= OWN_POOL_MIN and ws - out <= OWN_POOL_SLACK * out
 
     # ---- adopted inputs (module docstring)
     def _adoptable(self, e: _Entry, inputs) -> tuple:
@@ -396,7 +578,7 @@ class GraphedProgram:
             e.adoptions += 1
             try:
                 nb, outs = self._adopt(e, inputs, stable)
-            except (CaptureMismatchError, HostSyncError) as exc:
+            except (CaptureMismatchError, HostSyncError, CaptureError) as exc:
                 self.adopt_refusals.append(str(exc).splitlines()[0][:200])
                 e.adoptions = ADOPT_MAX
                 return e, getattr(exc, "ordinary_outputs", None)
@@ -422,10 +604,7 @@ class GraphedProgram:
         a training step twice). A refused recording carries the call's outputs as
         ``ordinary_outputs``, with the updated inputs put back to one call's state."""
         bind = frozenset(c[0] for c in stable)
-        before = {i: inputs[i].detach().clone() for i in self.update}
-        self._launch(e, inputs)
-        outs1 = [o.clone() for o in e.outs]
-        after = {i: inputs[i].detach().clone() for i in self.update}
+        before, outs1, after = self._replay_kept(e, inputs)
         try:
             nb = self._capture(e.key, inputs, outs1, before, after, bind=bind)
         except BaseException as exc:
@@ -439,6 +618,27 @@ class GraphedProgram:
         nb.ptrs = stable
         self.adopted += 1
         return nb, self._fresh(outs1, inputs)
+
+    def _replay_kept(self, e: _Entry, inputs):
+        """(before, outputs, after) of one replay of e kept for a new recording: GPU copies of the
+        updated inputs before and after it and of its outputs. When those copies do not fit on the
+        GPU the replay's writes are undone (no call happened) and CaptureError is raised: the
+        caller replays e as before (2026-12-01: an encoder AdamW step capped near eager's peak ran
+        out of memory cloning an output slot's outputs on an 8 GB card, tests/test_memory_rows.py)."""
+        before = self._keep_updated(inputs, None)
+        try:
+            self._launch(e, inputs)
+            outs1 = [o.clone() for o in e.outs]
+            after = {i: inputs[i].detach().clone() for i in self.update}
+        except Exception as exc:  # noqa: BLE001
+            from .runtime import device_oom
+            if not device_oom(exc):
+                raise
+            for i, v in before.items():
+                inputs[i].copy_(v)
+            raise CaptureError(f"graphed(): the copies a new recording of {self.cp.program.name!r} keeps do "
+                               f"not fit on the GPU; it is not made", code="TS800") from exc
+        return before, outs1, after
 
     def _fresh(self, outs, inputs) -> List[torch.Tensor]:
         """Outputs already cloned, with the updated inputs themselves in their places."""
@@ -461,7 +661,9 @@ class GraphedProgram:
                     self._launch(s, inputs)
                     return self._slot_outputs(s, inputs)
             if len(ring) < RING_MAX and not e.ring_off:
-                return self._ring_add(e, inputs)
+                outs = self._ring_add(e, inputs)
+                if outs is not None:
+                    return outs
             self.ring_copies += 1
         self._launch(e, inputs)
         outs = []
@@ -485,11 +687,14 @@ class GraphedProgram:
         """This call made by e, then e recorded again as an output slot (module docstring, Outputs),
         checked bitwise against it; its checked replay writes the updated inputs from the same
         state, so the caller sees one call. A slot that cannot be recorded (a mismatch, out of
-        memory) leaves e on cloned outputs from then on."""
-        before = {i: inputs[i].detach().clone() for i in self.update}
-        self._launch(e, inputs)
-        outs1 = [o.clone() for o in e.outs]
-        after = {i: inputs[i].detach().clone() for i in self.update}
+        memory) leaves e on cloned outputs from then on. None when even this call's copies do not
+        fit (nothing written): the caller replays e as a slotless recording."""
+        try:
+            before, outs1, after = self._replay_kept(e, inputs)
+        except CaptureError as exc:
+            e.ring_off = True
+            self.ring_refusals.append(str(exc).splitlines()[0][:200])
+            return None
         try:
             s = self._capture(e.key, inputs, outs1, before, after, bind=e.bind, share=e)
         except BaseException as exc:
@@ -510,7 +715,7 @@ class GraphedProgram:
             t, s = inputs[i], static_in[i]
             if t.data_ptr() != s.data_ptr() or t.shape != s.shape:
                 raise BucketError(f"[TS802] graphed(): input {i} is bound by address; pass the tensor the graph was "
-                                  f"recorded with")
+                                  f"recorded with", code="TS802")
         # adopted inputs (e.bind) are the graph's own input memory (checked by _pick): not copied
         cin = e.cin
         if cin:
@@ -518,10 +723,23 @@ class GraphedProgram:
         fnp = e.fnp
         if fnp is not None:
             fnp.fill(0)                    # pinned host memory: a memset, the last replay is done
-        e.graph.replay()
+        if self._l2_scope and not e.l2win and e.key not in self._l2_warned:
+            # an l2_persist block is open for this program, but this graph was recorded before it:
+            # the set aside is there, the graph's kernels carry no window (say so, once per graph)
+            self._l2_warned.add(e.key)
+            import warnings
+            warnings.warn(f"[TS803] l2_persist: a graph of {self.cp.program.name!r} recorded before the block is "
+                          f"replayed inside it without the persisting L2 window; open the block before the "
+                          f"program's first call to record its graphs with the window", stacklevel=3)
+        if self._l2 is not None and not _l2_scoped():   # TRUESTAR_L2_PERSIST: the set aside only around this replay
+            with self._l2.around():
+                e.graph.replay()
+        else:
+            e.graph.replay()
         self.replays += 1
         if e.done is not None:
-            e.done.record()
+            if e.early is None:
+                e.done.record()
             e.done.synchronize()
             if fnp is not None and fnp.any():
                 self._located(e, inputs)
@@ -550,3 +768,16 @@ class GraphedProgram:
     @property
     def num_graphs(self) -> int:
         return len(self._entries)
+
+
+def _pool_ranges(pool) -> List[tuple]:
+    """(start, end) of every segment of the CUDA graph memory pool `pool` (the allocator's snapshot)."""
+    pid = tuple(pool)
+    return [(s["address"], s["address"] + s["total_size"]) for s in torch.cuda.memory_snapshot()
+            if tuple(s.get("segment_pool_id", ())) == pid]
+
+
+def _l2_scoped() -> bool:
+    """An l2_persist block holds the persisting limit: replays leave it alone."""
+    from . import l2persist
+    return l2persist.scoped()

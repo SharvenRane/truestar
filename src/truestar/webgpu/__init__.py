@@ -28,11 +28,17 @@ _PROBED: Dict[str, Tuple[Optional[Backend], str]] = {}
 
 
 def is_webgpu(name: str) -> bool:
+    """True when name (case and surrounding spaces ignored) is ``webgpu`` or starts with ``webgpu:`` or ``webgpu+``.
+
+    Args:
+        name: a backend name.
+    """
     n = name.strip().lower()
     return n == PREFIX or n.startswith((PREFIX + ":", PREFIX + "+"))
 
 
 def default_dawn_backend() -> str:
+    """The Dawn backend type used when the name gives none: "D3D12" on Windows, "Metal" on macOS, else "Vulkan"."""
     if sys.platform == "win32":
         return "D3D12"
     if sys.platform == "darwin":
@@ -43,7 +49,15 @@ def default_dawn_backend() -> str:
 def split_options(name: str) -> Tuple[str, Dict[str, str]]:
     """'webgpu:d3d12+enableMatmulFp32Accumulation=1' -> ('webgpu:d3d12', {option: value}).
 
-    Options after each "+" go to the WebGPU EP unchanged (their case matters)."""
+    Options after each "+" go to the WebGPU EP unchanged (their case matters); the part before the
+    first "+" is stripped and lowercased.
+
+    Args:
+        name: a backend name with optional ``+key=value`` options.
+
+    Raises:
+        ValueError: an option has no "=".
+    """
     parts = name.strip().split("+")
     opts: Dict[str, str] = {}
     for p in parts[1:]:
@@ -55,7 +69,17 @@ def split_options(name: str) -> Tuple[str, Dict[str, str]]:
 
 
 def parse_spec(name: str) -> Tuple[str, int]:
-    """'webgpu[:backend[:adapter]][+option=value...]' -> (Dawn backend type, adapter index)."""
+    """'webgpu[:backend[:adapter]][+option=value...]' -> (Dawn backend type, adapter index).
+
+    The backend defaults to default_dawn_backend() and the adapter index to 0.
+
+    Args:
+        name: a WebGPU backend name.
+
+    Raises:
+        ValueError: name is not a WebGPU backend name, names an unknown Dawn backend, or has a non
+            numeric adapter index.
+    """
     spec, _ = split_options(name)
     parts = spec.split(":")
     if parts[0] != PREFIX or len(parts) > 3:
@@ -76,7 +100,18 @@ def parse_spec(name: str) -> Tuple[str, int]:
 
 
 def get_worker(name: str, ep_options: Optional[Dict[str, str]] = None):
-    """The live worker for a backend name, started on first use."""
+    """The live worker for a backend name, started on first use.
+
+    Workers are cached per name and options; a cached worker whose process has exited is replaced.
+    A new worker is sent "hello" and its answer is stored in its ``info`` attribute.
+
+    Args:
+        name: a WebGPU backend name, parsed by parse_spec.
+        ep_options: options passed to the WebGPU EP, or None for none.
+
+    Returns:
+        A truestar.webgpu.client.WorkerClient.
+    """
     from .client import WorkerClient
 
     key = name.strip() + ("|" + repr(sorted(ep_options.items())) if ep_options else "")
@@ -91,6 +126,7 @@ def get_worker(name: str, ep_options: Optional[Dict[str, str]] = None):
 
 
 def close_workers() -> None:
+    """Close every live WebGPU worker (errors while closing are ignored) and forget them."""
     for w in list(_WORKERS.values()):
         try:
             w.close()
@@ -103,7 +139,14 @@ def probe(name: str, ep_options: Optional[Dict[str, str]] = None) -> Tuple[Optio
     """(Backend, "") when the named WebGPU backend runs here, else (None, reason).
 
     Starts the worker and runs a one node graph that must execute on the WebGPU EP (ONNX Runtime
-    otherwise falls back to its CPU EP without raising)."""
+    otherwise falls back to its CPU EP without raising). Results are cached per name and options.
+    An unparsable name, a missing onnx package, a worker that does not start or a worker that reports
+    the EP unavailable give (None, reason); nothing is raised.
+
+    Args:
+        name: a WebGPU backend name; options after "+" are merged with ep_options.
+        ep_options: extra WebGPU EP options, or None.
+    """
     key = name.strip() + (repr(sorted(ep_options.items())) if ep_options else "")
     if key in _PROBED:
         return _PROBED[key]
@@ -155,6 +198,14 @@ def probe(name: str, ep_options: Optional[Dict[str, str]] = None) -> Tuple[Optio
 
 
 def resolve(name: str) -> Backend:
+    """The Backend for a WebGPU backend name, from probe(name).
+
+    Args:
+        name: a WebGPU backend name.
+
+    Raises:
+        BackendUnavailable: probe found the backend unavailable; the message gives the reason.
+    """
     b, reason = probe(name)
     if b is None:
         raise BackendUnavailable(f"Requested backend not available on this machine: {name}. "

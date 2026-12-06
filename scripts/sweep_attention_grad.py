@@ -24,7 +24,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from truestar.compiler import attention_bwd as AB  # noqa: E402
 from truestar.ir.attention_grad import reference_grad  # noqa: E402
 
-CASES = {"llama94m": (8, 16, 512, 64, True), "amp_llama": (8, 8, 256, 64, True), "amp_tel": (32, 8, 256, 64, False)}
+CASES = {"llama94m": (8, 16, 512, 64, True), "amp_llama": (8, 8, 256, 64, True), "amp_tel": (32, 8, 256, 64, False),
+         # the S3 bench rows (16384 tokens): D64 16 heads, D128 8 heads
+         "s3_d64_2048c": (8, 16, 2048, 64, True), "s3_d64_2048f": (8, 16, 2048, 64, False),
+         "s3_d128_4096c": (4, 8, 4096, 128, True), "s3_d128_1024f": (16, 8, 1024, 128, False)}
 
 
 def timed(fn, reps=15):
@@ -54,12 +57,14 @@ def run(case, dtn, grid, kerns, stage_list):
     ql, kl, vl = (t.detach().clone().requires_grad_() for t in (q, k, v))
     ot = F.scaled_dot_product_attention(ql, kl, vl, is_causal=causal)
     tb = timed(lambda: torch.autograd.grad(ot, (ql, kl, vl), do, retain_graph=True))
-    ref = reference_grad(*(t.double() for t in (q, k, v, do)), scale, causal)
+    ref = reference_grad(*(t[:1, :2].double() for t in (q, k, v, do)), scale, causal)   # two heads of row 0
     tg = torch.autograd.grad(ot, (ql, kl, vl), do, retain_graph=True)
     head = {"case": case, "dtype": dtn, "shape": [B, H, T, D], "causal": causal, "torch_ms": round(tb, 4),
-            "torch_err": [float((x.double() - r).norm() / r.norm()) for x, r in zip(tg, ref)]}
-    best = dict(AB.configs(D, dt))
-    best_ns = AB.stages(D, dt, AB._smem_per_block(q.device))
+            "torch_err": [float((x.double() - r).norm() / r.norm()) for x, r in zip((x[:1, :2] for x in tg), ref)]}
+    prec = AB.precision(dt, False)
+    head["prec"] = prec
+    best = dict(AB.configs(D, dt, prec))
+    best_ns = AB.stages(D, dt, AB._smem_per_block(q.device), prec)
 
     def total(cfg, ns):
         return timed(lambda: AB._triton(q, k, v, o, do, scale, causal, False, cfg=cfg, num_stages=ns))
@@ -86,7 +91,7 @@ def run(case, dtn, grid, kerns, stage_list):
                           "failed": len(rows) - len(ok)}), flush=True)
     got = AB._triton(q, k, v, o, do, scale, causal, False, cfg=best, num_stages=best_ns)
     again = AB._triton(q, k, v, o, do, scale, causal, False, cfg=best, num_stages=best_ns)
-    err = [float((x.double() - r).norm() / r.norm()) for x, r in zip(got, ref)]
+    err = [float((x.double() - r).norm() / r.norm()) for x, r in zip((x[:1, :2] for x in got), ref)]
     print(json.dumps({"case": case, "dtype": dtn, "best": best, "stages": best_ns, "best_ms": round(best_ms, 4),
                       "err": err, "repeat_bitwise": bool(torch.equal(got, again))}), flush=True)
 

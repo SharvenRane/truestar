@@ -22,7 +22,8 @@ truestar serve --check --device cpu                # the guarantee, checked bit 
 | `--host`, `--port` | 127.0.0.1, 8000 | where the HTTP server listens |
 | `--max-len` | 512 | with `--model`: positions per sequence |
 | `--max-batch` | 32 | running sequences at most |
-| `--max-rows` | 512 | rows per step (decode rows plus prefill rows) |
+| `--max-rows` | 512, or the largest decode bucket | rows per step (decode rows plus prefill rows) |
+| `--decode-buckets` | none | row counts such as `1,8,32` to pad every step to (see Decode buckets); none pads to powers of two |
 | `--chunk` | none | prefill tokens per step (chunked prefill); none prefills whole prompts |
 | `--no-prefix-cache` | off | turn the prefix cache off |
 
@@ -65,7 +66,7 @@ engine.run_until_idle()
 assert again.out == seq.out
 ```
 
-`Engine(model, runner=..., max_batch=32, chunk=None, prefix_cache=True, max_rows=512, tokenizer=None)`.
+`Engine(model, runner=..., max_batch=32, chunk=None, prefix_cache=True, max_rows=512, tokenizer=None, buckets=None)`.
 `engine.generate(prompt, max_tokens, **request_fields)` runs one request to the end in this thread;
 `engine.submit(Request(...))` queues it and `run_until_idle()` runs the queue; `engine.start()` runs a
 background loop, which `truestar.serve.http.serve(engine, host, port)` uses. A real checkpoint:
@@ -84,6 +85,50 @@ background loop, which `truestar.serve.http.serve(engine, host, port)` uses. A r
 4. **Sampling is keyed** by the request's seed and the token index only, never the batch slot, the
    step or the chip. Logprobs are a float64 log softmax computed with the same operations in the same
    order on a CPU, a CUDA GPU and an AMD GPU.
+
+## Decode buckets
+
+Off by default. Each step's rows are padded up to a row count of the step program, and every row count
+the server meets is a new shape: one float64 first call check, and on CUDA one recorded graph. By
+default that count is the next power of two, so a server with `--max-rows 512` meets ten row counts
+and a decode batch of 17 computes 15 pad rows. `--decode-buckets 1,8,16,24,32` declares the row
+counts instead: every step is padded to the smallest declared size that holds its rows, the warm up
+runs each declared size once, and on CUDA each one is recorded as a graph once and replayed from then
+on. The largest size is the rows per step (`--max-rows` defaults to it; any other value is refused
+with TS1439), so a prompt longer than it needs `--chunk`.
+
+```
+truestar serve --device cpu --decode-buckets 1,8,32 --chunk 16
+truestar serve --check --device cpu --decode-buckets 1,4,8
+```
+
+Why the bits do not move. No operation of the step reduces across rows (the matrix products, the
+norms and the paged attention are all per row), and the pad rows are kept apart from the live ones in
+both directions: a pad row writes its K and V only into scratch slots past the pool's blocks, which no
+sequence's table names, and its own table names only scratch blocks, so it reads no live slot. Pad
+rows hold token 0 at position 0. After the step the live rows are selected by their bucket positions
+before any argmax, log softmax or top k, so nothing downstream reduces over a pad row. A live row
+therefore gets the same logits bits in every bucket, wherever in the bucket it sits and whatever the
+pad rows hold, which is what the unbucketed server gives it too.
+
+That is checked, not assumed. In Python, `DecodeBuckets(sizes, pad=..., layout=...)`
+(`truestar.serve.buckets`) also takes `pad="random"` (random pad tokens, positions and scratch blocks,
+and the scratch slots filled with random values before every step) and `pad="nan"` (the same with
+NaN in the scratch slots), and `layout="back"` or `"spread"` (live rows last, or at random positions
+in a random order). `truestar serve --check --decode-buckets SIZES` adds a scenario per pad content
+and layout, each batched with 7 others, and compares it with `==` against the unbucketed alone run
+(TS1401 when anything differs). The tests (tests/test_serve_buckets.py) compare every live row's
+logits bytes at every step across four bucket sets, the three pad contents and the three layouts,
+and plant a reduction across the batch (adding 0 times the sum over rows) to show that the NaN pad
+catches it while finite pads cannot.
+
+Speed: `scripts/bench_decode_buckets.py` runs the same schedule (32 requests whose decode batch
+shrinks from 32 to 1) bucketed and power of two padded, and reports whether the bits match, the warm
+up time, the decode time per step and the pad rows computed. On the CPU dev box (tiny preset, buckets
+1,2,4,8,12,16,20,24,28,32): the same bits, 142 pad rows against 410, 379 ms per step either way, and
+a warm up of 4.4 s against 4.0 s for ten row counts against six (CPU dev box only, not a ranking
+number: the CPU step time does not follow the row count at these sizes). The GPU A/B against the
+unbucketed path, where the graphs and the pad rows matter, is owed to the L40S (OWED_GPU.md).
 
 ## The guarantee check
 
@@ -107,7 +152,8 @@ TS1530, every setting named. Text goes through the folder's tokenizer.json (TS15
 ## Limits
 
 * Llama style dense checkpoints only (TS1530 for the rest); the chat endpoint uses a plain template.
-* Start up checks every row bucket against float64 once: minutes for a 360M model on a GPU.
+* Start up checks every row bucket against float64 once: minutes for a 360M model on a GPU. Decode
+  buckets bound how many there are.
 * One completion per request, no beam search, penalties or logit bias, no preemption (KV blocks for
   `max_tokens` are reserved at admission), no speculative decoding in the server.
 * Attention runs one program per row and KV head over the row's blocks in order: right for decode
@@ -116,6 +162,10 @@ TS1530, every setting named. Text goes through the folder's tokenizer.json (TS15
   executors, so a sampled token can differ where its uniform falls within rounding of a CDF boundary,
   and logprobs differ in the last bits.
 * Logprobs are of the raw model distribution, before temperature and top p.
+* The sampling weights use a round once exp, so the same logits give the same token on every CPU. A
+  process that turns on flush to zero (`torch.set_flush_denormal(True)` sets FTZ and DAZ) changes float64
+  results in the subnormal range, which that exp reaches for arguments below about -708; such weights
+  are far too small to change a token in practice.
 
 Speed (the batch 32 decode against eager PyTorch and vLLM, real checkpoint runs on L4 and T4) and the
 design history: [history/SERVE_LOG.md](history/SERVE_LOG.md).

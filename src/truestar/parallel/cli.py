@@ -23,15 +23,17 @@ def add_parser(sub) -> None:
                                         "device step, on simulated ranks (docs/PARALLEL.md)")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
     r.add_argument("--layout", required=True, help="tp=N,dp=N,ga=N,sp=0|1,pp=1 (example tp=2,dp=2)")
-    r.add_argument("--optimizer", default="sgd", choices=("sgd", "adamw"))
-    r.add_argument("--lr", type=float, default=0.1)
+    r.add_argument("--optimizer", default="sgd", choices=("sgd", "adamw"), help="optimizer of the checked step")
+    r.add_argument("--lr", type=float, default=0.1, help="learning rate of the checked step")
     r.add_argument("--clip", type=float, default=0.0, help="clip gradients to this global norm (0: off)")
     r.add_argument("--ranks", default="threads", choices=("threads", "gloo", "devices"),
                    help="threads (default, one process), gloo (one CPU process per rank, simulated) or devices "
                         "(one process per real device: NCCL between GPUs on Linux, gloo elsewhere)")
     r.add_argument("--device", default="cuda", choices=("cuda", "cpu"),
                    help="with --ranks devices: one GPU per rank (default) or CPU processes")
-    r.add_argument("--backend", default="auto", choices=("auto", "nccl", "gloo"))
+    r.add_argument("--backend", default="auto", choices=("auto", "nccl", "gloo"),
+                   help="process group backend with --ranks devices (auto: NCCL between GPUs on Linux, gloo "
+                        "elsewhere)")
     r.add_argument("--order", default="fixed", choices=("fixed", "native"),
                    help="sums over ranks: fixed (all gather, then a rank order sum; bitwise reproducible) or "
                         "native (the backend's all reduce)")
@@ -46,7 +48,8 @@ def add_parser(sub) -> None:
                    help="switch in a known layout bug to see the check name it (docs/PARALLEL.md lists them)")
     r.add_argument("--timeout", type=float, default=60.0, help="seconds a collective may wait")
     r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    r.add_argument("--format", choices=("text", "agent"), default="text")
+    r.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def run(a) -> int:

@@ -118,7 +118,13 @@ def _is_float(t: Any) -> bool:
 
 
 class SimMode(TorchDispatchMode):
-    """Evaluate every ATen op under ``profile`` (see the module docstring)."""
+    """Evaluate every ATen op under ``profile`` (see the module docstring).
+
+    Args:
+        profile: the device profile whose numerics every op follows.
+        notes: a set that collects one line per approximation made (an op modelled loosely, a fitted
+            curve); a new empty set when None. Kept as ``self.notes``.
+    """
 
     def __init__(self, profile: Profile, notes: Optional[Set[str]] = None):
         super().__init__()
@@ -334,7 +340,14 @@ class SimMode(TorchDispatchMode):
 
 @contextlib.contextmanager
 def simulate(profile, notes: Optional[Set[str]] = None):
-    """``with simulate("sim:ane"): model(x)`` runs the model with the profile's numerics."""
+    """``with simulate("sim:ane"): model(x)`` runs the model with the profile's numerics.
+
+    Args:
+        profile: a :class:`Profile`, or a name for :func:`get_profile`.
+        notes: a set that collects the approximation notes of the run (see :class:`SimMode`).
+
+    Yields the active :class:`SimMode`. Raises KeyError for an unknown profile name.
+    """
     p = get_profile(profile) if isinstance(profile, str) else profile
     mode = SimMode(p, notes)
     with mode:

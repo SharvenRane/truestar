@@ -30,7 +30,15 @@ from . import gemm, gemm_f32
 def matmul(a, b, *args, **kwargs):
     """C = A @ B on Lumen's own GEMM kernels, by operand dtype: float16 / bfloat16 on the
     tensor cores (gemm.matmul); float32 as the strict IEEE SGEMM, or TF32 only with
-    precision="tf32", with an optional bias / residual / relu epilogue (gemm_f32.matmul)."""
+    precision="tf32", with an optional bias / residual / relu epilogue (gemm_f32.matmul).
+
+    Args:
+        a: A [M, K], a CUDA tensor.
+        b: B [K, N] (or [N, K] with ``b_layout="nk"``), a CUDA tensor.
+        *args: further positional arguments of ``gemm.matmul`` or ``gemm_f32.matmul``.
+        **kwargs: keyword arguments of the same function (``b_layout``, ``out_dtype``, ``precision``,
+            ``bias``, ``residual``, ``relu``, ``config``, ``out``, ``validate``, ...).
+    """
     if str(getattr(a, "dtype", "")) == "torch.float32":
         return gemm_f32.matmul(a, b, *args, **kwargs)
     return gemm.matmul(a, b, *args, **kwargs)

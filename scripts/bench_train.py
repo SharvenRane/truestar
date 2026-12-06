@@ -18,6 +18,9 @@ Sides:
   eager_cl, autotune_cl   eager and max-autotune with the model and batch in channels last memory
   graph         the Truestar step replayed from one CUDA graph (compare with autotune: graphs on
                 both sides); no peak is reported for graph replays (their pool is reserved at capture)
+  eager_graph   the eager step (forward, loss, backward, fused optimizer with capturable=True where
+                the optimizer has it) captured whole into one torch.cuda.graph after warm up steps on a
+                side stream, then replayed: PyTorch's whole network capture, the eager CUDA graph baseline
 
 Models run in eval form on every side (batch norm uses running statistics), because the IR imports
 inference graphs (docs/TRAINING.md, Limits); dropout is 0.
@@ -30,7 +33,9 @@ was allocated before it (params, optimizer state and the batch are resident on e
 clocks are sampled with nvidia-smi during the timed rounds.
 
 ``--profile`` prints `truestar profile` style per step times of the Truestar step program instead.
-Results are printed as one JSON line per side.
+Results are printed as one JSON line per side, with every timed step kept as a raw sample (``raw``:
+one list of ms per round, the layout truestar_bench_stop.Row writes), so benchspec can judge the row
+and a later pass can recompute it.
 """
 
 from __future__ import annotations
@@ -112,10 +117,11 @@ def truestar_opt(kind):
     return T.AdamW(LR, weight_decay=0.01)
 
 
-def torch_opt(kind, params, fused=True):
-    if kind == "sgd":
+def torch_opt(kind, params, fused=True, capturable=False):
+    if kind == "sgd":       # fused SGD keeps no host side step count: it replays from a graph as is
         return torch.optim.SGD(params, lr=LR, momentum=0.9, fused=fused)
-    return torch.optim.AdamW(params, lr=LR, weight_decay=0.01, fused=fused)
+    kw = {"capturable": True} if capturable else {}
+    return torch.optim.AdamW(params, lr=LR, weight_decay=0.01, fused=fused, **kw)
 
 
 # ----------------------------------------------------------------------------- sides
@@ -213,6 +219,40 @@ def torch_step(model, x, y, loss_fn, opt_kind, mode=None, cl=False):
     return cstep, m, opt
 
 
+def eager_graph_step(model, x, y, loss_fn, opt_kind, warm_steps=3):
+    """The eager step captured whole into one CUDA graph. Returns (replay, module, optimizer,
+    steps already taken): the warm up steps run for real on a side stream (they create the
+    optimizer state and let cuDNN and cuBLAS pick their kernels), the capture itself runs nothing, and
+    every replay is one more step on the same parameters. Gradients live in the graph's pool
+    (zero_grad(set_to_none=True) right before the capture), so each replay writes them afresh."""
+    m = copy.deepcopy(model).cuda().eval()
+    opt = torch_opt(opt_kind, m.parameters(), capturable=True)
+    sx, sy = x.clone(), y.clone()          # static inputs the graph reads
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(warm_steps):
+            opt.zero_grad(set_to_none=True)
+            loss_fn(m(sx), sy).backward()
+            opt.step()
+    torch.cuda.current_stream().wait_stream(side)
+    g = torch.cuda.CUDAGraph()
+    opt.zero_grad(set_to_none=True)
+    with torch.cuda.graph(g):
+        static_loss = loss_fn(m(sx), sy)
+        static_loss.backward()
+        opt.step()
+    torch.cuda.synchronize()
+
+    def replay():
+        g.replay()
+        return static_loss
+    # the graph reads sx and sy by address: they must outlive it (freed, the caching allocator hands
+    # their blocks to the next tensor and the replays read whatever lands there)
+    replay.graph, replay.static_inputs = g, (sx, sy)
+    return replay, m, opt, warm_steps
+
+
 # ----------------------------------------------------------------------------- measurement
 
 
@@ -256,18 +296,40 @@ def peak_of(fn):
     return torch.cuda.max_memory_allocated() - base
 
 
-def time_sides(sides, rounds, reps):
-    times = {k: [] for k in sides}
+def cuda_step_ms(f):
+    """One step timed with its own pair of CUDA events, in ms."""
+    a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    a.record()
+    f()
+    b.record()
+    b.synchronize()
+    return a.elapsed_time(b)
+
+
+def time_sides(sides, rounds, reps, timer=cuda_step_ms):
+    """Raw samples per side, by round: {side: [[ms of each step in round 0], [round 1], ...]} (the
+    ``raw`` layout of truestar_bench_stop.Row, one list per round)."""
+    raw = {k: [] for k in sides}
     for _ in range(rounds):
         for k, f in sides.items():
-            for _ in range(reps):
-                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                a.record()
-                f()
-                b.record()
-                b.synchronize()
-                times[k].append(a.elapsed_time(b))
-    return times
+            raw[k].append([timer(f) for _ in range(reps)])
+    return raw
+
+
+def side_rows(raw, head, info=None, peaks=None, gate=None):
+    """One result row per side: the summary of every timed step plus the raw per step samples
+    (``raw``: one list of ms per round, as truestar_bench_stop.Row writes them), so benchspec can
+    judge the row and later passes can recompute it."""
+    rows = []
+    for k, rounds_ in raw.items():
+        flat = [v for r in rounds_ for v in r]
+        pk = (peaks or {}).get(k)
+        rows.append({**head, "side": k,
+                     "median_ms": round(statistics.median(flat), 3), "min_ms": round(min(flat), 3),
+                     "max_ms": round(max(flat), 3), "n": len(flat),
+                     "peak_mib": None if pk is None else round(pk / MiB, 2), **(info or {}).get(k, {}),
+                     **(gate or {}), "raw": [[float(v) for v in r] for r in rounds_], "raw_unit": "ms"})
+    return rows
 
 
 def flags():
@@ -283,7 +345,7 @@ def main():
     ap.add_argument("--model", required=True, choices=["mlp", "lm", "resnet18"])
     ap.add_argument("--batch", type=int, required=True)
     ap.add_argument("--opt", default="sgd", choices=["sgd", "adamw"])
-    ap.add_argument("--tools", default="truestar,eager,compile,autotune")
+    ap.add_argument("--tools", default="truestar,graph,eager,eager_graph,compile,autotune")
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=3)
@@ -332,6 +394,14 @@ def main():
         info[name] = {"first_call_s": round(time.perf_counter() - t0, 2)}
         sides[name] = f
         keep.append((m, opt))
+    if "eager_graph" in tools:
+        t0 = time.perf_counter()
+        f, m, opt, _ = eager_graph_step(model, x, y, loss_fn, a.opt)
+        f()
+        torch.cuda.synchronize()
+        info["eager_graph"] = {"first_call_s": round(time.perf_counter() - t0, 2)}
+        sides["eager_graph"] = f
+        keep.append((m, opt, f))
     for f in sides.values():
         for _ in range(a.warmup):
             f()
@@ -339,17 +409,18 @@ def main():
     # CUDA graph replays (graph, and torch.compile max-autotune with its CUDA graph trees) allocate
     # nothing: their memory is a private pool reserved at capture, which max_memory_allocated does not
     # see. No number is reported for them; the graph replays the truestar side's exact schedule.
-    for k in ("graph", "autotune", "autotune_cl"):
+    for k in ("graph", "eager_graph", "autotune", "autotune_cl"):
         if k in peaks:
             peaks[k] = None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import benchspec as BS
+    pre = BS.gate_case(f"{a.model} b{a.batch} {a.opt}", tf32=a.tf32)   # inside the gate: refuse / record
     with ClockSampler() as cs:
-        times = time_sides(sides, a.rounds, a.reps)
-    rows = []
-    for k, ts_ in times.items():
-        row = {"model": a.model, "batch": a.batch, "opt": a.opt, "tf32": a.tf32, "group": a.group, "side": k,
-               "median_ms": round(statistics.median(ts_), 3), "min_ms": round(min(ts_), 3),
-               "max_ms": round(max(ts_), 3), "n": len(ts_), "peak_mib": None if peaks[k] is None else round(peaks[k] / MiB, 2), **info.get(k, {})}
-        rows.append(row)
+        raw = time_sides(sides, a.rounds, a.reps)
+    gate = {} if pre is None else {"preflight": pre, "precision_state": BS.precision_state()}
+    head = {"model": a.model, "batch": a.batch, "opt": a.opt, "tf32": a.tf32, "group": a.group}
+    rows = side_rows(raw, head, info, peaks, gate)
+    for row in rows:
         print(json.dumps(row), flush=True)
     meta = {"flags": flags(), "clocks[min,median,max]": cs.summary(), "gpu": torch.cuda.get_device_name(),
             "torch": torch.__version__}

@@ -80,12 +80,14 @@ def _rank(rank, world, d, executor, norm_type, opt_name):
 
 
 def _one_process(world, executor, norm_type, opt_name, clip=0.05, canonical=False):
+    """canonical: True or False is passed as canonical_norm; None builds the step with the default."""
     import test_multigpu as T
 
     truestar, optim, net, loss, _ = T._native()
     opt = optim.AdamW(lr=1e-2) if opt_name == "adamw" else optim.SGD(lr=1e-2, momentum=0.9)
+    kw = {} if canonical is None else dict(canonical_norm=canonical)
     step = truestar.train_step(loss, opt, clip=clip, clip_norm_type=norm_type, executor=executor, accumulate=world,
-                               canonical_norm=canonical)
+                               **kw)
     ts = step.init(net.init(seed=0))
     res = []
     for x, y in _data(24):
@@ -287,3 +289,27 @@ def test_layer_sharded_parameters_are_bitwise_the_data_parallel_step(tmp_path, w
     # against gathering the whole model for the step (shard=2 without layers): less on the replicas together
     peaks = [g["layers"]["bytes"]["gathered_peak"] for g in got]
     assert sum(peaks) < sum(whole_p - g["layers"]["bytes"]["params"] for g in got), peaks
+
+
+@needs_gloo
+@pytest.mark.parametrize("world,norm_type", [(2, 2.0), (3, 1.0)])
+def test_zero_stages_are_bitwise_the_default_single_device_step(tmp_path, world, norm_type):
+    """ZeRO 1, 2 and 3 (shard=1, shard_gradients=True, shard=2) on the compiled CPU executor, every step
+    built with the DEFAULT arguments: bitwise the default one process step (parameters, optimizer state,
+    loss, clipping norm). The default norm once fused into one kernel, so ZeRO 2 and 3 changed
+    the last bits (0.36662933 against 0.36662936, docs/history/TRAINING_LOG.md); equal since (CPU here,
+    CUDA in tests/test_norm_layouts.py), and these tests keep it so."""
+    codes = _spawn(_rank, world, str(tmp_path), "cpu", norm_type, "adamw")
+    assert codes == [0] * world, codes
+    got = [torch.load(os.path.join(str(tmp_path), f"r{r}.pt"), weights_only=False) for r in range(world)]
+    for clip in (0.05, None):
+        params, opt, res = _one_process(world, "cpu", norm_type, "adamw", clip=clip, canonical=None)
+        for mode, kw in MODES.items():
+            if kw.get("clip", 0.05) != clip:
+                continue
+            for g in got:
+                assert g[mode]["res"] == res, (mode, g[mode]["res"], res)
+                assert _same(g[mode]["params"], params), mode
+                for s in opt:
+                    assert _same(g[mode]["opt"][s], opt[s]), (mode, s)
+

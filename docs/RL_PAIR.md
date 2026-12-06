@@ -16,15 +16,14 @@ differently for the same token position, and which ATen op inside it.
 truestar rlpair pair.py                          # text report
 truestar rlpair pair.py --format agent           # versioned JSON for agents
 truestar rlpair pair.py --device cuda --batch-sizes 2,7,64 --strict --json out.json
-truestar rlpair pair.py --device cuda --kernels rl --strict --tp 2   # on the shared RL kernels
+truestar rlpair pair.py --device cuda --strict --tp 2      # also TP 1 against tp_logits(..., 2)
 ```
 
-`--kernels rl` runs both sides on `truestar.rlkernels` (one batch and position invariant kernel
-set for the training forward, prefill and decode, docs/RL_KERNELS.md) and requires bitwise equal
-logprobs; when they are not, the first op whose kernel differs between the trainer and the
-sampler is named (TS185). `--tp N` compares the trainer at TP 1 with the pair file's
-`tp_logits(model, tokens, N)` bitwise (TS186); in the shipped example that is a one device
-simulation.
+`--tp N` compares the trainer at TP 1 with the pair file's `tp_logits(model, tokens, N)` bitwise
+(TS186). `--kernels rl`, which ran both sides inside PyTorch on the 0.2 RL kernel set, was removed
+in 0.3 and is refused with the native path: `truestar.onpolicy` on
+`CompiledExecutor(policy_invariant=True)` (docs/ONPOLICY.md, docs/RL_KERNELS.md). TS185 and TS187
+belonged to it and are no longer emitted.
 
 ```python
 from truestar.rlpair import pair_check
@@ -153,5 +152,5 @@ to 0.6, with no module, no position and no op.
   fold the batch into another dim (B times S rows of a matmul input) are not compared at op level.
 * Recording keeps every module input and output on the CPU, so memory grows with model size and
   sequence length; the check is meant for short sequences and small batches.
-* Shared kernels for prefill, decode and the training forward are in docs/RL_KERNELS.md
-  (`--kernels rl`); tensor parallel there is a one device simulation, no real multi GPU run.
+* Bitwise equal trainer and sampler logprobs come from the native path, docs/ONPOLICY.md; rlpair
+  checks any pair from outside.

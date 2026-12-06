@@ -214,6 +214,15 @@ def permute_qk(w: torch.Tensor, n_heads: int) -> torch.Tensor:
     return w.reshape(n_heads, 2, d // 2, inp).transpose(1, 2).reshape(out, inp)
 
 
+def _rope_theta(cfg) -> float:
+    """rope_theta of a transformers LlamaConfig: an attribute before transformers 5, an entry of
+    rope_parameters since."""
+    theta = getattr(cfg, "rope_theta", None)
+    if theta is None:
+        theta = (getattr(cfg, "rope_parameters", None) or {}).get("rope_theta", 10000.0)
+    return float(theta)
+
+
 def to_gguf(model: TinyLlama, path: str, *, theta: Optional[float] = None, eps: Optional[float] = None,
             transpose: Sequence[str] = (), skip_permute: Sequence[str] = (), rope_scale: Optional[float] = None,
             add_bos: bool = True, float_type: str = "F32", heads: Optional[int] = None,
@@ -264,7 +273,7 @@ def to_gguf(model: TinyLlama, path: str, *, theta: Optional[float] = None, eps: 
         "llama.attention.head_count": gguf.Meta(heads or H_, gguf.U32),
         "llama.attention.head_count_kv": gguf.Meta(KV_, gguf.U32),
         "llama.rope.dimension_count": gguf.Meta(HD_, gguf.U32),
-        "llama.rope.freq_base": gguf.Meta(float(theta if theta is not None else cfg.rope_theta), gguf.F32),
+        "llama.rope.freq_base": gguf.Meta(float(theta if theta is not None else _rope_theta(cfg)), gguf.F32),
         "llama.attention.layer_norm_rms_epsilon": gguf.Meta(float(eps if eps is not None else cfg.rms_norm_eps), gguf.F32),
         "llama.vocab_size": gguf.Meta(cfg.vocab_size, gguf.U32),
         "tokenizer.ggml.model": "llama",

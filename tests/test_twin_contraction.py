@@ -93,7 +93,9 @@ def test_twin_configs_have_no_split_k_and_fit_two_weights():
                 assert (c["BK"], c["KTAIL"]) == (64, True)
             # two weight slabs and the activation per stage fit the shared memory budget
             assert (c["BM"] + 2 * c["BN"]) * c["BK"] * 4 * c["num_stages"] <= tb.smem_budget()
-            assert "split K" in tb.check_config(p, {"s0": M}, dict(c, SPLIT_K=2))
+            # a twin over deterministic K chunks may run programs along them (one partial per sum per
+            # chunk, codegen 17); strict float32 twins keep one program by default
+            assert tb.check_config(p, {"s0": M}, dict(c, SPLIT_K=2)) is None
     q = tb.generate(ir.canonicalize(kern)[0], {})[1]
     for M in (1, 32, 512):
         assert tb.default_config(q, {"s0": M})["SPLIT_K"] == 1

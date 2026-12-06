@@ -1,4 +1,4 @@
-"""Run a ``.tsx`` artifact with nothing but the file.
+"""Run a ``.tstar`` artifact with nothing but the file.
 
 No torch.export, no model class, no model source: the artifact holds the whole program and its
 weights. Execution goes through an executor chosen by name. Today the only executor is
@@ -7,9 +7,11 @@ compiled executor plugs in through ``register_executor`` without changing caller
 
 Command line::
 
-    python -m truestar.export.runner model.tsx inputs.pt [-o outputs.pt] [--info]
+    python -m truestar.export.runner model.tstar inputs.safetensors [-o outputs.safetensors] [--info]
 
-``inputs.pt`` holds a tensor or a list or tuple of tensors (loaded with ``weights_only=True``).
+``inputs.safetensors`` holds a tensor, a list or a dict of tensors, written by
+``truestar.interop.safeload.save_structured``. A pickle (``.pt``) inputs file is refused (TS1980)
+unless ``--allow-pickle`` is given; it is then read in a separate process (docs/SAFE_LOADING.md).
 """
 
 from __future__ import annotations
@@ -78,7 +80,7 @@ class Runner:
                  device_tolerance: Optional[float] = None):
         _ensure_executor(executor)
         if executor not in EXECUTORS:
-            raise ValueError(f"unknown executor {executor!r}; available: {sorted(EXECUTORS)}")
+            raise ValueError(f"[TS1812] unknown executor {executor!r}; available: {sorted(EXECUTORS)}")
         self.artifact = artifact
         self.program = artifact.program
         self.executor = executor
@@ -234,13 +236,14 @@ class Runner:
     def _run_flat(self, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
         p = self.program
         if len(inputs) != len(p.inputs):
-            raise IRError(f"{p.name} takes {len(p.inputs)} inputs ({self.signature()}), got {len(inputs)}")
+            raise IRError(f"{p.name} takes {len(p.inputs)} inputs ({self.signature()}), got {len(inputs)}",
+                          code="TS2167")
         for v, t in zip(p.inputs, inputs):
             if not isinstance(t, torch.Tensor):
-                raise IRError(f"input %{v.name} must be a tensor, got {type(t).__name__}")
+                raise IRError(f"input %{v.name} must be a tensor, got {type(t).__name__}", code="TS2167")
             if t.dtype != v.type.dtype:
                 raise IRError(f"input %{v.name} is {t.dtype} but the artifact declares {v.type}; cast it with "
-                              f".to({v.type.dtype})")
+                              f".to({v.type.dtype})", code="TS2167")
         order = (self.evidence or {}).get("native_inputs")
         if order and self.executor != "reference" and not self.fold_weights:
             # a native artifact: compile the native function's own program (weights as inputs), so a
@@ -284,23 +287,25 @@ class Runner:
         if io is None:
             if kwargs:
                 raise IRError(f"{self.program.name} was exported without a stored input structure; pass its "
-                              f"{len(self.program.inputs)} input tensors positionally")
+                              f"{len(self.program.inputs)} input tensors positionally", code="TS2167")
             return self._run_flat(args)
         args_spec, kw_spec = io["inputs"]["children"]
         names = io.get("arg_names") or []
         want_pos = len(args_spec["children"])
         if len(args) != want_pos:
             raise pytree.StructureError("", f"{self.program.name} was exported with {want_pos} positional "
-                                            f"argument(s) ({', '.join(names) or '...'}), got {len(args)}")
+                                            f"argument(s) ({', '.join(names) or '...'}), got {len(args)}",
+                                            code="TS2167")
         inputs = self.program.inputs
 
         def check(path, t, i):
             v = inputs[i]
             if t.dtype != v.type.dtype:
                 raise pytree.StructureError(path, f"is {t.dtype} but the artifact declares {v.type}; cast it "
-                                                  f"with .to({v.type.dtype})")
+                                                  f"with .to({v.type.dtype})", code="TS2167")
             if t.dim() != v.type.rank or any(isinstance(d, int) and d != s for d, s in zip(v.type.shape, t.shape)):
-                raise pytree.StructureError(path, f"has shape {list(t.shape)} but the artifact declares {v.type}")
+                raise pytree.StructureError(path, f"has shape {list(t.shape)} but the artifact declares {v.type}",
+                                            code="TS2167")
 
         is_t = lambda x: isinstance(x, torch.Tensor)  # noqa: E731
         count = [0]
@@ -313,7 +318,8 @@ class Runner:
         if missing or extra:
             parts = ([f"missing keyword argument{'s' if len(missing) > 1 else ''} {', '.join(missing)}"] if missing else [])                 + ([f"unexpected keyword argument{'s' if len(extra) > 1 else ''} {', '.join(extra)}"] if extra else [])
             raise pytree.StructureError(missing[0] if missing else extra[0],
-                                        "; ".join(parts) + f" (exported with keywords: {', '.join(want_kw) or 'none'})")
+                                        "; ".join(parts) + f" (exported with keywords: {', '.join(want_kw) or 'none'})",
+                                        code="TS2167")
         for k, spec in zip(want_kw, kw_spec.get("children", [])):
             leaves += pytree.match(spec, kwargs[k], is_t, k, check, count)
         return pytree.unflatten(io["outputs"], self._run_flat(leaves))
@@ -325,10 +331,14 @@ def load(path: str, **kw: Any) -> Runner:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(prog="truestar run", description="run a .tsx artifact")
+    p = argparse.ArgumentParser(prog="truestar run", description="run a .tstar artifact")
     p.add_argument("artifact")
-    p.add_argument("inputs", nargs="?", help=".pt file with a tensor or a list of tensors")
-    p.add_argument("-o", "--output", help="write the outputs (a list of tensors) here with torch.save")
+    p.add_argument("inputs", nargs="?", help="a .safetensors file with a tensor, a list or a dict of tensors "
+                   "(truestar.interop.safeload.save_structured), or a .pt file with --allow-pickle")
+    p.add_argument("--allow-pickle", action="store_true",
+                   help="read a .pt inputs file you trust (in a separate process); refused by default (TS1980)")
+    p.add_argument("-o", "--output", help="write the outputs (a list of tensors) here: safetensors for a "
+                   ".safetensors name (safeload.save_structured), else torch.save")
     p.add_argument("--info", action="store_true", help="print the signature and the verification evidence")
     p.add_argument("--executor", default="reference", choices=sorted(set(EXECUTORS) | set(COMPILED_EXECUTORS)))
     p.add_argument("--verify-device", action="store_true",
@@ -352,7 +362,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(r.evidence, indent=2, sort_keys=True))
         if not a.inputs:
             return 0
-    x = torch.load(a.inputs, weights_only=True)
+    from ..interop import safeload
+    try:
+        x = safeload.load_structured(a.inputs, allow_pickle=a.allow_pickle)
+    except (safeload.SafeLoadError, OSError) as e:   # a folder or an unreadable file: a usage error
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     from .. import pytree
     try:
         if isinstance(x, dict):            # keyword arguments, as exported
@@ -368,7 +383,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for pth, o in zip(paths, leaves):
         print(f"{pth or 'output'}: {str(o.dtype).replace('torch.', '')}{list(o.shape)}")
     if a.output:
-        torch.save(outs, a.output)
+        if a.output.endswith(".safetensors"):
+            safeload.save_structured(list(outs) if isinstance(outs, tuple) else outs, a.output)
+        else:
+            torch.save(outs, a.output)
     return 0
 
 

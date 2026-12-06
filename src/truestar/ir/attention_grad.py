@@ -106,7 +106,7 @@ def _reference_grad_rows(q, k, v, do, scale, causal, lo, hi):
 def _ref(attrs, args, shape):
     # the interpreter's compute dtype: float64 for the reference, float32 for the independent float32
     # evaluation the end to end check compares against (accept_ill_conditioned, docs/COMPILER.md)
-    q, k, v, _o, do = (a.to(reference.COMPUTE_DTYPE) for a in args)
+    q, k, v, _o, do = (a.to(reference.compute_dtype()) for a in args)
     return torch.stack(reference_grad(q, k, v, do, float(attrs["scale"]), bool(attrs["is_causal"])))
 
 
@@ -187,7 +187,7 @@ def register_lowering(lowering) -> None:
         e.op("cat", *parts, dim=0, out=n.output)
 
 
-def register_vmap(batch_rule) -> None:
+def register_batching(batch_rule) -> None:
     @batch_rule(OP)
     def _batch(bt, n, ins):
         """Every operand has the same shape: unbatched ones are expanded along the batch dim, the op

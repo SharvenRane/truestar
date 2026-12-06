@@ -15,6 +15,32 @@ from truestar.interop import DLPackError, from_dlpack, inspect_capsule, to_dlpac
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
+@pytest.fixture(autouse=True)
+def _own_cuda_stream():
+    """Every test here runs on the device's default stream, taken explicitly, whatever an earlier test in
+    the same process left current, and gets the caller's stream back however it ends. A capture that an
+    earlier test broke (torch 2.11: its exit raises and never leaves the capture stream) left that stream
+    current and a capture error pending for the next read: in a shared GPU suite run (integ 939e1917
+    grp_00, after test_cover4_ops' xfail) the stream check here then saw a capture stream handle and the
+    two stream wait cases failed in the CUDA generator. The pending error is taken by one throwaway read."""
+    if not torch.cuda.is_available():
+        yield
+        return
+    try:
+        torch.zeros(1, device="cuda").item()
+    except RuntimeError as err:             # an earlier test's broken capture, not this test's business
+        if "captur" not in str(err).lower():
+            raise
+    with torch.cuda.stream(torch.cuda.default_stream()):
+        yield
+
+
+def _cpu_randn(*shape, seed):
+    """Random float32 values made on the CPU (a seeded generator), then moved: the CUDA generator, which a
+    broken capture elsewhere in the process can leave unusable, is not involved."""
+    return torch.randn(*shape, generator=torch.Generator().manual_seed(seed)).cuda()
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float16, np.float64, np.int64, np.int32, np.uint8, np.bool_])
 def test_numpy_zero_copy(dtype):
     a = (np.arange(24).reshape(2, 3, 4) % 3).astype(dtype)
@@ -96,7 +122,7 @@ def test_cross_device_needs_copy_true():
 
 
 def test_native_function_takes_numpy_inputs():
-    @truestar.function
+    @truestar.native
     def layer(x: Tensor["B", 4], w: Tensor[4, 3]) -> Tensor["B", 3]:
         return ops.tanh(x @ w)
 
@@ -145,9 +171,13 @@ def test_cuda_zero_copy_and_stream_handles():
     p = Producer(x)
     t = from_dlpack(p)
     assert t.data_ptr() == x.data_ptr() and t.device == x.device
-    # DLPack: on CUDA the legacy default stream is 1 (0 is ambiguous); on ROCm the default stream is 0
+    # DLPack: on CUDA the legacy default stream is 1 (0 is ambiguous); on ROCm the default stream is 0.
+    # The consumer stream is the current one; the fixture makes it the default stream, and the expected
+    # handle is read from it rather than assumed
     hip = bool(getattr(torch.version, "hip", None))
-    assert p.streams[-1] == (0 if hip else 1)
+    cur = torch.cuda.current_stream().cuda_stream
+    assert cur == torch.cuda.default_stream().cuda_stream
+    assert p.streams[-1] == (cur if cur != 0 else (0 if hip else 1))
     side = torch.cuda.Stream()
     from_dlpack(p, stream=side)
     assert p.streams[-1] == side.cuda_stream
@@ -195,8 +225,8 @@ def test_cuda_consumer_stream_waits_for_the_producer_under_load(producer):
     before the producer finished): its pass through path skipped the wait."""
     make = (lambda y: y) if producer == "torch tensor" else Producer
     hog_stream = torch.cuda.Stream()
-    hog_a = torch.randn(4096, 4096, device="cuda")
-    a = torch.randn(2048, 2048, device="cuda")
+    hog_a = _cpu_randn(4096, 4096, seed=1)
+    a = _cpu_randn(2048, 2048, seed=2)
     torch.cuda.synchronize()
     bad = sum(not _stream_trial(make, hog_a, hog_stream, a) for _ in range(20))
     assert bad == 0, f"{bad} of 20 exchanges read the tensor before the producer stream finished"
@@ -213,3 +243,56 @@ def test_torch_tensor_stream_handling():
         from_dlpack(x, stream=0)
     with pytest.raises(DLPackError, match="no streams"):
         from_dlpack(torch.ones(2), stream=side)
+
+
+class _RocmProducer:
+    """A foreign producer that says its array is on ROCm (DLPack device type 10): records the stream the
+    consumer asks for, then stops the import (no GPU is needed to judge the stream)."""
+
+    def __init__(self):
+        self.streams = []
+
+    def __dlpack_device__(self):
+        return (10, 0)
+
+    def __dlpack__(self, stream=None, max_version=None):
+        self.streams.append(stream)
+        raise BufferError("stop after the stream was passed")
+
+
+@pytest.mark.parametrize("bad", [1, 2, -2])
+def test_rocm_streams_1_and_2_are_refused_before_the_producer_sees_them(bad):
+    """The array API standard, __dlpack__ on ROCm: None, 0 (the default stream) or a number above 2; "Using 1
+    and 2 is not supported". Before: 1 and 2 (and -2) were passed to a ROCm producer as they came."""
+    p = _RocmProducer()
+    with pytest.raises(DLPackError) as ei:
+        from_dlpack(p, stream=bad)
+    assert ei.value.code == "dlpack_bad_stream" and p.streams == []
+    assert ("ROCm" in str(ei.value)) == (bad != -2)
+
+
+@pytest.mark.parametrize("good", [0, 3, 12345, -1])
+def test_rocm_default_stream_0_and_handles_above_2_reach_the_producer(good):
+    p = _RocmProducer()
+    with pytest.raises(DLPackError) as ei:
+        from_dlpack(p, stream=good)
+    assert ei.value.code == "dlpack_refused_by_producer" and p.streams == [good]
+
+
+@cuda
+def test_this_builds_gpu_streams_follow_its_own_dlpack_kind():
+    """A torch GPU tensor is ROCm on a HIP build: 1 and 2 are refused there (0 is the default stream), and
+    0 is refused on CUDA (ambiguous)."""
+    x = torch.arange(8.0, device="cuda")
+    if getattr(torch.version, "hip", None):
+        for bad in (1, 2):
+            with pytest.raises(DLPackError, match="ROCm"):
+                from_dlpack(x, stream=bad)
+            with pytest.raises(DLPackError, match="ROCm"):
+                to_dlpack(x, stream=bad)
+        assert from_dlpack(x, stream=0).data_ptr() == x.data_ptr()
+    else:
+        with pytest.raises(DLPackError, match="ambiguous"):
+            from_dlpack(x, stream=0)
+        assert from_dlpack(x, stream=1).data_ptr() == x.data_ptr()
+        assert from_dlpack(x, stream=2).data_ptr() == x.data_ptr()

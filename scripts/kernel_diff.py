@@ -13,7 +13,7 @@ manifest, and compares the manifests of two commits.
     python scripts/kernel_diff.py diff base.json head.json [--strict] [--show]
 
     # build both sides and compare (BASE and HEAD are git refs; HEAD defaults to the working tree)
-    python scripts/kernel_diff.py compare wt/v0.2-rc [HEAD] [--set core] [--jobs 4]
+    python scripts/kernel_diff.py compare a development branch [HEAD] [--set core] [--jobs 4]
 
     python scripts/kernel_diff.py list [--set full]        # the program names
 
@@ -296,6 +296,12 @@ class _Buf:
     def __init__(self, shape, ptr: int):
         self.shape = tuple(shape)
         self._ptr = ptr
+
+    def numel(self):
+        n = 1
+        for d in self.shape:
+            n *= int(d)
+        return n
 
     def stride(self):
         st, n = [], 1

@@ -1,0 +1,306 @@
+"""Triton compiles of generated kernels in worker processes.
+
+A cold first call compiles several Triton binaries at once in the prefetch threads
+(kernel/compiler.py, ``_submit_prefetch``). Triton's front end (the Python AST walk that builds
+the TTIR) holds the GIL, and so does the calling process's own work beside it (lowering, the Lumen
+GEMM timing loop, the float64 reference), so those threads take turns: encoder cold first result,
+L40S, 2026-12-06: its attention kernel compiled in 1.57 s alone and in 2.35 s beside the program's
+other two compiles and the calling thread. Here each compile that misses the cache runs in a worker
+process instead (no torch, no CUDA context: ``triton.compile`` for an explicit target writes its
+binary into the same TRITON_CACHE_DIR), and the calling thread then takes Triton's own compile()
+path, which finds that binary in the cache. A binary is the same whichever process compiles it
+(the same source, signature, constants, attributes, options, target and Triton install), so no
+result changes. Anything unexpected (no worker, a worker that fails or dies, a job that cannot be
+pickled) leaves the compile to the calling thread, as before.
+
+``TRUESTAR_TRITON_PROCS=0`` compiles in the calling process (threads), as before this module.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from typing import Optional
+
+stats = {"started": 0, "routed": 0, "failed": 0}
+
+
+def enabled() -> bool:
+    """False when TRUESTAR_TRITON_PROCS is 0, off, false or no (Triton compiles in this process)."""
+    return os.environ.get("TRUESTAR_TRITON_PROCS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+class _Worker:
+    def __init__(self, proc):
+        self.proc = proc
+        self.lock = threading.Lock()
+
+
+class _Pool:
+    """Worker processes (``_child``), started once per process and kept. Each worker serves one
+    job at a time; a caller takes a free worker (or waits for one), so at most ``n`` compiles run
+    at once, the size of the prefetch thread pool."""
+
+    def __init__(self, n: int):
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                   TRUESTAR_TRITON_PROCS="0")
+        env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+        self.free = []
+        self.all = []
+        self.cv = threading.Condition()
+        for _ in range(n):
+            try:
+                p = subprocess.Popen([sys.executable, "-c", "from truestar.kernel.triton_procs import _child; _child()"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     env=env, bufsize=0)
+            except OSError:
+                break
+            w = _Worker(p)
+            self.free.append(w)
+            self.all.append(w)
+            stats["started"] += 1
+
+    def take(self) -> Optional[_Worker]:
+        with self.cv:
+            while not self.free:
+                if not self.all:
+                    return None
+                self.cv.wait()
+            return self.free.pop()
+
+    def give(self, w: _Worker, alive: bool) -> None:
+        with self.cv:
+            if alive:
+                self.free.append(w)
+            else:
+                if w in self.all:
+                    self.all.remove(w)
+                try:
+                    w.proc.kill()
+                    w.proc.wait()
+                except OSError:
+                    pass
+            self.cv.notify()
+
+    def close(self) -> None:
+        with self.cv:
+            for w in self.all:
+                try:
+                    w.proc.stdin.close()
+                except OSError:
+                    pass
+            for w in self.all:
+                try:
+                    w.proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    w.proc.kill()
+                    w.proc.wait()
+            self.all, self.free = [], []
+            self.cv.notify_all()
+
+
+_pool: Optional[_Pool] = None
+_pool_lock = threading.Lock()
+
+
+def start(n: Optional[int] = None) -> None:
+    """Start the workers (once per process; they import Triton while the program lowers)."""
+    global _pool
+    if not enabled():
+        return
+    with _pool_lock:
+        if _pool is not None:
+            return
+        import atexit
+        from . import tune
+        _pool = _Pool(n or tune._workers())
+        atexit.register(close)
+
+
+def close() -> None:
+    """Stop the workers (at exit; tests)."""
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+            _pool = None
+
+
+def compile_in_worker(src, target, options, env_vars, triton_dir: str) -> bool:
+    """Compile ``src`` (a Triton ASTSource of a generated kernel module) in a worker into
+    ``triton_dir``. True when the worker wrote the binary; False leaves the compile to the caller."""
+    import pickle
+    import struct
+    pool = _pool
+    if pool is None or not enabled():
+        return False
+    try:
+        fn = src.fn
+        mod = fn.fn.__module__
+        import sys
+        path = getattr(sys.modules.get(mod), "__file__", None)
+        if not path:
+            return False
+        parts = (path, mod, fn.fn.__name__, dict(src.signature), dict(src.constants),
+                 dict(src.attrs or {}), target, dict(options or {}), dict(env_vars), triton_dir)
+        job = pickle.dumps(parts)
+        ident = repr((parts[:3], sorted(parts[3].items()), sorted((repr(k), repr(v)) for k, v in parts[4].items()),
+                      sorted((repr(k), repr(v)) for k, v in parts[5].items()), repr(target),
+                      sorted((str(k), repr(v)) for k, v in parts[7].items()), sorted(parts[8].items()), triton_dir))
+    except Exception:  # noqa: BLE001 (not picklable: the caller compiles)
+        return False
+    with _inflight_lock:            # the same request already sent (compile_early): wait for it
+        ev = _inflight.get(ident)
+        mine = ev is None
+        if mine:
+            ev = _inflight[ident] = [threading.Event(), False]
+    if not mine:
+        ev[0].wait()
+        return ev[1]
+    try:
+        ev[1] = _send(pool, job, src)
+    finally:
+        ev[0].set()
+    return ev[1]
+
+
+_inflight: dict = {}
+_inflight_lock = threading.Lock()
+
+
+def _send(pool, job, src) -> bool:
+    import struct
+    w = pool.take()
+    if w is None:
+        return False
+    ok, alive = False, True
+    try:
+        with w.lock:
+            w.proc.stdin.write(struct.pack("<I", len(job)) + job)
+            w.proc.stdin.flush()
+            launcher_ahead(src)
+            r = w.proc.stdout.read(1)
+        if r == b"\x01":
+            ok = True
+        elif r != b"\x00":
+            alive = False       # the worker died
+    except (OSError, ValueError):     # a broken or closed pipe: the caller compiles
+        alive = False
+    finally:
+        pool.give(w, alive)
+    stats["routed" if ok else "failed"] += 1
+    return ok
+
+
+early_stats = {"sent": 0, "skipped": 0}
+
+
+def compile_early(fn, args, meta, capability) -> None:
+    """Send a prefetch's compile to a worker before Triton's driver exists (in a cold cache the
+    driver's C utilities take a 0.3 s host compile, and every warmup waits for them: encoder cold
+    first result, its attention kernel's compile started 0.35 s after the dry run asked for it).
+
+    The request is formed as JITFunction.run forms it for a warmup (the binder of the kernel's
+    signature over the same arguments, then _pack_args), with the target the driver would report
+    (``cuda``, the device's capability, warp size 32), and compiled in a thread of its own here. The
+    warmup that follows forms its request again; compile_in_worker matches it to this one and waits
+    for it, so nothing is compiled twice. A request formed differently is only a compile that no one
+    reads: the warmup's own request compiles as before."""
+    pool = _pool
+    if pool is None or not enabled():
+        early_stats["skipped"] += 1
+        return
+    try:
+        from triton import knobs
+        from triton.backends.compiler import GPUTarget
+        from triton.compiler.compiler import ASTSource, get_cache_invalidating_env_vars, make_backend
+        from triton.runtime.jit import JITFunction, MockTensor, create_function_from_signature
+        if not isinstance(fn, JITFunction):
+            early_stats["skipped"] += 1
+            return
+        target = GPUTarget("cuda", capability[0] * 10 + capability[1], 32)
+        backend = make_backend(target)
+        binder = create_function_from_signature(fn.signature, fn.params, backend)
+        kwargs = dict(meta)
+        kwargs["debug"] = kwargs.get("debug", fn.debug) or knobs.runtime.debug
+        kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+        bound_args, specialization, options = binder(*map(MockTensor.wrap_dtype, args), **kwargs)
+        options, signature, constexprs, attrs = fn._pack_args(backend, kwargs, bound_args, specialization, options)
+        src = ASTSource(fn, signature, constexprs, attrs)
+        env_vars = get_cache_invalidating_env_vars()
+        tdir = os.environ.get("TRITON_CACHE_DIR")
+        if not tdir:
+            early_stats["skipped"] += 1
+            return
+    except Exception:  # noqa: BLE001 (another Triton layout: the warmup compiles as before)
+        early_stats["skipped"] += 1
+        return
+    early_stats["sent"] += 1
+    threading.Thread(target=compile_in_worker, args=(src, target, options.__dict__, env_vars, tdir),
+                     daemon=True, name="truestar-triton-early").start()
+
+
+launcher_stats = {"built": 0, "failed": 0}
+
+
+def launcher_ahead(src) -> None:
+    """Build the C launcher of ``src``'s binary into Triton's cache while the worker compiles it.
+
+    Triton builds a launcher (a host C compile, 0.2 to 0.3 s) at a binary's first load, and the
+    prefetch built it right after the compile (compiler._prebuild_launcher), on the first call's
+    critical path: encoder cold first result, the attention kernel's launcher ended 0.25 s after
+    its compile. The launcher's C source depends only on the kernel's signature, its constants and
+    its tensor descriptors (none in a generated Truestar kernel), all known before the compile, so
+    it is built here with the very arguments Triton's CudaLauncher passes; the later load finds it
+    under the same key. A different source (another Triton layout, descriptors after all) only means
+    the load builds its own, as before."""
+    try:
+        from triton.backends.nvidia import driver as nd
+        constants = dict(getattr(src, "constants", {}) or {})
+        arg_idx = lambda x: (src.fn.arg_names.index(x), ) if isinstance(x, str) else x  # noqa: E731
+        constants = {arg_idx(i): v for i, v in constants.items()}
+        signature = dict(src.signature)
+        text = nd.make_launcher(constants, signature, [])
+        nd.compile_module_from_src(src=text, name="__triton_launcher", library_dirs=nd.library_dirs(),
+                                   include_dirs=nd.include_dirs, libraries=nd.libraries)
+        launcher_stats["built"] += 1
+    except Exception:  # noqa: BLE001 (the load builds it and raises what it raises)
+        launcher_stats["failed"] += 1
+
+
+def _child() -> None:
+    """A worker: length prefixed pickled jobs on stdin, one byte back per job (1 compiled, 0 the
+    compile raised: the caller compiles it and raises what it raises)."""
+    import importlib.util
+    import pickle
+    import struct
+    import sys
+    inp = sys.stdin.buffer
+    out = os.fdopen(os.dup(1), "wb", 0)     # the reply channel; anything printed goes to stderr
+    os.dup2(2, 1)
+    import triton
+    from triton.compiler.compiler import ASTSource
+    mods = {}
+    while True:
+        head = inp.read(4)
+        if len(head) < 4:
+            return
+        try:
+            path, modname, fname, sig, consts, attrs, target, options, env_vars, tdir = \
+                pickle.loads(inp.read(struct.unpack("<I", head)[0]))
+            os.environ["TRITON_CACHE_DIR"] = tdir
+            m = mods.get((path, modname))
+            if m is None:
+                spec = importlib.util.spec_from_file_location(modname, path)
+                m = importlib.util.module_from_spec(spec)
+                sys.modules[modname] = m
+                spec.loader.exec_module(m)
+                mods[(path, modname)] = m
+            fn = getattr(m, fname)
+            triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options=options, _env_vars=env_vars)
+            out.write(b"\x01")
+        except Exception:  # noqa: BLE001
+            out.write(b"\x00")

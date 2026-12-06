@@ -219,19 +219,19 @@ def faults():
     ex = CompiledExecutor("cuda", sentinels="all")
     ex16 = CompiledExecutor("cuda", "float16", sentinels="all")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def nan_f(x: Tensor["B", 64]) -> Tensor["B", 64]:
         return ops.log(x) * 2.0 + 1.0
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def inf_f(x: Tensor["B", 64]) -> Tensor["B", 64]:
         return ops.exp(x * 50.0) - 1.0
 
-    @truestar.function(executor=ex16)
+    @truestar.native(executor=ex16)
     def ovf_f(x: Tensor["B", 64], w: Tensor[64, 64]) -> Tensor["B", 64]:
         return (x @ w) * 100.0
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def div_f(x: Tensor["B", 64]) -> Tensor["B", 64]:
         return x / x.sum(-1, keepdim=True)
 

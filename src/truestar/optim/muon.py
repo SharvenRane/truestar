@@ -81,7 +81,7 @@ def lr_ratio(rows: int, cols: int, adjust: str) -> float:
         return 0.2 * math.sqrt(max(rows, cols))
     if adjust == "none":
         return 1.0
-    raise ValueError(f"adjust_lr must be 'original', 'match_rms_adamw' or 'none', got {adjust!r}")
+    raise ValueError(f"[TS1806] adjust_lr must be 'original', 'match_rms_adamw' or 'none', got {adjust!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -164,13 +164,13 @@ class Muon(Optimizer):
         if self.adam_lr is not None:
             _schedule(self.adam_lr)
         if not 0.0 <= self.momentum < 1.0:
-            raise ValueError(f"momentum must be in [0, 1), got {self.momentum}")
+            raise ValueError(f"[TS1806] momentum must be in [0, 1), got {self.momentum}")
         if len(self.ns_coefficients) != 3:
-            raise ValueError("ns_coefficients must be three numbers (a, b, c)")
+            raise ValueError("[TS1806] ns_coefficients must be three numbers (a, b, c)")
         if not 0 <= int(self.ns_steps) <= 50:
-            raise ValueError(f"ns_steps must be in [0, 50], got {self.ns_steps}")
+            raise ValueError(f"[TS1806] ns_steps must be in [0, 50], got {self.ns_steps}")
         if self.ns_dtype not in _NS_DTYPES:
-            raise ValueError(f"ns_dtype must be one of {', '.join(_NS_DTYPES)}, got {self.ns_dtype!r}")
+            raise ValueError(f"[TS1806] ns_dtype must be one of {', '.join(_NS_DTYPES)}, got {self.ns_dtype!r}")
         lr_ratio(2, 1, self.adjust_lr)
         _check_beta("adam_b1", self.adam_b1)
         _check_beta("adam_b2", self.adam_b2)
@@ -222,7 +222,7 @@ class Muon(Optimizer):
             base = self.lr_at(s)
             if base > 0:
                 return self.adam_lr_at(s) / base
-        raise ValueError("adam_lr is set but lr is 0 for the first 100 steps; cannot compute the ratio")
+        raise ValueError("[TS1806] adam_lr is set but lr is 0 for the first 100 steps; cannot compute the ratio")
 
     def leaf(self, p, g, s, k):
         """Update one tensor: the orthogonalized momentum step for a matrix, an AdamW step for any other tensor.
@@ -604,7 +604,7 @@ def orthogonality_report(u: torch.Tensor, o: torch.Tensor, coefficients=DEFAULT_
         ValueError: when ``u`` is not 2D or ``o`` has another shape.
     """
     if u.dim() != 2 or tuple(o.shape) != tuple(u.shape):
-        raise ValueError(f"u and o must be 2D and of one shape, got {tuple(u.shape)} and {tuple(o.shape)}")
+        raise ValueError(f"[TS1808] u and o must be 2D and of one shape, got {tuple(u.shape)} and {tuple(o.shape)}")
     dtype = dtype or o.dtype
     exact, polar, S, hist = exact_iteration(u, coefficients, steps, eps)
     tol = float(S.max()) * max(u.shape) * _UNIT.get(u.dtype, 2.0 ** -52) if S.numel() else 0.0

@@ -243,6 +243,8 @@ def test_rounded_run_excuses_only_a_gradient_that_matches_it():
 def _portable_draw(seed, root_fault=0.0):
     import importlib.util
 
+    pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
+
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts",
                         "probe_fp16_parent_ties.py")
     spec = importlib.util.spec_from_file_location("probe_fp16_parent_ties", path)

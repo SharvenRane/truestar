@@ -8,7 +8,7 @@ For each runtime:
    bound (docs/TOLERANCE.md) are counted, and decisions are compared per row with near ties
    separated.
 2. **Two verdicts.** The file's own math is evaluated in float64 (onnx.reference, the TFLite rules in
-   tflite_graph, the IR reference for .tsx). Conversion verdict: file in float64 against the model
+   tflite_graph, the IR reference for .tstar). Conversion verdict: file in float64 against the model
    in float64. Runtime verdict: the runtime against the file in float64. A converter fault and a
    runtime fault are told apart instead of both showing up as "the outputs differ".
 3. **Precision.** A runtime whose error fits a correct float16 implementation (the float16
@@ -89,6 +89,29 @@ class Blame:
 
 @dataclass
 class RuntimeResult:
+    """What one runtime computed from the artifact, against the model in float64.
+
+    Args:
+        runtime: the runtime name, a key of `RUNTIMES`.
+        status: ``ok``, ``suspect``, ``divergent``, ``unavailable`` or ``failed``.
+        issues: ``(code, message)`` pairs.
+        outputs: one verdict per artifact output.
+        decisions: argmax decisions compared.
+        flips: decisions that differ from float64.
+        tie_flips: of those, flips at near ties.
+        precision: what the runtime computes in (precision probe results).
+        verdicts: further named verdicts of the run.
+        residency: where the runtime placed the work, when it reports it.
+        observer: per instrumented run, whether it agrees with the plain run (see `observer_check`).
+        blamed: the module the descent blamed, or None.
+        units_checked: the modules whose own error was measured.
+        fingerprint: the runtime's version and settings.
+        info: other information about the run.
+        seconds: wall time of the run.
+        raw: per sample outputs (not written to JSON).
+        unit_raw: per module outputs (not written to JSON).
+    """
+
     runtime: str
     status: str
     issues: List[Tuple[str, str]] = field(default_factory=list)
@@ -109,9 +132,16 @@ class RuntimeResult:
     unit_raw: Dict[str, List[np.ndarray]] = field(default_factory=dict)
 
     def add(self, code: str, msg: str):
+        """Append an issue.
+
+        Args:
+            code: the TS code.
+            msg: the message.
+        """
         self.issues.append((code, msg))
 
     def as_dict(self):
+        """The result as a JSON ready dict, without the raw outputs."""
         from ..codes import Issue
 
         return {"runtime": self.runtime, "status": self.status,
@@ -127,6 +157,18 @@ class RuntimeResult:
 
 @dataclass
 class ConformReport:
+    """The result of `conform` over every runtime.
+
+    Args:
+        artifact: the artifact's description (path, format, nodes, sha256 and more).
+        samples: number of input samples run.
+        results: one `RuntimeResult` per runtime.
+        golden: path of the golden bundle written, or None.
+        issues: ``(code, message)`` pairs about the artifact as a whole.
+        reference_seconds: wall time of the float64 reference.
+        units: number of modules named in the file.
+    """
+
     artifact: Dict[str, Any]
     samples: int
     results: List[RuntimeResult]
@@ -137,6 +179,8 @@ class ConformReport:
 
     @property
     def status(self) -> str:
+        """``failed`` when the artifact cannot be read or takes other inputs (TS620, TS637) or no runtime ran,
+        else the worst status of the runtimes that ran, a failed runtime counting as ``divergent``."""
         run = [r.status for r in self.results if r.status not in (UNAVAILABLE,)]
         if any(c for c, _ in self.issues if c in ("TS620", "TS637")):
             return FAILED
@@ -144,6 +188,7 @@ class ConformReport:
         return worst(*st) if st else FAILED
 
     def to_text(self) -> str:
+        """The report as human readable text, as printed by ``truestar conform``."""
         a = self.artifact
         lines = [f"truestar conform: {a['path']} ({a['format']}, {a['nodes']} nodes, sha256 "
                  f"{a['sha256'][:12]}), {self.samples} samples, {self.units} modules named in the file"]
@@ -228,7 +273,16 @@ def _as_tuple(x) -> tuple:
 def make_samples(example, n: int, seed: int = 0) -> List[tuple]:
     """Sample 0 is the example; the others draw each float tensor from a normal with the example's
     mean and std (per tensor), integer tensors are kept. Shapes stay those of the example, since
-    deployed files usually have static shapes."""
+    deployed files usually have static shapes.
+
+    Args:
+        example: a tensor or a tuple of forward arguments.
+        n: number of samples, the example included.
+        seed: seed of the generator.
+
+    Returns:
+        A list of `n` (at least 1) argument tuples.
+    """
     ex = _as_tuple(example)
     g = torch.Generator().manual_seed(seed)
     out = [ex]
@@ -258,7 +312,19 @@ def _rel(a: np.ndarray, b: np.ndarray):
 def observer_check(run_name: str, plain_a: List[np.ndarray], plain_b: List[np.ndarray],
                    instrumented: List[np.ndarray], threshold: float) -> Dict[str, Any]:
     """An instrumented run must agree with the plain run within the plain run's own run to run
-    noise; otherwise what it shows per node is not what the plain engine computes."""
+    noise; otherwise what it shows per node is not what the plain engine computes.
+
+    Args:
+        run_name: name of the instrumented run.
+        plain_a: outputs of a plain run.
+        plain_b: outputs of a second plain run, for the run to run noise.
+        instrumented: outputs of the instrumented run.
+        threshold: not used by the check.
+
+    Returns:
+        A dict with run, noise and effect (max abs differences), trusted (effect within noise) and
+        decisions_changed (row argmax changes of 2D outputs against the plain run).
+    """
     def mx(xs, ys):
         m = 0.0
         for x, y in zip(xs, ys):
@@ -623,6 +689,24 @@ def conform(model: nn.Module, example_inputs, artifact_path: str, *, runtimes: O
     `inputs`: explicit samples (each a tensor or tuple); otherwise `samples` are drawn around the
     example. `golden`: path of the bundle to write. `options[runtime]` passes runtime options and
     test hooks (`fault_instrumented`, `fault_outputs`: functions applied to outputs).
+
+    Args:
+        model: the PyTorch model the artifact was made from; the reference runs it in float64.
+        example_inputs: a tensor or a tuple of forward arguments.
+        artifact_path: the .onnx, .tflite, .pte or .tstar file.
+        runtimes: runtime names; an unknown name or one for another format raises ValueError.
+        samples: number of samples drawn around the example (see `make_samples`).
+        inputs: explicit samples, used instead of drawing them.
+        golden: path of the golden bundle to write, or None.
+        options: per runtime options and test hooks.
+        localize: name the module responsible when a runtime diverges.
+        model_file: the model file, recorded in the golden bundle.
+
+    Returns:
+        A `ConformReport`.
+
+    Raises:
+        ArtifactError: the artifact cannot be read or its format is not supported.
     """
     art = A.load(artifact_path)
     options = options or {}
@@ -678,7 +762,16 @@ def conform(model: nn.Module, example_inputs, artifact_path: str, *, runtimes: O
         t0 = time.perf_counter()
         try:
             _run_runtime(rt, art, ref, smp, specs, res, meaning)
-        except (R.RuntimeFailed, R.RuntimeUnavailable) as exc:
+        except R.RuntimeUnavailable as exc:
+            # the device turned out to be missing only when the runtime tried to use it: the same
+            # outcome as unavailable() saying so up front, never a divergence
+            res.status = UNAVAILABLE
+            res.add("TS621", str(exc))
+            if not explicit:
+                res.info["skipped"] = True
+            report.results.append(res)
+            continue
+        except R.RuntimeFailed as exc:
             res.status = FAILED
             res.add("TS636", str(exc))
         if res.status in (SUSPECT, DIVERGENT) and loc is not None and art.can_cut:

@@ -370,7 +370,10 @@ _CHUNK = 1 << 22
 
 def generate_torch(dist, shape, dtype, K, p=None, low=0, high=None, device="cpu",
                    start: int = 0) -> torch.Tensor:
-    """Vectorized torch ops on ``device``, in chunks of 4M elements to bound temporary memory."""
+    """Vectorized torch ops on ``device``, in chunks of 4M elements to bound temporary memory.
+    On MPS, which has no float64, the draw runs on the host and is copied: the same bits."""
+    if torch.device(device).type == "mps":
+        return generate_torch(dist, shape, dtype, K, p, low, high, "cpu", start).to(device)
     n = math.prod(shape)
     out = torch.empty(n, dtype=dtype, device=device)
     ks = as_i64(K)
@@ -385,14 +388,19 @@ def generate_batch(dist, shape, dtype, key, site, streams=(), p=None, low=0, hig
                    device="cpu") -> torch.Tensor:
     """A batch of draws, one per row: row k of the result (``shape[0]`` rows) is bit for bit
     ``generate(dist, shape[1:], dtype, key, site, list(streams) + [k])``, the draw with the batch
-    index as one more stream. That is what ``vmap`` gives each element of a ``random`` op
+    index as one more stream. That is what ``batched`` gives each element of a ``random`` op
     (``random_batched``, truestar/ir/random_batched.py). Vectorized over rows and elements with the
     torch implementation: the per row keys ``fold(K, k) = mix(mix(K) ^ k)`` are one ``_mix_t`` over
     ``arange(rows)``, so no Python loop over the batch.
 
     ``key`` may be an int64 tensor of ``shape[0]`` keys, one per row: row k is then
     ``generate(dist, shape[1:], dtype, key[k], site, list(streams) + [0])``, what row 0 of a batch
-    drawn with that key alone holds."""
+    drawn with that key alone holds.
+    On MPS, which has no float64, the draw runs on the host and is copied: the same bits."""
+    if torch.device(device).type == "mps":
+        if isinstance(key, torch.Tensor):
+            key = key.cpu()
+        return generate_batch(dist, shape, dtype, key, site, streams, p, low, high, "cpu").to(device)
     shape = tuple(int(d) for d in shape)
     check_params(dist, dtype, p, low, high)
     if not shape:

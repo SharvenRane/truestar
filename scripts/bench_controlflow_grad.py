@@ -26,7 +26,7 @@ from truestar.ir.autodiff import grad  # noqa: E402
 H, I, B = 32, 16, 4
 
 
-@truestar.function
+@truestar.native
 def rnn_loss(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor[()]:
     h = ops.zeros((x.shape[0], 32))
     for t in range(x.shape[1]):

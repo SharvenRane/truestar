@@ -1,6 +1,6 @@
-"""R6 benchmark: derived tolerances (`truestar.assert_close`) against hand picked ones.
+"""R6 benchmark: derived tolerances (`truestar.assert_derived_close`) against hand picked ones.
 
-For every case of truestar.kernelbench whose bug shows on the example input (cases that need
+For every case of truestar.kernelcases whose bug shows on the example input (cases that need
 strided inputs, large values or another shape are for `truestar kernel`, scripts/bench_kernel_check.py),
 and for several input draws, it asks four checkers whether the candidate's output is right:
 
@@ -23,7 +23,7 @@ import time
 
 import torch
 
-from truestar import kernelbench
+from truestar import kernelcases
 from truestar.tolerance import clear_cache, close_report
 
 
@@ -56,7 +56,7 @@ def _run_case(case, draw, device):
 
 def cuda_cases():
     """Correct float32 kernels under TF32 flags and a cuBLAS float16 GEMM, on the GPU."""
-    C = kernelbench.Case
+    C = kernelcases.Case
     out = []
 
     def mm_cuda_tf32(a, b):
@@ -67,10 +67,10 @@ def cuda_cases():
         finally:
             torch.backends.cuda.matmul.allow_tf32 = old
 
-    out.append(C("cuda_mm_cublas_fp16", kernelbench.mm_ref, lambda a, b: a @ b, True,
-                 kernelbench._mm_inputs, dict(M=256, K=4096, N=200), torch.float16))
-    out.append(C("cuda_mm_tf32_policy_fp32", kernelbench.mm_ref, mm_cuda_tf32, True,
-                 kernelbench._mm_inputs, dict(M=256, K=4096, N=200), torch.float32,
+    out.append(C("cuda_mm_cublas_fp16", kernelcases.mm_ref, lambda a, b: a @ b, True,
+                 kernelcases._mm_inputs, dict(M=256, K=4096, N=200), torch.float16))
+    out.append(C("cuda_mm_tf32_policy_fp32", kernelcases.mm_ref, mm_cuda_tf32, True,
+                 kernelcases._mm_inputs, dict(M=256, K=4096, N=200), torch.float32,
                  note="TF32 enabled while checking, so the policy is TF32"))
     return out
 
@@ -82,7 +82,7 @@ def main(argv=None):
     ap.add_argument("--json", default=None)
     a = ap.parse_args(argv)
     torch.set_num_threads(2)
-    cases = [c for c in kernelbench.cases() if not c.needs]
+    cases = [c for c in kernelcases.cases() if not c.needs]
     runs = [(c, "cpu") for c in cases]
     if a.cuda and torch.cuda.is_available():
         runs += [(c, "cuda") for c in cuda_cases()]

@@ -82,7 +82,11 @@ if __name__ == "__main__":
 
 
 class GoldenError(RuntimeError):
-    """The bundle is missing, damaged or of an unknown version (TS632)."""
+    """The bundle is missing, damaged or of an unknown version (TS632).
+
+    Args:
+        *args: the message, as for RuntimeError.
+    """
 
 
 def _npy(a: np.ndarray) -> bytes:
@@ -119,6 +123,15 @@ class Writer:
 
 
 class Bundle:
+    """A golden bundle opened for reading; every file is checked against the manifest's sha256 on open.
+
+    Args:
+        path: the bundle file.
+
+    Raises:
+        GoldenError: the file is missing, not a bundle, of another version, or a file in it is damaged.
+    """
+
     def __init__(self, path: str):
         self.path = path
         try:
@@ -144,15 +157,36 @@ class Bundle:
                 raise GoldenError(f"{path}: {name} is damaged (sha256 differs from the manifest)")
 
     def array(self, name: str) -> np.ndarray:
+        """Load one stored array.
+
+        Args:
+            name: the array's file name inside the bundle.
+        """
         return np.load(io.BytesIO(self.zip.read(name)), allow_pickle=False)
 
     def inputs(self, k: int) -> List[np.ndarray]:
+        """The input arrays of a sample.
+
+        Args:
+            k: the sample index.
+        """
         return [self.array(f) for f in self.manifest["inputs"][k]]
 
     def expected(self, k: int) -> List[np.ndarray]:
+        """The float64 reference outputs of a sample, one per artifact output.
+
+        Args:
+            k: the sample index.
+        """
         return [self.array(f"expected/s{k}_{o['index']}.npy") for o in self.manifest["outputs"]]
 
     def runtime_outputs(self, runtime: str, k: int) -> Optional[List[np.ndarray]]:
+        """The outputs a runtime recorded for a sample, or None when it recorded none.
+
+        Args:
+            runtime: the runtime name.
+            k: the sample index.
+        """
         r = self.manifest.get("runtimes", {}).get(runtime)
         if not r or not r.get("outputs"):
             return None

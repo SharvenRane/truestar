@@ -2,7 +2,7 @@ name: install-check
 
 # Fresh install check on Windows, Linux and macOS: build the sdist and wheel, install the wheel into
 # a new venv that holds only CPU torch, then from a directory outside the checkout import it, run
-# the CLI, run the README_DRAFT quickstart (scripts/install_quickstart.py), add the documented
+# the CLI, run the README quickstart (scripts/install_quickstart.py), add the documented
 # extras and run a CPU smoke subset of the tests against the installed wheel.
 # Runs on push to install-check/** branches or by hand, not on every push (Actions minutes).
 on:
@@ -75,7 +75,7 @@ jobs:
           truestar --help
           truestar backends
 
-      - name: README_DRAFT quickstart, outside the checkout
+      - name: README quickstart, outside the checkout
         working-directory: ${{ runner.temp }}
         run: python -I "$GITHUB_WORKSPACE/scripts/install_quickstart.py" "$GITHUB_WORKSPACE"
 

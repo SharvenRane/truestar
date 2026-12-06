@@ -52,7 +52,11 @@ Three levels, all on by default (`TRUESTAR_VERIFY=first`, [COMPILER.md](../COMPI
 
 A mismatch raises before the result is returned, with the op, the source line and the error
 against its bound. An output that is ill conditioned in float32 (a correct float32 evaluation is
-itself far from float64) is refused by default and says so (TS782).
+itself far from float64) is returned only within the bound derived from the program, with a TS784
+warning that names it; beyond that bound it is refused, and the error says how far a float32
+evaluation is (`accept_ill_conditioned=True` then accepts it within 4x, TS782). The check proves
+the kernels compute what float32 computes; whether float32 is accurate enough for your formula is
+what `truestar check` answers.
 
 For a PyTorch model file, the same question across every backend on the machine is
 `truestar check model.py` ([GETTING_STARTED.md](../GETTING_STARTED.md)).

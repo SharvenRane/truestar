@@ -83,6 +83,14 @@ BATCH, FULL, CHUNK, PREFIX, PAST = "batch", "full", "chunk", "prefix", "past"
 
 @dataclass
 class Step:
+    """One decode step of the sampler: a call of the step module.
+
+    Args:
+        index: the step number, from 0.
+        offset: the sampler (padded) position of the first token fed in this step.
+        length: the number of tokens fed per row.
+    """
+
     index: int
     offset: int  # sampler (padded) position of the first token fed in this step
     length: int  # tokens fed per row
@@ -90,7 +98,16 @@ class Step:
 
 @dataclass
 class Geometry:
-    """How sampler tensors line up with trainer tensors."""
+    """How sampler tensors line up with trainer tensors.
+
+    Args:
+        Bt: the trainer batch size.
+        Bs: the sampler batch size.
+        T: the trainer sequence length.
+        rows: the sampler row of each trainer row.
+        pads: the left padding of each trainer row in the sampler.
+    """
+
     Bt: int  # trainer batch
     Bs: int  # sampler batch
     T: int  # trainer sequence length
@@ -99,6 +116,7 @@ class Geometry:
 
     @property
     def uniform_pad(self) -> Optional[int]:
+        """The left padding when every trainer row has the same, else None."""
         return self.pads[0] if len(set(self.pads)) == 1 else None
 
 
@@ -229,6 +247,19 @@ def _cpu(t: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class SCall:
+    """One recorded module call of the sampler, inside a decode step.
+
+    Args:
+        name: the module path.
+        type_name: the module's class name.
+        step: the decode step it ran in.
+        local: the call index of this module inside the step.
+        global_index: the call index of this module over the whole sampler run.
+        args: the positional inputs of the call.
+        kwargs: the keyword inputs of the call.
+        outputs: the output tensors of the call.
+    """
+
     name: str
     type_name: str
     step: int
@@ -308,6 +339,25 @@ def _steps_from(raw: List[Tuple[int, int]]) -> List[Step]:
 
 @dataclass
 class LogprobStats:
+    """Mismatch statistics between trainer and sampler logprobs (see :func:`logprob_stats`).
+
+    Args:
+        tokens: the number of tokens compared.
+        max_abs: the largest absolute logprob difference (NaN counts as infinite).
+        mean_abs: the mean absolute logprob difference.
+        threshold: the absolute difference above which a token counts as over.
+        over: the number of tokens over ``threshold``.
+        ratio_min: the smallest importance ratio exp(trainer - sampler).
+        ratio_max: the largest importance ratio.
+        ratio_mean: the mean importance ratio.
+        ratio_std: the standard deviation of the importance ratio.
+        clip: the PPO clip range: a ratio outside 1 +- clip is counted.
+        outside_clip: the number of tokens whose ratio is outside the clip range.
+        kl_k3: the k3 estimate of KL(sampler || trainer).
+        bitwise: the two logprob tensors have the same dtype and equal bits.
+        worst: the largest differences, each with row, position, token, both logprobs, abs_diff, ratio.
+    """
+
     tokens: int
     max_abs: float
     mean_abs: float
@@ -325,13 +375,16 @@ class LogprobStats:
 
     @property
     def over_fraction(self) -> float:
+        """The fraction of tokens over the threshold (0 with no tokens)."""
         return self.over / self.tokens if self.tokens else 0.0
 
     @property
     def ratio_spread(self) -> float:
+        """ratio_max minus ratio_min."""
         return self.ratio_max - self.ratio_min
 
     def as_dict(self) -> Dict[str, Any]:
+        """The statistics as a JSON ready dict; a NaN or infinite number becomes None."""
         return {
             "tokens": self.tokens, "bitwise": self.bitwise,
             "max_abs_diff": _num(self.max_abs), "mean_abs_diff": _num(self.mean_abs),
@@ -348,6 +401,18 @@ class LogprobStats:
 
 @dataclass
 class InputDiff:
+    """One input of a module call on which the sampler and the trainer differ.
+
+    Args:
+        path: where the input sits in the call's arguments.
+        integer: the input is an integer tensor (positions, ids, masks).
+        mismatches: for an integer input, the number of values that differ; 0 for a float input.
+        rel_err: for a float input, the relative error.
+        first_position: the first trainer position where it differs.
+        sampler_value: the sampler's value there.
+        trainer_value: the trainer's value there.
+    """
+
     path: str
     integer: bool
     mismatches: int  # integer: values that differ; float: 0
@@ -357,6 +422,7 @@ class InputDiff:
     trainer_value: Any = None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The difference as a JSON ready dict."""
         return {"path": self.path, "integer": self.integer, "mismatches": self.mismatches,
                 "rel_err": _num(self.rel_err), "first_position": self.first_position,
                 "sampler_value": self.sampler_value, "trainer_value": self.trainer_value}
@@ -364,6 +430,30 @@ class InputDiff:
 
 @dataclass
 class ModulePair:
+    """The verdict on one trainer module call and the sampler calls mapped to it.
+
+    Args:
+        key: the trainer call key, for example ``"blocks.0.attn#0"``.
+        name: the module path.
+        type_name: the module's class name.
+        start: its place in the trainer's execution order.
+        status: identical, noise, precision, divergent or unmapped.
+        kind: for divergent, decode_path or implementation.
+        total: the relative error of the sampler's incremental outputs against the trainer reference.
+        path: the error of the sampler's incremental outputs against the sampler module on the full sequence.
+        impl: the error of the sampler module on the full sequence against the trainer reference.
+        band: the error of the trainer module in the sampler dtype against the trainer reference.
+        threshold: the threshold for ``total`` and ``impl``.
+        path_threshold: the threshold for ``path``.
+        first_position: the first trainer position where it differs.
+        first_step: the decode step of that position.
+        steps: the number of decode steps mapped.
+        own: divergent with no divergent submodule.
+        input_diffs: the inputs on which the two sides differ.
+        note: a remark on the mapping.
+        source: where the module's class is defined.
+    """
+
     key: str  # trainer call key, e.g. "blocks.0.attn#0"
     name: str
     type_name: str
@@ -385,6 +475,7 @@ class ModulePair:
     source: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The verdict as a JSON ready dict."""
         return {
             "key": self.key, "name": self.name, "type": self.type_name, "status": self.status,
             "kind": self.kind, "own_code": self.own,
@@ -399,6 +490,24 @@ class ModulePair:
 
 @dataclass
 class OpPair:
+    """The ATen op named inside the blamed module.
+
+    Args:
+        op: the op name.
+        module: the blamed module's call key.
+        step: the decode step of the sampler call traced.
+        position: the trainer position of that step's first token.
+        index: its 1 based position among the sampler call's compared ops.
+        total: the number of compared ops.
+        matched: the op is aligned with an op of the other side (False: it runs on the sampling path only).
+        rel_err: its own relative error at the mapped positions, or None when not matched.
+        threshold: the threshold it was judged against.
+        sampler_scalars: the op's non tensor arguments on the sampler side.
+        trainer_scalars: the aligned op's non tensor arguments, or None.
+        input_shapes: the shapes of the op's tensor inputs.
+        hint: a reading of the finding, for example a slice start off by the step offset.
+    """
+
     op: str
     module: str
     step: int
@@ -414,6 +523,7 @@ class OpPair:
     hint: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The op as a JSON ready dict."""
         return {"op": self.op, "module": self.module, "step": self.step,
                 "position": self.position, "index": self.index, "total": self.total,
                 "matched": self.matched, "rel_err": _num(self.rel_err),
@@ -424,6 +534,16 @@ class OpPair:
 
 @dataclass
 class BatchTrial:
+    """One batch composition trial of :func:`batch_check`.
+
+    Args:
+        size: the batch size.
+        position: the row of the batch that holds the first trainer row.
+        bitwise: its logprobs have the same bits as the row run alone.
+        max_abs: the largest absolute logprob difference, or None when the run failed.
+        error: the exception text when the sampler failed.
+    """
+
     size: int
     position: int
     bitwise: bool
@@ -431,12 +551,44 @@ class BatchTrial:
     error: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The trial as a JSON ready dict."""
         return {"batch_size": self.size, "position": self.position, "bitwise": self.bitwise,
                 "max_abs_diff": _num(self.max_abs), "error": self.error or None}
 
 
 @dataclass
 class PairReport:
+    """The result of :func:`pair_check`.
+
+    Args:
+        model_name: the label of the model.
+        device: the trainer model's device.
+        train_dtype: the trainer model's floating dtype.
+        sample_dtype: the sampler model's floating dtype.
+        batch: the trainer batch size.
+        seq_len: the sequence length.
+        prompt_len: the prompt length.
+        stats: the logprob statistics.
+        status: identical, match, precision, divergent or error.
+        lp_noise: the logprob difference that counts as rounding for the two dtypes.
+        modules: one :class:`ModulePair` per trainer module call.
+        blamed: the module blamed, or None.
+        op: the op named inside the blamed module, or None.
+        temperature: the fitted sampling temperature, when one explains the mismatch.
+        weights: the result of :func:`weight_check`.
+        batch_trials: the batch composition trials.
+        steps: the decode steps of the sampler.
+        layout: the rows and left padding used to line up the two sides.
+        issues: the TS codes raised.
+        notes: remarks that are not findings.
+        error: the error text when the check could not run.
+        seconds: the time the check took.
+        kernels: always the default kernels.
+        kernel_swap: a kernel swap comparison, shown in the reports when set; :func:`pair_check` leaves it None.
+        tp: the tensor parallel comparison (TS186), or None.
+        strict: bitwise or nothing; see :attr:`exit_code`.
+    """
+
     model_name: str
     device: str
     train_dtype: torch.dtype
@@ -459,15 +611,22 @@ class PairReport:
     notes: List[str] = field(default_factory=list)
     error: str = ""
     seconds: float = 0.0
-    kernels: Optional[str] = None  # "rl": both sides ran on the RL kernel set (truestar.rlkernels)
+    kernels: Optional[str] = None  # always the default kernels ("rl" was removed 0.3: RL_KERNELS_REMOVED)
     kernel_swap: Optional[Dict[str, Any]] = None
     tp: Optional[Dict[str, Any]] = None
 
     def add(self, code: str, msg: str) -> None:
+        """Record an issue.
+
+        Args:
+            code: the TS code.
+            msg: what was found.
+        """
         self.issues.append(Issue(code, msg))
 
     @property
     def codes(self) -> List[str]:
+        """The TS codes of the findings, each once, in the order first found."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -478,25 +637,36 @@ class PairReport:
 
     @property
     def batch_invariant(self) -> Optional[bool]:
+        """True when every batch composition trial that ran was bitwise, None when none ran."""
         done = [t for t in self.batch_trials if not t.error]
         return all(t.bitwise for t in done) if done else None
 
     @property
     def exit_code(self) -> int:
+        """The command's exit code: 2 for an error, 1 for a gap (or a TP mismatch, or not bitwise under
+        ``strict``), else 0."""
         if self.status == ERROR:
             return 2
         if self.tp is not None and not self.tp.get("bitwise"):
             return 1
-        if self.kernels == "rl" and self.stats is not None and not self.stats.bitwise:
-            return 1  # the RL kernel set promises bitwise equal logprobs
         if self.strict:  # bitwise or nothing: identical logprobs and a batch invariant sampler
             return 0 if self.status == IDENTICAL and self.batch_invariant is not False else 1
         return 0 if self.status in (IDENTICAL, MATCH) else 1
 
     def to_text(self, top: int = 5) -> str:
+        """A human readable report.
+
+        Args:
+            top: the number of worst positions and modules to list.
+        """
         return _text(self, top)
 
     def to_agent(self, pair_file: Optional[str] = None) -> Dict[str, Any]:
+        """The ``--format agent`` JSON document; see :func:`to_agent`.
+
+        Args:
+            pair_file: the pair file, shown as an absolute path; None when not from a file.
+        """
         return to_agent(self, pair_file)
 
 
@@ -541,7 +711,13 @@ def _short(d: torch.dtype) -> str:
 # ----------------------------------------------------------------------------- logprobs
 
 
-_REPLAY_CTX: Callable[[], Any] = contextlib.nullcontext  # rl_mode during a --kernels rl check
+_REPLAY_CTX: Callable[[], Any] = contextlib.nullcontext  # the replay context (no mode runs inside torch)
+
+RL_KERNELS_REMOVED = (
+    "--kernels rl (truestar.rlkernels.rl_mode) was removed in 0.3: Truestar does not run inside PyTorch. "
+    "Run the trainer and the sampler on Truestar's own programs instead: truestar.onpolicy.PolicyModel on "
+    "CompiledExecutor(device, dtype, policy_invariant=True) gives bitwise equal logprobs (docs/ONPOLICY.md); "
+    "truestar rlpair keeps checking any two runs from outside")
 
 
 def _logprobs_from(out: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -554,14 +730,26 @@ def _logprobs_from(out: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
                          f"{tuple(targets.shape)}, got shape {tuple(out.shape)}")
     z = out.detach()
     z = z.to(torch.promote_types(z.dtype, torch.float32))
-    with _REPLAY_CTX():  # the RL kernels' log_softmax under --kernels rl
+    with _REPLAY_CTX():
         return torch.log_softmax(z, dim=-1).gather(-1, targets.to(z.device)[..., None])[..., 0]
 
 
 def logprob_stats(train_lp: torch.Tensor, sample_lp: torch.Tensor, tokens: Optional[torch.Tensor] = None,
                   prompt_len: int = 0, threshold: float = 1e-3, clip: float = 0.2,
                   top: int = 5) -> LogprobStats:
-    """Mismatch statistics between trainer and sampler logprobs of the same tokens ([B, N])."""
+    """Mismatch statistics between trainer and sampler logprobs of the same tokens ([B, N]).
+
+    Args:
+        train_lp: the trainer logprobs, [B, N].
+        sample_lp: the sampler logprobs, [B, N].
+        tokens: the full token ids [B, T], to name the token at each worst position; None leaves it out.
+        prompt_len: the prompt length, added to column indices to give positions.
+        threshold: the absolute difference above which a token counts as over.
+        clip: the PPO clip range for the importance ratio.
+        top: the number of worst positions to keep.
+
+    Raises ValueError when the two shapes differ.
+    """
     if train_lp.shape != sample_lp.shape:
         raise ValueError(f"trainer logprobs {tuple(train_lp.shape)} and sampler logprobs "
                          f"{tuple(sample_lp.shape)} differ in shape")
@@ -600,7 +788,16 @@ def logprob_stats(train_lp: torch.Tensor, sample_lp: torch.Tensor, tokens: Optio
 def fit_temperature(train_logits: torch.Tensor, sample_lp: torch.Tensor,
                     targets: torch.Tensor) -> Tuple[float, float]:
     """The temperature t for which log_softmax(trainer logits / t) best explains the sampler's
-    logprobs: (t, max abs residual)."""
+    logprobs: (t, max abs residual).
+
+    t is searched in [0.05, 20] on a log grid, then refined by golden section, minimizing the mean
+    absolute residual.
+
+    Args:
+        train_logits: the trainer logits, [B, N, V].
+        sample_lp: the sampler logprobs, [B, N].
+        targets: the token ids whose logprobs are compared, [B, N].
+    """
     z = train_logits.detach().cpu().double()
     s = sample_lp.detach().cpu().double()
     tg = targets.cpu()[..., None]
@@ -955,7 +1152,26 @@ def drill_decode(sample_fn, sample_model, tokens, prompt_len, mp: ModulePair, s_
                  x_obj, st: Step, g: Geometry, device: str, s_dtype: torch.dtype,
                  thr: float, full_module: nn.Module) -> Tuple[Optional[OpPair], List[str]]:
     """First ATen op inside the blamed module's sampler call (at step `st`) whose own output
-    differs from the full sequence path at the mapped positions."""
+    differs from the full sequence path at the mapped positions.
+
+    Args:
+        sample_fn: the sampler function, rerun to trace the call.
+        sample_model: the sampler model.
+        tokens: the token ids [B, T].
+        prompt_len: the prompt length.
+        mp: the blamed module pair.
+        s_call: the sampler call to trace.
+        x_obj: the trainer call's (args, kwargs) with the sampler's inputs written in at the mapped positions.
+        st: the decode step of ``s_call``.
+        g: the geometry that lines up the two sides.
+        device: the device the ops are rerun on.
+        s_dtype: the sampler dtype.
+        thr: the relative error threshold for an op.
+        full_module: the sampler's module, run on the full sequence.
+
+    Returns:
+        (the op found or None, notes).
+    """
     from . import opdrill
     from .invariance import _MOVEMENT
 
@@ -1031,7 +1247,21 @@ def drill_decode(sample_fn, sample_model, tokens, prompt_len, mp: ModulePair, s_
 def drill_impl(train_mod, sample_mod, mp: ModulePair, x_obj, device: str, s_dtype: torch.dtype,
                thr: float, step: Step) -> Tuple[Optional[OpPair], List[str]]:
     """The blamed module computes differently even on the full sequence: the regular op
-    drilldown between the trainer's module and the sampler's module on the same inputs."""
+    drilldown between the trainer's module and the sampler's module on the same inputs.
+
+    Args:
+        train_mod: the trainer's module (a CPU copy is the reference).
+        sample_mod: the sampler's module.
+        mp: the blamed module pair.
+        x_obj: the inputs, as (args, kwargs).
+        device: the device the sampler module runs on.
+        s_dtype: the sampler dtype.
+        thr: the relative error threshold for an op.
+        step: the decode step reported with the op, or None for 0.
+
+    Returns:
+        (the op found or None, notes).
+    """
     from . import opdrill
 
     ref_mod = copy.deepcopy(train_mod).to("cpu")
@@ -1065,7 +1295,16 @@ def _layout(layout, Bt: int, Bs: int) -> Geometry:
 
 
 def weight_check(train_model: nn.Module, sample_model: nn.Module) -> Optional[Dict[str, Any]]:
-    """Parameters of the sampler that are not the trainer's (rounded to the sampler dtype)."""
+    """Parameters of the sampler that are not the trainer's (rounded to the sampler dtype).
+
+    Args:
+        train_model: the trainer model.
+        sample_model: the sampler model.
+
+    Returns:
+        None when both are the same object; else a dict with ``compared``, ``differ`` (names that differ in
+        shape or value), ``missing_in_sampler``, ``extra_in_sampler`` and ``max_abs``.
+    """
     if train_model is sample_model:
         return None
     tp = dict(train_model.named_parameters())
@@ -1089,7 +1328,18 @@ def weight_check(train_model: nn.Module, sample_model: nn.Module) -> Optional[Di
 
 def batch_check(sample_fn, sample_model, tokens: torch.Tensor, prompt_len: int,
                 sizes: Sequence[int], seed: int = 1234) -> List[BatchTrial]:
-    """Sampler logprobs of the first row alone versus inside batches of other rows."""
+    """Sampler logprobs of the first row alone versus inside batches of other rows.
+
+    For each size of 2 or more, the row is put first and last in a batch of random other rows.
+
+    Args:
+        sample_fn: the sampler function ``sample_fn(sample_model, tokens, prompt_len)``.
+        sample_model: the sampler model.
+        tokens: the token ids [B, T]; only the first row is used.
+        prompt_len: the prompt length.
+        sizes: the batch sizes to try.
+        seed: the seed of the random filler rows.
+    """
     row = tokens[:1]
     tg = row[:, prompt_len:]
     with torch.no_grad():
@@ -1148,55 +1398,41 @@ def pair_check(
     when the sampler batches or pads; `step_module` is the module whose calls are the decode
     steps (default: the sampler model itself).
 
-    `kernels="rl"` runs the trainer, the sampler and every replay inside
-    `truestar.rlkernels.rl_mode()` (one batch and position invariant kernel set, CUDA only,
-    docs/RL_KERNELS.md); when the logprobs are then not bitwise equal, the kernels each module ran
-    on both sides are compared and the first op whose kernel differs is named (TS185).
-    `sampler_overrides` (for example `{"attention": "eager"}`) runs those op families of the
-    sampler on eager kernels, to inject a swap. `tp` with `tp_fn(model, tokens, tp)` (logits
+    `kernels="rl"` is refused (ValueError, RL_KERNELS_REMOVED): the mode that ran a plain PyTorch
+    model on the RL kernel set was removed in 0.3; truestar.onpolicy runs both roles on Truestar's
+    own programs. `sampler_overrides` is accepted and ignored (it configured that mode). `tp` with
+    `tp_fn(model, tokens, tp)` (logits
     [B, T, V] of a simulated tensor parallel trainer forward) also compares the trainer's TP 1
     logprobs with TP `tp` bitwise (TS186).
+
+    Args:
+        model: the trainer model.
+        tokens: the token ids, [B, T].
+        prompt_len: the prompt length P; tokens[:, P:] are compared (0 < P < T).
+        sample_fn: the sampler function described above.
+        train_fn: the trainer function described above.
+        sample_model: the sampler model.
+        layout: the trainer rows' place in the sampler batch, a dict or an object with rows and left_pad.
+        threshold: the absolute logprob difference above which a token counts as over.
+        clip: the PPO clip range for the importance ratio.
+        top: the number of worst positions to keep.
+        batch_sizes: batch sizes for the batch composition check (empty: no check).
+        step_module: the module whose calls are the decode steps.
+        localize: None localizes modules when the logprobs diverge; True always; False never.
+        ops: run the op drilldown inside the blamed module.
+        model_name: the label in the report.
+        strict: exit 1 unless the logprobs are bitwise equal and the sampler is batch invariant.
+        kernels: None or "default"; "rl" is refused.
+        sampler_overrides: ignored.
+        tp: the tensor parallel degree to compare with, or None.
+        tp_fn: the tensor parallel trainer function described above.
+
+    Raises ValueError for bad shapes, a prompt_len out of range, or an unknown ``kernels``.
     """
-    global _REPLAY_CTX
     if kernels not in (None, "default", "rl"):
-        raise ValueError(f"kernels must be 'default' or 'rl', got {kernels!r}")
+        raise ValueError(f"kernels must be 'default', got {kernels!r}")
     if kernels == "rl":
-        from .rlkernels import available, rl_mode
-
-        if not available():
-            raise ValueError("--kernels rl needs CUDA and Triton (the RL kernel set has no CPU path)")
-        train_fn0 = train_fn or (lambda m, x: m(x))
-        sample_fn0 = sample_fn
-        tp_fn0 = tp_fn
-
-        def rl_train(m, x):
-            with rl_mode():
-                return train_fn0(m, x)
-
-        def rl_sample(m, x, p):
-            with rl_mode(overrides=sampler_overrides):
-                return sample_fn0(m, x, p)
-
-        def rl_tp(m, x, n):
-            with rl_mode():
-                return tp_fn0(m, x, n)
-
-        old_ctx = _REPLAY_CTX
-        _REPLAY_CTX = rl_mode
-        try:
-            rep = pair_check(model, tokens, prompt_len, rl_sample, train_fn=rl_train,
-                             sample_model=sample_model, layout=layout, threshold=threshold,
-                             clip=clip, top=top, batch_sizes=batch_sizes, step_module=step_module,
-                             localize=localize, ops=ops, model_name=model_name, strict=strict,
-                             tp=tp, tp_fn=rl_tp if tp_fn0 is not None else None)
-        finally:
-            _REPLAY_CTX = old_ctx
-        rep.kernels = "rl"
-        if rep.stats is not None and not rep.stats.bitwise:
-            _kernel_swap(rep, model, sample_model if sample_model is not None else model,
-                         tokens.to(_device_of(model)), prompt_len, train_fn0, sample_fn0,
-                         sampler_overrides)
-        return rep
+        raise ValueError(RL_KERNELS_REMOVED)
     t0 = time.perf_counter()
     sample_model = model if sample_model is None else sample_model
     train_fn = train_fn or (lambda m, x: m(x))
@@ -1388,64 +1624,6 @@ def _tp_check(rep: PairReport, model, tokens, prompt_len, tp: int, tp_fn, train_
                          f"bitwise equal: max |diff| {diff:.3g}")
 
 
-def _kernel_seqs(trace) -> Dict[str, List[str]]:
-    out: Dict[str, List[str]] = {}
-    for key, op, kern in trace:
-        out.setdefault(key or "?", []).append(f"{op}:{kern}")
-    return out
-
-
-def _kernel_swap(rep: PairReport, model, sample_model, tokens, prompt_len, train_fn, sample_fn,
-                 overrides) -> None:
-    """Logprobs differ on the RL kernels: compare the kernels each module ran in the trainer and
-    in every sampler call of the same module, and name the first op whose kernel differs."""
-    from .rlkernels import KernelTrace, rl_mode
-
-    mt = rl_mode(trace=True)
-    ms = rl_mode(trace=True, overrides=overrides)
-    try:
-        with torch.no_grad():
-            with KernelTrace(model), mt:
-                train_fn(model, tokens)
-            with KernelTrace(sample_model), ms:
-                sample_fn(sample_model, tokens, prompt_len)
-    except Exception as exc:
-        rep.notes.append(f"kernel trace failed: {type(exc).__name__}: {exc}")
-        return
-    t_seq, s_seq = _kernel_seqs(mt.trace), _kernel_seqs(ms.trace)
-    order: List[str] = []
-    for key, _, _ in mt.trace:
-        if key is not None and key not in order:
-            order.append(key)
-
-    def call_index(k: str) -> int:
-        tail = k.rsplit("#", 1)[-1]
-        return int(tail) if tail.isdigit() else 0
-
-    for key in order:
-        name = key.rsplit("#", 1)[0]
-        tk = t_seq.get(key, [])
-        for sk in sorted((k for k in s_seq if k.rsplit("#", 1)[0] == name), key=call_index):
-            sv = s_seq[sk]
-            if sv == tk:
-                continue
-            i = next((j for j, (a, b) in enumerate(zip(tk, sv)) if a != b), min(len(tk), len(sv)))
-            tr = tk[i] if i < len(tk) else None
-            sa = sv[i] if i < len(sv) else None
-            rep.kernel_swap = {"module": key, "sampler_call": sk, "index": i, "trainer": tr,
-                               "sampler": sa, "trainer_kernels": tk, "sampler_kernels": sv}
-            rep.add("TS185", f"{key} runs {tr or 'nothing'} in the trainer but {sa or 'nothing'} "
-                             f"in the sampler call {sk} (op {i} of the module): another kernel, "
-                             "another reduction order")
-            return
-    eager = sorted({e.split(":")[0] for seqs in (t_seq, s_seq) for v in seqs.values()
-                    for e in v if e.endswith(":eager")})
-    rep.add("TS187", "logprobs are not bitwise equal although the trainer and the sampler ran the "
-                     "same RL kernels in every module"
-                     + (f" (eager calls: {', '.join(eager)})" if eager else "")
-                     + ": the difference comes from ops outside the kernel set or from the inputs")
-
-
 def _drill_blamed(rep, model, sample_model, sample_fn, tokens, prompt_len, t_calls, s_calls,
                   steps, g, device, s_dtype):
     b = rep.blamed
@@ -1523,8 +1701,6 @@ def _text(rep: PairReport, top: int) -> str:
                 L.append(f"  {m.key:<28} {m.type_name:<12} {m.status:<10} total {_fmt(m.total)} "
                          f"path {_fmt(m.path)} impl {_fmt(m.impl)}"
                          + (f" band {_fmt(m.band)}" if m.band is not None else ""))
-    if rep.kernels:
-        L.append(f"kernels: {rep.kernels} (truestar.rlkernels, one kernel set for trainer and sampler)")
     if rep.kernel_swap:
         k = rep.kernel_swap
         L.append(f"  kernel swap: {k['module']} op {k['index']}: trainer {k['trainer']}, sampler "
@@ -1544,6 +1720,15 @@ def _text(rep: PairReport, top: int) -> str:
 
 
 def next_actions(rep: PairReport, pair_file: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The suggested next steps for a pair report.
+
+    Args:
+        rep: the pair report.
+        pair_file: the pair file, used in rerun commands.
+
+    Returns:
+        A list of dicts with ``kind``, ``description`` and ``command`` (None when there is none).
+    """
     acts: List[Dict[str, Any]] = []
     b = rep.blamed
     if b is not None:
@@ -1601,18 +1786,11 @@ def next_actions(rep: PairReport, pair_file: Optional[str] = None) -> List[Dict[
                      "description": "The sampler's logprobs depend on the batch. Run the batch "
                                     "invariance check on the model to name the op, and use batch "
                                     "invariant kernels in the sampler."})
-    if rep.kernel_swap:
-        k = rep.kernel_swap
-        acts.append({"kind": "use_rl_kernels", "module": k["module"], "command": None,
-                     "description": f"{k['module']} runs {k['trainer']} in the trainer and "
-                                    f"{k['sampler']} in the sampler: run the same op on the same "
-                                    "kernel on both sides (rl_mode, no override, no hand written "
-                                    "decode path)."})
     if rep.tp is not None and not rep.tp.get("bitwise"):
         acts.append({"kind": "fix_all_reduce_order", "command": None,
                      "description": "TP logprobs differ from TP 1: split K into the kernel's fixed "
                                     "segments per rank and all reduce float32 partials in the fixed "
-                                    "tree order (truestar.rlkernels.tp)."})
+                                    "tree order (truestar.onpolicy.tp)."})
     if any(i.code == "TS196" for i in rep.issues) and b is None:
         acts.append({"kind": "check_mapping", "command": None,
                      "description": "Some module calls could not be lined up with sampler "
@@ -1621,6 +1799,12 @@ def next_actions(rep: PairReport, pair_file: Optional[str] = None) -> List[Dict[
 
 
 def to_agent(rep: PairReport, pair_file: Optional[str] = None) -> Dict[str, Any]:
+    """The ``--format agent`` JSON document for a pair report, with ``next_actions``.
+
+    Args:
+        rep: the pair report.
+        pair_file: the pair file, shown as an absolute path; None when not from a file.
+    """
     from . import __version__
     from .agent import SCHEMA_VERSION, _torch_version
 
@@ -1689,6 +1873,17 @@ def _load_pair(path: str):
 
 
 def run_cli(a) -> int:
+    """`truestar rlpair pair.py` (called from truestar.cli).
+
+    The pair file defines get_model(), get_tokens(), get_prompt_len() and sample_logits(); optional are
+    get_sampler_model(model), get_layout(), train_logits() and tp_logits().
+
+    Args:
+        a: the parsed command line arguments.
+
+    Returns:
+        The report's exit code, or 2 when the pair file or the run fails.
+    """
     import json
 
     from .agent import dumps, error_to_agent

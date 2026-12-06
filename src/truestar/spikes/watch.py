@@ -84,7 +84,24 @@ def apply_update(model: nn.Module, opt, lr: float, clip: float) -> float:
 
 
 def train_step(model: nn.Module, opt, loss_fn, x, y, dtype: torch.dtype, lr: float, clip: float):
-    """One step, the same code for the run, its replay and the float64 arm. Returns (loss, grad norm)."""
+    """One step, the same code for the run, its replay and the float64 arm. Returns (loss, grad norm).
+
+    Forward in `dtype`, the loss on float32 outputs (float64 in the float64 arm), backward, the
+    learning rate set on every param group, optional clipping, optimizer step, gradients cleared.
+
+    Args:
+        model: the model, already in `dtype`.
+        opt: its optimizer.
+        loss_fn: the spec's loss callable, ``loss_fn(outputs, targets)``.
+        x: the batch inputs; floating tensors are cast to `dtype`.
+        y: the targets; floating tensors are cast to the outputs' dtype.
+        dtype: the dtype the forward runs in.
+        lr: the learning rate for this step.
+        clip: clip the global gradient norm to this value (0 disables).
+
+    Returns:
+        ``(loss, grad_norm)`` as floats; the gradient norm is taken before clipping.
+    """
     loss = forward_backward(model, loss_fn, x, y, dtype)
     return loss, apply_update(model, opt, lr, clip)
 
@@ -92,7 +109,18 @@ def train_step(model: nn.Module, opt, loss_fn, x, y, dtype: torch.dtype, lr: flo
 def own_errors(model: nn.Module, x, dtype: torch.dtype, names: Optional[Sequence[str]] = None) -> Dict[str, float]:
     """Each chosen module (default every leaf) recomputed in float64 on the inputs it saw in a low
     precision forward: max abs difference over the float64 output's max abs. A non finite low
-    precision output where float64 is finite is infinite error."""
+    precision output where float64 is finite is infinite error.
+
+    Args:
+        model: the model, in its low precision dtype; not modified.
+        x: the batch inputs; floating tensors are cast to `dtype`.
+        dtype: the dtype of the low precision forward.
+        names: qualified module names (default every leaf module); modules not called or whose output
+            is not a tensor are left out.
+
+    Returns:
+        Module name to relative error.
+    """
     mods = dict(model.named_modules())
     if names is None:
         names = [n for n, m in mods.items() if n and not list(m.children())]
@@ -128,6 +156,20 @@ def rel_error(lowp: torch.Tensor, ref: torch.Tensor) -> float:
 
 @dataclasses.dataclass
 class Shadow:
+    """One step compared with the same step in float64, as returned by `shadow_check`.
+
+    Args:
+        loss_lowp: the low precision loss.
+        loss_f64: the float64 loss.
+        loss_error: relative error of the low precision loss (inf when it or its gradient is not finite).
+        grad_cosine: cosine between the low precision and float64 gradients (nan when not finite).
+        grad_norm_ratio: low precision gradient norm over the float64 one (nan when not finite).
+        module_error: own error per chosen module (see `own_errors`), empty when none were chosen.
+        flagged: True when the loss error is not finite or above max(0.05, 20 times the median of
+            `history`), or the gradient cosine is below 0.9.
+        seconds: wall time of the check.
+    """
+
     loss_lowp: float
     loss_f64: float
     loss_error: float
@@ -141,7 +183,20 @@ class Shadow:
 def shadow_check(model: nn.Module, loss_fn, x, y, dtype: torch.dtype, modules: Optional[Sequence[str]] = None,
                  history: Sequence[float] = ()) -> Shadow:
     """The step's loss and gradients in float64 from the same weights and batch, against the low
-    precision ones. Leaves `model` untouched."""
+    precision ones. Leaves `model` untouched.
+
+    Args:
+        model: the model, in its low precision dtype.
+        loss_fn: the spec's loss callable.
+        x: the batch inputs.
+        y: the targets.
+        dtype: the low precision dtype.
+        modules: module names whose own error to measure (None measures none).
+        history: earlier unflagged loss errors; their median sets the flag bar.
+
+    Returns:
+        A `Shadow`.
+    """
     t0 = time.perf_counter()
     lp = copy.deepcopy(model)
     hp = copy.deepcopy(model).double()
@@ -169,7 +224,24 @@ def shadow_check(model: nn.Module, loss_fn, x, y, dtype: torch.dtype, modules: O
 
 
 class SpikeWatch:
-    """Run a training loop through `watch.step(x, y)`; everything a replay needs lands in `run_dir`."""
+    """Run a training loop through `watch.step(x, y)`; everything a replay needs lands in `run_dir`.
+
+    The constructor loads the spec, builds the model in `dtype`, its loss and optimizer, and writes
+    ``meta.json``; each step appends one line to ``watch.jsonl``.
+
+    Args:
+        spec_path: the spec file defining get_model(), get_loss() and get_optimizer(params).
+        run_dir: directory for checkpoints, batches and the log; created if missing.
+        dtype: ``"float16"``, ``"bfloat16"``, ``"float32"`` or ``"float64"``; anything else raises ValueError.
+        lr: learning rate for steps that pass none (default: the optimizer's first param group).
+        clip: clip the global gradient norm to this value (0 disables).
+        shadow_every: shadow every this many steps (0 shadows only spikes and requests).
+        ckpt_every: save weights and optimizer state before every this many steps.
+        spike_factor: a loss above this times the median of the 20 earlier finite losses is a spike.
+        modules: module names whose own error each shadow measures (None measures none).
+        seed: torch seed set before the model is built.
+        save_batches: save each step's batch; a replay needs every batch since the checkpoint.
+    """
 
     def __init__(self, spec_path: str, run_dir: str, dtype: str = "float16", lr: Optional[float] = None,
                  clip: float = 0.0, shadow_every: int = 50, ckpt_every: int = 20, spike_factor: float = 3.0,
@@ -204,12 +276,29 @@ class SpikeWatch:
         self._want_shadow = True
 
     def is_spike(self, loss: float) -> bool:
+        """True for a non finite loss, or one above `spike_factor` times the median of the last 20 finite
+        losses (at least 5 needed).
+
+        Args:
+            loss: the step's loss.
+        """
         prev = [v for v in self.losses[-20:] if math.isfinite(v)]
         if not math.isfinite(loss):
             return True
         return len(prev) >= 5 and loss > self.spike_factor * statistics.median(prev)
 
     def step(self, x, y, lr: Optional[float] = None) -> dict:
+        """Run one training step, saving the checkpoint and batch a replay needs, shadowing it when due.
+
+        Args:
+            x: the batch inputs.
+            y: the targets.
+            lr: the learning rate for this step (default the watch's `lr`).
+
+        Returns:
+            The log record: step, loss, loss_text, grad_norm, lr, spike, and shadow (plus code TS691 when
+            the shadow is flagged) on shadowed steps.
+        """
         n = self.n
         lr = self.base_lr if lr is None else lr
         if n % self.ckpt_every == 0:
@@ -247,6 +336,7 @@ class SpikeWatch:
         return rec
 
     def close(self) -> None:
+        """Close the log file."""
         self._log.close()
 
     def __enter__(self):

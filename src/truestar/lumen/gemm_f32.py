@@ -47,8 +47,9 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from . import driver, gemm, mma
-from .errors import LumenError, Unsupported
+from . import driver, gemm, gemv_f32, mma
+from .gemv_f32 import GemvConfig
+from .errors import I32_MAX, LumenError, Unsupported, refuse_over_i32, require_sm80_forms
 from .gemm import GemmConfig, _Frame, _G, _emit_swz
 
 ZERO = "0f00000000"
@@ -161,6 +162,15 @@ class SgemmConfig:
     group_m: int = 8
     body: str = "v1"     # "v1": swizzled tiles, scalar kn reads; "v2": padded tiles, vector reads
     maxreg: int = 0      # .maxnreg for ptxas (0: none)
+    # v2: read the next 4 k of a full tile before this 4 k's FMAs (two register sets of operands).
+    # False holds one set, so a 16 x 8 or 8 x 16 register block (128 accumulators) fits in 255
+    # registers without a spill (BIG_SQUARE). Schedule only: the FMAs run in the same order.
+    prefetch: bool = True
+
+    def __repr__(self):     # the field list of the dataclass repr; prefetch only when off (repr keys caches)
+        s = (f"SgemmConfig(BM={self.BM}, BN={self.BN}, BK={self.BK}, TM={self.TM}, TN={self.TN}, "
+             f"stages={self.stages}, group_m={self.group_m}, body={self.body!r}, maxreg={self.maxreg}")
+        return s + (", prefetch=False)" if not self.prefetch else ")")
 
     @property
     def pad(self) -> int:
@@ -197,6 +207,12 @@ class SgemmConfig:
             raise Unsupported("TS1600", f"{self}: the v2 kn body reads B in groups of 4 columns")
         if self.maxreg and not 32 <= self.maxreg <= 255:
             raise Unsupported("TS1600", f"{self}: maxreg {self.maxreg} (32 to 255)")
+        if not self.prefetch and self.body != "v2":
+            raise Unsupported("TS1600", f"{self}: prefetch off is a v2 body schedule")
+        if not self.prefetch and b_layout == "nk" and self.TN > 8:
+            # ptxas -v (12.8.93, sm_120, 2026-12-01): the nk B reads of a 16 wide block spill 112 to
+            # 128 bytes at 255 registers; kn and 16 x 8 nk do not spill
+            raise Unsupported("TS1600", f"{self}: an nk B with TN above 8 and prefetch off spills registers")
         _whole_slots(self, self.threads)
 
     def smem_bytes(self, b_layout: Optional[str] = None) -> int:
@@ -209,6 +225,8 @@ class SgemmConfig:
             s += f"_{self.body}"
         if self.maxreg:
             s += f"_R{self.maxreg}"
+        if not self.prefetch:
+            s += "_P0"
         return s
 
 
@@ -226,6 +244,12 @@ def check_tf32(cfg: GemmConfig, b_layout: str):
         raise Unsupported("TS1600", f"{cfg}: at least 2 pipeline stages")
     if cfg.warps > 16:
         raise Unsupported("TS1600", f"{cfg}: at most 16 warps")
+    # fragpipe needs an even number of k steps per tile (8 per step): BK 16 or a multiple of 32 has one
+    if cfg.fragpipe and BK >= 32 and (BM // WM) * (BN // WN) >= 64 * 64:
+        # ptxas -v (12.9.86, sm_80, sm_89, sm_120, 2026-12-04): 128 accumulators per thread with the
+        # second fragment set and the addresses of 4 or more k steps spill 12 to 96 bytes (BK 64: 460+)
+        raise Unsupported("TS1600", f"{cfg}: the fragment pipeline with a 64 x 64 warp tile and BK above 16 "
+                                    f"spills registers")
     _whole_slots(cfg, cfg.threads)
 
 
@@ -274,6 +298,57 @@ def _k_loop(g: _G, F: _Frame, compute):
     g(f"@{pt} bra LUMEN_EPI;")
     g(f"cp.async.wait_group {S - 2};")
     g("bar.sync 0;")
+    compute(rd, krag)
+    g.label("LUMEN_EPI")
+    g("cp.async.wait_group 0;")
+
+
+def _k_loop_fragpipe(g: _G, F: _Frame, KK: int, addresses, load, mmas, compute, set0, set1):
+    """_k_loop with the fragment pipeline (GemmConfig.fragpipe, as gemm.generate): tile kt's step 0
+    fragments are read before the loop or at the end of the trip of tile kt - 1; in the trip of
+    tile kt the copy of tile kt + S - 1 goes into the stage of tile kt - 1 (every read of it came
+    before the last barrier), then for each step kk the fragments of kk + 1 into the other register
+    set and the mmas of kk; before the last step's mmas the wait for tile kt + 1, the barrier and
+    its step 0 fragments. The mmas run in _k_loop's order on the same operands. The ragged tail
+    reads its own fragments after the last barrier (or the one before the loop when KTF is 0).
+    KK even (check_tf32: BK 16 or a multiple of 32, 8 per step), so tile kt + 1 starts in set0."""
+    S, BK = F.S, F.cfg.BK
+    sets = (set0, set1)
+    rd, kt = g.reg("r"), g.reg("r")
+    g(f"mov.u32 {rd}, 0;")
+    g(f"mov.u32 {kt}, 0;")
+    KTF, krag = g.reg("r"), g.reg("r")
+    g(f"div.u32 {KTF}, {F.rK}, {BK};")
+    g(f"rem.u32 {krag}, {F.rK}, {BK};")
+    g(f"cp.async.wait_group {S - 2};")
+    g("bar.sync 0;")
+    pz = g.reg("p")
+    g(f"setp.eq.u32 {pz}, {KTF}, 0;")
+    g(f"@{pz} bra LUMEN_TAIL;")
+    addresses(rd)
+    load(0, *set0)
+    g.label("LUMEN_LOOP")
+    F.issue_tile()
+    F.advance_stage(F.wr)
+    for kk in range(KK):
+        nxt = sets[(kk + 1) % 2]
+        if kk < KK - 1:
+            load(kk + 1, *nxt)
+        else:
+            g(f"cp.async.wait_group {S - 2};")
+            g("bar.sync 0;")
+            F.advance_stage(rd)
+            addresses(rd)
+            load(0, *nxt)
+        mmas(*sets[kk % 2])
+    g(f"add.u32 {kt}, {kt}, 1;")
+    pl = g.reg("p")
+    g(f"setp.lt.u32 {pl}, {kt}, {KTF};")
+    g(f"@{pl} bra LUMEN_LOOP;")
+    g.label("LUMEN_TAIL")
+    pt = g.reg("p")
+    g(f"setp.eq.u32 {pt}, {krag}, 0;")
+    g(f"@{pt} bra LUMEN_EPI;")
     compute(rd, krag)
     g.label("LUMEN_EPI")
     g("cp.async.wait_group 0;")
@@ -467,6 +542,10 @@ def _fma_body2(g: _G, F: _Frame, cfg: SgemmConfig, b_layout: str):
     def compute(rd, krag):
         g(f"add.u32 {adA}, {rd}, {aB};")
         g(f"add.u32 {adB}, {rd}, {bB};")
+        if krag is None and not cfg.prefetch:   # full tile, one operand set: read 4 k, then their FMAs
+            for ku in range(nku):
+                fmas(*load(ku))
+            return
         if krag is None:            # full tile: the next 4 k are read before these 4 k's FMAs
             cur = load(0)
             for ku in range(nku):
@@ -548,7 +627,7 @@ def _tf32_body(g: _G, F: _Frame, cfg: GemmConfig, b_layout: str):
     adB = ([g.reg("r") for _ in range(NI)] if b_layout == "kn"
            else [[g.reg("r") for _ in range(2)] for _ in range(KK)])
 
-    def compute(rd, krag):
+    def addresses(rd):
         for kk in range(KK):
             for c in range(2):
                 g(f"add.u32 {adA[kk][c]}, {rd}, {offA[kk][c]};")
@@ -557,30 +636,45 @@ def _tf32_body(g: _G, F: _Frame, cfg: GemmConfig, b_layout: str):
         if b_layout == "kn":
             for ni in range(NI):
                 g(f"add.u32 {adB[ni]}, {rd}, {offB[ni]};")
+
+    def load(kk, fa, fb):
+        """The A and B fragment words of k step kk of the tile at addresses()."""
+        for mi in range(MI):
+            # a0 (g, t4), a1 (g + 8, t4), a2 (g, t4 + 4), a3 (g + 8, t4 + 4)
+            for r, (ro, c) in enumerate(((0, 0), (8, 0), (0, 1), (8, 1))):
+                g(f"ld.shared.b32 {fa[mi][r]}, [{adA[kk][c]}+{(16 * mi + ro) * LA}];")
+        for ni in range(NI):
+            for c in range(2):       # b0 (k = t4, n = g), b1 (k = t4 + 4, n = g)
+                if b_layout == "kn":
+                    g(f"ld.shared.b32 {fb[ni][c]}, [{adB[ni]}+{(8 * kk + 4 * c) * LB}];")
+                else:
+                    g(f"ld.shared.b32 {fb[ni][c]}, [{adB[kk][c]}+{8 * ni * LB}];")
+
+    def mmas(fa, fb):
+        for mi in range(MI):
+            x = fa[mi]
+            for ni in range(NI):
+                y, d = fb[ni], acc[mi][ni]
+                g(f"{MMA_TF32} {{{d[0]}, {d[1]}, {d[2]}, {d[3]}}}, "
+                  f"{{{x[0]}, {x[1]}, {x[2]}, {x[3]}}}, {{{y[0]}, {y[1]}}}, "
+                  f"{{{d[0]}, {d[1]}, {d[2]}, {d[3]}}};")
+
+    def compute(rd, krag):
+        addresses(rd)
         for kk in range(KK):
             if krag is not None and kk:
                 ps = g.reg("p")
                 g(f"setp.le.u32 {ps}, {krag}, {8 * kk};")
                 g(f"@{ps} bra LUMEN_EPI;")
-            for mi in range(MI):
-                # a0 (g, t4), a1 (g + 8, t4), a2 (g, t4 + 4), a3 (g + 8, t4 + 4)
-                for r, (ro, c) in enumerate(((0, 0), (8, 0), (0, 1), (8, 1))):
-                    g(f"ld.shared.b32 {fA[mi][r]}, [{adA[kk][c]}+{(16 * mi + ro) * LA}];")
-            for ni in range(NI):
-                for c in range(2):       # b0 (k = t4, n = g), b1 (k = t4 + 4, n = g)
-                    if b_layout == "kn":
-                        g(f"ld.shared.b32 {fB[ni][c]}, [{adB[ni]}+{(8 * kk + 4 * c) * LB}];")
-                    else:
-                        g(f"ld.shared.b32 {fB[ni][c]}, [{adB[kk][c]}+{8 * ni * LB}];")
-            for mi in range(MI):
-                x = fA[mi]
-                for ni in range(NI):
-                    y, d = fB[ni], acc[mi][ni]
-                    g(f"{MMA_TF32} {{{d[0]}, {d[1]}, {d[2]}, {d[3]}}}, "
-                      f"{{{x[0]}, {x[1]}, {x[2]}, {x[3]}}}, {{{y[0]}, {y[1]}}}, "
-                      f"{{{d[0]}, {d[1]}, {d[2]}, {d[3]}}};")
+            load(kk, fA, fB)
+            mmas(fA, fB)
 
-    _k_loop(g, F, compute)
+    if not cfg.fragpipe:
+        _k_loop(g, F, compute)
+    else:
+        _k_loop_fragpipe(g, F, KK, addresses, load, mmas, compute, (fA, fB),
+                         ([[g.reg("r") for _ in range(4)] for _ in range(MI)],
+                          [[g.reg("r") for _ in range(2)] for _ in range(NI)]))
     # c0 (g, 2 t4), c1 (g, 2 t4 + 1), c2 (g + 8, 2 t4), c3 (g + 8, 2 t4 + 1)
     rbase, cbase = g.reg("r"), g.reg("r")
     g(f"mad.lo.u32 {rbase}, {F.wm}, {WTM}, {gq};")
@@ -788,6 +882,7 @@ def _combine_kernel(epi: Epilogue, device: int):
     if k is None:
         arch = driver.arch(device)
         text = generate_combine(epi, arch)
+        require_sm80_forms(text, arch, "float32 GEMM combine")
         from . import gemm_validate
         gemm_validate.check_combine(text, epi)            # every compile, like the chunk kernel
         if gemm.ptxas() is not None:
@@ -864,6 +959,11 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
             f".maxntid {cfg.threads}, 1, 1"]
     if getattr(cfg, "maxreg", 0):
         head.append(f".maxnreg {cfg.maxreg}")
+    elif arch == "sm_90":
+        # ptxas 12.8 and 12.9 hold the tf32 "mid" schedule with a bias plus residual epilogue to 128
+        # registers on sm_90 and spill 4 bytes (TS1605 on the H100, either B layout); the full budget
+        # spills none. Other targets keep their PTX byte for byte.
+        head.append(".maxnreg 255")
     head += ["{",
             f"    .reg .b32 %r<{g.n['r'] + 1}>;",
             f"    .reg .b64 %rd<{g.n['rd'] + 1}>;",
@@ -890,6 +990,8 @@ class Gemm32Kernel:
     smem: int = 0
 
     def grid(self, M: int, N: int) -> int:
+        if isinstance(self.cfg, GemvConfig):
+            return self.cfg.grid(M, N)
         return -(-M // self.cfg.BM) * -(-N // self.cfg.BN)
 
 
@@ -911,20 +1013,33 @@ def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
     if k is not None:
         return k
     t0 = time.perf_counter()
-    text = generate(cfg, kind, b_layout, epi, arch, a_layout, split)
+    gemv = isinstance(cfg, GemvConfig)
+    if gemv:
+        if kind != "fma" or a_layout != "mk" or split:
+            raise Unsupported("TS1600", f"{cfg}: the GEMV is strict float32 with A stored [M, K], no split")
+        text = gemv_f32.generate(cfg, b_layout, epi, arch)
+    else:
+        text = generate(cfg, kind, b_layout, epi, arch, a_layout, split)
+    require_sm80_forms(text, arch, f"float32 GEMM {cfg}")
     t1 = time.perf_counter()
     vinfo = {}
-    if validate:
+    if validate and gemv:
+        vinfo = gemv_f32.check(text, cfg, b_layout, epi)
+    elif validate:
         from . import gemm_validate
         if split:
             M = cfg.BM - (4 if a_layout == "km" else 1) if cfg.BM > 16 else cfg.BM
             sz = (M, cfg.BN, split + cfg.BK * (cfg.stages + 1) - 4)
-            vinfo = gemm_validate.check32(text, cfg, kind, b_layout, epi, sizes=sz, a_layout=a_layout,
-                                          split=split, chunk=0)
-            gemm_validate.check32(text, cfg, kind, b_layout, epi, sizes=sz, a_layout=a_layout,
-                                  split=split, chunk=1)
+            tag = (f"check32|{cfg!r}|{kind}|{b_layout}|{epi!r}|{sz}|{a_layout}|{split}"
+                   f"|smem {smem_bytes(cfg)} {smem_bytes(cfg, b_layout, a_layout)}|kstep {ORDERS[kind].kstep}|{ORDERS[kind]}")
+            vinfo = gemm.validated(text, tag + "|0", lambda: gemm_validate.check32(
+                text, cfg, kind, b_layout, epi, sizes=sz, a_layout=a_layout, split=split, chunk=0))
+            gemm.validated(text, tag + "|1", lambda: gemm_validate.check32(
+                text, cfg, kind, b_layout, epi, sizes=sz, a_layout=a_layout, split=split, chunk=1))
         else:
-            vinfo = gemm_validate.check32(text, cfg, kind, b_layout, epi, a_layout=a_layout)
+            vinfo = gemm.validated(text, f"check32|{cfg!r}|{kind}|{b_layout}|{epi!r}|{a_layout}"
+                                   f"|smem {smem_bytes(cfg)} {smem_bytes(cfg, b_layout, a_layout)}|kstep {ORDERS[kind].kstep}|{ORDERS[kind]}",
+                                   lambda: gemm_validate.check32(text, cfg, kind, b_layout, epi, a_layout=a_layout))
     t2 = time.perf_counter()
     if kind == "fma":
         model, same = mma.IeeeFmaChain(), "every IEEE float32 device"
@@ -947,7 +1062,7 @@ def compile_gemm32(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
             record["assembler"] = "driver jit (no pinned ptxas found)"
             k.module = driver.Module(text, device)
         k.fn = k.module.function("lumen_gemm32")
-        smem = smem_bytes(cfg, b_layout, a_layout)
+        smem = 0 if gemv else smem_bytes(cfg, b_layout, a_layout)
         k.smem = smem
         if smem > 48 * 1024:
             k.fn.set_max_dynamic_smem(smem)
@@ -977,13 +1092,19 @@ SCONFIGS = {
     "small": SgemmConfig(64, 64, 16, 4, 4, 2),
     "decode": SgemmConfig(16, 128, 32, 2, 8, 2),
 }
+# 12-04 (L40S, CUDA graph timing, same bits): the fragment pipeline makes the 128 row blocks 3 to 52%
+# faster (2048 cubed 0.78 to 1.04x cuBLAS), and 256 x 128 in raster groups of 16 is the best big block.
 TCONFIGS = {
-    "large": GemmConfig(128, 128, 16, 2, 2, 4),
-    "wide": GemmConfig(128, 256, 16, 2, 4, 3),
+    "huge": GemmConfig(256, 128, 16, 4, 2, 3, group_m=16, fragpipe=True),
+    "large": GemmConfig(128, 128, 16, 2, 2, 4, fragpipe=True),
+    "wide": GemmConfig(128, 256, 16, 2, 4, 3, fragpipe=True),
     "deep": GemmConfig(128, 128, 32, 2, 2, 3),
     "mid": GemmConfig(64, 128, 16, 2, 2, 4),
     "small": GemmConfig(64, 64, 16, 2, 2, 4),
-    "decode": GemmConfig(16, 64, 32, 1, 2, 4),
+    # 12-05 (L40S, 1500 MHz, CUDA graph timing, same bits): a 16 row TF32 GEMM is memory bound, so
+    # the K a block has in flight sets its speed: BK 128 over 4 stages reads 0.99x cuBLAS's time at
+    # M = 1 and 1.16x at M = 16 (N 11008, K 4096), where BK 32 over 4 stages reads 0.90x and 1.06x.
+    "decode": GemmConfig(16, 32, 128, 1, 2, 4),
 }
 _tuned: Dict[tuple, object] = {}
 
@@ -1009,6 +1130,13 @@ def tune_space(b_layout: str, M: int, N: int, K: int, a_layout: str = "mk") -> L
             out.append(c)
     out.append(SCONFIGS["large"])
     out.append(SCONFIGS["mid"])
+    for c in AUTO_BIG:      # the big square schedules (scripts/bench_gemm32.py --mode tune times them)
+        try:
+            c.check(b_layout)
+        except Unsupported:
+            continue
+        if smem_bytes(c, b_layout) <= 99 * 1024 and c not in out:
+            out.append(c)
     return out
 
 
@@ -1023,11 +1151,76 @@ AUTO = (
     SgemmConfig(32, 64, 32, 4, 4, 2, body="v2"), SgemmConfig(128, 32, 32, 8, 4, 2, body="v2"),
     SgemmConfig(32, 32, 32, 4, 4, 2, body="v2"),
 )
+# Big squares (512 to 4096 cubed at 0.78 to 0.94x of cuBLAS): register blocks of 128
+# accumulators per thread (16 x 8, 8 x 16) with one operand set (prefetch off, so they fit in 255
+# registers), twice the FMAs per shared read of the 8 x 8 blocks, and the 8 x 8 block with 3 stages.
+# Schedules only (same bits, gemm_validate.check32 per kernel). Added to the timed list for M, N
+# and K >= BIG_MIN once BIG_SQUARE is on; it stays off until the locked pass has timed them
+#.
+AUTO_BIG = (
+    SgemmConfig(128, 128, 16, 16, 8, 2, body="v2", prefetch=False),
+    SgemmConfig(128, 128, 16, 8, 16, 2, body="v2", prefetch=False),
+    SgemmConfig(128, 256, 16, 8, 16, 2, body="v2", prefetch=False),
+    SgemmConfig(256, 128, 16, 16, 8, 2, body="v2", prefetch=False),
+    SgemmConfig(128, 128, 16, 8, 8, 3, body="v2"),
+)
+# On since 12-04: timed on the L40S (CUDA graph replays, same bits as AUTO): 0.92 to 0.93x of cuBLAS on
+# the 2048 and 4096 squares where the best of AUTO is 0.89 to 0.90x.
+BIG_SQUARE = True
+BIG_MIN = 1024
+
+
+def auto_list(M: int, N: int, K: int) -> tuple:
+    """The schedules ``autotune`` times for a shape with M > SMALL_M."""
+    if BIG_SQUARE and min(M, N, K) >= BIG_MIN:
+        return AUTO + AUTO_BIG       # a schedule a layout refuses (SgemmConfig.check) is skipped by the timing loop
+    if M <= MID_M:
+        return AUTO_MID + AUTO
+    return AUTO
+
+
+# SMALL_M < M <= MID_M (a batch of 9 to 128 rows through nn.Linear weights): still bound by the
+# weight's reads, and 32 x 64 blocks of 32 K leave N 2048 with 64 blocks on 142 SMs. 16 and 32 row
+# blocks with 64 to 256 K in flight: L40S, 1500 MHz, CUDA graph timing, M = 64, the MLP
+# 1024-2048x3-1000 of the launch rows: K 1024 N 2048 24.7 us (32 x 32, BK 64) against 30.6 for the
+# best AUTO block and cuBLAS 29.0; K 2048 N 2048 45.2 (16 x 64, BK 128) against 58.5 and 42.3; K 2048
+# N 1000 32.2 (16 x 32, BK 256) against 58.5 and 50.8. Schedules of the validated family (same
+# ORDER_FMA bits). The 2 column per thread block reads B stored [N, K] only (check() refuses it for
+# [K, N]; the timing loop skips it).
+MID_M = 128
+AUTO_MID = (
+    SgemmConfig(32, 32, 64, 4, 4, 2, body="v2"), SgemmConfig(32, 32, 64, 4, 4, 3, body="v2"),
+    SgemmConfig(16, 64, 64, 2, 4, 2, body="v2"), SgemmConfig(16, 64, 128, 2, 4, 2, body="v2"),
+    SgemmConfig(16, 32, 256, 2, 4, 2, body="v2"), SgemmConfig(32, 16, 128, 4, 2, 2, body="v2"),
+)
+
+
+# M <= SMALL_M (decode, batch 1 to 8): blocks of 8 rows, one row per thread row (BK so the A tile
+# is a whole number of 16 byte chunks per thread), so N / 64 or N / 32
+# blocks keep every SM busy where 32 x 64 blocks leave most of them idle (M 1, N 2048: 32 blocks on
+# 70 SMs). The same validated kernel family, so the same ORDER_FMA bits as every other schedule.
+SMALL_M = 8
+AUTO_SMALL = (
+    SgemmConfig(8, 32, 32, 1, 4, 3, body="v2"), SgemmConfig(8, 64, 64, 1, 4, 2, body="v2"),
+    SgemmConfig(8, 128, 64, 1, 8, 2, body="v2"), SgemmConfig(8, 64, 32, 1, 8, 2, body="v2"),
+    # 12-05 (L40S, 1500 MHz, graph timing): the M = 1 row of a 180 MB weight is memory bound; 256 K in
+    # flight per block reads 0.999x cuBLAS's time (N 11008, K 4096) where the best tiled block read 0.949x
+    SgemmConfig(8, 32, 256, 1, 4, 2, body="v2"), SgemmConfig(8, 32, 128, 1, 4, 3, body="v2"),
+    # 12-05 (L40S, 1500 MHz, CUDA graph timing, M = 3, the MLP 1024-2048x3-1000 of the launch rows):
+    # 16 column blocks of 2 per thread put 63 to 128 blocks on the 142 SMs where 32 columns left N = 1000
+    # with 32; K 2048 N 2048 16.6 us against cuBLAS 21.0 (the 8 x 32 block 22.6), N 1000 15.2 against 13.5.
+    # B stored [N, K] only (nn.Linear's weight): the v2 kn body reads B in groups of 4 columns (check()
+    # refuses TN 2 there and the timing loop skips it)
+    SgemmConfig(8, 16, 256, 1, 2, 2, body="v2"), SgemmConfig(8, 16, 512, 1, 2, 2, body="v2"),
+)
 
 
 def default_v2(M: int, N: int, sms: int, a_layout: str = "mk") -> SgemmConfig:
     """The untimed choice (TRUESTAR_TUNE=off, or a shape whose timing failed): 64 x 64 blocks of
-    128 threads, 64 x 128 when there are blocks for four waves, 32 x 64 when 64 x 64 leaves SMs idle."""
+    128 threads, 64 x 128 when there are blocks for four waves, 32 x 64 when 64 x 64 leaves SMs idle,
+    8 x 32 for M <= SMALL_M with an A stored [M, K] (AUTO_SMALL[0], no register spill in either B layout)."""
+    if M <= SMALL_M and a_layout == "mk":
+        return AUTO_SMALL[0]
     tiles = -(-M // 64) * -(-N // 64)
     if tiles < sms:
         return SgemmConfig(32, 64, 32, 4, 4, 2, body="v2")
@@ -1048,22 +1241,25 @@ def autotune(run, M: int, N: int, K: int, b_layout: str, a_layout: str, epi: Epi
     if key in _tuned:
         return _tuned[key]
     best = (float("inf"), None)
-    if os.environ.get("TRUESTAR_TUNE", "auto").strip().lower() not in ("off", "0", "no", "false"):
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        for cfg in AUTO:
-            if a_layout == "km" and cfg.TM % 4:
-                continue
+    tuning = os.environ.get("TRUESTAR_TUNE", "auto").strip().lower() not in ("off", "0", "no", "false")
+    auto = auto_list(M, N, K)
+    # the schedules this shape times, and the disk key: the small M list is the one timed, so a winner
+    # timed over an older AUTO_SMALL is not read back as this list's (it was keyed on AUTO alone)
+    timed = (GemvConfig(M),) + AUTO_SMALL + AUTO if M <= SMALL_M else auto
+    disk = _autotune_path(key, device, timed) if tuning else None
+    got = _autotune_load(disk)
+    if got is not None:     # this shape's winner, timed by an earlier process (schedules only)
+        _tuned[key] = got
+        stats["autotunes_cached"] = stats.get("autotunes_cached", 0) + 1
+        return got
+    if tuning:
+        timed = _timed_list(M, N, K, a_layout, b_layout, device)
+        _prebuild(timed, "fma", b_layout, epi, device, a_layout)
+        for cfg in timed:
             try:
                 compile_gemm32(cfg, "fma", b_layout, epi, device=device, a_layout=a_layout)
                 run(cfg)
-                t = float("inf")
-                for _ in range(2):
-                    e0.record()
-                    for _ in range(3):
-                        run(cfg)
-                    e1.record()
-                    e1.synchronize()
-                    t = min(t, e0.elapsed_time(e1))
+                t = gpu_time(lambda: run(cfg))
             except LumenError:
                 continue
             if t < best[0]:
@@ -1071,6 +1267,603 @@ def autotune(run, M: int, N: int, K: int, b_layout: str, a_layout: str, epi: Epi
     cfg = best[1] or default_v2(M, N, sms, a_layout)
     stats["autotunes"] = stats.get("autotunes", 0) + 1
     _tuned[key] = cfg
+    if best[1] is not None:
+        _autotune_store(disk, cfg)
+    return cfg
+
+
+def _timed_list(M: int, N: int, K: int, a_layout: str, b_layout: Optional[str] = None,
+                device: Optional[int] = None) -> list:
+    """The schedules ``autotune`` times for this shape, in its order. With b_layout and device:
+    without the schedules the timing loop could only skip (``_launchable``), so nothing builds them."""
+    out = [c for c in ((GemvConfig(M),) + AUTO_SMALL + AUTO if M <= SMALL_M else auto_list(M, N, K))
+           if not (a_layout == "km" and c.TM % 4)]
+    if b_layout is None or device is None:
+        return out
+    return [c for c in out if _launchable(c, b_layout, a_layout, device)]
+
+
+# CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, per device (read once)
+_SMEM_OPTIN_ATTR = 97
+_smem_optin: Dict[int, int] = {}
+
+
+def _launchable(cfg, b_layout: str, a_layout: str, device: int) -> bool:
+    """False only for a schedule the timing loop is certain to skip: one SgemmConfig.check refuses
+    for this B layout (generate raises TS1600 before any text exists), or one whose dynamic shared
+    memory is above the device's opt-in limit per block (cuFuncSetAttribute refuses it after the
+    schedule was generated, validated and assembled: TS1604). The loop skipped each of them before,
+    so the timed set and the winner are the same; only the work of building them goes. On the L40S
+    (99 KB) SgemmConfig(16, 32, 256, 2, 4, 2) of AUTO_MID needs 104.5 KB with B stored [K, N], and
+    it was the most expensive schedule of its list to validate and assemble. True when the limit
+    cannot be read (the loop decides, as before)."""
+    if isinstance(cfg, GemvConfig):
+        return True
+    try:
+        cfg.check(b_layout)
+    except Unsupported:
+        return False
+    lim = _smem_optin.get(device)
+    if lim is None:
+        try:
+            lim = _smem_optin[device] = driver.device_attr(_SMEM_OPTIN_ATTR, device)
+        except Exception:  # noqa: BLE001 (no driver: the loop decides)
+            return True
+    return lim <= 0 or smem_bytes(cfg, b_layout, a_layout) <= lim
+
+
+# torch.cuda._sleep before a timed burst: about 1.3 ms at 1500 MHz, longer than the host takes to issue
+# a burst (3 launches of 10 to 40 us each), so the burst is queued before the GPU reaches it
+HOLD_CYCLES = 2_000_000
+
+
+def gpu_time(launch, reps: int = 3, samples: int = 2) -> float:
+    """GPU milliseconds of ``reps`` back to back ``launch()`` calls, the minimum of ``samples``. The
+    stream is held busy (torch.cuda._sleep) while the burst is issued, so the timing events see the
+    launches queued and back to back: the host's cost per launch (the Python launch path, 10 to 30 us)
+    is not in the number. Without the hold a memory bound small M kernel (13 to 40 us) timed the host,
+    and the strict M = 3 decode shapes kept an 8 x 64 block at 0.48x cuBLAS where an 8 x 32 block with
+    256 K in flight takes 0.6x of its time (L40S, 2026-12-05)."""
+    import torch
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    best = float("inf")
+    for _ in range(samples):
+        torch.cuda._sleep(HOLD_CYCLES)
+        e0.record()
+        for _ in range(reps):
+            launch()
+        e1.record()
+        e1.synchronize()
+        best = min(best, e0.elapsed_time(e1))
+    return best
+
+
+def prefetch_tune(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, residual=None,
+                  relu: bool = False, gelu: bool = False) -> bool:
+    """The dry run before a program's first call (kernel/compiler.py, CompiledKernel.prefetch):
+    where ``matmul`` on operands like these (meta tensors are fine) would time its schedules
+    (``autotune``: strict float32, no winner in this process or on disk), start validating and
+    assembling them now in the prebuild workers, without waiting, so the prebuilds of every GEMM of
+    the program overlap each other and the Triton compiles. ``autotune``'s own prebuild then waits
+    for that one. Nothing is launched or timed and no choice is made here: True when started."""
+    import os
+    if prebuild_mode() != "procs" or os.name == "nt" or not gemm.disk_cache_on() or gemm.ptxas() is None:
+        return False
+    if os.environ.get("TRUESTAR_TUNE", "auto").strip().lower() in ("off", "0", "no", "false"):
+        return False
+    try:
+        kind, a_layout, _, M, N, K, dev = _operands(a, b, b_layout, precision, bias, residual, None,
+                                                     pointers=False)
+    except (Unsupported, ValueError):
+        return False
+    if kind != "fma" or M == 0 or N == 0 or K == 0 or (a_layout == "km" and K > SPLIT_KM):
+        return False
+    epi = Epilogue(bias is not None, residual is not None, bool(relu), bool(gelu))
+    key = ("fma", M, N, K, b_layout, a_layout, epi)
+    if key in _tuned:
+        return False
+    import torch
+    if dev is not None and dev.type == "cuda" and dev.index is not None:
+        di = dev.index
+    else:                       # meta operands: the current device
+        di = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    if _autotune_load(_autotune_path(key, di, auto_list(M, N, K))) is not None:
+        return False
+    arch = driver.arch(di)
+    cfgs = _timed_list(M, N, K, a_layout, b_layout, di)
+    pa = gemm.ptxas()
+    todo = [c for c in cfgs if (c, "fma", b_layout, epi, arch, di, pa, True, a_layout, 0) not in _cache]
+    if len(todo) < 2:
+        return False
+    started = _prebuild_async(todo, "fma", b_layout, epi, arch, a_layout)
+    if started and ahead_enabled():
+        def like(t):
+            return None if t is None else (tuple(t.shape), tuple(t.stride()))
+        with _ahead_lock:
+            if key not in _ahead:
+                _ahead[key] = (_inflight_key(todo, "fma", b_layout, epi, arch, a_layout), di, like(a), like(b),
+                               b_layout, like(bias), like(residual), bool(relu), bool(gelu))
+    return started
+
+
+# GEMMs the dry run started prebuilds for and no call has timed yet: autotune key -> (prebuild key,
+# device, operand shapes and strides, layout, epilogue). tune_ahead times them while the calling
+# thread would only wait.
+_ahead: Dict[tuple, tuple] = {}
+_ahead_lock = threading.Lock()
+ahead_stats = {"timed": 0, "failed": 0}
+AHEAD_MAX_BYTES = 64 << 20      # the stand in operands of one GEMM timed ahead, at most
+
+
+def ahead_enabled() -> bool:
+    """TRUESTAR_LUMEN_TUNE_AHEAD=0: each GEMM times its schedules at its own first call only."""
+    import os
+    return os.environ.get("TRUESTAR_LUMEN_TUNE_AHEAD", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def tune_ahead(busy, wait=None) -> None:
+    """While ``busy()`` (the calling thread waits for a Triton compile of the first call), time the
+    schedules of GEMMs later in the program whose prebuild is over (``autotune``, keyed as their
+    own call keys it), so their first calls find the winner. A GEMM's cold first call timed its
+    schedules after the kernels before it ran: encoder cold first result, L40S, 2026-12-06, its 3
+    GEMMs after the attention kernel timed for 0.15 s after that kernel's compile, while the calling
+    thread had waited 0.9 s for it with the GPU idle.
+
+    The timing runs on zero filled operands of the call's shapes and strides: a float32 FMA
+    schedule's time does not depend on the values (no data dependent path in the kernel), and
+    every schedule gives the same bits (the declared order), so the winner is chosen as before and
+    no result changes. Only GEMMs whose prebuild is over are timed, so this never builds a
+    schedule on the calling thread; one GEMM at a time, checking ``busy()`` before each. ``wait(s)``
+    (True to look again): waits up to s seconds for the compile while no prebuild is over yet."""
+    import torch
+    while busy():
+        with _ahead_lock:
+            pick = None
+            for key, rec in list(_ahead.items()):
+                if key in _tuned:
+                    del _ahead[key]
+                    continue
+                ev = _inflight.get(rec[0])
+                if ev is not None and ev.is_set():
+                    pick = key, _ahead.pop(key)
+                    break
+        if pick is None:
+            if not _ahead or wait is None or not wait(0.01):     # none ready yet: look again shortly
+                return
+            continue
+        key, (_, di, a_s, b_s, b_layout, bias_s, res_s, relu, gelu) = pick
+        span = sum(1 + sum((n - 1) * abs(st) for n, st in zip(*s)) for s in (a_s, b_s, bias_s, res_s) if s is not None)
+        if (span + 2 * key[1] * key[2]) * 4 > AHEAD_MAX_BYTES:    # stand ins, matmul's output and scratch
+            continue
+        if torch.cuda.is_current_stream_capturing():    # nothing into a graph being captured
+            return
+        try:
+            dev = torch.device("cuda", di)
+
+            def zeros(s):
+                return None if s is None else torch.empty_strided(s[0], s[1], dtype=torch.float32, device=dev).zero_()
+            a0, b0, bias0, res0 = zeros(a_s), zeros(b_s), zeros(bias_s), zeros(res_s)
+            with torch.cuda.device(dev):
+                matmul(a0, b0, b_layout, "strict", bias0, res0, relu, gelu=gelu)
+            ahead_stats["timed" if key in _tuned else "failed"] += 1
+        except Exception as e:  # noqa: BLE001 (the GEMM's own first call times it, as before)
+            ahead_stats["failed"] += 1
+            if isinstance(e, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+                return
+
+
+# prebuilds the dry run started: (kind, b_layout, epi, arch, a_layout, cache dir, schedules) -> done
+_inflight: Dict[tuple, threading.Event] = {}
+_inflight_lock = threading.Lock()
+_queue = None
+
+
+def _inflight_key(cfgs, kind, b_layout, epi, arch, a_layout) -> tuple:
+    from ..kernel.compiler import cache_dir
+    return (kind, b_layout, epi, arch, a_layout, str(cache_dir()), tuple(cfgs))
+
+
+def _prebuild_async(todo, kind, b_layout, epi, arch, a_layout) -> bool:
+    """Queue one prebuild for the background thread (first queued, first built)."""
+    import os
+    import queue
+    global _queue
+    k = _inflight_key(todo, kind, b_layout, epi, arch, a_layout)
+    with _inflight_lock:
+        if k in _inflight:
+            return True
+        ev = _inflight[k] = threading.Event()
+        if _queue is None:
+            _queue = queue.Queue()
+            threading.Thread(target=_prebuild_loop, args=(_queue,), daemon=True,
+                             name="truestar-lumen-prebuild").start()
+    _queue.put((k, ev, todo, kind, b_layout, epi, arch, a_layout, os.environ.get("TRUESTAR_CACHE_DIR")))
+    return True
+
+
+def _prebuild_loop(q) -> None:
+    """The queued prebuilds, in one stream through the worker pool: a worker that finds nothing
+    left of the current prebuild takes the next queued one's schedules, so no worker idles while
+    the last schedules of a prebuild finish. Each prebuild's event is set once all of its own
+    schedules are over (its autotune can start timing while later ones still build)."""
+    import os
+    import queue
+    while True:
+        first = q.get()
+        evs, left, owner = [first[1]], [], []
+
+        def jobs_of(item, new: bool):
+            k, ev, todo, kind, b_layout, epi, arch, a_layout, _ = item
+            if new:
+                evs.append(ev)
+            j = len(left)
+            left.append(len(todo))
+            out = _payloads(todo, kind, b_layout, epi, arch, a_layout, cache=k[5])
+            owner.extend([j] * len(out))
+            if not out:
+                ev.set()
+            return out
+
+        def more():
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                return None
+            return jobs_of(item, True)
+
+        def done(i):
+            j = owner[i]
+            left[j] -= 1
+            if left[j] == 0:
+                evs[j].set()
+        try:
+            n = max(2, min(len(first[2]), (os.cpu_count() or 2) - 1, 8))
+            _pool_run(jobs_of(first, False), n, more=more, done=done)
+        except Exception:  # noqa: BLE001 (autotune's own prebuild builds what is missing)
+            pass
+        finally:
+            for ev in evs:
+                ev.set()
+
+
+def _prebuild(cfgs, kind: str, b_layout: str, epi: Epilogue, device: int, a_layout: str) -> None:
+    """Generate, validate and assemble the schedules ``autotune`` will time, in a thread pool, into
+    the disk cache (gemm.validated, gemm.assemble), so the timing loop's compile_gemm32 calls only
+    load modules. ptxas runs in a subprocess and the validator mostly in NumPy, so the schedules
+    build side by side (11 one after the other: about 2.4 s per GEMM shape, an estimate from a profile, UNMEASURED as a bench). The same
+    functions run on the same text: a failing schedule fails again in the loop and is skipped there.
+    Nothing happens with the disk cache off or without the pinned ptxas."""
+    if not gemm.disk_cache_on() or gemm.ptxas() is None:
+        return
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    arch = driver.arch(device)
+    todo = [c for c in cfgs if (c, kind, b_layout, epi, arch, device, gemm.ptxas(), True, a_layout, 0) not in _cache]
+    if len(todo) < 2:
+        return
+    ev = _inflight.get(_inflight_key(todo, kind, b_layout, epi, arch, a_layout))
+    if ev is not None:          # the dry run started this one (prefetch_tune): wait, never twice
+        ev.wait(600)
+        return
+
+    n = max(1, min(len(todo), (os.cpu_count() or 2) - 1, 8))
+    if prebuild_mode() == "procs" and n > 1 and os.name != "nt" and _prebuild_procs(todo, kind, b_layout, epi, arch, a_layout, n):
+        return
+
+    def one(cfg):
+        _prebuild_one(cfg, kind, b_layout, epi, arch, device, a_layout)
+    with ThreadPoolExecutor(n, thread_name_prefix="truestar-lumen") as ex:
+        list(ex.map(one, todo))
+
+
+def _prebuild_one(cfg, kind, b_layout, epi, arch, device, a_layout) -> None:
+    try:
+        compile_gemm32(cfg, kind, b_layout, epi, arch=arch, device=device, a_layout=a_layout, load=False)
+        gemm.assemble(generate(cfg, kind, b_layout, epi, arch, a_layout, 0), arch)
+    except Exception:   # noqa: BLE001 (the timing loop compiles it again and skips it)
+        pass
+
+
+def prebuild_mode() -> str:
+    """How ``_prebuild`` runs the schedules side by side: "procs" (the default: worker processes,
+    each validating and assembling some schedules into the disk cache) or "threads"
+    (TRUESTAR_LUMEN_PREBUILD=threads, one process). The validator is Python over small NumPy arrays
+    and holds the GIL: 11 schedules in 7 threads took 2.6 to 3.6 s, one after the other 3.7 s
+    (encoder cold first result, L40S, 2026-12-05, a profile, not a bench)."""
+    import os
+    v = os.environ.get("TRUESTAR_LUMEN_PREBUILD", "procs").strip().lower()
+    return "threads" if v in ("threads", "thread", "0", "off") else "procs"
+
+
+# the last process prebuild (tests read it): live workers, schedules handed out, schedules a worker
+# could not finish (a crash or a timeout: built in the calling process instead)
+prebuild_stats: Dict[str, int] = {"procs": 0, "schedules": 0, "worker_failures": 0, "started": 0}
+
+
+class _Pool:
+    """Prebuild worker processes (``_prebuild_child``), started at the first prebuild of a process
+    and kept for the next ones: a worker pays its Python and NumPy start and the validator's first
+    call once (0.2 s and about 0.3 s), not once per GEMM epilogue and layout. Each job is one
+    schedule, sent to whichever worker is free. The workers hold no CUDA context; they exit when
+    their stdin closes (this process exiting, killed included) and are closed at exit."""
+
+    def __init__(self, n: int):
+        import os
+        import subprocess
+        import sys
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        # one BLAS thread: the validator does integer work on small arrays and calls no BLAS, and
+        # NumPy's OpenBLAS starting a thread per CPU in each worker cost 0.7 s of CPU per worker
+        # (0.81 s user against 0.11 s for the import, 8 CPUs, 2026-12-06), on the cold first
+        # result's critical path while the workers compete for the CPU
+        env = dict(os.environ, TRUESTAR_LUMEN_PREBUILD="threads", OPENBLAS_NUM_THREADS="1",
+                   OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+        self.procs = []
+        for _ in range(n):
+            try:
+                p = subprocess.Popen([sys.executable, "-c", "from truestar.lumen.gemm_f32 import _prebuild_child; "
+                                      "_prebuild_child()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env, bufsize=0)
+            except OSError:
+                break
+            self.procs.append(p)
+            prebuild_stats["started"] += 1
+
+    def run(self, jobs, timeout: float = 600.0, more=None, done=None) -> int:
+        """Run every job; returns how many no worker finished (a worker that fails is dropped).
+        more(): called when a worker is free and no job is left, returns further jobs (or nothing),
+        so a later prebuild's schedules fill the workers this one leaves idle. done(i): job i (in
+        the order given, then as more() added them) is over, finished or not."""
+        import pickle
+        import selectors
+        import struct
+        import time
+        todo, failed, busy = list(enumerate(jobs)), 0, {}
+        count = [len(todo)]
+        sel = selectors.DefaultSelector()
+
+        def over(i) -> None:
+            if done is not None:
+                done(i)
+
+        def feed(p) -> None:        # the next job to the free worker p
+            if not todo and more is not None and p in self.procs:
+                extra = list(more() or ())
+                todo.extend(enumerate(extra, count[0]))
+                count[0] += len(extra)
+            while todo and p in self.procs:
+                data = pickle.dumps(todo[0][1])
+                try:
+                    p.stdin.write(struct.pack("<I", len(data)) + data)
+                    p.stdin.flush()
+                except OSError:
+                    self._drop(p)
+                    return
+                busy[p] = todo.pop(0)[0]
+                sel.register(p.stdout, selectors.EVENT_READ, p)
+                return
+        try:
+            for p in list(self.procs):
+                feed(p)
+            deadline = time.monotonic() + timeout
+            while busy:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                for key, _ in sel.select(left):
+                    p = key.data
+                    sel.unregister(p.stdout)
+                    i = busy.pop(p)
+                    if p.stdout.read(1) == b"\x01":
+                        over(i)
+                        feed(p)
+                    else:                   # the worker died: its schedule is built here
+                        failed += 1
+                        over(i)
+                        self._drop(p)
+                        for q in self.procs:        # idle workers take what is left
+                            if q not in busy:
+                                feed(q)
+            for p in list(busy):            # past the deadline: these workers are stopped
+                failed += 1
+                over(busy.pop(p))
+                self._drop(p)
+            failed += len(todo)
+            for i, _ in todo:
+                over(i)
+        finally:
+            sel.close()
+        return failed
+
+    def _drop(self, p) -> None:
+        if p in self.procs:
+            self.procs.remove(p)
+        try:
+            p.kill()
+        except OSError:
+            pass
+        p.wait()
+
+    def close(self) -> None:
+        for p in self.procs:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+        for p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                p.kill()
+                p.wait()
+        self.procs = []
+
+
+_pool: Optional[_Pool] = None
+_pool_lock = threading.Lock()
+
+
+def close_prebuild_pool() -> None:
+    """Stop the prebuild workers (at exit; tests)."""
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+            _pool = None
+
+
+def _prebuild_procs(todo, kind, b_layout, epi, arch, a_layout, n, cache=None) -> bool:
+    """Validate and assemble ``todo`` in the prebuild workers (``_Pool``: no torch, no CUDA: the
+    generator, the validators and ptxas only), which write their passes and cubins into this
+    process's disk cache (gemm.validated, gemm.assemble). The timing loop reads them back under the
+    same keys: the same validator source on the same PTX text, the same proof. A schedule no worker
+    finished is generated, validated and assembled here as before. False: no worker could start
+    (the threads run instead)."""
+    return _pool_run(_payloads(todo, kind, b_layout, epi, arch, a_layout, cache), n)
+
+
+def _payloads(todo, kind, b_layout, epi, arch, a_layout, cache=None) -> list:
+    """The worker jobs of one prebuild, the largest tiles first (their validation and ptxas take
+    longest)."""
+    from ..kernel.compiler import cache_dir
+    pa = gemm.ptxas()
+    d = cache or str(cache_dir())
+    order = sorted(todo, key=lambda c: -(getattr(c, "BM", 1) * getattr(c, "BN", 1) * getattr(c, "BK", 1)))
+    return [(d, pa, c, kind, b_layout, epi, arch, a_layout) for c in order]
+
+
+def _pool_run(jobs, n, more=None, done=None) -> bool:
+    """Run worker jobs in the process's pool (started here the first time). False: no worker
+    could start."""
+    import atexit
+    import os
+    global _pool
+    with _pool_lock:
+        if _pool is None or not _pool.procs:
+            if _pool is None:
+                atexit.register(close_prebuild_pool)
+            _pool = _Pool(max(n, min((os.cpu_count() or 2) - 1, 8)))
+        if not _pool.procs:
+            return False
+        handed = [len(jobs)]
+
+        def more_():
+            extra = more() if more is not None else None
+            handed[0] += len(extra or ())
+            return extra
+        failed = _pool.run(jobs, more=more_ if more is not None else None, done=done)
+        prebuild_stats.update(procs=len(_pool.procs), schedules=handed[0])
+        prebuild_stats["worker_failures"] += failed
+    return True
+
+
+# The prebuild workers run below the calling process's priority (nice 10, ptxas included): a
+# prebuild overlaps the Triton compiles the first call waits for and the calling process's own
+# work, and whichever schedules finish later only delay their own GEMM's timing. Cold first
+# result, 3 rounds, L40S, 8 CPUs, 2026-12-06: encoder 3.73 -> 3.56 s, decode 4.79 -> 4.51 s
+# (nice 5, 10 and 19 the same within 0.01 s), mlp 2.69 -> 2.74 s, resnet18 9.28 -> 9.22 s.
+PREBUILD_NICE = 10
+
+
+def _prebuild_child() -> None:
+    """A prebuild worker (``_Pool``): length prefixed pickled jobs on stdin, one byte back per job
+    done (a schedule the validator or ptxas refuses is done too: the timing loop skips it)."""
+    import os
+    import pickle
+    import struct
+    import sys
+    try:
+        os.nice(PREBUILD_NICE)
+    except (AttributeError, OSError):    # no nice (Windows): the normal priority
+        pass
+    inp = sys.stdin.buffer
+    out = os.fdopen(os.dup(1), "wb", 0)     # the reply channel; anything printed goes to stderr
+    os.dup2(2, 1)
+    while True:
+        head = inp.read(4)
+        if len(head) < 4:
+            return
+        d, pa, cfg, kind, b_layout, epi, arch, a_layout = pickle.loads(inp.read(struct.unpack("<I", head)[0]))
+        os.environ["TRUESTAR_CACHE_DIR"] = d
+        gemm._PTXAS = pa if pa is not None else ("", "")
+        _cache.clear()          # nothing from another cache directory stands for this one
+        _prebuild_one(cfg, kind, b_layout, epi, arch, 0, a_layout)
+        out.write(b"\x01")
+
+
+def _autotune_path(key, device, auto=AUTO):
+    """Where the winner of ``autotune`` for ``key`` is kept across processes (the tune directory of
+    the kernel cache), keyed on the shape, the layouts, the epilogue, the GPU's name, the candidate
+    list and the pinned ptxas; None when the disk cache is off or the GPU cannot be named."""
+    if not gemm.disk_cache_on():
+        return None
+    import json
+    try:
+        import torch
+        from ..kernel.tune import tune_dir
+        name = torch.cuda.get_device_name(device)
+        text = json.dumps([list(map(str, key)), name, [repr(c) for c in auto], list(gemm.ptxas() or ())])
+        return tune_dir() / f"lumen32_{hashlib.sha256(text.encode()).hexdigest()[:32]}.json"
+    except Exception:  # noqa: BLE001 (no name, no cache: the timing runs)
+        return None
+
+
+def _autotune_load(path):
+    if path is None:
+        return None
+    import json
+    try:
+        with open(path) as f:
+            r = json.load(f).get("config")
+    except (OSError, ValueError, AttributeError):
+        return None
+    # only a schedule of the current candidate lists is accepted; the big square schedules only
+    # while BIG_SQUARE is on
+    big = AUTO_BIG if BIG_SQUARE else ()
+    for c in AUTO + big + AUTO_SMALL + tuple(GemvConfig(m) for m in range(1, SMALL_M + 1)):
+        if repr(c) == r:
+            return c
+    return None
+
+
+def _autotune_store(path, cfg) -> None:
+    if path is None:
+        return
+    import json
+    try:
+        gemm._write_atomic(path, json.dumps({"config": repr(cfg)}).encode())
+    except OSError:
+        pass
+
+
+# The untimed schedules a call falls back to, in order, when the chosen one does not assemble on this
+# chip (TS1605: ptxas 12.9.86 spills SgemmConfig(64, 64, 16, 8, 4, 2, v2), default_v2's mid size
+# choice, for an nk B on sm_89 with every epilogue, so an untimed call there raised instead of
+# computing, 12-04). Schedules only: every one gives the declared order's bits.
+FALLBACK = {"fma": (SgemmConfig(64, 128, 16, 8, 8, 2, body="v2"), SgemmConfig(32, 64, 32, 4, 4, 2, body="v2"),
+                    SgemmConfig(64, 64, 16, 4, 4, 2, body="v2")),
+            "tf32": (GemmConfig(64, 128, 16, 2, 2, 4), GemmConfig(64, 64, 16, 2, 2, 4))}
+
+
+def buildable(cfg, kind: str, b_layout: str, epi: Epilogue, device: int, a_layout: str = "mk", S: int = 1,
+              validate: bool = True):
+    """cfg, or the first schedule of FALLBACK[kind] this chip's ptxas assembles when cfg does not
+    (TS1605). Any other outcome returns cfg unchanged, so its own launch path refuses or runs it as
+    before (an sm_75 GPU, an unsupported layout); a TS1605 of every fallback leaves cfg too."""
+    for i, c in enumerate((cfg,) + FALLBACK[kind]):
+        if isinstance(c, GemvConfig) or (a_layout == "km" and not (getattr(c, "body", "") == "v2" and c.TM % 4 == 0)):
+            if i == 0:
+                return cfg
+            continue
+        try:
+            compile_gemm32(c, kind, b_layout, PLAIN if S > 1 else epi, device=device, validate=validate,
+                           a_layout=a_layout, split=SPLIT_KM if S > 1 else 0)
+            return c
+        except LumenError as e:
+            if "TS1605" not in str(e):
+                return cfg
     return cfg
 
 
@@ -1084,6 +1877,8 @@ def pick_config(kind: str, M: int, N: int, K: int, sms: int = 58, b_layout: str 
     C = SCONFIGS if kind == "fma" else TCONFIGS
     if M <= 16:
         return C["decode"]
+    if -(-M // 256) * -(-N // 128) >= 4 * sms:
+        return C["huge"]
     if -(-M // 128) * -(-N // 128) >= 2 * sms:
         return C["large"]
     if -(-M // 64) * -(-N // 128) >= sms:
@@ -1091,21 +1886,24 @@ def pick_config(kind: str, M: int, N: int, K: int, sms: int = 58, b_layout: str 
     return C["small"]
 
 
-def _check_operand(t, name: str):
+def _check_operand(t, name: str, pointers: bool = True):
     if t.dim() != 2:
         raise Unsupported("TS1600", f"{name}: 2D tensors only (got {t.dim()}D)")
     if t.numel() == 0:                     # nothing is read: no layout requirement
         return
+    refuse_over_i32(t, name)               # element offsets are 32 bit in the PTX
     if t.shape[1] > 1 and t.stride(1) != 1:
         raise Unsupported("TS1600", f"{name}: the last axis must be contiguous")
-    if (t.shape[0] > 1 and t.stride(0) % 4) or t.data_ptr() % 16:
+    if (t.shape[0] > 1 and t.stride(0) % 4) or (pointers and t.data_ptr() % 16):
         raise Unsupported("TS1600", f"{name}: row stride must be a multiple of 4 elements and the "
                                     f"base 16 byte aligned")
 
 
-def _operands(a, b, b_layout, precision, bias, residual, out):
+def _operands(a, b, b_layout, precision, bias, residual, out, pointers: bool = True):
     """The checks of ``matmul`` on its operands (TS1600 where Lumen does not take them): (kind,
-    a_layout, a_mat, M, N, K, dev). ``bind`` runs the same checks once per signature."""
+    a_layout, a_mat, M, N, K, dev). ``bind`` runs the same checks once per signature.
+    ``pointers=False``: the checks of shapes, strides and dtypes only (no device, no base address),
+    so meta tensors are fine (``takes``)."""
     import torch
     if precision not in PRECISIONS:
         raise ValueError(f"precision {precision!r} (strict or tf32)")
@@ -1113,9 +1911,9 @@ def _operands(a, b, b_layout, precision, bias, residual, out):
     for t, name in ((a, "a"), (b, "b"), (bias, "bias"), (residual, "residual"), (out, "out")):
         if t is not None and t.dtype != torch.float32:
             raise Unsupported("TS1600", f"{name}: float32 only (got {t.dtype})")
-        if t is not None and t.device != a.device:
+        if pointers and t is not None and t.device != a.device:
             raise Unsupported("TS1600", f"{name}: on {t.device}, a is on {a.device}")
-    if a.device.type != "cuda":
+    if pointers and a.device.type != "cuda":
         raise Unsupported("TS1600", "Lumen GEMM runs on CUDA devices")
     a_layout, a_mat = "mk", a
     if a.dim() == 2 and a.numel() and a.shape[1] > 1 and a.stride(1) != 1 and \
@@ -1123,8 +1921,8 @@ def _operands(a, b, b_layout, precision, bias, residual, out):
         a_layout, a_mat = "km", a.t()      # A stored [K, M] (a transposed view): unit m stride
         if a.shape[0] % 4:
             raise Unsupported("TS1600", f"an A stored [K, M] needs M a multiple of 4 (got M={a.shape[0]})")
-    _check_operand(a_mat, "a")
-    _check_operand(b, "b")
+    _check_operand(a_mat, "a", pointers)
+    _check_operand(b, "b", pointers)
     M, K = a.shape
     if b_layout == "kn":
         K2, N = b.shape
@@ -1136,15 +1934,45 @@ def _operands(a, b, b_layout, precision, bias, residual, out):
         raise ValueError(f"inner sizes differ: {K} and {K2}")
     if K % 4 or N % 4:
         raise Unsupported("TS1600", f"K and N must be multiples of 4 (got K={K}, N={N})")
+    if M * N > I32_MAX:                    # the combine indexes M x N outputs in 32 bit
+        raise Unsupported("TS1600", f"{M} x {N} outputs do not fit 32 bit offsets")
     dev = a.device
     if bias is not None and (bias.dim() != 1 or bias.shape[0] != N
-                             or (N > 1 and bias.stride(0) != 1) or bias.data_ptr() % 4):
+                             or (N > 1 and bias.stride(0) != 1) or (pointers and bias.data_ptr() % 4)):
         raise Unsupported("TS1600", f"bias must be a contiguous [{N}] vector")
     for t, name in ((residual, "residual"), (out, "out")):
         if t is not None and (tuple(t.shape) != (M, N) or (N > 1 and t.stride(1) != 1)
-                              or t.data_ptr() % 4):
+                              or (pointers and t.data_ptr() % 4)):
             raise Unsupported("TS1600", f"{name} must be [{M}, {N}] with a contiguous last axis")
+        if t is not None:
+            refuse_over_i32(t, name)
     return kind, a_layout, a_mat, M, N, K, dev
+
+
+def takes(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, residual=None,
+          out=None, gelu: bool = False) -> bool:
+    """True when ``matmul`` takes operands of these shapes, strides and dtypes wherever they sit
+    in memory: ``matmul``'s own operand checks (``_operands``) without the device and base address
+    ones. Meta tensors are fine. The contraction library route of the default mode is this rule
+    (kernel/library.py ``covers``), never a timing."""
+    try:
+        _, _, _, M, N, K, _ = _operands(a, b, b_layout, precision, bias, residual, out, pointers=False)
+    except Unsupported:
+        return False
+    return not (K == 0 and gelu and M and N)
+
+
+# The launch of a signature that passed every check of ``matmul`` before, with its schedule named
+# (gemm._launches has the measurement): keyed on the dtype, device, shape and strides of every
+# tensor argument, the layout, the precision, the epilogue flags and the schedule. The pointer checks
+# (operands 16 byte aligned, bias, residual and out 4 byte aligned) run on every call; a miss or a
+# failed check takes the full path. The split order (an A stored [K, M]) is never kept here.
+_launches: Dict[tuple, tuple] = {}
+_LAUNCHES_MAX = 4096
+
+
+def _tsig(t):
+    return None if t is None else (t.dtype, t.device, t.shape, t.stride())
 
 
 def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, residual=None,
@@ -1156,6 +1984,25 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     float32 buffer of at least ``split_workspace_elems(M, N, K, a_layout)`` elements for the
     split partials (else they are allocated here)."""
     import torch
+    sig = None
+    if config is not None and workspace is None:
+        sig = (_tsig(a), _tsig(b), _tsig(bias), _tsig(residual), _tsig(out), b_layout, precision,
+               bool(relu), bool(gelu), config, validate)
+        hit = _launches.get(sig)
+        if hit is not None:
+            k, grid, threads, smem, M, N, K, lda, ldb, ldr, di = hit
+            if out is None:
+                out = torch.empty((M, N), dtype=torch.float32, device=a.device)
+            pa, pb, pc = a.data_ptr(), b.data_ptr(), out.data_ptr()
+            pbias = bias.data_ptr() if bias is not None else 0
+            pres = residual.data_ptr() if residual is not None else 0
+            if not (pa % 16 or pb % 16 or pc % 4 or pbias % 4 or pres % 4):
+                driver.ensure_context(di)
+                k.launcher((grid, 1, 1), (threads, 1, 1), [pa, pb, pc, M, N, K, lda, ldb, out.stride(0), pbias,
+                                                           pres, ldr],
+                           torch._C._cuda_getCurrentRawStream(di), smem=k.smem)
+                stats["launches"] += 1
+                return out
     kind, a_layout, a_mat, M, N, K, dev = _operands(a, b, b_layout, precision, bias, residual, out)
     if out is None:
         out = torch.empty((M, N), dtype=torch.float32, device=dev)
@@ -1177,9 +2024,11 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     driver.ensure_context(di)
 
     S = -(-K // SPLIT_KM) if (a_layout == "km" and kind == "fma" and K > SPLIT_KM) else 1
-    stream = torch.cuda.current_stream(dev).cuda_stream
+    stream = torch._C._cuda_getCurrentRawStream(di)
 
     def launch(cfg, dst):
+        if isinstance(cfg, GemvConfig) and (cfg.MR != M or S != 1):
+            raise Unsupported("TS1600", f"{cfg} computes exactly {cfg.MR} rows of an unsplit product (M = {M})")
         if S == 1:
             k = compile_gemm32(cfg, kind, b_layout, epi, device=di, validate=validate, a_layout=a_layout)
             k.launcher((k.grid(M, N), 1, 1), (cfg.threads, 1, 1),
@@ -1214,13 +2063,27 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
         elif torch.cuda.is_current_stream_capturing():
             cfg = default_v2(M, N, driver.sm_count(di), a_layout)
         else:
-            scratch = torch.empty((M, N), dtype=torch.float32, device=dev)   # out may be the residual
-            cfg = autotune(lambda c: launch(c, scratch), M, N, K, b_layout, a_layout, epi, di,
-                           driver.sm_count(di))
+            try:
+                scratch = torch.empty((M, N), dtype=torch.float32, device=dev)   # out may be the residual
+            except torch.cuda.OutOfMemoryError:
+                # no room for the timing scratch: the untimed schedule (every schedule gives the same
+                # bits), not kept, so a later call with room times it
+                torch.cuda.empty_cache()
+                scratch = None
+                cfg = default_v2(M, N, driver.sm_count(di), a_layout)
+            if scratch is not None:
+                cfg = autotune(lambda c: launch(c, scratch), M, N, K, b_layout, a_layout, epi, di,
+                               driver.sm_count(di))
     elif cfg is None:
         cfg = pick_config(kind, M, N, K, driver.sm_count(di), b_layout, a_layout)
+    if config is None:
+        cfg = buildable(cfg, kind, b_layout, epi, di, a_layout, S, validate)
     launch(cfg, out)
     stats["launches"] += 1
+    if sig is not None and S == 1 and len(_launches) < _LAUNCHES_MAX:
+        k = compile_gemm32(cfg, kind, b_layout, epi, device=di, validate=validate, a_layout=a_layout)
+        _launches[sig] = (k, k.grid(M, N), cfg.threads, k.smem, M, N, K, a_mat.stride(0), b.stride(0),
+                          residual.stride(0) if residual is not None else 0, di)
     return out
 
 
@@ -1398,7 +2261,8 @@ def bind(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, resid
         if cfg is None:
             return None
     else:
-        cfg = pick_config(kind, M, N, K, driver.sm_count(di), b_layout, a_layout)
+        cfg = buildable(pick_config(kind, M, N, K, driver.sm_count(di), b_layout, a_layout), kind, b_layout,
+                        epi, di, a_layout, S, True)
     g = BoundGemm()
     g.di, g.S, g.ctx = di, S, {}
     g.block = (cfg.threads, 1, 1)
@@ -1410,17 +2274,22 @@ def bind(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, resid
         g.stream_of = get_stream
     o_stride = N                           # the output the caller passes is a contiguous [M, N]
     rs = residual.stride(0) if residual is not None else 0
+    try:    # a kernel Lumen refuses here (an sm_80 form on an older GPU: TS1600): no bound GEMM
+        if S == 1:
+            g.k = compile_gemm32(cfg, kind, b_layout, epi, device=di, a_layout=a_layout)
+        else:
+            g.k = compile_gemm32(cfg, kind, b_layout, PLAIN, device=di, a_layout=a_layout, split=SPLIT_KM)
+            _, _, g.comb = _combine_kernel(epi, di)
+    except LumenError:
+        return None
     if S == 1:
-        g.k = compile_gemm32(cfg, kind, b_layout, epi, device=di, a_layout=a_layout)
         g.grid = (g.k.grid(M, N), 1, 1)
         g.smem = g.k.smem
         g.tail = [[M, N, K, a_mat.stride(0), b.stride(0), o_stride], [], [rs]]
     else:
-        g.k = compile_gemm32(cfg, kind, b_layout, PLAIN, device=di, a_layout=a_layout, split=SPLIT_KM)
         g.grid = (g.k.grid(M, N), S, 1)
         g.smem = g.k.smem
         g.tail = [[M, N, K, a_mat.stride(0), b.stride(0), N, 0, 0, 0]]
-        _, _, g.comb = _combine_kernel(epi, di)
         g.cgrid = (-(-(M * N) // 256), 1, 1)
         g.ctail = [[M, N, S, o_stride], [rs]]
         g.ws_need = S * M * N

@@ -1,6 +1,16 @@
 # Hugging Face model coverage
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
+
+**Status (2026-12-06).** This page is a dated measurement log. Which model families have a passing
+test, with the test ids, the date and the environment of the run, is in
+[MODEL_ZOO.md](MODEL_ZOO.md), the canonical list. The tests behind this page need transformers or
+diffusers (`tests/test_hf_models.py`, `tests/test_hf_text.py`, `tests/test_vision_models.py`,
+`tests/test_video_flow_import.py`, `tests/test_real_checkpoints.py`); on 2026-12-06 they skipped on
+the CPU test box, which has neither, so the numbers below are the earlier runs named in each
+section, not a run of today. The torchvision families of "Image generation, detection and
+segmentation" did run and pass that day (MODEL_ZOO.md). Coverage 5 is a sweep script
+(`scripts/hf_top_coverage.py`), not a test: its counts have no test behind them.
 
 Which real model families go through every Truestar stage, measured on models built from
 `transformers` config classes in code with random weights (no download of any weight or config
@@ -23,7 +33,7 @@ Pain rows served: P7 (export of real models), P5 (one program for every batch si
 The first sweep below ran on transformers 4.48, which predates every 2025 to 2026 family. This
 refresh reran it on **transformers 5.24.0** (the latest stable release, PyPI 2026-11-21), torch
 2.11.0 CPU, torchvision 0.26.0, numba 0.68.1, Python 3.12, in a separate venv on the Linux server
-(`/srv/truestar/venv-cov26`, CPU only). The Windows envs were not changed: `ml` and `ts` have
+(CPU only). The Windows envs were not changed: `ml` and `ts` have
 transformers 4.48.0, `cv` has 5.17.0 (checked 2026-11-24). Random weights, configs built in code,
 nothing downloaded.
 
@@ -138,7 +148,7 @@ Patterns of the new families that needed no new op: attention sinks (a learned l
 to the softmax and dropped after it), logit soft capping (`tanh(x / c) * c`), sliding windows
 shorter than the sequence, QK norm, partial and proportional RoPE, per layer embeddings, KV shared
 across layers, xIELU. `testing_ops.current_ops` checks sinks and soft capping alone (value,
-gradient, vmap, forward mode).
+gradient, batched, forward mode).
 
 Found on the torch side: Gemma 3n's float64 gradient from torch.autograd has NaN entries at the
 test inputs (seed 3, batch 2: up to 1024 entries per weight, in the last layer's AltUp and Laurel
@@ -364,7 +374,7 @@ random numbers is compared with PyTorch running on the same keyed draws
 (`importer_random.keyed_torch_random`); before, `rand` and `randn_like` counted as failures only
 because the scan passed no key.
 
-| | before (b0f3017, wt/integ-next) | after |
+| | before (b0f3017) | after |
 |---|---|---|
 | functions of the 217 that import and match PyTorch float64 | 197 | 215 |
 | refused on purpose, with the reason | 0 | 2 (`nonzero`, `masked_select`) |
@@ -384,15 +394,20 @@ of those ops; `ir/importer_scans.py`, `ir/importer_linalg.py`, `ir/export_twins.
 | `linalg.inv`, `solve`, `det` | Gauss Jordan elimination with partial pivoting (first largest pivot); a zero pivot stops inv and solve, det is 0 there |
 | `linalg.cholesky` | column by column; a pivot that is not positive stops the program |
 | `linalg.qr` | Householder with LAPACK's sign rule, so Q and R have torch's signs (reduced, complete, r) |
-| `linalg.eigvalsh` (`eigh` eigenvalues) | cyclic Jacobi, round robin order, 12 sweeps; the eigenvectors are refused (their signs are the LAPACK routine's choice) |
+| `linalg.eigvalsh` (`eigh` eigenvalues) | cyclic Jacobi, round robin order, small angle rotations until converged (off diagonal norm below 2^-16 of the norm and at the rounding floor, or below 2^-45), a derived sweep cap past which the program stops (TS505, never an unconverged spectrum), the result ordered by an odd even min/max network; one round per loop step as two gathers (n^2 work, no dense rotation product); the eigenvectors are refused (their signs are the LAPACK routine's choice) |
 | `linalg.svdvals` | the eigenvalues of `[[0, A], [A^T, 0]]` (no squared condition number) |
 | `linalg.matrix_exp` | scaling and squaring, Taylor degree 18, the squaring count from the 1 norm |
 
-The linear algebra is unrolled over the matrix size, so the size must be fixed and is capped at 64
-rows (TS861 above). Against torch float64: inv, det, solve, cholesky and qr within 4e-16 to 7e-15
+Each algorithm is one IR `loop` over its pivot, column, rotation round or series index (native
+loops, 2026-12-01; the 0.2 programs were unrolled and capped at 64 rows): the program has the same
+number of nodes at every matrix size, the body reads the index as a value, and a compiled loop
+launches the body's kernels once per step. The size must still be fixed (TS861 for a symbolic one,
+the index tables are built at import); there is no row cap. Measured past the old cap (tests/test_cover4_ops.py):
+inv 80, det 70, solve 72, cholesky 96, qr 100 x 70 and 66 x 90, eigvalsh 65, 80, 128 and 200 (also a clustered 96, a graded 1e-8 to 1e8 80 and a rank 1 100), svdvals 40 x 50 and 150 x 120
+and matrix_exp 96 within 1e-12 of torch float64 relative to the largest entry. Against torch float64: inv, det, solve, cholesky and qr within 4e-16 to 7e-15
 relative, eigvalsh of 32 by 32 within 6e-15, svdvals within 2e-15, matrix_exp within 3e-15.
 Every new function is in `testing_ops.core_ops`, so `tests/test_op_coverage.py` checks its value,
-gradient, vmap and forward mode; `tests/test_cover4_ops.py` has the edge values.
+gradient, batching and forward mode; `tests/test_cover4_ops.py` has the edge values.
 
 **Refused on purpose.** `nonzero` and `masked_select` (and `argwhere`) return as many elements as
 pass a test: a data dependent shape the IR does not have. The refusal now says so and names
@@ -451,12 +466,80 @@ layouts of Qwen 2 to 3.5, Gemma 3 and 4, SigLIP, Idefics 3 and SmolVLM have thei
 `truestar.testing_hf` and pass in tests/test_hf_models.py and tests/test_hf_text.py; the detectors
 (RT-DETR, Grounding DINO), CLAP, AST, MusicGen, SAM 3 video and Florence 2 were not measured.
 
+## Coverage 6: transformers 5.25 (2026-12-03)
+
+transformers 5.25.0 (PyPI 2026-12-01) and 5.25.1 (2026-12-02) change two things an importer sees:
+
+* **`kernels` is a base dependency and `from_pretrained` kernelizes by default.** The module
+  functions the linear attention lowering replaces (`torch_chunk_gated_delta_rule`,
+  `mamba2_chunk_scan`, `chunk_kimi_delta_attention`, the causal convolution functions) are now
+  decorated by `kernels.use_kernel_forward_from_hub`, which turns each into an `nn.Module` instance
+  with a `forward(*args, **kwargs)`. The lowering read their parameters from the signature, found
+  none, and refused every Mamba 2, Gated DeltaNet and Kimi Delta layer (TS941, TS942): Qwen 3.5,
+  Qwen 3.5 MoE, Qwen3 Next, GLM 5 next, Nemotron H, Kimi Linear, Mamba 2, Falcon H1, Bamba and
+  Zamba 2. It now reads them from the function the wrapper holds (`ir/hf_linattn.py` `_params`). A
+  layer forward that `kernelize` replaced with a Hub kernel is put back to the layer's own for the
+  duration of an import and restored afterwards (`ir/hub_kernels.py`, `tests/test_hub_kernels.py`).
+* **The cache rename and the kernelizable seams.** Since 5.24 the layers take `cache=` (not
+  `past_key_values=`), which `ir/hf_cache.py` already passed. In 5.25 the linear attention layers
+  split off the last k tokens for a cache's intermediate states, `tensor_split(x, [T - k])` with a
+  symbolic T; every cached decode import of those families failed (`aten.tensor_split.indices`
+  with a symbolic cut). A cut proven to be 0 or the whole dim now imports (one piece is the input,
+  the other empty); any other symbolic cut is still refused.
+
+Also found on 5.25: Qwen4 exp builds `torch.tensor(0, dtype=int)`, a Python type as dtype, which the
+traced import recorded as text that did not compile; it is recorded as the torch dtype now.
+
+The HF top 80 probe (`scripts/hf_top_coverage.py --top 80`, OVH, torch 2.11 CPU, transformers 5.25.1,
+the 2026-11-29 ranking):
+
+| top 80 types, transformers 5.25.1 | release head 91dcc840 | wt/hf525 |
+|---|---|---|
+| import and match PyTorch float64 | 67 | 74 |
+| share of the top 80 downloads | 91.49% | 99.21% |
+| refused at import | 7 (TS941/TS942: Qwen 3.5, Qwen 3.5 MoE, MiniCPM V 4.7, Qwen3 Next, Qwen4 exp, GLM 5 next, Nemotron H) | 0 |
+| not in transformers (remote code) | 5 | 5 |
+| the generic config does not build (SAM 3 video's tracker session) | 1 | 1 |
+
+On transformers 5.24.1 the same probe gave 74 of 80 (STATUS 12-01); on 5.25.1 all 74 types this
+transformers knows and the generic config builds pass again.
+
+New families of the 2026-10 to 2026-12 window, tiny random configs in `testing_hf.WINDOW_2026_12`
+(every layer kind of the family at width 32, nothing downloaded; Ergo from its config class only, no
+weights), each in `tests/test_hf_models.py` like the other imported families: import with a
+symbolic batch and match PyTorch float64 at batch 2 and 5 (bar 1e-10), a verified export artifact,
+one training step against torch.autograd in float64, CPU and CUDA compile checked on the first call.
+
+| family (first transformers release) | what the config exercises | float64 error (batch 2, 5) | notes |
+|---|---|---|---|
+| Amazon Ergo 1.0 (5.25) | sliding RoPE and global NoPE layers with a logit scale, ReLU squared dense MLP, sigmoid top 2 of 4 with routing bias, non gated experts with an RMSNorm per expert, normed shared expert, learned residual gates | 8.3e-16, 1.3e-15 | was a silent wrong result (0.77 off) before the per expert norm lowering (docs/MOE.md); CPU float32 compile: 38 s and 0.8 GB cold since its learned residual gates' shared subexpressions are numba locals (was one 14k character line, over 8 GB) |
+| Mistral Large 4 (5.22, per the release notes the 12-02 watch report cites) | MLA with a DSA indexer (top 2), KV and top k shared from an earlier layer, a NoPE layer, learned YaRN multipliers, dense and routed MoE layers | 3.0e-16, 2.9e-16 | indexer adjudicated like the DSA indexers, planted tie tests (was TS1202) |
+| Meta Muse Spark (text model; in 5.25.1) | sliding and NoPE global layers, scaleless QK norm, MoE at a pooled width with a norm after each expert, gated residual adds | 7.7e-16, 8.8e-16 | was TS940 (norm after each expert) |
+| Reflection Beam (in 5.25.1) | sliding and global layers, dense and grouped routing MoE (8 experts in 4 groups), soft capped logits | 5.6e-16, 7.3e-16 | passed as written |
+| Liquid LFM3 (5.23, per the same release notes) | gated short convolution, sliding and partial rotary global attention, sandwich norms, attention gate | 6.6e-16, 8.5e-16 | passed as written |
+| Aleph Alpha Kolibri 1.1 (5.25) | dense and MoE sliding layers, an indexed attention layer (sinks, local keys, top 2 pooled) with keys and values rounded to NVFP4 in the forward | 8.8e-16 (batch 2) | traced import (a Python loop over each row's document starts), a ProgramChain with checked reads; `unique` and int32 `cumsum` added; fixed batch; CPU fallbacks cast, flip, require |
+
+None of the six is unsupported by transformers 5.25.1; Muse Spark and Mistral Large 4 are tested on
+their text models (their causal LMs are the multimodal composites).
+
+The six are also in the family registry (`testing_hf.FAMILIES`, tests/test_hf_families.py, run on
+transformers 5.25.1 on CPU on 2026-12-06), with each multimodal composite as a family of its own:
+import, float64 match (bar 1e-10), the float64 program run twice with the same bits, the CPU float32
+program checked against float64 (bar 1e-4) and run twice with the same bits.
+
+| family id | result | measured gap |
+|---|---|---|
+| ergo, beam, lfm3, mistral_large4, muse_spark | pass, no fallback | none (ergo's CPU float32 compile went past 2 GB before the CPU backend wrote shared subexpressions into locals, docs/KERNEL_IR.md) |
+| kolibri1_1 | pass (a ProgramChain) | CPU fallbacks cast, flip, require (`FALLBACK_GAPS_2026`); `allow_fallback=False` refuses naming the 3 |
+| mistral_large4_full (Pixtral vision tower, 4 image tokens per row) | pass, fixed batch | CPU fallback require (the image token count check) |
+| muse_spark_full (vision and audio towers, an image per row) | refused, TS2162 | torch.export stops at `int(grid_t)`; the traced import meets `aten.repeat_interleave.self_Tensor` (4 nodes) and `aten.unique_consecutive.default`, which have no lowering |
+
 ## Image generation, detection and segmentation (2026-11-24)
 
 The models most people run for images, built from configs in code with random weights (nothing
 downloaded): `src/truestar/testing_vision.py` (tables `GEN`, `VISION`, `DETECTORS`,
 `KNOWN_GAPS`). Run on the Linux server, CPU only: torch 2.11.0, torchvision 0.26.0, transformers
-5.24.0, **diffusers 0.43.0** (installed into `/srv/truestar/venv-cov26` for this, PyPI latest on
+5.24.0, **diffusers 0.43.0** (installed into that separate venv for this, PyPI latest on
 2026-11-24), numba 0.68.1, Python 3.12.
 
 ```
@@ -649,12 +732,13 @@ trainable weight, tied weights once, against torch.autograd in float64, bar 1e-1
 
 ## Limits
 
-* Small random models only. No pretrained checkpoint was run (no downloads), so the coverage says
-  the graphs import, compile and export, not that a released model's numbers were seen.
+* Small random models only in this section. Published checkpoints came later (Coverage 2,
+  `tests/test_real_checkpoints.py`, which needs the checkpoint in the local Hugging Face cache).
 * Models whose `forward` needs a cache object, `generate`, or `output_attentions` are not wrapped;
   the decode path is covered by docs/LLM.md (paged and dense caches) with a model built from the
   same weights as `LlamaForCausalLM`.
-* Encoder decoder T5 (the decoder with cross attention) was not tried, only the encoder.
+* Encoder decoder T5 (the decoder with cross attention) was not tried in this section, only the
+  encoder; it is `t5` in "Text, retrieval, speech and vision language models" (`tests/test_hf_text.py`).
 * Float32 rotary angles at long positions: the angle `position * frequency` is rounded in float32
   before `cos`, so the compiled float32 program differs from the float64 reference by that rounding
   (about 1e-3 at position 32768); the end to end check reports it as growth across regions. The
@@ -1373,7 +1457,7 @@ modules, so on any transformers):
 | `aten.sign`, `aten.ceil` | DeBERTa v2 and v3 | `(x > 0) - (x < 0)` (frozen), `-floor(-x)`; edge values bit for bit (nan, -0, inf, 2^53) |
 | integer `clamp` and `pad` ran on the float64 CPU fallback | DeBERTa (relative positions), Gemma 3 (image block ids) | run on the device by the reference implementation, checked exactly, as integer `maximum` and `minimum` already were |
 | `aten.masked_scatter` | LLaVA, LLaVA-NeXT, Gemma 3 (the image feature merge) | the n-th true position reads source element n (cumulative sum and a gather); too few source elements raise, as in torch |
-| `torch.vmap` inside the model left functorch markers (`_vmap_increment_nesting`, `_add_batch_dim`, ...) in the graph, one "unsupported op" line each | Gemma 3 (transformers builds every mask with a custom overlay through vmap) | `import_exported` reruns the export's ATen pass with an empty decomposition table when they are present; the other ops stay as exported |
+| `torch.vmap` inside the model left functorch markers (`_vmap_increment_nesting`, `_add_batch_dim`, ...) in the graph, one "unsupported op" line each | Gemma 3 (transformers builds every mask with a custom overlay through torch.vmap) | `import_exported` reruns the export's ATen pass with an empty decomposition table when they are present; the other ops stay as exported |
 | `aten.__and__` and `aten.__or__` (`a & b`) were taken for in place ops (the name ends in `_`): a program reading `a` afterwards was refused as a mutation | Gemma 3, any `a & b` | only `__iand__` style dunder names are in place |
 | transformers' placeholder count check (`torch._check` of an `.item()`) gave three or more unrelated "unsupported op" lines | every VLM | one problem naming the check, the model line and `TRANSFORMERS_DISABLE_TORCH_CHECK=1` |
 | torch.export failing on a data dependent size showed torch's own error | Qwen2.5-VL, Qwen3-VL, Idefics3, SmolVLM | the refusal names the model line and the calls leading to it |
@@ -1388,3 +1472,25 @@ program and the float64 copy it is compared with. ModernBERT's unpadded (flash a
 not exercised: the sweep uses SDPA with a padding mask. An output that is itself a float64 mask
 value (1.8e308) still fails the whole program check in float32, which cannot hold it; inside
 attention it is fine.
+
+## Video diffusion transformers (added 2026-11-30)
+
+Wan 2.1 (text to video), Wan 2.2 TI2V (one timestep per latent token, first frame kept clean) and
+LTX-Video, built from diffusers 0.43.0 config classes in code (`truestar.testing_video`, 2 heads,
+2 layers, random weights, nothing downloaded), through the existing importer `ir.import_module`.
+Tests `tests/test_video_flow_import.py` (skip without diffusers), measurements
+`scripts/video_flow_import_probe.py`; run on the coverage venv (torch 2.11 CPU, diffusers 0.43.0):
+
+| Model | IR ops | forward vs PyTorch float64 | gradients vs torch.autograd (rel. to largest) | compiled CPU float32 |
+|---|---|---|---|---|
+| Wan 2.1 T2V | 271 | 4.3e-16 | 4.8e-16 | first call check passed, 0 fallbacks (8 strided `slice_scatter` fallbacks before) |
+| Wan 2.2 TI2V | 290 | 4.3e-16 | 3.3e-16 | first call check passed, 0 fallbacks |
+| LTX-Video | 281 | 4.0e-16 | 3.4e-16 | first call check passed, 0 fallbacks |
+
+The forward is compared with float32 islands (`FP32LayerNorm`, the float32 rotary tables) kept exact
+in the comparison (`exact_float32_casts`), as for the Hugging Face families. The only missing kernel
+was Wan's interleaved rotary write `out[..., 0::2] = ...`, a `slice_scatter` with step 2 that ran on
+the float64 CPU reference; it is now written as kernel ready ops (`compiler/coverage_rules.py`,
+`lower_strided_slice_scatter`). Not run: CUDA compile of these programs (diffusers is only in the
+coverage venv on a CPU box), full size configs, the VAE and text encoders, Wan 2.1 I2V's image
+cross attention (`added_kv_proj_dim`).

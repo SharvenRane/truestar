@@ -1,6 +1,6 @@
 # Lumen
 
-Author: Sharven Rane. First written 2026-11-25. Code: `src/truestar/lumen/`. Design:
+First written 2026-11-25. Code: `src/truestar/lumen/`. Design:
 PHASE_E_DESIGN.md (research repo), owner decisions of 2026-11-25 (name Lumen, public with
 Truestar, native half precision MMA by default with the chips that give identical bits reported,
 exact portable mode opt in).
@@ -18,7 +18,7 @@ emits computes exactly what was declared. This document covers stages **E0** (th
 | E0 | types with exact decoders, reduction trees as values, typed MMA semantics and the per arch honors table, the tile IR with explicit rounding points, the CPU spec emulator, the float64 reference | done |
 | E1 tile | kernel IR tile kernels (pointwise, single pass rows, looped rows) to PTX, driver JIT, per compile translation validator | done, gate results in section 7 |
 | E2 contraction | `lumen.matmul`: float16 / bfloat16 GEMM, float32 accumulation, mma.sync + ldmatrix + cp.async multistage, declared order, per compile validator, pinned ptxas | done (opt in by explicit call), section 10 |
-| E2 float32 contraction | `lumen.matmul` on float32: strict IEEE SGEMM as a declared FMA chain, TF32 GEMM (mma.sync m16n8k8, only when named), fused bias / residual / relu / GELU epilogue, fixed chunk split for an A stored [K, M], per compile validator | done; the contraction library slot by default since wt/gemm32 (replaced cuBLAS), section 11 |
+| E2 float32 contraction | `lumen.matmul` on float32: strict IEEE SGEMM as a declared FMA chain, TF32 GEMM (mma.sync m16n8k8, only when named), fused bias / residual / relu / GELU epilogue, fixed chunk split for an A stored [K, M], per compile validator | done; the contraction library slot by default since Lumen's float32 GEMM became the default (replaced cuBLAS), section 11 |
 | E3 decode attention | `lumen.decode`: grouped query decode (at most 16 query rows per KV head) on mma.sync, cp.async staging, split KV with an ordered combine in the same launch, per compile validator | done, opt in (`TRUESTAR_LUMEN_DECODE=1`), section 12; Triton stays the default (final measurement: Triton entrant 8 rows, Lumen 5, 7 ties) |
 | E3 attention forward (prefill) | | **not started**; Triton keeps it |
 
@@ -96,7 +96,7 @@ tl.math.sqrt_rn since OP-06); a division by a power of two is the multiply by it
 which gives the same correctly rounded quotient.
 
 **No contraction by default.** Every Truestar Triton launch passes `enable_fp_fusion=False`
-(`triton_backend.FP_FUSION`, R1-4), so LLVM and ptxas fuse no multiply into an add, and
+(`triton_backend.FP_FUSION`), so LLVM and ptxas fuse no multiply into an add, and
 `tile.for_mode` applies no contraction either: Lumen's program has an fma only where the kernel
 spells one. The explicit pass below is what matched Triton while its launches ran with fusion
 on (the Triton 3.7 default); `for_mode` applies it only if `FP_FUSION` is turned on.
@@ -183,16 +183,16 @@ Measured 2026-11-25 with `scripts/bench_lumen.py` (GPU time from CUDA graphs of 
 
 **Bits after the fusion pin (2026-11-28, RTX 5070 Ti, sm_120): 26 of 26 rows bitwise equal** (`results/lumen_e1/bits_rtx5070ti_fusion_off_2026-11-28.json`). The table above was measured on 2026-11-25, before the Triton launches pinned `enable_fp_fusion=False` and before float32 division and square root became div_rn and sqrt_rn (OP-06): its speed and cold compile columns compare against Triton kernels with fusion on and are not remeasured, and the L4 bits were not rerun. On that run (fusion on) looped float32 layer norm differed in about 6.5% of elements (section 7a, item 1).
 
-**Gate (tile kernels), as measured on 2026-11-25 with fusion on: met.** Speed geomean 1.80x Triton on the shared RTX 5070 Ti and 1.33x on the dedicated L4 (bar 0.95x); one row is below parity (looped float32 layer norm, 0.78x and 0.92x). Bits then: 25 of 26 rows bitwise equal on both chips. The float16 rows are much faster on sm_120 because Triton's code for those blocks is slow there (Triton's float16 softmax takes 34 us where the float32 one takes 18 us); the L4 shows smaller but consistent float16 gains. Cold compile (codegen, validator, driver JIT) is 0.02 to 0.13 s against Triton's 0.30 to 0.43 s on the L4. The validator takes 10 to 115 ms per reduction kernel (pointwise: under 1 ms), above the design's 10 ms target.
+**Gate (tile kernels), as measured on 2026-11-25 with fusion on: met.** Speed geomean 1.80x Triton on the shared RTX 5070 Ti and 1.33x on the dedicated L4 (bar 0.95x); one row is below parity (looped float32 layer norm, 0.78x and 0.92x). Bits then: 25 of 26 rows bitwise equal on both chips. The float16 rows are much faster on sm_120 because Triton's code for those blocks is slow there (Triton's float16 softmax takes 34 us where the float32 one takes 18 us); the L4 shows smaller but consistent float16 gains. Cold compile (codegen, validator, driver JIT) is 0.02 to 0.13 s against Triton's 0.30 to 0.43 s on the L4. The validator takes 10 to 115 ms per reduction kernel (pointwise: under 1 ms), above the design's 10 ms target. Not re measured since every Triton launch pins `enable_fp_fusion=False`, which changed both sides: Triton's code lost its contractions and Lumen's default program has no fma. Whether the gate is met on 0.2 is open (CHANGELOG, Known issues).
 
 Triton stays the default backend: the brief's gate covers the tile families only, and contraction and attention (E2, E3) are not built, so `TRUESTAR_LUMEN=1` remains opt in.
 
 ### 7a. Where Triton's bits are not a declared order (documented divergences)
 
-1. **Looped float32 layer norm** (rows above 4096), with fusion on (before R1-4): whether ptxas fused the variance division into `var + eps` depended on which LLVM basic block the hoisted division landed in (loop guard edges). With fusion pinned off this divergence is gone: looped aligned layer norm and rms norm match bit for bit. **Still open:** a looped norm row whose length is not a multiple of 16 (tests: 8 x 9000; also 8 x 4100) differs in about 11 to 44% of elements by up to 4e-6; the cause is not yet isolated. The routing hook's cross check keeps such signatures on Triton.
-2. **`a*b + c*d` with an unaligned 1D broadcast operand** (fusion on only; moot since R1-4): Triton inserts a shared memory layout conversion before the add, so LLVM sees a load and fuses the other multiply; aligned, it fuses the first. Lumen fuses the first. (Synthetic kernel; none of the suite kernels has this pattern.)
+1. **Looped float32 layer norm** (rows above 4096), with fusion on (before fusion was pinned off): whether ptxas fused the variance division into `var + eps` depended on which LLVM basic block the hoisted division landed in (loop guard edges). With fusion pinned off this divergence is gone: looped aligned layer norm and rms norm match bit for bit. **Still open:** a looped norm row whose length is not a multiple of 16 (tests: 8 x 9000; also 8 x 4100) differs in about 11 to 44% of elements by up to 4e-6; the cause is not yet isolated. The routing hook's cross check keeps such signatures on Triton.
+2. **`a*b + c*d` with an unaligned 1D broadcast operand** (fusion on only; moot since fusion was pinned off): Triton inserts a shared memory layout conversion before the add, so LLVM sees a load and fuses the other multiply; aligned, it fuses the first. Lumen fuses the first. (Synthetic kernel; none of the suite kernels has this pattern.)
 3. **Strided lane axes**: Triton orders its layout by contiguity, which is another tree; E1 refuses (TS1600) and the hook runs Triton.
-4. **Arch dependence inside Triton** (fusion on only; moot since R1-4): on sm_100 and newer an add of a half load becomes `add.rn.f32.f16`, which blocks the ptxas division fusion that happens on sm_89; Lumen models both (section 5) and the L4 and 5070 Ti both match.
+4. **Arch dependence inside Triton** (fusion on only; moot since fusion was pinned off): on sm_100 and newer an add of a half load becomes `add.rn.f32.f16`, which blocks the ptxas division fusion that happens on sm_89; Lumen models both (section 5) and the L4 and 5070 Ti both match.
 5. **Row sums depend on stride alignment** (section 3).
 
 ## 8. Codes
@@ -286,8 +286,8 @@ representative shapes or all with `--compile-all`, and an autotuned Triton matmu
 over 15 schedules that are checked bitwise equal; float64 errors and spec bits per case):
 
 ```
-C:/Users/sharv/.venvs/ts/Scripts/python.exe D:/dev/truestar-research/tools/gpulock.py -- \
-  env PYTHONPATH=src C:/Users/sharv/.venvs/ts/Scripts/python.exe scripts/bench_lumen_gemm.py \
+python <gpu_lock_wrapper> -- \
+  env PYTHONPATH=src python scripts/bench_lumen_gemm.py \
   --rounds 20 --peak-gbs 896 --peak-tflops 176
 ```
 
@@ -352,7 +352,7 @@ exp on |r| <= 0.354): the same bits on every IEEE device, replayed on the CPU by
 under 2 ulp of the result for x > 0.5. The validator checks the call (applied once, after bias and
 residual) and that the function after the kernel is exactly `GELU_FUNC`.
 
-**v2 body, A stored [K, M], autotune** (wt/gemm32). The v2 schedule pads shared rows by 4 words
+**v2 body, A stored [K, M], autotune**. The v2 schedule pads shared rows by 4 words
 instead of swizzling them, so every shared read is one v4 load at a fixed offset from one base
 register (no address arithmetic in the k loop); 179 registers for 128 x 128 x 16 against 231 for
 v1. An A stored [K, M] (a transposed view, the dy.T of a weight gradient) is read in place
@@ -372,15 +372,20 @@ W[S - 1], each partial read from its own slab (seeded miscompiles it rejects: th
 order, slab 0 twice, a slab skipped, a dropped bias add, no bounds branch, a float op outside the
 whitelist, an undeclared relu or GELU).
 
-**Routing.** By default (since wt/gemm32, no switch) `library.run` computes a library form on
+**Routing.** By default (since Lumen's float32 GEMM became the default, no switch) `library.run` computes a library form on
 the Lumen kernel when the operands fit: strict unless PyTorch's float32 matmul precision is TF32
 at the call, which the callers have already matched to the precision the kernel was compiled for.
-The duel times Lumen against the Triton launch, keeps Triton without timing where Lumen refuses
-the operands, and a later call Lumen refuses (another pointer alignment) runs the Triton launch.
+Which side runs is a fixed rule, never a timing (since 2026-12-03, R21-H4): Lumen whenever it
+takes the operands (`library.covers`, from `gemm_f32.takes`: shapes, strides and dtypes; a base off
+the 16 byte alignment is copied to an aligned place), the Triton launch otherwise. The two sides
+give other bits, so until then the timed duel, whose winner the tune cache kept, made a program's
+bits follow its cache: the B64 MLP ran Triton on an RTX 5070 Ti after a codegen bump and Lumen on
+an RTX 5060, both sm_120. The schedule Lumen's own autotune picks is timed, and every schedule has
+the declared order's bits (tests/test_lumen_gemm_f32_gpu.py).
 The fused head and loss (compiler/fused_ce.py) run their three strict float32 products on Lumen
 too. The cuBLAS call (TRUESTAR_LIBRARY) is removed. The first call float64 verification is
 unchanged. Not done yet: letting deterministic programs take this route (their order is Triton's
-pinned one), and forcing the route without the timing duel.
+pinned one).
 
 **Validator** (`gemm_validate.check32`, every compile, 0.03 to 0.25 s): the symbolic run of
 section 10 with 4 byte cells, M = BM - 1, N = BN, K = BK * (stages + 1) - 4. Added semantics:
@@ -486,7 +491,7 @@ graph replay against the ordinary call. The compiled SDPA decode program routes 
 launch per call, counted) and gives the same bits as the explicit call.
 
 **Speed (final, 2026-11-29).** RTX 5070 Ti, idle, SM clock locked at 2392 MHz, under the GPU lock;
-Lumen frozen at the sweep commit, the Triton entrant (wt/decattn cd892397) from its committed tree,
+Lumen frozen at the sweep commit, the Triton entrant (cd892397) from its committed tree,
 back to back in each lock hold; `scripts/bench_decode_gap.py --what attn --rounds 7 --samples 3
 --warm 0.5` per dtype and batch (21 samples per side, interleaved, shuffled). Median microseconds,
 ratio to the graphed cuDNN SDPA of the same process (above 1 is faster than SDPA); a tie is within

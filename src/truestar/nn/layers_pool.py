@@ -63,7 +63,7 @@ class Conv3d(Layer):
 
     def __post_init__(self):
         if self.c_in % self.groups or self.c_out % self.groups:
-            raise ValueError(f"c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
+            raise ValueError(f"[TS1802] c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
 
     def params(self):
         """The convolution weight and optional bias.

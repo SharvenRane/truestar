@@ -131,7 +131,8 @@ ONBOARDING = ("README.md:", "docs/GETTING_STARTED.md:", "docs/index.md:", "docs/
 def test_the_onboarding_pages_and_the_quickstart_run():
     pytest.importorskip("numba")
     c = load()
-    items = [it for it in c.collect() if it["id"].startswith(ONBOARDING)]
+    items = [it for it in c.collect() if it["id"].startswith(ONBOARDING)
+             and it["kind"] != "shell"]                # tests/test_doc_shell_blocks.py
     assert any(it["id"] == "examples/quickstart.py" for it in items)
     results = [c.run_item(it, timeout=300.0) for it in items]
     bad = [(r["id"], r["status"], r.get("reason") or r.get("tail", "")[-400:]) for r in results
@@ -159,3 +160,24 @@ def test_page_scripts_are_one_item_each():
     ok = c.run_item({"id": "p", "kind": "page", "rel": "p", "text": "", "code": "x = 1\nassert x == 1\n"})
     bad = c.run_item({"id": "p", "kind": "page", "rel": "p", "text": "", "code": "print(undefined_name)\n"})
     assert ok["status"] == "pass" and bad["status"] == "fail" and "NameError" in bad["reason"]
+
+
+def test_a_block_that_needs_an_absent_optional_package_is_a_skip_naming_it(monkeypatch):
+    """A minimal install (the public CI install job: torch, numpy, sympy, the wheel) has no onnx,
+    safetensors or transformers; a docs block stopped only by one of those is a skip that names the
+    package and how to get it. Any other missing module, or an optional package that IS installed
+    but fails to import, stays a fail."""
+    c = load()
+    monkeypatch.setitem(c.OPTIONAL_MODULES, "ts_absent_extra_pkg", "pip install ts_absent_extra_pkg")
+    monkeypatch.setitem(c.OPTIONAL_MODULES, "json", "pip install json")
+    for kind in ("doc", "page"):
+        need = c.run_item({"id": "x", "kind": kind, "rel": "x", "text": "", "before": [],
+                           "code": "import ts_absent_extra_pkg.sub\n"})
+        assert need["status"] == "skip" and need["category"] == "extra", need
+        assert "'ts_absent_extra_pkg'" in need["reason"] and "pip install ts_absent_extra_pkg" in need["reason"]
+        other = c.run_item({"id": "x", "kind": kind, "rel": "x", "text": "", "before": [],
+                            "code": "import ts_not_an_optional_pkg\n"})
+        assert other["status"] != "skip", other
+        installed = c.run_item({"id": "x", "kind": kind, "rel": "x", "text": "", "before": [],
+                                "code": "raise ModuleNotFoundError(\"No module named 'json'\")\n"})
+        assert installed["status"] != "skip", installed

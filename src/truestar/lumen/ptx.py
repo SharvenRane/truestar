@@ -345,7 +345,7 @@ class _Gen:
         elif op == "div_rn":
             self.emit(f"div.rn.f32 {r}, {a[0]}, {a[1]};")
         elif op in ("max", "min"):
-            self.emit(f"{op}.f32 {r}, {a[0]}, {a[1]};")
+            self.emit(f"{op}.NaN.f32 {r}, {a[0]}, {a[1]};")     # NaN propagating (sm_80+), as Triton's _ts_max
         elif op == "abs":
             self.emit(f"abs.f32 {r}, {a[0]};")
         elif op == "ex2_approx":
@@ -560,7 +560,7 @@ class _Gen:
         if op == "sum":
             self.emit(f"add.rn.f32 {r}, {a}, {b};")
         else:
-            self.emit(f"{op}.f32 {r}, {a}, {b};")
+            self.emit(f"{op}.NaN.f32 {r}, {a}, {b};")     # max and min keep a NaN, as Triton's _ts_max
         return r
 
     def _smem(self, idx: int) -> str:

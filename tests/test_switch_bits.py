@@ -9,7 +9,7 @@ program, compared bit for bit (truestar/switches.py says which result each row r
   forward's log sum exp (tests/test_attention_lse.py), 1 against 0.
 * TRUESTAR_DECODE_FUSION: the decode block of tests/test_twin_contraction.py (RMSNorm, query
   projection, SwiGLU with residual) at 1 to 64 rows, deterministic and not, each fusion against 0.
-* TRUESTAR_LIBRARY: removed in wt/gemm32 (the library slot is Lumen's float32 GEMM).
+* TRUESTAR_LIBRARY: removed in a development branch (the library slot is Lumen's float32 GEMM).
 
 The Metal switches have no CPU path (the kernels run only on MPS): their rows say "needs Apple"
 where nothing measured them.
@@ -197,7 +197,7 @@ def test_decode_fusion_bits_cuda(fusion, deterministic, monkeypatch):
 
 
 def test_the_cublas_switch_is_gone():
-    """TRUESTAR_LIBRARY (the TEMPORARY cuBLAS slot) was removed in wt/gemm32; program records key
+    """TRUESTAR_LIBRARY (the TEMPORARY cuBLAS slot) was removed in a development branch; program records key
     the Lumen slot, so a record of the cuBLAS or the Triton only era is never reused."""
     from truestar import compile_cache
     assert "TRUESTAR_LIBRARY" not in sw.SWITCHES and not hasattr(kcompiler, "library_disabled")
@@ -222,7 +222,7 @@ def test_a_compiled_float32_program_runs_no_cublas_by_default(monkeypatch):
     assert torch.allclose(y.double().cpu(), ref, rtol=1e-4, atol=1e-5)
     libs = [src for _, s in cp.plan.all_steps() if s.kind == "kernel" for _, c, src in s.ck.launch_configs()
             if c and c.get("LIB")]
-    assert "library" not in libs          # the slot, where the duel picks it, is Lumen's (wt/gemm32)
+    assert "library" not in libs          # the slot, where the duel picks it, is Lumen's
     assert set(libs) <= {"library (Lumen only)"}
 
 

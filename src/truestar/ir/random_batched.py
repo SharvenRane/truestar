@@ -1,4 +1,4 @@
-"""The ``random_batched`` IR op: what ``vmap`` makes of a keyed ``random`` op.
+"""The ``random_batched`` IR op: what ``batched`` makes of a keyed ``random`` op.
 
     %r = random_batched(%key, %s0, ...) dist=normal shape=[V, 4, 8] dtype=f32 site=... : f32[V, 4, 8]
 
@@ -56,4 +56,4 @@ def _run(attrs, args, shape):
     streams = [int(a.item()) for a in args[1:]]
     out = rng.generate_batch(attrs["dist"], shape, attrs["dtype"], key, attrs["site"], streams, p=attrs.get("p"),
                              low=attrs.get("low", 0), high=attrs.get("high"), device=args[0].device)
-    return out.to(reference.COMPUTE_DTYPE) if out.dtype.is_floating_point else out
+    return out.to(reference.compute_dtype()) if out.dtype.is_floating_point else out

@@ -20,7 +20,7 @@ Layers are immutable configs; parameters and state are trees the caller holds; t
 compile time argument; random draws are keyed.
 ```
 
-88 public names, 88 with a docstring.
+100 public names, 100 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -112,6 +112,18 @@ compile time argument; random draws are keyed.
 | [`document_positions`](#document_positions) | function | Position of every token inside its own document: ``t - offsets[ids[t]]`` (int64 ``[T]``). |
 | [`save_params`](#save_params) | function | Write the parameter tree ``params`` to the safetensors file ``path`` (written atomically) and |
 | [`load_params`](#load_params) | function | Read a file written by ``save_params`` (or any safetensors file with dotted names) back into a |
+| [`Veloformer`](#veloformer) | class | A diffusion transformer over image or video latents: patch tokens plus fixed sine and cosine |
+| [`VeloBlock`](#veloblock) | class | A diffusion transformer block with adaptive layer norm and zero initialized gates (adaLN-Zero): |
+| [`VeloPatch`](#velopatch) | class | Patch tokens of a latent projected to width ``dim`` (``to_patches`` then a Linear, the same as a |
+| [`VeloTime`](#velotime) | class | Timestep features to a width ``dim`` conditioning vector: sinusoidal features of width ``freq_dim``, |
+| [`flow_interpolate`](#flow_interpolate) | function | The flow matching pair: ``x_t = (1 - t) x0 + t noise`` and the target velocity ``noise - x0``. |
+| [`flow_matching_loss`](#flow_matching_loss) | function | The velocity loss: the mean squared error between ``pred`` and ``noise - x0``. |
+| [`flow_timesteps`](#flow_timesteps) | function | Draw ``n`` flow matching timesteps in (0, 1) from the keyed generator. |
+| [`shift_scale`](#shift_scale) | function | Adaptive norm modulation: ``x (1 + scale) + shift`` with one shift and scale per batch row. |
+| [`to_patches`](#to_patches) | function | Cut a latent into patch tokens. An image ``[B, C, p h, p w]`` gives ``[B, h w, C p p]``; a video |
+| [`grid_waves`](#grid_waves) | function | Fixed sine and cosine position features of a token grid, computed in the program, so one program |
+| [`time_waves`](#time_waves) | function | Sinusoidal timestep features: frequencies ``max_period^(-i / (dim / 2))`` for i in [0, dim / 2), the |
+| [`from_patches`](#from_patches) | function | Put patch tokens back into a latent: the inverse of ``to_patches`` with ``channels`` output channels |
 
 ## Init
 
@@ -3312,4 +3324,483 @@ Returns:
     A nested dict of tensors, copies that do not depend on the file.
 Raises:
     ValueError: when a name sits under a tensor of the same name.
+    ArithProfileError: TS1106 when the file declares a reference arithmetic profile (docs/ARITH_PROFILE.md):
+        ``truestar.nn`` layers compile to Truestar kernels and cannot emulate it.
+```
+
+## Veloformer
+
+class: `Veloformer(channels, dim, depth, heads, patch, patch_t=0, mlp_ratio=4.0, classes=0, freq_dim=256, dtype='f32')`
+
+```text
+A diffusion transformer over image or video latents: patch tokens plus fixed sine and cosine
+positions (computed in the program for the input's grid), a timestep conditioning vector (plus a
+class embedding with ``classes`` > 0), ``depth`` adaLN-Zero blocks, a final norm scaled and shifted by the conditioning and a
+zero initialized projection back to patches. Predicts a velocity of the input's shape (``channels``
+output channels).
+
+Args:
+    channels: latent channels C (in and out).
+    dim: token width (a multiple of 4 for images, of 6 for video).
+    depth: number of blocks.
+    heads: attention heads.
+    patch: spatial patch size.
+    patch_t: temporal patch size (default 0: image latents [B, C, H, W]; > 0: video [B, C, F, H, W]).
+    mlp_ratio: MLP width over ``dim`` (default 4.0).
+    classes: number of class labels for class conditioning (default 0, none).
+    freq_dim: width of the timestep features (default 256).
+    dtype: dtype of the parameters (default "f32").
+    The call is ``net(p, x, t)`` or ``net(p, x, t, y)`` with t [B] in [0, 1] and y int64 class ids [B].
+Returns:
+    ``net(p, x, t)`` returns a tensor of the shape of x. ``init(seed)`` gives the parameter tree; the block
+    gates and the final projection start at zero (``rules=`` overrides them).
+Example:
+    import torch
+    import truestar
+    from truestar import Tensor, nn
+
+    net = nn.Veloformer(channels=2, dim=8, depth=1, heads=2, patch=2, freq_dim=8, dtype="f64")
+    p = net.init(seed=0, rules={"*ada*": nn.normal(0.05), "final.*": nn.normal(0.05)})
+
+    @truestar.native
+    def velocity(p: net.spec, x: Tensor["B", 2, "2*h", "2*w", "f64"], t: Tensor["B", "f64"]):
+        return net(p, x, t)
+
+    x = torch.randn(3, 2, 4, 6, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    t = torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64)
+    assert torch.allclose(velocity(p, x, t), net(p, x, t), atol=1e-12)
+    y = velocity(p, torch.zeros(1, 2, 8, 2, dtype=torch.float64), t[:1])    # another resolution, same program
+    assert y.shape == (1, 2, 8, 2)
+```
+
+### Veloformer.params
+
+method: `params(self)`
+
+```text
+The final adaptive norm projection (zero initialized).
+
+Returns:
+    ``{"final_ada_w": Param([2 dim, dim], zeros), "final_ada_b": Param([2 dim], zeros)}``.
+```
+
+### Veloformer.children
+
+method: `children(self)`
+
+```text
+Patch embedding, timestep (and class) embedding, the blocks and the final projection.
+
+Returns:
+    ``{"embed": VeloPatch, "time": VeloTime, "label": Embedding (classes > 0), "block<i>": VeloBlock,
+    "final": zero initialized Linear(dim, C pt p p)}``.
+```
+
+### Veloformer.forward
+
+method: `forward(self, p, x, t, y=None)`
+
+```text
+Predict the velocity at (x, t).
+
+Args:
+    p: parameter tree.
+    x: latent [B, C, H, W] (or [B, C, F, H, W]).
+    t: timesteps [B].
+    y: class ids [B] (int64), only with ``classes`` > 0 (default None).
+Returns:
+    Tensor of the shape of x.
+```
+
+## VeloBlock
+
+class: `VeloBlock(dim, heads, mlp_ratio=4.0, dtype='f32')`
+
+```text
+A diffusion transformer block with adaptive layer norm and zero initialized gates (adaLN-Zero):
+from the conditioning vector c, ``ada(silu(c))`` gives shift, scale and gate for the attention and the
+MLP; ``x += gate1 attn(shift_scale(norm(x), shift1, scale1))``, then the same with the MLP. The norms
+have no parameters (eps 1e-6). The modulation projection starts at zero, so a fresh block is the
+identity.
+
+Args:
+    dim: token width.
+    heads: attention heads (non causal, full attention over the tokens).
+    mlp_ratio: MLP width over ``dim`` (default 4.0).
+    dtype: dtype of the parameters (default "f32").
+    The call is ``blk(p, x, c)`` with x [B, N, dim] and c [B, dim].
+Returns:
+    ``blk(p, x, c)`` returns [B, N, dim]. ``init(seed)`` gives ``{"ada_w": zeros [6 dim, dim], "ada_b": zeros [6
+    dim], "attn": ..., "mlp": ...}``.
+Example:
+    import torch
+    from truestar import nn
+
+    blk = nn.VeloBlock(8, 2, dtype="f64")
+    p = blk.init(seed=0)
+    x = torch.randn(2, 5, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    c = torch.randn(2, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+    assert torch.equal(blk(p, x, c), x)                    # zero gates: the identity at init
+    q = blk.init(seed=0, rules={"ada_*": nn.normal(0.1)})
+    assert not torch.equal(blk(q, x, c), x)
+```
+
+### VeloBlock.params
+
+method: `params(self)`
+
+```text
+The adaptive norm projection (zero initialized).
+
+Returns:
+    ``{"ada_w": Param([6 dim, dim], zeros), "ada_b": Param([6 dim], zeros)}``.
+```
+
+### VeloBlock.children
+
+method: `children(self)`
+
+```text
+Attention and MLP.
+
+Returns:
+    ``{"attn": MultiHeadAttention(dim, heads), "mlp": MLP(dim, int(dim * mlp_ratio), act="gelu_tanh")}``.
+```
+
+### VeloBlock.forward
+
+method: `forward(self, p, x, c)`
+
+```text
+One block.
+
+Args:
+    p: parameter tree.
+    x: tokens [B, N, dim].
+    c: conditioning [B, dim].
+Returns:
+    Tensor [B, N, dim].
+```
+
+## VeloPatch
+
+class: `VeloPatch(channels, dim, patch, patch_t=0, dtype='f32')`
+
+```text
+Patch tokens of a latent projected to width ``dim`` (``to_patches`` then a Linear, the same as a
+strided convolution with kernel = stride = patch).
+
+Args:
+    channels: latent channels C.
+    dim: token width.
+    patch: spatial patch size.
+    patch_t: temporal patch size of a video latent (default 0, an image latent).
+    dtype: dtype of the parameters (default "f32").
+    The call is ``emb(p, x)`` with x [B, C, H, W] (or [B, C, F, H, W]).
+Returns:
+    ``emb(p, x)`` returns [B, tokens, dim]. ``init(seed)`` gives ``{"proj": {"w": [dim, C pt p p], "b": [dim]}}``.
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    emb = nn.VeloPatch(3, 8, 2, dtype="f64")
+    p = emb.init(seed=0)
+    x = torch.randn(2, 3, 4, 6, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    conv = F.conv2d(x, p["proj"]["w"].reshape(8, 3, 2, 2), p["proj"]["b"], stride=2)
+    assert torch.allclose(emb(p, x), conv.flatten(2).transpose(1, 2))
+```
+
+### VeloPatch.children
+
+method: `children(self)`
+
+```text
+The projection of one patch.
+
+Returns:
+    ``{"proj": Linear(channels * max(patch_t, 1) * patch * patch, dim)}``.
+```
+
+### VeloPatch.forward
+
+method: `forward(self, p, x)`
+
+```text
+Cut x into patches and project them.
+
+Args:
+    p: parameter tree ``{"proj": ...}``.
+    x: latent [B, C, H, W] or [B, C, F, H, W].
+Returns:
+    Tensor [B, tokens, dim].
+```
+
+## VeloTime
+
+class: `VeloTime(dim, freq_dim=256, max_period=10000.0, scale=1000.0, dtype='f32')`
+
+```text
+Timestep features to a width ``dim`` conditioning vector: sinusoidal features of width ``freq_dim``,
+then Linear, SiLU, Linear.
+
+Args:
+    dim: output width.
+    freq_dim: width of the sinusoidal features, even (default 256).
+    max_period: longest period of the features (default 10000.0).
+    scale: the timestep is multiplied by this before the features (default 1000.0, so a flow matching t in
+        [0, 1] gets the frequencies of a step count in [0, 1000]).
+    dtype: dtype of the parameters (default "f32").
+    The call is ``emb(p, t)`` with t [B].
+Returns:
+    ``emb(p, t)`` returns [B, dim]. ``init(seed)`` gives ``{"fc1": Linear(freq_dim, dim), "fc2": Linear(dim,
+    dim)}`` trees.
+Example:
+    import torch
+    from truestar import nn
+
+    emb = nn.VeloTime(8, freq_dim=16, dtype="f64")
+    p = emb.init(seed=0)
+    c = emb(p, torch.tensor([0.1, 0.9], dtype=torch.float64))
+    assert c.shape == (2, 8)
+```
+
+### VeloTime.children
+
+method: `children(self)`
+
+```text
+The two projections.
+
+Returns:
+    ``{"fc1": Linear(freq_dim, dim), "fc2": Linear(dim, dim)}``.
+```
+
+### VeloTime.forward
+
+method: `forward(self, p, t)`
+
+```text
+Embed timesteps.
+
+Args:
+    p: parameter tree ``{"fc1": ..., "fc2": ...}``.
+    t: timesteps [B].
+Returns:
+    Tensor [B, dim].
+```
+
+## flow_interpolate
+
+function: `flow_interpolate(x0, noise, t)`
+
+```text
+The flow matching pair: ``x_t = (1 - t) x0 + t noise`` and the target velocity ``noise - x0``.
+
+Args:
+    x0: clean data [B, ...] (rank 2 to 6).
+    noise: noise of the shape of x0, usually ``ops.randn_like(x0)``.
+    t: timesteps [B] in [0, 1].
+Returns:
+    ``(x_t, v)``, both of the shape of x0.
+Example:
+    import torch
+    from truestar import nn
+
+    x0 = torch.ones(2, 3, dtype=torch.float64)
+    noise = torch.zeros(2, 3, dtype=torch.float64)
+    xt, v = nn.flow_interpolate(x0, noise, torch.tensor([0.0, 0.25], dtype=torch.float64))
+    assert torch.equal(xt[0], x0[0]) and torch.allclose(xt[1], torch.full((3,), 0.75, dtype=torch.float64))
+    assert torch.equal(v, noise - x0)
+```
+
+## flow_matching_loss
+
+function: `flow_matching_loss(pred, x0, noise)`
+
+```text
+The velocity loss: the mean squared error between ``pred`` and ``noise - x0``.
+
+Args:
+    pred: the model's predicted velocity, shape of x0.
+    x0: clean data.
+    noise: the noise the input was built with.
+Returns:
+    A scalar tensor.
+Example:
+    import torch
+    from truestar import nn
+
+    x0, noise = torch.zeros(2, 4, dtype=torch.float64), torch.ones(2, 4, dtype=torch.float64)
+    assert nn.flow_matching_loss(noise - x0, x0, noise).item() == 0.0
+    assert nn.flow_matching_loss(torch.zeros(2, 4, dtype=torch.float64), x0, noise).item() == 1.0
+```
+
+## flow_timesteps
+
+function: `flow_timesteps(n, dist='logit_normal', mean=0.0, std=1.0, shift=1.0, dtype='f32', key=None)`
+
+```text
+Draw ``n`` flow matching timesteps in (0, 1) from the keyed generator.
+
+``logit_normal``: ``t = sigmoid(mean + std z)`` with z a keyed standard normal draw. ``uniform``: ``t``
+a keyed uniform draw in [0, 1). A ``shift`` other than 1 then maps ``t`` to ``shift t / (1 + (shift -
+1) t)``, which moves mass toward 1 (more noise) for shift > 1.
+
+Args:
+    n: how many timesteps (an int or a dim such as ``x.shape[0]``).
+    dist: "logit_normal" (default) or "uniform".
+    mean: mean of the normal before the sigmoid (default 0.0; logit normal only).
+    std: standard deviation of the normal before the sigmoid (default 1.0; logit normal only).
+    shift: the timestep shift s, a positive float (default 1.0, no shift).
+    dtype: dtype of the draw (default "f32").
+    key: the draw's key; eagerly required, inside a native function default None derives it from the
+        function's seed and call count.
+Returns:
+    Tensor [n] of timesteps.
+Example:
+    import torch
+    import truestar
+    from truestar import Tensor, nn
+
+    t = nn.flow_timesteps(6, shift=3.0, dtype="f64", key=11)
+    assert t.shape == (6,) and bool(((t > 0) & (t < 1)).all())
+    assert torch.equal(t, nn.flow_timesteps(6, shift=3.0, dtype="f64", key=11))   # same key, same bits
+
+    @truestar.native(seed=4)
+    def draw(x: Tensor["B", 3, "f64"]):
+        return nn.flow_timesteps(x.shape[0], dtype="f64")
+
+    a = draw(torch.zeros(5, 3, dtype=torch.float64))
+    b = draw(torch.zeros(5, 3, dtype=torch.float64))
+    assert a.shape == (5,) and not torch.equal(a, b)    # call 1 draws other timesteps than call 0
+```
+
+## shift_scale
+
+function: `shift_scale(x, shift, scale)`
+
+```text
+Adaptive norm modulation: ``x (1 + scale) + shift`` with one shift and scale per batch row.
+
+Args:
+    x: tokens [B, N, D].
+    shift: [B, D].
+    scale: [B, D].
+Returns:
+    Tensor [B, N, D].
+Example:
+    import torch
+    from truestar import nn
+
+    x = torch.ones(2, 3, 4, dtype=torch.float64)
+    y = nn.shift_scale(x, torch.zeros(2, 4, dtype=torch.float64), torch.ones(2, 4, dtype=torch.float64))
+    assert torch.equal(y, 2 * x)
+```
+
+## to_patches
+
+function: `to_patches(x, patch, patch_t=0)`
+
+```text
+Cut a latent into patch tokens. An image ``[B, C, p h, p w]`` gives ``[B, h w, C p p]``; a video
+``[B, C, pt f, p h, p w]`` (``patch_t`` > 0) gives ``[B, f h w, C pt p p]``. The features of a token are
+in the order (channel, frame, row, column) of the patch, the flattening of a convolution weight
+``[D, C, pt, p, p]``, so a strided convolution's weight reshaped is the matching projection.
+
+Args:
+    x: the latent, rank 4 (image) or 5 (video), sizes multiples of the patch.
+    patch: the spatial patch size.
+    patch_t: the temporal patch size of a video (default 0, an image).
+Returns:
+    Tensor [B, tokens, features].
+Example:
+    import torch
+    from truestar import nn
+
+    x = torch.arange(2 * 3 * 4 * 6, dtype=torch.float64).reshape(2, 3, 4, 6)
+    tok = nn.to_patches(x, 2)
+    assert tok.shape == (2, 6, 12)
+    assert torch.equal(tok[0, 1], x[0, :, 0:2, 2:4].reshape(-1))      # row 0, column 1
+    assert torch.equal(nn.from_patches(tok, x, 2, 3), x)
+```
+
+## grid_waves
+
+function: `grid_waves(h, w, dim, f=None, dtype='f32')`
+
+```text
+Fixed sine and cosine position features of a token grid, computed in the program, so one program
+serves every resolution. Tokens are in row major order (frame, row, column). The features are the
+1D features of each coordinate concatenated: (row, column) with ``dim / 2`` each, or (frame, row,
+column) with ``dim / 3`` each for a video grid.
+
+Args:
+    h: rows of the grid (an int or a dim).
+    w: columns of the grid.
+    dim: features per token; a multiple of 4 (image) or 6 (video).
+    f: frames of a video grid (default None: an image grid).
+    dtype: dtype of the features (default "f32").
+Returns:
+    Tensor [h * w, dim], or [f * h * w, dim] with ``f``.
+Example:
+    import torch
+    from truestar import nn
+
+    e = nn.grid_waves(2, 3, 8, dtype="f64")
+    assert e.shape == (6, 8)
+    assert torch.equal(e[1, :4], e[0, :4]) and not torch.equal(e[1, 4:], e[0, 4:])   # same row, next column
+    assert nn.grid_waves(2, 3, 12, f=4, dtype="f64").shape == (24, 12)
+```
+
+## time_waves
+
+function: `time_waves(t, dim, max_period=10000.0, cos_first=True, dtype='f32')`
+
+```text
+Sinusoidal timestep features: frequencies ``max_period^(-i / (dim / 2))`` for i in [0, dim / 2), the
+cosines then the sines (``cos_first=True``, Veloformer and Wan) or the sines then the cosines.
+
+Args:
+    t: timesteps [B] (any scale: [0, 1] or [0, 1000]).
+    dim: number of features, an even int.
+    max_period: the longest period (default 10000.0).
+    cos_first: cosines first (default True).
+    dtype: dtype of the features (default "f32").
+Returns:
+    Tensor [B, dim].
+Example:
+    import torch
+    from truestar import nn
+
+    t = torch.tensor([0.0, 500.0], dtype=torch.float64)
+    e = nn.time_waves(t, 8, dtype="f64")
+    f = torch.exp(-torch.log(torch.tensor(10000.0, dtype=torch.float64)) * torch.arange(4) / 4)
+    a = t[:, None] * f[None]
+    assert torch.allclose(e, torch.cat([torch.cos(a), torch.sin(a)], -1))
+```
+
+## from_patches
+
+function: `from_patches(tokens, like, patch, channels, patch_t=0)`
+
+```text
+Put patch tokens back into a latent: the inverse of ``to_patches`` with ``channels`` output channels
+and the spatial (and frame) sizes of ``like``. Token features are read in the order (channel, frame,
+row, column) of the patch, as ``to_patches`` writes them.
+
+Args:
+    tokens: [B, tokens, channels * pt * p * p].
+    like: a latent whose sizes give the grid (the model's input).
+    patch: the spatial patch size.
+    channels: output channels.
+    patch_t: the temporal patch size of a video (default 0, an image).
+Returns:
+    Tensor [B, channels, ...] with the spatial (and frame) sizes of ``like``.
+Example:
+    import torch
+    from truestar import nn
+
+    x = torch.randn(1, 2, 2, 4, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(nn.from_patches(nn.to_patches(x, 2, 1), x, 2, 2, 1), x)
 ```

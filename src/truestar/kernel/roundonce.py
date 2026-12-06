@@ -35,7 +35,7 @@ from __future__ import annotations
 import decimal
 import math
 from fractions import Fraction
-from typing import Dict, Iterable, Sequence
+from typing import Dict, Iterable, List, Sequence
 
 FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
 MODES = ("default", "round_once")
@@ -565,7 +565,7 @@ class _Trace:
         return m, e
 
 
-def _helper(name: str, dialect: str) -> str:
+def _helper(name: str, dialect: str, fname: str = "") -> str:
     tr = _Trace(dialect)
     if dialect == "metal":
         x = tr.emit("ts_dfromf32(x)")
@@ -589,19 +589,37 @@ def _helper(name: str, dialect: str) -> str:
         b = tr.emit(f"tl.where({f.v} != {f.v}, 0x7FC00000, {f.v}.to(tl.int32, bitcast=True))")
         ret = f"{b.v}.to(tl.float32, bitcast=True)"
     deco = "@numba.njit(inline=\"always\", fastmath=False)" if dialect == "numba" else "@triton.jit"
-    return f"{deco}\ndef _ro_{name}(x):\n" + "\n".join(tr.lines) + f"\n    return {ret}\n"
+    return f"{deco}\ndef {fname or '_ro_' + name}(x):\n" + "\n".join(tr.lines) + f"\n    return {ret}\n"
 
 
-def triton_source(names: Iterable[str], hip: bool = False) -> str:
+def triton_source(names: Iterable[str], hip: bool = False, fast: bool = True) -> str:
     """@triton.jit helpers _ro_<name>(x): float32 in, float32 out, evaluated round once.
 
     The module that holds them must be launched with enable_fp_fusion=False (the generated
     kernel module sets TS_FP_FUSION = False and triton_backend.prepare passes it). ``hip=True``
-    writes them for Triton's AMD backend, whose float64 sqrt is spelled differently."""
+    writes them for Triton's AMD backend, whose float64 sqrt is spelled differently.
+
+    With ``fast`` (the default) exp and log first run the certified float32 pair evaluation and
+    take the float64 sequence (``_ro_exp_f64``, ``_ro_log_f64``) only for the elements it cannot
+    certify; the bits are the float64 sequence's either way (docs/ROUND_ONCE.md, "Certified
+    float32 pairs"). ``fast=False`` writes the float64 sequences alone, as before."""
     names = sorted(set(names))
     for n in names:
         _check_name(n)
-    return "\n\n".join(_helper(n, "hip" if hip else "triton") for n in names)
+    dialect = "hip" if hip else "triton"
+    parts = []
+    if fast and any(n in FAST_FUNCTIONS for n in names):
+        parts.append(_SURE_TRITON)
+    if fast and "tanh" in names and "exp" not in names:
+        # the tanh pair takes e^(-2a) from the exp pair
+        parts.append(_fast_triton("exp").split("\n\n\n@triton.jit\ndef _ro_exp(x):")[0] + "\n")
+    for n in names:
+        if fast and n in FAST_FUNCTIONS:
+            parts.append(_helper(n, dialect, f"_ro_{n}_f64"))
+            parts.append(_fast_triton(n))
+        else:
+            parts.append(_helper(n, dialect))
+    return "\n\n".join(parts)
 
 
 def metal_source(names: Iterable[str]) -> str:
@@ -623,6 +641,578 @@ def numba_source(names: Iterable[str]) -> str:
     for n in names:
         _check_name(n)
     return "\n\n".join(_helper(n, "numba") for n in names)
+
+
+# ============================================================================ certified float32 pairs
+# The Triton forms of exp and log first run a float32 pair evaluation: the value as hi + lo, two
+# float32 numbers, built only from IEEE float32 operations that are correctly rounded on every
+# vendor (+ - *, fused multiply add, div_rn, floor, comparisons, selection) and integer bit steps.
+# hi + lo is used with an error bound (FAST_BOUND, relative). FAST_BOUND is MEASURED, not derived
+# by hand: the largest error of hi + lo over all 2^32 float32 inputs, with a margin of at least 4.
+# If the distance from hi + lo to the nearest float32 rounding midpoint is larger than that bound,
+# hi is the float32 the float64 sequence returns. What proves the bits equal is the exhaustive sweep
+# (tests/test_roundonce_fast.py::test_all_float32_inputs: every float32 input through both forms,
+# IEEE float32 operations, launched with no fused multiply add contraction), recorded with a hash
+# of the generated source and the Triton version in docs/data/roundonce_fast_sweep.json; a default
+# test fails when the source or the Triton version has no record. Every
+# other element (outside the certified range, NaN, or too close to a midpoint) takes the float64
+# sequence, and a block of elements runs the float64 code only if one of its elements needs it.
+# Whether an element is certified is a property of its input alone (the same float32 operations
+# everywhere), so the choice never depends on the block, the launch or the vendor.
+
+def fast_source_sha256(name: str, hip: bool = False) -> str:
+    """SHA256 of the generated Triton helpers of one fast function (pair, certificate, float64
+    fallback, wrapper) for a dialect: the key of its exhaustive sweep record
+    (docs/data/roundonce_fast_sweep.json)."""
+    import hashlib
+    return hashlib.sha256(triton_source([name], hip=hip).encode()).hexdigest()
+
+
+_FAST_KEY: Dict[tuple, str] = {}
+
+
+def fast_key() -> str:
+    """The part of a round once Triton kernel's cache key (compiler._key_text) that names its fast
+    helpers: FAST_VERSION, the functions in FAST_FUNCTIONS, FALLBACK_SINGLES and a SHA256 of the
+    generated helper source of every function, CUDA and HIP. Before (2026-12-03) the key carried
+    FAST_VERSION alone, so a process that changed FAST_FUNCTIONS (an A/B of the erf pair) reused
+    the kernels another FAST_FUNCTIONS had compiled. Memoized per functions, fallback size and
+    generator (a patched generator gets a key of its own)."""
+    memo = (tuple(FAST_FUNCTIONS), FAST_VERSION, FALLBACK_SINGLES, _fast_triton, _helper)
+    k = _FAST_KEY.get(memo)
+    if k is None:
+        import hashlib
+        h = hashlib.sha256()
+        for hip in (False, True):
+            h.update(triton_source(FUNCTIONS[:4], hip=hip).encode())
+        k = _FAST_KEY[memo] = f"v{FAST_VERSION};{','.join(sorted(FAST_FUNCTIONS))};fb{FALLBACK_SINGLES};{h.hexdigest()[:16]}"
+    return k
+
+
+def _f32(q: Fraction) -> float:
+    """q rounded to the nearest float32 (ties to even), as an exact Python float; normal range."""
+    if q == 0:
+        return 0.0
+    s = -1 if q < 0 else 1
+    a = abs(q)
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    if Fraction(2) ** e > a:
+        e -= 1
+    # a = m 2^e with 1 <= m < 2; keep 24 bits
+    scaled = a / Fraction(2) ** (e - 23)
+    n, rem = divmod(scaled.numerator, scaled.denominator)
+    twice = 2 * rem
+    if twice > scaled.denominator or (twice == scaled.denominator and n % 2 == 1):
+        n += 1
+    return s * math.ldexp(float(n), e - 23)
+
+
+def _pair(q: Fraction):
+    hi = _f32(q)
+    return hi, _f32(q - Fraction(hi))
+
+
+def _fast_constants() -> Dict[str, object]:
+    ctx = decimal.Context(prec=90)
+    ln2 = Fraction(ctx.ln(decimal.Decimal(2)))
+    # ln 2 = L1 + L2 + L3: L1 has 16 significant bits, so k * L1 is exact for |k| < 2^8
+    l1 = Fraction(round(ln2 * 2 ** 16), 2 ** 16)
+    l2 = Fraction(_f32(ln2 - l1))
+    l3 = Fraction(_f32(ln2 - l1 - l2))
+    c = {"F_LN2_1": float(l1), "F_LN2_2": float(l2), "F_LN2_3": float(l3),
+         "F_INV_LN2": _f32(1 / ln2)}
+    # exp(r), |r| <= 0.3467: sum r^n / n!, n = 0..12 (the remainder is below 2^-51 relative);
+    # n >= FAST_EXP_SPLIT in plain float32, the rest as float32 pairs
+    c["F_EXP"] = [_pair(Fraction(1, math.factorial(n))) for n in range(13)]
+    # log(m) = 2 s Q(s^2), Q(z) = sum z^n / (2n + 1), n = 0..9, |s| <= 0.1716 (remainder below
+    # 2^-52 relative); n >= FAST_LOG_SPLIT in plain float32, the rest as pairs
+    c["F_LOG"] = [_pair(Fraction(1, 2 * n + 1)) for n in range(10)]
+    return c
+
+
+FC = _fast_constants()
+FAST_EXP_SPLIT = 7        # Taylor terms of exp from r^7 on in float32
+FAST_LOG_SPLIT = 4        # terms of Q from z^4 on in float32
+# Relative error bounds of hi + lo used by the certificate. Every float32 input was measured
+# (tests/test_roundonce_fast.py, all 2^32 inputs against the float64 value): the largest error is
+# exp 2^-46.07, log 2^-44.60, erf 2^-45.50 and tanh 2^-44.70, so each bound is at least 4 times the
+# true maximum over all inputs
+# (docs/ROUND_ONCE.md, "Certified float32 pairs").
+FAST_BOUND = {"exp": 2.0 ** -43, "log": 2.0 ** -42, "erf": 2.0 ** -42, "tanh": 2.0 ** -42}
+FAST_FUNCTIONS = ("exp", "log", "erf", "tanh")
+FAST_VERSION = "4"      # in the cache key of round once Triton kernels (compiler._key_text)
+# float32 inputs certified at all: exp keeps a normal float32 result (no subnormal output, no
+# overflow); log takes normal positive inputs. Below EXP_ZERO exp is +0, above EXP_INF +inf.
+FAST_EXP_LO, FAST_EXP_HI = -87.0, 88.5
+FAST_EXP_ZERO, FAST_EXP_INF = -104.0, 89.0
+
+
+def _lit32(v: float) -> str:
+    """A float32 value as a Python literal (exact: every value here is a float32)."""
+    import struct
+    assert struct.unpack("<f", struct.pack("<f", v))[0] == v, v
+    return repr(float(v))
+
+
+# Elements the pair cannot certify take the float64 sequence one input value at a time: while a block
+# has at most FALLBACK_SINGLES such elements, each loop turn takes the smallest uncertified input bit
+# pattern left, evaluates the float64 helper on that one value and writes its bits to every element
+# with that input. Only a block with more uncertified elements runs the helper over the whole block.
+# The value an element gets is the float64 helper's on its own input either way (an elementwise IEEE
+# float64 sequence, no fused multiply add contraction), so the bits never depend on the path; before,
+# one uncertified element made the whole block (8,192 elements in a 128 x 64 contraction epilogue)
+# run the float64 sequence (reports/xvendor_profile_0.3.md, item 1).
+FALLBACK_SINGLES = 8
+
+
+def _fallback(name: str) -> List[str]:
+    """Source lines of the float64 fallback of the fast form of ``name`` (FALLBACK_SINGLES)."""
+    return [
+        "    nbad = tl.sum(tl.where(ok, 0, 1))",
+        "    if nbad != 0:",
+        # selected on the integer bits (a float select between two NaNs may be folded either way)
+        "        yb = y.to(tl.int32, bitcast=True)",
+        f"        if nbad <= {FALLBACK_SINGLES}:",
+        "            xb = x.to(tl.float32).to(tl.int32, bitcast=True)",
+        "            todo = ok == 0",
+        "            while tl.max(tl.where(todo, 1, 0)) != 0:",
+        "                cur = tl.min(tl.where(todo, xb, 2147483647))",
+        f"                vb = _ro_{name}_f64(cur.to(tl.float32, bitcast=True)).to(tl.int32, bitcast=True)",
+        "                hit = todo & (xb == cur)",
+        "                yb = tl.where(hit, vb, yb)",
+        "                todo = todo & (hit == 0)",
+        "        else:",
+        f"            yb = tl.where(ok, yb, _ro_{name}_f64(x).to(tl.int32, bitcast=True))",
+        "        y = yb.to(tl.float32, bitcast=True)",
+    ]
+
+
+def _fast_triton(name: str) -> str:
+    """Triton source of _ro_<name>_pair (the certified pair) and _ro_<name> (pair, else float64)."""
+    L = _lit32
+    if name == "exp":
+        C = FC["F_EXP"]
+        n_top = len(C) - 1
+        lines = [
+            "@triton.jit",
+            "def _ro_exp_pair(x):",
+            "    # exp(x) = (h + l) 2^k, |l| <= ulp(h) / 2, relative error below FAST_BOUND['exp']",
+            "    xf = x.to(tl.float32)",
+            f"    live = (xf >= {L(FAST_EXP_LO)}) & (xf <= {L(FAST_EXP_HI)})",
+            "    xs = tl.where(live, xf, 0.0)",
+            f"    k = tl.floor(xs * {L(FC['F_INV_LN2'])} + 0.5)",
+            # x - k ln2 as rh + rl: k * L1 exact and x - k * L1 exact (Sterbenz range, see the doc)
+            f"    r1 = xs - k * {L(FC['F_LN2_1'])}",
+            f"    p2 = k * {L(FC['F_LN2_2'])}",
+            f"    p2e = tl.fma(k, {L(FC['F_LN2_2'])}, -p2)",
+            "    s = r1 - p2",
+            "    bb = s - r1",
+            "    e0 = (r1 - (s - bb)) + ((-p2) - bb)",
+            f"    e1 = e0 - (p2e + k * {L(FC['F_LN2_3'])})",
+            "    rh = s + e1",
+            "    bb = rh - s",
+            "    rl = (s - (rh - bb)) + (e1 - bb)",
+            # float32 Horner for the small terms
+            f"    a = tl.fma(rh, {L(C[n_top][0])}, {L(C[n_top - 1][0])})",
+        ]
+        for n in range(n_top - 2, FAST_EXP_SPLIT - 1, -1):
+            lines.append(f"    a = tl.fma(a, rh, {L(C[n][0])})")
+        lines.append("    ah = a")
+        lines.append("    al = tl.zeros_like(a)")
+        for n in range(FAST_EXP_SPLIT - 1, -1, -1):
+            ch, cl = C[n]
+            lines += [
+                # (ah, al) * rh + (ch, cl); |ch| > |(ah + al) rh|, so the sum is a fast two sum
+                "    p = ah * rh",
+                "    pe = tl.fma(ah, rh, -p)",
+                "    pe = tl.fma(al, rh, pe)",
+                f"    s = p + {L(ch)}",
+                f"    e = p - (s - {L(ch)})",
+                f"    e = e + (pe + {L(cl)})" if cl != 0.0 else "    e = e + pe",
+                "    ah = s + e",
+                "    al = e - (ah - s)",
+            ]
+        lines += [
+            # exp(rh + rl) = exp(rh) (1 + rl + ...): rl is below 2^-25
+            "    al = tl.fma(ah, rl, al)",
+            "    h = ah + al",
+            "    l = al - (h - ah)",
+            "    return h, l, k, live",
+            "",
+            "",
+            "@triton.jit",
+            "def _ro_exp(x):",
+            "    h, l, k, live = _ro_exp_pair(x)",
+            f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['exp'])})",
+            "    ki = k.to(tl.int32)",
+            "    k1 = ki >> 1",
+            "    k2 = ki - k1",
+            "    y = (h * ((k1 + 127) << 23).to(tl.float32, bitcast=True)) * ((k2 + 127) << 23).to(tl.float32, bitcast=True)",
+            "    xf = x.to(tl.float32)",
+            f"    zero = xf <= {L(FAST_EXP_ZERO)}",
+            f"    inf = xf >= {L(FAST_EXP_INF)}",
+            "    y = tl.where(zero, 0.0, y)",
+            "    y = tl.where(inf, float('inf'), y)",
+            "    ok = ok | zero | inf",
+            *_fallback("exp"),
+            # the result ends as the float64 helper's does, a select between the canonical NaN constant
+            # and the value's bits: a kernel that adds a zero block afterwards (its broadcast) then
+            # folds that add into the select and keeps 0x7FC00000; on an add that is not folded, an
+            # NVIDIA GPU returns 0x7FFFFFFF (measured on an RTX 5060 with a float16 input)
+            "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+            "    return yb.to(tl.float32, bitcast=True)",
+        ]
+        return "\n".join(lines) + "\n"
+    if name == "log":
+        C = FC["F_LOG"]
+        n_top = len(C) - 1
+        lines = [
+            "@triton.jit",
+            "def _ro_log_pair(x):",
+            "    # log(x) = h + l, |l| <= ulp(h) / 2, relative error below FAST_BOUND['log'], x normal > 0",
+            "    xf = x.to(tl.float32)",
+            "    live = (xf >= 1.1754943508222875e-38) & (xf < float('inf')) & (xf != 1.0)",
+            "    xs = tl.where(live, xf, 2.0)",
+            "    b = xs.to(tl.int32, bitcast=True)",
+            "    ex = ((b >> 23) & 0xFF) - 127",
+            "    m = ((b & 0x7FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)",
+            "    big = m > 1.4142135381698608",
+            "    m = tl.where(big, m * 0.5, m)",
+            "    ex = tl.where(big, ex + 1, ex)",
+            "    f = m - 1.0",                       # exact (m in [0.70, 1.42])
+            "    gh = m + 1.0",
+            "    gl = m - (gh - 1.0)",               # fast two sum: |1| >= |m|'s exponent
+            "    sh = tl.math.div_rn(f, gh)",
+            "    rem = tl.fma(-sh, gh, f)",          # exact remainder of a correctly rounded quotient
+            "    rem = tl.fma(-sh, gl, rem)",
+            "    sl = tl.math.div_rn(rem, gh)",
+            "    sh2 = sh * 2.0",
+            "    zh = sh * sh",
+            "    zl = tl.fma(sh2, sl, tl.fma(sh, sh, -zh))",
+            f"    a = tl.fma(zh, {L(C[n_top][0])}, {L(C[n_top - 1][0])})",
+        ]
+        for n in range(n_top - 2, FAST_LOG_SPLIT - 1, -1):
+            lines.append(f"    a = tl.fma(a, zh, {L(C[n][0])})")
+        lines.append("    ah = a")
+        lines.append("    al = tl.zeros_like(a)")
+        for n in range(FAST_LOG_SPLIT - 1, -1, -1):
+            ch, cl = C[n]
+            lines += [
+                "    p = ah * zh",
+                "    pe = tl.fma(ah, zh, -p)",
+                "    pe = tl.fma(al, zh, pe)",
+                "    pe = tl.fma(ah, zl, pe)",
+                f"    s = p + {L(ch)}",
+                f"    e = p - (s - {L(ch)})",
+                f"    e = e + (pe + {L(cl)})" if cl != 0.0 else "    e = e + pe",
+                "    ah = s + e",
+                "    al = e - (ah - s)",
+            ]
+        lines += [
+            # log(m) = 2 s Q: (sh2, 2 sl) * (ah, al)
+            "    p = sh2 * ah",
+            "    pe = tl.fma(sh2, ah, -p)",
+            "    pe = tl.fma(sh2, al, pe)",
+            "    pe = tl.fma(sl * 2.0, ah, pe)",
+            "    mh = p + pe",
+            "    ml = pe - (mh - p)",
+            # + ex ln2: ex * L1 exact, ex * L2 as an exact product pair, ex * L3 rounded
+            "    ef = ex.to(tl.float32)",
+            f"    u = ef * {L(FC['F_LN2_1'])}",
+            f"    v = ef * {L(FC['F_LN2_2'])}",
+            f"    ve = tl.fma(ef, {L(FC['F_LN2_2'])}, -v)",
+            f"    lo = (ml + ve) + ef * {L(FC['F_LN2_3'])}",
+            # (u + v) exactly, then + mh exactly (two sums), then the low parts
+            "    s = u + v",
+            "    bb = s - u",
+            "    e0 = (u - (s - bb)) + (v - bb)",
+            "    t = s + mh",
+            "    bb = t - s",
+            "    e1 = (s - (t - bb)) + (mh - bb)",
+            "    e = (e0 + e1) + lo",
+            "    h = t + e",
+            "    bb = h - t",
+            "    l = (t - (h - bb)) + (e - bb)",
+            "    return h, l, live",
+            "",
+            "",
+            "@triton.jit",
+            "def _ro_log(x):",
+            "    h, l, live = _ro_log_pair(x)",
+            f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['log'])})",
+            "    xf = x.to(tl.float32)",
+            "    one = xf == 1.0",
+            "    zero = xf == 0.0",
+            "    inf = xf == float('inf')",
+            "    y = tl.where(one, 0.0, h)",
+            "    y = tl.where(zero, float('-inf'), y)",
+            "    y = tl.where(inf, float('inf'), y)",
+            "    ok = ok | one | zero | inf",
+            *_fallback("log"),
+            # the result ends as the float64 helper's does, a select between the canonical NaN constant
+            # and the value's bits: a kernel that adds a zero block afterwards (its broadcast) then
+            # folds that add into the select and keeps 0x7FC00000; on an add that is not folded, an
+            # NVIDIA GPU returns 0x7FFFFFFF (measured on an RTX 5060 with a float16 input)
+            "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+            "    return yb.to(tl.float32, bitcast=True)",
+        ]
+        return "\n".join(lines) + "\n"
+    if name == "erf":
+        return _fast_triton_erf()
+    if name == "tanh":
+        return _fast_triton_tanh()
+    raise ValueError(name)
+
+
+# ---------------------------------------------------------------------------- erf and tanh pairs
+
+def _erf_constants() -> Dict[str, object]:
+    """Exact (to 2^-250) Taylor coefficients of erf at the centres 1.0, 1.5, ..., 4.0, the series of
+    erf at 0 and of tanh at 0, and 2/sqrt(pi); from decimal arithmetic and Fractions."""
+    ctx = decimal.Context(prec=90)
+    D = decimal.Decimal
+    pi = _pi_fraction()
+    sqrtpi = ctx.sqrt(ctx.divide(D(pi.numerator), D(pi.denominator)))
+    k2 = Fraction(ctx.divide(D(2), sqrtpi))                       # 2 / sqrt(pi)
+
+    def erf_at(c: Fraction) -> Fraction:
+        # 2/sqrt(pi) e^(-c^2) sum (2c^2)^n / (2n+1)!!: positive terms, summed far past 2^-250
+        s, term, n = Fraction(0), c, 0
+        while True:
+            s += term
+            n += 1
+            term = term * 2 * c * c / (2 * n + 1)
+            if n > 20 and term < Fraction(1, 2 ** 260):
+                break
+        e = Fraction(ctx.exp(-D(c.numerator) * D(c.numerator) / (D(c.denominator) * D(c.denominator))))
+        return k2 * e * s
+
+    centres = [Fraction(2 + j, 2) for j in range(FAST_ERF_PIECES)]           # 1.0, 1.5, ..., 4.0
+    pieces = []
+    for c in centres:
+        e = Fraction(ctx.exp(-D(c.numerator) * D(c.numerator) / (D(c.denominator) * D(c.denominator))))
+        # d^n/dx^n e^(-x^2) = (-1)^n H_n(x) e^(-x^2), H the physicists' Hermite polynomials
+        h = [Fraction(1), 2 * c]
+        while len(h) < FAST_ERF_DEG + 1:
+            k = len(h) - 1
+            h.append(2 * c * h[k] - 2 * k * h[k - 1])
+        co = [erf_at(c)]
+        for n in range(1, FAST_ERF_DEG + 1):
+            co.append(k2 * (-1) ** (n - 1) * h[n - 1] * e / math.factorial(n))
+        pieces.append([_pair(q) for q in co])
+    small = [_pair(Fraction((-1) ** n, math.factorial(n) * (2 * n + 1))) for n in range(15)]
+    # tanh(a) = a sum tau_k a^(2k), tau_k = 2^(2n) (2^(2n) - 1) B_2n / (2n)!, n = k + 1
+    B = [Fraction(1)]
+    for m in range(1, 26):
+        B.append(-sum(math.comb(m + 1, k) * B[k] for k in range(m)) / (m + 1))
+    tau = []
+    for k in range(11):
+        n = k + 1
+        tau.append(_pair(Fraction(2 ** (2 * n) * (2 ** (2 * n) - 1), math.factorial(2 * n)) * B[2 * n]))
+    return {"K2": _pair(k2), "ERF_PIECES": pieces, "ERF_SMALL": small, "TANH_SMALL": tau}
+
+
+FAST_ERF_PIECES = 7       # erf on [0.75, 4): Taylor pieces of width 1/2 at 1.0, 1.5, ..., 4.0
+FAST_ERF_DEG = 16
+FAST_ERF_PAIR = 9         # coefficients 0..8 of a piece as pairs, 9..16 float32
+FAST_ERF_SMALL_PAIR = 8   # erf below 0.75: terms t^0..t^7 as pairs, t^8..t^14 float32
+FAST_TANH_PAIR = 5        # tanh below 0.25: tau_0..tau_4 as pairs, tau_5..tau_10 float32
+FAST_TINY = 2.0 ** -40    # erf and tanh certify |x| >= 2^-40 (0 is exact, the rest falls back)
+EC = _erf_constants()
+
+
+def _sel(masks, vals) -> str:
+    """Source of a selection: vals[j] where masks[j - 1] holds (j >= 1), vals[0] otherwise."""
+    L = _lit32
+    s = L(vals[0])
+    for m, v in zip(masks, vals[1:]):
+        s = f"tl.where({m}, {L(v)}, {s})"
+    return s
+
+
+def _pair_step(lines, ch: str, cl: str, two_sum: bool, var: str = "zh", var_lo: str = ""):
+    """(ah, al) = (ah, al) * (var, var_lo) + (ch, cl), as float32 pair operations."""
+    lines += [f"    p = ah * {var}", f"    pe = tl.fma(ah, {var}, -p)", f"    pe = tl.fma(al, {var}, pe)"]
+    if var_lo:
+        lines.append(f"    pe = tl.fma(ah, {var_lo}, pe)")
+    lines.append(f"    s = p + {ch}")
+    if two_sum:
+        lines += ["    bb = s - p", f"    e = (p - (s - bb)) + ({ch} - bb)"]
+    else:
+        lines.append(f"    e = p - (s - {ch})")
+    lines += [f"    e = e + (pe + {cl})", "    ah = s + e", "    al = e - (ah - s)"]
+
+
+def _fast_triton_erf() -> str:
+    L = _lit32
+    lines = [
+        "@triton.jit",
+        "def _ro_erf_pair(x):",
+        "    # erf(|x|) = h + l for 2^-40 <= |x| < 4, relative error below FAST_BOUND['erf']",
+        "    xf = x.to(tl.float32)",
+        "    a = tl.abs(xf)",
+        f"    live = (a >= {L(FAST_TINY)}) & (a < 4.0)",
+        "    small = a < 0.75",
+        "    h = tl.zeros_like(a)",
+        "    l = tl.zeros_like(a)",
+        # below 0.75: 2/sqrt(pi) a sum (-1)^n t^n / (n! (2n + 1)), t = a^2 as a pair
+        "    if tl.max(tl.where(live & small, 1, 0)) != 0:",
+        "        b = tl.where(small, a, 0.5)",
+        "        zh = b * b",
+        "        zl = tl.fma(b, b, -zh)",
+    ]
+    C = EC["ERF_SMALL"]
+    top = len(C) - 1
+    body = [f"    a2 = tl.fma(zh, {L(C[top][0])}, {L(C[top - 1][0])})"]
+    for n in range(top - 2, FAST_ERF_SMALL_PAIR - 1, -1):
+        body.append(f"    a2 = tl.fma(a2, zh, {L(C[n][0])})")
+    body += ["    ah = a2", "    al = tl.zeros_like(a2)"]
+    for n in range(FAST_ERF_SMALL_PAIR - 1, -1, -1):
+        _pair_step(body, L(C[n][0]), L(C[n][1]), False, "zh", "zl")
+    kh, kl = EC["K2"]
+    body += [
+        # times b (float32), then times 2/sqrt(pi) (a pair)
+        "    p = ah * b", "    pe = tl.fma(ah, b, -p)", "    pe = tl.fma(al, b, pe)",
+        f"    q = p * {L(kh)}", f"    qe = tl.fma(p, {L(kh)}, -q)", f"    qe = tl.fma(p, {L(kl)}, qe)",
+        f"    qe = tl.fma(pe, {L(kh)}, qe)",
+        "    sh = q + qe", "    sl = qe - (sh - q)",
+        "    h = tl.where(small, sh, h)", "    l = tl.where(small, sl, l)",
+    ]
+    lines += ["    " + s for s in body]
+    # 0.75 to 4: the Taylor piece at the nearest centre 1.0, 1.5, ..., 4.0
+    P = EC["ERF_PIECES"]
+    masks = [f"m{j}" for j in range(1, FAST_ERF_PIECES)]
+    big = [
+        "    if tl.max(tl.where(live & (small == 0), 1, 0)) != 0:",
+        "        w = tl.minimum(tl.maximum(a, 0.75), 3.9999997615814209)",
+        "        jf = tl.minimum(tl.maximum(tl.floor(w * 2.0 - 1.5), 0.0), %s)" % L(float(FAST_ERF_PIECES - 1)),
+    ]
+    for j in range(1, FAST_ERF_PIECES):
+        big.append(f"        m{j} = jf == {L(float(j))}")
+    big.append("        u = w - (jf * 0.5 + 1.0)")          # exact (Sterbenz: |u| <= 1/4, centre >= 1)
+    sub = [f"    a2 = tl.fma(u, {_sel(masks, [P[j][FAST_ERF_DEG][0] for j in range(FAST_ERF_PIECES)])}, "
+           f"{_sel(masks, [P[j][FAST_ERF_DEG - 1][0] for j in range(FAST_ERF_PIECES)])})"]
+    for n in range(FAST_ERF_DEG - 2, FAST_ERF_PAIR - 1, -1):
+        sub.append(f"    a2 = tl.fma(a2, u, {_sel(masks, [P[j][n][0] for j in range(FAST_ERF_PIECES)])})")
+    sub += ["    ah = a2", "    al = tl.zeros_like(a2)"]
+    for n in range(FAST_ERF_PAIR - 1, -1, -1):
+        sub.append(f"    ch = {_sel(masks, [P[j][n][0] for j in range(FAST_ERF_PIECES)])}")
+        sub.append(f"    cl = {_sel(masks, [P[j][n][1] for j in range(FAST_ERF_PIECES)])}")
+        _pair_step(sub, "ch", "cl", True, "u")
+    sub += ["    h = tl.where(small, h, ah)", "    l = tl.where(small, l, al)"]
+    lines += big + ["    " + s for s in sub]
+    lines += [
+        "    return h, l, live",
+        "",
+        "",
+        "@triton.jit",
+        "def _ro_erf(x):",
+        "    h, l, live = _ro_erf_pair(x)",
+        f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['erf'])})",
+        "    xf = x.to(tl.float32)",
+        "    a = tl.abs(xf)",
+        "    one = (a >= 4.0) & (a == a)",
+        # x = +-0 takes the float64 helper: its Triton form returns +0 for -0 (measured), which is kept
+        "    y = tl.where(one, 1.0, h)",
+        "    y = tl.where(xf < 0.0, -y, y)",
+        "    ok = ok | one",
+        *_fallback("erf"),
+        "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+        "    return yb.to(tl.float32, bitcast=True)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _fast_triton_tanh() -> str:
+    L = _lit32
+    T = EC["TANH_SMALL"]
+    top = len(T) - 1
+    lines = [
+        "@triton.jit",
+        "def _ro_tanh_pair(x):",
+        "    # tanh(|x|) = h + l for 2^-40 <= |x| < 10, relative error below FAST_BOUND['tanh']",
+        "    xf = x.to(tl.float32)",
+        "    a = tl.abs(xf)",
+        f"    live = (a >= {L(FAST_TINY)}) & (a < 10.0)",
+        "    small = a < 0.25",
+        "    h = tl.zeros_like(a)",
+        "    l = tl.zeros_like(a)",
+        "    if tl.max(tl.where(live & small, 1, 0)) != 0:",
+        "        b = tl.where(small, a, 0.125)",
+        "        zh = b * b",
+        "        zl = tl.fma(b, b, -zh)",
+    ]
+    body = [f"    a2 = tl.fma(zh, {L(T[top][0])}, {L(T[top - 1][0])})"]
+    for n in range(top - 2, FAST_TANH_PAIR - 1, -1):
+        body.append(f"    a2 = tl.fma(a2, zh, {L(T[n][0])})")
+    body += ["    ah = a2", "    al = tl.zeros_like(a2)"]
+    for n in range(FAST_TANH_PAIR - 1, -1, -1):
+        _pair_step(body, L(T[n][0]), L(T[n][1]), False, "zh", "zl")
+    body += ["    p = ah * b", "    pe = tl.fma(ah, b, -p)", "    pe = tl.fma(al, b, pe)",
+             "    sh = p + pe", "    sl = pe - (sh - p)",
+             "    h = tl.where(small, sh, h)", "    l = tl.where(small, sl, l)"]
+    lines += ["    " + s for s in body]
+    lines += [
+        # 0.25 to 10: (1 - E) / (1 + E), E = e^(-2a) as a pair from the exp pair
+        "    if tl.max(tl.where(live & (small == 0), 1, 0)) != 0:",
+        "        w = tl.minimum(tl.maximum(a, 0.25), 10.0)",
+        "        eh, el, ek, elive = _ro_exp_pair(-2.0 * w)",
+        "        ki = ek.to(tl.int32)",
+        "        sc = ((ki + 127) << 23).to(tl.float32, bitcast=True)",
+        "        eh = eh * sc",
+        "        el = el * sc",
+        # n = 1 - E and d = 1 + E as pairs (two sums), then n / d as a pair
+        "        nh = 1.0 - eh",
+        "        bb = nh - 1.0",
+        "        ne = (1.0 - (nh - bb)) + ((-eh) - bb) - el",
+        "        dh = 1.0 + eh",
+        "        bb = dh - 1.0",
+        "        de = (1.0 - (dh - bb)) + (eh - bb) + el",
+        "        qh = tl.math.div_rn(nh, dh)",
+        "        r = tl.fma(-qh, dh, nh)",
+        "        r = tl.fma(-qh, de, r + ne)",
+        "        ql = tl.math.div_rn(r, dh)",
+        "        th = qh + ql",
+        "        tl_ = ql - (th - qh)",
+        "        h = tl.where(small, h, th)",
+        "        l = tl.where(small, l, tl_)",
+        "    return h, l, live",
+        "",
+        "",
+        "@triton.jit",
+        "def _ro_tanh(x):",
+        "    h, l, live = _ro_tanh_pair(x)",
+        f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['tanh'])})",
+        "    xf = x.to(tl.float32)",
+        "    a = tl.abs(xf)",
+        "    one = (a >= 10.0) & (a == a)",
+        # x = +-0 takes the float64 helper: its Triton form returns +0 for -0 (measured), which is kept
+        "    y = tl.where(one, 1.0, h)",
+        "    y = tl.where(xf < 0.0, -y, y)",
+        "    ok = ok | one",
+        *_fallback("tanh"),
+        "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+        "    return yb.to(tl.float32, bitcast=True)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# _ro_sure(h, l, bound): True when h is the float32 nearest to every value within
+# bound * |h| of h + l. h is a normal float32 with |h| >= 2^-102 and |l| <= ulp(h) / 2. The test is
+# |l| + bound |h| < half the spacing on l's side of h; when h is a power of two the spacing on the
+# side towards zero is half the other one. (On the side opposite to l the distance is at most
+# bound |h|, far below any half spacing.) lhs is rounded at most a relative 2^-24, which the
+# margin between FAST_BOUND and the measured error covers.
+_SURE_TRITON = '''@triton.jit
+def _ro_sure(h, l, bound):
+    hb = h.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    be = hb >> 23
+    towards = (l != 0.0) & ((l < 0.0) != (h < 0.0))
+    half = tl.where(((hb & 0x7FFFFF) == 0) & towards, be - 25, be - 24)
+    hs = (tl.maximum(half, 1) << 23).to(tl.float32, bitcast=True)
+    lhs = tl.abs(l) + tl.abs(h) * bound
+    return (lhs < hs) & (be >= 26) & (be < 255)
+'''
 
 
 # ============================================================================ kernel checks

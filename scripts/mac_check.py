@@ -1,4 +1,4 @@
-"""Five minute check on a real Apple silicon Mac. Needs only PyTorch.
+"""A check on a real Apple silicon Mac. Needs only PyTorch.
 
 Setup and run (Terminal):
 

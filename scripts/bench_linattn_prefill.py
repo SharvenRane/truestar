@@ -35,6 +35,7 @@ import time
 import torch
 
 from truestar.linattn import linear_attention, reference
+from truestar.linattn.chunked import chunk_loop
 from truestar.linattn import triton_kernels as TK
 
 SHAPES = {
@@ -86,6 +87,7 @@ def _graphed(fn):
 
 
 DRY = False
+COMPILE = False
 
 
 def _time_arms(arms, rounds, inner, warm_s, seed=0):
@@ -182,6 +184,27 @@ def ab(shapes, dtypes, rounds, inner, warm):
                 arms["fla_graph"] = _graphed(fla)
             except Exception as e:   # noqa: BLE001
                 notes["fla"] = f"failed: {type(e).__name__}: {str(e).splitlines()[0][:200]}"
+        if COMPILE:
+            # the chunked PyTorch form (batched products, chunk 64) under torch.compile max autotune
+            def chunked_fn(q, k, v, g, beta):
+                return chunk_loop(q, k, v, g, beta, rule=rule, chunk=64, scale=1.0, batched=True)
+            try:
+                t0 = time.perf_counter()
+                cf = torch.compile(chunked_fn, mode="max-autotune", dynamic=False)
+                with torch.no_grad():
+                    cf(q, k, v, g, beta)
+                notes["compile_s"] = round(time.perf_counter() - t0, 1)
+                def fc(cf=cf):
+                    # max-autotune replays CUDA graphs whose outputs the next replay overwrites: mark
+                    # the step and copy the results out (the copy is in this arm's time)
+                    torch.compiler.cudagraph_mark_step_begin()
+                    o, S = cf(q, k, v, g, beta)
+                    return o.clone(), S.clone()
+                with torch.no_grad():
+                    checks["compile_chunked"] = _check(fc, o64, S64)
+                arms["compile_chunked"] = fc
+            except Exception as e:   # noqa: BLE001
+                notes["compile_chunked"] = f"failed: {type(e).__name__}: {str(e).splitlines()[0][:200]}"
         with torch.no_grad():
             times = _time_arms(arms, rounds, inner, warm)
         nch = -(-T // TK.DET_CHUNK)
@@ -207,8 +230,11 @@ def sweep(shapes, rounds, inner, warm):
         BK, BDV = TK._pow2(dk), TK._pow2(dv)
         for tf32 in (False, True):
             arms, checks, cfgs, notes = {}, {}, {}, {}
-            base = TK.config(B, H, dk, dv, deterministic=True)
+            base = TK.config(B, H, dk, dv, deterministic=True, allow_tf32=tf32)
             cands = [("one_pass", base)]
+            for bv, w in itertools.product((16, 32, 64), (4, 8)):   # the one pass kernel's tiles
+                if bv <= BDV and (bv, w) != (base["BV"], base["num_warps"]):
+                    cands.append((f"one_pass_bv{bv}_w{w}", dict(base, BV=bv, num_warps=w)))
             d = TK.two_pass_config(dk, dv, deterministic=False, allow_tf32=tf32)
             # the two passes are separate launches, so their tiles are swept one at a time around the
             # default: pass 1 (value block, warps) with pass 2 at its default, then pass 2
@@ -257,9 +283,11 @@ def main():
     ap.add_argument("--sweep", action="store_true", help="time the two pass tile choices instead of the A/B")
     ap.add_argument("--dry", action="store_true", help="run every arm and its checks once, time nothing")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--compile", action="store_true", help="add the chunked form under torch.compile max-autotune")
     a = ap.parse_args()
-    global DRY
+    global DRY, COMPILE
     DRY = a.dry
+    COMPILE = a.compile
     os.environ.setdefault("TRUESTAR_VERIFY", "first")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False

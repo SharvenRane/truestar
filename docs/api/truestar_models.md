@@ -19,7 +19,7 @@ Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE, DeepSeek V3. Rope scaling: linear, llama3,
 Only local folders are read; nothing is downloaded (TS1397).
 ```
 
-31 public names, 31 with a docstring.
+32 public names, 32 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -44,6 +44,7 @@ Only local folders are read; nothing is downloaded (TS1397).
 | [`RotateHalf`](#rotatehalf) | class | x cos + rotate_half(x) sin over the first ``rot`` features of x [..., T, D] (the rest pass). |
 | [`ScoreAttention`](#scoreattention) | class | softmax(scale q k^T, masked) v with grouped key/value heads; with ``softcap`` > 0 the scores |
 | [`SparseMoE`](#sparsemoe) | class | A routed mixture of experts block with an optional shared expert (``truestar.models.MoESpec`` |
+| [`TreeLinear`](#treelinear) | class | ``x W^T + b`` with the input features cut into ``segs`` (2 or 4) equal contiguous segments, each |
 | [`LoadInfo`](#loadinfo) | class | What the load did: the source, counts, conversions (TS1396) and ignored names. |
 | [`build_model`](#build_model) | function | The native layer for a config, in ``dtype`` ("f64", "f32", "bf16", "f16"). |
 | [`from_hf`](#from_hf) | function | The native model of a transformers model object in memory: its ``config`` read as |
@@ -300,7 +301,7 @@ Raises:
 
 ## DecoderAttention
 
-class: `DecoderAttention(dim, heads, kv_heads, head_dim, rot, scale, qkv_bias=False, o_bias=False, qk_norm=False, norm_kind='llama', eps=1e-06, softcap=0.0, qk_norm_full=False, clip_qkv=0.0, upcast='f32', dtype='f32', quant='')`
+class: `DecoderAttention(dim, heads, kv_heads, head_dim, rot, scale, qkv_bias=False, o_bias=False, qk_norm=False, norm_kind='llama', eps=1e-06, softcap=0.0, qk_norm_full=False, clip_qkv=0.0, upcast='f32', dtype='f32', quant='', segs=1, anchor_row=False)`
 
 ```text
 Grouped query self attention with rotary positions, optional q and k norms (per head, or
@@ -325,6 +326,9 @@ Args:
     upcast: dtype name of the softmax and norm math, default "f32".
     dtype: parameter dtype name, default "f32".
     quant: format of a quantized folder, a str, default "" (plain linears).
+    segs: 1 (default), 2 or 4: o_proj as a ``TreeLinear`` segment tree.
+    anchor_row: False (default); True means ``keep`` carries one leading anchor query row (see DecoderLM
+        ``pad_attend_valid``) that is attended for and dropped.
 ```
 
 ### DecoderAttention.children
@@ -341,7 +345,7 @@ Returns:
 
 ### DecoderAttention.forward
 
-method: `forward(self, p, x, cos, sin, keep, cache=None, pos=None)`
+method: `forward(self, p, x, cos, sin, keep, cache=None, pos=None, raw=False)`
 
 ```text
 Attend over the keys and values of the new tokens, or of the cache after writing them.
@@ -355,13 +359,15 @@ Args:
         [B, heads, T, S].
     cache: optional {"k": [B, kv_heads, S, head_dim], "v": ...} to write into.
     pos: int64 [T] slots of the new tokens in the cache; used with ``cache``.
+    raw: return the attention output before o_proj, [B, T, heads * head_dim] (a tensor parallel
+        rank contracts it per segment, truestar.onpolicy.tp); no cache.
 Returns:
     y [B, T, dim]; with ``cache``, the pair (y, {"k", "v"}) holding the updated cache.
 ```
 
 ## DecoderBlock
 
-class: `DecoderBlock(dim, heads, kv_heads, head_dim, hidden, rot, scale, act='silu', eps=1e-06, norm_kind='llama', qkv_bias=False, o_bias=False, mlp_bias=False, qk_norm=False, sandwich=False, softcap=0.0, qk_norm_full=False, clip_qkv=0.0, moe=(), mla=(), upcast='f32', dtype='f32', quant='')`
+class: `DecoderBlock(dim, heads, kv_heads, head_dim, hidden, rot, scale, act='silu', eps=1e-06, norm_kind='llama', qkv_bias=False, o_bias=False, mlp_bias=False, qk_norm=False, sandwich=False, softcap=0.0, qk_norm_full=False, clip_qkv=0.0, moe=(), mla=(), upcast='f32', dtype='f32', quant='', segs=1, anchor_row=False)`
 
 ```text
 One decoder layer: pre norm (Llama family) or sandwich norms (Gemma); a dense MLP or a
@@ -391,6 +397,7 @@ Args:
     upcast: dtype name of the norm and softmax math, default "f32".
     dtype: parameter dtype name, default "f32".
     quant: format of a quantized folder, default "".
+    segs: 1 (default), 2 or 4: o_proj and the dense down_proj as ``TreeLinear`` segment trees.
 ```
 
 ### DecoderBlock.children
@@ -408,7 +415,7 @@ Returns:
 
 ### DecoderBlock.forward
 
-method: `forward(self, p, x, cos, sin, keep, cache=None, pos=None)`
+method: `forward(self, p, x, cos, sin, keep, cache=None, pos=None, route=None, give_route=False)`
 
 ```text
 Run one decoder layer with its residual connections.
@@ -421,13 +428,16 @@ Args:
     keep: bool mask, True where a query may attend to a key slot.
     cache: optional {"k", "v"} of this layer's attention.
     pos: int64 [T] cache slots of the new tokens; used with ``cache``.
+    route: optional int64 [B * T, k] experts replayed in a routed block (``SparseMoE``).
+    give_route: a routed block also returns the experts it used (last in the result).
 Returns:
-    x [B, T, dim]; with ``cache``, the pair (x, updated {"k", "v"}).
+    x [B, T, dim]; with ``cache``, the pair (x, updated {"k", "v"}); with ``give_route`` on a
+    routed block, the experts used [B * T, k] are appended.
 ```
 
 ## DecoderLM
 
-class: `DecoderLM(vocab, dim, depth, heads, kv_heads, head_dim, hidden, rot, scale, windows, local_rope, act='silu', eps=1e-06, norm_kind='llama', qkv_bias=False, o_bias=False, mlp_bias=False, qk_norm=False, sandwich=False, attn_softcap=0.0, final_softcap=0.0, embed_scale=0.0, tie=False, qk_norm_full=False, clip_qkv=0.0, rope_att=1.0, rope_switch=0, moe=(), moe_layers=(), mla=(), v_dim=0, rope_base=10000.0, embed_std=1.0, upcast='f32', dtype='f32', quant='')`
+class: `DecoderLM(vocab, dim, depth, heads, kv_heads, head_dim, hidden, rot, scale, windows, local_rope, act='silu', eps=1e-06, norm_kind='llama', qkv_bias=False, o_bias=False, mlp_bias=False, qk_norm=False, sandwich=False, attn_softcap=0.0, final_softcap=0.0, embed_scale=0.0, tie=False, qk_norm_full=False, clip_qkv=0.0, rope_att=1.0, rope_switch=0, moe=(), moe_layers=(), mla=(), v_dim=0, rope_base=10000.0, embed_std=1.0, upcast='f32', dtype='f32', quant='', row_segments=1, pad_attend_valid=False)`
 
 ```text
 A causal language model: ``logits = lm(p, ids, pos)`` for ids int64 [B, T] at positions pos
@@ -477,6 +487,12 @@ Args:
     upcast: dtype name of the norm and softmax math, default "f32".
     dtype: parameter dtype name, default "f32".
     quant: format of a quantized folder, default "".
+    row_segments: 1 (default), 2 or 4: o_proj and the dense down_proj contract their input features as that
+        many fixed segments added as a balanced tree (``TreeLinear``), the form tensor parallel ranks
+        reproduce bitwise (truestar.onpolicy.tp).
+    pad_attend_valid: False (default); True makes a padding query attend its row's real keys instead of
+        only its own slot (its output is never used either way), so every query of a row has the same
+        first attended key, the anchor of the policy invariant attention (truestar.onpolicy).
 ```
 
 ### DecoderLM.has_local
@@ -547,7 +563,7 @@ Returns:
 
 ### DecoderLM.forward
 
-method: `forward(self, p, ids, pos=None, cache=None, valid=None, rpos=None)`
+method: `forward(self, p, ids, pos=None, cache=None, valid=None, rpos=None, routes=None, give_routes=False)`
 
 ```text
 Compute next token logits.
@@ -559,8 +575,20 @@ Args:
     cache: optional cache from ``init_cache``; the keys and values are written at slots ``pos``.
     valid: optional bool [B, S] marking key slots that hold real tokens (padded batches).
     rpos: optional int64 [B, T] rotary positions per row (padded batches).
+    routes: optional int64 [routed layers, B, T, k], the experts each routed layer uses
+        instead of its router's choice (replay of a sampler's routes, truestar.onpolicy).
+    give_routes: also return the experts every routed layer used, int64 [routed layers, B, T, k].
 Returns:
-    logits [B, T, vocab]; with ``cache``, the pair (logits, new cache dict).
+    logits [B, T, vocab]; with ``cache``, the pair (logits, new cache dict); with ``give_routes``
+    the routes are appended.
+```
+
+### DecoderLM.routed_layers
+
+property
+
+```text
+Number of layers with routed experts (the first dim of ``routes``).
 ```
 
 ### DecoderLM.init_cache
@@ -594,7 +622,7 @@ Returns:
 
 ## DecoderMLP
 
-class: `DecoderMLP(dim, hidden, act='silu', bias=False, dtype='f32', quant='')`
+class: `DecoderMLP(dim, hidden, act='silu', bias=False, dtype='f32', quant='', segs=1)`
 
 ```text
 down_proj(act(gate_proj x) * up_proj x), Hugging Face names.
@@ -606,6 +634,7 @@ Args:
     bias: the projections have biases, default False.
     dtype: parameter dtype name, default "f32".
     quant: format of a quantized folder, a str, default "" (plain linears).
+    segs: 1 (default), 2 or 4: down_proj as a ``TreeLinear`` segment tree.
 ```
 
 ### DecoderMLP.children
@@ -621,7 +650,7 @@ Returns:
 
 ### DecoderMLP.forward
 
-method: `forward(self, p, x)`
+method: `forward(self, p, x, raw=False)`
 
 ```text
 down_proj(act(gate_proj x) * up_proj x).
@@ -629,6 +658,7 @@ down_proj(act(gate_proj x) * up_proj x).
 Args:
     p: the parameter tree of this layer.
     x: hidden states [..., dim].
+    raw: return the input of down_proj, [..., hidden] (truestar.onpolicy.tp).
 Returns:
     tensor [..., dim]. ``act`` "silu" and "gelu" are exact; any other value is the tanh approximate gelu.
 ```
@@ -717,7 +747,7 @@ Returns:
 
 ## LatentAttention
 
-class: `LatentAttention(dim, heads, q_lora, kv_lora, nope, rope, v_dim, scale, interleave=True, bias=False, upcast='f32', dtype='f32')`
+class: `LatentAttention(dim, heads, q_lora, kv_lora, nope, rope, v_dim, scale, interleave=True, bias=False, upcast='f32', dtype='f32', quant='')`
 
 ```text
 Multi head latent attention (DeepSeek V2/V3) as transformers computes it, with the keys and
@@ -739,6 +769,8 @@ Args:
     bias: the projections have biases, default False.
     upcast: dtype name of the softmax and norm math, default "f32".
     dtype: parameter dtype name, default "f32".
+    quant: format of a quantized folder, a str, default "" (plain linears): every projection is then
+        a QuantizedLinear (the two norms stay float).
 ```
 
 ### LatentAttention.children
@@ -936,7 +968,7 @@ Returns:
 
 ### SparseMoE.forward
 
-method: `forward(self, p, x)`
+method: `forward(self, p, x, route=None, give_route=False)`
 
 ```text
 Route each token to its top ``k`` experts and add the shared expert.
@@ -944,13 +976,59 @@ Route each token to its top ``k`` experts and add the shared expert.
 Args:
     p: the parameter tree of this layer.
     x: hidden states [B, T, dim].
+    route: optional int64 [B * T, k], experts to use instead of the router's choice (a
+        sampler's recorded routes replayed by the trainer, truestar.onpolicy); the weights
+        are still the router's probabilities of those experts.
+    give_route: also return the experts used, int64 [B * T, k].
 Returns:
-    tensor [B, T, dim].
+    tensor [B, T, dim]; with ``give_route`` the pair (it, the experts used).
+```
+
+## TreeLinear
+
+class: `TreeLinear(d_in, d_out, bias=False, dtype='f32', segs=4)`
+
+```text
+``x W^T + b`` with the input features cut into ``segs`` (2 or 4) equal contiguous segments, each
+contracted on its own and the segment results added as a balanced tree, ``(s0 + s1) + (s2 + s3)``,
+then the bias. The parameters are a Linear's (``w`` [d_out, d_in], ``b``). A tensor parallel rank
+that holds a contiguous half (quarter) of the input features computes the subtree ``s0 + s1``
+(``s0``) of the same tree, so TP 2 and TP 4 finish the very sum of one device
+(truestar.onpolicy.tp).
+
+Args:
+    d_in: input features, an int divisible by segs.
+    d_out: output features, an int.
+    bias: has a bias, default False.
+    dtype: parameter dtype name, default "f32".
+    segs: 2 or 4, default 4.
+```
+
+### TreeLinear.params
+
+method: `params(self)`
+
+```text
+The parameter spec: ``{"w": [d_out, d_in]}`` and ``"b"`` [d_out] with ``bias``.
+```
+
+### TreeLinear.forward
+
+method: `forward(self, p, x)`
+
+```text
+The segment tree contraction.
+
+Args:
+    p: ``{"w", "b"}``.
+    x: tensor [..., d_in].
+Returns:
+    tensor [..., d_out].
 ```
 
 ## LoadInfo
 
-class: `LoadInfo(source, family, dtype, tensors=0, bytes=0, shards=1, zero_copy=0, cast=<_HAS_DEFAULT_FACTORY_CLASS>, ignored=<_HAS_DEFAULT_FACTORY_CLASS>, vision=<_HAS_DEFAULT_FACTORY_CLASS>, seconds=0.0, quant='', quant_issues=<_HAS_DEFAULT_FACTORY_CLASS>)`
+class: `LoadInfo(source, family, dtype, tensors=0, bytes=0, shards=1, zero_copy=0, cast=<_HAS_DEFAULT_FACTORY_CLASS>, ignored=<_HAS_DEFAULT_FACTORY_CLASS>, vision=<_HAS_DEFAULT_FACTORY_CLASS>, seconds=0.0, quant='', quant_issues=<_HAS_DEFAULT_FACTORY_CLASS>, load_check=<_HAS_DEFAULT_FACTORY_CLASS>)`
 
 ```text
 What the load did: the source, counts, conversions (TS1396) and ignored names.
@@ -969,6 +1047,9 @@ Args:
     seconds: load time in seconds, a float, default 0.0.
     quant: a quantized folder's format, a str, default "".
     quant_issues: findings of the quantized import (TS465, TS466), a list, default empty.
+    load_check: the float64 check after the load (``truestar.interop.safeload.LoadCheck.as_dict()``:
+        file sha256, tensors and values compared, non finite tensors, seconds), a dict, default empty
+        (the check was off).
 ```
 
 ### LoadInfo.findings
@@ -1023,7 +1104,7 @@ Raises:
 
 ## from_pretrained
 
-function: `from_pretrained(path, *, dtype=None, executor=None)`
+function: `from_pretrained(path, *, dtype=None, executor=None, check=True)`
 
 ```text
 Build the native model of a local Hugging Face folder.
@@ -1043,6 +1124,9 @@ Args:
     dtype: keyword, "f64", "f32", "bf16" or "f16"; default None, from the checkpoint as above.
     executor: keyword, the ``Executor`` for the compiled programs; default None, the float64
         reference interpreter.
+    check: keyword, the float64 check after the load (``truestar.interop.safeload``): every tensor
+        read is compared with an independent read of the file's bytes in float64, NaN and
+        infinity are refused, and each file's sha256 is kept in ``lm.info.load_check``; default True.
 Returns:
     A ``PretrainedLM``: ``lm(ids)`` gives logits [B, T, vocab] for int64 ids [B, T];
     ``lm.init_cache(B, S)``, ``lm.step(ids, pos, cache)`` and ``lm.generate(ids, n)`` decode
@@ -1058,6 +1142,12 @@ Raises:
     TS1393 (ModelLoadError): when the folder holds a tensor the model does not use.
     TS1394 (ModelLoadError): when a tensor's shape differs from the model's.
     TS1395 (SafetensorsError): when the folder's safetensors files or sharded index are inconsistent.
+    TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``); they are
+        never unpickled here (``truestar convert-weights --allow-pickle`` converts a file you trust).
+    TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway).
+    TS1983 (ModelLoadError): when a loaded tensor differs from the file read again in float64.
+    TS1106 (ArithProfileError): when the checkpoint declares a reference arithmetic profile
+        (docs/ARITH_PROFILE.md); the native model cannot emulate it.
     ValueError: when ``dtype`` is not one of the four names.
 Example:
     import json

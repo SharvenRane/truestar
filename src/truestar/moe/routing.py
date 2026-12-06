@@ -24,14 +24,25 @@ TIE_RULE = ("larger score first; bitwise equal scores go to the lower expert ind
 
 
 def route_topk(scores: torch.Tensor, k: int, dim: int = -1, largest: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
-    """(values, indices) of the k best scores along ``dim`` under ``TIE_RULE``, sorted best first."""
+    """(values, indices) of the k best scores along ``dim`` under ``TIE_RULE``, sorted best first.
+
+    Args:
+        scores: the router scores.
+        k: how many to keep.
+        dim: the dimension to rank along.
+        largest: rank the largest first; False ranks the smallest first (a stable descending or ascending sort).
+    """
     v, i = torch.sort(scores, dim=dim, descending=largest, stable=True)
     return v.narrow(dim, 0, k), i.narrow(dim, 0, k)
 
 
 class stable_topk(TorchFunctionMode):
     """Inside this mode every ``torch.topk`` (function or method) follows ``TIE_RULE``. Results are
-    always sorted best first, which ``sorted=False`` callers accept (any order is allowed there)."""
+    always sorted best first, which ``sorted=False`` callers accept (any order is allowed there).
+
+    Args:
+        None: ``stable_topk()`` takes no arguments; use it as ``with stable_topk(): ...``.
+    """
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = dict(kwargs or {})

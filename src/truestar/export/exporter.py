@@ -16,6 +16,7 @@ Python branches that torch.export would bake in are refused with the line of the
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import datetime as _dt
@@ -31,6 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .. import ir
+from ..codes import CodedError
 from ..ir import serialize
 from ..moe.routing import stable_topk
 
@@ -40,24 +42,40 @@ BATCH_SYMBOL = "B"
 EVIDENCE_KEY = "truestar_export"
 
 
-class ExportError(Exception):
+USAGE, CAPTURE, VERIFY, SPECIALIZED, INTEGRITY = "TS2180", "TS2181", "TS2182", "TS2183", "TS2184"
+
+
+class ExportError(CodedError, Exception):
     """Export was refused. The message says why, where in the user's code, and what to try.
 
     Args:
         message: why the export was refused, where in the user's code, and what to try.
+        code: the stable code of the refusal: TS2180 the arguments do not fit the model, TS2181
+            the program could not be captured or imported, TS2182 it disagrees with PyTorch,
+            TS2183 a dim meant to stay symbolic was specialized, TS2184 what was written is not
+            what was verified.
     """
+
+    code = USAGE
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        if code:
+            self.code = code
 
 
 class VerificationError(ExportError):
-    """The imported program disagrees with PyTorch. No artifact was written.
+    """TS2182: the imported program disagrees with PyTorch. No artifact was written.
 
     Args:
         message: the text of the error.
         checks: the list of check records (dicts) that were run, with their results.
     """
 
+    code = VERIFY
+
     def __init__(self, message: str, checks: List[Dict[str, Any]]):
-        super().__init__(message)
+        super().__init__(message, VERIFY)
         self.checks = checks
 
 
@@ -79,6 +97,10 @@ class ExportResult:
     program_hash: str
     evidence: Dict[str, Any]
     artifact: bytes = field(repr=False, default=b"")
+    # native exports only: the program's input tensors of the example call (weights excluded), and
+    # the function's source run eagerly through PyTorch on such inputs (a float32 run of the model)
+    inputs: Optional[List[torch.Tensor]] = field(repr=False, default=None)
+    eager: Optional[Any] = field(repr=False, default=None)
 
     def to_text(self) -> str:
         """A short report of the export: file, program hash, input and output types, symbol ranges, checks and warnings.
@@ -123,7 +145,8 @@ def _as_args(args: Any) -> Tuple[Any, ...]:
     if isinstance(args, torch.Tensor):
         return (args,)
     if isinstance(args, dict):
-        raise ExportError("args is a dict; pass keyword arguments with kwargs=..., or wrap it: args=(d,)")
+        raise ExportError("args is a dict; pass keyword arguments with kwargs=..., or wrap it: args=(d,)",
+                          code=USAGE)
     return tuple(args)
 
 
@@ -285,7 +308,7 @@ def _explain_export_failure(exc: Exception, name: str, model, args, dynamic_shap
     from ..ir.importer import vmap_export_failure
     why = vmap_export_failure(exc)
     if why is not None:
-        return ExportError(f"export refused: {name}: {why}\nNo artifact was written.")
+        return ExportError(f"export refused: {name}: {why}\nNo artifact was written.", CAPTURE)
     if "data-dependent" in msg or "DataDependent" in kind:
         where = _user_frame_from_message(msg)
         if where is None:
@@ -297,7 +320,7 @@ def _explain_export_failure(exc: Exception, name: str, model, args, dynamic_shap
             f"  branch: {where}\n"
             "No artifact was written. Fix: compute both sides and pick with torch.where, or use torch.cond "
             "(torch.export captures it and truestar imports it as an IR cond with both sides verified), "
-            "or write the function with @truestar.function, which keeps real if and loops.")
+            "or write the function with @truestar.native, which keeps real if and loops.", CAPTURE)
     if "Constraints violated" in msg:
         frames = _draft_guard_frames(model, args, dynamic_shapes)
         guards = [ln.strip()[2:] for ln in msg.splitlines() if ln.strip().startswith("- ")]
@@ -312,9 +335,10 @@ def _explain_export_failure(exc: Exception, name: str, model, args, dynamic_shap
         lines.append("No artifact was written. Fix: make that code batch independent, export a fixed batch "
                      "(--static-batch, dynamic_batch=False), or limit --max-batch to the range torch.export "
                      "suggests above.")
-        return ExportError("\n".join(lines))
+        return ExportError("\n".join(lines), SPECIALIZED)
     first = "\n".join(msg.strip().splitlines()[:12])
-    return ExportError(f"export refused: torch.export failed on {name} ({kind}):\n{first}\nNo artifact was written.")
+    return ExportError(f"export refused: torch.export failed on {name} ({kind}):\n{first}\nNo artifact was written.",
+                       CAPTURE)
 
 
 def _control_flow_sites(ep) -> List[Tuple[str, str]]:
@@ -381,6 +405,15 @@ def _tensor_paths(obj: Any, prefix: str) -> List[Tuple[str, torch.Tensor]]:
     return [tp for k, v in kids for tp in _tensor_paths(v, f"{prefix}.{k}")]
 
 
+def _symbolic_length_reads(model, dynamic_dims):
+    """transformers' grouped KV head repeat as a gather while ``dynamic_dims`` names a symbol, else
+    nothing changes (a static export keeps the program it always had)."""
+    if not dynamic_dims or not isinstance(model, torch.nn.Module):
+        return contextlib.nullcontext()
+    from ..ir.hf_cache import symbolic_lengths
+    return symbolic_lengths(model)
+
+
 def _normalize_dynamic(dynamic_dims: Optional[Dict[str, Dict[int, Any]]]):
     """``{"x": {1: "T"}, "extras.0": {2: ("S", 1, 512)}}`` -> (paths with symbol names, symbol ranges).
     A value is a symbol name or ``(name, min, max)`` (max None: no upper bound)."""
@@ -389,7 +422,8 @@ def _normalize_dynamic(dynamic_dims: Optional[Dict[str, Dict[int, Any]]]):
     seen: List[str] = []
     for path, axes in (dynamic_dims or {}).items():
         if not isinstance(axes, dict):
-            raise ExportError(f"dynamic_dims[{path!r}] must map axes to symbol names, got {type(axes).__name__}")
+            raise ExportError(f"dynamic_dims[{path!r}] must map axes to symbol names, got {type(axes).__name__}",
+                              code=USAGE)
         for ax, v in axes.items():
             if isinstance(v, str):
                 sym, rng = v, None
@@ -398,11 +432,13 @@ def _normalize_dynamic(dynamic_dims: Optional[Dict[str, Dict[int, Any]]]):
                 lo, hi = rng
                 if not isinstance(lo, int) or isinstance(lo, bool) or lo < 1 or                         (hi is not None and (not isinstance(hi, int) or isinstance(hi, bool) or hi < lo)):
                     raise ExportError(f"dynamic_dims[{path!r}][{ax}]: the range of {sym} is [{lo}, {hi}]; it needs "
-                                      "1 <= min <= max (max may be None)")
+                                      "1 <= min <= max (max may be None)", code=USAGE)
                 if declared.setdefault(sym, rng) != rng:
-                    raise ExportError(f"symbol {sym} is given two ranges, {list(declared[sym])} and {list(rng)}")
+                    raise ExportError(f"symbol {sym} is given two ranges, {list(declared[sym])} and {list(rng)}",
+                                      code=USAGE)
             else:
-                raise ExportError(f"dynamic_dims[{path!r}][{ax}] must be a symbol name or (name, min, max), got {v!r}")
+                raise ExportError(f"dynamic_dims[{path!r}][{ax}] must be a symbol name or (name, min, max), got {v!r}",
+                                  code=USAGE)
             if sym not in seen:
                 seen.append(sym)
             out.setdefault(path, {})[int(ax)] = sym
@@ -584,16 +620,16 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
                                      ("dynamic_batch", None if dynamic_batch else False)) if v is not None]
         if torch_only:
             raise ExportError(f"{', '.join(torch_only)} apply to torch.export; a native function keeps the "
-                              "symbolic dims of its signature (use sizes= for the second check sizes)")
+                              "symbolic dims of its signature (use sizes= for the second check sizes)", code=USAGE)
         return export_native(model, args, output, kwargs=kwargs, weights=weights, sizes=sizes,
                              reference_fn=reference_fn, executors=executors, tolerance=tolerance, name=name)
     if weights or sizes or reference_fn is not None or executors:
         raise ExportError("weights, sizes, reference_fn and executors apply to native functions (@truestar.native); "
-                          f"{type(model).__name__} is exported through torch.export")
+                          f"{type(model).__name__} is exported through torch.export", code=USAGE)
     if not isinstance(model, torch.nn.Module):
         raise ExportError(f"[TS023] export takes a torch.nn.Module or a @truestar.native function, got "
                           f"{type(model).__name__}; wrap a plain function in a Module, or decorate it with "
-                          "@truestar.native and pass weights= (docs/EXPORT.md)")
+                          "@truestar.native and pass weights= (docs/EXPORT.md)", "TS023")
     args = _as_args(args)
     kwargs = dict(kwargs or {})
     name = name or type(model).__name__
@@ -601,33 +637,35 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
     try:
         leaves, call_spec = pytree.flatten(_call_tree(args, kwargs), _is_tensor)
     except pytree.StructureError as e:
-        raise ExportError(f"export refused: the example call of {name} is not a structure of tensors: {e}") from None
+        raise ExportError(f"export refused: the example call of {name} is not a structure of tensors: {e}",
+                          code=USAGE) from None
     if not leaves:
         raise ExportError(f"export refused: the example call of {name} has no tensor inputs")
     try:
         bound = inspect.signature(model.forward).bind(*args, **kwargs)
     except TypeError as e:
-        raise ExportError(f"export refused: the example call does not match {name}.forward: {e}") from None
+        raise ExportError(f"export refused: the example call does not match {name}.forward: {e}",
+                          code=USAGE) from None
     tensor_at = {pth: t for k, v in bound.arguments.items() for pth, t in _tensor_paths(v, k)}
     dyn_by_id: Dict[int, Dict[int, str]] = {}
     for pname, axes in dynamic_dims.items():
         t = tensor_at.get(pname)
         if t is None:
             raise ExportError(f"dynamic_dims names {pname!r}, which is not a tensor argument of {name}.forward "
-                              f"(tensors: {list(tensor_at)})")
+                              f"(tensors: {list(tensor_at)})", code=USAGE)
         for ax, sym in axes.items():
             nd = t.dim()
             if not -nd <= ax < nd or (dynamic_batch and ax % nd == 0):
                 raise ExportError(f"dynamic_dims {pname}:{ax} is not an axis of {pname} {list(t.shape)}"
-                                  + (" other than the batch axis 0" if dynamic_batch else ""))
+                                  + (" other than the batch axis 0" if dynamic_batch else ""), code=USAGE)
             lo, hi = dim_ranges[sym]
             size = t.shape[ax % nd]
             if size < lo or (hi is not None and size > hi):
                 raise ExportError(f"dynamic_dims {pname}:{ax} is {size} in the example, outside the range "
-                                  f"[{lo}, {'inf' if hi is None else hi}] of {sym}")
+                                  f"[{lo}, {'inf' if hi is None else hi}] of {sym}", code=USAGE)
             if size < 2:
                 raise ExportError(f"dynamic_dims {pname}:{ax} is {size} in the example, and torch.export "
-                                  "specializes size 1 dims; give an example size of 2 or more")
+                                  "specializes size 1 dims; give an example size of 2 or more", code=USAGE)
             dyn_by_id.setdefault(id(t), {})[ax % nd] = sym
 
     dims: Dict[str, Any] = {}
@@ -636,13 +674,15 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         sizes = {t.shape[0] if t.dim() else None for t in leaves}
         if None in sizes or len(sizes) != 1:
             raise ExportError(f"dynamic batch needs every input tensor to have the same dim 0 size, got "
-                              f"{[list(t.shape) for t in leaves]}; pass dynamic_batch=False (--static-batch)")
+                              f"{[list(t.shape) for t in leaves]}; pass dynamic_batch=False (--static-batch)",
+                              code=USAGE)
         (batch_size,) = sizes
         if batch_size < 2:
             raise ExportError("the example batch is 1, and torch.export specializes size 1 dims, so the batch "
-                              "would be frozen; give an example batch of 2 or more, or pass dynamic_batch=False")
+                              "would be frozen; give an example batch of 2 or more, or pass dynamic_batch=False",
+                              code=USAGE)
         if max_batch is not None and batch_size > max_batch:
-            raise ExportError(f"the example batch {batch_size} is above max_batch {max_batch}")
+            raise ExportError(f"the example batch {batch_size} is above max_batch {max_batch}", code=USAGE)
         dims[BATCH_SYMBOL] = (torch.export.Dim(BATCH_SYMBOL, min=1, max=max_batch) if max_batch is not None
                               else torch.export.Dim(BATCH_SYMBOL, min=1))
     for axes in dynamic_dims.values():
@@ -688,12 +728,15 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         try:
             from ..ir.hf_linattn import lowered
             from ..ir.hf_vision import lowered as vision_lowered
+            from ..ir.hf_masks import traceable_linear_masks
             from ..ir.importer import _export_tracking_constants
 
             # small tensors built from constants keep their values (per image sizes, ir/importer.py);
             # Mamba 2 SSD, Gated DeltaNet and Kimi Delta Attention layers lower to linear_attention
-            # (P60)
-            with lowered(model), vision_lowered(model):
+            # (P60). A symbolic dim beyond the batch (a sequence length) reads grouped KV heads as a
+            # gather: transformers' expand and reshape asks torch.export a stride question it cannot
+            # prove for a symbolic length (ir/hf_cache.symbolic_lengths)
+            with lowered(model), vision_lowered(model), _symbolic_length_reads(model, dynamic_dims), traceable_linear_masks(model):
                 ep = _export_tracking_constants(model, args, dynamic_shapes, kwargs)
         except Exception as e:  # torch.export raises many exception types
             raise _explain_export_failure(e, name, model, args, dynamic_shapes) from None
@@ -706,11 +749,12 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
             out_node = out_node if isinstance(out_node, (list, tuple)) else [out_node]
             out_spec = pytree.none_leaves(out_spec, [i for i, o in enumerate(out_node) if o is None])
         except pytree.StructureError as e:
-            raise ExportError(f"export refused: {e}") from None
+            raise ExportError(f"export refused: {e}", CAPTURE) from None
         ordered = pytree.match(in_spec, _call_tree(args, kwargs), _is_tensor)  # torch's input order
         user = [s.arg.name for s in ep.graph_signature.input_specs if s.kind.name == "USER_INPUT"]
         if len(user) != len(ordered):
-            raise ExportError(f"internal error: torch.export kept {len(user)} of {len(ordered)} input tensors")
+            raise ExportError(f"internal error: torch.export kept {len(user)} of {len(ordered)} input tensors",
+                              CAPTURE)
         dim_names = {(ph, ax): sym for ph, t in zip(user, ordered) for ax, sym in named_axes.get(id(t), {}).items()}
         importer.TORCH_REGIONS.clear()
         try:
@@ -719,12 +763,12 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
             branches = _control_flow_sites(ep)
             extra = "".join(f"\n  captured control flow: torch.{op} at {where}" for op, where in branches)
             raise ExportError(f"export refused: truestar cannot import {name}:\n{e}{extra}\n"
-                              "No artifact was written.") from None
+                              "No artifact was written.", CAPTURE) from None
 
     if prog.key is not None:
         raise ExportError(f"export refused: {name} draws random numbers (rand, randn or randint). ir.import_module "
                           "imports them as keyed draws (docs/RANDOM.md); an artifact with a key input is not "
-                          "supported yet. Pass the noise in as an input.\nNo artifact was written.")
+                          "supported yet. Pass the noise in as an input.\nNo artifact was written.", CAPTURE)
 
     # Verify the program as parsed back from its own bytes: what is checked is what ships.
     blob = serialize.dumps(prog)
@@ -735,13 +779,13 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
     if dynamic_batch:
         if BATCH_SYMBOL not in shipped.symbols:
             raise ExportError(f"export refused: the batch dim of {name} did not stay symbolic in the imported "
-                              "program; pass dynamic_batch=False to export a fixed batch")
+                              "program; pass dynamic_batch=False to export a fixed batch", SPECIALIZED)
         lo, hi = shipped.symbols[BATCH_SYMBOL]
         batch_range = [lo, hi]
     for sym in {s for a in dynamic_dims.values() for s in a.values()}:
         if sym not in shipped.symbols:
             raise ExportError(f"export refused: dim {sym} of {name} did not stay symbolic (torch.export "
-                              "specialized it); the model only works for one size there")
+                              "specialized it); the model only works for one size there", SPECIALIZED)
 
     flat = list(leaves)  # in call_spec order
     gen = torch.Generator().manual_seed(0)
@@ -750,9 +794,9 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         b2 = second_batch if second_batch is not None else _pick_second_batch(batch_size, *batch_range)
         if b2 is None or b2 == batch_size:
             raise ExportError(f"no second batch size differs from {batch_size} inside [{batch_range[0]}, "
-                              f"{batch_range[1] if batch_range[1] is not None else 'inf'}]")
+                              f"{batch_range[1] if batch_range[1] is not None else 'inf'}]", code=USAGE)
         if not (batch_range[0] <= b2 <= (batch_range[1] or b2)):
-            raise ExportError(f"second_batch {b2} is outside the batch range {batch_range}")
+            raise ExportError(f"second_batch {b2} is outside the batch range {batch_range}", code=USAGE)
         check_sets.append(("second_batch", list(_second_batch(flat, b2))))
     for sym in sorted({s for a in dynamic_dims.values() for s in a.values()}):
         lo, hi = shipped.symbols[sym]
@@ -778,13 +822,13 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         with torch.no_grad(), casts, stable_topk():
             want = pytree.flatten(m64(*x64[0], **x64[1]), _is_tensor)[0]  # None entries carry no tensor
         problem = ""
-        reference.COND_TRACE = recorder
+        prev_trace = reference.set_cond_trace(recorder)
         try:
             got = ir.run(shipped, *pytree.match(in_spec, x64, _is_tensor))
         except ir.IRError as e:
             got, problem = [], f"the program cannot run on these inputs: {e}"
         finally:
-            reference.COND_TRACE = None
+            reference.set_cond_trace(prev_trace)
         if problem:
             max_abs = max_rel = float("inf")
         else:
@@ -839,12 +883,12 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
     }
     artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, [probe] if probe else None)
     if serialize.loads(artifact, verify=False).program_hash != phash:
-        raise ExportError("internal error: the artifact's program hash changed after verification")
+        raise ExportError("internal error: the artifact's program hash changed after verification", INTEGRITY)
     path = None
     if output:
         serialize.write_bytes(artifact, output)
         path = os.path.abspath(output)
         with open(path, "rb") as f:
             if f.read() != artifact:
-                raise ExportError(f"internal error: {path} does not hold the bytes that were written")
+                raise ExportError(f"internal error: {path} does not hold the bytes that were written", INTEGRITY)
     return ExportResult(path, shipped, phash, evidence, artifact)

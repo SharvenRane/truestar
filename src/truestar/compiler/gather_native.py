@@ -27,6 +27,7 @@ counts as the extreme (its first index wins). Every output element scans its row
 from __future__ import annotations
 
 import functools
+import math
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -543,25 +544,46 @@ def _triton_index_copy():
         tl.store(pflag + fz, (fz + 1).to(tl.int8), mask=dup | bad)
 
     @triton.jit
-    def ts_index_copy(px, pi, ps, pflag, N, C, istride, BC: tl.constexpr):
-        # program (r, cb) copies columns [cb * BC, (cb + 1) * BC) of source row r to row index[r],
-        # only when ts_index_check (launched before, same stream) found every index valid
-        r = tl.program_id(0)
+    def ts_index_check_one(pi, pflag, M, N, istride, BLK: tl.constexpr):
+        # one program checks every row (M <= INDEX_CHECK_ONE_ROWS) and writes the flag itself, 0 or
+        # 1, so the flag needs no zero fill launch before it (a decode step writes one row)
+        found = tl.zeros((BLK,), dtype=tl.int32)
+        for r in range(0, M):
+            j = tl.load(pi + r * istride).to(tl.int64)
+            bad = (j < -N) | (j >= N)
+            j = tl.where(j < 0, j + N, j)
+            for m0 in range(0, M, BLK):
+                mm = (m0 + tl.arange(0, BLK)).to(tl.int64)
+                live = mm < M
+                o = tl.load(pi + mm * istride, mask=live, other=0).to(tl.int64)
+                o = tl.where(o < 0, o + N, o)
+                found = found | (live & (mm != r) & (o == j)).to(tl.int32) | bad.to(tl.int32)
+        tl.store(pflag, (tl.max(found, axis=0) != 0).to(tl.int8))
+
+    @triton.jit
+    def ts_index_copy(px, pi, ps, pflag, N, C, M, istride, BC: tl.constexpr):
+        # program (o * M + r, cb) copies columns [cb * BC, (cb + 1) * BC) of source row r of outer
+        # block o to row index[r] of the same block of x (x seen as [outer, N, C], the source as
+        # [outer, M, C]), only when ts_index_check (launched before, same stream) found every index valid
+        p = tl.program_id(0).to(tl.int64)
         cb = tl.program_id(1)
+        r = p % M
+        o = p // M
         ok = tl.load(pflag) == 0
         j = tl.load(pi + r * istride).to(tl.int64)
         j = tl.where(j < 0, j + N, j)
         j = tl.minimum(tl.maximum(j, 0), N - 1)      # an address inside x even when nothing is stored
         col = (cb * BC + tl.arange(0, BC)).to(tl.int64)
         cm = (col < C) & ok
-        v = tl.load(ps + r * C + col, mask=cm)
-        tl.store(px + j * C + col, v, mask=cm)
+        v = tl.load(ps + (o * M + r) * C + col, mask=cm)
+        tl.store(px + (o * N + j) * C + col, v, mask=cm)
 
-    _K["ic"] = (ts_index_check, ts_index_copy)
+    _K["ic"] = (ts_index_check, ts_index_copy, ts_index_check_one)
     return _K["ic"]
 
 
 INDEX_COPY_MAX_ROWS = 4096   # rows one native index_copy checks pairwise for repeats (M squared compares)
+INDEX_CHECK_ONE_ROWS = 64    # up to this many rows one check program writes the flag (no zero fill)
 
 
 def index_copy_on() -> bool:
@@ -571,35 +593,44 @@ def index_copy_on() -> bool:
 
 
 def index_copy_rows(x: torch.Tensor, d: int, i: torch.Tensor, src: torch.Tensor):
-    """``x.index_copy_(0, i, src)`` by two Truestar kernels on CUDA, or None when the torch step must
+    """``x.index_copy_(d, i, src)`` by two Truestar kernels on CUDA, or None when the torch step must
     run it. Returns a 1 element int8 flag, nonzero when an index was out of range or repeated. The
     first kernel checks the range and the repeats (every row's index against every other, so no
     sort) into the flag; the second reads the flag on the device and copies only when it is zero, so
     a bad call writes nothing at all (``x`` may be the KV pool other sequences share) and no host
     sync is needed. The torch step issued about thirteen small launches around the copy (measured
     on a decode step: compares, reductions, a sort). Entries are copied as bits; with valid indices every row is written once, so the result
-    is the torch one bit for bit. Takes a contiguous ``x`` and ``src`` of one dtype, rows along dim
-    0, a one dim integer index of up to INDEX_COPY_MAX_ROWS entries."""
-    if not index_copy_on() or d != 0 or x.device.type != "cuda" or not _have("triton"):
+    is the torch one bit for bit. Takes a contiguous ``x`` and ``src`` of one dtype, rows along any
+    dim ``d`` (x is seen as [outer, x.shape[d], inner]: the KV cache [B, heads, positions, head dim] of
+    a decode step writes dim 2), a one dim integer index of up to INDEX_COPY_MAX_ROWS entries."""
+    if not index_copy_on() or x.device.type != "cuda" or not _have("triton"):
         return None
     if i.device != x.device or src.device != x.device or i.dim() != 1 or src.dtype != x.dtype:
         return None
     if i.dtype not in (torch.int64, torch.int32):
         return None
     M = i.shape[0]
-    if M == 0 or M > INDEX_COPY_MAX_ROWS or x.dim() < 1 or tuple(src.shape) != (M,) + tuple(x.shape[1:]):
+    if x.dim() < 1 or not 0 <= d < x.dim():
+        return None
+    if M == 0 or M > INDEX_COPY_MAX_ROWS or tuple(src.shape) != tuple(x.shape[:d]) + (M,) + tuple(x.shape[d + 1:]):
         return None
     if not x.is_contiguous() or not src.is_contiguous() or x.numel() == 0:
         return None
     import triton
-    C = x.numel() // x.shape[0]
-    flag = torch.zeros(1, dtype=torch.int8, device=x.device)
+    N = x.shape[d]
+    C = math.prod(x.shape[d + 1:])
+    outer = math.prod(x.shape[:d])
     BC = min(1024, max(16, _np2(C)))
     BLK = min(256, max(16, _np2(M)))
-    check, copy = _triton_index_copy()
-    check[(M,)](i, flag, M, x.shape[0], i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
-    copy[(M, triton.cdiv(C, BC))](_bits(x), i, _bits(src), flag, x.shape[0], C, i.stride(0), BC=BC,
-                                  num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False)
+    check, copy, check_one = _triton_index_copy()
+    if M <= INDEX_CHECK_ONE_ROWS:
+        flag = torch.empty(1, dtype=torch.int8, device=x.device)
+        check_one[(1,)](i, flag, M, N, i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
+    else:
+        flag = torch.zeros(1, dtype=torch.int8, device=x.device)
+        check[(M,)](i, flag, M, N, i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
+    copy[(outer * M, triton.cdiv(C, BC))](_bits(x), i, _bits(src), flag, N, C, M, i.stride(0), BC=BC,
+                                          num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False)
     return flag
 
 
@@ -807,7 +838,9 @@ def _numba_kernels():
                 o = ob + k * OD
                 of[o] = of[o] + sf[sb + m * QD]
 
-    return ts_gather_cpu, ts_arg_cpu, ts_scatter_cpu
+    # numba's workqueue layer aborts on concurrent parallel launches: those then take one lock (TS1835)
+    from ..kernel.cpu_threads import locked
+    return locked(ts_gather_cpu), locked(ts_arg_cpu), locked(ts_scatter_cpu)
 
 
 
@@ -939,10 +972,24 @@ def arg_extreme(op: str, attrs, x: torch.Tensor, shape, backend: str):
     return out
 
 
-def scatter_add(attrs, args, backend: str):
+def owner_on() -> bool:
+    """Whether a CPU scatter of whole rows runs as owner computes gather (default) or keeps the
+    column walker (``TRUESTAR_SCATTER_OWNER=0``, to time one against the other: the same bits)."""
+    import os
+    return os.environ.get("TRUESTAR_SCATTER_OWNER", "1") != "0"
+
+
+def scatter_add(attrs, args, backend: str, sorts=None, order: str = "position", info=None):
     """(result, flag, index) of ``scatter_add`` by Truestar's kernels (a copy of the input, then every
     column's index walked in order: the sums of repeated indices are taken in index order, the CPU
-    order of torch, on every device and run), or None when the torch step must run it."""
+    order of torch, on every device and run), or None when the torch step must run it.
+
+    On the CPU a scatter of whole rows (an embedding's gradient: dim 0, the index the same along
+    its columns) runs as owner computes gather (compiler/scatter_owner.py, docs/SCATTER.md): one
+    stable counting sort of the ids, kept in ``sorts`` (a SortCache) for later scatters of the same
+    ids, then each output row sums its own source rows in the same order: the same bits.
+    ``order="order_free"`` sums those rows by the order free sum instead (float32; other bits).
+    ``info``, a dict or None, gets ``"form"``: the form that ran."""
     x, i, src = args
     if x.device.type == "meta" or i.device != x.device or src.device != x.device or x.dim() == 0 \
             or x.dim() > R_MAX or i.dtype in (torch.bool, torch.uint8) or i.dtype.is_floating_point:
@@ -972,8 +1019,21 @@ def scatter_add(attrs, args, backend: str):
         return out, flag, i
     if M > 64 * max(cols, 1):
         # one lane walks each column in order: a long index over few columns (token counts over a
-        # vocabulary) is slower than torch's deterministic scatter (measured 0.55x on an L4)
+        # vocabulary) is slower than torch's deterministic scatter (measured 0.55x on an L4); the
+        # CPU owner form is too at 8 threads (0.80x, docs/SCATTER.md), so it keeps the torch step
         return None
+    if backend == "numba" and d == 0 and owner_on():
+        from . import scatter_owner as SO
+        if SO.applies(tuple(x.shape), tuple(i.shape), tuple(i.stride()), tuple(src.shape)):
+            free = order == "order_free" and x.dtype == torch.float32
+            _, bad = SO.scatter_rows(x, i, src, "order_free" if free else "position", sorts, out)
+            if bad:
+                flag.fill_(1)
+            if info is not None:
+                info["form"] = "owner rows, order free sum" if free else "owner rows"
+            return out, flag, i
+    if info is not None:
+        info["form"] = "column walker"
     try:
         if backend == "triton":
             import triton

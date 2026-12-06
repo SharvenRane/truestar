@@ -353,6 +353,27 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
   nodes' ranks fail at their next collective, so every node restarts. A script should end with
   `os._exit(0)` after `leave()`: under load a normal interpreter exit can abort in a gloo thread
   (exit -6), which the launcher would read as a failure.
+* The other nodes' ranks fail within the job's timeout (`join_from_env(timeout=...)`): every group
+  Truestar makes after a join carries it (`subgroup`), not torch's 30 minute default. On Linux a
+  dead peer usually fails them at once; on Windows gloo reports no error and only the timeout ends
+  the wait. A rank that reaches a previous attempt's store (its rank 0 still alive) waits for the
+  new one instead of joining it.
+* The job timeout is for steady steps. Before the first collective of its first call every parallel
+  step (data parallel, pipeline, layer sharded, tensor parallel) meets every rank through the store
+  with the first call wait (hours), so a slow but healthy start on one node (a cold compile, a long
+  load) does not fail the job. Every rank beats a heartbeat in the store from its join on and
+  publishes a count of the work it finished (kernels compiled, programs called, meetings reached).
+  A meeting fails (TS1821) within the job timeout once a member's heartbeat stops (its process
+  ended or stopped), and within `TRUESTAR_HANG_TIMEOUT` seconds (default 1800) once a member that
+  has not arrived still beats but does no work (it hangs). A hang inside one long call, or one
+  after the first step, is not seen there: `--attempt-timeout` ends it.
+* Rank 0 marks the store it opens with its attempt, and a rank records its node and attempt in the
+  store it joins: a rank lets go of a store of another attempt, or where its node holds another
+  attempt (one that crashed during the rendezvous, or before it claimed anything).
+* `--attempt-timeout S` stops an attempt still running after S seconds and counts it as a failure
+  of the whole job (`timed_out`, no rank named; `truestar launch` exits 124). On Windows the ranks
+  start suspended, join a job object that ends them with the launcher, however it ends, and then
+  resume; a rank that could not join it is logged.
 
 ## Limits
 

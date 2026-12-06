@@ -28,6 +28,16 @@ from .ops import qrange, run_op
 
 @dataclass
 class ConventionResult:
+    """How well one convention reproduces a device output.
+
+    Args:
+        convention: convention name.
+        equal: number of elements equal to the device output.
+        total: number of elements in the device output.
+        max_lsb: largest absolute difference in integer steps, -1 when the convention could not run.
+        error: why the convention could not run or had another shape, else None.
+    """
+
     convention: str
     equal: int
     total: int
@@ -36,15 +46,28 @@ class ConventionResult:
 
     @property
     def rate(self) -> float:
+        """Share of elements equal to the device output, 0.0 when there are none."""
         return self.equal / self.total if self.total else 0.0
 
     def as_dict(self) -> dict:
+        """The fields and `rate` as a JSON ready dict."""
         return {"convention": self.convention, "equal": self.equal, "total": self.total,
                 "rate": self.rate, "max_lsb": self.max_lsb, "error": self.error}
 
 
 @dataclass
 class OpVerdict:
+    """Result of `match_op` for one op.
+
+    Args:
+        op: op name.
+        results: one ConventionResult per convention, best rate first.
+        groups: lists of conventions whose outputs are identical on these inputs.
+        matched: conventions that reproduce the device bit for bit.
+        code: TS540 (matched), TS541 (no convention matches) or TS542 (inputs cannot separate them).
+        text: one line verdict.
+    """
+
     op: str
     results: List[ConventionResult]
     groups: List[List[str]]  # conventions with identical outputs on these inputs
@@ -53,6 +76,7 @@ class OpVerdict:
     text: str
 
     def as_dict(self) -> dict:
+        """The verdict as a JSON ready dict (`text` under the key "verdict")."""
         return {"op": self.op, "matched": self.matched, "groups": self.groups, "code": self.code,
                 "verdict": self.text, "results": [r.as_dict() for r in self.results]}
 
@@ -73,7 +97,18 @@ def _groups(outs: Dict[str, np.ndarray]) -> List[List[str]]:
 
 def match_op(op: str, inputs: Dict[str, np.ndarray], params: dict, device: np.ndarray,
              conventions: Optional[Sequence[str]] = None) -> OpVerdict:
-    """Compare a device output with every convention on the same integer inputs."""
+    """Compare a device output with every convention on the same integer inputs.
+
+    Args:
+        op: op name accepted by `run_op`.
+        inputs: integer input arrays by name, as for `run_op`.
+        params: the op's quantization parameters.
+        device: the device's integer output.
+        conventions: convention names to try; default every name in CONVENTIONS.
+
+    Returns:
+        OpVerdict. A convention that raises or gives another shape is reported with its error.
+    """
     names = list(conventions or CONVENTIONS)
     device = np.asarray(device).astype(np.int64)
     outs: Dict[str, np.ndarray] = {}
@@ -117,7 +152,17 @@ def match_op(op: str, inputs: Dict[str, np.ndarray], params: dict, device: np.nd
 
 def separating_accumulators(real: float, rules: Optional[Sequence[str]] = None,
                             lo: int = -(1 << 20), hi: int = 1 << 20) -> Dict[tuple, np.ndarray]:
-    """For one multiplier, the accumulators in [lo, hi) on which each pair of rules disagrees."""
+    """For one multiplier, the accumulators in [lo, hi) on which each pair of rules disagrees.
+
+    Args:
+        real: real requantization multiplier.
+        rules: rule names from RULES; default all of them.
+        lo: first accumulator value (inclusive).
+        hi: end of the accumulator range (exclusive).
+
+    Returns:
+        Dict from each (rule_a, rule_b) pair to the int64 array of accumulators where they differ.
+    """
     rules = list(rules or RULES)
     acc = np.arange(lo, hi, dtype=np.int64)
     out = {r: RULES[r].requant(acc, real) for r in rules}
@@ -135,6 +180,16 @@ def distinguishing_case(op: str, params: dict, conventions: Optional[Sequence[st
     MUL and ADD: every pair of int8 values (65,536 elements), which is exhaustive. REQUANTIZE: every
     input value. FULLY_CONNECTED and CONV: for each convention pair, accumulators where their
     rules disagree, reached with two taps (x0 * 1 + x1 * 127) plus the bias.
+
+    Args:
+        op: one of mul, add, requantize, fully_connected, conv.
+        params: the op's parameters; fully_connected and conv read sx, sw, sy and x_zp.
+        conventions: conventions whose rules should be separated; default the documented ones.
+        bits: input width, 8 or 16.
+        seed: seed of the random choice of accumulators.
+
+    Returns:
+        Input arrays by name, ready for `run_op`. Raises ValueError for another op.
     """
     lo, hi = qrange(bits)
     rng = np.random.default_rng(seed)
@@ -173,7 +228,18 @@ def distinguishing_case(op: str, params: dict, conventions: Optional[Sequence[st
 
 def pairs_distinguished(op: str, inputs: Dict[str, np.ndarray], params: dict,
                         conventions: Sequence[str]) -> Dict[str, object]:
-    """How many convention pairs give different outputs on these inputs."""
+    """How many convention pairs give different outputs on these inputs.
+
+    Args:
+        op: op name accepted by `run_op`.
+        inputs: integer input arrays by name.
+        params: the op's quantization parameters.
+        conventions: convention names to compare.
+
+    Returns:
+        Dict with pairs (count), distinguished (count), identical (list of pairs with equal
+        outputs) and groups (conventions with identical outputs).
+    """
     outs = {n: run_op(op, inputs, params, n) for n in conventions}
     names = list(conventions)
     same, diff = [], []
@@ -189,8 +255,19 @@ def pairs_distinguished(op: str, inputs: Dict[str, np.ndarray], params: dict,
 
 @dataclass
 class PairSignature:
-    """How a device's integer output differs from a control run of the same layer."""
+    """How a device's integer output differs from a control run of the same layer.
 
+    Args:
+        elements: number of elements.
+        differ: elements where device and control differ.
+        up: elements where the device is larger.
+        down: elements where the device is smaller.
+        max_lsb: largest absolute difference in integer steps.
+        by_magnitude: per level bin of the control (levels, elements, rate, up, down).
+        channel_minority: median over channels of min(up, down) / elements above the zero point.
+        channels_two_sided: channels whose minority share is over ROUNDING_MINORITY_BOUND.
+        channels: channels with enough differing elements to be counted.
+    """
     elements: int
     differ: int
     up: int
@@ -203,9 +280,11 @@ class PairSignature:
 
     @property
     def rate(self) -> float:
+        """Share of elements that differ, 0.0 when there are none."""
         return self.differ / self.elements if self.elements else 0.0
 
     def as_dict(self) -> dict:
+        """The fields and `rate` as a JSON ready dict."""
         return {"elements": self.elements, "differ": self.differ, "rate": self.rate, "up": self.up,
                 "down": self.down, "max_lsb": self.max_lsb, "by_magnitude": self.by_magnitude,
                 "channel_minority_median": self.channel_minority,
@@ -223,7 +302,15 @@ BINS = ((1, 15), (16, 31), (32, 63), (64, 127), (128, 254))
 def pair_signature(device: np.ndarray, control: np.ndarray, channel_axis: int = 1,
                    zero_point: int = 0, min_count: int = 20) -> PairSignature:
     """Difference statistics between two integer outputs of the same layer (levels above the zero
-    point, so a relu output's 0 is level 0)."""
+    point, so a relu output's 0 is level 0).
+
+    Args:
+        device: the device's integer output.
+        control: the control run's integer output, same shape.
+        channel_axis: axis of the output channels.
+        zero_point: output zero point; channel statistics count only elements above it.
+        min_count: channels with fewer differing elements are left out of the channel statistics.
+    """
     d = np.asarray(device, np.int64) - np.asarray(control, np.int64)
     lv = np.asarray(control, np.int64) - zero_point
     bins = []
@@ -250,7 +337,15 @@ def pair_signature(device: np.ndarray, control: np.ndarray, channel_axis: int = 
 
 def rounding_only_test(sig: PairSignature) -> Dict[str, object]:
     """Can a requantization rule difference alone explain the signature? Only if the minority
-    direction stays within ROUNDING_MINORITY_BOUND of elements in most channels."""
+    direction stays within ROUNDING_MINORITY_BOUND of elements in most channels.
+
+    Args:
+        sig: the PairSignature of a device and control run.
+
+    Returns:
+        Dict with rounding_only_possible (bool), channel_minority_median, bound,
+        channels_two_sided, channels and a one line reason.
+    """
     explained = sig.channel_minority <= ROUNDING_MINORITY_BOUND
     return {"rounding_only_possible": explained,
             "channel_minority_median": sig.channel_minority,

@@ -121,6 +121,52 @@ def test_compare_refuses_to_compare_different_inputs():
     assert "TS744" in {i["code"] for i in cmp.issues} and cmp.claim_ok
 
 
+def test_compare_claims_deterministic_float32_rows_only():
+    """docs/CROSS_CHIP.md claims deterministic float32 (TF32 off); half precision and TF32 split
+    architectures there. AWS 12-03: every A10G, T4 and L40S comparison said BROKEN on such rows."""
+    for dtype in ("float16", "bfloat16", "tf32"):
+        a, b = _doc(), _doc()
+        for d in (a, b):
+            d["groups"][0]["dtype"] = d["groups"][1]["dtype"] = dtype
+        b["groups"][0]["rows"][0]["outputs"] = ["bb" * 32]
+        cmp = compare(a, b)
+        assert cmp.claim_ok and "TS743" not in {i["code"] for i in cmp.issues}, dtype
+        assert "TS746" in {i["code"] for i in cmp.issues}
+        assert [r["status"] for r in cmp.rows if r["arm"] == "truestar_det"] == ["different"]
+    # the opt in portable tensor core arm claims every dtype
+    a, b = _doc(), _doc()
+    for d in (a, b):
+        d["groups"][0].update(dtype="float16", arm="truestar_portable")
+    b["groups"][0]["rows"][0]["outputs"] = ["bb" * 32]
+    assert not compare(a, b).claim_ok
+
+
+def test_compare_of_different_truestar_code_tests_no_claim(tmp_path):
+    """The committed reference fingerprints are of the 0.2 code (commit a73d121, version 0.1.0); a
+    0.3 run against them differs in every row (AWS 12-03) and that is not a broken claim: the claim
+    is across GPUs on one version. Short and full forms of one commit are the same code."""
+    a, b = _doc(), _doc()
+    a["env"].update(truestar="0.1.0", git={"commit": "a73d1216212ae3197473d8bf5f278f3f369107a2"})
+    b["env"].update(truestar="0.3.0", git={"commit": "4b3f7e32eb5aeec54595c717206cf481f20f7843"})
+    b["groups"][0]["rows"][0]["outputs"] = ["bb" * 32]
+    cmp = compare(a, b)
+    assert cmp.claim_ok and not cmp.claim_tested
+    assert "TS743" not in {i["code"] for i in cmp.issues} and "TS746" in {i["code"] for i in cmp.issues}
+    assert "not tested" in cmp.to_text() and "Truestar 0.1.0 against 0.3.0" in cmp.to_text()
+    pa, pb = tmp_path / "a.json", tmp_path / "b.json"
+    pa.write_text(json.dumps(a))
+    pb.write_text(json.dumps(b))
+    p = _cli("compare", str(pa), str(pb))
+    assert p.returncode == 0 and "not tested" in p.stdout, p.stdout + p.stderr
+    # the same version, commits recorded short and full: one code, the claim is tested and broken
+    b["env"].update(truestar="0.1.0", git={"commit": "a73d121"})
+    cmp = compare(a, b)
+    assert cmp.claim_tested and not cmp.claim_ok and "BROKEN" in cmp.to_text()
+    # another commit of one version is other code too
+    b["env"]["git"] = {"commit": "4b3f7e32"}
+    assert not compare(a, b).claim_tested
+
+
 def test_compare_command_line_exit_codes(tmp_path):
     a, b, c = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "c.json"
     a.write_text(json.dumps(_doc()))
@@ -172,10 +218,20 @@ def test_weights_and_inputs_match_the_pinned_hashes():
     from truestar.fingerprint.models import GOLDEN
 
     assert set(GOLDEN) == {n for n, c in CASES.items() if not c.legacy}
+    unchecked = []
     for name, (w, i) in GOLDEN.items():
         case = CASES[name]
-        assert fpdata.state_sha(fpdata.build(case).state_dict()) == w, name
+        try:
+            model = fpdata.build(case)
+        except ModuleNotFoundError as e:
+            if e.name != "torchvision":
+                raise
+            unchecked.append(name)      # the torchvision cases; every other pin is still checked
+            continue
+        assert fpdata.state_sha(model.state_dict()) == w, name
         assert fpdata.inputs_sha(case.make_inputs(max(case.batches))) == i, name
+    if unchecked:
+        pytest.skip(f"torchvision is not installed (an optional test dependency): pins of {unchecked} not checked")
 
 
 def test_portable_draws_are_exact():
@@ -287,11 +343,20 @@ def test_deterministic_mode_tunes_only_order_keeping_parameters(monkeypatch, tmp
     searches = tune.stats.searches
     fast = K.compile(attn, "cuda", tune=True)
     fast(**args)
-    assert fast.launch_configs()[0][2] == "tuned" and tune.stats.searches == searches + 1
+    # since R21-H4 (12-03) the default mode times the order free parameters only, as deterministic
+    # mode does: attention's bits follow its config, so the label is 'order tuned' in both modes
+    assert fast.launch_configs()[0][2] == "order tuned" and tune.stats.searches == searches + 1
 
     # the property the pin protects: another attention config gives other bits for the same inputs
-    outs = [K.compile(attn, "cuda", _config=c, deterministic=True)(**args) for c in tb.candidates(plan, env)[1:]]
-    assert any(not torch.equal(o, out_det) for o in outs)
+    # A candidate over this GPU's shared memory raises TS700 when forced and the tuner skips it (a T4's
+    # 64 KiB refused BM 64 x BN 64 with 2 stages, 81920 B, AWS 12-03): skipped here too.
+    outs = []
+    for c in tb.candidates(plan, env)[1:]:
+        try:
+            outs.append(K.compile(attn, "cuda", _config=c, deterministic=True)(**args))
+        except tb.ConfigResourceError as e:
+            assert "shared memory" in str(e), e
+    assert outs and any(not torch.equal(o, out_det) for o in outs)
 
     # a reduction is pinned too; a contraction is tuned over its tile only, on its K walk (2026-11-28)
     g = Graph()

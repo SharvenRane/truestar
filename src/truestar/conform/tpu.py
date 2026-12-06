@@ -16,6 +16,12 @@ Budgets, by the dtype the case asks for:
 
 A float32 case outside its budget but within the bfloat16 budget is reduced precision (TS902,
 the TPU's default matmul precision is the usual cause); beyond that it is divergent (TS901).
+
+A float32 matmul inside its budget but more than 3 bits below the float32 rounding level
+(24 - log2(n)/2, i.e. under budget + 3 bits) stays ok with a TS902 warning: a multiply that is not
+float32, typically three bfloat16 passes (JAX precision HIGH). Measured on a TPU v5e (Kaggle,
+2026-11-28, K = 1024, level 19.0): HIGH 18.8 bits, HIGHEST 25.1; every float32 CPU and GPU path 21.8 to
+24.2. The error budget and the exit code do not change.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ ELEMENT_WRONG = 1.0 / 16  # one element this far off (in output rms) is wrong at
 
 
 class TpuBundleError(Exception):
+    """TS900: a battery output directory that cannot be read."""
     pass
 
 
@@ -49,11 +56,13 @@ def _inner_n(case: str) -> int:
 
 
 def bits_budget(case: str) -> float:
+    """Effective bits a float32 matmul or sum case must keep: 24 - log2(n)/2 - 3."""
     return 24.0 - 0.5 * math.log2(_inner_n(case)) - LAMBDA_BITS
 
 
 @dataclass
 class CaseVerdict:
+    """The judge's verdict on one case of one runtime: error, bits or ulp, stability, codes."""
     backend: str
     case: str
     verdict: str  # ok, reduced_precision, divergent, unstable_ok, failed, missing
@@ -84,6 +93,13 @@ def judge(case: str, m: Dict, backend: str = "") -> tuple:
         need = bits_budget(case)
         text = f"eff_bits >= {need:.1f}"
         if m["eff_bits"] >= need:
+            level = need + LAMBDA_BITS        # 24 - log2(n)/2: the sqrt(n) u rounding of a float32 sum
+            if op != "sum" and m["eff_bits"] < level:
+                hint = (" (JAX precision HIGH on TPU is three bfloat16 passes: pass precision=HIGHEST for float32)"
+                        if "tpu" in backend else "")
+                return "ok", text, [("TS902", f"{case}: float32 matmul at {m['eff_bits']:.1f} effective bits is "
+                                              f"inside its budget {need:.1f} but more than 3 bits below the float32 "
+                                              f"rounding level {level:.1f}: the multiply is not float32{hint}")]
             return "ok", text, []
         if m["rel_l2"] <= BF16_REL_L2:
             hint = ""
@@ -111,6 +127,7 @@ def judge(case: str, m: Dict, backend: str = "") -> tuple:
 
 
 def load_summary(path: str) -> Dict:
+    """The battery's summary.json of an output directory (TS900 when unreadable)."""
     f = os.path.join(path, "summary.json") if os.path.isdir(path) else path
     try:
         with open(f, encoding="utf-8") as fh:
@@ -179,6 +196,7 @@ def check(path: str, backends: Optional[List[str]] = None, cases: Optional[List[
 
 
 def to_text(verdicts, top) -> str:
+    """The verdicts as the plain text table the CLI prints."""
     lines = ["truestar conform tpu: saved outputs against the float64 reference"]
     for c, msg in top:
         lines.append(f"  {c} {msg}")

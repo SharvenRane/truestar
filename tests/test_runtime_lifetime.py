@@ -1,4 +1,4 @@
-"""R3-1: a host view from Tensor.numpy() keeps the memory it points at alive.
+"""a host view from Tensor.numpy() keeps the memory it points at alive.
 
 The view used to wrap a raw address with no reference to the Buffer, so dropping the Tensor
 returned a pool block for reuse (or released a DLPack producer, or freed the array behind

@@ -1,6 +1,6 @@
 # Metal backend
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/metal_backend.py`.
+First written 2026-11-24. Code: `src/truestar/kernel/metal_backend.py`.
 Pain ledger row: P40 (docs/QUALITY_BAR.md).
 
 Truestar's kernel IR compiles to Metal Shading Language (MSL) for Apple GPUs, next to Triton
@@ -72,9 +72,9 @@ program is refused before any launch (TS841). The source starts with
 Metal Shading Language Specification (section 1.6.3) says safe mode "sets the FP contract to on",
 which lets the compiler fuse `a * b + c` inside one statement, so safe mode alone did not fix the
 rounding of a multiply followed by an add. With contraction off only a spelled `fma()` fuses. The
-same two lines start the linear attention kernels (`linattn/metal_kernels.py`). Not yet run on a
-device: the generated source is tested (tests/test_metal.py), the bits before and after wait for
-the next Mac run, and the Metal timings in this file were measured before the change. The source
+same two lines start the linear attention kernels (`linattn/metal_kernels.py`). Run on a device
+on 2026-12-05 (Apple M1, section 7); the timings of sections 4 and 5 were measured before the
+change. The source
 calls the `precise::` math functions; NaN tests read the
 bits, and division by zero, `log`, `sqrt`, `rsqrt`, `max` and `min` follow the reference's NaN and
 infinity rules explicitly, so results do not depend on the compiler's default fast math. Metal has
@@ -96,8 +96,12 @@ for bit (tests/test_ordersum.py).
 **Determinism.** No atomics. Every reduction runs in a fixed order for a given kernel, shape and
 device (the threadgroup size of the `rows` shape follows the reduced length, which is fixed per
 shape), so a kernel gives the same bits run to run; the tests run every kernel twice and compare
-bits. Results can differ between the SIMD group and the plain contraction (different summation
-order), and between devices.
+bits. A float32 contraction walks K as Triton does on CUDA and ROCm (`triton_backend.det_k_chunk`,
+since 2026-12-05): a constant K above 1024 is summed in chunks of 512, each a fused multiply add
+chain from zero, the chunk sums added left to right; the plain path spells `fma()`, so it gives the
+bits of the SIMD group path (measured equal on the M1 for the cases in tests/test_xvendor.py,
+`METAL_SAME`). A convolution in the `loops` shape sums its whole chain (channels and taps) into one
+accumulator in Triton's implicit GEMM order. Other shapes can differ between devices.
 
 ## 3. Verification
 
@@ -238,9 +242,10 @@ step in float32 (and resnet18 and the decode step in float16). Against the CUDA 
 equal; only a few float16 and bfloat16 rows coincide (Metal and CUDA kernels sum in different
 orders, as section 2 says).
 
-## 6. Limits (2026-11-25)
+## 6. Limits (2026-11-25, updated 2026-12-05)
 
-* One physical Mac measured (M2, macOS 26.6.2); M3, M4 and other macOS versions not run.
+* Two physical Macs measured (M2 with macOS 26.6.2, M1 with macOS 15.8.3); M3, M4 and other macOS
+  versions not run.
 * No autotuning: one fixed config per shape. No implicit GEMM convolution (`loops` shape). The
   contraction uses one 32 x 32 tile for every shape. Compiled in checks (sentinels) are refused
   (TS842).
@@ -253,3 +258,38 @@ orders, as section 2 says).
 * `.github/workflows/metal.yml` can be dispatched only once it is on the default branch (GitHub's
   rule for `workflow_dispatch`); the runs above went through a copy of its job in the branch's
   `backends.yml`, restored afterwards.
+
+## 7. Measured on a real Apple M1 (2026-12-05)
+
+Mac mini M1 (8 CPU cores, 8 core GPU, Metal 3, 16 GB), macOS 15.8.3, torch 2.15.0, rented bare
+metal (AWS mac2.metal). The SIMD group probe passes.
+
+**Tests.** The 29 test files that name metal, mps, xvendor or apple had 12 failures and 4 errors
+at c32fce0c, all fixed: `truestar check --backends metal` moved float64 constants of the derived
+bound to the MPS device (TypeError instead of the refusal; the derivation now runs on the CPU),
+tests that assumed a CUDA accelerator, and an order dependent test. A Metal kernel's first call
+check ran the NumPy reference one output row at a time: linear 4096 float16 took over 20 minutes
+in it; it now takes the threaded torch float64 interpreter on the host, as a CPU kernel does.
+The whole suite: 10594 passed, 19 failed, every failure also failing at c32fce0c (arm64 CPU
+numerics, macOS memory guards, repo wide tests).
+
+**Cross vendor bits** (`scripts/xvendor_bits.py run out.json --backend metal`, `run-causal32`, and
+`scripts/xvendor_programs.py run out.json --device metal`; the same portable inputs as the
+committed files in docs/cross_chip). Of the 19 kernel cases, these give the hashes of the RTX 5060
+and the Radeon 780M on the M1: linear 1024 and 16 x 8192 float32, conv 3 x 3 float32 and max pool
+in the det arm; pointwise and softmax (float32 and float16), row sum and the float32 linears in
+the same_bits arm (round once math and order free sums). Two of those needed this day's changes:
+the K chunks of a long float32 contraction and the single fused multiply add chain of a
+convolution (section 2). The other 9 cases differ: the float16, bfloat16 and TF32 products and
+convolutions (portable tensor cores, TS1330 on Metal) and the 3 attention cases, as do the 3 causal
+float32 cases past 512 keys (no round once attention on Metal). A whole program in the same_bits
+mode is refused on Metal (TS1330), so the program rows compare the det arm: the bfloat16 MLP has
+the hashes of the L40S, the RTX 5060 and the 780M; the other 5 programs differ.
+
+**Speed** (no clock lock on macOS: Metal data points, not ranking rows). `xvendor_programs.py`
+through `scripts/bench_run.py`, 5 rounds of 20 calls at batch 32, median ms, Metal det against MPS
+eager: MLP 0.46 against 0.52 (float32), 0.55 against 0.56 (float16), 0.57 against 0.60
+(bfloat16); the 2 layer causal transformer 3.55 against 3.01 (float32), 3.54 against 3.39
+(float16), 3.76 against 4.25 (bfloat16). The gate rates the file PROVISIONAL (its same_bits side is
+refused on Metal).
+

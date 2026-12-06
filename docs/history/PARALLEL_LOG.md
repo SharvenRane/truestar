@@ -2,7 +2,7 @@
 
 > History: the dated log this page held until 2026-11-29, kept as written (measurements, design notes, decisions). The current guide is [../PARALLEL.md](../PARALLEL.md). Numbers here are from their dates and may be superseded.
 
-Author: Sharven Rane. First written 2026-11-24. Ledger row P34 (docs/QUALITY_BAR.md), research
+First written 2026-11-24. Ledger row P34 (docs/QUALITY_BAR.md), research
 item R5 in `<research>/PAIN_RESEARCH_3.md`.
 
 Tensor parallel, data parallel, gradient accumulation and sequence parallel layouts can train a
@@ -246,7 +246,7 @@ in another order on one rank, or a backend reduction bug would show here and not
 ### Native step data parallel throughput (2026-11-28)
 
 `scripts/native_dp_bench.py` times `truestar.train_step(..., data_parallel=comm)` against torch DDP
-and FSDP2. The first 2 x T4 run on Kaggle (gapdist, `D:/dev/truestar-research/gapdist/out`) gave no
+and FSDP2. The first 2 x T4 run on Kaggle (gapdist, `<research>/gapdist/out`) gave no
 data parallel rows: the MLP hung at world 2 in both the before and the after tree (NCCL watchdog
 after 1200 s: rank 0 in a one element all reduce, the barrier, rank 1 in a gradient all reduce),
 and the 124M GPT ran out of memory on the 15 GB T4 inside the float64 check of the first call

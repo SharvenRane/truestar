@@ -1,0 +1,138 @@
+"""Output slots in a memory pool of their own (compiler/graphs.py, module docstring, Outputs).
+
+A program whose outputs are most of its memory (weight gradients) used to copy every output into a
+slot's buffers inside the graph on every call: 352 MB per call for a Mixtral expert layer's backward.
+Such a slot is now recorded in a pool of its own and returns the graph's own output memory, no copy.
+What must hold: no copy kernel in the slot's replay, bits equal to the ordinary call, and an output
+the caller holds is never written by a later call, in any form it is held; an output that is not
+the pool's memory (an input returned as it is) is still copied.
+"""
+
+import pytest
+import torch
+from torch import nn
+
+from truestar import ir
+from truestar.compiler import compile_program
+from truestar.compiler import graphs as G
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+R, C = 2048, 4096            # 32 MiB of float32 per output: above OWN_POOL_MIN
+
+
+class Two(nn.Module):
+    def forward(self, x):
+        y = torch.tanh(x) * 3.0
+        return y, y.sum(dim=-1)
+
+
+class Echo(nn.Module):
+    def forward(self, x):
+        return x, x * 2.0
+
+
+def _prog(mod):
+    return ir.import_module(mod, (torch.randn(R, C, dtype=torch.float64),))
+
+
+def _kernels(fn):
+    """Names of the GPU kernels and memcpys one call of fn launches (graph replays included)."""
+    from torch.profiler import ProfilerActivity, profile
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as p:
+        fn()
+        torch.cuda.synchronize()
+    return [e.name for e in p.events() if e.device_type.name == "CUDA"]
+
+
+def test_large_outputs_take_slots_of_their_own_pool_and_no_copy():
+    cp = compile_program(_prog(Two()), "cuda", "float32")
+    off = compile_program(_prog(Two()), "cuda", "float32", graphs="off")
+    g = cp.graphed()
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    xs = [torch.randn(R, C, device="cuda", generator=gen) for _ in range(8)]
+    a = None
+    for x in xs:
+        a = g([x])                     # the loop holds the last result while it makes the next
+        want = off([x])
+        assert all(torch.equal(p, q) for p, q in zip(a, want))
+    assert g.ring_slots == 2 and g.own_pool_slots == 2 and g.slot_copied == 0 and g.ring_copies == 0
+    e = next(iter(g._entries.values()))
+    for s in e.ring:
+        mine = G._pool_ranges(s.graph.pool())
+        assert s.own_pool and all(any(lo <= h[0].data_ptr() < hi for lo, hi in mine) for h in s.hand)
+    # a call served by a slot launches exactly what a launch of the first recording does (the input
+    # copy and the program's kernels): no output copy step
+    x = xs[0]
+    base = _kernels(lambda: g._launch(e, [x]))
+    del a
+    slot = _kernels(lambda: g([x]))
+    assert len(slot) == len(base), (base, slot)
+
+
+def _held(outputs):
+    cp = compile_program(_prog(Two()), "cuda", "float32")
+    off = compile_program(_prog(Two()), "cuda", "float32", graphs="off")
+    g = cp.graphed(outputs=outputs)
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    xs = [torch.randn(R, C, device="cuda", generator=gen) for _ in range(9)]
+    want = [off([x])[0].clone() for x in xs[:5]]
+    g([xs[0]])
+    held = {"list": g([xs[1]])}
+    out = g([xs[2]])
+    held["view"] = out[0][3:]
+    del out
+    out = g([xs[3]])
+    held["dlpack"] = torch.utils.dlpack.to_dlpack(out[0])
+    del out
+    out = g([xs[4]])
+    held["storage"] = (out[0].untyped_storage(), out[0].shape, out[0].stride())
+    del out
+    for x in xs[5:]:
+        g([x])
+    st, shape, stride = held["storage"]
+    rows = [("list", held["list"][0], want[1]), ("view", held["view"], want[2][3:]),
+            ("dlpack", torch.utils.dlpack.from_dlpack(held["dlpack"]), want[3]),
+            ("storage", torch.empty(0, device="cuda").set_(st, 0, shape, stride), want[4])]
+    return rows, g
+
+
+def test_a_held_output_of_an_own_pool_slot_is_never_overwritten():
+    rows, g = _held("ring")
+    assert g.own_pool_slots == G.RING_MAX and g.ring_copies > 0
+    for how, now, want in rows:
+        assert torch.equal(now, want), f"an output held as {how} was written by a later call"
+
+
+def test_the_large_held_scenario_sees_an_overwrite_of_static_outputs():
+    rows, _ = _held("static")
+    assert sum(not torch.equal(now, want) for _, now, want in rows) >= 3
+
+
+def test_an_input_returned_as_it_is_is_still_copied():
+    cp = compile_program(_prog(Echo()), "cuda", "float32")
+    g = cp.graphed()
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    xs = [torch.randn(R, C, device="cuda", generator=gen) for _ in range(6)]
+    kept = []
+    for x in xs:
+        o = g([x])
+        kept.append((o[0], x.clone()))
+    assert g.own_pool_slots >= 1 and g.slot_copied == g.own_pool_slots
+    for got, want in kept:
+        assert torch.equal(got, want)
+
+
+def test_a_working_set_much_larger_than_the_outputs_keeps_copying_slots():
+    """y.sum alone is returned: the outputs are tiny, so slots stay copying (no pool per slot)."""
+    class Sum(nn.Module):
+        def forward(self, x):
+            return (torch.tanh(x) * 3.0).sum(dim=-1)
+    cp = compile_program(_prog(Sum()), "cuda", "float32")
+    g = cp.graphed()
+    x = torch.randn(R, C, device="cuda")
+    a = None
+    for _ in range(5):
+        a = g([x])
+    assert g.ring_slots >= 1 and g.own_pool_slots == 0 and a is not None

@@ -1,0 +1,2722 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "torch": "2.11.0+cu128",
+ "rows": [
+  {
+   "shape": "qkvo 4096x4096",
+   "M": 512,
+   "N": 4096,
+   "K": 4096,
+   "fp8 ms": 2.334072017669678,
+   "bf16 ms": 0.716222381591797,
+   "speedup": 0.3068553053075323,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.30686,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.26546,
+      "t_hi": 0.33268,
+      "boot_lo": 0.27457,
+      "boot_hi": 0.32597,
+      "geo_ratio": 0.29718,
+      "half_width": 0.11946,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       2.7361471176147463
+      ],
+      [
+       3.245305633544922
+      ],
+      [
+       2.638540840148926
+      ],
+      [
+       2.2911136627197264
+      ],
+      [
+       2.3384096145629885
+      ],
+      [
+       2.4970943450927736
+      ],
+      [
+       2.2532543182373046
+      ],
+      [
+       2.182912063598633
+      ],
+      [
+       2.286172866821289
+      ],
+      [
+       2.284579277038574
+      ],
+      [
+       2.37677116394043
+      ],
+      [
+       2.3297344207763673
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       0.7504384040832519
+      ],
+      [
+       0.7378623962402344
+      ],
+      [
+       0.7474495887756347
+      ],
+      [
+       0.7468287944793701
+      ],
+      [
+       0.7142496109008789
+      ],
+      [
+       0.7178080081939697
+      ],
+      [
+       0.7152639865875244
+      ],
+      [
+       0.7144576072692871
+      ],
+      [
+       0.7148863792419433
+      ],
+      [
+       0.7125504016876221
+      ],
+      [
+       0.7150207996368408
+      ],
+      [
+       0.7171807765960694
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:12+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 54.67,
+      "temp_c": 46.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:12-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:12+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 54.67,
+      "temp_c": 46.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:12-06:00"
+    }
+   },
+   "verify_s": 1.127415299997665,
+   "timed_s": 0.7635749000182841
+  },
+  {
+   "shape": "qkvo 4096x4096",
+   "M": 1024,
+   "N": 4096,
+   "K": 4096,
+   "fp8 ms": 2.957038402557373,
+   "bf16 ms": 1.4088992118835448,
+   "speedup": 0.47645617678318575,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.47646,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.42486,
+      "t_hi": 0.54157,
+      "boot_lo": 0.42135,
+      "boot_hi": 0.54288,
+      "geo_ratio": 0.47968,
+      "half_width": 0.13509,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       2.736988830566406
+      ],
+      [
+       3.028342437744141
+      ],
+      [
+       2.7572383880615234
+      ],
+      [
+       3.208195114135742
+      ],
+      [
+       2.8857343673706053
+      ],
+      [
+       3.0694623947143556
+      ],
+      [
+       3.4696094512939455
+      ],
+      [
+       3.175833511352539
+      ],
+      [
+       2.622662353515625
+      ],
+      [
+       2.6152416229248048
+      ],
+      [
+       2.56627197265625
+      ],
+      [
+       3.5139934539794924
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       1.4090496063232423
+      ],
+      [
+       1.4331232070922852
+      ],
+      [
+       1.4029600143432617
+      ],
+      [
+       1.4373439788818358
+      ],
+      [
+       1.4035103797912598
+      ],
+      [
+       1.4507200241088867
+      ],
+      [
+       1.405247974395752
+      ],
+      [
+       1.4119711875915528
+      ],
+      [
+       1.4068608283996582
+      ],
+      [
+       1.4326751708984375
+      ],
+      [
+       1.4061440467834472
+      ],
+      [
+       1.4087488174438476
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:12+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 54.67,
+      "temp_c": 46.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:13-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:12+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 54.67,
+      "temp_c": 46.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:14-06:00"
+    }
+   },
+   "verify_s": 0.42430670000612736,
+   "timed_s": 0.6094529000110924
+  },
+  {
+   "shape": "qkvo 4096x4096",
+   "M": 2048,
+   "N": 4096,
+   "K": 4096,
+   "fp8 ms": 3.1096576690673827,
+   "bf16 ms": 2.7073599815368654,
+   "speedup": 0.8706295900245603,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.87063,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.83215,
+      "t_hi": 0.91243,
+      "boot_lo": 0.8444,
+      "boot_hi": 0.90311,
+      "geo_ratio": 0.87137,
+      "half_width": 0.04713,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       3.129759979248047
+      ],
+      [
+       3.125760078430176
+      ],
+      [
+       2.9817760467529295
+      ],
+      [
+       3.0261119842529296
+      ],
+      [
+       3.1587711334228517
+      ],
+      [
+       3.1451648712158202
+      ],
+      [
+       2.9946592330932615
+      ],
+      [
+       3.0935552597045897
+      ],
+      [
+       2.999724769592285
+      ],
+      [
+       3.2499038696289064
+      ],
+      [
+       3.0379104614257812
+      ],
+      [
+       3.4449886322021483
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       2.7109664916992187
+      ],
+      [
+       2.7532896041870116
+      ],
+      [
+       2.706591987609863
+      ],
+      [
+       2.708095932006836
+      ],
+      [
+       2.7273120880126953
+      ],
+      [
+       2.7049631118774413
+      ],
+      [
+       2.705583953857422
+      ],
+      [
+       2.7068992614746095
+      ],
+      [
+       2.707708740234375
+      ],
+      [
+       2.705753517150879
+      ],
+      [
+       2.7070112228393555
+      ],
+      [
+       2.709225654602051
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:14+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 88.12,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:14-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:14+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 88.12,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:15-06:00"
+    }
+   },
+   "verify_s": 0.7892704000114463,
+   "timed_s": 0.8733586999878753
+  },
+  {
+   "shape": "qkvo 4096x4096",
+   "M": 4096,
+   "N": 4096,
+   "K": 4096,
+   "fp8 ms": 4.595039939880371,
+   "bf16 ms": 5.362483215332031,
+   "speedup": 1.1670155832141995,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 1.16702,
+      "verdict": "WIN",
+      "rounds": 12,
+      "t_lo": 1.11567,
+      "t_hi": 1.18841,
+      "boot_lo": 1.11417,
+      "boot_hi": 1.18007,
+      "geo_ratio": 1.15147,
+      "half_width": 0.03209,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       4.791769790649414
+      ],
+      [
+       4.699190521240235
+      ],
+      [
+       4.589136123657227
+      ],
+      [
+       4.8304191589355465
+      ],
+      [
+       4.54029426574707
+      ],
+      [
+       4.550009536743164
+      ],
+      [
+       4.699926376342773
+      ],
+      [
+       4.59486083984375
+      ],
+      [
+       4.5952190399169925
+      ],
+      [
+       4.569132614135742
+      ],
+      [
+       4.9291423797607425
+      ],
+      [
+       4.514585494995117
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       5.3611808776855465
+      ],
+      [
+       5.359731292724609
+      ],
+      [
+       5.3598686218261715
+      ],
+      [
+       5.36036491394043
+      ],
+      [
+       5.362790298461914
+      ],
+      [
+       5.362176132202149
+      ],
+      [
+       5.364022445678711
+      ],
+      [
+       5.364969635009766
+      ],
+      [
+       5.363417434692383
+      ],
+      [
+       5.361388778686523
+      ],
+      [
+       5.363206481933593
+      ],
+      [
+       5.364729690551758
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:17+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 73.56,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:17-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:17+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 73.56,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:18-06:00"
+    }
+   },
+   "verify_s": 1.5436498000053689,
+   "timed_s": 1.4274369000049774
+  },
+  {
+   "shape": "gate/up 11008x4096",
+   "M": 512,
+   "N": 11008,
+   "K": 4096,
+   "fp8 ms": 3.6009584426879884,
+   "bf16 ms": 1.905622386932373,
+   "speedup": 0.5291986612069572,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.5292,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.47835,
+      "t_hi": 0.56276,
+      "boot_lo": 0.47276,
+      "boot_hi": 0.56218,
+      "geo_ratio": 0.51884,
+      "half_width": 0.09048,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       4.000908660888672
+      ],
+      [
+       3.376108932495117
+      ],
+      [
+       3.5626815795898437
+      ],
+      [
+       3.788198471069336
+      ],
+      [
+       3.5290367126464846
+      ],
+      [
+       4.0537151336669925
+      ],
+      [
+       3.6011329650878907
+      ],
+      [
+       3.7835742950439455
+      ],
+      [
+       3.6000350952148437
+      ],
+      [
+       3.2332286834716797
+      ],
+      [
+       3.600783920288086
+      ],
+      [
+       4.165804672241211
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       1.9564064025878907
+      ],
+      [
+       1.9025632858276367
+      ],
+      [
+       1.906515121459961
+      ],
+      [
+       1.9023519515991212
+      ],
+      [
+       1.9222784042358398
+      ],
+      [
+       1.9027936935424805
+      ],
+      [
+       1.906163215637207
+      ],
+      [
+       1.9062528610229492
+      ],
+      [
+       1.903913688659668
+      ],
+      [
+       1.8992576599121094
+      ],
+      [
+       1.905081558227539
+      ],
+      [
+       1.9100543975830078
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:19+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 100.99,
+      "temp_c": 47.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:19-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:19+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 100.99,
+      "temp_c": 47.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:20-06:00"
+    }
+   },
+   "verify_s": 0.6051485000061803,
+   "timed_s": 0.8535263999947347
+  },
+  {
+   "shape": "gate/up 11008x4096",
+   "M": 1024,
+   "N": 11008,
+   "K": 4096,
+   "fp8 ms": 3.8392351150512694,
+   "bf16 ms": 3.4940975189208983,
+   "speedup": 0.910102511102459,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.9101,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.87198,
+      "t_hi": 0.93088,
+      "boot_lo": 0.86537,
+      "boot_hi": 0.92433,
+      "geo_ratio": 0.90095,
+      "half_width": 0.0335,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       4.047283172607422
+      ],
+      [
+       3.8430110931396486
+      ],
+      [
+       4.11512336730957
+      ],
+      [
+       3.8354591369628905
+      ],
+      [
+       3.7784446716308593
+      ],
+      [
+       4.031731033325196
+      ],
+      [
+       3.797564697265625
+      ],
+      [
+       3.772694396972656
+      ],
+      [
+       3.969887924194336
+      ],
+      [
+       3.796022415161133
+      ],
+      [
+       3.790169525146484
+      ],
+      [
+       3.8555233001708986
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       3.498169708251953
+      ],
+      [
+       3.494655990600586
+      ],
+      [
+       3.540620803833008
+      ],
+      [
+       3.519206237792969
+      ],
+      [
+       3.4925281524658205
+      ],
+      [
+       3.4879745483398437
+      ],
+      [
+       3.493190383911133
+      ],
+      [
+       3.4915199279785156
+      ],
+      [
+       3.493539047241211
+      ],
+      [
+       3.491801452636719
+      ],
+      [
+       3.495667266845703
+      ],
+      [
+       3.4969791412353515
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:19+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 100.99,
+      "temp_c": 47.0,
+      "util_pct": 97.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:21-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:22+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 119.36,
+      "temp_c": 53.0,
+      "util_pct": 90.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:22-06:00"
+    }
+   },
+   "verify_s": 1.0783068000164349,
+   "timed_s": 1.0952346000121906
+  },
+  {
+   "shape": "gate/up 11008x4096",
+   "M": 2048,
+   "N": 11008,
+   "K": 4096,
+   "fp8 ms": 5.938982391357422,
+   "bf16 ms": 6.892995071411132,
+   "speedup": 1.160635714536217,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 1.16064,
+      "verdict": "WIN",
+      "rounds": 12,
+      "t_lo": 1.14692,
+      "t_hi": 1.17743,
+      "boot_lo": 1.14376,
+      "boot_hi": 1.17511,
+      "geo_ratio": 1.16208,
+      "half_width": 0.01361,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       5.946825790405273
+      ],
+      [
+       6.033932876586914
+      ],
+      [
+       5.870787048339844
+      ],
+      [
+       5.976947021484375
+      ],
+      [
+       5.903260803222656
+      ],
+      [
+       5.858287811279297
+      ],
+      [
+       5.945683288574219
+      ],
+      [
+       6.023436737060547
+      ],
+      [
+       6.056159973144531
+      ],
+      [
+       5.892060852050781
+      ],
+      [
+       5.839225769042969
+      ],
+      [
+       5.932281494140625
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       6.894124603271484
+      ],
+      [
+       6.932313537597656
+      ],
+      [
+       6.891145324707031
+      ],
+      [
+       6.895001220703125
+      ],
+      [
+       6.891865539550781
+      ],
+      [
+       6.890557098388672
+      ],
+      [
+       6.939110565185547
+      ],
+      [
+       6.890643310546875
+      ],
+      [
+       6.895795440673828
+      ],
+      [
+       6.9237922668457035
+      ],
+      [
+       6.890902709960938
+      ],
+      [
+       6.891062164306641
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:24+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 76.5,
+      "temp_c": 47.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:24-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:24+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 76.5,
+      "temp_c": 47.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:26-06:00"
+    }
+   },
+   "verify_s": 2.0638266000023577,
+   "timed_s": 1.797844399989117
+  },
+  {
+   "shape": "gate/up 11008x4096",
+   "M": 4096,
+   "N": 11008,
+   "K": 4096,
+   "fp8 ms": 9.922751998901369,
+   "bf16 ms": 13.397154235839844,
+   "speedup": 1.3501450240138175,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 8,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "decisive",
+    "stopped_early": true,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 1.35015,
+      "verdict": "WIN",
+      "rounds": 8,
+      "t_lo": 1.32756,
+      "t_hi": 1.37801,
+      "boot_lo": 1.33233,
+      "boot_hi": 1.37066,
+      "geo_ratio": 1.35255,
+      "half_width": 0.01882,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": true
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       9.823350524902343
+      ],
+      [
+       9.835826873779297
+      ],
+      [
+       10.051344299316407
+      ],
+      [
+       9.804399871826172
+      ],
+      [
+       10.054332733154297
+      ],
+      [
+       9.890249633789063
+      ],
+      [
+       9.955254364013673
+      ],
+      [
+       9.959996795654297
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       13.452694702148438
+      ],
+      [
+       13.481581115722657
+      ],
+      [
+       13.394557189941406
+      ],
+      [
+       13.396858215332031
+      ],
+      [
+       13.392839050292968
+      ],
+      [
+       13.397450256347657
+      ],
+      [
+       13.396588134765626
+      ],
+      [
+       13.44134063720703
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:30+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 70.04,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:30-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:32+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 163.85,
+      "temp_c": 54.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:32-06:00"
+    }
+   },
+   "verify_s": 4.041223699983675,
+   "timed_s": 2.2823533000191674
+  },
+  {
+   "shape": "down 4096x11008",
+   "M": 512,
+   "N": 4096,
+   "K": 11008,
+   "fp8 ms": 2.772921562194824,
+   "bf16 ms": 1.9076416015625,
+   "speedup": 0.6879536830650783,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 12,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.68795,
+      "verdict": "LOSS",
+      "rounds": 12,
+      "t_lo": 0.65899,
+      "t_hi": 0.71531,
+      "boot_lo": 0.6605,
+      "boot_hi": 0.71004,
+      "geo_ratio": 0.68657,
+      "half_width": 0.04186,
+      "decisive": false
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": false
+     },
+     {
+      "rounds": 12,
+      "decisive": false
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       2.777462387084961
+      ],
+      [
+       2.8011232376098634
+      ],
+      [
+       2.717215919494629
+      ],
+      [
+       2.6796703338623047
+      ],
+      [
+       3.0216672897338865
+      ],
+      [
+       2.824345588684082
+      ],
+      [
+       2.7731039047241213
+      ],
+      [
+       2.772739219665527
+      ],
+      [
+       2.685843276977539
+      ],
+      [
+       2.9432512283325196
+      ],
+      [
+       2.7210176467895506
+      ],
+      [
+       2.754739189147949
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       1.9093984603881835
+      ],
+      [
+       1.9076416015625
+      ],
+      [
+       1.9052736282348632
+      ],
+      [
+       1.904755210876465
+      ],
+      [
+       1.9076416015625
+      ],
+      [
+       1.987433624267578
+      ],
+      [
+       1.9068607330322265
+      ],
+      [
+       1.9082752227783204
+      ],
+      [
+       1.9072479248046874
+      ],
+      [
+       1.9039840698242188
+      ],
+      [
+       1.9096384048461914
+      ],
+      [
+       1.9107135772705077
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:32+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 163.85,
+      "temp_c": 54.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:33-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:32+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 163.85,
+      "temp_c": 54.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:34-06:00"
+    }
+   },
+   "verify_s": 0.6039465999929234,
+   "timed_s": 0.6474367000046186
+  },
+  {
+   "shape": "down 4096x11008",
+   "M": 1024,
+   "N": 4096,
+   "K": 11008,
+   "fp8 ms": 3.8744527816772463,
+   "bf16 ms": 3.4873247146606445,
+   "speedup": 0.9000818725040663,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 8,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "decisive",
+    "stopped_early": true,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 0.90008,
+      "verdict": "LOSS",
+      "rounds": 8,
+      "t_lo": 0.88105,
+      "t_hi": 0.92627,
+      "boot_lo": 0.88009,
+      "boot_hi": 0.91912,
+      "geo_ratio": 0.90338,
+      "half_width": 0.02534,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": true
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       3.7866207122802735
+      ],
+      [
+       3.88983039855957
+      ],
+      [
+       3.8550750732421877
+      ],
+      [
+       3.9625343322753905
+      ],
+      [
+       3.870985412597656
+      ],
+      [
+       3.888140869140625
+      ],
+      [
+       3.8017982482910155
+      ],
+      [
+       3.877920150756836
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       3.487247848510742
+      ],
+      [
+       3.4858688354492187
+      ],
+      [
+       3.5337696075439453
+      ],
+      [
+       3.487401580810547
+      ],
+      [
+       3.4861473083496093
+      ],
+      [
+       3.484422302246094
+      ],
+      [
+       3.488159942626953
+      ],
+      [
+       3.4889278411865234
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:35+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 92.5,
+      "temp_c": 47.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:35-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:35+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 92.5,
+      "temp_c": 47.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:36-06:00"
+    }
+   },
+   "verify_s": 1.0745582999952603,
+   "timed_s": 0.7387591000006068
+  },
+  {
+   "shape": "down 4096x11008",
+   "M": 2048,
+   "N": 4096,
+   "K": 11008,
+   "fp8 ms": 5.821316909790039,
+   "bf16 ms": 6.88017463684082,
+   "speedup": 1.181893159822658,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 10,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "decisive",
+    "stopped_early": true,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 1.18189,
+      "verdict": "WIN",
+      "rounds": 10,
+      "t_lo": 1.15887,
+      "t_hi": 1.19963,
+      "boot_lo": 1.15871,
+      "boot_hi": 1.19377,
+      "geo_ratio": 1.17908,
+      "half_width": 0.01744,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": false
+     },
+     {
+      "rounds": 8,
+      "decisive": false
+     },
+     {
+      "rounds": 10,
+      "decisive": true
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       5.789599990844726
+      ],
+      [
+       5.843088150024414
+      ],
+      [
+       5.777228927612304
+      ],
+      [
+       5.997027206420898
+      ],
+      [
+       5.797455978393555
+      ],
+      [
+       5.835683059692383
+      ],
+      [
+       5.803737640380859
+      ],
+      [
+       5.808816146850586
+      ],
+      [
+       5.833817672729492
+      ],
+      [
+       5.939360046386719
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       6.880694580078125
+      ],
+      [
+       6.878816223144531
+      ],
+      [
+       6.87567367553711
+      ],
+      [
+       6.882758331298828
+      ],
+      [
+       6.959625244140625
+      ],
+      [
+       6.8796546936035154
+      ],
+      [
+       6.879468536376953
+      ],
+      [
+       6.886332702636719
+      ],
+      [
+       6.879376220703125
+      ],
+      [
+       6.881977844238281
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:38+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 72.14,
+      "temp_c": 47.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:38-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:38+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 72.14,
+      "temp_c": 47.0,
+      "util_pct": 99.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:39-06:00"
+    }
+   },
+   "verify_s": 2.0773004999791738,
+   "timed_s": 1.4913175000110641
+  },
+  {
+   "shape": "down 4096x11008",
+   "M": 4096,
+   "N": 4096,
+   "K": 11008,
+   "fp8 ms": 9.834097290039061,
+   "bf16 ms": 13.669920349121094,
+   "speedup": 1.3900533974752651,
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 6,
+    "max_rounds": 12,
+    "min_rounds": 6,
+    "looks": [
+     6,
+     8,
+     10,
+     12
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.9975,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": 0.03,
+    "stopped": "decisive",
+    "stopped_early": true,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar fp8|eager bf16 (cuBLAS)": {
+      "ratio": 1.39005,
+      "verdict": "WIN",
+      "rounds": 6,
+      "t_lo": 1.36816,
+      "t_hi": 1.41202,
+      "boot_lo": 1.37699,
+      "boot_hi": 1.39899,
+      "geo_ratio": 1.38992,
+      "half_width": 0.0159,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 6,
+      "decisive": true
+     }
+    ],
+    "raw": {
+     "truestar fp8": [
+      [
+       9.925734710693359
+      ],
+      [
+       9.93306884765625
+      ],
+      [
+       9.768390655517578
+      ],
+      [
+       9.82195816040039
+      ],
+      [
+       9.846236419677734
+      ],
+      [
+       9.773020935058593
+      ]
+     ],
+     "eager bf16 (cuBLAS)": [
+      [
+       13.6676025390625
+      ],
+      [
+       13.712771606445312
+      ],
+      [
+       13.665901184082031
+      ],
+      [
+       13.712399291992188
+      ],
+      [
+       13.669056701660157
+      ],
+      [
+       13.670783996582031
+      ]
+     ]
+    },
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:43+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 70.34,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:43-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.13",
+     "os": "Windows-11-10.0.26200-SP0",
+     "git_commit": "352717ff5b81c0fd2bc79e1dd12da1acb0191d3b",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA GeForce RTX 5070 Ti",
+     "sm_count": 70,
+     "gpu_mem_gb": 15.9,
+     "compute_capability": "12.0",
+     "triton": "3.7.1",
+     "driver": "610.47",
+     "clock_lock_mhz": null,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_REL_PRECISION": "0.03"
+     },
+     "verify_mode": "first",
+     "script": "bench_fp8train.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "none",
+      "cudnn.allow_tf32": true,
+      "cudnn.benchmark": false,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-02T23:10:43+00:00",
+      "sm_mhz": 2392.0,
+      "mem_mhz": 13801.0,
+      "power_w": 70.34,
+      "temp_c": 46.0,
+      "util_pct": 100.0,
+      "python_gpu_procs": [
+       "3296, <local_path>"
+      ],
+      "other_gpu_procs": 19
+     },
+     "chicago_time": "2026-12-02T17:10:45-06:00"
+    }
+   },
+   "verify_s": 4.0389736000215635,
+   "timed_s": 1.6367200999811757
+  }
+ ]
+}

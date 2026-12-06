@@ -1,6 +1,6 @@
 # Autodiff as a compiler pass
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 DESIGN.md asks for "autodiff as a compiler pass". This is that pass. It turns an IR program into a
 new IR program that also returns gradients. Code lives in `src/truestar/ir/autodiff.py` (the pass)
@@ -126,7 +126,10 @@ constant averaging matrices, so its gradient is two `matmul` nodes.
 (`sort`, `topk`, `gather`, `index_select`) is a scatter of the cotangent back to where each entry
 came from. The reference writes it with indexed assignment: one assignment when no row repeats an
 index (sort and topk, so each entry receives at most one value and the result is exact), else one
-assignment per position along dim, in increasing order, so repeated indices sum in a fixed order.
+assignment per position along dim, in increasing order, so repeated indices sum in a fixed order. On
+the CPU a scatter of whole rows (an embedding gradient) computes those sums by owner computes
+gather, one stable sort of the ids and one owner per output row, with the same bits
+([SCATTER.md](SCATTER.md)).
 Multi value nodes needed nothing new in the pass: only the values output of `sort` and `topk` is
 floating point, so only it is active and receives a cotangent, and the rule reads the node's
 indices output.
@@ -160,7 +163,7 @@ Now:
 import truestar
 from truestar import Tensor, ops
 
-@truestar.function
+@truestar.native
 def rnn_loss(params: {"wx": Tensor[4, 5], "wh": Tensor[5, 5]}, x: Tensor["B", "T", 4],
              y: Tensor["B", 5]) -> Tensor[()]:
     h = ops.zeros((x.shape[0], 5))
@@ -285,7 +288,7 @@ which stores nothing, stays exact.
 | `select_dynamic` (added 2026-11-24) | rule | zeros with the cotangent written at the run time index |
 
 Added with the op coverage work (2026-11-24, `ir/grad_rules_extra.py`), each with a finite difference
-case in tests/test_autodiff.py (which also feeds the forward mode dot product test and the vmap
+case in tests/test_autodiff.py (which also feeds the forward mode dot product test and the batched
 test):
 
 | Op | Handling | Gradient |
@@ -425,7 +428,7 @@ Manual breaks on 2026-11-24, each restored afterwards:
   operand but the last has a fixed size.
 * Batch norm is the inference form only, like the importer. Training mode batch norm, dropout and
   the update of running statistics are not expressible yet.
-* Higher order: since 2026-11-24 `hessian` (forward over reverse), `jacfwd`, `jacrev` and `vmap` exist,
+* Higher order: since 2026-11-24 `hessian` (forward over reverse), `jacobian` (forward and reverse mode) and `batched` exist,
   see docs/TRANSFORMS.md. Before that: the output is a plain program and `grad` applies to it again; one test
   checks a Hessian vector product against `torch.autograd` (3e-16). No model scale second order test.
 * No optimizer state in the IR. The training test applies the SGD update outside the program.
@@ -453,12 +456,12 @@ Manual breaks on 2026-11-24, each restored afterwards:
 
 ## Custom gradients, verified at registration (added 2026-11-24)
 
-Code: `src/truestar/frontend/custom_grad.py` (registration and the check), `src/truestar/ir/custom_vjp.py`
-(the IR op and its rule). Tests: `tests/test_custom_grad.py`, 16 tests, and the `custom_vjp` case in
+Code: `src/truestar/frontend/custom_grad.py` (registration and the check), `src/truestar/ir/custom_grad.py`
+(the IR op and its rule). Tests: `tests/test_custom_grad.py`, 16 tests, and the `custom_grad` case in
 `tests/test_autodiff.py`. Comparison: `scripts/custom_grad_compare.py`.
 
 ```python
-@truestar.function
+@truestar.native
 def softplus(x: Tensor["N"]) -> Tensor["N"]:
     return ops.where(x > 20.0, x, ops.log(1.0 + ops.exp(x)))
 
@@ -488,12 +491,12 @@ errors, and nothing is attached. `unverified="reason"` registers a rule that dif
 straight through estimator); the reason is kept in `fn.grad_report()`. A primal that is not finite
 on the generated inputs, or a gradient that can be checked neither way, is refused with the fix.
 
-**How it is used.** The function's program becomes one `custom_vjp` node holding two regions, the
+**How it is used.** The function's program becomes one `custom_grad` node holding two regions, the
 primal (`fwd`) and the rule (`bwd`). Running it runs `fwd`. `grad` inlines `bwd` with the node's
 operands, its output and the cotangent, so the backward code is the user's own rule as ordinary IR.
 A call from another native function becomes the same node. `truestar.torch_op` therefore registers
 the rule as its backward, and the compiled executor and the kernel path replace the node by its
-`fwd` region (`inline_custom_vjp`), so both run on kernels.
+`fwd` region (`inline_custom_grad`), so both run on kernels.
 
 **Measured (2026-11-24, torch 2.11, CPU).** `scripts/custom_grad_compare.py`, one function
 `tanh(x * w) + b` with four injected bugs:
@@ -530,7 +533,7 @@ float64 reference interpreter, so it verifies the mathematics, not a low precisi
 ## Gradient checkpointing of straight line code (added 2026-11-25)
 
 `ops.checkpoint(fn, *args)` inside a native function (fn: a native function, an `nn` layer or an
-`nn.inline` function returning one floating point tensor) becomes one `custom_vjp` node whose
+`nn.inline` function returning one floating point tensor) becomes one `custom_grad` node whose
 `fwd` region is fn's body and whose `bwd` region is the reverse mode gradient of `fwd`. The
 backward therefore recomputes fn's forward from fn's inputs instead of keeping its intermediates,
 the trade `torch.utils.checkpoint` makes, as a program transformation (frontend/checkpoint.py).

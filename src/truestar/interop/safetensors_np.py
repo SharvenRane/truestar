@@ -57,12 +57,17 @@ SHARD_CODE = "TS1395"
 
 
 class SafetensorsError(ValueError):
-    """A file, an index or a read that is wrong. ``problems`` lists every one found."""
+    """A file, an index or a read that is wrong. ``problems`` lists every one found. ``code`` is the
+    slug of the problem, ``ts_code`` its TS code (TS2177 unless the raise names another, TS1395 for a
+    sharded checkpoint)."""
+
+    ts_code = "TS2177"
 
     def __init__(self, code: str, summary: str, problems: Sequence[str] = (), suggestion: str = "",
                  ts_code: str = ""):
         self.code = code
-        self.ts_code = ts_code
+        if ts_code:
+            self.ts_code = ts_code
         self.summary = summary
         self.problems = list(problems)
         self.suggestion = suggestion
@@ -74,6 +79,11 @@ class SafetensorsError(ValueError):
         super().__init__("\n".join(lines))
 
     def to_dict(self):
+        """The error as a JSON ready dict.
+
+        Returns:
+            {"code", "ts_code", "summary", "problems", "suggestion"}.
+        """
         return {"code": self.code, "ts_code": self.ts_code, "summary": self.summary, "problems": self.problems,
                 "suggestion": self.suggestion}
 
@@ -123,6 +133,16 @@ def widen(bits: np.ndarray, dtype: str) -> np.ndarray:
 
 @dataclass(frozen=True)
 class Entry:
+    """One tensor of a safetensors header: name, dtype name, shape, and its byte range in the data part.
+
+    Args:
+        name: the tensor's name, a str.
+        dtype: the safetensors dtype name, a str (for example "BF16").
+        shape: the shape, a tuple of int.
+        begin: the first byte, relative to the start of the data part, an int.
+        end: one past the last byte, an int.
+    """
+
     name: str
     dtype: str
     shape: Tuple[int, ...]
@@ -224,10 +244,20 @@ class RawTensor:
 
     @property
     def nbytes(self) -> int:
+        """The stored size in bytes, from the header.
+
+        Returns:
+            an int.
+        """
         return self._entry.end - self._entry.begin
 
     @property
     def path(self) -> str:
+        """The file that holds this tensor.
+
+        Returns:
+            a str.
+        """
         return self._file.path
 
     def raw(self) -> np.ndarray:
@@ -273,6 +303,11 @@ class SafetensorsFile(Mapping[str, RawTensor]):
         self._buf: Optional[np.ndarray] = None
 
     def buffer(self) -> np.ndarray:
+        """The file's data part as a read only uint8 memory map, opened on first use.
+
+        Returns:
+            a NumPy uint8 array (empty for a file with no tensor data).
+        """
         if self._buf is None:
             self._buf = (np.empty(0, np.uint8) if self._len == 0 else
                          np.memmap(self.path, dtype=np.uint8, mode="r", offset=self._start, shape=(self._len,)))
@@ -302,6 +337,11 @@ class Checkpoint(Mapping[str, RawTensor]):
         self.index_metadata = dict(index_metadata or {})
 
     def names(self) -> List[str]:
+        """Every tensor name across every shard.
+
+        Returns:
+            a list of str.
+        """
         return list(self._where)
 
     def __getitem__(self, k: str) -> RawTensor:
@@ -315,9 +355,19 @@ class Checkpoint(Mapping[str, RawTensor]):
 
     @property
     def nbytes(self) -> int:
+        """The stored size of every tensor in every shard, in bytes.
+
+        Returns:
+            an int.
+        """
         return sum(e.end - e.begin for f in self.files for e in f.entries.values())
 
     def dtypes(self) -> Dict[str, int]:
+        """How many tensors of each stored dtype the checkpoint holds.
+
+        Returns:
+            a dict dtype name -> count.
+        """
         out: Dict[str, int] = {}
         for k in self._where:
             d = self._where[k].entries[k].dtype

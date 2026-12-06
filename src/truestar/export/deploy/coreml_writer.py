@@ -87,13 +87,13 @@ def parse(buf: bytes) -> Dict[int, List[Any]]:
             ln, i = _read_varint(buf, i)
             v, i = buf[i:i + ln], i + ln
             if i > n:
-                raise ValueError("truncated length delimited field")
+                raise ValueError("[TS1817] truncated length delimited field")
         elif wt == 5:
             v, i = buf[i:i + 4], i + 4
         elif wt == 1:
             v, i = buf[i:i + 8], i + 8
         else:
-            raise ValueError(f"unsupported wire type {wt}")
+            raise ValueError(f"[TS1817] unsupported wire type {wt}")
         out.setdefault(field, []).append(v)
     return out
 
@@ -132,7 +132,7 @@ def _value(dt: str, arr: np.ndarray) -> bytes:
     elif dt == "string":
         tv = f_len(4, b"".join(f_str(1, str(v)) for v in arr.reshape(-1)))
     else:
-        raise ValueError(dt)
+        raise ValueError(f"[TS1817] no Core ML tensor encoding for dtype {dt!r}")
     return f_len(2, _tensor_type(dt, arr.shape)) + f_len(3, f_len(1, tv))
 
 
@@ -299,7 +299,7 @@ def write(low: Lowered) -> Dict[str, bytes]:
                                     "keep_dims": boolc(o + "_keep", True)})
         elif n.op == "mean":
             rank = len(static_shape(T, ins[0], n))
-            dims = a.get("dim")
+            dims = a.get("dims", a.get("dim"))   # the IR attribute is "dims" (0.2 read "dim": every axis)
             dims = list(range(rank)) if dims is None else ([dims] if isinstance(dims, int) else list(dims))
             emit(n, "reduce_mean", {"x": get(ins[0]), "axes": i32(o + "_axes", dims),
                                     "keep_dims": boolc(o + "_keep", bool(a.get("keepdim", False)))})
@@ -532,6 +532,6 @@ def evaluate64(decoded: Dict[str, Any], feeds: List[np.ndarray]) -> List[np.ndar
             r = torch.index_select(x, lst(g["axis"])[0], t(g["indices"]).reshape(-1).long()).reshape(
                 tuple(t(g["indices"]).shape) + tuple(x.shape[1:]))
         else:
-            raise ValueError(f"no float64 rule for MIL op {typ}")
+            raise ValueError(f"[TS1817] no float64 rule for MIL op {typ}")
         env[out] = r.double() if r.is_floating_point() else r
     return [env[nm].numpy() for nm in decoded["block_outputs"]]

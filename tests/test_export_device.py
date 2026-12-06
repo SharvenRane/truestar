@@ -117,7 +117,7 @@ def test_probe_tensors_must_follow_the_program_data():
 def _mlp_artifact(tmp_path):
     torch.manual_seed(0)
     m = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3)).eval()
-    path = str(tmp_path / "m.tsx")
+    path = str(tmp_path / "m.tstar")
     res = export(m, _x()[:4], path)
     return path, res
 
@@ -156,7 +156,7 @@ def _with_outputs(path, scale):
 def test_planted_probe_error_is_caught_at_the_bug_size_not_at_the_bar(tmp_path, planted, fails):
     """The bar is the export's 1e-9; measured agreement is about 1e-15. 1e-8 is a real bug size (10x the bar)."""
     path, _ = _mlp_artifact(tmp_path)
-    bad = str(tmp_path / "bad.tsx")
+    bad = str(tmp_path / "bad.tstar")
     S.write_bytes(_with_outputs(path, planted), bad)
     if fails:
         with pytest.raises(DeviceVerificationError, match="stored outputs against the float64 interpreter here: FAIL"):
@@ -168,7 +168,7 @@ def test_planted_probe_error_is_caught_at_the_bug_size_not_at_the_bar(tmp_path, 
 def test_planted_error_is_caught_on_the_compiled_executor_too(tmp_path):
     pytest.importorskip("numba")
     path, _ = _mlp_artifact(tmp_path)
-    bad = str(tmp_path / "bad.tsx")
+    bad = str(tmp_path / "bad.tstar")
     S.write_bytes(_with_outputs(path, 1e-8), bad)
     with pytest.raises(DeviceVerificationError, match="FAIL"):
         load(bad, executor="cpu", verify_device=True)
@@ -196,20 +196,20 @@ def test_device_verification_cli(tmp_path, capsys):
 def test_a_large_example_uses_two_rows_and_an_unsliceable_one_stores_no_probe(tmp_path):
     torch.manual_seed(0)
     m = nn.Linear(2048, 16).eval()
-    res = export(m, torch.randn(64, 2048), str(tmp_path / "big.tsx"))
+    res = export(m, torch.randn(64, 2048), str(tmp_path / "big.tstar"))
     rec = res.evidence["device_probe"]
     assert rec["stored"] and rec["rows"] == 2
-    assert load(str(tmp_path / "big.tsx"), verify_device=True).device_report.passed
+    assert load(str(tmp_path / "big.tstar"), verify_device=True).device_report.passed
 
     class Huge(nn.Module):
         def forward(self, x):
             return x.sum(0)   # dim 0 is not carried through, but the batch is still dynamic
 
-    res = export(Huge(), torch.randn(2, 70000), str(tmp_path / "huge.tsx"), dynamic_batch=False)
+    res = export(Huge(), torch.randn(2, 70000), str(tmp_path / "huge.tstar"), dynamic_batch=False)
     assert res.evidence["device_probe"]["stored"] is False
     assert any("no device probe stored" in w for w in res.evidence["warnings"])
     with pytest.raises(DeviceVerificationError, match="no device probe.*over the"):
-        load(str(tmp_path / "huge.tsx"), verify_device=True)
+        load(str(tmp_path / "huge.tstar"), verify_device=True)
 
 
 # ----------------------------------------------------------------------------- dynamic dims beyond dim 0
@@ -233,7 +233,7 @@ def _pair_inputs(T=6, B=3):
 
 def test_nested_argument_dims_share_one_symbol(tmp_path):
     x, extras = _pair_inputs()
-    path = str(tmp_path / "p.tsx")
+    path = str(tmp_path / "p.tstar")
     model = Pair().eval()
     res = export(model, (x, extras), path, dynamic_dims={"x": {1: "T"}, "extras.mask": {1: "T"}})
     assert "T" in res.program.symbols
@@ -255,19 +255,19 @@ def test_nested_tuple_index_paths(tmp_path):
             return pair[0].sum(1) + pair[1].sum(1)
 
     a, b = torch.randn(3, 5), torch.randn(3, 5)
-    res = export(Two().eval(), ((a, b),), str(tmp_path / "t.tsx"), dynamic_dims={"pair.0": {1: "N"}, "pair.1": {1: "N"}})
+    res = export(Two().eval(), ((a, b),), str(tmp_path / "t.tstar"), dynamic_dims={"pair.0": {1: "N"}, "pair.1": {1: "N"}})
     assert "N" in res.program.symbols
 
 
 def test_a_symbol_range_is_kept_and_the_second_size_stays_inside_it(tmp_path):
     x, extras = _pair_inputs(6)
-    res = export(Pair().eval(), (x, extras), str(tmp_path / "r.tsx"),
+    res = export(Pair().eval(), (x, extras), str(tmp_path / "r.tstar"),
                  dynamic_dims={"x": {1: ("T", 2, 8)}, "extras.mask": {1: "T"}})
     assert res.program.symbols["T"] == (2, 8)
     second = next(c for c in res.evidence["checks"] if c["name"] == "second_T")
     assert 2 <= second["input_shapes"][0][1] <= 8
     assert res.evidence["dim_ranges"]["T"] == [2, 8]
-    r = load(str(tmp_path / "r.tsx"))
+    r = load(str(tmp_path / "r.tstar"))
     xs, es = _pair_inputs(8)
     r(xs, es)
     xs, es = _pair_inputs(9)
@@ -278,7 +278,7 @@ def test_a_symbol_range_is_kept_and_the_second_size_stays_inside_it(tmp_path):
 def test_dynamic_dims_refusals(tmp_path):
     x, extras = _pair_inputs()
     m = Pair().eval()
-    out = str(tmp_path / "z.tsx")
+    out = str(tmp_path / "z.tstar")
     with pytest.raises(ExportError, match=r"'extras.nope'.*tensors: \['x', 'extras.mask'\]"):
         export(m, (x, extras), out, dynamic_dims={"extras.nope": {1: "T"}})
     with pytest.raises(ExportError, match="outside the range"):
@@ -299,9 +299,9 @@ def test_a_length_baked_into_the_model_is_still_refused_through_a_nested_path(tm
 
     x, extras = _pair_inputs(6)
     with pytest.raises(ExportError, match="only works for some"):
-        export(Baked().eval(), (x, extras), str(tmp_path / "b.tsx"),
+        export(Baked().eval(), (x, extras), str(tmp_path / "b.tstar"),
                dynamic_dims={"x": {1: "T"}, "extras.mask": {1: "T"}})
-    assert not os.path.exists(str(tmp_path / "b.tsx"))
+    assert not os.path.exists(str(tmp_path / "b.tstar"))
 
 
 def test_cli_dynamic_parser_takes_paths_and_ranges():
@@ -324,8 +324,8 @@ def test_native_export_stores_a_probe_and_verifies_on_its_device(tmp_path):
     def predict(p: net.spec, x: Tensor["B", 8]) -> Tensor["B", 3]:
         return net(p, x)
 
-    res = export(predict, (net.init(seed=0), torch.randn(4, 8)), str(tmp_path / "n.tsx"), weights=["p"])
+    res = export(predict, (net.init(seed=0), torch.randn(4, 8)), str(tmp_path / "n.tstar"), weights=["p"])
     assert res.evidence["device_probe"]["stored"]
-    assert load(str(tmp_path / "n.tsx"), verify_device=True).device_report.passed
+    assert load(str(tmp_path / "n.tstar"), verify_device=True).device_report.passed
     pytest.importorskip("numba")
-    assert load(str(tmp_path / "n.tsx"), executor="cpu", verify_device=True).device_report.passed
+    assert load(str(tmp_path / "n.tstar"), executor="cpu", verify_device=True).device_report.passed

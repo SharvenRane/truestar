@@ -9,7 +9,7 @@ existing row, it is marked as an extension of that row rather than counted as ne
 
 Scoring: severity (S), frequency (F) and Truestar architecture fit (A), each 1 to 5. Rank score is
 S x F x A. Fit means how directly the existing pieces (float64 reference, per module replay, op
-drilldown, shape typed IR, verified kernels with a canonical IR cache, `.tsx` artifacts, agent JSON)
+drilldown, shape typed IR, verified kernels with a canonical IR cache, `.tstar` artifacts, agent JSON)
 carry the solution, with little new machinery.
 
 ## Ranked top 10
@@ -204,13 +204,13 @@ with a novel layer. Overlaps P8 (slow new layers) but the pain here is build and
 `torch.cuda._compile_kernel` (PR in progress) cuts compile to 0.01 s for raw CUDA. Stable ABI work is
 ongoing but incomplete.
 
-**Truestar proposal.** A fused op written with `@truestar.function` is pure Python, typed, compiled by
+**Truestar proposal.** A fused op written with `@truestar.native` is pure Python, typed, compiled by
 the kernel layer with the IR keyed cache, verified against float64, and registered as a
 `torch.library` op with a fake (meta) function generated from the shape rules, so it works inside
 `torch.compile` and `torch.export` with no C++ toolchain and no ABI coupling to a torch build.
 
 **Acceptance test.** A custom fused op (for example gated RMSNorm plus residual) defined in
-`@truestar.function` compiles cold in under 2 s and warm in under 50 ms, needs no nvcc, MSVC or gcc
+`@truestar.native` compiles cold in under 2 s and warm in under 50 ms, needs no nvcc, MSVC or gcc
 on PATH, registers as a torch op, passes `torch.library.opcheck`, runs under `torch.compile` with zero
 graph breaks, and the same source works unchanged on two torch minor versions in CI on Linux and
 Windows. Baseline: the same op via `load_inline` (90 s class per #152032).
@@ -362,7 +362,7 @@ proves a resume is faithful.
 **Truestar proposal.** `truestar resume-check`: run step N+1 from live state and from the reloaded
 checkpoint with the same batch, compare loss, gradients and updated parameters per module (bitwise
 when deterministic kernels are used, calibrated otherwise), and list state that differs by name
-(missing optimizer moments, dtype changes, RNG, data cursor). The `.tsx` checksums and evidence block
+(missing optimizer moments, dtype changes, RNG, data cursor). The `.tstar` checksums and evidence block
 already exist for artifacts and extend to checkpoints.
 
 **Acceptance test.** Four injected faults are each named: optimizer state not restored, bf16 shard
@@ -461,7 +461,7 @@ Evidence found was mixed and partly old (a 2023 benchmark with torch 2.0.1 showi
 2026 sentence transformers benchmark where OpenVINO INT8 or llama.cpp lead depending on the CPU,
 https://github.com/huggingface/sentence-transformers/blob/main/docs/sentence_transformer/usage/efficiency.rst).
 ONNX Runtime, OpenVINO and llama.cpp are mature and vendor tuned. Racing them is the cuBLAS trap
-STRATEGY.md section 8 already rules out. Only fused novel ops on CPU (P8) are worth measuring.
+the design already rules out. Only fused novel ops on CPU (P8) are worth measuring.
 
 ## Covered by existing rows (evidence only)
 
@@ -481,7 +481,7 @@ STRATEGY.md section 8 already rules out. Only fused novel ops on CPU (P8) are wo
 | P14 | LLM outputs depend on batch, TP and GPU (N2) | Invariance check plus batch invariant kernels as a verified property | Non invariant op named; Truestar kernels bitwise identical across batch 1, 2, 7, 64 at under 20% overhead |
 | P15 | Trainer and sampler disagree in RL (N3) | Pair check, then one kernel set for prefill, decode and training forward | Bitwise equal logprobs at TP 1 and 2; swapped kernel named |
 | P16 | Ports and engines compute a different model (N4) | Two implementation check with weight inferred module map | Three injected port bugs named at the right module; correct port clean |
-| P17 | Custom ops need C++ builds tied to versions (N5) | `@truestar.function` ops registered as torch ops, no toolchain | Under 2 s cold, opcheck passes, zero graph breaks, same source on two torch versions, Linux and Windows |
+| P17 | Custom ops need C++ builds tied to versions (N5) | `@truestar.native` ops registered as torch ops, no toolchain | Under 2 s cold, opcheck passes, zero graph breaks, same source on two torch versions, Linux and Windows |
 | P18 | Wrong gradients from trusted low precision kernels (N6) | Per module backward replay against float64 | Backward only fault blamed while forward check is OK; clean BF16 model OK |
 
 N7 to N10 are better as extensions of P2, P10 and P1 than as new rows.

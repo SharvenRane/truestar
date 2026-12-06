@@ -1,8 +1,8 @@
 # Multi head latent attention (DeepSeek V3 MLA)
 
-> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+> Note (2026-11-28): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Code in `src/truestar/mla/` (model and steps, Hugging Face lowering, the absorption proof, import
 and compile, the fused latent attention kernel `latent.py`), `torch.empty` in `src/truestar/ir/importer.py`, the sparse selection refusal in

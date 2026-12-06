@@ -1,0 +1,173 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "migrate-check compare",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.15.0+rocm10.2.0",
+ "status": "ok",
+ "exit_code": 0,
+ "source": {
+  "torch": "2.11.0+cu128",
+  "hip": null,
+  "cuda": "12.8",
+  "device": "cuda",
+  "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "vendor": "nvidia"
+ },
+ "target": {
+  "torch": "2.15.0+rocm10.2.0",
+  "hip": "7.17.26434",
+  "cuda": null,
+  "device": "cuda",
+  "gpu": "AMD Radeon 780M Graphics",
+  "vendor": "amd"
+ },
+ "model_file": "examples/migrate/encoder.py",
+ "comparable": true,
+ "eager": {
+  "outputs": [
+   {
+    "name": "output0",
+    "status": "different",
+    "shape": [
+     8,
+     64,
+     16
+    ],
+    "dtype": "float16",
+    "n_diff": 5907,
+    "numel": 8192,
+    "max_ulp": 3698,
+    "max_abs": 0.001953125,
+    "max_rel": 1.3103030303030303,
+    "first_index": [
+     0,
+     0,
+     0
+    ],
+    "a_value": -0.06268310546875,
+    "b_value": -0.062408447265625,
+    "err_a": null,
+    "err_b": null,
+    "note": ""
+   }
+  ],
+  "outputs_identical": false,
+  "modules_changed": 15,
+  "modules": 18,
+  "first_changed": {
+   "key": "inp#0",
+   "name": "inp",
+   "type": "Linear",
+   "leaf": true,
+   "class": "noise",
+   "own": true,
+   "isolated": true,
+   "method": "replay",
+   "rel_err": 0.00035394174029636406,
+   "max_abs": 0.001953125,
+   "nonfinite_mismatch": false,
+   "shape_mismatch": false,
+   "noise_band": 0.005,
+   "precision_band": null,
+   "exact_recorded_rel_err": 0.0002950528378616561,
+   "exact_current_rel_err": 0.0002085558049526381,
+   "error": null,
+   "ulp": [
+    {
+     "name": "out0",
+     "status": "different",
+     "shape": [
+      8,
+      64,
+      64
+     ],
+     "dtype": "float16",
+     "n_diff": 8757,
+     "numel": 32768,
+     "max_ulp": 140,
+     "max_abs": 0.001953125,
+     "max_rel": 1.0,
+     "first_index": [
+      0,
+      0,
+      0
+     ],
+     "a_value": 0.1771240234375,
+     "b_value": 0.177001953125,
+     "err_a": null,
+     "err_b": null,
+     "note": ""
+    }
+   ],
+   "bound": {
+    "source": "inside",
+    "target": "inside",
+    "verdict": "benign"
+   }
+  },
+  "blamed_op": null,
+  "classes": {
+   "identical": 0,
+   "noise": 15,
+   "precision": 0,
+   "divergent": 0,
+   "unchecked": 0,
+   "weights_differ": 0,
+   "inherited": 3
+  },
+  "leaf_verdicts": {
+   "benign": 15
+  },
+  "leaves_judged": 15,
+  "leaves_changed": 15,
+  "defects": [],
+  "blamed_module": {
+   "key": "inp#0",
+   "name": "inp",
+   "type": "Linear",
+   "leaf": true,
+   "class": "noise",
+   "own": true,
+   "isolated": true,
+   "method": "replay",
+   "rel_err": 0.00035394174029636406,
+   "max_abs": 0.001953125,
+   "nonfinite_mismatch": false,
+   "shape_mismatch": false,
+   "noise_band": 0.005,
+   "precision_band": null,
+   "exact_recorded_rel_err": 0.0002950528378616561,
+   "exact_current_rel_err": 0.0002085558049526381,
+   "error": null
+  }
+ },
+ "truestar": {
+  "mode_source": "same_bits",
+  "mode_target": "same_bits",
+  "same_bits": true,
+  "outputs": [
+   {
+    "name": "output0",
+    "status": "identical",
+    "shape": [
+     8,
+     64,
+     16
+    ],
+    "dtype": "float16",
+    "n_diff": 0,
+    "numel": 8192,
+    "max_ulp": null,
+    "max_abs": null,
+    "max_rel": null,
+    "first_index": null,
+    "a_value": null,
+    "b_value": null,
+    "err_a": null,
+    "err_b": null,
+    "note": ""
+   }
+  ]
+ }
+}

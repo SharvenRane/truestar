@@ -1,8 +1,8 @@
 # Sliced float64 matmul for verification
 
-> Note (2026-11-28, R1-4): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
+> Note (2026-11-28): the Triton launches this document times now pass `enable_fp_fusion=False`. Their bits are rechecked by the GPU tests on the release branch; the timings below were measured before the pin and are not remeasured.
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/f64emu.py`, hooked into
+First written 2026-11-24. Code: `src/truestar/kernel/f64emu.py`, hooked into
 the device reference by `reference.einsum64`. Research item 1.8 of
 `<research>/LIVE_RESEARCH_2026_11.md` (FP64 emulation on low precision tensor cores,
 Ozaki schemes).

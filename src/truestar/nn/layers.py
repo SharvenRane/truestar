@@ -25,7 +25,7 @@ _ACTS = ("relu", "gelu", "gelu_tanh", "silu", "tanh", "sigmoid", "none")
 
 def _check_act(act):
     if act not in _ACTS:
-        raise ValueError(f"unknown activation {act!r}; one of {', '.join(_ACTS)}")
+        raise ValueError(f"[TS1802] unknown activation {act!r}; one of {', '.join(_ACTS)}")
 
 
 # ----------------------------------------------------------------------------- dense
@@ -255,7 +255,7 @@ class Conv2d(Layer):
 
     def __post_init__(self):
         if self.c_in % self.groups or self.c_out % self.groups:
-            raise ValueError(f"c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
+            raise ValueError(f"[TS1802] c_in {self.c_in} and c_out {self.c_out} must both be multiples of groups {self.groups}")
 
     def params(self):
         """The convolution weight and optional bias.
@@ -871,7 +871,7 @@ class Dropout(Layer):
 
     def __post_init__(self):
         if not 0.0 <= self.p < 1.0:
-            raise ValueError(f"dropout probability must be in [0, 1), got {self.p}")
+            raise ValueError(f"[TS1802] dropout probability must be in [0, 1), got {self.p}")
 
     def forward(self, x, training=False, key=None):
         """Zero each element with probability ``p`` and scale the rest by 1 / (1 - p), only when training.
@@ -943,7 +943,7 @@ class Sequential(Layer):
             layers = tuple(layers[0])
         for i, l in enumerate(layers):
             if not isinstance(l, Layer):
-                raise TypeError(f"Sequential item {i} is {type(l).__name__}, not a truestar.nn layer")
+                raise TypeError(f"[TS1803] Sequential item {i} is {type(l).__name__}, not a truestar.nn layer")
         object.__setattr__(self, "layers", tuple(layers))
 
     @property
@@ -1139,9 +1139,9 @@ class MultiHeadAttention(Layer):
 
     def __post_init__(self):
         if self.dim % self.heads:
-            raise ValueError(f"dim {self.dim} is not a multiple of heads {self.heads}")
+            raise ValueError(f"[TS1802] dim {self.dim} is not a multiple of heads {self.heads}")
         if self.heads % self.n_kv:
-            raise ValueError(f"heads {self.heads} is not a multiple of kv_heads {self.n_kv}")
+            raise ValueError(f"[TS1802] heads {self.heads} is not a multiple of kv_heads {self.n_kv}")
 
     @property
     def n_kv(self) -> int:
@@ -1211,9 +1211,13 @@ class MultiHeadAttention(Layer):
         k = ops.permute(ops.reshape(self.k(p["k"], x), [B, T, self.n_kv, hd]), [0, 2, 1, 3])
         v = ops.permute(ops.reshape(self.v(p["v"], x), [B, T, self.n_kv, hd]), [0, 2, 1, 3])
         keep = None
+        # plain causal self attention keeps the attention op whole, so its gradient is the fused
+        # attention_grad (ir/attention_grad.py), which stores no [T, T] probabilities; an explicit mask
+        # decomposes the backward (96 MB of probabilities per block at batch 2 x 1024 x 12 heads)
+        fused = cache is None and mask is None and self.causal and self.n_kv == self.heads
         if cache is None:
             S = T
-            if self.causal:   # an explicit mask: differentiable for every (symbolic) length T
+            if self.causal and not fused:   # an explicit mask: differentiable for every (symbolic) length T
                 rows = ops.reshape(ops.arange(T), [T, 1])
                 cols = ops.reshape(ops.arange(T), [1, T])
                 keep = cols <= rows
@@ -1230,7 +1234,10 @@ class MultiHeadAttention(Layer):
                 keep = m
             else:
                 keep = ops.where(keep, m, keep)
-        a = ops.attention(q, k, v, mask=keep, enable_gqa=self.n_kv != self.heads)
+        if fused:
+            a = ops.attention(q, k, v, is_causal=True)
+        else:
+            a = ops.attention(q, k, v, mask=keep, enable_gqa=self.n_kv != self.heads)
         y = self.o(p["o"], ops.reshape(ops.permute(a, [0, 2, 1, 3]), [B, T, self.dim]))
         if cache is None:
             return y
@@ -1300,7 +1307,7 @@ class TransformerBlock(Layer):
 
     def __post_init__(self):
         if self.norm not in ("layer", "rms"):
-            raise ValueError(f"norm must be 'layer' or 'rms', got {self.norm!r}")
+            raise ValueError(f"[TS1802] norm must be 'layer' or 'rms', got {self.norm!r}")
         _check_act(self.act)
 
     def children(self):

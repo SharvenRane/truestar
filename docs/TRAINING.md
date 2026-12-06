@@ -11,7 +11,7 @@ A training step is one program: forward, loss, backward, the non finite check, g
 the optimizer update, with every piece of state (parameters, optimizer slots, step count, loss scale,
 random key) an explicit input and output. No Python runs between its ops. The learning rate and the
 random key are computed on the host from the step count, so a schedule never recompiles and step n
-draws the same dropout masks after a resume and on every chip. A compiled step's first call is checked
+draws the same dropout masks after a resume and on any device. A compiled step's first call is checked
 against Truestar's float64 reference before its result is used.
 
 ## Two ways in
@@ -99,7 +99,10 @@ Optimizers (`truestar.optim`): `SGD`, `Adam`, `AdamW`, `Lion`, `RMSprop`, `Adagr
 Float16 gets dynamic loss scaling with `torch.amp.GradScaler`'s defaults (a step with a non finite
 gradient is skipped and the scale halved). The compiled step keeps every value in its declared dtype
 and is judged against float64 with a bar for the declared precision (TS1480 when an output is beyond
-it, with the output named).
+it, with the output named). On CUDA its 16 bit convolution gradients run Truestar's implicit GEMM
+kernels (compiler/conv_bwd.py: 16 bit operands, float32 accumulation, one rounding to the 16 bit
+result, fixed order sums), each checked against float64 on its first call; with portable tensor
+cores they keep the kernel rules, whose exact tensor core blocks give the same bits on every GPU.
 
 ## Memory
 
@@ -137,7 +140,8 @@ norm statistics), random ops, float16 loss scaling and a batch that does not spl
 batches (TS823), and replicas holding different row counts (TS1210).
 
 Also available: sharded state (`shard=1`, `shard=2`, `shard_gradients=True`, bitwise the single
-device step with `canonical_norm=True`); pipeline parallel with `truestar.pipeline_step(loss, stages,
+device step with `canonical_norm=True`, which measures equal to the default norm on the compiled CPU and
+CUDA executors: tests/test_sharded_step.py, tests/test_norm_layouts.py); pipeline parallel with `truestar.pipeline_step(loss, stages,
 optimizer, comm, micro_batches=...)`, one rank per stage, `"1f1b"` or `"zero_bubble"` schedules; and
 `truestar parallel`, which checks a tensor or data parallel layout against the single device step on
 simulated ranks ([PARALLEL.md](PARALLEL.md)).
@@ -160,13 +164,13 @@ step = T.build_train_step(prog, T.CrossEntropy(label_smoothing=0.1), T.AdamW(3e-
 trainer = T.Trainer(step, lr=T.WarmupCosine(3e-4, warmup_steps=100, total_steps=10_000), log_every=50)
 for xb, yb in loader:
     trainer.train_step(xb, yb)
-trainer.save("run.tsx")
+trainer.save("run.tstar")
 ```
 
 Losses: `MSE`, `CrossEntropy(label_smoothing, reduction, ignore_index)`, `CausalLM`. Optimizers:
 `SGD`, `Adam`, `AdamW`, `Lion`. Mixed precision: `amp=T.AutocastPolicy.cuda(torch.bfloat16)`.
 `truestar.train.compiled.CompiledTrainStep(step, "cuda")` runs the step compiled; `Trainer` runs it on
-the reference interpreter and adds checkpoints with the loader position (`trainer.save("run.tsx",
+the reference interpreter by default (`executor=CompiledExecutor("cpu")` runs it compiled) and adds checkpoints with the loader position (`trainer.save("run.tstar",
 loader=loader)`), schedules and the NaN report. The importer takes inference graphs, so training mode
 batch norm and dropout are not expressible on this path: train the model in its eval form, or port it
 to `truestar.nn` ([PORTING.md](PORTING.md)).

@@ -8,6 +8,9 @@ import torch
 from torch import nn
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 kernels need CUDA")
+# below sm_89 the layer is refused with TS1890 before anything compiles (tests/test_fp8_cast_route.py)
+pytestmark = pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
+                                reason="FP8 kernels need sm_89; below it TS1890 (tests/test_fp8_cast_route.py)")
 
 
 def _lin(n, k, dt, seed=0, bias=True):

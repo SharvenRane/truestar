@@ -15,7 +15,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
-GPULOCK = os.environ.get("TRUESTAR_TEST_GPULOCK") or "D:/dev/truestar-research/tools/gpulock.py"
+GPULOCK = os.environ.get("TRUESTAR_TEST_GPULOCK") or "<research>/tools/gpulock.py"
 
 needs_lock = pytest.mark.skipif(not os.path.isfile(GPULOCK), reason="gpulock.py is not on this machine")
 

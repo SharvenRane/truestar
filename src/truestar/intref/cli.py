@@ -28,20 +28,27 @@ def add_parser(sub) -> None:
     m = s.add_parser("match", help="which convention a device output follows")
     m.add_argument("case", help=".npz with op, inputs, params (JSON string) and device")
     m.add_argument("--conventions", default=None, help="comma list (default: all)")
-    m.add_argument("--format", choices=("text", "agent"), default="text")
+    m.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     k = s.add_parser("cases", help="cited distinguishing cases and the ONNX Runtime oracle")
-    k.add_argument("--format", choices=("text", "agent"), default="text")
-    k.add_argument("--no-onnxruntime", action="store_true")
+    k.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    k.add_argument("--no-onnxruntime", action="store_true", help="leave out the ONNX Runtime oracle column")
     n = s.add_parser("npu", help="explain the NPU 1 LSB differences from the saved jobs")
-    n.add_argument("--cache-dir", default=None)
+    n.add_argument("--cache-dir", default=None, help="directory of the saved NPU jobs (default: the job cache)")
     n.add_argument("--summary", action="store_true",
                    help="use the recorded summary instead of the job cache")
-    n.add_argument("--format", choices=("text", "agent"), default="text")
+    n.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     g = s.add_parser("golden", help="write a C header of golden vectors")
-    g.add_argument("-o", "--output", required=True)
-    g.add_argument("--convention", default="tflite_ref")
-    g.add_argument("--tolerance", choices=("exact", "portable"), default="exact")
-    g.add_argument("--format", choices=("text", "agent"), default="text")
+    g.add_argument("-o", "--output", required=True, help="C header file to write")
+    g.add_argument("--convention", default="tflite_ref",
+                   help="rounding convention the vectors follow (truestar intref conventions lists them)")
+    g.add_argument("--tolerance", choices=("exact", "portable"), default="exact",
+                   help="exact: 0 LSB; portable: per layer, the largest difference to any other documented "
+                        "convention")
+    g.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _envelope(status: str, exit_code: int, codes, body: dict) -> dict:

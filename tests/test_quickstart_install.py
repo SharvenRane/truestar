@@ -1,5 +1,5 @@
 """The first ten minutes on a clean machine, timed: a new venv, CPU torch and Truestar from this
-checkout, then the quickstart (docs/GETTING_STARTED.md, The first ten minutes).
+checkout, then the quickstart (examples/quickstart.py, docs/GETTING_STARTED.md).
 
 Runs only when this file is named on the command line (it downloads torch and takes minutes):
 

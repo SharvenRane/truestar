@@ -23,6 +23,25 @@ from .prove import AbsorptionReport, prove_absorption
 
 def import_step(model: MLAModel, mode: str, batch: int = 2, prompt: int = 3, capacity: int = 16,
                 max_capacity: int = 1 << 16, max_tokens: int = 4096):
+    """Export ``Step(model, mode)`` in float64 and import it as one Truestar IR program.
+
+    The program has a symbolic batch ``B`` (1 to 1024), token count ``T`` (1 to ``max_tokens``) and
+    cache capacity ``S`` (2 to ``max_capacity``), so it serves the prompt and every decode step. The
+    model is deep copied before ``.double()``; the original is not changed.
+
+    Args:
+        model: the MLA model to export.
+        mode: ``"expand"``, ``"absorb"`` or ``"fused"`` (``MODES``).
+        batch: batch size of the example inputs used for the export.
+        prompt: token count of the example inputs.
+        capacity: cache capacity of the example inputs.
+        max_capacity: upper bound of the symbolic cache capacity ``S``.
+        max_tokens: upper bound of the symbolic token count ``T``.
+
+    Returns:
+        The imported IR program, named ``mla_{mode}_step``. Its inputs are ids [B, T] int64, pos [T]
+        int64, cc [L, B, S, r] and rc [L, B, S, dr] float64.
+    """
     from torch.export import Dim
 
     from .. import ir
@@ -39,6 +58,16 @@ def import_step(model: MLAModel, mode: str, batch: int = 2, prompt: int = 3, cap
 
 @dataclass
 class MLASteps:
+    """The compiled prefill and decode programs returned by ``compile_steps``.
+
+    Args:
+        prefill: the prompt program (a CompiledProgram).
+        decode: the decode program (a CompiledProgram).
+        prefill_mode: mode of ``prefill``.
+        decode_mode: mode of ``decode``.
+        proof: the last ``AbsorptionReport``, None when neither mode is absorbed.
+    """
+
     prefill: Any           # CompiledProgram (or the IR program when device is None)
     decode: Any
     prefill_mode: str
@@ -46,6 +75,19 @@ class MLASteps:
     proof: Optional[AbsorptionReport]
 
     def generate(self, prompt: torch.Tensor, steps: int, capacity: int, model_cfg, device="cuda", dtype=torch.float32):
+        """Greedy decoding with the compiled programs: ``prefill`` runs the prompt, ``decode`` each later token.
+
+        Args:
+            prompt: int64 token ids [B, T].
+            steps: number of tokens to generate.
+            capacity: cache capacity (positions per sequence); must hold the prompt plus ``steps``.
+            model_cfg: the ``MLAConfig`` of the model (layers, kv_rank, rope give the cache shapes).
+            device: device of the caches and ids.
+            dtype: dtype of the caches.
+
+        Returns:
+            (tokens [B, steps], last position logits [steps, B, V]), as ``truestar.mla.generate``.
+        """
         from .model import generate
 
         def wrap(p):
@@ -58,7 +100,24 @@ class MLASteps:
 def compile_steps(model: MLAModel, device: str = "cuda", dtype: str = "float32", prefill: str = "expand",
                   decode: str = "fused", proof_prompt: Optional[torch.Tensor] = None, **compile_kw) -> MLASteps:
     """Prove (when either mode is ``absorb`` or ``fused``), import and compile the prefill and decode
-    steps. ``decode="fused"`` runs each layer's attention as one fused latent kernel (mla/latent.py)."""
+    steps. ``decode="fused"`` runs each layer's attention as one fused latent kernel (mla/latent.py).
+
+    Args:
+        model: the MLA model.
+        device: device passed to ``truestar.compiler.compile_program``.
+        dtype: compute dtype name passed to ``compile_program``.
+        prefill: mode of the prompt program (``MODES``).
+        decode: mode of the decode program (``MODES``).
+        proof_prompt: int64 ids [B, T] for ``prove_absorption``; None draws a seeded random [2, 5] prompt.
+        **compile_kw: further keyword arguments for ``compile_program``.
+
+    Returns:
+        An ``MLASteps`` with both compiled programs and the absorption proof.
+
+    Raises:
+        ValueError: TS1200, a mode not in ``MODES``.
+        MLAAbsorptionError: TS1201, the absorbed mode differs from the expanded one in float64.
+    """
     from ..compiler import compile_program
 
     for mode in (prefill, decode):

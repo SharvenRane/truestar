@@ -466,8 +466,8 @@ def test_random_neighbour_rounding_flips_a_cancelling_sum_that_directed_rounding
     a = torch.full((4096,), 1.0 + 2.0 ** -9)
     b = torch.full((4096,), -(1.0 + 2.0 ** -10))
     prog = ir.import_module(Cancel(), (a, b))
-    saved = iref.COMPUTE_DTYPE
-    iref.COMPUTE_DTYPE = torch.float32
+    saved = iref.compute_dtype()
+    iref.set_compute_dtype(torch.float32)
     try:
         near = iref.run(emulate_precision(prog), a, b)[0]
         rtz = iref.run(emulate_precision(prog, rounding="toward_zero"), a, b)[0]
@@ -475,7 +475,7 @@ def test_random_neighbour_rounding_flips_a_cancelling_sum_that_directed_rounding
         r1b = iref.run(emulate_precision(prog, rounding="random", seed=1), a, b)[0]
         r2 = iref.run(emulate_precision(prog, rounding="random", seed=2), a, b)[0]
     finally:
-        iref.COMPUTE_DTYPE = saved
+        iref.set_compute_dtype(saved)
     assert bool((near == 0).all()) and bool((rtz == 0).all())
     assert torch.equal(r1, r1b) and not torch.equal(r1, r2)            # a pure function of the seed
     step = 2.0 ** -7                                                   # bfloat16 spacing above 1

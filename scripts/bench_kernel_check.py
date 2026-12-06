@@ -1,6 +1,6 @@
 """R1 benchmark: `truestar kernel` against a single input allclose on correct and subtly wrong kernels.
 
-Every case of truestar.kernelbench (and, with --cuda, the Triton cases of truestar.kernelbench_triton)
+Every case of truestar.kernelcases (and, with --cuda, the Triton cases of truestar.kernelcases_triton)
 is checked on several draws of its example input by:
 
 * truestar kernel: `truestar.kernelcheck.check_kernel(reference, candidate, inputs)`; a kernel is
@@ -22,7 +22,7 @@ import time
 
 import torch
 
-from truestar import kernelbench
+from truestar import kernelcases
 from truestar.kernelcheck import check_kernel
 
 
@@ -48,11 +48,11 @@ def main(argv=None):
     ap.add_argument("--json", default=None)
     a = ap.parse_args(argv)
     torch.set_num_threads(2)
-    runs = [(c, "cpu") for c in kernelbench.cases()]
+    runs = [(c, "cpu") for c in kernelcases.cases()]
     if a.cuda and torch.cuda.is_available():
-        from truestar import kernelbench_triton
+        from truestar import kernelcases_triton
 
-        runs += [(c, "cuda") for c in kernelbench_triton.cases()]
+        runs += [(c, "cuda") for c in kernelcases_triton.cases()]
     if a.only:
         runs = [r for r in runs if a.only in r[0].name]
     names = ["truestar kernel", "allclose 1e-2", "allclose 1e-4", "torch default",

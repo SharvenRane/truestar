@@ -8,7 +8,7 @@ Checked against PyTorch in float64:
 3. every torch.fft function the importer converts, every stft and istft setting it converts, in the
    default and the core ATen (decomposed) graph, with complex inputs, outputs and buffers;
 4. gradients of imported programs against torch.autograd, forward mode against finite differences
-   and the dot product test, vmap against the per element loop;
+   and the dot product test, batched against the per element loop;
 5. the edge cases of abs and angle (zero, signed zero, inf, nan, 1e200), and the refusals;
 6. an iSTFT vocoder head in the style of iSTFTNet (Kokoro's decoder ends in one): conv, then
    magnitude exp(x) and phase sin(x), then torch.istft, at Kokoro's n_fft=20, hop=5;
@@ -29,7 +29,7 @@ from truestar import ir
 from truestar.ir import fft as F
 from truestar.ir.autodiff import grad
 from truestar.ir.core import UnsupportedOpError
-from truestar.ir.vmap import vmap
+from truestar.ir.batching import batched
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -259,20 +259,20 @@ def test_gradient_matches_torch_autograd(name):
 def test_forward_mode_matches_finite_differences_and_reverse_mode(name):
     _, args, prog = _program(name, False)
     ins = [_as_ir(a) for a in args]
-    fd, ts, jt, fouts = tf.fd_jvp_error(prog, ins)
+    fd, ts, jt, fouts = tf.fd_pushforward_error(prog, ins)
     assert fd < tf.FD_TOL, (name, fd)
     assert tf.dot_error(prog, ins, ts, jt, fouts) < tf.DOT_TOL
 
 
 @pytest.mark.parametrize("name", ["fft2", "irfft_odd_n", "stft_center_reflect", "istft_short_window_hop3",
                                   "abs_angle_exp_polar"])
-def test_vmap_equals_the_per_element_loop(name):
+def test_batched_equals_the_per_element_loop(name):
     _, args, prog = _program(name, False)
     ins = [_as_ir(a) for a in args]
     gen = torch.Generator().manual_seed(11)
-    batched = [torch.stack([a] + [torch.randn(a.shape, generator=gen, dtype=F64) for _ in range(2)]) for a in ins]
-    got = ir.run(vmap(prog), *batched)
-    per = [ir.run(prog, *[b[k] for b in batched]) for k in range(3)]
+    stacked = [torch.stack([a] + [torch.randn(a.shape, generator=gen, dtype=F64) for _ in range(2)]) for a in ins]
+    got = ir.run(batched(prog), *stacked)
+    per = [ir.run(prog, *[b[k] for b in stacked]) for k in range(3)]
     for j, g in enumerate(got):
         assert _rel(g, torch.stack([p[j] for p in per])) < VMAP_TOL
 

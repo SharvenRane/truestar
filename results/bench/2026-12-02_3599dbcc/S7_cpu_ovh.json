@@ -1,0 +1,347 @@
+[
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "torch eager",
+  "ms": 0.7372000254690647,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "08fca9c66b",
+  "err": 8.88055166330809e-08
+ },
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "torch.compile",
+  "ms": 0.728123045216004,
+  "first_s": null,
+  "vs_eager": 1.0124662724421365,
+  "load": {
+   "start": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "1f659b4be8",
+  "err": 7.716357530718199e-08
+ },
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "truestar",
+  "ms": 1.6614696942269802,
+  "first_s": 19.36556401499547,
+  "vs_eager": 0.4437035643987815,
+  "load": {
+   "start": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     1.7,
+     1.44,
+     1.88
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": true,
+  "sha": "34e369d8d6",
+  "err": 1.2783552022499478e-08
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "torch eager",
+  "ms": 3.8489813450723886,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "0657418935"
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "torch.compile",
+  "ms": 3.9583423640578985,
+  "first_s": null,
+  "vs_eager": 0.9723720161301564,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "b72c94a909"
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "truestar",
+  "ms": 5.802566340814034,
+  "first_s": 8.926695824833587,
+  "vs_eager": 0.6633239706368304,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.75,
+     1.68,
+     1.95
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": true,
+  "sha": "4d12162146"
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "torch eager",
+  "ms": 0.7779896259307861,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "ab5ccee8f6",
+  "err": 4.246007630825943e-06
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "torch.compile",
+  "ms": 0.36426703445613384,
+  "first_s": null,
+  "vs_eager": 2.135767314471258,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "e16184f526",
+  "err": 4.133900570746363e-06
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "truestar",
+  "ms": 0.6905193440616131,
+  "first_s": 10.16067662392743,
+  "vs_eager": 1.126673181021513,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.57,
+     1.71,
+     1.96
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": true,
+  "sha": "ab7386694f",
+  "err": 1.7129762830414563e-06
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "torch eager",
+  "ms": 4.772853339090943,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "df790dee46",
+  "err": 1.1250313201038864e-06
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "torch.compile",
+  "ms": 4.109631680573027,
+  "first_s": null,
+  "vs_eager": 1.161382262467239,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": null,
+  "sha": "3d17f0bb9b",
+  "err": 9.538302083722527e-07
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "truestar",
+  "ms": 5.109114650016029,
+  "first_s": 72.21904225205071,
+  "vs_eager": 0.9341840350120092,
+  "load": {
+   "start": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   },
+   "end": {
+    "loadavg": [
+     2.2,
+     1.8,
+     1.97
+    ],
+    "cpus": 16
+   }
+  },
+  "bits": true,
+  "sha": "3cff571d92",
+  "err": 2.4707858070627253e-07
+ }
+]

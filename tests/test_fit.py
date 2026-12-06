@@ -229,3 +229,25 @@ def test_errors_say_what_to_change():
         def bad(p: CNN.spec, s: CNN.state_spec, x: Tensor["B", 2, 8, 8, "f64"]) -> Tensor["f64"]:
             return ops.sum(CNN(p, x, training=True, state=s)[0])
         truestar.train_step(bad, optim.SGD(lr=0.1), state="s")
+
+
+def test_a_checkpoint_of_another_step_program_says_how_to_resume_and_loads_its_weights(tmp_path):
+    """A checkpoint written by another step program (here: clipped by norm, so the program differs, as a
+    step built by another Truestar version may) is refused with TS764 naming both ways to resume;
+    ``load(weights_only=True)`` keeps its weights and step count and starts new optimizer state."""
+    old = truestar.train_step(mlp_loss, optim.AdamW(lr=1e-2), clip=1.0)
+    ts = old.init(MLP.init(seed=2))
+    for x, y in batches(3):
+        ts, _ = old(ts, x, y)
+    path = old.save(str(tmp_path / "old.safetensors"), ts)
+    new = truestar.train_step(mlp_loss, optim.AdamW(lr=1e-2))
+    with pytest.raises(FitError) as ei:
+        new.load(path)
+    assert ei.value.code == "TS764" and "weights_only=True" in str(ei.value) and "version that wrote it" in str(ei.value)
+    back = new.load(path, weights_only=True)
+    assert back.step == 3
+    for k in ("0", "3"):
+        assert torch.equal(back.params[k]["w"], ts.params[k]["w"]) and torch.equal(back.params[k]["b"], ts.params[k]["b"])
+        assert torch.equal(back.opt["m"][k]["w"], torch.zeros_like(ts.params[k]["w"]))
+    back, r = new(back, *batches(1)[0])
+    assert back.step == 4 and math.isfinite(r.loss)

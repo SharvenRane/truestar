@@ -1,6 +1,6 @@
 """Warm start: time to the first result in a new process, against torch.compile and JAX caches.
 
-    python scripts/bench_warm_start.py --fb D:/dev/truestar-research/FAIR_BENCH_2026_11 \\
+    python scripts/bench_warm_start.py --fb <research>/FAIR_BENCH_2026_11 \\
         --src new=src --src base=<old src> --out results.json [--rows mlp:infer_fp32,...] [--reps 7]
 
 Rows and models are the fair benchmark's (FAIR_BENCH_2026_11/scripts/fb_models.py: same seeds,
@@ -10,8 +10,8 @@ each started only when nvidia-smi shows the GPU under ``--busy`` percent.
 
 Tools:
 
-* ``ts_tsx:<src>``: Truestar, restarted from the program it exported (``.tsx``), the documented
-  restart path. Timed from the loaded data on the device: load the .tsx, compile_program, first
+* ``ts_tsx:<src>``: Truestar, restarted from the program it exported (``.tstar``), the documented
+  restart path. Timed from the loaded data on the device: load the .tstar, compile_program, first
   call, sync. ``warm_new`` processes feed other values (a new batch; a training run restarted
   from another checkpoint: every parameter and optimizer state moved), ``warm_same`` the values
   the cold process verified.
@@ -25,7 +25,7 @@ Tools:
 
 ``first_result_s`` is each tool's own time to first result after its framework import and the
 data transfer (fb_torch.py and fb_jax.py: ``time_to_first_result_s``; Truestar's fb_torch row
-counts ``import truestar`` in it, the tsx tool reports it apart as ``import_s``).
+counts ``import truestar`` in it, the ts_tsx tool reports it apart as ``import_s``).
 """
 
 from __future__ import annotations
@@ -44,11 +44,11 @@ T_PROC = time.perf_counter()
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-# ----------------------------------------------------------------------------- tsx worker
+# ----------------------------------------------------------------------------- .tstar worker
 
 
 def worker(a):
-    """One Truestar .tsx process: cold (export, save, compile, verified first call) or warm."""
+    """One Truestar .tstar process: cold (export, save, compile, verified first call) or warm."""
     import torch
     t_torch = time.perf_counter() - T_PROC
     sys.path.insert(0, os.path.join(a.fb, "scripts"))
@@ -64,7 +64,7 @@ def worker(a):
     dt = torch.bfloat16 if bf else torch.float32
     tsdt = "bfloat16" if bf else "float32"
     train = cfg.startswith("train")
-    tsx, feed_path, meta_path = (os.path.join(a.dir, n) for n in ("prog.tsx", "feed.pt", "meta.json"))
+    tstar_path, feed_path, meta_path = (os.path.join(a.dir, n) for n in ("prog.tstar", "feed.pt", "meta.json"))
     if a.phase == "cold":
         import copy
         from truestar import ir
@@ -94,7 +94,7 @@ def worker(a):
             upd = {3 + k: 3 + k for k in range(len(prog.outputs) - 3)}
         else:
             feed = [t.to(dt) if t.is_floating_point() else t for t in ins64]
-        serialize.save(prog, tsx)
+        serialize.save(prog, tstar_path)
         torch.save(feed, feed_path)
         json.dump({"update": upd}, open(meta_path, "w"))
     upd = {int(k): v for k, v in json.load(open(meta_path))["update"].items()}
@@ -113,7 +113,7 @@ def worker(a):
     xs = [t.to("cuda") for t in feed]
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    prog = serialize.load(tsx).program
+    prog = serialize.load(tstar_path).program
     t1 = time.perf_counter()
     cp = compile_program(prog, "cuda", tsdt)
     t2 = time.perf_counter()
@@ -132,7 +132,7 @@ def worker(a):
     # after the timer: the same call unchecked (bitwise check of a hit) and float64 errors
     if a.phase != "cold":
         xs2 = [t.to("cuda") for t in feed]
-        ref = compile_program(serialize.load(tsx).program, "cuda", tsdt, verify="off")(list(xs2), update=upd or None)
+        ref = compile_program(serialize.load(tstar_path).program, "cuda", tsdt, verify="off")(list(xs2), update=upd or None)
         res["bitwise_equal_unchecked"] = CC.tensor_digest(ref) == res["out_digest"]
     if not train:
         m64, _, _ = M.build(w, cfg)

@@ -1,6 +1,6 @@
 # WebGPU backend (`truestar check --backends webgpu`)
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Browser and native WebGPU runs give wrong answers that users find by hand, in production, by
 comparing with WASM (onnxruntime#28976, #29651, transformers.js#1728; gap research item 4).

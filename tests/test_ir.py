@@ -50,19 +50,19 @@ BATCH = ({0: Dim("B", min=1, max=64)},)
 
 
 def _resnet18():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.resnet18().eval()), (2, 3, 64, 64)
 
 
 def _mobilenet_v3_small():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.mobilenet_v3_small().eval()), (2, 3, 64, 64)
 
 
 def _mobilenet_v2():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.mobilenet_v2().eval()), (2, 3, 64, 64)
 
@@ -167,7 +167,7 @@ def test_printer_shows_program_and_shapes():
 
 
 def test_shape_error_at_import_names_op_shapes_and_line():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     model = torchvision.models.resnet18().eval()
     ep = torch.export.export(model, (torch.randn(2, 3, 64, 64),), dynamic_shapes=BATCH)
     with pytest.raises(ir.ShapeError) as e:
@@ -349,8 +349,8 @@ def test_broken_reference_op_is_caught(monkeypatch):
 def test_reference_checks_its_own_output_types(monkeypatch):
     """A kernel that returns the wrong shape is an error, never a silent result."""
     _, shape, prog = imported("resnet18", False)
-    monkeypatch.setitem(reference.IMPLS, "adaptive_avg_pool2d", lambda a, args, s: args[0])
-    with pytest.raises(ir.IRError, match="adaptive_avg_pool2d produced"):
+    monkeypatch.setitem(reference.IMPLS, "max_pool2d", lambda a, args, s: args[0])
+    with pytest.raises(ir.IRError, match="max_pool2d produced"):
         ir.run(prog, torch.randn(*shape))
 
 

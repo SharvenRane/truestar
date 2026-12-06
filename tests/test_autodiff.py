@@ -316,6 +316,18 @@ case("linear_attention_state_chained", [(1, 3, 2, 3), (1, 3, 2, 3), (1, 3, 2, 2)
          "linear_attention_state", q, k, v, g, None,
          b.op_multi("linear_attention_state", q, k, v, g, None, None, rule="add", scale=1.0)[1],
          rule="add", scale=1.0)[0], _linattn_state_prep())
+# the short causal convolution with its state (causal_conv_state, truestar.linattn.conv_state): two
+# differentiable results; with SiLU, bias and a state; the identity from zeros; the state alone
+case("causal_conv_state", [(2, 3, 5), (2, 3, 4), (3, 4), (3,)],
+     lambda b, x, s0, w, bb: list(b.op_multi("causal_conv_state", x, s0, w, bb, width=4, activation="silu")))
+case("causal_conv_state_from_zeros", [(1, 3, 4), (3, 3)],
+     lambda b, x, w: b.op_multi("causal_conv_state", x, None, w, None, width=2, activation="")[0])
+# the state alone never reads w (its exact cotangent there is zero, which the relative error against
+# finite difference noise cannot grade), so w also feeds the output directly: every operand then
+# has a real gradient, and the op's zero contribution to w's is checked inside it
+case("causal_conv_state_state_only", [(2, 2, 2), (2, 2, 3), (2, 3)],
+     lambda b, x, s0, w: b.op("add", b.op_multi("causal_conv_state", x, s0, w, None, width=3, activation="silu")[1],
+                              b.op("mul", w, w)))
 case("attention", [(2, 3, 4, 6), (2, 3, 5, 6), (2, 3, 5, 4)],
      lambda b, q, k, v: b.op("attention", q, k, v, None, scale=None, is_causal=False))
 case("attention_bool_mask", [(2, 4, 6), (2, 5, 6), (2, 5, 3), (4, 5)],
@@ -520,10 +532,11 @@ case("reciprocal", [(3, 4)], lambda b, x: b.op("reciprocal", x), positive())
 case("abs", [(4, 5)], lambda b, x: b.op("abs", x), kinks([0.0]))
 case("cast_f32_roundtrip", [(3, 4)], lambda b, x: b.op("cast", b.op("cast", x, dtype=torch.float32), dtype=F64))
 case("log_softmax", [(3, 5)], lambda b, x: b.op("log_softmax", x, dim=-1))
-# EW-12: ignored row 1, an out of range target (row 3) and an ignore_index that is not a class
+# EW-12: ignored row 1 and an ignore_index that is not a class (an out of range target is refused at
+# run time since review, test_native_linear_ce.py)
 for _red in ("mean", "sum"):
     case(f"fused_cross_entropy_{_red}", [(4, 5)],
-         lambda b, x, _red=_red: b.op("fused_cross_entropy", x, b.param("ce_t", torch.tensor([1, -100, 4, 7])),
+         lambda b, x, _red=_red: b.op("fused_cross_entropy", x, b.param("ce_t", torch.tensor([1, -100, 4, 0])),
                                       reduction=_red, label_smoothing=0.0, ignore_index=-100))
     case(f"linear_cross_entropy_{_red}", [(4, 3), (5, 3), (5,)],
          lambda b, x, w, bias, _red=_red: b.op("linear_cross_entropy", x, w, bias,
@@ -638,8 +651,8 @@ def chain(b, x, w):
 case("chain_two_outputs", [(3, 5), (4, 5)], chain)
 
 
-def custom_vjp_case(b, x, w):
-    """custom_vjp (ir/custom_vjp.py): the rule inlines the bwd region; this checks the inlining.
+def custom_grad_case(b, x, w):
+    """custom_grad (ir/custom_grad.py): the rule inlines the bwd region; this checks the inlining.
     Wrong user rules are refused at registration, tests/test_custom_grad.py."""
     def region(name, types):
         r = ir.Builder(name)
@@ -652,10 +665,10 @@ def custom_vjp_case(b, x, w):
     dw = bb.op("mul", bb.op("sum", bb.op("mul", bg, bx), dims=[0], keepdim=False),
                bb.op("sub", one, bb.op("mul", t, t)))
     bwd = bb.build([bb.op("mul", bg, t), dw])
-    return b.op("custom_vjp", x, w, fwd=fwd, bwd=bwd, name="x_tanh_w")
+    return b.op("custom_grad", x, w, fwd=fwd, bwd=bwd, name="x_tanh_w")
 
 
-case("custom_vjp", [(3, 4), (4,)], custom_vjp_case)
+case("custom_grad", [(3, 4), (4,)], custom_grad_case)
 
 # the DFT (ir/fft.py): a mixed radix length (6 = 2 * 3) and a prime length (7), both directions;
 # atan2 with x > 0, away from the branch cut, broadcasting y against x
@@ -666,6 +679,8 @@ case("rfft_odd", [(3, 7)], lambda b, x: b.op("rfft", x))
 case("irfft_even", [(2, 4, 2)], lambda b, z: b.op("irfft", z, n=6))
 case("irfft_odd", [(3, 4, 2)], lambda b, z: b.op("irfft", z, n=7))
 case("atan2", [(3, 4), (4,)], lambda b, y, x: b.op("atan2", y, x), prep=positive(1))
+# the whole parameter free layer norm backward (ir/norm_rows_grad.py), differentiated through its lowering
+case("norm_rows_grad", [(2, 3, 5), (2, 3, 5), (2, 3, 5)], lambda b, x, y, g: b.op("norm_rows_grad", x, y, g, eps=1e-5))
 
 FD_RESULTS = {}
 
@@ -697,8 +712,11 @@ def test_every_ir_op_is_classified():
     table = autodiff.rule_table()
     assert len(IR_OPS) == 48
     assert [op for op in IR_OPS if op not in table] == []
+    # layer_norm has a reverse rule since 2026-11-30 (parameter free, last dim: kept whole, norm_rows_grad);
+    # with a weight or bias it is still lowered (grad_rules._whole_layer_norm), like vector_norm's split
+    assert table["layer_norm"] == "rule"
     assert {op for op, kind in table.items() if kind == "lowered"} == {
-        "batch_norm", "layer_norm", "attention", "group_norm", "rms_norm", "adaptive_max_pool2d",
+        "batch_norm", "attention", "group_norm", "rms_norm", "adaptive_max_pool2d", "norm_rows_grad",
         "attention_grad"}
     assert {op for op, kind in table.items() if kind == "no gradient"} == set(grad_rules.NONDIFF)
     # the added op is a real IR op: shape rule and reference kernel
@@ -1035,7 +1053,7 @@ def _mlp():
 
 
 def _resnet18():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.resnet18()), (3, 64, 64)
 
@@ -1052,7 +1070,7 @@ def _encoder_layer_gelu_prenorm():
 
 
 def _mobilenet_v3_small():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     torch.manual_seed(0)
     return randomize_norms(torchvision.models.mobilenet_v3_small()), (3, 64, 64)
 

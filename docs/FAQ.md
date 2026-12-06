@@ -56,7 +56,8 @@ Where it is not fair, and what Truestar does about it:
 
 * **Your model can downcast inside the reference.** `.float()`, `.to(torch.float32)` or
   `softmax(..., dtype=torch.float32)` round the float64 reference at that point, so it can share
-  rounding with the float32 backend and hide its error. Truestar does not flag such casts yet.
+  rounding with the float32 backend and hide its error. Truestar keeps such casts in float64 in the
+  reference run and says so (TS018); an in place copy into a narrower tensor still rounds and is named.
 * **The reference runs PyTorch's CPU float64 kernels**, so their bugs are inherited. The project
   found one itself: CPU float64 `sqrt` is not correctly rounded ([RANDOM.md](RANDOM.md)).
 * **Some formulas lose their digits in float32 whatever the kernel does.** Catastrophic
@@ -73,32 +74,35 @@ Where it is not fair, and what Truestar does about it:
   The CPU backend itself gets the floor only (no noise floor: it is the run the floor is calibrated
   on). Because the measure is
   over the whole tensor, one wrong row in a large bfloat16 tensor can stay under the floor (1 bad
-  row in 1024 gives about 0.031 against 0.04). A per element check is planned.
+  row in 1024 gives about 0.031 against 0.04). A leaf module within the floors is also judged per
+  element and per slice against the derived bound of a correct kernel (TS017).
 
 On clean real architectures the result is clean: MobileNetV3, EfficientNet B0, ViT B/16, ResNet50
 and BERT (random weights) report OK on CPU and an RTX 5070 Ti.
 
 ## Does Truestar give "the same answer on every chip"?
 
-No, and the docs no longer say so. Two different things are easy to mix up:
+Not on every chip. That is the goal; the claim is narrower, and the README tagline no longer makes
+the broad one (changed 2026-11-30). Two different things are easy to mix up:
 
 1. **`truestar check`** does not need bitwise equality. It asks whether each backend is within a
    stated bound of float64, and names where it is not. That works on any backend PyTorch runs on.
-2. **Truestar's experimental compiled executor** gave bitwise equal outputs on two GPUs in one
-   measurement. On an RTX 5070 Ti (70 SMs) and an RTX 5060 Laptop GPU (26 SMs), both sm_120, with
-   the same driver, CUDA 12.8, PyTorch 2.11, Triton 3.7.1 and cuDNN 9.19, the compiled float32
-   outputs of a small MLP, a TransformerEncoderLayer and resnet18 had identical SHA256 hashes, run
-   to run and across the two GPUs. Eager PyTorch matched across the two GPUs on the MLP and resnet18
-   and differed on the transformer layer. Batch 4, TF32 off, deterministic mode (no autotuning, no
-   split K).
+2. **The compiled executor** gives bitwise equal outputs across GPUs only where it was measured:
+   * float32, `deterministic=True`, TF32 off, PyTorch 2.11, Triton 3.7.1, measured on the 0.2 code (commits a73d121 and 9a9ad96; 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows): an RTX 5070 Ti and a Tesla
+     T4 agreed on an MLP, a TransformerEncoderLayer and a Llama style decode step at batch 1, 7, 64
+     and 256 (12 of 12 rows; eager PyTorch and torch.compile differed in every row), and a second
+     run (commit 9a9ad96) agreed across A10G, L4, L40S, H100 and an RTX 5060 laptop on the MLP and
+     transformer float32 rows ([CROSS_CHIP](CROSS_CHIP.md));
+   * float16, bfloat16 and TF32 split Ampere and Ada from Hopper and Blackwell, because the tensor
+     cores align products differently; the opt in portable tensor cores give 48 of 48 such rows equal
+     on A10G, L4 and H100 ([PORTABLE_TC](PORTABLE_TC.md));
+   * across vendors, the cross vendor mode gave the same bits on an RTX 5060 and a Radeon 780M for 19
+     of 19 kernel cases and 6 of 6 whole programs, at 1.5x to 27x the cost ([CROSS_VENDOR](CROSS_VENDOR.md)).
 
-What it does not mean: it is not a result across GPU architectures (both GPUs are consumer
-Blackwell), across vendors, across Triton or driver versions, in half precision, with TF32, or with
-tuned configs, and we expect differences there. The compiled output is not bit equal to PyTorch's
-(it differs on every case) or to float64; it is checked against float64 within a bound. resnet18's
-convolutions are cuDNN calls inside the executor, so their agreement is cuDNN's, not Truestar's. The
-script is `scripts/laptop_fingerprint.py`; the data is in [data/cross_chip/](data/cross_chip/). A
-third architecture is pending.
+What it does not mean: not tested on AMD datacenter GPUs, Apple or Intel GPUs or TPUs, not across
+PyTorch versions (only 2.11) or Triton versions (3.6.0 against 3.7.1 changed bits), not with tuned
+configs in the default mode, and convolutions follow cuDNN's algorithm choice. The compiled output is
+not bit equal to PyTorch's or to float64; it is checked against float64 within a bound.
 
 ## Does it find real bugs, or only planted ones?
 
@@ -118,40 +122,32 @@ report.
 Time and memory: one float64 forward pass on the CPU, one forward pass per backend, and one replay
 per module per backend, plus memory to hold each module's reference inputs. Op tracing runs only
 inside the first divergent module. Measured run times are pending a fair benchmark rerun; the
-five minute notebook ([five_minute_check.ipynb](../examples/notebooks/five_minute_check.ipynb))
+planted bug notebook ([planted_bug_check.ipynb](../examples/notebooks/planted_bug_check.ipynb))
 runs end to end on a CPU.
 
 ## Which platforms does it support?
 
-* Python 3.10 and 3.12 in CI, on Linux and Windows, CPU only. PyTorch 2.11 to 2.15
-  (pyproject.toml allows `>=2.11,<2.16`).
-* GPUs it has run on: an RTX 5070 Ti (Windows), an RTX 5060 Laptop GPU (the fingerprint run), and a
-  Tesla T4 on Kaggle, where only the 24 test first build suite ran, before the compiler existed.
-* MPS: GitHub hosted macOS 15 and 26 runners only (paravirtual GPU).
-* Not tested: ROCm, Intel XPU, physical Apple hardware, Python 3.11 and 3.13. A clean macOS install
-  is not in CI yet.
+* Python 3.10 and 3.12 in CI (`.github/workflows/ci.yml`), on Linux and Windows, CPU only; the
+  compatibility matrix covers Python 3.10 to 3.13. pyproject.toml allows `torch>=2.8,<2.16`
+  ([COMPATIBILITY.md](COMPATIBILITY.md) lists the versions tested together).
+* Hardware run: the list in the README's Limits section ([README](../README.md#limits)).
+* Not tested: Intel XPU, AMD datacenter GPUs, TPUs running Truestar programs.
 * `truestar check` itself needs no CUDA toolkit and no C++ compiler. Compiler and runtime backends
   (Inductor, ONNX Runtime, TensorRT) need their own packages and are never picked by default.
 
 ## Is it on PyPI?
 
-Not yet. Until it is, install from a checkout with `pip install .` after installing PyTorch.
+Yes: `pip install truestar` after installing PyTorch (CHANGELOG.md: 0.1.0 went to PyPI on
+2026-11-25). The examples come with a checkout.
 
 ## What is the license?
 
-Apache 2.0, including its patent grant. Author: Sharven Rane. Everything users depend on ships
+Apache 2.0, including its patent grant. Everything users depend on ships
 under that license; there is no closed core.
 
-## Names in the docs that differ from the code
+## Why did names change in 0.3?
 
-Some public names are being renamed so they do not collide with other projects. New docs use the
-new names; until the rename lands, the code still uses the old ones:
-
-| new name | in code today |
-|---|---|
-| `.tstar` artifact files | `.tsx` |
-| `@truestar.native` | `@truestar.function` |
-| `truestar.ir.batched` | `truestar.ir.vmap` |
-| `truestar.ir.pushforward` | `truestar.ir.jvp` |
-| `truestar.ir.jacobian(mode="forward" or "reverse")` | `truestar.ir.jacfwd`, `truestar.ir.jacrev` |
-| `truestar.assert_derived_close` | `truestar.assert_close` |
+0.3 renamed the public names that were taken from other projects, so every name is Truestar's own.
+The old names are removed, not kept as second names; using one raises an error that names its
+replacement. The full list, with how to move code over, is in CHANGELOG.md under 0.3.0,
+"Migrating from 0.2". Files written by 0.2 (`.tsx` artifacts and checkpoints) still load.

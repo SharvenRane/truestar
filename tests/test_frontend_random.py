@@ -14,7 +14,7 @@ from truestar.frontend.errors import FrontendError
 CUDA = torch.cuda.is_available()
 
 
-@truestar.function(seed=3)
+@truestar.native(seed=3)
 def noisy(x: Tensor["B", 16]):
     h = ops.dropout(x, 0.25)
     return h, ops.randn(h.shape), ops.rand((5,)), ops.randint(0, 10, (7,)), ops.bernoulli((9,), 0.3)
@@ -45,7 +45,7 @@ def test_implicit_keys_follow_seed_and_call_count():
 
 def test_same_seed_same_numbers_other_seed_other_numbers():
     def make(seed):
-        @truestar.function(seed=seed)
+        @truestar.native(seed=seed)
         def f(x: Tensor[8]):
             return x + ops.randn((8,))
         return f
@@ -63,8 +63,8 @@ def test_compiled_backends_draw_the_reference_bits(device):
         return h, ops.randn(h.shape), ops.rand((5,)), ops.randint(-3, 3, (7,))
 
     # one source, so the same sites; one compiled, one on the reference interpreter
-    f = truestar.function(seed=11, executor=CompiledExecutor(device, verify="all", allow_fallback=False))(body)
-    g = truestar.function(seed=11)(body)
+    f = truestar.native(seed=11, executor=CompiledExecutor(device, verify="all", allow_fallback=False))(body)
+    g = truestar.native(seed=11)(body)
 
     for b in (1, 3, 8):
         x = torch.randn(b, 16)
@@ -75,7 +75,7 @@ def test_compiled_backends_draw_the_reference_bits(device):
 
 
 def test_symbolic_loop_iterations_draw_fresh_numbers():
-    @truestar.function(seed=5)
+    @truestar.native(seed=5)
     def acc(x: Tensor["B", "T", 4]):
         h = ops.zeros((4,))
         for t in range(x.shape[1]):
@@ -90,11 +90,11 @@ def test_symbolic_loop_iterations_draw_fresh_numbers():
 
 
 def test_unrolled_loops_and_inlined_calls_get_their_own_sites():
-    @truestar.function
+    @truestar.native
     def inner(x: Tensor["B", 8]):
         return ops.dropout(x, 0.5)
 
-    @truestar.function
+    @truestar.native
     def outer(x: Tensor["B", 8]):
         y = inner(x)
         for i in range(2):
@@ -106,7 +106,7 @@ def test_unrolled_loops_and_inlined_calls_get_their_own_sites():
 
 
 def test_explicit_keys():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor[8], k: Tensor["i64"]):
         return ops.rand((8,), key=k, name="a"), ops.rand((8,), key=42, name="a2")
 
@@ -118,18 +118,18 @@ def test_explicit_keys():
 
 def test_errors_are_clear():
     with pytest.raises(FrontendError, match="duplicate_site|share the site"):
-        @truestar.function
+        @truestar.native
         def dup(x: Tensor[8]):
             return ops.rand((8,), name="a") + ops.rand((8,), name="a")
     with pytest.raises(FrontendError) as e:
-        @truestar.function
+        @truestar.native
         def torch_rand(x: Tensor[8]):
             return torch.rand(8) + x
     assert "ops.rand" in e.value.to_dict()["suggestion"]
     with pytest.raises(TypeError, match="needs key="):
         ops.randn((3,))
     with pytest.raises(FrontendError, match="dropout probability"):
-        @truestar.function
+        @truestar.native
         def p_one(x: Tensor[8]):
             return ops.dropout(x, 1.0)
 
@@ -138,7 +138,7 @@ def test_dropout_gradient_is_the_scaled_mask():
     from truestar.ir import run
     from truestar.ir.autodiff import grad
 
-    @truestar.function(seed=9)
+    @truestar.native(seed=9)
     def f(x: Tensor[64]):
         return ops.sum(ops.dropout(x, 0.25))
 
@@ -150,7 +150,7 @@ def test_dropout_gradient_is_the_scaled_mask():
 
 
 def test_eval_dropout_and_torch_alias():
-    @truestar.function
+    @truestar.native
     def f(x: Tensor[8]):
         return F.dropout(x, 0.5, False) + ops.dropout(x, 0.5, training=False)
 
@@ -160,11 +160,11 @@ def test_eval_dropout_and_torch_alias():
 
 
 def test_batch_norm_training_returns_new_state():
-    @truestar.function
+    @truestar.native
     def bn(x: Tensor["B", 4, 5, 5], w: Tensor[4], b: Tensor[4], m: Tensor[4], v: Tensor[4]):
         return ops.batch_norm(x, w, b, m, v, training=True, momentum=0.2)
 
-    @truestar.function
+    @truestar.native
     def bn_eval(x: Tensor["B", 4, 5, 5], w: Tensor[4], b: Tensor[4], m: Tensor[4], v: Tensor[4]):
         return ops.batch_norm(x, w, b, m, v)
 

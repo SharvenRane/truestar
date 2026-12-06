@@ -2,7 +2,7 @@
 
     python examples/cookbook/catch_lying_runtime.py        # CPU, about 15 s
 
-1. Export a model once to a Truestar artifact (`.tsx`); the export itself is refused unless the
+1. Export a model once to a Truestar artifact (`.tstar`); the export itself is refused unless the
    file matches the model.
 2. `conform` runs the file in its runtimes (the float64 reference interpreter and the compiled CPU
    executor) on 8 samples and judges each against the model in float64: conversion (the file's
@@ -47,12 +47,12 @@ def main():
     torch.manual_seed(0)
     model, x = Classifier().eval(), torch.randn(64, 16)
     with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "classifier.tsx")
+        path = os.path.join(tmp, "classifier.tstar")
         export(model, x, path)
 
-        honest = conform(model, x, path, runtimes=["tsx:reference", "tsx:cpu"])
+        honest = conform(model, x, path, runtimes=["tstar:reference", "tstar:cpu"])
         print(honest.to_text())
-        lying = conform(model, x, path, runtimes=["tsx:cpu"], options={"tsx:cpu": {"fault_outputs": half_precision}})
+        lying = conform(model, x, path, runtimes=["tstar:cpu"], options={"tstar:cpu": {"fault_outputs": half_precision}})
         print("\nthe same runtime, returning float16 rounded results:")
         print(lying.to_text())
     ok = all(r.status == "ok" for r in honest.results) and lying.results[0].status != "ok"

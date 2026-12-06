@@ -94,7 +94,9 @@ def _op(n: Node, args: List[Optional[torch.Tensor]], dims=None) -> torch.Tensor:
     if op == "index" and len(args) == 2:
         return F.embedding(args[1], x)
     if op == "mean":
-        return x.mean(dim=a.get("dim"), keepdim=bool(a.get("keepdim", False)))
+        dims = a.get("dims", a.get("dim"))   # the IR attribute is "dims" (0.2 read "dim": every axis)
+        return x.mean(dim=None if dims is None else ([dims] if isinstance(dims, int) else list(dims)),
+                      keepdim=bool(a.get("keepdim", False)))
     if op == "attention":
         return _attention(args[0], args[1], args[2], args[3], a)
     if op == "cat":

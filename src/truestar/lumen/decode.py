@@ -56,7 +56,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from . import driver
-from .errors import LumenError, Unsupported
+from .errors import LumenError, Unsupported, require_sm80_forms
 from .gemm import _G, assemble, ptxas
 
 DTYPES = {"float16": "f16", "bfloat16": "bf16"}
@@ -742,6 +742,7 @@ def compile_decode(D: int, dtype: str, cfg: Optional[DecodeConfig] = None, arch:
         return k
     t0 = time.perf_counter()
     text = generate(D, dtype, cfg, arch)
+    require_sm80_forms(text, arch, f"{dtype} decode attention D {D}")
     t1 = time.perf_counter()
     smem = _smem_bytes(D, cfg)
     vinfo = {}

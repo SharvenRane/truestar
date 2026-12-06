@@ -1,0 +1,6563 @@
+{
+ "rows": [
+  {
+   "autocast_cuda": {
+    "linear": "bfloat16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "bfloat16",
+    "silu": "bfloat16",
+    "rsqrt": "float32",
+    "mean": "bfloat16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 0.99304,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.95081,
+      "t_hi": 1.01806,
+      "boot_lo": 0.95843,
+      "boot_hi": 1.00104,
+      "geo_ratio": 0.98386,
+      "half_width": 0.03476,
+      "decisive": false
+     },
+     "truestar|compile": {
+      "ratio": 0.96981,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.94043,
+      "t_hi": 0.98906,
+      "boot_lo": 0.94592,
+      "boot_hi": 0.97834,
+      "geo_ratio": 0.96444,
+      "half_width": 0.02553,
+      "decisive": false
+     },
+     "truestar|autotune": {
+      "ratio": 0.87364,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.83651,
+      "t_hi": 0.89379,
+      "boot_lo": 0.8458,
+      "boot_hi": 0.88067,
+      "geo_ratio": 0.86468,
+      "half_width": 0.03367,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.93199,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.88617,
+      "t_hi": 0.96456,
+      "boot_lo": 0.89898,
+      "boot_hi": 0.94385,
+      "geo_ratio": 0.92454,
+      "half_width": 0.04329,
+      "decisive": false
+     },
+     "graph|eager": {
+      "ratio": 1.1059,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.09699,
+      "t_hi": 1.11093,
+      "boot_lo": 1.10134,
+      "boot_hi": 1.11071,
+      "geo_ratio": 1.10394,
+      "half_width": 0.00633,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 1.08002,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.06033,
+      "t_hi": 1.10441,
+      "boot_lo": 1.06717,
+      "boot_hi": 1.09326,
+      "geo_ratio": 1.08215,
+      "half_width": 0.02058,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.97292,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.95991,
+      "t_hi": 0.98061,
+      "boot_lo": 0.96525,
+      "boot_hi": 0.97711,
+      "geo_ratio": 0.97021,
+      "half_width": 0.01072,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.03791,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.02461,
+      "t_hi": 1.05029,
+      "boot_lo": 1.03012,
+      "boot_hi": 1.04335,
+      "geo_ratio": 1.03737,
+      "half_width": 0.01245,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:34:18+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.03,
+      "temp_c": 38.15,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:34:18-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:34:18+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.03,
+      "temp_c": 38.15,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:34:18-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:34:18+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      2.4975039958953857,
+      2.004703998565674,
+      1.9339840412139893,
+      1.8952000141143799,
+      1.8838720321655273
+     ],
+     [
+      1.9639999866485596,
+      1.8952959775924683,
+      1.87772798538208,
+      1.8855680227279663,
+      1.901792049407959
+     ],
+     [
+      1.9496320486068726,
+      1.8801599740982056,
+      1.8691519498825073,
+      1.8761279582977295,
+      1.8714239597320557
+     ],
+     [
+      1.963744044303894,
+      2.051392078399658,
+      2.1818881034851074,
+      1.8972480297088623,
+      1.8866560459136963
+     ],
+     [
+      1.923583984375,
+      1.894976019859314,
+      1.865664005279541,
+      1.9171520471572876,
+      1.874176025390625
+     ]
+    ],
+    "graph": [
+     [
+      1.7575039863586426,
+      1.714176058769226,
+      1.7203199863433838,
+      1.6885759830474854,
+      1.6957440376281738
+     ],
+     [
+      1.7266240119934082,
+      1.691648006439209,
+      1.6926720142364502,
+      1.6998399496078491,
+      1.7018879652023315
+     ],
+     [
+      1.704416036605835,
+      1.7018879652023315,
+      1.696768045425415,
+      1.7008639574050903,
+      1.6926720142364502
+     ],
+     [
+      1.719871997833252,
+      1.703935980796814,
+      1.6998399496078491,
+      1.698815941810608,
+      1.698815941810608
+     ],
+     [
+      1.7127679586410522,
+      1.7079999446868896,
+      1.6998399496078491,
+      1.7029119729995728,
+      1.7111040353775024
+     ]
+    ],
+    "eager": [
+     [
+      2.233344078063965,
+      1.9046399593353271,
+      1.8903039693832397,
+      1.8800640106201172,
+      1.879040002822876
+     ],
+     [
+      1.9322880506515503,
+      1.903615951538086,
+      1.8759679794311523,
+      1.8831679821014404,
+      1.8657280206680298
+     ],
+     [
+      1.9077119827270508,
+      1.8718719482421875,
+      1.8831360340118408,
+      1.866752028465271,
+      1.8657280206680298
+     ],
+     [
+      1.9066879749298096,
+      1.8821120262145996,
+      1.901568055152893,
+      1.8821120262145996,
+      1.8738880157470703
+     ],
+     [
+      1.9691519737243652,
+      1.8769919872283936,
+      1.8810880184173584,
+      1.8882559537887573,
+      1.866752028465271
+     ]
+    ],
+    "compile": [
+     [
+      2.140160083770752,
+      1.8820799589157104,
+      1.8186240196228027,
+      1.8186240196228027,
+      1.8677760362625122
+     ],
+     [
+      1.908735990524292,
+      1.8462719917297363,
+      1.8606079816818237,
+      1.8298879861831665,
+      1.8268159627914429
+     ],
+     [
+      1.8636800050735474,
+      1.8165760040283203,
+      1.8114559650421143,
+      1.8288639783859253,
+      1.8380800485610962
+     ],
+     [
+      1.8749439716339111,
+      1.9005440473556519,
+      1.8257919549942017,
+      1.8575359582901,
+      1.810431957244873
+     ],
+     [
+      1.8718719482421875,
+      1.861631989479065,
+      1.8227200508117676,
+      1.8165760040283203,
+      1.8206720352172852
+     ]
+    ],
+    "autotune": [
+     [
+      1.7663999795913696,
+      1.6578559875488281,
+      1.6650240421295166,
+      1.6486400365829468,
+      1.6558079719543457
+     ],
+     [
+      1.6762559413909912,
+      1.6588799953460693,
+      1.6465920209884644,
+      1.644544005393982,
+      1.6455680131912231
+     ],
+     [
+      1.6711679697036743,
+      1.6476160287857056,
+      1.6599040031433105,
+      1.644544005393982,
+      1.6558079719543457
+     ],
+     [
+      1.6680959463119507,
+      1.6660480499267578,
+      1.649664044380188,
+      1.6609280109405518,
+      1.6609280109405518
+     ],
+     [
+      1.661952018737793,
+      1.6537599563598633,
+      1.6476160287857056,
+      1.6394239664077759,
+      1.6424959897994995
+     ]
+    ],
+    "eager_graph": [
+     [
+      1.7756160497665405,
+      1.7612799406051636,
+      1.7643519639968872,
+      1.7551360130310059,
+      1.768447995185852
+     ],
+     [
+      1.760256052017212,
+      1.7704960107803345,
+      1.7551360130310059,
+      1.7827839851379395,
+      1.773568034172058
+     ],
+     [
+      1.7766400575637817,
+      1.7592320442199707,
+      1.7704960107803345,
+      1.7797119617462158,
+      1.7766400575637817
+     ],
+     [
+      1.7745920419692993,
+      1.7551360130310059,
+      1.7623039484024048,
+      1.7653759717941284,
+      1.7715200185775757
+     ],
+     [
+      1.7643519639968872,
+      1.756160020828247,
+      1.7612799406051636,
+      1.7756160497665405,
+      1.7663999795913696
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "truestar",
+   "median_ms": 1.895,
+   "min_ms": 1.866,
+   "n": 25,
+   "build_s": 0.44,
+   "compile_s": 0.25,
+   "first_call_s": 82.3,
+   "verify_s": 66.87,
+   "fallbacks": 0,
+   "kernels": 29,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 794.3,
+   "step_peak_mib": 85.0,
+   "held_mib": 184.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "graph",
+   "median_ms": 1.702,
+   "min_ms": 1.689,
+   "n": 25,
+   "build_s": 0.22,
+   "compile_s": 0.07,
+   "first_call_s": 65.02,
+   "verify_s": 64.65,
+   "fallbacks": 0,
+   "kernels": 29,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 535.3,
+   "capture_peak_mib": 277.1,
+   "step_peak_mib": 0.0,
+   "held_mib": 192.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "eager",
+   "median_ms": 1.882,
+   "min_ms": 1.866,
+   "n": 25,
+   "first_call_s": 0.04,
+   "first_call_peak_mib": 305.4,
+   "step_peak_mib": 121.0,
+   "held_mib": 209.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "compile",
+   "median_ms": 1.838,
+   "min_ms": 1.81,
+   "n": 25,
+   "first_call_s": 0.49,
+   "first_call_peak_mib": 288.1,
+   "step_peak_mib": 117.1,
+   "held_mib": 192.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "autotune",
+   "median_ms": 1.656,
+   "min_ms": 1.639,
+   "n": 25,
+   "first_call_s": 1.65,
+   "first_call_peak_mib": 270.9,
+   "step_peak_mib": 0.0,
+   "held_mib": 174.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "bfloat16",
+   "side": "eager_graph",
+   "median_ms": 1.766,
+   "min_ms": 1.755,
+   "n": 25,
+   "first_call_s": 0.06,
+   "first_call_peak_mib": 350.6,
+   "loss_scale": null,
+   "held_mib": 228.6,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 154.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "float16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "float16",
+    "silu": "float16",
+    "rsqrt": "float32",
+    "mean": "float16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "mlp",
+   "dtype": "float16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 1.10662,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.05085,
+      "t_hi": 1.15848,
+      "boot_lo": 1.07639,
+      "boot_hi": 1.12734,
+      "geo_ratio": 1.10335,
+      "half_width": 0.04996,
+      "decisive": false
+     },
+     "truestar|compile": {
+      "ratio": 1.09936,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.01729,
+      "t_hi": 1.16768,
+      "boot_lo": 1.06038,
+      "boot_hi": 1.1208,
+      "geo_ratio": 1.0899,
+      "half_width": 0.07137,
+      "decisive": false
+     },
+     "truestar|autotune": {
+      "ratio": 0.97317,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.92019,
+      "t_hi": 1.01827,
+      "boot_lo": 0.94754,
+      "boot_hi": 0.9871,
+      "geo_ratio": 0.96799,
+      "half_width": 0.05194,
+      "decisive": false
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.94659,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.89172,
+      "t_hi": 0.996,
+      "boot_lo": 0.92073,
+      "boot_hi": 0.96349,
+      "geo_ratio": 0.94242,
+      "half_width": 0.05686,
+      "decisive": false
+     },
+     "graph|eager": {
+      "ratio": 1.30879,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.30327,
+      "t_hi": 1.32379,
+      "boot_lo": 1.30536,
+      "boot_hi": 1.32041,
+      "geo_ratio": 1.31349,
+      "half_width": 0.00784,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 1.30022,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.27546,
+      "t_hi": 1.31986,
+      "boot_lo": 1.28632,
+      "boot_hi": 1.30738,
+      "geo_ratio": 1.29747,
+      "half_width": 0.01726,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 1.15097,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.14803,
+      "t_hi": 1.15668,
+      "boot_lo": 1.14813,
+      "boot_hi": 1.15561,
+      "geo_ratio": 1.15234,
+      "half_width": 0.00376,
+      "decisive": false
+     },
+     "graph|eager_graph": {
+      "ratio": 1.11954,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.11341,
+      "t_hi": 1.13046,
+      "boot_lo": 1.11664,
+      "boot_hi": 1.12844,
+      "geo_ratio": 1.1219,
+      "half_width": 0.00762,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:36:57+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.61,
+      "temp_c": 34.56,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:36:57-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:36:57+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.61,
+      "temp_c": 34.56,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:36:58-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:36:57+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      2.9467198848724365,
+      2.3687360286712646,
+      2.2294719219207764,
+      2.1412479877471924,
+      2.1775999069213867
+     ],
+     [
+      2.208735942840576,
+      2.0921919345855713,
+      2.072000026702881,
+      2.0882558822631836,
+      2.0533759593963623
+     ],
+     [
+      2.1604158878326416,
+      2.0965120792388916,
+      2.118112087249756,
+      2.155103921890259,
+      2.0694398880004883
+     ],
+     [
+      2.453183889389038,
+      2.149280071258545,
+      2.0970559120178223,
+      2.134752035140991,
+      2.0498878955841064
+     ],
+     [
+      2.132607936859131,
+      2.117311954498291,
+      2.0615360736846924,
+      2.0661439895629883,
+      2.0831360816955566
+     ]
+    ],
+    "graph": [
+     [
+      1.8323839902877808,
+      1.7909760475158691,
+      1.7960959672927856,
+      1.8012160062789917,
+      1.7827839851379395
+     ],
+     [
+      1.8037760257720947,
+      1.810431957244873,
+      1.7889280319213867,
+      1.7786879539489746,
+      1.7817599773406982
+     ],
+     [
+      1.7951359748840332,
+      1.7848320007324219,
+      1.7745920419692993,
+      1.8114559650421143,
+      1.7838079929351807
+     ],
+     [
+      1.7909120321273804,
+      1.8114559650421143,
+      1.7848320007324219,
+      1.7889280319213867,
+      1.7920000553131104
+     ],
+     [
+      1.7917120456695557,
+      1.7838079929351807,
+      1.785856008529663,
+      1.7838079929351807,
+      1.798143982887268
+     ]
+    ],
+    "eager": [
+     [
+      2.708479881286621,
+      2.391040086746216,
+      2.371583938598633,
+      2.3357439041137695,
+      2.3265280723571777
+     ],
+     [
+      2.3736319541931152,
+      2.3398399353027344,
+      2.3019518852233887,
+      2.3541760444641113,
+      2.3592960834503174
+     ],
+     [
+      2.348031997680664,
+      2.3162879943847656,
+      2.3357439041137695,
+      2.4084479808807373,
+      2.298880100250244
+     ],
+     [
+      2.337791919708252,
+      2.331648111343384,
+      2.343935966491699,
+      2.343935966491699,
+      2.3541440963745117
+     ],
+     [
+      2.3859200477600098,
+      2.3828160762786865,
+      2.3009281158447266,
+      2.3459839820861816,
+      2.313215970993042
+     ]
+    ],
+    "compile": [
+     [
+      2.619391918182373,
+      2.4299519062042236,
+      2.2999041080474854,
+      2.2947840690612793,
+      2.257920026779175
+     ],
+     [
+      2.357248067855835,
+      2.3203840255737305,
+      2.3398399353027344,
+      2.32857608795166,
+      2.333695888519287
+     ],
+     [
+      2.333695888519287,
+      2.3306241035461426,
+      2.309119939804077,
+      2.322432041168213,
+      2.2917120456695557
+     ],
+     [
+      2.3367679119110107,
+      2.3162879943847656,
+      2.3255040645599365,
+      2.313215970993042,
+      2.317312002182007
+     ],
+     [
+      2.3859200477600098,
+      2.3613440990448,
+      2.309119939804077,
+      2.3347840309143066,
+      2.3296000957489014
+     ]
+    ],
+    "autotune": [
+     [
+      2.1135358810424805,
+      2.056191921234131,
+      2.0725760459899902,
+      2.076672077178955,
+      2.045952081680298
+     ],
+     [
+      2.06441593170166,
+      2.0480000972747803,
+      2.041856050491333,
+      2.061311960220337,
+      2.0633599758148193
+     ],
+     [
+      2.071552038192749,
+      2.0500481128692627,
+      2.0612800121307373,
+      2.0531198978424072,
+      2.0633599758148193
+     ],
+     [
+      2.1043200492858887,
+      2.0449280738830566,
+      2.070528030395508,
+      2.0592639446258545,
+      2.037760019302368
+     ],
+     [
+      2.091007947921753,
+      2.0551679134368896,
+      2.0551679134368896,
+      2.076672077178955,
+      2.0490241050720215
+     ]
+    ],
+    "eager_graph": [
+     [
+      1.9957760572433472,
+      1.99782395362854,
+      2.011136054992676,
+      2.021375894546509,
+      2.0152320861816406
+     ],
+     [
+      2.0152320861816406,
+      1.9957760572433472,
+      1.9998719692230225,
+      2.0049920082092285,
+      1.9998719692230225
+     ],
+     [
+      2.0049920082092285,
+      1.9998719692230225,
+      2.0049920082092285,
+      2.0008959770202637,
+      2.0193281173706055
+     ],
+     [
+      2.0049920082092285,
+      2.0183041095733643,
+      2.0049920082092285,
+      2.017280101776123,
+      2.0060160160064697
+     ],
+     [
+      2.0152320861816406,
+      1.9937280416488647,
+      2.007040023803711,
+      2.017280101776123,
+      2.027519941329956
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "truestar",
+   "median_ms": 2.118,
+   "min_ms": 2.05,
+   "n": 25,
+   "build_s": 0.27,
+   "compile_s": 0.24,
+   "first_call_s": 84.29,
+   "verify_s": 69.61,
+   "fallbacks": 0,
+   "kernels": 35,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 612.2,
+   "step_peak_mib": 85.1,
+   "held_mib": 140.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "graph",
+   "median_ms": 1.791,
+   "min_ms": 1.775,
+   "n": 25,
+   "build_s": 0.24,
+   "compile_s": 0.15,
+   "first_call_s": 70.21,
+   "verify_s": 69.85,
+   "fallbacks": 0,
+   "kernels": 35,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 594.3,
+   "capture_peak_mib": 277.2,
+   "step_peak_mib": 0.0,
+   "held_mib": 192.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "eager",
+   "median_ms": 2.344,
+   "min_ms": 2.299,
+   "n": 25,
+   "first_call_s": 0.02,
+   "first_call_peak_mib": 305.4,
+   "step_peak_mib": 121.0,
+   "held_mib": 209.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "compile",
+   "median_ms": 2.329,
+   "min_ms": 2.258,
+   "n": 25,
+   "first_call_s": 0.12,
+   "first_call_peak_mib": 288.1,
+   "step_peak_mib": 117.1,
+   "held_mib": 192.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "autotune",
+   "median_ms": 2.061,
+   "min_ms": 2.038,
+   "n": 25,
+   "first_call_s": 1.86,
+   "first_call_peak_mib": 270.9,
+   "step_peak_mib": 0.0,
+   "held_mib": 174.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "mlp",
+   "dtype": "float16",
+   "side": "eager_graph",
+   "median_ms": 2.005,
+   "min_ms": 1.994,
+   "n": 25,
+   "first_call_s": 0.05,
+   "first_call_peak_mib": 350.6,
+   "loss_scale": "dynamic loss scale, on device",
+   "held_mib": 228.6,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 314.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "bfloat16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "bfloat16",
+    "silu": "bfloat16",
+    "rsqrt": "float32",
+    "mean": "bfloat16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "tel",
+   "dtype": "bfloat16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 0.93392,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.87483,
+      "t_hi": 0.98947,
+      "boot_lo": 0.89312,
+      "boot_hi": 0.94986,
+      "geo_ratio": 0.93038,
+      "half_width": 0.06351,
+      "decisive": false
+     },
+     "truestar|compile": {
+      "ratio": 0.74293,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.6873,
+      "t_hi": 0.79182,
+      "boot_lo": 0.70795,
+      "boot_hi": 0.75787,
+      "geo_ratio": 0.73771,
+      "half_width": 0.07334,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.69824,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.6489,
+      "t_hi": 0.74275,
+      "boot_lo": 0.66304,
+      "boot_hi": 0.7129,
+      "geo_ratio": 0.69424,
+      "half_width": 0.06987,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.88808,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.82479,
+      "t_hi": 0.94345,
+      "boot_lo": 0.84239,
+      "boot_hi": 0.90323,
+      "geo_ratio": 0.88213,
+      "half_width": 0.06952,
+      "decisive": true
+     },
+     "graph|eager": {
+      "ratio": 1.17042,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.16571,
+      "t_hi": 1.18275,
+      "boot_lo": 1.16834,
+      "boot_hi": 1.17938,
+      "geo_ratio": 1.1742,
+      "half_width": 0.00728,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 0.93107,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.9193,
+      "t_hi": 0.94293,
+      "boot_lo": 0.92632,
+      "boot_hi": 0.94061,
+      "geo_ratio": 0.93104,
+      "half_width": 0.01277,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.87506,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.86855,
+      "t_hi": 0.88386,
+      "boot_lo": 0.87315,
+      "boot_hi": 0.88249,
+      "geo_ratio": 0.87617,
+      "half_width": 0.00878,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.11297,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.10867,
+      "t_hi": 1.11794,
+      "boot_lo": 1.11032,
+      "boot_hi": 1.11655,
+      "geo_ratio": 1.1133,
+      "half_width": 0.00417,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:38:15+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.1,
+      "temp_c": 34.3,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:38:15-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:38:15+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 71.1,
+      "temp_c": 34.3,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:38:15-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:38:15+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      4.074495792388916,
+      2.8528640270233154,
+      2.795520067214966,
+      2.7452800273895264,
+      3.136512041091919
+     ],
+     [
+      2.7996160984039307,
+      2.6520960330963135,
+      2.743295907974243,
+      2.7013120651245117,
+      2.6746881008148193
+     ],
+     [
+      2.826240062713623,
+      2.6808319091796875,
+      2.623487949371338,
+      2.60915207862854,
+      2.668544054031372
+     ],
+     [
+      2.867136001586914,
+      2.6716160774230957,
+      2.605056047439575,
+      2.629631996154785,
+      2.642944097518921
+     ],
+     [
+      2.836479902267456,
+      2.689023971557617,
+      2.613248109817505,
+      2.564095973968506,
+      2.634752035140991
+     ]
+    ],
+    "graph": [
+     [
+      2.1770238876342773,
+      2.141184091567993,
+      2.1493759155273438,
+      2.144256114959717,
+      2.1370880603790283
+     ],
+     [
+      2.151423931121826,
+      2.1360321044921875,
+      2.140160083770752,
+      2.135999917984009,
+      2.1319680213928223
+     ],
+     [
+      2.145279884338379,
+      2.141184091567993,
+      2.12992000579834,
+      2.1381120681762695,
+      2.136064052581787
+     ],
+     [
+      2.15449595451355,
+      2.135040044784546,
+      2.12992000579834,
+      2.1575679779052734,
+      2.130944013595581
+     ],
+     [
+      2.1524479389190674,
+      2.148319959640503,
+      2.130944013595581,
+      2.1391360759735107,
+      2.1329920291900635
+     ]
+    ],
+    "eager": [
+     [
+      2.8139519691467285,
+      2.5466880798339844,
+      2.5026559829711914,
+      2.5241599082946777,
+      2.4924159049987793
+     ],
+     [
+      2.5282559394836426,
+      2.5374720096588135,
+      2.50163197517395,
+      2.500607967376709,
+      2.5077760219573975
+     ],
+     [
+      2.5036799907684326,
+      2.5026559829711914,
+      2.5036799907684326,
+      2.5333759784698486,
+      2.505728006362915
+     ],
+     [
+      2.5221118927001953,
+      2.5180160999298096,
+      2.496511936187744,
+      2.5282559394836426,
+      2.4995839595794678
+     ],
+     [
+      2.50982403755188,
+      2.4995839595794678,
+      2.500607967376709,
+      2.50163197517395,
+      2.50163197517395
+     ]
+    ],
+    "compile": [
+     [
+      2.2527999877929688,
+      2.0008320808410645,
+      1.9875839948654175,
+      1.9865599870681763,
+      1.9824639558792114
+     ],
+     [
+      2.0899839401245117,
+      1.9783680438995361,
+      1.97324800491333,
+      1.9763200283050537,
+      1.9824639558792114
+     ],
+     [
+      2.0695040225982666,
+      2.002943992614746,
+      2.011136054992676,
+      2.0039680004119873,
+      2.011136054992676
+     ],
+     [
+      2.0797441005706787,
+      1.9865599870681763,
+      1.9988479614257812,
+      1.977344036102295,
+      1.9763200283050537
+     ],
+     [
+      2.0776960849761963,
+      1.9886080026626587,
+      1.9967999458312988,
+      1.9916800260543823,
+      1.9814399480819702
+     ]
+    ],
+    "autotune": [
+     [
+      2.0193281173706055,
+      1.8769919872283936,
+      1.87391996383667,
+      1.8718719482421875,
+      1.861631989479065
+     ],
+     [
+      1.9589120149612427,
+      1.8698240518569946,
+      1.8718719482421875,
+      1.8698240518569946,
+      1.8728959560394287
+     ],
+     [
+      1.943552017211914,
+      1.8708479404449463,
+      1.8892799615859985,
+      1.8636800050735474,
+      1.8688000440597534
+     ],
+     [
+      1.9568639993667603,
+      1.866752028465271,
+      1.884160041809082,
+      1.8677760362625122,
+      1.884160041809082
+     ],
+     [
+      1.9568639993667603,
+      1.8657280206680298,
+      1.8647040128707886,
+      1.8677760362625122,
+      1.87391996383667
+     ]
+    ],
+    "eager_graph": [
+     [
+      2.3961598873138428,
+      2.3736319541931152,
+      2.3889920711517334,
+      2.3808000087738037,
+      2.3654398918151855
+     ],
+     [
+      2.3838720321655273,
+      2.372607946395874,
+      2.387968063354492,
+      2.3787519931793213,
+      2.371583938598633
+     ],
+     [
+      2.3981759548187256,
+      2.387968063354492,
+      2.3808000087738037,
+      2.3797760009765625,
+      2.367487907409668
+     ],
+     [
+      2.392064094543457,
+      2.3787519931793213,
+      2.3838720321655273,
+      2.3838720321655273,
+      2.3695359230041504
+     ],
+     [
+      2.392064094543457,
+      2.3859200477600098,
+      2.3797760009765625,
+      2.371583938598633,
+      2.372607946395874
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "truestar",
+   "median_ms": 2.681,
+   "min_ms": 2.564,
+   "n": 25,
+   "build_s": 1.5,
+   "compile_s": 0.68,
+   "first_call_s": 38.5,
+   "verify_s": 29.66,
+   "fallbacks": 0,
+   "kernels": 66,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.12591208802076145,
+   "first_call_peak_mib": 469.8,
+   "step_peak_mib": 174.9,
+   "held_mib": -27.7,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "graph",
+   "median_ms": 2.139,
+   "min_ms": 2.13,
+   "n": 25,
+   "build_s": 1.45,
+   "compile_s": 0.46,
+   "first_call_s": 30.25,
+   "verify_s": 29.81,
+   "fallbacks": 0,
+   "kernels": 66,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.12591208802076145,
+   "first_call_peak_mib": 287.3,
+   "capture_peak_mib": 200.8,
+   "step_peak_mib": 0.0,
+   "held_mib": 24.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "eager",
+   "median_ms": 2.504,
+   "min_ms": 2.492,
+   "n": 25,
+   "first_call_s": 0.03,
+   "first_call_peak_mib": 283.1,
+   "step_peak_mib": 252.8,
+   "held_mib": 43.2,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "compile",
+   "median_ms": 1.992,
+   "min_ms": 1.973,
+   "n": 25,
+   "first_call_s": 0.41,
+   "first_call_peak_mib": 185.9,
+   "step_peak_mib": 173.0,
+   "held_mib": 24.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "autotune",
+   "median_ms": 1.872,
+   "min_ms": 1.862,
+   "n": 25,
+   "first_call_s": 1.73,
+   "first_call_peak_mib": 232.8,
+   "step_peak_mib": 0.0,
+   "held_mib": 7.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "bfloat16",
+   "side": "eager_graph",
+   "median_ms": 2.381,
+   "min_ms": 2.365,
+   "n": 25,
+   "first_call_s": 0.03,
+   "first_call_peak_mib": 360.8,
+   "loss_scale": null,
+   "held_mib": 107.6,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 392.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "float16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "float16",
+    "silu": "float16",
+    "rsqrt": "float32",
+    "mean": "float16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "tel",
+   "dtype": "float16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 0.85477,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.81978,
+      "t_hi": 0.89414,
+      "boot_lo": 0.82766,
+      "boot_hi": 0.86662,
+      "geo_ratio": 0.85615,
+      "half_width": 0.04437,
+      "decisive": true
+     },
+     "truestar|compile": {
+      "ratio": 0.68764,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.65366,
+      "t_hi": 0.72127,
+      "boot_lo": 0.65898,
+      "boot_hi": 0.69861,
+      "geo_ratio": 0.68663,
+      "half_width": 0.05044,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.64764,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.61981,
+      "t_hi": 0.6748,
+      "boot_lo": 0.63017,
+      "boot_hi": 0.65799,
+      "geo_ratio": 0.64672,
+      "half_width": 0.04342,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.8076,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.77169,
+      "t_hi": 0.84881,
+      "boot_lo": 0.78167,
+      "boot_hi": 0.82292,
+      "geo_ratio": 0.80933,
+      "half_width": 0.04877,
+      "decisive": true
+     },
+     "graph|eager": {
+      "ratio": 1.18982,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.17931,
+      "t_hi": 1.20249,
+      "boot_lo": 1.18427,
+      "boot_hi": 1.19965,
+      "geo_ratio": 1.19084,
+      "half_width": 0.00978,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 0.95718,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.93762,
+      "t_hi": 0.97281,
+      "boot_lo": 0.94323,
+      "boot_hi": 0.96517,
+      "geo_ratio": 0.95505,
+      "half_width": 0.01859,
+      "decisive": false
+     },
+     "graph|autotune": {
+      "ratio": 0.90151,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.8892,
+      "t_hi": 0.91,
+      "boot_lo": 0.89364,
+      "boot_hi": 0.90683,
+      "geo_ratio": 0.89954,
+      "half_width": 0.01162,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.12417,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.11478,
+      "t_hi": 1.13676,
+      "boot_lo": 1.11884,
+      "boot_hi": 1.13073,
+      "geo_ratio": 1.12572,
+      "half_width": 0.00981,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:39:37+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 79.25,
+      "temp_c": 34.21,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:39:37-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:39:37+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 79.25,
+      "temp_c": 34.21,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:39:38-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:39:37+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      4.555776119232178,
+      3.140608072280884,
+      3.0955519676208496,
+      2.979840040206909,
+      2.993151903152466
+     ],
+     [
+      3.150847911834717,
+      2.9725759029388428,
+      2.8968958854675293,
+      2.949120044708252,
+      2.8969919681549072
+     ],
+     [
+      3.1784958839416504,
+      3.0064640045166016,
+      2.918272018432617,
+      2.879487991333008,
+      2.9030399322509766
+     ],
+     [
+      3.1498239040374756,
+      3.01363205909729,
+      2.998271942138672,
+      3.0003199577331543,
+      2.968575954437256
+     ],
+     [
+      3.121151924133301,
+      2.998271942138672,
+      2.9757440090179443,
+      2.9961600303649902,
+      2.8968958854675293
+     ]
+    ],
+    "graph": [
+     [
+      2.1943678855895996,
+      2.1688320636749268,
+      2.1626880168914795,
+      2.1616640090942383,
+      2.14630389213562
+     ],
+     [
+      2.170880079269409,
+      2.15449595451355,
+      2.1432321071624756,
+      2.14630389213562,
+      2.14630389213562
+     ],
+     [
+      2.1729280948638916,
+      2.1524479389190674,
+      2.1432321071624756,
+      2.1381120681762695,
+      2.1381120681762695
+     ],
+     [
+      2.1719040870666504,
+      2.1626880168914795,
+      2.1381120681762695,
+      2.1422080993652344,
+      2.1441919803619385
+     ],
+     [
+      2.174976110458374,
+      2.1565439701080322,
+      2.1473278999328613,
+      2.1565439701080322,
+      2.144256114959717
+     ]
+    ],
+    "eager": [
+     [
+      2.9040000438690186,
+      2.574336051940918,
+      2.562079906463623,
+      2.555903911590576,
+      2.559999942779541
+     ],
+     [
+      2.5557758808135986,
+      2.548736095428467,
+      2.5774080753326416,
+      2.5876479148864746,
+      2.5477120876312256
+     ],
+     [
+      2.556960105895996,
+      2.5538558959960938,
+      2.550784111022949,
+      2.5835518836975098,
+      2.5538558959960938
+     ],
+     [
+      2.561984062194824,
+      2.6060800552368164,
+      2.5477120876312256,
+      2.5722880363464355,
+      2.7708799839019775
+     ],
+     [
+      2.554879903793335,
+      2.91430401802063,
+      2.5610239505767822,
+      2.554879903793335,
+      2.6695680618286133
+     ]
+    ],
+    "compile": [
+     [
+      2.2773759365081787,
+      2.052095890045166,
+      2.033535957336426,
+      2.032639980316162,
+      2.0399041175842285
+     ],
+     [
+      2.164736032485962,
+      2.0398080348968506,
+      2.3541760444641113,
+      2.0602879524230957,
+      2.0541439056396484
+     ],
+     [
+      2.1626880168914795,
+      2.210815906524658,
+      2.0285439491271973,
+      2.036736011505127,
+      2.0357120037078857
+     ],
+     [
+      2.4596478939056396,
+      2.0684800148010254,
+      2.0602879524230957,
+      2.0695040225982666,
+      2.0776960849761963
+     ],
+     [
+      2.1678080558776855,
+      2.0633599758148193,
+      2.1985280513763428,
+      2.02239990234375,
+      2.023423910140991
+     ]
+    ],
+    "autotune": [
+     [
+      2.1073920726776123,
+      1.9599360227584839,
+      1.950719952583313,
+      1.947648048400879,
+      1.947648048400879
+     ],
+     [
+      2.041856050491333,
+      1.9251199960708618,
+      1.9292160272598267,
+      1.9148800373077393,
+      1.923967957496643
+     ],
+     [
+      2.008064031600952,
+      1.943552017211914,
+      1.9404799938201904,
+      1.9548159837722778,
+      1.9292160272598267
+     ],
+     [
+      2.0080959796905518,
+      1.9262399673461914,
+      1.9251519441604614,
+      1.9251199960708618,
+      1.9322240352630615
+     ],
+     [
+      2.012223958969116,
+      1.9240959882736206,
+      1.9404480457305908,
+      1.9220479726791382,
+      1.9271680116653442
+     ]
+    ],
+    "eager_graph": [
+     [
+      2.4289278984069824,
+      2.415616035461426,
+      2.4197120666503906,
+      2.436095952987671,
+      2.415616035461426
+     ],
+     [
+      2.4401919841766357,
+      2.4186880588531494,
+      2.427903890609741,
+      2.417664051055908,
+      2.4104959964752197
+     ],
+     [
+      2.4299519062042236,
+      2.427903890609741,
+      2.417664051055908,
+      2.4268798828125,
+      2.412544012069702
+     ],
+     [
+      2.4186880588531494,
+      2.4197120666503906,
+      2.422719955444336,
+      2.4238080978393555,
+      2.407423973083496
+     ],
+     [
+      2.437119960784912,
+      2.4186880588531494,
+      2.4268798828125,
+      2.4197120666503906,
+      2.4197120666503906
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "truestar",
+   "median_ms": 2.996,
+   "min_ms": 2.879,
+   "n": 25,
+   "build_s": 1.47,
+   "compile_s": 0.99,
+   "first_call_s": 42.16,
+   "verify_s": 30.12,
+   "fallbacks": 0,
+   "kernels": 73,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.17897514634738265,
+   "first_call_peak_mib": 505.0,
+   "step_peak_mib": 175.0,
+   "held_mib": -25.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "graph",
+   "median_ms": 2.152,
+   "min_ms": 2.138,
+   "n": 25,
+   "build_s": 1.5,
+   "compile_s": 0.79,
+   "first_call_s": 30.84,
+   "verify_s": 30.23,
+   "fallbacks": 0,
+   "kernels": 73,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.17897514634738265,
+   "first_call_peak_mib": 280.0,
+   "capture_peak_mib": 200.8,
+   "step_peak_mib": 0.0,
+   "held_mib": 24.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "eager",
+   "median_ms": 2.561,
+   "min_ms": 2.548,
+   "n": 25,
+   "first_call_s": 0.01,
+   "first_call_peak_mib": 283.6,
+   "step_peak_mib": 253.3,
+   "held_mib": 43.2,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "compile",
+   "median_ms": 2.06,
+   "min_ms": 2.022,
+   "n": 25,
+   "first_call_s": 0.2,
+   "first_call_peak_mib": 185.1,
+   "step_peak_mib": 175.0,
+   "held_mib": 24.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "autotune",
+   "median_ms": 1.94,
+   "min_ms": 1.915,
+   "n": 25,
+   "first_call_s": 2.26,
+   "first_call_peak_mib": 264.8,
+   "step_peak_mib": 0.0,
+   "held_mib": 7.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "tel",
+   "dtype": "float16",
+   "side": "eager_graph",
+   "median_ms": 2.42,
+   "min_ms": 2.407,
+   "n": 25,
+   "first_call_s": 0.03,
+   "first_call_peak_mib": 360.8,
+   "loss_scale": "dynamic loss scale, on device",
+   "held_mib": 107.6,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 474.4,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "bfloat16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "bfloat16",
+    "silu": "bfloat16",
+    "rsqrt": "float32",
+    "mean": "bfloat16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "llama",
+   "dtype": "bfloat16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 1.1328,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.01444,
+      "t_hi": 1.21805,
+      "boot_lo": 1.11736,
+      "boot_hi": 1.14373,
+      "geo_ratio": 1.11159,
+      "half_width": 0.09577,
+      "decisive": false
+     },
+     "truestar|compile": {
+      "ratio": 0.54741,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.49387,
+      "t_hi": 0.57858,
+      "boot_lo": 0.5364,
+      "boot_hi": 0.5547,
+      "geo_ratio": 0.53455,
+      "half_width": 0.08237,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.30917,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.27208,
+      "t_hi": 0.3371,
+      "boot_lo": 0.30417,
+      "boot_hi": 0.31334,
+      "geo_ratio": 0.30285,
+      "half_width": 0.1131,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.47934,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.42256,
+      "t_hi": 0.52027,
+      "boot_lo": 0.47186,
+      "boot_hi": 0.4829,
+      "geo_ratio": 0.46887,
+      "half_width": 0.10961,
+      "decisive": true
+     },
+     "graph|eager": {
+      "ratio": 3.29027,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 3.20677,
+      "t_hi": 3.39084,
+      "boot_lo": 3.2486,
+      "boot_hi": 3.344,
+      "geo_ratio": 3.29752,
+      "half_width": 0.0283,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 1.58997,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.5304,
+      "t_hi": 1.64306,
+      "boot_lo": 1.56141,
+      "boot_hi": 1.62825,
+      "geo_ratio": 1.58573,
+      "half_width": 0.03615,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.89801,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.89537,
+      "t_hi": 0.90145,
+      "boot_lo": 0.89655,
+      "boot_hi": 0.90178,
+      "geo_ratio": 0.89841,
+      "half_width": 0.00339,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.39226,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.37685,
+      "t_hi": 1.40512,
+      "boot_lo": 1.38356,
+      "boot_hi": 1.39738,
+      "geo_ratio": 1.39091,
+      "half_width": 0.01021,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:40:40+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 69.46,
+      "temp_c": 35.02,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:40:40-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:40:40+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 69.46,
+      "temp_c": 35.02,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:40:40-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:40:40+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      7.985727787017822,
+      6.3863677978515625,
+      6.360608100891113,
+      5.6451520919799805,
+      5.5984320640563965
+     ],
+     [
+      6.009407997131348,
+      5.667295932769775,
+      5.639999866485596,
+      5.602047920227051,
+      5.640511989593506
+     ],
+     [
+      5.765344142913818,
+      5.608320236206055,
+      5.9120001792907715,
+      5.684383869171143,
+      5.614272117614746
+     ],
+     [
+      5.8343682289123535,
+      5.732800006866455,
+      5.7315521240234375,
+      5.685472011566162,
+      5.755360126495361
+     ],
+     [
+      5.775904178619385,
+      5.776607990264893,
+      5.686783790588379,
+      5.494112014770508,
+      5.514560222625732
+     ]
+    ],
+    "graph": [
+     [
+      1.9975680112838745,
+      1.9496959447860718,
+      1.950719952583313,
+      1.9557759761810303,
+      1.9445760250091553
+     ],
+     [
+      1.9686720371246338,
+      1.9599360227584839,
+      1.9691519737243652,
+      1.9742720127105713,
+      1.9558720588684082
+     ],
+     [
+      1.9958720207214355,
+      1.9496959447860718,
+      1.9599360227584839,
+      1.97324800491333,
+      1.970080018043518
+     ],
+     [
+      1.9703680276870728,
+      1.9425920248031616,
+      1.9527679681777954,
+      1.9537919759750366,
+      1.9548159837722778
+     ],
+     [
+      1.9857280254364014,
+      1.9713280200958252,
+      1.9456000328063965,
+      1.9466240406036377,
+      1.9578880071640015
+     ]
+    ],
+    "eager": [
+     [
+      7.062528133392334,
+      6.465536117553711,
+      6.700160026550293,
+      6.412288188934326,
+      6.536191940307617
+     ],
+     [
+      6.3948798179626465,
+      6.479872226715088,
+      6.451200008392334,
+      6.323200225830078,
+      6.477920055389404
+     ],
+     [
+      6.420608043670654,
+      6.388735771179199,
+      6.400000095367432,
+      6.2863359451293945,
+      6.441984176635742
+     ],
+     [
+      6.53004789352417,
+      6.450175762176514,
+      6.560768127441406,
+      6.313920021057129,
+      6.524928092956543
+     ],
+     [
+      6.415359973907471,
+      6.354944229125977,
+      6.408192157745361,
+      6.543360233306885,
+      6.312960147857666
+     ]
+    ],
+    "compile": [
+     [
+      3.6218879222869873,
+      3.0832319259643555,
+      3.205120086669922,
+      3.131392002105713,
+      3.1846399307250977
+     ],
+     [
+      3.259392023086548,
+      3.0556159019470215,
+      3.2767999172210693,
+      3.066879987716675,
+      3.1242239475250244
+     ],
+     [
+      3.1774721145629883,
+      3.1395840644836426,
+      3.0760960578918457,
+      3.037184000015259,
+      3.0300159454345703
+     ],
+     [
+      3.1979520320892334,
+      3.11299204826355,
+      3.058687925338745,
+      3.017791986465454,
+      3.0750720500946045
+     ],
+     [
+      3.167232036590576,
+      3.1160318851470947,
+      3.083264112472534,
+      2.998271942138672,
+      2.9818880558013916
+     ]
+    ],
+    "autotune": [
+     [
+      1.8574719429016113,
+      1.7663999795913696,
+      1.7530239820480347,
+      1.7571840286254883,
+      1.7551360130310059
+     ],
+     [
+      1.7745920419692993,
+      1.7541120052337646,
+      1.7817599773406982,
+      1.748960018157959,
+      1.7674239873886108
+     ],
+     [
+      1.772544026374817,
+      1.756160020828247,
+      1.7582080364227295,
+      1.7674560546875,
+      1.7674239873886108
+     ],
+     [
+      1.7756160497665405,
+      1.756160020828247,
+      1.753983974456787,
+      1.7520639896392822,
+      1.7704960107803345
+     ],
+     [
+      1.7745920419692993,
+      1.7571840286254883,
+      1.7541120052337646,
+      1.751039981842041,
+      1.7694720029830933
+     ]
+    ],
+    "eager_graph": [
+     [
+      2.738176107406616,
+      2.732032060623169,
+      2.7258880138397217,
+      2.7238399982452393,
+      2.713599920272827
+     ],
+     [
+      2.736128091812134,
+      2.7299840450286865,
+      2.72377610206604,
+      2.7206718921661377,
+      2.7156479358673096
+     ],
+     [
+      2.737152099609375,
+      2.7289600372314453,
+      2.7258880138397217,
+      2.721791982650757,
+      2.717695951461792
+     ],
+     [
+      2.7339839935302734,
+      2.7289280891418457,
+      2.7350080013275146,
+      2.718719959259033,
+      2.7115519046783447
+     ],
+     [
+      2.737152099609375,
+      2.727936029434204,
+      2.7289600372314453,
+      2.722815990447998,
+      2.716671943664551
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "truestar",
+   "median_ms": 5.687,
+   "min_ms": 5.494,
+   "n": 25,
+   "build_s": 3.47,
+   "compile_s": 0.75,
+   "first_call_s": 24.83,
+   "verify_s": 22.96,
+   "fallbacks": 0,
+   "kernels": 125,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.13993344166960311,
+   "first_call_peak_mib": 371.8,
+   "step_peak_mib": 153.4,
+   "held_mib": 7.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "graph",
+   "median_ms": 1.958,
+   "min_ms": 1.943,
+   "n": 25,
+   "build_s": 3.48,
+   "compile_s": 0.55,
+   "first_call_s": 22.81,
+   "verify_s": 22.55,
+   "fallbacks": 0,
+   "kernels": 125,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.13993344166960311,
+   "first_call_peak_mib": 342.3,
+   "capture_peak_mib": 215.2,
+   "step_peak_mib": 0.0,
+   "held_mib": 60.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "eager",
+   "median_ms": 6.442,
+   "min_ms": 6.286,
+   "n": 25,
+   "first_call_s": 0.04,
+   "first_call_peak_mib": 289.4,
+   "step_peak_mib": 251.3,
+   "held_mib": 77.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "compile",
+   "median_ms": 3.113,
+   "min_ms": 2.982,
+   "n": 25,
+   "first_call_s": 0.69,
+   "first_call_peak_mib": 154.0,
+   "step_peak_mib": 125.6,
+   "held_mib": 59.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "autotune",
+   "median_ms": 1.758,
+   "min_ms": 1.749,
+   "n": 25,
+   "first_call_s": 3.36,
+   "first_call_peak_mib": 231.1,
+   "step_peak_mib": 0.0,
+   "held_mib": 44.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "bfloat16",
+   "side": "eager_graph",
+   "median_ms": 2.726,
+   "min_ms": 2.712,
+   "n": 25,
+   "first_call_s": 0.05,
+   "first_call_peak_mib": 339.6,
+   "loss_scale": null,
+   "held_mib": 98.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 537.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "float16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "float16",
+    "silu": "float16",
+    "rsqrt": "float32",
+    "mean": "float16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "llama",
+   "dtype": "float16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "decisive",
+    "stopped_early": false,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 1.07579,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.01562,
+      "t_hi": 1.13046,
+      "boot_lo": 1.05446,
+      "boot_hi": 1.09582,
+      "geo_ratio": 1.0715,
+      "half_width": 0.05502,
+      "decisive": true
+     },
+     "truestar|compile": {
+      "ratio": 0.51958,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.50662,
+      "t_hi": 0.53711,
+      "boot_lo": 0.51415,
+      "boot_hi": 0.53981,
+      "geo_ratio": 0.52165,
+      "half_width": 0.02965,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.28996,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.27641,
+      "t_hi": 0.30052,
+      "boot_lo": 0.2853,
+      "boot_hi": 0.29274,
+      "geo_ratio": 0.28822,
+      "half_width": 0.04269,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.44615,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.42458,
+      "t_hi": 0.46359,
+      "boot_lo": 0.43855,
+      "boot_hi": 0.45157,
+      "geo_ratio": 0.44365,
+      "half_width": 0.04493,
+      "decisive": true
+     },
+     "graph|eager": {
+      "ratio": 3.31052,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 3.27198,
+      "t_hi": 3.36261,
+      "boot_lo": 3.2924,
+      "boot_hi": 3.34872,
+      "geo_ratio": 3.31699,
+      "half_width": 0.01375,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 1.59889,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.50851,
+      "t_hi": 1.72864,
+      "boot_lo": 1.58598,
+      "boot_hi": 1.65861,
+      "geo_ratio": 1.61483,
+      "half_width": 0.07048,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.8923,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.88598,
+      "t_hi": 0.89848,
+      "boot_lo": 0.88751,
+      "boot_hi": 0.89532,
+      "geo_ratio": 0.89221,
+      "half_width": 0.00703,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.37292,
+      "verdict": "WIN",
+      "rounds": 5,
+      "t_lo": 1.36883,
+      "t_hi": 1.37796,
+      "boot_lo": 1.36971,
+      "boot_hi": 1.37506,
+      "geo_ratio": 1.37339,
+      "half_width": 0.00333,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": true
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:41:47+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 66.53,
+      "temp_c": 34.88,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:41:47-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:41:47+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 66.53,
+      "temp_c": 34.88,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:41:47-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:41:46+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      8.687647819519043,
+      6.836703777313232,
+      6.5382080078125,
+      6.248640060424805,
+      6.220223903656006
+     ],
+     [
+      6.619935989379883,
+      6.302048206329346,
+      6.26800012588501,
+      6.145535945892334,
+      6.093279838562012
+     ],
+     [
+      6.357408046722412,
+      6.302527904510498,
+      6.263711929321289,
+      6.196159839630127,
+      6.261312007904053
+     ],
+     [
+      6.652256011962891,
+      6.3744001388549805,
+      6.20195198059082,
+      6.142752170562744,
+      5.984799861907959
+     ],
+     [
+      6.270080089569092,
+      6.246175765991211,
+      6.224639892578125,
+      6.154399871826172,
+      6.230112075805664
+     ]
+    ],
+    "graph": [
+     [
+      2.095583915710449,
+      2.0633599758148193,
+      2.0305919647216797,
+      2.0305919647216797,
+      2.0336639881134033
+     ],
+     [
+      2.0468480587005615,
+      2.0346879959106445,
+      2.023423910140991,
+      2.016256093978882,
+      2.0582399368286133
+     ],
+     [
+      2.05350399017334,
+      2.0305919647216797,
+      2.023423910140991,
+      2.036736011505127,
+      2.03056001663208
+     ],
+     [
+      2.0459840297698975,
+      2.0244479179382324,
+      2.036736011505127,
+      2.02239990234375,
+      2.037760019302368
+     ],
+     [
+      2.0511999130249023,
+      2.0285439491271973,
+      2.038719892501831,
+      2.0387840270996094,
+      2.032576084136963
+     ]
+    ],
+    "eager": [
+     [
+      7.4199042320251465,
+      6.78707218170166,
+      6.713344097137451,
+      6.693888187408447,
+      6.676479816436768
+     ],
+     [
+      6.699007987976074,
+      6.659071922302246,
+      6.855679988861084,
+      6.803455829620361,
+      6.5720319747924805
+     ],
+     [
+      6.7358717918396,
+      6.856704235076904,
+      7.122943878173828,
+      6.453248023986816,
+      6.546432018280029
+     ],
+     [
+      6.785024166107178,
+      6.721536159515381,
+      6.89961576461792,
+      6.773759841918945,
+      6.611968040466309
+     ],
+     [
+      6.842368125915527,
+      6.827104091644287,
+      6.864895820617676,
+      6.7051520347595215,
+      6.624256134033203
+     ]
+    ],
+    "compile": [
+     [
+      3.901439905166626,
+      3.5092480182647705,
+      3.3401920795440674,
+      3.483583927154541,
+      3.373055934906006
+     ],
+     [
+      3.2931840419769287,
+      3.234816074371338,
+      3.3669118881225586,
+      3.1703040599823,
+      3.2143359184265137
+     ],
+     [
+      3.842047929763794,
+      3.250080108642578,
+      3.220479965209961,
+      3.200000047683716,
+      3.2174079418182373
+     ],
+     [
+      3.4283199310302734,
+      3.279871940612793,
+      3.2532479763031006,
+      3.2122879028320312,
+      3.2378880977630615
+     ],
+     [
+      3.3720319271087646,
+      3.2398719787597656,
+      3.1846399307250977,
+      3.2449920177459717,
+      3.3372159004211426
+     ]
+    ],
+    "autotune": [
+     [
+      2.0090880393981934,
+      1.8206720352172852,
+      1.8186240196228027,
+      1.807360053062439,
+      1.8114559650421143
+     ],
+     [
+      1.8595839738845825,
+      1.8094079494476318,
+      1.807360053062439,
+      1.8216960430145264,
+      1.8216960430145264
+     ],
+     [
+      1.8503680229187012,
+      1.8083839416503906,
+      1.8124799728393555,
+      1.8113280534744263,
+      1.8298879861831665
+     ],
+     [
+      1.8462719917297363,
+      1.815551996231079,
+      1.8083200454711914,
+      1.819648027420044,
+      1.8062399625778198
+     ],
+     [
+      1.8350080251693726,
+      1.8053120374679565,
+      1.815551996231079,
+      1.8093760013580322,
+      1.8083839416503906
+     ]
+    ],
+    "eager_graph": [
+     [
+      2.815999984741211,
+      2.7975680828094482,
+      2.795520067214966,
+      2.7842559814453125,
+      2.7750399112701416
+     ],
+     [
+      2.8139519691467285,
+      2.7985920906066895,
+      2.7934720516204834,
+      2.7904000282287598,
+      2.7740159034729004
+     ],
+     [
+      2.811903953552246,
+      2.795520067214966,
+      2.791327953338623,
+      2.786303997039795,
+      2.7750399112701416
+     ],
+     [
+      2.8098559379577637,
+      2.8025920391082764,
+      2.800640106201172,
+      2.785151958465576,
+      2.777087926864624
+     ],
+     [
+      2.8139519691467285,
+      2.792448043823242,
+      2.7964160442352295,
+      2.781183958053589,
+      2.771967887878418
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "truestar",
+   "median_ms": 6.261,
+   "min_ms": 5.985,
+   "n": 25,
+   "build_s": 3.66,
+   "compile_s": 2.25,
+   "first_call_s": 26.03,
+   "verify_s": 22.09,
+   "fallbacks": 0,
+   "kernels": 144,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.17554439243835673,
+   "first_call_peak_mib": 350.6,
+   "step_peak_mib": 154.2,
+   "held_mib": 12.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "graph",
+   "median_ms": 2.035,
+   "min_ms": 2.016,
+   "n": 25,
+   "build_s": 3.7,
+   "compile_s": 2.03,
+   "first_call_s": 22.46,
+   "verify_s": 22.11,
+   "fallbacks": 0,
+   "kernels": 144,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.17554439243835673,
+   "first_call_peak_mib": 341.7,
+   "capture_peak_mib": 214.8,
+   "step_peak_mib": 0.0,
+   "held_mib": 60.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "eager",
+   "median_ms": 6.736,
+   "min_ms": 6.453,
+   "n": 25,
+   "first_call_s": 0.04,
+   "first_call_peak_mib": 289.1,
+   "step_peak_mib": 251.3,
+   "held_mib": 77.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "compile",
+   "median_ms": 3.253,
+   "min_ms": 3.17,
+   "n": 25,
+   "first_call_s": 0.38,
+   "first_call_peak_mib": 154.0,
+   "step_peak_mib": 125.6,
+   "held_mib": 59.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "autotune",
+   "median_ms": 1.816,
+   "min_ms": 1.805,
+   "n": 25,
+   "first_call_s": 3.99,
+   "first_call_peak_mib": 231.1,
+   "step_peak_mib": 0.0,
+   "held_mib": 44.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "llama",
+   "dtype": "float16",
+   "side": "eager_graph",
+   "median_ms": 2.793,
+   "min_ms": 2.772,
+   "n": 25,
+   "first_call_s": 0.05,
+   "first_call_peak_mib": 339.6,
+   "loss_scale": "dynamic loss scale, on device",
+   "held_mib": 98.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 603.9,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "bfloat16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "bfloat16",
+    "silu": "bfloat16",
+    "rsqrt": "float32",
+    "mean": "bfloat16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "max_rounds",
+    "stopped_early": false,
+    "decisive": false,
+    "ambiguous_at_max": true,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 1.0254,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.99732,
+      "t_hi": 1.05853,
+      "boot_lo": 1.01387,
+      "boot_hi": 1.04605,
+      "geo_ratio": 1.02747,
+      "half_width": 0.03023,
+      "decisive": false
+     },
+     "truestar|compile": {
+      "ratio": 0.65125,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.62896,
+      "t_hi": 0.67786,
+      "boot_lo": 0.64118,
+      "boot_hi": 0.66939,
+      "geo_ratio": 0.65295,
+      "half_width": 0.03814,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.60079,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.58057,
+      "t_hi": 0.62491,
+      "boot_lo": 0.59243,
+      "boot_hi": 0.61689,
+      "geo_ratio": 0.60233,
+      "half_width": 0.03748,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.92407,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.89497,
+      "t_hi": 0.95957,
+      "boot_lo": 0.91131,
+      "boot_hi": 0.94749,
+      "geo_ratio": 0.9267,
+      "half_width": 0.03546,
+      "decisive": false
+     },
+     "graph|eager": {
+      "ratio": 1.13129,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.12312,
+      "t_hi": 1.13787,
+      "boot_lo": 1.1258,
+      "boot_hi": 1.13435,
+      "geo_ratio": 1.13047,
+      "half_width": 0.00655,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 0.7185,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.70966,
+      "t_hi": 0.72727,
+      "boot_lo": 0.71459,
+      "boot_hi": 0.72474,
+      "geo_ratio": 0.71841,
+      "half_width": 0.01233,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.66283,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.66118,
+      "t_hi": 0.66426,
+      "boot_lo": 0.662,
+      "boot_hi": 0.66392,
+      "geo_ratio": 0.66272,
+      "half_width": 0.00232,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 1.01949,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.0174,
+      "t_hi": 1.02182,
+      "boot_lo": 1.01865,
+      "boot_hi": 1.02161,
+      "geo_ratio": 1.01961,
+      "half_width": 0.00217,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": false
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:46:13+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 83.79,
+      "temp_c": 34.68,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:46:13-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:46:13+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 83.79,
+      "temp_c": 34.68,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:46:14-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:46:12+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      13.129023551940918,
+      10.313887596130371,
+      9.719615936279297,
+      9.619199752807617,
+      9.565600395202637
+     ],
+     [
+      10.116543769836426,
+      9.34985637664795,
+      9.381983757019043,
+      9.349727630615234,
+      9.338047981262207
+     ],
+     [
+      9.943455696105957,
+      9.987327575683594,
+      9.535712242126465,
+      9.619744300842285,
+      9.640000343322754
+     ],
+     [
+      10.061823844909668,
+      9.466527938842773,
+      9.523679733276367,
+      9.493439674377441,
+      9.516096115112305
+     ],
+     [
+      10.31436824798584,
+      9.755552291870117,
+      9.701024055480957,
+      9.573504447937012,
+      9.807999610900879
+     ]
+    ],
+    "graph": [
+     [
+      8.750399589538574,
+      8.720383644104004,
+      8.729536056518555,
+      8.716287612915039,
+      8.715264320373535
+     ],
+     [
+      8.722847938537598,
+      8.717375755310059,
+      8.733695983886719,
+      8.71116828918457,
+      8.713215827941895
+     ],
+     [
+      8.7225923538208,
+      8.721407890319824,
+      8.723456382751465,
+      8.712191581726074,
+      8.72755241394043
+     ],
+     [
+      8.716095924377441,
+      8.712191581726074,
+      8.7193603515625,
+      8.71833610534668,
+      8.698880195617676
+     ],
+     [
+      8.732864379882812,
+      8.727583885192871,
+      8.730624198913574,
+      8.71731185913086,
+      8.691712379455566
+     ]
+    ],
+    "eager": [
+     [
+      10.566656112670898,
+      9.892864227294922,
+      9.827327728271484,
+      9.848832130432129,
+      9.891839981079102
+     ],
+     [
+      9.864192008972168,
+      9.753600120544434,
+      9.819135665893555,
+      9.814016342163086,
+      9.8088960647583
+     ],
+     [
+      9.93075180053711,
+      9.910271644592285,
+      9.789440155029297,
+      9.838591575622559,
+      9.781248092651367
+     ],
+     [
+      10.017663955688477,
+      9.850879669189453,
+      9.886719703674316,
+      9.858048439025879,
+      9.810943603515625
+     ],
+     [
+      10.22054386138916,
+      9.946111679077148,
+      9.890815734863281,
+      9.864128112792969,
+      9.880576133728027
+     ]
+    ],
+    "compile": [
+     [
+      7.007232189178467,
+      6.193151950836182,
+      6.220672130584717,
+      6.2320637702941895,
+      6.239232063293457
+     ],
+     [
+      6.261760234832764,
+      6.319104194641113,
+      6.298624038696289,
+      6.280191898345947,
+      6.280191898345947
+     ],
+     [
+      6.348800182342529,
+      6.23308801651001,
+      6.110208034515381,
+      6.301695823669434,
+      6.200319766998291
+     ],
+     [
+      6.338560104370117,
+      6.255616188049316,
+      6.248447895050049,
+      6.2679362297058105,
+      6.201280117034912
+     ],
+     [
+      6.607872009277344,
+      6.397952079772949,
+      6.325247764587402,
+      6.264832019805908,
+      6.2320637702941895
+     ]
+    ],
+    "autotune": [
+     [
+      5.924863815307617,
+      5.77945613861084,
+      5.788671970367432,
+      5.773312091827393,
+      5.769311904907227
+     ],
+     [
+      5.7876482009887695,
+      5.785600185394287,
+      5.796800136566162,
+      5.772287845611572,
+      5.803008079528809
+     ],
+     [
+      5.823488235473633,
+      5.799935817718506,
+      5.770112037658691,
+      5.774335861206055,
+      5.774335861206055
+     ],
+     [
+      5.796864032745361,
+      5.7927680015563965,
+      5.772287845611572,
+      5.77126407623291,
+      5.776288032531738
+     ],
+     [
+      5.841919898986816,
+      5.77945613861084,
+      5.798912048339844,
+      5.774335861206055,
+      5.77126407623291
+     ]
+    ],
+    "eager_graph": [
+     [
+      9.016256332397461,
+      8.971263885498047,
+      8.90675163269043,
+      8.821696281433105,
+      8.80947208404541
+     ],
+     [
+      9.020416259765625,
+      8.969120025634766,
+      8.889344215393066,
+      8.830975532531738,
+      8.82585620880127
+     ],
+     [
+      9.003007888793945,
+      8.972288131713867,
+      8.887295722961426,
+      8.828927993774414,
+      8.822784423828125
+     ],
+     [
+      9.019392013549805,
+      8.983551979064941,
+      8.885248184204102,
+      8.827903747558594,
+      8.811519622802734
+     ],
+     [
+      9.00812816619873,
+      8.965120315551758,
+      8.890368461608887,
+      8.833024024963379,
+      8.813568115234375
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "truestar",
+   "median_ms": 9.62,
+   "min_ms": 9.338,
+   "n": 25,
+   "build_s": 3.02,
+   "compile_s": 1.76,
+   "first_call_s": 129.18,
+   "verify_s": 114.74,
+   "fallbacks": 0,
+   "kernels": 213,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 2169.6,
+   "step_peak_mib": 581.3,
+   "held_mib": 42.2,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "graph",
+   "median_ms": 8.719,
+   "min_ms": 8.692,
+   "n": 25,
+   "build_s": 2.96,
+   "compile_s": 1.22,
+   "first_call_s": 97.9,
+   "verify_s": 97.4,
+   "fallbacks": 0,
+   "kernels": 213,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 860.5,
+   "capture_peak_mib": 672.0,
+   "step_peak_mib": 0.0,
+   "held_mib": 91.1,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "eager",
+   "median_ms": 9.864,
+   "min_ms": 9.754,
+   "n": 25,
+   "first_call_s": 8.97,
+   "first_call_peak_mib": 517.2,
+   "step_peak_mib": 409.5,
+   "held_mib": 110.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "compile",
+   "median_ms": 6.265,
+   "min_ms": 6.11,
+   "n": 25,
+   "first_call_s": 9.23,
+   "first_call_peak_mib": 491.7,
+   "step_peak_mib": 356.4,
+   "held_mib": 90.8,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "autotune",
+   "median_ms": 5.779,
+   "min_ms": 5.769,
+   "n": 25,
+   "first_call_s": 8.04,
+   "first_call_peak_mib": 469.6,
+   "step_peak_mib": 42.8,
+   "held_mib": 73.6,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "bfloat16",
+   "side": "eager_graph",
+   "median_ms": 8.889,
+   "min_ms": 8.809,
+   "n": 25,
+   "first_call_s": 0.08,
+   "first_call_peak_mib": 554.7,
+   "loss_scale": null,
+   "held_mib": 146.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 870.7,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "autocast_cuda": {
+    "linear": "float16",
+    "softmax": "float32",
+    "log_softmax": "float32",
+    "layer_norm": "float32",
+    "gelu": "float16",
+    "silu": "float16",
+    "rsqrt": "float32",
+    "mean": "float16",
+    "pow": "float32"
+   },
+   "gpu": "NVIDIA L40S",
+   "torch": "2.11.0+cu128",
+   "model": "resnet18",
+   "dtype": "float16",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "stop": {
+    "rule": "adaptive",
+    "rounds_used": 5,
+    "max_rounds": 5,
+    "min_rounds": 5,
+    "looks": [
+     5
+    ],
+    "alpha": 0.01,
+    "level_per_look": 0.99,
+    "thresholds": [
+     0.95,
+     1.0,
+     1.15
+    ],
+    "rel_precision": null,
+    "stopped": "decisive",
+    "stopped_early": false,
+    "decisive": true,
+    "ambiguous_at_max": false,
+    "pairs": {
+     "truestar|eager": {
+      "ratio": 0.84162,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.74345,
+      "t_hi": 0.93085,
+      "boot_lo": 0.78119,
+      "boot_hi": 0.86357,
+      "geo_ratio": 0.83189,
+      "half_width": 0.11896,
+      "decisive": true
+     },
+     "truestar|compile": {
+      "ratio": 0.53576,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.50387,
+      "t_hi": 0.5704,
+      "boot_lo": 0.51384,
+      "boot_hi": 0.54956,
+      "geo_ratio": 0.5361,
+      "half_width": 0.06397,
+      "decisive": true
+     },
+     "truestar|autotune": {
+      "ratio": 0.46304,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.40936,
+      "t_hi": 0.51056,
+      "boot_lo": 0.43029,
+      "boot_hi": 0.4747,
+      "geo_ratio": 0.45717,
+      "half_width": 0.11679,
+      "decisive": true
+     },
+     "truestar|eager_graph": {
+      "ratio": 0.74063,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.65405,
+      "t_hi": 0.8176,
+      "boot_lo": 0.68716,
+      "boot_hi": 0.75894,
+      "geo_ratio": 0.73127,
+      "half_width": 0.11806,
+      "decisive": true
+     },
+     "graph|eager": {
+      "ratio": 1.12756,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 1.11441,
+      "t_hi": 1.14408,
+      "boot_lo": 1.11748,
+      "boot_hi": 1.13597,
+      "geo_ratio": 1.12915,
+      "half_width": 0.01322,
+      "decisive": true
+     },
+     "graph|compile": {
+      "ratio": 0.71778,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.68377,
+      "t_hi": 0.77437,
+      "boot_lo": 0.70966,
+      "boot_hi": 0.75754,
+      "geo_ratio": 0.72766,
+      "half_width": 0.06419,
+      "decisive": true
+     },
+     "graph|autotune": {
+      "ratio": 0.62035,
+      "verdict": "LOSS",
+      "rounds": 5,
+      "t_lo": 0.61804,
+      "t_hi": 0.62302,
+      "boot_lo": 0.61974,
+      "boot_hi": 0.62207,
+      "geo_ratio": 0.62052,
+      "half_width": 0.00402,
+      "decisive": true
+     },
+     "graph|eager_graph": {
+      "ratio": 0.99226,
+      "verdict": "TIE",
+      "rounds": 5,
+      "t_lo": 0.99028,
+      "t_hi": 0.99485,
+      "boot_lo": 0.99144,
+      "boot_hi": 0.99437,
+      "geo_ratio": 0.99257,
+      "half_width": 0.0023,
+      "decisive": true
+     }
+    },
+    "checks": [
+     {
+      "rounds": 5,
+      "decisive": true
+     }
+    ],
+    "env_start": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:51:34+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 78.05,
+      "temp_c": 35.23,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:51:34-06:00"
+    },
+    "env": {
+     "spec_version": 1,
+     "python": "3.12.3",
+     "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+     "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+     "git_dirty": false,
+     "torch": "2.11.0+cu128",
+     "cuda_runtime": "12.8",
+     "cudnn": 91900,
+     "gpu": "NVIDIA L40S",
+     "sm_count": 142,
+     "gpu_mem_gb": 44.4,
+     "compute_capability": "8.9",
+     "triton": "3.6.0",
+     "driver": "620.70.06",
+     "clock_lock_mhz": 1500.0,
+     "truestar_switches": {
+      "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+      "TRUESTAR_BENCH_GATE": "1",
+      "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+      "TRUESTAR_BENCH_PINNED_PID": "578631",
+      "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+      "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+     },
+     "verify_mode": "first",
+     "script": "bench_train_amp.py",
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "gpu_sample": {
+      "time_utc": "2026-12-06T11:51:34+00:00",
+      "sm_mhz": 1500.0,
+      "mem_mhz": 9001.0,
+      "power_w": 78.05,
+      "temp_c": 35.23,
+      "util_pct": 0.0,
+      "python_gpu_procs": [
+       "578631, <local path>"
+      ],
+      "other_gpu_procs": 0
+     },
+     "chicago_time": "2026-12-06T05:51:35-06:00"
+    },
+    "preflight": {
+     "ok": true,
+     "gpu": true,
+     "util_pct": 0.0,
+     "busy_limit_pct": 5,
+     "other_holders": [],
+     "desktop_holders": 0,
+     "own_pids": [
+      578626,
+      578631
+     ],
+     "waited_s": 1.2,
+     "time_utc": "2026-12-06T11:51:34+00:00",
+     "gpulock": {
+      "held": false,
+      "token": null,
+      "slot": null,
+      "holder_matches": false,
+      "open_phase": false,
+      "exclusive": false
+     },
+     "pc_free_mode": {
+      "file": null,
+      "enabled": null
+     },
+     "flags": {
+      "matmul.allow_tf32": false,
+      "float32_matmul_precision": "highest",
+      "matmul.fp32_precision": "ieee",
+      "fp32_precision": "none",
+      "cudnn.allow_tf32": false,
+      "cudnn.conv.fp32_precision": "none",
+      "cudnn.rnn.fp32_precision": "none",
+      "cudnn.benchmark": true,
+      "cudnn.deterministic": false,
+      "matmul.allow_fp16_reduced_precision_reduction": true,
+      "matmul.allow_bf16_reduced_precision_reduction": true,
+      "deterministic_algorithms": false
+     },
+     "tf32": {
+      "matmul": false,
+      "cudnn": false,
+      "on": false
+     },
+     "tf32_declared": null,
+     "pinned_in_child": false
+    },
+    "precision": {
+     "tf32_declared": null,
+     "sides": {
+      "truestar": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "compile": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "autotune": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      },
+      "eager_graph": {
+       "tf32_matmul_cudnn": [
+        [
+         false,
+         false
+        ]
+       ],
+       "own_precision": null
+      }
+     },
+     "tf32_matches": true
+    }
+   },
+   "raw": {
+    "truestar": [
+     [
+      15.63542366027832,
+      12.974528312683105,
+      13.75107192993164,
+      12.200127601623535,
+      11.844063758850098
+     ],
+     [
+      12.600992202758789,
+      11.835103988647461,
+      11.62713623046875,
+      11.589119911193848,
+      11.514559745788574
+     ],
+     [
+      12.406720161437988,
+      11.671232223510742,
+      11.634400367736816,
+      11.399168014526367,
+      11.44159984588623
+     ],
+     [
+      12.81824016571045,
+      11.7009916305542,
+      11.276384353637695,
+      11.262911796569824,
+      11.1211519241333
+     ],
+     [
+      13.150272369384766,
+      12.068160057067871,
+      11.825823783874512,
+      11.532928466796875,
+      11.580960273742676
+     ]
+    ],
+    "graph": [
+     [
+      8.769760131835938,
+      8.750080108642578,
+      8.725600242614746,
+      8.71014404296875,
+      8.728575706481934
+     ],
+     [
+      8.785728454589844,
+      8.73574447631836,
+      8.729599952697754,
+      8.721407890319824,
+      8.731648445129395
+     ],
+     [
+      8.754143714904785,
+      8.739839553833008,
+      8.743935585021973,
+      8.720383644104004,
+      8.73574447631836
+     ],
+     [
+      8.759807586669922,
+      8.71731185913086,
+      8.733695983886719,
+      8.732671737670898,
+      8.71731185913086
+     ],
+     [
+      8.735072135925293,
+      8.730624198913574,
+      8.741888046264648,
+      8.730624198913574,
+      8.733695983886719
+     ]
+    ],
+    "eager": [
+     [
+      10.547200202941895,
+      9.843775749206543,
+      9.783295631408691,
+      9.79139232635498,
+      10.205183982849121
+     ],
+     [
+      9.853952407836914,
+      9.756671905517578,
+      9.759743690490723,
+      9.689087867736816,
+      9.658368110656738
+     ],
+     [
+      9.923583984375,
+      9.774080276489258,
+      10.162079811096191,
+      9.763839721679688,
+      10.183744430541992
+     ],
+     [
+      10.056703567504883,
+      9.847807884216309,
+      9.880576133728027,
+      9.795583724975586,
+      9.921536445617676
+     ],
+     [
+      10.00550365447998,
+      9.82630443572998,
+      9.973759651184082,
+      9.902079582214355,
+      9.692159652709961
+     ]
+    ],
+    "compile": [
+     [
+      6.953983783721924,
+      6.7205119132995605,
+      6.090752124786377,
+      6.668288230895996,
+      6.212543964385986
+     ],
+     [
+      6.407167911529541,
+      6.267903804779053,
+      6.071296215057373,
+      6.88640022277832,
+      6.612991809844971
+     ],
+     [
+      6.389855861663818,
+      6.296576023101807,
+      6.0733442306518555,
+      6.597631931304932,
+      6.228991985321045
+     ],
+     [
+      6.959104061126709,
+      6.268896102905273,
+      6.096896171569824,
+      6.1972479820251465,
+      6.18393611907959
+     ],
+     [
+      6.368256092071533,
+      6.4634881019592285,
+      6.21670389175415,
+      6.116352081298828,
+      6.076416015625
+     ]
+    ],
+    "autotune": [
+     [
+      5.571584224700928,
+      5.429247856140137,
+      5.413824081420898,
+      5.422080039978027,
+      5.41593599319458
+     ],
+     [
+      5.47327995300293,
+      5.4231038093566895,
+      5.419007778167725,
+      5.4128642082214355,
+      5.410751819610596
+     ],
+     [
+      5.484543800354004,
+      5.416959762573242,
+      5.413887977600098,
+      5.4179840087890625,
+      5.40774393081665
+     ],
+     [
+      5.537792205810547,
+      5.4476799964904785,
+      5.4323201179504395,
+      5.431295871734619,
+      5.409791946411133
+     ],
+     [
+      5.479423999786377,
+      5.413887977600098,
+      5.405695915222168,
+      5.4036478996276855,
+      5.405695915222168
+     ]
+    ],
+    "eager_graph": [
+     [
+      8.870911598205566,
+      8.786815643310547,
+      8.658944129943848,
+      8.568767547607422,
+      8.557567596435547
+     ],
+     [
+      8.864768028259277,
+      8.797183990478516,
+      8.669183731079102,
+      8.587264060974121,
+      8.551424026489258
+     ],
+     [
+      8.866815567016602,
+      8.79206371307373,
+      8.666111946105957,
+      8.584192276000977,
+      8.548352241516113
+     ],
+     [
+      8.861696243286133,
+      8.781824111938477,
+      8.683520317077637,
+      8.583168029785156,
+      8.561663627624512
+     ],
+     [
+      8.871935844421387,
+      8.79923152923584,
+      8.664064407348633,
+      8.577024459838867,
+      8.555520057678223
+     ]
+    ]
+   },
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "truestar",
+   "median_ms": 11.701,
+   "min_ms": 11.121,
+   "n": 25,
+   "build_s": 3.08,
+   "compile_s": 38.84,
+   "first_call_s": 104.04,
+   "verify_s": 94.87,
+   "fallbacks": 0,
+   "kernels": 228,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 2170.0,
+   "step_peak_mib": 581.0,
+   "held_mib": 38.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "graph",
+   "median_ms": 8.734,
+   "min_ms": 8.71,
+   "n": 25,
+   "build_s": 3.03,
+   "compile_s": 37.68,
+   "first_call_s": 97.98,
+   "verify_s": 97.36,
+   "fallbacks": 0,
+   "kernels": 228,
+   "near_ties": 0,
+   "worst_bar_ratio": 0.25,
+   "first_call_peak_mib": 860.6,
+   "capture_peak_mib": 672.5,
+   "step_peak_mib": 0.0,
+   "held_mib": 91.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "eager",
+   "median_ms": 9.848,
+   "min_ms": 9.658,
+   "n": 25,
+   "first_call_s": 8.8,
+   "first_call_peak_mib": 515.2,
+   "step_peak_mib": 409.5,
+   "held_mib": 109.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "compile",
+   "median_ms": 6.269,
+   "min_ms": 6.071,
+   "n": 25,
+   "first_call_s": 8.35,
+   "first_call_peak_mib": 491.6,
+   "step_peak_mib": 358.8,
+   "held_mib": 92.5,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "autotune",
+   "median_ms": 5.418,
+   "min_ms": 5.404,
+   "n": 25,
+   "first_call_s": 15.76,
+   "first_call_peak_mib": 472.4,
+   "step_peak_mib": 42.4,
+   "held_mib": 75.3,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "model": "resnet18",
+   "dtype": "float16",
+   "side": "eager_graph",
+   "median_ms": 8.666,
+   "min_ms": 8.548,
+   "n": 25,
+   "first_call_s": 0.08,
+   "first_call_peak_mib": 553.6,
+   "loss_scale": "dynamic loss scale, on device",
+   "held_mib": 144.2,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  },
+  {
+   "elapsed_s": 1192.0,
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.06",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "b70b3de0a6c146ba977ef843128fd031"
+   }
+  }
+ ],
+ "benchspec": {
+  "version": 1,
+  "script": "bench_train_amp.py",
+  "argv": [
+   "--model",
+   "mlp,tel,llama,resnet18",
+   "--dtype",
+   "bfloat16,float16",
+   "--opt",
+   "sgd"
+  ],
+  "env": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.06",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+    "TRUESTAR_BENCH_PINNED_PID": "578631",
+    "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+    "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_train_amp.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T11:31:43+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 68.14,
+    "temp_c": 47.93,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T05:31:43-06:00"
+  },
+  "env_start": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.06",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+    "TRUESTAR_BENCH_PINNED_PID": "578631",
+    "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+    "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_train_amp.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T11:31:43+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 68.14,
+    "temp_c": 47.93,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T05:31:43-06:00"
+  },
+  "env_end": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.06",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "578626:578631",
+    "TRUESTAR_BENCH_PINNED_PID": "578631",
+    "TRUESTAR_BENCH_RUN_NONCE": "b70b3de0a6c146ba977ef843128fd031",
+    "TRUESTAR_BENCH_SCRIPT": "bench_train_amp.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_train_amp.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": true,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T11:51:36+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 102.82,
+    "temp_c": 35.86,
+    "util_pct": 0.0,
+    "python_gpu_procs": [
+     "578631, <local path>"
+    ],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T05:51:36-06:00"
+  },
+  "preflight": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "desktop_holders": 0,
+   "own_pids": [
+    578626
+   ],
+   "waited_s": 0.1,
+   "time_utc": "2026-12-06T11:31:42+00:00",
+   "gpulock": {
+    "held": false,
+    "token": null,
+    "slot": null,
+    "holder_matches": false,
+    "open_phase": false,
+    "exclusive": false
+   },
+   "pc_free_mode": {
+    "file": null,
+    "enabled": null
+   },
+   "tf32_pinned_off": true
+  },
+  "end_check": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "waited_s": 0.7,
+   "time_utc": "2026-12-06T11:51:36+00:00"
+  },
+  "tf32_pinned_off": true,
+  "gate": {
+   "kind": "train",
+   "group": "S1",
+   "covers": {
+    "eager": "eager",
+    "eager_cuda_graph": "eager_graph",
+    "compile_default": "compile",
+    "compile_max_autotune": "max-autotune"
+   },
+   "gaps": {},
+   "optional": {}
+  },
+  "exit_status": 0,
+  "run_nonce": "b70b3de0a6c146ba977ef843128fd031",
+  "result_written_this_run": true,
+  "wall_s": 1197.044,
+  "rows_from": "printed"
+ }
+}

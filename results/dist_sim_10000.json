@@ -1,0 +1,37 @@
+{
+  "elapsed_s": 1228.408,
+  "float32_control": {
+    "cases": 10000,
+    "cases_with_more_than_one_bit_pattern": 8088,
+    "schedules": 40000,
+    "schedules_differing_from_unit_order_sum": 27458
+  },
+  "integer": {
+    "cases": 10000,
+    "cases_with_more_than_one_hash": 0,
+    "max_distinct_hashes_per_case": 1,
+    "mismatches": [],
+    "schedules_differing_from_reference": 0
+  },
+  "schedules": 42000,
+  "schedules_per_algorithm": {
+    "arrival": 10000,
+    "halving_doubling": 10000,
+    "ring": 10000,
+    "sim_bytes": 1000,
+    "sim_native": 1000,
+    "tree": 10000
+  },
+  "schedules_per_world": {
+    "1": 4558,
+    "16": 4650,
+    "2": 4705,
+    "3": 4633,
+    "4": 4639,
+    "5": 4628,
+    "6": 4621,
+    "7": 4817,
+    "8": 4749
+  },
+  "seeds": 10000
+}

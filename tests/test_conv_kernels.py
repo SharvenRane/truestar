@@ -325,7 +325,10 @@ def test_pooling_compiles_to_truestar_kernels(device, dtype, case):
     cp = check(prog, [rnd(*shape)], device, dtype)
     assert cp.report.library == [] and cp.report.fallbacks == []
     if device == "cuda":
-        assert [e["shape"] for e in cp.report.kernels if op in e["ops"]] == ["window"]
+        # adaptive pooling is two row passes (columns, then rows) since shapes03b: a masked sum over
+        # the whole axis, so one kernel serves a symbolic input size
+        want = ["tile", "tile"] if op == "adaptive_avg_pool2d" else ["window"]
+        assert [e["shape"] for e in cp.report.kernels if op in e["ops"]] == want
 
 
 def test_library_kernels_only_when_asked():
@@ -339,16 +342,23 @@ def test_library_kernels_only_when_asked():
         compile_program(prog, "cpu", library=("relu",))
 
 
-def test_a_rule_that_cannot_take_an_op_uses_the_library_and_says_why():
-    b = Builder("sym_conv")
+def _avg_pool_rule_gives_up(L, node):
+    """A rule that marks its input for a strided read and then cannot take the op (since shapes03b
+    every conv and pooling rule takes a symbolic image size, so the tests below plant one)."""
+    L.strided_operand(node.inputs[0])
+    raise lower.NotLowerable("avg_pool2d spatial sizes must be fixed sizes for a kernel (planted)")
+
+
+def test_a_rule_that_cannot_take_an_op_uses_the_library_and_says_why(monkeypatch):
+    monkeypatch.setitem(lower.RULES, "avg_pool2d", _avg_pool_rule_gives_up)
+    b = Builder("sym_pool")
     x = b.input("x", torch.float32, ("B", 3, "H", 8))
-    prog = b.build([b.op("conv2d", x, b.param("w", rnd(4, 3, 3, 3)), None, stride=1, padding=1, dilation=1,
-                         groups=1)])
+    prog = b.build([b.op("avg_pool2d", x, kernel_size=[2, 2], stride=[2, 2], padding=[1, 1])])
     cp = compile_program(prog, "cpu")
     lib = cp.report.library
     assert len(lib) == 1 and "fixed sizes" in lib[0]["reason"]
     out = cp([rnd(2, 3, 6, 8)])[0]
-    assert out.shape == (2, 4, 6, 8)
+    assert out.shape == (2, 3, 4, 5)
 
 
 # ----------------------------------------------------------------------------- gradients
@@ -497,13 +507,13 @@ def test_a_strided_load_that_ignores_exact_division_is_caught(monkeypatch):
         K.compile(k, "cuda")(g=torch.arange(5, dtype=torch.float32, device="cuda") + 1)
 
 
-def test_operand_marks_are_undone_when_a_rule_gives_up():
-    """A conv rule that fails after marking its input must not leave the input materialized."""
+def test_operand_marks_are_undone_when_a_rule_gives_up(monkeypatch):
+    """A pooling rule that fails after marking its input must not leave the input materialized."""
+    monkeypatch.setitem(lower.RULES, "avg_pool2d", _avg_pool_rule_gives_up)
     b = Builder("undo")
     x = b.input("x", torch.float32, ("B", 3, "H", 8))
     t = b.op("tanh", x)
-    prog = b.build([b.op("conv2d", t, b.param("w", rnd(4, 3, 3, 3)), None, stride=1, padding=1, dilation=1,
-                         groups=1)])
+    prog = b.build([b.op("avg_pool2d", t, kernel_size=[2, 2], stride=[2, 2], padding=[1, 1])])
     L = lower.Lowering(prog, lower.Options("cpu"), lower.DimTable(["B", "H"]), "undo")
     L.lower_nodes(_Handlers())
     assert not any(lv.force_mat for lv in L.lvs)

@@ -32,7 +32,16 @@ def fma32(a, b, c) -> np.ndarray:
     a * b is exact in float64 (48 bit product); s = p + c is rounded to float64, and its error e
     is recovered exactly (TwoSum). Rounding s to odd (if e != 0 and s is even, step one ulp
     toward e) and then to float32 gives the correctly rounded result, since float64 has more
-    than 24 + 2 bits."""
+    than 24 + 2 bits.
+
+    Args:
+        a: first factor (array like, converted to float32).
+        b: second factor (array like, converted to float32).
+        c: addend (array like, converted to float32).
+
+    Returns:
+        The float32 array ``fl32(a * b + c)``, broadcast from the operands.
+    """
     a = np.asarray(a, dtype=np.float32).astype(np.float64)
     b = np.asarray(b, dtype=np.float32).astype(np.float64)
     c = np.asarray(c, dtype=np.float32).astype(np.float64)
@@ -118,9 +127,9 @@ def _eval(prog: Program, inputs: Dict[str, np.ndarray], env: Dict[str, int], f64
             elif op in ("div_full", "div_rn"):
                 v = (np.float64(a[0]) / np.float64(a[1])).astype(dt) if not f64 else a[0] / a[1]
             elif op == "max":
-                v = np.fmax(a[0], a[1])
+                v = np.maximum(a[0], a[1])      # NaN propagating, as max.NaN.f32
             elif op == "min":
-                v = np.fmin(a[0], a[1])
+                v = np.minimum(a[0], a[1])
             elif op == "abs":
                 v = np.abs(a[0])
             elif op == "ex2_approx":
@@ -177,11 +186,26 @@ def emulate(prog: Program, inputs: Dict[str, np.ndarray], env: Dict[str, int]
             ) -> Tuple[Dict[str, np.ndarray], bool]:
     """Spec semantics: ({output: float64 array of the output dtype's values}, exact). `exact` is
     False when the program uses a native approximation (TS1607): then the values are the
-    correctly rounded stand ins, not device bits."""
+    correctly rounded stand ins, not device bits.
+
+    Args:
+        prog: the tile program.
+        inputs: ``{canonical input name: array}``.
+        env: ``{size symbol: value}``.
+    """
     return _eval(prog, inputs, env, f64=False)
 
 
 def reference(prog: Program, inputs: Dict[str, np.ndarray], env: Dict[str, int]
               ) -> Dict[str, np.ndarray]:
-    """Real semantics: the program with every rounding removed, in float64."""
+    """Real semantics: the program with every rounding removed, in float64.
+
+    Args:
+        prog: the tile program.
+        inputs: ``{canonical input name: array}``.
+        env: ``{size symbol: value}``.
+
+    Returns:
+        ``{output name: float64 array}``.
+    """
     return _eval(prog, inputs, env, f64=True)[0]

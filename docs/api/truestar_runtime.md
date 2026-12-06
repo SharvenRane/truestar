@@ -25,7 +25,7 @@ submodule) never loads torch; graphs, timing and workloads still import torch wh
 | [`capture`](#capture) | function | Record fn's kernel launches into CUDA graphs and return a function that replays them. |
 | [`CapturedFunction`](#capturedfunction) | class | Result of `capture`. Call it like the original function. |
 | [`Executor`](#executor) | type alias | A type alias: `typing.Callable[..., typing.Any]`. |
-| [`CaptureError`](#captureerror) | exception | The function cannot be recorded into a CUDA graph, or a call does not fit the capture. |
+| [`CaptureError`](#captureerror) | exception | TS2175: the function cannot be recorded into a CUDA graph, or a call does not fit the capture. |
 | [`HostSyncError`](#hostsyncerror) | exception | The function waits for the GPU on the host (.item(), .cpu(), data dependent shapes...). |
 | [`InputMutationError`](#inputmutationerror) | exception | The function writes to its inputs; a replay would write to the static copies instead. |
 | [`BucketError`](#bucketerror) | exception | A call's shapes, dtypes or devices are outside what was captured. |
@@ -166,18 +166,20 @@ A type alias: `typing.Callable[..., typing.Any]`.
 
 ## CaptureError
 
-exception: `CaptureError()`
+exception: `CaptureError(*args, code=None)`
 
 ```text
-The function cannot be recorded into a CUDA graph, or a call does not fit the capture.
+TS2175: the function cannot be recorded into a CUDA graph, or a call does not fit the capture.
 
 Args:
     message: what went wrong, a str.
+    code: the TS code, keyword only, default None (the class's: TS2175, TS2174 for BucketError,
+        TS801 for CaptureMismatchError; ``graphed()`` of a compiled program passes TS800).
 ```
 
 ## HostSyncError
 
-exception: `HostSyncError()`
+exception: `HostSyncError(*args, code=None)`
 
 ```text
 The function waits for the GPU on the host (.item(), .cpu(), data dependent shapes...).
@@ -188,7 +190,7 @@ Args:
 
 ## InputMutationError
 
-exception: `InputMutationError()`
+exception: `InputMutationError(*args, code=None)`
 
 ```text
 The function writes to its inputs; a replay would write to the static copies instead.
@@ -199,7 +201,7 @@ Args:
 
 ## BucketError
 
-exception: `BucketError()`
+exception: `BucketError(*args, code=None)`
 
 ```text
 A call's shapes, dtypes or devices are outside what was captured.
@@ -210,7 +212,7 @@ Args:
 
 ## CaptureMismatchError
 
-exception: `CaptureMismatchError()`
+exception: `CaptureMismatchError(*args, code=None)`
 
 ```text
 A replay is not bitwise equal to the eager run on the same inputs.

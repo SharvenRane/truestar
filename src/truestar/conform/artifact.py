@@ -13,7 +13,7 @@ What each format allows:
 | .onnx | `pkg.torch.onnx.name_scopes` metadata (torch.onnx dynamo exporter), else `/a/b/Op` node names | onnx.utils.Extractor | onnx.reference evaluator on a float64 copy |
 | .tflite | tensor names `<module path>/<name>` | tflite_graph.cut | tflite_graph.evaluate64 (listed ops) |
 | .pte | not mappable: the program keeps no module names | no | no |
-| .tsx | not mapped (the reference interpreter is the meaning) | no | the IR reference interpreter, float64 |
+| .tstar | not mapped (the reference interpreter is the meaning) | no | the IR reference interpreter, float64 |
 """
 
 from __future__ import annotations
@@ -27,11 +27,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-ONNX, TFLITE, PTE, TSX, COREML = "onnx", "tflite", "pte", "tsx", "coreml"
+ONNX, TFLITE, PTE, TSTAR, COREML = "onnx", "tflite", "pte", "tstar", "coreml"
 
 
 class ArtifactError(RuntimeError):
-    """The artifact cannot be read or its format is not supported here (code TS620)."""
+    """The artifact cannot be read or its format is not supported here (code TS620).
+
+    Args:
+        *args: the message, as for RuntimeError.
+    """
 
 
 @dataclass
@@ -58,7 +62,7 @@ def detect(path: str) -> str:
     with open(path, "rb") as f:
         head = f.read(16)
     if head[:8] == b"TRUESTAR":
-        return TSX
+        return TSTAR
     if head[4:8] == b"TFL3":
         return TFLITE
     if head[4:6] == b"ET" or ext == ".pte":
@@ -68,7 +72,7 @@ def detect(path: str) -> str:
     if ext == ".onnx":
         return ONNX
     raise ArtifactError(f"{path}: unknown artifact format (extension {ext or 'none'}); conform reads "
-                        ".onnx, .tflite, .pte and .tsx files")
+                        ".onnx, .tflite, .pte and .tstar files")
 
 
 COREML_REASON = ("Core ML artifacts (.mlpackage, .mlmodel) can only be run by Apple's Core ML "
@@ -244,28 +248,63 @@ class OnnxArtifact(Artifact):
         return m.SerializeToString()
 
     def _double_model(self, model):
-        """A float64 copy: float initializers, constants, casts and declared types widened."""
+        """A float64 copy: float initializers, constants, casts and declared types widened.
+
+        A Cast to float16 still rounds: it becomes Cast to float16 then Cast to float64, so every
+        value the file stores in 16 bits carries exactly its 16 bit value. That is the rule of
+        Truestar's float64 reference (ir.reference ``cast``: 16 bit casts round, float32 and wider are
+        exact), so a float16 cast the program has rounds on both sides and matches, while a float16
+        cast the program does not have rounds only here and shows as a conversion error."""
         import copy
 
-        from onnx import TensorProto, numpy_helper
+        from onnx import TensorProto, helper, numpy_helper
 
         m = copy.deepcopy(model)
-        g = m.graph
-        F, D = TensorProto.FLOAT, TensorProto.DOUBLE
-        for init in g.initializer:
-            if init.data_type in (F, TensorProto.FLOAT16):
-                arr = numpy_helper.to_array(init).astype(np.float64)
-                init.CopyFrom(numpy_helper.from_array(arr, init.name))
-        for vi in list(g.input) + list(g.output) + list(g.value_info):
-            if vi.type.tensor_type.elem_type in (F, TensorProto.FLOAT16):
-                vi.type.tensor_type.elem_type = D
-        for n in g.node:
-            for a in n.attribute:
-                if n.op_type in ("Cast", "CastLike") and a.name == "to" and a.i in (F, TensorProto.FLOAT16):
-                    a.i = D
-                if a.type == a.TENSOR and a.t.data_type in (F, TensorProto.FLOAT16):
-                    arr = numpy_helper.to_array(a.t).astype(np.float64)
-                    a.t.CopyFrom(numpy_helper.from_array(arr, a.t.name))
+        F, D, H = TensorProto.FLOAT, TensorProto.DOUBLE, TensorProto.FLOAT16
+        taken = set()
+
+        def round16(g):
+            nodes = list(g.node)
+            taken.update(o for n in nodes for o in n.output)
+            taken.update(v.name for v in list(g.input) + list(g.initializer))
+            del g.node[:]
+            for n in nodes:
+                to = next((a.i for a in n.attribute if a.name == "to"), None)
+                if n.op_type == "Cast" and to == H and len(n.output) == 1:
+                    mid, k = f"{n.output[0]}__f16", 0
+                    while mid in taken:
+                        k += 1
+                        mid = f"{n.output[0]}__f16_{k}"
+                    taken.add(mid)
+                    keep = n.output[0]
+                    n.output[0] = mid
+                    g.node.append(n)
+                    g.node.append(helper.make_node("Cast", [mid], [keep], to=D))
+                else:
+                    g.node.append(n)
+
+        def widen(g):   # a graph and every subgraph (Scan, Loop and If bodies)
+            round16(g)
+            for init in g.initializer:
+                if init.data_type in (F, TensorProto.FLOAT16):
+                    arr = numpy_helper.to_array(init).astype(np.float64)
+                    init.CopyFrom(numpy_helper.from_array(arr, init.name))
+            for vi in list(g.input) + list(g.output) + list(g.value_info):
+                if vi.type.tensor_type.elem_type in (F, TensorProto.FLOAT16):
+                    vi.type.tensor_type.elem_type = D
+            for n in g.node:
+                for a in n.attribute:
+                    if n.op_type == "Cast" and a.name == "to" and a.i == F:   # float16: round16 above
+                        a.i = D
+                    if a.type == a.TENSOR and a.t.data_type in (F, TensorProto.FLOAT16):
+                        arr = numpy_helper.to_array(a.t).astype(np.float64)
+                        a.t.CopyFrom(numpy_helper.from_array(arr, a.t.name))
+                    if a.type == a.GRAPH:
+                        widen(a.g)
+                    for sub in a.graphs:
+                        widen(sub)
+
+        widen(m.graph)
         return m
 
     def meaning64(self, feeds, wanted, unit=None):
@@ -275,12 +314,16 @@ class OnnxArtifact(Artifact):
             return None
         try:
             base = self.model if unit is None else __import__("onnx").load_from_string(self.cut(unit))
-            ev = ReferenceEvaluator(self._double_model(base))
+            from .onnx_ref64 import new_ops
+
+            extra = new_ops(base)
+            ev = ReferenceEvaluator(self._double_model(base), new_ops=extra or None)
             f64 = {k: (np.asarray(v, dtype=np.float64) if np.asarray(v).dtype.kind == "f" else np.asarray(v))
                    for k, v in feeds.items()}
             outs = ev.run(list(wanted), f64)
             return [np.asarray(o, dtype=np.float64) for o in outs]
-        except Exception:
+        except Exception as exc:   # kept for the report: which op the evaluator could not run
+            self.meaning_error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240] if str(exc) else ''}"
             return None
 
 
@@ -466,8 +509,8 @@ class PteArtifact(Artifact):
 
 # ----------------------------------------------------------------------------- Truestar export
 
-class TsxArtifact(Artifact):
-    format = TSX
+class TstarArtifact(Artifact):
+    format = TSTAR
     can_mean = True
 
     def __init__(self, path: str, data: bytes):
@@ -506,9 +549,20 @@ class TsxArtifact(Artifact):
 
 
 def load(path: str) -> Artifact:
+    """Read an artifact file, detecting its format from its magic bytes or extension.
+
+    Args:
+        path: the .onnx, .tflite, .pte or .tstar file.
+
+    Returns:
+        The `Artifact` subclass for its format.
+
+    Raises:
+        ArtifactError: the path is missing, a directory, of an unknown format, or a Core ML model.
+    """
     fmt = detect(path)
     if fmt == COREML:
         raise ArtifactError(COREML_REASON)
     with open(path, "rb") as f:
         data = f.read()
-    return {ONNX: OnnxArtifact, TFLITE: TfliteArtifact, PTE: PteArtifact, TSX: TsxArtifact}[fmt](path, data)
+    return {ONNX: OnnxArtifact, TFLITE: TfliteArtifact, PTE: PteArtifact, TSTAR: TstarArtifact}[fmt](path, data)

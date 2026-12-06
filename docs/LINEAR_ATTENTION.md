@@ -1,6 +1,6 @@
 # Linear attention and state space kernels
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/linattn/`. Pain ledger row P53.
+First written 2026-11-24. Code: `src/truestar/linattn/`. Pain ledger row P53.
 Tests: `tests/test_linattn.py`. Numbers: `scripts/bench_linattn.py`, `scripts/linattn_fingerprint.py`.
 
 Mamba 2, Gated DeltaNet (Qwen3 Next, Qwen3.5), Kimi Delta Attention (Kimi Linear) and lightning
@@ -259,7 +259,7 @@ of section 10 are registered, so it is True for `Mamba2Mixer`, `FalconH1Mixer`, 
 Code: `src/truestar/ir/hf_linattn.py` (the lowerings), `src/truestar/ir/linattn_ops.py` (the IR
 ops), `src/truestar/linattn/torch_op.py` (`torch.ops.truestar.linear_attention`). Tests:
 tests/test_hf_models.py, the `linear_attention` cases of tests/test_autodiff.py, test_forward.py and
-test_vmap.py. Numbers: `scripts/bench_linattn_import.py`, saved in `results/linattn_import/`.
+test_batched.py. Numbers: `scripts/bench_linattn_import.py`, saved in `results/linattn_import/`.
 
 In transformers 5 every Mamba 2 SSD layer calls the module function `mamba2_chunk_scan` and every
 Gated DeltaNet layer `torch_chunk_gated_delta_rule`. `import_module` and `export.export` replace that
@@ -270,7 +270,7 @@ recurrence is `torch.ops.truestar.linear_attention` (SSD: rule add, q = C, k = B
 g = dt A; Gated DeltaNet: rule delta, scale 1/sqrt(dk)). The importer turns it into the IR op
 `linear_attention`: reference the float64 sequential recurrence, reverse rule
 `linear_attention_vjp` and forward rule `linear_attention_jvp` (references: autograd and forward AD
-through the float64 recurrence), vmap by the exact per element loop, compiled as a library step
+through the float64 recurrence), batching by the exact per element loop, compiled as a library step
 that runs section 4's kernels on CUDA and the chunked form on the CPU, checked on its first call.
 
 Still refused, with the reason in the message: a class with no lowering (lightning attention,
@@ -378,7 +378,8 @@ Gaps found (not fixed here):
   1.2e-4 off float64 against a tolerance of 7.3e-5. In isolation (dk 256, decays to -13) the kernel's
   state error is 3.8e-5 against 1.1e-5 for the chunked form, so the kernel's decay arithmetic loses
   more at strong decay (hypothesis, not proven: the exponent is a difference of two large float32
-  running sums). The test expects the loud refusal (`testing_hf.LOWERED_CUDA_GAPS`).
+  running sums). The test expected the loud refusal (`testing_hf.LOWERED_CUDA_GAPS`). Fixed and proven on
+  2026-11-30, section 15 (the hypothesis was right).
 * Two in place writes through one view (Qwen3.5's rotary sections) import exactly now, but the
   compiled CPU program of a small module with that pattern is refused by its first call check; the
   Qwen3.5 model itself passes its checks on CPU and CUDA.
@@ -537,7 +538,7 @@ model with its cache as inputs and outputs).
 Code: `src/truestar/ir/hf_cache.py` (the cached import and the decoder), `src/truestar/ir/hf_linattn.py`
 (the cached lowerings), `src/truestar/ir/linattn_ops.py` and `src/truestar/linattn/torch_op.py` (the
 op with a state). Tests: tests/test_hf_cache.py, the `state` tests at the end of tests/test_linattn.py,
-the `linear_attention_state` cases of tests/test_autodiff.py, test_forward.py and test_vmap.py.
+the `linear_attention_state` cases of tests/test_autodiff.py, test_forward.py and test_batched.py.
 
 Before this, nothing imported a transformers model run with a cache, so an imported Mamba 2,
 Qwen3.5, Bamba, Zamba 2 or Falcon H1 could only recompute the whole sequence for every new token,
@@ -563,7 +564,7 @@ operands). The IR op `linear_attention_state` defines two values:
 | reference | the float64 sequential recurrence, which returns both |
 | reverse mode | `linear_attention_state_vjp(q, k, v, g, beta, s0, do, dS) wrt=i`, i from 0 to 5 (5 is the state); either cotangent may be absent, so a program that reads only the state still differentiates. The pass hands an op with several differentiable results one cotangent per result (`autodiff.MULTI_RULES`, the path control flow already used) |
 | forward mode | `linear_attention_state_jvp`, 6 operands and 6 tangents, the tangents of `o` and `S` |
-| vmap | the exact per element loop, as for `linear_attention` |
+| batching | the exact per element loop, as for `linear_attention` |
 | compiled | library steps (compiler/runtime.py): the Triton kernels with their initial and final state on CUDA, the chunked form on the CPU, autograd and forward AD through the chunked form at chunk 16 for the derivative ops. The first run check covers both results at the op's own tolerance |
 
 **The lowerings.** A layer with a cache makes three kinds of calls, and each is one
@@ -648,7 +649,7 @@ expected to be refused by TS1060 as in section 10, and `test_state_op_compiled_o
 for the op on the Triton kernels) but had not run when this was written: the desktop GPU's lock
 queue did not reach it on 2026-11-28. Nothing here claims a CUDA result. The command:
 
-    python D:/dev/truestar-research/tools/gpulock.py -- python -m pytest -q -n 1 tests/test_hf_cache.py tests/test_linattn.py -k "compiled_cuda or state_op_compiled_on_cuda"
+    python <research>/tools/gpulock.py -- python -m pytest -q -n 1 tests/test_hf_cache.py tests/test_linattn.py -k "compiled_cuda or state_op_compiled_on_cuda"
 
 A real checkpoint, `scripts/linattn_decode_checkpoint.py` on tiiuae/Falcon-H1-Tiny-90M-Instruct
 (91.1 M parameters, 24 layers, each a Mamba 2 SSD mixer of 24 heads with state 64 next to grouped
@@ -694,7 +695,7 @@ downloaded by Truestar):
   (docs/LLM.md) but are not wired in here.
 * The KV cache grows by concatenation, as transformers' `DynamicCache` does: every step copies the
   keys and values. The fixed capacity and paged caches of docs/LLM.md are not used by this path.
-* Falcon H1 on CUDA is still refused by the kernel's own check (TS1060, section 10).
+* Falcon H1 on CUDA: refused by the kernel's own check (TS1060) until 2026-11-30; section 15 fixed the cause.
 * Every new KV length is a new shape for the attention kernels of the step program, checked on
   first sight; a decode over lengths already seen skips those checks.
 * Speed is not measured (the GPU was busy on 2026-11-28). A rough look on the shared desktop CPU,
@@ -716,3 +717,249 @@ downloaded by Truestar):
   Qwen3.5 model of a realistic layer width, `--dry` runs every arm and check once and times
   nothing (run on the desktop CPU on 2026-11-28 for Mamba 2 and Qwen3.5: tokens equal, bitwise
   repeat).
+
+## 14. The short convolution as one op, and Qwen3 Next generating with a cache, 2026-11-30
+
+Code: `src/truestar/linattn/conv_state.py` (definition, CPU form, bound), `src/truestar/linattn/conv_triton.py`
+(the CUDA kernel), `src/truestar/ir/conv_state_ops.py` (the IR op and its rules),
+`torch.ops.truestar.causal_conv_state` in `src/truestar/linattn/torch_op.py`, the lowerings in
+`src/truestar/ir/hf_linattn.py`. Tests: tests/test_conv_state.py, the `causal_conv_state` cases of
+tests/test_autodiff.py, test_forward.py and test_batched.py, tests/test_hf_cache.py, tests/test_hf_models.py.
+
+**The op.** Every Mamba 2 SSD, Gated DeltaNet and Kimi Delta Attention layer runs a depthwise causal
+convolution of kernel K (4 in every family here) before its recurrence, and with a cache it carries
+the last inputs from call to call. transformers writes that as a pad or a cat, a conv1d, a slice, a
+SiLU and a copy of the tail into the cache, three ways (no cache; a prompt or chunk through the
+cache's `update_conv_state`; one token through `causal_conv1d_update`). Truestar has one definition:
+
+    z = [s0 | x]          s0 [B, C, width] (absent: zeros), x [B, C, T]
+    y[b, c, t] = act(bias[c] + sum_j w[c, j] z[b, c, width - (K - 1) + t + j])
+    S = z[:, :, T:]       the state for the next call
+
+`causal_conv_state(x, s0, w, b) width= activation=` defines y and S. Reference: the definition in
+float64. Reverse mode `causal_conv_state_vjp(..., dy, dS) wrt=i` and forward mode
+`causal_conv_state_jvp` with float64 autograd references, batching by the exact per element loop.
+Compiled as a library step: on CUDA a Triton kernel written for it (one program per block of
+channels, block of steps and batch row; the K taps multiplied and added in tap order, then the
+bias and SiLU; the step block 0 programs write the state), on the CPU the same order in PyTorch
+with its own SiLU (below). No value is summed across programs or rows, so both are bitwise run to
+run and a row alone equals the row in a batch (tested). A call without steps (T = 0) is refused.
+
+**The bound.** The first call check compares y with the float64 definition at
+`1.1 gamma_(K+1) + 4 u` per element over `M = sum_j |w_j z_j| + |bias|` (the products, adds and
+bias give `gamma_(K+1) M` before the activation, SiLU's slope is at most 1.1, its own evaluation
+adds at most 4 u |y|), rounded up to whole u: 10 u = 6.0e-7 in float32 at K = 4, 34 times tighter
+than the base float32 tolerance. The denominator is each element's own M: there is no floor at a
+fraction of rms(y), so a channel whose terms are small is held to its own bound (a channel at 1e-4
+of the others, 100 times the bound off, is refused; tested). The state is a copy and is compared
+bit for bit: a bar of 0 never falls back to the term magnitude or the derived tolerance of the
+region check (since review 03, which found a one ulp state accepted there; tested with one element
+one ulp off and every element one ulp up). That rule holds for every output with a bar of 0.
+The bar takes the dtype the node computes in, read from the tensor the step produced: a float32
+island of a bfloat16 mixed program is held to the float32 bound, not to the program's bfloat16 one
+(the op's reference returns its operands' dtype, so the declared precision evaluation of a mixed
+program runs it). The derivative ops have derived bounds too: each cotangent or tangent element is
+a sum of L products carrying SiLU's slope, so it is within (gamma_(L+2) + 12 u) times its term
+magnitude (the same derivative of the identity convolution on absolute values, each cotangent
+weighted by |slope| + 0.5 M for the slope's own error); L = K + 1 for the cotangents of x and s0,
+2 K + 1 for the tangent of y, B T + 1 for the cotangents of w and b; the tangent of the state is a
+copy, exact. Measured on random data the first three sit 7 to 17 times under their bound (a plant
+of 10 times the rounding is refused, tested). The bars of the w and b cotangents are worst case
+bounds over B T terms: measured on random data they sit 50 to 470 times above the rounding, still 8
+to 70 times tighter than the base bar they had before (approved under rule 19 as derived worst case
+bounds; a result off by 1.5 times the bar is refused and one off by 0.5 times it accepted, tested on
+the CPU and CUDA).
+On the CPU the SiLU of the fixed order form does not use torch's exp: torch runs a vectorized body
+and a scalar tail that can differ in the last bit, so an element's bits would depend on where it
+sits (a prompt of 12 steps differed from 5 steps then 7 single steps). `conv_state.exp` is built from
+round, multiply, add and ldexp only (within 2 u) and is the same bits anywhere; a prompt cut into
+steps is bitwise the one long call (tested). exp(-inf) is 0, exp(+inf) inf, NaN stays NaN, and the
+scale 2^n goes in two exact halves so float32 exp(88.7) = 3.3e38 stays finite (one 2^128 would not). Measured on 5 shapes: the CPU form 2.1 to 3.9 u, the
+Triton kernel 2.3 to 4.9 u, against the 9 to 10 u bound; a planted error of 10 times the measured
+rounding is refused on the CPU and on CUDA, and so is a state off by one part in a million.
+
+**The lowerings.** `hf_linattn.lowered` replaces `causal_conv1d_fn` and `causal_conv1d_update` in
+every lowered layer's module and, during the export only, `LinearAttentionLayer.update_conv_state`:
+the cache's update then records which state the next convolution of that tensor starts from, and the
+convolution writes the new state as the op's second result. An update no convolution consumes is
+refused (TS1150) at the end of the export. Each SSD, Gated DeltaNet or KDA layer is now one
+`causal_conv_state` and one `linear_attention_state` (or `linear_attention`) op in every program; no
+conv1d, pad or state copy of the plain chain is left (asserted in tests/test_hf_cache.py and
+test_hf_models.py).
+
+**Qwen3 Next with a cache.** Its one token `torch_recurrent_gated_delta_rule` is lowered too
+(`STEP_SPECS`), so `hf_cache.import_decoder` takes it: Gated DeltaNet with 32 value heads on 16 key
+heads, gated full attention with a quarter of the head rotated, zero centered RMSNorm (`1 + w`; the
+test config draws w at random, since it starts at 0), routed experts with a gated shared expert.
+`testing_hf.CACHED_2026` adds it to every test of tests/test_hf_cache.py. `testing_hf.QWEN3_NEXT_CLASS`
+is the real layer widths (hidden 2048, 3 Gated DeltaNet layers of 16 x 128 keys and 32 x 128 values,
+1 attention layer of 16 heads on 2 KV heads of 256, experts of 512) with 8 experts and a vocabulary
+of 8192 to fit a test box; `scripts/qwen3_next_class_check.py` checks it (float64 against
+transformers' cached forward, then compiled greedy decode token for token).
+
+**Measured** (PC RTX 5070 Ti by day, clock lock not verified: PROVISIONAL; 2026-11-30,
+commit 37e06907):
+
+| row | best baseline | Truestar | ratio |
+|---|---|---|---|
+| conv, prompt B1 T512, 8192 channels | 166.2 us (torch.compile max autotune chain) | 42.5 us | 3.91x |
+| conv, one token B1 | 62.3 us (eager chain) | 13.3 us | 4.67x |
+| conv, one token B8 | 60.8 us (eager chain) | 14.1 us | 4.30x |
+| Qwen3 Next class decode B1, 64 tokens | 114.7 tok/s (transformers eager cached) | 160.9 tok/s | 1.40x |
+| Qwen3 Next class decode B8 | 535.7 tok/s | 1033.8 tok/s | 1.93x |
+
+torch.compile max autotune fails on Qwen3 Next's cached forward (a CUDA graph output overwritten by
+the next run); its no CUDA graphs mode is the baseline still to time (queued after the bench freeze).
+The one token conv rows are host bound: Truestar's old plain chain was 13.2 and 12.4 us there.
+
+## 15. Anchored decode: the sampler's outputs are the trainer's bits, and float64 running sums, 2026-11-30
+
+Code: `src/truestar/linattn/anchored.py`, `triton_kernels.py` (`_la_prep`, `_la_fwd`, `_cum`, `_rows`).
+Tests: tests/test_linattn_anchored.py.
+
+**The problem.** A trainer computes log probabilities with one `linear_attention` call over the whole
+sequence, chunks of 16 counted from token 0. A sampler that decodes token by token (the step kernel, or
+the chunk kernels on a one token call from the last state) computes the same recurrence in another order,
+so its logits differ from the trainer's in the last bits, and an RL loss sees two policies.
+
+**The design.** Keep the chunks where the whole call has them. Per layer and row the decode state is the
+state at the last chunk boundary, the inputs of the r < 16 tokens since it (the tail, float32: every
+float32, bfloat16 and float16 input converts to float32 exactly, and the kernels compute in float32) and
+r. A call with T new tokens per row runs the chunk kernel on tail + new rows from the boundary state:
+
+* row i of a chunk depends only on rows 0..i of that chunk (every masked score is an exact zero, and the
+  forward substitution of the delta rule reads rows j < i only), so the new rows get exactly the whole
+  call's bits;
+* every chunk the call completes is folded into the boundary state by the chunk kernel's own update, and
+  the kernel writes the rows after the last full chunk into the other of two tail buffers, with the new r
+  (no host work per step);
+* `anchored_final_state` folds the tail as a padded last chunk, which is how the whole call ends, so it
+  is the whole call's final state bit for bit.
+
+**One binary.** The whole call and the anchored call run the same compiled `_la_prep` and `_la_fwd`:
+the initial state, final state and anchored switches are runtime values, and T, the chunk count, every
+stride and every pointer alignment are not specialized (`do_not_specialize`,
+`do_not_specialize_on_alignment`). Otherwise a one token call (T = 1, or an odd stride on a size 1
+dim) would compile another binary, and Triton picks the layouts of loads, sums and scans per binary,
+and with them the order of `tl.sum` and `tl.cumsum`.
+
+**API.**
+
+```python
+from truestar.linattn import AnchoredState, anchored_step, anchored_final_state
+st = AnchoredState(B, H, dk, dv, rule="delta", decay="scalar", device="cuda")   # initial_state=, allow_tf32=
+o = anchored_step(st, q, k, v, g, beta)          # the prompt [B, P, H, d]: the trainer's rows 0..P-1
+o = anchored_step(st, q1, k1, v1, g1, beta1)     # each next token [B, 1, H, d], or a piece of any length
+S = anchored_final_state(st)                     # the whole call's final state
+st2 = AnchoredState.cat([st_a, st_b]); st3 = st.select([2, 0])   # regroup rows; each keeps its bits
+```
+
+Rows of a batch may sit at different positions (one r per row, read inside the kernel). The first call
+per signature is checked against the float64 recurrence (TS1060) like every linear attention call. No
+gradient (it samples); a trainer that left pads moves the anchors and loses the equality, so pad on the
+right. Equality is against `linear_attention(..., impl="triton", passes=1)` at the same chunk, dot
+precision and initial state; the two pass prefill gives the same bits with no decay and a per head decay
+(section 12), not with a per key channel decay.
+
+**Proof** (tests/test_linattn_anchored.py, the raw bits compared, so -0.0 and 0.0 count as different):
+both rules, the three decay kinds, float32, bfloat16 and float16 inputs, splits 7+1+1+..., 16+1+...,
+1+1+..., 5+20+1+... and 3+16+13+1+7 of 40 tokens: every output, every boundary state and the final
+state equal the whole call's. At real widths (dk = dv = 128, 64; dk 256 with dv 64) with strict and TF32
+dots and decays down to -13 per step: equal. Rows at positions 3, 21 and 16 decoding together (single
+tokens, then a piece of 9): each row equals its own whole call; a row alone and in a reordered batch give
+the same bits. The check is not vacuous: chunks anchored one token later, and the step kernel, both agree
+with float64 to 1e-5 and are caught as different bits. RTX 5060 Laptop (G14, sm_120), commit 0eee022d.
+
+**Float64 running sums (Falcon H1 on CUDA).** The Falcon H1 test model's SSD layers (128 heads, state 256,
+value 8) have per step log decays from -1.1 down to -193 (captured from its cached decode), so a chunk's
+running sums reach about -1300, where a float32 ulp is 1.2e-4. The kernels formed them with a float32
+`tl.cumsum`, a scan tree: the running sum at row 15 (after zero padded rows) and at the last real row
+come out of different branches and differ by an ulp, so the weight `exp(c_last - c_j)` of the step that
+dominates every strongly decaying head was 1 +- 1.2e-4 instead of exactly 1, and the kernel's own first
+call check refused the program (TS1060). The PyTorch chunked form sums sequentially (adding exact zeros
+keeps the value) and passed. Now `_cum` forms the running sums in float64 and splits them into float32
+`hi + lo`; a difference is `(hi_i - hi_j) + (lo_i - lo_j)` (the first subtraction rounds at the size of
+the difference, not of the sums) and `exp(c) = exp(hi) * exp(lo)`. All four kernels (prep, one pass, both
+passes of the two pass prefill) and both decay kinds use it, so the two pass prefill keeps the one pass
+bits. No tolerance changed. Measured on the G14 (`test_falcon_h1_strong_decays_pass_the_float64_check`,
+B 3, 16 heads, dk 256, dv 8, T 7): final state 6.1e-5 off float64 before (base 5be9cd9a), under 1e-5
+after; the Falcon H1 CUDA forward program (tests/test_hf_models.py) and prefill now pass their checks.
+`testing_hf.LOWERED_CUDA_GAPS` is empty. The CUDA cached decode then stops at another kernel of the step
+program, a float64 declared `in_proj` linear times `mup_vector` (3 rows) that comes back 4.3e-7 off its
+float64 reference against 1.25e-9 (`testing_hf.LOWERED_CUDA_DECODE_GAPS`): a compiler gap, not this one.
+
+**Speed, 2026-11-30 (RTX 5070 Ti by day, PROVISIONAL: shared GPU, not the locked bench pass).**
+Decode of one token from a state, CUDA graph replay, one round of the smoke (`scripts/bench_linattn_decode_ab.py`,
+fla-core 0.6.0 from a private folder as a baseline only):
+
+| us | fla fused recurrent | step kernel | anchored (bitwise) | chunk path (default) | torch.compile max-autotune, one step |
+|---|---|---|---|---|---|
+| Gated DeltaNet (2, 16 heads, 128, 128) | 8.26 | 8.66 | 58.1 | 56.3 | 83.4 |
+| SSD (2, 32 heads, 128, 64) | 10.68 | 7.62 | 45.1 | 44.8 | 63.3 |
+
+The anchored decode costs one chunk of the chunk kernel per call (the bitwise contract is the chunk kernel's
+16 row tiles), about the cost of today's default decode and 5x to 7x the step kernel or fla. The step kernel is
+a TIE with fla at the Gated DeltaNet width and 1.4x faster at the SSD width, but its bits differ from the
+chunk path, so it stays off by default (a decision for the owner: speed or the trainer's bits per call site).
+
+TF32 tiles: `config(..., allow_tf32=True)` now runs 16 value columns on 2 warps at key widths 64 and 128 with no
+decay or a per head decay (a per key channel decay keeps its tile: there the tile sets the order of the channel sums)
+(`TF32_TILES`). One pass prefill, T 2048, every tile the same bits: Gated DeltaNet (2, 16, 128, 128) 2.48 ms
+with the old tile against 1.22 ms, SSD (2, 32, 128, 64) 1.50 against 0.77 ms, (4, 16, 64, 64) delta 1.08
+against 0.87 ms. Strict float32 kept its tiles (the fastest of 12). At the default strict tile of key width 128
+the forward kernel uses 255 registers and spills about 265 (`n_spills`), which is what holds the strict rows
+back; splitting the key width of the dots into two halves chained through the accumulator is the next design.
+
+The locked bench pass commands (benchmarks are frozen until then):
+
+    PYTHONPATH="src;<cache>/fla_pkgs" python scripts/bench_linattn_decode_ab.py --rounds 20 --compile
+    PYTHONPATH="src;<cache>/fla_pkgs" python scripts/bench_linattn_prefill.py --rounds 20 --inner 5 --warm 0.5 --compile --out results/linattn_prefill/ab.json
+    PYTHONPATH="src;<cache>/fla_pkgs" python scripts/bench_linattn_prefill.py --sweep --shapes gdn_real,gdn_64,ssd_real,ssd_64 --rounds 20 --inner 5 --warm 0.25 --out results/linattn_prefill/sweep.json
+
+## 15. Decode modes: fast by default, the trainer's bits on request, 2026-12-01
+
+`truestar.linattn.decode_mode()` is `"fast"` unless the call passes `decode=` or the switch
+`TRUESTAR_LINATTN_DECODE` says otherwise (for a block: `truestar.options(linattn_decode="trainer")`).
+
+| mode | a call of one token from a state | `LinAttnDecoder` | bits |
+|---|---|---|---|
+| fast (default) | the one step kernel `_la_step` (`STEP_MAX_T = 1`; the chunked form on the CPU) | the running state, the same calls | deterministic, batch invariant, not the whole sequence call's |
+| trainer | the chunk kernels (as before 2026-12-01) | the anchored decode (section 15) | bitwise the whole sequence call's |
+
+A policy invariant executor or an RL sampler builds its decoders inside
+`truestar.options(linattn_decode="trainer")` (or passes `mode="trainer"`); plain generation keeps the
+default. The mode is part of the compile cache key.
+
+Why the step kernel is the default: tests/test_linattn_decode_mode.py compares raw bits, both rules,
+the three decay kinds, float32 / bfloat16 / float16, on CUDA (the step kernel) and the CPU (the chunked
+form): a call repeated gives the same bits, and a row alone gives the bits of the same row inside
+batches of 2, 5 and 8 at the first, middle and last position. Its speed: PROVISIONAL rows of section 15
+(a TIE with fla at the Gated DeltaNet width, 1.4x faster at the SSD width, 5x to 7x faster than the
+chunk path). The same file proves the flag routes: in trainer mode the decoder's outputs equal the whole
+call bit for bit, in fast mode they differ (and agree with float64 to 1e-5).
+
+## 16. Imported hybrids on the anchored decode: sampled logits are the trainer's, 2026-12-01
+
+`truestar.ir.hf_cache.import_decoder(model, ids, decode="trainer")` (default: `decode_mode()`) imports a
+Hugging Face hybrid or SSM decoder (Qwen3 Next, Qwen3.5, Mamba 2 and the other cached families of
+section 13) with every recurrent layer as the IR op `linear_attention_anchored(q, k, v, g, beta, sb,
+tail, n)`, four results `(o, sb', tail', n')`: the anchored decode of section 15 as a pure function
+(`truestar.linattn.anchored.anchored_call`). The cache then carries, per recurrent layer, the state at
+the last chunk boundary in transformers' recurrent slot and two more tensors, `tail` ([B, H, 16, TW]
+float32 in the chunk kernels' own row layout, `tail_shape(dk, dv)`) and `count` (int32 [B], the tokens
+since the boundary). The prompt starts every layer from zeros; each step adds one token.
+
+* Reference (float64): the sequential recurrence of the tail and the new rows from the boundary state,
+  split after the last full chunk; the new tail and count are exact copies (tests/test_hf_anchored.py:
+  the programs equal transformers' own cached forward under 1e-10 while the decode crosses a boundary).
+* CUDA: the chunk kernels' anchored launch, so each step's outputs are bitwise the rows the whole
+  sequence call gives. CPU: the chunked form at chunk 16 (correct to rounding, not bitwise).
+* `hf_cache.import_trainer(model, ids)` imports the trainer's forward (whole sequence, no cache). With
+  `CachedDecoder.compile(device, dtype, policy_invariant=True)` and the trainer program on
+  `CompiledExecutor(device, dtype, policy_invariant=True)`, every sampled token's logits are raw bit equal
+  to the trainer's (test_sampled_logits_are_bitwise_the_trainers_on_cuda, prompts of 7 and 20 tokens,
+  12 new tokens), Qwen3.5, Qwen3.5 MoE and Qwen3 Next included (their full attention layers sum each key
+  block in one fixed order under policy_invariant). A policy invariant executor runs every plain linear attention call in decode mode
+  "trainer" (compiler/runtime.py), and a policy invariant compile of a decoder imported in decode mode
+  "fast" is refused with TS1875 (its steps sum from the running state, in another order).
+* `scripts/rl_bitwise_demo.py --hybrid qwen3_next,qwen3_5,mamba2` prints the per family rows (no timings).

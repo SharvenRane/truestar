@@ -31,6 +31,18 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import truestar_bench_stop as ST  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight, child refusals)
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def _bl():
@@ -101,6 +113,7 @@ def run(args):
         prog = ir.import_module(m64, (torch.randn(2, 1024, dtype=torch.float64),),
                                 dynamic_shapes=({0: torch.export.Dim("B", min=1, max=512)},))
     for batch in [int(b) for b in args.batches.split(",")]:
+        _fresh_compile()
         with phase(f"B{batch} compile + verify"):
             auto = compile_program(prog, "cuda", "float32")
             off = compile_program(prog, "cuda", "float32", graphs="off")
@@ -178,7 +191,10 @@ def run_ab(args):
         print(f"== tree {t}", flush=True)
         ctx = BL.hand_over(f"launchpath {os.path.basename(t)}") if BL is not None else contextlib.nullcontext()
         with ctx:
-            subprocess.run(cmd, env=env, check=True, timeout=args.timeout)
+            p = subprocess.run(cmd, env=env, timeout=args.timeout)
+        BS.check_child(p.returncode, f"tree {t}")
+        if p.returncode:
+            raise subprocess.CalledProcessError(p.returncode, cmd)
         with open(js) as f:
             out[t] = json.load(f)
     if args.json:

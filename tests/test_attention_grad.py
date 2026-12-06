@@ -99,6 +99,20 @@ def test_cpu_blocks_against_float64(causal):
         assert _rel(a, b) < 1e-5
 
 
+def _grad_or_skip(*args, **kw):
+    """attention_grad, or a skip only on the expected shared memory refusal (smem_skip: a GPU below a
+    T4's 64 KiB). A T4 plans TILES_SM75 and fits (tests/test_t4_refusals.py); the PC fits its table:
+    a TS700 on either fails."""
+    from truestar.kernel.triton_backend import ConfigResourceError
+    try:
+        return attention_grad(*args, **kw)
+    except ConfigResourceError as e:
+        from smem_skip import expected_shared_refusal
+        if expected_shared_refusal(e, args[0].device):     # only where expected, never on the PC or a T4
+            pytest.skip(f"this GPU's shared memory is too small for these tiles: {e}")
+        raise
+
+
 @gpu
 @pytest.mark.parametrize("T_,D,causal", [(512, 64, True), (77, 64, True), (130, 40, False), (64, 128, True),
                                           (200, 80, True)])
@@ -107,7 +121,7 @@ def test_triton_kernels_against_float64_and_bitwise_repeatable(T_, D, causal):
     scale = 1.0 / math.sqrt(D)
     o = F.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale)
     dev = [t.float().cuda() for t in (q, k, v, o, do)]
-    got = attention_grad(*dev, scale, causal)
+    got = _grad_or_skip(*dev, scale, causal)
     again = attention_grad(*dev, scale, causal)
     assert torch.equal(got, again)
     for a, b in zip(got.cpu(), reference_grad(q, k, v, do, scale, causal)):
@@ -166,7 +180,7 @@ def test_triton_with_and_without_the_forward_log_sum_exp_against_float64(dtype, 
     dev = [t.to(dtype).cuda() for t in (q, k, v, o, do)]
     want = reference_grad(q, k, v, do, scale, causal)
     for kw in ({}, {"lse": lse}):
-        got = attention_grad(*dev, scale, causal, **kw)
+        got = _grad_or_skip(*dev, scale, causal, **kw)
         assert torch.equal(got, attention_grad(*dev, scale, causal, **kw))
         for a, b in zip(got.cpu(), want):
             assert _rel(a, b) < bar, (kw.keys(), _rel(a, b))
@@ -187,12 +201,14 @@ def test_triton_reads_a_padded_log_sum_exp():
 
 
 @gpu
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_triton_backward_workspace_is_bounded(dtype):
-    """Peak memory of the backward: the gradients and two float32 rows per head. 16 bit operands hold
-    nothing [T, T]; float32 holds the score gradients of the heads it works on, 64 MiB at most
-    whatever the batch (the stored schedule, compiler/attention_bwd.py)."""
+@pytest.mark.parametrize("dtype,f32", [(torch.bfloat16, "x3"), (torch.float32, "x3"), (torch.float32, "ieee")])
+def test_triton_backward_workspace_is_bounded(monkeypatch, dtype, f32):
+    """Peak memory of the backward: the gradients and two float32 rows per head. 16 bit operands and
+    float32 with split products (x3, the default) hold nothing [T, T]; IEEE float32 holds the score
+    gradients of the heads it works on, 64 MiB at most whatever the batch (the stored schedule,
+    compiler/attention_bwd.py)."""
     from truestar.compiler import attention_bwd as AB
+    monkeypatch.setenv("TRUESTAR_ATTENTION_F32", f32)
     B, H, T_, D = 2, 4, 512, 64
     q, k, v, do = (t.float().cuda().to(dtype) for t in _qkvd((B, H, T_, D), seed=2))
     # contiguous like do: an output in another layout is copied once (a q sized workspace_bytes entry)
@@ -209,7 +225,7 @@ def test_triton_backward_workspace_is_bounded(dtype):
     extra = torch.cuda.memory_stats()["requested_bytes.all.peak"] - base
     assert extra >= 3 * q.numel() * q.element_size()       # the statistic saw the gradients
     ds = AB.ds_heads(T_, B * H, dtype) * T_ * T_ * 4 if AB.stores_ds(dtype, T_) else 0
-    assert (ds > 0) == (dtype == torch.float32) and ds <= AB.DS_WORKSPACE_BYTES
+    assert (ds > 0) == (dtype == torch.float32 and f32 == "ieee") and ds <= AB.DS_WORKSPACE_BYTES
     assert AB.ds_heads(T_, 4096, torch.float32) * T_ * T_ * 4 <= AB.DS_WORKSPACE_BYTES      # any batch
     assert extra <= 3 * q.numel() * q.element_size() + 2 * B * H * T_ * 4 + ds + 2048, extra
 
@@ -343,3 +359,100 @@ def test_causal_pairing_keeps_every_bit(monkeypatch, dtype, use_ds, T_):
     bar = 2e-6 if dtype == torch.float32 else 2e-2
     for a, b in zip(got.cpu(), want):
         assert _rel(a, b) < bar
+
+
+@gpu
+def test_smem_cache_avoids_repeated_device_property_reads():
+    """The shared memory lookup is cached after the first call per device."""
+    from truestar.compiler.attention_bwd import _SMEM_CACHE
+    _SMEM_CACHE.clear()
+    B, H, T, D = 1, 2, 64, 64
+    q = torch.randn(B, H, T, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    do = torch.randn_like(o)
+    scale = 1.0 / math.sqrt(D)
+    dq1, dk1, dv1 = attention_grad(q, k, v, o, do, scale=scale, causal=True)
+    assert 0 in _SMEM_CACHE, "smem should be cached after first call"
+    smem = _SMEM_CACHE[0]
+    assert smem > 0
+    dq2, dk2, dv2 = attention_grad(q, k, v, o, do, scale=scale, causal=True)
+    assert torch.equal(dq1, dq2)
+    assert torch.equal(dk1, dk2)
+    assert torch.equal(dv1, dv2)
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_d128_tiles_give_same_bits_as_the_old_larger_tiles(dtype):
+    """The 64 x 32 / 32 x 64 tiles for 16 bit head dim 128 give the same bits as the 128 x 32 /
+    32 x 128 tiles they replace: both step along the sequence in blocks of 32."""
+    from truestar.compiler.attention_bwd import _triton
+    B, H, T, D = 4, 8, 1024, 128
+    q, k, v, do = (torch.randn(B, H, T, D, device="cuda", dtype=dtype) for _ in range(4))
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    scale = 1.0 / math.sqrt(D)
+    got = _triton(q, k, v, o, do, scale, True, False)
+    old_cfg = {"q": (128, 32, 8), "kv": (32, 128, 8), "rowstats": (64, 64, 4)}
+    old = _triton(q, k, v, o, do, scale, True, False, cfg=old_cfg, num_stages=1)
+    assert torch.equal(got, old)
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_d128_tiles_non_causal_and_odd_seq(dtype):
+    """Non causal case and a sequence length not a multiple of 64: the new D128 tiles
+    give the same bits as the old larger tiles (ATTN review finding)."""
+    from truestar.compiler.attention_bwd import _triton
+    B, H, T, D = 2, 4, 97, 128
+    q, k, v, do = (torch.randn(B, H, T, D, device="cuda", dtype=dtype) for _ in range(4))
+    o = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+    scale = 1.0 / math.sqrt(D)
+    got = _triton(q, k, v, o, do, scale, False, False)
+    old_cfg = {"q": (128, 32, 8), "kv": (32, 128, 8), "rowstats": (64, 64, 4)}
+    old = _triton(q, k, v, o, do, scale, False, False, cfg=old_cfg, num_stages=1)
+    assert torch.equal(got, old)
+
+
+# where the poison goes, and the gradient rows that must not depend on it (gradient index 0 = dq, 1 = dk,
+# 2 = dv); the row o gets from a poisoned input is NaN, the rest of o comes from the clean inputs
+_POISON = {
+    "last_key_inf_value_nan": (lambda q, k, v, do: (k[:, :, -1].fill_(float("inf")), v[:, :, -1].fill_(float("nan"))),
+                               -1, [(0, slice(0, -1))]),
+    "first_query_nan": (lambda q, k, v, do: q[:, :, 0].fill_(float("nan")), 0, [(1, slice(1, None)), (2, slice(1, None))]),
+    "first_grad_row_nan": (lambda q, k, v, do: do[:, :, 0].fill_(float("nan")), None,
+                           [(0, slice(1, None)), (1, slice(1, None))]),
+}
+
+
+@gpu
+@pytest.mark.parametrize("use_ds", [True, False])
+@pytest.mark.parametrize("T", [128, 97])
+@pytest.mark.parametrize("case", sorted(_POISON))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_d128_causal_masked_positions_do_not_leak_nan(dtype, case, T, use_ds):
+    """Inf or NaN that the causal mask hides from some rows must leave those rows' gradients finite
+    and bit for bit the gradients of clean inputs: a masked pair adds an exact 0, never 0 * NaN.
+    Recorded, not cleared: a NaN row of do still reaches dv of the keys it cannot see inside a diagonal
+    tile (dv = p^T do, and zeroing do there would hide a NaN dv where the pair is visible)."""
+    from truestar.compiler.attention_bwd import _triton
+    B, H, D = 2, 4, 128
+    g = torch.Generator(device="cuda").manual_seed(42)
+    clean = [torch.randn(B, H, T, D, device="cuda", dtype=dtype, generator=g) for _ in range(4)]
+    poisoned = [t.clone() for t in clean]
+    put, orow, must = _POISON[case]
+    put(*poisoned)
+    o = F.scaled_dot_product_attention(*clean[:3], is_causal=True)
+    o_bad = o.clone()
+    if orow is not None:
+        o_bad[:, :, orow] = float("nan")
+    scale = 1.0 / math.sqrt(D)
+    q, k, v, do = clean
+    ref = _triton(q, k, v, o, do, scale, True, False, use_ds=use_ds)
+    q, k, v, do = poisoned
+    got = _triton(q, k, v, o_bad, do, scale, True, False, use_ds=use_ds)
+    for gi, rows in must:
+        name = "dq dk dv".split()[gi]
+        assert torch.isfinite(got[gi][:, :, rows]).all(), f"{case}: non finite {name} rows leaked"
+        assert torch.equal(got[gi][:, :, rows], ref[gi][:, :, rows]), f"{case}: {name} rows changed bits"

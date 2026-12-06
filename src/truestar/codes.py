@@ -48,6 +48,17 @@ CODES: Dict[str, tuple] = {
               "and is not divergent only because that measured noise floor (a correct run of the "
               "module in this precision) lifted its threshold: the backend is within 10x of a "
               "correct run, which is all the check can say."),
+    "TS017": (WARNING, "over_derived_bound",
+              "A module's own error is within the fixed threshold of its precision but over the "
+              "derived per element (or per slice) bound of a correct kernel: float64 math on the "
+              "same rounded inputs, plus the rounding a correct kernel can make (the bound of "
+              "truestar.assert_derived_close). SUSPECT: a kernel bug of a few roundings that the fixed "
+              "floors cannot see."),
+    "TS018": (INFO, "reference_cast_kept_float64",
+              "The model's own code casts to a narrower dtype (.float(), .to(torch.float32), "
+              "softmax dtype=...); in the float64 reference run those casts were kept in float64, "
+              "so the reference stays float64 math and does not share a float32 backend's "
+              "rounding. In place copies into a narrower tensor cannot be widened and are named."),
     # compilers and runtimes as check backends (docs/BACKENDS.md)
     "TS400": (WARNING, "stack_cpu_fallback",
               "A runtime asked for a GPU ran floating point nodes on the CPU with no error (ONNX "
@@ -96,6 +107,11 @@ CODES: Dict[str, tuple] = {
               "`truestar kernel`: NaN or infinity in the inputs is handled differently from the "
               "float64 reference (dropped, spread, or turned into finite values) while every "
               "finite element is right; a verdict of its own, not a wrong number."),
+    "TS210": (WARNING, "kernel_range_overflow",
+              "`truestar kernel`: the candidate's float32 (or 16 bit) result is infinite where the float64 "
+              "reference is finite, and the calculation is right: the same candidate in float64 matches "
+              "the reference, and a named op went past the dtype's largest value partway; a verdict of "
+              "its own, not a wrong number."),
     "TS203": (WARNING, "kernel_nondeterministic",
               "`truestar kernel`: the same inputs give different bits from run to run."),
     "TS204": (ERROR, "kernel_stride_dependent",
@@ -183,6 +199,13 @@ CODES: Dict[str, tuple] = {
     "TS421": (ERROR, "recompute_not_bitwise",
               "A recomputed value is not bitwise equal to the stored value it replaces; the result "
               "was not returned."),
+    "TS422": (ERROR, "batch_split_refused",
+              "A compiled program cannot run in blocks of rows along its batch symbol: it was not "
+              "compiled with deterministic=True, an output has no batch axis, or a shape names the "
+              "symbol inside an expression."),
+    "TS423": (ERROR, "batch_split_not_bitwise",
+              "The rows of a call run in blocks are not bitwise equal to the same rows run together "
+              "(the program mixes rows); no result was returned."),
     # compiled training steps (P37, docs/history/TRAINING_LOG.md, Compiled)
     "TS780": (ERROR, "train_graph_capture_refused",
               "A compiled training step cannot be replayed from one CUDA graph: a carried param or "
@@ -200,6 +223,12 @@ CODES: Dict[str, tuple] = {
               "way than float64 on operands within float32 noise of each other; it was judged against "
               "the float64 reference taking those decisions. Each is named with its numbers in "
               "CompiledProgram.near_ties."),
+    "TS784": (WARNING, "output_within_derived_bound_accepted",
+              "A compiled output over its end to end float64 bar was accepted because it is within the bound "
+              "derived from the program (or, under end_to_end=\"noise\", within its noise bar): a correct execution "
+              "in this precision is about as far from float64 on "
+              "these inputs, so the kernels are right and the program loses its digits there. Each output is "
+              "named with its numbers and listed in CompiledProgram.derived_accepts."),
     # truestar port (P16, docs/PORT_CHECK.md)
     "TS160": (ERROR, "port_divergence",
               "A candidate module computes differently from its mapped reference module on the "
@@ -252,12 +281,14 @@ CODES: Dict[str, tuple] = {
     "TS198": (WARNING, "rl_ratio_outside_clip",
               "Some tokens have a trainer over sampler importance ratio outside the clip range."),
     "TS185": (ERROR, "rl_kernel_swapped",
-              "With --kernels rl, a module runs another kernel for one op in the sampler than in the "
+              "Reserved, not reported since rl_mode and --kernels rl were removed (12-01). With --kernels "
+              "rl, a module runs another kernel for one op in the sampler than in the "
               "trainer (another implementation, another reduction order); the op is named."),
     "TS186": (ERROR, "rl_tp_mismatch",
               "Trainer logprobs at TP 1 and at the simulated TP size are not bitwise equal."),
     "TS187": (ERROR, "rl_kernels_not_bitwise",
-              "With --kernels rl, logprobs are not bitwise equal although every module ran the same "
+              "Reserved, not reported since rl_mode and --kernels rl were removed (12-01). With --kernels "
+              "rl, logprobs are not bitwise equal although every module ran the same "
               "kernels on both sides: an op outside the kernel set or the inputs differ."),
     "TS199": (ERROR, "rl_pair_invalid",
               "The pair file or the trainer and sampler outputs are invalid (shapes, layout, "
@@ -361,6 +392,10 @@ CODES: Dict[str, tuple] = {
               "the graph was refused."),
     "TS802": (ERROR, "graph_bound_input_swapped",
               "An input bound by address (static= or update=) was not the tensor the graph was recorded with."),
+    "TS803": (WARNING, "l2_persist_graph_without_window",
+              "Inside truestar.l2_persist, a graph recorded before the block was replayed: the persisting L2 "
+              "set aside is on but that graph's kernels carry no access policy window. Open the block before "
+              "the program's first call. Same bits either way."),
     # truestar intref (docs/INTREF.md)
     "TS540": (INFO, "intref_convention_matched",
               "A device's integer output equals the integer reference under the named rounding "
@@ -597,8 +632,71 @@ CODES: Dict[str, tuple] = {
               "wider than the dim); the message names the op, the setting and the user's line."),
     "TS861": (ERROR, "import_size_not_fixed",
               "A lowering needs a fixed size that is symbolic here (a recurrent layer's sequence "
-              "length, which is unrolled; an interpolated, padded or shuffled dim; a 3D depth), or a "
-              "linear algebra op's matrix is over its fixed size cap."),
+              "length, which is unrolled; an interpolated, padded or shuffled dim; a 3D depth; a linear "
+              "algebra op's matrix size)."),
+
+    "TS2162": (ERROR, "import_op_unsupported",
+               "The import met ATen ops it has no lowering for (on the torch.export path or, after torch.export "
+               "failed, on the traced import): nothing is imported and nothing is skipped; the message lists "
+               "every such op with its graph node."),
+
+    # refusals of the public API that carried no code before (scripts/refusal_audit.py, docs/AGENT_INTERFACE.md)
+    "TS2163": (ERROR, "compile_fallback_refused",
+               "A program compiled with allow_fallback=False has steps that would run on the float64 reference "
+               "path instead of a Truestar kernel; the message names each op, its node and the reason. Nothing "
+               "was compiled."),
+    "TS2165": (ERROR, "export_refused",
+               "The model cannot be exported as a .tstar artifact: it fails to import, draws random numbers, "
+               "carries state between calls, has no tensor inputs, a dim declared dynamic did not stay "
+               "symbolic, or the program holds something the .tstar format cannot store. No artifact was "
+               "written."),
+    "TS2167": (ERROR, "artifact_call_mismatch",
+               "A loaded .tstar artifact was called with inputs that do not match its signature: their number, "
+               "keywords, structure, dtype or shape."),
+    "TS2168": (ERROR, "artifact_refused",
+               "A .tstar artifact is refused on load or on this device: the file is not a valid artifact (wrong "
+               "magic, unknown version, corrupted or inconsistent), it carries no device probe, the probe "
+               "disagrees with the stored results, or the executor is not compiled and no tolerance was given."),
+    "TS2169": (ERROR, "import_mutation_unsupported",
+               "The imported model changes a tensor in place in a way value semantics cannot express: it "
+               "mutates a program input or weight, a view of one, a view taken before an earlier change, or "
+               "storage another value reads afterwards (or two example inputs share storage)."),
+    "TS2170": (ERROR, "import_symbolic_size_unsupported",
+               "A size in the exported graph is symbolic arithmetic the importer cannot write exactly: float "
+               "arithmetic on a symbolic dim, a size that depends on data, or a tensor used as a size."),
+    "TS2171": (ERROR, "import_operand_unsupported",
+               "An ATen op in the exported graph has an operand or argument its lowering does not take (a "
+               "non tensor operand, a missing argument, operand shapes its shape rule refuses, grouped query "
+               "attention head counts that do not divide); the message names the graph node."),
+    "TS2172": (ERROR, "ir_shape_mismatch",
+               "An op's operands do not fit its shape rule (a shape, dtype or attribute mismatch found before "
+               "anything runs); the message names the op, the reason and every operand type."),
+    "TS2173": (ERROR, "native_function_refused",
+               "A @truestar.native function cannot be translated: its source is unavailable, it uses a Python "
+               "construct the front end does not take, a name is undefined, a value must be static, or a "
+               "shape does not fit; the error's code field names the kind and the error points at the line."),
+    "TS2174": (ERROR, "capture_arguments_invalid",
+               "truestar.runtime.graphs capture was given options it cannot take (outputs, warmup, dynamic "
+               "dims and buckets) or a call that does not fit what was captured (inputs, shapes, dtypes, "
+               "devices)."),
+    "TS2175": (ERROR, "capture_refused",
+               "A function could not be recorded into a CUDA graph: it waits for the GPU on the host, writes "
+               "to its inputs, or its recording does not fit on the GPU; nothing ran in its place."),
+    "TS2176": (ERROR, "dlpack_exchange_refused",
+               "A DLPack exchange through truestar.interop.dlpack would be wrong, unsafe or a hidden copy (a "
+               "consumed capsule, a bad stream, a device, dtype or shape mismatch, negative strides, a tensor "
+               "that requires grad); the error's code field names the kind."),
+    "TS2177": (ERROR, "safetensors_refused",
+               "A safetensors file or a load into a model is refused: a broken or truncated header, a bad "
+               "index, a file not found, names or shapes that do not match the target, or a check of the "
+               "loaded model that failed; every problem is listed and the error's code field names the kind."),
+    "TS2178": (ERROR, "compiled_program_mismatch",
+               "A compiled program disagrees with the float64 reference interpreter (end to end, or in a "
+               "region); the message names the program, the region, the op and the value. The result was not "
+               "returned."),
+    "TS2179": (ERROR, "compiled_step_unavailable",
+               "A compiled program cannot run a step: an op has neither a kernel lowering nor a reference "
+               "implementation, or a loop ran past max_iterations or cannot terminate in the program's dtype."),
 
     # model families refused by name (coverage refresh, docs/MODEL_COVERAGE.md, ir/refusals.py)
     "TS862": (ERROR, "count_sized_op_in_graph_capture",
@@ -621,6 +719,17 @@ CODES: Dict[str, tuple] = {
               "SSD on a transformers without mamba2_chunk_scan, or an SSD class with no lowering): nothing "
               "is imported (the Mamba 1 sequential scan is supported); the message names the layer class, "
               "its path and why it was not lowered."),
+    "TS943": (ERROR, "moe_experts_forward_unknown",
+              "An experts module of a mixture of experts layer runs a forward that is not the one implementation "
+              "the MoE lowering reads: a subclass with a forward of its own over its parent's (steps added around "
+              "the experts), a forward patched on the class or put on the instance. The lowering would replace "
+              "it by the layout's static form without those steps, so nothing is imported; the message names "
+              "the class, the forward and its parent."),
+    "TS944": (ERROR, "moe_lowering_float64_mismatch",
+              "The static form the MoE lowering would import for an experts module does not match the module's "
+              "own forward in float64 on a small generated case (or the check could not run), so the forward "
+              "computes steps the lowering does not read: nothing is imported; the message names the class and "
+              "the error against the bound."),
     # Mamba 2 SSD and Gated DeltaNet layers lowered to linear_attention (ir/hf_linattn.py, P60)
     "TS1150": (ERROR, "linattn_lowering_call_unsupported",
                "A lowered Mamba 2 SSD or Gated DeltaNet layer, or the cached import of a model "
@@ -759,7 +868,8 @@ CODES: Dict[str, tuple] = {
     "TS890": (INFO, "nv_default_relieved",
               "The default launch config needed local memory (spilled registers) on the NVIDIA GPU, so "
               "the first config of the relief ladder that needs none (more warps, fewer stages, smaller "
-              "tiles; never the K walk or an attention's BN) is used; it is verified like any other config."),
+              "tiles; never the K walk; an attention fewer stages only, and if it still spills it is built spilling "
+              "with this note) is used; it is verified like any other config."),
 
     # chunked linear attention and SSM kernels (docs/LINEAR_ATTENTION.md, truestar.linattn, P53)
     "TS1060": (ERROR, "linattn_kernel_mismatch",
@@ -819,7 +929,8 @@ CODES: Dict[str, tuple] = {
               "A fingerprint arm or row raised (for example an unsupported dtype on this GPU); the error "
               "is recorded and that row has no hash."),
     "TS743": (ERROR, "fingerprint_claim_differs",
-              "A deterministic mode row has different bits in the two fingerprints: the cross chip claim "
+              "A claimed row (deterministic mode in float32 with TF32 off, or the portable arm) has different "
+              "bits in two fingerprints of the same Truestar version and commit: the cross chip claim "
               "does not hold for it under the recorded conditions."),
     "TS744": (ERROR, "fingerprint_inputs_differ",
               "The two fingerprints started from different weights or inputs, so their outputs are not "
@@ -828,8 +939,9 @@ CODES: Dict[str, tuple] = {
               "The two fingerprints ran with different settings (TF32, deterministic algorithms, tuning, "
               "cache); each one is named."),
     "TS746": (INFO, "fingerprint_unclaimed_differs",
-              "Rows of arms that carry no claim (eager, torch.compile, compiled default mode) differ "
-              "between the two fingerprints; recorded, not a finding."),
+              "Rows that carry no claim differ between the two fingerprints (eager, torch.compile, compiled "
+              "default mode, deterministic float16, bfloat16 or TF32, or two files of different Truestar "
+              "code); recorded, not a finding."),
     "TS747": (INFO, "fingerprint_env_differs",
               "The two fingerprints come from different GPUs, drivers or software versions; each one is "
               "named."),
@@ -890,6 +1002,9 @@ CODES: Dict[str, tuple] = {
     "TS1438": (ERROR, "serve_check_failed",
                "truestar serve --check could not complete for a reason other than an unavailable executor; the "
                "message names the exception."),
+    "TS1439": (ERROR, "serve_decode_buckets_invalid",
+               "Decode buckets were refused: no size, a size that is not a positive int or is declared twice, an "
+               "unknown pad or layout, or a largest size other than the rows per step (max_rows)."),
     "TS1530": (ERROR, "serve_checkpoint_unsupported",
                "truestar serve --model: the checkpoint needs a setting the serve step model does not implement "
                "(a rope scaling, sliding windows, q/k norms, soft caps, experts, another activation or norm, ...); "
@@ -973,7 +1088,7 @@ CODES: Dict[str, tuple] = {
                "A valid input (built from the weights and run through the real modules) gives an attention "
                "logit outside the target format's range; running attention in that format is refused."),
 
-    # canonical reduction tree for tensor parallel (truestar.parallel.tree, docs/PARALLEL.md, P55)
+    # canonical reduction tree for tensor parallel (truestar.parallel.tree, docs/PARALLEL.md, Bitwise tensor parallel)
     "TS1100": (INFO, "tp_tree_bitwise",
                "The tensor parallel step through the canonical reduction tree is bitwise equal to the one "
                "device step: loss, output, every gradient and every updated weight on every rank."),
@@ -987,11 +1102,11 @@ CODES: Dict[str, tuple] = {
     "TS1103": (INFO, "tp_plain_differs",
                "For contrast, the plain tensor parallel step (F.linear, rank order sums) differs from its one "
                "device step; recorded, not a finding about the tree."),
-    # min cut recompute and host offload (truestar.compiler.remat, docs/MEMORY.md, P55)
-    "TS1110": (INFO, "remat_mincut_plan",
+    # min cut recompute and host offload (truestar.compiler.mincut_offload, docs/MEMORY.md, P55)
+    "TS1110": (INFO, "recompute_mincut_plan",
                "Values to recompute were chosen by a minimum cut over the forward values backward needs; "
                "the plan lists them with their recompute work."),
-    "TS1111": (INFO, "remat_offload_plan",
+    "TS1111": (INFO, "recompute_offload_plan",
                "Values stored across the forward and backward parts are copied to pinned host memory and "
                "back at positions fixed at compile time."),
     "TS1112": (ERROR, "offload_reload_mismatch",
@@ -1101,7 +1216,8 @@ CODES: Dict[str, tuple] = {
               "float64 reference: the result is wrong, not just imprecise."),
     "TS902": (WARNING, "tpu_float32_reduced_precision",
               "A float32 battery case computed at bfloat16 or TF32 level (on a TPU usually the "
-              "default matmul precision: one bfloat16 pass per product)."),
+              "default matmul precision: one bfloat16 pass per product), or a float32 matmul inside "
+              "its budget but more than 3 bits below float32 rounding (three bfloat16 passes)."),
     "TS903": (WARNING, "tpu_not_bitwise_stable",
               "Identical calls of the same compiled case gave different bits."),
     "TS904": (ERROR, "tpu_inputs_mismatch",
@@ -1177,7 +1293,8 @@ CODES: Dict[str, tuple] = {
                "declared maximum."),
     "TS1423": (ERROR, "dynamic_bitwise_library_op",
                "Bitwise equality with the static compile was asked for on a program that runs library "
-               "ops (cuDNN chooses algorithms by shape), which Truestar cannot pin."),
+               "ops (cuDNN chooses algorithms by shape), which Truestar cannot pin: asked for with "
+               "library=, or an op the kernel rules cannot take with a symbolic dim (the step is named)."),
     "TS1424": (ERROR, "dynamic_declaration_invalid",
                "The dynamic dims declaration does not match the model or program (unknown dim, missing "
                "examples, no symbolic dim, or a range torch.export changed)."),
@@ -1195,6 +1312,15 @@ CODES: Dict[str, tuple] = {
                "Bitwise equality with the static compile was asked for while an attention kernel leaves its "
                "multiply adds to the compiler (a _sched measurement hook): which a*b+c become one rounding "
                "follows constant folding, so a literal length and a symbolic one round differently."),
+    "TS1429": (ERROR, "dynamic_reduction_merge_range",
+               "Bitwise equality with the static compile was asked for while a reduction over neighbouring "
+               "dims with a symbolic size is one merged axis in a static compile at some sizes of the declared "
+               "range (its product within the merge cap) and two axes at others, so no one plan sums in the "
+               "static order at every size."),
+    "TS1760": (ERROR, "dynamic_bitwise_fallback_step",
+               "Bitwise equality with the static compile was asked for on a program with a step that runs "
+               "the float64 reference fallback because of a symbolic dim; the static compile at a fixed "
+               "size may run a kernel there, so the bits could differ. The step and its reason are named."),
     # Core ML battery: placement and accuracy of saved runs (docs/COREML.md)
     "TS1160": (WARNING, "coreml_silent_fallback",
                "A Core ML run asked for the GPU or the Neural Engine, but Core ML's compute plan put "
@@ -1227,6 +1353,15 @@ CODES: Dict[str, tuple] = {
                "them; nothing falls back to a plain sum. Every kernel backend generates them since "
                "2026-11-25 (Metal included), so no current backend raises it."),
 
+    # owner computes gather row scatters (docs/SCATTER.md)
+    "TS2150": (ERROR, "scatter_owner_refused",
+               "truestar.compiler.scatter_owner was called on a layout, device or dtype it does not take: "
+               "it runs a dim 0 scatter_add of whole rows (2D CPU float32 or float64, the index the same "
+               "along its columns)."),
+    "TS2151": (ERROR, "scatter_order_unknown",
+               "TRUESTAR_SCATTER_ORDER or an order argument names no order of the row scatter (position, "
+               "order_free); nothing runs in a guessed order."),
+
     # sliced float64 matmul on int8 tensor cores, verification only (docs/SLICED_F64.md)
     "TS1085": (ERROR, "sliced_f64_mismatch",
                "The sliced float64 matmul used by verification disagreed with a CPU float64 matmul "
@@ -1257,6 +1392,22 @@ CODES: Dict[str, tuple] = {
                "The tensor core profile chains the unit's groups in K order from zero, one warp's "
                "instruction chain; a library may split K, use another instruction shape or promote "
                "the accumulator, so the device can differ where the unit model is exact."),
+    # reference arithmetic profiles of checkpoints (truestar.arithprofile, docs/ARITH_PROFILE.md)
+    "TS1104": (ERROR, "arith_profile_invalid",
+               "A checkpoint's reference arithmetic profile cannot be read as declared: malformed or of an "
+               "unknown version, an unknown unit model, parameters that differ from the encoded unit, or a "
+               "declared layer that is missing or not a plain Linear. Nothing was loaded."),
+    "TS1105": (ERROR, "arith_profile_unvalidated",
+               "A checkpoint declares a matrix unit model Truestar has not validated against a device (a "
+               "published description without the opt in, a hypothesis, or a model a Truestar measurement "
+               "contradicted); it is refused, never run in other arithmetic."),
+    "TS1106": (ERROR, "arith_profile_cannot_honour",
+               "The declared arithmetic cannot be honoured on this backend or path (a device other than the "
+               "CPU, a traced or compiled forward, a backward pass, a target that is not a torch module); "
+               "refused, never run in the layer's normal arithmetic."),
+    "TS1107": (INFO, "arith_profile_emulated",
+               "The named layers run with the CPU emulation of the matrix unit model their checkpoint "
+               "declares, bit exact to the unit model."),
 
     # portable tensor cores: exact tensor core blocks (docs/PORTABLE_TC.md)
     "TS1330": (ERROR, "portable_tc_backend_unsupported",
@@ -1271,6 +1422,36 @@ CODES: Dict[str, tuple] = {
     "TS1333": (ERROR, "portable_tc_library_ops",
                "library= ops run through vendor kernels whose tensor core rounding differs by GPU, "
                "so they cannot be combined with portable tensor cores."),
+    # the window lemma per matrix instruction (kernel/tcwindow.py, docs/TENSOR_CORE_MODELS.md 7)
+    "TS1334": (ERROR, "portable_tc_window_unmodelled",
+               "The matrix instruction has no published bit level model encoded in Truestar (AMD RDNA3 "
+               "such as the 780M, CDNA4, or an unknown arch), so whether the fp16 engine's sums are exact "
+               "on it cannot be decided; refused, the blocks stay on the int8 engine, and the probe record "
+               "a device run would have to provide is named."),
+    "TS1335": (ERROR, "portable_tc_probe_record_missing",
+               "The published model of the matrix instruction satisfies the window lemma, but no probe "
+               "record from that device confirms the model for this rule; refused, the blocks stay on the "
+               "int8 engine, and the missing record is named."),
+    "TS1336": (ERROR, "portable_tc_window_not_exact",
+               "The matrix instruction's published model breaks a named condition of the window lemma for "
+               "the route's operand constraints (a grid coarser than one integer, a final rounding that "
+               "moves integers, products that overflow); refused, the blocks stay on the int8 engine."),
+    "TS1337": (ERROR, "portable_tc_rule_unknown",
+               "The window lemma for this route needs a property of the matrix instruction that the "
+               "publication does not state (recorded as unknown, such as the sign of a zero result); "
+               "refused rather than guessed, the blocks stay on the int8 engine."),
+    "TS1338": (ERROR, "portable_tc_probe_contradicts",
+               "A probe record from the device contradicts the published model of the matrix "
+               "instruction (or is malformed, simulated or for another rule); refused, the blocks stay on "
+               "the int8 engine."),
+
+    # range contracts of exact integer accumulators (docs/ACC_WIDTH.md)
+    "TS1340": (ERROR, "accumulator_range_violated",
+               "An operand of an exact integer contraction exceeded the bound its accumulator width "
+               "was certified for (the sticky overflow flag is set); refused, never wrapped or clipped."),
+    "TS1341": (ERROR, "accumulator_width_refused",
+               "No exact integer accumulator holds the contraction's certified bound (the largest "
+               "channel L1 norm times the activation bound), or a fixed int32 kernel could wrap."),
 
     # Ozaki scheme II: CRT matmuls on int8 tensor cores (docs/OZAKI2.md)
     "TS1430": (ERROR, "crt_matmul_device_unsupported",
@@ -1556,6 +1737,36 @@ CODES: Dict[str, tuple] = {
     "TS1419": (ERROR, "deploy_usage",
                "A deploy export was asked for something it does not do (unknown target, wrong extension, "
                "a runtime of another format, nested or keyword inputs)."),
+    "TS1780": (WARNING, "deploy_onnx_decomposed",
+               "Structure the program has (attention, RMS norm, rotary embedding, linear attention, causal "
+               "convolution) was written as its exact decomposition instead of ONNX's own op: the installed "
+               "onnx or onnxruntime cannot write or run the opset that has it, or the runtime's kernel for it "
+               "failed the check (versions and numbers are named)."),
+    "TS1781": (ERROR, "deploy_onnx_opset_unavailable",
+               "The ONNX file's opset cannot be checked here: the installed onnx cannot write it or "
+               "onnxruntime cannot load or run it; nothing was written."),
+    "TS1782": (WARNING, "deploy_symbol_unchecked",
+               "A symbolic dim of the deployable file was not checked at a second size (it appears only inside "
+               "a dim expression of an input, or no second size was asked or fits its range)."),
+    "TS1787": (ERROR, "deploy_device_unknown",
+               "A device check named a compute unit Truestar does not run (the message lists the choices) or a "
+               "device the AI Hub account does not have."),
+    "TS1788": (ERROR, "deploy_device_no_output",
+               "A device job finished without output data, so the deployable file could not be compared with "
+               "the float64 reference on that device; the job's own message is shown."),
+    "TS1786": (WARNING, "deploy_runtime_only",
+               "The deployable file's own math could not be evaluated in float64 (the installed evaluator has "
+               "no rule for one of its ops, named); it passed its runtime run only, so its status is "
+               "runtime_only, not verified."),
+    "TS1783": (ERROR, "deploy_device_mismatch",
+               "The deployable file run on a real device (Qualcomm AI Hub) gave outputs outside the compute "
+               "unit's bar against Truestar's float64 reference, or no outputs."),
+    "TS1784": (WARNING, "deploy_device_fallback",
+               "Layers of the deployable file ran on another compute unit than the one asked for on the "
+               "device (the runtime's CPU fallback); they are named with their op type."),
+    "TS1785": (INFO, "deploy_device_verified",
+               "The deployable file ran on the device's requested compute unit with every output within "
+               "that unit's bar against Truestar's float64 reference."),
     "TS1300": (ERROR, "kernel_check_errors_lean",
                "`truestar kernel`: the candidate's errors against float64 are within the "
                "derived tolerance but lean one way (the TS960 lean test: mean signed error beyond "
@@ -1682,6 +1893,200 @@ CODES: Dict[str, tuple] = {
                'A stream loader setting is invalid: batch size or window below 1, a rank outside the world, fewer shard files than ranks, or a shard file that does not exist.'),
     "TS1704": (ERROR, "stream_state_mismatch",
                'A saved stream position was written with other settings (seed, batch size, shuffle, window, rank, world, drop_last) or another shard list than the stream loader it is restored into.'),
+    # traced import without torch.export (ir/trace_import.py, docs/IR.md), codes 1771 to 1775
+    "TS1771": (ERROR, "traced_branch_not_recorded",
+               "A traced import checked the values the model reads into Python (its decisions) after the run: this "
+               "input reads another value at the named line than every traced example did, so it would take a "
+               "branch that was never recorded. Nothing is returned."),
+    "TS1772": (ERROR, "traced_float_read",
+               "While a model was traced for import, it read floating point tensor values into Python (item, float, "
+               "tolist). A traced import checks every such read against the traced value, which a float differs from "
+               "for nearly every input, so it is refused at import."),
+    "TS1773": (ERROR, "traced_tensor_unknown",
+               "While a model was traced for import, a tensor reached a call that is not an input, weight, buffer, "
+               "module attribute or the result of a recorded call (a tensor held in a list or a cache, or returned "
+               "inside an object the trace cannot follow), so the trace cannot tell whether it depends on the inputs."),
+    "TS1774": (ERROR, "traced_decisions_in_graph_capture",
+               "A traced import with decisions checks them on the host after every run, which a CUDA graph capture "
+               "cannot hold."),
+    "TS1775": (ERROR, "traced_import_fixed_shapes",
+               "A traced import records every size as a number, so it has fixed input shapes: dynamic_shapes, or an "
+               "example of other shapes, is refused."),
+    # folded contraction tiles (kernel/compiler.py), TS1790 to TS1799
+    "TS1790": (WARNING, "folded_tile_refused",
+               "A folded contraction's tuned or cached tile gave other bits than FOLDED_TILE on this GPU, driver and "
+               "Truestar (checked on seeded operands of the call's shapes before first use in every process), so the launch keeps "
+               "FOLDED_TILE: slower, the reference bits. TRUESTAR_FOLDED_TUNE=0 skips the tuning."),
+
+    # safe loading (docs/SAFE_LOADING.md), TS1980 to TS1989
+    "TS1980": (ERROR, "pickle_refused",
+               'A file holds pickle data (torch.save, pytorch_model.bin); Truestar never unpickles a file unless asked, because reading a pickle can run code. Nothing was loaded.'),
+    "TS1981": (WARNING, "pickle_loader_old_torch",
+               'A pickle file was read with allow_pickle on a torch older than 2.10, whose weights_only unpickler has a known memory corruption bug (CVE-2026-24747); it ran in a separate process.'),
+    "TS1982": (ERROR, "loaded_nonfinite",
+               'A floating point tensor read from a file holds NaN or infinity; the load is refused because every result computed from it would be wrong.'),
+    "TS1983": (ERROR, "loaded_values_changed",
+               'A tensor after loading differs from the same bytes of the file read again independently and compared in float64: the reader, an offset or a dtype conversion is wrong.'),
+    "TS1984": (ERROR, "load_format_unknown",
+               'A file to load is not safetensors, .npy or .npz, or an opted in pickle holds something other than tensors.'),
+    # plain errors of the user facing packages (G24 audit, 12-01), TS1800 to TS1829
+    "TS1800": (ERROR, "init_bad_argument",
+               'A truestar.nn initializer got an argument it cannot use: an unknown kind, mode or nonlinearity, bounds with lo >= hi or std <= 0, a tensor without dims, or init rules that are not Init values.'),
+    "TS1801": (ERROR, "dtype_name_unknown",
+               "A dtype given by name is not one Truestar knows (f64, f32, bf16, f16), or a tensor's dtype has no native annotation."),
+    "TS1802": (ERROR, "layer_bad_config",
+               'A truestar.nn layer was built with settings that do not fit together: channels or heads not divisible by groups or kv heads, an odd head or embedding dim where an even one is needed, a probability outside [0, 1), or an unknown activation, norm or mode.'),
+    "TS1803": (ERROR, "not_a_layer",
+               'A function that takes a truestar.nn layer (Sequential, hook, summary) got another object, or a hook that is not a native function, inline function or layer.'),
+    "TS1804": (ERROR, "layer_child_missing",
+               'A layer path names a child layer that does not exist; the message lists the children there are.'),
+    "TS1805": (ERROR, "tensor_tree_invalid",
+               'A tree of tensors to save or load is not one: a single tensor where a dict is expected, a key that is not a non empty string, a value that is neither a tensor nor a container of tensors, or two entries with the same flattened name.'),
+    "TS1806": (ERROR, "optimizer_bad_hyperparameter",
+               'A truestar.optim optimizer got a hyperparameter out of its range (momentum or decay outside [0, 1), a negative learning rate, Nesterov without momentum, Muon coefficients or steps outside their bounds) or a learning rate that is neither a number nor a schedule.'),
+    "TS1807": (ERROR, "schedule_bad_argument",
+               'A learning rate schedule got arguments it cannot use: a total or step count below 1, a warmup or pct_start outside the run, or an unknown anneal mode.'),
+    "TS1808": (ERROR, "grads_params_mismatch",
+               'The gradients handed to an optimizer do not have the structure or shape of its parameters.'),
+    "TS1809": (ERROR, "optimizer_wrapper_misuse",
+               "A wrapper (param_groups, EMA) was given something other than one plain truestar.optim optimizer, a group that sets fields it may not, or an inner optimizer that already has the wrapper's slot."),
+    "TS1810": (ERROR, "data_bad_argument",
+               'A truestar.data helper got an argument outside its range (an unknown data code, a random range bound outside [1, 2**31]).'),
+    "TS1811": (ERROR, "batch_arguments_mismatch",
+               'A compiled training step or fit call got another number of batch values than it has batch parameters, or one given twice.'),
+    "TS1812": (ERROR, "executor_unknown",
+               'An executor name is not one Truestar knows, or an executor object has neither prepare(program) nor a call form fn(program, inputs).'),
+    "TS1813": (ERROR, "function_misuse",
+               'A @truestar.native feature was used outside its rules: a structured parameter leaf without a Tensor annotation, grad of a plain Python function, an inline call of an object without __truestar_inline__, a window without is_causal, or a random op in eager code without key=.'),
+    "TS1814": (ERROR, "struct_fields_mismatch",
+               'A structured value was built with the wrong fields: too many values, an unknown field, a field given twice or a missing field.'),
+    "TS1815": (ERROR, "tensor_annotation_invalid",
+               'A Tensor[...] annotation cannot be read: a dim that is a bool, negative or not an int, symbol or expression, the dtype not last, or the annotation used as a constructor.'),
+    "TS1816": (ERROR, "logits_shape_invalid",
+               'A serving logprobs helper got logits that are not [rows, vocab].'),
+    "TS1817": (ERROR, "coreml_unreadable",
+               'A Core ML model could not be read or checked: a truncated or unknown protobuf field, a tensor dtype with no encoding, or a MIL op without a float64 rule.'),
+    "TS1818": (ERROR, "load_weights_target_invalid",
+               'load_weights was given a target it cannot load into, or a rename that is neither a callable nor a dict of name prefixes.'),
+    "TS1819": (ERROR, "parallel_bad_config",
+               'A parallel setting does not fit: ranks that do not split into the stages or pieces asked for, a rank outside its group, an unknown order, schedule or optimizer name, a multi node launch without --master, or thread ranks on CUDA.'),
+    "TS1820": (ERROR, "parallel_send_unsupported",
+               'A tensor of a dtype or rank the transport does not carry was sent between ranks.'),
+    "TS1821": (ERROR, "parallel_rank_timeout",
+               'Other ranks did not reach the same point within the timeout: a rank crashed, hung or took another code path.'),
+    "TS1822": (ERROR, "pipeline_schedule_stuck",
+               'A pipeline schedule for the given stages and micro batches cannot advance (a bug in the schedule builder for that size).'),
+    "TS1823": (ERROR, "compile_bad_option",
+               'A compile or call option has a value Truestar does not take: an unknown device, precision, recompute, graphs, end_to_end, outputs or reduction mode, unknown option names, mixed=True on a non 16 bit program, or library= naming ops without a library kernel.'),
+    "TS1824": (ERROR, "device_unavailable",
+               'The operation needs a device that the program or machine does not have: CUDA asked for but not available, CUDA graphs or a profile of a program compiled for another device.'),
+    "TS1825": (ERROR, "memory_size_unreadable",
+               "A memory size could not be read (a bool, or a string that is not bytes or a size like '6 GiB')."),
+    "TS1826": (ERROR, "memory_dims_missing",
+               'Planning memory needs a value or an upper bound for every symbolic dim and one is missing.'),
+    "TS1827": (ERROR, "update_donate_invalid",
+               "update= or donate=True does not fit the call: shapes or dtypes of an updated input and its output differ, two inputs take one output, an input is not a contiguous tensor on the program's device, the indices are out of range, both are given, or donate gets a tuple."),
+    "TS1828": (ERROR, "kernel_argument_invalid",
+               'A Truestar kernel entry point got an argument it does not take (a log sum exp of the wrong shape, a dilation other than 1 for the native convolution input gradient).'),
+    "TS1829": (ERROR, "internal_invariant",
+               "An internal step met a value its code does not handle (an unknown check, pipeline op or in place form): a bug in Truestar, not in the caller's code."),
+    # on policy RL (truestar.onpolicy, docs/ONPOLICY.md), TS1830 to TS1834
+    "TS1830": (ERROR, "onpolicy_stale_sample",
+               'A sample is older than the trainer allows: its policy version lags the current one by more than max_lag optimizer steps, or it carries no version.'),
+    "TS1831": (ERROR, "onpolicy_foreign_sample",
+               "A sample's parameter digest is not the trainer's digest at the step it names: the sampler ran other weights than it claims (a missed or corrupt weight sync)."),
+    "TS1832": (ERROR, "onpolicy_delta_mismatch",
+               "After a delta weight sync the sampler's weights do not hash to the trainer's digest; the delta was not applied to the weights it was made from, or was corrupted."),
+    # compiled CPU kernels called from several threads (kernel/cpu_threads.py), TS1835 to TS1839
+    "TS1835": (INFO, "cpu_launches_serialized",
+               "numba runs on its workqueue threading layer (TBB and OpenMP did not load, or NUMBA_THREADING_LAYER asked for it), which aborts the process when two threads launch parallel kernels at once, so compiled CPU kernels called from several threads run one at a time (each still parallel inside). The bits are the same on every layer."),
+    # the anchored decode of imported hybrids (truestar.ir.hf_cache, docs/LINEAR_ATTENTION.md section 15), TS1875 to TS1879
+    "TS1875": (ERROR, "cached_decoder_not_trainer_decode",
+               "A policy invariant compile of a cached decoder whose recurrent layers were imported in decode mode 'fast': they decode from the running state, whose sums run in another order than the trainer's whole sequence call, so sampled logits would not be the trainer's bits."),
+    # GPUs older than a kernel's instructions (stream C, Kaggle T4 suite), TS1890 to TS1894
+    "TS1890": (ERROR, "quant_format_needs_newer_gpu",
+               "A quantized format whose kernels need a newer NVIDIA GPU than this one (the FP8 kernels and quantizers, and the fp8, int4 and nvfp4 KV cache decode, need sm_89: Triton has no E4M3 type and no FP8 dot below it): refused before any compile, never run in another format."),
+    # quantized checkpoint breadth (truestar.quant, docs/QUANT.md), TS1895 to TS1899
+    "TS1895": (INFO, "quant_layout_cost",
+               "An imported quantized layout is kept exactly but in a costlier form than its file (one scale and zero per weight for HQQ groups that are strided or cross rows): the values are exact, the memory is larger."),
+    "TS1896": (ERROR, "qat_unsupported",
+               "Quantization aware training cannot fake quantize this: a format outside the QAT formats, a layer whose input width is not a multiple of the format's group, or no Linear matched."),
+    "TS1897": (ERROR, "qat_convert_mismatch",
+               "A converted QAT weight differs from the fake quantized weight the forward multiplied by: a bug in Truestar, never expected."),
+    # the integer gradient all reduce and exact data parallel training (docs/DISTRIBUTED.md), TS1940 to TS1949
+    "TS1940": (ERROR, "exact_allreduce_nonfinite",
+               "A summand of the integer all reduce holds inf or nan; every rank sees it after the exponent MAX reduce and refuses the step together."),
+    "TS1941": (ERROR, "exact_allreduce_headroom",
+               "The integer all reduce has more summands than its int64 headroom allows (2**24): the grid would keep too few bits below each scale block maximum."),
+    "TS1942": (ERROR, "exact_allreduce_plan_mismatch",
+               "The ranks of an integer all reduce disagree on the scale plan, the summand count or a buffer length, so their integers are not on one grid."),
+    "TS1943": (ERROR, "transport_not_bit_transparent",
+               "A transport changed bytes on an identity path (all gather, all to all, broadcast or point to point); it cannot carry the integer all reduce."),
+    "TS1944": (ERROR, "exact_allreduce_bad_option",
+               "An option of the integer all reduce or the exact data parallel trainer is not one of its values (mode, op, dtype, bucket sizes, scale block)."),
+    "TS1945": (ERROR, "exact_dp_bad_partition",
+               "The global batch does not cut into the declared units, or the units do not split evenly over the world size."),
+    "TS1946": (ERROR, "exact_dp_checkpoint_mismatch",
+               "An exact data parallel checkpoint does not match the run that loads it (units, global batch, scale block, model or optimizer layout)."),
+    "TS1947": (ERROR, "exact_dp_replicas_differ",
+               "The replicas of an exact data parallel run hold different parameter bits after a step; the run stops instead of training diverged copies."),
+    # checks beyond the first call (docs/VERIFY_COST.md, Projection checks), TS1950 to TS1952
+    "TS1950": (ERROR, "recompute_hash_mismatch",
+               "Under TRUESTAR_RECOMPUTE_HASH=1, a value recomputed on a later call does not hash to the bits of the stored value it replaces; the result was not returned."),
+    "TS1951": (ERROR, "canary_mismatch",
+               "A training checkpoint's canary step, rerun at load, gave outputs whose bits differ from the hashes saved with the checkpoint; the outputs that differ are named and nothing was loaded."),
+    "TS1952": (ERROR, "canary_unavailable",
+               "A canary check was asked at load but the checkpoint has no canary, or it was recorded by another executor, device, torch or Truestar version, so its hashes cannot be compared; nothing was loaded."),
+    # rounding models and slope tests for verifiers (docs/ROUNDING_MODEL.md), TS1960 to TS1964
+    "TS1960": (ERROR, "rounding_model_unsupported",
+               "An op, dtype, mode or target has no published rounding model (or no enclosure rule): nothing is exported or evaluated, and nothing is described approximately; the message names the op."),
+    "TS1961": (ERROR, "rounding_model_mismatch",
+               "The independent evaluation of an exported rounding model differs from the compiled program's output bits on the given inputs: a Truestar bug; nothing is written."),
+    "TS1962": (WARNING, "bound_growth_exceeds_claim",
+               "A slope test found a stated error bound exceeded at some size K, or the observed worst error growing faster in K than the bound: the bound fails at a larger size even where every run passed."),
+    # run manifests and bit equality certificates (docs/RELEASES.md), TS1990 to TS1994
+    "TS1990": (ERROR, "certify_runs_differ",
+               "The runs of a bit equality certificate gave different output bits on the same machine and inputs; nothing is certified."),
+    "TS1991": (ERROR, "certificate_mismatch",
+               "A rerun's output bits differ from a bit equality certificate; the result lists the differing outputs and every environment or kernel version change since the certificate."),
+    # splice bisection and NaN and Inf provenance (docs/DEBUGGER.md), TS2110 to TS2119
+    "TS2110": (ERROR, "splice_layer_divergence",
+               "Splice bisection found a layer whose own computation diverges: splicing the reference run's output of the layer before it still changes the observed tensor, splicing the layer's own output does not, and the layer fed the reference input alone diverges too."),
+    "TS2111": (ERROR, "splice_glue_divergence",
+               "Splice bisection found the divergence between two splice points but not inside the layer there: it is in the parent's own code between layers, before the first layer (an embedding) or after the last (a head), or many small layer errors that add up."),
+    "TS2112": (WARNING, "splice_run_not_reproduced",
+               "The unspliced run here does not give the output recorded for run B (or feeds other inputs), so the bisection describes this environment, not the recorded run B."),
+    "TS2113": (ERROR, "splice_layers_invalid",
+               "No layer chain to splice: the named layers do not exist, a layer ran more than once, or the reference recording lacks what splicing needs."),
+    "TS2114": (WARNING, "nonfinite_origin",
+               "The output holds NaN or Inf; the provenance bit names the op that first produced it from finite inputs, and the module it ran under."),
+    # .tstar export refusals (docs/EXPORT_TARGETS.md), TS2180 to TS2189
+    "TS2180": (ERROR, "export_arguments_refused",
+               "The arguments to export do not fit the model (example call, dynamic dims, batch options, weights or executors); nothing was written."),
+    "TS2181": (ERROR, "export_capture_refused",
+               "The program could not be captured or imported: torch.export failed, a branch on a tensor value, an op the importer has no rule for, random draws or training state; nothing was written."),
+    "TS2182": (ERROR, "export_verification_failed",
+               "The imported program disagrees with the PyTorch module in float64 on the checks; nothing was written."),
+    "TS2183": (ERROR, "export_dim_specialized",
+               "A dim meant to stay symbolic was specialized by torch.export, or code works for some sizes only; nothing was written."),
+    "TS2184": (ERROR, "export_write_mismatch",
+               "What was written is not what was verified: the program hash changed after verification, or the file on disk holds other bytes."),
+    "TS2190": (ERROR, "native_dtype_unsupported",
+               "A native function was given a dtype it does not compute with (complex, uint16, uint32, uint64 or a quantized torch dtype) in a Tensor[...] annotation, as the dtype of ops.cast, ops.arange or a random draw, or (uint16, uint32, uint64) as an imported model's input or weight."),
+    "TS2191": (ERROR, "native_dtype_name_unknown",
+               "A dtype name in a Tensor[...] annotation or a dtype= argument is not one Truestar knows (for example f8 or c64); it is refused instead of being read as a symbolic dim."),
+    "TS2192": (ERROR, "quant_weight_dtype_unsupported",
+               "A weight given to quantize_weight, or a cache given to kvquant.quantize, is not a real floating point tensor (complex, integer or bool); quantizing it would drop the imaginary part or treat codes as values."),
+    "TS2193": (ERROR, "multinomial_input_invalid",
+               "Eager ops.multinomial got weights it cannot draw from (a negative, infinite or NaN weight, a row without a positive weight, an integer dtype or a rank other than 1 or 2), a seed outside [0, 2**64) or num_samples below 1, the inputs the compiled op refuses."),
+    "TS1791": (ERROR, "context_parallel_bad_layout",
+               "A context parallel layout cannot cut the sequence: seq must be a multiple of 2 * cp * block (two chunks per rank, whole tiles per chunk)."),
+    "TS1792": (ERROR, "context_parallel_tree_not_aligned",
+               "The canonical weight gradient tree over tiles needs seq / block to be a power of two, so that every chunk is an aligned subtree; another count would make the sum depend on cp."),
+    "TS1793": (ERROR, "context_parallel_bad_option",
+               "A context parallel option is not one of its values: the fold order (canonical or arrival) or a Links call the group cannot make (cp = 1 sends no message)."),
+    "TS1794": (ERROR, "context_parallel_rank_failed",
+               "A context parallel rank failed or did not finish in time; the message names the rank, the group size and the rank's error. The other ranks' results were not used."),
 }
 
 
@@ -1810,7 +2215,9 @@ def fix_line(message: str, code: Optional[str] = None) -> str:
 
 class CodedError:
     """Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the
-    error's ``code`` attribute (docs/ERRORS.md). Put it first in the bases: ``class E(CodedError, ValueError)``.
+    error's ``code`` attribute, or of its ``ts_code`` attribute when ``code`` is a slug (the errors of
+    the native front end, DLPack and safetensors keep their slug in ``code``) (docs/ERRORS.md). Put it
+    first in the bases: ``class E(CodedError, ValueError)``.
 
     Args:
         The arguments are those of the exception class it is mixed into; the mixin adds none.
@@ -1818,7 +2225,32 @@ class CodedError:
 
     def __str__(self) -> str:
         text = super().__str__()
-        return text + fix_line(text, getattr(self, "code", None))
+        return text + fix_line(text, ts_code_of(self))
+
+
+def ts_code_of(err: BaseException) -> Optional[str]:
+    """The TS code an exception carries: its ``code`` attribute when that is a TS code, else the first
+    TS code its message names, else its ``ts_code`` attribute (the class's code for errors whose
+    ``code`` is a slug), else None.
+
+    Args:
+        err: an exception.
+    Returns:
+        a TS code in CODES, a str, or None.
+    """
+    c = getattr(err, "code", None)
+    if isinstance(c, str) and c in CODES:
+        return c
+    global _CODE_IN_TEXT
+    if _CODE_IN_TEXT is None:
+        import re
+
+        _CODE_IN_TEXT = re.compile(r"\bTS\d{3,4}\b")
+    for m in _CODE_IN_TEXT.finditer(Exception.__str__(err) if err.args else ""):
+        if m.group(0) in CODES:
+            return m.group(0)
+    c = getattr(err, "ts_code", None)
+    return c if isinstance(c, str) and c in CODES else None
 
 
 @dataclass

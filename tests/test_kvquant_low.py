@@ -25,6 +25,21 @@ from truestar.rotate import walsh_kernel as W
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
+# Below sm_89 the float8 KV formats (fp8, and int4 and nvfp4 with E4M3 block scales) are refused with
+# TS1890 before anything compiles (tests/test_fp8_cast_route.py): their decode cases skip there.
+_NO_FP8 = torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9)
+_FP8_FORMATS = ("fp8", "int4", "nvfp4")
+
+
+@pytest.fixture(autouse=True)
+def _float8_decode_needs_sm89(request):
+    cs = getattr(request.node, "callspec", None)
+    if _NO_FP8 and ((cs is not None and cs.params.get("fmt") in _FP8_FORMATS)
+                    or request.node.originalname in _FP8_ONLY):
+        pytest.skip("float8 KV decode needs sm_89; below it TS1890 (tests/test_fp8_cast_route.py)")
+_FP8_ONLY = {"test_query_rows_and_head_dims", "test_unsupported_requests_raise_ts701",
+             "test_verification_catches_a_wrong_output"}
+
 CASES = [("int4", False), ("int4", True), ("nvfp4", False), ("nvfp4", True)]
 
 

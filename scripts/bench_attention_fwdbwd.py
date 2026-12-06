@@ -16,12 +16,29 @@ not. Sides, each given its inputs in the layout it prefers (same values):
   log sum exp and the backward reads it. Its backward row is the same call (the two are one program);
 * ``truestar_before`` and ``truestar_before_bwd_lse``: the backward kernel before a change, from an
   uncommitted copy at scripts/_tmp/attention_bwd_before.py, without and with the log sum exp;
-* ``sdpa_flash``, ``sdpa_cudnn``, ``sdpa_efficient``: torch SDPA with that backend forced, autograd;
+* ``sdpa_best``: torch SDPA with torch's default dispatch choice (not timed: torch picks the backend
+  by its own rules, not by measuring; no backend forced, no deterministic flag), the gate's required
+  SDPA baseline; the row records which backend that was (``backend``);
+* ``sdpa_flash``, ``sdpa_cudnn``, ``sdpa_efficient``: torch SDPA with that backend forced, autograd
+  (optional sides);
   ``sdpa_det``: torch's own backend choice under ``torch.use_deterministic_algorithms(True)``;
 * ``fa2`` and ``fa2_det``: ``flash_attn_func`` (FlashAttention 2), the second with
-  ``deterministic=True``, if a wheel installs.
+  ``deterministic=True``, if a wheel installs (optional sides).
 
-Each case runs in its own process under a host memory cap (``--cap-gb``) and prints its host peak.
+Optional sides (OPTIONAL_SIDES: FlashAttention 2 and the forced SDPA backends) that this GPU or this
+install cannot run (torch's "No available kernel", no flash_attn wheel) are recorded as
+``{"not_available": "not available on this GPU: ..."}``, not as an error: the row stays judgeable
+against its required baselines (sdpa_best, sdpa_det, flex). FlashAttention 2 does not run on the
+RTX 5070 Ti (sm_120): no row from it claims anything against FlashAttention 2. Any other failure of
+an optional side is still an ``error`` (benchspec reads that row PROVISIONAL).
+* ``flex``: FlexAttention (``torch.nn.attention.flex_attention``) under ``torch.compile`` with
+  ``--flex-mode`` (default ``max-autotune-no-cudagraphs``: inductor searches the kernel options, block
+  sizes, warps and stages, of the forward and backward kernels), a causal block mask built once
+  outside the timer, autograd for the backward. Its compile and search time is ``compile_s``.
+
+Each case runs in its own process under a host memory cap (``--cap-gb``, default 12, at most
+MAX_CAP_GB = 20: the float32 flex rows commit 12.6 to 13.9 GB on the 31 GB reference PC) and prints
+its host peak; every row records the cap it ran under (``host_cap_gb``).
 Timing: every side of a case in the same process on the same GPU; 5 rounds, the side order shuffled in each
 round, about 0.5 s of warm up calls right before each side's timed calls, 5 timed calls per round
 (25 per side), each timed with CUDA events; median and p10 / p90. Memory: peak
@@ -51,9 +68,22 @@ sys.path.insert(0, os.path.join(HERE, "fairbench"))
 
 from fb_common import peak_memory  # noqa: E402
 import truestar_bench_stop as ST  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight, child refusals)
+import bench_compile_state as CS  # noqa: E402
 
 FA2_WHEEL = ("https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.22/"
              "flash_attn-2.8.3+cu130torch2.11-cp312-cp312-linux_x86_64.whl")
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def try_fa2(install: bool):
@@ -118,6 +148,50 @@ class Side:
         raise NotImplementedError
 
 
+OPTIONAL_SIDES = ("fa2", "fa2_det", "sdpa_flash", "sdpa_cudnn", "sdpa_efficient", "sdpa_flash_det",
+                  "sdpa_cudnn_det", "sdpa_efficient_det")
+# R21-L21: only these mark an optional side unavailable (an ImportError too); anything else is an error
+UNAVAILABLE_MARKS = ("No available kernel",)
+
+
+def fa2_record(err):
+    """The run header's FlashAttention 2 field: a missing flash_attn package (ModuleNotFoundError /
+    ImportError) or torch's "No available kernel" is ``fa2_not_available`` (R21-L21), anything else
+    ``fa2_error`` (an arm error: PROVISIONAL)."""
+    if not err:
+        return {}
+    if err.startswith(("ModuleNotFoundError", "ImportError")) or any(m in err for m in UNAVAILABLE_MARKS):
+        return {"fa2_not_available": f"not available on this GPU: {err}"}
+    return {"fa2_error": err}
+
+
+MAX_CAP_GB = 20.0
+
+
+def side_failure(name, exc):
+    """The record of a side that failed to build or to run: ``not_available`` for an optional side
+    this GPU or install cannot run, else ``error``. The flex side whose Triton autotune configs all
+    exceed the GPU's shared memory (NoValidChoicesError, e.g. D=128 fp32) is a hardware limit, not
+    an error: the row stays judgeable against the other baselines."""
+    msg = f"{type(exc).__name__}: {str(exc)[:300]}"
+    if name in OPTIONAL_SIDES and (any(m in str(exc) for m in UNAVAILABLE_MARKS) or isinstance(exc, ImportError)):
+        return {"not_available": f"not available on this GPU: {msg}"}
+    if name == "flex" and ("NoValidChoicesError" in str(exc) or "out of resource" in str(exc)
+                           or "shared memory" in str(exc).lower()):
+        return {"not_available": f"not available on this GPU (shared memory): {msg}"}
+    return {"error": msg}
+
+
+def sdpa_backend_choice(q, k, v, causal, scale):
+    """The SDPA backend torch's dispatch picks for these inputs with nothing forced (its name)."""
+    try:
+        from torch.nn.attention import SDPBackend
+        i = torch._fused_sdp_choice(q, k, v, None, 0.0, causal, scale=scale)
+        return SDPBackend(i).name
+    except Exception as e:  # noqa: BLE001 (recorded as unknown, never guessed)
+        return f"unknown ({type(e).__name__})"
+
+
 def build_sides(names, q, k, v, do, scale, causal, dt, fa2):
     """q, k, v, do: [B, S, H, D] contiguous in dt."""
     sides = []
@@ -129,9 +203,52 @@ def build_sides(names, q, k, v, do, scale, causal, dt, fa2):
             sides.append(_truestar_side(name, *bhsd, scale, causal, dt))
         elif name.startswith("sdpa_"):
             sides.append(_sdpa_side(name, *(t.transpose(1, 2) for t in (q, k, v, do)), scale, causal))
-        elif name in ("fa2", "fa2_det") and fa2 is not None:
+        elif name in ("fa2", "fa2_det"):
+            if fa2 is None:
+                raise ImportError("flash_attn is not installed or has no kernel for this GPU")
             sides.append(_fa2_side(name, fa2, q, k, v, do, scale, causal))
+        elif name == "flex":
+            sides.append(_flex_side(*bhsd, scale, causal))
     return sides
+
+
+FLEX_MODE = ["max-autotune-no-cudagraphs"]   # --flex-mode
+
+
+def _flex_side(q, k, v, do, scale, causal):
+    """FlexAttention compiled with autotuned kernel options (the spec's ``flex_attention_autotuned``
+    baseline). q, k, v, do: [B, H, S, D] contiguous. The causal block mask is built once, outside every
+    timer (a training loop builds it once per sequence length); a full row passes no mask."""
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    S = Side("flex")
+    B, H, T, _ = q.shape
+    mode = FLEX_MODE[0]
+    t0 = time.perf_counter()
+    bm = None
+    if causal:
+        bm = create_block_mask(lambda b, h, qi, ki: qi >= ki, None, None, T, T, device=q.device)
+    fx = CS.strict_compile(flex_attention, mode)   # own code object, static shapes
+    ql, kl, vl = (t.detach().clone().requires_grad_() for t in (q, k, v))
+
+    def fwdbwd():
+        o = fx(ql, kl, vl, block_mask=bm, scale=scale)
+        g = torch.autograd.grad(o, (ql, kl, vl), do)
+        return (o.detach(),) + g
+
+    o0 = fx(ql, kl, vl, block_mask=bm, scale=scale)
+    torch.autograd.grad(o0, (ql, kl, vl), do, retain_graph=True)   # compiles the backward too
+    torch.cuda.synchronize()
+    S.compile_s = time.perf_counter() - t0
+    S.note = f"torch.compile(flex_attention, mode={mode!r}), block mask " + ("causal" if causal else "none")
+    S.state = (o0,)
+    S.bwd = lambda: torch.autograd.grad(o0, (ql, kl, vl), do, retain_graph=True)
+    S.fwdbwd = fwdbwd
+
+    def fwd():
+        with torch.no_grad():
+            return fx(q, k, v, block_mask=bm, scale=scale)
+    S.fwd = fwd
+    return S
 
 
 def _truestar_side(name, q, k, v, do, scale, causal, dt):
@@ -265,14 +382,23 @@ class _Deterministic:
 def _sdpa_side(name, q, k, v, do, scale, causal):
     """``sdpa_det``: SDPA with torch's default backend choice under
     ``torch.use_deterministic_algorithms(True)``, the deterministic baseline (the bitwise column
-    says whether it was)."""
+    says whether it was). ``sdpa_flash_det``, ``sdpa_cudnn_det``, ``sdpa_efficient_det``: that one
+    backend forced, under the same flag (torch refuses or warns where the backend has no
+    deterministic backward; the row then records the error)."""
+    import contextlib
     from torch.nn.attention import SDPBackend, sdpa_kernel
+    base = name[:-4] if name.endswith("_det") and name != "sdpa_det" else name
     be = {"sdpa_flash": SDPBackend.FLASH_ATTENTION, "sdpa_cudnn": SDPBackend.CUDNN_ATTENTION,
-          "sdpa_efficient": SDPBackend.EFFICIENT_ATTENTION,
+          "sdpa_efficient": SDPBackend.EFFICIENT_ATTENTION, "sdpa_best": None,
           "sdpa_det": [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION,
-                       SDPBackend.MATH]}[name]
-    det = _Deterministic(name == "sdpa_det")
+                       SDPBackend.MATH]}[base]
+    if be is None:                        # sdpa_best: torch's own dispatch, nothing forced
+        sdpa_kernel = lambda _be: contextlib.nullcontext()   # noqa: E731,F811
+    det = _Deterministic(name.endswith("_det"))
     S = Side(name)
+    if name == "sdpa_best":
+        S.backend = sdpa_backend_choice(q, k, v, causal, scale)
+        S.note = f"torch SDPA default dispatch choice (not timed): {S.backend}"
     ql, kl, vl = (t.detach().requires_grad_() for t in (q, k, v))
 
     def fwdbwd():
@@ -363,6 +489,7 @@ def pct(xs, p):
 
 
 def run_case(B, S, H, D, dt, causal, names, fa2, check_heads=2):
+    _fresh_compile()
     g = torch.Generator(device="cuda").manual_seed(S * 7 + D)
     q, k, v, do = (torch.randn((B, S, H, D), generator=g, device="cuda", dtype=torch.float32).to(dt)
                    for _ in range(4))
@@ -373,7 +500,7 @@ def run_case(B, S, H, D, dt, causal, names, fa2, check_heads=2):
         try:
             sides += build_sides([name], q, k, v, do, scale, causal, dt, fa2)
         except Exception as e:  # noqa: BLE001
-            row["sides"][name] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+            row["sides"][name] = side_failure(name, e)
     ok = []
     for s in sides:    # one call each: errors and bitwise repeat
         try:
@@ -385,7 +512,7 @@ def run_case(B, S, H, D, dt, causal, names, fa2, check_heads=2):
             del r, r2
             ok.append(s)
         except Exception as e:  # noqa: BLE001
-            row["sides"][s.name] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+            row["sides"][s.name] = side_failure(s.name, e)
     # float64 reference on heads 0..check_heads-1 of batch 0
     errs = {s.name: [] for s in ok}
     for h in range(check_heads):
@@ -421,6 +548,8 @@ def run_case(B, S, H, D, dt, causal, names, fa2, check_heads=2):
             d["fwdbwd_peak_extra_mib"] = mem_fb["peak_extra_mib"]
         if s.note:
             d["note"] = s.note
+        if getattr(s, "backend", None):
+            d["backend"] = s.backend
         if hasattr(s, "compile_s"):
             d["compile_s"] = s.compile_s
         row["sides"][s.name] = d
@@ -436,6 +565,9 @@ def compact(row) -> str:
     for n, s in row["sides"].items():
         if "error" in s:
             lines.append(f"  {n}: ERROR {s['error'][:200]}")
+            continue
+        if "not_available" in s:
+            lines.append(f"  {n}: {s['not_available'][:200]}")
             continue
         parts = []
         for key, mem in (("fwdbwd_ms", "fwdbwd_peak_extra_mib"), ("bwd_ms", "bwd_peak_extra_mib")):
@@ -487,6 +619,7 @@ def run_isolated(spec, argv, cap_gb):
                 break
             time.sleep(0.25)
         child.wait()
+        BS.check_child(child.returncode, f"case {spec}")   # refused: the whole run is
         rows = []
         if os.path.exists(out):
             try:
@@ -511,12 +644,18 @@ def main():
     ap.add_argument("--dtypes", default="bfloat16,float16")
     ap.add_argument("--causal", default="1,0")
     ap.add_argument("--tokens", type=int, default=16384)
-    ap.add_argument("--sides", default="truestar,truestar_bwd_lse,sdpa_flash,sdpa_cudnn,sdpa_efficient,fa2,fa2_det")
+    ap.add_argument("--sides", default="truestar,truestar_bwd_lse,truestar_step,sdpa_best,sdpa_det,sdpa_flash,"
+                                       "sdpa_cudnn,sdpa_efficient,fa2,fa2_det,flex")
+    ap.add_argument("--flex-mode", default=FLEX_MODE[0],
+                    help="torch.compile mode of the flex side: max-autotune-no-cudagraphs (default), "
+                         "max-autotune or default")
     ap.add_argument("--install-fa2", action="store_true")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
+    if not 0 < a.cap_gb <= MAX_CAP_GB:
+        ap.error(f"--cap-gb must be in (0, {MAX_CAP_GB:g}] GB")
     if a.one_case is None:
-        argv = ["--tokens", str(a.tokens), "--sides", a.sides] + (["--install-fa2"] if a.install_fa2 else [])
+        argv = ["--tokens", str(a.tokens), "--sides", a.sides, "--flex-mode", a.flex_mode] +             (["--install-fa2"] if a.install_fa2 else [])
         rows = []
         specs = [f"{dt},{D},{S},{c}" for dt in a.dtypes.split(",") for D in a.D.split(",")
                  for S in a.S.split(",") for c in a.causal.split(",")]
@@ -528,25 +667,26 @@ def main():
             print(f"  host peak {peak} GB committed, {time.perf_counter() - t0:.0f} s, {len(group)} case(s) "
                   f"{group[0]}..{group[-1]}" + (f": FAILED after {len(got)}, {failed}" if failed else ""), flush=True)
             for row in got:
-                rows.append({**row, "host_peak_gb": peak, "process_cases": len(group)})
+                rows.append({**row, "host_peak_gb": peak, "host_cap_gb": a.cap_gb, "process_cases": len(group)})
             for spec in group[len(got):]:          # the rest of a failed group: one per process
                 t0 = time.perf_counter()
                 one, peak, why = run_isolated(spec, argv, a.cap_gb)
                 print(f"  host peak {peak} GB committed, {time.perf_counter() - t0:.0f} s, case {spec}"
                       + (f": FAILED, {why}" if why else ""), flush=True)
                 rows.append({**(one[0] if one else {"case": spec, "failed": why}), "host_peak_gb": peak,
-                             "process_cases": 1})
+                             "host_cap_gb": a.cap_gb, "process_cases": 1})
         if a.out:
             with open(a.out, "w") as f:
                 json.dump({"rows": rows}, f, indent=1)
         return
     cases = [c.split(",") for c in a.one_case.split(";")]
+    FLEX_MODE[0] = a.flex_mode
     fa2, fa2_err = try_fa2(a.install_fa2)
     head = {"gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-            "fa2": None if fa2 is None else __import__("flash_attn").__version__, "fa2_error": fa2_err,
+            "fa2": None if fa2 is None else __import__("flash_attn").__version__, **fa2_record(fa2_err),
             "method": "same process, shuffled side order per round, 0.5 s warm up per side per round, "
                       "5 rounds x 5 calls, CUDA events; flops 4 B H S^2 D (half when causal), x3.5 fwd+bwd, x2.5 bwd",
-            "cases_in_process": len(cases)}
+            "cases_in_process": len(cases), "flex_mode": a.flex_mode}
     print(json.dumps(head), flush=True)
     rows = []
     names = a.sides.split(",")
@@ -557,7 +697,12 @@ def main():
                     for causal in (c == "1" for c in cs.split(",")):
                         B = max(1, a.tokens // S)
                         H = 1024 // D
-                        row = run_case(B, S, H, D, dt, causal, names, fa2)
+                        with CS.CompileGuard() as guard:    # a degraded flex side fails the row
+                            row = run_case(B, S, H, D, dt, causal, names, fa2)
+                        if guard.problems:
+                            row["failed"] = "compiled baseline degraded: " + "; ".join(guard.problems)
+                            if "flex" in row["sides"]:
+                                row["sides"]["flex"] = {"error": row["failed"]}
                         print(compact(row), flush=True)
                         rows.append(row)
                         if a.out:              # after every case: a later kill keeps the finished rows

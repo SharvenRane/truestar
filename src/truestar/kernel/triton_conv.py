@@ -106,7 +106,7 @@ def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
             # nonnegative first, so truncating and floor division agree
             mask(em.var(f"({num} >= 0) & ({num} % {a.exact} == 0) & ({num} < {size} * {a.exact})", "sv"))
             num = em.var(f"{num} // {a.exact}", "si")
-        elif not a.always_valid(b.shape[d]):
+        elif d not in n.inside and not a.always_valid(b.shape[d]):
             mask(em.var(f"({num} >= 0) & ({num} < {size})", "sv"))
         off.append(f"({num}) * st_{b.name}_{d}")
     offs = " + ".join(off) if off else "0"
@@ -425,9 +425,8 @@ def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis]):
     for sub in _pending(em, [r.body], inner):
         _emit_window_reduce(em, sub, c, inner)
     v = em.ex(r.body, c)
-    comb = {"sum": f"{acc} + {v}", "max": f"tl.maximum({acc}, {v})",
-            "min": f"tl.minimum({acc}, {v})"}[r.op]
-    em.line(f"{acc} = {comb}")
+    from . import triton_backend as tb
+    em.line(f"{acc} = {tb._combine(r.op, acc, v)}")     # max and min keep a NaN (max pool)
     em.values = saved
     em.pop()
     em.values[r] = acc

@@ -32,7 +32,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
 
-# Picked 2026-11-28 by qualified uses in examples/, docs/ and tests/ (the duplicates truestar.function and
+# Picked 2026-11-28 by qualified uses in examples/, docs/ and tests/ (the duplicates truestar.native and
 # frontend.grad, and names whose docstrings were already long, left out).
 FULL = [
     "truestar.native", "truestar.check", "truestar.grad", "truestar.value_and_grad", "truestar.fit",
@@ -74,7 +74,7 @@ FULL2 = [
     "truestar.optim.Adafactor",
     "truestar.ops.exp",
     "truestar.nn.AdaptiveAvgPool2d",
-    "truestar.assert_close",
+    "truestar.assert_derived_close",
     "truestar.optim.RMSprop",
     "truestar.ops.sqrt",
     "truestar.ops.log",

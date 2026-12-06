@@ -1,6 +1,6 @@
 # truestar.nn: layers written natively
 
-Author: Sharven Rane. First written 2026-11-24. Pain row: P36 (docs/QUALITY_BAR.md).
+First written 2026-11-24. Pain row: P36 (docs/QUALITY_BAR.md).
 Code: `src/truestar/nn/` (`core.py`, `layers.py`, `losses.py`), tests `tests/test_nn.py`,
 examples `examples/nn_mlp.py`, `examples/nn_cnn.py`, `examples/nn_gpt.py`. Optimizers and the
 training step: docs/OPTIM.md.
@@ -24,7 +24,7 @@ value, g = truestar.grad(loss, wrt="p")(p, x, y)              # g has the struct
 net(p, x)                                                     # the same layer, eagerly, through PyTorch
 ```
 
-`@truestar.native` is the Truestar name of the decorator (`@truestar.function` stays as an alias).
+`@truestar.native` is the Truestar name of the decorator (`@truestar.native` stays as an alias).
 
 ## The model, in four rules
 
@@ -323,7 +323,89 @@ old variance failed 2 (here and in test_fit.py); restored.
 * No attention dropout (the IR attention op has none). Rotary and ALiBi are standalone layers
   (`Rotary`, `ALiBi`), not yet options of `MultiHeadAttention`. LSTM and GRU are one layer and one
   direction (stack them for more), and collect their outputs with a one hot sum (O(T^2) work).
-* A query row with every key masked gives NaN, as in PyTorch.
+* A query row with every key masked gives NaN inside a native function; eager PyTorch
+  `F.scaled_dot_product_attention` (and so eager `ops.attention`) gives 0 there (open: BUG-CON-5,
+  docs/SEMANTICS.md, Deviations).
 * Layer forwards are the native subset: no data dependent Python inside a layer except through IR
   control flow, no comprehensions.
 * Mixed precision cannot rewrite a loss with loops or branches yet (TS766).
+
+## Flow transformers and flow matching (added 2026-11-30)
+
+Originality: written from the papers (Peebles and Xie, "Scalable Diffusion Models with
+Transformers", 2022, for the adaptive norm conditioning with zero initialized gates; Lipman et al.,
+"Flow Matching for Generative Modeling", 2022, and Liu et al., "Flow Straight and Fast", 2022, for
+the velocity objective; Esser et al., "Scaling Rectified Flow Transformers", 2024, for the logit
+normal timesteps and the timestep shift). No code was copied from any repository, and the names are
+Truestar's own (`Veloformer`, `VeloBlock`, `VeloPatch`, `VeloTime`, `time_waves`, `grid_waves`,
+`shift_scale`, `to_patches`, `from_patches`), checked against other projects' class names before use.
+The one way importer (docs/MODEL_COVERAGE.md) is the only place that names diffusers classes.
+
+Code `src/truestar/nn/velo.py`, tests `tests/test_velo.py`, bench `scripts/velo_step_bench.py`.
+
+```python
+import torch
+import truestar
+from truestar import Tensor, nn, ops, optim
+
+net = nn.Veloformer(channels=4, dim=32, depth=2, heads=2, patch=2, freq_dim=16, classes=10)
+
+@truestar.native(seed=7)
+def loss(p: net.spec, x0: Tensor["B", 4, "2*h", "2*w"], y: Tensor["B", "i64"]) -> Tensor[()]:
+    t = nn.flow_timesteps(x0.shape[0], shift=3.0)      # logit normal, shifted toward noise
+    noise = ops.randn_like(x0)
+    xt, v = nn.flow_interpolate(x0, noise, t)            # x_t = (1 - t) x0 + t noise, v = noise - x0
+    return nn.mse(net(p, xt, t, y), v)
+
+step = truestar.train_step(loss, optim.AdamW(lr=1e-4))     # executor="cuda" for the compiled GPU step
+ts = step.init(net.init(seed=0))
+x0 = torch.randn(2, 4, 8, 8)
+ts, r = step(ts, x0, torch.tensor([1, 7]))
+ts, r = step(ts, torch.randn(3, 4, 8, 16), torch.tensor([0, 2, 5]))   # another resolution, the same program
+```
+
+| Piece | Call | Notes |
+|---|---|---|
+| `flow_timesteps(n, dist, mean, std, shift, dtype, key)` | inline | `sigmoid(mean + std z)` (logit normal) or uniform, then `s t / (1 + (s - 1) t)`; keyed draws |
+| `flow_interpolate(x0, noise, t)` | inline | `(x_t, v)`; exact endpoints at t = 0 and 1 |
+| `flow_matching_loss(pred, x0, noise)` | inline | mean squared error to `noise - x0` |
+| `time_waves(t, dim, max_period, cos_first)` | inline | sinusoidal features, cosines first by default |
+| `grid_waves(h, w, dim, f=None)` | inline | fixed 2D (or 3D video) position features computed in the program |
+| `shift_scale(x, shift, scale)` | inline | `x (1 + scale) + shift` per batch row |
+| `to_patches(x, patch, patch_t=0)`, `from_patches(tokens, like, patch, channels, patch_t=0)` | inline | reshapes and permutes; token features in a convolution weight's order |
+| `VeloTime(dim, freq_dim, max_period, scale)` | `emb(p, t)` | features of `t * scale`, then Linear, SiLU, Linear |
+| `VeloPatch(channels, dim, patch, patch_t)` | `emb(p, x)` | `to_patches` then Linear (a strided convolution's math) |
+| `VeloBlock(dim, heads, mlp_ratio)` | `blk(p, x, c)` | adaLN-Zero: parameter free norms, zero initialized modulation |
+| `Veloformer(channels, dim, depth, heads, patch, patch_t, mlp_ratio, classes, freq_dim)` | `net(p, x, t, y=None)` | image or video latents; the block gates and the final projection start at zero |
+
+**Every resolution, one program.** Annotate the latent in patch multiples (`"2*h"`, `"2*w"`, and
+`"f"` frames for video): `to_patches`, the positions and `from_patches` use those symbols, so a bucketed
+loader (docs/DATA.md, "Buckets") can feed every resolution to one compiled step. Two compiler
+additions made the compiled step run on such sizes: a `mean` that divides by a dim expression
+divides by `dim_scalar` host values (a split reduction's last kernel had nothing that bound `2*h`:
+TS refusal "symbol d2xh is not the size of any input dim" before), and a strided `slice_scatter`
+(Wan's interleaved rotary writes) is a select, a step 1 scatter and a select scatter, all kernels
+(it ran on the float64 CPU reference before).
+
+**Parameter free layer norms in training (added 2026-12-01).** A `layer_norm` without weight and bias
+over one fixed size last dim (the norms of `VeloBlock`) keeps its forward whole in the reverse pass:
+one compiled kernel (both row statistics in one pass, the inference kernel) instead of the four to
+five kernels of its lowering, and its backward is one op, `norm_rows_grad`
+(`ir/norm_rows_grad.py`, `x_bar = (g - mean(g) - y mean(g y)) / sqrt(var + eps)`, the four row
+means in one kernel). The small flow transformer step on CUDA: 390 kernels with the lowering, 347
+whole. The arithmetic order differs from the lowering (the fused kernel multiplies by the reciprocal
+square root), so the float32 bits differ from the split version; the float64 reference agrees with
+torch.autograd to 1e-16, a backward missing its `y mean(g y)` term fails the check by over 1e-3, the
+first call float64 check passes and reruns are bitwise equal. A norm with weight or bias still lowers.
+
+**Reproducible draws.** Step n of `train_step` draws its timesteps and noise with
+`rng.call_key(seed, n)` at the sites `loss/flow_timesteps#0/randn#0` and `loss/randn_like#0`, so
+`ops.randn(shape, key=loss.key_for(n), name=site)` reproduces them eagerly, on any machine and device.
+
+Verified (tests/test_velo.py): an independent PyTorch float64 Veloformer (strided `conv2d` and `conv3d`
+patches, `scaled_dot_product_attention`, `layer_norm`) against the native layers at three image
+resolutions and two video sizes, one program each, within 1e-12; every parameter's gradient
+against torch.autograd within 1e-11 of the largest; each of 4 training steps' loss equal to the
+PyTorch loss of the eagerly reproduced draws within 1e-13; float32 steps on the compiled CPU and
+CUDA executors pass their first call float64 check and are bitwise equal across reruns over three
+resolutions.

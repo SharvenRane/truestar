@@ -23,6 +23,22 @@ from truestar.kernel import KernelMismatchError
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
+# Below sm_89 the float8 KV formats (fp8, and int4 and nvfp4 with E4M3 block scales) are refused with
+# TS1890 before anything compiles (tests/test_fp8_cast_route.py): their decode cases skip there.
+_NO_FP8 = torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9)
+_FP8_FORMATS = ("fp8", "int4", "nvfp4")
+
+
+@pytest.fixture(autouse=True)
+def _float8_decode_needs_sm89(request):
+    cs = getattr(request.node, "callspec", None)
+    if _NO_FP8 and ((cs is not None and cs.params.get("fmt") in _FP8_FORMATS)
+                    or request.node.originalname in _FP8_ONLY):
+        pytest.skip("float8 KV decode needs sm_89; below it TS1890 (tests/test_fp8_cast_route.py)")
+_FP8_ONLY = {"test_quantized_error_against_the_fp16_cache_baseline",
+             "test_deterministic_chunks_ignore_the_sm_count_and_the_batch",
+             "test_paged_and_dense_caches_give_the_same_bits"}
+
 
 def data(B, Hq, Hk, T, N, D=128, dtype=torch.float16, seed=0, spread=1.0):
     g = torch.Generator(device="cuda").manual_seed(seed)

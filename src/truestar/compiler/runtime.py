@@ -38,8 +38,9 @@ import torch
 import torch.nn.functional as F
 
 from .. import kernel as K
+from .. import progress as _progress
 from ..ir import reference as iref
-from ..ir.core import IRError, Node, Program, Value, symbol
+from ..ir.core import IRError, Node, Program, TensorType, Value, symbol
 from ..kernel import reference as kref
 from ..kernel import verify as kverify
 from ..kernel.verify import KernelMismatchError
@@ -64,6 +65,16 @@ class IllConditionedWarning(UserWarning):
     ``CompiledProgram.conditioning``."""
 
     code = "TS782"
+
+
+class DerivedBoundAcceptWarning(UserWarning):
+    """TS784: an output over its end to end float64 bar was accepted because it is within the bound
+    derived from the program (docs/TOLERANCE.md): every correct execution in this precision is about
+    as far from float64 on these inputs, so the compiled kernels are right, but the program itself
+    loses its digits there (a cancelling formula, a huge offset). Each output is named with its
+    numbers and listed in ``CompiledProgram.derived_accepts``; ``truestar.check`` names the op."""
+
+    code = "TS784"
 
 
 class VerifierFaultWarning(UserWarning):
@@ -112,11 +123,40 @@ class ProgramMismatchError(AssertionError):
         tolerance: the bound it was judged by (nan by default).
         stage: the stage of the check that failed ("" by default).
         near_ties: the near tie decisions found, a sequence of dicts (default empty).
+        out: the value the device computed, to name the first divergent element (None by default).
+        ref: its float64 reference (None by default).
+        hint: the "fix:" line; derived from the stage and the divergence when empty ("" by default).
+        mixed: a mixed precision verdict, for the hint (False by default).
+        decisions: decisions went the other way than float64, for the hint (False by default).
+
+    Besides the fields above it carries ``divergence`` (kernel/diverge.first_divergence: shape, dtype,
+    the first divergent element with the device's and float64's numbers, the worst one, how many are
+    over the bar; None when not known) and ``hint``. The message ends with both. ``code`` is TS2178
+    (subclasses carry their own).
     """
+
+    code = "TS2178"
 
     def __init__(self, message: str, *, program: str = "", region: str = "", op: str = "", value: str = "",
                  ops: Sequence[str] = (), error: float = math.nan, tolerance: float = math.nan, stage: str = "",
-                 near_ties: Sequence[Dict[str, Any]] = ()):
+                 near_ties: Sequence[Dict[str, Any]] = (), out: Any = None, ref: Any = None, hint: str = "",
+                 mixed: bool = False, decisions: bool = False):
+        from ..kernel import diverge
+        self.divergence = None
+        if out is not None and ref is not None:
+            try:
+                self.divergence = diverge.first_divergence(out, ref, tolerance if tolerance == tolerance else 0.0)
+            except Exception:  # noqa: BLE001 (the scan only adds detail; the mismatch is raised anyway)
+                self.divergence = None
+        self.hint = hint or diverge.fix_hint(stage, self.divergence, op, mixed=mixed, decisions=decisions)
+        where = diverge.describe(value, self.divergence)
+        tail = (f"\n  where: {where}" if where else "") + f"\n  {self.hint}"
+        end = "\nThe result was not returned"
+        if end in message:                   # before the closing sentence, which stays last
+            head, _, rest = message.partition(end)
+            message = head + tail + end + rest
+        else:
+            message = message + tail
         super().__init__(message)
         # end to end only: when non empty, the mismatch is fully explained by these comparisons, decided
         # the other way than float64 on values within rounding of a tie (CompiledProgram._branch_flips)
@@ -133,11 +173,20 @@ class ProgramMismatchError(AssertionError):
 
 
 class FallbackNotAllowed(IRError):
-    """The program needs the fallback path and the executor was created with allow_fallback=False.
+    """TS2163: the program needs the fallback path and the executor was created with allow_fallback=False.
 
     Args:
-        message: the text of the error, which names the program part that needs the fallback path.
+        message: the text of the error, which names each op that needs the fallback path, its node and why.
+    Attributes:
+        code: "TS2163".
+        ops: the ATen or IR op of each step that would fall back, in program order.
     """
+
+    code = "TS2163"
+
+    def __init__(self, message: str, ops=()):
+        super().__init__(message)
+        self.ops = list(ops)
 
 
 class RecomputeMismatchError(ProgramMismatchError):
@@ -145,6 +194,31 @@ class RecomputeMismatchError(ProgramMismatchError):
     the ops and the source line. The result is not returned."""
 
     code = "TS421"
+
+
+class RecomputeHashMismatchError(RecomputeMismatchError):
+    """TS1950: under TRUESTAR_RECOMPUTE_HASH=1, a recomputed value on a later call does not hash to the
+    bits of the value it replaces. The result is not returned."""
+
+    code = "TS1950"
+
+
+def recompute_hash_enabled() -> bool:
+    """TRUESTAR_RECOMPUTE_HASH=1 (default 0): later calls of a program with recompute steps compare a
+    hash of every recomputed value with the hash of the stored one (``Plan._run_hashed``)."""
+    return os.environ.get("TRUESTAR_RECOMPUTE_HASH", "0").strip().lower() in ("1", "on", "true", "yes")
+
+
+def value_hash(t: torch.Tensor) -> str:
+    """sha256 of a tensor's dtype, shape and element bits (row major), on the host. Exact: two values
+    hash alike only when their bits are equal (up to a sha256 collision)."""
+    import hashlib
+    h = hashlib.sha256(f"{t.dtype}{tuple(t.shape)}".encode())
+    x = t.detach().reshape(-1).contiguous()
+    if x.dtype.is_floating_point or x.is_complex():
+        x = x.view(torch.uint8)
+    h.update(x.cpu().numpy().tobytes())
+    return h.hexdigest()
 
 
 def bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> Tuple[bool, int]:
@@ -166,7 +240,8 @@ class Runtime:
     """Per call facts shared by every step: evaluated dims, symbol bindings, the verify mode."""
 
     __slots__ = ("dims", "values", "bindings", "mode", "opts", "stats", "cache", "pending", "checked", "chk",
-                 "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv")
+                 "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv",
+                 "after_step", "sorts")
 
     def __init__(self, table: DimTable, values: Tuple[int, ...], mode: str, opts: Options):
         self.values = values
@@ -197,12 +272,33 @@ class Runtime:
         # what kernel launches read from the environment (kernel/compiler._call_env), read once by a
         # program call for all its steps; None outside one (each launch then reads it)
         self.kenv = None
+        # called as after_step(step) once each top level step of an unchecked run has been launched
+        # (a CUDA graph recording copies its index verdicts to the host right after the last step
+        # that checks an index, compiler/graphs.py); None: off
+        self.after_step = None
+        # the id orders (compiler/scatter_owner.SortCache) of this run's CPU row scatters: every
+        # scatter_add of the run that reads the same ids sorts them once; None until the first
+        self.sorts = None
 
     def raise_pending(self) -> None:
         """One host sync for every index check of the run (IndexStep): raise if any failed."""
         pending, self.pending = self.pending, []
         self.checked = {}
+        self.sorts = None
         if not pending:
+            return
+        if all(f[0].device.type == "cpu" for f in pending):
+            # host flags (a CPU program): read one by one, no stacked tensor; the host checks'
+            # shared constants need no read at all. The first failing check is raised, as below
+            no, yes = _HOST_FLAGS
+            for f in pending:
+                h = f[0]
+                if h is no:
+                    continue
+                if h is yes or h.item():
+                    from .checks import bounds_error
+                    _, msg, op, node, index, size, unique = f
+                    raise bounds_error(op, node, index, size, unique)
             return
         flags = torch.stack([f[0].reshape(()) for f in pending])
         if flags.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -268,8 +364,9 @@ def gpu_budget_bytes(device=None) -> int:
 
 def free_less_reserve(device) -> Optional[int]:
     """Bytes a check may take on ``device`` now: its free memory plus what torch's caching allocator
-    holds unused, less max(GPU_RESERVE_MB, GPU_RESERVE_FRACTION of its total). None when the device's
-    memory cannot be read."""
+    holds unused, less max(GPU_RESERVE_MB, GPU_RESERVE_FRACTION of its total), and never more than
+    the process may still reserve under a per process cap (``process_cap_left``). None when the
+    device's memory cannot be read."""
     if device is None:
         return None
     try:
@@ -278,7 +375,66 @@ def free_less_reserve(device) -> Optional[int]:
     except Exception:  # noqa: BLE001 (no CUDA memory statistics)
         return None
     reserve = max(GPU_RESERVE_MB * 2 ** 20, GPU_RESERVE_FRACTION * total)
-    return max(0, int(free + max(unused, 0) - reserve))
+    got = max(0, int(free + max(unused, 0) - reserve))
+    cap = process_cap_left(device)
+    return got if cap is None else min(got, cap)
+
+
+def process_cap_left(device) -> Optional[int]:
+    """Bytes torch's caching allocator may still reserve on ``device`` when this process is capped
+    below the whole card (``torch.cuda.set_per_process_memory_fraction``), else None. The device's
+    free memory says nothing about such a cap: a first call capped at 1.2x eager's steady peak saw
+    14 GB free and kept its checks' copies and float64 blocks on the GPU, then ran out of memory in
+    its own launches (2026-12-01, tests/test_memory_rows.py). Only memory not reserved yet counts:
+    torch's unused cache is split in blocks a check cannot rely on."""
+    try:
+        frac = torch.cuda.get_per_process_memory_fraction(device)
+    except Exception:  # noqa: BLE001 (an older torch, or no CUDA)
+        return None
+    if frac is None or frac >= 1.0:
+        return None
+    try:
+        total = torch.cuda.get_device_properties(device).total_memory
+        return max(0, int(frac * total) - int(torch.cuda.memory_reserved(device)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _no_live_cuda_graph() -> bool:
+    """True when no stream is capturing and no torch.cuda.CUDAGraph object is alive in the process
+    (found by the garbage collector's object list: once per verified call, never per replay). False
+    whenever that cannot be told."""
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        cls = torch.cuda.CUDAGraph
+        import gc
+        return not any(isinstance(o, cls) for o in gc.get_objects())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def release_check_workspaces() -> None:
+    """Give back the cuBLAS workspaces the float64 checks of a verified call made (8.125 MiB per
+    stream by default). Truestar's kernels never call cuBLAS, but its float64 references do
+    (torch.einsum), and torch keeps a workspace for the life of the process: a causal attention whose
+    PyTorch peak is its 16 MiB output held 8.125 MiB more after its first call than its own buffers
+    (2026-12-01, tests/test_memory_rows.py). Code that calls cuBLAS later allocates one again, the
+    same size; no result depends on where it sits.
+
+    Only while no CUDA graph is alive in the process and no stream is capturing: a
+    recorded graph replays its cuBLAS calls into the workspace it captured by address (a user's
+    torch.cuda.graph, torch.compile's graph trees, a Truestar recording), and releasing that
+    workspace would let later tensors take its memory and be overwritten by a replay. Then the
+    workspace is kept, as torch keeps it."""
+    if not _no_live_cuda_graph():
+        return
+    fn = getattr(torch._C, "_cuda_clearCublasWorkspaces", None)
+    if fn is not None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 (no CUDA, or a torch without it)
+            pass
 
 
 GPU_HEADROOM_MB = 512    # what the checks of a first call may add to the program's own peak on its GPU
@@ -344,6 +500,17 @@ def gpu_room(nbytes: int, device, tight: bool = False) -> bool:
         head = float(env if strict and env else default) * 2 ** 20
     except ValueError:
         head = default * 2 ** 20
+    cap = process_cap_left(device)
+    if cap is not None:
+        # a capped process: the check and the rest of the program's own peak must both fit in what
+        # the cap still allows (headroom over the peak is room the cap may not have)
+        try:
+            now = torch.cuda.memory_allocated(device)
+            peak = _ANCHOR.peak if _ANCHOR.peak is not None else now
+        except Exception:  # noqa: BLE001
+            return False
+        if nbytes + max(peak - now, 0) > cap:
+            return False
     if not strict:
         got = free_less_reserve(device)
         if got is not None and nbytes <= got:
@@ -361,13 +528,17 @@ def gpu_room(nbytes: int, device, tight: bool = False) -> bool:
 
 def host_room(nbytes: int) -> bool:
     """True when ``nbytes`` of float64 values fit in half of the host memory that is free now (always
-    True when it cannot be read: psutil is optional). The derived tolerance of a whole training
-    step holds several float64 runs of the program; moved off the GPU it must not exhaust the host."""
+    True when it cannot be read). The derived tolerance of a whole training step holds several
+    float64 runs of the program; moved off the GPU it must not exhaust the host. Free memory is
+    tolerance._host_available: the smaller of the system's available memory and what the process's
+    cgroup memory limit leaves (2026-12-01: psutil alone saw the box's free RAM, so a job capped at
+    8 GB by tsrun --mem planned for room the cap does not give it)."""
     try:
-        import psutil
-        return nbytes <= 0.5 * psutil.virtual_memory().available
+        from .. import tolerance as TL
+        avail = TL._host_available()
     except Exception:  # noqa: BLE001
         return True
+    return True if avail is None else nbytes <= 0.5 * avail
 
 
 def check_device(opts: Options, work: int, peak_elements: int, like: torch.Tensor,
@@ -460,9 +631,30 @@ def _to_working(t: torch.Tensor, opts: Options) -> torch.Tensor:
 # ----------------------------------------------------------------------------- steps
 
 
+def step_error(step) -> Optional[Dict[str, Any]]:
+    """The step's error against float64 from its first (checked) call: {"error", "tolerance", "value",
+    "ratio"} of its output farthest from float64 relative to its bar (the region check, else the
+    kernel's own first call check), or None (not checked)."""
+    e = getattr(step, "checked_error", None) or getattr(getattr(step, "ck", None), "checked_error", None)
+    return dict(e) if e else None
+
+
 class Step:
     kind = "step"
     check = None
+    # Why every run of this step reads a device value on the host (None: it never does). Such a step
+    # cannot be recorded in a CUDA graph: the read is not allowed while a stream captures, and a
+    # recording that broke on it left the next call failing (cudaErrorStreamCaptureInvalidated,
+    # matrix_exp's 1 norm require, 2026-12-01). host_reads() collects them for the graph paths.
+    host_read: Optional[str] = None
+
+    def host_read_reason(self, opts) -> Optional[str]:
+        """``host_read`` for a program compiled with ``opts`` (a step may read the host on one device only)."""
+        return self.host_read
+    # the last region check of this step: {"error", "tolerance", "value", "ratio"} with the largest
+    # error relative to its bar over the step's outputs (None until a verified call checks it; the
+    # profile's error column, compiler/profile.py)
+    checked_error = None
 
     def __init__(self, name: str, nodes: Sequence[Node] = ()):
         self.name = name
@@ -525,7 +717,10 @@ class KernelStep(Step):
         args = [env[s] for s in self.in_slots]
         for i in self.scalar_ins:
             args[i] = args[i].reshape(1)
-        if self.chk_view is None:
+        fast = getattr(self.ck, "run_into_args", None)   # kernel layer kernels: the bound in place launch
+        if fast is not None:
+            out = fast(j, args, self.chk_view, rt.kenv)
+        elif self.chk_view is None:
             out = self.ck.call_into(args[j], *args)
         else:
             out = self.ck.call_into(args[j], *args, _chk=self.chk_view)
@@ -563,6 +758,9 @@ class MultiKernelStep(KernelStep):
         self.out_names = [o.name for o in ck.kernel.outputs]
         self.out_dtypes: List[Any] = [None] * len(outs)    # per output: float32 island or None (working)
         self.outs_sizes: List[tuple] = []                  # per output: kernel sizes (the memory planner)
+        # outputs of shape (): the kernel writes them over one unit axis, as a scalar KernelStep's
+        # (the monitor's flag and sum of one length, Lowering._reduction_pairs)
+        self.scalar_outs: frozenset = frozenset()
 
     def _args(self, env):
         args = [env[s] for s in self.in_slots]
@@ -572,22 +770,33 @@ class MultiKernelStep(KernelStep):
 
     def run(self, env, rt):
         args = self._args(env)
-        res = self.ck(*args) if self.chk_view is None else self.ck(*args, _chk=self.chk_view)
+        fast = getattr(self.ck, "run_args", None)    # kernel layer kernels: the bound launch
+        if fast is not None:
+            res = fast(args, self.chk_view, rt.kenv)
+        else:
+            res = self.ck(*args) if self.chk_view is None else self.ck(*args, _chk=self.chk_view)
         for s, n in zip(self.outs, self.out_names):
-            env[s] = res[n]
+            env[s] = res[n].reshape(()) if n in self.scalar_outs else res[n]
 
     def _run_into_each(self, env, rt, js):
         """``js``: per output, the position of the input whose buffer it is written over, or -1 for a
         new buffer (the memory planner proved each write safe, memory.elementwise_inputs_multi).
         Reached through ``KernelStep.run_into``, the one entry for every in place launch."""
         args = self._args(env)
+        fast = getattr(self.ck, "run_into_args", None)   # kernel layer kernels: the bound in place launch
+        if fast is not None:
+            res = fast(tuple(js), args, self.chk_view, rt.kenv)
+            for s, n in zip(self.outs, self.out_names):
+                env[s] = res[n].reshape(()) if n in self.scalar_outs else res[n]
+            return
         targets = [args[j] if j >= 0 else None for j in js]
+        targets = [t.reshape(1) if t is not None and t.dim() == 0 else t for t in targets]
         if self.chk_view is None:
             res = self.ck.call_into(targets, *args)
         else:
             res = self.ck.call_into(targets, *args, _chk=self.chk_view)
         for s, n in zip(self.outs, self.out_names):
-            env[s] = res[n]
+            env[s] = res[n].reshape(()) if n in self.scalar_outs else res[n]
 
     def entry(self):
         e = super().entry()
@@ -737,12 +946,18 @@ class ImplStep(Step):
         self.out = out
         self.shape_idx = shape_idx
         self.static_shape = static_shape
+        self._shape_memo = None   # (the dim table it was read from, the shape): one per bound runtime
 
     def run(self, env, rt):
         shape = self.static_shape
         if shape is None:
             dims = rt.dims
-            shape = tuple(dims[i] for i in self.shape_idx)
+            memo = self._shape_memo
+            if memo is not None and memo[0] is dims:
+                shape = memo[1]
+            else:
+                shape = tuple([dims[i] for i in self.shape_idx])
+                self._shape_memo = (dims, shape)
         try:
             env[self.out] = self.fn(self.attrs, [env[s] for s in self.in_slots], shape)
         except IRError as e:
@@ -902,12 +1117,12 @@ class LibraryStep(Step):
         if self.widen:
             args = [None if t is None else t.float() for t in args]
         if self.op == "conv2d":
-            if self.no_tf32 and torch.backends.cudnn.allow_tf32:
-                torch.backends.cudnn.allow_tf32 = False
-                try:
+            if self.no_tf32:
+                from ..tf32flags import tf32_flags
+                # process wide flag, read and set under the lock (outside it another thread's window
+                # could show cuDNN TF32 on to this convolution)
+                with tf32_flags(cudnn=False):
                     out = F.conv2d(args[0], args[1], args[2], **self.kw)
-                finally:
-                    torch.backends.cudnn.allow_tf32 = True
             else:
                 out = F.conv2d(args[0], args[1], args[2], **self.kw)
         elif self.op == "max_pool2d":
@@ -951,7 +1166,16 @@ class ConvGradStep(Step):
             self.size = tuple(int(d) for d in node.output.type.shape[2:])
         elif shape_idx is None:
             raise IRError(f"{name}: a symbolic input gradient size needs the step's shape index")
-        self.impl = f"truestar {node.op} (triton implicit GEMM, compiler/conv_bwd.py)"
+        wg = _mod('.conv_winograd')
+        # the operands' own dtypes decide too: a mixed precision program keeps declared 16 bit (or float64
+        # island) values, and the Winograd kernel and its bound are float32 only
+        declared = [getattr(x.type, "dtype", None) for x in node.inputs[:2]]
+        self.winograd = (wg.asked() and wg.reason(node.op, tuple(node.inputs[1].type.shape), a, opts.dtype,
+                                                  self.kw["tf32"]) is None
+                         and (not getattr(opts, "mixed", False) or all(d == torch.float32 for d in declared)))
+        self.ran_winograd = False
+        self.impl = (f"truestar {node.op} (triton Winograd F(2x2,3x3), compiler/conv_winograd.py)" if self.winograd
+                     else f"truestar {node.op} (triton implicit GEMM, compiler/conv_bwd.py)")
         self.reason = "Truestar's native convolution gradient kernel"
 
     def run(self, env, rt):
@@ -962,7 +1186,13 @@ class ConvGradStep(Step):
             env[self.out] = conv_bwd.conv_weight_grad(a, b, self.size, **self.kw)
         else:
             size = self.size if self.size is not None else tuple(rt.dims[i] for i in self.shape_idx[2:])
-            env[self.out] = conv_bwd.conv_input_grad(a, b, size, **self.kw)
+            # read the operands as they arrive: anything but float32 on both sides takes the direct kernel
+            # (and its check, WinogradCheck defers to GroupCheck for that call)
+            self.ran_winograd = bool(self.winograd and a.dtype == torch.float32 and b.dtype == torch.float32)
+            if self.ran_winograd:
+                env[self.out] = _mod('.conv_winograd').input_grad(a, b, size, self.kw["padding"])
+            else:
+                env[self.out] = conv_bwd.conv_input_grad(a, b, size, **self.kw)
 
     def entry(self):
         e = super().entry()
@@ -1007,23 +1237,45 @@ class RandomStep(Step):
             kt = rng.stream_key_tensor(env[self.in_slots[0]], a["site"], [env[s] for s in self.in_slots[1:]])
             t = rng.generate_triton(a["dist"], shape, declared, kt, a.get("p"), a.get("low", 0), a.get("high"),
                                     self.device)
-            env[self.out] = t if t.dtype == self.working else t.to(self.working)
+            env[self.out] = self._to_working(t, a["dist"])
             return
         first = env[self.in_slots[0]]
         vals = [first if first.dim() else int(first.item())] + [int(env[s].item()) for s in self.in_slots[1:]]
-        if self.node.op == "random_batched":  # vmap of random: row k has the batch index k as one more stream
+        # MPS has no float64: a draw there (a float64 one too) is made on the host, rounded to the
+        # working dtype there and copied, the bits of the host draw
+        mps = torch.device(self.device).type == "mps"
+        dev = "cpu" if mps else self.device
+        if mps and isinstance(vals[0], torch.Tensor):
+            vals[0] = vals[0].cpu()
+        if self.node.op == "random_batched":  # ``batched`` of random: row k has the batch index k as one more stream
             t = rng.generate_batch(a["dist"], shape, a["dtype"], vals[0], a["site"], vals[1:], p=a.get("p"),
-                                   low=a.get("low", 0), high=a.get("high"), device=self.device)
+                                   low=a.get("low", 0), high=a.get("high"), device=dev)
         else:
             t = rng.generate(a["dist"], shape, a["dtype"], vals[0], a["site"], vals[1:], p=a.get("p"),
-                             low=a.get("low", 0), high=a.get("high"), device=self.device, backend=self.backend)
-        env[self.out] = t if t.dtype == self.working else t.to(self.working)
+                             low=a.get("low", 0), high=a.get("high"), device=dev, backend=self.backend)
+        t = self._to_working(t, a["dist"])
+        env[self.out] = t.to(self.device) if mps else t
+
+    def _to_working(self, t, dist):
+        """``t`` rounded to the working dtype (nearest even). A uniform draw that rounds up to 1.0
+        becomes the largest working value below 1.0, so ``rand`` stays in [0, 1) (SEM-RAND-4)."""
+        if t.dtype == self.working:
+            return t
+        w = t.to(self.working)
+        if dist == "uniform" and w.dtype.is_floating_point:
+            below = 1.0 - torch.finfo(self.working).eps / 2
+            w = torch.where(w >= 1.0, torch.as_tensor(below, dtype=self.working, device=w.device), w)
+        return w
 
     def entry(self):
         e = super().entry()
         e["impl"] = "truestar.rng (torch, batched)" if self.node.op == "random_batched" else f"truestar.rng ({self.backend})"
         e["site"] = self.attrs.get("site_name")
         return e
+
+
+_HOST_CHECK = 16       # CPU index tensors of at most this many entries are checked on the host
+_HOST_FLAGS = (torch.tensor(False), torch.tensor(True))    # their check flags (never written)
 
 
 def _checked(rt, op: str, index: torch.Tensor, size: int, unique: bool = False) -> torch.Tensor:
@@ -1038,6 +1290,27 @@ def _checked(rt, op: str, index: torch.Tensor, size: int, unique: bool = False) 
     src = index
     index = index.long()
     if index.numel() == 0:
+        return index
+    if index.device.type == "cpu" and index.numel() <= _HOST_CHECK:
+        # a few host entries (a decode step's positions): the same wrap, clamp and checks on Python
+        # ints. The flag is one of two shared constant tensors (raise_pending only reads it) and
+        # an index that needs no wrap or clamp is returned as it is (its readers only read it)
+        vals = index.reshape(-1).tolist()
+        hit = False
+        for v in vals:
+            if v < 0 or v >= size:
+                hit = True
+                break
+        if hit:
+            hit = any(v < -size or v >= size for v in vals)
+            index = torch.tensor([min(max(v + size if v < 0 else v, 0), size - 1) for v in vals],
+                                 dtype=torch.int64).reshape(index.shape)
+            vals = index.reshape(-1).tolist()
+        if unique and len(vals) > 1 and len(set(vals)) != len(vals):
+            hit = True
+        rt.pending.append((_HOST_FLAGS[hit], f"{op}: an index is {'out of range or repeated' if unique else 'out of range'} "
+                                             f"for a dim of size {size}", op, rt.node, src, size, unique))
+        rt.checked[key] = (src, index)
         return index
     bad = (index < -size).any() | (index >= size).any()
     index = torch.where(index < 0, index + size, index).clamp(0, size - 1)
@@ -1064,25 +1337,95 @@ class _Deterministic:
         return False
 
 
+_SORT_BITS = {torch.float32: (torch.int32, 0x7FFFFFFF, 0x7F800000), torch.float16: (torch.int16, 0x7FFF, 0x7C00),
+              torch.bfloat16: (torch.int16, 0x7FFF, 0x7F80)}
+
+
+def _stable_sort(x: torch.Tensor, d: int, descending: bool):
+    """(values, indices) of a stable torch.sort. On MPS, which reads float32 subnormals as 0 when it
+    compares floats (2^-149 tied with 0), a float tensor is sorted by an int64 key of its bits in the
+    reference's order (ir/reference.py ``_less``, ``_equal``): the magnitude with the sign, +-0 both
+    0, every NaN above +inf and equal to every other NaN. The values are gathered, payloads kept."""
+    if x.device.type != "mps" or x.dtype not in _SORT_BITS:
+        s = torch.sort(x, dim=d, descending=descending, stable=True)
+        return s.values, s.indices
+    it, mask, inf = _SORT_BITS[x.dtype]
+    b = x.view(it).to(torch.int64)
+    m = b & mask
+    key = torch.where(m > inf, torch.full_like(m, mask + 1), torch.where(b < 0, -m, m))
+    idx = torch.sort(key, dim=d, descending=descending, stable=True).indices
+    return torch.gather(x, d, idx), idx
+
+
 def _index_sort(rt, a, args):
     (x,) = args
-    s = torch.sort(x, dim=a.get("dim", -1), descending=bool(a.get("descending", False)), stable=True)
-    return [s.values, s.indices]
+    return list(_stable_sort(x, a.get("dim", -1), bool(a.get("descending", False))))
 
 
 def _index_topk(rt, a, args):
     # a stable sort, then the first k: the reference's tie order (torch.topk does not promise one)
     (x,) = args
     d = a.get("dim", -1) % x.dim()
-    s = torch.sort(x, dim=d, descending=bool(a.get("largest", True)), stable=True)
+    v, i = _stable_sort(x, d, bool(a.get("largest", True)))
     k = a["k"]
-    return [s.values.narrow(d, 0, k).contiguous(), s.indices.narrow(d, 0, k).contiguous()]
+    return [v.narrow(d, 0, k).contiguous(), i.narrow(d, 0, k).contiguous()]
+
+
+def _nonnegative(rt, op: str, index: torch.Tensor, size: int) -> None:
+    """Record on the device whether ``index`` has a negative entry (read once after the run with the
+    other index checks): torch.gather and the cross entropy losses refuse one, where ``index`` and
+    ``index_select`` count it from the end."""
+    if index.numel():
+        rt.pending.append(((index < 0).any(), f"{op}: an index is out of range for a dim of size {size}", op,
+                           rt.node, index, size, False))
 
 
 def _index_gather(rt, a, args):
     x, i = args
     d = a["dim"] % x.dim()
+    _nonnegative(rt, "gather", i, x.shape[d])
     return [torch.gather(x, d, _checked(rt, "gather", i, x.shape[d]))]
+
+
+CE_TARGET_OPS = ("fused_cross_entropy", "linear_cross_entropy")
+
+
+def ce_target_check_bytes(n: int, device: str) -> int:
+    """Peak bytes ``_ce_targets`` allocates and frees inside its step (compiler/memory.py plans them):
+    two bool tensors of the target's length at once."""
+    from .memory import block_bytes
+    return 2 * block_bytes(n, device)
+
+
+def _ce_targets(rt, op: str, target: torch.Tensor, classes: int, ignore_index: int, flag: torch.Tensor) -> None:
+    """Every target is a class in [0, classes) or ``ignore_index``, else the run raises (TS504, after
+    the run like every index check): torch refuses such a label, and the loss would otherwise count
+    the row with a loss of 0 and no gradient.
+
+    Nothing new outlives the step (the memory plan is exact): the verdict goes into ``flag``, one
+    bool the step owns for its life, cleared at its first run of each call and ORed by every run, and the pending entry names no
+    index tensor (holding the target would keep it alive past its last reader). Its temporaries,
+    at most two bool tensors of the target's length, are freed inside the step."""
+    # The verdict is sticky within one call: a step that runs several times in the call (a loop body)
+    # ORs every run into the flag, which is cleared only at its first run of the call (rt.checked is
+    # new for every call and every graph capture) and read once at the end.
+    key = ("ce_targets", id(flag))
+    first = key not in rt.checked
+    if first:
+        rt.checked[key] = flag
+        rt.pending.append((flag, f"{op}: a target is out of range for {classes} classes", op, rt.node, None,
+                           classes, False))
+    if target.numel() and _mod('.fused_ce').check_targets_into(target, classes, ignore_index, flag, first):
+        return       # the check and the flag in one launch (fused_ce._ce_check)
+    if first:
+        flag.zero_()
+    if not target.numel():
+        return
+    bad = target < 0
+    torch.logical_or(bad, target >= classes, out=bad)
+    bad &= target != ignore_index
+    torch.logical_or(flag, bad.any().reshape(flag.shape), out=flag)
+    del bad
 
 
 def _index_scatter_add(rt, a, args):
@@ -1103,7 +1446,10 @@ def _index_copy(rt, a, args):
     # indices are checked unique, so every row is written once and the order of writes cannot matter
     x, i, src = args
     d = a["dim"] % x.dim()
-    return [x.index_copy(d, _checked(rt, "index_copy", i, x.shape[d], unique=True), src.to(x.dtype))]
+    i = _checked(rt, "index_copy", i, x.shape[d], unique=True)
+    # a loop's iteration count lives on the host (an imported scan or recurrent layer writes step k
+    # at k): move it to the buffer's device, a copy of one integer
+    return [x.index_copy(d, i.to(x.device), src.to(x.dtype))]
 
 
 def _index_index(rt, a, args):
@@ -1190,7 +1536,7 @@ def _index_linear_attention(rt, a, args):
         return [torch.empty(v.shape, dtype=v.dtype, device="meta")]
     linear_attention = _mod('..linattn.op').linear_attention
     det = getattr(getattr(rt, "opts", None), "deterministic", None)
-    return [linear_attention(q, k, v, g, beta, deterministic=det, **kw)]
+    return [linear_attention(q, k, v, g, beta, deterministic=det, decode=_linattn_decode(rt), **kw)]
 
 
 def _index_linear_attention_vjp(rt, a, args):
@@ -1307,8 +1653,34 @@ def _index_linear_attention_state(rt, a, args):
     det = getattr(getattr(rt, "opts", None), "deterministic", None)
     if s0 is not None:
         s0 = s0.to(_state_dtype(v))
-    o, S = linear_attention(q, k, v, g, beta, deterministic=det, initial_state=s0, output_final_state=True, **kw)
+    o, S = linear_attention(q, k, v, g, beta, deterministic=det, initial_state=s0, output_final_state=True,
+                            decode=_linattn_decode(rt), **kw)
     return [o, S]
+
+
+def _index_linear_attention_anchored(rt, a, args):
+    """linear_attention_anchored: one layer's anchored decode call (truestar.linattn.anchored.anchored_call):
+    the chunk kernels' anchored launch on CUDA, bitwise the whole sequence call's rows; the chunked
+    form elsewhere. Returns the outputs and the new boundary state, tail and tail length."""
+    (q, k, v, g, beta), kw = _linattn_args(a, args)
+    sb, tail, n = args[5], args[6], args[7]
+    if q.device.type == "meta":
+        return [torch.empty(v.shape, dtype=v.dtype, device="meta"),
+                torch.empty(sb.shape, dtype=_state_dtype(v), device="meta"),
+                torch.empty(tail.shape, dtype=_state_dtype(v), device="meta"),
+                torch.empty(n.shape, dtype=torch.int32, device="meta")]
+    anchored_call = _mod('..linattn.anchored').anchored_call
+    det = getattr(getattr(rt, "opts", None), "deterministic", None)
+    sd = _state_dtype(v)
+    o, S, t, nn = anchored_call(q, k, v, g, beta, sb.to(sd), tail.to(sd), n.to(torch.int32), deterministic=det, **kw)
+    return [o, S, t, nn]
+
+
+def _linattn_decode(rt):
+    """The linear attention decode mode of a compiled call: "trainer" for a policy invariant
+    executor (its short calls run the chunk kernels, as the whole sequence call does; docs/ONPOLICY.md),
+    else the switch (None: ``decode_mode()``)."""
+    return "trainer" if getattr(getattr(rt, "opts", None), "policy_invariant", False) else None
 
 
 def _index_linear_attention_state_vjp(rt, a, args):
@@ -1358,15 +1730,88 @@ def _index_linear_attention_state_jvp(rt, a, args):
     return [to.to(v.dtype), tS.to(sd)]
 
 
+def _conv_args(a, args):
+    """The four operands in their promoted dtype (a program may hand x in float64 by the importer's
+    calling convention and the state in float32, as the plain chain's torch.cat accepted), the
+    width and the activation."""
+    ops = list(args[:4])
+    dt = None
+    for t in ops:
+        if t is not None:
+            dt = t.dtype if dt is None else torch.promote_types(dt, t.dtype)
+    ops = [None if t is None else t.to(dt) for t in ops]
+    return ops, int(a["width"]), a["activation"]
+
+
+def _index_causal_conv_state(rt, a, args):
+    """causal_conv_state: the short causal convolution with its state (truestar.linattn.conv_state):
+    the Triton kernel on CUDA, the fixed order PyTorch form on the CPU. First run checked: y at the
+    op's derived bound over the term magnitudes, the state exactly."""
+    (x, s0, w, b), width, act = _conv_args(a, args)
+    if x.device.type == "meta":
+        B, C, T = x.shape
+        return [torch.empty((B, C, T), dtype=x.dtype, device="meta"),
+                torch.empty((B, C, width), dtype=x.dtype, device="meta")]
+    y, S = _mod('..linattn.conv_state').causal_conv_state(x, s0, w, b, width, act)
+    return [y, S]
+
+
+def _index_causal_conv_state_vjp(rt, a, args):
+    """The cotangent of operand ``wrt``: autograd through the fixed order PyTorch form."""
+    (x, s0, w, b), width, act = _conv_args(a, args)
+    dy, dS = args[4], args[5]
+    i = a["wrt"]
+    t = args[i]
+    if t.device.type == "meta":
+        return [torch.empty(t.shape, dtype=t.dtype, device="meta")]
+    torch_form = _mod('..linattn.conv_state').torch_form
+    with torch.inference_mode(False), torch.enable_grad():
+        leaves = [None if u is None else u.detach().clone().requires_grad_(j == i) for j, u in enumerate((x, s0, w, b))]
+        y, S = torch_form(*leaves, width, act)
+        pairs = [(r, d.to(r.dtype)) for r, d in ((y, dy), (S, dS)) if d is not None and r.requires_grad]
+        gx = None
+        if pairs:
+            (gx,) = torch.autograd.grad([r for r, _ in pairs], [leaves[i]], [d for _, d in pairs], allow_unused=True)
+    return [torch.zeros_like(t) if gx is None else gx.to(t.dtype)]
+
+
+def _index_causal_conv_state_jvp(rt, a, args):
+    """The tangents of y and S: forward AD through the fixed order PyTorch form."""
+    (x, s0, w, b), width, act = _conv_args(a, args)
+    if x.device.type == "meta":
+        B, C, T = x.shape
+        return [torch.empty((B, C, T), dtype=x.dtype, device="meta"),
+                torch.empty((B, C, width), dtype=x.dtype, device="meta")]
+    torch_form = _mod('..linattn.conv_state').torch_form
+    ins = [x, s0, w, b]
+    present = [j for j, u in enumerate(ins) if u is not None]
+
+    def f(*xs):
+        full = list(ins)
+        for j, u in zip(present, xs):
+            full[j] = u
+        return torch_form(*full, width, act)
+    tans = tuple(torch.zeros_like(ins[j]) if args[4 + j] is None else args[4 + j].to(ins[j].dtype) for j in present)
+    with torch.inference_mode(False):
+        ty, tS = torch.func.jvp(f, tuple(ins[j] for j in present), tans)[1]
+    return [ty.to(x.dtype), tS.to(x.dtype)]
+
+
 def _index_attention_grad(rt, a, args, lse=None):
     """attention_grad (ir/attention_grad.py) through compiler/attention_bwd.py: Truestar's Triton
     kernels on CUDA (fixed order sums, no atomics), float32 torch blocks on the CPU. ``lse``: the
     forward kernel's log sum exp per query row, when it stored one (Lowering.request_lse)."""
     attention_grad = _mod('.attention_bwd').attention_grad
-    tf32 = bool(getattr(getattr(rt, "opts", None), "allow_tf32", False))
+    o = getattr(rt, "opts", None)
+    tf32 = bool(getattr(o, "allow_tf32", False))
+    # the same bits modes keep IEEE float32 products in the backward, as the forward does
+    portable = bool(getattr(o, "same_bits", False) or getattr(o, "portable_tensor_cores", False))
+    order = a.get("out_order")      # the storage order its layout readers want (layout_chain.choose_source_orders)
     if lse is not None:
-        return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, lse=lse)]
-    return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32)]
+        return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, lse=lse,
+                               portable=portable, out_order=order)]
+    return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, portable=portable,
+                           out_order=order)]
 
 
 def _index_fused_cross_entropy(rt, a, args):
@@ -1398,7 +1843,11 @@ INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_g
                "linear_attention_jvp": _index_linear_attention_jvp,
                "linear_attention_state": _index_linear_attention_state,
                "linear_attention_state_vjp": _index_linear_attention_state_vjp,
+               "linear_attention_anchored": _index_linear_attention_anchored,
                "linear_attention_state_jvp": _index_linear_attention_state_jvp,
+               "causal_conv_state": _index_causal_conv_state,
+               "causal_conv_state_vjp": _index_causal_conv_state_vjp,
+               "causal_conv_state_jvp": _index_causal_conv_state_jvp,
                "fused_cross_entropy": _index_fused_cross_entropy,
                "moe_experts": _index_moe_experts, "moe_experts_grad": _index_moe_experts_grad}
 
@@ -1434,21 +1883,53 @@ class IndexStep(Step):
         self.native = None if GN.static_reason(node, device) else GN.backend_for(device)
         if self.native:
             self.impl = f"truestar {node.op} ({self.native})"
+        self.scatter_order = "position"
+        self.forms = set()       # scatter_add on the CPU: the forms that ran (owner rows, column walker)
+        if node.op == "scatter_add" and self.native == "numba":
+            from .scatter_owner import scatter_order
+            self.scatter_order = scatter_order()
         self.torch_runs = 0      # calls whose tensors the native kernel did not take (shown in the entry)
         self.moe_keep = False    # moe_experts: a moe_experts_grad step of the plan reads the same operands
 
     def run(self, env, rt):
         rt.node = self.node
         args = [None if s is None else env[s] for s in self.in_slots]
+        if self.node.op in CE_TARGET_OPS:      # the targets' range, before the loss
+            lin = self.node.op == "linear_cross_entropy"
+            target = args[3] if lin else args[1]
+            # one bool per thread and device, kept by the step (a thread rank's call never reads another's)
+            flags = self.__dict__.setdefault("_ce_flags", {})
+            key = (threading.get_ident(), target.device)
+            flag = flags.get(key)
+            if flag is None:
+                flag = flags[key] = torch.zeros(1, dtype=torch.bool, device=target.device)
+            _ce_targets(rt, self.node.op, target, args[1].shape[0] if lin else args[0].shape[1],
+                        int(self.attrs.get("ignore_index", -100)), flag)
         if self.moe_keep:
             env[self.outs[0]] = _index_moe_experts(rt, self.attrs, args, keep=True)[0]
             return
         if self.native:
             GN = _mod('.gather_native')
-            got = (GN.scatter_add(self.attrs, args, self.native) if self.node.op == "scatter_add"
-                   else GN.gather(self.node.op, self.attrs, args, self.native))
+            if self.node.op == "scatter_add":
+                info = {}
+                sorts = getattr(rt, "sorts", None)
+                if self.native == "numba" and sorts is None:
+                    from .scatter_owner import SortCache
+                    sorts = SortCache()
+                    try:
+                        rt.sorts = sorts
+                    except AttributeError:      # a stand in runtime without the slot: no reuse
+                        pass
+                got = GN.scatter_add(self.attrs, args, self.native, sorts=sorts, order=self.scatter_order,
+                                     info=info)
+                if "form" in info:
+                    self.forms.add(info["form"])
+            else:
+                got = GN.gather(self.node.op, self.attrs, args, self.native)
             if got is not None:
                 out, flag, src = got
+                if self.node.op == "gather":
+                    _nonnegative(rt, "gather", args[1], _index_size("gather", self.attrs, args))
                 rt.pending.append((flag, f"{self.node.op}: an index is out of range", self.node.op, rt.node,
                                    src, _index_size(self.node.op, self.attrs, args), False))
                 env[self.outs[0]] = out
@@ -1471,7 +1952,7 @@ class IndexStep(Step):
         is then written at its new positions only, not copied whole. Same entries, same order of
         writes (indices are checked unique), so the result is bitwise the out of place one."""
         if self.node.op != "index_copy" or j != 0:
-            raise RuntimeError(f"index step {self.node.op} has no in place form for input {j}")
+            raise RuntimeError(f"[TS1829] index step {self.node.op} has no in place form for input {j}")
         rt.node = self.node
         x, i, src = [env[s] for s in self.in_slots]
         d = self.attrs["dim"] % x.dim()
@@ -1499,6 +1980,8 @@ class IndexStep(Step):
             e["impl"] = "truestar index_copy (triton), in place"
             return e
         e["impl"] = self.impl if not (self.native and self.torch_runs) else             f"{self.impl}, torch ({self.node.op}) on {self.torch_runs} calls"
+        if self.forms:
+            e["impl"] += ": " + ", ".join(sorted(self.forms))
         return e
 
 
@@ -1529,9 +2012,16 @@ class IntStep(Step):
         self.out = out
         self.shape_idx = shape_idx
         self.impl = f"torch integer {node.op}"
+        if node.op == "require":     # ir/require.py: bool(ok.all()) on the host, then the message
+            self.host_read = "require reads its condition on the host to raise TS505"
         self.native = None if GN.static_reason(node, device) else GN.backend_for(device)
         if self.native:
             self.impl = f"truestar {node.op} ({self.native})"
+        self.scatter_order = "position"
+        self.forms = set()       # scatter_add on the CPU: the forms that ran (owner rows, column walker)
+        if node.op == "scatter_add" and self.native == "numba":
+            from .scatter_owner import scatter_order
+            self.scatter_order = scatter_order()
         self.torch_runs = 0
 
     def run(self, env, rt):
@@ -1544,6 +2034,16 @@ class IntStep(Step):
                 env[self.out] = got
                 return
             self.torch_runs += 1
+        if self.node.op == "cast" and self.in_slots[0] is not None:
+            x = env[self.in_slots[0]]
+            if x.device.type == "mps" and x.is_floating_point():
+                # MPS saturates out of range float to integer conversions and flushes float32
+                # subnormals in x != 0; the reference converts the float64 value on the host. The
+                # float32 value widened (exact) and cast there by the same implementation is the
+                # reference's conversion of it, then copied back.
+                h = x.cpu().to(torch.float64)
+                env[self.out] = self.fn(self.attrs, [h], tuple(dims[i] for i in self.shape_idx)).to(x.device)
+                return
         env[self.out] = self.fn(self.attrs, [None if s is None else env[s] for s in self.in_slots],
                                 tuple(dims[i] for i in self.shape_idx))
 
@@ -1556,9 +2056,14 @@ class IntStep(Step):
 class CondStep(Step):
     kind = "cond"
 
+    host_read = "cond reads its predicate on the host to pick a branch"
+
     def __init__(self, name, node, pred, args, outs, then, other):
         super().__init__(name, [node])
         self.pred, self.args, self.outs, self.then, self.other = pred, args, outs, then, other
+
+    def sub_plans(self):
+        return [self.then, self.other]
 
     def run(self, env, rt):
         plan = self.then if bool(env[self.pred].item()) else self.other
@@ -1579,6 +2084,11 @@ class LoopStep(Step):
         super().__init__(name, [node])
         self.carried, self.captures, self.outs = carried, captures, outs
         self.body, self.cond, self.trip, self.limit = body, cond, trip, limit
+        if cond is not None:
+            self.host_read = "the loop reads its condition on the host every iteration"
+
+    def sub_plans(self):
+        return [self.body] + ([self.cond] if self.cond is not None else [])
 
     def run(self, env, rt):
         carried = [env[s] for s in self.carried]
@@ -1597,7 +2107,7 @@ class LoopStep(Step):
             older = old = None
             while bool(self.cond.run(carried + caps, rt)[0].item()):
                 if self.limit is not None and k >= self.limit:
-                    raise IRError(f"loop ran more than max_iterations={self.limit} times")
+                    raise IRError(f"loop ran more than max_iterations={self.limit} times", code="TS2179")
                 if k >= STALL_CHECK_FROM and k % STALL_CHECK_EVERY < 3:
                     # A condition that needs more precision than the working dtype never turns false:
                     # the carried values reach a fixed point or a two cycle. Say so instead of spinning.
@@ -1607,7 +2117,7 @@ class LoopStep(Step):
                             f"loop {self.name} cannot terminate in {rt.opts.dtype} on {rt.opts.device}: after "
                             f"{k} iterations the carried values repeat exactly while the condition stays "
                             f"true. The condition needs more precision than {rt.opts.dtype}; use float32, "
-                            f"loosen the threshold or give the loop max_iterations.")
+                            f"loosen the threshold or give the loop max_iterations.", code="TS2179")
                     older, old = old, carried
                 if track:
                     rt.chk.loops[self] = k
@@ -1650,6 +2160,11 @@ class GroupCheck:
         self.device = None          # where the last run's reference ran (None: the CPU)
         # values the GPU run may free after node i: read for the last time there, not compared
         keep = {id(v) for v, _, _ in outs}
+        # a compared causal_conv_state family value is judged on its own node's inputs
+        # (_conv_state_compare reads them after the whole reference ran): they stay too
+        for n in nodes:
+            if n.op in _CONV_STATE_OPS and id(n.outputs[0]) in keep:
+                keep.update(id(x) for x in n.inputs if x is not None)
         last: Dict[int, int] = {}
         for i, node in enumerate(nodes):
             for x in node.inputs:
@@ -1708,8 +2223,21 @@ class GroupCheck:
                 local[id(v)] = (RowPatch(t.detach(), t.shape, device=device or "cpu") if big
                                 else _ref_form(t, kind, device))
         dims = rt.dims
+        # a kernel with several outputs that stores a 16 bit value and reads it again (a weight
+        # gradient product whose epilogue is the update, compiler/lower.py _wgrad_groups) reads the
+        # rounded number it stored (rnd_inline): the later nodes take that stored value, as the
+        # separate kernels' checks did, while the 16 bit value itself is compared with its float64
+        # reference. Without this a float64 gradient that is not rounded moved an Adam L2 step's
+        # sign where g is close to -wd p (relative error 0.144 on the new weight, bf16 AMP).
+        fed: Dict[int, int] = {}       # value id -> the slot the kernel stored it in
+        if len(self.outs) > 1:
+            for v, kind, slot in self.outs:
+                if kind == "f" and v.type.dtype in (torch.bfloat16, torch.float16) and slot is not None \
+                        and any(x is v for n in self.nodes for x in n.inputs):
+                    fed[id(v)] = slot
         for i, (node, idxs) in enumerate(zip(self.nodes, self.shape_idx)):
-            args = iref._call_args(node, [None if x is None else local[id(x)] for x in node.inputs])
+            args = iref._call_args(node, [None if x is None else (
+                _ref_form(env[fed[id(x)]], "f", device) if id(x) in fed else local[id(x)]) for x in node.inputs])
             if node.op in iref._RESULT_TYPED and not node.outputs[0].type.dtype.is_floating_point:
                 args = iref._in_result_dtype(node.op, args, node.outputs[0].type.dtype)
             shapes = [tuple(dims[i] for i in idx) for idx in idxs]
@@ -1768,6 +2296,47 @@ class GroupCheck:
         mag = iref.IMPLS[node.op](node.attrs, args, tuple(int(d) for d in ref.shape))
         return _compare(v.name, env[slot], ref, self.tols.get(id(v), self.tol), mag).ok
 
+    def _conv_state_value(self, v):
+        """The causal_conv_state family node and the role of ``v`` in it ("y", "vjp" or "ty": a
+        value with its own per element bound), else None."""
+        for n in self.nodes:
+            if n.op == "causal_conv_state" and n.outputs[0] is v:
+                return n, "y"
+            if n.op == "causal_conv_state_vjp" and n.outputs[0] is v:
+                return n, "vjp"
+            if n.op == "causal_conv_state_jvp" and n.outputs[0] is v:
+                return n, "ty"
+        return None
+
+    def _conv_state_compare(self, found, v, env, slot, local):
+        """``v`` against float64 at its derived bound per element over its term magnitude
+        (truestar.linattn.conv_state: tolerance / magnitude for y, grad_tolerance / vjp_magnitude /
+        jvp_magnitude for the derivative ops), with no floor at a fraction of rms and no fallback.
+        The bar takes the dtype of the tensor the step produced and the reduction length of this
+        call: a float32 island of a 16 bit program is held to the float32 bar (review 03 M2)."""
+        node, role = found
+        CS = _mod('..linattn.conv_state')
+        vals = [None if q is None else local[id(q)] for q in node.inputs]
+        vals = [t.dense() if isinstance(t, RowPatch) else t for t in vals]
+        width, act = int(node.attrs["width"]), node.attrs["activation"]
+        x, s0, w, b = vals[:4]
+        K = int(w.shape[1])
+        out = env[slot].detach()
+        if role == "y":
+            tol, mag = CS.tolerance(out.dtype, K), CS.magnitude(x, s0, w, b, width)
+        elif role == "vjp":
+            i = int(node.attrs["wrt"])
+            tol = CS.grad_tolerance(out.dtype, CS.vjp_length(x, i, K))
+            mag = CS.vjp_magnitude(x, s0, w, b, width, act, vals[4], vals[5], i)
+        else:
+            tol, mag = CS.grad_tolerance(out.dtype, 2 * K + 1), CS.jvp_magnitude(x, s0, w, b, width, act, *vals[4:8])
+        ref = local[id(v)]
+        ref = ref.dense() if isinstance(ref, RowPatch) else ref
+        if ref.device.type != "cpu":
+            return kverify.compare(v.name, out.to(ref.device), ref.detach(), tol, floor=0.0, mag=mag.to(ref.device))
+        return kverify.compare(v.name, kverify.to_host_f64(out).numpy(), kverify.to_host_f64(ref).numpy(), tol,
+                               floor=0.0, mag=kverify.to_host_f64(mag).numpy())
+
     def _within_derived(self, v, env, rt, slot, opts) -> bool:
         """For a float value over the fixed tolerance: is it within the bound derived for this region
         (truestar.tolerance, docs/TOLERANCE.md)? The region's IR ops run again in float64 from its
@@ -1780,11 +2349,14 @@ class GroupCheck:
         from .. import tolerance as TL
         # the region's constants (folded on the host) go where its values live: the derivation runs
         # the IR ops on its inputs' device
-        dev = env[slot].device
-        ins = tuple(const.to(dev) if isinstance(const, torch.Tensor) else const if const is not None else env[sl]
+        # (an MPS device has no float64: its derivation runs on the CPU)
+        mps = env[slot].device.type == "mps"
+        dev = torch.device("cpu") if mps else env[slot].device
+        ins = tuple(const.to(dev) if isinstance(const, torch.Tensor) else const if const is not None
+                    else (env[sl].detach().cpu() if mps else env[sl])
                     for _, _, sl, const in self.ext)
         ext, nodes, shape_idx, dims, attrs = self.ext, self.nodes, self.shape_idx, rt.dims, self.attrs
-        got = env[slot]
+        got = env[slot].detach().cpu() if mps else env[slot]
         if got.device.type == "cuda" and not gpu_room(DERIVE_RUNS * 8 * self.size(env, rt)[1], got.device,
                                                       rt.tight):
             # the derivation's float64 runs do not fit beside the program: the same runs on the CPU
@@ -1838,17 +2410,28 @@ class GroupCheck:
             rt.stats["gpu_checks"] += 1
         self.device = dev
         rt.stats["checks"] += 1
+        worst = None
         for v, kind, slot in self.outs:
             tol = self.tols.get(id(v), self.tol)
-            c = _compare(v.name, env[slot], local[id(v)], 0.0 if kind != "f" else tol)
+            conv_y = self._conv_state_value(v)
+            if conv_y is not None:
+                # causal_conv_state's y and its derivative ops: their own per element bound over the
+                # term magnitudes is the verdict (no rms floor, no other measure accepts it)
+                c = self._conv_state_compare(conv_y, v, env, slot, local)
+            else:
+                c = _compare(v.name, env[slot], local[id(v)], 0.0 if kind != "f" else tol)
+            if c.error == c.error and (worst is None or _ratio(c) > worst["ratio"]):
+                worst = {"error": c.error, "tolerance": c.tol, "value": v.name, "ratio": _ratio(c)}
             if not c.ok and isinstance(local[id(v)], RowPatch):
                 local[id(v)] = local[id(v)].dense()    # the failure is analysed on the dense value
-            if not c.ok and kind == "f" and not c.detail and self._within_term_magnitude(v, env, rt, slot):
+            # a bar of 0 means bit equal (a copied state, a draw): no looser measure may accept it
+            exact = kind != "f" or tol == 0.0 or conv_y is not None
+            if not c.ok and not exact and not c.detail and self._within_term_magnitude(v, env, rt, slot):
                 continue
-            if not c.ok and kind == "f" and not c.detail and self._within_derived(v, env, rt, slot, plan.opts):
+            if not c.ok and not exact and not c.detail and self._within_derived(v, env, rt, slot, plan.opts):
                 rt.stats["derived_accepts"] = rt.stats.get("derived_accepts", 0) + 1
                 continue
-            if (not c.ok and kind == "f" and plan.opts.mixed and c.detail.startswith("infinities")
+            if (not c.ok and not exact and plan.opts.mixed and c.detail.startswith("infinities")
                     and env[slot].dtype in (torch.float16, torch.bfloat16)):
                 # mixed=True: a value declared in 16 bits overflows where that dtype overflows (the
                 # float16 loss scaler relies on it); compare with the reference sent through the
@@ -1861,6 +2444,69 @@ class GroupCheck:
             if not c.ok:
                 if dev is not None:              # every value again, for naming the op
                     local = self.reference(env, rt, dev)
+                raise plan.mismatch(step, self, v, c, local, rt, got=env[slot])
+        step.checked_error = worst
+        rt.stats["seconds"] += time.perf_counter() - t0
+
+
+def _ratio(c) -> float:
+    """A compared output's error over its bar (0 for an exact match, inf for a zero bar missed)."""
+    if c.error == 0:
+        return 0.0
+    return c.error / c.tol if c.tol > 0 else math.inf
+
+
+class WinogradCheck(GroupCheck):
+    """The region check of the opt in Winograd input gradient (compiler/conv_winograd.py): every element
+    within the bound derived from the Winograd order (conv_winograd.error_bound) of the float64 reference,
+    nothing looser: the fixed tolerance, the term magnitude and the derived run rescues of GroupCheck are
+    not used (each models a direct sum, not the transform)."""
+
+    padding = (1, 1)
+    in_slots = ()
+
+    def run(self, plan: "Plan", step: Step, env, rt) -> None:
+        if not getattr(step, "ran_winograd", True):     # the operands were not float32: the direct kernel ran
+            return super().run(plan, step, env, rt)
+        t0 = time.perf_counter()
+        dev = check_device(plan.opts, *self.size(env, rt), env[self.outs[0][2]], tight=rt.tight)
+        local = None
+        if dev is not None:
+            try:
+                local = self.reference(env, rt, dev, drop=True)
+            except torch.cuda.OutOfMemoryError:     # the GPU is shared: this check goes to the CPU
+                local = None
+                torch.cuda.empty_cache()
+                dev = None
+        if local is None:
+            local = self.reference(env, rt)
+        else:
+            rt.stats["gpu_checks"] += 1
+        self.device = dev
+        rt.stats["checks"] += 1
+        g, w = (env[s] for s in self.in_slots)
+        for v, kind, slot in self.outs:
+            got, ref = env[slot], local[id(v)]
+            c = _compare(v.name, got, ref, math.inf)            # non finite values and shapes are named here
+            if c.detail:
+                raise plan.mismatch(step, self, v, c, local, rt)
+            bound, gap = _mod('.conv_winograd').error_bound(g, w, ref, self.padding, ref.device, gap=True)
+            err = (got.detach().to(ref.device, torch.float64) - ref).abs()
+            if gap > 1.0:
+                c.error, c.tol = gap, 1.0
+                c.detail = (f"the Winograd transform model is {gap:.3g}x its derived float32 gap from the float64 "
+                            f"direct sum (compiler/conv_winograd.py error_bound): not the transform of these operands")
+                raise plan.mismatch(step, self, v, c, local, rt)
+            ratio = err / bound
+            worst = float(ratio.max()) if ratio.numel() else 0.0
+            rt.stats["max_error"] = max(rt.stats["max_error"], float(c.error))
+            if worst > 1.0:
+                i = int(ratio.reshape(-1).argmax())
+                at = list(int(x) for x in torch.unravel_index(torch.tensor(i), ratio.shape))
+                c.error, c.tol = worst, 1.0
+                c.detail = (f"element {at}: error {float(err.reshape(-1)[i]):.3g} is {worst:.3g}x the bound "
+                            f"{float(bound.reshape(-1)[i]):.3g} derived from the Winograd order "
+                            f"(compiler/conv_winograd.py error_bound)")
                 raise plan.mismatch(step, self, v, c, local, rt)
         rt.stats["seconds"] += time.perf_counter() - t0
 
@@ -1894,8 +2540,12 @@ def _compare(name, out: torch.Tensor, ref: torch.Tensor, tol: float, mag: Option
     if mag is None and out.numel() > 2 * kverify.CHUNK_ELEMENTS:
         return kverify.compare_chunked(name, out, ref, tol)     # a KV pool: not six float64 copies at once
     m = None if mag is None else kverify.to_host_f64(mag).numpy()
-    return kverify.compare(name, kverify.to_host_f64(out).numpy(), kverify.to_host_f64(ref).numpy(), tol, mag=m)
+    return kverify.compare(name, kverify.to_host_f64(out).numpy(), kverify.to_host_f64(ref).numpy(), tol, mag=m,
+                           stored=out.dtype)   # widened first: an infinity rounded from past the dtype's range passes
 
+
+# The causal_conv_state family: GroupCheck._conv_state_compare judges their first output on the node inputs.
+_CONV_STATE_OPS = ("causal_conv_state", "causal_conv_state_vjp", "causal_conv_state_jvp")
 
 # Ops whose result is a sum of products of their operands: the same op on the operands' absolute
 # values is the sum of the terms' magnitudes, which bounds the rounding error of any summation order.
@@ -1991,8 +2641,11 @@ _WINDOW_DECISION_OPS = ("max_pool2d_grad",)
 # Which entries of a float row are the k largest (or smallest), in order: the index output of topk, the
 # router of a mixture of experts. Two scores within rounding of each other at the k boundary send a
 # token to another expert, and its output changes by a whole expert output. Recorded on every verified
-# float32 call and every mixed=True call (CompiledProgram._route_replay).
-_ROUTE_DECISION_OPS = ("topk",)
+# float32 call and every mixed=True call (CompiledProgram._route_replay). A sort (torch.sort, argsort,
+# msort, kthvalue and median import onto it) is the same decision over every place of the row: two
+# values within rounding of each other may come out in either order, so its order is adjudicated like
+# a route (a near tie flip is accepted, named and replayed; a far one is refused).
+_ROUTE_DECISION_OPS = ("topk", "sort")
 # decisions read from input 0 alone
 _ONE_INPUT_DECISION_OPS = _INDEX_DECISION_OPS + _WINDOW_DECISION_OPS + _ROUTE_DECISION_OPS
 
@@ -2023,6 +2676,41 @@ def _derivable(nodes) -> bool:
     return not any(n.op in _UNMODELED_OPS for n in nodes)
 
 
+def _round_every_float(prog: Program, wdt: torch.dtype) -> Program:
+    """A copy of ``prog`` whose every float result is rounded to the 16 bit working dtype ``wdt`` and
+    kept in its declared dtype (a cast to ``wdt``, then back): the reference interpreter computing as a
+    16 bit compiled program does, which stores every value in the working dtype whatever it declares
+    (a float32 router score included). The noise of the routes of a 16 bit program is measured on it."""
+    from ..train.amp import _EXACT_OPS
+    names = {v.name for v in prog.inputs + prog.params} | {o.name for n in prog.nodes for o in n.outputs}
+    nodes: List[Node] = []
+    k = 0
+    for n in prog.nodes:
+        dt = n.outputs[0].type.dtype if n.outputs else None
+        if (len(n.outputs) != 1 or dt is None or not dt.is_floating_point or n.op in _EXACT_OPS
+                or getattr(n, "extra_outputs", None)):
+            nodes.append(n)
+            continue
+        base = n.outputs[0].name
+        fresh = []
+        for tag in ("__raw16", "__w16"):
+            nm = base + tag
+            while nm in names:
+                k += 1
+                nm = f"{base}{tag}{k}"
+            names.add(nm)
+            fresh.append(nm)
+        raw = Value(fresh[0], n.outputs[0].type, "op")
+        low = Value(fresh[1], TensorType(wdt, n.outputs[0].type.shape), "op")
+        nodes.append(Node(n.op, n.inputs, dict(n.attrs), raw, n.source))
+        nodes.append(Node("cast", (raw,), {"dtype": wdt}, low, n.source))
+        nodes.append(Node("cast", (low,), {"dtype": dt}, n.outputs[0], n.source))
+    out = Program(prog.name, list(prog.inputs), list(prog.params), dict(prog.param_data), nodes,
+                  list(prog.outputs), dict(prog.symbols))
+    out.verify()
+    return out
+
+
 def _describe_flips(flips: Sequence[Dict[str, Any]], most: int = 3) -> str:
     parts = []
     for f in flips[:most]:
@@ -2038,6 +2726,16 @@ def _describe_flips(flips: Sequence[Dict[str, Any]], most: int = 3) -> str:
 # ----------------------------------------------------------------------------- plans
 
 
+_SOLE_OWNER: list = []
+
+
+def _sole_owner():
+    """memory.sole_owner, looked up once (two calls per in place step otherwise)."""
+    if not _SOLE_OWNER:
+        _SOLE_OWNER.append(_mod('.memory').sole_owner)
+    return _SOLE_OWNER[0]
+
+
 def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool = False) -> int:
     """The input of step to write its result over, or -1. ip: an intermediate the planner
     proved dead (written over when the runtime holds its only reference); ipd: a program input,
@@ -2051,7 +2749,7 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
     output in ``ip``; the result is then a tuple, one input position or -1 per output, or -1 when no
     output is written in place. Each output is decided by the rules above; two outputs never take
     the same storage."""
-    sole_owner = _mod('.memory').sole_owner
+    sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
     if ip.__class__ is tuple:
         js, n, seen = [], 0, None
         for a, b, d, root in ip:
@@ -2083,7 +2781,7 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
 def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, root) -> int:
     """``_inplace_input``'s rules for one output of a step with several (``root``: that output's
     donated root, where the one output step reads ``step.donated_root``)."""
-    sole_owner = _mod('.memory').sole_owner
+    sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
     if dfirst and own and ipd >= 0 and sole_owner(env[step.in_slots[ipd]]):
         return ipd
     if ip >= 0:
@@ -2099,10 +2797,45 @@ def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, 
 
 def _keep_inputs(step, env, j):
     """Copies of the inputs a check run is about to write over (``j`` from ``_inplace_input``), as
-    [(slot, copy)]: the region check after the launch reads the inputs as they were."""
-    if j.__class__ is tuple:
-        return [(step.in_slots[x], env[step.in_slots[x]].clone()) for x in j if x >= 0]
-    return [(step.in_slots[j], env[step.in_slots[j]].clone())]
+    [(slot, copy)]: the region check after the launch reads the inputs as they were. The copies stay
+    on the GPU only when they fit beside the program by the strict rule of the checks (gpu_room);
+    else they are kept on the host, the same values (2026-11-30: a training step's in place update
+    inputs, cloned on the GPU, ran a first call capped near eager's peak out of memory)."""
+    xs = [x for x in (j if j.__class__ is tuple else (j,)) if x >= 0]
+    ts = [env[step.in_slots[x]] for x in xs]
+    nbytes = sum(int(t.numel()) * t.element_size() for t in ts)
+    host = bool(ts) and ts[0].device.type == "cuda" and not gpu_room(nbytes, ts[0].device, True)
+    return [(step.in_slots[x], t.detach().to("cpu", copy=True) if host else t.clone()) for x, t in zip(xs, ts)]
+
+
+def _cpu_tape():
+    from . import cpu_tape
+    return cpu_tape
+
+
+def host_reads(plan, opts, path: str = "") -> List[str]:
+    """Every step of ``plan`` (and of its cond branches and loop bodies) that reads a device value on the
+    host on every run, as "step name: why". A CUDA graph cannot record such a step (graphs.py refuses
+    the program before recording, TS800); an empty list says nothing in the plan is known to.
+    Steps that read the host only in some runs or on some inputs (a random op whose key is on the host,
+    a CPU reference step) are not listed: the recording catches them (graphs.py ends the capture and
+    gives back the stream) and the call keeps the ordinary call's result."""
+    out: List[str] = []
+    for st in plan.steps:
+        why = st.host_read_reason(opts)
+        where = f"{path}{st.name}"
+        if why:
+            out.append(f"{where}: {why}")
+        for sub in getattr(st, "sub_plans", lambda: [])():
+            out += host_reads(sub, opts, where + "/")
+    return out
+
+
+def _host_read_refusal(name: str, reads: List[str]) -> str:
+    """The TS800 text for a program whose steps read the host (host_reads)."""
+    more = f" (and {len(reads) - 1} more)" if len(reads) > 1 else ""
+    return (f"[TS800] graphed(): a step of {name!r} syncs with the host and cannot be recorded in a CUDA graph: "
+            f"{reads[0]}{more}; it runs as ordinary calls")
 
 
 class Plan:
@@ -2155,6 +2888,10 @@ class Plan:
         env = self.template.copy()
         for s, a in zip(self.in_slots, args):
             env[s] = a
+        # the loop variable held the last input: one reference more than the slot's, so a donated
+        # call never wrote over that input in place (memory.sole_owner), and a captured training
+        # step copied that carried value back on every replay (a Llama head's second moment, 8 MB)
+        a = None
         if own:
             args.clear()
         check = rt.mode == "all" or (rt.mode == "first" and not self.checked)
@@ -2167,8 +2904,26 @@ class Plan:
             outs = self._run_instrumented(env, rt, check, own)
             self._outputs_at_end(outs, hook)
             return outs
+        if not check and sched.recompute_slots and recompute_hash_enabled():
+            outs = self._run_hashed(env, rt, own)
+            self._outputs_at_end(outs, hook)
+            return outs
         if hook is not None and not check:
             return self._run_hooked(env, rt, own, hook)
+        tape_make = False
+        if not check and not own and not rt.update and rt.chk is None and self._tapes is not False and \
+                self.opts.torch_device.type == "cpu" and not (rt.kenv is not None and rt.kenv[2]):
+            tp = self._tape_for(args)
+            if tp.__class__ is not int:
+                # a tape's kept buffers serve one call at a time: a call that finds the tape busy
+                # (another thread replaying it) takes the ordinary loop, which has no shared state
+                if tp.lock.acquire(False):
+                    try:
+                        return _cpu_tape().run(tp, self, env, rt)
+                    finally:
+                        tp.lock.release()
+                tp = 0
+            tape_make = tp == 1
         try:
             if check:
                 stash: Dict[int, torch.Tensor] = {}
@@ -2193,6 +2948,7 @@ class Plan:
                         env[s] = None
                 self.checked = True
             else:
+                after = rt.after_step
                 for cur, frees, ip, ipd, dfirst in self._ops:
                     # no in place candidate (ip and ipd both -1): _inplace_input would return -1
                     if ip.__class__ is int and ip < 0 and ipd < 0:
@@ -2205,11 +2961,64 @@ class Plan:
                             cur.run(env, rt)
                     for s in frees:
                         env[s] = None
+                    if after is not None:
+                        after(cur)
         except KernelMismatchError as e:
             raise self.kernel_mismatch(cur, e, env, rt) from e
         outs = [env[s] for s in self.out_slots]
+        if tape_make:
+            self._tape_make(args, rt, outs)
         self._outputs_at_end(outs, hook)
         return outs
+
+    _tapes: Any = None          # CPU tapes per input signature (compiler/cpu_tape.py); False: none
+
+    def _tape_for(self, args):
+        """The CPU tape of this call's input signature, or an int: 0 run the ordinary loop, 1 run
+        it and then make the tape (the second unchecked call of the signature)."""
+        tapes = self._tapes
+        if tapes is None:
+            CT = _cpu_tape()
+            why = CT.plan_reason(self) if CT.enabled() else "TRUESTAR_CPU_TAPE=0"
+            self.tape_refusals = {}
+            if why is not None:
+                self.tape_refusals[()] = why
+                self._tapes = False
+                return 0
+            tapes = self._tapes = {}
+        try:
+            key = tuple([(t.shape, t.stride(), t.dtype) for t in args])
+        except AttributeError:
+            return 0
+        tp = tapes.get(key)
+        if tp is None:
+            if len(tapes) >= 2 * _cpu_tape().TAPES_MAX:
+                return 0
+            tapes[key] = 1
+            return 0
+        if tp.__class__ is int:
+            return tp
+        return tp
+
+    def _tape_make(self, args, rt, outs) -> None:
+        """Make the tape of this signature after its ordinary loop gave ``outs``: run the steps
+        once more while recording them and keep the tape only if every output is bitwise equal."""
+        CT = _cpu_tape()
+        key = tuple([(t.shape, t.stride(), t.dtype) for t in args])
+        self._tapes[key] = 0
+        env = self.template.copy()
+        for s, a in zip(self.in_slots, args):
+            env[s] = a
+        try:
+            tape = CT.build(self, env, rt)
+            got = CT.own_outputs(tape, [env[s] for s in self.out_slots])
+        except Exception as e:     # noqa: BLE001 (the ordinary call's outputs stand)
+            self.tape_refusals[key] = f"recording failed: {type(e).__name__}: {str(e)[:160]}"
+            return
+        if not CT.same_bits(outs, got):
+            self.tape_refusals[key] = "the recorded call was not bitwise the ordinary call"
+            return
+        self._tapes[key] = tape
 
     @staticmethod
     def _outputs_at_end(outs, hook) -> None:
@@ -2404,6 +3213,65 @@ class Plan:
             raise self.kernel_mismatch(cur, e, env, rt) from e
         return [env[s] for s in self.out_slots]
 
+    def _run_hashed(self, env, rt, own: bool) -> List[torch.Tensor]:
+        """The unchecked step loop under TRUESTAR_RECOMPUTE_HASH=1 (opt in): where a check run copies a
+        value aside for its recompute (``_stash_before`` / ``_stash_after``), this loop keeps a hash of
+        its bits (``value_hash``), and right after the recompute it hashes the new value and compares.
+        A difference raises RecomputeHashMismatchError (TS1950) and nothing is returned. No copy is
+        kept, so the memory plan holds; the cost is one read of each recomputed value, twice."""
+        sched = self.schedule
+        hashes: Dict[int, Any] = {}
+        cur = None
+        try:
+            for i, (cur, frees, ip, ipd, dfirst) in enumerate(self._ops):
+                for s in sched.stash.get(i, ()):
+                    if env[s] is not None:
+                        hashes[s] = value_hash(env[s])
+                j = _inplace_input(cur, ip, ipd, own, rt.update, env, dfirst)
+                if j.__class__ is tuple or j >= 0:
+                    cur.run_into(env, rt, j)
+                else:
+                    cur.run(env, rt)
+                for s in sched.stash.get(i, ()):
+                    if s not in hashes and env[s] is not None:
+                        hashes[s] = value_hash(env[s])
+                recompute = sched.recompute_slots.get(i)
+                if recompute:
+                    self.recompute_hash_check(cur, recompute, env, hashes)
+                for s in frees:
+                    env[s] = None
+        except KernelMismatchError as e:
+            raise self.kernel_mismatch(cur, e, env, rt) from e
+        return [env[s] for s in self.out_slots]
+
+    def recompute_hash_check(self, step, slots, env, hashes) -> None:
+        """The hash of a recomputed value must equal the hash kept for the stored one (TS1950)."""
+        if isinstance(step, ReloadStep):
+            step.sync(env)
+        self.recompute_hashes = getattr(self, "recompute_hashes", 0)
+        for s in slots:
+            want = hashes.pop(s, None)
+            if want is None:
+                continue
+            self.recompute_hashes += 1
+            got = value_hash(env[s])
+            if got == want:
+                continue
+            what = step.name if isinstance(step, ReloadStep) else repr(step.producer.name)
+            node = step.nodes[-1] if step.nodes else None
+            ops = ", ".join(f"{nd.op} (%{nd.output.name}" + (f", {nd.source}" if nd.source else "") + ")"
+                            for nd in step.nodes)
+            msg = (f"[TS1950] compiled program {self.program_name!r} on {self.opts.device} ({self.opts.dtype}): the "
+                   f"recomputed value of {what} does not hash to the stored value's bits (TRUESTAR_RECOMPUTE_HASH=1, a "
+                   f"later call: stored {want[:16]}, recomputed {got[:16]}).\n  region {self.path}, recomputed {ops}\n"
+                   f"Recomputing must give the same bits (same kernel, same launch config, same inputs); something "
+                   f"changed an input, a buffer or the kernel between the two runs. The result was not returned.")
+            raise RecomputeHashMismatchError(msg, program=self.program_name, region=self.path,
+                                             op=node.op if node is not None else "offload",
+                                             value=node.output.name if node is not None else what,
+                                             ops=step.ops() if node is not None else [], error=1.0, tolerance=0.0,
+                                             stage="recompute_hash")
+
     def recompute_check(self, step, slots, env, stash, rt) -> None:
         """A recomputed value must equal the stored one bit for bit (TS421)."""
         if isinstance(step, ReloadStep):
@@ -2457,7 +3325,7 @@ class Plan:
                         for n in step.nodes)
         return f"region {self.path}, {step.kind} {step.name!r} covering {ops}"
 
-    def mismatch(self, step, check, value, c, local, rt) -> ProgramMismatchError:
+    def mismatch(self, step, check, value, c, local, rt, got=None) -> ProgramMismatchError:
         blamed, note = self._drill(step, check, local, rt)
         op = blamed.op if blamed is not None else step.nodes[-1].op
         msg = (f"compiled program {self.program_name!r} on {self.opts.device} ({self.opts.dtype}) does not match "
@@ -2467,7 +3335,8 @@ class Plan:
         if getattr(check, "fault", ""):
             msg += "\n  " + check.fault
         return ProgramMismatchError(msg, program=self.program_name, region=self.path, op=op, value=value.name,
-                                    ops=step.ops(), error=c.error, tolerance=c.tol, stage="region")
+                                    ops=step.ops(), error=c.error, tolerance=c.tol, stage="region",
+                                    out=got, ref=local.get(id(value)) if isinstance(local, dict) else None)
 
     def kernel_mismatch(self, step, err, env, rt) -> ProgramMismatchError:
         blamed, note = None, "The kernel level check failed before the region check ran."
@@ -2544,6 +3413,90 @@ def _conv_tolerance(node: Node, opts: Options) -> float:
     return base * max(1.0, math.log2(max(length, 1)) / 4.0)
 
 
+def _reference_groups(prog: Program, inputs) -> Optional[List[List[int]]]:
+    """Output groups for the end to end float64 reference of a CPU check (2026-11-30): None (one run,
+    every output held) when twice the float64 outputs fit what the host or its cgroup limit leaves
+    after the verify reserve; else runs of consecutive outputs of at most a sixth of that each, so
+    the reference of one group, its derivation and the next group's run fit together.
+    TRUESTAR_VERIFY_GROUP_MB sets the group size instead."""
+    from .. import tolerance as TL
+    from ..ir.core import eval_dim
+    if len(prog.outputs) < 2:
+        return None
+    try:
+        bind = iref.bind_symbols(prog, inputs, None)
+        sizes = [8 * math.prod(eval_dim(d, bind) for d in v.type.shape) for v in prog.outputs]
+    except Exception:  # noqa: BLE001
+        return None
+    forced = TL._env_mb(TL.GROUP_ENV, None)
+    if forced:
+        budget = forced
+    else:
+        avail = TL._host_available()
+        if avail is None:
+            return None
+        free = avail - (TL._env_mb("TRUESTAR_VERIFY_RESERVE_MB", TL.RESERVE_MB) or 0)
+        if 2 * sum(sizes) <= free:
+            return None
+        budget = max(max(sizes), free // 6)
+    groups: List[List[int]] = []
+    cur: List[int] = []
+    tot = 0
+    for k, n in enumerate(sizes):
+        if cur and tot + n > budget:
+            groups.append(cur)
+            cur, tot = [], 0
+        cur.append(k)
+        tot += n
+    groups.append(cur)
+    return groups if len(groups) > 1 else None
+
+
+class GroupedReference:
+    """The end to end float64 outputs of a program, one output group at a time (_reference_groups):
+    ``refs[i]`` runs the program for the group holding output i (the same nodes, the other outputs
+    dropped as computed: the same values as the whole run) and drops the previous group. The end to
+    end check reads the outputs in order, so each group runs once. ``run`` (part program -> its
+    outputs) replaces the plain interpreter run: the noise verdict's float64 and float32 replays."""
+
+    def __init__(self, prog, inputs, groups, keep_patches, overrides, run=None):
+        self.prog, self.inputs, self.groups = prog, inputs, groups
+        self.keep_patches, self.overrides = keep_patches, overrides
+        self.run = run
+        self.of = {k: g for g in range(len(groups)) for k in groups[g]}
+        self.cur, self.vals = None, {}
+        self.runs = 0
+
+    def __len__(self):
+        return len(self.prog.outputs)
+
+    def _load(self, i):
+        g = self.of[i]
+        if g != self.cur:
+            import dataclasses
+            self.vals = {}
+            self.cur = g
+            ks = self.groups[g]
+            part = dataclasses.replace(self.prog, outputs=[self.prog.outputs[k] for k in ks])
+            if self.run is not None:
+                out = self.run(part)
+            else:
+                out = iref.run(part, *self.inputs, keep_patches=self.keep_patches, overrides=self.overrides)
+            self.vals = dict(zip(ks, out))
+            self.runs += 1
+        return self.vals
+
+    def __getitem__(self, i):
+        return self._load(i)[i]
+
+    def __setitem__(self, i, v):
+        self._load(i)[i] = v
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+
 class _Builder:
     """Builds the steps that are not kernels while ``Lowering`` walks the nodes."""
 
@@ -2603,9 +3556,13 @@ class _Builder:
             is_float = dtype.is_floating_point
             index = self.table.add(node.attrs["expr"])
             pos = L.tick()
+            # mixed=True: a float32 dim scalar (lower_expression_mean, a variance correction)
+            # stays in its float32 island, as create() keeps a float32 fill; else the working dtype
+            fdt = getattr(torch, L.fdtype_of(dtype)) if (is_float and self.opts.mixed) else self.opts.torch_dtype
             self.steps.append((pos, DimScalarStep(self._name(node), node, self._outs(node)[0], index,
-                                                  self.opts.torch_dtype if is_float else dtype,
-                                                  self.opts.torch_device if is_float else "cpu")))
+                                                  fdt if is_float else dtype,
+                                                  self.opts.torch_device if (is_float or node.attrs.get("device_scalar"))
+                                                  else "cpu")))
             return
         ins = self._ins(node)
         pos = L.tick()
@@ -2614,7 +3571,7 @@ class _Builder:
 
     def fallback(self, L, node, reason):
         if node.op not in iref.IMPLS:
-            raise IRError(f"{node.op} cannot be compiled ({reason}) and has no reference implementation")
+            raise IRError(f"{node.op} cannot be compiled ({reason}) and has no reference implementation", code="TS2179")
         ins = self._ins(node)
         pos = L.tick()
         self.steps.append((pos, FallbackStep(self._name(node), node, ins, self._outs(node), self._shapes(node),
@@ -2637,8 +3594,12 @@ class _Builder:
         out = self._outs(node)[0]
         step = ConvGradStep(self._name(node), node, ins, out, self.opts, self._shapes(node)[0])
         ext = [(x, "f", s, None) for x, s in dict(zip(node.inputs, ins)).items()]
-        step.check = GroupCheck([node], ext, [(node.output, "f", out)], [self._shapes(node)],
-                                _conv_tolerance(node, self.opts))
+        kind = WinogradCheck if step.winograd else GroupCheck
+        step.check = kind([node], ext, [(node.output, "f", out)], [self._shapes(node)],
+                          _conv_tolerance(node, self.opts))
+        if step.winograd:
+            step.check.padding = step.kw["padding"]
+            step.check.in_slots = ins
         self.steps.append((pos, step))
 
     def random(self, L, node):
@@ -2683,8 +3644,28 @@ class _Builder:
                 self.opts.dtype, torch.float32)
             # the forward ops (with or without a state) at the op's own tolerance, the state result
             # included (it is carried in float32); the derivative ops at ten times that
-            forward = node.op in ("linear_attention", "linear_attention_state")
+            forward = node.op in ("linear_attention", "linear_attention_state", "linear_attention_anchored")
+            if node.op == "linear_attention_anchored":
+                T += 15     # the chain also runs through the up to 15 tail rows before the call's rows
             tol = max(tol, la_tol(dt, T, dk, 16) * (1 if forward else 10))
+        tols = None
+        if node.op == "linear_attention_anchored":   # the new tail is a copy of input rows: exact
+            tols = {id(node.outputs[2]): 0.0}
+        if node.op.startswith("causal_conv_state"):
+            # the derived bounds of truestar.linattn.conv_state in the dtype this node computes in
+            # (an island's own, review 03 M2); GroupCheck._conv_state_compare takes them again from
+            # the produced tensor and its reduction length. A copied state (S, its tangent): exact
+            from ..linattn import conv_state as CSm
+            dt = getattr(torch, L.fdtype_of(node.inputs[0].type.dtype))
+            K = int(node.inputs[2].type.shape[1])
+            if node.op == "causal_conv_state":
+                tol = CSm.tolerance(dt, K)
+                tols = {id(node.outputs[0]): tol, id(node.outputs[1]): 0.0}
+            elif node.op == "causal_conv_state_jvp":
+                tol = CSm.grad_tolerance(dt, 2 * K + 1)
+                tols = {id(node.outputs[0]): tol, id(node.outputs[1]): 0.0}
+            else:
+                tol = CSm.grad_tolerance(dt, 4096 * 64)     # the call's own length is used at check time
         if node.op in ("moe_experts", "moe_experts_grad"):   # the H, I and k chains (truestar.moe)
             from ..moe.experts import tolerance as moe_tol
             T = node.inputs[0].type.shape[0]
@@ -2709,7 +3690,7 @@ class _Builder:
             tol = tol * max(1.0, math.log2(linear_tolerance_length(node.inputs[0].type.shape,
                                                                    node.inputs[1].type.shape)) / 4.0)
         step.check = GroupCheck([node], ext, [(o, kind_of(o.type.dtype), s) for o, s in zip(node.outputs, outs)],
-                                [self._shapes(node)], tol)
+                                [self._shapes(node)], tol, tols)
         self.steps.append((pos, step))
 
     def int_device(self, L, node):
@@ -2749,6 +3730,12 @@ def build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: 
     """Lower ``prog`` (a program or a region) and compile its kernels."""
     from .coverage_rules import lower_composites
     prog = lower_composites(prog)   # group, RMS and vector norms as their verified primitive ops
+    from .coverage_rules import mean_symbolic_divisors
+    prog = mean_symbolic_divisors(prog, opts)   # a mean over a reduced away symbolic dim: dim_scalar divisor
+    from .layout_chain import compose_layout_chains
+    prog = compose_layout_chains(prog)   # layout chains over a stored result as one strided view
+    from .layout_chain import choose_source_orders
+    prog = choose_source_orders(prog)    # a stored result in the dim order its layout readers view without copies
     plan = Plan(prog, path, opts, table)
     L = plan.lowering = Lowering(prog, opts, table, path)
     B = _Builder(plan, L)
@@ -2778,10 +3765,13 @@ def build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: 
             plan.template[lv.slot] = _to_working(data, opts)
             if p.name in plan.kn_params:
                 plan.template[lv.slot] = store_kn(plan.template[lv.slot])
+    plan.order_hazards = list(L.order_hazards)   # lower._reduce_runs; compile_dynamic(bitwise_static) refuses
     plan.islands = [(lv.name or (lv.value.name if lv.value is not None else f"v{lv.id}"), lv.fdtype,
                      tuple(lv.shape or ())) for lv in L.islands()]
     for lv, data in L.derived_params:
         plan.template[lv.slot] = kverify.to_device(saturate(data, opts.torch_dtype), opts.torch_device, opts.torch_dtype)
+        if lv.fdtype == "float64" and opts.dtype != "float64":    # a wide derived constant (Lowering.derived)
+            plan.template[lv.slot] = plan.template[lv.slot].to(torch.float64)
     plan.in_slots = [L.vals[id(v)].slot for v in prog.inputs]
     alias = B.alias | set(plan.in_slots) | {L.vals[id(p)].slot for p in prog.params}
     plan.out_slots = [L.vals[id(v)].slot for v in prog.outputs]
@@ -2805,6 +3795,12 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
     if count:
         STATS["kernels"] += 1
     root = spec.root
+    order = root.node.attrs.get("out_order") if root.node is not None and root.node.op in ("attention", "cast") \
+        and root.value is not None and spec.roots is None else None
+    if order is not None:
+        # the attention output stored in the dim order its readers view without copies
+        # (layout_chain.choose_source_orders); the log sum exp, when stored, stays contiguous
+        ck.out_orders = [list(order)] + [None] * (len(spec.kernel.outputs) - 1)
     in_slots = [L.kernel_slot(a) for a in spec.inputs]
     tols = None
     if spec.roots is not None:      # several stored values from one kernel: float tensors of one shape
@@ -2821,12 +3817,15 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         subs = kverify.output_kernels(spec.kernel)
         carried = {f"b{a.id}": carried_tol.get(a.id, 0.0) for a in spec.inputs}
         each = {r.id: own[f"o{r.id}"] + sum(carried.get(b.name, 0.0) for b in subs[f"o{r.id}"].inputs) for r in every}
-        for h in rows:
+        for h in every:
             if h.value is None:         # a step inside a longer reduction: its reader's check carries the bound
                 carried_tol[h.id] = each[h.id]
         tols = {id(r.value): each[r.id] for r in every if r.value is not None}
-        tol = max(tols.values())
+        # two first stages of reductions paired (Lowering._reduction_pairs) store no IR value: the
+        # head's own bound is carried to its reader like the other's
+        tol = max(tols.values()) if root.value is not None else each[root.id]
         step.outs_sizes = [tuple(r.shape) for r in every]
+        step.scalar_outs = frozenset(f"o{r.id}" for r in every if len(r.shape) == 0)
     elif spec.lse_slot is not None:
         # an attention kernel that also stores its rows' log sum exp (float32, [.., T]) for its
         # backward. The attention output is the step's value and its region check is what it was;
@@ -2937,16 +3936,18 @@ def torch_allows_tf32() -> bool:
     ``torch.backends.fp32_precision``) and ``torch.set_float32_matmul_precision`` ("high" and
     "medium" both mean TF32 on CUDA). ``allow_tf32`` itself raises once the two APIs were mixed, so
     it is only the fallback for older torch."""
-    getter = getattr(torch._C, "_get_fp32_precision_getter", None)
-    if getter is not None:
+    from ..tf32flags import TF32_LOCK
+    with TF32_LOCK:   # never inside another thread's window of Truestar flipped flags
+        getter = getattr(torch._C, "_get_fp32_precision_getter", None)
+        if getter is not None:
+            try:
+                return getter("cuda", "matmul") == "tf32"
+            except RuntimeError:
+                pass
         try:
-            return getter("cuda", "matmul") == "tf32"
+            return bool(torch.backends.cuda.matmul.allow_tf32)
         except RuntimeError:
-            pass
-    try:
-        return bool(torch.backends.cuda.matmul.allow_tf32)
-    except RuntimeError:
-        return False
+            return False
 
 
 # per precision variant state of a CompiledProgram that follows PyTorch's TF32 setting
@@ -2972,7 +3973,8 @@ class CompiledProgram:
         opts: the compiler Options (device, dtype, TF32, determinism and the rest).
         verify: None (default, follows TRUESTAR_VERIFY), "all" or "off".
         allow_fallback: True (default); False refuses programs that need the fallback path.
-        memory_budget: a size in bytes or a string such as "6 GiB", or None (default) for no budget.
+        memory_budget: a size in bytes or a string such as "6 GiB", None (default) for no budget, or
+            "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
         memory_dims: symbol values the memory is planned at, a dict, or None (default).
         recompute: False (default), True, "mincut", "offload" or "mincut+offload".
     """
@@ -2981,25 +3983,36 @@ class CompiledProgram:
                  allow_fallback: bool = True, memory_budget=None, memory_dims: Optional[Dict[str, int]] = None,
                  recompute=False):
         from . import memory as M
+        # memory_budget="min" (with recompute=True): the budget is the lowest peak the greedy pass
+        # reaches, fixed at compile time at memory_dims (docs/MEMORY.md, The lowest peak)
+        self.memory_budget_min = isinstance(memory_budget, str) and memory_budget.strip().lower() == "min"
+        if self.memory_budget_min:
+            if recompute not in (True, "greedy"):
+                raise ValueError("[TS1823] memory_budget='min' needs recompute=True (the greedy pass): it is the "
+                                 "lowest peak that pass reaches")
+            if memory_dims is None:
+                raise ValueError("[TS1826] memory_budget='min' needs memory_dims: the lowest peak is planned at "
+                                 "the symbol values given there")
+            memory_budget = 0
         self.memory_budget = None if memory_budget is None else M.parse_bytes(memory_budget)
         self.memory_dims = None if memory_dims is None else {str(k): int(v) for k, v in memory_dims.items()}
-        # recompute: False, True or "greedy" (recompute.py), "mincut", "offload", "mincut+offload" (remat.py)
+        # recompute: False, True or "greedy" (recompute.py), "mincut", "offload", "mincut+offload" (mincut_offload.py)
         if recompute is True:
             recompute = "greedy"
         if recompute not in (False, None, "greedy", "mincut", "offload", "mincut+offload"):
-            raise ValueError(f"recompute={recompute!r}: True (greedy), 'greedy', 'mincut', 'offload' or "
+            raise ValueError(f"[TS1823] recompute={recompute!r}: True (greedy), 'greedy', 'mincut', 'offload' or "
                              "'mincut+offload'")
         self.recompute = recompute or False
         if recompute and self.memory_budget is None:
-            raise ValueError("recompute=True needs a memory_budget: recomputation recomputes values only "
+            raise ValueError("[TS1823] recompute=True needs a memory_budget: recomputation recomputes values only "
                              "until the planned peak fits the budget")
         # attention_lse and row_outputs stay as they are: a program with recompute= is the same
         # program as without it, so its outputs are bitwise equal to that program's (docs/MEMORY.md).
         # Turning the log sum exp output off here made the backward compute it itself, with other
         # bits (26 of 39 gradients of a small LM step, 2026-11-29); the recompute passes rerun a
         # kernel with several outputs whole instead.
-        from ..ir.custom_vjp import inline_custom_vjp
-        prog = inline_custom_vjp(prog)  # a user gradient only matters to autodiff; run the primal
+        from ..ir.custom_grad import inline_custom_grad
+        prog = inline_custom_grad(prog)  # a user gradient only matters to autodiff; run the primal
         self.program = prog
         self.verify = verify
         self.allow_fallback = allow_fallback
@@ -3065,9 +4078,11 @@ class CompiledProgram:
         from .report import CompileReport
         self.report = CompileReport.from_program(self)
         if not self.allow_fallback and self.report.fallbacks:
+            ops = [f["ops"][0] for f in self.report.fallbacks]
             raise FallbackNotAllowed(
-                f"{prog.name} needs the fallback path for: "
-                + "; ".join(f"{f['ops'][0]} {f['name']} ({f['reason']})" for f in self.report.fallbacks))
+                f"[TS2163] {prog.name} needs the float64 fallback path for {len(ops)} step(s) and "
+                f"allow_fallback=False refuses it (ops: {', '.join(dict.fromkeys(ops))}): "
+                + "; ".join(f"{f['ops'][0]} {f['name']} ({f['reason']})" for f in self.report.fallbacks), ops)
         # memory, per variant: the budget is checked now when the symbol values to plan for are known
         # (memory_dims, else the largest declared value of every symbol), else at the first call with a
         # new shape; either way before anything of this variant is launched
@@ -3085,14 +4100,16 @@ class CompiledProgram:
                 if self.recompute == "greedy":
                     from .recompute import apply_recompute
                     self.recompute_report = apply_recompute(self, self.memory_budget, dims)
+                    if self.memory_budget_min:     # run to the floor, then that total is the budget
+                        self.memory_budget = M.plan_memory(self, dims).total_bytes
                 elif self.recompute:
-                    from .remat import apply_remat
-                    self.recompute_report = apply_remat(self, self.memory_budget, dims, self.recompute)
+                    from .mincut_offload import apply_recompute_plan
+                    self.recompute_report = apply_recompute_plan(self, self.memory_budget, dims, self.recompute)
                 if self.recompute:
                     self.report = CompileReport.from_program(self)
                 self.memory_plan_at_compile = M.check_budget(self, self.memory_budget, dims)
             elif self.recompute:
-                raise ValueError(f"recompute=True needs the symbol values to plan for: pass memory_dims= "
+                raise ValueError(f"[TS1826] recompute=True needs the symbol values to plan for: pass memory_dims= "
                                  f"(symbols {', '.join(self.table.symbols)} have no upper bound)")
 
     def memory_plan(self, dims_or_inputs=None, donate: bool = False, rounding: bool = True):
@@ -3163,26 +4180,40 @@ class CompiledProgram:
         the same state tensors every step. The recording is checked bitwise against the ordinary call,
         the updated inputs included (TS801); a later call with other tensors for them gets TS802 from
         the graph before anything is written, and that signature runs as ordinary calls from then on."""
-        if verify_mode(self.verify) == "all":
+        G = _graphs_module()            # (imported once, not on every call)
+        if G._call_verify_mode(self.verify) == "all":
             return None
         # a graph keeps its own memory pool for the call's working set: a program compiled under a
         # memory budget or with recompute stays on its planned memory; a deferred sentinel read is
         # the ordinary call's own schedule
         if self.memory_budget is not None or self.recompute or self.opts.sentinel_read == "deferred":
             return None
-        if not all(isinstance(t, torch.Tensor) and t.is_cuda for t in inputs):
-            return None
+        # (shape, dtype, device index): this runs on every call, so no torch.device objects; one
+        # pass over the inputs checks them and builds it
+        sig = []
+        for t in inputs:
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                return None
+            sig.append((t.shape, t.dtype, t.get_device()))
         want = self._wanted(self.opts) if (self.follows_tf32 or self.follows_deterministic) else {}
         spec = tuple(sorted((int(i), int(j)) for i, j in dict(update).items())) if update else ()
-        # (shape, dtype, device index): this runs on every call, so no torch.device objects
-        key = (tuple(sorted(want.items())), tuple([(t.shape, t.dtype, t.get_device()) for t in inputs]), spec)
+        key = (tuple(sorted(want.items())), tuple(sig), spec)
         if key in self._auto_off:
             return None
         seen = self._auto_seen.get(key, 0)
         self._auto_seen[key] = seen + 1
         if seen == 0:
             return None                  # the first call is the ordinary verified call
-        G = _graphs_module()            # (imported once, not on every call)
+        if seen == 1:
+            reads = self.host_reads()
+            if reads:                    # never start a recording that a host read would break
+                self._auto_off[key] = _host_read_refusal(self.program.name, reads)
+                return None
+        if seen == 1 and self.AUTO_GRAPHS_POOL_MB is not None:
+            big = self._auto_too_big(inputs)
+            if big:
+                self._auto_off[key] = big
+                return None
         gp = self._autos.get(spec)
         if gp is None:
             gp = self._autos[spec] = G.GraphedProgram(self, update=dict(spec) or None)
@@ -3215,6 +4246,34 @@ class CompiledProgram:
             return outs
         finally:
             self._in_auto = False
+
+    def host_reads(self) -> List[str]:
+        """The steps of this program that read a device value on the host on every run (``host_reads``
+        of its plan), computed once. A program with any runs as ordinary calls instead of an automatic
+        CUDA graph, and ``graphed()`` refuses it (TS800)."""
+        got = self.__dict__.get("_host_reads")
+        if got is None:
+            got = self._host_reads = host_reads(self.plan, self.opts)
+        return got
+
+    AUTO_GRAPHS_POOL_MB = 1024   # a call whose planned working set is larger stays on ordinary calls
+
+    def _auto_too_big(self, inputs) -> Optional[str]:
+        """Why this signature is not recorded, or None. A recording keeps the call's whole working set
+        in the graph's own memory pool, beside what the ordinary calls use, and a step that updates its
+        state in place also copies that state while it records and for every output slot. A call that
+        large is made of long kernels, so a replay saves a few microseconds per launch and nothing
+        else: 124M GPT training step (2 blocks, batch 2 x 1024, RTX 5070 Ti) 103 ms graphed against
+        99 ms plain, steady peak 7966 MB against 2682 MB; on the 8 GB RTX 5060 the graphed step spilled
+        into host memory (4.8 s a step at 4 blocks, torch 0.73 s)."""
+        try:
+            peak = self.memory_plan(list(inputs)).peak_bytes
+        except Exception:  # noqa: BLE001 - no plan, no reason to refuse: record as before
+            return None
+        if peak > self.AUTO_GRAPHS_POOL_MB * 2**20:
+            return (f"working set {peak / 2**20:.0f} MB > {self.AUTO_GRAPHS_POOL_MB} MB: a graph would hold "
+                    "a second one for a call of long kernels")
+        return None
 
     @property
     def auto_graph_refusals(self) -> Dict[tuple, str]:
@@ -3257,6 +4316,7 @@ class CompiledProgram:
         the rest of the backward pass is still being launched). A call with it is never replayed from
         an automatic CUDA graph (a replay has no launch loop to call it from); outputs a path does not
         report early (the verified first call, the profiler) are reported when the call returns."""
+        _progress.tick()        # a parallel job's first step meeting reads it (truestar.progress)
         if on_output is None:
             if not self._has_debug_print:
                 return self._call(inputs, donate, update)
@@ -3324,8 +4384,15 @@ class CompiledProgram:
             rt = self._bind(inputs, key)
         opts = self.opts
         dev, dt = opts.torch_device, opts.torch_dtype
-        args = [kverify.to_device(t, dev, idt) if k == "f" else t.to(dev)
-                for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+        if dev.type != "mps":
+            # kverify.to_device without its call and its torch.device per input (it differs only
+            # when MPS is on either side of the copy)
+            args = [(t.to(dev, idt) if t.device.type != "mps" and idt is not None else kverify.to_device(t, dev, idt))
+                    if k == "f"
+                    else t.to(dev) for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
+        else:
+            args = [kverify.to_device(t, dev, idt) if k == "f" else t.to(dev)
+                    for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
         mode = verify_mode(self.verify)
         rt.mode = mode
         rt.tight = self._writes_state
@@ -3338,10 +4405,22 @@ class CompiledProgram:
         rt.update = frozenset(self.plan.in_slots[i] for i in upd)
         targets = {i: inputs[i] for i in upd}
         if upd and verifying:      # the end to end check reads the inputs as they were before the writes
-            inputs = [t.detach().clone() if i in upd else t for i, t in enumerate(inputs)]
+            # Kept on the GPU only when they fit beside the program by the rule of the checks
+            # (gpu_room, strict for a state writing call); else on the host, the same values. A
+            # training step's parameters and optimizer state were cloned whole on the GPU: three
+            # times the parameters above an AdamW step whose eager peak is one gradient set
+            # (2026-11-30, tests/test_memory_rows.py).
+            nbytes = sum(int(inputs[i].numel()) * inputs[i].element_size() for i in upd
+                         if isinstance(inputs[i], torch.Tensor))
+            on_gpu = any(isinstance(inputs[i], torch.Tensor) and inputs[i].device.type == "cuda" for i in upd)
+            host = on_gpu and not gpu_room(nbytes, opts.torch_device, rt.tight)
+            if host:
+                kverify.commit_guard(nbytes)
+            inputs = [(t.detach().to("cpu", copy=True) if host else t.detach().clone()) if i in upd else t
+                      for i, t in enumerate(inputs)]
         if donate:
             if not isinstance(inputs, list):
-                raise TypeError("donate=True needs the inputs as a list: the executor takes the tensors out of it")
+                raise TypeError("[TS1827] donate=True needs the inputs as a list: the executor takes the tensors out of it")
             refs = [t.detach().clone() for t in inputs] if verifying else None   # for the end to end check
             inputs.clear()
             inputs = refs
@@ -3376,6 +4455,7 @@ class CompiledProgram:
             kverify.set_gpu_room(room)
             if anchor is not None:
                 anchor.__exit__(None, None, None)
+                release_check_workspaces()
             rt.chk = None
             rt.kenv = None
             rt.on_output = None
@@ -3388,7 +4468,7 @@ class CompiledProgram:
             for i, j in upd.items():
                 t, o = targets[i], outs[j]
                 if tuple(o.shape) != tuple(t.shape):
-                    raise ValueError(f"update: output {j} has shape {tuple(o.shape)}, input {i} {tuple(t.shape)}")
+                    raise ValueError(f"[TS1827] update: output {j} has shape {tuple(o.shape)}, input {i} {tuple(t.shape)}")
                 if o.data_ptr() != t.data_ptr():
                     t.copy_(o)
                     inplace = False
@@ -3418,24 +4498,24 @@ class CompiledProgram:
         if not update:
             return {}
         if donate:
-            raise ValueError("update= and donate=True cannot be combined: update names the inputs written in place")
+            raise ValueError("[TS1827] update= and donate=True cannot be combined: update names the inputs written in place")
         upd = {int(i): int(j) for i, j in dict(update).items()}
         outs = self.program.outputs
         if len(set(upd.values())) != len(upd):
-            raise ValueError(f"update={update}: two inputs cannot hold the same output")
+            raise ValueError(f"[TS1827] update={update}: two inputs cannot hold the same output")
         for i, j in upd.items():
             if not 0 <= i < len(inputs) or not 0 <= j < len(outs):
-                raise ValueError(f"update={update}: the program has {len(inputs)} inputs and {len(outs)} outputs")
+                raise ValueError(f"[TS1827] update={update}: the program has {len(inputs)} inputs and {len(outs)} outputs")
             t = inputs[i]
             want = tuple(int(d) for d in t.shape) if isinstance(t, torch.Tensor) else None
             dev = self.opts.torch_device
             if (not isinstance(t, torch.Tensor) or t.device.type != dev.type
                     or (dev.index is not None and t.device.index != dev.index)
                     or (self._kinds[i] == "f" and t.dtype != self._in_dtypes[i]) or not t.is_contiguous()):
-                raise TypeError(f"update={update}: input {i} must be a contiguous tensor on {self.opts.torch_device} "
+                raise TypeError(f"[TS1827] update={update}: input {i} must be a contiguous tensor on {self.opts.torch_device} "
                                 f"in {self.opts.dtype}, got {getattr(t, 'dtype', type(t))} on {getattr(t, 'device', '-')}")
             if outs[j].type.dtype != self.program.inputs[i].type.dtype or want is None:
-                raise TypeError(f"update={update}: output {j} and input {i} have different dtypes")
+                raise TypeError(f"[TS1827] update={update}: output {j} and input {i} have different dtypes")
         return upd
 
     def _end_to_end_device(self, outs, rt) -> Optional[torch.device]:
@@ -3559,9 +4639,15 @@ class CompiledProgram:
             body = {"program": self.program.name, "keyed": keyed, "kernels": sorted(col.seen),
                     "max_error": self.max_error, "max_region_error": self.max_region_error,
                     "conditioning": self.conditioning,
-                    "near_ties": self.near_ties}
+                    "near_ties": self.near_ties, "step_errors": self._step_errors()}
             if keyed == "signature":
-                canary = self._canary(args, rt, ints, sorted(col.seen))
+                try:
+                    canary = self._canary(args, rt, ints, sorted(col.seen))
+                except torch.cuda.OutOfMemoryError:
+                    # no room for the canary's inputs (a copy of every argument): this call is
+                    # verified and returned; only its record is not written (2026-11-30)
+                    torch.cuda.empty_cache()
+                    canary = None
                 if canary is None:          # the canary launched other binaries: key on the values
                     return outs
                 body.update(canary=canary, ints=ints)
@@ -3674,9 +4760,29 @@ class CompiledProgram:
         # the same output bits took the same decisions: the near ties of the recorded call are this call's
         self.near_ties = list(rec.get("near_ties") or [])
         self._warn_near_ties(self.near_ties, stacklevel=5)
+        self._restore_step_errors(rec.get("step_errors"))
         CC.stats.hits += 1
         self.compile_cache.update(verify="hit", code="TS1350")
         return outs
+
+    def _step_errors(self) -> List[Optional[Dict[str, Any]]]:
+        """Each step's first call error against float64 (``step_error``), in ``plan.all_steps`` order:
+        stored in the compile cache record so a later first call answered by that record (TS1350,
+        which checks no kernel) still shows the measured error in truestar profile."""
+        return [step_error(st) for _, st in self.plan.all_steps()]
+
+    def _restore_step_errors(self, errs) -> None:
+        """Put a record's per step errors back on the steps that have none (a record written for
+        another plan layout, or before the record carried them, restores nothing)."""
+        steps = [st for _, st in self.plan.all_steps()]
+        if not isinstance(errs, list) or len(errs) != len(steps):
+            return
+        for st, e in zip(steps, errs):
+            if isinstance(e, dict) and step_error(st) is None:
+                try:
+                    st.checked_error = dict(e)
+                except AttributeError:      # a step type without the field: its row stays "-"
+                    pass
 
     def _verified_run(self, inputs, args, rt, own: bool = False) -> List[torch.Tensor]:
         ops = (_DECISION_OPS + _INDEX_DECISION_OPS + (_WINDOW_DECISION_OPS if self._window_replay() else ())
@@ -3759,9 +4865,16 @@ class CompiledProgram:
                 refs, dev = None, None
                 torch.cuda.empty_cache()
         if refs is None:
-            # a KV pool output may come back as a RowPatch (ir/rowpatch.py): compared by chunks
-            refs = iref.run(self._reference_program(), *[t.detach().cpu() for t in inputs],
-                            keep_patches=not self.opts.mixed, overrides=qb)
+            groups = None if self.opts.mixed else _reference_groups(self._reference_program(), inputs)
+            if groups is not None:
+                # the float64 outputs do not fit the host beside the derivation: one output group at
+                # a time, each from a run that keeps only its outputs (GroupedReference)
+                refs = GroupedReference(self._reference_program(), [t.detach().cpu() for t in inputs],
+                                        groups, not self.opts.mixed, qb)
+            else:
+                # a KV pool output may come back as a RowPatch (ir/rowpatch.py): compared by chunks
+                refs = iref.run(self._reference_program(), *[t.detach().cpu() for t in inputs],
+                                keep_patches=not self.opts.mixed, overrides=qb)
         self.end_to_end_device = "cpu" if dev is None else str(dev)
         tol = self.end_to_end_tolerance()
         worst = 0.0
@@ -3772,6 +4885,7 @@ class CompiledProgram:
         # error would carry into every later step
         strict = self.end_to_end == "derived" or (self.end_to_end == "auto" and self._writes_state)
         accepted: List[Dict[str, Any]] = []
+        n_derived = len(self.derived_accepts)   # this call's derived accepts start here (TS784 below)
         mixed_bars = self._mixed_bars(inputs, refs, wins or None) if self.opts.mixed else None
         mixed_flips = None
         # a training step's 16 bit copy of a new float32 weight (build_train_step weight_copies): when
@@ -3854,7 +4968,7 @@ class CompiledProgram:
                     f"than declared (a wrong cast, master weights or optimizer state rounded to 16 bits) or a "
                     f"missing or doubled loss scale lands here.{cause}\nThe result was not returned.",
                     program=self.program.name, region=self.program.name, op=self._producer(v), value=v.name,
-                    error=c.error, tolerance=c.tol, stage="end_to_end")
+                    error=c.error, tolerance=c.tol, stage="end_to_end", out=o, ref=r, mixed=True)
             if strict and kind == "f":
                 # strict: the derived bound decides for every float output, also one within the fixed
                 # bar (a wrong weight decay sign is 2e-5 off, well within it, and 33 times its bound)
@@ -3866,6 +4980,11 @@ class CompiledProgram:
                     continue
                 if d is not None:
                     if d.ok:
+                        if not c.ok:
+                            # over the fixed bar, within the derived bound: listed (and named by TS784
+                            # below) like the "bar" rule's accepts, never silent
+                            self.derived_accepts.append({"output": v.name, "error": c.error, "fixed_bar": c.tol,
+                                                         "worst_ratio": d.worst_ratio, "rms_ratio": d.rms_ratio})
                         worst = max(worst, c.error)
                         continue
                     c.detail = (f"relative error {c.error:.3g}, beyond the bound derived from the program "
@@ -3953,8 +5072,10 @@ class CompiledProgram:
                     f"match the float64 reference interpreter end to end.\n  region {self.program.name} (whole "
                     f"program), output %{v.name}: {_why(c)}{cond}{cause}\nThe result was not returned.",
                     program=self.program.name, region=self.program.name, op=self._producer(v), value=v.name,
-                    error=c.error, tolerance=c.tol, stage="end_to_end", near_ties=flips if explained else ())
+                    error=c.error, tolerance=c.tol, stage="end_to_end", near_ties=flips if explained else (),
+                    out=o, ref=r, decisions=bool(flips) and not explained)
             worst = max(worst, c.error)
+        self._note_derived_accepts(self.derived_accepts[n_derived:], tol)
         if accepted:
             self.conditioning.extend(accepted)
             import warnings
@@ -3977,6 +5098,44 @@ class CompiledProgram:
         self._end_to_end_seconds += time.perf_counter() - t0
         return outs
 
+    def _note_derived_accepts(self, rows, tol) -> None:
+        """Name every output this call accepted over its fixed end to end bar by the derived bound.
+        Such an output matches a correct execution in this precision, so the compiled kernels are
+        verified, but it can be far from float64: a layer norm written as mean(x * x) - mean(x) ** 2
+        on inputs near 3000 came back 211x off float64, as eager float32 does, with no word to the
+        caller (2026-12-03). A call that writes the caller's state (a training step: AdamW's first
+        update is ill conditioned by design) logs it; any other call warns (TS784,
+        DerivedBoundAcceptWarning)."""
+        def bar(r):
+            return r.get("fixed_bar", tol)
+
+        def why(r):
+            if "worst_ratio" in r:
+                return f"{r['worst_ratio']:.3g} of its derived bound"
+            return (f"within its noise bar {r['noise_bar']:.3g} ({NOISE_FACTOR:g}x the distance "
+                    f"{r['float32_error']:.3g} of an independent float32 evaluation)")
+
+        over = [r for r in rows if r.get("error", 0.0) > bar(r)]
+        if not over:
+            return
+        text = "; ".join(
+            f"%{r['output']} error {r['error']:.3g} ({r['error'] / max(bar(r), 1e-300):.3g}x the "
+            f"fixed bar {bar(r):.3g}), {why(r)}"
+            + (f" given %{', %'.join(r['via_outputs'])}" if r.get("via_outputs") else "")
+            for r in over)
+        msg = (f"[TS784] compiled program {self.program.name!r} on {self.opts.device} ({self.opts.dtype}): "
+               f"{len(over)} output(s) over the float64 end to end bar accepted because each is within the bound "
+               f"derived from the program or, under end_to_end=\"noise\", its noise bar (docs/TOLERANCE.md): {text}. A correct {self.opts.dtype} execution is "
+               f"about as far from float64 on these inputs: the kernels are right and the program loses its digits "
+               f"in {self.opts.dtype}; truestar.check names the op. Rewrite the formula or run that part in a wider "
+               f"dtype. The outputs are listed in CompiledProgram.derived_accepts.")
+        if self._writes_state:
+            import logging
+            logging.getLogger("truestar.verify").info(msg)
+            return
+        import warnings
+        warnings.warn(DerivedBoundAcceptWarning(msg), stacklevel=4)
+
     @property
     def verify_seconds(self) -> float:
         """Time spent in program level checks so far: region checks plus end to end checks."""
@@ -3992,6 +5151,23 @@ class CompiledProgram:
     def end_to_end_verify_seconds(self) -> float:
         """Time spent comparing whole program outputs with the reference interpreter so far."""
         return self._end_to_end_seconds
+
+    @property
+    def projection_checks(self) -> Dict[str, Any]:
+        """The opt in projection checks of this program's GEMM kernels (kernel/projcheck.py,
+        docs/VERIFY_COST.md): first call prefilter runs, accepts, defers by reason and their seconds, the
+        seconds of the full float64 checks that ran after a defer, later call samples, consistent ones,
+        escalations to the full check and their seconds. All zero with the switches off."""
+        from ..kernel import projcheck
+        st, seen = projcheck.Stats(), set()
+        for _, s in self.plan.all_steps():
+            ck = getattr(s, "ck", None)
+            if s.kind == "kernel" and ck is not None and id(ck) not in seen:
+                seen.add(id(ck))
+                own = getattr(ck, "projcheck", None)
+                if own is not None:
+                    st.add(own)
+        return st.as_dict()
 
     @property
     def kernel_verify_seconds(self) -> float:
@@ -4093,6 +5269,22 @@ class CompiledProgram:
             r = r if isinstance(r, (list, tuple)) else [r]
             return tuple(r[k] for k in fl)
 
+        def subset(keep):
+            # tolerance._output_groups: the same nodes with only these outputs, so the interpreter
+            # drops every other output as soon as it is computed (each op still runs and draws its
+            # noise in the same order); a large step is derived one output group at a time
+            import dataclasses
+            part = dataclasses.replace(prog, outputs=[prog.outputs[fl[j]] for j in keep])
+
+            def f(*xs):
+                dev = next((x.device for x in xs if isinstance(x, torch.Tensor) and x.device.type == "cuda"), None)
+                r = iref.run(part, *xs, device=dev, overrides=replayed)
+                return tuple(r if isinstance(r, (list, tuple)) else [r])
+            f.lazy_inputs = True
+            return f
+        fn.subset = subset
+        fn.lazy_inputs = True      # iref.run widens each input at its first reader and never writes one
+
         def attempt(where, memo=True):
             ins = tuple(t.detach() if where is None else t.detach().to(where) for t in inputs)
             got = tuple(outs[k] if where is None else outs[k].to(where) for k in fl)
@@ -4107,6 +5299,8 @@ class CompiledProgram:
                 if where is None and self.opts.device == "cuda" and (need is None or not gpu_room(
                         need, self.opts.torch_device, self._writes_state)):
                     continue        # these float64 runs do not fit beside the program on its GPU (or no estimate)
+                if where is None and self.opts.device == "metal":
+                    continue        # MPS has no float64: the derivation runs on host copies
                 if where is cpu and memo and need is not None and not host_room(need):
                     continue        # nor in the host's free memory with the memo: without it
                 try:
@@ -4169,8 +5363,8 @@ class CompiledProgram:
         ``self.mixed_bounds`` records each output's numbers."""
         from ..train.amp import emulate_precision
         floor = self._mixed_floor()
-        saved = iref.COMPUTE_DTYPE
-        iref.COMPUTE_DTYPE = torch.float32
+        saved = iref.compute_dtype()
+        iref.set_compute_dtype(torch.float32)
         cpu_in = [t.detach().cpu() for t in inputs]
         try:
             if getattr(self, "_emu_prog", None) is None:
@@ -4184,12 +5378,12 @@ class CompiledProgram:
             for prog in self._emu_rand:
                 others.append(iref.run(prog, *cpu_in, overrides=decided))
         except Exception as exc:  # noqa: BLE001 (no emulation: refuse rather than fall back to the loose bar)
-            iref.COMPUTE_DTYPE = saved
+            iref.set_compute_dtype(saved)
             raise ProgramMismatchError(
                 f"[TS1480] compiled mixed precision program {self.program.name!r}: the declared precision "
                 f"evaluation that derives the end to end bars failed ({type(exc).__name__}: {exc}); the "
                 f"result is not returned.", program=self.program.name, stage="end_to_end") from exc
-        iref.COMPUTE_DTYPE = saved
+        iref.set_compute_dtype(saved)
         self.mixed_bounds = _declared_bounds(self.program.outputs, emu, others,
                                              [_rowpatch.dense(t) for t in refs], floor)
         return [None if b is None else b["bar"] for b in self.mixed_bounds]
@@ -4265,10 +5459,10 @@ class CompiledProgram:
         sub = Program(f"{prog.name}_cut_{prog.outputs[i].name}", list(prog.inputs) + cut_vals, list(prog.params),
                       prog.param_data, nodes, [prog.outputs[i]], dict(prog.symbols))
         ins = [t.detach().cpu() for t in inputs] + [outs[j].detach().cpu() for _, j in cuts]
-        saved = iref.COMPUTE_DTYPE
+        saved = iref.compute_dtype()
         try:
             ref = iref.run(emulate_precision(sub, LOW_DTYPES, range_only=True), *ins, overrides=decided)
-            iref.COMPUTE_DTYPE = torch.float32
+            iref.set_compute_dtype(torch.float32)
             emu = iref.run(emulate_precision(sub), *ins, overrides=decided)
             others = [iref.run(emulate_precision(sub, rounding="toward_zero"), *ins, overrides=decided)]
             for sd in range(1, MIXED_SAMPLES + 1):
@@ -4276,7 +5470,7 @@ class CompiledProgram:
         except Exception:  # noqa: BLE001 (no evaluation of the part: the output stays refused)
             return None
         finally:
-            iref.COMPUTE_DTYPE = saved
+            iref.set_compute_dtype(saved)
         b = _declared_bounds(sub.outputs, emu, others, ref, self._mixed_floor())[0]
         if b is None:
             return None
@@ -4299,8 +5493,8 @@ class CompiledProgram:
         programs (None otherwise, and the check stays as strict as before). ``dev`` is unused."""
         if self.opts.dtype != "float32":
             return None
-        saved = iref.COMPUTE_DTYPE
-        iref.COMPUTE_DTYPE = torch.float32
+        saved = iref.compute_dtype()
+        iref.set_compute_dtype(torch.float32)
         try:
             est = getattr(self, "_ref_bytes", None)
             if self.opts.device == "cuda" and (est is not None and gpu_room(est // 2, self.opts.torch_device,
@@ -4315,7 +5509,7 @@ class CompiledProgram:
             _verifier_fault(f"the float32 reference of program {self.program.name!r}", e)
             return None
         finally:
-            iref.COMPUTE_DTYPE = saved
+            iref.set_compute_dtype(saved)
 
     # ------------------------------------------------------------------ the noise verdict
 
@@ -4326,23 +5520,41 @@ class CompiledProgram:
             return False
         return self.end_to_end == "noise" or (self.end_to_end == "auto" and self._writes_state)
 
+    def _grouped_ref_run(self, prog: Program, ins, dev, dtype=None, overrides=None, capture=None,
+                         groups=None):
+        """_ref_run, one output group at a time when the run is on the CPU and its float64 outputs do
+        not fit the host beside the checks (_reference_groups; ``groups`` given: those): a
+        GroupedReference whose groups run the same nodes as the whole run (the other outputs dropped
+        as computed), so every value and every captured decision is the one of the whole run. The
+        first group runs at once and carries ``capture``. Else the plain _ref_run."""
+        if groups is None and dev is None and not self.opts.mixed:
+            groups = _reference_groups(prog, ins)
+        if dev is not None or groups is None:
+            return self._ref_run(prog, ins, dev, dtype=dtype, overrides=overrides, capture=capture)
+        first = [capture]
+
+        def run(part):
+            cap, first[0] = first[0], None
+            return self._ref_run(part, ins, None, dtype=dtype, overrides=overrides, capture=cap)
+        refs = GroupedReference(prog, ins, groups, None, None, run=run)
+        refs._load(0)          # the first group carries the capture
+        return refs
+
     def _ref_run(self, prog: Program, ins, dev, dtype=None, overrides=None, capture=None) -> List[torch.Tensor]:
         """The reference interpreter on ``dev`` (the CPU when None or out of memory), computing in
         float64 or, with ``dtype=torch.float32``, in float32 by torch's own kernels: an independent
         float32 evaluation (never the compiled kernels). A float32 run on CUDA uses TF32 exactly when
         this program does, whatever PyTorch's global setting."""
-        saved = iref.COMPUTE_DTYPE
-        flags = None
+        import contextlib
+        from ..tf32flags import tf32_flags
+        saved = iref.compute_dtype()
+        flags = contextlib.ExitStack()
         if dtype is not None:
-            iref.COMPUTE_DTYPE = dtype
+            iref.set_compute_dtype(dtype)
             if dev is not None and torch.device(dev).type == "cuda":
                 want = bool(self.opts.allow_tf32)
-                flags = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
-                if flags != (want, want):
-                    torch.backends.cuda.matmul.allow_tf32 = want
-                    torch.backends.cudnn.allow_tf32 = want
-                else:
-                    flags = None
+                # process wide flags: held under the TF32 lock for the whole run, restored after
+                flags.enter_context(tf32_flags(matmul=want, cudnn=want))
         try:
             if dev is not None:
                 try:
@@ -4358,9 +5570,8 @@ class CompiledProgram:
             return iref.run(prog, *[t.detach().cpu() for t in ins], overrides=overrides, capture=capture,
                             keep_patches=dtype is None and not self.opts.mixed)
         finally:
-            iref.COMPUTE_DTYPE = saved
-            if flags is not None:
-                torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = flags
+            iref.set_compute_dtype(saved)
+            flags.close()
 
     def _noise_levels(self):
         """Which outputs are judged from other outputs. Walking up from an output, every other float or
@@ -4482,12 +5693,39 @@ class CompiledProgram:
             scale = rms(x64)
             lhs, rhs = float(lhs_t[at]), float(rhs_t[at])
             names = (n.inputs[0].name, "window")
-        elif n.op in _ROUTE_DECISION_OPS:     # topk: the score of the entry at each of the k places
+        elif n.op in _ROUTE_DECISION_OPS:     # topk, sort: the score of the entry at each place
             x64, x32 = val(n.inputs[0], cap64), val(n.inputs[0], cap32)
             if x64 is None or x32 is None or x64.dim() == 0:
                 return None
             d = n.attrs.get("dim", -1) % x64.dim()
             gi, ni = got.to(torch.int64), nat.to(torch.int64)
+            if n.op == "sort":
+                # a sort's indices are a permutation of the row: a duplicate or missing index (a lost
+                # or doubled element) is no order decision at all, so it is refused whatever the values
+                full = x64.shape[d]
+                perm = (gi.shape[d] == full and bool(((gi >= 0) & (gi < full)).all())
+                        and torch.equal(gi.sort(dim=d).values,
+                                        torch.arange(full, device=gi.device).reshape(
+                                            [full if k == d else 1 for k in range(gi.dim())]).expand_as(gi)))
+                bad_idx = None if perm else "the indices are not a permutation of the row"
+            else:
+                # topk's k places are not a permutation: each index must lie in the row and name a
+                # different entry (a doubled entry is a lost route, never an order decision)
+                full = x64.shape[d]
+                inside = bool(((gi >= 0) & (gi < full)).all())
+                srt = gi.sort(dim=d).values
+                distinct = gi.shape[d] < 2 or bool((srt.narrow(d, 1, gi.shape[d] - 1)
+                                                    != srt.narrow(d, 0, gi.shape[d] - 1)).all())
+                bad_idx = (None if inside and distinct else
+                           "the indices are not distinct places of the row" if inside else
+                           "an index lies outside the row")
+            if bad_idx:
+                at = tuple(int(i) for i in diff.nonzero()[0])
+                return {"value": o.name, "op": n.op, "lhs": n.inputs[0].name, "rhs": f"dim {d}",
+                        "count": count, "at": list(at), "lhs_value": math.nan, "rhs_value": math.nan,
+                        "margin": math.inf, "max_margin": math.inf, "noise": 0.0, "near": False,
+                        "source": n.source, "detail": bad_idx}
+            gi, ni = gi.clamp(0, x64.shape[d] - 1), ni.clamp(0, x64.shape[d] - 1)
             lhs_t, rhs_t = x64.gather(d, gi), x64.gather(d, ni)
             # place j of a correct run holds a score within twice the scores' error of float64's j-th
             # (order statistics move by at most the largest error); equal scores (-inf of a mask, two
@@ -4524,7 +5762,8 @@ class CompiledProgram:
         rel = (lambda q: q / scale if scale > 0 else (0.0 if q == 0 else math.inf))
         local = None
         if n.op in _ONE_INPUT_DECISION_OPS:
-            local = self._local_noise(n, x64, x32, d64, d32, lhs_t, rhs_t, scale)
+            local = self._local_noise(n, x64, x32, d64, d32, lhs_t, rhs_t, scale,
+                                      (d, gi, ni) if n.op in _ROUTE_DECISION_OPS else None)   # positional: patched in tests
         if local is None:
             noise = float((d32 - d64)[fin].abs().max()) if bool(fin.any()) else math.inf
             if n.op in _ONE_INPUT_DECISION_OPS:   # each of the two values carries its own noise
@@ -4551,14 +5790,16 @@ class CompiledProgram:
                 "lhs_value": lhs, "rhs_value": rhs, "margin": rel(abs(lhs - rhs)), "max_margin": margin,
                 "noise": noise_rel, "near": near, "source": n.source}
 
-    def _local_noise(self, n: Node, x64, x32, d64, d32, lhs_t, rhs_t, scale: float):
+    def _local_noise(self, n: Node, x64, x32, d64, d32, lhs_t, rhs_t, scale: float, pair_idx=None):
         """(noise, floor) per decided element of an argmax, argmin or max pool gradient, or None when
         the decision's cells cannot be laid out (then the tensor wide maximum is used). ``noise`` is
         the largest |x32 - x64| over the cells the element decides among (its window, its slice, or
         the whole tensor for an argmax without dim), doubled for the two values, and never below the
         measured difference of the pair; ``floor`` is 2^-24 of the larger of the two values or of the
         tensor's rms, whichever is smaller. Both are at most their tensor wide forms, so this band is
-        never wider than the tensor wide one."""
+        never wider than the tensor wide one. A sort or topk (``pair_idx`` = (dim, the run's indices,
+        float64's)) compares two values at each place, so its noise is their OWN two errors, never the row's largest:
+        one large, imprecise value in the row must not widen the band of two small ones (review 11-30)."""
         dx = (x32 - x64).abs()
         dx = torch.where(torch.isfinite(dx), dx, torch.zeros_like(dx))
         try:
@@ -4569,6 +5810,9 @@ class CompiledProgram:
                 w = torch.nn.functional.max_pool2d(
                     dx, k, _pair(a.get("stride") or a["kernel_size"]), _pair(a.get("padding", 0)),
                     _pair(a.get("dilation", 1)), ceil_mode=bool(a.get("ceil_mode", False)))
+            elif pair_idx is not None:             # sort, topk: the two compared values' own errors
+                pd, pg, pn = pair_idx
+                w = 0.5 * (dx.gather(pd, pg) + dx.gather(pd, pn))
             elif n.op in _ROUTE_DECISION_OPS:
                 w = dx.amax(n.attrs.get("dim", -1) % x64.dim(), keepdim=True).expand(d64.shape)
             elif n.attrs.get("dim") is None:
@@ -4643,7 +5887,7 @@ class CompiledProgram:
 
     def _noise_verdict(self, inputs, outs, rt, dev) -> bool:
         """The end to end check of a float32 training step (end_to_end="noise"; docs/TRAINING.md,
-        Verified by default). False when it cannot run (no float32 evaluation of an op): the older
+        What is checked, and when). False when it cannot run (no float32 evaluation of an op): the older
         rules then judge the call. Raises ProgramMismatchError on a refusal."""
         prog = self.program
         taken = {vid: t for vid, t in (rt.decisions or {}).items() if t is not None}
@@ -4691,8 +5935,13 @@ class CompiledProgram:
                 break
             feed = list(inputs) + [outs[c] for c in cuts]
             try:
-                r_sub = self._ref_run(sub, feed, dev, overrides=over)
-                e_sub = self._ref_run(sub, feed, f32dev, dtype=torch.float32, overrides=over)
+                # one output group at a time on the CPU when they do not fit (_grouped_ref_run)
+                r_sub = self._grouped_ref_run(sub, feed, dev, overrides=over)
+                sub_groups = getattr(r_sub, "groups", None)
+                e_sub = (self._grouped_ref_run(sub, feed, None, dtype=torch.float32, overrides=over,
+                                               groups=sub_groups)
+                         if sub_groups is not None and f32dev is None else
+                         self._ref_run(sub, feed, f32dev, dtype=torch.float32, overrides=over))
             except Exception as e:  # noqa: BLE001 (refuse rather than skip: no verdict for these outputs)
                 _verifier_fault(f"a part of program {self.program.name!r} for the noise verdict", e)
                 r_sub = e_sub = None
@@ -4741,6 +5990,13 @@ class CompiledProgram:
         self.near_ties = flips
         self.max_error = max(self.max_error, worst)
         self._warn_near_ties(flips, stacklevel=5)
+        if not self._writes_state:
+            # end_to_end="noise" asked for on a call that writes no state: an output over the fixed bar
+            # is named like under the other rules (a training step logs its accepts, _noise_misses)
+            self._note_derived_accepts(
+                [dict({"output": r["output"], "error": r["error"], "fixed_bar": tol, "noise_bar": r["bar"],
+                       "float32_error": r["float32_error"]}, **(r.get("derived") or {}))
+                 for r in rows if "float32_error" in r and math.isfinite(r["error"])], tol)
         return True
 
     # ------------------------------------------------------------------ decisions, shared by every verdict
@@ -4753,17 +6009,27 @@ class CompiledProgram:
 
     def _route_replay(self) -> bool:
         """Does a verified call record topk routes? Where an independent evaluation of this precision
-        measures the scores' noise: float32 (torch's own float32 kernels) and mixed=True (the declared
-        precision, emulate_precision). A 16 bit program without mixed=True computes every value in
-        the working precision whatever it declares, which no evaluation here models: rules unchanged."""
-        return self.opts.dtype == "float32" or bool(self.opts.mixed)
+        measures the scores' noise: float32 (torch's own float32 kernels), mixed=True (the declared
+        precision, emulate_precision) and a 16 bit program (12-01): the reference rounding every
+        value to its declared 16 bit dtype (emulate_precision) is the independent evaluation. Before,
+        a float16 routed MoE whose router chose another expert on a near tie than float64 failed end
+        to end (0.151 against 0.0635, every region passing alone): the float64 reference ran the other
+        expert. A value declared wider than the 16 bit working precision is not rounded there, so its
+        noise is underestimated: a flip on it is judged far and refused, never wrongly accepted."""
+        return self.opts.dtype in ("float32", "float16", "bfloat16") or bool(self.opts.mixed)
+
+    def _sixteen(self) -> bool:
+        """A 16 bit program without mixed=True: its decisions' noise is measured by emulate_precision."""
+        return self.opts.dtype in ("float16", "bfloat16") and not self.opts.mixed
 
     def _noise_factor(self) -> float:
         """A decision is a near tie within this many times the measured noise of its operands:
         NOISE_FACTOR for float32, the mixed bars' MIXED_FACTOR for the declared mixed precision."""
-        return MIXED_FACTOR if self.opts.mixed else NOISE_FACTOR
+        return MIXED_FACTOR if (self.opts.mixed or self._sixteen()) else NOISE_FACTOR
 
     def _noise_name(self) -> str:
+        if self._sixteen():
+            return f"{self.opts.dtype} (emulated)"
         return f"{self.opts.dtype} mixed precision" if self.opts.mixed else "float32"
 
     def _window_values(self) -> set:
@@ -4790,6 +6056,8 @@ class CompiledProgram:
             stack.extend(x for x in n.inputs if x is not None)
         sub = Program(f"{prog.name}_scores", list(prog.inputs), list(prog.params), prog.param_data,
                       [n for n in prog.nodes if id(n) in need], outs, dict(prog.symbols))
+        if self._sixteen():
+            return _round_every_float(sub, torch.float16 if self.opts.dtype == "float16" else torch.bfloat16)
         return emulate_precision(sub)
 
     def _replay_decisions(self, inputs, taken, dev, lazy: bool = False, extra=None):
@@ -4820,8 +6088,11 @@ class CompiledProgram:
         if extra:            # W8A8 quant_linear boundaries: taken as given, never judged as decisions
             over = {**(over or {}), **extra}
         f32dev = self._f32_device()
-        refs = self._ref_run(self._reference_program(), inputs, dev, overrides=over,
-                             capture=cap64 if want else None)
+        # on the CPU, one output group at a time when the float64 outputs do not fit beside the checks
+        # (2026-11-30: the 94M Llama AdamW step's whole program replay held every output at once)
+        refs = self._grouped_ref_run(self._reference_program(), inputs, dev, overrides=over,
+                                     capture=cap64 if want else None)
+        groups = getattr(refs, "groups", None)
 
         def differs(n):
             nat, got = cap64.get(id(_decision_value(n))), taken[id(_decision_value(n))]
@@ -4829,12 +6100,17 @@ class CompiledProgram:
                     and bool((got.to(nat.device) != nat.to(got.dtype)).any()))
         e32 = None
         if not lazy:
-            e32 = self._ref_run(prog, inputs, f32dev, dtype=torch.float32, overrides=over,
-                                capture=cap32 if want else None)
+            if groups is not None and f32dev is None:
+                e32 = self._grouped_ref_run(prog, inputs, None, dtype=torch.float32, overrides=over,
+                                            capture=cap32 if want else None, groups=groups)
+            else:
+                e32 = self._ref_run(prog, inputs, f32dev, dtype=torch.float32, overrides=over,
+                                    capture=cap32 if want else None)
         elif any(differs(n) for n in dec_nodes):
             try:
                 # mixed=True: the declared precision is the independent evaluation, not float32 everywhere
-                self._ref_run(self._scores_program(want) if self.opts.mixed else prog, inputs, f32dev,
+                self._ref_run(self._scores_program(want) if (self.opts.mixed or self._sixteen()) else prog,
+                              inputs, f32dev,
                               dtype=torch.float32, overrides=over, capture=cap32)
             except Exception as e:  # noqa: BLE001 (no float32 evaluation: no measured noise, the floor alone)
                 _verifier_fault(f"the float32 scores of program {self.program.name!r}", e)
@@ -4863,7 +6139,7 @@ class CompiledProgram:
             f"not a near tie. {regions}, so a value reaching the "
             f"decision is wrong.\nThe result was not returned.",
             program=prog.name, region=prog.name, op=bad[0]["op"], value=bad[0]["value"],
-            error=far, tolerance=self._noise_factor() * bad[0]["noise"], stage="end_to_end")
+            error=far, tolerance=self._noise_factor() * bad[0]["noise"], stage="end_to_end", decisions=True)
 
     def _warn_near_ties(self, flips, stacklevel: int) -> None:
         if not flips:

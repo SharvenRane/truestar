@@ -7,6 +7,8 @@ import pytest
 import torch
 from torch import nn
 
+from _backend_flags import backend_flags  # noqa: F401  (a fixture)
+
 import truestar
 from truestar.check import _decisions
 from truestar.compare import DIVERGENT, OK, SUSPECT, diff_tensors
@@ -159,9 +161,19 @@ def test_clean_models_report_clean(make, inp):
 
 
 @needs_cuda
-def test_sub_threshold_noise_is_not_flagged():
-    rep = run(MLP(fault=DeviceFault(ACCEL_TYPE, "noise", 1e-7)), torch.randn(32, 16))
-    assert result(rep, ACCEL).status == OK, rep.to_text()
+def test_sub_threshold_noise_is_not_flagged(monkeypatch):
+    # The fixed floors stay quiet on noise of 1e-7 relative. That noise sits on a module whose
+    # correct result is an exact copy, so it is about two float32 ulps of error that no correct
+    # kernel makes: the derived bound (TS017, test_check_bound.py) reports it as SUSPECT on that
+    # module, never as divergence, and with the bound off the check is clean as before.
+    model, x = MLP(fault=DeviceFault(ACCEL_TYPE, "noise", 1e-7)), torch.randn(32, 16)
+    monkeypatch.setenv("TRUESTAR_CHECK_BOUND", "off")
+    assert result(run(model, x), ACCEL).status == OK
+    monkeypatch.setenv("TRUESTAR_CHECK_BOUND", "on")
+    r = result(run(model, x), ACCEL)
+    assert r.status == SUSPECT and "TS017" in r.codes, r.codes
+    assert not {"TS010", "TS011", "TS012"} & set(r.codes), r.codes
+    assert [l.name for l in r.layers if l.status != OK] == ["fault"]
 
 
 # ----------------------------------------------------------------------------- finds real faults
@@ -391,10 +403,10 @@ def test_suspect_module_is_not_called_divergent_in_the_text():
 
 
 @pytest.mark.skipif(ACCEL not in ("cuda", "rocm"), reason="TF32 exists on CUDA and ROCm only")
-def test_tf32_threshold_only_for_modules_with_matmul_or_conv(monkeypatch):
+def test_tf32_threshold_only_for_modules_with_matmul_or_conv(backend_flags):
     """With TF32 on, a module with no matmul or convolution keeps the float32 threshold, so an
     error of 1e-3 in it is flagged instead of hiding under the TF32 threshold of 5e-3."""
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    backend_flags.set(torch.backends.cuda.matmul, "allow_tf32", True)
     torch.manual_seed(0)
     rep = truestar.check(MLP(fault=DeviceFault(ACCEL_TYPE, "scale", 1e-3)), torch.randn(32, 16),
                          backends=[ACCEL], drill_ops=False)

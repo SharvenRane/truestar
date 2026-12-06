@@ -138,7 +138,7 @@ def test_pinned_setting_ignores_torch(pinned, torch_precision):
 def test_native_function_follows_torch(torch_precision):
     ex = CompiledExecutor("cuda")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def f(x: Tensor["B", 384], w: Tensor[384, 256]) -> Tensor["B", 256]:
         return ops.relu(x @ w)
 

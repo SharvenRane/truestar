@@ -18,7 +18,7 @@ Interop: DLPack exchange and safetensors weights, both checked (docs/INTEROP.md)
 | [`to_dlpack`](#to_dlpack) | function | The DLPack capsule of a torch tensor, for a consumer that takes capsules. |
 | [`LoadedWeights`](#loadedweights) | class | The checked tensors (a mapping, so ``fn(x, **w)`` works) and what was checked. |
 | [`LoadReport`](#loadreport) | class | What a safetensors load did: ``path``, tensor count and bytes, whether it memory mapped, which unaligned |
-| [`SafetensorsError`](#safetensorserror) | exception | A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable. |
+| [`SafetensorsError`](#safetensorserror) | exception | A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable (a slug); |
 | [`SaveHandle`](#savehandle) | class | A save running on the writer thread. ``result()`` waits and returns what the save returned (a |
 | [`flush_saves`](#flush_saves) | function | Wait for every save still running and return how many finished. Raises the first error any |
 | [`load_file`](#load_file) | function | Every tensor in the file, after the header is validated. With ``mmap`` (default) CPU tensors are |
@@ -51,7 +51,7 @@ method: `to_dict(self)`
 The error as a JSON ready dict.
 
 Returns:
-    dict with "code", "message" and "suggestion".
+    dict with "code" (the slug), "ts_code" (TS2176), "message" and "suggestion".
 ```
 
 ## DLPackInfo
@@ -156,7 +156,7 @@ Raises:
 
 ## LoadedWeights
 
-class: `LoadedWeights(tensors, data_inputs, report, check_errors, program=None, tied=<_HAS_DEFAULT_FACTORY_CLASS>)`
+class: `LoadedWeights(tensors, data_inputs, report, check_errors, program=None, tied=<_HAS_DEFAULT_FACTORY_CLASS>, arith_profile=None)`
 
 ```text
 The checked tensors (a mapping, so ``fn(x, **w)`` works) and what was checked.
@@ -168,6 +168,7 @@ Args:
     check_errors: per output, the relative error against the recorded reference, a list of float; None when the file has no record.
     program: for an IR program target, the program with these parameters; default None.
     tied: module names filled through a tied weight, mapped to the file name used, a dict, default empty.
+    arith_profile: the ``truestar.arithprofile.ProfileReport`` when the file declares a reference arithmetic profile, default None.
 ```
 
 ## LoadReport
@@ -193,7 +194,8 @@ Args:
 exception: `SafetensorsError(code, summary, problems=(), suggestion='')`
 
 ```text
-A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable.
+A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable (a slug);
+``ts_code`` is the TS code, TS2177.
 
 Args:
     code: the stable slug of the problem (for example "safetensors_mismatch"), a str.
@@ -210,7 +212,8 @@ method: `to_dict(self)`
 The error as a JSON ready dict.
 
 Returns:
-    dict with "code", "summary", "problems" (every problem found) and "suggestion".
+    dict with "code" (the slug), "ts_code" (TS2177), "summary", "problems" (every problem found)
+    and "suggestion".
 ```
 
 ## SaveHandle
@@ -293,7 +296,7 @@ Raises:
 
 ## load_weights
 
-function: `load_weights(path, into, *, device='cpu', mmap=True, strict=True, cast=False, verify=True, assign=False, rename=None)`
+function: `load_weights(path, into, *, device='cpu', mmap=True, strict=True, cast=False, verify=True, assign=False, rename=None, allow_published_model=False)`
 
 ```text
 Load ``path`` into a native function, an IR program or a module, after checking every tensor.
@@ -308,6 +311,12 @@ callable (file name -> name in the target, None leaves the tensor out) or a dict
 prefixes, applied before the check, for checkpoints whose names differ from the target's
 (``{"model.": ""}``).
 
+A file whose metadata declares a reference arithmetic profile (``truestar.arith_profile``,
+docs/ARITH_PROFILE.md) is honoured or refused before anything is loaded: into a module on the CPU
+the declared layers are replaced by ``truestar.arithprofile.EmulatedLinear`` layers holding the same
+parameters (``out.arith_profile`` says which); any other target or device is TS1106, an unvalidated
+unit TS1105, a malformed profile TS1104. A file without it loads exactly as before.
+
 Args:
     path: a .safetensors file, or a Hugging Face sharded checkpoint (its folder or its model.safetensors.index.json).
     into: a native function, an IR program or a torch module to load into.
@@ -318,6 +327,7 @@ Args:
     verify: rerun the reference record when the file has one, default True.
     assign: a module takes the loaded tensors themselves (zero copy from the memory map) instead of copying into its parameters, default False.
     rename: a callable (file name to name in the target, None leaves the tensor out) or a dict of name prefixes, applied before the check, default None.
+    allow_published_model: emulate a declared unit that follows a published description Truestar never validated on a device (it carries TS1094), default False (TS1105).
 Returns:
     a LoadedWeights.
 Raises:
@@ -453,7 +463,7 @@ Returns:
 
 ## save_weights
 
-function: `save_weights(path, weights, *, check=None, check_inputs=None, sizes=None, metadata=None)`
+function: `save_weights(path, weights, *, check=None, check_inputs=None, sizes=None, metadata=None, arith_profile=None)`
 
 ```text
 ``save_file`` plus, with ``check=model``, the reference record in ``__metadata__``.
@@ -465,6 +475,8 @@ Args:
     check_inputs: example inputs for the record, needed for a module, default None.
     sizes: values for the symbolic dims of the example inputs, a dict, default None.
     metadata: a mapping from str to str stored under __metadata__, default None.
+    arith_profile: a ``truestar.arithprofile.ArithProfile`` stored under ``truestar.arith_profile``, the
+        accumulation the declared layers were trained with (docs/ARITH_PROFILE.md), default None (no profile).
 Returns:
     path.
 Raises:

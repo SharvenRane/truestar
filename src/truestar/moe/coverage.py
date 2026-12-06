@@ -12,7 +12,11 @@ An experts module is covered when all of these hold, checked on the instance:
   stored or transposed, with or without biases per expert (``layout``);
 * the default gate ``act(gate) * up`` with a callable ``act_fn``, or the module's own
   ``_apply_gate`` (gpt-oss's clamped SwiGLU);
-* or Llama 4's dense block (``DENSE_EXPERTS``).
+* or Llama 4's dense block (``DENSE_EXPERTS``);
+* an optional norm after each expert: the module's own ``post_expert_norm`` when the class declares
+  ``has_post_expert_norm`` (Muse Spark), or an RMSNorm with one weight row per expert in a subclass
+  listed in ``PER_EXPERT_NORM`` (Ergo). Any other subclass that replaces the experts forward with
+  steps of its own is refused: the static form would run the parent's forward without them.
 
 Lowering is per instance: ``lowered(model)`` replaces each covered experts module's forward by one
 ``torch.ops.truestar.moe_experts`` call (the IR op ``moe_experts``, run routed when compiled; the
@@ -65,7 +69,7 @@ def _dense_reason(m: torch.nn.Module, block: Optional[torch.nn.Module] = None) -
     if cls.__name__ not in DENSE_EXPERTS or cls.__module__ != _DENSE_MODULE:
         return "not a dense experts class"
     if "forward" in m.__dict__:
-        return "its forward is replaced on the instance"
+        return "[TS943] its forward is replaced on the instance"
     params = list(inspect.signature(cls.forward).parameters)
     if params != ["self", "hidden_states"]:
         return f"{cls.__name__}.forward takes {params[1:]}, not the dense (hidden_states) form"
@@ -78,8 +82,12 @@ def _dense_reason(m: torch.nn.Module, block: Optional[torch.nn.Module] = None) -
     if block is not None:
         if type(block).__name__ != DENSE_EXPERTS[cls.__name__] or type(block).__module__ != _DENSE_MODULE:
             return f"its block is {type(block).__name__}, not {DENSE_EXPERTS[cls.__name__]}"
-        if "forward" in block.__dict__ or getattr(block, "experts", None) is not m:
-            return "its block's forward is replaced or does not hold these experts as .experts"
+        from .known import forward_reason
+        why = forward_reason(block)
+        if why is not None:
+            return why.replace("[TS943] its forward", "[TS943] its block's forward")
+        if getattr(block, "experts", None) is not m:
+            return "its block does not hold these experts as .experts"
         if not all(hasattr(block, a) for a in ("router", "shared_expert", "hidden_dim")):
             return "its block has no router, shared_expert or hidden_dim"
     return None
@@ -103,6 +111,62 @@ def _dense_block_forward(self, hidden_states):
     return out + routed_out.sum(dim=0), router_logits
 
 
+# transformers 4.x gpt-oss experts: weights stored [E, H, 2I] and [E, I, H] with per expert biases,
+# the gate and up halves interleaved, and the clamped SwiGLU written inline in the class forward
+# (no ``_apply_gate``, no ``is_transposed`` flag); the class forward takes the router's dense
+# [T, E] scores as ``routing_weights``. Lowered with the same ops in the same order (``_legacy_glu``).
+_LEGACY_GPTOSS = ("GptOssExperts", "transformers.models.gpt_oss.modeling_gpt_oss")
+
+
+def _is_legacy_gptoss(m: torch.nn.Module) -> bool:
+    cls = type(m)
+    return ((cls.__name__, cls.__module__) == _LEGACY_GPTOSS and getattr(cls, "_apply_gate", None) is None
+            and isinstance(getattr(m, "alpha", None), float) and isinstance(getattr(m, "limit", None), float))
+
+
+def _legacy_glu(m: torch.nn.Module, h: torch.Tensor) -> torch.Tensor:
+    """The 4.x gpt-oss gate on one expert's [T, 2I] projection, in the class's own op order."""
+    gate, up = h[..., ::2], h[..., 1::2]
+    gate = gate.clamp(min=None, max=m.limit)
+    up = up.clamp(min=-m.limit, max=m.limit)
+    return (up + 1) * (gate * torch.sigmoid(gate * m.alpha))
+
+
+# Subclasses of a ``use_experts_implementation`` experts class that keep the parent's projections and
+# add an RMSNorm with its own weight row per expert, after each route's down projection and before
+# the routing weight (class -> transformers module). Each route is normed on its own; the class's
+# forward writes that as one row per route. Ergo: ``post_expert_norm.weight [E, H]`` in float32, the
+# norm computed in float32 and cast back to the projections' dtype, the routes summed in float32.
+PER_EXPERT_NORM = {"ErgoExperts": "transformers.models.ergo.modeling_ergo"}
+
+
+def _decorated_forward(f) -> bool:
+    """True for the forward ``use_experts_implementation`` installs (it wraps the class's own)."""
+    return getattr(f, "__wrapped__", None) is not None and getattr(f, "__name__", "") == "forward"
+
+
+def _post_norm(m: torch.nn.Module, E: int, H: int) -> Tuple[Optional[str], Optional[str]]:
+    """(kind, None): the norm after each expert ("module", "per_expert" or "" for none), or
+    (None, why not) for an experts class whose forward adds steps the lowering does not know."""
+    cls = type(m)
+    own = cls.__dict__.get("forward")
+    wrapped = own is not None and not _decorated_forward(own) and any(
+        _decorated_forward(b.__dict__.get("forward")) for b in cls.__mro__[1:])
+    if wrapped:
+        norm = getattr(m, "post_expert_norm", None)
+        w = getattr(norm, "weight", None)
+        if (PER_EXPERT_NORM.get(cls.__name__) == cls.__module__ and isinstance(w, torch.Tensor)
+                and tuple(w.shape) == (E, H) and isinstance(getattr(norm, "eps", None), float)):
+            return "per_expert", None
+        return None, (f"its experts class {cls.__name__} replaces the experts forward with steps of its own, "
+                      "which the lowering does not read")
+    if getattr(m, "has_post_expert_norm", False):
+        if not isinstance(getattr(m, "post_expert_norm", None), torch.nn.Module):
+            return None, "its experts apply a norm after each expert, but have no post_expert_norm module"
+        return "module", None
+    return "", None
+
+
 def layout(m: torch.nn.Module) -> Tuple[Optional[Dict[str, object]], Optional[str]]:
     """(layout, None) when ``m`` is an experts module the static form lowers, else (None, why not).
 
@@ -112,9 +176,8 @@ def layout(m: torch.nn.Module) -> Tuple[Optional[Dict[str, object]], Optional[st
     on the concatenated halves, or the module's own, such as gpt-oss's clamped SwiGLU on interleaved
     halves), or no gate (``up_proj`` then ``act_fn``, Nemotron H); optional biases per expert."""
     has_gate = getattr(m, "has_gate", True)
-    tr = bool(getattr(m, "is_transposed", False))
-    if getattr(m, "has_post_expert_norm", False):
-        return None, "its experts apply a norm after each expert, which the lowering does not express"
+    legacy = _is_legacy_gptoss(m)
+    tr = legacy or bool(getattr(m, "is_transposed", False))
     first = "gate_up_proj" if has_gate else "up_proj"
     gu, dn = getattr(m, first, None), getattr(m, "down_proj", None)
     if not (isinstance(gu, torch.Tensor) and isinstance(dn, torch.Tensor)):
@@ -142,27 +205,41 @@ def layout(m: torch.nn.Module) -> Tuple[Optional[Dict[str, object]], Optional[st
                           f"[E, {H}]")
     else:
         biases = (None, None)
-    default = _default_gate(m)
+    default = _default_gate(m) and not legacy
     if has_gate and default and not getattr(m, "is_concatenated", True):
         return None, "its gate and up halves are interleaved but its gate is the default chunk in two"
     if (not has_gate or default) and not callable(getattr(m, "act_fn", None)):
         return None, "its experts have no act_fn"
+    post, why = _post_norm(m, E, H)
+    if post is None:
+        return None, why
     return {"gate": has_gate, "transposed": tr, "first": first, "biases": biases is not None and biases[0] is not None,
-            "default_gate": has_gate and default, "experts": E}, None
+            "default_gate": has_gate and default, "experts": E, "legacy_gptoss": legacy, "post_norm": post}, None
 
 
-def experts_reason(m: torch.nn.Module) -> Optional[str]:
-    """None when ``m`` is an experts module Truestar lowers, else why not (one sentence)."""
-    if type(m).__name__ in DENSE_EXPERTS:
+def experts_reason(m: torch.nn.Module, check: bool = False) -> Optional[str]:
+    """None when ``m`` is an experts module Truestar lowers, else why not (one sentence). A reason
+    that starts ``[TS943]`` or ``[TS944]`` is raised with that code (ir/refusals.py). ``check``: also
+    run the float64 check of the static form (moe/known.py; cached)."""
+    from .known import float64_reason, forward_reason
+    cls = type(m)
+    why = forward_reason(m, listed=PER_EXPERT_NORM.get(cls.__name__) == cls.__module__)
+    if why is not None:
+        return why
+    if cls.__name__ in DENSE_EXPERTS:
         return _dense_reason(m)
-    return layout(m)[1]
+    lay, why = layout(m)
+    if why is None and check:
+        why = float64_reason(m, lay)
+    return why
 
 
 def _grouped_ok(m: torch.nn.Module) -> bool:
     """The grouped eager form (``grouped_experts``) covers the plain layout only: [E, 2I, H] and
     [E, H, I], the default gate, no biases."""
     lay, _ = layout(m)
-    return lay is not None and lay["gate"] and lay["default_gate"] and not lay["transposed"] and not lay["biases"]
+    return (lay is not None and lay["gate"] and lay["default_gate"] and not lay["transposed"] and not lay["biases"]
+            and not lay["post_norm"])
 
 
 def _is_moe_class(name: str) -> bool:
@@ -175,7 +252,14 @@ def _capacity(m: torch.nn.Module) -> bool:
 
 
 def scan(model: torch.nn.Module) -> Tuple[List[str], Dict[str, str]]:
-    """(paths of covered experts modules, {path: reason} for every MoE layer that is not covered)."""
+    """(paths of covered experts modules, {path: reason} for every MoE layer that is not covered).
+
+    A covered experts module that is not lifted by an active ``lowered`` context is also reported
+    under its block's path, with the reason that the export did not run inside ``lowered``.
+
+    Args:
+        model: the module to scan; it is not changed.
+    """
     covered, refused = [], {}
     mods = dict(model.named_modules())
     for path, m in mods.items():
@@ -183,8 +267,15 @@ def scan(model: torch.nn.Module) -> Tuple[List[str], Dict[str, str]]:
             refused[path] = ("expert capacity dropping: tokens over an expert's capacity are dropped, which "
                              "the lowering does not express")
             continue
+        if type(m).__name__ in LEGACY_BLOCKS:
+            why = _legacy_block_reason(m)
+            if why is None:
+                covered.append(path)
+            else:
+                refused[path] = why
+            continue
         if hasattr(m, "gate_up_proj") or (type(m).__name__.endswith("Experts") and _is_moe_class(type(m).__name__)):
-            why = experts_reason(m)
+            why = experts_reason(m, check=True)
             if why is None and type(m).__name__ in DENSE_EXPERTS:     # the block must be its own too
                 why = _dense_reason(m, mods.get(path.rsplit(".", 1)[0] if "." in path else ""))
             if why is None:
@@ -194,7 +285,7 @@ def scan(model: torch.nn.Module) -> Tuple[List[str], Dict[str, str]]:
     lifted = lifted_paths() or set()
     for c in covered:
         if c not in lifted:     # covered, but this export does not run the static form
-            parent = c.rsplit(".", 1)[0] if "." in c else ""
+            parent = c if type(mods[c]).__name__ in LEGACY_BLOCKS else (c.rsplit(".", 1)[0] if "." in c else "")
             refused.setdefault(parent, "its experts are covered by truestar.moe, but this export did not run inside "
                                        "truestar.moe.lowered(model) (ir.import_module does)")
     return covered, refused
@@ -247,11 +338,18 @@ def _expert(m: torch.nn.Module, lay: Dict[str, object]):
         elif lay["default_gate"]:       # a class of the user's own has no _apply_gate
             gate, up = h.chunk(2, dim=-1)
             h = m.act_fn(gate) * up
+        elif lay.get("legacy_gptoss"):
+            h = _legacy_glu(m, h)
         else:
             h = m._apply_gate(h)
         y = lin(h, m.down_proj[e])
         if b2 is not None:
             y = y + b2[e]
+        if lay["post_norm"] == "module":
+            y = m.post_expert_norm(y)
+        elif lay["post_norm"] == "per_expert":
+            norm = m.post_expert_norm
+            y = (F.rms_norm(y.float(), (y.shape[-1],), eps=norm.eps) * norm.weight[e]).to(y.dtype)
         return y
     return apply
 
@@ -268,13 +366,67 @@ def _static_forward(self, hidden_states, top_k_index, top_k_weights):
     lay, why = layout(self)
     if lay is None:   # changed after the scan (a test mutates a module inside the context)
         raise ValueError(f"[TS940] {type(self).__name__}: {why}")
-    if lay["gate"] and lay["default_gate"] and not lay["transposed"] and not lay["biases"]:
+    if _grouped_ok(self):
         return static_experts(hidden_states, top_k_index, top_k_weights, self.gate_up_proj, self.down_proj,
                               self.act_fn)
-    # Nemotron H accumulates in the routing weights' dtype and casts at the end; the others in x's
-    acc = top_k_weights.dtype if not lay["gate"] else None
+    # Nemotron H and Ergo accumulate in the routing weights' dtype and cast at the end; the others in x's
+    acc = top_k_weights.dtype if not lay["gate"] or lay["post_norm"] == "per_expert" else None
     out = static_experts_fn(hidden_states, top_k_index, top_k_weights, lay["experts"], _expert(self, lay), acc)
     return out.to(hidden_states.dtype)
+
+
+def _legacy_gptoss_forward(self, hidden_states, router_indices=None, routing_weights=None):
+    """Inside ``lowered``, for the 4.x gpt-oss experts: the class's call form (tokens possibly
+    [B, S, H], the router's dense [T, E] scores) mapped onto the static form. The weight of a routed
+    expert is its entry of the dense scores, read with a gather (exact)."""
+    lay, why = layout(self)
+    if lay is None:
+        raise ValueError(f"[TS940] {type(self).__name__}: {why}")
+    batch = hidden_states.shape[0]
+    x = hidden_states.reshape(-1, self.hidden_size)
+    w = routing_weights.gather(1, router_indices)
+    out = static_experts_fn(x, router_indices, w, lay["experts"], _expert(self, lay))
+    return out.to(hidden_states.dtype).view(batch, -1, self.hidden_size)
+
+
+# transformers 4.x MoE blocks that hold their experts as a list of MLP modules and route in the
+# block's own forward (softmax in float32, top k, optional renormalization, a sigmoid gated shared
+# expert). ``_legacy_block_forward`` runs the same ops in the same order, with the per expert loop
+# over the tokens each expert got replaced by the static form (every expert on every token, the
+# unrouted ones adding an exact zero), which torch.export traces without a data dependent size.
+LEGACY_BLOCKS = {"Qwen3NextSparseMoeBlock": "transformers.models.qwen3_next.modeling_qwen3_next"}
+
+
+def _legacy_block_reason(b: torch.nn.Module) -> Optional[str]:
+    cls = type(b)
+    if LEGACY_BLOCKS.get(cls.__name__) != cls.__module__:
+        return "not a listed 4.x MoE block"
+    from .known import forward_reason
+    why = forward_reason(b)
+    if why is not None:
+        return why
+    ex = getattr(b, "experts", None)
+    if not isinstance(ex, torch.nn.ModuleList) or len(ex) != getattr(b, "num_experts", -1):
+        return "its experts are not a list of num_experts modules"
+    if not isinstance(getattr(b, "gate", None), torch.nn.Linear) or not isinstance(getattr(b, "top_k", None), int):
+        return "its router is not a gate Linear with an integer top_k"
+    if not all(hasattr(b, a) for a in ("norm_topk_prob", "shared_expert", "shared_expert_gate")):
+        return "its block has no norm_topk_prob, shared_expert or shared_expert_gate"
+    return None
+
+
+def _legacy_block_forward(self, hidden_states):
+    batch, seq, hdim = hidden_states.shape
+    x = hidden_states.view(-1, hdim)
+    logits = self.gate(x)
+    probs = F.softmax(logits, dim=1, dtype=torch.float)
+    w, idx = torch.topk(probs, self.top_k, dim=-1)
+    if self.norm_topk_prob:
+        w = w / w.sum(dim=-1, keepdim=True)
+    w = w.to(x.dtype)
+    out = static_experts_fn(x, idx, w, len(self.experts), lambda t, e: self.experts[e](t))
+    shared = torch.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+    return (out + shared).reshape(batch, seq, hdim), logits
 
 
 def _grouped_forward(self, hidden_states, top_k_index, top_k_weights):
@@ -285,11 +437,23 @@ def _grouped_forward(self, hidden_states, top_k_index, top_k_weights):
 @contextlib.contextmanager
 def lowered(model: torch.nn.Module) -> Iterator[Dict[str, object]]:
     """Lower every covered experts module of ``model`` to the static form while the block runs, and
-    lift TS940 for those blocks (paths and classes). Restores the modules on exit."""
+    lift TS940 for those blocks (paths and classes). Restores the modules on exit.
+
+    Args:
+        model: the module whose covered experts are lowered; their ``forward`` is replaced in place
+            for the duration of the block.
+
+    Yields:
+        ``{"lowered": covered paths, "refused": {path: reason}}``.
+    """
     covered, refused = scan(model)
     mods = dict(model.named_modules())
     paths, classes = set(), set()
     for c in covered:
+        if type(mods[c]).__name__ in LEGACY_BLOCKS:     # the block itself, router and experts inside it
+            paths.add(c)
+            classes.add(type(mods[c]).__name__)
+            continue
         parent = c.rsplit(".", 1)[0] if "." in c else ""
         block = mods[parent]
         paths.add(c)
@@ -307,6 +471,15 @@ def lowered(model: torch.nn.Module) -> Iterator[Dict[str, object]]:
     saved = []
     for c in covered:
         m = mods[c]
+        if type(m).__name__ in LEGACY_BLOCKS:
+            saved.append((m, m.__dict__.get("forward")))
+            m.forward = types.MethodType(_legacy_block_forward, m)
+            continue
+        if _is_legacy_gptoss(m):
+            saved.append((m, m.__dict__.get("forward")))
+            m.__dict__["_truestar_act"] = None
+            m.forward = types.MethodType(_legacy_gptoss_forward, m)
+            continue
         if is_dense(m):     # Llama 4: the block runs with explicit shapes, the experts unchanged
             parent = c.rsplit(".", 1)[0] if "." in c else ""
             m = mods[parent]
@@ -336,7 +509,11 @@ def lowered(model: torch.nn.Module) -> Iterator[Dict[str, object]]:
 
 def use_grouped(model: torch.nn.Module) -> List[str]:
     """Eager: run every covered experts module with ``grouped_experts`` and every MoE router's topk
-    under the tie rule. Returns the experts paths. Undo with ``restore(model)``."""
+    under the tie rule. Returns the experts paths. Undo with ``restore(model)``.
+
+    Args:
+        model: the module; the covered experts and their blocks get a new ``forward`` in place.
+    """
     covered, _ = scan(model)
     mods = dict(model.named_modules())
     covered = [c for c in covered if _grouped_ok(mods[c])]   # other layouts keep their eager forward
@@ -361,6 +538,11 @@ def use_grouped(model: torch.nn.Module) -> List[str]:
 
 
 def restore(model: torch.nn.Module) -> None:
+    """Undo ``use_grouped``: put back the ``forward`` every patched module had before.
+
+    Args:
+        model: the module passed to ``use_grouped``.
+    """
     for m in model.modules():
         if "_truestar_saved_forward" in m.__dict__:
             f = m.__dict__.pop("_truestar_saved_forward")

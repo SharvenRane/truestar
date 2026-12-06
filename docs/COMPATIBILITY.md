@@ -11,15 +11,50 @@ date.
 |---|---|---|---|
 | Python | 3.10 to 3.13 | 3.10, 3.11, 3.12, 3.13 | |
 | torch | 2.8 to 2.15 (`torch>=2.8,<2.16` in pyproject) | 2.1.2, 2.5.1, 2.6.0, 2.7.1, 2.8.0, 2.9.1, 2.10.0, 2.11.0, 2.15.0 | below 2.8 (see below); 2.16 and later until the suite passes there |
-| numpy | 1.26 to 2.5 | 1.26.4, 2.2.6, 2.4.6, 2.5.5 | 1.22 to 1.25 are declared but untested |
-| transformers (optional) | 4.48 to 5.24, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1 | |
-| numba (`cpu-kernels` extra) | 0.60 to 0.68 | 0.60.0, 0.61.2, 0.64.0, 0.67.0, 0.68.1 | |
+| numpy | 1.26 to 2.5 (`<3`) | 1.26.4, 2.2.6, 2.4.6, 2.5.5 | 1.22 to 1.25 are declared but untested |
+| transformers (optional) | 4.48 to 5.25, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1, 5.25.1 (the HF family suite, CPU and CUDA; docs/MODEL_COVERAGE.md "Coverage 6"; 5.25.1 again on CPU 2026-12-06, below) | |
+| numba (`cpu-kernels` extra) | 0.60 to 0.68 (`<0.69`) | 0.60.0, 0.61.2, 0.64.0, 0.67.0, 0.68.1 | |
 | onnx / onnxruntime (optional) | onnx 1.19 to 1.23, onnxruntime 1.23 to 1.32 | (1.19.1, 1.23.2) and (1.23.2, 1.32.0) | onnx 1.15 to 1.18 and onnxruntime 1.17 to 1.22 are declared but untested |
-| mcp (`mcp` extra) | 1.10 and later (`mcp>=1.10` in pyproject) | 1.10.1, 1.30.0 | 2.x server API served (on_list_tools/on_call_tool handlers), checked against a stand in Server class, no 2.x release in the matrix yet |
+| mcp (`mcp` extra) | 1.10 to 2.x (`mcp>=1.10,<3` in pyproject) | 1.10.1, 1.30.0 | 2.x server API served (on_list_tools/on_call_tool handlers), checked against a stand in Server class, no 2.x release in the matrix yet |
 | triton (GPU) | 3.6 (torch 2.11) | 3.6.0 | see the GPU section |
 
 pyproject.toml declares `torch>=2.8,<2.16`: 2.8 is the oldest torch the CPU matrix passes on
 (below), 2.15 the newest the full suite passes on. Python is `>=3.10` with classifiers 3.10 to 3.13.
+
+## Upper bounds
+
+Every runtime dependency and extra in `pyproject.toml` except `executorch` has an exclusive upper
+bound below the first release we have not run, so `pip install truestar` never resolves an untested
+release. `executorch` has no bound because it must match the installed torch ([EXPORT.md](EXPORT.md)); the `test`
+extra bounds only hypothesis (pinned):
+
+| dependency | bound | why there |
+|---|---|---|
+| torch | `<2.16` | each torch minor can change what `torch.export` records (2.14 rewrote istft's length as `Min(15*T + 10, 15*T + 20) - 10`) |
+| sympy | `<1.15` | symbolic shapes are sympy expressions; a minor changes simplification |
+| numpy | `<3` | next major |
+| numba (`cpu-kernels`) | `<0.69` | 0.x: a minor is a major |
+| safetensors (`serving`) | `<0.9` | 0.x: a minor is a major |
+| onnx, onnxruntime (`onnx`) | `<2` | next major |
+| mcp (`mcp`) | `<3` | next major (1.x and 2.x servers are both served) |
+| ai-edge-litert (`litert`) | `<3` | next major |
+
+transformers is not a dependency (the HF importers read whatever is installed), so it has no bound;
+the canary below runs transformers main every night instead.
+
+The rule for raising a bound: only after the upstream canary is green on that version. The canary
+(a nightly job on the maintainers' Linux box, outside this repository) runs: a fresh
+venv per Python (3.10 and 3.12), torch nightly from the PyTorch nightly CPU index, transformers
+main, and the newest numpy, sympy, onnx and onnxruntime, with Truestar installed WITHOUT its bounds
+so the new versions really load; then the public CI test selection (all of `tests/`) and the import
+and HF family checks. It writes a dated report, and any failure that was not there the night before
+is flagged for the owner. A new release that the canary has run green for the next minor (or major)
+is the evidence to raise its bound; a red night is fixed before the bound moves.
+
+The importer itself does not depend on how torch writes a size: each IR shape rule is checked
+against the size `torch.export` recorded by value over the symbols' declared ranges
+(`truestar.ir.core.dims_agree`), so a torch release that rewrites an expression without changing
+its value still imports. The bounds and the canary are the safety nets for real changes.
 
 ## How the CPU matrix is built
 
@@ -44,10 +79,53 @@ Each job builds the wheel, installs it into a fresh venv with exactly those vers
 file keeps pip from moving torch), checks the installed versions against the row, and runs the
 CPU tests from a copy of `tests/` outside the checkout, so they import the installed wheel:
 `test_codes_unique`, `test_optional_deps`, `test_check`, `test_agent` (MCP on both transports),
-`test_hf_models`, `test_conform`, `test_intref`, `test_kernel`, `test_custom_grad` and the vmap
+`test_hf_models`, `test_conform`, `test_intref`, `test_kernel`, `test_custom_grad` and the torch.vmap
 import test.
 
 ## Results
+
+### 2026-11-30, head of the 0.3 integration branch (5be9cd9a)
+
+The 20 Linux rows of `scripts/compat_matrix.py`, each in a fresh venv with exactly the pinned versions
+and the head wheel, the workflow's CPU test subset run from a copy outside the checkout (OVH Linux
+server, `-rfE`, full logs kept). Every supported row passes with 0 failures, the torch 2.15.0 rows
+included. The three torch floor probes below 2.8 fail as expected: 2.1.2 does not import
+(`torch.library.custom_op` and `torch.export.Dim` are missing), 2.5.1 fails 25 tests, 2.7.1 fails 117
+(batching randomness, export).
+
+Windows and macOS, GitHub Actions `compat-matrix.yml`, private run 46559552300 on commit 06e7e9d5 (2026-11-30; the Linux rows above ran on the base 5be9cd9a):
+
+| os | python | torch | transformers | result |
+|---|---|---|---|---|
+| macos | 3.10 | 2.8.0 | 4.48.3 | pass |
+| macos | 3.13 | 2.15.0 | 5.24.1 | pass |
+| windows | 3.10 | 2.8.0 | 4.48.3 | pass |
+| windows | 3.13 | 2.15.0 | 5.24.1 | NOT MEASURED: stopped at the old 20 min job cap (not a test failure); the rerun with a 45 min cap was refused because the account's Actions minutes are used up until 2027-01-01 |
+
+| os | python | torch | numpy | transformers | numba | onnxruntime | mcp | passed | failed | skipped |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ubuntu | 3.10 | 2.8.0 | 1.26.4 | 4.48.3 | 0.60.0 | 1.23.2 | 1.10.1 | 227 | 0 | 76 |
+| ubuntu | 3.13 | 2.15.0 | 2.5.5 | 5.24.1 | 0.68.1 | 1.32.0 | 1.30.0 | 363 | 0 | 108 |
+| ubuntu | 3.11 | 2.11.0 | 1.26.4 | 4.57.6 | 0.60.0 | 1.32.0 | 1.30.0 | 292 | 0 | 89 |
+| ubuntu | 3.12 | 2.11.0 | 2.5.5 | 5.0.0 | 0.68.1 | 1.23.2 | 1.10.1 | 298 | 0 | 93 |
+| ubuntu | 3.10 | 2.8.0 | 2.2.6 | 4.57.6 | 0.68.1 | 1.23.2 | 1.30.0 | 291 | 0 | 90 |
+| ubuntu | 3.11 | 2.15.0 | 1.26.4 | 5.24.1 | 0.60.0 | 1.23.2 | 1.10.1 | 357 | 0 | 108 |
+| ubuntu | 3.12 | 2.8.0 | 1.26.4 | 5.0.0 | 0.60.0 | 1.32.0 | 1.30.0 | 303 | 0 | 94 |
+| ubuntu | 3.13 | 2.11.0 | 2.5.5 | 4.48.3 | 0.67.0 | 1.32.0 | 1.10.1 | 228 | 0 | 75 |
+| ubuntu | 3.11 | 2.8.0 | 1.26.4 | 4.48.3 | 0.68.1 | 1.23.2 | 1.30.0 | 233 | 0 | 76 |
+| ubuntu | 3.12 | 2.15.0 | 1.26.4 | 4.57.6 | 0.60.0 | 1.23.2 | 1.10.1 | 286 | 0 | 89 |
+| ubuntu | 3.11 | 2.15.0 | 2.4.6 | 5.0.0 | 0.64.0 | 1.23.2 | 1.10.1 | 298 | 0 | 93 |
+| ubuntu | 3.13 | 2.8.0 | 2.5.5 | 4.57.6 | 0.67.0 | 1.23.2 | 1.10.1 | 285 | 0 | 90 |
+| ubuntu | 3.10 | 2.11.0 | 1.26.4 | 5.0.0 | 0.60.0 | 1.23.2 | 1.10.1 | 298 | 0 | 93 |
+| ubuntu | 3.12 | 2.8.0 | 1.26.4 | 5.24.1 | 0.60.0 | 1.23.2 | 1.10.1 | 356 | 0 | 109 |
+| ubuntu | 3.12 | 2.15.0 | 1.26.4 | 4.48.3 | 0.60.0 | 1.23.2 | 1.10.1 | 228 | 0 | 75 |
+| ubuntu | 3.11 | 2.11.0 | 1.26.4 | 5.24.1 | 0.60.0 | 1.23.2 | 1.10.1 | 357 | 0 | 108 |
+| ubuntu | 3.13 | 2.8.0 | 2.5.5 | 5.0.0 | 0.67.0 | 1.23.2 | 1.10.1 | 297 | 0 | 94 |
+| ubuntu | 3.10 | 2.1.2 (probe) | 1.26.4 | 4.48.3 | 0.60.0 | 1.23.2 | 1.10.1 | import fails | | |
+| ubuntu | 3.10 | 2.5.1 (probe) | 1.26.4 | 4.48.3 | 0.60.0 | 1.23.2 | 1.10.1 | 202 | 25 | 76 |
+| ubuntu | 3.12 | 2.7.1 (probe) | 2.5.5 | 5.24.1 | 0.68.1 | 1.32.0 | 1.30.0 | 245 | 117 | 109 |
+
+### 2026-11-25, before the torch 2.15 fix
 
 The last full run of the workflow (2026-11-25), before the torch levels moved from 2.5.1 to 2.8.0
 and before the torch 2.15 fix was merged; the torch 2.15.0 rows fail on the dynamo `__wrapped__`
@@ -104,6 +182,22 @@ After the merge (2026-11-27), on Modal with the merged branch: torch 2.15.0 pass
 'function' object has no attribute '__wrapped__'` inside torch/_dynamo/variables/torch.py. That is
 fixed in the merged branch; 2.15.0 is supported and is the newest level of the matrix.
 
+**transformers 5.25.1 (2026-12-06).** Tested transformers releases: 4.48.3, 4.57.6, 5.0.0, 5.24.1
+and 5.25.1. On 2026-12-06 the 24 test files that build Hugging Face models ran on 5.25.1 (torch 2.15,
+CPU): 738 passed, 0 failed, 187 skipped. The skips need CUDA, onnx, llama_cpp, checkpoints in the
+local Hugging Face cache or a transformers from 5.0 to 5.23, or come from tables that are empty on
+5.25 (no family refused, no known gap). 5.25 names the cache argument of every model forward
+`cache`: `past_key_values` (2,058 forwards) and `cache_params` (53) still work with a FutureWarning
+until 5.40 or 6.0. `truestar.ir.hf_cache.cache_keyword` reads the name from the forward's
+signature, so the cached decode and the test wrappers pass `cache` on 5.25 and `past_key_values` or
+`cache_params` to a forward that takes those (before, such a forward received `cache=` in its
+`**kwargs` and ignored it). A family joins these checks with one `testing_hf.register_family`
+call (tests/test_hf_families.py: import, float64 match, CPU run repeated bit for bit). On 5.25.1 the
+registry holds the 6 families new in 5.22 to 5.25 and the multimodal Mistral Large 4 and Muse Spark:
+6 of 8 pass every step, Ergo passes import and float64 with its CPU float32 compile a measured gap,
+and Muse Spark with its vision tower is refused (TS2162) (docs/MODEL_COVERAGE.md, transformers 5.25
+families).
+
 **transformers, per family.** `truestar.testing_hf.VERSION_GAPS_2026` holds families whose
 modelling code does not import in a range of releases (ranges read from each release's source):
 
@@ -113,14 +207,15 @@ modelling code does not import in a range of releases (ranges read from each rel
 | gemma3n | 4.x | torch.export itself fails (a fake tensor left in the exported program's constants). |
 | gemma2 export | before 5.15 | the embedding scale is a float32 constant, 2.1e-9 from the float64 model, and the 1e-9 export bar refuses the artifact (correct). 5.15 keeps it in a buffer. |
 
-Families supported from a later release (`truestar.testing_hf.FAMILY_FLOOR_2026`; measured on
-transformers 4.57.6 and 5.0.0 failing and 5.24.1 passing, the boundaries in between not bisected):
+Families supported from a later release (`truestar.testing_hf.FAMILY_FLOOR_2026`): none. On
+2026-11-29 gpt_oss (from 5.0), qwen3_next and siglip2_vision (from 5.24) were listed here; since
+2026-11-30 all three import, compile and export on transformers 4.57.6 and 5.0.0 as well:
 
-| family | supported from | before that |
+| family | what older releases do | how Truestar takes it |
 |---|---|---|
-| gpt_oss | 5.0 | 4.x routes experts through a GptOssTopKRouter layout outside the MoE coverage (refused, TS940) |
-| qwen3_next | 5.24 | 4.x MoE block layout refused (TS940); 5.0 branches on cache_position values, which torch.export cannot trace |
-| siglip2_vision | 5.24 | the per image position embeddings run a slice_scatter that falls back to the float64 CPU reference |
+| gpt_oss | 4.x experts store [E, H, 2I] weights with biases, an inline clamped SwiGLU and dense router scores | `truestar.moe.coverage` legacy gpt-oss layout |
+| qwen3_next | 4.x MoE block holds a list of expert MLPs; 4.57 and 5.0 pick the linear attention mask by tensor values and keep the delta rule function in a layer attribute | legacy block lowering; the mask chosen by shapes (`ir.hf_masks.traceable_linear_masks`); the attribute replaced too |
+| siglip2_vision | before 5.24 the position embeddings copy into an empty slice | an empty `slice_scatter` compiles as a copy |
 
 transformers 4.53 to 4.57 build every causal mask with `torch.vmap`; Truestar now applies the vmap
 on import (it refused all 25 HF families on 4.57.6 before).

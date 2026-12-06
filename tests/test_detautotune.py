@@ -236,8 +236,9 @@ def test_default_contraction_bits_do_not_follow_the_k_block(N, Kd, M):
     assert tb.check_config(p, env, d) is None
     assert (split["SPLIT_K"] > 1) == (Kd == 1064)
     ref = split_ref if d == split else K.compile(kern, "cuda", _config=d, deterministic=False)(**ins)
-    if d != split:      # the split result is another order of the same sum: equal to float64 accuracy only
-        assert not torch.equal(split_ref, ref) and (split_ref - ref).abs().max() < 1e-4
+    if d != split:      # the split result is another order of the same sum: equal to float64 accuracy
+        # (since the K walk is a function of K only, 11-29 batch invariance rule, it may also be bit equal)
+        assert (split_ref - ref).abs().max() < 1e-4
     seen = 0
     for bk in (16, 32, 64, 128):
         for ktail in (True, False):

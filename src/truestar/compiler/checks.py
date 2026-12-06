@@ -122,7 +122,7 @@ def bad_mask(t: torch.Tensor, check: str, dtype: torch.dtype, register_max: floa
         if t.dtype == torch.float64:
             return torch.isfinite(t) & (t.abs() > big)
         return torch.isinf(t)
-    raise ValueError(check)
+    raise ValueError(f"[TS1829] unknown check {check!r}")
 
 
 def _describe_node(node: Node) -> str:
@@ -644,10 +644,27 @@ class ProgramChecks:
                           program=cp.program.name, device=cp.opts.device, dtype=cp.opts.dtype)
 
 
+# ops whose index has no negative wrap: torch.gather, and the targets of the cross entropy losses
+NO_NEGATIVE_INDEX = ("gather", "fused_cross_entropy", "linear_cross_entropy")
+
+
 def bounds_error(op: str, node: Optional[Node], index: torch.Tensor, size: int, unique: bool) -> SentinelError:
     """The always on index check fired: name the op, its line and the first bad index."""
+    if index is None:      # a check that keeps no index tensor (the cross entropy targets, runtime.py)
+        source = node.source if node is not None else ""
+        f, line = source_line(source)
+        what = ("a target is out of range" if op in ("fused_cross_entropy", "linear_cross_entropy")
+                else "an index is out of range")
+        where = f"\n  at: {f}:{line}  [{source}]" if f else (f"\n  at: {source}" if source else "")
+        msg = (f"{op}: {what} for a dim of size {size} (the results of this call were not returned)\n"
+               "truestar TS504 bounds sentinel" + where)
+        return SentinelError(msg, check="bounds", op=op, value=node.output.name if node is not None else "",
+                             source=source, file=f, line=line, index=None, bad_value=None, count=None,
+                             numel=None, step=f"%{node.output.name}" if node is not None else op,
+                             fused_ops=[op], region="", iterations=[])
     idx = index.detach().long()
-    bad = (idx < -size) | (idx >= size)
+    low = 0 if op in NO_NEGATIVE_INDEX else -size
+    bad = (idx < low) | (idx >= size)
     if unique and idx.numel() > 1:
         w = torch.where(idx < 0, idx + size, idx).reshape(-1)
         first = {}

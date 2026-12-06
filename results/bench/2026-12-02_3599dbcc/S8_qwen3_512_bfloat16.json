@@ -1,0 +1,154 @@
+{
+ "torch": "2.11.0+cu128",
+ "transformers": "5.24.0",
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "rows": [
+  {
+   "family": "qwen3",
+   "T": 512,
+   "E": 64,
+   "k": 8,
+   "H": 2048,
+   "I": 768,
+   "dtype": "bfloat16",
+   "ts_forward_verified": {
+    "max_error": 0.010226010541915503,
+    "bar": 0.1,
+    "near_ties": [
+     {
+      "op": "topk",
+      "count": 102,
+      "max_margin": 0.03765165865735131,
+      "noise": 0.004245904523754409
+     }
+    ]
+   },
+   "ts_train_verified": {
+    "max_error": 0.024277230806421055,
+    "bar": 0.1,
+    "near_ties": [
+     {
+      "op": "topk",
+      "count": 102,
+      "max_margin": 0.03765165865735131,
+      "noise": 0.004245904523754409
+     }
+    ]
+   },
+   "ts_compile_s": 695.9211978999956,
+   "ts_bitwise_two_runs": true,
+   "ts_bitwise_graph_replay": true,
+   "ts_fp64_rel_out": 0.19628617349511296,
+   "ts_fp64_rel_grads": {
+    "x": 0.2502660847240348,
+    "experts.gate_up_proj": 0.17312697590482531,
+    "experts.down_proj": 0.20432967340727448,
+    "gate.weight": 0.15291168213184722
+   },
+   "hf_eager_fp64_same_routes_rel_out": 0.010531494733198362,
+   "routing_tokens_differing_from_fp64": 20,
+   "hf_eager_fp64_rel_out": 0.22016748913199682,
+   "hf_eager_fp64_rel_grads": {
+    "x": 0.31015391598550174,
+    "experts.gate_up_proj": 0.17102046214895333,
+    "experts.down_proj": 0.20948727959040694,
+    "gate.weight": 0.16297132551785407
+   },
+   "hf_eager_bitwise_two_runs": true,
+   "hf_grouped_mm_bitwise_two_runs": true,
+   "hf_compile_fwd_mode": "max-autotune",
+   "hf_compile_fwd_rel_to_eager": 0.01282051282051282,
+   "hf_compile_fwd_tokens_off_eager": 0.0234375,
+   "hf_compile_fwd_compile_s": 13.19023219999508,
+   "hf_compile_fwd_rejected": {},
+   "forward": {
+    "ts_compiled": {
+     "median": 1.0724000334739685,
+     "p10": 1.0217920541763306,
+     "p90": 1.3129600286483765,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 23.793519973754883,
+     "p10": 22.324352264404297,
+     "p90": 51.191009521484375,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 1.7227360010147095,
+     "p10": 1.5097600221633911,
+     "p90": 1.994431972503662,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 2.586975932121277,
+     "p10": 2.511647939682007,
+     "p90": 2.9154880046844482,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 33.71502494812012,
+     "p10": 31.026464462280273,
+     "p90": 57.585758209228516,
+     "n": 30
+    }
+   },
+   "hf_compile_train_mode": "max-autotune-no-cudagraphs",
+   "hf_compile_train_rel_to_eager": 0.012135922330097087,
+   "hf_compile_train_tokens_off_eager": 0.0234375,
+   "hf_compile_train_compile_s": 2.8739199999836273,
+   "hf_compile_train_rejected": {
+    "max-autotune": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or ",
+    "max-autotune + cudagraph_mark_step_begin": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or "
+   },
+   "train": {
+    "ts_compiled": {
+     "median": 4.827775955200195,
+     "p10": 4.786816120147705,
+     "p90": 5.043519973754883,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 243.41171264648438,
+     "p10": 238.60800170898438,
+     "p90": 276.3611755371094,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 4.220319986343384,
+     "p10": 4.060927867889404,
+     "p90": 5.1418561935424805,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 9.208752155303955,
+     "p10": 8.49135971069336,
+     "p90": 12.246687889099121,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 252.2335968017578,
+     "p10": 247.26393127441406,
+     "p90": 262.4154968261719,
+     "n": 30
+    }
+   },
+   "forward_roofline": {
+    "expert_flops": 38654705664.0,
+    "ts_tflops": 36.045043320989706,
+    "peak_frac": 0.29789292000817935,
+    "weight_bytes": 603979776,
+    "min_time_ms_compute": 0.31946037738842975,
+    "min_time_ms_weights": 2.01326592
+   },
+   "train_roofline": {
+    "expert_flops": 115964116992.0,
+    "ts_tflops": 27.47756505839618,
+    "peak_frac": 0.22708731453219982,
+    "weight_bytes": 603979776,
+    "min_time_ms_compute": 0.9583811321652892,
+    "min_time_ms_weights": 6.03979776
+   }
+  }
+ ]
+}

@@ -42,6 +42,16 @@ Step = Callable[..., Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
 
 @dataclass
 class RowCheck:
+    """The result of ``check_rows``.
+
+    Args:
+        invariant: True when the logits and both caches were bitwise equal both ways.
+        rows: the rows fed as one call.
+        first_row: the first row whose logits differ, None when invariant.
+        max_abs: the largest absolute logit difference.
+        codes: ``["TS706"]`` when invariant, else ``["TS705"]``.
+    """
+
     invariant: bool
     rows: int
     first_row: Optional[int]
@@ -49,6 +59,7 @@ class RowCheck:
     codes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict:
+        """The fields as a JSON ready dict."""
         return {"invariant": self.invariant, "rows": self.rows, "first_row": self.first_row,
                 "max_abs": self.max_abs, "codes": self.codes}
 
@@ -60,7 +71,16 @@ def _pos(lo: int, hi: int, device) -> torch.Tensor:
 def check_rows(step: Step, prompt: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor, rows: int,
                tokens: Optional[torch.Tensor] = None) -> RowCheck:
     """Prefill ``prompt``, then feed ``rows`` tokens as one call and one at a time from the same cache;
-    compare the logits and the caches bitwise. The caches passed in are not changed."""
+    compare the logits and the caches bitwise. The caches passed in are not changed.
+
+    Args:
+        step: the target step, ``step(ids [B, T], pos [T], kc, vc) -> (logits [B, T, V], kc, vc)``.
+        prompt: int64 ids [B, T0].
+        kc: the K cache before the prompt.
+        vc: the V cache before the prompt.
+        rows: tokens fed after the prompt.
+        tokens: ids [B, rows] to feed; None repeats the reversed prompt.
+    """
     dev = kc.device
     t0 = prompt.shape[1]
     _, k0, v0 = step(prompt.to(dev), _pos(0, t0, dev), kc.clone(), vc.clone())
@@ -83,7 +103,15 @@ def check_rows(step: Step, prompt: torch.Tensor, kc: torch.Tensor, vc: torch.Ten
 
 
 def greedy(step: Step, prompt: torch.Tensor, steps: int, kc: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
-    """Plain greedy decoding: ``steps`` new tokens [B, steps]."""
+    """Plain greedy decoding: ``steps`` new tokens [B, steps].
+
+    Args:
+        step: ``step(ids [B, T], pos [T], kc, vc) -> (logits [B, T, V], kc, vc)``.
+        prompt: int64 ids [B, T0].
+        steps: new tokens to generate (at least 1).
+        kc: the K cache; passed to ``step``, which may update it in place.
+        vc: the V cache.
+    """
     dev = kc.device
     t0 = prompt.shape[1]
     lg, kc, vc = step(prompt.to(dev), _pos(0, t0, dev), kc, vc)
@@ -104,7 +132,26 @@ def speculative(target: Step, draft: Step, prompt: torch.Tensor, steps: int, k: 
     ``verify`` is the target called with ``k + 1`` rows (default ``target``; a separately graphed
     callable for that shape is the fast path). Per round: the draft proposes ``d1..dk`` from the
     last token ``x``; the target scores ``[x, d1..dk]``; ``n`` proposals agree with its argmax and the
-    round emits ``n + 1`` target tokens."""
+    round emits ``n + 1`` target tokens.
+
+    Args:
+        target: the target step.
+        draft: the draft step.
+        prompt: int64 ids [1, T0].
+        steps: new tokens to return.
+        k: draft proposals per round.
+        tk: the target's K cache.
+        tv: the target's V cache.
+        dk: the draft's K cache.
+        dv: the draft's V cache.
+        verify: the target step for the ``k + 1`` row call; None uses ``target``.
+
+    Returns:
+        (tokens [1, steps], ``{"rounds", "accepted", "proposed", "acceptance", "tokens_per_round"}``).
+
+    Raises:
+        ValueError: a batch other than 1.
+    """
     if prompt.shape[0] != 1:
         raise ValueError("speculative(): batch 1 only")
     verify = verify or target

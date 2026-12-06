@@ -52,7 +52,7 @@ combined or in a custom kernel launch, which ATen does not see.
 
 ## Measured (2026-11-24, `scripts/bench_kernel_check.py --draws 3 --cuda`, RTX 5070 Ti)
 
-50 kernels (`truestar.kernelbench`, 39 in PyTorch on the CPU, and `truestar.kernelbench_triton`, 11
+50 kernels (`truestar.kernelcases`, 39 in PyTorch on the CPU, and `truestar.kernelcases_triton`, 11
 Triton kernels on the GPU), 3 input draws each: 69 correct runs, 81 wrong runs. Baselines check only
 the example input, against the reference in the same dtype.
 
@@ -240,9 +240,20 @@ Changes to the check, made from the first run's false fails:
   derived bound and only NaN or infinity sits elsewhere than in float64 (a NaN dropped or spread),
   the variant is TS202 with status suspect, a warning, not a wrong number. A NaN family run whose
   finite elements are also wrong stays TS200.
+* A float32 range overflow is its own verdict, TS210, suspect. When the candidate is infinite only
+  where the float64 reference is finite, every finite element is within the bound, the same candidate
+  run on float64 copies of the inputs matches the reference, and a traced op went past the float32
+  maximum partway (a running product that stays at infinity where float64 comes back, against a
+  reference whose own float32 form stays in range), the message names that op, its float64 value
+  and the fix (keep that value in float64, rescale or work in log space). A kernel that overflows
+  because it is wrong fails the float64 run and stays TS200 (tests/test_kernel_range_overflow.py).
+  When the reference's own scan leaves the range (a cumprod or cumsum whose rounded running value
+  is infinite), its float32 range model holds that infinity along the rest of the scan and the
+  candidate's infinity there is ok, not TS210 (docs/VERIFY.md, tests/test_verify_range.py).
 * Nondeterminism stays TS203, suspect, as before: Truestar promises the same answer every run, so
   it is reported, but it is not a numerical error.
-* `report.numerics` is the verdict on the numbers alone (any divergent variant); `report.status`
+* `report.numerics` is the verdict on the numbers alone: divergent (any divergent variant), overflow
+  (a TS210 variant: an output is infinite where float64 is finite), else ok; `report.status`
   adds the two verdicts above.
 * Derived bound, two root causes (`scripts/repro_heldout_misses.py` reproduces both on CPU): a
   sum, mean or cumsum whose terms are all the same value now uses the worst case accumulation
@@ -460,7 +471,7 @@ running bound: a flat sqrt(K) u_acc (|mean| / std + 1). Changes (`src/truestar/t
   error model had perturbed them into distinct values before the sum's test saw them.
 * `_stats_sigma`: layer, group, instance (batch) and RMS norm as a stable algorithm (two pass or
   Welford) with both sums under the two tiers, to first order through the subtraction, variance
-  and rsqrt. The one pass variance is deliberately not modelled: `kernelbench.ln_one_pass` is a
+  and rsqrt. The one pass variance is deliberately not modelled: `kernelcases.ln_one_pass` is a
   fault the check must refuse.
 
 `scripts/repro_heldout_misses.py --norms` (CPU stand ins, worst ratio to the derived bound, before
@@ -509,7 +520,7 @@ probabilistic tier and are multiplied by lambda (8 to 15) in the verdict. Chargi
 1 / lambda would make them exactly the proved bound and about 10x tighter at large K, but the
 8 run estimate of sigma then needs its own sampling bound (the t quantile lambda carries now).
 
-Faults: every case of `truestar.kernelbench` keeps its verdict (`tests/test_tolerance.py`,
+Faults: every case of `truestar.kernelcases` keeps its verdict (`tests/test_tolerance.py`,
 `tests/test_kernelcheck.py`), and the self authored set (`scripts/bench_kernel_check.py --draws 3`,
 CPU, `results/heldout_runs/self_set_normlean.txt`): 0 false fails, 0 false passes with the lean
 verdict; without it the two documented below precision cases pass (the float16 scale of 1e-3 and

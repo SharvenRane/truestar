@@ -1,4 +1,4 @@
-"""Register an ``@truestar.function`` as a real PyTorch custom op, with no C++ toolchain.
+"""Register an ``@truestar.native`` as a real PyTorch custom op, with no C++ toolchain.
 
     import truestar
     from truestar import Tensor, ops
@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from .._sympy import sympy, is_a  # noqa: F401 (imported on first use)
 import torch
 
-from ..frontend.function import NativeFunction, function as _native_function
+from ..frontend.function import NativeFunction, native as _native_function
 from ..ir.core import IRError, Program, UnsupportedOpError, Value
 from . import executor as _exec
 
@@ -367,7 +367,7 @@ def torch_op(fn=None, *, name: Optional[str] = None, static: Optional[Dict[str, 
              dims: Optional[Dict[str, Any]] = None, kernels: bool = True, autograd: bool = True):
     """Register a native function as a PyTorch custom op. Works as ``torch_op(f)``, ``@torch_op`` or
     ``@torch_op(name=..., static=..., dims=...)``, on a plain typed function or an existing
-    ``@truestar.function``. ``static`` fixes the values of non tensor parameters. ``kernels=False``
+    ``@truestar.native``. ``static`` fixes the values of non tensor parameters. ``kernels=False``
     forces the reference interpreter (reported as slow).
 
     Registration builds the schema from the typed signature, the fake (meta) implementation from the

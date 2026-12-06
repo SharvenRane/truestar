@@ -1,6 +1,6 @@
 # Precision planner (`truestar compile --precision auto`)
 
-Author: Sharven Rane. Written 2026-11-24. Code: `src/truestar/precplan/` (`units.py`,
+Written 2026-11-24. Code: `src/truestar/precplan/` (`units.py`,
 `planner.py`, `output.py`, `cli.py`); tests in `tests/test_precplan.py`; study in
 `scripts/precision_study.py`; example `examples/precision_model.py`.
 

@@ -5,7 +5,7 @@
     PYTHONPATH=src python scripts/bench_compiler.py --repeat 3 --json out.json
 
 Cases: an MLP, a TransformerEncoderLayer and resnet18 imported through torch.export, and a native
-``@truestar.function`` with a data dependent branch and a loop over a symbolic length.
+``@truestar.native`` with a data dependent branch and a loop over a symbolic length.
 
 Every (case, tool) pair runs in its own fresh process with cold caches for Truestar, Triton and
 Inductor, never two at once (the GPU is shared). Measured per pair:
@@ -142,7 +142,7 @@ def truestar_worker(case: str, dtype: str, allow_tf32: bool) -> dict:
         ex = CompiledExecutor("cuda", dtype, allow_tf32=allow_tf32)
         t0 = time.perf_counter()
 
-        @truestar.function(executor=ex)
+        @truestar.native(executor=ex)
         def rnn(x: Tensor["B", "T", 256], wx: Tensor[256, 512], wh: Tensor[512, 512],
                 decay: float = 0.5) -> Tensor["B", 512]:
             h = ops.zeros((x.shape[0], 512))

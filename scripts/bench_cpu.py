@@ -24,6 +24,15 @@ against the float64 reference (a failure raises), and is called twice more on th
 output bits (equal across ``--ab`` arms means the new kernels give the same bits as the old ones).
 ``err`` is the largest absolute difference to the same PyTorch model run in float64.
 
+torch.compile on the CPU needs a C++ compiler (inductor builds its kernels with it). The reference
+CPU row for that side runs on the Linux box, where g++ exists:
+
+    TORCHINDUCTOR_COMPILE_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PYTHONPATH=src         python scripts/bench_cpu.py --threads 2 --require-compile --json S7_cpu.json
+
+``--require-compile`` makes a missing torch.compile side an error (exit 3) instead of an ``n/a`` row,
+and the header names the C++ compiler inductor uses and where it finds Python.h (the OVH box has
+g++ but no python3-dev: tools/ovh_bench_cpu.sh points CPATH at a CPython 3.12 include directory).
+
 ``--ab`` compiles each case twice more with ``TRUESTAR_CPU_TILE=0`` (the loop nests of the
 previous CPU code generation, launched through the kernel layer's name keyed path as before) and
 times it in the same rounds.
@@ -44,6 +53,16 @@ import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "examples"))
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def _sha(ts) -> str:
@@ -81,6 +100,41 @@ def _compile_ts(prog, tile: bool):
         else:
             os.environ["TRUESTAR_CPU_TILE"] = old
     return cp
+
+
+def cxx_compiler():
+    """The C++ compiler inductor would call on this machine (its CXX setting, else the first of the
+    usual names on PATH), or None."""
+    import shutil
+    try:
+        from torch._inductor import config as ic
+        names = [ic.cpp.cxx[1]] if isinstance(getattr(ic.cpp, "cxx", None), tuple) and ic.cpp.cxx[1] else []
+    except Exception:  # noqa: BLE001
+        names = []
+    for n in names + [os.environ.get("CXX") or "", "g++", "clang++", "cl"]:
+        if n and shutil.which(n):
+            return shutil.which(n)
+    return None
+
+
+def python_headers():
+    """The directory holding Python.h that inductor's C++ build can see (the interpreter's include
+    directory, else one on CPATH / CPLUS_INCLUDE_PATH), or None. A Linux box without the python3-dev
+    package has the compiler but not the header: point CPATH at a same minor version include dir."""
+    import sysconfig
+    dirs = [sysconfig.get_paths().get("include") or ""]
+    for var in ("CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH"):
+        dirs += (os.environ.get(var) or "").split(os.pathsep)
+    return next((d for d in dirs if d and os.path.isfile(os.path.join(d, "Python.h"))), None)
+
+
+def cpu_compile_missing():
+    """What torch.compile on the CPU lacks here (a C++ compiler, Python.h), or None when it can run."""
+    if cxx_compiler() is None:
+        return "no C++ compiler on this machine: run on the Linux box"
+    if python_headers() is None:
+        return "no Python.h for inductor's C++ build: set CPATH to a Python include directory"
+    return None
 
 
 def _torch_compile(fn, args):
@@ -262,6 +316,7 @@ CASES = {"mlp_fwd": case_mlp_fwd, "mlp_train": case_mlp_train, "decode": case_de
 
 
 def run_case(name, rounds, reps, ab):
+    _fresh_compile()
     t0 = time.perf_counter()
     SETUP.clear()
     shape, arms, refs = CASES[name](ab)
@@ -275,22 +330,35 @@ def run_case(name, rounds, reps, ab):
         if refs:
             info[k]["err"] = max(float((u.double() - r.double()).abs().max()) for u, r in zip(a, refs))
     times = {k: [] for k in live}
+    load = {"start": _load()}           # the box's load around the timed rounds, in the rows
     for _ in range(rounds):
         for k, f in live.items():
             t = time.perf_counter()
             for _ in range(reps):
                 f()
             times[k].append((time.perf_counter() - t) / reps)
+    load["end"] = _load()
     rows = []
     eager = statistics.median(times["torch eager"]) if "torch eager" in times else None
     for k, f in arms.items():
         if not callable(f):
-            rows.append({"case": name, "shape": shape, "arm": k, "ms": None, "note": f})
+            rows.append({"case": name, "shape": shape, "arm": k, "ms": None, "note": f, "load": load})
             continue
         ms = 1e3 * statistics.median(times[k])
         rows.append({"case": name, "shape": shape, "arm": k, "ms": ms, "first_s": SETUP.get(k),
-                     "vs_eager": (eager * 1e3 / ms) if eager else None, **info[k]})
+                     "vs_eager": (eager * 1e3 / ms) if eager else None, "load": load, **info[k],
+                     # raw samples, one list per round (the Row layout): the round's ms per call
+                     "raw": [[1e3 * t] for t in times[k]], "raw_unit": "ms"})
     return rows, setup
+
+
+def _load():
+    """1, 5 and 15 minute load averages and the logical CPU count (None where the OS has no loadavg,
+    e.g. Windows): a shared box's load next to its CPU rows."""
+    try:
+        return {"loadavg": [round(x, 2) for x in os.getloadavg()], "cpus": os.cpu_count()}
+    except (AttributeError, OSError):
+        return None
 
 
 def _compile_again(name, ab):
@@ -311,22 +379,29 @@ def main(argv=None):
     ap.add_argument("--rounds", type=int, default=21)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--ab", action="store_true")
+    ap.add_argument("--require-compile", action="store_true",
+                    help="a torch.compile side that cannot run is an error (exit 3), not an n/a row")
     ap.add_argument("--json", default=None)
     ap.add_argument("--compile-only", action="store_true",
                     help="after the timed table, compile every arm again into a new empty kernel cache in "
                          "this process (toolchain and shared kernels warm, as in a second process): "
                          "prints only the compile column")
     a = ap.parse_args(argv)
+    why = cpu_compile_missing() if a.require_compile else None
+    if why:
+        print(f"torch.compile side required but {why}", flush=True)
+        return 3
     import numba
     torch.set_num_threads(a.threads)
     numba.set_num_threads(a.threads)
     import platform
     print(f"threads {a.threads} (torch {torch.get_num_threads()}, numba {numba.get_num_threads()}); torch "
           f"{torch.__version__}; numba {numba.__version__}; {platform.processor() or platform.machine()} "
-          f"{os.cpu_count()} logical CPUs; rounds {a.rounds} x reps {a.reps}", flush=True)
+          f"{os.cpu_count()} logical CPUs; rounds {a.rounds} x reps {a.reps}; C++ compiler "
+          f"{cxx_compiler()}, Python.h in {python_headers()}", flush=True)
     print("| case | shape | arm | ms | speed vs eager | bits | sha | err vs float64 | compile + first call s |")
     print("|---|---|---|---|---|---|---|---|---|")
-    allrows = []
+    allrows, failed = [], []
     for name in a.cases.split(","):
         if a.compile_only:
             _compile_again(name, a.ab)
@@ -335,6 +410,7 @@ def main(argv=None):
             rows, setup = run_case(name, a.rounds, a.reps, a.ab)
         except Exception as e:
             print(f"| {name} | | FAILED | | | | | {type(e).__name__}: {str(e)[:120]} |", flush=True)
+            failed.append(f"{name} FAILED {type(e).__name__}")
             continue
         for r in rows:
             allrows.append(r)
@@ -350,7 +426,12 @@ def main(argv=None):
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(allrows, f, indent=1)
+    missing = [f"{r['case']}: {r['note']}" for r in allrows if r["arm"] == "torch.compile" and r["ms"] is None]
+    if a.require_compile and (missing or failed):
+        print("torch.compile side missing: " + "; ".join(missing + failed), flush=True)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

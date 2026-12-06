@@ -30,7 +30,7 @@ import torch
 from . import formats as F
 
 F64 = torch.float64
-SUPPORTED = ("int4", "int8", "int8_dyn", "fp8", "nf4")
+SUPPORTED = ("int4", "int8", "int8_dyn", "fp8", "nf4", "affine")
 
 
 def split_spec(quant: str) -> Tuple[str, bool]:
@@ -46,7 +46,7 @@ def param_layout(spec: str, n: int, k: int, perm: bool) -> Dict[str, Tuple[Tuple
     """{leaf name: (shape, dtype)} of a quantized linear's packed tensors (no bias)."""
     f = F.parse(spec)
     if f.kind not in SUPPORTED:
-        raise F.FormatError(f"{f.spec}: the native model runs int4, int8, int8_dyn and fp8 linears")
+        raise F.FormatError(f"{f.spec}: the native model runs int4, int8, int8_dyn, fp8, nf4 and affine linears")
     if f.group and k % f.group:
         raise F.FormatError(f"{f.spec}: the input dim {k} is not a multiple of {f.group}")
     if f.kind == "int4":
@@ -55,6 +55,12 @@ def param_layout(spec: str, n: int, k: int, perm: bool) -> Dict[str, Tuple[Tuple
             out["qzero"] = ((n, k // f.group), torch.uint8)
     elif f.kind == "nf4":
         out = {"qdata": ((n, k // 2), torch.uint8), "qscale": ((n, k // f.group), torch.float32)}
+    elif f.kind == "affine":
+        if (k * f.bits) % 8:
+            raise F.FormatError(f"{f.spec}: K B = {k * f.bits} bits per row is not a whole number of bytes")
+        ng = k // f.group if f.group else 1
+        out = {"qdata": ((n, k * f.bits // 8), torch.uint8), "qscale": ((n, ng), torch.float32),
+               "qzero": ((n, ng), torch.float32)}
     elif f.kind in ("int8", "int8_dyn"):
         out = {"qdata": ((n, k), torch.int8), "qscale": ((n,), torch.float32)}
     elif f.scale == "block":
@@ -63,8 +69,8 @@ def param_layout(spec: str, n: int, k: int, perm: bool) -> Dict[str, Tuple[Tuple
         out = {"qdata": ((n, k), torch.uint8),
                "qscale": (((n,) if f.scale == "channel" else (1,)), torch.float32)}
     if perm:
-        if f.kind != "int4":
-            raise F.FormatError(f"{f.spec}: an input permutation exists for int4 (act order) only")
+        if f.kind not in ("int4", "affine"):
+            raise F.FormatError(f"{f.spec}: an input permutation exists for int4 and affine (act order) only")
         out["qperm"] = ((k,), torch.int64)
     return out
 
@@ -93,6 +99,13 @@ def weight_of(spec: str, data: torch.Tensor, scale: torch.Tensor, zero: Optional
         k = data.shape[1]
         d = data.to(torch.int8)
         s = scale.to(torch.float32)
+    elif f.kind == "affine":
+        k = data.shape[1] * 8 // f.bits
+        d = data.to(torch.uint8)
+        s = scale.to(torch.float32)
+        z = None if zero is None else zero.to(torch.float32)
+        p = None if perm is None else perm.to(torch.int64)
+        return F.QuantWeight(f, (n, k), d, s, zero=z, perm=p)
     else:
         k = data.shape[1]
         dt = torch.float8_e4m3fn if f.elem == "e4m3" else torch.float8_e5m2
@@ -149,22 +162,28 @@ def run(x: torch.Tensor, qw: F.QuantWeight, bias: Optional[torch.Tensor] = None,
     """The device implementation: the quantized kernel on CUDA for float16 and bfloat16
     activations (verdict a on the first call of each shape), else the float64 reference rounded
     once to x's dtype."""
+    from . import affine as A
     from . import kernels as Q
     from . import verify as V
     n, k = qw.shape
     lead = x.shape[:-1]
     x2 = x.reshape(-1, k)
+    if x2.device.type == "mps":
+        # MPS has no float64: the reference runs on host copies, rounded once, then copied back
+        hb = None if bias is None else bias.cpu()
+        y = reference(x2.cpu(), qw.to("cpu"), hb).to(x.dtype).to(x2.device)
+        return y.reshape(*lead, n)
     if not (x2.is_cuda and x2.dtype in (torch.float16, torch.bfloat16) and Q.available()):
         y = reference(x2, qw, bias).to(x.dtype)
         return y.reshape(*lead, n)
     x2 = x2.contiguous()
-    y, act = Q.quantized_matmul(x2, qw, return_act=True)
+    y, act = A.quantized_matmul(x2, qw, return_act=True)
     key = (qw.data.data_ptr(), qw.scale.data_ptr(), tuple(qw.shape), x2.shape[0], x2.dtype)
     if verify and key not in _Checked.seen:
         chk = V.check_matmul(x2, qw, y, act, "quant_linear")
         if not chk.ok:
             if not chk.matmul_ok:
-                chk.diagnosis = V.diagnose(qw, lambda e: Q.quantized_matmul(e.to(x2.dtype), qw), x2.dtype)
+                chk.diagnosis = V.diagnose(qw, lambda e: A.quantized_matmul(e.to(x2.dtype), qw), x2.dtype)
             raise V.QuantKernelMismatchError(chk)
         _Checked.seen[key] = True
     if bias is not None:

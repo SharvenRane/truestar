@@ -4,7 +4,7 @@ The program record key (compile_cache.verify_key) holds environment()["sources"]
 Truestar source under compiler/, kernel/ and ir/ (compile_cache.source_digest). Kernels that are not
 kernel cache entries, such as the native convolution gradients that runtime.ConvGradStep runs through
 compiler/conv_bwd.py at run time, reach a record only through that digest. So a change of their bits
-(a new wgrad chunk rule, 2026-11-29 wt/convdgrad) must change the digest, and with it the key: the
+(a new wgrad chunk rule, 2026-11-29) must change the digest, and with it the key: the
 record written before the change then misses, and the program is verified again.
 """
 from __future__ import annotations

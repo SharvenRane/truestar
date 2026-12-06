@@ -80,7 +80,7 @@ class TorchModule:
                     continue
                 if not is_a(d, "Symbol"):
                     raise UnsupportedOpError(f"TorchModule {self.name}: argument dim {d} is an expression; give it "
-                                             "a symbol of its own or a fixed size")
+                                             "a symbol of its own or a fixed size", code="TS2170")
                 name = str(d)
                 lo, hi = symbols.get(name, (1, None))
                 if name not in dims:
@@ -111,13 +111,15 @@ class TorchModule:
         from ..ir.regions import inline
 
         if kwargs:
-            raise UnsupportedOpError(f"TorchModule {self.name}: pass tensors positionally")
+            raise UnsupportedOpError(f"TorchModule {self.name}: pass tensors positionally", code="TS023")
         if not args or not isinstance(args[0], dict):
-            raise UnsupportedOpError(f"TorchModule {self.name} takes its weights first: {self.name}(p, *tensors)")
+            raise UnsupportedOpError(f"TorchModule {self.name} takes its weights first: {self.name}(p, *tensors)",
+                                     code="TS023")
         p, xs = args[0], list(args[1:])
         want = set(self.keys.values())
         if set(p) != want:
-            raise UnsupportedOpError(f"TorchModule {self.name}: the weights are {sorted(want)}, got {sorted(p)}")
+            raise UnsupportedOpError(f"TorchModule {self.name}: the weights are {sorted(want)}, got {sorted(p)}",
+                                     code="TS023")
         prog, names = self.program([x.type for x in xs], dict(builder.symbols))
         return inline(builder, prog, xs + [p[self.keys[n]] for n in names], self.name)
 

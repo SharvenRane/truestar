@@ -237,12 +237,62 @@ def test_mlp_names_linear_when_linear_is_batch_variant(backend):
     res = rep.results[0]
     variant = _probe_linear_variant(dev, 64, 256) or _probe_linear_variant(dev, 256, 10)
     if not variant:
-        pytest.skip(f"F.linear is batch invariant for these shapes on {backend}")
+        # T8: this used to skip, so on a backend whose F.linear keeps its bits the test checked
+        # nothing. It now holds the checker to no false finding there; the detection path runs on
+        # every backend in test_forced_batch_variant_linear_is_named below.
+        assert res.status == inv.INVARIANT and "TS050" not in res.codes, [str(i) for i in res.issues]
+        return
     assert res.status == inv.VARIANT and "TS050" in res.codes
     assert res.first_module.key in ("fc1#0", "fc2#0") and res.first_module.own
     # MPS runs nn.Linear as one aten.linear op; CPU and CUDA decompose it into addmm
     assert res.first_op.op in LINEAR_OPS
     assert _ops(res) <= LINEAR_OPS
+
+
+@torch.library.custom_op("truestar_test::batch_order_linear", mutates_args=())
+def _batch_order_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """x @ w.T as one op whose sum order follows the batch size, as a split K GEMM picks its
+    partial sum order from the shape: each output is a sequential float sum of its K products, front to
+    back alone and back to front in a batch. The products are elementwise, so a row's own inputs give
+    the same products in every context; only the order of the sum moves its bits."""
+    prod = x[:, None, :] * w[None, :, :]
+    order = range(prod.shape[-1] - 1, -1, -1) if x.shape[0] > 1 else range(prod.shape[-1])
+    acc = torch.zeros_like(prod[..., 0])
+    for k in order:          # one rounding per add in the input dtype (cumsum on the CPU sums float32 in float64)
+        acc = acc + prod[..., k]
+    return acc
+
+
+class BatchOrderLinear(nn.Module):
+    def __init__(self, d_in=64, d_out=16):
+        super().__init__()
+        g = torch.Generator().manual_seed(3)
+        self.weight = nn.Parameter(torch.randn(d_out, d_in, generator=g) / 8)
+
+    def forward(self, x):
+        return torch.ops.truestar_test.batch_order_linear(x, self.weight)
+
+
+class ForcedVariant(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = BatchOrderLinear()
+
+    def forward(self, x):
+        return torch.relu(self.fc(x))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_forced_batch_variant_linear_is_named(backend):
+    """T8: the detection path (TS050, the module, its op) runs on every backend, whatever its
+    F.linear does with these shapes: a linear whose one op is batch variant by construction."""
+    torch.manual_seed(0)
+    rep = inv.invariance(ForcedVariant(), torch.randn(4, 64), backends=[backend], try_flags=False)
+    res = rep.results[0]
+    assert res.status == inv.VARIANT and "TS050" in res.codes, [str(i) for i in res.issues]
+    assert res.first_module.key == "fc#0" and res.first_module.own
+    op = "truestar_test.batch_order_linear.default"
+    assert res.first_op is not None and res.first_op.op == op and _ops(res) == {op}, _ops(res)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

@@ -1,6 +1,6 @@
 # Keyed random numbers and training mode
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain row P20 (docs/QUALITY_BAR.md). Code: `src/truestar/rng.py` (the generator),
 `src/truestar/ir/train_ops.py` (training batch norm and dropout as IR ops), `src/truestar/trainmode.py`
@@ -54,7 +54,7 @@ its call count, the name from the op's place in the source.
 import truestar
 from truestar import Tensor, ops
 
-@truestar.function(seed=42)
+@truestar.native(seed=42)
 def step(x: Tensor["B", 512]):
     h = ops.dropout(x, 0.1)                         # site step/dropout#0
     return h + 0.01 * ops.randn(h.shape)            # site step/randn#0
@@ -95,7 +95,7 @@ add:
 
 | distribution | definition |
 |---|---|
-| uniform | `(h >> (64 - p)) * 2**-p`, p = 24 (f32), 53 (f64), 11 (f16), 8 (bf16): exact in the dtype, in [0, 1) |
+| uniform | `(h >> (64 - p)) * 2**-p`, p = 24 (f32), 53 (f64), 11 (f16), 8 (bf16): exact in the declared dtype, in [0, 1); on a compiled executor whose working dtype is narrower the draw is rounded to it (nearest even), and a draw that rounds to 1.0 becomes the largest working value below 1.0 (1 - 2**-24 in float32), so it stays in [0, 1) |
 | bernoulli(p) | `(h >> 11) < ceil(p * 2**53)`, which is exactly `uniform53 < p`; no float work |
 | randint(low, high) | `low + (((h >> 32) * (high - low)) >> 32)`, high - low <= 2**31 (bias under (high - low) / 2**32) |
 | normal, float64 | sign from bit 63, `qq = (2m + 1) 2**-54` from 52 bits, Acklam's rational inverse CDF (relative error 1.13e-9 measured against `torch.special.ndtri`) |
@@ -128,7 +128,12 @@ torch ops on any device; the reference interpreter uses it), `numba` (the compil
   `ir/train_ops.py` (`random`, `where`, `mul`; `mean`, `sub`, `rsqrt`, ...), so autodiff, the
   compiler and the serializer cover them unchanged. Batch norm's running statistics are inputs and
   outputs: `(y, new_mean, new_var)`, with torch's momentum rule and unbiased variance
-  `var * n / (n - 1)`; with a symbolic batch, n is a run time `dim_scalar`.
+  `var * n / (n - 1)`; with a symbolic batch, n is a run time `dim_scalar`. Dropout multiplies by
+  `1 / (1 - p)` and `normal` by `std` and adds `mean` with the constants at their float64 value, each
+  op rounded once to the working dtype; eager PyTorch rounds the constant to float32 first, so a
+  float32 result and `f.python()` can differ in the last bit (dropout at p = 0.1 or 0.3,
+  `normal(shape, 1.3, 0.7)`). This is the rule for every Python scalar constant (docs/SEMANTICS.md,
+  SEM-ELEM-5).
 * Front end: `ops.rand`, `randn`, `normal`, `bernoulli`, `randint`, `rand_like`, `randn_like`,
   `dropout`, `batch_norm`; `F.dropout` is accepted (its training flag must be static);
   `torch.rand` and friends are refused with the keyed op to use. Sites: `<function path>/<op>#<k>`
@@ -188,8 +193,10 @@ program (bitwise run to run on one device; rounding differs between CPU and CUDA
 
 Refused: a draw inside `torch.cond`, `while_loop` or `scan`; a `torch.Generator` argument;
 `row_keys=True` with a draw whose dim 0 is not the batch, with `seed=` or with `training=True`;
-`truestar.export` of a program with a key input; in place draws (`normal_`, `uniform_`),
-`bernoulli`, `multinomial` and `randperm`. An ExportedProgram that the caller decomposed before
+`truestar.export` of a program with a key input; in place draws (`normal_`, `uniform_`) and
+`multinomial`. `aten.bernoulli` (default and with a probability `p`) and `aten.randperm` import as
+keyed draws: bernoulli draws a uniform of the probabilities' dtype and keeps `u < p`, randperm draws n
+float64 uniforms and returns their stable ascending order. An ExportedProgram that the caller decomposed before
 `import_exported` gets the module paths its graph still shows (decomposition drops the inner path
 under `torch.no_grad`). `random_batched` runs through torch ops on every device; it has no Triton
 kernel yet.
@@ -332,7 +339,10 @@ rule, the bias bound and the measurements.
   (state restore covers `num_batches_tracked`) but cannot be imported (torch.export fails on it).
 * Invariance in training mode shares one mask across rows; a per row mask that is independent of the
   batch position for every layout (sequence first included) is not built.
-* `vmap` over random ops does not exist yet (R7): when it does, the stream mechanism is how batched
-  draws stay independent.
+* `batched` over random ops uses the stream mechanism to keep batched draws independent:
+  `random` with a batch independent key becomes one `random_batched` (element k draws stream k), a
+  per element key or stream runs as a loop over the batch with the element index as one more stream,
+  and `multinomial` runs as a loop whose offset is `offset + i * 2**40` for element i
+  (`ir/batching.py`, `_random`).
 * The serializer stores `Program.state` and `Program.key` as optional fields; artifacts from before
   have none, and their hashes are unchanged.

@@ -1,7 +1,7 @@
 """The mixed precision llama step of scripts/bench_train_amp.py passes its checked first call on CUDA.
 
-2026-11-28: its bfloat16 AdamW step failed TS1480 on wt/trainnext (blocks.0.n2.weight_new, relative
-error 0.00196 against a derived bar of 0.000755) where wt/trainint passed (worst ratio 0.25). The
+2026-11-28: its bfloat16 AdamW step failed TS1480 on a development branch (blocks.0.n2.weight_new, relative
+error 0.00196 against a derived bar of 0.000755) where a development branch passed (worst ratio 0.25). The
 bar is never loosened here: the step must meet it. Fixed by the stable mixed precision bar (random
 neighbour evaluations and the root mean square bar, compiler/runtime.py _mixed_bars); the fused head
 is the default again and these tests run with it.

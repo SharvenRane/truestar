@@ -1032,20 +1032,23 @@ def _env() -> Dict:
 def add_parser(sub) -> None:
     p = sub.add_parser("orderprobe", help="recover the summation order (tree) a backend uses for a sum, a "
                                           "matmul's K reduction or a softmax denominator")
-    p.add_argument("action", nargs="?", default="run", choices=("run", "compare"))
+    p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
+                   help="run: probe the backends here; compare: diff two --json files")
     p.add_argument("files", nargs="*", help="compare: two --json files (for example one per GPU)")
-    p.add_argument("--op", choices=OPS, default="sum")
+    p.add_argument("--op", choices=OPS, default="sum", help="reduction to probe")
     p.add_argument("--case", help="probe every reduction of a fingerprint case instead (transformer)")
     p.add_argument("--batch", type=int, default=4, help="--case batch size")
     p.add_argument("--n", type=int, default=64, help="reduction length (sum length, K, softmax row length)")
     p.add_argument("--rows", type=int, default=64, help="rows of the probe input (the M of a matmul)")
     p.add_argument("--cols", type=int, default=64, help="matmul output columns (N)")
-    p.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32")
+    p.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32",
+                   help="dtype of the probe input")
     p.add_argument("--backends", default="torch:cpu",
                    help="comma list: torch:cpu, torch:cuda, torch:mps, compile:cpu, compile:cuda, compile:mps, "
                         "truestar:cpu, truestar:cuda, truestar:mps (Metal), ort:cpu, ort:cuda")
     p.add_argument("--json", dest="json_path", help="write every result (with the trees) here")
-    p.add_argument("--format", choices=("text", "agent"), default="text")
+    p.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def run(a) -> int:

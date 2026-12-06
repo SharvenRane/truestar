@@ -39,7 +39,14 @@ _PROBED: Dict[str, Tuple[Optional[Backend], str]] = {}
 
 
 def parse_spec(name: str) -> str:
-    """'webnn:gpu' -> 'gpu'; 'webnn' -> '' (the browser default)."""
+    """'webnn:gpu' -> 'gpu'; 'webnn' -> '' (the browser default). Case is ignored.
+
+    Args:
+        name: a WebNN backend name.
+
+    Raises:
+        ValueError: name is not a WebNN backend name or names an unknown device type.
+    """
     parts = name.strip().lower().split(":")
     if parts[0] != PREFIX or len(parts) > 2:
         raise ValueError(f"not a WebNN backend name: {name!r} (use webnn, webnn:cpu, webnn:gpu, webnn:npu)")
@@ -55,7 +62,14 @@ def _decode(r: Dict[str, Any]) -> np.ndarray:
 
 
 class BrowserWorker:
-    """Answers the shared `run` call: provider "webnn" in the page, "cpu" on ONNX Runtime."""
+    """Answers the shared `run` call: provider "webnn" in the page, "cpu" on ONNX Runtime.
+
+    The browser channel is read from ``TRUESTAR_WEBNN_CHANNEL`` (default ``chrome``) when the worker is
+    created; nothing starts until start().
+
+    Args:
+        device: the WebNN deviceType ("cpu", "gpu", "npu"), or "" for the browser default.
+    """
 
     ep_name = EP_NAME
 
@@ -66,6 +80,12 @@ class BrowserWorker:
         self.info: Dict[str, Any] = {}
 
     def start(self) -> Dict[str, Any]:
+        """Launch the headless browser with WebNN enabled, load the page and ask it for context info.
+
+        Returns:
+            The page's info dict plus "browser" (channel and version) and "device_type"; also stored
+            in ``self.info``.
+        """
         from playwright.sync_api import sync_playwright
 
         self.pw = sync_playwright().start()
@@ -85,9 +105,33 @@ class BrowserWorker:
         return info
 
     def log_tail(self, n: int = 0) -> str:
+        """Always "": the browser worker keeps no log (present for the shared worker protocol).
+
+        Args:
+            n: ignored.
+        """
         return ""
 
     def call(self, op: str, payload: Any = None) -> Any:
+        """Answer a worker protocol call.
+
+        "hello" returns ``self.info``. "run" runs ``payload["model"]`` (ONNX bytes) on
+        ``payload["feeds"]``: with provider "cpu" on ONNX Runtime's CPU EP in this process, otherwise
+        translated to WebNN and run in the page (feeds sent as float32), repeated
+        ``payload["repeat"]`` extra times to check that runs are equal.
+
+        Args:
+            op: "hello" or "run".
+            payload: for "run", a dict with "model", "feeds" and optionally "outputs", "provider",
+                "repeat" and "profile".
+
+        Returns:
+            For "run", a dict with "outputs", "output_names", "providers", "fallback", "ep_error",
+            "nodes", "seconds" and "repeat_equal".
+
+        Raises:
+            RuntimeError: op is neither "hello" nor "run".
+        """
         if op == "hello":
             return self.info
         if op != "run":
@@ -123,6 +167,7 @@ class BrowserWorker:
                 "repeat_equal": repeat_equal}
 
     def close(self) -> None:
+        """Close the browser and stop Playwright, ignoring errors."""
         for obj in (self.browser, self.pw):
             try:
                 if obj is self.pw and obj is not None:
@@ -135,6 +180,11 @@ class BrowserWorker:
 
 
 def get_worker(name: str) -> BrowserWorker:
+    """The started BrowserWorker for a WebNN backend name, cached per name (case ignored).
+
+    Args:
+        name: a WebNN backend name, parsed by parse_spec.
+    """
     key = name.strip().lower()
     w = _BROWSERS.get(key)
     if w is not None and w.page is not None:
@@ -146,6 +196,7 @@ def get_worker(name: str) -> BrowserWorker:
 
 
 def close_browsers() -> None:
+    """Close every browser worker and clear the worker and probe caches."""
     for w in list(_BROWSERS.values()):
         w.close()
     _BROWSERS.clear()
@@ -153,6 +204,14 @@ def close_browsers() -> None:
 
 
 def probe(name: str) -> Tuple[Optional[Backend], str]:
+    """(Backend, "") when the browser creates a WebNN context for the named device type, else (None, reason).
+
+    Needs onnx, onnxruntime and playwright importable. Results are cached per name; a browser that
+    gives no context is closed. Nothing is raised.
+
+    Args:
+        name: a WebNN backend name.
+    """
     key = name.strip().lower()
     if key in _PROBED:
         return _PROBED[key]
@@ -193,6 +252,14 @@ def probe(name: str) -> Tuple[Optional[Backend], str]:
 
 
 def resolve(name: str) -> Backend:
+    """The Backend for a WebNN backend name, from probe(name).
+
+    Args:
+        name: a WebNN backend name.
+
+    Raises:
+        BackendUnavailable: probe found the backend unavailable; the message gives the reason.
+    """
     b, reason = probe(name)
     if b is None:
         raise BackendUnavailable(f"Requested backend not available on this machine: {name}. Reason: {reason}", [name])
@@ -234,6 +301,26 @@ sys.exit(1 if worst > {threshold!r} else 0)
 
 
 def write_repro(folder, stem, backend, data, feeds, expected, threshold, what, expected_from) -> str:
+    """Write a standalone WebNN repro: the script runs the ONNX graph in a headless browser.
+
+    Writes ``{stem}.onnx``, ``{stem}_inputs.npz``, ``{stem}_expected.npz`` (as float64) and the
+    script ``{stem}.py`` into folder, creating it if needed. The script exits 1 when the worst relative
+    error is over threshold.
+
+    Args:
+        folder: the folder to write into.
+        stem: the file name stem.
+        backend: the Backend the repro runs on.
+        data: the ONNX model bytes.
+        feeds: input name to numpy array.
+        expected: the expected outputs, in order.
+        threshold: the relative error over which the script exits 1.
+        what: text naming what the repro runs, put in the script's docstring.
+        expected_from: text naming where the expected outputs came from.
+
+    Returns:
+        The path of the script.
+    """
     os.makedirs(folder, exist_ok=True)
     onnx_name, in_name, exp_name, script = (f"{stem}.onnx", f"{stem}_inputs.npz", f"{stem}_expected.npz", f"{stem}.py")
     with open(os.path.join(folder, onnx_name), "wb") as f:
@@ -251,7 +338,25 @@ def write_repro(folder, stem, backend, data, feeds, expected, threshold, what, e
 def check_backend(res, base, args, kwargs, dtype, ref_calls, ref_flat, noise, op_counting,
                   repro_dir, model_name, drill_ops: bool = True) -> None:
     """Fill a check.BackendResult for a WebNN backend: refuse untranslatable graphs (TS1127), then
-    the shared ONNX path."""
+    the shared ONNX path.
+
+    A dtype other than float32, or a graph the translator does not support, sets the status to
+    suspect with TS1127 and returns.
+
+    Args:
+        res: the check.BackendResult to fill; its ``backend`` names the backend.
+        base: the model (an nn.Module) to export and check.
+        args: positional forward arguments.
+        kwargs: keyword forward arguments.
+        dtype: the torch dtype the check runs in.
+        ref_calls: the per module calls recorded on the reference run.
+        ref_flat: the reference outputs as a flat list of CPU tensors.
+        noise: the check's NoiseFloor (CPU replay in the model dtype per module).
+        op_counting: whether op counting worked on the reference run (False replays every parent module).
+        repro_dir: folder for repros, or a false value to write none.
+        model_name: the model name used in repro folder names.
+        drill_ops: whether to drill down to the first divergent ONNX node.
+    """
     import torch
 
     from ..compare import SUSPECT

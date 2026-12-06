@@ -116,7 +116,17 @@ def test_default_uses_split_k_for_few_tiles_and_is_run_to_run_deterministic():
     x, w, b, ref = data(64, 1000, 2048)
     first = ck(x=x, w=w, b=b)
     (_, cfg, src), = ck.launch_configs()
-    assert cfg["SPLIT_K"] > 1 and src == "default"
+    # since CODEGEN 14 a default mode split K runs only along the deterministic K chunks
+    # On sm_80 and sm_90 (kernel/nvaot.py ladder_applies) a default that spills takes a config of the
+    # NVIDIA relief ladder: on the H100 (Triton 3.6 and 3.9) this 32 x 16 tile with one warp compiles
+    # to 255 registers and 16 bytes of spill. The ladder keeps the K walk (BK, SPLIT_K, KTAIL).
+    from truestar.kernel import compiler, nvaot
+    d = tb.default_config(ck.art.plan, {"s0": 64})
+    if src == "default, spill relief" and compiler.CompiledKernel._nv_ladder(x.device):
+        assert cfg in nvaot.relief_ladder(ck.art.plan, {"s0": 64}, d)
+    else:
+        assert src == "default" and cfg == d
+    assert all(cfg[k] == d[k] for k in ("BK", "SPLIT_K", "KTAIL"))
     assert rel(first, ref) < 1e-5
     for _ in range(5):
         assert torch.equal(ck(x=x, w=w, b=b), first)
@@ -180,7 +190,7 @@ def test_deterministic_mode_rejects_a_cached_split_config(monkeypatch, tmp_path)
     (8192, "float32", {"deterministic": True}, 512),
     (8192, "float32", {}, 512),                             # the default mode walks K the same way
     (8192, "float32", {"deterministic": True, "allow_tf32": True}, 0),
-    (8192, "float16", {"deterministic": True}, 0),
+    (8192, "float16", {"deterministic": True}, getattr(tb, "HALF_K_CHUNK", 0)),   # half precision: its own chunk (codegen 17)
 ])
 def test_deterministic_k_chunk_follows_k_alone(Kd, dtype, opts, want):
     p = tb.generate(ir.canonicalize(linear_kernel(64, Kd, dtype))[0], opts)[1]

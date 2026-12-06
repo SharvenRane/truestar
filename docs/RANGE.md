@@ -1,6 +1,6 @@
 # Range check for low precision targets (`truestar range`, pain P21 draft)
 
-Author: Sharven Rane. Written 2026-11-24. Research: pain research round 3, item R3
+Written 2026-11-24. Research: pain research round 3, item R3
 (and R8 for the precision manifest at the end).
 
 A model trained in float32 or bfloat16 is deployed where activations are stored in float16 (Apple
@@ -199,6 +199,12 @@ Measured on this CPU: float32 24 bits on all three; float16 11 bits and bfloat16
 accumulation; **bfloat16 conv2d flushes subnormals on the CPU while linear and bmm keep them**
 (oneDNN). The TF32 and float16 accumulation labels are tested with kernels that round their inputs
 to 11 bits and sum in float16; on a real GPU they are not yet verified.
+
+## Declared ranges for verifiers
+
+Interval enclosures over a declared input box, under the exact roundings Truestar's CPU executor
+runs, are in docs/ROUNDING_MODEL.md ("Declared ranges"); that page also exports the rounding model
+itself for a verifier.
 
 ## Limits
 

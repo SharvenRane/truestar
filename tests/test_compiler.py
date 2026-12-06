@@ -159,14 +159,16 @@ def test_resnet18_matches_float64(device, dtype):
     # (it was 22: 20 conv2d, max_pool2d, adaptive_avg_pool2d)
     assert rep.library == []
     kops = rep.kernel_ops()
-    assert (kops.count("conv2d"), kops.count("max_pool2d"), kops.count("adaptive_avg_pool2d")) == (20, 1, 1)
+    # pooling to one cell imports as the mean over a [N, C, H * W] view (shapes03: one reduced axis
+    # for any image size, docs/DYNAMIC_SHAPES.md)
+    assert (kops.count("conv2d"), kops.count("max_pool2d"), kops.count("mean")) == (20, 1, 1)
     assert (kops.count("batch_norm"), kops.count("relu"), kops.count("add"), kops.count("linear")) == (20, 17, 8, 1)
     # every batch norm is the epilogue of its conv: on the GPU 20 conv kernels, 2 pooling kernels and
     # the linear; the CPU loop nest also takes each downsample conv into its block's residual kernel
     assert len(rep.kernels) == (23 if device == "cuda" else 20)
     if device == "cuda":
-        shapes = sorted(e["shape"] for e in rep.kernels)
-        assert shapes == ["contraction"] + ["conv"] * 20 + ["window"] * 2
+        shapes = [e["shape"] for e in rep.kernels]
+        assert (shapes.count("contraction"), shapes.count("conv"), shapes.count("window")) == (1, 20, 1)
     text = rep.to_text()
     assert "library kernels (torch): 0" in text and "fallbacks (float64 reference implementation on the CPU): 0" in text
 
@@ -315,7 +317,7 @@ def test_attention_written_by_hand_fuses_without_a_template(device):
     native front end. No rule knows this layer; on the GPU it still becomes one attention kernel."""
     ex = CompiledExecutor(device)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def differential(q1: Tensor["B", 2, "S", 8], k1: Tensor["B", 2, "S", 8], q2: Tensor["B", 2, "S", 8],
                      k2: Tensor["B", 2, "S", 8], v: Tensor["B", 2, "S", 16]) -> Tensor["B", 2, "S", 16]:
         a1 = ops.softmax(q1 @ k1.transpose(-1, -2) * 0.35, dim=-1)
@@ -337,7 +339,7 @@ def test_attention_written_by_hand_fuses_without_a_template(device):
 
 
 def make_rnn(executor):
-    @truestar.function(executor=executor)
+    @truestar.native(executor=executor)
     def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
         h = ops.zeros((x.shape[0], 32))
         for t in range(x.shape[1]):          # a loop over a symbolic length
@@ -376,7 +378,7 @@ def test_native_loop_and_branch(device, dtype):
 def test_native_while_loop(device, dtype):
     ex = CompiledExecutor(device, dtype)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def newton_sqrt(a: Tensor["B"]) -> Tensor["B"]:
         x = a * 0.5 + 0.5
         n = 0
@@ -399,14 +401,14 @@ def test_native_while_loop(device, dtype):
     rep = ex.last.report
     assert rep.fallbacks == []
     assert [h["ops"] for h in rep.host] == [["add"]]         # the integer iteration counter, on the host
-    assert {"mul", "sub", "where", "gt", "any", "div"} <= set(rep.kernel_ops())
+    assert {"mul", "sub", "abs", "gt", "any", "div"} <= set(rep.kernel_ops())
 
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_cond_with_two_results_and_nested_loop(device):
     ex = CompiledExecutor(device)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def f(x: Tensor["B", 8], w: Tensor[8, 8]):
         y = x @ w
         if y.mean() > 0.0:
@@ -606,7 +608,7 @@ def test_no_silent_device_fallback(monkeypatch):
 def test_executor_seam_of_native_functions(device, dtype):
     ex = CompiledExecutor(device, dtype)
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def layer(x: Tensor["B", 16], w: Tensor[16, 8], b: Tensor[8]) -> Tensor["B", 8]:
         return ops.softmax(ops.gelu(x @ w + b), dim=-1)
 
@@ -627,7 +629,7 @@ def test_executor_seam_of_native_functions(device, dtype):
 def test_default_executor_can_be_the_compiled_one():
     old = set_default_executor(CompiledExecutor("cpu"))
     try:
-        @truestar.function
+        @truestar.native
         def f(x: Tensor["B", 4]):
             return ops.relu(x) * 2.0 + 1.0
 
@@ -643,7 +645,7 @@ def test_export_runner_seam(tmp_path, name):
     from truestar import export
     torch.manual_seed(4)
     model = nn.Sequential(nn.Linear(12, 24), nn.SiLU(), nn.Linear(24, 6)).eval()
-    path = str(tmp_path / "mlp.tsx")
+    path = str(tmp_path / "mlp.tstar")
     export.export(model, (torch.randn(2, 12),), path)
     reference = export.load(path)
     compiled = export.load(path, executor=name)
@@ -852,7 +854,7 @@ def test_a_loop_that_cannot_end_in_this_precision_says_so(monkeypatch):
     monkeypatch.setattr(runtime, "STALL_CHECK_FROM", 8)
     monkeypatch.setattr(runtime, "STALL_CHECK_EVERY", 8)
 
-    @truestar.function(executor=CompiledExecutor("cpu", verify="off"))
+    @truestar.native(executor=CompiledExecutor("cpu", verify="off"))
     def stuck(x: Tensor["B"]) -> Tensor["B"]:
         while ops.any(x > 0.0):
             x = ops.relu(x)

@@ -594,3 +594,52 @@ def test_torch_free_driver_keeps_tritons_benchmark_path_when_torch_is_loaded(mon
     for ask in (drv.get_benchmarker, drv.get_empty_cache_for_benchmark, drv.get_device_interface):
         with pytest.raises(errors.TritonLaunchError, match="TS1597"):
             ask()
+
+
+@needs_cuda
+@pytest.mark.skipif(not _triton_ok(), reason="no triton")
+@pytest.mark.parametrize("prod", ["ieee", "x3"])
+def test_float32_attention_bits_equal_torch_path_in_both_product_modes(tmp_path, prod):
+    """Fail before (TRUESTAR_ATTENTION_F32=ieee): the runtime plans inside
+    target_limits, which made _nvidia_target False, so on NVIDIA it took the AMD float32 attention
+    tile (N 70: 64x32 against the torch path's 32x32; 1024 and 2048 likewise) and other bits. Now the
+    runtime's target is NVIDIA and both paths give the same bits at N 70, 1024 and 2048."""
+    env = dict(os.environ, TRUESTAR_ATTENTION_F32=prod)
+    outs = {}
+    for mode in ("native", "torch"):
+        d = tmp_path / mode
+        d.mkdir()
+        r = subprocess.run([sys.executable, os.path.join(HERE, "_native_attn_run.py"), mode, str(d)],
+                           capture_output=True, text=True, env=env, timeout=900)
+        assert r.returncode == 0, r.stderr[-3000:]
+        if mode == "native":
+            assert "torch_loaded False" in r.stdout
+        outs[mode] = d
+    for f in sorted(outs["torch"].iterdir()):
+        a, b = np.load(f), np.load(outs["native"] / f.name)
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (prod, f.name, int((a != b).sum()))
+
+
+@needs_cuda
+@pytest.mark.skipif(not _triton_ok(), reason="no triton")
+@pytest.mark.parametrize("prod", ["ieee", "x3"])
+def test_float32_attention_bits_equal_torch_path_on_a_simulated_t4(tmp_path, prod):
+    """Fail before: inside target_limits _sm75 was False, so
+    the torch free runtime on a T4 planned the non T4 forward tile (f32 d64: 128x32 s3 against the torch
+    path's 64x32 s1) and other bits. Now the runtime passes its device's capability to target_limits and
+    both paths plan the sm_75 blocks: both run here on this GPU with a simulated T4 (sm_75, 64 KiB) and
+    give the same bytes at N 70, 1024 and 2048."""
+    env = dict(os.environ, TRUESTAR_ATTENTION_F32=prod, TRUESTAR_SIM_T4="1")
+    outs = {}
+    for mode in ("native", "torch"):
+        d = tmp_path / mode
+        d.mkdir()
+        r = subprocess.run([sys.executable, os.path.join(HERE, "_native_attn_run.py"), mode, str(d)],
+                           capture_output=True, text=True, env=env, timeout=900)
+        assert r.returncode == 0, r.stderr[-3000:]
+        if mode == "native":
+            assert "torch_loaded False" in r.stdout
+        outs[mode] = d
+    for f in sorted(outs["torch"].iterdir()):
+        a, b = np.load(f), np.load(outs["native"] / f.name)
+        assert a.dtype == b.dtype and a.tobytes() == b.tobytes(), (prod, f.name, int((a != b).sum()))

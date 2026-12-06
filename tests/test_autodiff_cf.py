@@ -34,7 +34,7 @@ TORCH_TOL = 1e-12  # same float64 math in a different order; measured worst 0 to
 # ----------------------------------------------------------------------------- programs
 
 
-@truestar.function
+@truestar.native
 def rnn(x: Tensor["B", "T", 4], wx: Tensor[4, 5], wh: Tensor[5, 5]) -> Tensor["B", 5]:
     h = ops.zeros((x.shape[0], 5))
     for t in range(x.shape[1]):
@@ -49,7 +49,7 @@ def rnn_torch(x, wx, wh):
     return h
 
 
-@truestar.function
+@truestar.native
 def branchy(x: Tensor["B", 4], w: Tensor[4, 4]) -> Tensor["B", 4]:
     h = x @ w
     if h.mean() > 0:
@@ -70,7 +70,7 @@ def branchy_torch(x, w):
     return a + c * w.sum()
 
 
-@truestar.function
+@truestar.native
 def grow(x: Tensor["B", 3], w: Tensor[3, 3]) -> Tensor["B", 3]:
     while (x * x).sum() < 50.0:          # the iteration count depends on the data
         x = ops.tanh(x @ w) + x * 1.5
@@ -83,7 +83,7 @@ def grow_torch(x, w):
     return x
 
 
-@truestar.function
+@truestar.native
 def nested(x: Tensor["B", "T", 3], w: Tensor[3, 3]) -> Tensor[()]:
     h = x[:, 0]
     for t in range(x.shape[1]):
@@ -112,7 +112,7 @@ def nested_torch(x, w):
     return (h * h).sum()
 
 
-@truestar.function
+@truestar.native
 def two_carry(x: Tensor["B", 3], w: Tensor[3, 3]) -> Tensor["B", 3]:
     h = x
     g = x * 0.5
@@ -131,7 +131,7 @@ def two_carry_torch(x, w):
     return h * g + n
 
 
-@truestar.function
+@truestar.native
 def stack(x: Tensor["B", "T", 4], wh: Tensor[4, 4]) -> Tensor["T", "B", 4]:
     h = ops.zeros((x.shape[0], 4))
     ys = ops.zeros((x.shape[1], x.shape[0], 4))
@@ -150,7 +150,7 @@ def stack_torch(x, wh):
     return torch.stack(ys)
 
 
-@truestar.function
+@truestar.native
 def short(x: Tensor["B", "T", 4], wx: Tensor[4, 5], wh: Tensor[5, 5]) -> Tensor["B", 5]:
     h = x[:, 0] @ wx
     for t in range(x.shape[1] - 1):       # zero iterations at T = 1

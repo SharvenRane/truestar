@@ -1,13 +1,14 @@
 """Batch invariance of every GEMM path in the default mode (2026-11-29, launchpath; 0.2 release
 blocker): the same input rows give the same output bits at 1, 3 and 64 rows, whichever path runs
 them: the Triton contraction, Lumen's float32 GEMM (strict and TF32), the bound launch of a verified
-signature, the library slot whose duel picks between the two, and a compiled program.
+signature, the library slot whose route rule picks between the two, and a compiled program.
 
 By rule, not by luck:
 * a contraction's K walk (BK, KTAIL, the K chunks and the split K along them) is a function of the
   weight and the operand class in every mode, so the row count only picks the tile
   (triton_backend.generate, frozen_walk, det_k_chunk);
-* the library duel is keyed without the rows and timed at kernel.compiler.DUEL_ROWS rows, so one
+* the library slot's side is the route rule library.covers (shapes and strides, never the rows; a
+  timed duel at kernel.compiler.DUEL_ROWS rows until 2026-12-03), so one
   weight takes one side at every batch size (Lumen and Triton give different bits).
 CPU tests check the rule on the plans; CUDA tests check the bits.
 """
@@ -22,7 +23,6 @@ os.environ.setdefault("TRUESTAR_CACHE_DIR", tempfile.mkdtemp(prefix="truestar_ba
 
 from truestar import kernel as K  # noqa: E402
 from truestar.kernel import Graph, ir  # noqa: E402
-from truestar.kernel import compiler as KC  # noqa: E402
 from truestar.kernel import ir as kir  # noqa: E402
 from truestar.kernel import triton_backend as tb  # noqa: E402
 
@@ -154,22 +154,17 @@ def test_lumen_rows_are_batch_invariant(tf32, n, k, bound):
 @cuda
 @pytest.mark.parametrize("n,k", SHAPES[:2])
 def test_the_library_slot_takes_one_side_at_every_row_count(monkeypatch, n, k):
-    """Fails before: the duel ran at the call's rows and was keyed by their bucket, so a duel that
-    Lumen wins at 64 rows and Triton at 1 and 3 (as on the G14, 2026-11-29) gave the same row two
-    sets of bits. Here the timing is replaced by that outcome: Lumen wins from 32 rows."""
-    real = KC.CompiledKernel._duel
-
-    def duel(self, got, L, int_prefix, cfg, form, canon, mats):
-        _, rec = real(self, got, L, int_prefix, cfg, form, canon, mats)
-        rows = int(mats[0].shape[0])
-        return {"LIB": int(rows >= 32)}, rec
-    monkeypatch.setattr(KC.CompiledKernel, "_duel", duel)
+    """Fails before 2026-11-29: the duel ran at the call's rows and was keyed by their bucket, so a
+    duel that Lumen won at 64 rows and Triton at 1 and 3 (as on the G14) gave the same row two sets
+    of bits. Since 2026-12-03 (R21-H4) the side is the route rule library.covers, which reads the
+    operands' shapes and strides, not the rows: Lumen at every row count here."""
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", tempfile.mkdtemp(prefix="truestar_duel_"))
     A, W, b = _operands(n, k, torch.float32, seed=5)
     outs = {}
     for M in ROWS:
         fn = K.compile(_kern(n, k, "d"), "cuda", library=True)
         outs[M] = fn(A[:M].contiguous(), W, b)
+        assert {src for _, c, src in fn.launch_configs() if c and c.get("LIB")} == {"library (Lumen only)"}
     _rows_equal(outs)
 
 
@@ -181,13 +176,7 @@ def test_a_misaligned_operand_keeps_the_lumen_bits(monkeypatch, path, M):
     tensor) took the Triton launch after the slot chose Lumen, so its rows had other bits than the
     same rows at an aligned address. Now the operand is copied to an aligned place and Lumen runs."""
     n, k = 96, 256
-    if path == "slot":
-        real = KC.CompiledKernel._duel
-
-        def duel(self, *a, **kw):
-            _, rec = real(self, *a, **kw)
-            return {"LIB": 1}, rec
-        monkeypatch.setattr(KC.CompiledKernel, "_duel", duel)
+    if path == "slot":           # the route rule gives these operands to Lumen
         monkeypatch.setenv("TRUESTAR_CACHE_DIR", tempfile.mkdtemp(prefix="truestar_align_"))
         fn = K.compile(_kern(n, k, f"al{M}"), "cuda", library=True)
     else:
@@ -236,3 +225,42 @@ def test_a_compiled_program_is_batch_invariant(graphs, dtype):
         assert all(torch.equal(y, ys[0]) for y in ys)
         outs[M] = ys[0]
     _rows_equal(outs)
+
+
+@cuda
+@pytest.mark.parametrize("n,k", [(96, 128), (96, 512), (2048, 1024)])
+def test_a_transposed_activation_has_batch_invariant_rows(n, k):
+    """R21-M8: an activation stored [K, M] (a transposed view) took Lumen's km layout only when M was
+    a multiple of 4 (Lumen refused otherwise) and split K above gemm_f32.SPLIT_KM, so batch 8 ran
+    Lumen, 6, 7 and 9 the Triton launch, and a row's bits followed its batch. Now the slot copies such
+    a factor to row order: row i has the same bits at batches 1 to 9 and 64, the same as from a row
+    order activation, on Lumen at every batch."""
+    A, W, b = _operands(n, k, torch.float32, seed=31)
+    fn = K.compile(_kern(n, k, "km"), "cuda", library=True)
+    want = fn(A.contiguous(), W, b)                       # row order, 64 rows
+    for M in list(range(1, 10)) + [64]:
+        x = A[:M].t().contiguous().t()                    # stored [K, M]
+        assert M == 1 or (x.stride(0) == 1 and x.stride(1) == M)
+        y = fn(x, W, b)
+        assert torch.equal(y, want[:M]), f"rows differ at batch {M}"
+    srcs = {src for _, c, src in fn.launch_configs() if c and c.get("LIB")}
+    assert srcs == {"library (Lumen only)"}, list(fn.launch_configs())
+    assert all(c and c.get("LIB") for _, c, _ in fn.launch_configs()), list(fn.launch_configs())
+
+
+@cuda
+@pytest.mark.parametrize("n,k", [(96, 512), (2048, 1024)])
+def test_a_transposed_activation_keeps_row_order_bits_on_every_call(n, k):
+    """A compiled program's later calls of a library slot step take its bound launch
+    (kernel/compiler._bind_library), which handed Lumen the [K, M] view in place: K above
+    gemm_f32.SPLIT_KM then summed in the km split order, while the first call (library.run) copied
+    the factor to row order. A training program's weight gradients changed bits after its first call
+    (bench_memory.py's LM: 24 of 75 outputs, 2026-12-05). Every call now has the row order bits."""
+    A, W, b = _operands(n, k, torch.float32, seed=31)
+    fn = K.compile(_kern(n, k, "km"), "cuda", library=True)
+    want = fn(A.contiguous(), W, b)                       # row order, 64 rows
+    for M in (8, 64):
+        x = A[:M].t().contiguous().t()                    # stored [K, M]
+        ys = [fn(x, W, b).clone()] + [fn.run_args([x, W, b]).clone() for _ in range(3)]
+        for i, y in enumerate(ys):
+            assert torch.equal(y, want[:M]), f"call {i + 1} at batch {M} is not the row order product"

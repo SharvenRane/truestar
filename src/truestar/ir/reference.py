@@ -15,6 +15,7 @@ IR declared, so a wrong shape rule or a wrong kernel can never pass silently.
 from __future__ import annotations
 
 import math
+import platform
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -28,7 +29,32 @@ from . import rowpatch as _rp
 Impl = Callable[[Dict[str, Any], List[Optional[torch.Tensor]], Tuple[int, ...]], torch.Tensor]
 IMPLS: Dict[str, Impl] = {}
 
-COMPUTE_DTYPE = torch.float64
+# The dtype the interpreter computes in: float64 (the checks' reference) unless a caller asks for an
+# independent float32 evaluation. It is per thread: two first call checks running at once in one
+# process (thread ranks, a server checking two programs) each keep their own; a process wide value let
+# one thread's float32 evaluation turn another's float64 reference into float32 mid run (2026-12-01).
+_compute = threading.local()
+
+
+def compute_dtype() -> torch.dtype:
+    """The dtype this thread's reference runs compute floating values in (float64 by default)."""
+    return getattr(_compute, "dtype", torch.float64)
+
+
+def set_compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Set this thread's compute dtype and return the previous one (restore it with another call).
+    Other threads are not affected."""
+    prev = compute_dtype()
+    _compute.dtype = dtype
+    return prev
+
+
+def _no_compute_dtype_assignment(dtype) -> None:
+    raise AttributeError(
+        f"reference.COMPUTE_DTYPE is read only (per thread since 0.3): to evaluate in {dtype}, call "
+        f"prev = reference.set_compute_dtype({dtype}) and restore with reference.set_compute_dtype(prev)")
+
+
 
 
 def impl(*names: str):
@@ -40,7 +66,7 @@ def impl(*names: str):
 
 
 def _compute_dtype(dtype: torch.dtype) -> torch.dtype:
-    return COMPUTE_DTYPE if dtype.is_floating_point else dtype
+    return compute_dtype() if dtype.is_floating_point else dtype
 
 
 # ----------------------------------------------------------------------------- elementwise
@@ -51,10 +77,16 @@ def _sigmoid(x):
 
 
 def _clamp(x, lo, hi):
+    """minimum(maximum(x, lo), hi) under the signed zero order -0 < +0 (SEM-CLAMP-3); an integer x
+    with a float bound is computed as a float (SEM-CLAMP-4); NaN stays NaN."""
+    if not x.is_floating_point() and x.dtype != torch.bool and any(isinstance(b, float) for b in (lo, hi)):
+        x = x.to(compute_dtype())
     if lo is not None:
-        x = torch.where(x < lo, torch.full_like(x, lo), x)
+        b = torch.full_like(x, lo)
+        x = zero_tie_max(x, b, torch.where(x < b, b, x))
     if hi is not None:
-        x = torch.where(x > hi, torch.full_like(x, hi), x)
+        b = torch.full_like(x, hi)
+        x = zero_tie_min(x, b, torch.where(x > b, b, x))
     return x
 
 
@@ -64,7 +96,7 @@ _UNARY = {
     "sqrt": lambda x, a: torch.sqrt(x),
     "rsqrt": lambda x, a: 1.0 / torch.sqrt(x),
     "tanh": lambda x, a: torch.tanh(x),
-    "relu": lambda x, a: torch.where(x < 0, torch.zeros_like(x), x),
+    "relu": lambda x, a: torch.where(x <= 0, torch.zeros_like(x), x),   # max(x, +0): relu(-0) = +0 (docs/IR.md)
     "sigmoid": lambda x, a: _sigmoid(x),
     "silu": lambda x, a: x * _sigmoid(x),
     "hardsigmoid": lambda x, a: _clamp(x + 3.0, 0.0, 6.0) / 6.0,
@@ -82,15 +114,27 @@ def _gelu(x, a):
 
 _UNARY["gelu"] = _gelu
 
+# exp, sqrt, rsqrt, tanh, sigmoid, silu and gelu of an integer or bool tensor: computed in float64
+# (their result is float, ir/shapes.py FLOAT_RESULT_UNARY)
+_FLOAT_RESULT = ("exp", "sqrt", "rsqrt", "tanh", "sigmoid", "silu", "gelu")
+
+
+def _float_arg(x):
+    return x if x.is_floating_point() else x.to(compute_dtype())
+
+
 for _name, _fn in _UNARY.items():
-    IMPLS[_name] = (lambda fn: lambda attrs, args, shape: fn(args[0], attrs))(_fn)
+    if _name in _FLOAT_RESULT:
+        IMPLS[_name] = (lambda fn: lambda attrs, args, shape: fn(_float_arg(args[0]), attrs))(_fn)
+    else:
+        IMPLS[_name] = (lambda fn: lambda attrs, args, shape: fn(args[0], attrs))(_fn)
 
 
 def _binary(fn):
     def run(attrs, args, shape):
         a, b = args
         if a.dtype != b.dtype and (a.dtype.is_floating_point or b.dtype.is_floating_point):
-            a, b = a.to(COMPUTE_DTYPE), b.to(COMPUTE_DTYPE)
+            a, b = a.to(compute_dtype()), b.to(compute_dtype())
         return fn(a, b)
     return run
 
@@ -98,7 +142,7 @@ def _binary(fn):
 IMPLS["add"] = _binary(lambda a, b: a + b)
 IMPLS["sub"] = _binary(lambda a, b: a - b)
 IMPLS["mul"] = _binary(lambda a, b: a * b)
-IMPLS["div"] = _binary(lambda a, b: a.to(COMPUTE_DTYPE) / b.to(COMPUTE_DTYPE))
+IMPLS["div"] = _binary(lambda a, b: a.to(compute_dtype()) / b.to(compute_dtype()))
 IMPLS["eq"] = _binary(lambda a, b: a == b)
 IMPLS["ne"] = _binary(lambda a, b: a != b)
 IMPLS["lt"] = _binary(lambda a, b: a < b)
@@ -126,7 +170,7 @@ def _arange(attrs, args, shape):
 def _where(attrs, args, shape):
     c, a, b = args
     if a.dtype != b.dtype:
-        a, b = a.to(COMPUTE_DTYPE), b.to(COMPUTE_DTYPE)
+        a, b = a.to(compute_dtype()), b.to(compute_dtype())
     return torch.where(c, a, b)
 
 
@@ -408,17 +452,31 @@ def _dim_scalar(attrs, args, shape, bindings=None):
     return torch.tensor(eval_dim(attrs["expr"], bindings or {}), dtype=_compute_dtype(attrs["dtype"]))
 
 
-# Called as COND_TRACE(attrs, taken, operands, bindings) at every cond the interpreter runs, when set.
-# The exporter uses it to report which branches its checks exercised and to verify the other one.
-COND_TRACE = None
+# Called as trace(attrs, taken, operands, bindings) at every cond this thread's interpreter runs, when
+# set. The exporter uses it to report which branches its checks exercised and to verify the other one.
+# Per thread, like the compute dtype: two exports checking at once each see only their own conds.
+_cond_hook = threading.local()
+
+
+def cond_trace() -> Optional[Callable]:
+    """This thread's cond hook (None when unset)."""
+    return getattr(_cond_hook, "trace", None)
+
+
+def set_cond_trace(fn: Optional[Callable]) -> Optional[Callable]:
+    """Set this thread's cond hook and return the previous one; other threads are not affected."""
+    prev = cond_trace()
+    _cond_hook.trace = fn
+    return prev
 
 
 @impl("cond")
 def _cond(attrs, args, shapes, bindings=None):
     pred, operands = args[0], args[1:]
     taken = bool(pred.item())
-    if COND_TRACE is not None:
-        COND_TRACE(attrs, taken, operands, bindings)
+    trace = cond_trace()
+    if trace is not None:
+        trace(attrs, taken, operands, bindings)
     region = attrs["then_branch"] if taken else attrs["else_branch"]
     return _run(region, operands, bindings, device=_active_device())
 
@@ -438,7 +496,7 @@ def _loop(attrs, args, shapes, bindings=None):
     k = 0
     while bool(_run(cond, carried + captures, bindings, device=_active_device())[0].item()):
         if limit is not None and k >= limit:
-            raise IRError(f"loop ran more than max_iterations={limit} times")
+            raise IRError(f"loop ran more than max_iterations={limit} times", code="TS2179")
         carried = _run(body, [torch.tensor(k, dtype=torch.int64)] + carried + captures, bindings,
                        device=_active_device())
         k += 1
@@ -454,11 +512,11 @@ def bind_symbols(prog: Program, inputs: Sequence[torch.Tensor],
 
     ``known`` seeds the bindings (a region inherits the symbols of the program that runs it)."""
     if len(inputs) != len(prog.inputs):
-        raise IRError(f"program {prog.name} takes {len(prog.inputs)} inputs, got {len(inputs)}")
+        raise IRError(f"program {prog.name} takes {len(prog.inputs)} inputs, got {len(inputs)}", code="TS023")
     bindings: Dict[sympy.Symbol, int] = dict(known or {})
     for v, t in zip(prog.inputs, inputs):
         if not isinstance(t, torch.Tensor):
-            raise IRError(f"input %{v.name} must be a tensor, got {type(t).__name__}")
+            raise IRError(f"input %{v.name} must be a tensor, got {type(t).__name__}", code="TS023")
         if t.dim() != v.type.rank:
             raise ShapeError("input", f"%{v.name} has rank {t.dim()}, declared rank {v.type.rank}",
                              [(f"%{v.name} declared", v.type), ("given", list(t.shape))])
@@ -532,16 +590,22 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
     bindings = bind_symbols(prog, inputs, known)
     env: Dict[int, torch.Tensor] = {}
     patch = _patch_inputs(prog, return_all, keep_patches)
+    # a parameter is widened when its first reader runs and freed after its last one, so a model's
+    # float64 copy never exists whole next to the activations; so is an input (2026-11-30: a training
+    # step's weights and moments are inputs, 2.3 GB in float64 at 94M parameters, and its moments are
+    # read only by their update at the end). Widening is exact: the same values as widening first.
+    lazy = _lazy_params(prog)
     for v, t in zip(prog.inputs, inputs):
         t = t.detach()
         if t.device.type == "mps":   # copy first, widen on the CPU (kernel.verify.to_host_f64)
             t = t.cpu()
-        env[id(v)] = _as_patch(t, id(v) in patch, "cpu")
-        if env[id(v)] is None:
+        p = _as_patch(t, id(v) in patch, "cpu")
+        if p is not None:
+            env[id(v)] = p
+        elif return_all:
             env[id(v)] = _to_host(t)
-    # a parameter is widened when its first reader runs and freed after its last one, so a model's
-    # float64 copy never exists whole next to the activations
-    lazy = _lazy_params(prog)
+        else:
+            lazy[id(v)] = t
     named: Dict[str, torch.Tensor] = {}
     # a value is freed after its last reader, as on a device: a resnet18 training step at batch 32
     # held about 9 GB of float64 intermediates here before (docs/VERIFY_COST.md)
@@ -549,7 +613,7 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
     for i, node in enumerate(prog.nodes):
         fn = IMPLS.get(node.op)
         if fn is None:
-            raise IRError(f"the reference interpreter has no implementation of {node.op}")
+            raise IRError(f"the reference interpreter has no implementation of {node.op}", code="TS2179")
         for x in node.inputs:
             if x is not None and id(x) in lazy:
                 env[id(x)] = _to_host(lazy.pop(id(x)))
@@ -611,7 +675,15 @@ def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=N
         keep_patches: bool = False):
     """Execute ``prog`` in float64. Returns a list of outputs (or every value with return_all).
 
-    ``device`` (default: the CPU) is where the float64 math runs; see ``_run_on_device``.
+    Args:
+        prog: the program (or a ProgramChain).
+        *inputs: one tensor per program input.
+        return_all: return every value, not only the outputs.
+        device: where the float64 math runs (default: the CPU); see ``_run_on_device``.
+        overrides: see below.
+        capture: see below.
+        keep_patches: see below.
+
     ``overrides``: ``id(value)`` of top level values to the tensor to use instead of
     what their node computes, after the node's shape and dtype check. The compiler replays a
     program with the branch decisions a compiled run took (runtime ``_branch_flips``, the
@@ -779,7 +851,7 @@ def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.de
     named: Dict[str, torch.Tensor] = {}
     for i, node in enumerate(prog.nodes):
         if node.op not in IMPLS:
-            raise IRError(f"the reference interpreter has no implementation of {node.op}")
+            raise IRError(f"the reference interpreter has no implementation of {node.op}", code="TS2179")
         for x in node.inputs:
             if x is not None and id(x) in lazy:
                 data = lazy.pop(id(x))
@@ -828,15 +900,15 @@ def _iota(n: int, dtype: torch.dtype) -> torch.Tensor:
     return torch.arange(n, dtype=dtype)
 
 
-IMPLS["cos"] = lambda attrs, args, shape: torch.cos(args[0].to(COMPUTE_DTYPE))
-IMPLS["sin"] = lambda attrs, args, shape: torch.sin(args[0].to(COMPUTE_DTYPE))
-IMPLS["log"] = lambda attrs, args, shape: torch.log(args[0].to(COMPUTE_DTYPE))
-IMPLS["erf"] = lambda attrs, args, shape: torch.erf(args[0].to(COMPUTE_DTYPE))
-IMPLS["expm1"] = lambda attrs, args, shape: torch.expm1(args[0].to(COMPUTE_DTYPE))
-IMPLS["reciprocal"] = lambda attrs, args, shape: 1.0 / args[0].to(COMPUTE_DTYPE)
-# 0 - x at and below zero: abs(-0.0) is +0.0, as torch.abs and the kernels' fabs (-x there kept the
-# sign bit until 2026-11-28, which atan2 and copysign read); nan stays nan, integers stay integers
-IMPLS["abs"] = lambda attrs, args, shape: torch.where(args[0] <= 0, 0 - args[0], args[0])
+IMPLS["cos"] = lambda attrs, args, shape: torch.cos(args[0].to(compute_dtype()))
+IMPLS["sin"] = lambda attrs, args, shape: torch.sin(args[0].to(compute_dtype()))
+IMPLS["log"] = lambda attrs, args, shape: torch.log(args[0].to(compute_dtype()))
+IMPLS["erf"] = lambda attrs, args, shape: torch.erf(args[0].to(compute_dtype()))
+IMPLS["expm1"] = lambda attrs, args, shape: torch.expm1(args[0].to(compute_dtype()))
+IMPLS["reciprocal"] = lambda attrs, args, shape: 1.0 / args[0].to(compute_dtype())
+# torch.abs clears the sign bit: abs(-0.0) is +0.0 and a negative NaN gives a positive NaN, as the
+# kernels' fabs (SEM-ABS-2); integers stay integers
+IMPLS["abs"] = lambda attrs, args, shape: torch.abs(args[0])
 
 
 def _pow(a, b):
@@ -909,8 +981,28 @@ IMPLS["pow"] = _binary(lambda a, b: _pow(*_same(a, b)))
 IMPLS["fmod"] = _binary(lambda a, b: _fmod(*_same(a, b)))
 IMPLS["remainder"] = _binary(lambda a, b: _remainder(*_same(a, b)))
 # NaN propagates, as in torch.maximum / torch.minimum
-IMPLS["maximum"] = _binary(lambda a, b: (lambda a, b: torch.where((a > b) | (a != a), a, b))(*_same(a, b)))
-IMPLS["minimum"] = _binary(lambda a, b: (lambda a, b: torch.where((a < b) | (a != a), a, b))(*_same(a, b)))
+def zero_tie_max(a, b, m):
+    """IEEE 754-2019 maximum on a +0 / -0 tie: -0 counts as less than +0, so the result is +0 unless
+    both are -0, whatever the operand order. m is the NaN propagating maximum; where both operands
+    are zero the result is a + b (round to nearest: +0 unless both are -0). Owner decision 2026-12-01
+    (docs/IR.md, "Signed zero in min and max")."""
+    if not (isinstance(m, torch.Tensor) and m.is_floating_point()):
+        return m                    # integers and booleans have one zero
+    return torch.where((a == 0) & (b == 0), a + b, m)
+
+
+def zero_tie_min(a, b, m):
+    """IEEE 754-2019 minimum on a +0 / -0 tie: -0 unless both are +0; -((-a) + (-b)) where both are
+    zero (see zero_tie_max)."""
+    if not (isinstance(m, torch.Tensor) and m.is_floating_point()):
+        return m
+    return torch.where((a == 0) & (b == 0), -((-a) + (-b)), m)
+
+
+IMPLS["maximum"] = _binary(lambda a, b: (lambda a, b: zero_tie_max(a, b, torch.where((a > b) | (a != a), a, b)))(
+    *_same(a, b)))
+IMPLS["minimum"] = _binary(lambda a, b: (lambda a, b: zero_tie_min(a, b, torch.where((a < b) | (a != a), a, b)))(
+    *_same(a, b)))
 
 
 # elementwise ops whose integer or bool result torch computes in the result dtype: an operand of
@@ -990,7 +1082,7 @@ def _cast(attrs, args, shape):
         store = attrs.get("storage") or p.storage or dtype
         if torch.finfo(store).bits > torch.finfo(dtype).bits:
             store = dtype
-        return rnd(x.to(COMPUTE_DTYPE), store, p)
+        return rnd(x.to(compute_dtype()), store, p)
     if attrs.get("toward_zero") and dtype.is_floating_point and torch.finfo(dtype).bits < 32:
         # A rounding inserted by emulate_precision(rounding="toward_zero"): the 16 bit neighbour on
         # the zero side (at most one unit in the last place from round to nearest). Comparing it with
@@ -999,7 +1091,7 @@ def _cast(attrs, args, shape):
         fin = torch.isfinite(r)
         back = torch.nextafter(r, torch.zeros_like(r))
         r = torch.where(fin & (r.to(x.dtype).abs() > x.abs()), back, r)
-        return r.to(COMPUTE_DTYPE)
+        return r.to(compute_dtype())
     if attrs.get("random_round") is not None and dtype.is_floating_point and torch.finfo(dtype).bits < 32:
         # A rounding inserted by emulate_precision(rounding="random"): one of the two 16 bit neighbours,
         # the one above |x| with probability (|x| - lo) / spacing (lo = |x| rounded toward zero), from a
@@ -1015,14 +1107,14 @@ def _cast(attrs, args, shape):
         g = torch.Generator(device="cpu").manual_seed(int(attrs["random_round"]) % (2 ** 63))
         u = torch.rand(x.shape, generator=g, dtype=torch.float64).to(x.device)
         out = torch.where(fin & torch.isfinite(hi64) & (u < p), hi, lo)
-        return out.to(COMPUTE_DTYPE)
+        return out.to(compute_dtype())
     if attrs.get("range_only") and dtype.is_floating_point:
         # A range check inserted by emulate_precision(range_only=True): the value stays exact but
         # overflows where the declared dtype overflows. Round to nearest sends |x| >= max + ulp(max) / 2
         # to infinity; NaN passes through.
         fi = torch.finfo(dtype)
         thr = fi.max + fi.max / (2.0 - fi.eps) * fi.eps / 2.0
-        x = x.to(COMPUTE_DTYPE)
+        x = x.to(compute_dtype())
         return torch.where(x.abs() >= thr, torch.where(x > 0, math.inf, -math.inf).to(x.dtype), x)
     if dtype == torch.bool:
         return x != 0
@@ -1032,16 +1124,66 @@ def _cast(attrs, args, shape):
         # and its loss scaling depend on that). float32 and wider stay exact, matching how models are
         # compared against their float64 PyTorch copies.
         if torch.finfo(dtype).bits < 32:
-            return x.to(dtype).to(COMPUTE_DTYPE)
-        return x.to(COMPUTE_DTYPE)
+            return x.to(dtype).to(compute_dtype())
+        return x.to(compute_dtype())
     if x.dtype.is_floating_point:
-        x = torch.trunc(x)
+        return float_to_int(x, dtype)
     return x.to(dtype)
+
+
+# Integer dtypes whose float conversion float_to_int defines: the signed conversion each goes
+# through (its low bits are the result). uint8 goes through int64, as PyTorch routes it.
+_FLOAT_TO_INT_BITS = {torch.int64: 64, torch.int32: 32, torch.int16: 32, torch.int8: 32, torch.uint8: 64}
+
+
+def float_to_int(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """A float tensor cast to an integer dtype with the same values on every platform and device
+    (SEM-CAST-2, SEM-CAST-3). In range values truncate toward zero. NaN, ±inf and values whose
+    truncation is outside the signed 64 bit range (int64, uint8) or signed 32 bit range (int32,
+    int16, int8) give that range's minimum, -2^63 or -2^31; int16, int8 and uint8 then keep the low
+    16 or 8 bits of that result (two's complement). These are the values of x86's truncating
+    conversion instructions, so x86 PyTorch converts to the same values and x86 results do not
+    change; arm64 saturates instead (float32 3e9 to int32 gives 2^31 - 1, NaN gives 0), and there
+    the reference (float64 input) and the compiled cast (float32 input) used to disagree. Only exact
+    torch operations are used: truncation, an in range float to integer conversion and an integer
+    narrowing. Other integer dtypes (uint16, uint32, uint64) keep torch's conversion of the
+    truncated value."""
+    bits = _FLOAT_TO_INT_BITS.get(dtype)
+    t = torch.trunc(x)
+    if bits is None:
+        return t.to(dtype)
+    lo = -(2.0 ** (bits - 1))
+    ok = (t >= lo) & (t < -lo)            # False for NaN
+    wide = torch.int64 if bits == 64 else torch.int32
+    r = torch.where(ok, t, torch.zeros_like(t)).to(wide)
+    r = torch.where(ok, r, torch.full_like(r, int(lo)))
+    return r if wide == dtype else r.to(dtype)
+
+
+# x86 adds already give the NaN bits SEM-CUMSUM-4 states: an invalid add (inf + -inf) gives x86's
+# default NaN, the negative quiet NaN, and torch's float add there keeps the added term's NaN when
+# both operands are NaN (the reductions/cumsum_fallback golden holds both cases). Elsewhere (arm64:
+# the positive default NaN, the running sum's NaN) _scan_nan_bits sets them, so on x86 nothing runs
+# and its values cannot change.
+_SCAN_NAN_FIX = platform.machine().lower() not in ("x86_64", "amd64", "i386", "i686")
+
+
+def _scan_nan_bits(running: torch.Tensor, xk: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """``s = running + xk`` with defined NaN bits: where both operands are NaN, xk's NaN (quieted,
+    xk + xk); where neither is NaN but s is, the negative quiet NaN. One NaN operand passes as the
+    add gives it (that NaN, quieted, on every platform)."""
+    sn = s.isnan()
+    if not bool(sn.any()):
+        return s
+    rn, xn = running.isnan(), xk.isnan()
+    s = torch.where(rn & xn, xk + xk, s)
+    return torch.where(sn & ~rn & ~xn, torch.full_like(s, math.nan).neg(), s)
 
 
 @impl("cumsum")
 def _cumsum(attrs, args, shape):
-    """out[k] = out[k - 1] + x[k] along dim."""
+    """out[k] = out[k - 1] + x[k] along dim. NaN bits (SEM-CUMSUM-4): a NaN the sum makes
+    (inf + -inf) is the negative quiet NaN, a NaN meeting a NaN gives the added term's NaN."""
     x = args[0]
     if not x.dtype.is_floating_point:
         x = x.to(torch.int64)
@@ -1051,7 +1193,11 @@ def _cumsum(attrs, args, shape):
     parts = []
     running = torch.zeros_like(x.select(d, 0))
     for k in range(x.shape[d]):
-        running = running + x.select(d, k)
+        xk = x.select(d, k)
+        s = running + xk
+        if _SCAN_NAN_FIX and x.dtype.is_floating_point:
+            s = _scan_nan_bits(running, xk, s)
+        running = s
         parts.append(running)
     return torch.stack(parts, dim=d)
 
@@ -1194,8 +1340,11 @@ def _pad(attrs, args, shape):
     return out
 
 
-def _check_bounds(op, index, size):
-    if index.numel() and (int(index.min()) < -size or int(index.max()) >= size):
+def _check_bounds(op, index, size, low=None):
+    """Every entry of ``index`` in [low, size); ``low`` defaults to -size (a negative index counts
+    from the end). gather passes 0: torch.gather refuses a negative index."""
+    low = -size if low is None else low
+    if index.numel() and (int(index.min()) < low or int(index.max()) >= size):
         raise IRError(f"{op}: index out of range for a dim of size {size} "
                       f"(min {int(index.min())}, max {int(index.max())})")
 
@@ -1222,7 +1371,7 @@ def _gather(attrs, args, shape):
     """out[p] = x[p with coordinate dim replaced by index[p]]."""
     x, i = args
     d = attrs["dim"] % x.dim()
-    _check_bounds("gather", i, x.shape[d])
+    _check_bounds("gather", i, x.shape[d], low=0)
     coords = []
     for j in range(x.dim()):
         if j == d:
@@ -1437,7 +1586,8 @@ def _multinomial(attrs, args, shape):
 
 
 def _extreme_over(attrs, x, largest: bool):
-    """The running max (or min) over each reduced dim in turn; a NaN anywhere in a window wins."""
+    """The running max (or min) over each reduced dim in turn; a NaN anywhere in a window wins, and
+    -0 counts as less than +0 (zero_tie_max), so the result does not depend on the order."""
     keep = attrs.get("keepdim", False)
     out = x
     for d in sorted(_dims(attrs, x), reverse=True):
@@ -1451,6 +1601,8 @@ def _extreme_over(attrs, x, largest: bool):
                 better = better | (v != v)
                 better = better & (acc == acc)
             acc = torch.where(better, v, acc)
+            if v.dtype.is_floating_point:   # -0 < +0 (zero_tie_max): the same result in any order
+                acc = zero_tie_max(acc, v, acc) if largest else zero_tie_min(acc, v, acc)
         out = acc.unsqueeze(d) if keep else acc
     return out
 
@@ -1471,7 +1623,7 @@ def _random(attrs, args, shape):
     out = rng.generate(attrs["dist"], shape, attrs["dtype"], key, attrs["site"], streams,
                        p=attrs.get("p"), low=attrs.get("low", 0), high=attrs.get("high"),
                        device=args[0].device, backend="torch")
-    return out.to(COMPUTE_DTYPE) if out.dtype.is_floating_point else out
+    return out.to(compute_dtype()) if out.dtype.is_floating_point else out
 
 
 @impl("scatter_add")
@@ -1484,7 +1636,7 @@ def _scatter_add(attrs, args, shape):
     repeated indices sum in a fixed order."""
     x, i, src = args
     d = attrs["dim"] % max(x.dim(), 1)
-    out = x.to(COMPUTE_DTYPE).clone() if x.dtype.is_floating_point else x.clone()
+    out = x.to(compute_dtype()).clone() if x.dtype.is_floating_point else x.clone()
     if x.dim() == 0:
         return out + src
     _check_bounds("scatter_add", i, x.shape[d])
@@ -1632,10 +1784,10 @@ def _decision_hooks(node, args, o, out, overrides, capture, dev):
     """capture and overrides for one output of one node (run and its device twin). A float decision
     op's output is the decision itself. ``max_pool2d_grad`` decides inside the op, so its captured
     and overriding tensors are window winners (max_pool2d_taps), and an override reroutes the
-    cotangent the reference computed to those winners. ``topk`` decides with its index output: an
-    override of it makes the values output the entries at those indices."""
+    cotangent the reference computed to those winners. ``topk`` and ``sort`` decide with their index
+    output: an override of it makes the values output the entries at those indices."""
     pool = node.op == "max_pool2d_grad"
-    if (node.op == "topk" and overrides is not None and o is node.outputs[0]
+    if (node.op in ("topk", "sort") and overrides is not None and o is node.outputs[0]
             and id(node.outputs[1]) in overrides and args[0].dim() > 0):
         if capture is not None and id(o) in capture:
             capture[id(o)] = out
@@ -1674,7 +1826,10 @@ def _quant_linear(attrs, args, shape):
     from ..quant import native as QN
     x, data, scale, zero, perm, bias = args
     qw = QN.weight_of(attrs["spec"], data, scale, zero, perm)
-    return QN.reference(x, qw, bias)
+    # in the interpreter's compute dtype like every other op: float64 by default, float32 for the
+    # independent float32 evaluation of a verified call (before 12-01 it stayed float64 there, that
+    # evaluation failed, and the routes of a quantized MoE were judged with no measured noise)
+    return QN.reference(x, qw, bias).to(compute_dtype())
 
 
 @impl("kvq_attention")
@@ -1710,3 +1865,18 @@ def _kvq_attention(attrs, args, shape):
     scale = attrs.get("scale") or 1.0 / math.sqrt(q.shape[-1])
     w = softmax(torch.matmul(q.to(torch.float64), k.transpose(-2, -1)) * scale, -1)
     return torch.matmul(w, v).to(q.dtype)
+
+
+class _PerThreadModule(type(math)):
+    """``reference.COMPUTE_DTYPE`` reads this thread's compute dtype; assigning it raises (
+    the former process wide value was swapped and restored by assignment, and such code must move to
+    set_compute_dtype, which returns the previous value to restore). ``reference.COND_TRACE`` reads and
+    sets this thread's value."""
+
+    COMPUTE_DTYPE = property(lambda self: compute_dtype(), lambda self, v: _no_compute_dtype_assignment(v))
+    COND_TRACE = property(lambda self: cond_trace(), lambda self, v: set_cond_trace(v))
+
+
+import sys as _sys  # noqa: E402
+
+_sys.modules[__name__].__class__ = _PerThreadModule

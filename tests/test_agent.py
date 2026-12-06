@@ -348,7 +348,9 @@ def test_mcp_lists_every_tool(client):
     tools = client.request("tools/list")["result"]["tools"]
     assert [t["name"] for t in tools] == ["list_backends", "check_model", "run_repro",
                                           "grad_check", "port_check", "invariance_check",
-                                          "record", "diff", "export_model", "verify_kernel"]
+                                          "record", "diff", "export_model", "verify_kernel",
+                                          "verify_foreign_kernel", "first_divergence",
+                                          "bits_check", "migrate_check", "evalcert_check"]
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
         assert set(t["inputSchema"].get("required", [])) <= set(t["inputSchema"]["properties"])
@@ -686,7 +688,7 @@ def get_inputs():
 
 def test_mcp_export_model_writes_or_refuses(client, tmp_path):
     model = _example(tmp_path, "export_model.py")
-    out = str(tmp_path / "small_cnn.tsx")
+    out = str(tmp_path / "small_cnn.tstar")
     res = client.call("export_model", {"model_path": model, "output_path": out})
     doc = res["structuredContent"]
     assert res["isError"] is False, res
@@ -702,7 +704,7 @@ def test_mcp_export_model_writes_or_refuses(client, tmp_path):
     assert again["structuredContent"]["artifact"]["program_hash"] == art["program_hash"]
 
     branchy = _write(tmp_path, "branchy.py", BRANCHY)
-    refused_out = tmp_path / "branchy.tsx"
+    refused_out = tmp_path / "branchy.tstar"
     res = client.call("export_model", {"model_path": str(branchy),
                                        "output_path": str(refused_out)})
     doc = res["structuredContent"]

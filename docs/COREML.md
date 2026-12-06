@@ -1,6 +1,6 @@
 # Core ML: placement and numerics of saved runs
 
-Author: Sharven Rane. First written 2026-11-25. Code: `src/truestar/conform/coreml.py`.
+First written 2026-11-25. Code: `src/truestar/conform/coreml.py`.
 Pain ledger row: P61 (docs/QUALITY_BAR.md).
 
 Core ML takes a `compute_units` hint (CPU_ONLY, CPU_AND_GPU, CPU_AND_NE, ALL) and decides per

@@ -318,9 +318,9 @@ class OneCycle:
 
     def __post_init__(self):
         if self.anneal not in ("cos", "linear"):
-            raise ValueError(f"anneal must be 'cos' or 'linear', got {self.anneal!r}")
+            raise ValueError(f"[TS1807] anneal must be 'cos' or 'linear', got {self.anneal!r}")
         if not 0.0 < self.pct_start < 1.0 or self.total < 2:
-            raise ValueError("need 0 < pct_start < 1 and total >= 2")
+            raise ValueError("[TS1807] need 0 < pct_start < 1 and total >= 2")
 
     def __call__(self, step: int) -> float:
         lo = self.peak / self.div
@@ -394,7 +394,7 @@ def step_decay(lr: float, every: int, gamma: float = 0.1) -> StepDecay:
             raise AssertionError("every = 0 was accepted")
     """
     if int(every) < 1:
-        raise ValueError(f"every must be >= 1, got {every}")
+        raise ValueError(f"[TS1807] every must be >= 1, got {every}")
     return StepDecay(float(lr), int(every), float(gamma))
 
 
@@ -440,7 +440,7 @@ def polynomial(lr: float, total: int, power: float = 1.0, final: float = 0.0) ->
         ValueError: when ``total`` is below 1.
     """
     if int(total) < 1:
-        raise ValueError(f"total must be >= 1, got {total}")
+        raise ValueError(f"[TS1807] total must be >= 1, got {total}")
     return Polynomial(float(lr), int(total), float(power), float(final))
 
 
@@ -477,7 +477,7 @@ def cosine_restarts(lr: float, period: int, mult: int = 1, final: float = 0.0) -
             raise AssertionError("period = 0 was accepted")
     """
     if int(period) < 1 or int(mult) < 1:
-        raise ValueError(f"need period >= 1 and an integer mult >= 1, got {period}, {mult}")
+        raise ValueError(f"[TS1807] need period >= 1 and an integer mult >= 1, got {period}, {mult}")
     return CosineRestarts(float(lr), int(period), int(mult), float(final))
 
 
@@ -552,7 +552,7 @@ def warmup(then, steps: int, start: float = 0.0) -> Warmup:
             raise AssertionError("zero warmup steps were accepted")
     """
     if int(steps) < 1:
-        raise ValueError(f"steps must be >= 1, got {steps}")
+        raise ValueError(f"[TS1807] steps must be >= 1, got {steps}")
     return Warmup(_schedule(then), int(steps), float(start))
 
 
@@ -563,11 +563,11 @@ Schedule = Union[Constant, WarmupCosine, WarmupLinear, StepDecay, MultiStep, Exp
 def _schedule(lr) -> Schedule:
     if isinstance(lr, (int, float)):
         if not lr >= 0:
-            raise ValueError(f"lr must be >= 0, got {lr}")
+            raise ValueError(f"[TS1806] lr must be >= 0, got {lr}")
         return Constant(float(lr))
     if callable(lr):
         return lr
-    raise TypeError(f"lr must be a number or a schedule (step -> lr), got {type(lr).__name__}")
+    raise TypeError(f"[TS1806] lr must be a number or a schedule (step -> lr), got {type(lr).__name__}")
 
 
 # ----------------------------------------------------------------------------- clipping
@@ -797,7 +797,7 @@ class Optimizer:
         ps, spec = _leaves(params)
         gs, gspec = _leaves(grads)
         if pytree.describe(spec) != pytree.describe(gspec):
-            raise ValueError(f"grads have structure {pytree.describe(gspec)}, params {pytree.describe(spec)}")
+            raise ValueError(f"[TS1808] grads have structure {pytree.describe(gspec)}, params {pytree.describe(spec)}")
         slot_leaves = {s: _leaves(state[s])[0] for s in self.slots}
         t = torch.tensor(float(step + 1), dtype=torch.float64)
         lr = torch.tensor(self.lr_at(step), dtype=torch.float64)
@@ -835,7 +835,7 @@ def _map(tree, fn):
 
 def _check_beta(name, b):
     if not 0.0 <= b < 1.0:
-        raise ValueError(f"{name} must be in [0, 1), got {b}")
+        raise ValueError(f"[TS1806] {name} must be in [0, 1), got {b}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -891,9 +891,9 @@ class SGD(Optimizer):
     def __post_init__(self):
         _schedule(self.lr)
         if self.nesterov and self.momentum <= 0.0:
-            raise ValueError("Nesterov needs a momentum > 0")
+            raise ValueError("[TS1806] Nesterov needs a momentum > 0")
         if not 0.0 <= self.momentum < 1.0:
-            raise ValueError(f"momentum must be in [0, 1), got {self.momentum}")
+            raise ValueError(f"[TS1806] momentum must be in [0, 1), got {self.momentum}")
 
     @property
     def slots(self):
@@ -1213,7 +1213,7 @@ class RMSprop(Optimizer):
         _schedule(self.lr)
         _check_beta("alpha", self.alpha)
         if not 0.0 <= self.momentum < 1.0:
-            raise ValueError(f"momentum must be in [0, 1), got {self.momentum}")
+            raise ValueError(f"[TS1806] momentum must be in [0, 1), got {self.momentum}")
 
     @property
     def slots(self):
@@ -1312,7 +1312,7 @@ class Adagrad(Optimizer):
     def __post_init__(self):
         _schedule(self.lr)
         if self.lr_decay < 0.0 or self.initial_accumulator_value < 0.0:
-            raise ValueError("lr_decay and initial_accumulator_value must be >= 0")
+            raise ValueError("[TS1806] lr_decay and initial_accumulator_value must be >= 0")
 
     def init(self, params) -> Dict[str, Any]:
         """Build the slots: ``sum`` filled with ``initial_accumulator_value``.
@@ -1426,9 +1426,9 @@ class Adafactor(Optimizer):
     def __post_init__(self):
         _schedule(self.lr)
         if not self.beta2_decay <= 0.0:
-            raise ValueError(f"beta2_decay must be <= 0, got {self.beta2_decay}")
+            raise ValueError(f"[TS1806] beta2_decay must be <= 0, got {self.beta2_decay}")
         if self.d < 1.0 or self.eps2 < 0.0 or (self.eps1 is not None and self.eps1 < 0.0):
-            raise ValueError("d must be >= 1 (torch's bound) and eps1, eps2 >= 0")
+            raise ValueError("[TS1806] d must be >= 1 (torch's bound) and eps1, eps2 >= 0")
 
     def slot_shape(self, slot, shape):
         """The shape of a slot for a parameter of ``shape``: factored for rank 2 or more, full for a vector.
@@ -1611,7 +1611,7 @@ def param_groups(base: Optimizer, groups: Dict[str, Dict[str, Any]]) -> ParamGro
             raise AssertionError("a group set lr")
     """
     if not isinstance(base, Optimizer) or isinstance(base, (ParamGroups, EMA)):
-        raise ValueError("param_groups takes one plain truestar.optim optimizer as base")
+        raise ValueError("[TS1809] param_groups takes one plain truestar.optim optimizer as base")
     names = {f.name for f in dataclasses.fields(base)}
     out = []
     for pat, ov in groups.items():
@@ -1619,11 +1619,11 @@ def param_groups(base: Optimizer, groups: Dict[str, Dict[str, Any]]) -> ParamGro
         scale = float(ov.pop("lr_scale", 1.0))
         bad = [k for k in ov if k not in names or k == "lr"]
         if bad:
-            raise ValueError(f"group {pat!r} sets {bad}; it may set {sorted(names - {'lr'})} and lr_scale "
+            raise ValueError(f"[TS1809] group {pat!r} sets {bad}; it may set {sorted(names - {'lr'})} and lr_scale "
                              "(the learning rate schedule is shared, scale it per group)")
         opt = dataclasses.replace(base, **ov) if ov else base
         if tuple(opt.slots) != tuple(base.slots):
-            raise ValueError(f"group {pat!r} changes the optimizer's slots {tuple(base.slots)} -> {tuple(opt.slots)} "
+            raise ValueError(f"[TS1809] group {pat!r} changes the optimizer's slots {tuple(base.slots)} -> {tuple(opt.slots)} "
                              "(for example momentum 0 vs not); give every group the same slots")
         out.append((pat, opt, scale))
     return ParamGroups(base, tuple(out))
@@ -1697,11 +1697,11 @@ class EMA(Optimizer):
 
     def __post_init__(self):
         if not isinstance(self.inner, Optimizer) or isinstance(self.inner, (EMA, ParamGroups)):
-            raise ValueError("EMA wraps one truestar.optim optimizer")
+            raise ValueError("[TS1809] EMA wraps one truestar.optim optimizer")
         if not 0.0 <= self.decay < 1.0:
-            raise ValueError(f"decay must be in [0, 1), got {self.decay}")
+            raise ValueError(f"[TS1806] decay must be in [0, 1), got {self.decay}")
         if "ema" in self.inner.slots:
-            raise ValueError("the inner optimizer already has a slot named 'ema'")
+            raise ValueError("[TS1809] the inner optimizer already has a slot named 'ema'")
 
     @property
     def lr(self):

@@ -1,6 +1,6 @@
 # Switching to Truestar
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 This page takes a typical PyTorch training loop and inference script and writes each one in
 Truestar's own API: `truestar.nn` for layers, `truestar.optim` and `truestar.train_step` for
@@ -159,8 +159,8 @@ that flatten and unflatten the tree.
 | `safetensors.torch.save_file`, `load_file` | `truestar.interop.safetensors.save_file`, `load_file` | [INTEROP.md](INTEROP.md) |
 | `torch.cuda.max_memory_allocated()` after a run | `ex.last.memory_plan({"B": 64})` before it | [cookbook: memory planning](cookbook/memory_recompute.md) |
 | `torch.utils.checkpoint` | `CompiledExecutor(..., memory_budget=..., recompute=True)` | chosen by the planner, checked bitwise |
-| `torch.export.export`, then a converter | `truestar export model.py -o model.tsx` | written only if it matches the model ([EXPORT.md](EXPORT.md)) |
-| `torch.testing.assert_close(out, ref, rtol=..., atol=...)` | `truestar.assert_close(fn, inputs, out)` | tolerance derived from float64 ([TOLERANCE.md](TOLERANCE.md)) |
+| `torch.export.export`, then a converter | `truestar export model.py -o model.tstar` | written only if it matches the model ([EXPORT.md](EXPORT.md)) |
+| `torch.testing.assert_close(out, ref, rtol=..., atol=...)` | `truestar.assert_derived_close(fn, inputs, out)` | tolerance derived from float64 ([TOLERANCE.md](TOLERANCE.md)) |
 | comparing two devices by hand | `truestar check model.py --backends cpu,cuda` | names the module and the op ([GETTING_STARTED.md](GETTING_STARTED.md)) |
 
 ## 4. Bring an existing model in once, then keep working in Truestar
@@ -189,17 +189,17 @@ from truestar.ir import serialize
 # once, where the PyTorch class exists
 prog = ir.import_module(model, (x,), dynamic_shapes=({0: Dim("B", min=1, max=4096)},))
 ir.run(prog, x)                       # the float64 reference interpreter; compare with model(x)
-serialize.save(prog, "classifier.tsx")
+serialize.save(prog, "classifier.tstar")
 
 # from then on, no PyTorch class
-prog = serialize.load("classifier.tsx").program
+prog = serialize.load("classifier.tstar").program
 step = T.build_train_step(prog, T.CrossEntropy(), T.AdamW(3e-3, weight_decay=0.01),
                           params=[v.name for v in prog.params], clip_grad_norm=1.0)
 trainer = T.Trainer(step)
 r = trainer.train_step(x, y)          # one program: forward, loss, backward, clip, AdamW
 trained = dataclasses.replace(prog, param_data={**prog.param_data, **trainer.params()})
-serialize.save(trained, "classifier_tuned.tsx")
-run = export.load("classifier_tuned.tsx", executor="cpu")    # compiled, checked on its first call
+serialize.save(trained, "classifier_tuned.tstar")
+run = export.load("classifier_tuned.tstar", executor="cpu")    # compiled, checked on its first call
 ```
 
 A Hugging Face model goes through the same call. The script imports a small random weight Llama
@@ -233,7 +233,7 @@ Switching is a change of numerics, so check it the way Truestar checks everythin
   ([GETTING_STARTED.md](GETTING_STARTED.md)).
 * A native program is checked by its executor: every kernel, region and the whole program against
   float64 on its first call per shape signature ([cookbook](cookbook/verify_float64.md)).
-* `truestar conform model.py model.tsx` runs the file you ship in its runtime and judges it against
+* `truestar conform model.py model.tstar` runs the file you ship in its runtime and judges it against
   the model in float64 ([cookbook](cookbook/catch_lying_runtime.md)).
 
 ## Limits (2026-11-24)

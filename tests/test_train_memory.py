@@ -152,7 +152,7 @@ def test_nothing_of_the_first_call_checks_stays_on_the_gpu(setup):
     base = _clean()
     cs = CompiledTrainStep(step, "cuda", "float32")
     x = toks[0].cuda()
-    cs(x, x, lr=LR)
+    cs(x, x, lr=LR)        # runs on a T4 too: attention_bwd.TILES_SM75
     torch.cuda.synchronize()
     state = sum(t.numel() * t.element_size() for t in cs.state.values())
     held = torch.cuda.memory_allocated() - base

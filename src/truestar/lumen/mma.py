@@ -130,6 +130,8 @@ def emulate_chain(a: np.ndarray, b: np.ndarray, sem, arch: str, fmt: str,
         from .types import round_to
         return round_to("f32", a @ b, "rne").astype(np.float32)   # exact for K * 2^p < 2^53
     if isinstance(sem, Native):
+        if arch not in ARCH_GEN:     # sm_75 and older: no tensor core model (was a bare KeyError)
+            raise LumenError("TS1602", f"no tensor core model for {arch}; known: {', '.join(ARCH_GEN)}")
         unit = tc.unit_for(ARCH_GEN[arch], _FMT[fmt])
     else:
         unit = tc.MatrixUnit(str(sem), (_FMT[fmt],), "fp32", sem.width, sem.align, sem.round,

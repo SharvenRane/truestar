@@ -545,7 +545,7 @@ def test_checkpoint_resume_is_bit_identical(tmp_path):
     first = _lm_trainer()
     for b in batches[:3]:
         first.train_step(*b)
-    path = str(tmp_path / "ckpt.tsx")
+    path = str(tmp_path / "ckpt.tstar")
     first.save(path)
     assert open(path, "rb").read() == first.checkpoint_bytes()  # same state, same bytes
     resumed = _lm_trainer()

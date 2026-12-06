@@ -17,7 +17,7 @@ program itself skips the step, so the trainer only records it.
 draws, docs/RANDOM.md) with ``rng.call_key(seed, step)``, so a step's randomness depends on the seed
 and the step number only.
 
-**Checkpoints** (``truestar.train.checkpoint``) reuse the ``.tsx`` file format: the carried tensors
+**Checkpoints** (``truestar.train.checkpoint``) reuse the ``.tstar`` file format: the carried tensors
 (params and optimizer state) plus the step count, history, seed and, when given, the data loader
 position. Same state, same bytes. Resuming restores all of it, so the continuation is bit identical
 to an uninterrupted run.
@@ -38,6 +38,8 @@ from ..ir.core import IRError, Program, TensorType
 from ..ir import serialize
 from . import checkpoint as ckpt
 from .checkpoint import CHECKPOINT_KEY, CHECKPOINT_VERSION
+
+CANARY_PREFIX = "canary.batch."     # checkpoint tensors holding the canary batch (save(..., canary=))
 from .step import N_HEAD, TrainStep
 
 
@@ -69,7 +71,7 @@ class WarmupCosine:
 
     def __post_init__(self):
         if not 0 <= self.warmup_steps < self.total_steps:
-            raise ValueError(f"need 0 <= warmup_steps < total_steps, got {self.warmup_steps}, {self.total_steps}")
+            raise ValueError(f"[TS1807] need 0 <= warmup_steps < total_steps, got {self.warmup_steps}, {self.total_steps}")
 
     def __call__(self, k: int) -> float:
         w, t, s = self.warmup_steps, self.total_steps, self.warmup_start_factor
@@ -180,7 +182,7 @@ def _prepare(executor, program: Program) -> Callable[[Sequence[torch.Tensor]], L
         return executor.prepare(program)
     if callable(executor):
         return lambda inputs: executor(program, inputs)
-    raise TypeError(f"executor must have prepare(program) or be a callable fn(program, inputs), got {executor!r}")
+    raise TypeError(f"[TS1812] executor must have prepare(program) or be a callable fn(program, inputs), got {executor!r}")
 
 
 # ----------------------------------------------------------------------------- trainer
@@ -354,11 +356,16 @@ class Trainer:
         raise NonFiniteError(msg, rep)
 
     # -- checkpoints
-    def checkpoint_bytes(self, loader: Any = None) -> bytes:
+    def checkpoint_bytes(self, loader: Any = None, canary: Optional[Sequence[torch.Tensor]] = None) -> bytes:
         """The checkpoint of this trainer, with ``loader``'s position when given.
 
         Args:
             loader: a loader whose position is saved, default None.
+            canary: a batch (opt in, default None). The step is run once on it from the saved state
+                without applying it, and a sha256 of every output's bits (the loss, the gradient norm and
+                each new param and state tensor, so one hash per layer) is saved with the batch, the
+                learning rate and where it ran (``canary_hashes``). ``load(..., check_canary=True)``
+                reruns that step and compares. Without it the bytes are those of before.
         Returns:
             the checkpoint as bytes.
         """
@@ -369,20 +376,73 @@ class Trainer:
                  "schedule": _jsonable(sched), "history": self.history,
                  "rng": {"seed": self.seed, "key_input": self.key_input},
                  "loader": loader.state_dict() if loader is not None else None}
-        return ckpt.dumps({n: self.state[n] for n in s.carried}, state)
+        tensors = {n: self.state[n] for n in s.carried}
+        if canary is not None:
+            lr = self.lr_at(self.step_count)
+            inputs = self._inputs(canary, lr)
+            batch = inputs[:len(s.batch_inputs)]
+            state["canary"] = {"lr": lr, "batch": len(batch), "where": self._canary_where(),
+                               "hashes": self.canary_hashes(inputs)}
+            for i, t in enumerate(batch):
+                tensors[f"{CANARY_PREFIX}{i}"] = t
+        return ckpt.dumps(tensors, state)
 
-    def save(self, path: str, loader: Any = None) -> str:
+    def save(self, path: str, loader: Any = None, canary: Optional[Sequence[torch.Tensor]] = None) -> str:
         """Write the checkpoint atomically (temporary file, flush, rename).
 
         Args:
             path: the file to write, a str.
             loader: a loader whose position is saved, default None.
+            canary: a batch whose step output hashes are saved with it (``checkpoint_bytes``), default None.
         Returns:
             path.
         """
-        return serialize.write_bytes(self.checkpoint_bytes(loader), path)
+        return serialize.write_bytes(self.checkpoint_bytes(loader, canary), path)
 
-    def load(self, path_or_bytes: Union[str, bytes], loader: Any = None) -> None:
+    def _canary_where(self) -> Dict[str, Any]:
+        """What the canary's bits depend on besides the state: the executor, the device of the carried
+        values, torch and Truestar versions. A canary is compared only where all of them match."""
+        from .. import __version__ as ts_version
+        ex = self.executor
+        dev = sorted({str(t.device) for t in self.state.values()})
+        return {"executor": "reference" if ex is None else type(ex).__module__ + "." + type(ex).__name__,
+                "device": dev, "torch": torch.__version__, "truestar": ts_version}
+
+    def canary_hashes(self, inputs: Sequence[torch.Tensor]) -> Dict[str, str]:
+        """{output name: sha256 of its bits} of one step run on ``inputs`` (not applied).
+
+        Args:
+            inputs: the step's batch tensors, in the order ``train_step`` takes them.
+        """
+        from ..compiler.runtime import value_hash
+        outs = self._run(list(inputs))
+        names = ["loss", "grad_norm", "nonfinite"] + list(self.step_def.carried)
+        return {n: value_hash(t) for n, t in zip(names, outs)}
+
+    def _check_canary(self, tensors: Dict[str, torch.Tensor], meta: Dict[str, Any]) -> None:
+        c = meta.get("canary")
+        if not c:
+            raise DataError("TS1952", "check_canary=True but the checkpoint has no canary: save it with "
+                                      "trainer.save(path, canary=batch)")
+        here = self._canary_where()
+        if c.get("where") != here:
+            raise DataError("TS1952", f"the checkpoint's canary was recorded on {c.get('where')}, this trainer runs "
+                                      f"on {here}: bits are only claimed for the same executor, device and "
+                                      f"versions, so the hashes cannot be compared")
+        batch = [tensors[f"{CANARY_PREFIX}{i}"].to(next(iter(self.state.values())).device)
+                 if self.state else tensors[f"{CANARY_PREFIX}{i}"] for i in range(int(c["batch"]))]
+        s = self.step_def
+        inputs = batch + [torch.tensor(float(c["lr"]), dtype=torch.float64)] + \
+            [tensors[n].to(self.state[n].device) if n in self.state else tensors[n] for n in s.carried]
+        got = self.canary_hashes(inputs)
+        bad = [n for n, h in c["hashes"].items() if got.get(n) != h]
+        if bad:
+            raise DataError("TS1951", f"the canary step rerun at load gives other bits for {len(bad)} of "
+                                      f"{len(c['hashes'])} outputs ({', '.join(bad[:8])}"
+                                      f"{', ...' if len(bad) > 8 else ''}) than when the checkpoint was saved, "
+                                      f"on the same executor, device and versions; nothing was loaded")
+
+    def load(self, path_or_bytes: Union[str, bytes], loader: Any = None, check_canary: bool = False) -> None:
         """Restore params, optimizer state, step count, history and seed from a checkpoint written by
         ``save``; with ``loader``, also its position, so the next batch is the one the uninterrupted run
         would have taken.
@@ -390,8 +450,10 @@ class Trainer:
         Args:
             path_or_bytes: a checkpoint path or its bytes.
             loader: a loader whose position is restored, default None.
+            check_canary: rerun the canary step saved with the checkpoint (``save(..., canary=batch)``) on the
+                loaded state and compare its output hashes before anything is restored, default False.
         Raises:
-            DataError: code TS1388 when the checkpoint was written by a different step program, other param or state names, or other shapes or dtypes; code TS1389 when its seed differs from the trainer's, or a loader is passed and the checkpoint has no loader position.
+            DataError: code TS1388 when the checkpoint was written by a different step program, other param or state names, or other shapes or dtypes; code TS1389 when its seed differs from the trainer's, or a loader is passed and the checkpoint has no loader position; with check_canary, code TS1951 when the canary step gives other bits and TS1952 when the checkpoint has no canary or it was recorded elsewhere.
         """
         tensors, meta = ckpt.loads(path_or_bytes)
         s = self.step_def
@@ -406,8 +468,11 @@ class Trainer:
                             "with weight_copies=False to resume it, then save again to move to the new layout")
         if meta["step_program_hash"] != want:
             raise DataError("TS1388", "the checkpoint was written by a different training step program (model, "
-                            f"loss, optimizer settings or policy differ): checkpoint {meta['step_program_hash'][:16]}, "
-                            f"this step {want[:16]}")
+                            f"loss, optimizer settings or policy differ, or another Truestar version built the step): "
+                            f"checkpoint {meta['step_program_hash'][:16]}, this step {want[:16]}. To resume, load it "
+                            "with the version that wrote it, or start new optimizer state from its weights: "
+                            "truestar.train.checkpoint.load(path) returns the tensors, set the params from them "
+                            "and keep the step count")
         if meta["params"] != s.param_names or meta["state"] != s.state_names:
             raise DataError("TS1388", "checkpoint params or state names differ from this training step")
         for n in s.carried:
@@ -424,6 +489,8 @@ class Trainer:
         if loader is not None and loader_state is None:
             raise DataError("TS1389", "a loader was passed but the checkpoint has no loader position (save it "
                                         "with trainer.save(path, loader=loader))")
+        if check_canary:
+            self._check_canary(tensors, meta)
         if loader is not None:
             loader.load_state_dict(loader_state)
         for n in s.carried:

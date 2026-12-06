@@ -21,7 +21,11 @@ Named = Tuple[np.ndarray, Tuple[Axis, ...]]
 
 
 class ShapeError(ValueError):
-    """Input shapes do not fit the kernel's buffers."""
+    """Input shapes do not fit the kernel's buffers.
+
+    Args:
+        message: what does not fit, a str.
+    """
 
 
 def bind_sizes(k: Kernel, shapes: Dict[str, Sequence[int]]) -> Dict[str, int]:
@@ -47,6 +51,9 @@ def bind_sizes(k: Kernel, shapes: Dict[str, Sequence[int]]) -> Dict[str, int]:
                         f"{where_bound[want.name]} already set {want.name}={env[want.name]}")
                 env.setdefault(want.name, got)
                 where_bound.setdefault(want.name, f"{b.name} dim {d}")
+    if getattr(k, "derived", None):
+        from .ir import bind_derived
+        bind_derived(k, env)
     for s in k.symbols():
         if s.name not in env:
             raise ShapeError(f"kernel {k.name}: symbol {s.name} is not the size of any input dim, "
@@ -98,9 +105,34 @@ def round_to_16(x, dtype: str):
     r = ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).astype(np.uint32)
     out = r.view(np.float32).astype(np.float64).reshape(np.shape(f))
     return np.where(np.isnan(f), np.nan, out)
+def _np_max(a, b):
+    """NaN propagating maximum with -0 < +0 (IEEE 754-2019; docs/IR.md): a zero tie is a + b."""
+    m = np.maximum(a, b)
+    z = (np.asarray(a) == 0) & (np.asarray(b) == 0)
+    return np.where(z, np.add(a, b), m) if np.issubdtype(np.result_type(m), np.floating) else m
+
+
+def _np_min(a, b):
+    """NaN propagating minimum with -0 < +0: a zero tie is -((-a) + (-b))."""
+    m = np.minimum(a, b)
+    z = (np.asarray(a) == 0) & (np.asarray(b) == 0)
+    return np.where(z, -np.add(np.negative(a), np.negative(b)), m) if np.issubdtype(np.result_type(m), np.floating) else m
+
+
+def _np_extreme(v, axis, largest):
+    """np.max / np.min over axis with -0 < +0: a zero result is +0 (max) when any +0 is in the
+    slice, -0 (min) when any -0 is, whatever the order of the slice."""
+    r = np.max(v, axis=axis) if largest else np.min(v, axis=axis)
+    if not np.issubdtype(np.result_type(r), np.floating):
+        return r
+    want_neg = not largest
+    has = np.any((v == 0) & (np.signbit(v) == want_neg), axis=axis)
+    return np.where((r == 0) & has, -0.0 if want_neg else 0.0, r).astype(np.result_type(r))
+
+
 _BINARY = {
     "add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide,
-    "maximum": np.maximum, "minimum": np.minimum, "lt": np.less, "le": np.less_equal,
+    "maximum": _np_max, "minimum": _np_min, "lt": np.less, "le": np.less_equal,
     "gt": np.greater, "ge": np.greater_equal, "eq": np.equal, "ne": np.not_equal,
     "and": np.logical_and, "or": np.logical_or,
 }
@@ -272,9 +304,9 @@ class Evaluator:
         if e.op == "sum":
             r = np.sum(v, axis=k)
         elif e.op == "max":
-            r = np.max(v, axis=k)
+            r = _np_extreme(v, k, True)
         else:
-            r = np.min(v, axis=k)
+            r = _np_extreme(v, k, False)
         return r, ax[:k] + ax[k + 1:]
 
     def output(self, o: ir.Output) -> np.ndarray:
@@ -306,7 +338,7 @@ def fix_axes(e: ir.Expr, values: Dict[Axis, int]) -> ir.Expr:
             r = Load(n.buffer, tuple(values.get(a, a) if isinstance(a, Axis)
                                      else a.rename(lambda x: values.get(x, x))
                                      if isinstance(a, ir.Strided) else a
-                                     for a in n.index), n.pad)
+                                     for a in n.index), n.pad, n.inside)
         elif isinstance(n, Unary):
             r = Unary(n.op, go(n.x))
         elif isinstance(n, Binary):
@@ -325,11 +357,34 @@ def fix_axes(e: ir.Expr, values: Dict[Axis, int]) -> ir.Expr:
 
 def _peak_elements(o: ir.Output, env, fixed: int) -> int:
     """Largest intermediate array if the first `fixed` output axes are fixed (rough upper bound)."""
+    total, parts = _peak_parts(o, env, fixed)
+    return max([total] + [sz for sz, _ in parts])
+
+
+def _block_rows(o: ir.Output, env, fixed: int, cap: int) -> int:
+    """Indices of the last fixed axis one block takes: the most whose largest array stays within
+    ``cap``. An operand of a sum that does not read that axis (a weight beside the rows of a block)
+    is the same array for every block size, so it does not shrink the block; before 2026-11-30 it
+    was counted once per index, and a [4096, 48] x [48, 2048] product went in 820 blocks of 5 rows
+    instead of 20 of 208 (each block of a streamed check costs milliseconds of fixed work)."""
+    total, parts = _peak_parts(o, env, fixed)
+    last = o.axes[fixed - 1]
+    per = [total] + [sz for sz, axes in parts if last in axes]
+    const = max([sz for sz, axes in parts if last not in axes], default=0)
+    room = cap - const                  # the fixed operands are held beside the block's own arrays
+    if room < max(per):
+        return max(1, cap // max(1, max(per + [const])))      # as before: every array per index
+    return max(1, room // max(1, max(per)))
+
+
+def _peak_parts(o: ir.Output, env, fixed: int):
+    """(elements of the output's free axes after the first ``fixed``, [(elements, axes)] of every
+    reduction operand the reference evaluates with those axes fixed)."""
     rest = [a for a in o.axes[fixed:]]
     total = 1
     for a in rest:
         total *= size_of(a.size, env)
-    worst = 1
+    out = []
     for n in ir.walk(o.expr):
         if isinstance(n, Reduce):
             # a sum of a product goes through einsum, which never builds the full product; so does
@@ -346,11 +401,12 @@ def _peak_elements(o: ir.Output, env, fixed: int) -> int:
                 parts = [n.body]
             for part in parts:
                 sz = 1
-                for a in ir.free_axes(part):
+                axes = set(ir.free_axes(part))
+                for a in axes:
                     if a not in o.axes[:fixed]:
                         sz *= size_of(a.size, env)
-                worst = max(worst, sz)
-    return max(total, worst)
+                out.append((sz, axes))
+    return total, out
 
 
 class RoundedEvaluator(Evaluator):
@@ -372,6 +428,7 @@ U32 = 2.0 ** -24                                 # float32 unit roundoff
 U16 = {"bfloat16": 2.0 ** -8, "float16": 2.0 ** -11}   # unit roundoff of the 16 bit dtypes (ir.ROUND_OPS)
 CORRECTLY_ROUNDED = ("add", "sub", "mul", "div")   # IEEE basic operations (and sqrt)
 TRANSCENDENTAL = ("exp", "log", "tanh", "sigmoid", "erf", "cos", "sin", "expm1", "rsqrt")
+RANGE_REDUCED = ("exp", "sigmoid")              # computed through ex2(x log2 e): an extra |x| u (ErrorModelEvaluator)
 
 
 class ErrorModelEvaluator(Evaluator):
@@ -392,6 +449,15 @@ class ErrorModelEvaluator(Evaluator):
             return v, ax     # the op under it has its rounding error already; a float32 kernel adds none here
         if isinstance(e, (Unary, Binary, Reduce)) and getattr(v, "dtype", None) == np.float64:
             c = 4.0 if isinstance(e, Unary) and e.op in TRANSCENDENTAL else 1.0
+            if isinstance(e, Unary) and e.op in RANGE_REDUCED:
+                # exp(x) is ex2(x log2 e) on the GPU: the rounding of x log2 e (u relative) moves the result by
+                # |x| u relative; sigmoid(x) = 1 / (1 + exp(-x)) carries it times 1 - sigmoid(x). A correct
+                # tl.exp at x near 60 is 61 u off, outside the 4 u alone (verify.term_error_expr has the same term)
+                x = np.abs(np.asarray(self.ev(e.x)[0], dtype=np.float64))
+                if e.op == "sigmoid":
+                    with np.errstate(over="ignore"):
+                        x = x / (1.0 + np.exp(np.asarray(self.ev(e.x)[0], dtype=np.float64)))
+                c = c + np.nan_to_num(x, nan=0.0, posinf=0.0)
             if isinstance(e, Unary) and e.op in ir.ROUND_OPS:   # one unit roundoff of the 16 bit dtype
                 c = U16[ir.ROUND_OPS[e.op]] / U32
             noise = c * U32 * self.rng.uniform(-1.0, 1.0, np.shape(v))
@@ -408,7 +474,16 @@ def run_reference(k: Kernel, inputs: Dict[str, np.ndarray], evaluator=None) -> D
     the Evaluator class (RoundedEvaluator for the rounded run).
 
     Large outputs are evaluated in chunks over their leading axes so intermediate arrays (an
-    attention score matrix, say) stay within CHUNK_ELEMENTS.
+    attention score matrix, say) stay within CHUNK_ELEMENTS. Raises ShapeError when the input
+    shapes do not fit the kernel's buffers.
+
+    Args:
+        k: the Kernel.
+        inputs: buffer name -> array (anything np.asarray takes).
+        evaluator: the Evaluator class to use, default None (the float64 Evaluator).
+
+    Returns:
+        output name -> float64 NumPy array.
     """
     env = bind_sizes(k, {n: np.shape(v) for n, v in inputs.items()})
     res = {}
@@ -484,11 +559,33 @@ def _t_unary():
     }
 
 
+def _t_extreme(torch, v, k, largest):
+    """torch.amax / amin over dim k with -0 < +0 (see _np_extreme): its vectorized reduction picks
+    either zero on a tie."""
+    r = torch.amax(v, dim=k) if largest else torch.amin(v, dim=k)
+    if not r.is_floating_point():
+        return r
+    has = ((v == 0) & (torch.signbit(v) == (not largest))).any(dim=k)
+    return torch.where((r == 0) & has, torch.zeros_like(r).neg() if not largest else torch.zeros_like(r), r)
+
+
+def _t_max(a, b):
+    import torch
+    m = torch.maximum(a, b)
+    return torch.where((a == 0) & (b == 0), a + b, m) if m.is_floating_point() else m
+
+
+def _t_min(a, b):
+    import torch
+    m = torch.minimum(a, b)
+    return torch.where((a == 0) & (b == 0), -((-a) + (-b)), m) if m.is_floating_point() else m
+
+
 def _t_binary():
     import torch
     return {
         "add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div,
-        "maximum": torch.maximum, "minimum": torch.minimum, "lt": torch.lt, "le": torch.le,
+        "maximum": _t_max, "minimum": _t_min, "lt": torch.lt, "le": torch.le,
         "gt": torch.gt, "ge": torch.ge, "eq": torch.eq, "ne": torch.ne,
         "and": torch.logical_and, "or": torch.logical_or,
     }
@@ -620,9 +717,9 @@ class TorchEvaluator(Evaluator):
         if e.op == "sum":
             r = torch.sum(_f64(torch, v), dim=k)
         elif e.op == "max":
-            r = torch.amax(v, dim=k)
+            r = _t_extreme(torch, v, k, True)
         else:
-            r = torch.amin(v, dim=k)
+            r = _t_extreme(torch, v, k, False)
         return r, ax[:k] + ax[k + 1:]
 
     def output(self, o: ir.Output):
@@ -739,6 +836,24 @@ def device_inputs(inputs: Dict, device, lazy: bool = False) -> Dict:
     return {n: one(v) for n, v in inputs.items()}
 
 
+def block_count(o, env: Dict[str, int], max_elements: int) -> int:
+    """How many blocks reference_blocks makes of output ``o`` within ``max_elements`` peak elements
+    (1 when it fits whole), without evaluating anything."""
+    cap = int(max_elements)
+    fixed = 0
+    while fixed < len(o.axes) and _peak_elements(o, env, fixed) > cap:
+        fixed += 1
+    if fixed == 0:
+        return 1
+    lead = o.axes[:fixed]
+    last = size_of(lead[-1].size, env)
+    block = min(last, _block_rows(o, env, fixed, cap))
+    n = -(-last // block)
+    for a in lead[:-1]:
+        n *= size_of(a.size, env)
+    return n
+
+
 def reference_blocks(o, ev_inputs: Dict, env: Dict[str, int], device, max_elements: int = None,
                      lazy: bool = False):
     """The float64 reference of output ``o`` in blocks of its leading axes: yields (index, block),
@@ -755,7 +870,7 @@ def reference_blocks(o, ev_inputs: Dict, env: Dict[str, int], device, max_elemen
         return
     lead = o.axes[:fixed]
     last = size_of(lead[-1].size, env)
-    block = max(1, min(last, cap // max(1, _peak_elements(o, env, fixed))))
+    block = min(last, _block_rows(o, env, fixed, cap))
     for vals in itertools.product(*[range(size_of(a.size, env)) for a in lead[:-1]]):
         for lo in range(0, last, block):
             hi = min(last, lo + block)

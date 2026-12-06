@@ -1,5 +1,5 @@
 """Native export: a model written in Truestar (``@truestar.native`` over ``truestar.nn``) exported to
-.tsx from its own IR, with no torch.export (docs/EXPORT.md, "Native models").
+.tstar from its own IR, with no torch.export (docs/EXPORT.md, "Native models").
 
 Every test here fails on the tree before native export: ``export`` handed a native function to
 torch.export, which refused it, and ``truestar.export.export_native`` did not exist.
@@ -76,7 +76,7 @@ def cnn_state():
 
 def test_mlp_exports_from_its_own_ir_and_reloads_bitwise(tmp_path, no_torch_export):
     p = MLP.init(seed=0)
-    res = export(mlp_predict, (p, torch.randn(4, 8)), str(tmp_path / "mlp.tsx"), weights=["p"])
+    res = export(mlp_predict, (p, torch.randn(4, 8)), str(tmp_path / "mlp.tstar"), weights=["p"])
     ev = res.evidence
     assert ev["verified"] and ev["bitwise_native"] and ev["graph"] == "native"
     assert [c["name"] for c in ev["checks"]] == ["example", "second_B"]
@@ -94,7 +94,7 @@ def test_mlp_exports_from_its_own_ir_and_reloads_bitwise(tmp_path, no_torch_expo
 
 def test_cnn_with_batch_norm_state_stored_as_weights(tmp_path, no_torch_export):
     p, s = CNN.init(seed=1), cnn_state()
-    res = export(cnn_classify, (p, s, torch.randn(3, 1, 8, 8)), str(tmp_path / "cnn.tsx"), weights=["p", "s"])
+    res = export(cnn_classify, (p, s, torch.randn(3, 1, 8, 8)), str(tmp_path / "cnn.tstar"), weights=["p", "s"])
     r = load(res.path, cast_outputs=False)
     for b in (1, 6):
         x = torch.randn(b, 1, 8, 8)
@@ -144,7 +144,7 @@ def test_rnn_with_a_loop_and_a_data_branch(tmp_path):
     nf = example("native_function")
     g = torch.Generator().manual_seed(0)
     wx, wh = 0.3 * torch.randn(16, 32, generator=g), 0.3 * torch.randn(32, 32, generator=g)
-    res = export(nf.rnn, (torch.randn(2, 3, 16, generator=g), wx, wh), str(tmp_path / "rnn.tsx"),
+    res = export(nf.rnn, (torch.randn(2, 3, 16, generator=g), wx, wh), str(tmp_path / "rnn.tstar"),
                  weights=["wx", "wh"])
     ev = res.evidence
     assert {c["name"] for c in ev["checks"]} == {"example", "second_B", "second_T"}
@@ -189,7 +189,7 @@ def test_a_planted_error_of_bug_size_is_refused_and_nothing_written(tmp_path):
     """The float64 bar is 1e-9; measured agreement is about 1e-16. A reference off by 1e-8 relative
     (10x the bar, far above rounding) must be refused."""
     p = MLP.init(seed=0)
-    out = tmp_path / "bad.tsx"
+    out = tmp_path / "bad.tstar"
 
     def off(p, x):
         y = MLP(p, x)
@@ -209,7 +209,7 @@ def test_the_second_size_check_catches_a_batch_dependent_error(tmp_path):
         return y if x.shape[0] == 4 else y * 1.001
 
     with pytest.raises(VerificationError) as e:
-        export(mlp_predict, (p, torch.randn(4, 8)), str(tmp_path / "b.tsx"), weights=["p"],
+        export(mlp_predict, (p, torch.randn(4, 8)), str(tmp_path / "b.tstar"), weights=["p"],
                reference_fn=wrong_off_example)
     msg = str(e.value)
     assert "example [[4, 8]]: PASS" in msg and "second_B [[7, 8]]: FAIL" in msg
@@ -242,7 +242,7 @@ def test_refusals_name_the_problem(tmp_path):
 
 def test_runs_in_a_fresh_process_without_layers_or_torch_export(tmp_path):
     p, s = CNN.init(seed=1), cnn_state()
-    path = tmp_path / "cnn.tsx"
+    path = tmp_path / "cnn.tstar"
     export(cnn_classify, (p, s, torch.randn(3, 1, 8, 8)), str(path), weights=["p", "s"])
     x = torch.randn(5, 1, 8, 8)
     torch.save(x, tmp_path / "in.pt")
@@ -295,7 +295,7 @@ def test_compiled_executor_is_bitwise_and_verified_on_its_first_call(tmp_path, d
     p, pc, s = MLP.init(seed=0), CNN.init(seed=1), cnn_state()
     for fn, weights, args, x in ((predict, ["p"], (p,), torch.randn(5, 8)),
                                  (classify, ["p", "s"], (pc, s), torch.randn(5, 1, 8, 8))):
-        path = tmp_path / f"{fn.name}.tsx"
+        path = tmp_path / f"{fn.name}.tstar"
         dargs, dx = tuple(on(a) for a in args), x.to(device)
         res = export(fn, dargs + (dx[:3],), str(path), weights=weights, executors=[device])
         (chk,) = res.evidence["executor_checks"]
@@ -326,13 +326,13 @@ def test_cli_exports_a_native_model_file(tmp_path, capsys):
         def get_inputs():
             return net.init(seed=0), torch.randn(4, 6)
     """), encoding="utf-8")
-    out = tmp_path / "m.tsx"
+    out = tmp_path / "m.tstar"
     assert cli_main(["export", str(model), "-o", str(out), "--weights", "p", "--size", "B=3"]) == 0
     text = capsys.readouterr().out
     assert "check second_B: shapes [[3, 6]]" in text and "PASS" in text
     assert load(str(out)).evidence["graph"] == "native"
-    assert cli_main(["export", str(model), "-o", str(tmp_path / "n.tsx"), "--weights", "p", "--static-batch"]) == 2
-    assert cli_main(["export", str(model), "-o", str(tmp_path / "n.tsx"), "--size", "B"]) == 2
+    assert cli_main(["export", str(model), "-o", str(tmp_path / "n.tstar"), "--weights", "p", "--static-batch"]) == 2
+    assert cli_main(["export", str(model), "-o", str(tmp_path / "n.tstar"), "--size", "B"]) == 2
 
 
 def test_export_native_refuses_a_torch_module():

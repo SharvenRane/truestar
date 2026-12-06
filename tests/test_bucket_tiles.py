@@ -50,6 +50,12 @@ def walk(c):
     return c["BK"], c["KTAIL"]
 
 
+def tile(c):
+    """c without SPLIT_K: decode rows of a contraction with deterministic K chunks run programs along
+    the chunks (a launch choice with the same bits, codegen 17 for half precision)."""
+    return {k: v for k, v in c.items() if k != "SPLIT_K"}
+
+
 @pytest.mark.parametrize("dtype,tf32", [("float32", False), ("float32", True), ("bfloat16", False)])
 @pytest.mark.parametrize("fold", [False, True])
 def test_k_walk_is_one_per_weight_for_every_row_count_and_gpu(dtype, tf32, fold, monkeypatch):
@@ -86,7 +92,7 @@ def test_k_walk_is_one_per_weight_across_the_row_buckets(dtype):
                         assert tb.check_config(p, {"s0": M}, c) is None, (N, Kd, M, c)
                         if fold:     # folded rows: the one tile, and walk, of every row count
                             walks.add(walk(c))
-                            assert c == tb.default_config(p, {"s0": 1})
+                            assert tile(c) == tile(tb.default_config(p, {"s0": 1}))
                         else:        # above the buckets: the measured tile, on the frozen walk
                             walks.add(walk(c))
                             assert c == tb._fit_walk(p, dict(tb._contraction_heuristic(p, {"s0": M}),
@@ -144,11 +150,21 @@ def test_folded_rows_take_one_tile_at_every_row_count(dtype, tf32, tmp_path, mon
                 cfgs = [tb.default_config(p, {"s0": M}) for M in ROWS]
                 monkeypatch.setenv("TRUESTAR_BUCKET_TILES", str(f))
                 cfgs += [tb.default_config(p, {"s0": M}) for M in ROWS]
-                assert all(c == cfgs[0] for c in cfgs), (N, Kd, sms, cfgs)
+                assert all(tile(c) == tile(cfgs[0]) for c in cfgs), (N, Kd, sms, cfgs)
                 assert walk(cfgs[0]) == walk(tb.frozen_walk(p, {}))
+                nch = -(-Kd // p.kchunk) if p.kchunk else 1
+                assert all(c["SPLIT_K"] <= nch for c in cfgs)
                 for M in ROWS:
                     assert tb.check_config(p, {"s0": M}, cfgs[0]) is None
-                    assert tb.order_candidates(p, {"s0": M}) == [cfgs[0]]
+                    # tuning (TRUESTAR_FOLDED_TUNE) may time other tiles on the same walk, and keeps
+                    # one only when bitwise equal to this default; off, the default is the only one
+                    dm = tb.default_config(p, {"s0": M})
+                    cands = tb.order_candidates(p, {"s0": M})
+                    assert cands[0] == dm
+                    assert all(walk(c) == walk(dm) for c in cands)
+                    monkeypatch.setenv("TRUESTAR_FOLDED_TUNE", "0")
+                    assert tb.order_candidates(p, {"s0": M}) == [dm]
+                    monkeypatch.delenv("TRUESTAR_FOLDED_TUNE")
     monkeypatch.delenv("TRUESTAR_BUCKET_TILES", raising=False)
     plain = det_plan(linear(960, 960))
     with tb.target_limits(58, 101376, 24 << 30):
@@ -197,10 +213,15 @@ def test_deterministic_tuning_cannot_change_the_k_walk(dtype, fold):
             # a config with another K block is not in the order class of the default
             assert tb.order_key(p, env, dict(d, BK=d["BK"] // 2)) != tb.order_key(p, env, d)
             assert tb.order_key(p, env, dict(d, KTAIL=False)) != tb.order_key(p, env, d)
-        # folded batch axes tune nothing (other tiles changed their bits on an L4, docs/KERNEL_IR.md
-        # determinism); without folded axes the tile is free on the default's K walk
-        n = len(tb.order_candidates(p, {"s0": 4096}))
-        assert n == 1 if fold else n > 1
+        # the tile is free on the default's K walk; folded batch axes only with TRUESTAR_FOLDED_TUNE
+        # (other tiles changed their bits on an L4, so the tuner's bitwise order check decides)
+        assert len(tb.order_candidates(p, {"s0": 4096})) > 1
+        if fold:
+            os.environ["TRUESTAR_FOLDED_TUNE"] = "0"
+            try:
+                assert len(tb.order_candidates(p, {"s0": 4096})) == 1
+            finally:
+                del os.environ["TRUESTAR_FOLDED_TUNE"]
 
 
 def test_bucket_table_file_changes_tiles_never_the_walk(tmp_path, monkeypatch):

@@ -1,0 +1,330 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "verify",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.11.0+cu128",
+ "status": "ok",
+ "exit_code": 0,
+ "reference": {
+  "file": "examples/verify/cumsum_ref.py"
+ },
+ "candidate": {
+  "file": null,
+  "kind": "torch.compile(reference, mode=max-autotune, backend=inductor)",
+  "source": {
+   "file": ".venvs/ts/Lib/site-packages/torch/_dynamo/eval_frame.py",
+   "line": 7,
+   "qualname": "reference"
+  }
+ },
+ "device": "cuda",
+ "tolerance": "derived per element from float64 (truestar.tolerance)",
+ "numerics": "ok",
+ "codes": [],
+ "issues": [],
+ "variants": [
+  {
+   "name": "example inputs",
+   "kind": "base",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.0004564806482183121,
+   "location": "",
+   "seconds": 0.8703
+  },
+  {
+   "name": "domain: inputs times 0.01",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 892611.5,
+   "worst_ratio": 0.00031522561511237995,
+   "location": "",
+   "seconds": 0.0304
+  },
+  {
+   "name": "domain: inputs negated",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.0004564806482183121,
+   "location": "",
+   "seconds": 0.0145
+  },
+  {
+   "name": "domain: NaN at the first element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.00038545780545289207,
+   "location": "",
+   "seconds": 0.0142
+  },
+  {
+   "name": "domain: NaN at the last element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.011161433973439959,
+   "location": "",
+   "seconds": 0.0143
+  },
+  {
+   "name": "d0=65 (was 64)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 844217.0,
+   "worst_ratio": 0.0002930473438834066,
+   "location": "",
+   "seconds": 0.0996
+  },
+  {
+   "name": "d0=63 (was 64)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 2097152.0,
+   "worst_ratio": 0.0004048171572184222,
+   "location": "",
+   "seconds": 0.0939
+  },
+  {
+   "name": "d1=32769 (was 32768)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 710276.0,
+   "worst_ratio": 0.00031298897188209796,
+   "location": "",
+   "seconds": 0.0925
+  },
+  {
+   "name": "d1=32767 (was 32768)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 4013078.0,
+   "worst_ratio": 0.0004269822998478712,
+   "location": "",
+   "seconds": 0.0917
+  },
+  {
+   "name": "all sizes odd d0=65, d1=32769",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 3474880.0,
+   "worst_ratio": 0.0003282897377897019,
+   "location": "",
+   "seconds": 0.0877
+  },
+  {
+   "name": "all sizes small d0=7, d1=7",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 8.0,
+   "worst_ratio": 0.025510779960385668,
+   "location": "",
+   "seconds": 0.0994
+  },
+  {
+   "name": "large values (max |x| = 100)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1916443.75,
+   "worst_ratio": 0.00032568335942195406,
+   "location": "",
+   "seconds": 0.0146
+  },
+  {
+   "name": "large offset (x + 64 rms)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 4.706298828125,
+   "worst_ratio": 0.0023254423172056416,
+   "location": "",
+   "seconds": 0.0143
+  },
+  {
+   "name": "small values (x / 128)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.0004564806482183121,
+   "location": "",
+   "seconds": 0.014
+  },
+  {
+   "name": "constant tensor (ties)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 5.512451171875001,
+   "worst_ratio": 0.009236443633734702,
+   "location": "",
+   "seconds": 0.014
+  },
+  {
+   "name": "NaN in one element",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.0004573849955518385,
+   "location": "",
+   "seconds": 0.0143
+  },
+  {
+   "name": "outputs driven down by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 503861.6875,
+   "worst_ratio": 0.00029743639735367,
+   "location": "",
+   "seconds": 0.014
+  },
+  {
+   "name": "outputs driven down by 0.75 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 10384444.0,
+   "worst_ratio": 0.0003045843267937509,
+   "location": "",
+   "seconds": 0.0144
+  },
+  {
+   "name": "outputs driven up by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 38611920.0,
+   "worst_ratio": 0.0004826218816605078,
+   "location": "",
+   "seconds": 0.0149
+  },
+  {
+   "name": "non contiguous inputs: transposed storage",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1803488.25,
+   "worst_ratio": 0.0004564806482183121,
+   "location": "",
+   "seconds": 0.0923
+  },
+  {
+   "name": "non contiguous inputs: sliced storage (step 2)",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 1342239.75,
+   "worst_ratio": 0.0004564806482183121,
+   "location": "",
+   "seconds": 1.5006
+  }
+ ],
+ "variant_counts": {
+  "ok": 21
+ },
+ "first_failure": null,
+ "blamed_op": null,
+ "op_note": "",
+ "seconds": 3.639,
+ "notes": [],
+ "symbolic": {
+  "verdict": "equivalent",
+  "code": "TS1571",
+  "reason": "every output element agrees at 1 random point(s) modulo 2147483579 (a wrong rational function of degree d agrees with probability at most d/2147483579 per element)",
+  "seconds": 0.0772,
+  "trials": 1,
+  "modulus": 2147483579,
+  "detail": {
+   "elements_checked": 2097152,
+   "elements_left_out": 0
+  }
+ },
+ "policy": {
+  "tf32_on_float32": "fail",
+  "exceedance": {
+   "per_million": 1.0,
+   "minimum": 1,
+   "cap": 1.5,
+   "tile": 16
+  },
+  "degeneracy": true
+ },
+ "task": "ok",
+ "degeneracy": {
+  "degenerate": false,
+  "draws": 1,
+  "max_change": 5816079.320406034
+ },
+ "candidate_kind": "torch.compile(reference, mode=max-autotune, backend=inductor)",
+ "protocols": [
+  {
+   "name": "fixed_tol_v01",
+   "passed": true,
+   "tolerance": "rtol=atol=0.01",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.057
+  },
+  {
+   "name": "fixed_tol_current",
+   "passed": true,
+   "tolerance": "rtol=atol=0.0001",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.056
+  },
+  {
+   "name": "fixed_tol_verified",
+   "passed": true,
+   "tolerance": "rtol=atol=0.001",
+   "draws": 8,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.076
+  }
+ ],
+ "disagreements": [],
+ "next_actions": []
+}

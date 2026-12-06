@@ -26,6 +26,8 @@ Measurements: `scripts/stack_study.py`.
 | `trt:tf32` | TensorRT's defaults: float32 with TF32 on |
 | `trt:fp16` | FP16 enabled, TF32 off; the tolerance is float16's |
 | `metal` | Truestar's own compiler: `torch.export` into the Truestar IR, then the compiled executor with Metal kernels on the MPS device (docs/METAL.md); macOS only; ops without a kernel lowering are reported as TS400 |
+| `webgpu` | the model exported to ONNX and run by ONNX Runtime's WebGPU execution provider in a worker process (docs/WEBGPU.md) |
+| `winml:<ep>` | the same ONNX path on a Windows ML execution provider (section below) |
 
 Stacks mix freely with devices in one `--backends` list. A stack that cannot run here is refused
 with the reason (`trt:fp32: tensorrt is not installed`, `cpu+inductor: ... needs a C++ compiler
@@ -206,12 +208,42 @@ paused and no reboot pending, so the bring your own packages are what ran.
 that are a plain product of two loads (matmul, linear, attention scores, standard convolutions)
 run in the shared kernels of kernel/cpu_shared.py; other bodies get generated tiled loop nests.
 Every element keeps its float64 accumulator and summation order, so the bits are those of the
-plain loop nests from before; NaN results are the one canonical quiet NaN (0x7FC00000).
+plain loop nests from before; NaN results are the one canonical quiet NaN (0x7FC00000), written
+as one integer store per element without a branch (kernel/cpu_bits.py). An optimizer update's new
+param and moments are one loop nest, one pass over the param (docs/COMPILER.md, On the CPU).
 `TRUESTAR_CPU_TILE=0` brings back the plain loop nests and their cache keys.
+
+**Vector math in the flat loops (kernel/cpu_vexp.py), Linux x86_64 with glibc 2.28 or later.** An
+exp in a flat loop over at least 128 elements (softmax, the GELU backward, SiLU arguments) runs for
+the whole row in a vectorized exp of Truestar's own that keeps a lane only when its rounding is
+certain to be the C library's result (glibc's stated error bounds: 0.511 ulp for exp, 0.502 for
+expf), and calls `math.exp` for the rest (about 4 percent of float64 lanes, 2 percent of float32
+lanes on real arguments). torch's erf GELU of a float32 value, rounded to float32, runs the same way
+(gelu32: an erfc fit of Truestar's own, a lane kept only when its float32 rounding is certain;
+0.15 percent of N(0, 1) inputs fall back). erf, tanh, expm1, cos and sin are called in a loop of
+their own, and such a loop stores branch free, so LLVM vectorizes the loop itself. Same bits:
+tests/test_cpu_vexp.py compares the vector exp with the C library on 12.6 million float64 inputs, and
+the float32 exp and the GELU on every float32 input.
+`TRUESTAR_CPU_VEXP=0`, and every other platform, keep the scalar loops and their cache keys.
+
+**Calls from several threads (kernel/cpu_threads.py).** numba runs the parallel loops on one of three
+threading layers. TBB and OpenMP take launches from several Python threads at once; numba's own
+workqueue layer aborts the process (SIGABRT) when a second launch starts while one runs, and numba
+falls back to it when neither TBB nor OpenMP loads. Before the first launch Truestar asks numba for
+a thread safe layer (TBB, then OpenMP) unless `NUMBA_THREADING_LAYER` or
+`NUMBA_THREADING_LAYER_PRIORITY` is set. When the layer is workqueue anyway, every parallel launch
+from Python takes one process wide lock, so concurrent calls run one kernel at a time (each still on
+all threads), and warning `CpuThreadingNote` (TS1835, info) says so once; `pip install tbb` lifts it.
+The bits are the same on every layer: each parallel iteration writes its own outputs and every sum
+runs inside one iteration in a fixed order (tests/test_cpu_threads.py compares the output bytes of
+the same programs under workqueue, OpenMP and TBB, and runs concurrent calls under workqueue).
+Measured layers (numba 0.68.1): Linux pip installs on the OVH box load OpenMP (no TBB; with the `tbb`
+wheel and its lib directory on LD_LIBRARY_PATH they load TBB); the Windows PC venv
+loads OpenMP through the MSVC runtime (TBB fails without `tbb12.dll`).
 
 Measured on the OVH box (16 core x86_64, Linux), 2 threads for torch and numba alike, median of 21
 interleaved rounds, commit 523fd42f, `scripts/bench_cpu.py --ab` through
-`tools/ovh_test.sh wt/cpuexec -n 0 -s --timeout 3000 scripts/bench_cpu_pytest.py -k <case>`.
+`python -m pytest -n 0 -s --timeout 3000 scripts/bench_cpu_pytest.py -k <case>`.
 Old = the same commit with `TRUESTAR_CPU_TILE=0`. Same output hash for old and new on every row.
 torch.compile CPU did not compile on this box (Inductor C++ compile error), so it has no column.
 
@@ -226,3 +258,41 @@ Cold = a fresh checkout: nothing cached, including the three shared kernels, who
 (about 4 to 8 s) happens once per machine; numba caches them in the package after that, like any
 JIT cache. Warm toolchain = a second compile into an empty Truestar kernel cache in the same
 process (what a later process sees once the shared kernels are cached).
+
+**Register tiles (11-29).** The shared kernels now keep their float32 products and float64
+accumulators in LLVM vector registers (kernel/cpu_shared.py `_tile_ir`, `_conv_ir`, `_convT_ir`,
+written as numba intrinsics): each vector lane is one output element and takes the loop nest's
+operations in its order, so the bits are unchanged (same output hash as the plain loop nests on
+every row below). A linear layer's weight is no longer copied on every call: the roles swap and
+the small input is copied. Convolutions with at most 32 output pixels and more channels copy the
+windows instead of the weights. Generated kernels call the shared kernels as external C symbols
+(cfuncs, `cpu_shared.need`): numba otherwise links, optimizes and compiles the whole shared kernel
+again into every generated kernel that calls it. Each kernel size with tiles (1x1, 3x3, 5x5, 7x7)
+has its own shared conv kernel. A few rows against a weight read along k (decode) transpose 8 x 8
+weight blocks in registers, lanes over columns; the non finite guard (max of a two value select)
+is an integer count of the winning value. Both keep every element's order and bits.
+
+**float64 operands (0.3).** A program compiled in float64 sends its contractions (matmul, linear,
+attention scores) through the same register tiles of `contract` with eight float64 lanes per vector
+(`_tile_ir` and `_mv_ir` with `f64ops`): each product is a float64 multiply, rounded, then a
+separate add to the accumulator, never a fused multiply add (a float64 product is not exact, so
+fusing would skip a rounding the loop nest makes). Same order, same bits as the loop nests
+(tests/test_cpu_tiles.py, float64 section, checks the emitted IR has no fused multiply add and the
+bits against numpy). float64 convolutions of the tiled sizes (1x1, 3x3, 5x5, 7x7) take the pixel pair tiles
+(`_conv_ir` with `f64ops`) the same way, pad and plain, in the nested sum order; the few pixel and
+window copy tiles stay float32 only, so those float64 shapes keep the loop nests.
+
+Measured on the same box with `scripts/bench_cpu.py --ab --threads 2 --rounds 15 --reps 2`,
+commits 22d63f4e to 454ba4b9 (warm compile: the before column measured in the same runs on a78e6d46), while the box was
+shared (load average 5 to 9), so the in process ratio to torch eager is the number to read:
+
+| case | torch eager ms | Truestar ms | vs eager | was (523fd42f) | warm toolchain compile s |
+|---|---|---|---|---|---|
+| MLP forward | 1.00 | 2.07 | 0.48x | 0.16x | 0.7 (was 1.6) |
+| MLP train step, AdamW | 4.26 | 7.43 | 0.57x | 0.28x | 17.1 (was 18.7 to 23.2) |
+| Llama style decode | 0.995 | 1.24 | 0.76x (0.73 to 0.80 over 3 runs) | 0.68x | 11.4 (was 12.7 to 13.1) |
+| resnet18 forward | 5.7 | 7.65 | 0.74x | 0.46x | 7.6 (was 10.0) |
+
+What is left: the contraction rows are near the throughput of the float64 accumulation itself
+(a widening and a float64 add per product; torch accumulates in float32), and decode is launch
+overhead (69 kernel launches, about 0.7 ms of 1.3 ms inside kernels).

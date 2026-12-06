@@ -1,6 +1,6 @@
 # TPU and other remote accelerators: a fixed battery, judged from files (`truestar conform tpu`, row P44)
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 A TPU computes a float32 `jnp.matmul` with one bfloat16 pass per product unless the caller asks for
 `precision=HIGHEST` (JAX's DEFAULT precision). The result looks like float32 and is not. Nobody with
@@ -47,6 +47,7 @@ Budgets:
 | case kind | budget | below it |
 |---|---|---|
 | float32 matmul, sum | effective bits (-log2 of worst error over abs products, or over sum abs) at least 24 - log2(n)/2 - 3 (probabilistic bound lambda sqrt(n) u, lambda 8, Higham and Mary 2019) | TS902 if rel L2 is still within 3e-2, else TS901 |
+| float32 matmul inside its budget | warning only: under 24 - log2(n)/2 bits (more than 3 bits below float32 rounding) means the multiply is not float32, typically three bfloat16 passes (JAX precision HIGH: 18.8 bits on a TPU v5e at K = 1024, level 19.0; float32 paths 21.8 to 25.1) | TS902 warning, verdict stays ok |
 | other float32 | rel L2 at most 1e-5; elementwise functions also 4 ulp | TS902 / TS901; ulp only: TS905 |
 | bfloat16 | rel L2 at most 3e-2 | TS901 |
 | any | no element off by more than rms(ref)/16, no non finite value | TS901 |

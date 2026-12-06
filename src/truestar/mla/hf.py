@@ -26,7 +26,11 @@ STATIC_ROPE = ("default", "linear", "yarn", "llama3")   # inv_freq does not depe
 
 
 class MLAUnsupported(ValueError):
-    """TS1200: an MLA model this lowering does not handle; the message names the layer and why."""
+    """TS1200: an MLA model this lowering does not handle; the message names the layer and why.
+
+    Args:
+        what: the layer or setting that cannot be lowered and the reason, inserted into the message.
+    """
     code = "TS1200"
 
     def __init__(self, what: str):
@@ -78,7 +82,18 @@ def _check(hf) -> None:
 
 def from_hf(hf) -> MLAModel:
     """An ``MLAModel`` with the weights of a Hugging Face ``DeepseekV3ForCausalLM`` (dense layers);
-    interleaved RoPE is folded into the weights as a row permutation (exact)."""
+    interleaved RoPE is folded into the weights as a row permutation (exact).
+
+    Args:
+        hf: a Hugging Face ``DeepseekV3ForCausalLM`` whose layers all have a dense MLP.
+
+    Returns:
+        An ``MLAModel`` in eval mode, in the dtype of the Hugging Face weights.
+
+    Raises:
+        MLAUnsupported: TS1200, an attention variant, MLP, rope type or setting the lowering does not handle.
+        UnsupportedOpError: TS940 for mixture of experts layers, TS1202 for token sparse attention selection.
+    """
     _check(hf)
     hc = hf.config
     at0 = hf.model.layers[0].self_attn
@@ -154,7 +169,15 @@ def _rope64(self, x, position_ids):
 def hf_float64(hf, attn: Optional[str] = "sdpa"):
     """A float64 copy of a Hugging Face DeepSeek V3 model that stays float64 inside: its RMSNorms and
     rotary tables otherwise round to float32 (``.to(torch.float32)``, ``.float()``), and its eager
-    attention takes the softmax in float32. Used as the reference of the checks."""
+    attention takes the softmax in float32. Used as the reference of the checks.
+
+    Args:
+        hf: a Hugging Face DeepSeek V3 model; it is deep copied, not changed.
+        attn: attention implementation set on the copy's config (``"sdpa"`` by default); None keeps it.
+
+    Returns:
+        The float64 copy in eval mode.
+    """
     m = copy.deepcopy(hf).double().eval()
     for name, mod in list(m.named_modules()):
         if type(mod).__name__.endswith("RMSNorm"):

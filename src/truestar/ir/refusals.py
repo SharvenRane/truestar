@@ -86,7 +86,8 @@ NEXT = {
 # which the end to end verdict records and adjudicates as a route (compiler/runtime.py
 # _ROUTE_DECISION_OPS: a selection changed on a near tie of the scores is named and replayed, one
 # changed away from a near tie is refused), as the router of a mixture of experts
-SPARSE_ADJUDICATED = {"DeepseekV32Indexer", "GlmMoeDsaIndexer"}
+SPARSE_ADJUDICATED = {"DeepseekV32Indexer", "GlmMoeDsaIndexer", "DeepseekV4Indexer", "Qwen4ExpTextQSAIndexer",
+                      "Glm5NextTextIndexer", "MistralLarge4TextIndexer"}
 
 EXACT = {
     "GptOssMLP": "moe", "GptOssExperts": "moe", "GptOssTopKRouter": "moe",
@@ -191,12 +192,19 @@ def _raise(name: str, verdict, others, detail: Optional[str] = None, reasons=Non
     if code == "TS940":
         from ..moe.coverage import reason_for
         reason = _near_reason(path, {**(reasons or {})}) or reason_for(path)
-        if reason:
+        own = re.match(r"\[(TS94[34])\] (.*)", reason or "", re.S)
+        if own:      # the experts' forward is not the one the lowering reads, or its float64 check failed
+            code, reason = own.group(1), own.group(2)
+            what = {"TS943": "an experts forward the MoE lowering does not know",
+                    "TS944": "an MoE lowering that does not match its forward in float64"}[code]
+            why = (f"{reason}; the module is refused rather than imported without those steps (truestar.moe "
+                   "imports an experts module only when its static form is the module's own computation)")
+        elif reason:
             why = (f"{reason}; Truestar lowers routed top k experts stored as stacked gate_up_proj [E, 2I, H] and "
                    f"down_proj [E, H, I] with act(gate) * up and no biases (truestar.moe)")
     extra = f" (also: {', '.join(sorted(others))})" if others else ""
     detail = f" Not lowered: {detail}." if detail else ""
-    kind = next(k for k, v in KINDS.items() if v[0] == code)
+    kind = next((k for k, v in KINDS.items() if v[0] == code), "moe")
     tail = NEXT.get(kind, "See docs/MODEL_COVERAGE.md (refused) and docs/LINEAR_ATTENTION.md (lowered layers).")
     err = UnsupportedOpError(
         f"[{code}] truestar.ir refuses {name}: it has {what} ({cls} at {path or 'the top module'}); {why}."
@@ -257,7 +265,8 @@ def _lowered_in_graph(graph_module: torch.fx.GraphModule):
     for gm in [graph_module] + [m for m in graph_module.modules() if isinstance(m, torch.fx.GraphModule)]:
         for node in gm.graph.nodes:
             if node.op != "call_function" or str(node.target) not in (
-                    "truestar.linear_attention.default", "truestar.linear_attention_state.default"):
+                    "truestar.linear_attention.default", "truestar.linear_attention_state.default",
+                    "truestar.linear_attention_anchored.default"):
                 continue
             for path, cls in (node.meta.get("nn_module_stack") or {}).values():
                 cls_name = (cls if isinstance(cls, str) else getattr(cls, "__name__", str(cls))).rsplit(".", 1)[-1]

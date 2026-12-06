@@ -62,7 +62,8 @@ def test_a_raised_error_ends_with_its_fix():
     assert f"fix (TS861): {FIXES['TS861']}" in msg and "truestar explain TS861" in msg
     assert "fix (TS1404)" in str(ServeError("TS1404", "the prompt is empty"))      # code apart from the text
     assert "fix (TS762)" in str(FitError("a step problem"))                         # FitError's default code
-    assert "fix (" not in str(ShapeError("matmul", "inner dims differ"))          # no code, no line
+    assert "fix (TS2172)" in str(ShapeError("matmul", "inner dims differ"))      # ShapeError's own code
+    assert "fix (" not in str(IRError("aten.foo: inner dims differ"))             # no code, no line
     wrapped = IRError(f"while exporting: {IRError('[TS861] inner')}")
     assert str(wrapped).count("\n  fix (") == 1                                   # never twice
 

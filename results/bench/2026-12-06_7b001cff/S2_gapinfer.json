@@ -1,0 +1,2006 @@
+{
+ "rows": [
+  {
+   "case": "mlp infer_fp32",
+   "errors": {
+    "eager": 1.093997076817127e-06,
+    "compile_maxat": 9.798077882406876e-07,
+    "truestar": 3.309895110478248e-06,
+    "truestar_before": 3.0300218198900117e-06
+   },
+   "truestar_bitwise_reruns": true,
+   "times": {
+    "eager": {
+     "median_ms": 1.0410125237069137,
+     "p10_ms": 0.9961853336010661,
+     "p90_ms": 1.0936253806687004,
+     "samples": 25,
+     "calls_per_sample": 21
+    },
+    "eager_graph": {
+     "median_ms": 1.0355249085643499,
+     "p10_ms": 1.003745772653598,
+     "p90_ms": 1.0785784999660046,
+     "samples": 25,
+     "calls_per_sample": 22
+    },
+    "compile_maxat": {
+     "median_ms": 1.1155683001561556,
+     "p10_ms": 1.050525050231954,
+     "p90_ms": 1.15394969980116,
+     "samples": 25,
+     "calls_per_sample": 20
+    },
+    "truestar": {
+     "median_ms": 0.9022925455197268,
+     "p10_ms": 0.9020311812161129,
+     "p90_ms": 0.9029694543146021,
+     "samples": 25,
+     "calls_per_sample": 22
+    },
+    "truestar_before": {
+     "median_ms": 1.0483335262458575,
+     "p10_ms": 1.0479398417948305,
+     "p90_ms": 1.0514356843869839,
+     "samples": 25,
+     "calls_per_sample": 19
+    },
+    "truestar_graph": {
+     "median_ms": 0.9027870910358615,
+     "p10_ms": 0.9022857272859917,
+     "p90_ms": 0.9032502725445242,
+     "samples": 25,
+     "calls_per_sample": 22
+    }
+   },
+   "stop": {
+    "async": {
+     "rule": "adaptive",
+     "rounds_used": 25,
+     "max_rounds": 25,
+     "min_rounds": 6,
+     "looks": [
+      6,
+      8,
+      10,
+      13,
+      17,
+      22,
+      25
+     ],
+     "alpha": 0.01,
+     "level_per_look": 0.9985714285714286,
+     "thresholds": [
+      0.95,
+      1.0,
+      1.15
+     ],
+     "rel_precision": null,
+     "stopped": "max_rounds",
+     "stopped_early": false,
+     "decisive": false,
+     "ambiguous_at_max": true,
+     "pairs": {
+      "truestar|eager": {
+       "ratio": 1.15374,
+       "verdict": "WIN",
+       "rounds": 25,
+       "t_lo": 1.12293,
+       "t_hi": 1.17711,
+       "boot_lo": 1.128,
+       "boot_hi": 1.1651,
+       "geo_ratio": 1.1497,
+       "half_width": 0.02384,
+       "decisive": false
+      },
+      "truestar|eager_graph": {
+       "ratio": 1.14766,
+       "verdict": "TIE",
+       "rounds": 25,
+       "t_lo": 1.12871,
+       "t_hi": 1.17331,
+       "boot_lo": 1.13196,
+       "boot_hi": 1.17102,
+       "geo_ratio": 1.1508,
+       "half_width": 0.01956,
+       "decisive": false
+      },
+      "truestar|compile_maxat": {
+       "ratio": 1.23637,
+       "verdict": "WIN",
+       "rounds": 25,
+       "t_lo": 1.19813,
+       "t_hi": 1.26113,
+       "boot_lo": 1.19543,
+       "boot_hi": 1.26666,
+       "geo_ratio": 1.22923,
+       "half_width": 0.02936,
+       "decisive": true
+      },
+      "truestar_graph|eager": {
+       "ratio": 1.15311,
+       "verdict": "WIN",
+       "rounds": 25,
+       "t_lo": 1.12269,
+       "t_hi": 1.17644,
+       "boot_lo": 1.12744,
+       "boot_hi": 1.1645,
+       "geo_ratio": 1.14925,
+       "half_width": 0.02366,
+       "decisive": false
+      },
+      "truestar_graph|eager_graph": {
+       "ratio": 1.14703,
+       "verdict": "TIE",
+       "rounds": 25,
+       "t_lo": 1.12865,
+       "t_hi": 1.17246,
+       "boot_lo": 1.13143,
+       "boot_hi": 1.17041,
+       "geo_ratio": 1.15035,
+       "half_width": 0.01922,
+       "decisive": false
+      },
+      "truestar_graph|compile_maxat": {
+       "ratio": 1.23569,
+       "verdict": "WIN",
+       "rounds": 25,
+       "t_lo": 1.19814,
+       "t_hi": 1.26013,
+       "boot_lo": 1.195,
+       "boot_hi": 1.26606,
+       "geo_ratio": 1.22875,
+       "half_width": 0.02931,
+       "decisive": true
+      }
+     },
+     "checks": [
+      {
+       "rounds": 6,
+       "decisive": false
+      },
+      {
+       "rounds": 8,
+       "decisive": false
+      },
+      {
+       "rounds": 10,
+       "decisive": false
+      },
+      {
+       "rounds": 13,
+       "decisive": false
+      },
+      {
+       "rounds": 17,
+       "decisive": false
+      },
+      {
+       "rounds": 22,
+       "decisive": false
+      },
+      {
+       "rounds": 25,
+       "decisive": false
+      }
+     ],
+     "raw": {
+      "eager": [
+       [
+        0.9718690001006637
+       ],
+       [
+        0.9974495714275344
+       ],
+       [
+        1.0194852858105496
+       ],
+       [
+        0.9917675238934213
+       ],
+       [
+        0.9961853336010661
+       ],
+       [
+        1.0008149526713948
+       ],
+       [
+        1.0179819995149348
+       ],
+       [
+        1.0198948570870838
+       ],
+       [
+        1.030691333220429
+       ],
+       [
+        1.0310594765802048
+       ],
+       [
+        1.043663095472203
+       ],
+       [
+        1.0413616193026038
+       ],
+       [
+        1.0957904762887796
+       ],
+       [
+        1.040949667055559
+       ],
+       [
+        1.0410125237069137
+       ],
+       [
+        1.0410777620217275
+       ],
+       [
+        1.062574095114888
+       ],
+       [
+        1.0884551427027742
+       ],
+       [
+        1.04111976162087
+       ],
+       [
+        1.041113571513311
+       ],
+       [
+        1.0511849049223765
+       ],
+       [
+        1.1055386192830545
+       ],
+       [
+        1.0936253806687004
+       ],
+       [
+        1.0501908573565917
+       ],
+       [
+        1.038911618663752
+       ]
+      ],
+      "eager_graph": [
+       [
+        1.009793682235547
+       ],
+       [
+        1.0319369089715607
+       ],
+       [
+        0.987562227237504
+       ],
+       [
+        1.003745772653598
+       ],
+       [
+        1.0447858181909064
+       ],
+       [
+        0.9926319544319995
+       ],
+       [
+        1.0259768638537603
+       ],
+       [
+        1.0151006817150945
+       ],
+       [
+        1.034379727074834
+       ],
+       [
+        1.0250663637469353
+       ],
+       [
+        1.0785784999660046
+       ],
+       [
+        1.0792853182382798
+       ],
+       [
+        1.066920999702151
+       ],
+       [
+        1.0355625001300888
+       ],
+       [
+        1.0486932726714506
+       ],
+       [
+        1.0453690913643434
+       ],
+       [
+        1.0565207273678177
+       ],
+       [
+        1.0328897730108688
+       ],
+       [
+        1.0781112723634578
+       ],
+       [
+        1.0990354547340593
+       ],
+       [
+        1.0455624995467423
+       ],
+       [
+        1.0355249085643499
+       ],
+       [
+        1.0214703632465734
+       ],
+       [
+        1.0556120905675925
+       ],
+       [
+        1.024162272435867
+       ]
+      ],
+      "compile_maxat": [
+       [
+        1.0497180999664124
+       ],
+       [
+        1.08958109995001
+       ],
+       [
+        1.0557046996837016
+       ],
+       [
+        1.050525050231954
+       ],
+       [
+        1.0438388999318704
+       ],
+       [
+        1.0915826496784575
+       ],
+       [
+        1.0613909500534646
+       ],
+       [
+        1.081574900308624
+       ],
+       [
+        1.106163449730957
+       ],
+       [
+        1.1247899004956707
+       ],
+       [
+        1.176461599970935
+       ],
+       [
+        1.1428628502471838
+       ],
+       [
+        1.1165371994138695
+       ],
+       [
+        1.1283635001746006
+       ],
+       [
+        1.0788323503220454
+       ],
+       [
+        1.104900949576404
+       ],
+       [
+        1.11579320000601
+       ],
+       [
+        1.1108186503406614
+       ],
+       [
+        1.15394969980116
+       ],
+       [
+        1.1155683001561556
+       ],
+       [
+        1.141497599746799
+       ],
+       [
+        1.1664491503324825
+       ],
+       [
+        1.1539056002220605
+       ],
+       [
+        1.1505425500217825
+       ],
+       [
+        1.1401513504097238
+       ]
+      ],
+      "truestar": [
+       [
+        0.9062839546293783
+       ],
+       [
+        0.9024256816536019
+       ],
+       [
+        0.9030288181913254
+       ],
+       [
+        0.9027302267813039
+       ],
+       [
+        0.9026634090167301
+       ],
+       [
+        0.9028521361125802
+       ],
+       [
+        0.9023289544116282
+       ],
+       [
+        0.902209363465028
+       ],
+       [
+        0.9019216363826259
+       ],
+       [
+        0.9020311812161129
+       ],
+       [
+        0.9024675455293618
+       ],
+       [
+        0.9022925455197268
+       ],
+       [
+        0.9022116818497042
+       ],
+       [
+        0.902184818352742
+       ],
+       [
+        0.9021511366220445
+       ],
+       [
+        0.9023898634371686
+       ],
+       [
+        0.9022261815103279
+       ],
+       [
+        0.9029694543146021
+       ],
+       [
+        0.9021694548375142
+       ],
+       [
+        0.9024627725011669
+       ],
+       [
+        0.9025218631987545
+       ],
+       [
+        0.9021390909434889
+       ],
+       [
+        0.9021656362826682
+       ],
+       [
+        0.9022625454235822
+       ],
+       [
+        0.9019599092425779
+       ]
+      ],
+      "truestar_before": [
+       [
+        1.0485303684713712
+       ],
+       [
+        1.0481108949629983
+       ],
+       [
+        1.0491703685961271
+       ],
+       [
+        1.0526562109589577
+       ],
+       [
+        1.0486030522243757
+       ],
+       [
+        1.048625158115388
+       ],
+       [
+        1.0487919996529327
+       ],
+       [
+        1.0491104215983988
+       ],
+       [
+        1.0514356843869839
+       ],
+       [
+        1.0480024740038636
+       ],
+       [
+        1.0487362106735083
+       ],
+       [
+        1.0479398417948305
+       ],
+       [
+        1.0480777893558537
+       ],
+       [
+        1.0480646321268163
+       ],
+       [
+        1.0482472624923838
+       ],
+       [
+        1.0479724733158946
+       ],
+       [
+        1.0483335262458575
+       ],
+       [
+        1.0480615264417505
+       ],
+       [
+        1.047675157774632
+       ],
+       [
+        1.048007999902199
+       ],
+       [
+        1.0525849471665232
+       ],
+       [
+        1.047962421006033
+       ],
+       [
+        1.0487340523947128
+       ],
+       [
+        1.0483724732981308
+       ],
+       [
+        1.0478704215002883
+       ]
+      ],
+      "truestar_graph": [
+       [
+        0.9032502725445242
+       ],
+       [
+        0.9030425459389914
+       ],
+       [
+        0.9026988634352826
+       ],
+       [
+        0.9033261363087646
+       ],
+       [
+        0.9031003183653493
+       ],
+       [
+        0.9029153178826991
+       ],
+       [
+        0.9025539548019879
+       ],
+       [
+        0.902825272615618
+       ],
+       [
+        0.9031662272966721
+       ],
+       [
+        0.9027916815036654
+       ],
+       [
+        0.9065858182359741
+       ],
+       [
+        0.9030407276110385
+       ],
+       [
+        0.9024198178932156
+       ],
+       [
+        0.9023948183643039
+       ],
+       [
+        0.9020207276493735
+       ],
+       [
+        0.9027870910358615
+       ],
+       [
+        0.9025179996652614
+       ],
+       [
+        0.9028149090061727
+       ],
+       [
+        0.902691272627139
+       ],
+       [
+        0.902815999738364
+       ],
+       [
+        0.9027236823881553
+       ],
+       [
+        0.9021968633698468
+       ],
+       [
+        0.9025053183325905
+       ],
+       [
+        0.9022857272859917
+       ],
+       [
+        0.9024139547942799
+       ]
+      ]
+     },
+     "env_start": {
+      "spec_version": 1,
+      "python": "3.12.3",
+      "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+      "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+      "git_dirty": false,
+      "torch": "2.11.0+cu128",
+      "cuda_runtime": "12.8",
+      "cudnn": 91900,
+      "gpu": "NVIDIA L40S",
+      "sm_count": 142,
+      "gpu_mem_gb": 44.4,
+      "compute_capability": "8.9",
+      "triton": "3.6.0",
+      "driver": "620.70.10",
+      "clock_lock_mhz": 1500.0,
+      "truestar_switches": {
+       "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+       "TRUESTAR_BENCH_GATE": "1",
+       "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+       "TRUESTAR_BENCH_PINNED_PID": "1224967",
+       "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+       "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+      },
+      "verify_mode": "first",
+      "script": "bench_gapinfer.py",
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "gpu_sample": {
+       "time_utc": "2026-12-06T10:28:57+00:00",
+       "sm_mhz": 1500.0,
+       "mem_mhz": 9001.0,
+       "power_w": 78.8,
+       "temp_c": 47.61,
+       "util_pct": 0.0,
+       "python_gpu_procs": [
+        "1224967, <local path>"
+       ],
+       "other_gpu_procs": 0
+      },
+      "chicago_time": "2026-12-06T04:28:57-06:00"
+     },
+     "env": {
+      "spec_version": 1,
+      "python": "3.12.3",
+      "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+      "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+      "git_dirty": false,
+      "torch": "2.11.0+cu128",
+      "cuda_runtime": "12.8",
+      "cudnn": 91900,
+      "gpu": "NVIDIA L40S",
+      "sm_count": 142,
+      "gpu_mem_gb": 44.4,
+      "compute_capability": "8.9",
+      "triton": "3.6.0",
+      "driver": "620.70.10",
+      "clock_lock_mhz": 1500.0,
+      "truestar_switches": {
+       "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+       "TRUESTAR_BENCH_GATE": "1",
+       "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+       "TRUESTAR_BENCH_PINNED_PID": "1224967",
+       "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+       "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+      },
+      "verify_mode": "first",
+      "script": "bench_gapinfer.py",
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "gpu_sample": {
+       "time_utc": "2026-12-06T10:31:40+00:00",
+       "sm_mhz": 1500.0,
+       "mem_mhz": 9001.0,
+       "power_w": 311.86,
+       "temp_c": 73.91,
+       "util_pct": 100.0,
+       "python_gpu_procs": [
+        "1224967, <local path>"
+       ],
+       "other_gpu_procs": 0
+      },
+      "chicago_time": "2026-12-06T04:31:40-06:00"
+     },
+     "preflight": {
+      "ok": true,
+      "gpu": true,
+      "util_pct": 0.0,
+      "busy_limit_pct": 5,
+      "other_holders": [],
+      "desktop_holders": 0,
+      "own_pids": [
+       1224953,
+       1224967
+      ],
+      "waited_s": 1.2,
+      "time_utc": "2026-12-06T10:28:57+00:00",
+      "gpulock": {
+       "held": false,
+       "token": null,
+       "slot": null,
+       "holder_matches": false,
+       "open_phase": false,
+       "exclusive": false
+      },
+      "pc_free_mode": {
+       "file": null,
+       "enabled": null
+      },
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "tf32": {
+       "matmul": false,
+       "cudnn": false,
+       "on": false
+      },
+      "tf32_declared": null,
+      "pinned_in_child": false
+     },
+     "precision": {
+      "tf32_declared": null,
+      "sides": {
+       "eager": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "eager_graph": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "compile_maxat": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "truestar": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "truestar_before": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "truestar_graph": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       }
+      },
+      "tf32_matches": true
+     }
+    }
+   },
+   "compile_maxat_s": 0.7516501159989275,
+   "truestar_first_result_s": 2.0231848969997372,
+   "best_other": [
+    1.0355249085643499,
+    "eager_graph"
+   ],
+   "best_truestar": [
+    0.9022925455197268,
+    "truestar"
+   ],
+   "ratio": 1.1476598290722664,
+   "truestar_tflops": 28.56036426761834,
+   "kernels": 3,
+   "configs": [
+    [
+     "mlp_infer_fp32:%gelu",
+     "contraction",
+     "library (Lumen only)",
+     {
+      "LIB": 1
+     }
+    ],
+    [
+     "mlp_infer_fp32:%gelu_1",
+     "contraction",
+     "library (Lumen only)",
+     {
+      "LIB": 1
+     }
+    ],
+    [
+     "mlp_infer_fp32:%linear_2",
+     "contraction",
+     "library (Lumen only)",
+     {
+      "LIB": 1
+     }
+    ]
+   ],
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "4ff0ee9992004ea5bb0dce6775333b1e"
+   }
+  },
+  {
+   "case": "resnet18 infer_bf16",
+   "errors": {
+    "eager": 0.0033274618018103476,
+    "compile_maxat": 0.003380730638199257,
+    "truestar": 0.004567710947363517
+   },
+   "truestar_bitwise_reruns": true,
+   "times": {
+    "eager": {
+     "median_ms": 2.037271100562066,
+     "p10_ms": 2.0289811000111513,
+     "p90_ms": 2.0438703009858727,
+     "samples": 6,
+     "calls_per_sample": 10
+    },
+    "eager_graph": {
+     "median_ms": 1.9229991994507145,
+     "p10_ms": 1.909198499924969,
+     "p90_ms": 1.9238395005231723,
+     "samples": 6,
+     "calls_per_sample": 10
+    },
+    "compile_maxat": {
+     "median_ms": 1.4925429613168282,
+     "p10_ms": 1.4921029998311917,
+     "p90_ms": 1.492901769009992,
+     "samples": 6,
+     "calls_per_sample": 13
+    },
+    "truestar": {
+     "median_ms": 1.5474054229203968,
+     "p10_ms": 1.5445609236709201,
+     "p90_ms": 1.5481204620580404,
+     "samples": 6,
+     "calls_per_sample": 13
+    },
+    "truestar_graph": {
+     "median_ms": 1.5467218461428553,
+     "p10_ms": 1.5450925387155552,
+     "p90_ms": 1.547241999875181,
+     "samples": 6,
+     "calls_per_sample": 13
+    }
+   },
+   "stop": {
+    "async": {
+     "rule": "adaptive",
+     "rounds_used": 6,
+     "max_rounds": 25,
+     "min_rounds": 6,
+     "looks": [
+      6,
+      8,
+      10,
+      13,
+      17,
+      22,
+      25
+     ],
+     "alpha": 0.01,
+     "level_per_look": 0.9985714285714286,
+     "thresholds": [
+      0.95,
+      1.0,
+      1.15
+     ],
+     "rel_precision": null,
+     "stopped": "decisive",
+     "stopped_early": true,
+     "decisive": true,
+     "ambiguous_at_max": false,
+     "pairs": {
+      "truestar|eager": {
+       "ratio": 1.31657,
+       "verdict": "WIN",
+       "rounds": 6,
+       "t_lo": 1.30552,
+       "t_hi": 1.32861,
+       "boot_lo": 1.31215,
+       "boot_hi": 1.32221,
+       "geo_ratio": 1.31701,
+       "half_width": 0.0088,
+       "decisive": true
+      },
+      "truestar|eager_graph": {
+       "ratio": 1.24272,
+       "verdict": "WIN",
+       "rounds": 6,
+       "t_lo": 1.23126,
+       "t_hi": 1.2505,
+       "boot_lo": 1.23608,
+       "boot_hi": 1.24443,
+       "geo_ratio": 1.24084,
+       "half_width": 0.00778,
+       "decisive": true
+      },
+      "truestar|compile_maxat": {
+       "ratio": 0.96455,
+       "verdict": "TIE",
+       "rounds": 6,
+       "t_lo": 0.96142,
+       "t_hi": 0.96803,
+       "boot_lo": 0.9629,
+       "boot_hi": 0.96612,
+       "geo_ratio": 0.96472,
+       "half_width": 0.00343,
+       "decisive": true
+      },
+      "truestar_graph|eager": {
+       "ratio": 1.31715,
+       "verdict": "WIN",
+       "rounds": 6,
+       "t_lo": 1.30502,
+       "t_hi": 1.32955,
+       "boot_lo": 1.31177,
+       "boot_hi": 1.32233,
+       "geo_ratio": 1.31723,
+       "half_width": 0.00936,
+       "decisive": true
+      },
+      "truestar_graph|eager_graph": {
+       "ratio": 1.24327,
+       "verdict": "WIN",
+       "rounds": 6,
+       "t_lo": 1.22997,
+       "t_hi": 1.25222,
+       "boot_lo": 1.23432,
+       "boot_hi": 1.24456,
+       "geo_ratio": 1.24105,
+       "half_width": 0.009,
+       "decisive": true
+      },
+      "truestar_graph|compile_maxat": {
+       "ratio": 0.96497,
+       "verdict": "TIE",
+       "rounds": 6,
+       "t_lo": 0.96262,
+       "t_hi": 0.96713,
+       "boot_lo": 0.96365,
+       "boot_hi": 0.96622,
+       "geo_ratio": 0.96488,
+       "half_width": 0.00234,
+       "decisive": true
+      }
+     },
+     "checks": [
+      {
+       "rounds": 6,
+       "decisive": true
+      }
+     ],
+     "raw": {
+      "eager": [
+       [
+        2.0438703009858727
+       ],
+       [
+        2.0452103999559768
+       ],
+       [
+        2.0331371008069254
+       ],
+       [
+        2.0340332004707307
+       ],
+       [
+        2.040509000653401
+       ],
+       [
+        2.0289811000111513
+       ]
+      ],
+      "eager_graph": [
+       [
+        1.9230363992392085
+       ],
+       [
+        1.9238395005231723
+       ],
+       [
+        1.9139404001180083
+       ],
+       [
+        1.9256885992945172
+       ],
+       [
+        1.9229619996622205
+       ],
+       [
+        1.909198499924969
+       ]
+      ],
+      "compile_maxat": [
+       [
+        1.4930483851528082
+       ],
+       [
+        1.4924513838755398
+       ],
+       [
+        1.4921029998311917
+       ],
+       [
+        1.4926345387581164
+       ],
+       [
+        1.492901769009992
+       ],
+       [
+        1.4922327693336859
+       ]
+      ],
+      "truestar": [
+       [
+        1.5480027695258076
+       ],
+       [
+        1.5468080763149863
+       ],
+       [
+        1.5481204620580404
+       ],
+       [
+        1.5501512310807952
+       ],
+       [
+        1.5452594614963835
+       ],
+       [
+        1.5445609236709201
+       ]
+      ],
+      "truestar_graph": [
+       [
+        1.5466880767445008
+       ],
+       [
+        1.5466666160276732
+       ],
+       [
+        1.547241999875181
+       ],
+       [
+        1.5489335380082663
+       ],
+       [
+        1.5450925387155552
+       ],
+       [
+        1.5467556155412099
+       ]
+      ]
+     },
+     "env_start": {
+      "spec_version": 1,
+      "python": "3.12.3",
+      "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+      "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+      "git_dirty": false,
+      "torch": "2.11.0+cu128",
+      "cuda_runtime": "12.8",
+      "cudnn": 91900,
+      "gpu": "NVIDIA L40S",
+      "sm_count": 142,
+      "gpu_mem_gb": 44.4,
+      "compute_capability": "8.9",
+      "triton": "3.6.0",
+      "driver": "620.70.10",
+      "clock_lock_mhz": 1500.0,
+      "truestar_switches": {
+       "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+       "TRUESTAR_BENCH_GATE": "1",
+       "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+       "TRUESTAR_BENCH_PINNED_PID": "1224967",
+       "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+       "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+      },
+      "verify_mode": "first",
+      "script": "bench_gapinfer.py",
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "gpu_sample": {
+       "time_utc": "2026-12-06T10:31:52+00:00",
+       "sm_mhz": 1500.0,
+       "mem_mhz": 9001.0,
+       "power_w": 84.62,
+       "temp_c": 60.86,
+       "util_pct": 0.0,
+       "python_gpu_procs": [
+        "1224967, <local path>"
+       ],
+       "other_gpu_procs": 0
+      },
+      "chicago_time": "2026-12-06T04:31:52-06:00"
+     },
+     "env": {
+      "spec_version": 1,
+      "python": "3.12.3",
+      "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+      "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+      "git_dirty": false,
+      "torch": "2.11.0+cu128",
+      "cuda_runtime": "12.8",
+      "cudnn": 91900,
+      "gpu": "NVIDIA L40S",
+      "sm_count": 142,
+      "gpu_mem_gb": 44.4,
+      "compute_capability": "8.9",
+      "triton": "3.6.0",
+      "driver": "620.70.10",
+      "clock_lock_mhz": 1500.0,
+      "truestar_switches": {
+       "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+       "TRUESTAR_BENCH_GATE": "1",
+       "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+       "TRUESTAR_BENCH_PINNED_PID": "1224967",
+       "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+       "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+      },
+      "verify_mode": "first",
+      "script": "bench_gapinfer.py",
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "gpu_sample": {
+       "time_utc": "2026-12-06T10:32:43+00:00",
+       "sm_mhz": 1500.0,
+       "mem_mhz": 9001.0,
+       "power_w": 250.64,
+       "temp_c": 80.39,
+       "util_pct": 77.0,
+       "python_gpu_procs": [
+        "1224967, <local path>"
+       ],
+       "other_gpu_procs": 0
+      },
+      "chicago_time": "2026-12-06T04:32:43-06:00"
+     },
+     "preflight": {
+      "ok": true,
+      "gpu": true,
+      "util_pct": 0.0,
+      "busy_limit_pct": 5,
+      "other_holders": [],
+      "desktop_holders": 0,
+      "own_pids": [
+       1224953,
+       1224967
+      ],
+      "waited_s": 1.2,
+      "time_utc": "2026-12-06T10:31:52+00:00",
+      "gpulock": {
+       "held": false,
+       "token": null,
+       "slot": null,
+       "holder_matches": false,
+       "open_phase": false,
+       "exclusive": false
+      },
+      "pc_free_mode": {
+       "file": null,
+       "enabled": null
+      },
+      "flags": {
+       "matmul.allow_tf32": false,
+       "float32_matmul_precision": "highest",
+       "matmul.fp32_precision": "ieee",
+       "fp32_precision": "none",
+       "cudnn.allow_tf32": false,
+       "cudnn.conv.fp32_precision": "none",
+       "cudnn.rnn.fp32_precision": "none",
+       "cudnn.benchmark": true,
+       "cudnn.deterministic": false,
+       "matmul.allow_fp16_reduced_precision_reduction": true,
+       "matmul.allow_bf16_reduced_precision_reduction": true,
+       "deterministic_algorithms": false
+      },
+      "tf32": {
+       "matmul": false,
+       "cudnn": false,
+       "on": false
+      },
+      "tf32_declared": null,
+      "pinned_in_child": false
+     },
+     "precision": {
+      "tf32_declared": null,
+      "sides": {
+       "eager": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "eager_graph": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "compile_maxat": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "truestar": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       },
+       "truestar_graph": {
+        "tf32_matmul_cudnn": [
+         [
+          false,
+          false
+         ]
+        ],
+        "own_precision": null
+       }
+      },
+      "tf32_matches": true
+     }
+    }
+   },
+   "compile_maxat_s": 1.763091537010041,
+   "truestar_first_result_s": 2.0488389289967017,
+   "best_other": [
+    1.4925429613168282,
+    "compile_maxat"
+   ],
+   "best_truestar": [
+    1.5467218461428553,
+    "truestar_graph"
+   ],
+   "ratio": 0.9649717982834883,
+   "truestar_tflops": 75.05939111774681,
+   "kernels": 31,
+   "configs": [
+    [
+     "resnet18_infer_bf16:%relu_",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 32,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%max_pool2d",
+     "window",
+     "cache",
+     {
+      "BLOCK": 128,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__1",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__2",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__3",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__4",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__5",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 128,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%batch_norm_6",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 128,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__6",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 128,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__7",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 128,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__8",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 128,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_10.step168",
+     "tile",
+     "default",
+     {
+      "BR": 4,
+      "BC": 128,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__9",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_11.step175",
+     "tile",
+     "default",
+     {
+      "BR": 2,
+      "BC": 256,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%batch_norm_11",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__10",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 128,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_13.step188",
+     "tile",
+     "default",
+     {
+      "BR": 2,
+      "BC": 256,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__11",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_14.step195",
+     "tile",
+     "default",
+     {
+      "BR": 2,
+      "BC": 256,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__12",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_15.step203",
+     "tile",
+     "default",
+     {
+      "BR": 2,
+      "BC": 256,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__13",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_16.step210",
+     "tile",
+     "default",
+     {
+      "BR": 1,
+      "BC": 512,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%batch_norm_16",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__14",
+     "conv",
+     "cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_18.step223",
+     "tile",
+     "default",
+     {
+      "BR": 1,
+      "BC": 512,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__15",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%conv2d_19.step230",
+     "tile",
+     "default",
+     {
+      "BR": 1,
+      "BC": 512,
+      "num_warps": 8
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%relu__16",
+     "conv",
+     "shape cache",
+     {
+      "BK": 32,
+      "BM": 64,
+      "BN": 64,
+      "GROUP": 8,
+      "num_stages": 3,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%adaptive_avg_pool2d_1",
+     "tile",
+     "default",
+     {
+      "BR": 16,
+      "num_warps": 4
+     }
+    ],
+    [
+     "resnet18_infer_bf16:%linear",
+     "contraction",
+     "default",
+     {
+      "BM": 16,
+      "BN": 32,
+      "BK": 128,
+      "GROUP": 8,
+      "num_warps": 4,
+      "num_stages": 3,
+      "KTAIL": true,
+      "SPLIT_K": 1
+     }
+    ]
+   ],
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "4ff0ee9992004ea5bb0dce6775333b1e"
+   }
+  }
+ ],
+ "benchspec": {
+  "version": 1,
+  "script": "bench_gapinfer.py",
+  "argv": [
+   "--rows",
+   "mlp,resnet",
+   "--json",
+   "<local path>"
+  ],
+  "env": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+    "TRUESTAR_BENCH_PINNED_PID": "1224967",
+    "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+    "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_gapinfer.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T10:28:50+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 69.17,
+    "temp_c": 48.5,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T04:28:50-06:00"
+  },
+  "env_start": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+    "TRUESTAR_BENCH_PINNED_PID": "1224967",
+    "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+    "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_gapinfer.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T10:28:50+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 69.17,
+    "temp_c": 48.5,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T04:28:50-06:00"
+  },
+  "env_end": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "7b001cff3533ca67c86497be6e597c2813f93e8d",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "1224953:1224967",
+    "TRUESTAR_BENCH_PINNED_PID": "1224967",
+    "TRUESTAR_BENCH_RUN_NONCE": "4ff0ee9992004ea5bb0dce6775333b1e",
+    "TRUESTAR_BENCH_SCRIPT": "bench_gapinfer.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_gapinfer.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": true,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-06T10:32:43+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 134.68,
+    "temp_c": 72.86,
+    "util_pct": 0.0,
+    "python_gpu_procs": [
+     "1224967, <local path>"
+    ],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-06T04:32:43-06:00"
+  },
+  "preflight": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "desktop_holders": 0,
+   "own_pids": [
+    1224953
+   ],
+   "waited_s": 1.1,
+   "time_utc": "2026-12-06T10:28:48+00:00",
+   "gpulock": {
+    "held": false,
+    "token": null,
+    "slot": null,
+    "holder_matches": false,
+    "open_phase": false,
+    "exclusive": false
+   },
+   "pc_free_mode": {
+    "file": null,
+    "enabled": null
+   },
+   "tf32_pinned_off": true
+  },
+  "end_check": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "waited_s": 0.7,
+   "time_utc": "2026-12-06T10:32:43+00:00"
+  },
+  "tf32_pinned_off": true,
+  "gate": {
+   "kind": "infer",
+   "group": "S2",
+   "covers": {
+    "eager": "eager",
+    "eager_cuda_graph": "cuda.graph(",
+    "compile_max_autotune": "max-autotune"
+   },
+   "gaps": {},
+   "optional": {}
+  },
+  "exit_status": 0,
+  "run_nonce": "4ff0ee9992004ea5bb0dce6775333b1e",
+  "result_written_this_run": true,
+  "wall_s": 236.742,
+  "rows_from": "file"
+ }
+}

@@ -2,7 +2,7 @@
 
 > History: the dated log this page held until 2026-11-28, kept as written (measurements, design notes, decisions). The current guide is [../TRAINING.md](../TRAINING.md). Numbers here are from their dates and may be superseded.
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Training is built from the same IR programs as inference. Losses, optimizers, gradient clipping,
 mixed precision and data parallel gradient averaging are all IR, and one training step is one IR
@@ -1013,7 +1013,7 @@ MiB above what was allocated before the step was built, allocator statistics):
 | | first call (checked) | warm calls | graph: capture | graph: replays | held between steps |
 |---|---|---|---|---|---|
 | PyTorch eager | 552 (whole run) | | | | |
-| before (wt/trainint) | 7064 | 1118 | 1357 | 829 | 819 |
+| before | 7064 | 1118 | 1357 | 829 | 819 |
 | after | 559 | 253 | 377 | 124 | 115 |
 
 What held the memory and what changed:
@@ -1228,7 +1228,7 @@ before, after, after with row fusion, after, before (2026-11-28):
 
 | tree | kernels per step (profiler) | kernel time ms | step median ms | max-autotune ms | ratio |
 |---|---|---|---|---|---|
-| before (wt/trainint e9e9eae), 2 runs | 273 | 3.24 | 3.36, 3.44 | 2.47, 2.50 | 0.73x |
+| before (e9e9eae), 2 runs | 273 | 3.24 | 3.36, 3.44 | 2.47, 2.50 | 0.73x |
 | this pass, default, 2 runs | 197 | 2.51 | 2.63, 2.62 | 2.47, 2.56 | 0.95x |
 | this pass, `TRUESTAR_ROW_FUSION=1` | 185 | 2.48 | 2.61 | 2.50 | 0.96x |
 

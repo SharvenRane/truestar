@@ -306,10 +306,10 @@ def test_pinned_transfer_is_bitwise_the_cpu_batch():
 
 
 def test_checkpoint_file_checksums_versions_and_atomic_write(tmp_path):
-    p = str(tmp_path / "c.tsx")
+    p = str(tmp_path / "c.tstar")
     t = {"w": torch.arange(6, dtype=torch.float32).reshape(2, 3), "step": torch.tensor(3)}
     ckpt.save(p, t, {"note": "x"})
-    assert os.listdir(tmp_path) == ["c.tsx"]                       # no temporary file left behind
+    assert os.listdir(tmp_path) == ["c.tstar"]                       # no temporary file left behind
     got, meta = ckpt.load(p)
     assert torch.equal(got["w"], t["w"]) and meta["note"] == "x" and meta["version"] == ckpt.CHECKPOINT_VERSION
     raw = bytearray(open(p, "rb").read())
@@ -322,7 +322,7 @@ def test_checkpoint_file_checksums_versions_and_atomic_write(tmp_path):
                            {ckpt.CHECKPOINT_KEY: {"version": 99}})
     with pytest.raises(DataError, match="TS1387"):
         ckpt.loads(blob)
-    assert set(DATA_CODES) == {f"TS{c}" for c in list(range(1380, 1390)) + list(range(1700, 1705))}
+    assert set(DATA_CODES) == {f"TS{c}" for c in list(range(1380, 1390)) + list(range(1700, 1705)) + [1951, 1952]}  # gemmcheck canary codes, renumbered on merge (P holds TS1940 to TS1947)
 
 
 class DropMLP(nn.Module):
@@ -364,7 +364,7 @@ def test_exact_resume_n_plus_m_equals_uninterrupted(tmp_path):
     first, ld1 = _trainer(), _loader()
     for _, b in zip(range(N), _forever(ld1)):
         first.train_step(*b)
-    path = str(tmp_path / "run.tsx")
+    path = str(tmp_path / "run.tstar")
     first.save(path, loader=ld1)
     resumed, ld2 = _trainer(), _loader()
     resumed.load(path, loader=ld2)
@@ -380,7 +380,7 @@ def test_exact_resume_n_plus_m_equals_uninterrupted(tmp_path):
     with pytest.raises(DataError, match="TS1389"):
         other.load(path)
     # a loader passed to a checkpoint saved without one is refused
-    p2 = str(tmp_path / "noloader.tsx")
+    p2 = str(tmp_path / "noloader.tstar")
     first.save(p2)
     with pytest.raises(DataError, match="TS1389"):
         _trainer().load(p2, loader=_loader())

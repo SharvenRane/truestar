@@ -23,7 +23,8 @@ also ts_layers (the MLP written as three layers, replicated) and ts_shard2_layer
 gathered one layer at a time). Every arm runs twice (ABBA order) with 0.5 s of warm steps before each timed round;
 the reported time is the slowest rank's median over every timed step, with the 10th and 90th
 percentiles; peak memory is torch's max allocated during the arm's own steps minus what other arms
-held. Bitwise: after timing, the ts arm restarts from the initial weights for `--check-steps` steps
+held: peak_mb_per_gpu over the first call and the timed steps, first_call_peak_mb_per_gpu (compile and
+the float64 checks) and steady_peak_mb_per_gpu (the timed steps only) apart. Bitwise: after timing, the ts arm restarts from the initial weights for `--check-steps` steps
 and rank 0 compares every parameter with one GPU running the same step with accumulate = W (the
 same per replica gradients added in rank order); the compiled executor's own float64 check of the
 first call is on in every arm (TRUESTAR_VERIFY default).
@@ -445,10 +446,17 @@ def rank_main(rank, world, init, a, out_path):
                 _sync(dev)
                 if rnd == 0:
                     r["first_call_s"] = time.perf_counter() - t0
+                if cuda:
+                    # the first call's peak (its float64 checks) and the steady peak of the timed steps apart
+                    r["first_peak_mb"] = max(r.get("first_peak_mb", 0),
+                                             (torch.cuda.max_memory_allocated(dev) - base) / 2**20)
+                    torch.cuda.reset_peak_memory_stats(dev)
                 tt = time_arm(arm, data, dev, a.reps, agree=agree)
                 r["times"] += tt
                 if cuda:
-                    r["peak_mb"] = max(r.get("peak_mb", 0), (torch.cuda.max_memory_allocated(dev) - base) / 2**20)
+                    r["steady_peak_mb"] = max(r.get("steady_peak_mb", 0),
+                                              (torch.cuda.max_memory_allocated(dev) - base) / 2**20)
+                    r["peak_mb"] = max(r["first_peak_mb"], r["steady_peak_mb"])
                 sums = getattr(getattr(arm, "step", None), "_sums", None)
                 if hasattr(sums, "start_points") and getattr(sums, "arrival", None):
                     # when each gradient bucket could start, as a fraction of the pieces in (last step)
@@ -473,13 +481,16 @@ def rank_main(rank, world, init, a, out_path):
     summary = {}
     for name, r in res.items():
         med = statistics.median(r["times"]) if r["times"] else float("nan")
-        meds = comm.gather_objects([med, r.get("peak_mb", float("nan")), r["error"]], dst=0) if world > 1 else \
-            [[med, r.get("peak_mb", float("nan")), r["error"]]]
+        mine = [med, r.get("peak_mb", float("nan")), r["error"], r.get("first_peak_mb", float("nan")),
+                r.get("steady_peak_mb", float("nan"))]
+        meds = comm.gather_objects(mine, dst=0) if world > 1 else [mine]
         if rank == 0:
             q = sorted(r["times"])
             summary[name] = {"ms": 1e3 * max(m[0] for m in meds),
                              "p10_ms": 1e3 * q[len(q) // 10] if q else None, "p90_ms": 1e3 * q[(9 * len(q)) // 10] if q else None,
                              "n": len(q), "peak_mb_per_gpu": max(m[1] for m in meds),
+                             "first_call_peak_mb_per_gpu": max(m[3] for m in meds),
+                             "steady_peak_mb_per_gpu": max(m[4] for m in meds),
                              "first_call_s": r.get("first_call_s"), "errors": [m[2] for m in meds if m[2]],
                              "buckets": r.get("buckets"), "bucket_start_points": r.get("bucket_start_points")}
     if world > 1 and "ts" in res and a.check_steps:

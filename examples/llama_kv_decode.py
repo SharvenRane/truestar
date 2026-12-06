@@ -2,7 +2,7 @@
 
 Run: ``python examples/llama_kv_decode.py``
 
-One ``@truestar.function`` (``forward``) serves the prompt (T tokens) and every decode step (T = 1):
+One ``@truestar.native`` (``forward``) serves the prompt (T tokens) and every decode step (T = 1):
 the batch ``B``, the token count ``T`` and the cache capacity ``S`` are symbolic, and the positions
 are data (an int64 tensor), so the cache write ``ops.index_copy(cache, 2, pos, k)`` lands at a run
 time position. It compiles once. The script checks it token by token against a plain ``torch.nn``
@@ -138,13 +138,13 @@ def make_model(seed: int = 0) -> Llama:
 # ----------------------------------------------------------------------------- the native version
 
 
-@truestar.function
+@truestar.native
 def rope(x, cos, sin):
     half = x.shape[-1] // 2
     return x * cos + ops.cat([-x[..., half:], x[..., :half]], dim=-1) * sin
 
 
-@truestar.function
+@truestar.native
 def block(x, cos, sin, kc, vc, pos, keep, n1, wq, wk, wv, wo, n2, wg, wu, wd):
     b = x.shape[0]
     t = x.shape[1]
@@ -162,7 +162,7 @@ def block(x, cos, sin, kc, vc, pos, keep, n1, wq, wk, wv, wo, n2, wg, wu, wd):
     return x + ops.linear(ops.silu(ops.linear(y, wg)) * ops.linear(y, wu), wd), kc, vc
 
 
-@truestar.function
+@truestar.native
 def forward(ids: Tensor["B", "T", "i64"], pos: Tensor["T", "i64"],
             k_cache: Tensor[L, "B", HKV, "S", HD, "f64"], v_cache: Tensor[L, "B", HKV, "S", HD, "f64"],
             embed: Tensor[V, D, "f64"], inv_freq: Tensor[HD // 2, "f64"], norm: Tensor[D, "f64"],

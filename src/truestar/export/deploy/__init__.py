@@ -1,7 +1,7 @@
 """truestar export --to onnx|litert|coreml|executorch: the deployable file, written from Truestar's
 verified IR and run in its own runtime before it is kept.
 
-1. The model is imported and verified against PyTorch in float64 exactly as for .tsx (exporter.py).
+1. The model is imported and verified against PyTorch in float64 exactly as for .tstar (exporter.py).
 2. Input independent nodes are folded (lower.prepare) and the target writer emits the file.
 3. The file runs in its runtime (conform.runtimes: ONNX Runtime CPU, the LiteRT interpreter, the
    ExecuTorch runtime) on the example, more samples around it and, for a symbolic batch, a second
@@ -15,7 +15,11 @@ verified IR and run in its own runtime before it is kept.
 6. A file whose runtime result fails is not written (TS1414, TS1418) unless force=True (TS1415).
    Core ML runs only on Apple's framework, so its runtime check is pending (TS1413).
 
-Codes TS1410 to TS1419, see docs/EXPORT.md ("Deploy targets").
+ONNX is written at opset 17, 23 or 27 (onnx_writer), every symbolic dim kept and each symbol
+checked at a second size; native functions (``@truestar.native``) export without torch.export.
+A LiteRT file can be run on a phone through Qualcomm AI Hub (device.py).
+
+Codes TS1410 to TS1419 and TS1780 to TS1785, see docs/EXPORT.md ("Deploy targets").
 """
 
 from __future__ import annotations
@@ -48,7 +52,13 @@ EVIDENCE_SUFFIX = ".truestar.json"
 
 
 class DeployError(ExportError):
-    """Export to a deploy target refused; nothing was written. ``code`` is the TS code."""
+    """Export to a deploy target refused; nothing was written. ``code`` is the TS code.
+
+    Args:
+        code: the TS code, kept as ``.code`` and put before the message.
+        message: why the export was refused.
+        report: the DeployResult of the failed runtime check, kept as ``.report``, or None.
+    """
 
     def __init__(self, code: str, message: str, report: Optional["DeployResult"] = None):
         super().__init__(f"{code}: {message}")
@@ -57,10 +67,28 @@ class DeployError(ExportError):
 
 @dataclass
 class DeployResult:
+    """What ``export_to`` did: the target, the path and runtime, the verdict (verified, pending,
+    failed), every check with its errors, the file's float64 conversion verdict, what the runtime
+    ran, the codes with their messages and notes.
+
+    Args:
+        target: the deploy target: onnx, litert, coreml or executorch.
+        path: the absolute path written, or None when nothing was written.
+        runtime: the conform runtime the file ran in, or None (Core ML).
+        status: "verified", "runtime_only" (no float64 evaluation of the file, TS1786), "pending" or "failed".
+        written: True when the file was written.
+        checks: one dict per sample run: name, shapes, per output errors, thresholds and pass.
+        conversion: the verdict of the file's own math evaluated in float64, or None.
+        used: what the runtime ran (kernels, element types, residency; for ONNX the opset and IR version).
+        issues: (TS code, message) pairs.
+        notes: readable notes.
+        seconds: wall time of the export.
+    """
+
     target: str
     path: Optional[str]
     runtime: Optional[str]
-    status: str  # verified, pending, failed (written only with force)
+    status: str  # verified, runtime_only (no float64 evaluation of the file, TS1786), pending, failed
     written: bool
     checks: List[Dict[str, Any]] = field(default_factory=list)
     conversion: Optional[Dict[str, Any]] = None
@@ -71,16 +99,20 @@ class DeployResult:
 
     @property
     def codes(self) -> List[str]:
+        """The TS codes of the result, in order."""
         return [c for c, _ in self.issues]
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as plain JSON values (the deploy part of the evidence file)."""
         return {"target": self.target, "path": self.path, "runtime": self.runtime, "status": self.status,
                 "written": self.written, "checks": self.checks, "conversion": self.conversion, "used": self.used,
                 "issues": [{"code": c, "message": m} for c, m in self.issues], "notes": self.notes,
                 "seconds": round(self.seconds, 3)}
 
     def to_text(self) -> str:
+        """The report: one line per check, the conversion verdict, what ran, codes and notes."""
         head = {"verified": "verified in its runtime", "pending": "runtime verification pending",
+                "runtime_only": "checked in its runtime only (no float64 evaluation of the file, TS1786)",
                 "failed": "FAILED its runtime check"}[self.status]
         lines = [f"{self.target}: {self.path or '(not written)'}: {head}"
                  + (f" ({self.runtime})" if self.runtime else "")]
@@ -129,22 +161,29 @@ def _f64(x: torch.Tensor) -> torch.Tensor:
 
 
 def _feeds(sample: Sequence[torch.Tensor], target: str, low: Lowered) -> List[np.ndarray]:
+    as32 = set()
+    if target == "litert":
+        from .tflite_writer import int32_ids
+        as32 = int32_ids(low)
     out = []
     for v, x in zip(low.inputs, sample):
         a = _np(x)
-        if target == "coreml" and a.dtype == np.int64:
+        if (target == "coreml" and a.dtype == np.int64) or v.name in as32:
+            if a.size and int(np.abs(a).max()) >= 2 ** 31:
+                raise DeployError("TS1419", f"input {v.name} holds {int(np.abs(a).max())}, beyond the int32 the "
+                                            f"{target} file takes for it")
             a = a.astype(np.int32)
         out.append(np.ascontiguousarray(a))
     return out
 
 
-def _write(target: str, low: Lowered, example):
+def _write(target: str, low: Lowered, example, recurrence: str = "loop"):
     if target == "onnx":
         from .onnx_writer import write
         return write(low)
     if target == "litert":
         from .tflite_writer import write
-        return write(low)
+        return write(low, recurrence)
     if target == "coreml":
         from .coreml_writer import write
         return write(low)
@@ -304,21 +343,154 @@ def _coreml_planned(compiled: str, unit) -> Dict[str, int]:
     return counts
 
 
-def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, to: str,
+_ORT_OPSET: Dict[str, int] = {}
+
+
+def ort_max_opset() -> int:
+    """The newest of the opsets Truestar writes (onnx_writer.OPSETS) that the installed
+    onnxruntime loads: a one node file at each, tried from the newest down."""
+    import onnxruntime as ort
+
+    key = ort.__version__
+    if key in _ORT_OPSET:
+        return _ORT_OPSET[key]
+    from onnx import TensorProto, helper
+
+    from .onnx_writer import IR_FOR, OPSETS
+
+    got = OPSETS[0]
+    for o in sorted(OPSETS, reverse=True):
+        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+        y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])
+        m = helper.make_model(helper.make_graph([helper.make_node("Identity", ["x"], ["y"])], "p", [x], [y]),
+                              opset_imports=[helper.make_opsetid("", o)], ir_version=IR_FOR[o])
+        try:
+            so = ort.SessionOptions()
+            so.log_severity_level = 4
+            ort.InferenceSession(m.SerializeToString(), so, providers=["CPUExecutionProvider"])
+            got = o
+            break
+        except Exception:
+            continue
+    _ORT_OPSET[key] = got
+    return got
+
+
+def _onnx_plan(low: Lowered, opset: Optional[int], rt_name: str) -> Tuple[int, List[str]]:
+    """(opset to write, notes). ``opset`` None: the opset that keeps the program's structure,
+    lowered to what the installed onnx can write and the runtime can load (TS1780 says so)."""
+    import onnx
+    import onnxruntime
+
+    from .onnx_writer import OPSETS, onnx_max_opset, wanted_opset
+
+    cap_onnx = onnx_max_opset()
+    cap_ort = ort_max_opset()
+    if opset is not None:
+        if opset not in OPSETS:
+            raise DeployError("TS1419", f"ONNX opset {opset} is not one Truestar writes; choose from {OPSETS}")
+        why = []
+        if opset > cap_onnx:
+            why.append(f"the installed onnx {onnx.__version__} knows opsets up to {cap_onnx}")
+        if opset > cap_ort:
+            why.append(f"the installed onnxruntime {onnxruntime.__version__} loads opsets up to {cap_ort}")
+        if why:
+            raise DeployError("TS1781", f"an opset {opset} file cannot be checked here: " + "; ".join(why)
+                              + ". Nothing was written (install onnx >= 1.22 and onnxruntime >= 1.32 for opset 27, "
+                              "or ask for a lower opset).")
+        return opset, []
+    want = wanted_opset(low)
+    use = max(o for o in OPSETS if o <= min(want, cap_onnx, cap_ort))
+    notes = []
+    if use < want:
+        notes.append(f"TS1780: the program's structure needs opset {want}; written at opset {use} with exact "
+                     f"decompositions because the installed onnx {onnx.__version__} writes up to opset {cap_onnx} "
+                     f"and onnxruntime {onnxruntime.__version__} loads {cap_ort} at most of the opsets Truestar "
+                     f"writes ({', '.join(map(str, OPSETS))})")
+    return use, notes
+
+
+def _resize_symbols(prog, sample: Sequence[torch.Tensor], sizes: Dict[str, Optional[int]], second_batch: int,
+                    gen: torch.Generator) -> Tuple[List[Tuple[str, Tuple[torch.Tensor, ...]]], List[str]]:
+    """One extra sample per symbolic input dim: that symbol at a second size, everything else as
+    in the example. Returns (label, inputs) pairs and the symbols that could not be checked."""
+    from ..exporter import _resize_axis
+    from ..native import _new_size, _symbol_axes
+
+    axes = _symbol_axes(prog)
+    extra, unchecked = [], []
+    for sym in prog.symbols:
+        if sym not in axes:
+            unchecked.append(f"{sym} (only inside a dim expression of an input)")
+            continue
+        at = axes[sym]
+        cur = int(sample[at[0][0]].shape[at[0][1]])
+        lo, hi = prog.symbols[sym]
+        new = second_batch if sym == "B" and sym not in sizes else _new_size(sym, cur, lo, hi, sizes.get(sym))
+        if sym in sizes and sizes[sym] is None or new is None:
+            unchecked.append(f"{sym} (no second size {'asked' if sym in sizes else 'in its range'})")
+            continue
+        xs = list(sample)
+        for i, ax in at:
+            x = xs[i]
+            if x.is_floating_point() or x.dtype == torch.bool:
+                xs[i] = _resize_axis(x, ax, new, gen)
+            else:   # integer inputs (token ids, positions): cycle the example's values
+                idx = torch.tensor([j % x.shape[ax] for j in range(new)])
+                y = x.index_select(ax, idx)
+                if bool((x == torch.arange(x.shape[ax]).reshape([-1 if d == ax else 1 for d in range(x.dim())])).all()):
+                    y = torch.arange(new).reshape([-1 if d == ax else 1 for d in range(x.dim())]).expand(
+                        [new if d == ax else s for d, s in enumerate(x.shape)]).to(x.dtype).contiguous()
+                xs[i] = y
+        extra.append(((f"batch{new}" if sym == "B" else f"{sym}{new}"), tuple(xs)))
+    return extra, unchecked
+
+
+def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
               runtime: Optional[str] = None, force: bool = False, static_batch: Optional[bool] = None,
               samples: int = 4, second_batch: int = 7,
               tolerance: float = DEFAULT_TOLERANCE, decompose: bool = False,
-              name: Optional[str] = None) -> DeployResult:
+              name: Optional[str] = None, opset: Optional[int] = None,
+              dynamic_dims: Optional[Dict[str, Dict[int, Any]]] = None, weights: Sequence[str] = (),
+              sizes: Optional[Dict[str, Optional[int]]] = None, recurrence: str = "loop") -> DeployResult:
     """Write ``model`` as a deployable file for ``to`` and verify it in its runtime.
 
-    args: the example inputs (a tensor or a tuple of tensors). runtime: a conform runtime name of
-    the target's format (default: ONNX Runtime CPU, the LiteRT interpreter, the ExecuTorch runtime).
-    static_batch: freeze the batch (always for litert, coreml and executorch; ONNX keeps a
-    symbolic batch by default).
-    force: write the file even when its runtime result fails the check (TS1415).
-
     Raises DeployError (with the TS code) and writes nothing when the model, the lowering or the
-    runtime check fails.
+    runtime check fails. A written file gets an evidence file next to it (``.truestar.json``).
+
+    Args:
+        model: a PyTorch module (imported through torch.export) or a native function
+            (``@truestar.native``, its own IR, no torch.export).
+        args: the example inputs (a tensor or a tuple of tensors; for a native function its call).
+        output: the file to write, with the target's extension; None writes nothing and puts the
+            bytes in the result's ``.data``.
+        to: the target: "onnx", "litert" (or "tflite"), "coreml" (or "mlpackage"), "executorch" (or "pte").
+        runtime: a conform runtime name of the target's format (default: ONNX Runtime CPU, the LiteRT
+            interpreter, the ExecuTorch runtime).
+        force: write the file even when its runtime result fails the check (TS1415).
+        static_batch: freeze the batch (always for litert, coreml and executorch; ONNX keeps a
+            symbolic batch by default).
+        samples: the number of input samples checked, the example included.
+        second_batch: the second batch size a symbolic batch is checked at.
+        tolerance: the float64 verification tolerance of the import, as for ``truestar.export.export``.
+        decompose: PyTorch modules: run torch's decompositions to core ATen ops before import.
+        name: the program's name; None uses the native function's name or the module's class name.
+        opset: ONNX only. None picks the opset that keeps the program's structure (17 plain, 23 with
+            Attention, RMSNormalization and RotaryEmbedding, 27 with LinearAttention), lowered to what
+            the installed onnx and onnxruntime can write and run (TS1780); a number insists on it
+            (TS1781 when it cannot be checked here).
+        dynamic_dims: ONNX only, PyTorch modules: more symbolic dims, ``{"x": {1: "T"}}`` (as for
+            ``truestar.export.export``). Every symbol of the file is checked at a second size.
+        weights: native functions only: the names of its parameters stored in the file, as for
+            ``truestar.export.export``.
+        sizes: second sizes per symbol (``{"T": 9}``; None skips that symbol's check, TS1782).
+        recurrence: LiteRT only. "loop" writes a linear attention recurrence as one WHILE over time
+            (the file does not grow with T); "unroll" writes the T steps as plain ops (the ops a phone
+            NPU delegate takes; the file grows with T). ONNX has the recurrence as one op
+            (LinearAttention at opset 27, else Scan).
+
+    Returns:
+        The DeployResult.
     """
     t0 = time.perf_counter()
     to = ALIASES.get(to, to)
@@ -331,38 +503,80 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
                                     f"{', '.join(spec['runtimes']) or 'none (Core ML runs only on Apple devices)'}")
     if output is not None and not output.lower().endswith(spec["ext"]):
         raise DeployError("TS1419", f"{to} files end in {spec['ext']}, got {output}")
+    if opset is not None and to != "onnx":
+        raise DeployError("TS1419", f"opset is an ONNX setting; {to} files have none")
+    if recurrence not in ("loop", "unroll") or (recurrence != "loop" and to != "litert"):
+        raise DeployError("TS1419", f"recurrence is a LiteRT setting, 'loop' or 'unroll'; got {recurrence!r} "
+                                    f"for {to}")
+    from ..native import is_native
+
+    native = is_native(model)
     args = tuple(args) if isinstance(args, (tuple, list)) else (args,)
-    if not args or not all(isinstance(a, torch.Tensor) for a in args):
+    if not native and (not args or not all(isinstance(a, torch.Tensor) for a in args)):
         raise DeployError("TS1419", "deploy targets take positional tensor inputs (nested or keyword "
-                                    "inputs export to .tsx only)")
-    name = name or type(model).__name__
-    model = model.eval()
+                                    "inputs export to .tstar only)")
+    if dynamic_dims and (native or to != "onnx"):
+        raise DeployError("TS1419", "dynamic_dims names symbolic dims of a PyTorch module's inputs for ONNX; a native "
+                                    "function's symbols come from its signature, other targets have static shapes")
+    sizes = dict(sizes or {})
     notes: List[str] = []
-    dynamic = to == "onnx" and not static_batch and all(a.dim() and a.shape[0] == args[0].shape[0] for a in args) \
-        and args[0].shape[0] >= 2
-    try:
-        res = export(model, args, None, dynamic_batch=dynamic, tolerance=tolerance, decompose=decompose, name=name)
-    except ExportError as e:
-        if not dynamic or static_batch is False:
-            raise DeployError("TS1411", f"the model's Truestar program could not be verified against PyTorch, "
-                                        f"so no {to} file was written:\n{e}") from None
-        res = None
-        first = str(e).splitlines()[0]
-    if res is None:
+    static_target = to != "onnx"
+    if native:
+        name = name or getattr(model, "name", None) or "native"
         try:
-            res = export(model, args, None, dynamic_batch=False, tolerance=tolerance, decompose=decompose, name=name)
+            res = export(model, args, None, weights=weights, sizes=sizes, tolerance=tolerance, name=name)
         except ExportError as e:
-            raise DeployError("TS1411", f"the model's Truestar program could not be verified against PyTorch, "
+            raise DeployError("TS1411", f"the native function's Truestar program could not be verified in float64, "
                                         f"so no {to} file was written:\n{e}") from None
+        args = tuple(res.inputs)
+        dynamic = bool(res.program.symbols)
+        if not args:
+            raise DeployError("TS1419", "the native function has no input left once its weights are stored")
+    else:
+        name = name or type(model).__name__
+        model = model.eval()
+        dynamic = to == "onnx" and not static_batch and all(a.dim() and a.shape[0] == args[0].shape[0] for a in args) \
+            and args[0].shape[0] >= 2
+        try:
+            res = export(model, args, None, dynamic_batch=dynamic, dynamic_dims=dynamic_dims, tolerance=tolerance,
+                         decompose=decompose, name=name)
+        except ExportError as e:
+            if not dynamic or static_batch is False:
+                raise DeployError("TS1411", f"the model's Truestar program could not be verified against PyTorch, "
+                                            f"so no {to} file was written:\n{e}") from None
+            res = None
+            first = str(e).splitlines()[0]
+        if res is None:
+            try:
+                res = export(model, args, None, dynamic_batch=False, dynamic_dims=dynamic_dims, tolerance=tolerance,
+                             decompose=decompose, name=name)
+            except ExportError as e:
+                raise DeployError("TS1411", f"the model's Truestar program could not be verified against PyTorch, "
+                                            f"so no {to} file was written:\n{e}") from None
+            dynamic = False
+            notes.append(f"the batch is frozen at {args[0].shape[0]}: a symbolic batch was refused ({first})")
+        dynamic = dynamic or bool(res.program.symbols)
+    prog = res.program
+    if prog.symbols and (static_target or static_batch):
+        from ...ir import reference as _ref
+        from ...ir.transform_util import specialize
+
+        bound = {str(k): int(v) for k, v in _ref.bind_symbols(prog, list(args)).items()}
+        prog = specialize(prog, **bound)
         dynamic = False
-        notes.append(f"the batch is frozen at {args[0].shape[0]}: a symbolic batch was refused ({first})")
+        notes.append("symbolic dims fixed at the example's sizes for this static shape target: "
+                     + ", ".join(f"{k}={v}" for k, v in sorted(bound.items())))
     try:
-        low = prepare(res.program)
-        data = _write(to, low, list(args))
+        low = prepare(prog)
     except LoweringError as e:
         raise DeployError("TS1412", str(e)) from None
     if low.folded:
         notes.append(f"{low.folded} input independent node(s) folded to constants in float64")
+    if to == "litert":
+        from .tflite_writer import int32_ids
+        ids32 = sorted(int32_ids(low) & {v.name for v in low.inputs})
+        if ids32:
+            notes.append("int64 index inputs taken as int32 by the file (feed int32): " + ", ".join(ids32))
 
     from ...conform.core import make_samples
 
@@ -374,8 +588,16 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
                        for x in smp[k])
     labels = ["example"] + [f"sample{k}" for k in range(1, len(smp))]
     if dynamic:
-        smp.append(tuple(_second_batch(list(args), second_batch)))
-        labels.append(f"batch{second_batch}")
+        if not native and not dynamic_dims and set(prog.symbols) <= {"B"}:
+            extra = [(f"batch{second_batch}", tuple(_second_batch(list(args), second_batch)))]
+            unchecked = []
+        else:
+            extra, unchecked = _resize_symbols(prog, args, sizes, second_batch, torch.Generator().manual_seed(2))
+        for lab, s in extra:
+            smp.append(s)
+            labels.append(lab)
+        if unchecked:
+            notes.append("TS1782: symbolic dims not checked at a second size: " + ", ".join(unchecked))
 
     from ... import ir
     from ...compare import DTYPE_FLOOR, threshold_for
@@ -384,14 +606,14 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
     from .pte_writer import IRModule
 
     ref64, noise, bounds = [], None, []
-    m32 = model.float()
+    m32 = None if native else model.float()
     irm = IRModule(low).eval()
     unsound = 0
     for s in smp:
-        r = [_np(t) for t in ir.run(res.program, *[_f64(x) for x in s])]
+        r = [_np(t) for t in ir.run(prog, *[_f64(x) for x in s])]
         ref64.append(r)
         with torch.no_grad():
-            o32 = m32(*s)
+            o32 = res.eager(list(s)) if native else m32(*s)
         o32 = [_np(t) for t in (o32 if isinstance(o32, (tuple, list)) else (o32,))]
         e = [_rel(a, b).rel_err for a, b in zip(o32, r)]
         noise = e if noise is None else [max(x, y) for x, y in zip(noise, e)]
@@ -412,13 +634,95 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
         except Exception as exc:  # derivation needs every op to have a rule
             bounds.append([np.full(np.shape(x), np.inf) for x in r])
             if len(bounds) == 1:
-                notes.append(f"per element bounds not derived ({type(exc).__name__}: {exc}); relative L2 only")
+                notes.append(f"per element bounds not derived ({type(exc).__name__}: {str(exc)[:160]}); "
+                             "relative L2 only")
     thr = [threshold_for(torch.float32, False, n) for n in noise]
     if unsound:
         notes.append(f"the derived per element bound failed on {unsound} element(s) of Truestar's own float32 "
                      "run of the program, so those outputs are judged by relative L2 only")
 
-    result = DeployResult(to, None, rt_name, "pending", False, notes=notes)
+    def build(dec: Sequence[str]):
+        try:
+            if to == "onnx":
+                from .onnx_writer import write as w_onnx
+                return w_onnx(low, use_opset, decompose=dec)
+            return _write(to, low, list(args), recurrence)
+        except LoweringError as e:
+            raise DeployError("TS1412", str(e)) from None
+
+    use_opset = None
+    if to == "onnx":
+        use_opset, plan_notes = _onnx_plan(low, opset, rt_name)
+        notes.extend(plan_notes)
+    data = build(())
+    result = _verify(to, data, low, smp, labels, ref64, bounds, thr, noise, rt_name, notes)
+    if to == "onnx" and opset is None and use_opset >= 23 and result.status == "failed":
+        # the runtime's own kernels for the structure ops failed: the exact decomposition at the
+        # same opset is the fallback, and the evidence keeps the first attempt's numbers
+        first = result
+        data2 = build(("attention", "rms", "rope", "linear_attention", "causal_conv"))
+        second = _verify(to, data2, low, smp, labels, ref64, bounds, thr, noise, rt_name, list(notes))
+        if second.status != "failed":
+            worst = max((o["rel_err"] for c in first.checks for o in c["outputs"]), default=float("nan"))
+            second.notes.append(
+                f"TS1780: the opset {use_opset} structure ops failed in {rt_name} ("
+                + ("; ".join(m for _, m in first.issues)[:300] or "no result")
+                + f", worst rel {worst:.2e}); written with exact decompositions at opset {use_opset} instead")
+            data, result = data2, second
+    # the example's inputs and float64 outputs, for a check of the same file elsewhere (a device)
+    result.example = {"inputs": _feeds(smp[0], to, low), "reference64": ref64[0],
+                      "input_names": [v.name for v in low.inputs], "output_names": [v.name for v in low.outputs]}
+    if to == "onnx":
+        result.used["opset"] = use_opset
+        from .onnx_writer import IR_FOR
+        result.used["ir_version"] = IR_FOR[use_opset]
+        result.used["structure_ops"] = _onnx_structure_ops(data)
+    failed = result.status == "failed"
+    result.seconds = time.perf_counter() - t0
+    if failed and not force:
+        code = "TS1418" if result.conversion.get("passed") is False else (
+            "TS1781" if any(c == "TS1781" for c, _ in result.issues) else "TS1414")
+        raise DeployError(code, f"{to} file refused, nothing was written (pass force=True / --force to write it "
+                                f"anyway):\n{result.to_text()}", result)
+    if failed:
+        result.issues.append(("TS1415", "written with --force although it failed its check; the evidence says so"))
+    if output is None:
+        result.data = data
+        return result
+
+    path = os.path.abspath(output)
+    evidence = {"verified": result.status == "verified", "status": result.status, "target": to,
+                "program_hash": res.program_hash, "model": name, "truestar_evidence": res.evidence,
+                "deploy": result.as_dict(),
+                "created_utc": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()}
+    _put(path, data)
+    _put_bytes(path + EVIDENCE_SUFFIX, json.dumps(evidence, indent=2, default=str, sort_keys=True).encode("utf-8"))
+    result.path, result.written = path, True
+    if result.status == "verified":
+        result.issues.insert(0, ("TS1410", f"{to} file written and verified in {rt_name}"))
+    result.seconds = time.perf_counter() - t0
+    return result
+
+
+def _onnx_structure_ops(data: bytes) -> Dict[str, int]:
+    import onnx
+
+    m = onnx.load_from_string(data)
+    keep = ("Attention", "RMSNormalization", "RotaryEmbedding", "LinearAttention", "CausalConvWithState", "Scan")
+    c: Dict[str, int] = {}
+    for n in m.graph.node:
+        if n.op_type in keep:
+            c[n.op_type] = c.get(n.op_type, 0) + 1
+    return c
+
+
+def _verify(to: str, data, low: Lowered, smp, labels, ref64, bounds, thr, noise, rt_name: str,
+            notes: List[str]) -> DeployResult:
+    """Run one written file: its own math in float64 (conversion verdict) and its runtime on every
+    sample, each output judged against Truestar's float64 reference."""
+    from ...compare import DTYPE_FLOOR
+
+    result = DeployResult(to, None, rt_name, "pending", False, notes=list(notes))
     feeds_all = [_feeds(s, to, low) for s in smp]
 
     # the file's own math in float64 (conversion verdict)
@@ -440,7 +744,9 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
             names = [n for n, _, _ in art.input_specs()] if to == "onnx" else [v.name for v in low.inputs]
             meaning = [art.meaning64(dict(zip(names, f)), art.output_names()) for f in feeds_all]
             if any(m is None for m in meaning):
-                meaning, reason = None, "an op of the file has no float64 rule"
+                why = getattr(art, "meaning_error", "")
+                meaning, reason = None, ("an op of the file has no float64 rule in the installed evaluator"
+                                         + (f" ({why})" if why else ""))
     except Exception as exc:
         meaning, reason = None, f"float64 evaluation failed ({type(exc).__name__}: {exc})"
     if meaning is not None:
@@ -452,8 +758,8 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
     else:
         result.conversion = {"error": None, "bar": bar, "passed": None, "reason": reason}
 
-    # the runtime
     runtime_ok = None
+
     def _judge(outs):
         nonlocal runtime_ok
         runtime_ok = True
@@ -497,17 +803,14 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
                                             + ", ".join(fused)))
 
     if to == "coreml":
-        from ...conform.artifact import COREML_REASON
-
         cm = _coreml_run(data, feeds_all)
         if isinstance(cm, str):
             result.runtime = None
             result.issues.append(("TS1413", "Core ML runtime verification pending: " + cm
                                   + ". The file was checked by decoding it and evaluating its program in float64."))
         else:
-            rt_name = "coreml:cpu"
             outs, result.used["coreml"] = cm
-            result.runtime = rt_name
+            result.runtime = "coreml:cpu"
             _judge(outs)
     else:
         from ...conform import runtimes as R
@@ -519,52 +822,54 @@ def export_to(model: torch.nn.Module, args: Any, output: Optional[str] = None, *
                                             "verification is pending"))
         else:
             art = _artifact(to, data, low)
-            sess = rt.open(data, art)
+            sess = None
             try:
+                sess = rt.open(data, art)
                 outs = [sess.run(f) for f in feeds_all]
-                resid = rt.residency(art, sess)
-                if to == "onnx":
-                    result.used.update(_ort_used(data, rt_name, feeds_all[0], outs[0]))
-                    if result.used.get("observer_changed_outputs"):
-                        result.notes.append("the profiled run gave different outputs than the plain run; "
-                                            "the kernel list may not describe the plain run")
-                elif to == "litert":
-                    result.used.update(_tflite_used(sess, resid))
-                else:
-                    result.used.update(_pte_used(art))
-            finally:
-                sess.close()
-            result.used["residency"] = resid.as_dict()
-            if resid.off_target:
-                result.issues.append(("TS1416", f"{len(resid.off_target)} node(s) did not run on the requested "
-                                                f"{resid.requested} path ({resid.method}): " + ", ".join(
-                                                    sorted({p.op for p in resid.off_target}))))
-            _judge(outs)
+            except R.RuntimeUnavailable as exc:  # the device was missing only when the runtime looked
+                if sess is not None:
+                    sess.close()
+                result.issues.append(("TS1413", f"{rt_name} cannot run here ({exc}); the file is written, its "
+                                                "runtime verification is pending"))
+                outs = None
+            except Exception as exc:  # the runtime refused to load or run the file
+                if sess is not None:
+                    sess.close()
+                result.issues.append(("TS1781" if to == "onnx" else "TS1414",
+                                      f"{rt_name} could not load or run the file ({type(exc).__name__}: "
+                                      f"{str(exc).splitlines()[0][:300] if str(exc) else ''})"))
+                runtime_ok = False
+                outs = None
+            if outs is not None:
+                try:
+                    resid = rt.residency(art, sess)
+                    if to == "onnx":
+                        result.used.update(_ort_used(data, rt_name, feeds_all[0], outs[0]))
+                        if result.used.get("observer_changed_outputs"):
+                            result.notes.append("the profiled run gave different outputs than the plain run; "
+                                                "the kernel list may not describe the plain run")
+                    elif to == "litert":
+                        result.used.update(_tflite_used(sess, resid))
+                    else:
+                        result.used.update(_pte_used(art))
+                finally:
+                    sess.close()
+                result.used["residency"] = resid.as_dict()
+                if resid.off_target:
+                    result.issues.append(("TS1416", f"{len(resid.off_target)} node(s) did not run on the requested "
+                                                    f"{resid.requested} path ({resid.method}): " + ", ".join(
+                                                        sorted({p.op for p in resid.off_target}))))
+                _judge(outs)
 
     failed = (runtime_ok is False) or (result.conversion.get("passed") is False)
     result.status = "failed" if failed else ("verified" if runtime_ok else "pending")
-    result.seconds = time.perf_counter() - t0
-    if failed and not force:
-        code = "TS1418" if result.conversion.get("passed") is False else "TS1414"
-        raise DeployError(code, f"{to} file refused, nothing was written (pass force=True / --force to write it "
-                                f"anyway):\n{result.to_text()}", result)
-    if failed:
-        result.issues.append(("TS1415", "written with --force although it failed its check; the evidence says so"))
-    if output is None:
-        result.data = data
-        return result
-
-    path = os.path.abspath(output)
-    evidence = {"verified": result.status == "verified", "status": result.status, "target": to,
-                "program_hash": res.program_hash, "model": name, "truestar_evidence": res.evidence,
-                "deploy": result.as_dict(),
-                "created_utc": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()}
-    _put(path, data)
-    _put_bytes(path + EVIDENCE_SUFFIX, json.dumps(evidence, indent=2, default=str, sort_keys=True).encode("utf-8"))
-    result.path, result.written = path, True
-    if result.status == "verified":
-        result.issues.insert(0, ("TS1410", f"{to} file written and verified in {rt_name}"))
-    result.seconds = time.perf_counter() - t0
+    if result.status == "verified" and meaning is None and to != "executorch":
+        # the runtime agreeing with the float64 program is half the evidence: without the file's own
+        # float64 meaning a conversion fault and a runtime fault cannot be told apart, so the file is
+        # not called verified (ExecuTorch programs never have that evaluator; their verdict is the run)
+        result.status = "runtime_only"
+        result.issues.append(("TS1786", f"the {to} file's own math was not evaluated in float64 ({reason}); "
+                                        "it is checked by its runtime run only, not verified"))
     return result
 
 
@@ -582,7 +887,7 @@ def _put_bytes(path: str, blob: bytes) -> None:
         raise
     with open(path, "rb") as f:
         if f.read() != blob:
-            raise ExportError(f"internal error: {path} does not hold the bytes that were written")
+            raise ExportError(f"internal error: {path} does not hold the bytes that were written", "TS2184")
 
 
 def _put(path: str, data) -> None:
@@ -607,7 +912,7 @@ def _put(path: str, data) -> None:
     for rel, blob in data.items():
         with open(os.path.join(path, *rel.split("/")), "rb") as f:
             if f.read() != blob:
-                raise ExportError(f"internal error: {path}/{rel} does not hold the bytes that were written")
+                raise ExportError(f"internal error: {path}/{rel} does not hold the bytes that were written", "TS2184")
 
 
 __all__ = ["export_to", "DeployError", "DeployResult", "TARGETS", "LoweringError"]

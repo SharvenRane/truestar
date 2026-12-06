@@ -3,7 +3,8 @@
 The engine runs one step program (serve/model.py) in which every token is a row. Each step it takes
 one row for every running decode and fills the rest of its token budget with prefill rows (whole
 prompts, or chunks of them with chunked prefill), pads the row count up to a power of two with rows
-that write to scratch slots, and calls the program once. A row's arithmetic does not depend on the
+that write to scratch slots (opt in: to the smallest of a few declared sizes, serve/buckets.py), and
+calls the program once. A row's arithmetic does not depend on the
 other rows, so a request gets the same bits whatever it is batched with, whether its prefix came from
 the cache, and however its prompt was chunked. `check_invariance` (serve/check.py) verifies exactly
 that, bit for bit.
@@ -80,7 +81,7 @@ def logprobs_device(logits: torch.Tensor) -> torch.Tensor:
     from ..kernel import roundonce as RO
     x = logits.detach().to(torch.float64)
     if x.dim() != 2:
-        raise ValueError("logprobs_device takes [rows, vocab] logits")
+        raise ValueError("[TS1816] logprobs_device takes [rows, vocab] logits")
     r, v = x.shape
     ops = RO._TorchOps(torch, x.device.type == "cpu")
     d = x - x.max(dim=1, keepdim=True).values
@@ -133,6 +134,16 @@ class _NumpyOps:
         return m, e.astype(np.float64)
 
 
+def exp_host(x) -> np.ndarray:
+    """exp of a float64 NumPy array by the round once algorithm (kernel/roundonce.py): IEEE
+    operations in a fixed order, so the same bits on every host. np.exp is not: NumPy runs an AVX512F
+    kernel on some CPUs and the C library elsewhere, and neither is correctly rounded. -inf gives 0."""
+    from ..kernel import roundonce as RO
+    x = np.ascontiguousarray(np.asarray(x, dtype=np.float64))
+    with np.errstate(all="ignore"):
+        return np.asarray(RO.evaluate(_NumpyOps(), "exp", x, patched=False), dtype=np.float64)
+
+
 # Entries up to which the host form runs through NumPy; above, through torch on the CPU. The same
 # bits either way. Measured 2026-11-28: one row of 8192 logits 0.16 ms in NumPy against 0.45 ms in
 # torch, 8 rows 0.97 against 1.5 ms, but 16 rows 9.0 against 3.0 ms (NumPy's temporaries of that
@@ -146,7 +157,7 @@ def logprobs_rows(logits: np.ndarray) -> np.ndarray:
     run through NumPy (``logprobs_numpy``), large ones through torch on the CPU."""
     x = np.ascontiguousarray(np.asarray(logits, dtype=np.float64))
     if x.ndim != 2:
-        raise ValueError("logprobs_rows takes [rows, vocab] logits")
+        raise ValueError("[TS1816] logprobs_rows takes [rows, vocab] logits")
     if x.size > HOST_NUMPY_MAX:
         return logprobs_device(torch.from_numpy(x)).numpy()
     return logprobs_numpy(x)
@@ -193,7 +204,7 @@ def sample(logits: np.ndarray, temperature: float, top_p: float, seed: int, inde
     x = logits.astype(np.float64)
     # shift before the divide: (x - max) <= 0, so a tiny temperature gives -inf or 0, never inf - inf
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        w = np.exp((x - x.max()) / temperature)
+        w = exp_host((x - x.max()) / temperature)   # round once: the token does not depend on the host
     if not np.isfinite(w).all() or not (w > 0).any():
         raise ServeError("TS1437", "the logits are not finite, so they cannot be sampled")
     if top_p < 1.0:
@@ -437,7 +448,7 @@ class StepRunner:
 
             self.module = copy.deepcopy(model).float().to(self.device)
         else:
-            raise ValueError(f"unknown executor {executor!r}")
+            raise ValueError(f"[TS1812] unknown executor {executor!r}")
 
     def pools(self, n_slots: int):
         """Zeroed K and V pools [n_slots, L, HKV, HD] (slot major). A compiled runner owns one pair per size and
@@ -524,6 +535,9 @@ class Engine:
         max_rows: default 512; token rows per step, decodes plus prefill.
         tokenizer: default None, the byte tokenizer; else an object with ``encode(str) -> ids`` and
             ``decode(ids) -> bytes``.
+        buckets: default None, rows padded to a power of two; a :class:`~truestar.serve.buckets.DecodeBuckets`,
+            a sequence of sizes or a string such as "1,8,32" pads every step's rows to the smallest declared
+            size instead (serve/buckets.py); the largest size must equal ``max_rows``.
     Returns:
         An idle engine with an empty queue and a zeroed KV pool from its runner.
     Raises:
@@ -532,6 +546,7 @@ class Engine:
             finite, or ``top_p`` outside (0, 1].
         TS1403: ``validate`` refuses a prompt plus ``max_tokens`` beyond ``c.max_len`` or beyond the
             KV blocks of the pool, or (with ``chunk`` None) a prompt longer than ``max_rows``.
+        TS1439: ``buckets`` is refused, or its largest size is not ``max_rows``.
     Example:
         from truestar.serve import Engine, Request, ServeError, StepRunner, TinyLM, config, encode
 
@@ -555,9 +570,10 @@ class Engine:
 
     def __init__(self, model: TinyLM, executor: str = "cpu", *, runner: Optional[StepRunner] = None,
                  max_batch: int = 32, chunk: Optional[int] = None, prefix_cache: bool = True,
-                 max_rows: int = 512, tokenizer=None):
+                 max_rows: int = 512, tokenizer=None, buckets=None):
         """``tokenizer``: encode(str) -> ids and decode(ids) -> UTF-8 bytes (serve/pretrained.py);
-        None: the byte tokenizer."""
+        None: the byte tokenizer. ``buckets``: fixed step row counts (serve/buckets.py), None: powers of two."""
+        from .buckets import BucketError, as_buckets
         from .pretrained import ByteTokenizer
 
         self.c: ServeConfig = model.c
@@ -576,6 +592,13 @@ class Engine:
         self._thread: Optional[threading.Thread] = None
         self._stop = False
         self._batch_width = False
+        self.buckets = as_buckets(buckets)
+        if self.buckets is not None:
+            if self.buckets.largest != max_rows:
+                raise BucketError(f"[TS1439] decode buckets {list(self.buckets.sizes)}: the largest size must equal "
+                                  f"max_rows {max_rows}, so every step fits a bucket and no bucket is unused")
+            self._scratch_blocks = -(-max_rows // self.c.block)
+            self._pad_rng = np.random.Generator(np.random.PCG64(self.buckets.seed))
 
     # -- requests
     def validate(self, r: Request) -> None:
@@ -737,6 +760,15 @@ class Engine:
         slots = self.pad_base + np.arange(nb, dtype=np.int64) - real   # padding rows: scratch slots
         pr = pos[:real]
         slots[:real] = tables[np.arange(real), pr // c.block] * c.block + pr % c.block
+        at_end = ends
+        if self.buckets is not None:
+            # fixed size bucket: live rows placed by the layout, pad rows only touch scratch (serve/buckets.py)
+            nb = self.buckets.size_for(real)
+            ids, pos, slots, tables, at = self.buckets.lay_out(
+                self._pad_rng, real, nb, ids, pos, slots, tables, self.pad_base, c.n_blocks, c.block,
+                self._scratch_blocks, c.vocab)
+            at_end = at[ends]
+            self.buckets.fill_scratch(self._pad_rng, self.kp, self.vp, self.pad_base)
         col = lambda v: torch.from_numpy(v).reshape(-1, 1)  # noqa: E731
         logits, self.kp, self.vp = self.runner(col(ids), col(pos), col(slots), torch.from_numpy(tables),
                                                self.kp, self.vp)
@@ -749,7 +781,7 @@ class Engine:
         light: Dict[int, int] = {}
         light_lp = st = None
         if done:
-            sel = logits.index_select(0, torch.from_numpy(ends[done]).to(logits.device))
+            sel = logits.index_select(0, torch.from_numpy(at_end[done]).to(logits.device))
             # a step that reports logprobs on CUDA: one kernel gives every row its greedy token, the
             # normalizer of its float64 log softmax and its top logprobs (the bits of the host form),
             # one read back; only rows that sample still copy their logits to the host
@@ -958,12 +990,18 @@ class Engine:
 
     def warmup(self) -> None:
         """Run every row bucket once (each new row count is a new shape for the compiled program's first
-        call checks), then drop what the warm up cached."""
-        n = 1
-        while n <= self.max_rows:
+        call checks, and on CUDA a recorded graph), then drop what the warm up cached. With ``buckets``
+        the declared sizes; without, every power of two up to ``max_rows``."""
+        if self.buckets is not None:
+            sizes = list(self.buckets.sizes)
+        else:
+            sizes, n = [], 1
+            while n <= self.max_rows:
+                sizes.append(n)
+                n *= 2
+        for n in sizes:
             ids = torch.zeros(n, 1, dtype=torch.int64)
             slots = (self.pad_base + torch.arange(n)).reshape(n, 1)
             table = torch.zeros(n, self.c.width, dtype=torch.int64)
             _, self.kp, self.vp = self.runner(ids, torch.zeros(n, 1, dtype=torch.int64), slots, table,
                                               self.kp, self.vp)
-            n *= 2

@@ -171,7 +171,23 @@ def _sig(p, S, rule, chunk):
 
 def chunked(q, k, v, g=None, beta=None, *, rule: str = "add", chunk: int = 64, scale: float = 1.0,
             initial_state: Optional[torch.Tensor] = None, state_dtype: Optional[torch.dtype] = None):
-    """Chunked recurrence. Returns (o [B, T, H, dv] in v's dtype, final state [B, H, dk, dv])."""
+    """Chunked recurrence. Returns (o [B, T, H, dv] in v's dtype, final state [B, H, dk, dv]).
+
+    The first call per signature runs both the per chunk loop and the batched form and returns the
+    loop's result; the batched form is used afterwards only when it matched bit for bit.
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` or ``"delta"``.
+        chunk: chunk size.
+        scale: factor on the outputs.
+        initial_state: state [B, H, dk, dv] before the first token; None is zeros.
+        state_dtype: dtype of the state; None is float64 for float64 values, else float32.
+    """
     B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
     p = _parts(q, k, v, g, beta, rule, chunk, state_dtype)
     sd = p["sd"]

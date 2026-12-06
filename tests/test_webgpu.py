@@ -300,13 +300,19 @@ def test_real_clean_models():
 
 
 def test_real_bad_ep_option_is_unavailable_not_cpu():
-    """ONNX Runtime falls back to its CPU EP when the WebGPU EP cannot be created; Truestar must
-    refuse the backend instead of reporting CPU numbers as WebGPU."""
+    """A WebGPU EP that cannot be created (a bad EP option) is refused as unavailable (TS001,
+    BackendUnavailable naming it), never reported with CPU numbers. ONNX Runtime 1.31 fell back to its
+    CPU EP silently, 1.32 raises on the option itself; either way the backend is refused, so the test
+    asserts Truestar's outcome, not ONNX Runtime's wording."""
     _real()
-    tw._PROBED.pop("webgpu+dawnBackendType=Bogus", None)
+    name = "webgpu+dawnBackendType=Bogus"
+    tw._PROBED.pop(name, None)
     with pytest.raises(BackendUnavailable) as e:
-        check(MLP().eval(), torch.randn(2, 16), backends=["webgpu+dawnBackendType=Bogus"])
-    assert "fell back" in str(e.value)
+        check(MLP().eval(), torch.randn(2, 16), backends=[name])
+    assert [m.lower() for m in e.value.missing] == [name.lower()]   # backend names are lowercased
+    assert name.lower() in str(e.value).lower()
+    b, reason = tw.probe(name)
+    assert b is None and reason
 
 
 def test_real_forced_cpu_node_is_named():

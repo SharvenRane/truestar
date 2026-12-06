@@ -422,7 +422,9 @@ def run_infer_row(workload, cfg, tools, rounds, digest_only, log):
                 dtn = "bfloat16" if "bf16" in cfg else "float32"
                 tf = row["flops"] / s["median"] / 1e12
                 row["tools"][n]["tflops"] = tf
-                row["tools"][n]["pct_peak"] = 100 * tf / PEAK_TFLOPS[dtn]
+                # The peaks are the L4's: on another GPU the percentage would be meaningless.
+                l4 = torch.cuda.is_available() and "L4" in torch.cuda.get_device_name(0)
+                row["tools"][n]["pct_peak"] = 100 * tf / PEAK_TFLOPS[dtn] if l4 else None
     timed.clear()
     progs.clear()
     reset_torch()
@@ -526,7 +528,8 @@ def run_train_row(workload, cfg, tools, rounds, digest_only, log):
             if row.get("flops"):
                 tf = row["flops"] / s["median"] / 1e12
                 row["tools"][n]["tflops"] = tf
-                row["tools"][n]["pct_peak"] = 100 * tf / PEAK_TFLOPS["float32"]
+                l4 = torch.cuda.is_available() and "L4" in torch.cuda.get_device_name(0)
+                row["tools"][n]["pct_peak"] = 100 * tf / PEAK_TFLOPS["float32"] if l4 else None
     timed.clear()
     reset_torch()
     return row
@@ -947,7 +950,8 @@ def cmd_remote_engines(a):
                  .add_local_dir(os.path.join(ROOT, "scripts"), "/w/scripts"))
         app = modal.App(f"truestar-det-{engine}")
 
-        @app.function(image=image, gpu="L4", timeout=a.timeout, serialized=True)
+        @app.function(image=image, gpu="L4", timeout=a.timeout, serialized=True,
+                      cpu=float(a.cpu), memory=int(a.memory_gib * 1024))
         def run(methods, local, batches, reps):
             import subprocess as sp, sys as _s, os as _o, json as _j
             res = {"processes": []}
@@ -1079,6 +1083,8 @@ def main(argv=None):
     r.add_argument("--reps", type=int, default=20)
     r.add_argument("--timeout", type=int, default=3000)
     r.add_argument("--local", action="store_true", help="also run truestar and eager decode in the engine container")
+    r.add_argument("--cpu", type=float, default=4.0, help="CPU cores requested per container (billed)")
+    r.add_argument("--memory-gib", type=float, default=16.0, help="memory requested per container, GiB (billed)")
     q = sub.add_parser("remote-ops")
     q.add_argument("--rows", default="")
     q.add_argument("--rounds", type=int, default=21)

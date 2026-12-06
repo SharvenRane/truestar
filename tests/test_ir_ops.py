@@ -569,8 +569,16 @@ def test_a_symbolic_slice_that_clamps_for_some_sizes_is_refused():
         assert torch.equal(ir.run(prog, y.double())[0], y.double()[:, -3:] * 2.0)
 
 
-def test_strided_view_that_is_not_a_reshape_is_refused():
-    _refused(lambda m, x: torch.as_strided(x, (2, 2), (1, 2)) * 1.0, (randn(4, 4),), match=["as_strided"])
+def test_strided_view_that_reads_outside_its_input_is_refused():
+    # import03 (2026-11-30): a fixed size view whose reads stay inside the input is a gather
+    # (tests/test_trace_import.py); one that reads past the input's elements stays refused
+    _refused(lambda m, x: torch.as_strided(x, (4, 4), (4, 2)) * 1.0, (randn(4, 4),), match=["as_strided"])
+
+
+def test_strided_view_inside_its_input_is_a_gather_equal_to_torch():
+    x = randn(4, 4)
+    prog = ir.import_module(Fn(lambda m, x: torch.as_strided(x, (2, 2), (1, 2)) * 1.0).eval(), (x,))
+    assert torch.equal(ir.run(prog, x)[0], torch.as_strided(x, (2, 2), (1, 2)) * 1.0)
 
 
 # ----------------------------------------------------------------------------- tests that prove the tests work
@@ -682,3 +690,11 @@ def test_decoder_transformer_matches_pytorch_float64(decompose):
         assert got.shape == want.shape
         err = rel_err(got, want)
         assert err < TOL, f"{shape}: relative error {err:.3e}"
+
+
+@pytest.mark.parametrize("kw", [{}, {"nan": 1.5, "posinf": 7.0, "neginf": -3.0}])
+def test_nan_to_num_imports_and_equals_torch(kw):
+    # import03 (2026-11-30): GLM 5 next calls it; refused as an unsupported op before
+    x = torch.tensor([[1.0, float("nan"), float("inf")], [float("-inf"), -2.0, 0.0]], dtype=torch.float64)
+    prog = ir.import_module(Fn(lambda m, x: torch.nan_to_num(x, **kw) * 1.0).eval(), (x,))
+    assert torch.equal(ir.run(prog, x)[0], torch.nan_to_num(x, **kw))

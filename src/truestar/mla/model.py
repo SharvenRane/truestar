@@ -40,6 +40,27 @@ MODES = ("expand", "absorb", "fused")
 
 @dataclass(frozen=True)
 class MLAConfig:
+    """Sizes and constants of an ``MLAModel``. The defaults are a small test model.
+
+    Args:
+        vocab: vocabulary size V.
+        dim: hidden size.
+        layers: layer count L.
+        heads: attention heads H.
+        q_rank: query compression rank; None means one q_proj, no query compression.
+        kv_rank: latent rank r.
+        nope: per head query and key size without RoPE, dn.
+        rope: RoPE size dr (one rope key per token, shared by every head).
+        v_dim: per head value size dv.
+        ffn: SwiGLU MLP width.
+        eps: epsilon of the input, post attention and final RMSNorms.
+        lat_eps: epsilon of the q_a and kv_a RMSNorms.
+        theta: RoPE base.
+        scaling: softmax scale; None is ``(nope + rope) ** -0.5``.
+        rope_scale: factor on cos and sin (YaRN's attention scaling).
+        bias: whether q_a, kv_a and o carry a bias.
+    """
+
     vocab: int = 96
     dim: int = 32
     layers: int = 2
@@ -59,11 +80,18 @@ class MLAConfig:
 
     @property
     def scale(self) -> float:
+        """The softmax scale: ``scaling`` when set, else ``(nope + rope) ** -0.5``."""
         return self.scaling if self.scaling is not None else (self.nope + self.rope) ** -0.5
 
     def cache_bytes(self, batch: int, tokens: int, itemsize: int = 4) -> Tuple[int, int]:
         """(latent cache, full K/V cache) bytes for ``tokens`` positions of ``batch`` sequences:
-        the latent cache holds ``r + dr`` per token and layer, a full cache ``H (dn + dr + dv)``."""
+        the latent cache holds ``r + dr`` per token and layer, a full cache ``H (dn + dr + dv)``.
+
+        Args:
+            batch: number of sequences.
+            tokens: positions per sequence.
+            itemsize: bytes per number (4 for float32).
+        """
         per = batch * tokens * self.layers * itemsize
         return per * (self.kv_rank + self.rope), per * self.heads * (self.nope + self.rope + self.v_dim)
 
@@ -99,7 +127,11 @@ class MLALayer(nn.Module):
 
 
 class MLAModel(nn.Module):
-    """Embedding, ``layers`` x (RMSNorm, MLA, RMSNorm, SwiGLU MLP), RMSNorm, lm head."""
+    """Embedding, ``layers`` x (RMSNorm, MLA, RMSNorm, SwiGLU MLP), RMSNorm, lm head.
+
+    Args:
+        c: the ``MLAConfig``; kept as ``.c``.
+    """
 
     def __init__(self, c: MLAConfig):
         super().__init__()
@@ -113,11 +145,24 @@ class MLAModel(nn.Module):
 
     # ------------------------------------------------------------------ pieces
     def rope_tables(self, pos):
+        """(cos, sin) [T, dr] for positions ``pos``, each multiplied by ``rope_scale``.
+
+        Args:
+            pos: positions [T] (any integer or float dtype).
+        """
         f = pos.to(self.inv_freq.dtype)[:, None] * self.inv_freq
         e = torch.cat((f, f), dim=-1)
         return e.cos() * self.c.rope_scale, e.sin() * self.c.rope_scale    # [T, dr]
 
     def queries(self, blk, h, cos, sin):
+        """(q_nope [B, H, T, dn], q_rope [B, H, T, dr]) of one layer, RoPE applied to q_rope.
+
+        Args:
+            blk: the layer (an ``MLALayer`` of ``blocks``).
+            h: normed hidden states [B, T, dim].
+            cos: cosine table [T, dr] from ``rope_tables``.
+            sin: sine table [T, dr] from ``rope_tables``.
+        """
         c = self.c
         b, t, _ = h.shape
         q = blk.q(h) if c.q_rank is None else blk.q_b(rms_norm(blk.q_a(h), blk.q_norm, c.lat_eps))
@@ -126,18 +171,46 @@ class MLAModel(nn.Module):
         return q_nope, q_rope * cos + rotate_half(q_rope) * sin
 
     def latent(self, blk, h, cos, sin):
+        """(c [B, T, r] after the kv_a norm, k_rope [B, T, dr] with RoPE): the entries one layer caches.
+
+        Args:
+            blk: the layer.
+            h: normed hidden states [B, T, dim].
+            cos: cosine table [T, dr].
+            sin: sine table [T, dr].
+        """
         c = self.c
         lat, kr = blk.kv_a(h).split([c.kv_rank, c.rope], dim=-1)
         return rms_norm(lat, blk.kv_norm, c.lat_eps), kr * cos + rotate_half(kr) * sin   # [B, T, r], [B, T, dr]
 
     def absorbed(self, blk) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(W_uk [H, dn, r], W_uv [H, dv, r]): kv_b's weight split per head into its key and value parts."""
+        """(W_uk [H, dn, r], W_uv [H, dv, r]): kv_b's weight split per head into its key and value parts.
+
+        Args:
+            blk: the layer whose ``kv_b`` weight is split (views, no copy).
+        """
         c = self.c
         w = blk.kv_b.weight.view(c.heads, c.nope + c.v_dim, c.kv_rank)
         return w[:, :c.nope], w[:, c.nope:]
 
     def attend(self, blk, q_nope, q_rope, cc, rc, keep, mode: str):
-        """Attention of the queries [B, H, T, .] over the latent cache cc [B, S, r], rc [B, S, dr]."""
+        """Attention of the queries [B, H, T, .] over the latent cache cc [B, S, r], rc [B, S, dr].
+
+        Args:
+            blk: the layer.
+            q_nope: [B, H, T, dn].
+            q_rope: [B, H, T, dr], RoPE applied.
+            cc: latent cache of this layer [B, S, r].
+            rc: rope key cache of this layer [B, S, dr].
+            keep: boolean mask [1, 1, T, S], True where a key is attended.
+            mode: ``"expand"`` (per head keys and values from kv_b) or ``"absorb"`` (attention in the latent space).
+
+        Returns:
+            The head outputs [B, H, T, dv].
+
+        Raises:
+            ValueError: TS1200, any other mode (``"fused"`` is handled by ``step``).
+        """
         c = self.c
         b, s = cc.shape[0], cc.shape[1]
         if mode == "expand":
@@ -156,6 +229,16 @@ class MLAModel(nn.Module):
         raise ValueError(f"[TS1200] unknown MLA mode {mode!r}; the modes are {MODES}")
 
     def finish(self, blk, x, a):
+        """The rest of one layer: residual add of ``o(a)``, then the RMSNorm and SwiGLU MLP with its residual.
+
+        Args:
+            blk: the layer.
+            x: the layer's input hidden states [B, T, dim].
+            a: head outputs [B, H, T, dv] from ``attend``.
+
+        Returns:
+            The layer output [B, T, dim].
+        """
         c = self.c
         b, t, _ = x.shape
         x = x + blk.o(a.transpose(1, 2).reshape(b, t, c.heads * c.v_dim))
@@ -166,7 +249,16 @@ class MLAModel(nn.Module):
     def step(self, ids, pos, cc, rc, mode: str = "expand", record: Optional[List] = None):
         """One step: ids [B, T], pos int64 [T], cc [L, B, S, r], rc [L, B, S, dr]. Returns
         (logits [B, T, V], cc, rc) with the new entries written at ``pos``. ``record`` collects
-        each layer's attention output (``prove_absorption``)."""
+        each layer's attention output (``prove_absorption``).
+
+        Args:
+            ids: int64 token ids [B, T].
+            pos: int64 positions [T], the same for every sequence.
+            cc: latent cache [L, B, S, r]; not modified, a new tensor is returned.
+            rc: rope key cache [L, B, S, dr]; not modified.
+            mode: ``"expand"``, ``"absorb"`` or ``"fused"``.
+            record: a list to which each layer's head outputs [B, H, T, dv] are appended, or None.
+        """
         if mode == "fused":
             return self._step_fused(ids, pos, cc, rc, record)
         cos, sin = self.rope_tables(pos)
@@ -214,6 +306,14 @@ class MLAModel(nn.Module):
         return self.lm_head(rms_norm(x, self.norm, c.eps)), cc, rc
 
     def empty_cache(self, batch: int, capacity: int, dtype=None, device=None):
+        """Zero caches (cc [L, B, S, r], rc [L, B, S, dr]) for ``step``.
+
+        Args:
+            batch: number of sequences B.
+            capacity: positions per sequence S.
+            dtype: cache dtype; None is the model's parameter dtype.
+            device: cache device; None is the default device.
+        """
         c = self.c
         dtype = dtype or self.norm.dtype
         cc = torch.zeros(c.layers, batch, capacity, c.kv_rank, dtype=dtype, device=device)
@@ -221,7 +321,12 @@ class MLAModel(nn.Module):
 
 
 class Step(nn.Module):
-    """``model.step`` in one mode, as a module torch.export can take."""
+    """``model.step`` in one mode, as a module torch.export can take.
+
+    Args:
+        model: the MLA model.
+        mode: one of ``MODES``; any other raises ValueError (TS1200).
+    """
 
     def __init__(self, model: MLAModel, mode: str):
         super().__init__()
@@ -230,12 +335,29 @@ class Step(nn.Module):
         self.model, self.mode = model, mode
 
     def forward(self, ids, pos, cc, rc):
+        """``model.step(ids, pos, cc, rc, mode)``: returns (logits [B, T, V], cc, rc).
+
+        Args:
+            ids: int64 token ids [B, T].
+            pos: int64 positions [T].
+            cc: latent cache [L, B, S, r].
+            rc: rope key cache [L, B, S, dr].
+        """
         return self.model.step(ids, pos, cc, rc, self.mode)
 
 
 def make_model(c: MLAConfig = MLAConfig(), seed: int = 0, gain: float = 3.0) -> MLAModel:
     """Random weights scaled so attention and the MLP matter (a default init decodes one token
-    over and over and would not exercise the cache)."""
+    over and over and would not exercise the cache).
+
+    Args:
+        c: the configuration.
+        seed: seed passed to ``torch.manual_seed`` (sets the global generator).
+        gain: factor applied to every Linear weight after the default init.
+
+    Returns:
+        An ``MLAModel`` in eval mode: embeddings drawn from N(0, 0.3), norm weights from N(1, 0.2).
+    """
     torch.manual_seed(seed)
     m = MLAModel(c).eval()
     with torch.no_grad():
@@ -252,7 +374,18 @@ def make_model(c: MLAConfig = MLAConfig(), seed: int = 0, gain: float = 3.0) -> 
 def generate(step, model_cfg: MLAConfig, prompt: torch.Tensor, steps: int, capacity: int,
              decode=None, device="cpu", dtype=torch.float64):
     """Greedy decoding: ``step(ids, pos, cc, rc)`` runs the prompt, ``decode`` (default ``step``)
-    every later token. Returns (tokens [B, steps], last position logits [steps, B, V])."""
+    every later token. Returns (tokens [B, steps], last position logits [steps, B, V]).
+
+    Args:
+        step: callable ``(ids, pos, cc, rc) -> (logits, cc, rc)`` for the prompt.
+        model_cfg: the ``MLAConfig`` (gives the cache shapes).
+        prompt: int64 ids [B, T].
+        steps: number of tokens to generate.
+        capacity: cache capacity per sequence.
+        decode: callable for each later token; None uses ``step``.
+        device: device of the caches and ids.
+        dtype: dtype of the caches.
+    """
     c = model_cfg
     decode = decode or step
     b, t0 = prompt.shape

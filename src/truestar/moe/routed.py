@@ -44,6 +44,18 @@ keeps the cuBLAS form as a baseline for measurements only (TEMPORARY: it reads t
 the host, cannot be captured into a CUDA graph and its bits can depend on the batch).
 Float64, the CPU, and any activation the kernels do not know run the torch grouped form
 (experts.grouped_experts_unchecked) instead.
+
+GPUs without Triton tensor core dots (NVIDIA below sm_80, e.g. the T4, sm_75; ``fma_only``): Triton
+3.7 lowers every ``tl.dot`` there to float32 fused multiply adds (compiled for sm_75: no mma.sync,
+any dtype or precision), and the tensor core tiles above then spill registers to local memory (ptxas
+-v for sm_75 at the T4 MoE row, float16 4096 tokens, 16 experts, 1024 x 1408: 21 to 70 KB of spill
+traffic per thread in the up, down and weight gradient kernels). Those GPUs take the FMA rule of
+``config`` instead: tiles of 64 rows, a 16 wide reduction block, at most 32 accumulators per thread,
+no spills (tests/test_moe_sm75.py compiles every kernel variant for sm_75 and reads ptxas -v), and
+strict float32 products (no TF32 units below sm_80). The same kernels, plan, slot order and combine
+run; on these GPUs every output element is one fused multiply add chain over the reduction index in
+order, so the tile sizes change no bit (the rule is picked by the GPU's architecture, a fact of the
+device, never by timing). ``LAUNCHES`` counts the kernel launches per (rule, kernel).
 """
 
 from __future__ import annotations
@@ -150,17 +162,20 @@ if triton is not None:
 
     @triton.jit
     def _up_kernel(x_ptr, order_ptr, te_ptr, tr_ptr, off_ptr, gu_ptr, a_ptr, h_ptr,
-                   H, I, KS, s_x, s_ge, s_gn, s_a, s_h,
+                   H, I, KS, s_x, s_ge, s_gn, s_a, s_h, s_gk,
                    ACT: tl.constexpr, SAVE_H: tl.constexpr, PREC: tl.constexpr,
-                   BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-        t = tl.program_id(0)
+                   BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SUB: tl.constexpr = 1):
+        pid = tl.program_id(0)
+        t = pid // SUB
         nb = tl.program_id(1)
         e = tl.load(te_ptr + t)
         if e < 0:
             return
         e = e.to(tl.int64)
-        r0 = tl.load(tr_ptr + t)
+        r0 = tl.load(tr_ptr + t) + (pid % SUB) * BM
         rend = tl.load(off_ptr + e + 1)
+        if r0 >= rend:
+            return
         rows = r0 + tl.arange(0, BM)
         rmask = rows < rend
         src = tl.load(order_ptr + rows, mask=rmask, other=0)
@@ -175,8 +190,10 @@ if triton is not None:
             kmask = kk < H
             a = tl.load(x_ptr + tok[:, None] * s_x + kk[None, :], mask=rmask[:, None] & kmask[None, :], other=0.0)
             bmask = kmask[:, None] & cmask[None, :]
-            bg = tl.load(wbase + cols[None, :].to(tl.int64) * s_gn + kk[:, None], mask=bmask, other=0.0)
-            bu = tl.load(wbase + (cols[None, :] + I).to(tl.int64) * s_gn + kk[:, None], mask=bmask, other=0.0)
+            bg = tl.load(wbase + cols[None, :].to(tl.int64) * s_gn + kk[:, None].to(tl.int64) * s_gk, mask=bmask,
+                         other=0.0)
+            bu = tl.load(wbase + (cols[None, :] + I).to(tl.int64) * s_gn + kk[:, None].to(tl.int64) * s_gk,
+                         mask=bmask, other=0.0)
             acc_g = tl.dot(a, bg, acc_g, input_precision=PREC)
             acc_u = tl.dot(a, bu, acc_u, input_precision=PREC)
         omask = rmask[:, None] & cmask[None, :]
@@ -192,20 +209,23 @@ if triton is not None:
     def _rows_kernel(a_ptr, order_ptr, w_ptr, te_ptr, tr_ptr, off_ptr, b_ptr, c_ptr, h_ptr,
                      NOUT, KD, KS, I, s_a, s_be, s_bn, s_bk, s_c, s_h,
                      GATHER: tl.constexpr, EPI: tl.constexpr, ACT: tl.constexpr, PREC: tl.constexpr,
-                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SUB: tl.constexpr = 1):
         """C[r, n] = sum_kk A[r, kk] B_e[kk, n] for the rows r of one expert tile.
 
         GATHER 0: A rows are rows r of a; 1: rows tok(r) of a (dout), and the product is scaled by
         w(r) in float32. EPI 0: store C; 1: the activation backward, with C the gradient of a (n in
         0..I): writes dgate at column n and dup at column I + n of c, reading h = (gate, up)."""
-        t = tl.program_id(0)
+        pid = tl.program_id(0)
+        t = pid // SUB
         nb = tl.program_id(1)
         e = tl.load(te_ptr + t)
         if e < 0:
             return
         e = e.to(tl.int64)
-        r0 = tl.load(tr_ptr + t)
+        r0 = tl.load(tr_ptr + t) + (pid % SUB) * BM
         rend = tl.load(off_ptr + e + 1)
+        if r0 >= rend:
+            return
         rows = r0 + tl.arange(0, BM)
         rmask = rows < rend
         r64 = rows.to(tl.int64)
@@ -314,15 +334,90 @@ if triton is not None:
                 acc = acc + d * v
             tl.store(o_ptr + t * KS + j, tl.sum(acc, axis=0).to(o_ptr.dtype.element_ty))
 
+    @triton.jit
+    def _transpose_kernel(src_ptr, dst_ptr, R, C, s_e, BR: tl.constexpr, BC: tl.constexpr):
+        """dst[e, c, r] = src[e, r, c] for contiguous [E, R, C] src and [E, C, R] dst (a copy, no math)."""
+        e = tl.program_id(2).to(tl.int64)
+        r = tl.program_id(0) * BR + tl.arange(0, BR)
+        c = tl.program_id(1) * BC + tl.arange(0, BC)
+        m = (r[:, None] < R) & (c[None, :] < C)
+        v = tl.load(src_ptr + e * s_e + r[:, None].to(tl.int64) * C + c[None, :], mask=m)
+        tl.store(dst_ptr + e * s_e + c[None, :].to(tl.int64) * R + r[:, None], v, mask=m)
+
+    @triton.jit
+    def _plan_kernel(sorted_ptr, order_ptr, off_ptr, scr_ptr, te_ptr, tr_ptr, inv_ptr, bad_ptr,
+                     N, E, MAXT, BM, NSTEP, ESTEP,
+                     BE: tl.constexpr, BT: tl.constexpr, BLOCK: tl.constexpr):
+        """``plan_torch`` after its sort, in one launch (integers only, so the same values). Every
+        program: inv[order[i]] = i for its BLOCK slots. Program 0: offsets (a binary search of each
+        expert id in the sorted ids), the tiles per expert, their running sum, and for every tile id
+        its expert (a binary search of the running sum, -1 past the last tile) and first row."""
+        pid = tl.program_id(0)
+        i = pid * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        o = tl.load(order_ptr + i, mask=m, other=0)
+        tl.store(inv_ptr + o, i.to(tl.int64), mask=m)
+        if pid == 0:
+            ev = tl.arange(0, BE).to(tl.int64)          # expert ids 0..E (BE > E)
+            lo = tl.zeros((BE,), dtype=tl.int64)
+            hi = tl.zeros((BE,), dtype=tl.int64) + N
+            for _s in range(NSTEP):                     # first index with sorted >= e (searchsorted left)
+                act = lo < hi
+                mid = (lo + hi) // 2
+                v = tl.load(sorted_ptr + mid, mask=act, other=0)
+                right = v < ev
+                lo = tl.where(act & right, mid + 1, lo)
+                hi = tl.where(act & (v >= ev), mid, hi)
+            emask = ev <= E
+            tl.store(off_ptr + ev, lo, mask=emask)
+            first = tl.sum(tl.where(ev == 0, lo, 0), axis=0)
+            last = tl.sum(tl.where(ev == E, lo, 0), axis=0)
+            tl.store(bad_ptr, ((first != 0) | (last != N)).to(tl.int8))
+            tl.debug_barrier()
+            nxt = tl.load(off_ptr + ev + 1, mask=ev < E, other=0)
+            cnt = tl.where(ev < E, nxt - lo, 0)
+            tiles = (cnt + BM - 1) // BM
+            tcum = tl.cumsum(tiles, axis=0)
+            tl.store(scr_ptr + ev, tcum, mask=ev < E)
+            tl.store(scr_ptr + E + ev, tcum - tiles, mask=ev < E)
+            tl.debug_barrier()
+            for t0 in range(0, MAXT, BT):
+                tid = t0 + tl.arange(0, BT).to(tl.int64)
+                tm = tid < MAXT
+                lo2 = tl.zeros((BT,), dtype=tl.int64)
+                hi2 = tl.zeros((BT,), dtype=tl.int64) + E
+                for _s in range(ESTEP):                 # first e with tcum[e] > tid (searchsorted right)
+                    act = lo2 < hi2
+                    mid = (lo2 + hi2) // 2
+                    c = tl.load(scr_ptr + mid, mask=act, other=0)
+                    lo2 = tl.where(act & (c <= tid), mid + 1, lo2)
+                    hi2 = tl.where(act & (c > tid), mid, hi2)
+                tc = tl.minimum(lo2, E - 1)
+                ofs = tl.load(off_ptr + tc, mask=tm, other=0)
+                ts = tl.load(scr_ptr + E + tc, mask=tm, other=0)
+                tl.store(tr_ptr + tid, ofs + (tid - ts) * BM, mask=tm)
+                tl.store(te_ptr + tid, tl.where(lo2 < E, lo2, -1).to(tl.int32), mask=tm)
+
 
 # ----------------------------------------------------------------------------- launch configuration
 
 
-def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: bool = False) -> dict:
+SMALL_GRID_UP = 2048     # strict float32 small grid thresholds of ``config`` (programs at the
+SMALL_GRID_ROWS = 512    # 128 row tile: up 128 columns wide, the row kernels 256)
+DA_TILE = dict(BM=64, BN=256, num_warps=8, num_stages=3)   # strict float32 da kernel, every batch
+K_MAJOR_ROWS = 512       # rows per expert from which the forward reads n contiguous weight copies
+
+
+def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: bool = False, device=None) -> dict:
     """Block sizes and warps, from the call's dims, dtype and float32 precision only (so the order
     of every sum is a function of the call, never of the GPU or of timing). BK, the reduction
     block, depends on the dtype and the precision alone, so a token's bits do not depend on how many
     tokens share its batch.
+
+    * ``device`` without Triton tensor core dots (``fma_only``, NVIDIA below sm_80): ``FMA_RULE``
+      for every dtype (64 row tiles, BK 16, no register spills on sm_75). There each output element
+      is one fused multiply add chain over the reduction index in order, so these tiles give the
+      bits any other tiles give on that device.
 
     * 16 bit floats: tensor core tiles (the L4 sweep of 2026-11-27).
     * TF32 float32: tensor cores as well, the same tiles with a 32 wide reduction block.
@@ -332,7 +427,28 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
       up projection keeps two accumulators (gate and up), so its 128 columns are that same tile. 64
       row tiles when an expert averages under 96 rows (a 128 row tile would be mostly padding). Each
       output element is one fused multiply add chain over the reduction index in order, so the tile
-      never changes a bit in this precision."""
+      never changes a bit in this precision. Small grids (128 row tiles of ``T * k`` rows times the
+      output column blocks under ``SMALL_GRID_UP`` for the up projection, ``SMALL_GRID_ROWS`` for
+      the down, da and dx kernels): that kernel cuts each plan tile into two 64 row programs
+      (``_sub``) with 4 warps, so a short batch fills more of the GPU (the L40S sweep of
+      2026-12-05: mixtral T512 forward 2.32 -> 1.69 ms, step 4.93 -> 3.52 ms; no effect at large
+      grids). A fixed program count from the dims, never the GPU's SM count.
+      The da kernel (its epilogue reads h and writes two outputs per element) takes ``DA_TILE``, 64
+      rows by 256 columns on 8 warps, at every batch: the 128 by 256 tile on 8 warps, or 64 by 256
+      on 4, holds three tiles per thread at the epilogue and slows that kernel (isolated L40S
+      times, mixtral dims: T512 0.39 -> 0.30 ms, T2048 1.51 -> 0.98, T8192 5.35 -> 3.71; qwen3
+      T8192 7.6 -> 6.0).
+      From ``K_MAJOR_ROWS`` rows per expert on (``tw``), the forward first copies gate_up and down
+      to n contiguous layouts (``_k_major``, one transpose launch each) and the up and down kernels
+      read those: Triton's strict float32 dot is slow on a k contiguous B operand (a dense 4096 x
+      1024 x 7168 product: about 30 against 40 TFLOP/s). The copy costs a fixed time per call (the
+      weights' size), the gain grows with the rows, so the rule is rows per expert (mixtral T8192:
+      up 9.5 -> 6.0 ms, down 4.4 -> 3.4, copies 1.0). Timed as the benchmark times (each side warmed
+      0.5 s, where the L40S runs at its 350 W cap): forward at 256 rows per expert, mixtral T1024
+      2.63 -> 2.68 ms and qwen3 T2048 7.93 -> 8.80 (a loss); at 512, mixtral T2048 3.99 -> 3.61
+      and qwen3 T4096 13.69 -> 13.06. Same products, same order: no bit changes."""
+    if device is not None and fma_only(device):
+        return {kk: (dict(v) if isinstance(v, dict) else v) for kk, v in FMA_RULE.items()}
     half = dtype in (torch.bfloat16, torch.float16)
     rows = T * k / max(1, E)                     # average rows per expert
     if half:
@@ -346,9 +462,19 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
                     rows=dict(BN=128, num_warps=8 if bm == 128 else 4, num_stages=3),
                     wg=dict(BM=128, BN=128, BK=32, num_warps=4, num_stages=3))
     if rows >= 96:
-        return dict(BM=128, BK=16, up=dict(BN=128, num_warps=8, num_stages=3),
-                    rows=dict(BN=256, num_warps=8, num_stages=3),
-                    wg=dict(BM=128, BN=256, BK=16, num_warps=8, num_stages=3))
+        cfg = dict(BM=128, BK=16, up=dict(BN=128, num_warps=8, num_stages=3),
+                   rows=dict(BN=256, num_warps=8, num_stages=3),
+                   wg=dict(BM=128, BN=256, BK=16, num_warps=8, num_stages=3))
+        tiles = -(-T * k // 128)                 # plan tiles, about (no per expert padding)
+        if tiles * -(-I // 128) < SMALL_GRID_UP:
+            cfg["up"] = dict(BM=64, BN=128, num_warps=4, num_stages=3)
+        for kname, nout in (("down", H), ("dx", H)):
+            if tiles * -(-nout // 256) < SMALL_GRID_ROWS:
+                cfg[kname] = dict(BM=64, BN=256, num_warps=4, num_stages=3)
+        cfg["da"] = dict(DA_TILE)
+        if rows >= K_MAJOR_ROWS:
+            cfg["tw"] = True
+        return cfg
     return dict(BM=64, BK=16, up=dict(BN=64, num_warps=4, num_stages=3),
                 rows=dict(BN=128, num_warps=4, num_stages=3),
                 wg=dict(BM=128, BN=128, BK=16, num_warps=4, num_stages=3))
@@ -356,7 +482,32 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
 
 def plan(idx: torch.Tensor, E: int, BM: int):
     """(order, inv, offsets, tile_expert, tile_row, bad) of the routing, all on idx's device, no host
-    sync. ``bad`` is a 0 dim bool tensor: some index is outside 0..E-1 (those slots are not run)."""
+    sync. ``bad`` is a 0 dim bool tensor: some index is outside 0..E-1 (those slots are not run).
+
+    On CUDA with Triton: the stable sort, then ``_plan_kernel`` (one launch for what ``plan_torch``
+    does in about twenty small torch ops, whose host time left the GPU idle before the first expert
+    kernel at small batches); the same integers (tests/test_moe_small_grid.py compares them)."""
+    N = idx.numel()
+    if not (available() and idx.is_cuda and N > 0):
+        return plan_torch(idx, E, BM)
+    dev = idx.device
+    sorted_e, order = torch.sort(idx.reshape(-1).to(torch.int64), stable=True)
+    maxt = (N + BM - 1) // BM + E
+    offsets = torch.empty(E + 1, device=dev, dtype=torch.int64)
+    scr = torch.empty(2 * E, device=dev, dtype=torch.int64)
+    te = torch.empty(maxt, device=dev, dtype=torch.int32)
+    tr = torch.empty(maxt, device=dev, dtype=torch.int64)
+    inv = torch.empty(N, device=dev, dtype=torch.int64)
+    bad = torch.empty((), device=dev, dtype=torch.uint8)
+    BLOCK = 1024
+    _plan_kernel[(triton.cdiv(N, BLOCK),)](
+        sorted_e, order, offsets, scr, te, tr, inv, bad, N, E, maxt, BM, N.bit_length(), E.bit_length(),
+        BE=triton.next_power_of_2(E + 1), BT=64, BLOCK=BLOCK, num_warps=4)
+    return order, inv, offsets, te, tr, bad.view(torch.bool)
+
+
+def plan_torch(idx: torch.Tensor, E: int, BM: int):
+    """``plan`` in torch ops (any device; the reference of ``_plan_kernel``)."""
     dev = idx.device
     flat = idx.reshape(-1).to(torch.int64)
     N = flat.numel()
@@ -377,8 +528,55 @@ def plan(idx: torch.Tensor, E: int, BM: int):
     return order, inv, offsets, te, tr, bad
 
 
-def _prec(dtype: torch.dtype, tf32: bool) -> str:
-    return "tf32" if (dtype == torch.float32 and tf32) else "ieee"
+def _prec(dtype: torch.dtype, tf32: bool, fma: bool = False) -> str:
+    return "tf32" if (dtype == torch.float32 and tf32 and not fma) else "ieee"
+
+
+def fma_only(device) -> bool:
+    """True on a CUDA device where Triton emits no tensor core dot: NVIDIA below sm_80 (Triton 3.7
+    compiles ``tl.dot`` for sm_75 to float32 fused multiply adds, every dtype). Such a device runs
+    ``config``'s FMA rule and strict float32 products."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(dev) < (8, 0)
+
+
+FMA_RULE = dict(BM=64, BK=16, up=dict(BN=64, num_warps=8, num_stages=2),
+                rows=dict(BN=64, num_warps=8, num_stages=2),
+                wg=dict(BM=64, BN=128, BK=16, num_warps=8, num_stages=2), rule="fma")
+
+LAUNCHES: dict = {}   # (rule, kernel) -> launches of the tiles method (structural proof of the path taken)
+
+
+def _sub(BM: int, kc: dict) -> Tuple[int, int]:
+    """(sub tiles per plan tile, rows per program) of a row kernel: its config's own ``BM`` (a
+    divisor of the plan's tile) cuts each plan tile into that many programs, in row order."""
+    bm = int(kc.get("BM", BM))
+    if bm <= 0 or BM % bm:
+        raise ValueError(f"row kernel tile {bm} does not divide the plan tile {BM}")
+    return BM // bm, bm
+
+
+def _k_major(wt: torch.Tensor) -> torch.Tensor:
+    """The contiguous [E, N, K] weight ``wt`` as a view of the same shape whose K index is the outer
+    one in memory (strides (N*K, 1, N)): one ``_transpose_kernel`` copy. The forward kernels read
+    their weight tile as B[kk, n] = wt[e, n, kk]; with n contiguous instead of kk, Triton's strict
+    float32 dot runs faster (the L40S sweep of 2026-12-05, docs in ``config``). The copy holds the
+    same values, and every product and sum runs as before, so no bit changes."""
+    E, N, K = wt.shape
+    out = torch.empty(E, K, N, device=wt.device, dtype=wt.dtype)
+    if wt.numel():
+        _transpose_kernel[(triton.cdiv(N, 64), triton.cdiv(K, 64), E)](wt, out, N, K, N * K, BR=64, BC=64,
+                                                                        num_warps=8)
+    LAUNCHES[("copy", "transpose")] = LAUNCHES.get(("copy", "transpose"), 0) + 1
+    return out.transpose(1, 2)
+
+
+def _count(cfg: dict, *kernels: str) -> None:
+    rule = cfg.get("rule", "mma")
+    for kname in kernels:
+        LAUNCHES[(rule, kname)] = LAUNCHES.get((rule, kname), 0) + 1
 
 
 def kernels_take(x: torch.Tensor, act: Optional[str]) -> bool:
@@ -408,21 +606,27 @@ def method(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int) -> str:
     return "tiles"
 
 
-def forward(x, idx, w, gate_up, down, act: str, save: bool = False, tf32: bool = False):
-    """out [T, H] in x's dtype, the bad index flag, and (when ``save``) a ``Saved`` for the backward."""
+def forward(x, idx, w, gate_up, down, act: str, save: bool = False, tf32: bool = False, cfg: Optional[dict] = None,
+            flag: Optional[list] = None):
+    """out [T, H] in x's dtype, the bad index flag, and (when ``save``) a ``Saved`` for the backward.
+
+    ``cfg``: the block sizes to use instead of ``config`` of this call's dims (the expert parallel
+    path passes the single device call's, so every sum runs in that call's order). ``flag``: a list
+    that receives ``_early_flag`` of the bad index flag, taken right after the plan (tiles method)."""
     T, H = x.shape
     k = idx.shape[1]
     E, I2, _ = gate_up.shape
     if method(x.dtype, T, k, E, H, I2 // 2) == "segments":
         return _forward_segments(x, idx, w, gate_up, down, act, save, tf32)
-    return _forward_tiles(x, idx, w, gate_up, down, act, save, tf32)
+    return _forward_tiles(x, idx, w, gate_up, down, act, save, tf32, cfg, flag)
 
 
-def backward(dout, x, idx, w, gate_up, down, act: str, saved: "Saved", tf32: bool = False):
-    """(dx, dw, d_gate_up, d_down) from the saved forward buffers."""
+def backward(dout, x, idx, w, gate_up, down, act: str, saved: "Saved", tf32: bool = False,
+             cfg: Optional[dict] = None):
+    """(dx, dw, d_gate_up, d_down) from the saved forward buffers (``cfg`` as in ``forward``)."""
     if saved.method == "segments":
         return _backward_segments(dout, x, idx, w, gate_up, down, act, saved, tf32)
-    return _backward_tiles(dout, x, idx, w, gate_up, down, act, saved.tensors, tf32)
+    return _backward_tiles(dout, x, idx, w, gate_up, down, act, saved.tensors, tf32, cfg)
 
 
 class _matmul_precision:
@@ -541,7 +745,7 @@ def _backward_segments(dout, x, idx, w, gate_up, down, act, saved, tf32):
     return dx, dw, d_gu, d_down
 
 
-def _forward_tiles(x, idx, w, gate_up, down, act, save, tf32):
+def _forward_tiles(x, idx, w, gate_up, down, act, save, tf32, cfg=None, flag=None):
     T, H = x.shape
     k = idx.shape[1]
     E, I2, _ = gate_up.shape
@@ -552,24 +756,35 @@ def _forward_tiles(x, idx, w, gate_up, down, act, save, tf32):
     gate_up = gate_up.to(dt).contiguous()
     down = down.to(dt).contiguous()
     wf = w.reshape(-1).contiguous()
-    prec = _prec(dt, tf32)
-    cfg = config(dt, T, k, E, H, I, prec == "tf32")
+    fma = fma_only(x.device)
+    prec = _prec(dt, tf32, fma)
+    cfg = cfg or config(dt, T, k, E, H, I, prec == "tf32", device=x.device if fma else None)
     BM, BK = cfg["BM"], cfg["BK"]
     order, inv, offsets, te, tr, bad = plan(idx, E, BM)
+    if flag is not None:
+        early = _early_flag(bad)
+        if early is not None:
+            flag.append(early)
+    _count(cfg, "up", "rows", "combine")
     nt = te.numel()
     a = torch.empty(N, I, device=x.device, dtype=dt)
     h = torch.empty(N, 2 * I, device=x.device, dtype=dt) if save else a
     up = cfg["up"]
-    _up_kernel[(nt, triton.cdiv(I, up["BN"]))](
-        x, order, te, tr, offsets, gate_up, a, h, H, I, k, x.stride(0), gate_up.stride(0), gate_up.stride(1),
-        a.stride(0), h.stride(0), ACT=_ACT_ID[act], SAVE_H=bool(save), PREC=prec, BM=BM, BN=up["BN"], BK=BK,
+    sub, bmk = _sub(BM, up)
+    gw = _k_major(gate_up) if cfg.get("tw") else gate_up
+    _up_kernel[(nt * sub, triton.cdiv(I, up["BN"]))](
+        x, order, te, tr, offsets, gw, a, h, H, I, k, x.stride(0), gw.stride(0), gw.stride(1),
+        a.stride(0), h.stride(0), gw.stride(2), ACT=_ACT_ID[act], SAVE_H=bool(save), PREC=prec, BM=bmk, BN=up["BN"],
+        BK=BK, SUB=sub,
         num_warps=up["num_warps"], num_stages=up["num_stages"], enable_fp_fusion=False)
     y = torch.empty(N, H, device=x.device, dtype=dt)
-    rc = cfg["rows"]
+    rc = cfg.get("down", cfg["rows"])
     # y = a @ down[e]^T: B[kk, n] = down[e, n, kk]
-    _rows_kernel[(nt, triton.cdiv(H, rc["BN"]))](
-        a, order, wf, te, tr, offsets, down, y, a, H, I, k, I, a.stride(0), down.stride(0), down.stride(1),
-        down.stride(2), y.stride(0), 0, GATHER=False, EPI=0, ACT=0, PREC=prec, BM=BM, BN=rc["BN"], BK=BK,
+    sub, bmk = _sub(BM, rc)
+    dw_ = _k_major(down) if cfg.get("tw") else down
+    _rows_kernel[(nt * sub, triton.cdiv(H, rc["BN"]))](
+        a, order, wf, te, tr, offsets, dw_, y, a, H, I, k, I, a.stride(0), dw_.stride(0), dw_.stride(1),
+        dw_.stride(2), y.stride(0), 0, GATHER=False, EPI=0, ACT=0, PREC=prec, BM=bmk, BN=rc["BN"], BK=BK, SUB=sub,
         num_warps=rc["num_warps"], num_stages=rc["num_stages"], enable_fp_fusion=False)
     out = torch.empty(T, H, device=x.device, dtype=dt)
     if T:
@@ -579,7 +794,7 @@ def _forward_tiles(x, idx, w, gate_up, down, act, save, tf32):
     return out, bad, saved
 
 
-def _backward_tiles(dout, x, idx, w, gate_up, down, act, saved, tf32):
+def _backward_tiles(dout, x, idx, w, gate_up, down, act, saved, tf32, cfg=None):
     order, inv, offsets, te, tr, h, a, y = saved
     T, H = x.shape
     k = idx.shape[1]
@@ -592,37 +807,43 @@ def _backward_tiles(dout, x, idx, w, gate_up, down, act, saved, tf32):
     gate_up = gate_up.to(dt).contiguous()
     down = down.to(dt).contiguous()
     wf = w.reshape(-1).contiguous()
-    prec = _prec(dt, tf32)
-    cfg = config(dt, T, k, E, H, I, prec == "tf32")
+    fma = fma_only(x.device)
+    prec = _prec(dt, tf32, fma)
+    cfg = cfg or config(dt, T, k, E, H, I, prec == "tf32", device=x.device if fma else None)
     BM, BK = cfg["BM"], cfg["BK"]
     nt = te.numel()
+    _count(cfg, "rowdot", "rows", "rows", "combine", "wgrad", "wgrad")
     dw = torch.empty(T, k, device=x.device, dtype=w.dtype)
     if T:
         _rowdot_kernel[(T,)](dout, y, inv, dw, H, dout.stride(0), y.stride(0), KS=k, BH=256, num_warps=4, enable_fp_fusion=False)
-    rc = cfg["rows"]
+    rc = cfg.get("da", cfg["rows"])
     dh = torch.empty(N, 2 * I, device=x.device, dtype=dt)
     # da = w * (dout[tok] @ down[e]): B[kk, n] = down[e, kk, n]; fused activation backward -> dh
-    _rows_kernel[(nt, triton.cdiv(I, rc["BN"]))](
+    sub, bmk = _sub(BM, rc)
+    _rows_kernel[(nt * sub, triton.cdiv(I, rc["BN"]))](
         dout, order, wf, te, tr, offsets, down, dh, h, I, H, k, I, dout.stride(0), down.stride(0), down.stride(2),
-        down.stride(1), dh.stride(0), h.stride(0), GATHER=True, EPI=1, ACT=_ACT_ID[act], PREC=prec, BM=BM,
-        BN=rc["BN"], BK=BK, num_warps=rc["num_warps"], num_stages=rc["num_stages"], enable_fp_fusion=False)
+        down.stride(1), dh.stride(0), h.stride(0), GATHER=True, EPI=1, ACT=_ACT_ID[act], PREC=prec, BM=bmk,
+        SUB=sub, BN=rc["BN"], BK=BK, num_warps=rc["num_warps"], num_stages=rc["num_stages"], enable_fp_fusion=False)
     # dxs = dh @ gate_up[e]: B[kk, n] = gate_up[e, kk, n]
     dxs = torch.empty(N, H, device=x.device, dtype=dt)
-    _rows_kernel[(nt, triton.cdiv(H, rc["BN"]))](
+    rc = cfg.get("dx", cfg["rows"])
+    sub, bmk = _sub(BM, rc)
+    _rows_kernel[(nt * sub, triton.cdiv(H, rc["BN"]))](
         dh, order, wf, te, tr, offsets, gate_up, dxs, dh, H, 2 * I, k, I, dh.stride(0), gate_up.stride(0),
-        gate_up.stride(2), gate_up.stride(1), dxs.stride(0), 0, GATHER=False, EPI=0, ACT=0, PREC=prec, BM=BM,
-        BN=rc["BN"], BK=BK, num_warps=rc["num_warps"], num_stages=rc["num_stages"], enable_fp_fusion=False)
+        gate_up.stride(2), gate_up.stride(1), dxs.stride(0), 0, GATHER=False, EPI=0, ACT=0, PREC=prec, BM=bmk,
+        SUB=sub, BN=rc["BN"], BK=BK, num_warps=rc["num_warps"], num_stages=rc["num_stages"], enable_fp_fusion=False)
     dx = torch.empty(T, H, device=x.device, dtype=dt)
     if T:
         _combine_kernel[(T, triton.cdiv(H, 256))](dxs, inv, wf, dx, H, dxs.stride(0), dx.stride(0), KS=k,
                                                   HAS_W=False, BH=256, num_warps=4, enable_fp_fusion=False)
-    wg = cfg["wg"]
+    wg = cfg.get("wgd", cfg["wg"])
     d_down = torch.empty(E, H, I, device=x.device, dtype=dt)
     _wgrad_kernel[(E, triton.cdiv(H, wg["BM"]), triton.cdiv(I, wg["BN"]))](
         dout, a, order, wf, offsets, d_down, H, I, k, dout.stride(0), a.stride(0), d_down.stride(0),
         d_down.stride(1), P_GATHER=True, Q_GATHER=False, PREC=prec, BM=wg["BM"], BN=wg["BN"], BK=wg["BK"],
         num_warps=wg["num_warps"], num_stages=wg["num_stages"], enable_fp_fusion=False)
     d_gu = torch.empty(E, 2 * I, H, device=x.device, dtype=dt)
+    wg = cfg.get("wgu", cfg["wg"])
     _wgrad_kernel[(E, triton.cdiv(2 * I, wg["BM"]), triton.cdiv(H, wg["BN"]))](
         dh, x, order, wf, offsets, d_gu, 2 * I, H, k, dh.stride(0), x.stride(0), d_gu.stride(0), d_gu.stride(1),
         P_GATHER=False, Q_GATHER=True, PREC=prec, BM=wg["BM"], BN=wg["BN"], BK=wg["BK"],
@@ -642,14 +863,37 @@ def _tf32_allowed(x: torch.Tensor) -> bool:
     """The TF32 policy of an eager call: PyTorch's float32 matmul precision on CUDA, read the one
     way the compiled programs read it (compiler.runtime.torch_allows_tf32). Compiled programs pass
     their own resolved ``allow_tf32`` and never come here."""
-    if not (x.is_cuda and x.dtype == torch.float32):
-        return False
+    if not (x.is_cuda and x.dtype == torch.float32) or fma_only(x.device):
+        return False        # no TF32 units below sm_80: the products are strict float32 there
     from ..compiler.runtime import torch_allows_tf32
     return torch_allows_tf32()
 
 
-def _raise_bad(bad: torch.Tensor, N: int, E: int) -> None:
-    if bool(bad.item()):
+def _early_flag(bad: torch.Tensor):
+    """(pinned host copy, event) of the bad index flag, enqueued where it is called (right after the
+    plan), or None when the stream is being captured into a CUDA graph or not on CUDA. Waiting on
+    the event waits for the plan only, not for the expert kernels enqueued after it, so the eager
+    call's TS1180 check no longer holds the host until the whole forward has run on the GPU (the
+    backward's launches then queue behind the forward instead of after it)."""
+    if not bad.is_cuda or torch.cuda.is_current_stream_capturing():
+        return None
+    host = torch.empty(bad.shape, dtype=bad.dtype, pin_memory=True)
+    host.copy_(bad, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+    return host, ev
+
+
+def _raise_bad(bad: torch.Tensor, N: int, E: int, early=None) -> None:
+    """TS1180 when some index is outside 0..E-1: one host read, of ``early`` (``_early_flag``) when
+    given, else of ``bad`` itself."""
+    if early is not None:
+        host, ev = early
+        ev.synchronize()
+        hit = bool(host.item())
+    else:
+        hit = bool(bad.item())
+    if hit:
         raise ValueError(f"[TS1180] expert indices outside 0..{E - 1} in {N} slots")
 
 
@@ -658,9 +902,10 @@ class _Routed(torch.autograd.Function):
     def forward(ctx, x, idx, w, gate_up, down, act, check):
         tf32 = _tf32_allowed(x)
         need = any(ctx.needs_input_grad[i] for i in (0, 2, 3, 4))
-        out, bad, saved = forward(x, idx, w, gate_up, down, act, save=need, tf32=tf32)
+        early = [] if check else None
+        out, bad, saved = forward(x, idx, w, gate_up, down, act, save=need, tf32=tf32, flag=early)
         if check:
-            _raise_bad(bad, idx.numel(), gate_up.shape[0])
+            _raise_bad(bad, idx.numel(), gate_up.shape[0], early[0] if early else None)
         if need:
             ctx.save_for_backward(x, idx, w, gate_up, down, *saved.tensors)
             ctx.method, ctx.meta = saved.method, saved.meta
@@ -682,7 +927,8 @@ def routed_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up:
     """The routed experts output [T, H] in x's dtype (formulas in the module docstring), with
     autograd. The Triton kernels on CUDA, else the torch grouped form. Unchecked against float64
     (``grouped_experts`` and the IR's library steps check it); an expert index outside 0..E-1 raises
-    TS1180 (one host read) unless ``check_index`` is False."""
+    TS1180 (one host read, of a pinned copy of the flag taken right after the plan, so the host does not
+    wait for the expert kernels: ``_early_flag``) unless ``check_index`` is False."""
     if x.dim() != 2 or idx.shape[0] != x.shape[0] or w.shape != idx.shape:
         raise ValueError(f"routed_experts wants x [T, H], idx and w [T, k]; got {tuple(x.shape)}, "
                          f"{tuple(idx.shape)}, {tuple(w.shape)}")

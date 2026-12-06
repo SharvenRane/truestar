@@ -87,11 +87,11 @@ def raise_metrics():
     return plain, coded
 
 
-# Floors, measured 2026-11-29 on wt/docs5. Before the docs5 work (wt/integ-next a78e6d46): 829 names and public methods,
+# Floors, measured 2026-11-29 on a development branch Before the docs5 work (a78e6d46): 829 names and public methods,
 # 512 documented, 49 of 609 that take arguments with an Args section, 47 with an Example, 2197 of 4534 AST symbols
 # without a docstring.
 FLOOR_EXAMPLES = 166
-CEILING_AST_UNDOCUMENTED = 1886
+CEILING_AST_UNDOCUMENTED = 1491
 
 
 def test_documentation_measures(capsys):
@@ -117,3 +117,16 @@ def test_the_measures_see_a_missing_section():
     s = summarize(rows)
     assert s == {"names_and_methods": 4, "documented": 3, "take_arguments": 3, "with_args_section": 1,
                  "with_example": 1}
+
+
+# G24 (12-01): every raise of ValueError, TypeError, RuntimeError, KeyError or NotImplementedError in the user
+# facing packages names a TS code (codes.py, code_fixes.py, docs/AGENT_INTERFACE.md). 158 plain at a development branch
+# 865da5a8 merged with integ-next 71c0d131; a ceiling that only goes down.
+CEILING_PLAIN_RAISES = 0
+
+
+def test_every_user_facing_raise_names_a_ts_code():
+    plain, coded = raise_metrics()
+    assert plain <= CEILING_PLAIN_RAISES, (f"{plain} raise sites in the user facing packages name no TS code "
+                                           f"(scan: raise_metrics); give each a code and its AGENT_INTERFACE row")
+    assert coded > 0

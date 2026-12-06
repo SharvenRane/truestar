@@ -24,25 +24,46 @@ EXEMPT_PATTERNS = [
 ]
 
 SKIP_FILES = {
-    "kernelbench_triton.py",  # third party kernel bench driver, not shipped
+    "kernelcases_triton.py",  # third party kernel bench driver, not shipped
     "tcexact.py",             # integer arithmetic via float accumulators by design
 }
 
 SKIP_DIRS = set()
 
-KNOWN_NON_FP32 = {
-    ("quant/kernels.py", 139),    # w8: a is fp16/bf16 (checked by _check_x), bw is int8 widened to a's dtype
-    ("quant/kernels.py", 206),    # w4 group boundary bug variant: xl, xh fp16/bf16, lo, hi int4 in fp16/bf16
-    ("quant/kernels.py", 215),    # w4: xl, xh fp16/bf16, lo, hi exact int4 (minus zero point) in fp16/bf16
-    ("quant/kernels.py", 242),    # fp8 W8A8: a and b are float8 (e4m3 or e5m2), never float32
-    ("quant/kernels.py", 334),    # fp8b block W8A8: a and b are float8 e4m3, never float32
-    ("quant/kernels.py", 503),    # nf4: xl, xh fp16/bf16, wl, wh NF4 levels times absmax cast to the activation dtype
-    ("kvquant/__init__.py", 424), # q and kk are in dt (float16/bfloat16)
-    ("kvquant/__init__.py", 432), # p and vv are in dt
-    ("kvquant/__init__.py", 446), # q and kk cast to dt
-    ("kvquant/__init__.py", 455), # p and vv cast to dt
-    ("linattn/triton_kernels.py", 233),  # linear attention in model dtype (float16/bfloat16)
+# Dots whose operands are never float32, allowed by (file, enclosing function) AND a marker comment
+# "# tf32-guard: <reason>" on the call line itself. Keyed by name, not line number, so edits elsewhere
+# never make the list stale; a marker in a function not listed here, an allowed function whose dots
+# carry no marker, and a listed function without any marked dot all fail (the list stays exact).
+# The enclosing function is the nearest "def" above the call with less indentation, which also
+# covers kernel source held in strings (kernel/triton_backend.py X3_SOURCE).
+MARKER = re.compile(r"#\s*tf32-guard:\s*\S")
+ALLOWED = {
+    ("quant/kernels.py", "_fp8_kernel"): "fp8 W8A8: a and b are float8 (e4m3 or e5m2), never float32",
+    ("quant/kernels.py", "_fp8b_kernel"): "fp8b block W8A8: a and b are float8 e4m3, never float32",
+    ("kvquant/__init__.py", "kvq_decode_grp"): "q, kk, p, vv in dt (float16/bfloat16)",
+    ("compiler/attention_bwd.py", "_x3"): "attn03 x3 split: float16 halves of the float32 operands",
+    ("compiler/attention_bwd.py", "_mmu"): "attn03 x3 split: float16 halves",
+    ("compiler/attention_bwd.py", "_kd2"): "attn03b: float16 halves",
+    ("compiler/attention_bwd.py", "_kdot"): "attn03b: float16 halves",
+    ("compiler/attention_bwd.py", "_mml"): "attn03b: float16 halves",
+    ("kernel/triton_backend.py", "_ts_x3"): "x3 split source (X3_SOURCE): float16 halves",
+    ("kernel/triton_backend.py", "_ts_x3u"): "x3 split source: float16 halves",
+    ("kernel/triton_backend.py", "_ts_kd2"): "x3 split source: float16 halves",
+    ("kernel/triton_backend.py", "_ts_kdot"): "x3 split source: float16 halves",
+    ("kernel/triton_backend.py", "_ts_mml"): "x3 split source: float16 halves",
 }
+
+DEF = re.compile(r"^(\s*)def\s+(\w+)\s*\(")
+
+
+def _enclosing(lines, i):
+    """Name of the nearest def above line i (1 based) indented less than the line, or None."""
+    ind = len(lines[i - 1]) - len(lines[i - 1].lstrip())
+    for k in range(i - 1, 0, -1):
+        m = DEF.match(lines[k - 1])
+        if m and len(m.group(1)) < ind:
+            return m.group(2)
+    return None
 
 
 def _prose_lines(source):
@@ -59,7 +80,7 @@ def _prose_lines(source):
 
 
 def _violations():
-    hits = []
+    hits, used = [], set()
     for dirpath, _, filenames in os.walk(SRC):
         for fn in filenames:
             if not fn.endswith(".py") or fn in SKIP_FILES:
@@ -78,9 +99,16 @@ def _violations():
                 context = line + (lines[i] if i < len(lines) else "")
                 if any(p.search(context) for p in EXEMPT_PATTERNS):
                     continue
-                if (rel, i) in KNOWN_NON_FP32:
+                fn = _enclosing(lines, i)
+                if MARKER.search(line):
+                    if (rel, fn) in ALLOWED:
+                        used.add((rel, fn))
+                        continue
+                    hits.append(f"{rel}:{i}: tf32-guard marker in {fn}, which ALLOWED does not list")
                     continue
                 hits.append(f"{rel}:{i}: {line.strip()}")
+    for key in sorted(set(ALLOWED) - used):
+        hits.append(f"ALLOWED entry {key} has no marked tl.dot (stale)")
     return hits
 
 
@@ -101,3 +129,18 @@ def test_only_bare_strings_count_as_prose():
         '    return "tl.dot(a, b)"\n'
     )
     assert _prose_lines(src) == {2, 3, 5}
+
+
+def test_the_marker_counts_only_in_an_allowed_function():
+    src = ("def _x3(a, b):\n"
+           "    return tl.dot(a, b)  # tf32-guard: halves\n"
+           "def other(a, b):\n"
+           "    return tl.dot(a, b)  # tf32-guard: says so\n"
+           "S = \"\"\"\n"
+           "def _ts_kd2(a, b):\n"
+           "    return tl.dot(a, b)\n"
+           "\"\"\"\n")
+    lines = src.split("\n")
+    assert [_enclosing(lines, n) for n in (2, 4, 7)] == ["_x3", "other", "_ts_kd2"]
+    assert MARKER.search(lines[1]) and not MARKER.search(lines[6])
+    assert not MARKER.search("x = tl.dot(a, b)  # tf32-guard:")      # a reason is required

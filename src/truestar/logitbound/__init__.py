@@ -51,6 +51,14 @@ EXP_LIMITS = {k: math.log(v) for k, v in LIMITS.items()}
 
 
 class LogitOverflowError(RuntimeError):
+    """Raised by ``guard`` (code TS1053) when a valid input reaches an attention logit outside the target.
+
+    The message lists up to 8 overflowing heads. ``report`` holds the full report, ``code`` is "TS1053".
+
+    Args:
+        report: the LogitReport with at least one head whose verdict is "overflows".
+    """
+
     def __init__(self, report: "LogitReport"):
         self.report = report
         self.code = "TS1053"
@@ -62,6 +70,21 @@ class LogitOverflowError(RuntimeError):
 
 @dataclasses.dataclass
 class HeadBound:
+    """Bounds of one attention head: the proven upper bound and the value a constructed input reaches.
+
+    Args:
+        layer: module name of the attention layer.
+        head: query head index.
+        kv_head: key/value head index the query head reads (grouped query attention).
+        input_bound: R, the largest 2 norm of a token vector the projections read.
+        upper: bound on |logit| over every input with 2 norm at most R (after the scale and any softcap).
+        reachable: |logit| a constructed valid input reaches through the real modules (0.0 when not run).
+        q_entry_upper: bound on any |q_i| before the scale.
+        k_entry_upper: bound on any |k_i|.
+        method: how ``upper`` was derived: "bilinear", "product (rope)", "qk norm" or "softcap".
+        verdict: "safe", "may_overflow" or "overflows" against the report's target.
+    """
+
     layer: str
     head: int
     kv_head: int
@@ -75,41 +98,60 @@ class HeadBound:
 
     @property
     def gap(self) -> float:
+        """upper / reachable, how loose the bound can be at most; inf when reachable is 0."""
         return self.upper / self.reachable if self.reachable > 0 else math.inf
 
     def line(self, target: str) -> str:
+        """One line summary: bound, reachable value, gap, the format's max and the verdict.
+
+        Args:
+            target: format name, a key of LIMITS, whose max is printed.
+        """
         return (f"{self.layer} head {self.head}: |logit| <= {self.upper:.4g} (reachable {self.reachable:.4g}, "
                 f"gap {self.gap:.2f}x) vs {target} max {LIMITS[target]:.6g}: {self.verdict}")
 
 
 @dataclasses.dataclass
 class LogitReport:
+    """Result of ``check_sites`` / ``check_module``: one HeadBound per head of every attention layer read.
+
+    Args:
+        target: the format checked against, a key of LIMITS.
+        heads: one HeadBound per head.
+        entries_checked: whether q and k entry bounds were part of the verdicts.
+    """
+
     target: str
     heads: List[HeadBound]
     entries_checked: bool
 
     @property
     def worst(self) -> Optional[HeadBound]:
+        """The head with the largest upper bound, None when there are no heads."""
         return max(self.heads, key=lambda h: h.upper) if self.heads else None
 
     @property
     def verdict(self) -> str:
+        """Worst verdict over the heads: "overflows", then "may_overflow", else "safe"."""
         vs = {h.verdict for h in self.heads}
         return "overflows" if "overflows" in vs else "may_overflow" if "may_overflow" in vs else "safe"
 
     def issues(self) -> List[Issue]:
+        """One Issue: TS1051 (safe), TS1052 (may_overflow) or TS1053 (overflows), naming the worst head."""
         code = {"safe": "TS1051", "may_overflow": "TS1052", "overflows": "TS1053"}[self.verdict]
         w = self.worst
         msg = (f"{len(self.heads)} heads against {self.target}; worst {w.line(self.target)}" if w else "no heads")
         return [Issue(code, msg)]
 
     def text(self) -> str:
+        """Human readable report: the overall verdict, then one line per head, largest bound first."""
         lines = [f"attention logit bound against {self.target} (max {LIMITS[self.target]:.6g}): {self.verdict}"]
         for h in sorted(self.heads, key=lambda h: -h.upper):
             lines.append("  " + h.line(self.target) + f" [{h.method}, R {h.input_bound:.4g}]")
         return "\n".join(lines)
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict with target, verdict and every head's fields plus its gap."""
         return {"target": self.target, "verdict": self.verdict,
                 "heads": [dataclasses.asdict(h) | {"gap": h.gap} for h in self.heads]}
 
@@ -129,7 +171,16 @@ def _verdict(h: HeadBound, target: str, entries: bool) -> str:
 
 def norm_bound(kind: str, d: int, weight: Optional[torch.Tensor] = None, bias: Optional[torch.Tensor] = None) -> float:
     """Largest 2 norm of the output of a LayerNorm ("layernorm") or RMSNorm ("rmsnorm") over d
-    features. The normalized vector has 2 norm sqrt(d) * sqrt(var / (var + eps)) <= sqrt(d)."""
+    features. The normalized vector has 2 norm sqrt(d) * sqrt(var / (var + eps)) <= sqrt(d).
+
+    Returns max|weight| sqrt(d), plus ||bias|| for a LayerNorm. Raises ValueError for another kind.
+
+    Args:
+        kind: "layernorm" or "rmsnorm".
+        d: number of normalized features.
+        weight: the norm's gamma, or None for 1.
+        bias: the LayerNorm's beta, or None; ignored for "rmsnorm".
+    """
     g = 1.0 if weight is None else float(weight.detach().to(F64).abs().max())
     r = g * math.sqrt(d)
     if kind == "layernorm" and bias is not None:
@@ -149,7 +200,22 @@ def _spec(w: torch.Tensor) -> float:
 def head_upper(wq: torch.Tensor, wk: torch.Tensor, R: float, scale: float, bq=None, bk=None, rope: bool = False,
                qk_norm: Optional[Tuple[torch.Tensor, torch.Tensor]] = None, softcap: Optional[float] = None
                ) -> Tuple[float, float, float, str]:
-    """(bound on |logit|, bound on |q_i|, bound on |k_i|, method) for one head."""
+    """(bound on |logit|, bound on |q_i|, bound on |k_i|, method) for one head.
+
+    The logit bound is the bilinear form bound, the product bound with RoPE, scale gq gk d_h with QK norm,
+    and is replaced by ``softcap`` when that is smaller. Computed in float64 on the CPU.
+
+    Args:
+        wq: query projection weight of the head, [d_h, d].
+        wk: key projection weight of the head, [d_h, d].
+        R: bound on the 2 norm of the input token vector.
+        scale: factor applied to q . k.
+        bq: query bias [d_h], or None.
+        bk: key bias [d_h], or None.
+        rope: whether rotary position embeddings rotate q and k (selects the product bound).
+        qk_norm: (gamma_q, gamma_k) of a per head RMSNorm on q and k, or None.
+        softcap: logit softcap c, or None.
+    """
     wq, wk = wq.detach().to(F64).cpu(), wk.detach().to(F64).cpu()
     bq = None if bq is None else bq.detach().to(F64).cpu()
     bk = None if bk is None else bk.detach().to(F64).cpu()
@@ -201,7 +267,20 @@ def adversarial_pair(wq, wk, kind: str, gamma=None, beta=None, bq=None, bk=None,
                      ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Two normalized vectors (before the norm's gamma and beta) for a query and a key token whose
     logit is large: start from the top singular pair of W_q^T W_k, then alternate exact best
-    responses. Maximizes |s| (the larger of the positive and negative attempt)."""
+    responses. Maximizes |s| (the larger of the positive and negative attempt).
+
+    Returns (zq, zk), float64 vectors of length d with 2 norm sqrt(d) (mean 0 for a LayerNorm).
+
+    Args:
+        wq: query projection weight of the head, [d_h, d].
+        wk: key projection weight of the head, [d_h, d].
+        kind: "layernorm" or "rmsnorm", the norm in front of the projections.
+        gamma: the norm's weight, or None.
+        beta: the norm's bias, or None.
+        bq: query bias, or None.
+        bk: key bias, or None.
+        rounds: number of alternating best response rounds per sign.
+    """
     wq, wk = wq.detach().to(F64).cpu(), wk.detach().to(F64).cpu()
     d = wq.shape[1]
     g = None if gamma is None else gamma.detach().to(F64).cpu()
@@ -233,7 +312,27 @@ def adversarial_pair(wq, wk, kind: str, gamma=None, beta=None, bq=None, bk=None,
 
 @dataclasses.dataclass
 class AttnSite:
-    """What the bound needs from one attention layer."""
+    """What the bound needs from one attention layer.
+
+    Args:
+        name: module name, used in report lines.
+        wq: query projection weight, [heads * d_h, d].
+        wk: key projection weight, [kv_heads * d_h, d].
+        heads: number of query heads.
+        kv_heads: number of key/value heads.
+        bq: query bias, or None.
+        bk: key bias, or None.
+        norm: "layernorm", "rmsnorm" or None (then ``check_sites`` needs input_bound).
+        gamma: weight of the norm in front, or None.
+        beta: bias of the norm in front, or None.
+        scale: logit scale, or None for 1 / sqrt(d_h).
+        rope: whether rotary position embeddings are applied to q and k.
+        q_norm: weight of a per head RMSNorm on q, or None.
+        k_norm: weight of a per head RMSNorm on k, or None.
+        softcap: logit softcap, or None.
+        logits: callable(zq, zk) returning per head logits through the real modules, or None (then the
+            reachable value is not measured).
+    """
 
     name: str
     wq: torch.Tensor            # [heads * d_h, d]
@@ -257,7 +356,11 @@ def sites_of(model: torch.nn.Module) -> List[AttnSite]:
     """Attention layers Truestar can read: torch.nn.TransformerEncoderLayer and DecoderLayer (their
     self attention; the norm in front when norm_first, else none) and Hugging Face style decoder
     layers with ``self_attn.q_proj`` / ``k_proj`` and an ``input_layernorm`` (Llama, Mistral, Qwen2,
-    Qwen3 with q_norm / k_norm). Other attention is not read (an empty list means nothing found)."""
+    Qwen3 with q_norm / k_norm). Other attention is not read (an empty list means nothing found).
+
+    Args:
+        model: the module whose submodules are scanned.
+    """
     out = []
     for name, mod in model.named_modules():
         if isinstance(mod, (torch.nn.TransformerEncoderLayer, torch.nn.TransformerDecoderLayer)):
@@ -331,7 +434,15 @@ def _hf_logits(ln, at, H, KV, dh, scale):
 def check_sites(sites: Sequence[AttnSite], target: str = "fp16", input_bound: Optional[float] = None,
                 entries: bool = True) -> LogitReport:
     """Per head bounds of every site against ``target`` (fp16, bf16, fp8_e4m3, fp8_e5m2).
-    ``entries``: also check q and k entries against the format (unscaled storage of q and k)."""
+    The reachable value is measured only for sites with a norm and a ``logits`` callable.
+    Raises ValueError for an unknown target or a site without a norm when input_bound is None.
+
+    Args:
+        sites: the attention layers to bound.
+        target: format name, a key of LIMITS.
+        input_bound: largest 2 norm of a token vector, used for sites without a norm in front.
+        entries: also check q and k entries against the format (unscaled storage of q and k).
+    """
     if target not in LIMITS:
         raise ValueError(f"target is one of {', '.join(LIMITS)}, got {target!r}")
     heads = []
@@ -371,6 +482,16 @@ def check_sites(sites: Sequence[AttnSite], target: str = "fp16", input_bound: Op
 
 def check_module(model: torch.nn.Module, target: str = "fp16", input_bound: Optional[float] = None,
                  entries: bool = True) -> LogitReport:
+    """``check_sites`` over the attention layers ``sites_of`` finds in ``model``.
+
+    Raises ValueError when no readable attention layer is found.
+
+    Args:
+        model: a module with torch Transformer layers or Hugging Face style decoder layers.
+        target: format name, a key of LIMITS.
+        input_bound: largest 2 norm of a token vector, for layers without a norm in front.
+        entries: also check q and k entries against the format.
+    """
     sites = sites_of(model)
     if not sites:
         raise ValueError("no attention layer Truestar can read in this model (torch Transformer layers and "
@@ -381,7 +502,14 @@ def check_module(model: torch.nn.Module, target: str = "fp16", input_bound: Opti
 def guard(model: torch.nn.Module, target: str = "fp16", input_bound: Optional[float] = None,
           entries: bool = True) -> LogitReport:
     """Refuse (LogitOverflowError, TS1053) when a valid input reaches a logit outside ``target``;
-    warn (TS1052) when only the upper bound is outside; return the report otherwise."""
+    warn (TS1052) when only the upper bound is outside; return the report otherwise.
+
+    Args:
+        model: the model, as for ``check_module``.
+        target: format name, a key of LIMITS.
+        input_bound: largest 2 norm of a token vector, for layers without a norm in front.
+        entries: also check q and k entries against the format.
+    """
     rep = check_module(model, target, input_bound, entries)
     if rep.verdict == "overflows":
         raise LogitOverflowError(rep)
@@ -392,7 +520,15 @@ def guard(model: torch.nn.Module, target: str = "fp16", input_bound: Optional[fl
 
 def steps_to_limit(history: Sequence[Tuple[int, float]], target: str = "fp16", window: int = 8) -> Optional[float]:
     """Steps until the bound reaches ``target``'s max at the growth rate of the last ``window``
-    (step, bound) pairs (a straight line fit of log bound); None when it is not growing."""
+    (step, bound) pairs (a straight line fit of log bound); None when it is not growing.
+
+    Pairs with a bound <= 0 are skipped; fewer than 2 usable pairs also give None.
+
+    Args:
+        history: (step, bound) pairs in step order.
+        target: format name, a key of LIMITS.
+        window: number of trailing pairs used for the fit.
+    """
     pts = [(float(s), math.log(b)) for s, b in history[-window:] if b > 0]
     if len(pts) < 2:
         return None

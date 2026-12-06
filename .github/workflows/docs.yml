@@ -1,7 +1,7 @@
 name: docs
 
 # Builds the docs site with mkdocs and deploys it to GitHub Pages. Manual dispatch only, so nothing
-# is published until the owner enables Pages and runs it (docs/LAUNCH_CHECKLIST.md).
+# is published until the owner enables Pages and runs it.
 on:
   workflow_dispatch:
 

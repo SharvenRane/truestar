@@ -87,7 +87,9 @@ def mlp():
 
 
 def resnet18(size=64):
-    import torchvision
+    import pytest
+
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
 
     torch.manual_seed(0)
     return _randomize(torchvision.models.resnet18(num_classes=10), 1), (torch.randn(2, 3, size, size),)

@@ -22,12 +22,15 @@ def _runner():
 
 
 R = _runner()
-ITEMS = [it for it in R.collect() if it["kind"] != "page"]      # pages: tests/test_tutorials.py
+ITEMS = [it for it in R.collect() if it["kind"] not in ("page", "shell")]   # pages: tests/test_tutorials.py,
+#                                                    shell: tests/test_doc_shell_blocks.py
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("item", [pytest.param(it, id=it["id"]) for it in ITEMS])
 def test_docs_item_runs(item):
     r = R.run_item(item, timeout=300.0)
+    if r["status"] == "skip" and r.get("category") == "extra":
+        pytest.skip(r["reason"])
     last = (r.get("tail", "").strip().splitlines() or [""])[-1][:300]
     assert r["status"] not in ("fail", "timeout"), f"{r['status']}: {r.get('reason') or last}"

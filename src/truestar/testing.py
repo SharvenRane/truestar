@@ -28,6 +28,12 @@ class DeviceFault(nn.Module):
 
     `device_type="lowp"` corrupts every run that is not float64, on any device, so a CPU only
     check has a faulty backend while its float64 reference stays exact.
+
+    Args:
+        device_type: the device type it corrupts on ("cuda", "mps", "cpu", ...), or "lowp".
+        kind: one of the kinds above.
+        amount: the size of the corruption.
+        from_row: the row (or the count of leading channels, for "region") the kind uses.
     """
 
     def __init__(self, device_type: str = "cuda", kind: str = "scale", amount: float = 0.05,
@@ -39,6 +45,11 @@ class DeviceFault(nn.Module):
         self.from_row = from_row
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return ``x`` unchanged, or corrupted by ``kind`` when it is on ``device_type``.
+
+        Args:
+            x: the input tensor.
+        """
         if self.device_type == "lowp":
             if x.dtype == torch.float64:
                 return x
@@ -106,6 +117,14 @@ class OpFault(TorchDispatchMode):
     with training=False). ``target="state"`` corrupts the tensors the op writes in place (batch
     norm's running statistics) instead of its outputs. ``skip_float64`` leaves float64 calls alone,
     so a CPU fault does not also corrupt the CPU float64 reference.
+
+    Args:
+        op: the ATen overload or packet name.
+        device_type: the device type it corrupts on.
+        amount: floating outputs are multiplied by (1 + amount).
+        when: ``when(args, kwargs)`` returns True for the calls to corrupt; None corrupts every call.
+        target: "output" or "state".
+        skip_float64: leave float64 calls alone.
     """
 
     def __init__(self, op, device_type: str = "cuda", amount: float = 0.5, when=None, target: str = "output",

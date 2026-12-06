@@ -29,11 +29,15 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import ir, triton_conv
 from . import checks as _checks
 from .ir import (Axis, Binary, Const, Dim, Expr, Index, Kernel, Load, Placeholder, Reduce,
-                 Unary, Where, free_axes, top_reduces)
+                 Unary, Where, free_axes, top_reduces, walk)
 
 
 class Unschedulable(Exception):
-    """The kernel does not fit any GPU loop shape. The message says why."""
+    """The kernel does not fit any GPU loop shape. The message says why.
+
+    Args:
+        message: why the kernel does not fit, a str.
+    """
 
 
 class ConfigResourceError(ValueError):
@@ -114,6 +118,10 @@ class TilePlan:
     # names of the outputs with one value per row (over ``rows`` only): a row reduction kernel may
     # also store a row statistic next to its outputs over (rows, lane) (_plan_tile_rows)
     row_outputs: frozenset = frozenset()
+    # the two trailing output axes (H, W) when the lane runs over their product: ``lane`` is then
+    # an axis of size H * W that no expression names, lane l stands for (l // W, l % W), and the
+    # reductions run over that product (a batch norm's sums over a channel's pixels, _plan_tile_rows)
+    lane_split: Tuple[Axis, ...] = ()
 
 
 @dataclass
@@ -145,6 +153,10 @@ class ContractionPlan:
     # squares of an RMSNorm in front of a projection). The kernel computes them once per program
     # before the K loop, in an order fixed by PRE_LANES, so the norm needs no kernel of its own.
     pre: Tuple = ()
+    # a float64 contraction (a kernel writing a float64 output: a float64 island of a float32
+    # program, compiler/lower.py is_island): float64 operands, float64 dots and accumulator, one
+    # program along K (the split K workspace holds float32 partials)
+    f64: bool = False
 
 
 @dataclass
@@ -287,21 +299,74 @@ def _plan_tile_rows(k: Kernel) -> TilePlan:
     msg = "outputs of one GPU kernel must share the same axes"
     if len(axes0) < 2:
         raise Unschedulable(msg)
-    rows, lane = tuple(axes0[:-1]), axes0[-1]
     rowouts = [o for o in k.outputs[1:] if o.axes != axes0]
+    reds = k.reduces()
+    if not reds:
+        raise Unschedulable(msg + " (a row output needs a row reduction)")
+    split = _lane_split(k, rowouts, reds)
+    if split is not None:
+        return split
+    rows, lane = tuple(axes0[:-1]), axes0[-1]
     for o in rowouts:
         # the rows, then any number of unit axes (a kept dim of the reduction)
         tail = o.axes[len(rows):]
         if tuple(o.axes[:len(rows)]) != rows or any(a.size != 1 for a in tail) or lane in free_axes(o.expr):
             raise Unschedulable(msg)
-    reds = k.reduces()
-    if not reds:
-        raise Unschedulable(msg + " (a row output needs a row reduction)")
     p = _plan_tile(k, reds)
     if p.lane != lane:
         raise Unschedulable(msg + " (the reductions do not run along the last axis)")
     p.row_outputs = frozenset(o.name for o in rowouts)
     return p
+
+
+def _lane_split(k: Kernel, rowouts, reds: List[Reduce]) -> Optional[TilePlan]:
+    """The plan of a row program whose lane runs over the product of the two trailing output
+    axes (H, W), or None. A batch norm backward reads the incoming gradient once per element for
+    the input gradient (over [B, C, H, W]) and sums it, and its product with the normalized
+    input, over each (b, c) row of H * W pixels (the first stage of the weight and bias
+    gradients, one reduction over the merged pixel axis, lower._reduce_runs). With the lane over
+    H * W the rows are (B, C) and each reduction is the one the first stage's own kernel runs:
+    the same rows, reduced size and so the same launch config (default_config of a tile
+    reduction follows the reduced size only), the same block layout and order, the same bits.
+
+    Holds when every output that is not a row output spans the axes of output 0, the row outputs
+    are over (B, C) and two unit axes, no output or reduction names a reduction's axis outside it,
+    H and W are static and H * W is the size every reduction runs over."""
+    axes0 = k.outputs[0].axes
+    if len(axes0) < 3 or not rowouts:
+        return None
+    h, w = axes0[-2], axes0[-1]
+    rows = tuple(axes0[:-2])
+    if not all(isinstance(a.size, int) and not isinstance(a.size, bool) for a in (h, w)):
+        return None
+    sizes = {r.axis.size for r in reds}
+    if len(sizes) != 1 or next(iter(sizes)) != h.size * w.size or h.size == 1 or w.size == 1:
+        return None
+    for o in rowouts:
+        tail = o.axes[len(rows):]
+        if tuple(o.axes[:len(rows)]) != rows or len(tail) not in (0, 2) or any(a.size != 1 for a in tail)                 or {h, w} & free_axes(o.expr):
+            return None
+    for o in k.outputs:
+        if o.name not in {x.name for x in rowouts} and (o.axes != axes0 or any(isinstance(n, Reduce) for n in ir.walk(o.expr))):
+            return None     # the outputs over (rows, H, W) read no reduction (_split_outputs)
+    red_axes = {r.axis for r in reds}
+    for r in reds:
+        if free_axes(r) & (red_axes | {h, w}) or _is_outer_product(r):
+            return None
+    lane = Axis(f"{h.name}_{w.name}_lane", h.size * w.size)
+    p = TilePlan(axes0, lane, rows, reds, h.size * w.size)
+    p.row_outputs = frozenset(o.name for o in rowouts)
+    p.lane_split = (h, w)
+    return p
+
+
+def _lane_ctx(p: TilePlan, ctx: "Ctx", lane: str = "lane", mask: str = "lmask") -> "Ctx":
+    """ctx with the lane: the lane axis itself, or for a split lane (``TilePlan.lane_split``) the
+    two trailing output axes as the quotient and remainder of the lane index by W."""
+    if p.lane_split:
+        h, w = p.lane_split
+        return ctx.extend({h: (f"({lane} // {w.size})", mask), w: (f"({lane} % {w.size})", mask)})
+    return ctx.extend({p.lane: (lane, mask)})
 
 
 def _plan_tile(k: Kernel, reds: List[Reduce]) -> TilePlan:
@@ -805,6 +870,30 @@ def _scale_expr(e: Expr, c: float) -> Expr:
 
 
 _NEUTRAL = {"sum": "0.0", "max": "float('-inf')", "min": "float('inf')"}
+# max and min propagate NaN, as torch and the float64 reference do. Triton's defaults (tl.maximum,
+# tl.minimum, and the combine of tl.max and tl.min) are maxnum / minnum, which return the number
+# when one side is NaN: a GPU max over a row with a NaN gave the row's largest number. On NVIDIA
+# the NaN form is one instruction (max.NaN.f32); on numbers both forms give the same bits.
+_PROPAGATE_NAN = "propagate_nan=tl.PropagateNan.ALL"
+
+
+def _extreme(op: str, a: str, b: str) -> str:
+    """Code for max(a, b) or min(a, b) (op "max"/"maximum" or "min"/"minimum"), NaN propagating."""
+    fn = "tl.maximum" if op in ("max", "maximum") else "tl.minimum"
+    return f"{fn}({a}, {b}, {_PROPAGATE_NAN})"
+
+
+def _combine(op: str, acc: str, v: str) -> str:
+    """acc combined with v by a reduction's op (sum, max or min)."""
+    return f"{acc} + {v}" if op == "sum" else _extreme(op, acc, v)
+
+
+def _reduce_call(op: str, x: str) -> str:
+    """A whole block reduction over axis 1, kept as (BR, 1): tl.sum, or max / min through the NaN
+    propagating combines of HEADER."""
+    if op == "sum":
+        return f"tl.sum({x}, axis=1, keep_dims=True)"
+    return f"tl.reduce({x}, 1, {'_ts_max' if op == 'max' else '_ts_min'}, keep_dims=True)"
 
 
 class Ctx:
@@ -854,6 +943,7 @@ class Emitter:
         self.lines: List[str] = []
         self.ind = 1
         self.scopes: List[Dict[str, str]] = [{}]
+        self.floor = 0      # scopes below this index are not searched (isolate)
         self.n = 0
         self.values: Dict[Expr, str] = {}   # reductions and placeholders already computed
         # math dtype: float32, or float64 for a kernel that writes a float64 output (a float64 island
@@ -873,7 +963,7 @@ class Emitter:
         self.lines.append("    " * self.ind + s)
 
     def var(self, code: str, prefix="t") -> str:
-        for sc in reversed(self.scopes):
+        for sc in reversed(self.scopes[self.floor:]):
             if code in sc:
                 return sc[code]
         name = f"{prefix}{self.n}"
@@ -891,6 +981,12 @@ class Emitter:
         self.scopes.append({})
         self.ind += 1
 
+    def isolate(self):
+        """From here on no value emitted before is reused (each load and each operation is
+        emitted again), so what follows shares no value with what came before."""
+        self.scopes.append({})
+        self.floor = len(self.scopes) - 1
+
     def pop(self):
         self.scopes.pop()
         self.ind -= 1
@@ -905,9 +1001,17 @@ class Emitter:
             return triton_conv.emit_strided_load(self, n, ctx, raw)
         b = n.buffer
         off, masks = [], []
+        last = len(n.index) - 1
         for d, a in enumerate(n.index):
             if isinstance(a, Axis):
                 idx, mk = ctx.m[a]
+                if b.vec and d == last:
+                    # vectors of at most b.vec elements along the lanes (ir.Buffer.vec): the lane
+                    # index is an arange, contiguous over the whole block, so the hint holds
+                    if idx != "lane":
+                        raise ir.IRError(f"internal: buffer {b.name} asks for loads of {b.vec} elements "
+                                      f"along its last dim, which this kernel reads at {idx}, not the lanes")
+                    idx = f"tl.max_contiguous(lane, [1, {b.vec}])"
                 off.append(f"({idx}) * st_{b.name}_{d}")
                 if mk and mk not in masks:
                     masks.append(mk)
@@ -916,7 +1020,7 @@ class Emitter:
         offs = " + ".join(off) if off else "0"
         mask = " & ".join(masks)
         code = f"tl.load(p_{b.name} + {offs}" + (f", mask={mask}, other=0.0)" if mask else ")")
-        fresh = not any(code in sc for sc in self.scopes)
+        fresh = not any(code in sc for sc in self.scopes[self.floor:])
         v = self.var(code, "ld")
         if fresh and self.load_checks.get(b.name):
             # a buffer written by a torch step (convolution, fallback) is checked where a kernel
@@ -953,7 +1057,8 @@ class Emitter:
         if isinstance(e, Unary):
             x = self.ex(e.x, ctx)
             code = {
-                "neg": f"-({x})", "exp": f"tl.exp({x})", "log": f"tl.log({x})",
+                "neg": f"-({x})", "exp": f"_ts_exp({x})" if self.cdt == "tl.float32" else f"tl.exp({x})",
+                "log": f"tl.log({x})",
                 "sqrt": f"tl.math.sqrt_rn({x})" if self.cdt == "tl.float32" else f"tl.sqrt({x})",
                 "rsqrt": f"tl.rsqrt({x})",
                 "sigmoid": f"tl.sigmoid({x})", "tanh": f"libdevice.tanh({x})",
@@ -985,10 +1090,8 @@ class Emitter:
                 code = f"tl.math.div_rn({af}, {bf})"
             elif e.op in sym:
                 code = f"({a}) {sym[e.op]} ({b})"
-            elif e.op == "maximum":
-                code = f"tl.maximum({a}, {b})"
             else:
-                code = f"tl.minimum({a}, {b})"
+                code = _extreme(e.op, a, b)
             if e.op in self.opts.get("_break", {}):
                 code = self.opts["_break"][e.op](a, b)
             if e.op == "div" and "div" in self.checks and _checks.may_be_zero(e.b):
@@ -1073,9 +1176,17 @@ def _dot_dtype(*exprs: Expr) -> str:
 
 
 def _precision_arg(dt: str, opts) -> str:
+    if dt == "float64":     # Triton's dot defaults to a float32 result; a float64 accumulator needs it said
+        return ", out_dtype=tl.float64"
     if dt != "float32":
         return ""
     return ", input_precision=\"tf32\"" if opts.get("allow_tf32") else ", input_precision=\"ieee\""
+
+
+def _x3(dt: str, opts) -> bool:
+    """True when a float32 attention product runs as three float16 tensor core products
+    (``_ts_x3``, X3_SOURCE; kernel/compiler.py sets ``f32_x3`` from TRUESTAR_ATTENTION_F32)."""
+    return dt == "float32" and bool(opts.get("f32_x3")) and not _exact_tc(dt, opts)
 
 
 def _exact_tc(dt: str, opts) -> bool:
@@ -1163,17 +1274,23 @@ def _store_checks(em: Emitter, o: ir.Output, v: str, mask: str):
 def _tile_full(p: TilePlan, o: ir.Output) -> bool:
     """True when an output expression already spans the (rows, lanes) block."""
     F = free_axes(o.expr)
-    return (p.lane is None or p.lane in F) and any(a in F for a in p.rows)
+    lane = p.lane is None or p.lane in F or (bool(p.lane_split) and set(p.lane_split) <= F)
+    return lane and any(a in F for a in p.rows)
 
 
-def _emit_osum(em: "Emitter", r: Reduce, ctx: "Ctx", looped: bool, R: str) -> str:
+def _emit_osum(em: "Emitter", r: Optional[Reduce], ctx: "Ctx", looped: bool, R: str,
+               x_tile: Optional[str] = None, rows: str = "BR") -> str:
     """An order free sum per row (kernel/ordersum.py has the definition and proofs): the row's
     anchor exponent (a max of exponent fields), then every float32 term as an exact int64 on the
     anchor's grid, an int64 sum (associative: any block size or order gives the same total), and
-    one rounding to float32. Looped rows evaluate the body twice (one pass per step)."""
+    one rounding to float32. Looped rows evaluate the body twice (one pass per step). ``x_tile``:
+    the (rows, BC) float32 terms already emitted, masked lanes +0 (_emit_osum_stack)."""
     def terms():
-        body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
-        x = em.var(f"tl.where(lmask, ({body}) + tl.zeros((BR, BC), tl.float32), 0.0)", "ox")
+        if x_tile is not None:
+            x = x_tile
+        else:
+            body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
+            x = em.var(f"tl.where(lmask, ({body}) + tl.zeros(({rows}, BC), tl.float32), 0.0)", "ox")
         bits = em.var(f"{x}.to(tl.int32, bitcast=True)", "ob")
         e = em.var(f"({bits} >> 23) & 255", "oe")
         return bits, e
@@ -1186,16 +1303,16 @@ def _emit_osum(em: "Emitter", r: Reduce, ctx: "Ctx", looped: bool, R: str) -> st
 
     emax = em.fresh("oemax")
     if looped:
-        em.line(f"{emax} = tl.full((BR, 1), 1, tl.int32)")
+        em.line(f"{emax} = tl.full(({rows}, 1), 1, tl.int32)")
         loop_head()
         _, e = terms()
         em.line(f"{emax} = tl.maximum({emax}, tl.max(tl.where({e} == 255, 1, tl.maximum({e}, 1)), "
                 f"axis=1, keep_dims=True))")
         em.pop()
     acc = em.fresh("oacc")
-    em.line(f"{acc} = tl.zeros((BR, 1), tl.int64)")
+    em.line(f"{acc} = tl.zeros(({rows}, 1), tl.int64)")
     flags = em.fresh("oflags")   # bit 2: a NaN, bit 1: a +inf, bit 0: a -inf
-    em.line(f"{flags} = tl.zeros((BR, 1), tl.int32)")
+    em.line(f"{flags} = tl.zeros(({rows}, 1), tl.int32)")
     if looped:
         loop_head()
     bits, e = terms()
@@ -1232,6 +1349,55 @@ def _emit_osum(em: "Emitter", r: Reduce, ctx: "Ctx", looped: bool, R: str) -> st
     return em.var(f"tl.where((({flags} & 4) != 0) | (({flags} & 3) == 3), float('nan'), {f})", "osum")
 
 
+# Order free sums of one row each, side by side (_emit_osum_stack): at most this many terms per stacked
+# tile, so a tile kernel with many such sums runs them in groups of STACK_ELEMS // BC rows.
+STACK_ELEMS = 8192
+
+
+def stacks_osums(p, looped: bool = False) -> bool:
+    """True when the one row program of a tile kernel computes its order free sums side by side, one
+    per row of a stacked tile (_emit_osum_stack): two or more sums, all order free, over a static
+    length, with a static row count of one and no output over the lanes. The gradient norm of a same
+    bits training step is such a kernel: 20 sums of 64 terms each, one after another in one program
+    before (0.557 ms on an RTX 5060 Laptop, reports/xvendor_profile_0.3.md item 5)."""
+    if looped or p.lane is not None or getattr(p, "lane_split", None) or len(p.reduces) < 2:
+        return False
+    if not all(r.op == "osum" for r in p.reduces) or not isinstance(p.rsize, int):
+        return False
+    if not p.rows or not all(isinstance(a.size, int) for a in p.rows) or _prod(p.rows, {}) != 1:
+        return False        # (a program without a row axis stores to a scalar pointer: left as it was)
+    return not unrolled(p) and not unrolled_when_short(p)
+
+
+def _emit_osum_stack(em: "Emitter", p, ctx: "Ctx", R: str) -> None:
+    """The order free sums of a one row tile kernel (stacks_osums) side by side: sum j's terms are
+    row j of a (NR, BC) tile, NR the group size rounded up to a power of two, and one order free sum
+    per row reduces them all at once (its anchor, int64 total and flags are per row). Row j holds
+    exactly the terms the sum alone would have (lanes past the length +0, as there), so each row's
+    value is that sum's: the definition is per row and order free (docs/ORDER_FREE_SUM.md). The
+    value is read out of the row on its integer bits (the other rows add 0) and used by the outputs
+    in the program's own order, so the outputs' bits do not change. Row axes are index 0: the
+    kernel has one row."""
+    bc = max(16, _pow2(p.rsize))
+    group = max(2, STACK_ELEMS // bc)
+    c0 = Ctx({a: ("0", None) for a in p.rows}, ctx.syms)
+    reds = list(p.reduces)
+    for g0 in range(0, len(reds), group):
+        part = reds[g0:g0 + group]
+        nr = _pow2(len(part))
+        rid = em.var(f"tl.arange(0, {nr})[:, None]", "srid")
+        xs = em.fresh("sx")
+        em.line(f"{xs} = tl.zeros(({nr}, BC), tl.float32)")
+        for j, r in enumerate(part):
+            body = em.ex(r.body, c0.extend({r.axis: ("lane", "lmask")}))
+            em.line(f"{xs} = tl.where(lmask & ({rid} == {j}), ({body}) + tl.zeros(({nr}, BC), tl.float32), {xs})")
+        tot = _emit_osum(em, None, c0, False, R, x_tile=xs, rows=str(nr))
+        tb = em.var(f"{tot}.to(tl.int32, bitcast=True)", "sb")
+        for j, r in enumerate(part):
+            em.values[r] = em.var(f"tl.sum(tl.where({rid} == {j}, {tb}, 0), axis=0, keep_dims=True)"
+                                  f".to(tl.float32, bitcast=True)", "sv")
+
+
 def _ordersum_bits() -> int:
     from .ordersum import PRECISION_BITS
     return PRECISION_BITS
@@ -1248,7 +1414,121 @@ def _row_ctx(ctx: Ctx, o: ir.Output) -> Ctx:
     return ctx.extend(extra) if extra else ctx
 
 
+# Rows of one looped column reduction program (looped_rows): each row is computed by its own copy of
+# the one row program, the copies side by side in one chunk loop.
+LOOPED_COLUMN_ROWS = 4
+
+
+def looped_rows(p: TilePlan) -> int:
+    """Rows one program of the looped tile kernel (kern_loop) reduces. A column sum (a bias
+    gradient: 8192 x 512 summed over its 8192 rows) loads one element per row of the input from each
+    row of its reduced axis: the rows of the kernel lie next to each other in memory and the reduced
+    axis strides over them. One row per program (BR 1) then reads 2 or 4 bytes of every 32 byte
+    sector it fetches (178 GB/s on an L40S). With LOOPED_COLUMN_ROWS rows per program the rows'
+    loads of one chunk come together and share their sectors. Each row is still computed by its
+    own copy of the one row program, with (1, BC) blocks, so each row adds the same terms in the
+    same order as with one row per program: the same bits (tests/test_looped_column_sum.py). Taken
+    when every load of every reduction indexes its last dimension by a row axis and nothing is
+    stored over the lanes; a function of the kernel's loop shape only."""
+    if p.lane is not None or getattr(p, "lane_split", None) or not p.reduces:
+        return 1
+    if any(r.op == "osum" for r in p.reduces):
+        return 1
+    rows = set(p.rows)
+    loads = [n for r in p.reduces for n in walk(r.body) if isinstance(n, Load)]
+    if not loads:
+        return 1
+    for n in loads:
+        if n.is_strided or not n.index or not isinstance(n.index[-1], Axis) or n.index[-1] not in rows:
+            return 1
+    return LOOPED_COLUMN_ROWS
+
+
+def _gen_looped_columns(k: Kernel, p: TilePlan, opts, nrows: int) -> str:
+    """kern_loop of a looped column reduction (looped_rows): nrows rows per program, row j of the
+    program computed by copy j of the one row program (BR is 1). The copies run their chunk loops
+    in one loop, each with its own loads, block sums and accumulator; then each stores its row."""
+    em = Emitter(k, opts)
+    sig = _signature(k, bool(em.checks)) + ["ROWS", "LANES", "BR: tl.constexpr", "BC: tl.constexpr"]
+    head = [_jit_line(sig), f"def kern_loop({', '.join(sig)}):"]
+    em.line("pid_r = tl.program_id(0)")
+    ctxs = []
+    for j in range(nrows):
+        row = em.var(f"(pid_r * {nrows} + {j}) * BR + tl.arange(0, BR)[:, None]", "row")
+        rmask = em.var(f"{row} < ROWS", "rmask")
+        rows = _decompose(em, p.rows, row)
+        ctxs.append((Ctx({a: (rows[a], rmask) for a in p.rows}, {}), rmask))
+    R = em.size(p.rsize)
+    vals: List[Dict[Expr, str]] = [{} for _ in range(nrows)]
+    for r in p.reduces:
+        neutral = _NEUTRAL[r.op]
+        accs = []
+        for j in range(nrows):
+            acc = em.fresh("acc")  # mutable: never shared through CSE
+            em.line(f"{acc} = tl.full((BR, 1), {neutral}, tl.float32)")
+            accs.append(acc)
+        em.line(f"for off in range(0, {R}, BC):")
+        em.push()
+        em.line("lane = off + tl.arange(0, BC)[None, :]")
+        em.line(f"lmask = lane < {R}")
+        # every copy's loads and terms first, then the block sums: a block sum synchronizes the
+        # program's threads, and the loads of all rows of one chunk are then in flight together
+        bodies = []
+        for j, (ctx, _) in enumerate(ctxs):
+            em.values = vals[j]
+            bodies.append(em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")})))
+        for j, body in enumerate(bodies):
+            part = em.var(_reduce_call(r.op, f"tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
+                                              f"{neutral})"))
+            em.line(f"{accs[j]} = {_combine(r.op, accs[j], part)}")
+        em.pop()
+        for j in range(nrows):
+            vals[j][r] = accs[j]
+    for j, (ctx, rmask) in enumerate(ctxs):
+        em.values = vals[j]
+        outs = [em.ex(o.expr, ctx) for o in k.outputs]      # values first, then the stores
+        for o, val in zip(k.outputs, outs):
+            _store(em, o, ctx, val, "(BR, 1)", rmask, full=_tile_full(p, o))
+    return "\n".join(head + em.lines)
+
+
+# looped_groups on: the reductions of a looped tile kernel share chunk loops (tests turn it off to
+# compare against a loop per reduction)
+SHARED_LOOPS = True
+
+
+def looped_groups(reduces: Sequence[Reduce]) -> List[List[Reduce]]:
+    """The reductions of a looped tile kernel (kern_loop) that share one chunk loop: runs of
+    consecutive sums, maxima and minima (not order free sums, which take two passes of their own)
+    none of which reads another of its run. A batch norm backward sums g * xhat and g over each
+    channel's N * H * W: with a loop per sum the stem's kernel read g from memory twice. In one loop
+    each reduction still takes the same block reduction (tl.sum of the same (BR, BC) block, at the
+    same BC and warps) of the same chunk and folds it into its own accumulator in the same chunk
+    order, so every sum adds the same values in the same order: the same bits
+    (tests/test_looped_shared_loop.py). ``reduces``: a plan's, in dependency order (inner first). A
+    function of the kernel only."""
+    if not SHARED_LOOPS:
+        return [[r] for r in reduces if r.op != "osum"]
+    out: List[List[Reduce]] = []
+    run: List[Reduce] = []
+    for r in reduces:
+        if r.op == "osum":
+            if run:
+                out.append(run)
+            run = []
+            continue
+        if run and any(isinstance(n, Reduce) for n in walk(r.body)):
+            out.append(run)      # it may read a reduction of the run: a loop after the run's
+            run = []
+        run.append(r)
+    if run:
+        out.append(run)
+    return out
+
+
 def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
+    if looped and looped_rows(p) > 1:
+        return _gen_looped_columns(k, p, opts, looped_rows(p))
     em = Emitter(k, opts)
     sig = _signature(k, bool(em.checks)) + ["ROWS", "LANES", "BR: tl.constexpr", "BC: tl.constexpr"]
     name = "kern_loop" if looped else "kern"
@@ -1275,10 +1555,47 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
         return "\n".join(head + em.lines)
     R = em.size(p.rsize)
     unroll = unrolled(p) and not looped
+    short = unrolled_when_short(p) and not looped
     if not looped and not unroll:
         em.line("lane = tl.arange(0, BC)[None, :]")
         em.line(f"lmask = lane < {R}")
+    stacked = stacks_osums(p, looped)
+    if stacked:
+        _emit_osum_stack(em, p, ctx, R)
+    groups = {id(r): g for g in looped_groups(p.reduces) for r in g} if looped else {}
+    out_in_loop = looped and outputs_in_reduction_loop(p)
     for r in p.reduces:
+        if stacked:
+            continue
+        if short:
+            # the reduced size is symbolic: at most UNROLL_MAX terms are added first to last, as the
+            # static kernel of that size writes them out (unrolled), else a block reduction as before
+            acc = em.fresh("acc")
+            neutral = _NEUTRAL[r.op]
+            em.line(f"if {R} <= {UNROLL_MAX}:")
+            em.push()
+            saved = dict(em.values)
+            run = None
+            for t in range(UNROLL_MAX):
+                at = em.var(f"tl.full((1, 1), {t}, tl.int32)", "u")
+                ok = None if t == 0 else em.var(f"{at} < {R}", "um")
+                body = em.ex(r.body, ctx.extend({r.axis: (at, ok)}))
+                term = em.var(f"{body} + tl.zeros((BR, 1), {em.cdt})")
+                run = term if run is None else em.var(f"tl.where({ok}, {_combine(r.op, run, term)}, {run})")
+            em.line(f"{acc} = {run}")
+            em.values = saved
+            em.pop()
+            em.line("else:")
+            em.push()
+            saved = dict(em.values)
+            body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
+            v = em.var(_reduce_call(r.op, f"tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
+                                          f"{neutral})"), "red")
+            em.line(f"{acc} = {v}")
+            em.values = saved
+            em.pop()
+            em.values[r] = acc
+            continue
         if unroll:
             # written out term by term, first to last: ((t0 + t1) + t2) + ... (unrolled)
             acc = None
@@ -1289,36 +1606,47 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
                 if acc is None:
                     acc = term
                 else:
-                    acc = em.var({"sum": f"{acc} + {term}", "max": f"tl.maximum({acc}, {term})",
-                                  "min": f"tl.minimum({acc}, {term})"}[r.op])
+                    acc = em.var(_combine(r.op, acc, term))
             em.values[r] = acc
             continue
         if r.op == "osum":
             em.values[r] = _emit_osum(em, r, ctx, looped, R)
             continue
         neutral = _NEUTRAL[r.op]
-        fn = {"sum": "tl.sum", "max": "tl.max", "min": "tl.min"}[r.op]
         if looped:
-            acc = em.fresh("acc")  # mutable: never shared through CSE
-            em.line(f"{acc} = tl.full((BR, 1), {neutral}, tl.float32)")
+            if r in em.values:
+                continue        # computed in the chunk loop of an earlier reduction (looped_groups)
+            group = groups[id(r)]
+            accs = []
+            for g in group:
+                acc = em.fresh("acc")  # mutable: never shared through CSE
+                em.line(f"{acc} = tl.full((BR, 1), {_NEUTRAL[g.op]}, tl.float32)")
+                accs.append(acc)
             em.line(f"for off in range(0, {R}, BC):")
             em.push()
             em.line("lane = off + tl.arange(0, BC)[None, :]")
             em.line(f"lmask = lane < {R}")
-            body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
-            part = em.var(f"{fn}(tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
-                          f"{neutral}), axis=1, keep_dims=True)")
-            comb = {"sum": f"{acc} + {part}", "max": f"tl.maximum({acc}, {part})",
-                    "min": f"tl.minimum({acc}, {part})"}[r.op]
-            em.line(f"{acc} = {comb}")
+            # each reduction's terms and block reduction in turn (a load the bodies share is emitted
+            # once), folded into its own accumulator as in a loop of its own; a term lives until
+            # its own block reduction only (the gradient norm kernel has 30 sums)
+            for g, acc in zip(group, accs):
+                body = em.ex(g.body, ctx.extend({g.axis: ("lane", "lmask")}))
+                part = em.var(_reduce_call(g.op, f"tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
+                                                 f"{_NEUTRAL[g.op]})"))
+                em.line(f"{acc} = {_combine(g.op, acc, part)}")
+            if out_in_loop:
+                _split_outputs_in_loop(em, k, p, ctx)
             em.pop()
-            em.values[r] = acc
+            for g, acc in zip(group, accs):
+                em.values[g] = acc
         else:
             body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
-            v = em.var(f"{fn}(tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
-                       f"{neutral}), axis=1, keep_dims=True)", "red")
+            v = em.var(_reduce_call(r.op, f"tl.where(lmask, {body} + tl.zeros((BR, BC), tl.float32), "
+                                          f"{neutral})"), "red")
             em.values[r] = v
-    if p.lane is None:
+    if p.lane_split:
+        _split_outputs(em, k, p, ctx, looped, R, row_only=out_in_loop)
+    elif p.lane is None:
         vals = [em.ex(o.expr, ctx) for o in k.outputs]      # values first, then the stores (above)
         for o, val in zip(k.outputs, vals):
             _store(em, o, ctx, val, "(BR, 1)", "rmask", full=_tile_full(p, o))
@@ -1333,14 +1661,14 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
         em.push()
         em.line("lane = off + tl.arange(0, BC)[None, :]")
         em.line(f"lmask = lane < {R}")
-        c = ctx.extend({p.lane: ("lane", "lmask")})
+        c = _lane_ctx(p, ctx)
         full = [o for o in k.outputs if o.name not in p.row_outputs]
         vals = [em.ex(o.expr, c) for o in full]
         for o, val in zip(full, vals):
             _store(em, o, c, val, "(BR, BC)", "rmask & lmask", full=_tile_full(p, o))
         em.pop()
     else:
-        c = ctx.extend({p.lane: ("lane", "lmask")})
+        c = _lane_ctx(p, ctx)
         vals = [em.ex(o.expr, _row_ctx(ctx, o) if o.name in p.row_outputs else c) for o in k.outputs]
         for o, val in zip(k.outputs, vals):
             if o.name in p.row_outputs:
@@ -1350,10 +1678,79 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
     return "\n".join(head + em.lines)
 
 
+# outputs_in_reduction_loop on (tests turn it off to compare against a loop of their own)
+SHARED_OUTPUT_LOOP = True
+
+
+def outputs_in_reduction_loop(p: TilePlan) -> bool:
+    """True when the looped program of a split lane plan (``_lane_split``: its outputs over
+    (rows, H, W) read no reduction) computes those outputs in its one reduction chunk loop, after
+    the chunk's block reductions, instead of in a loop of their own. The stem batch norm backward
+    of resnet18 then reads each element of g once from memory for both sums and the input
+    gradient (it read it twice). Taken when every reduction is in one chunk loop (looped_groups
+    gives one group of all of them). The outputs are computed from loads of their own
+    (``Emitter.isolate``), as in a loop of their own, so they share no value with the sums; the
+    sums are the same block reductions in the same order. Each chunk's outputs are stored after
+    the chunk's block reductions, which read the chunk first, and no later chunk is read again, so
+    an output written over an input (compiler/memory.py) is safe as before."""
+    if not SHARED_OUTPUT_LOOP or not p.lane_split or not p.reduces:
+        return False
+    groups = looped_groups(p.reduces)
+    return len(groups) == 1 and len(groups[0]) == len(p.reduces)
+
+
+def _split_outputs_in_loop(em: Emitter, k: Kernel, p: TilePlan, ctx: Ctx) -> None:
+    """The outputs over (rows, H, W) of a split lane plan inside its reduction chunk loop
+    (outputs_in_reduction_loop), on the loop's lane, from loads of their own."""
+    floor = em.floor
+    em.isolate()
+    em.line("lane_o = lane")
+    em.line("lmask_o = lmask")
+    c = _lane_ctx(p, ctx, "lane_o", "lmask_o")
+    full = [o for o in k.outputs if o.name not in p.row_outputs]
+    vals = [em.ex(o.expr, c) for o in full]
+    for o, val in zip(full, vals):
+        _store(em, o, c, val, "(BR, BC)", "rmask & lmask_o", full=_tile_full(p, o))
+    em.scopes.pop()         # the isolated scope (no indent of its own)
+    em.floor = floor
+
+
+def _split_outputs(em: Emitter, k: Kernel, p: TilePlan, ctx: Ctx, looped: bool, R: str,
+                   row_only: bool = False) -> None:
+    """The outputs of a row program whose lane runs over H * W (``_lane_split``). The reductions
+    above are emitted as in the kernel of the reductions alone; the row outputs are stored as that
+    kernel stores them (one value per row, no lane); then the outputs over (rows, H, W) are
+    computed from loads of their own (``Emitter.isolate``): they read no reduction (_lane_split)
+    and share no value with the sums, so nothing ties the sums' register layout to theirs, and
+    the stores of the row outputs come between the two parts."""
+    rowouts = [o for o in k.outputs if o.name in p.row_outputs]
+    vals = [em.ex(o.expr, _row_ctx(ctx, o)) for o in rowouts]
+    for o, val in zip(rowouts, vals):
+        _store(em, o, _row_ctx(ctx, o), val, "(BR, 1)", "rmask",
+               full=any(a in free_axes(o.expr) for a in p.rows))
+    if row_only:
+        return              # the other outputs were stored in the reduction loop
+    full = [o for o in k.outputs if o.name not in p.row_outputs]
+    em.isolate()
+    if looped:
+        em.line(f"for off_o in range(0, {R}, BC):")
+        em.push()
+        em.line("lane_o = off_o + tl.arange(0, BC)[None, :]")
+    else:
+        em.line("lane_o = tl.arange(0, BC)[None, :]")
+    em.line(f"lmask_o = lane_o < {R}")
+    c = _lane_ctx(p, ctx, "lane_o", "lmask_o")
+    vals = [em.ex(o.expr, c) for o in full]
+    for o, val in zip(full, vals):
+        _store(em, o, c, val, "(BR, BC)", "rmask & lmask_o", full=_tile_full(p, o))
+    if looped:
+        em.pop()
+
+
 # ---------------------------------------------------------------- contraction
 
 
-def _acc_zero(opts) -> str:
+def _acc_zero(opts, dt: str = "float32") -> str:
     """The zero a contraction's or a convolution's K sum starts from, in every mode: a zero Triton
     cannot see through (the program index times 0.0, which is +0.0).
 
@@ -1374,8 +1771,10 @@ def _acc_zero(opts) -> str:
     implicit GEMM convolution (triton_conv.gen_conv), whose K loop is one trip for a 1 x 1
     convolution with at most BK channels and for a flat K at most BK: with a bias the bits followed
     BK there in the same way (tests/test_conv_kernels.py). The cost is one add of +0.0 per output
-    tile. `opts` is unused and kept for the callers."""
-    return "tl.zeros((BM, BN), tl.float32) + pid.to(tl.float32) * 0.0"
+    tile. `opts` is unused and kept for the callers. `dt`: the accumulator dtype, float64 for a
+    float64 contraction (ContractionPlan.f64), float32 otherwise."""
+    tl_dt = "tl.float64" if dt == "float64" else "tl.float32"
+    return f"tl.zeros((BM, BN), {tl_dt}) + pid.to({tl_dt}) * 0.0"
 
 
 def _contraction_head(em: Emitter, p: ContractionPlan):
@@ -1415,11 +1814,15 @@ def _mrow(p) -> str:
     return "rmm[:, None]" if p.fold else "rm[:, None]"
 
 
-def _ws_offset(em: Emitter, p: ContractionPlan, split: str) -> str:
-    """Offset into the split K workspace, laid out [SPLIT_K, batch, M, N] in float32."""
+def _ws_offset(em: Emitter, p: ContractionPlan, split: str, t: int = 0) -> str:
+    """Offset into the split K workspace, laid out [slots, sums, batch, M, N] in float32: one slot
+    per program along K (or per deterministic K chunk), and in it one partial per sum over K (the
+    contraction's own, then its twins')."""
     M, N = _rows_code(em, p), em.size(p.n.size)
     nb = " * ".join(f"({em.size(a.size)})" for a in p.batch) or "1"
-    return f"((({split}) * ({nb}) + pb) * {M} + rm[:, None]) * {N} + rn[None, :]"
+    sums = 1 + len(getattr(p, "twins", ()))
+    slot = f"(({split}) * {sums} + {t})" if sums > 1 else f"({split})"
+    return f"(({slot} * ({nb}) + pb) * {M} + rm[:, None]) * {N} + rn[None, :]"
 
 
 def _epilogue(em: Emitter, k: Kernel, p: ContractionPlan, base):
@@ -1450,14 +1853,17 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
     head = [_jit_line(sig), f"def kern({', '.join(sig)}):"]
     K = em.size(p.k.size)
     base = _contraction_head(em, p)
-    dt = _dot_dtype(p.a, p.b)
-    # one float32 accumulator per sum over K: "acc", then "acc1", ... for the twins
+    # a float64 contraction dots float64 operands into a float64 accumulator (Triton's float64
+    # dot); before 2026-12-01 its operands were converted to float32 and summed in float32, so a
+    # float64 kernel came back at float32 accuracy (falcon_h1_step:%mul_7, 4.3e-7 against 1.25e-9)
+    dt = "float64" if getattr(p, "f64", False) else _dot_dtype(p.a, p.b)
+    # one accumulator per sum over K: "acc", then "acc1", ... for the twins
     _emit_row_stats(em, p, base)
     accs = ["acc"] + [f"acc{t + 1}" for t in range(len(p.twins))]
     tots = ["tot"] + [f"tot{t + 1}" for t in range(len(p.twins))]
     rights = [p.b] + [b for _, b in p.twins]
     for acc in accs:
-        em.line(f"{acc} = {_acc_zero(opts)}")
+        em.line(f"{acc} = {_acc_zero(opts, dt)}")
 
     def step(masked: bool):
         """One BK slab of the contraction. Without a K mask the loads stay vectorized along K:
@@ -1528,7 +1934,7 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
         em.line(f"k_lo = tl.multiple_of(c * {p.kchunk}, {p.kchunk})")
         em.line(f"k_hi = tl.minimum({K}, k_lo + {p.kchunk})")
         for acc in accs:
-            em.line(f"{acc} = {_acc_zero(opts)}")
+            em.line(f"{acc} = {_acc_zero(opts, dt)}")
         k_loop()
         em.line("if SPLIT_K == 1:")
         em.push()
@@ -1537,7 +1943,8 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
         em.pop()
         em.line("else:")
         em.push()
-        em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'c')}, acc, mask=mm & mn)")
+        for t, acc in enumerate(accs):
+            em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'c', t)}, {acc}, mask=mm & mn)")
         em.pop()
         em.pop()
         for tot, acc in zip(tots, accs):
@@ -1567,7 +1974,7 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
         em.line(f"tl.store(p_ws + {_ws_offset(em, p, 'tl.program_id(2)')}, acc, mask=mm & mn)")
         em.pop()
     main = "\n".join(head + em.lines)
-    if p.twins:     # no split K (check_config): one workspace holds one sum's partials
+    if p.twins and not p.kchunk:     # twins split only along deterministic K chunks (check_config)
         return main
 
     # second pass: fixed order sum of the partials, then the epilogue
@@ -1576,11 +1983,17 @@ def gen_contraction(k: Kernel, p: ContractionPlan, opts) -> str:
                             "SPLIT_K: tl.constexpr"]
     head2 = [_jit_line(sig2), f"def kern_splitk({', '.join(sig2)}):"]
     base = _contraction_head(em, p)
-    em.line("acc = tl.zeros((BM, BN), tl.float32)")
+    tops = {r for o in k.outputs for r in ir.top_reduces(o.expr)}
+    if any(r in tops for r in p.pre):    # an epilogue that reads a row statistic: the same lines
+        _emit_row_stats(em, p, base)
+    accs = ["acc"] + [f"acc{t + 1}" for t in range(len(p.twins))]
+    for acc in accs:
+        em.line(f"{acc} = tl.zeros((BM, BN), tl.float32)")
     slots = -(-p.k.size // p.kchunk) if p.kchunk else "SPLIT_K"
     em.line(f"for s in range(0, {slots}):")  # a loop, not unrolled: a short compile
     em.push()
-    em.line(f"acc += tl.load(p_ws + {_ws_offset(em, p, 's')}, mask=mm & mn, other=0.0)")
+    for t, acc in enumerate(accs):
+        em.line(f"{acc} += tl.load(p_ws + {_ws_offset(em, p, 's', t)}, mask=mm & mn, other=0.0)")
     em.pop()
     _epilogue(em, k, p, base)
     return main + "\n\n\n" + "\n".join(head2 + em.lines)
@@ -1687,16 +2100,50 @@ def _attention_epilogue(em: Emitter, k: Kernel, p: AttentionPlan, base, md):
         em.line(f"tl.store(p_{lo.name} + {off}, {half_cast(em.opts, lse, lo.dtype)}, mask=ri < {em.size(p.i.size)})")
 
 
+def kv_leaf(p, env: Dict[str, int], cfg: Dict) -> int:
+    """Keys per split KV leaf of a launch (the KV_LEAF constexpr): decode_kv_chunk(N) when the
+    launch's KV_CHUNK is a whole number of those, else KV_CHUNK itself (one leaf per program, a
+    default mode chunk of the tuner's), 0 without a split. A leaf's partial (running max, sum and
+    accumulator from its own start) is what the merge adds, leaf after leaf in key order, so the bits
+    follow the leaves alone: how many leaves one program runs (KV_CHUNK) is a launch choice with the
+    same bits."""
+    ch = cfg.get("KV_CHUNK") or 0
+    if not ch:
+        return 0
+    leaf = decode_kv_chunk(_sz(p.j.size, env))
+    return leaf if leaf and ch % leaf == 0 else ch
+
+
+def _emit_merge_step(em: Emitter, t: int, ex: str, spelled: bool, dst, src, tmp) -> None:
+    """dst (max, sum, accumulator) merged with the partial src, in place: the one merge of split KV
+    partials (kern_splitkv, a fused decode's merge, and a program that runs several leaves). tmp:
+    names of the new max, the safe max and the two weights."""
+    dm, dl, da = dst
+    sm, sl, sa = src
+    mn, ms, wa, wb = (f"{n}{t}" for n in tmp)
+    em.line(f"{mn} = tl.maximum({dm}, {sm})")
+    em.line(f"{ms} = tl.where({mn} == float('-inf'), 0.0, {mn})")
+    em.line(f"{wa} = {em.fn(ex, f'{dm} - {ms}')}")
+    em.line(f"{wb} = {em.fn(ex, f'{sm} - {ms}')}")
+    if spelled:
+        em.line(f"{dl} = tl.fma({dl}, {wa}, {sl} * {wb})")
+        em.line(f"{da} = tl.fma({da}, {wa}[:, None], {sa} * {wb}[:, None])")
+    else:
+        em.line(f"{dl} = {dl} * {wa} + {sl} * {wb}")
+        em.line(f"{da} = {da} * {wa}[:, None] + {sa} * {wb}[:, None]")
+    em.line(f"{dm} = {mn}")
+
+
 def _emit_kv_merge(em: Emitter, p: AttentionPlan, NJ: str, ex: str, spelled: bool, width: str,
                    cache: str) -> None:
-    """Merge the split KV partials of query rows `ri` (value columns `rd`) in the chunk order
+    """Merge the split KV partials of query rows `ri` (value columns `rd`) in the leaf order
     0, 1, 2, ... into m{t}, l{t}, acc{t}: the combine of kern_splitkv and of a fused decode, the
     same operations in the same order, so the same bits. `width`: the record's column count,
     `cache`: the loads' cache modifier ("" or ".cg")."""
     T = len(p.terms)
     cm = f", cache_modifier='{cache}'" if cache else ""
     em.line(f"mrow = ri < {_att_rows_code(em, p)}")
-    em.line(f"nch = tl.cdiv({NJ}, KV_CHUNK)")
+    em.line(f"nch = tl.cdiv({NJ}, KV_LEAF)")
 
     def fetch(t, c, mask, suffix):
         off = em.var(_kv_offset(em, p, c, t, width), "wo")
@@ -1721,17 +2168,8 @@ def _emit_kv_merge(em: Emitter, p: AttentionPlan, NJ: str, ex: str, spelled: boo
         em.line(f"ac{t} = ac{t}_n")
         fetch(t, "c + 1", "mnx", "_n")
     for t in range(T):
-        em.line(f"mnew{t} = tl.maximum(m{t}, mc{t})")
-        em.line(f"msafe{t} = tl.where(mnew{t} == float('-inf'), 0.0, mnew{t})")
-        em.line(f"wa{t} = {em.fn(ex, f'm{t} - msafe{t}')}")
-        em.line(f"wb{t} = {em.fn(ex, f'mc{t} - msafe{t}')}")
-        if spelled:
-            em.line(f"l{t} = tl.fma(l{t}, wa{t}, lc{t} * wb{t})")
-            em.line(f"acc{t} = tl.fma(acc{t}, wa{t}[:, None], ac{t} * wb{t}[:, None])")
-        else:
-            em.line(f"l{t} = l{t} * wa{t} + lc{t} * wb{t}")
-            em.line(f"acc{t} = acc{t} * wa{t}[:, None] + ac{t} * wb{t}[:, None]")
-        em.line(f"m{t} = mnew{t}")
+        _emit_merge_step(em, t, ex, spelled, (f"m{t}", f"l{t}", f"acc{t}"), (f"mc{t}", f"lc{t}", f"ac{t}"),
+                         ("mnew", "msafe", "wa", "wb"))
     em.pop()
 
 
@@ -1760,6 +2198,13 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     # row sum of each key block is the exact fixed point sum _ts_psum and 1 / l is div_rn, so no step
     # of the online softmax depends on a vendor's math library, reduction tree or contraction
     spelled = (bool(opts.get("deterministic")) and _sched(opts, "spelled_fma")) or ro
+    # the block row sum is the order free fixed point sum _ts_psum in round once mode and in policy
+    # invariant mode. A tl.sum's tree follows the layout Triton picks for the weights, and that
+    # follows the kernel's other loads: on sm_120 compiled variants of the step's kernel (other
+    # argument divisibility) gave the weights sizePerThread [1, 1] where the trainer's had [1, 8], so the
+    # two kernels (masks [T + 1, S] and [B, 1, T + 1, S]) added a row in other orders and l's
+    # last bit differed (residual, window 5 bf16 seed 23; docs/ONPOLICY.md)
+    osum = ro or bool(opts.get("policy_invariant"))
     # The split KV merge is spelled in every mode: it is generated twice (inside the main kernel and
     # as kern_splitkv) and both must give the same bits. Written as a * b + c, the same text gave
     # float32 outputs that differed in the last bit between the two (404 of 8192; the stored
@@ -1769,7 +2214,7 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
                                             "BN: tl.constexpr", "BD: tl.constexpr"]
     sig += [f"BC{t}: tl.constexpr" for t in range(T)]
     sig += ["LPT: tl.constexpr", "SPLIT: tl.constexpr", "KV_CHUNK: tl.constexpr",
-            "FUSE: tl.constexpr"]
+            "FUSE: tl.constexpr", "KV_ALL: tl.constexpr", "KV_LEAF: tl.constexpr"]
     head = [_jit_line(sig), f"def kern({', '.join(sig)}):"]
     NI, NJ = _att_rows_code(em, p), em.size(p.j.size)
     use_exp2 = _att_exp2(opts)
@@ -1796,6 +2241,8 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
         qdt = _dot_dtype(term.q, term.kk)
         q = em.operand(term.q, cq, qdt, mcq)
         q = em.full(q, term.q, (p.i, term.c), f"(BM, BC{t})", _TL[qdt], "q")
+        if _x3(qdt, opts):       # the query tile's split parts, made once per program
+            em.line(f"xqh{t}, xql{t}, xqi{t} = _ts_lhs({q})")
         qs.append((q, qdt, mck))
         em.line(f"m{t} = tl.full((BM,), float('-inf'), tl.float32)")
         em.line(f"l{t} = tl.zeros((BM,), tl.float32)")
@@ -1820,6 +2267,8 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
             kt = em.full(kt, term.kk, (p.j, term.c), f"(BC{t}, BN)", _TL[qdt], "kt")
             if _exact_tc(qdt, opts):
                 dot = em.var(_exact_dot(q, kt, f"BC{t}", qdt), "qk")
+            elif _x3(qdt, opts):
+                dot = em.var(f"_ts_mml(xqh{t}, xql{t}, xqi{t}, {kt})", "qk")
             else:
                 dot = em.var(f"tl.dot({q}, {kt}{_precision_arg(qdt, opts)})", "qk")
             cs = Ctx({**base, p.i: (_irow(p), "mi"), p.j: ("rj[None, :]", jr)}, {})
@@ -1832,15 +2281,24 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
             em.line(f"msafe{t} = tl.where(mnew{t} == float('-inf'), 0.0, mnew{t})")
             em.line(f"alpha{t} = {em.fn(ex, f'm{t} - msafe{t}')}")
             em.line(f"pr{t} = {em.fn(ex, f'{s} - msafe{t}[:, None]')}")
-            rsum = f"_ts_psum(pr{t})" if ro else f"tl.sum(pr{t}, axis=1)"
+            rsum = f"_ts_psum(pr{t})" if osum else f"tl.sum(pr{t}, axis=1)"
             if spelled:
                 em.line(f"l{t} = tl.fma(l{t}, alpha{t}, {rsum})")
             else:
                 em.line(f"l{t} = l{t} * alpha{t} + {rsum}")
-            if _exact_tc(vdt, opts):
-                pv = _exact_dot(half_cast(opts, f'pr{t}', vdt), v, 'BN', vdt)
+            if _exact_tc(vdt, opts) or _x3(vdt, opts):
+                pv = (_exact_dot(half_cast(opts, f'pr{t}', vdt), v, 'BN', vdt) if _exact_tc(vdt, opts)
+                      else f"_ts_x3u(pr{t}, {v})")       # softmax weights in [0, 1]: no row scaling
                 em.line(f"acc{t} = tl.fma(acc{t}, alpha{t}[:, None], {pv})" if spelled else
                         f"acc{t} = acc{t} * alpha{t}[:, None] + {pv}")
+            elif getattr(p, "policy_invariant", False):
+                # policy invariant mode: each block's products from a zero accumulator, then one IEEE
+                # fused multiply add into the running sum. A tensor core dot that accumulates into acc
+                # is not an IEEE add (the accumulator is aligned to the products), so a block masked
+                # for a row (zero weights) could still change that row's bits, and a trainer tile and
+                # a decode row walk different numbers of such blocks (bf16 window 5)
+                pv = em.var(f"tl.dot(pr{t}.to({_TL[vdt]}), {v}{_precision_arg(vdt, opts)})", "pv")
+                em.line(f"acc{t} = tl.fma(acc{t}, alpha{t}[:, None], {pv})")
             elif spelled:      # the rescaled accumulator is the dot's own accumulator
                 em.line(f"acc{t} = tl.dot(pr{t}.to({_TL[vdt]}), {v}, acc{t} * alpha{t}[:, None]"
                         f"{_precision_arg(vdt, opts)})")
@@ -1861,17 +2319,49 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     il, ih = _interior_bounds(p)
     em.line("if KV_CHUNK > 0:")
     em.push()
-    # one chunk of keys: [c0, c0 + KV_CHUNK) within [lo, hi); every block masked (chunks are
-    # short, so the interior split would not pay); an empty chunk stores max -inf and sum 0
+    # the keys [c0, c0 + KV_CHUNK) of this program, one leaf (kv_leaf) after another: each leaf's
+    # partial from its own start (every block masked: leaves are short, so the interior split would
+    # not pay; an empty leaf has max -inf and sum 0). Each partial is stored to its leaf's slot, or,
+    # with KV_ALL (one program runs every leaf), merged at once in leaf order by the merge's own
+    # lines, so the bits are those of the stored partials merged by kern_splitkv.
+    leaf = "KV_LEAF"
     em.line("c0 = tl.program_id(2) * KV_CHUNK")
-    em.line(f"for n0 in range(tl.maximum({lo}, c0), tl.minimum({hi}, c0 + KV_CHUNK), BN):")
-    body(True)
     em.line(f"mrow = ri < {NI}")
     for t in range(T):
-        off = em.var(_kv_offset(em, p, "tl.program_id(2)", t), "wo")
+        em.line(f"fm{t} = tl.full((BM,), float('-inf'), tl.float32)")
+        em.line(f"fl{t} = tl.zeros((BM,), tl.float32)")
+        em.line(f"facc{t} = tl.zeros((BM, BD), tl.float32)")
+    em.line(f"for lf in range(c0, tl.minimum({NJ}, c0 + KV_CHUNK), {leaf}):")
+    em.push()
+    for t in range(T):
+        em.line(f"m{t} = tl.full((BM,), float('-inf'), tl.float32)")
+        em.line(f"l{t} = tl.zeros((BM,), tl.float32)")
+        em.line(f"acc{t} = tl.zeros((BM, BD), tl.float32)")
+    em.line(f"for n0 in range(tl.maximum({lo}, lf), tl.minimum({hi}, lf + {leaf}), BN):")
+    body(True)
+    em.line("if KV_ALL:")
+    em.push()
+    for t in range(T):
+        _emit_merge_step(em, t, ex, merge_spelled, (f"fm{t}", f"fl{t}", f"facc{t}"),
+                         (f"m{t}", f"l{t}", f"acc{t}"), ("fgn", "fgs", "fga", "fgb"))
+    em.pop()
+    em.line("else:")
+    em.push()
+    for t in range(T):
+        off = em.var(_kv_offset(em, p, f"lf // {leaf}", t), "wo")
         em.line(f"tl.store(p_ws + {off}, m{t}, mask=mrow)")
         em.line(f"tl.store(p_ws + {off} + 1, l{t}, mask=mrow)")
         em.line(f"tl.store(p_ws + {off}[:, None] + 2 + rd[None, :], acc{t}, mask=mrow[:, None])")
+    em.pop()
+    em.pop()
+    em.line("if KV_ALL:")
+    em.push()
+    for t in range(T):
+        em.line(f"m{t} = fm{t}")
+        em.line(f"l{t} = fl{t}")
+        em.line(f"acc{t} = facc{t}")
+    _attention_epilogue(em, k, p, base, md)
+    em.pop()
     # FUSE: the last program of this query block to store its partials merges every chunk, in
     # the order 0, 1, 2, ... (the merge of kern_splitkv, so the same bits) and runs the epilogue.
     # Every thread's stores come before one gpu scope acquire release ticket (CTA barrier first);
@@ -1892,6 +2382,39 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     em.pop()
     em.line("else:")     # no split: the whole key range, then the epilogue
     em.push()
+    if getattr(p, "policy_invariant", False):
+        # policy invariant mode (truestar.onpolicy): the key blocks lie on a grid that starts at the
+        # sequence's first real key P, never at a multiple of BN or at a window start. P is the first
+        # key query row 0 may attend: the caller's anchor row (DecoderLM pad_attend_valid puts the
+        # row's real keys there, no causality, no window). The program then starts at the grid point
+        # at or before its own first attendable key. A row left padded by P keys walks the same
+        # logical keys in the same blocks as the row unpadded, whatever query tile or window it sits
+        # in: the online softmax rescales at the same keys and every block's dot adds the same
+        # products in the same places; keys a row may not attend add exact zeros. Both passes
+        # evaluate only the score's masks (the dot replaced by 0).
+        def first_key(rows: str, rmask: str, var: str, a: str, b: str):
+            em.line(f"{var} = tl.zeros((), tl.int32) + {NJ}")
+            em.line(f"for n0 in range({a}, {b}, BN):")
+            em.push()
+            em.line("rj = n0 + tl.arange(0, BN)")
+            em.line(f"mjr = rj[None, :] < {NJ}")
+            cs = Ctx({**base, p.i: (rows, rmask), p.j: ("rj[None, :]", "mjr")}, {})
+            em.values[Placeholder("dot")] = em.var("tl.zeros((BM, BN), tl.float32)", "z0")
+            fin = [f"({em.ex(sc, cs)} > float('-inf'))" for sc in scores]
+            del em.values[Placeholder("dot")]
+            em.line(f"ts_okj = ({' | '.join(fin)}) & mjr & {rmask}")
+            em.line(f"{var} = tl.minimum({var}, tl.min(tl.where(ts_okj, rj[None, :], {NJ})))")
+            em.pop()
+        em.line("ts_ar0 = ri[:, None] * 0")
+        em.line("ts_am0 = ts_ar0 == 0")
+        first_key("ts_ar0", "ts_am0", "ts_pz", "0", NJ)     # every key: the analysed bounds are the program's rows'
+        first_key(_irow(p), "mi", "ts_ap", lo, hi)
+        em.line(f"anc = tl.where(ts_ap < {NJ}, ts_pz + ((ts_ap - ts_pz) // BN) * BN, {NJ})")
+        em.line(f"for n0 in range(anc, {hi}, BN):")
+        body(True)
+        _attention_epilogue(em, k, p, base, md)
+        em.pop()
+        return "\n".join(head + em.lines) + "\n\n\n" + _attention_splitkv(k, p, opts, NJ, ex, merge_spelled)
     em.line("if SPLIT:")
     em.push()
     # key blocks [lo, a_in): masked (window start); [a_in, b_in): interior, no masks at all;
@@ -1921,24 +2444,54 @@ def gen_attention(k: Kernel, p: AttentionPlan, opts) -> str:
     _attention_epilogue(em, k, p, base, md)
     em.pop()
     main = "\n".join(head + em.lines)
+    return main + "\n\n\n" + _attention_splitkv(k, p, opts, NJ, ex, merge_spelled)
 
-    # split KV combine: merge the chunk partials in the fixed order 0, 1, 2, ..., then the epilogue
+
+def _attention_splitkv(k: Kernel, p: AttentionPlan, opts, NJ: str, ex: str, merge_spelled: bool) -> str:
+    """The split KV combine kernel ``kern_splitkv``: merge the chunk partials in the fixed order 0, 1,
+    2, ..., then the epilogue."""
     em = Emitter(k, opts)
     sig2 = _signature(k, bool(em.checks)) + ["tk_addr", "p_ws", "BM: tl.constexpr",
                                              "BD: tl.constexpr", "BDW: tl.constexpr",
-                                             "LPT: tl.constexpr", "KV_CHUNK: tl.constexpr"]
+                                             "LPT: tl.constexpr", "KV_CHUNK: tl.constexpr",
+                                             "KV_LEAF: tl.constexpr"]
     head2 = [_jit_line(sig2), f"def kern_splitkv({', '.join(sig2)}):"]
     base, md = _attention_head(em, p, dsplit=True)
     _emit_kv_merge(em, p, NJ, ex, merge_spelled, "BDW", "")
     _attention_epilogue(em, k, p, base, md)
-    return main + "\n\n\n" + "\n".join(head2 + em.lines)
+    return "\n".join(head2 + em.lines)
 
 
 # =========================================================================== module + launch
 
 
+def _f32(v: float) -> float:
+    """v rounded to the nearest float32."""
+    import struct
+    return struct.unpack("<f", struct.pack("<f", v))[0]
+
+
+# float32 exp(x) of a kernel expression (CODEGEN 22). tl.exp is ex2.approx(x * L) with L = log2 e
+# rounded to float32, which is 0.22 u low: every result is off by 0.22 |x| u one way, and the TS960 lean test refused a
+# correct exp over x in [44.36, 44.6]. Here x log2 e is formed with log2 e in two float32 parts, L_HI + L_LO: the
+# product's exact rounding error (one fma) and x L_LO are added back before the one rounding to the argument of ex2,
+# so the argument is x log2 e rounded to nearest (unbiased) instead of a product with a biased constant. An infinite
+# or NaN argument keeps the plain product (the fmas give NaN there; ex2 of +-inf is inf or 0 as exp's).
+LOG2E_HI = _f32(1.4426950408889634)
+LOG2E_LO = _f32(1.4426950408889634 - LOG2E_HI)
+EXP_SOURCE = ("@triton.jit\ndef _ts_exp(x):\n"
+              f"    p = x * {LOG2E_HI!r}\n"
+              f"    r = tl.fma(x, {LOG2E_HI!r}, -p)\n"
+              f"    q = p + tl.fma(x, {LOG2E_LO!r}, r)\n"
+              "    return tl.exp2(tl.where(q == q, q, p))\n\n\n")
+
+
 HEADER = ("import triton\nimport triton.language as tl\nfrom triton.language.extra import libdevice\n\n\n"
-          "@triton.jit\ndef _ts_or(a, b):\n    return a | b\n\n\n")  # or reduction (order free sum flags)
+          "@triton.jit\ndef _ts_or(a, b):\n    return a | b\n\n\n"  # or reduction (order free sum flags)
+          # max and min reductions that keep a NaN (tl.max and tl.min drop it: _extreme above)
+          "@triton.jit\ndef _ts_max(a, b):\n    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)\n\n\n"
+          "@triton.jit\ndef _ts_min(a, b):\n    return tl.minimum(a, b, propagate_nan=tl.PropagateNan.ALL)\n\n\n"
+          + EXP_SOURCE)
 
 
 _ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
@@ -2006,6 +2559,127 @@ def _att_exp2(opts) -> bool:
 # Error: below 2**-40 per term plus half an ulp of the block sum; the final l is at least 1 (the
 # maximum's own weight), so over S keys the relative error of l is below S * 2**-40 + S/BN * 2**-24
 # from these sums (2**-30 for S = 1024). Any NaN weight gives NaN.
+# float32 attention products as three float16 tensor core products (the default for float32
+# attention on NVIDIA without TF32, TRUESTAR_ATTENTION_F32; the backward's _x3 in
+# compiler/attention_bwd.py is the same function). Every row of a and column of b is scaled by a power
+# of two (exact) so its largest magnitude lies in [2^13, 2^14), inside float16's range, then split
+# into h = fp16(x) and l = fp16((x - h) * 2^12); a b = ha hb + (la hb + ha lb) 2^-12, each partial
+# summed in float32 by the tensor core over this one tile's K only, joined by one IEEE fma, and the
+# scalings undone (exact). The dropped la lb term is below 2^-24 of |a| |b|.
+X3_SOURCE = """
+@triton.jit
+def _ts_p2(m):
+    e = (m.to(tl.int32, bitcast=True) >> 23) & 0xFF
+    fs = tl.minimum(tl.maximum(267 - e, 1), 253)
+    return (fs << 23).to(tl.float32, bitcast=True), ((254 - fs) << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _ts_p2e(m):
+    e = (m.to(tl.int32, bitcast=True) >> 23) & 0xFF
+    fs = tl.minimum(tl.maximum(267 - e, 1), 253)
+    return (fs << 23).to(tl.float32, bitcast=True), 127 - fs
+
+
+@triton.jit
+def _ts_unscale(r, iea, ieb):
+    e = iea[:, None] + ieb[None, :]
+    f1 = tl.minimum(tl.maximum(e, -126), 127)
+    return r * ((f1 + 127) << 23).to(tl.float32, bitcast=True) * ((e - f1 + 127) << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _ts_x3(a, b):
+    sa, iea = _ts_p2e(tl.max(tl.abs(a), axis=1))
+    sb, ieb = _ts_p2e(tl.max(tl.abs(b), axis=0))
+    a = a * sa[:, None]
+    b = b * sb[None, :]
+    ah = a.to(tl.float16)
+    bh = b.to(tl.float16)
+    al = ((a - ah.to(tl.float32)) * 4096.0).to(tl.float16)
+    bl = ((b - bh.to(tl.float32)) * 4096.0).to(tl.float16)
+    z = tl.zeros((a.shape[0], b.shape[1]), tl.float32)
+    main = tl.dot(ah, bh, z)  # tf32-guard: float16 halves of float32 operands (x3 split)
+    small = tl.dot(al, bh, tl.dot(ah, bl, z))  # tf32-guard: float16 halves of float32 operands (x3 split)
+    return _ts_unscale(tl.fma(small, 1.0 / 4096.0, main), iea, ieb)
+
+
+@triton.jit
+def _ts_x3u(a, b):
+    sb, ib = _ts_p2(tl.max(tl.abs(b), axis=0))
+    b = b * sb[None, :]
+    ah = a.to(tl.float16)
+    al = ((a - ah.to(tl.float32)) * 4096.0).to(tl.float16)
+    bh = b.to(tl.float16)
+    bl = ((b - bh.to(tl.float32)) * 4096.0).to(tl.float16)
+    z = tl.zeros((a.shape[0], b.shape[1]), tl.float32)
+    main = tl.dot(ah, bh, z)  # tf32-guard: float16 halves of float32 operands (x3 split)
+    small = tl.dot(al, bh, tl.dot(ah, bl, z))  # tf32-guard: float16 halves of float32 operands (x3 split)
+    return tl.fma(small, 1.0 / 4096.0, main) * ib[None, :]
+
+
+@triton.jit
+def _ts_lhs(a):
+    sa, iea = _ts_p2e(tl.max(tl.abs(a), axis=1))
+    a = a * sa[:, None]
+    ah = a.to(tl.float16)
+    return ah, ((a - ah.to(tl.float32)) * 4096.0).to(tl.float16), iea
+
+
+@triton.jit
+def _ts_half(a):
+    M: tl.constexpr = a.shape[0]
+    K: tl.constexpr = a.shape[1]
+    return tl.split(tl.reshape(a, (M, K // 2, 2)))
+
+
+@triton.jit
+def _ts_kd2(a, b):
+    a0, a1 = _ts_half(a)
+    b0, b1 = _ts_half(tl.trans(b))
+    z = tl.zeros((a.shape[0], b.shape[1]), tl.float32)
+    return tl.dot(a0, tl.trans(b0), z) + tl.dot(a1, tl.trans(b1), z)  # tf32-guard: float16 halves of float32 operands (x3 split)
+
+
+@triton.jit
+def _ts_kd4(a, b):
+    a0, a1 = _ts_half(a)
+    b0, b1 = _ts_half(tl.trans(b))
+    return _ts_kd2(a0, tl.trans(b0)) + _ts_kd2(a1, tl.trans(b1))
+
+
+@triton.jit
+def _ts_kd8(a, b):
+    a0, a1 = _ts_half(a)
+    b0, b1 = _ts_half(tl.trans(b))
+    return _ts_kd4(a0, tl.trans(b0)) + _ts_kd4(a1, tl.trans(b1))
+
+
+@triton.jit
+def _ts_kdot(a, b):
+    K: tl.constexpr = a.shape[1]
+    if K == 128:
+        return _ts_kd8(a, b)
+    elif K == 64:
+        return _ts_kd4(a, b)
+    elif K == 32:
+        return _ts_kd2(a, b)
+    else:
+        return tl.dot(a, b, tl.zeros((a.shape[0], b.shape[1]), tl.float32))  # tf32-guard: float16 halves of float32 operands (x3 split)
+
+
+@triton.jit
+def _ts_mml(ah, al, iea, b):
+    sb, ieb = _ts_p2e(tl.max(tl.abs(b), axis=0))
+    b = b * sb[None, :]
+    bh = b.to(tl.float16)
+    bl = ((b - bh.to(tl.float32)) * 4096.0).to(tl.float16)
+    z = tl.zeros((ah.shape[0], b.shape[1]), tl.float32)
+    main = _ts_kdot(ah, bh)
+    small = tl.dot(al, bh, tl.dot(ah, bl, z))  # tf32-guard: float16 halves of float32 operands (x3 split)
+    return _ts_unscale(tl.fma(small, 1.0 / 4096.0, main), iea, ieb)
+""".strip("\n")
+
 PSUM_SCALE, PSUM_UNSCALE = 2.0 ** 40, 2.0 ** -40
 PSUM_SOURCE = f"""
 @triton.jit
@@ -2035,14 +2709,22 @@ def generate(k: Kernel, opts: Dict) -> Tuple[str, object]:
         if p.kind == "attention":
             head += PSUM_SOURCE + "\n\n\n"
             p.round_once = True
+    elif p.kind == "attention" and opts.get("policy_invariant"):
+        # policy invariant attention (truestar.onpolicy) adds each key block's weights by the order
+        # free _ts_psum too (gen_attention, osum)
+        head += PSUM_SOURCE + "\n\n\n"
     if p.kind == "attention" and opts.get("deterministic") and opts.get("math") != "round_once" \
             and _sched(opts, "spelled_fma"):
         head += "TS_FP_FUSION = False   # read by prepare(): every fused multiply add is spelled out\n\n\n"
     if opts.get("portable_tc") and p.kind in ("contraction", "conv", "attention"):
         from . import tcexact
-        head += tcexact.triton_source(hip="amd_arch" in opts) + "\n\n"
+        head += tcexact.triton_source(hip="amd_arch" in opts, amd_arch=opts.get("amd_arch")) + "\n\n"
         p.portable = True
         p.deterministic = True
+    if p.kind == "attention" and opts.get("f32_x3"):
+        head += X3_SOURCE + "\n\n\n"
+    if p.kind == "attention" and opts.get("f32_x3"):
+        p.x3 = True       # the launch blocks of split products (_attention_blocks)
     if p.kind == "tile":
         src = gen_tile(k, p, opts, looped=False)
         if p.reduces:
@@ -2050,14 +2732,15 @@ def generate(k: Kernel, opts: Dict) -> Tuple[str, object]:
     elif p.kind == "contraction":
         p.tf32 = bool(opts.get("allow_tf32"))
         # Every contraction, in the default mode too, takes the deterministic K walk (2026-11-29,
-        # launchpath, coordinator rule): BK and KTAIL from the operand class and the weight shape
+        # launchpath, project rule): BK and KTAIL from the operand class and the weight shape
         # (frozen_walk), a split K only along the K chunks of det_k_chunk, the row count choosing the
         # tile alone. So a row's bits never follow the batch it is in, by rule: before, the default
         # heuristic took BK 32 at 3 rows and BK 16 at 64 and split K by the row count
         # (tests/test_batch_invariance.py).
         p.deterministic = True
         p.det_mode = bool(opts.get("deterministic"))   # the caller asked for deterministic mode
-        p.kchunk = det_k_chunk(p)
+        p.f64 = any(o.dtype == "float64" for o in k.outputs)
+        p.kchunk = 0 if p.f64 else det_k_chunk(p)
         src = gen_contraction(k, p, opts)
     elif p.kind == "conv":
         p.tf32 = bool(opts.get("allow_tf32"))
@@ -2066,9 +2749,13 @@ def generate(k: Kernel, opts: Dict) -> Tuple[str, object]:
         src = triton_conv.gen_window(k, p, opts)
     else:
         p.deterministic = bool(opts.get("deterministic"))
+        p.policy_invariant = bool(opts.get("policy_invariant"))
         # the fused split KV merge: CUDA only (gpu scope tickets and .cg loads), not on AMD targets
         p.fuse_combine = "amd_arch" not in opts
         src = gen_attention(k, p, opts)
+    if opts.get("idx64"):    # tensors past 2**31 elements: 64 bit offsets, same program (widen)
+        src = widen(src)
+        p.wide = True
     if opts.get("pdl"):
         head += PDL_HEADER
         src = with_grid_wait(src)
@@ -2093,6 +2780,50 @@ def with_grid_wait(src: str) -> str:
     if not n:
         raise Unschedulable("internal: no kernel function to give the grid dependency wait")
     return out
+
+
+# Tensors past 2**31 elements. Triton types an integer argument
+# int32 when its value fits, and the program index and tl.arange are int32, so an element offset
+# (index times stride, summed over the dims) wraps once it passes 2**31 - 1: a row sum over a
+# (65537, 32768) half tensor read row 65536 at offset -2**31. A launch whose tensors reach that far
+# runs the wide form of the same program instead (opts "idx64"): every index source (program
+# index, tl.arange, an unrolled term's index) is widened to int64, so every index and every offset
+# (index times stride, the stride promoted) is computed in int64. The strides keep Triton's own
+# typing and specialization: typing them int64 (a first version) dropped Triton's stride == 1
+# specialization, so the loads lost their vector width, the row layout changed, and a row sum's
+# tl.sum tree with it (other bits, measured on the PC 2026-12-01). The arithmetic on values, the
+# tiles, the K walk and the order of every sum are those of the narrow program, so the wide form
+# gives the same bits (tests/test_wide_index.py checks each loop shape); only the address
+# arithmetic is 64 bit. Launches below the limit keep the narrow program unchanged.
+WIDE_ELEMS = (1 << 31) - (1 << 24)   # an index may run a block past its size before its mask
+_WIDE_INDEX = (
+    (re.compile(r"tl\.program_id\((\d)\)"), r"tl.program_id(\1).to(tl.int64)"),
+    (re.compile(r"tl\.arange\((\w+), (\w+)\)"), r"tl.arange(\1, \2).to(tl.int64)"),
+    (re.compile(r"tl\.full\(\(1, 1\), (\d+), tl\.int32\)"), r"tl.full((1, 1), \1, tl.int64)"),
+)
+
+
+def extent(shape, strides) -> int:
+    """Elements from a tensor's first addressed element to its last, plus one (0 when empty)."""
+    shape = tuple(int(s) for s in shape)
+    if any(s == 0 for s in shape):
+        return 0
+    return 1 + sum((s - 1) * abs(int(st)) for s, st in zip(shape, strides))
+
+
+def needs_wide(extents) -> bool:
+    """True when a launch over tensors of these extents (``extent``) needs 64 bit offsets."""
+    return any(e >= WIDE_ELEMS for e in extents)
+
+
+def widen(src: str) -> str:
+    """The wide form of a generated kernel source (see WIDE_ELEMS): every index source widened to
+    int64 (program indices, tl.arange, the index of an unrolled term)."""
+    if not _KERNEL_DEF.search(src):
+        raise Unschedulable("internal: no kernel function to widen")
+    for pat, rep in _WIDE_INDEX:
+        src = pat.sub(rep, src)
+    return src
 
 
 TILE_SINGLE_MAX = 4096
@@ -2228,17 +2959,31 @@ _LIMITS: Dict[int, Tuple[int, int, int]] = {}
 # Limits of a GPU that is not attached (an AMD target compiled ahead of time, kernel/rocm.py):
 # while set, device_limits returns them instead of asking torch. Per thread and per task.
 _TARGET_LIMITS = contextvars.ContextVar("truestar_target_limits", default=None)
+# Whether that target is an NVIDIA GPU (target_limits(nvidia=True)): the torch free runtime plans for
+# the attached NVIDIA GPU inside target_limits and must pick the tiles the torch path picks there
+# AMD ahead of time targets keep the default False.
+_TARGET_NVIDIA = contextvars.ContextVar("truestar_target_nvidia", default=False)
+# The target's compute capability, (major, minor), when the caller names it (target_limits(cc=)): the
+# torch free runtime passes its device's, so a T4 plans the sm_75 attention blocks the torch path plans
+# there; None when not named (AMD targets, NVIDIA ahead of time builds of sm_80 and up).
+_TARGET_CC = contextvars.ContextVar("truestar_target_cc", default=None)
 
 
 @contextlib.contextmanager
-def target_limits(sms: int, smem: int, memory: int):
+def target_limits(sms: int, smem: int, memory: int, nvidia: bool = False, cc=None):
     """Plan launches (defaults, candidates, shared memory budget, split K workspace) for a GPU with
     ``sms`` SMs or CUs, ``smem`` bytes of shared memory (LDS) per program and ``memory`` bytes,
-    instead of the attached one."""
+    instead of the attached one. ``nvidia``: the target is an NVIDIA GPU (its float32 attention
+    tiles, _nvidia_target); False for the AMD targets compiled ahead of time. ``cc``: the target's
+    compute capability (major, minor), read by the sm_75 attention rule (_sm75)."""
     tok = _TARGET_LIMITS.set((int(sms), int(smem), int(memory)))
+    vtok = _TARGET_NVIDIA.set(bool(nvidia))
+    ctok = _TARGET_CC.set(tuple(int(x) for x in cc) if cc is not None else None)
     try:
         yield
     finally:
+        _TARGET_CC.reset(ctok)
+        _TARGET_NVIDIA.reset(vtok)
         _TARGET_LIMITS.reset(tok)
 
 
@@ -2323,10 +3068,50 @@ def _fit_shared(p, cfg: Dict) -> Dict:
 
 
 def _contraction_default(p, env: Dict[str, int]) -> Dict:
+    if portable_ieee(p):
+        return portable_ieee_config(p, env)
+    return _contraction_default_walk(p, env)
+
+
+def _contraction_default_walk(p, env: Dict[str, int]) -> Dict:
     c = _bucket_config(p, env)
     if c is not None:
         return c
     return _fit_shared(p, _contraction_heuristic(p, env))
+
+
+def portable_ieee(p) -> bool:
+    """True for a strict float32 or a half precision contraction of the same bits mode (portable
+    tensor cores): float32 dot products run on the FMA units (input_precision ieee), half precision
+    ones as exact integer blocks (kernel/tcexact.py). TF32 exact blocks keep their tile."""
+    return (bool(getattr(p, "portable", False)) and p.kind == "contraction"
+            and _contraction_class(p) in ("ieee", "half"))
+
+
+def portable_ieee_config(p, env: Dict[str, int]) -> Dict:
+    """Default launch config of a strict float32 same bits contraction: the K walk of the same bits
+    mode (its own default: BK tcexact.PORTABLE_BK, KTAIL, no split K, its K chunks) with the output
+    tile of deterministic mode (BM, BN, warps, stages of the same plan compiled deterministic).
+
+    The bits are those of the K walk alone, by construction: a strict float32 tl.dot is lowered to
+    one fused multiply add chain per output element in K order, starting from the accumulator it is
+    given, and a half precision exact block sums each K block's products as integers, exactly, then
+    rounds per output in a fixed order (docs/PORTABLE_TC.md); so the tile only chooses which outputs a
+    program owns (ORDER_FREE["contraction"], the
+    rule deterministic mode tunes by). Only ORDER_FREE keys are taken from deterministic mode, and
+    the order key is checked equal to the same bits mode's own default here. Before (2026-12-03) the
+    same bits mode ran the 128 x 64 heuristic tile: 64 programs for the 2048 x 256 linears of the
+    day one transformer; deterministic mode's 16 x 64 tile gives those linears more programs with the
+    same output bits (its speed is not quoted until the clean bench pass measures it)."""
+    import copy
+    own = portable_pin(p, _contraction_default_walk(p, env))
+    q = copy.copy(p)
+    q.portable = False
+    det = _contraction_default_walk(q, env)
+    c = _fit_walk(p, dict(own, **{k: det[k] for k in ORDER_FREE["contraction"] if k in det}))
+    if order_key(p, env, c) != order_key(p, env, own):   # never: only ORDER_FREE keys moved
+        raise AssertionError(f"same bits float32 tile changed the K walk: {own} -> {c}")
+    return c
 
 
 # ---- deterministic contractions: a frozen K walk and a tile table per row bucket (2026-11-28)
@@ -2375,6 +3160,42 @@ _BUCKET_FILE: Dict[str, object] = {}
 # rows). The 16 row tile is the one that serves a single row as well. It is conservative: many rows
 # pay for it (not timed). TRUESTAR_BUCKET_TILES does not reach it.
 FOLDED_TILE: Dict[str, Tuple] = {"ieee": (16, 64, 2, 3), "half": (16, 64, 4, 3), "tf32": (16, 32, 4, 3)}
+# FOLDED_TILE stays the default and the reference, but a folded contraction with at least
+# FOLDED_TUNE_WORK multiply adds may move to a wider tile on its frozen K walk when one is faster
+# here and gives the reference tile's bits on seeded check operands of the call's shapes: the deterministic tuner times the
+# CONTRACTION_GRID tiles on the default's walk and keeps its choice only if its output equals the
+# default's bit for bit (kernel/compiler.py, the order check), else the default stays. So a GPU on
+# which a tile changes the bits (the L4 of K-01) keeps FOLDED_TILE, and every chosen tile gives
+# every row the reference tile's bits, so batch invariance holds. Measured 2026-11-30 on the RTX
+# 5070 Ti: the 16 x 64 tile ran the bf16 linears of the training benchmark at 33 to 41 TFLOPS (the
+# encoder layer's 8192 x 512 by 2048 forward 514 us against 212 us for torch.compile's template).
+# TRUESTAR_FOLDED_TUNE=0 restores the one tile.
+FOLDED_TUNE_WORK = 1 << 28
+
+
+_DRIVER: List[int] = []
+
+
+def driver_version() -> int:
+    """The CUDA driver version (cuDriverGetVersion), 0 when none can be read."""
+    if not _DRIVER:
+        v = 0
+        try:
+            import ctypes
+            import sys
+            lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+            out = ctypes.c_int()
+            if lib.cuDriverGetVersion(ctypes.byref(out)) == 0:
+                v = out.value
+        except OSError:
+            pass
+        _DRIVER.append(v)
+    return _DRIVER[0]
+
+
+def folded_tune() -> bool:
+    """TRUESTAR_FOLDED_TUNE (default on): folded contractions tune their tile, checked bitwise."""
+    return os.environ.get("TRUESTAR_FOLDED_TUNE", "1") not in ("0", "off", "")
 
 
 def m_bucket(M: int) -> Optional[int]:
@@ -2490,7 +3311,8 @@ def _bucket_config(p, env: Dict[str, int]) -> Optional[Dict]:
     walk = frozen_walk(p, env)
     if getattr(p, "fold", False):   # one tile whatever the rows (FOLDED_TILE)
         bm, bn, warps, stages = FOLDED_TILE[_contraction_class(p)]
-        return _fit_walk(p, dict(_cfg(bm, bn, walk["BK"], warps, stages, ktail=walk["KTAIL"], split=1)))
+        split = _decode_split(p, env, bm, bn)
+        return _fit_walk(p, dict(_cfg(bm, bn, walk["BK"], warps, stages, ktail=walk["KTAIL"], split=split)))
     M = _msize(p, env)
     b = m_bucket(M)
     if b is None:   # above the buckets: the measured tile of this row count, on the frozen walk
@@ -2501,7 +3323,10 @@ def _bucket_config(p, env: Dict[str, int]) -> Optional[Dict]:
         return small
     row = bucket_tiles()[cls].get(b)
     if row is None:   # the measured tile of this row count (and its K chunk programs), frozen walk
-        return _fit_walk(p, dict(_contraction_heuristic(p, env), **walk))
+        c = dict(_contraction_heuristic(p, env), **walk)
+        if cls == "half":
+            c["SPLIT_K"] = _decode_split(p, env, c["BM"], c["BN"])
+        return _fit_walk(p, c)
     bm, bn_hi, bn_lo, warps, stages = row
     N, nb = _sz(p.n.size, env), _prod(p.batch, env)
     target = BUCKET_WAVES * _waves(64)
@@ -2516,8 +3341,36 @@ def _bucket_config(p, env: Dict[str, int]) -> Optional[Dict]:
         if cls == "ieee" and _sz(p.k.size, env) > 4096 and warps == 1:
             warps = 2      # `_mid_sm_ieee`: two warps from K 8192 on thin tiles
     # the programs along deterministic K chunks (a launch choice with the same bits, det_k_chunk)
-    split = _split_k(p, env, bm, bn, 64) if cls == "ieee" else 1
+    split = _split_k(p, env, bm, bn, 64) if cls == "ieee" else _decode_split(p, env, bm, bn)
     return _fit_walk(p, dict(_cfg(bm, bn, walk["BK"], warps, stages, ktail=walk["KTAIL"], split=split)))
+
+
+# Half precision decode rows (up to DECODE_SPLIT_ROWS, one 16 row tile): the weight is the whole cost
+# and the tiles alone give few programs (a 2048 column weight at BN 64: 32 programs on 70 SMs), so the
+# programs also run along the deterministic K chunks (det_k_chunk), one or more chunks each, until
+# DECODE_SPLIT_PER_SM programs per SM run. Every split gives the same bits (the chunks and their order
+# follow K alone), so the split may follow the rows and the SM count.
+DECODE_SPLIT_ROWS = 16
+DECODE_SPLIT_PER_SM = 2
+
+
+def _decode_split(p, env: Dict[str, int], bm: int, bn: int) -> int:
+    """Programs along the K chunks of a half precision decode row contraction, or 1."""
+    if _contraction_class(p) != "half" or not getattr(p, "kchunk", 0):
+        return 1
+    M = _msize(p, env)
+    if M > DECODE_SPLIT_ROWS:
+        return 1
+    nch = -(-_sz(p.k.size, env) // p.kchunk)
+    tiles = _programs(M, _sz(p.n.size, env), bm, bn) * _prod(p.batch, env)
+    target = DECODE_SPLIT_PER_SM * device_limits()[0]
+    split = 1
+    while split * 2 <= nch and split < MAX_SPLIT_K and tiles * split < target:
+        split *= 2
+    slots = nch * (1 + len(getattr(p, "twins", ()))) * workspace_elems(p, env)
+    if split > 1 and (slots >= 1 << 31 or slots * 4 > device_limits()[2] // WORKSPACE_SHARE):
+        return 1
+    return split
 
 
 # Strict float32 rows up to SMALL_M_ROWS with a chunked K (det_k_chunk): one tile and a split along
@@ -2756,6 +3609,7 @@ def _few_sm_tf32(p, env: Dict[str, int], M: int, progs, sms: int) -> Optional[Di
 
 DET_K_CHUNK = 512   # deterministic strict float32: K is summed in chunks of this many elements
 DET_K_MIN = 1024    # ... when K is above this (K up to 1024 keeps one fused multiply add chain)
+HALF_K_CHUNK = 1024  # half precision: K is summed in chunks of this many elements (det_k_chunk)
 
 
 def det_k_chunk(p) -> int:
@@ -2768,12 +3622,25 @@ def det_k_chunk(p) -> int:
     and the order follow K alone: not M (the batch), not the tile, not the SM count, not the GPU.
     Whether the chunks run in one program (the sum kept in registers) or in SPLIT_K programs (each
     chunk sum stored to its own workspace slot, then added by kern_splitk in the same order) is a
-    launch choice and gives the same bits. A symbolic K, TF32 and half precision keep one chain."""
-    if not getattr(p, "deterministic", False) or _contraction_class(p) != "ieee":
+    launch choice and gives the same bits. A symbolic K and TF32 keep one chain.
+
+    Half precision (float16 and bfloat16 tensor cores) sums K in chunks of HALF_K_CHUNK the same
+    way (codegen version 17): chunk c is one tl.dot accumulator chain over its BK slabs from zero,
+    and the chunk sums are added left to right. Before, one chain ran over all of K, so a decode
+    row's product had one program per BN columns and nothing else could run along K: a 2048 x 2048
+    bfloat16 weight at batch 1 was read by 32 programs on 70 SMs."""
+    if not getattr(p, "deterministic", False):
+        return 0
+    cls = _contraction_class(p)
+    if cls not in ("ieee", "half"):
         return 0
     K = p.k.size
     if not isinstance(K, int) or K <= DET_K_MIN:
         return 0
+    if cls == "half":
+        # portable tensor cores (the cross vendor exact blocks, same_bits) keep one chain over K on
+        # every vendor: their bits are committed per vendor (docs/cross_chip) and must not move
+        return 0 if getattr(p, "portable", False) else HALF_K_CHUNK
     return DET_K_CHUNK
 
 
@@ -2782,8 +3649,8 @@ def k_slots(p, env: Dict[str, int], cfg: Dict) -> int:
     per program along K (SPLIT_K); 0 without a second pass."""
     if cfg.get("SPLIT_K", 1) == 1:
         return 0
-    if getattr(p, "kchunk", 0):
-        return -(-_sz(p.k.size, env) // p.kchunk)
+    if getattr(p, "kchunk", 0):     # one slot per chunk, and in it one partial per sum (twins)
+        return -(-_sz(p.k.size, env) // p.kchunk) * (1 + len(getattr(p, "twins", ())))
     return cfg["SPLIT_K"]
 
 
@@ -2900,6 +3767,11 @@ def _default_config(p, env: Dict[str, int]) -> Dict:
         # on the batch, and a static compile equals the symbolic one (compiler/dynamic.py).
         bc = max(16, _pow2(_sz(p.rsize, env)))
         br = max(1, min(4096 // bc, 16))
+        if not _sym_rows(p) and not bits_follow_config(p, env):
+            # every sum is order free (osum, with max or min): a row's bits do not depend on BR, so
+            # BR follows a static row count. The gradient norm of a same bits training step is one
+            # row: with BR 16 its program summed 16 rows of which 15 were masked off (2026-12-03)
+            br = max(1, min(br, _pow2(_prod(p.rows, env))))
         return dict(BR=br, num_warps=8 if bc >= 2048 else 4)
     if kind == "tile_looped":
         return dict(BC=1024, num_warps=4)
@@ -2937,10 +3809,21 @@ def unrolled(p) -> bool:
             and all(r.op in ("sum", "max", "min") for r in p.reduces))
 
 
+def unrolled_when_short(p) -> bool:
+    """True for a tile kernel that :func:`unrolled` would write out term by term if its reduced size
+    were static: the size is symbolic, so the kernel branches at run time, written out first to last
+    when the size is at most UNROLL_MAX and a block reduction above. A program compiled with the size
+    fixed takes the same form at every size, so both sum in the same order (
+    2026-12-01: a mean over a symbolic batch of 7 was a tree sum, the static one ((t0 + t1) + t2) ...)."""
+    return (p.kind == "tile" and bool(p.reduces) and p.lane is None and not isinstance(p.rsize, int)
+            and all(r.op in ("sum", "max", "min") for r in p.reduces)
+            and not any(isinstance(n, Reduce) and n is not r for r in p.reduces for n in walk(r.body)))
+
+
 DECODE_ROWS = 16   # query rows up to which an attention launch is a decode (one 16 row tile)
 # Split KV chunk of a decode: a pure function of the context length N, the same in every mode, at
 # every batch size and on every GPU, so a request's bits never depend on what else is batched with
-# it or where it runs (coordinator rule 2026-11-28): clamp(pow2(ceil(N / 16)), 256, 2048), no split
+# it or where it runs (project rule 2026-11-28): clamp(pow2(ceil(N / 16)), 256, 2048), no split
 # when one chunk would hold every key. 1024 keys: 4 chunks of 256; 16384 keys: 16 of 1024; above
 # 32768 keys the chunk stays 2048 and the chunk count grows with N.
 KV_SPLIT_PARTS = 16
@@ -2979,22 +3862,89 @@ def _sm_count() -> int:
 
 
 def _nvidia_target() -> bool:
-    """True when launches are planned for an NVIDIA GPU: no AMD target compiled ahead of time
-    (target_limits) and not a ROCm build of torch. The float32 attention tiles below were measured on
+    """True when launches are planned for an NVIDIA GPU: inside target_limits, the target's own vendor
+    (nvidia=True for the torch free runtime on the attached NVIDIA GPU, False for an AMD target
+    compiled ahead of time); otherwise not a ROCm build of torch. The float32 attention tiles below were measured on
     NVIDIA; on RDNA3 the 128 x 32 tile spills registers (kernel/rocm.py, tests/test_rocm.py), so AMD
-    keeps the tile it had."""
+    keeps the tile it had. The torch free runtime always plans inside target_limits, so it never
+    reaches _torch_is_rocm (and its torch import), as _sm75 never reaches _device_cc."""
     if _TARGET_LIMITS.get() is not None:
-        return False
+        return _TARGET_NVIDIA.get()
+    return not _torch_is_rocm()
+
+
+def _torch_is_rocm() -> bool:
+    """True on a ROCm build of torch: the torch path's vendor, outside target_limits."""
     import torch
-    return not getattr(torch.version, "hip", None)
+    return bool(getattr(torch.version, "hip", None))
+
+
+SAME_BITS_F32_BN = 32   # float32 key block of the same bits modes on every vendor (_attention_blocks)
+
+
+def _sm75() -> bool:
+    """True when launches are planned for an sm_75 NVIDIA GPU (T4). Inside target_limits the target's
+    vendor and capability (the torch free runtime names its device's, a review finding; a target without a
+    capability is not sm_75), with no torch import on that path. Otherwise the planning
+    device's capability (_device_cc)."""
+    if _TARGET_LIMITS.get() is not None:
+        return bool(_TARGET_NVIDIA.get()) and _TARGET_CC.get() == (7, 5)
+    return _device_cc() == (7, 5)
+
+
+def _device_cc() -> Optional[Tuple[int, int]]:
+    """Compute capability of the NVIDIA GPU the torch path plans for, None without one (or on ROCm).
+    That GPU is the one device_limits reads, by its index: the torch path plans every launch under
+    torch.cuda.device(<the inputs' device>) (kernel/compiler.py), so on a box with a T4 and another
+    GPU each launch takes the rule of its own inputs' device. Not cached: torch keeps the
+    device properties, and tests that simulate a capability must see it."""
+    import torch
+    try:
+        if getattr(torch.version, "hip", None) or not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+            return None
+        return tuple(int(x) for x in torch.cuda.get_device_capability(torch.cuda.current_device()))
+    except (RuntimeError, AssertionError):
+        return None
 
 
 def _attention_blocks(p, env: Dict[str, int], split: bool = False) -> Dict:
+    cfg = _attention_blocks_shared(p, env, split)
+    if _sm75():
+        # sm_75 only (owner call 12-01): 64 KiB of shared memory per block, and smemfit's same bits
+        # shrinks cannot go below 16 rows per warp, so a T4 takes at most 64 x 32 blocks with 4 warps
+        # and one stage in every dtype (other key blocks than other GPUs: other bits on the T4, as
+        # docs/CROSS_CHIP.md states; checked by the first call). sm_80 and newer are unchanged.
+        cfg = dict(cfg, BM=min(cfg["BM"], 64), BN=min(cfg["BN"], 32), num_warps=4, num_stages=1)
+        bd, bcs = _att_dims(p, env)
+        if getattr(p, "x3", False) and _dot_dtype(p.v) == "float32" and max([bd] + bcs) > 64 \
+                and cfg["BM"] > 16:
+            # float32 split products (X3_SOURCE) above head dim 64: the float16 high and low parts
+            # beside the float32 tiles took 98304 B at 64 x 32 on a real T4 (AWS, 12-03). 16 x 32 with
+            # the same 4 warps takes 49152 B (nvaot compile for sm_75, tests/test_t4_compile_fit.py) and
+            # gives the bits of 64 x 32 (and 32 x 32) with 4 warps: measured on an RTX 5060, full and
+            # causal (tests/test_t4_refusals.py). The warp count, not BM, moved the bits there: 2 warps
+            # (32 x 32, exactly 65536 B, no margin: R21-M6) and 1 warp each gave other bits.
+            cfg = dict(cfg, BM=16)
+    return cfg
+
+
+def _attention_blocks_shared(p, env: Dict[str, int], split: bool = False) -> Dict:
     NI = att_rows(p, env)
     bd, bcs = _att_dims(p, env)
     half = _dot_dtype(p.v) != "float32"
     T = len(p.terms)
     wide = max([bd] + bcs)
+    if not half and getattr(p, "x3", False):
+        # float32 with split products (X3_SOURCE): the float16 high and low parts of the streamed key
+        # and value tiles sit in shared memory beside their float32 loads, so head dims above 64 take
+        # 32 key blocks and one stage (a split KV decode at head dim 128 with BN 64 and 2 stages asked
+        # for 110592 B of sm_120's 101376). A function of the head dim and the row count only.
+        if NI <= DECODE_ROWS and split:
+            return dict(BM=16, BN=64 if wide <= 64 else 32, num_warps=4, num_stages=2 if wide <= 64 else 1,
+                        LPT=True, SPLIT=True)
+        if wide <= 64:   # RTX 5070 Ti, [4, 16, 2048, 64]: 3.49 ms full, 2.02 causal against 4.04 and 2.16 at 64 x 32
+            return dict(BM=128, BN=32, num_warps=4, num_stages=3, LPT=True, SPLIT=True)
+        return dict(BM=64, BN=32, num_warps=4, num_stages=1, LPT=True, SPLIT=True)
     if NI <= DECODE_ROWS and split:
         # split KV decode: one 16 row tile (BM 64 left 63 of 64 rows idle), keys in blocks of 64
         return dict(BM=16, BN=64 if wide <= 128 else 32, num_warps=4, num_stages=3 if half else 2,
@@ -3002,6 +3952,14 @@ def _attention_blocks(p, env: Dict[str, int], split: bool = False) -> Dict:
     # measured on an RTX 5070 Ti (fp16, causal, S 2048 to 8192): head dim 64 is best at 64 x 64
     # blocks with 4 warps and 3 stages, head dim 128 at 128 x 64 with 8 warps and 2 stages
     if not half:
+        if getattr(p, "round_once", False) or getattr(p, "portable", False):
+            # the same bits modes (round once attention, portable tensor cores): the key block sets the
+            # online softmax order, so it is a function of the dtype alone, the same on every vendor
+            # (the vendor tuned tiles below gave causal float32 at 513 or more keys BN 64 on NVIDIA and
+            # 32 on AMD: other bits). BM never changes a row's bits; 128 x 32 spills on RDNA3.
+            if wide <= 64 and NI > DECODE_ROWS and _nvidia_target() and p.hi_off is None:
+                return dict(BM=128, BN=SAME_BITS_F32_BN, num_warps=4, num_stages=3, LPT=True, SPLIT=True)
+            return dict(BM=64, BN=SAME_BITS_F32_BN, num_warps=4, num_stages=2, LPT=True, SPLIT=True)
         if wide <= 64 and NI > DECODE_ROWS and _nvidia_target():
             # float32 prefill, head dim up to 64: measured 2026-11-29 on an RTX 5070 Ti (tuning off, every
             # tile checked against float64 and bitwise, deterministic SDPA as the baseline, S 512 to
@@ -3030,6 +3988,36 @@ def _attention_blocks(p, env: Dict[str, int], split: bool = False) -> Dict:
     return dict(BM=64, BN=32, num_warps=4, num_stages=2, LPT=True, SPLIT=True)
 
 
+def same_bits_shrinks(p, cfg: Dict, stages_only: bool = False) -> List[Dict]:
+    """Smaller launch configs with the same bits as ``cfg``, for a GPU whose shared memory the config is
+    over (compiler._fit_shared; a T4 has 64 KiB where the float32 attention default asked for 120 KiB).
+
+    Only shrinks measured to keep the bits (tests/test_shared_fit.py compares each candidate's output with
+    the default config's): fewer pipeline stages (they only overlap loads with math; every stage only
+    shrink of the linear and attention cases kept the bits), and for attention fewer query
+    rows per program (BM) while BM stays at least 16 x num_warps, with the key block and warps unchanged.
+    Below 16 x num_warps rows the warps split the key axis and the row sums take another tree: float32
+    d64 attention at BM 32 differed in 215882 elements from BM 128, so such a BM is never offered
+    and neither are fewer warps (not proven). Contractions and the other kinds only drop stages, and so does
+    every kind with ``stages_only`` (a forced config: its tile stays as asked). Ordered from the largest
+    config down."""
+    out = []
+    st0 = int(cfg.get("num_stages", 1))
+    bms = [int(cfg["BM"])]
+    if p.kind == "attention" and not stages_only:
+        floor = 16 * int(cfg.get("num_warps", 4))
+        while bms[-1] // 2 >= floor:
+            bms.append(bms[-1] // 2)
+    for bm in bms:
+        for st in range(st0, 0, -1):
+            c = dict(cfg, num_stages=st)
+            if p.kind == "attention":
+                c["BM"] = bm
+            if c != cfg:
+                out.append(c)
+    return out
+
+
 def kv_chunk(p, env: Dict[str, int], cfg: Dict, sms: Optional[int] = None) -> int:
     """Keys per split KV chunk for a launch with blocks `cfg`, or 0 for no split.
 
@@ -3044,13 +4032,43 @@ def kv_chunk(p, env: Dict[str, int], cfg: Dict, sms: Optional[int] = None) -> in
     return ch if ch and ch % cfg["BN"] == 0 else 0
 
 
+# truestar.onpolicy (policy invariant mode): one attention config per dtype class for every launch,
+# training forward, prefill and decode alike, and no split KV. Key block BN and the warps fix the
+# order of every key sum; a row's bits then depend on its own keys only, never on how many queries
+# or keys the launch has (docs/ONPOLICY.md has the measured before and after). KV_CHUNK 0 makes
+# kv_leaf 0 and kv_all False, so no split decode setting (kv_span, KV_LEAF, KV_ALL) applies.
+POLICY_ATTENTION = {"float32": dict(BM=64, BN=32, num_warps=4, num_stages=2, LPT=True, SPLIT=True, KV_CHUNK=0),
+                    "half": dict(BM=64, BN=64, num_warps=4, num_stages=2, LPT=True, SPLIT=True, KV_CHUNK=0)}
+
+
+# Leaves per program of a split KV decode (a launch choice with the same bits, kv_leaf): the
+# fewest programs along the keys that still give DECODE_KV_PER_SM programs per SM, so a batch that
+# fills the GPU with its rows alone runs every leaf in one program (KV_ALL, no second kernel).
+DECODE_KV_PER_SM = 2
+
+
+def kv_span(p, env: Dict[str, int], cfg: Dict, leaf: int) -> int:
+    """KV_CHUNK of a split KV decode: a power of two number of leaves per program."""
+    nleaf = -(-_sz(p.j.size, env) // leaf)
+    blocks = _prod(p.batch, env) * -(-att_rows(p, env) // cfg["BM"])
+    target = DECODE_KV_PER_SM * device_limits()[0]
+    span = 1
+    while span < nleaf and blocks * -(-nleaf // (2 * span)) >= target:
+        span *= 2
+    return leaf * span
+
+
 def _attention_default(p, env: Dict[str, int]) -> Dict:
     """Prefill, and a decode that does not split: the blocks measured before split KV, unchanged.
-    A decode that splits: one 16 row tile and kv_chunk's chunk."""
+    A decode that splits: one 16 row tile and kv_chunk's leaves, kv_span of them per program.
+    Policy invariant kernels: one config per dtype class (POLICY_ATTENTION), never split."""
+    if getattr(p, "policy_invariant", False):
+        return dict(POLICY_ATTENTION["float32" if _dot_dtype(p.v) == "float32" else "half"])
     if att_rows(p, env) <= DECODE_ROWS:
         cfg = _attention_blocks(p, env, split=True)
         ch = kv_chunk(p, env, cfg)
         if ch:
+            ch = kv_span(p, env, cfg, ch)
             return dict(cfg, KV_CHUNK=ch)
         cfg = _attention_blocks(p, env)
         if cfg == dict(BM=64, BN=32, num_warps=4, num_stages=2, LPT=True, SPLIT=True) and \
@@ -3113,7 +4131,8 @@ def _candidates(p, env: Dict[str, int]) -> List[Dict]:
             for sk in (out[0]["SPLIT_K"] // 2, out[0]["SPLIT_K"] * 2):
                 if 1 <= sk <= min(MAX_SPLIT_K, top):
                     out.append(dict(out[0], SPLIT_K=sk))
-        elif not getattr(p, "deterministic", False) or getattr(p, "kchunk", 0):
+        elif not getattr(p, "deterministic", False) or (getattr(p, "kchunk", 0) and cls == "ieee"):
+            # (half precision K chunks, codegen 17, split only decode rows: _decode_split)
             for bm, bn, bk, w, target in ((64, 128, 16, 4, 128), (16, 64, 64, 2, 64)):
                 sk = _split_k(p, env, bm, bn, target)
                 if sk > 1:
@@ -3234,9 +4253,9 @@ def check_config(p, env: Dict[str, int], cfg) -> Optional[str]:
         if not _is_pow2(ch) or ch < cfg["BN"]:
             return "KV_CHUNK must be 0 or a power of two of at least BN"
         want = decode_kv_chunk(_sz(p.j.size, env))
-        if getattr(p, "deterministic", False) and ch != want:
-            return (f"a deterministic attention splits {_sz(p.j.size, env)} keys only in chunks of "
-                    f"{want} (decode_kv_chunk)")
+        if getattr(p, "deterministic", False) and (not want or ch % want):
+            return (f"a deterministic attention splits {_sz(p.j.size, env)} keys only in leaves of "
+                    f"{want} (decode_kv_chunk); a program runs a whole number of them")
         if kv_workspace_elems(p, env, cfg) >= 1 << 31:
             return "split KV workspace above 2^31 elements (offsets are 32 bit)"
     if kind == "contraction":
@@ -3244,8 +4263,10 @@ def check_config(p, env: Dict[str, int], cfg) -> Optional[str]:
             return "tl.dot blocks must be at least 16"
         if cfg["SPLIT_K"] > MAX_SPLIT_K:
             return f"SPLIT_K above {MAX_SPLIT_K}"
-        if cfg["SPLIT_K"] > 1 and getattr(p, "twins", ()):
-            return "a twin contraction has no split K"
+        if cfg["SPLIT_K"] > 1 and getattr(p, "f64", False):
+            return "a float64 contraction runs one program along K (the split K workspace is float32)"
+        if cfg["SPLIT_K"] > 1 and getattr(p, "twins", ()) and not getattr(p, "kchunk", 0):
+            return "a twin contraction splits K only along deterministic K chunks"
         if cfg["SPLIT_K"] > 1 and getattr(p, "deterministic", False):
             if not getattr(p, "kchunk", 0):
                 return "split K is off for a kernel compiled deterministic"
@@ -3274,12 +4295,19 @@ def workspace_elems(p, env: Dict[str, int]) -> int:
     return _prod(p.batch, env) * _msize(p, env) * _sz(p.n.size, env)
 
 
+def kv_all(p, env: Dict[str, int], cfg: Dict) -> bool:
+    """True when a split KV launch runs every leaf of a row block in one program (KV_ALL): the
+    program merges its leaves itself, with no workspace and no second kernel."""
+    ch = cfg.get("KV_CHUNK")
+    return bool(ch) and _sz(p.j.size, env) <= ch
+
+
 def kv_workspace_elems(p, env: Dict[str, int], cfg: Dict) -> int:
-    """float32 elements of a split KV workspace: chunks x batch x query rows x terms x (BD + 2)."""
-    if not cfg.get("KV_CHUNK"):
+    """float32 elements of a split KV workspace: leaves x batch x query rows x terms x (BD + 2)."""
+    if not cfg.get("KV_CHUNK") or kv_all(p, env, cfg):
         return 0
     bd, _ = _att_dims(p, env)
-    nch = -(-_sz(p.j.size, env) // cfg["KV_CHUNK"])
+    nch = -(-_sz(p.j.size, env) // kv_leaf(p, env, cfg))
     return nch * _prod(p.batch, env) * att_rows(p, env) * len(p.terms) * (bd + 2)
 
 
@@ -3294,7 +4322,7 @@ def kv_tickets(p, env: Dict[str, int], cfg: Dict) -> int:
     Each kernel plan and ticket count keeps its own region, so two different decodes never share
     tickets; the same launch run on two streams at once would (as its graph's workspace would)."""
     global _TICKETS_LOCK
-    if not (FUSE_COMBINE and cfg.get("KV_CHUNK") and getattr(p, "fuse_combine", False)):
+    if not (FUSE_COMBINE and cfg.get("KV_CHUNK") and getattr(p, "fuse_combine", False)) or kv_all(p, env, cfg):
         return 0
     import threading
     import torch
@@ -3366,14 +4394,15 @@ def split_k_epilogue(module, p, env: Dict[str, int], cfg: Dict, meta: Optional[D
 def _split_k_epilogue(module, p, env: Dict[str, int], cfg: Dict):
     """(function, grid, meta) of the second pass of a split K or split KV launch, or None."""
     if p.kind == "attention":
-        if not cfg.get("KV_CHUNK"):
+        if not cfg.get("KV_CHUNK") or kv_all(p, env, cfg):
             return None
         import triton
         nm = triton.cdiv(att_rows(p, env), cfg["BM"])
         nb = _prod(p.batch, env)
         bd, _ = _att_dims(p, env)
         bdc = min(bd, COMBINE_BD)        # value columns per combine program (grid axis 2)
-        meta = dict(BM=cfg["BM"], BD=bdc, BDW=bd, LPT=cfg["LPT"], KV_CHUNK=cfg["KV_CHUNK"], num_warps=4)
+        meta = dict(BM=cfg["BM"], BD=bdc, BDW=bd, LPT=cfg["LPT"], KV_CHUNK=cfg["KV_CHUNK"],
+                    KV_LEAF=kv_leaf(p, env, cfg), num_warps=4)
         return module.kern_splitkv, ((nb, nm, bd // bdc) if cfg["LPT"] else (nm, nb, bd // bdc)), meta
     if p.kind != "contraction" or cfg.get("SPLIT_K", 1) == 1:
         return None
@@ -3411,9 +4440,12 @@ WORTH_TUNING = {"tile_pointwise": 1 << 24, "tile_single": 1 << 24, "tile_looped"
 # a contraction's bits can follow its K walk (BK, KTAIL, SPLIT_K: a linear layer with a bias and
 # K 64 gave other bits with BK 64 than with BK 32, see _acc_zero), so a config tuned by timing
 # (which differs per GPU and per run) would change their bits. Its tile (BM, BN, warps, stages)
-# never changed a bit in any sweep, so a deterministic contraction tunes the tile only
-# (ORDER_FREE) and every choice is checked bitwise against the default.
-CONFIG_FREE_KINDS = ("tile_pointwise",)
+# never changed a bit in any sweep, so a contraction tunes the tile only (ORDER_FREE) and every
+# choice is checked bitwise against the default. A pooling window computes each output on its own
+# lane, a sequential loop over its taps (triton_conv._emit_window_reduce), so its BLOCK and warps
+# never change a bit either (tests/test_tune_bits_rule.py). Since 2026-12-03 (R21-H4) these rules
+# hold in every mode: the default mode times only order free parameters too.
+CONFIG_FREE_KINDS = ("tile_pointwise", "window")
 
 
 def bits_follow_config(p, env: Dict[str, int]) -> bool:
@@ -3444,10 +4476,15 @@ def bits_follow_config(p, env: Dict[str, int]) -> bool:
 #
 # A contraction keeps its K walk (BK, KTAIL, SPLIT_K) and tunes the output tile, the warps, the
 # prefetch depth and the program order (REUSE_ORDER_FREE below: bit neutral over 72 configs, and
-# again at K 64, N 16 where BK is not). A contraction with folded batch axes tunes nothing: other
-# tiles changed its bits on an L4 (K-01, tests/test_sm_aware.py).
+# again at K 64, N 16 where BK is not). A contraction with folded batch axes tunes its tile as well
+# (FOLDED_TUNE_WORK): other tiles changed its bits on an L4 (K-01, tests/test_sm_aware.py), so there
+# the order check keeps FOLDED_TILE. An implicit GEMM convolution walks its K (channels times taps)
+# the way a contraction does, from the same opaque zero (codegen 10), so it tunes the same tile
+# parameters on the default's BK (since 2026-12-03, R21-H4; before, the default mode timed its BK
+# too and a deterministic convolution tuned nothing).
 ORDER_FREE = {"attention": ("LPT", "num_stages"), "tile_single": ("BR",),
-              "contraction": ("BM", "BN", "num_warps", "num_stages", "GROUP")}
+              "contraction": ("BM", "BN", "num_warps", "num_stages", "GROUP"),
+              "conv": ("BM", "BN", "num_warps", "num_stages", "GROUP")}
 _ORDER_VALUES = {"LPT": (True, False), "num_stages": (1, 2, 3, 4), "BR": (1, 2, 4, 8, 16, 32)}
 
 
@@ -3473,21 +4510,35 @@ def reuse_key(cfg: Dict) -> tuple:
 
 def order_candidates(p, env: Dict[str, int]) -> List[Dict]:
     """The default config and every valid config that differs from it only in ORDER_FREE parameters
-    (the search space of a deterministic kernel), default first."""
+    (the search space of every kernel whose bits follow its config, in every mode), default first."""
     import itertools
     d = default_config(p, env)
     kind = config_kind(p, env)
     if kind == "contraction":
         # the tiles of the timing grid on the default's K walk (a product of every free value would
-        # be thousands of configs). A contraction with folded batch axes tunes nothing: other tiles
-        # changed its bits on an L4 (K-01, tests/test_sm_aware.py)
-        if getattr(p, "fold", False):
+        # be thousands of configs). A contraction with folded batch axes tunes them only with
+        # folded_tune(): other tiles changed its bits on an L4 (K-01, tests/test_sm_aware.py), and
+        # the order check keeps FOLDED_TILE wherever a tile does
+        if getattr(p, "fold", False) and not folded_tune():
             return [d]
         out = [d]
+        if getattr(p, "fold", False) and m_bucket(_msize(p, env)) is None and frozen_walk_applies(p, env):
+            # the measured tile of this row count first (no split K; the order check still decides)
+            h = _fit_walk(p, dict(_contraction_heuristic(p, env), **frozen_walk(p, env), SPLIT_K=1))
+            if h != d and check_config(p, env, h) is None and order_key(p, env, h) == order_key(p, env, d):
+                out.append(h)
         tiles = _prune_contraction(p, env, [_cfg(*g) for g in CONTRACTION_GRID[_contraction_class(p)]])
         for t in tiles:
             c = _fit_walk(p, dict(d, BM=t["BM"], BN=t["BN"], num_warps=t["num_warps"],
                                   num_stages=t["num_stages"]))
+            if c not in out and check_config(p, env, c) is None and order_key(p, env, c) == order_key(p, env, d):
+                out.append(c)
+        return out
+    if kind == "conv":
+        # the tuner's tiles (triton_conv.candidates) on the default's K block
+        out = [d]
+        for t in triton_conv.candidates(p, env)[1:]:
+            c = dict(d, BM=t["BM"], BN=t["BN"], num_warps=t["num_warps"], num_stages=t["num_stages"])
             if c not in out and check_config(p, env, c) is None and order_key(p, env, c) == order_key(p, env, d):
                 out.append(c)
         return out
@@ -3503,6 +4554,10 @@ def order_candidates(p, env: Dict[str, int]) -> List[Dict]:
 def worth_tuning(p, env: Dict[str, int]) -> bool:
     if p.kind in triton_conv.KEYS:
         return work(p, env) >= triton_conv.WORTH_TUNING[p.kind]
+    if p.kind == "contraction" and getattr(p, "fold", False) and folded_tune():
+        # its default is the conservative FOLDED_TILE at every row count, far from the tuned speed
+        # of a long folded row count (FOLDED_TUNE_WORK)
+        return work(p, env) >= FOLDED_TUNE_WORK
     return work(p, env) >= WORTH_TUNING[config_kind(p, env)]
 
 
@@ -3542,7 +4597,7 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
             br = cfg["BR"]
             return (module.kern, (triton.cdiv(rows, br), 1), [rows, lanes],
                     dict(BR=br, BC=bc, num_warps=cfg["num_warps"]))
-        return (module.kern_loop, (rows, 1), [rows, lanes],
+        return (module.kern_loop, (triton.cdiv(rows, looped_rows(p)), 1), [rows, lanes],
                 dict(BR=1, BC=cfg["BC"], num_warps=cfg["num_warps"]))
     if p.kind == "contraction":
         M, N = _msize(p, env), sz(p.n.size)
@@ -3557,5 +4612,7 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
     nch = triton.cdiv(sz(p.j.size), cfg["KV_CHUNK"]) if cfg["KV_CHUNK"] else 1
     grid = (nb, nm, nch) if cfg["LPT"] else (nm, nb, nch)
     tk = kv_tickets(p, env, cfg) if tickets else 0
-    meta = dict(cfg, BD=bd, FUSE=1 if tk else 0, **{f"BC{t}": b for t, b in enumerate(bcs)})
+    meta = dict(cfg, BD=bd, FUSE=1 if tk else 0, KV_ALL=1 if kv_all(p, env, cfg) else 0,
+                KV_LEAF=kv_leaf(p, env, cfg),
+                **{f"BC{t}": b for t, b in enumerate(bcs)})
     return module.kern, grid, [tk], meta

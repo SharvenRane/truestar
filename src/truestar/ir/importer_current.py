@@ -37,7 +37,7 @@ import math
 
 import torch
 
-from .core import Value
+from .core import Value, norm_dim
 from .importer import aten
 from .importer_extra import _f, _op, _reshape, _t, _unsupported
 
@@ -63,8 +63,15 @@ def _diff(c, a):
     x = _join(c, x, a, d)
     for _ in range(int(a.get("n", 1))):
         n = x.type.shape[d]
-        hi = _op(c, "slice", x, dim=d, start=1, end=None, step=1)
-        lo = _op(c, "slice", x, dim=d, start=0, end=n - 1, step=1)
+        if isinstance(n, int):
+            hi = _op(c, "slice", x, dim=d, start=1, end=None, step=1)
+            lo = _op(c, "slice", x, dim=d, start=0, end=n - 1, step=1)
+        else:
+            # a symbolic length (the position ids of a decoder exported with a symbolic T): the
+            # IR slice op takes no symbolic end, so both halves are reads of n - 1 entries by index
+            at = _op(c, "arange", start=0, end=norm_dim(n - 1), step=1, dtype=torch.int64)
+            lo = _op(c, "index_select", x, at, dim=d)
+            hi = _op(c, "index_select", x, _op(c, "add", at, c.const(1, at)), dim=d)
         x = _op(c, "ne", hi, lo) if x.type.dtype == torch.bool else _op(c, "sub", hi, lo)
     return x
 
@@ -814,7 +821,32 @@ def _tensor_split_sections(c, a):
 @aten("aten.tensor_split.indices")
 def _tensor_split_indices(c, a):
     x = c.tensor(a["self"])
-    return _split_at(c, x, a.get("dim", 0) % x.type.rank, [int(i) for i in a["indices"]])
+    d = a.get("dim", 0) % x.type.rank
+    cuts = [c.dim(i) for i in a["indices"]]
+    if all(isinstance(k, int) for k in cuts) and isinstance(x.type.shape[d], int):
+        return _split_at(c, x, d, cuts)
+    return _split_symbolic(c, x, d, cuts)
+
+
+def _split_symbolic(c, x: Value, d: int, cuts):
+    """tensor_split along a symbolic dim at cuts proven to be 0 or the whole dim: transformers 5.25's
+    linear attention layers split off the last k tokens for the cache's intermediate states with
+    ``tensor_split(x, [T - k])``, and k is 0 without such a cache (one piece is the whole input, the
+    others are empty). Any other symbolic cut is refused, never guessed."""
+    from .core import dims_equal
+    n = x.type.shape[d]
+    out, at_end = [], False
+    for k in list(cuts) + [n]:
+        if isinstance(k, int) and k == 0 or at_end:
+            none = c.emit("arange", [], start=0, end=0, step=1, dtype=torch.int64)   # empty: no index read
+            out.append(c.emit("index_select", [x, none], dim=d))
+        elif dims_equal(k, n):
+            out.append(_op(c, "slice", x, dim=d, start=0, end=None, step=1))  # the whole dim
+            at_end = True
+        else:
+            _unsupported(c, f"tensor_split along a symbolic dim ({n}) at {k}, which is neither 0 nor the whole dim",
+                         "TS861")
+    return tuple(out)
 
 
 def _atleast(rank: int):
@@ -1097,3 +1129,18 @@ def _pdist(c, a):
     rows = _op(c, "index_select", x, _t(c, "pdist_i", i, torch.int64), dim=0)
     cols = _op(c, "index_select", x, _t(c, "pdist_j", j, torch.int64), dim=0)
     return _pair_norm(c, _op(c, "sub", rows, cols), float(a.get("p", 2.0)), 1)
+
+
+@aten("aten.nan_to_num.default")
+def _nan_to_num(c, a):
+    """NaN, +inf and -inf replaced by the given numbers (import03, 2026-11-30; GLM 5 next): defaults 0,
+    the largest and the lowest finite value of the dtype, as torch. Exact: three selects."""
+    x = c.tensor(a["self"])
+    if not x.type.dtype.is_floating_point:
+        return x
+    fi = torch.finfo(x.type.dtype)
+    nan = a.get("nan")
+    pos, neg = a.get("posinf"), a.get("neginf")
+    y = c.emit("where", [c.emit("ne", [x, x]), c.const(0.0 if nan is None else float(nan), x), x])
+    y = c.emit("where", [c.emit("eq", [x, c.const(float("inf"), x)]), c.const(fi.max if pos is None else float(pos), x), y])
+    return c.emit("where", [c.emit("eq", [x, c.const(float("-inf"), x)]), c.const(fi.min if neg is None else float(neg), x), y])

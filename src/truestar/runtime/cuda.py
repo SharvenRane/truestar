@@ -463,7 +463,7 @@ def _host_ptr(arr) -> int:
     import numpy as np
     a = arr if isinstance(arr, np.ndarray) else np.frombuffer(arr, dtype=np.uint8)
     if not a.flags.c_contiguous:
-        raise ValueError("host buffer must be C contiguous")
+        raise ValueError("[TS1593] host buffer must be C contiguous")
     return a.ctypes.data
 
 

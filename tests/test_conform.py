@@ -300,6 +300,8 @@ def test_tflite_gpu_default_precision_is_float16(tflite_files):
     rep = conform(cm.make_classifier(), cm.example(), tflite_files["clean"],
                   runtimes=["tflite:gpu", "tflite:gpu-f32"])
     gpu, f32 = rep.results
+    if gpu.status == "unavailable":   # the accelerator loads but finds no GPU adapter (a CPU only box)
+        pytest.skip(f"tflite:gpu: {gpu.issues[0][1]}")
     assert gpu.precision["observed"] == "float16" and "TS627" in _codes(gpu)
     assert gpu.verdicts["conversion_ok"] and gpu.blamed is None and "TS626" not in _codes(gpu)
     assert f32.status == "ok" and f32.precision["observed"] == "float32"
@@ -327,7 +329,7 @@ def test_observer_check_uses_run_to_run_noise():
     assert not ob["trusted"] and ob["decisions_changed"] == 2  # rows 1 and 2 now pick another class
 
 
-# ----------------------------------------------------------------------------- ExecuTorch, .tsx
+# ----------------------------------------------------------------------------- ExecuTorch, .tstar
 
 
 def test_pte_names_the_kernels_outside_the_delegate(tmp_path):
@@ -345,9 +347,9 @@ def test_tsx_reference_executor_conforms(tmp_path):
     from truestar.export import export
 
     m, x = cm.make_classifier(), cm.example()
-    p = str(tmp_path / "m.tsx")
+    p = str(tmp_path / "m.tstar")
     export(m, x, p)
-    r = conform(m, x, p, runtimes=["tsx:reference"]).results[0]
+    r = conform(m, x, p, runtimes=["tstar:reference"]).results[0]
     assert r.status == "ok" and r.verdicts["conversion_ok"]
 
 

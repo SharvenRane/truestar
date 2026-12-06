@@ -251,6 +251,11 @@ def _limits(dev):
     return dev.sm_count, smem, dev.total_memory
 
 
+def _cc(dev):
+    """The device's compute capability: a T4 (7, 5) plans the sm_75 attention blocks."""
+    return tuple(dev.capability)
+
+
 class _IRLaunch:
     """Everything about one input signature of a kernel IR kernel: argument order, output specs,
     the int arguments, and the prepared Triton kernels (built on first use)."""
@@ -286,12 +291,18 @@ def _ir_launch(ck, inputs, dev, config) -> _IRLaunch:
         strides += list(inputs[n].strides)
     for _, shape, _ in L.out_specs:
         strides += list(contiguous_strides(shape))
-    with tb.target_limits(*_limits(dev)):
+    # tensors past 2**31 elements run the wide form of the same program (64 bit offsets, same bits)
+    reach = [tb.extent(tuple(inputs[n].shape), tuple(inputs[n].strides)) for n in L.in_order]
+    for _, shape, _ in L.out_specs:
+        reach.append(tb.extent(shape, contiguous_strides(shape)))
+    module = ck.wide_art().module if tb.needs_wide(reach) else ck.art.module
+    # the runtime's devices are NVIDIA GPUs (runtime.cuda): plan their tiles as the torch path does
+    with tb.target_limits(*_limits(dev), nvidia=True, cc=_cc(dev)):
         # no fused split KV merge here: its tickets are a torch tensor (two launches, same bits)
-        L.fn, L.grid, extra, L.meta = tb.prepare(ck.art.module, ck.ck, ck.art.plan, env, config=config,
+        L.fn, L.grid, extra, L.meta = tb.prepare(module, ck.ck, ck.art.plan, env, config=config,
                                                  tickets=False)
         cfg = tb.default_config(ck.art.plan, env) if config is None else config
-        L.post = tb.split_k_epilogue(ck.art.module, ck.art.plan, env, cfg)
+        L.post = tb.split_k_epilogue(module, ck.art.plan, env, cfg)
         L.ws_numel = tb.launch_workspace_elems(ck.art.plan, env, cfg) if L.post is not None else 0
     L.ints = list(strides) + list(sym_vals) + list(extra)
     L.has_ws = ck.art.plan.kind in ("contraction", "attention")

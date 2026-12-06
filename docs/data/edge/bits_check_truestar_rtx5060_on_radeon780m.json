@@ -1,0 +1,13 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "bits check",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.15.0+rocm10.2.0",
+ "status": "unchanged",
+ "exit_code": 0,
+ "recorded": "828794c3568d563649000565c5b82ab60657ec2dafa3c80db1354526ba181427",
+ "current": "828794c3568d563649000565c5b82ab60657ec2dafa3c80db1354526ba181427",
+ "engine": "truestar",
+ "device": "cuda"
+}

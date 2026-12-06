@@ -321,6 +321,28 @@ def _split3(e):
     return s1, s2, e - s1 - s2
 
 
+def residue_products(ra, rb, K: int):
+    """c_j = (ra_j @ rb_j) mod m_j as int64 NumPy arrays: each GEMM an int32 matmul under a static
+    range contract (kernel/accwidth.py: |residue| <= 128 on both sides and K <= MAX_K, so
+    K * 128 * 128 <= 2**31 - 1, the bound the CUDA kernel's int32 accumulator rests on). A residue
+    outside the bound is refused (TS1340), never wrapped. Same integers as int64 products."""
+    from . import accwidth
+    import torch
+
+    plan = accwidth.static_plan(K, accwidth.RESIDUE_MAG, accwidth.RESIDUE_MAG, note="CRT residue GEMM")
+    if plan.width != "int32":    # moduli_for refuses K above MAX_K (TS1432) before this
+        raise accwidth.AccumulatorWidthError(f"K = {K}: the residue GEMM does not fit int32")
+    flag = accwidth.OverflowFlag()
+    out = []
+    for j, (x, y) in enumerate(zip(ra, rb)):
+        plan.check_operand(int(np.abs(x).max(initial=0)), flag, "A residue")
+        plan.check_operand(int(np.abs(y).max(initial=0)), flag, "B residue", plan.weight_max)
+        p = torch.from_numpy(np.ascontiguousarray(x, dtype=np.int32)) @ \
+            torch.from_numpy(np.ascontiguousarray(y, dtype=np.int32))
+        out.append(np.mod(p.to(torch.int64).numpy(), MODULI[j]))
+    return out
+
+
 def emulate(a: np.ndarray, b: np.ndarray, bits_a: int, bits_b: int, f64: bool, tf32: bool = False,
             out_f64: bool = False) -> np.ndarray:
     """a [M, K] @ b [K, N] by the CRT scheme, bit for bit as the CUDA kernels compute it."""
@@ -330,7 +352,7 @@ def emulate(a: np.ndarray, b: np.ndarray, bits_a: int, bits_b: int, f64: bool, t
     xa, ea = emulate_prep(a, 1, bits_a, f64, tf32)
     xb, eb = emulate_prep(b, 0, bits_b, f64, tf32)
     ra, rb = residues(xa, n), residues(xb, n)
-    cs = [np.mod(ra[j] @ rb[j], MODULI[j]) for j in range(n)]
+    cs = residue_products(ra, rb, K)
     X = rebuild_ints(garner(cs, n), n)
     p = 53 if out_f64 else 24
     ft = np.float64 if out_f64 else np.float32

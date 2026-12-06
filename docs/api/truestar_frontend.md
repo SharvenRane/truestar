@@ -9,13 +9,12 @@ Truestar native front end: typed Python functions compiled ahead of time from so
 See docs/FRONTEND.md.
 ```
 
-25 public names, 25 with a docstring.
+24 public names, 24 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
 | [`ops`](#ops) | module | The truestar ops namespace for native functions. |
 | [`debug`](#debug) | module | Where ``ops.debug_print`` sends values (docs/FRONTEND.md, "Debug print"). |
-| [`function`](#function) | function | Compile a typed Python function to Truestar IR from its source. |
 | [`native`](#native) | function | Compile a typed Python function to Truestar IR from its source. |
 | [`grad`](#grad) | function | Gradients of a native function's scalar result: ``value, g = truestar.grad(loss, wrt="params")(...)``. |
 | [`value_and_grad`](#value_and_grad) | function | ``loss, g = truestar.value_and_grad(f, wrt="p")(...)``; with ``has_aux=True``, |
@@ -30,7 +29,7 @@ See docs/FRONTEND.md.
 | [`ReferenceExecutor`](#referenceexecutor) | class | Runs the float64 reference interpreter. Outputs are float64 for floating point results. |
 | [`set_default_executor`](#set_default_executor) | function | Set the executor used by functions created without an explicit one. Returns the old one. |
 | [`compile_count`](#compile_count) | function | Total compiles performed by every native function in this process. |
-| [`FrontendError`](#frontenderror) | exception | Base class. ``code`` is a stable machine readable identifier. |
+| [`FrontendError`](#frontenderror) | exception | Base class. ``code`` is a stable machine readable identifier of the kind; ``ts_code`` is the TS |
 | [`FrontendShapeError`](#frontendshapeerror) | exception | A shape or dtype mismatch found at compile time, before any data exists. |
 | [`UnsupportedConstructError`](#unsupportedconstructerror) | exception | Python the front end does not translate. Raised with the line, never skipped. |
 | [`FrontendNameError`](#frontendnameerror) | exception | A name the front end cannot resolve while translating: undefined, or bound to a value it cannot use. |
@@ -46,9 +45,11 @@ module
 ```text
 The truestar ops namespace for native functions.
 
-Inside an ``@truestar.function`` these calls are translated to IR ops at compile time. Outside a
+Inside an ``@truestar.native`` these calls are translated to IR ops at compile time. Outside a
 compiled function each one runs eagerly through PyTorch, so the same source can be executed as plain
-Python (``f.python(...)``) for comparison.
+Python (``f.python(...)``) for comparison. A Python float constant is used at its exact double value
+inside a compiled function and rounded to float32 first by eager PyTorch, so in float32 the two can
+differ in the last bit (docs/SEMANTICS.md, SEM-ELEM-5).
 
     from truestar import ops
     y = ops.softmax(ops.relu(x @ w), dim=-1)
@@ -98,70 +99,6 @@ Example:
     with truestar.debug.capture() as again:        # a second capture records its own prints only
         f(x)
     assert len(again) == 1 and len(got) == 1
-```
-
-## function
-
-function: `function(fn=None, *, dims=None, executor=None, eager=True, seed=0)`
-
-```text
-Compile a typed Python function to Truestar IR from its source.
-
-Works as ``@truestar.native``, ``@truestar.native(dims=..., executor=...)`` or ``native(f)``.
-The body is read from source and translated, never run in Python, so a shape error is raised at
-the decorator with the line that caused it. Parameters annotated ``Tensor[...]`` (or a dict,
-NamedTuple or dataclass of them) are tensor inputs; every other parameter is static and part of
-the compile key. One compile serves every value of a symbolic dim (docs/FRONTEND.md).
-
-Args:
-    fn: the typed Python function; omit it to get a decorator that takes the options below.
-    dims: symbol ranges, ``{"B": (lo, hi)}`` with ``hi`` None for no upper bound; default None
-        (every symbol in [1, inf]).
-    executor: the ``Executor`` that runs the compiled programs, for example
-        ``truestar.compiler.CompiledExecutor("cpu")``; default None, the process default (the
-        float64 reference interpreter unless ``set_default_executor`` changed it).
-    eager: True (default) compiles at decoration when every static parameter has a default;
-        False defers the first compile to the first call.
-    seed: program seed of the function's random ops, default 0; call n draws with key
-        ``rng.call_key(seed, n)`` (docs/RANDOM.md).
-Returns:
-    A ``NativeFunction`` (or, without ``fn``, a decorator that makes one). Calling it with
-    tensors returns the output tensor, tuple or structure the function returns; it also has
-    ``signature``, ``ir_text()``, ``specialize(**static)``, ``compile_count`` and ``grad`` (a
-    decorator for a custom gradient).
-Raises:
-    FrontendShapeError: when the body's shapes do not agree, raised at decoration (or at the
-        first call with ``eager=False``), naming the line.
-    UnsupportedConstructError: when the body uses a construct the translator refuses (``try``,
-        ``lambda``, comprehensions, a branch on a symbolic dim, ...).
-    FrontendNameError: when the body uses a name that is not defined.
-    InputError: at a call, when the arguments do not match the signature (dtype, fixed dim,
-        inconsistent symbol, structure, or a tensor passed for a static parameter).
-Example:
-    import torch
-    import truestar
-    from truestar import Tensor, ops
-    from truestar.frontend import InputError
-
-    @truestar.native(dims={"B": (1, 64)})
-    def layer(x: Tensor["B", 4, "f64"], w: Tensor[4, 3, "f64"], b: Tensor[3, "f64"]) -> Tensor["B", 3, "f64"]:
-        return ops.tanh(x @ w + b)
-
-    g = torch.Generator().manual_seed(0)
-    w = torch.randn(4, 3, dtype=torch.float64, generator=g)
-    b = torch.randn(3, dtype=torch.float64, generator=g)
-    for batch in (1, 5):
-        x = torch.randn(batch, 4, dtype=torch.float64, generator=g)
-        y = layer(x, w, b)
-        assert y.shape == (batch, 3)
-        assert torch.allclose(y, torch.tanh(x @ w + b), rtol=1e-12, atol=1e-12)
-    assert layer.compile_count == 1          # one program for every batch size
-    assert str(layer.signature).startswith("layer(")
-    try:
-        layer(torch.randn(2, 5, dtype=torch.float64), w, b)
-        raise AssertionError("a wrong fixed dim must be refused")
-    except InputError:
-        pass
 ```
 
 ## native
@@ -739,7 +676,8 @@ Total compiles performed by every native function in this process.
 exception: `FrontendError(message, *, code=None, function='', file='', line=None, col=None, source_line='', op=None, operands=(), suggestion=None)`
 
 ```text
-Base class. ``code`` is a stable machine readable identifier.
+Base class. ``code`` is a stable machine readable identifier of the kind; ``ts_code`` is the TS
+code (TS2173, TS023 for a call that does not fit the signature), which ``to_dict`` carries too.
 
 Args:
     message: what is wrong.
@@ -794,7 +732,8 @@ method: `to_dict(self)`
 The error as a JSON compatible dict.
 
 Returns:
-    A dict with schema, error (the class name), code, message, function, file, line, col, source_line, op,
+    A dict with schema, error (the class name), code, ts_code (the TS code), message, function, file,
+    line, col, source_line, op,
     operands (name, type, dtype and shape of each) and suggestion.
 ```
 

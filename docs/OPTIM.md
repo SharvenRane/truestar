@@ -1,6 +1,6 @@
 # truestar.optim and the training step
 
-Author: Sharven Rane. First written 2026-11-24. Pain row: P36 (docs/QUALITY_BAR.md).
+First written 2026-11-24. Pain row: P36 (docs/QUALITY_BAR.md).
 Code: `src/truestar/optim/__init__.py`, `src/truestar/fitting.py`; tests `tests/test_optim.py`,
 `tests/test_fit.py`; layers in docs/NN.md. The older IR level trainer for imported PyTorch programs
 is docs/TRAINING.md; this is the native path.

@@ -1,4 +1,4 @@
-"""Shared plumbing for the program transformations ``vmap`` (``vmap.py``) and forward mode
+"""Shared plumbing for the program transformations ``batched`` (``batching.py``) and forward mode
 (``forward.py``): an emitter that appends shape checked nodes, inlining of a region or program,
 dead code removal, and resolving a program from a native function.
 
@@ -19,19 +19,19 @@ from .shapes import infer, infer_outputs
 
 
 def as_program(f: Any) -> Program:
-    """A Program, or the program of a ``@truestar.function`` (its ``program`` attribute)."""
+    """A Program, or the program of a ``@truestar.native`` (its ``program`` attribute)."""
     if isinstance(f, Program):
         return f
     prog = getattr(f, "program", None)
     if isinstance(prog, Program):
         return prog
-    raise IRError(f"expected an IR Program or a @truestar.function, got {type(f).__name__}")
+    raise IRError(f"expected an IR Program or a @truestar.native, got {type(f).__name__}")
 
 
 class Emitter:
     """Appends shape checked nodes to a program under construction.
 
-    ``prefix`` names new values (``v_`` for vmap, ``t_`` for forward mode) so a printed program
+    ``prefix`` names new values (``v_`` for ``batched``, ``t_`` for forward mode) so a printed program
     shows which pass wrote each node."""
 
     def __init__(self, names: Set[str], prefix: str, params: Optional[List[Value]] = None,
@@ -187,7 +187,12 @@ def prune(prog: Program) -> Program:
 def specialize(prog: Program, **sizes: int) -> Program:
     """``prog`` with the named symbolic dims fixed: one import of a program of any length, then the
     fixed size program of one length, which compiles like a static import (every kernel sees plain
-    sizes). Weights are shared, not copied. A size outside the symbol's declared range is refused."""
+    sizes). Weights are shared, not copied. A size outside the symbol's declared range is refused.
+
+    Args:
+        prog: the program.
+        **sizes: symbol name to its fixed size.
+    """
     for name, v in sizes.items():
         if name not in prog.symbols:
             raise IRError(f"specialize: {prog.name} has no symbolic dim {name!r} (it has {sorted(prog.symbols)})")

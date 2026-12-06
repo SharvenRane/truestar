@@ -131,6 +131,9 @@ def has_vmap(ep) -> bool:
 _ASSERTS = ("aten._assert_scalar.default", "aten.sym_constrain_range_for_size.default",
             "aten._assert_async.msg", "aten._assert_async.default")
 DISABLE_CHECK_ENV = "TRANSFORMERS_DISABLE_TORCH_CHECK"
+# the read of a value from a tensor: torch.export writes item, and a retrace (run_decompositions,
+# torch 2.14) writes the same read as _local_scalar_dense
+_ITEMS = ("aten.item.default", "aten._local_scalar_dense.default")
 
 
 def _is_tensor_node(n) -> bool:
@@ -153,7 +156,7 @@ def runtime_checks(graph: torch.fx.Graph, target_name) -> Dict[torch.fx.Node, to
             if n in chain or _is_tensor_node(n) or n.op != "call_function":
                 continue
             chain.append(n)
-            if target_name(n) == "aten.item.default":
+            if target_name(n) in _ITEMS:
                 item = item or n
                 continue                      # its input is the tensor the value is read from
             stack.extend(n.all_input_nodes)
@@ -184,6 +187,11 @@ def _check_op(n) -> Optional[str]:
         return "logical_not"
     if "cast_symbool_to_symint" in getattr(t, "__name__", ""):
         return "cast"
+    # torch 2.14 writes the bool to int cast of a checked tensor as sym_ite(b, 1, 0) (torch 2.11:
+    # cast_symbool_to_symint_guardless); the same cast, so the same IR op. Any other sym_ite is refused.
+    if t is getattr(torch, "sym_ite", None) and len(n.args) == 3 and n.args[1:] == (1, 0) \
+            and all(type(a) is int for a in n.args[1:]):
+        return "cast"
     return None
 
 
@@ -193,7 +201,7 @@ def lowerable_checks(checks: Dict[torch.fx.Node, torch.fx.Node], target_name) ->
     bad = set()
     for n, item in checks.items():
         name = target_name(n) if n.op == "call_function" else ""
-        if name in ("aten.item.default", "aten._assert_scalar.default", "aten.sym_constrain_range_for_size.default"):
+        if name in _ITEMS or name in ("aten._assert_scalar.default", "aten.sym_constrain_range_for_size.default"):
             continue
         if _check_op(n) is None:
             bad.add(item)
@@ -207,7 +215,7 @@ def lower_check(c, node, target_name) -> None:
     from .require import OP as REQUIRE
 
     name = target_name(node)
-    if name == "aten.item.default":
+    if name in _ITEMS:
         c.env[node.name] = ("check", c.tensor(node.args[0]))
         return
     if name == "aten.sym_constrain_range_for_size.default":

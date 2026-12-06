@@ -64,3 +64,51 @@ def broadcast_masks():
 
 
 __all__ = ["broadcast_masks", "applicable"]
+
+
+
+# Hybrid linear attention models of transformers before 5.24 pick their padding mask with
+# ``_update_linear_attn_mask(attention_mask, cache_position)``, which branches on the value of
+# ``cache_position[0]`` and on ``torch.all(attention_mask == 1)``: torch.export cannot trace either.
+# The cases it separates are told apart by shapes alone. The mask covers the whole sequence and the
+# forward the new tokens, so a forward that continues a cache has fewer positions than the mask
+# (None, as the model gives); a single token is never padding (None); otherwise the forward starts at
+# position 0 and the mask is returned. The model returns None for an all ones mask instead; its only
+# reader multiplies the hidden states by the mask, and x * 1 = x exactly, so the values are the same.
+LINEAR_MASK_CLASSES = {"Qwen3NextModel": "transformers.models.qwen3_next.modeling_qwen3_next"}
+
+
+def _linear_attn_mask(self, attention_mask, cache_position):
+    """Drop in for ``_update_linear_attn_mask`` decided by shapes only (see LINEAR_MASK_CLASSES).
+
+    Two corner cases differ from the model's own choice, and each changes only a padded position's
+    own output: a one token prefill whose only token is padding (the model zeroes its state, here
+    None), and a continuation whose mask covers only the new tokens (the model gives None, here the
+    mask)."""
+    if attention_mask is None or attention_mask.dim() != 2:
+        return None
+    steps = cache_position.shape[0]
+    if steps == 1 or attention_mask.shape[1] != steps:
+        return None
+    return attention_mask
+
+
+@contextlib.contextmanager
+def traceable_linear_masks(model: torch.nn.Module):
+    """Inside the block, every module of ``model`` listed in LINEAR_MASK_CLASSES picks its linear
+    attention mask by shapes (``_linear_attn_mask``); the instances are restored on exit."""
+    import types
+    saved = []
+    for m in model.modules():
+        cls = type(m)
+        if LINEAR_MASK_CLASSES.get(cls.__name__) == cls.__module__ and hasattr(cls, "_update_linear_attn_mask"):
+            saved.append((m, m.__dict__.get("_update_linear_attn_mask")))
+            m._update_linear_attn_mask = types.MethodType(_linear_attn_mask, m)
+    try:
+        yield [type(m).__name__ for m, _ in saved]
+    finally:
+        for m, f in saved:
+            if f is None:
+                m.__dict__.pop("_update_linear_attn_mask", None)
+            else:
+                m._update_linear_attn_mask = f

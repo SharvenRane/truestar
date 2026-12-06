@@ -75,7 +75,11 @@ def test_a_training_steps_noise_verdict_follows_the_same_gate(monkeypatch):
         raise RuntimeError("planted estimate fault")
     monkeypatch.setattr(iref, "device_peak_bytes", broken)
     net = nn.Sequential(nn.Linear(16, 40), nn.GELU(), nn.Linear(40, 5))
-    globals().update(Tensor=Tensor, nn=nn, net=net)
+    # truestar.native reads the names below from this module's globals. Bind them for this test only:
+    # a plain globals().update left this module's `nn` as Truestar's nn, so a later test here building
+    # torch.nn.Sequential got Truestar's (the m127 reference run, ids sorted by name).
+    for k, v in (("Tensor", Tensor), ("nn", nn), ("net", net)):
+        monkeypatch.setitem(globals(), k, v)
 
     @truestar.native
     def loss(p: net.spec, x: Tensor["B", 16], y: Tensor["B", "i64"]) -> Tensor[()]:

@@ -1,200 +1,152 @@
 # Getting started
 
-Every command on this page runs today, on CPU, with the files in `examples/`.
-tests/test_examples.py runs the same commands and checks their output. Run them from the
-repository root.
+New here: [FIRST_TEN_MINUTES.md](FIRST_TEN_MINUTES.md) takes an empty machine through the install, a
+model and a compiled function checked against float64, a same bits check and a bad build traced to
+the layer it broke; `tests/test_first_ten_minutes.py` runs every block of it. This page goes on from
+there. Every command on it runs on a CPU, from the repository root of that install, with the files
+in `examples/`; `tests/test_examples.py` runs the same examples and checks their output. Without
+installing, run `PYTHONPATH=src python -m truestar` wherever this page says `truestar`. On a GPU
+machine install the torch build pytorch.org gives for it instead of the CPU wheel.
 
-## The first ten minutes
-
-From nothing to a verified compiled training step, an answer from the server and an exported model, on a CPU:
-
-```
-git clone https://github.com/SharvenRane/truestar
-cd truestar
-python -m venv .venv
-source .venv/bin/activate                # Windows: .venv\Scripts\activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install ".[cpu-kernels]"
-python examples/quickstart.py
-```
-
-`examples/quickstart.py` does three things and prints what it checked:
-
-```
-train: 30 compiled steps, loss 1.446 -> 0.420
-train: step program verified against float64 on its first call: True (largest error 2.4e-07)
-serve: POST /v1/completions -> 8 tokens, finish_reason length, usage 13 tokens
-serve: step program verified against float64: True; the same request again gives the same bits: True
-export: verified .tsx written, no torch.export; the runner matches the trained model at batch 5: True
-OK
-```
-
-1. **Train.** A small classifier written in Truestar's own API (`truestar.nn`, a `@truestar.native`
-   loss). `truestar.train_step` builds forward, backward, clipping and AdamW as one program, compiled
-   for the CPU in float32; its first call is checked against Truestar's float64 reference before
-   the result is used, and `truestar.fit` runs the 30 steps.
-2. **Serve.** It starts `truestar serve` in the same process on a free port (the `tiny` preset:
-   random weights from a config, a byte tokenizer, nothing downloaded), sends one
-   `POST /v1/completions` over HTTP and sends it again: the second answer has the same tokens and
-   logprob bits.
-3. **Export.** The trained model goes through `truestar.export.export` with its weights baked in. The
-   `.tsx` file is written only after the program it holds has been checked, bit for bit, against the
-   native program; `load` returns a runner that executes the file with no model class, at another
-   batch size than the example. (A PyTorch module exports the same way: [tutorials/export.md](tutorials/export.md).)
-
-The same server from the command line: `truestar serve --device cpu` (then `POST` to
-`http://127.0.0.1:8000/v1/completions`), and `truestar serve --check --device cpu` checks that a
-request gives the same bits alone, batched, cached and chunked ([SERVE.md](SERVE.md)).
-
-Timed from an empty venv with the pip cache off: `tests/test_quickstart_install.py` (run it by
-name, it downloads torch). Measured 2026-11-29 on a Linux server (Python 3.12, torch 2.15.0+cpu, with the export step of the
-quickstart): venv 1.4 s, torch 14.3 s, Truestar with numba 6.2 s, `truestar switches` 1.0 s, the
-quickstart 6.2 s, 29.2 s in all (2026-11-28, before the export step: 35.4 s). The torch download is most of it on a slower connection; the
-quickstart alone took 29 s on a Windows desktop CPU (2026-11-28), where numba compiles more slowly.
-
-Where next: the [tutorials](tutorials/index.md) (train, fine tune, Hugging Face checkpoints, serve, distributed, export),
-[PORTING.md](PORTING.md) for PyTorch users, the [API reference](api/index.md), and
-[ERRORS.md](ERRORS.md) for any `TS` code (`truestar explain <code>`). [SWITCHING.md](SWITCHING.md) writes a full training loop and inference script in this
-API, and [the cookbook](cookbook/index.md) has short recipes. You need no environment variable. When you do want to change a setting, do it from Python
-with `truestar.options(verify="all")` (also as a `with` block that restores the old value); a
-misspelled name or a value that is not one of the choices raises TS021 and changes nothing.
-[SWITCHES.md](SWITCHES.md) lists every `TRUESTAR_*` switch with its default and what it does to the
-bits, and `truestar switches` shows the ones set in your shell.
-
-The rest of this page is the checking commands, which take any PyTorch model.
-
-## Install
-
-Install PyTorch (2.11 to 2.15, the range tested) the way pytorch.org says for your machine, then
-Truestar from a checkout:
-
-```
-pip install .
-truestar backends
-```
-
-`truestar backends` prints the backends PyTorch can use here as JSON. Without installing, run
-`PYTHONPATH=src python -m truestar` wherever this page says `truestar`.
-
-## The model file
-
-Every command takes a Python file that defines `get_model()`, returning an `nn.Module`, and
-`get_inputs()`, returning a tensor or a tuple of forward arguments. `get_kwargs()` is optional. Use
-random weights: Truestar compares implementations, so trained weights are not needed.
-
-```python
-import torch
-from torch import nn
-
-def get_model():
-    torch.manual_seed(0)
-    return nn.Sequential(nn.Linear(16, 32), nn.ReLU(), nn.Linear(32, 4)).eval()
-
-def get_inputs():
-    torch.manual_seed(1)
-    return torch.randn(8, 16)
-```
-
-## 1. Check a model on every backend
+## Check a model
 
 ```
 truestar check examples/cpu_check.py
 truestar check examples/check_model.py --backends cpu
+python truestar_repro/cpu_norm_0/repro.py
 ```
 
-The first model is clean: `overall: OK`, exit code 0. The second has a layer norm that computes the
-variance as `mean(x * x) - mean(x) ** 2` on inputs near 3000, which cancels to rounding error in
-float32. The report blames `norm#0 (OnePassNorm)` with the file and line of the class, names
-`aten.sub.Tensor` as the op where the formula loses its digits (the op itself is correctly rounded,
-so it is not blamed), and writes a script that reproduces it with plain PyTorch:
+A model file defines `get_model()` (an `nn.Module`) and `get_inputs()` (a tensor or a tuple of
+forward arguments). The model in `cpu_check.py` is clean: the report ends with `overall: OK`, exit 0.
+`check_model.py` has a layer norm that computes the variance as `mean(x * x) - mean(x) ** 2` on
+inputs near 3000, which cancels to rounding error in float32. Its check exits 1 and blames the
+module:
 
 ```
-python truestar_repro/cpu_norm_0/repro.py        # exit 1: reproduced
+  TS010 first divergent module: norm#0 (OnePassNorm), own error 9.7e+01 vs threshold 1.0e-04
+overall: DIVERGENT
 ```
 
-On a machine with a GPU, `--backends cpu,cuda` checks both. `examples/fault_demo.py` (needs
-torchvision and CUDA) is a ResNet18 with a layer that is wrong only on CUDA; CPU reports OK and CUDA
-blames `layer3.1.bn2.1`. Use `--format agent` for JSON, `--json report.json` to also save the full
-report, `--no-repro` to skip the scripts.
+The check also writes a script that reproduces the error with plain PyTorch; the third line runs it
+and exits 1 (reproduced). Add `--format agent` for JSON ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)).
 
-## 2. Check the backward pass
+## Train, serve and export
 
 ```
-truestar check examples/backward_model.py --backends cpu
-truestar check examples/backward_model.py --backward --backends cpu
+python examples/quickstart.py
 ```
 
-`ScaledTanh` has a correct forward and a hand written backward that forgets a square. The forward
-check reports OK; the backward check reports TS180, blames `act#0 (ScaledTanh)`, says its forward
-matches so the backward itself is wrong, and writes `truestar_repro/cpu_act_0_backward/grad_repro.py`.
-Add `--steps 20` to also run SGD steps and watch the gradient norm drift (docs/GRAD_CHECK.md).
-
-## 3. Record, upgrade, diff
-
 ```
-truestar record examples/record_diff_model.py -o before.tsrec --backend cpu --ops all
-truestar diff before.tsrec --replay
-TRUESTAR_EXAMPLE_UPGRADE=1 truestar diff before.tsrec --replay
+train: 30 compiled steps, loss 1.446 -> 0.420
+train: step program verified against float64 on its first call: True (largest error 4.1e-07)
+serve: POST /v1/completions -> 8 tokens, finish_reason length, usage 13 tokens
+serve: step program verified against float64: True; the same request again gives the same bits: True
+export: verified .tstar written, no torch.export; the runner matches the trained model at batch 5: True
+OK
 ```
 
-`record` stores every module's inputs and outputs and the environment fingerprint. The first diff
-replays every module alone here and reports `IDENTICAL` (exit 0). The environment variable in the
-second diff stands in for an upgrade: it makes `Norm` use another variance divisor, so the diff
-reports `DIVERGENT` with `norm#0 (Norm)` as the first module whose own result changed (exit 1).
-After a real upgrade of torch, CUDA, cuDNN or the driver, run the same `diff` with no variable; a
-change explained by a precision flag such as TF32 is reported as a precision change, not a bug.
-Windows PowerShell: `$env:TRUESTAR_EXAMPLE_UPGRADE = "1"` before the command.
+1. **Train.** A small classifier in `truestar.nn` with a `@truestar.native` loss.
+   `truestar.train_step` builds forward, backward, clipping and AdamW as one program compiled for
+   the CPU in float32 and checked against float64 on its first call; `truestar.fit` runs 30 steps
+   ([TRAINING.md](TRAINING.md)).
+2. **Serve.** `truestar serve` starts in the same process on a free port (the `tiny` preset: random
+   weights, a byte tokenizer, nothing downloaded) and answers one `POST /v1/completions` twice with
+   the same tokens and logprob bits ([SERVE.md](SERVE.md)).
+3. **Export.** `truestar.export.export` writes the trained model to a `.tstar` file after the
+   program it holds matches the native program bit for bit; `load` runs the file at batch 5 with no
+   model class ([EXPORT.md](EXPORT.md)).
 
-## 4. Batch invariance
+The largest error in the second line was 2.4e-07 on one Linux server and 4.1e-07 on another (both
+torch 2.15.0+cpu); every other line was the same on both. `tests/test_quickstart_install.py` times
+the install and the quickstart from an empty venv: 29.2 s in all on 2026-11-29 (Python 3.12, torch
+2.15.0+cpu).
+
+## Features and their examples
+
+Each row runs on a CPU; `tests/test_examples.py` runs every example in it.
+
+| feature | command | example | doc |
+|---|---|---|---|
+| check a model on every backend | `truestar check examples/check_model.py --backends cpu` | [check_model.py](../examples/check_model.py), [cpu_check.py](../examples/cpu_check.py) | [AGENT_INTERFACE.md](AGENT_INTERFACE.md) |
+| check the backward pass | `truestar check examples/backward_model.py --backward --backends cpu` | [backward_model.py](../examples/backward_model.py) | [GRAD_CHECK.md](GRAD_CHECK.md) |
+| record, upgrade, diff | `truestar record examples/record_diff_model.py -o before.tsrec --backend cpu --ops all`, then `truestar diff before.tsrec --replay` | [record_diff_model.py](../examples/record_diff_model.py) | [RECORD_DIFF.md](RECORD_DIFF.md) |
+| batch invariance | `truestar invariance examples/invariance_model.py --backends cpu` | [invariance_model.py](../examples/invariance_model.py) | [INVARIANCE.md](INVARIANCE.md) |
+| check a port | `truestar port examples/port_reference.py examples/port_candidate.py` | [port_reference.py](../examples/port_reference.py), [port_candidate.py](../examples/port_candidate.py) | [PORT_CHECK.md](PORT_CHECK.md) |
+| check a kernel | `truestar kernel examples/kernel_reference.py examples/kernel_candidate.py --device cpu` | [kernel_reference.py](../examples/kernel_reference.py), [kernel_candidate.py](../examples/kernel_candidate.py) | [KERNEL_CHECK.md](KERNEL_CHECK.md) |
+| low precision range | `truestar range examples/range_model.py --target fp16` | [range_model.py](../examples/range_model.py) | [RANGE.md](RANGE.md) |
+| export and run a `.tstar` | `truestar export examples/export_model.py -o small_cnn.tstar` | [export_model.py](../examples/export_model.py), [quickstart.py](../examples/quickstart.py) | [EXPORT.md](EXPORT.md) |
+| native functions | `python examples/native_function.py` | [native_function.py](../examples/native_function.py) | [FRONTEND.md](FRONTEND.md) |
+| compiled executor on the CPU | `python examples/compiled_native.py` | [compiled_native.py](../examples/compiled_native.py) | [COMPILER.md](COMPILER.md) |
+| `nn`, `optim`, `train_step`, `fit` | `python examples/nn_mlp.py` | [nn_mlp.py](../examples/nn_mlp.py), [nn_cnn.py](../examples/nn_cnn.py), [nn_gpt.py](../examples/nn_gpt.py) | [NN.md](NN.md), [TRAINING.md](TRAINING.md) |
+| serve | `python examples/quickstart.py` | [quickstart.py](../examples/quickstart.py) | [SERVE.md](SERVE.md) |
+| custom ops | `python examples/custom_op.py` | [custom_op.py](../examples/custom_op.py) | [CUSTOM_OPS.md](CUSTOM_OPS.md) |
+| parallel layouts (simulated ranks) | `truestar parallel examples/parallel_model.py --layout tp=2,dp=2,ga=2,sp=1` | [parallel_model.py](../examples/parallel_model.py) | [PARALLEL.md](PARALLEL.md) |
+| loss spike replay | `python examples/spike_demo.py run_dir`, then `truestar replay run_dir --step 45` | [spike_demo.py](../examples/spike_demo.py) | [SPIKES.md](SPIKES.md) |
+| keyed random numbers | `python examples/rng_keyed.py` | [rng_keyed.py](../examples/rng_keyed.py) | [RANDOM.md](RANDOM.md) |
+| training replay | `python examples/train_replay.py` | [train_replay.py](../examples/train_replay.py) | [TRAIN_REPLAY.md](TRAIN_REPLAY.md) |
+| change pack | `python examples/changepack_upgrade.py` | [changepack_upgrade.py](../examples/changepack_upgrade.py) | [CHANGE_PACK.md](CHANGE_PACK.md) |
+| evaluation certificate | `truestar evalcert run examples/evalcert_mlp.py -o cert.json --device cpu --batch-sizes 1,3,8` | [evalcert_mlp.py](../examples/evalcert_mlp.py) | [EVAL_CERT.md](EVAL_CERT.md) |
+| CPU referee | `python examples/referee_dispute.py` | [referee_dispute.py](../examples/referee_dispute.py) | [REFEREE.md](REFEREE.md) |
+
+These need a GPU and have no CPU example: `truestar fingerprint` ([CROSS_CHIP.md](CROSS_CHIP.md)),
+`truestar fix` on [fix_demo.py](../examples/fix_demo.py) ([FIX.md](FIX.md)), `truestar compile
+--precision auto` on [precision_model.py](../examples/precision_model.py)
+([PRECISION.md](PRECISION.md)), the CUDA fault in [fault_demo.py](../examples/fault_demo.py), and
+`truestar conform vllm` ([CONFORM_SERVING.md](CONFORM_SERVING.md)).
+
+## In a notebook (Colab or Kaggle)
+
+One command, in the first cell. The notebook's own PyTorch (with CUDA) stays: pip installs
+Truestar, plus numba when the image lacks it.
 
 ```
-truestar invariance examples/invariance_model.py --backends cpu
+%pip install "truestar[cpu-kernels]"
 ```
 
-Each example row runs alone and inside batches of 2, 7 and 64 at several positions. `Standardize`
-subtracts the batch mean, so the row's answer depends on its neighbours: TS052, first batch
-dependent module `norm#0 (Standardize)`, op `aten.mean.dim`, and argmax flips counted. The command
-also reruns with torch flag sets and reports that none fixes it. Exit code 1.
+Then a verified compiled training step, on the CPU and on the notebook's GPU:
 
-## 5. Check a port
+```python
+import torch, truestar
+from truestar import Tensor, nn, optim
+from truestar.compiler import CompiledExecutor
 
-```
-truestar port examples/port_reference.py examples/port_candidate.py
-```
+D, H, C, B = 16, 64, 4, 32
+net = nn.Sequential(nn.Linear(D, H), nn.GELU(), nn.Linear(H, C))
 
-The candidate renames every module and hardcodes eps 1e-6 where the reference uses 1e-5. Modules
-are paired by weight content, so names do not matter. The report names `blocks.0.norm (Norm)` and
-the op: `constant 1e-06 instead of 1e-05`. `port_candidate.py` defines `get_model(reference)`, which
-receives the reference model and copies its weights, the way a converter script does.
+@truestar.native
+def loss(p: net.spec, x: Tensor["B", D], y: Tensor["B", "i64"]) -> Tensor[()]:
+    return nn.cross_entropy(net(p, x), y)
 
-## 6. Export and run
+def batches(n, device):
+    for i in range(n):
+        x = torch.randn(B, D, generator=torch.Generator().manual_seed(i))
+        yield x.to(device), x[:, :C].argmax(-1).to(device)
 
-```
-truestar export examples/export_model.py -o small_cnn.tsx
-python examples/export_model.py inputs.pt
-truestar run small_cnn.tsx inputs.pt -o outputs.pt
-truestar run small_cnn.tsx --info
-```
-
-`export` writes the artifact only after it matches PyTorch in float64 at the example batch (2) and
-at a second batch (7); otherwise it exits 1 and writes nothing. The second line writes a batch of 3
-inputs, which `run` accepts because the batch dim stays symbolic. `--info` prints the signature and
-the stored verification evidence.
-
-## 7. Native functions and custom ops
-
-```
-python examples/native_function.py
-python examples/custom_op.py
+for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+    ex = CompiledExecutor(device, "float32")
+    step = truestar.train_step(loss, optim.AdamW(lr=1e-2), clip=1.0, executor=ex)
+    state, hist = truestar.fit(step, step.init(net.init(seed=0)), batches(30, device))
+    ran = [cp for cp in ex.programs if cp.max_error is not None]
+    print(device, "verified against float64:", all(cp.verified for cp in ran),
+          f"largest error {max(cp.max_error for cp in ran):.1e}",
+          f"loss {hist[0].loss:.3f} -> {hist[-1].loss:.3f}")
 ```
 
-`native_function.py` compiles a typed RNN with a loop over a symbolic length and a branch on tensor
-data from its source (docs/FRONTEND.md), runs it at three batch sizes and lengths, and shows a shape
-bug caught when the decorator runs. `custom_op.py` registers a typed RMSNorm as a PyTorch custom op
-with `truestar.torch_op`, checks forward and gradients against PyTorch float64 and runs
-`torch.library.opcheck` (docs/CUSTOM_OPS.md). Pass `cuda` to run it on the GPU.
+Measured 2026-11-30 in a fresh Kaggle notebook (T4 GPU, Python 3.13.16, torch 2.11.0+cu130):
+`pip install "truestar[cpu-kernels]"` took 4.3 s and left torch and numba untouched. The CPU step
+verified with largest error 2.4e-07, the T4 step with 4.3e-07, both 1.446 -> 0.420, and a second
+run gave the same bits on each device. The cell's opening run takes about 70 s there (kernel
+compiles; later runs reuse the cache). Colab was not run. pip leaves the notebook's torch alone when
+it is between 2.8 and 2.15 (`pip show torch`); with an older torch pip would upgrade it, so install
+a supported torch from pytorch.org before Truestar.
 
 ## Next
 
-* Agents and JSON: [AGENTS.md](../AGENTS.md), [AGENT_INTERFACE.md](AGENT_INTERFACE.md).
-* Every doc: [index.md](index.md).
+* The [tutorials](tutorials/index.md): train, fine tune, Hugging Face checkpoints, serve,
+  distributed, export.
+* [PORTING.md](PORTING.md) for PyTorch users, [SWITCHING.md](SWITCHING.md) for a full training loop
+  and inference script, [the cookbook](cookbook/index.md) for short recipes.
+* [ERRORS.md](ERRORS.md) for any `TS` code (`truestar explain <code>`); [SWITCHES.md](SWITCHES.md)
+  for every `TRUESTAR_*` switch. No environment variable is needed; settings change from Python with
+  `truestar.options(verify="all")`.
+* Agents and JSON: [AGENTS.md](../AGENTS.md). Every doc: [index.md](index.md).

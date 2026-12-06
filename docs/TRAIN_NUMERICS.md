@@ -1,6 +1,6 @@
 # Training numerics: Muon, low precision GEMMs, invariant sentinels, logit bounds
 
-Author: Sharven Rane. First written 2026-11-24. Pain row: P52 (docs/QUALITY_BAR.md). Research items
+First written 2026-11-24. Pain row: P52 (docs/QUALITY_BAR.md). Research items
 2.5 to 2.8 of the November 2026 research round. Codes TS1040 to TS1053 (`truestar codes`).
 
 | item | code | tests |

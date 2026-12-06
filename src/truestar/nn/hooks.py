@@ -59,7 +59,7 @@ def _at(layer: Layer, path: str, fn) -> Layer:
     head, _, rest = path.partition(".")
     parts = layer.parts
     if head not in parts:
-        raise KeyError(f"{type(layer).__name__} has no child layer {head!r} (children: {sorted(parts)})")
+        raise KeyError(f"[TS1804] {type(layer).__name__} has no child layer {head!r} (children: {sorted(parts)})")
     child = parts[head]
     return _replace_child(layer, head, child, _at(child, rest, fn))
 
@@ -112,11 +112,11 @@ def hook(layer: Layer, hooks: Dict[str, Callable]) -> Layer:
             raise AssertionError("a path with no layer must be refused")
     """
     if not isinstance(layer, Layer):
-        raise TypeError(f"nn.hook takes a truestar.nn layer, got {type(layer).__name__}")
+        raise TypeError(f"[TS1803] nn.hook takes a truestar.nn layer, got {type(layer).__name__}")
     out = layer
     for path, fn in hooks.items():
         if not (callable(fn) and (hasattr(fn, "__truestar_inline__") or hasattr(fn, "py_signature"))):
-            raise TypeError(f"hook for {path!r} must be a native function, an nn.inline function or a layer without "
+            raise TypeError(f"[TS1803] hook for {path!r} must be a native function, an nn.inline function or a layer without "
                             f"parameters, got {fn!r}")
         out = _at(out, path, fn)
     return out

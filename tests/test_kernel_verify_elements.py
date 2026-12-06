@@ -32,6 +32,7 @@ def _old_rule(monkeypatch):
     """The size measure before 2026-11-24, alone: the lean test (docs/BIAS.md) is switched off too,
     since it refuses some of these broken kernels by itself (a wrong factor on small values leans
     one way: the float16 exp and the row sum cases on the CPU)."""
+    monkeypatch.setattr(verify, "_outside_derived", lambda *a, **k: [])    # the derived bound of 2026-11-29 is newer too
     monkeypatch.setattr(verify, "FLOOR_ELEMENTWISE", math.inf)
     monkeypatch.setattr(verify, "FLOOR_REDUCE", math.inf)
     monkeypatch.setenv("TRUESTAR_VERIFY_BIAS", "off")

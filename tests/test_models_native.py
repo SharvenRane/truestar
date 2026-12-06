@@ -19,6 +19,7 @@ transformers = pytest.importorskip("transformers")
 from truestar import models  # noqa: E402
 from truestar.interop import safetensors_np as stnp  # noqa: E402
 from truestar.ir import reference  # noqa: E402
+from truestar.ir.hf_cache import cache_keyword, output_cache  # noqa: E402
 
 BAR = 1e-10
 VOCAB = 96
@@ -155,11 +156,11 @@ def _want_steps(m, ids, first):
     """transformers' logits for the prompt ids[:, :first] and then one token steps through its cache."""
     with torch.no_grad(), reference.exact_float32_casts():
         out = m(input_ids=ids[:, :first], use_cache=True)
-        rows, pkv = [out.logits], out.past_key_values
+        rows, pkv = [out.logits], output_cache(out)
         for t in range(first, ids.shape[1]):
-            out = m(input_ids=ids[:, t:t + 1], past_key_values=pkv, use_cache=True)
+            out = m(input_ids=ids[:, t:t + 1], use_cache=True, **{cache_keyword(m): pkv})
             rows.append(out.logits)
-            pkv = out.past_key_values
+            pkv = output_cache(out)
     return torch.cat(rows, dim=1)
 
 
@@ -377,12 +378,12 @@ def test_padded_decode_matches_transformers_float64(name, tmp_path_factory):
         pos = (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)
         with torch.no_grad(), reference.exact_float32_casts():
             out = m(input_ids=ids[:, :T0], attention_mask=mask[:, :T0], position_ids=pos[:, :T0], use_cache=True)
-            rows, pkv = [out.logits], out.past_key_values
+            rows, pkv = [out.logits], output_cache(out)
             for t in range(T0, 9):
                 out = m(input_ids=ids[:, t:t + 1], attention_mask=mask[:, :t + 1], position_ids=pos[:, t:t + 1],
-                        past_key_values=pkv, use_cache=True)
+                        use_cache=True, **{cache_keyword(m): pkv})
                 rows.append(out.logits)
-                pkv = out.past_key_values
+                pkv = output_cache(out)
         want = torch.cat(rows, dim=1)
     else:
         want = _want_masked(m, ids, mask)

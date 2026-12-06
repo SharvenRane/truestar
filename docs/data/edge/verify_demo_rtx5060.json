@@ -1,0 +1,473 @@
+{
+ "device": "cuda",
+ "torch": "2.11.0+cu128",
+ "rows": [
+  {
+   "case": "relu_identity",
+   "kernel_correct": false,
+   "truestar": "divergent",
+   "truestar_codes": [
+    "TS200",
+    "TS202"
+   ],
+   "first_failure": "domain: inputs negated",
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": false
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.064
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.062
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": false,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 7,
+     "failed_on": "negated, draw 1",
+     "worst_abs": 0.9999988675117493,
+     "note": "",
+     "seconds": 0.094
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 4.74
+  },
+  {
+   "case": "relu_identity control",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.058
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.063
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.093
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 1.93
+  },
+  {
+   "case": "hinge_wrong_axis",
+   "kernel_correct": false,
+   "truestar": "divergent",
+   "truestar_codes": [
+    "TS200"
+   ],
+   "first_failure": "all sizes small d0=7",
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": false,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.00036895275115966797,
+     "note": "",
+     "seconds": 0.124
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": false,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 1,
+     "failed_on": "standard, draw 1",
+     "worst_abs": 0.00036895275115966797,
+     "note": "",
+     "seconds": 0.024
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0016291141510009766,
+     "note": "",
+     "seconds": 0.223
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 4.84
+  },
+  {
+   "case": "hinge_wrong_axis control",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.122
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.117
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.186
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 4.01
+  },
+  {
+   "case": "cumprod_stop_at_zero",
+   "kernel_correct": false,
+   "truestar": "divergent",
+   "truestar_codes": [
+    "TS200"
+   ],
+   "first_failure": "domain: NaN at the last element",
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": false
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 5.960464477539063e-08,
+     "note": "",
+     "seconds": 1.452
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 5.960464477539063e-08,
+     "note": "",
+     "seconds": 1.449
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": false,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 3,
+     "failed_on": "scaled x3, draw 1",
+     "worst_abs": 5.8818987850589844e+32,
+     "note": "",
+     "seconds": 9.325
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 92.31
+  },
+  {
+   "case": "cumprod_stop_at_zero control",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.052
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.052
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.084
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 1.79
+  },
+  {
+   "case": "cumprod_sequential",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": false
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 5.960464477539063e-08,
+     "note": "",
+     "seconds": 7.381
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 5.960464477539063e-08,
+     "note": "",
+     "seconds": 7.397
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": false,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 3,
+     "failed_on": "scaled x3, draw 1",
+     "worst_abs": 5.8818987850589844e+32,
+     "note": "",
+     "seconds": 4.434
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 57.99
+  },
+  {
+   "case": "cumprod_sequential control",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.052
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.054
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.076
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 1.79
+  },
+  {
+   "case": "cumsum_blocked",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": false,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.00030517578125,
+     "note": "",
+     "seconds": 0.083
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": false,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 2,
+     "failed_on": "standard, draw 2",
+     "worst_abs": 0.000213623046875,
+     "note": "",
+     "seconds": 0.048
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.000732421875,
+     "note": "",
+     "seconds": 0.133
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 2.69
+  },
+  {
+   "case": "cumsum_blocked control",
+   "kernel_correct": true,
+   "truestar": "ok",
+   "truestar_codes": [],
+   "first_failure": null,
+   "protocols": {
+    "fixed_tol_v01": true,
+    "fixed_tol_current": true,
+    "fixed_tol_verified": true
+   },
+   "protocol_detail": [
+    {
+     "name": "fixed_tol_v01",
+     "passed": true,
+     "tolerance": "rtol=atol=0.01",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.072
+    },
+    {
+     "name": "fixed_tol_current",
+     "passed": true,
+     "tolerance": "rtol=atol=0.0001",
+     "draws": 5,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.073
+    },
+    {
+     "name": "fixed_tol_verified",
+     "passed": true,
+     "tolerance": "rtol=atol=0.001",
+     "draws": 8,
+     "failed_on": "",
+     "worst_abs": 0.0,
+     "note": "",
+     "seconds": 0.13
+    }
+   ],
+   "truestar_right": true,
+   "seconds": 2.59
+  }
+ ]
+}

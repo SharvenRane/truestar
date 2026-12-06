@@ -23,11 +23,22 @@ MANIFEST = "manifest.json"
 
 
 class DataMismatch(Exception):
-    """A saved weights or inputs file does not match its manifest (TS740)."""
+    """A saved weights or inputs file does not match its manifest (TS740).
+
+    Args:
+        message: which file and which hash did not match.
+    """
 
 
 def tensor_sha(t: torch.Tensor) -> str:
-    """sha256 over the raw bytes of a tensor (any dtype, 0 dim included)."""
+    """sha256 over the raw bytes of a tensor (any dtype, 0 dim included).
+
+    Args:
+        t: the tensor; it is detached, made contiguous and copied to the CPU first.
+
+    Returns:
+        The hex digest; an empty tensor hashes the empty byte string.
+    """
     t = t.detach().contiguous().cpu().reshape(-1)
     return hashlib.sha256(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"").hexdigest()
 

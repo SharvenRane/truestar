@@ -53,7 +53,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # the transformers 5.24 rows run the most HF model cases: 17 to 26 min on a 2 thread server
+    # (2026-11-30), cancelled at the old 20 min cap on GitHub runners
+    timeout-minutes: 45
     continue-on-error: ${{ matrix.probe }}  # torch floor probes: expected to fail
     defaults:
       run:

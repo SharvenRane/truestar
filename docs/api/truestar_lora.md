@@ -41,7 +41,7 @@ Codes TS1370 to TS1377 (``truestar codes``).
 
 | name | kind | first line |
 |---|---|---|
-| [`LoRAError`](#loraerror) | exception | A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1379. |
+| [`LoRAError`](#loraerror) | exception | A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1377. |
 | [`LoRALinear`](#loralinear) | class | y = x W^T + b + (alpha / rank) * dropout(x) A^T B^T. W is frozen and either a float tensor |
 | [`LoRAModel`](#loramodel) | class | A model with LoRA adapters (built by ``wrap``). ``lm(p, a, x, training=False)`` calls the |
 | [`QUANT_SPECS`](#quant_specs) | value | A constant: tuple. |
@@ -64,7 +64,7 @@ Codes TS1370 to TS1377 (``truestar codes``).
 exception: `LoRAError(message, code='TS1370')`
 
 ```text
-A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1379.
+A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1377.
 
 It is a ``ValueError`` and a ``CodedError``: ``str(e)`` starts with the code in brackets and ``e.code`` is the
 code. The codes it carries are TS1370 (invalid configuration), TS1371 (no Linear matches ``targets``),

@@ -5,7 +5,7 @@ and on the held out sets.
     python scripts/bench_symeq.py --heldout results/heldout_runs/items.json \
         --metr DIR --out heldout.json [--budget 60]
 
-Self set: every case of truestar.kernelbench at its own shapes, on the CPU. Held out: a candidate
+Self set: every case of truestar.kernelcases at its own shapes, on the CPU. Held out: a candidate
 whose source launches its own kernels (CUDA through load_inline or cpp_extension, Triton) has no
 ATen op that computes its output, so the check cannot see its values: it counts as UNKNOWN
 ("custom kernel launch") without being built. The others run on the CPU with the reference's
@@ -49,7 +49,7 @@ def summarize(rows):
 
 def run_self(trials, draws=1):
     import torch
-    from truestar import kernelbench as kb
+    from truestar import kernelcases as kb
     from truestar.symeq import check_equivalence
 
     rows = []

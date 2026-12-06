@@ -15,7 +15,7 @@ Truestar compiler: the tensor IR lowered to verified kernels.
 See docs/COMPILER.md.
 ```
 
-13 public names, 13 with a docstring.
+16 public names, 16 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -25,13 +25,16 @@ See docs/COMPILER.md.
 | [`CompiledProgram`](#compiledprogram) | class | A program compiled for one device and one float precision. Call it with the input tensors. |
 | [`CompileReport`](#compilereport) | class | What a compiled program runs as: ``program``, ``device`` and ``dtype``, the plan ``entries`` (kernels, |
 | [`ProgramMismatchError`](#programmismatcherror) | exception | A compiled program disagrees with the float64 reference interpreter. Names the region and op. |
-| [`FallbackNotAllowed`](#fallbacknotallowed) | exception | The program needs the fallback path and the executor was created with allow_fallback=False. |
+| [`FallbackNotAllowed`](#fallbacknotallowed) | exception | TS2163: the program needs the fallback path and the executor was created with allow_fallback=False. |
 | [`NotLowerable`](#notlowerable) | exception | An op (or this use of it) has no kernel form. The reason goes into the compile report. |
 | [`Options`](#options) | class | Compiler options: target ``device`` and ``dtype``, TF32 and determinism, ``memory_reuse``, compiled in |
 | [`RULES`](#rules) | value | A constant: dict. |
 | [`STATS`](#stats) | value | A constant: dict. |
 | [`export_executor`](#export_executor) | function | An executor function for ``truestar.export.runner.register_executor``: compiles each program |
 | [`register_export_executors`](#register_export_executors) | function | Register "cuda", "cpu", "metal" and their ":float16" forms with the export runner. Idempotent. |
+| [`split_batch`](#split_batch) | function | A callable that runs ``cp`` on blocks of ``rows`` rows along the batch ``symbol`` (the program's |
+| [`BatchSplitError`](#batchspliterror) | exception | TS422: the program cannot be split along the symbol (its structure, or not deterministic). |
+| [`BatchSplitMismatchError`](#batchsplitmismatcherror) | exception | TS423: a split call's rows are not bitwise equal to the unsplit program's; no result returned. |
 
 ## SentinelError
 
@@ -67,7 +70,7 @@ Returns:
 
 ## CompiledExecutor
 
-class: `CompiledExecutor(device='cuda', dtype='float32', *, verify=None, allow_tf32=None, allow_fallback=True, deterministic=None, memory_budget=None, memory_dims=None, recompute=False, memory_reuse=True, sentinels=None, sentinel_read='call', library=(), accept_ill_conditioned=False, **hidden)`
+class: `CompiledExecutor(device='cuda', dtype='float32', *, verify=None, allow_tf32=None, allow_fallback=True, deterministic=None, memory_budget=None, memory_dims=None, recompute=False, memory_reuse=True, sentinels=None, sentinel_read='call', library=(), accept_ill_conditioned=False, policy_invariant=False, **hidden)`
 
 ```text
 Runs programs through Truestar kernels on ``device`` in ``dtype``.
@@ -105,7 +108,12 @@ Args:
     library: op names (``conv2d``, ``max_pool2d``, ``avg_pool2d``, ``adaptive_avg_pool2d``) run
         through torch library kernels instead of Truestar kernels; default none.
     accept_ill_conditioned: False (default); True (float32 only) accepts an output within 4x of an
-        independent float32 evaluation's distance from float64, with a TS782 warning.
+        independent float32 evaluation's distance from float64, with a TS782 warning. Without it an
+        output over the float64 bar passes only within its derived bound, with a TS784 warning.
+    policy_invariant: False (default); True is the policy invariant mode of truestar.onpolicy:
+        deterministic contractions and one attention launch config per dtype with no split KV, so a
+        row's bits do not depend on the batch, its padding, its query count or the cache capacity
+        (docs/ONPOLICY.md).
 Returns:
     The executor. ``prepare(program)`` returns a ``CompiledProgram`` (called with a list of input
     tensors, it returns the list of outputs; ``.report`` is the compile report). ``name`` is
@@ -187,7 +195,7 @@ whose planned peak exceeds it (TS420), planned at ``memory_dims`` or the largest
 values; ``recompute=True`` first recomputes values instead of storing them until the plan fits,
 verified bitwise (TS421); ``recompute="mincut"`` chooses them by a minimum cut, ``"offload"`` copies
 stored values to pinned host memory and back on a fixed schedule (TS1112), ``"mincut+offload"`` does
-both (compiler/remat.py). Each TF32 or deterministic variant is planned (and recomputed) on
+both (compiler/mincut_offload.py). Each TF32 or deterministic variant is planned (and recomputed) on
 its own. ``memory_reuse=False`` holds every value to the end of the call (the executor before the
 planner, kept for measurement).
 
@@ -200,16 +208,19 @@ TRUESTAR_SENTINELS (default off), True is nan and div, "all" or a list of nan, i
 div. Every compiled variant carries them; their flag words are pinned host memory, outside the
 device memory plan. ``sentinel_read``: "call" or "deferred".
 
-``accept_ill_conditioned`` (float32 only, default False): the end to end check refuses any output
-over its float64 bar, and its error names how far an independent float32 evaluation of the same
-program (the reference interpreter in float32) is from float64. With True, an output within 4x of
-that distance is accepted, listed in ``conditioning`` and reported by a TS782 warning. Use it for
-ill conditioned steps such as AdamW's first update (docs/TRAINING.md).
+``accept_ill_conditioned`` (float32 only, default False): an output over its float64 bar is judged
+by the bound derived from the program (``end_to_end`` below): one within it is accepted with a
+TS784 warning (a correct float32 execution is as far off, so the program, not the kernels, loses
+the digits; ``derived_accepts``), one beyond it is refused, and the error names how far an
+independent float32 evaluation of the same program (the reference interpreter in float32) is from
+float64. With True, an output within 4x of that distance is accepted before the derivation runs,
+listed in ``conditioning`` and reported by a TS782 warning. Use it for ill conditioned steps such
+as AdamW's first update (docs/TRAINING.md). No output over the bar is ever accepted silently.
 
 ``end_to_end``: how the first call's end to end check judges each float output against float64.
 "bar": within a fixed bar (BASE_TOL times 4 sqrt(kernels)), or over it within the bound derived
 from the program itself (truestar.tolerance: error model runs propagated op by op,
-docs/TOLERANCE.md); the derivation runs only when an output is over the bar. "derived": every float
+docs/TOLERANCE.md), named by a TS784 warning; the derivation runs only when an output is over the bar. "derived": every float
 output by its derived bound alone, also one within the bar: catches errors smaller than the bar
 (a wrong weight decay sign) at the cost of the derivation (about ten float64 runs of the program)
 on the first call. "noise" (float32 programs; others use "derived"): every float output within
@@ -256,7 +267,8 @@ Args:
     allow_fallback: True (default); False refuses programs that need the fallback path.
     deterministic: None (default) follows ``torch.are_deterministic_algorithms_enabled()``; True or False pins it.
     memory_budget: a size in bytes or a string such as "6 GiB" that the planned peak must not exceed; None
-        (default) sets no budget.
+        (default) sets no budget; "min" (with recompute=True and memory_dims) recomputes down to the lowest
+        peak the greedy pass reaches and makes that the budget.
     memory_dims: symbol values the memory is planned at, a dict; None (default) uses the largest declared values.
     recompute: False (default), True, "mincut", "offload" or "mincut+offload", how values are recomputed or
         offloaded to fit the budget.
@@ -266,7 +278,8 @@ Args:
     sentinel_read: "call" (default) or "deferred", when the sentinel flags are read.
     library: names of ops to run through torch kernels instead of Truestar kernels (default none).
     accept_ill_conditioned: float32 only, False by default; True accepts an output within 4x of an independent
-        float32 evaluation's distance from float64.
+        float32 evaluation's distance from float64 (TS782). Without it an output over the bar passes only within
+        its derived bound, with a TS784 warning.
     graphs: "auto" (default) or "off", whether a CUDA program is replayed from CUDA graphs.
     portable_tensor_cores: True makes half and TF32 dot products exact tensor core blocks with the same bits on
         every supported GPU (default False).
@@ -285,6 +298,8 @@ Raises:
     TS421: ``recompute`` produced a value that is not bitwise equal.
     TS1330: ``portable_tensor_cores`` cannot apply on this backend (TS1331 and TS1332 for an unproven device and
         an unsupported block).
+    ProgramMismatchError: at a verified call, when an output is over its float64 bar and beyond the bound derived
+        from the program (an output within that bound is returned with a TS784 warning).
 ```
 
 ## CompiledProgram
@@ -308,7 +323,8 @@ Args:
     opts: the compiler Options (device, dtype, TF32, determinism and the rest).
     verify: None (default, follows TRUESTAR_VERIFY), "all" or "off".
     allow_fallback: True (default); False refuses programs that need the fallback path.
-    memory_budget: a size in bytes or a string such as "6 GiB", or None (default) for no budget.
+    memory_budget: a size in bytes or a string such as "6 GiB", None (default) for no budget, or
+        "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
     memory_dims: symbol values the memory is planned at, a dict, or None (default).
     recompute: False (default), True, "mincut", "offload" or "mincut+offload".
 ```
@@ -330,6 +346,16 @@ Args:
 
 Returns:
     The MemoryPlan of one call.
+```
+
+### CompiledProgram.host_reads
+
+method: `host_reads(self)`
+
+```text
+The steps of this program that read a device value on the host on every run (``host_reads``
+of its plan), computed once. A program with any runs as ordinary calls instead of an automatic
+CUDA graph, and ``graphed()`` refuses it (TS800).
 ```
 
 ### CompiledProgram.auto_graph_refusals
@@ -416,6 +442,17 @@ property
 
 ```text
 Time spent comparing whole program outputs with the reference interpreter so far.
+```
+
+### CompiledProgram.projection_checks
+
+property
+
+```text
+The opt in projection checks of this program's GEMM kernels (kernel/projcheck.py,
+docs/VERIFY_COST.md): first call prefilter runs, accepts, defers by reason and their seconds, the
+seconds of the full float64 checks that ran after a defer, later call samples, consistent ones,
+escalations to the full check and their seconds. All zero with the switches off.
 ```
 
 ### CompiledProgram.kernel_verify_seconds
@@ -570,7 +607,7 @@ Returns:
 
 ## ProgramMismatchError
 
-exception: `ProgramMismatchError(message, *, program='', region='', op='', value='', ops=(), error=nan, tolerance=nan, stage='', near_ties=())`
+exception: `ProgramMismatchError(message, *, program='', region='', op='', value='', ops=(), error=nan, tolerance=nan, stage='', near_ties=(), out=None, ref=None, hint='', mixed=False, decisions=False)`
 
 ```text
 A compiled program disagrees with the float64 reference interpreter. Names the region and op.
@@ -586,17 +623,30 @@ Args:
     tolerance: the bound it was judged by (nan by default).
     stage: the stage of the check that failed ("" by default).
     near_ties: the near tie decisions found, a sequence of dicts (default empty).
+    out: the value the device computed, to name the first divergent element (None by default).
+    ref: its float64 reference (None by default).
+    hint: the "fix:" line; derived from the stage and the divergence when empty ("" by default).
+    mixed: a mixed precision verdict, for the hint (False by default).
+    decisions: decisions went the other way than float64, for the hint (False by default).
+
+Besides the fields above it carries ``divergence`` (kernel/diverge.first_divergence: shape, dtype,
+the first divergent element with the device's and float64's numbers, the worst one, how many are
+over the bar; None when not known) and ``hint``. The message ends with both. ``code`` is TS2178
+(subclasses carry their own).
 ```
 
 ## FallbackNotAllowed
 
-exception: `FallbackNotAllowed()`
+exception: `FallbackNotAllowed(message, ops=())`
 
 ```text
-The program needs the fallback path and the executor was created with allow_fallback=False.
+TS2163: the program needs the fallback path and the executor was created with allow_fallback=False.
 
 Args:
-    message: the text of the error, which names the program part that needs the fallback path.
+    message: the text of the error, which names each op that needs the fallback path, its node and why.
+Attributes:
+    code: "TS2163".
+    ops: the ATen or IR op of each step that would fall back, in program order.
 ```
 
 ## NotLowerable
@@ -612,7 +662,7 @@ Args:
 
 ## Options
 
-class: `Options(device='cuda', dtype='float32', allow_tf32=False, deterministic=False, hidden=<_HAS_DEFAULT_FACTORY_CLASS>, memory_reuse=True, checks=<frozenset>, sentinel_read='call', library=(), cublas=False, platform='', accept_ill_conditioned=False, portable_tensor_cores=False, mixed=False, attention_lse=True, row_outputs=True, same_bits=False)`
+class: `Options(device='cuda', dtype='float32', allow_tf32=False, deterministic=False, hidden=<_HAS_DEFAULT_FACTORY_CLASS>, memory_reuse=True, checks=<frozenset>, sentinel_read='call', library=(), cublas=False, platform='', accept_ill_conditioned=False, portable_tensor_cores=False, mixed=False, attention_lse=True, row_outputs=True, same_bits=False, policy_invariant=False)`
 
 ```text
 Compiler options: target ``device`` and ``dtype``, TF32 and determinism, ``memory_reuse``, compiled in
@@ -703,4 +753,46 @@ function: `register_export_executors()`
 
 ```text
 Register "cuda", "cpu", "metal" and their ":float16" forms with the export runner. Idempotent.
+```
+
+## split_batch
+
+function: `split_batch(cp, symbol=None, rows='auto')`
+
+```text
+A callable that runs ``cp`` on blocks of ``rows`` rows along the batch ``symbol`` (the program's
+one symbol when None), with the bits of the unsplit call. ``rows="auto"``: the batch in 8 blocks.
+Raises TS422 (BatchSplitError) when the program cannot be split, TS423 (BatchSplitMismatchError)
+at a call whose blocks do not give the unsplit bits.
+
+Args:
+    cp: a program from compile_program(..., deterministic=True).
+    symbol: the batch symbol; None takes the program's one symbol.
+    rows: rows per block, or "auto" for the batch in 8 blocks.
+
+Usage (``prog`` an imported program, ``x`` its batch input; not a runnable Example, it needs CUDA):
+    run = split_batch(compile_program(prog, "cuda", "float32", deterministic=True))
+    out = run([x])
+```
+
+## BatchSplitError
+
+exception: `BatchSplitError(*args, code=None)`
+
+```text
+TS422: the program cannot be split along the symbol (its structure, or not deterministic).
+
+Args:
+    message: the refusal, starting with [TS422] and naming the input, output or option at fault.
+```
+
+## BatchSplitMismatchError
+
+exception: `BatchSplitMismatchError(*args, code=None)`
+
+```text
+TS423: a split call's rows are not bitwise equal to the unsplit program's; no result returned.
+
+Args:
+    message: the mismatch, starting with [TS423] and naming the output and the rows compared.
 ```

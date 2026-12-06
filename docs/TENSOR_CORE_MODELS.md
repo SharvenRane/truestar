@@ -1,6 +1,6 @@
 # Tensor core models: other GPUs' matrix units as simulated devices
 
-Author: Sharven Rane. 2026-11-24.
+Written 2026-11-24.
 
 Truestar owns one GPU (an RTX 5070 Ti, sm_120). A matmul on a V100, A100, H100 or B200 does not
 round like a matmul on that card: the matrix units sum a group of products at once, align them to
@@ -245,6 +245,7 @@ an L4 through Triton.
 | TS1095 | warning | a matmul format the profile's unit has no path for; accumulated exactly instead, named |
 | TS1096 | info | ops that run on matrix units on the device (convolution, fused attention) computed exactly on a tensor core profile, named |
 | TS1097 | info | the profile chains the unit's groups in K order from zero; a library may split K, use another instruction shape or promote the accumulator |
+| TS1334 to TS1338 | error | the window lemma per AMD instruction refuses: no model, no probe record, a failed condition, an unknown property, a record that does not confirm (section 7.4) |
 
 ## 6. Limits
 
@@ -258,8 +259,184 @@ an L4 through Triton.
   (TS1096). `matmul`, `linear` and `einsum` are, because they reach ATen as mm, addmm or bmm.
 * Which half of the Hopper `mma.sync` fp8 split runs first is a hypothesis read off a figure.
 * FP6, FP4 and block scaled formats are not modelled. Neither are fp64 tensor cores (IEEE FMA
-  per the paper) nor non NVIDIA matrix units.
+  per the paper). Of the non NVIDIA matrix units only AMD CDNA3's FP16 and BF16 MFMA are encoded
+  (section 7), as a unit model and for the portable tensor core lemma; there is no `sim:` profile
+  for it.
 * Special values (inf, NaN) and overflow inside the unit follow IEEE float64 by assumption.
 * fp8 profiles use one per tensor power of two scale; a model with its own scales (as with
   `torch._scaled_mm`) is not read.
 * Forward only, like the rest of devsim.
+
+## 7. AMD matrix cores: the CDNA3 rule and the window lemma per instruction
+
+Portable tensor cores (docs/PORTABLE_TC.md) run every AMD block on the int8 engine, because nothing
+said whether the fp16 engine's sums are exact on an AMD matrix unit. Two papers now publish bit level
+models of AMD CDNA matrix cores. This section encodes the CDNA3 FP16 and BF16 rule as a unit model,
+decides per instruction whether the fp16 engine would be exact on it (the window lemma), and gates
+any use of that answer behind a probe record from the device. **Nothing changes by default: no
+record exists and the owner switch is off, so every AMD block stays on the int8 engine** (the kernel
+manifest of `scripts/kernel_diff.py compare 61a79c69` is identical).
+
+Code: `src/truestar/devsim/tensorcore.py` (`GENERATIONS["cdna3"]`, `c_stage="late_rd"`,
+`_fused_late`, the `CDNA3_*` constants), `src/truestar/kernel/tcwindow.py` (instructions, the lemma,
+the route gate), `src/truestar/kernel/tcprobe.py` and `scripts/tc_probe_amd.py` (the probe and its
+records), `src/truestar/kernel/tcprobe_records.json` (reviewed records; empty),
+`proofs/lean/TruestarProofs/TCWindowLate.lean` and `AmdInstances.lean` (the Lean form). Tests:
+`tests/test_amd_matrix_model.py`, `tests/test_tcwindow.py`, `tests/test_tcwindow_gpu.py` (AMD GPU only).
+
+Sources, read 2026-12-05; the rule is written from their text, none of their code was used:
+Khattak, Mikaitis and Graziani, "Accurate Models of AMD Matrix Cores", arXiv 2609.14845 v2 (here
+"Leeds"), section 4.3 (CDNA3), Algorithm 1, Table 3, section 5 (validated on MI300A and MI300X
+against 10^7 random inputs per format); Xie et al., MMA-Sim, arXiv 2511.10909 v3, section IV
+(Algorithm 5, Algorithm 10 "TR-FDPA", Table III).
+
+### 7.1 What is published
+
+For FP16 and BF16 inputs with FP32 output on CDNA3 (gfx942), both papers describe one fused step of
+`L` products (`L = 8`: Leeds 4.3.1, MMA-Sim Table III; an instruction of `K < 8` products is one step
+of `K`, MMA-Sim Algorithm 5), with `c` added in a second stage:
+
+1. the products are exact and unnormalized (Leeds 4.3.1, the 1.5 x 1.5 against 2.25 x 1 test);
+   they are aligned to the largest product exponent `e_dot`, cut toward zero to 24 fraction bits
+   (Leeds Table 3 "(2,24)", MMA-Sim `F = 24`) and added exactly;
+2. if `e_dot >= e_c`, `c` is shifted onto the products' grid and rounded down (toward minus
+   infinity) to 24 fraction bits; the sum is rounded to nearest even into float32;
+3. otherwise the product sum is shifted onto `c`'s grid and rounded down to 32 fraction bits
+   (Leeds Table 3 "(24,32,RD)", MMA-Sim Algorithm 10 line 16), added to `c`, normalized (subnormal
+   aware, Leeds 4.3.2), rounded down to 31 fraction bits (Leeds Algorithm 1 line 13, MMA-Sim
+   "E8M31") and rounded to nearest even into float32;
+4. `c = 0` reads exponent -126 (Leeds 4.3.2 item 3, Table 3); subnormal inputs and outputs are kept
+   (Leeds 4.3.1); a product of magnitude `2^128` or more is infinite (Leeds 4.3.2, MMA-Sim IV);
+5. longer dot products chain the steps in K order through float32 (MMA-Sim Algorithm 5).
+
+The two papers agree on every parameter above. Leeds (4.3.1) reports that the MMA-Sim text it read
+gave 31 bits for the product sum stage, against its own 32 (and MMA-Sim's repository); MMA-Sim v3,
+read here, says "32 or more", so the 32 bit reading is encoded. MMA-Sim applies the 31 bit
+normalized cut on both branches and Leeds on the second only; on the first branch that cut cannot
+change a value (the sum has at most 24 fraction bits below `e_dot` and a leading exponent at most
+`e_dot + 5`), so the two coincide.
+
+### 7.2 What is encoded
+
+`unit_for("cdna3", "fp16")` and `unit_for("cdna3", "bf16")`: the rule above as a `MatrixUnit` with
+`group=8, frac_bits=24, cut="rz", final="rne", c_stage="late_rd", dot_frac_bits=32,
+norm_frac_bits=31, norm_min_exp=-126, product_inf_exp=128`, simulated in integer arithmetic like the
+NVIDIA units. `tests/test_amd_matrix_model.py` checks it against hand computed cases in exact
+Fraction arithmetic, among them:
+
+| case | inputs | model | correctly rounded |
+|---|---|---|---|
+| window edge, cut toward zero | `1 + (2^-24 + 2^-25)` | 1 | `1 + 2^-23` |
+| final rounding to nearest | `1 + (2^-23 + 2^-24)` | `1 + 2^-22` | same (an NVIDIA unit truncates to `1 + 2^-23`) |
+| c added after the products | `c = 1`, products `2^-25, 2^-25, 2^-24` | `1 + 2^-23` | same |
+| c rounded down, both signs | `+-1 + +-(2^-24 + 2^-26)` | `1`, `-(1 + 2^-23)` | `+-(1 + 2^-23)` |
+| cancellation | `2^29 - 2^29 + c`, `c = +-16` | `0`, `-32` | `+-16` |
+| product sum rounded down to 32 bits | `1 - 2^-25 - 2^-33` | `1 - 2^-24` | same (a cut toward zero there gives 1) |
+| normalized sum rounded down to 31 bits | `(2 - 2^-22) + 2^-22 + 2^-23 + 2^-31` | 2 | `2 + 2^-22` |
+| subnormal aware normalization (bf16) | `2^-127 - 2^-140 + 2^-140 + 2^-150 + 2^-(154+j)` | `2^-127 + 2^-149` for j up to 3, then `2^-127` | |
+
+Beyond the hand cases, a scalar Fraction transcription of Leeds Algorithm 1 agrees with the
+vectorised model on 300 random dot products per format (two chained steps, wide exponent spreads,
+near cancellation, subnormals). TF32 (XF32) and FP8 on CDNA3 are published (Leeds 4.3.3, 4.3.4) and
+not encoded: `unit_for("cdna3", "tf32")` raises TS1095's `UnmodelledFormat`.
+
+### 7.3 The window lemma per instruction
+
+`tcwindow.window_lemma(arch, instruction, route)` answers, for one instruction and a route's operand
+constraints, "exact" or a refusal with a named condition. For the fp16 engine
+(`portable_fp16_engine()`: integer digits up to 127, every accumulator value an integer in
+`[C - W, C + W]` with `C = 1.5 * 2^23` and `W = 2,605,056`), the conditions on a CDNA3 instruction are:
+
+| condition | what it needs | CDNA3 |
+|---|---|---|
+| operands_representable | the digits are values of the operand format | 127 in fp16 and bf16 |
+| accumulator_window | every accumulator value an integer in `[1, 2^24)` | `[9977856, 15187969)` |
+| shared_window_constant | product window at least `TC_FRAC_BITS_MIN = 24` (the NVIDIA condition) | 24 |
+| final_rounding_keeps_integers | the last rounding returns integers below `2^24` | round to nearest even into float32 |
+| product_grid | products (exponent at most 12) cut on a grid of at most 1 | `2^-12` |
+| c_on_product_grid | where `c` joins the products' grid, a grid of at most 1 | never: `e_dot <= 12 < 23 = e_c` |
+| c_own_grid | `c` on its own 24 bit grid (MMA-Sim's reading) at most 1 | `2^-1` |
+| product_sum_on_c_grid | product sum rounded down on `2^(e_c - 32)` at most 1 | `2^-9` |
+| normalized_grid | normalized sum rounded down to 31 bits, grid at most 1 | `2^-8` |
+| no_product_overflow | digit products below `2^128` | below `2^14` |
+
+All hold for every CDNA3 FP16 and BF16 MFMA instruction (`v_mfma_f32_32x32x8_f16`,
+`v_mfma_f32_16x16x16_f16`, the 4 product `_2b`, `_4b`, `_16b` forms, and their bf16 twins), so on the
+published model the fp16 engine's chains return `C + I_w` exactly for any K block up to 128.
+`tests/test_amd_matrix_model.py` also executes it: the digit chains of K = 16, 64 and 128, worst
+cases included, through the CDNA3 model equal the exact integer sums, and narrowing any one width
+(a 10 bit product window, a 16 bit product sum or normalized stage) loses bits.
+
+The Lean form is T1L (docs/PROOFS.md): `late_chain_exact_perm` for any unit of this shape with
+widths of at least 23, and `cdna3_fp16_engine_exact` at the constants of `devsim/tensorcore.py`.
+
+### 7.4 What is refused
+
+| code | when |
+|---|---|
+| TS1334 | no published model is encoded for the instruction: RDNA3 (`v_wmma_f32_16x16x16_f16` on the 780M, gfx1103, and on gfx1100 to gfx1102), RDNA3.5, RDNA4, CDNA4 (gfx950, MI350 and MI355X), CDNA1 and CDNA2 (published, not encoded), or an unknown arch; the message names the probe record a device run would provide, and with no model even a record does not lift it |
+| TS1335 | the model satisfies the lemma but no reviewed probe record from the device confirms it; the record (for example `gfx942-v_mfma_f32_16x16x16_f16.json`) is named |
+| TS1336 | a named lemma condition fails (a narrowed width, another final rounding, digits the format cannot hold, an accumulator outside `[1, 2^24)`, operands of another format) |
+| TS1337 | the lemma would need a property the papers do not state, such as the sign of a zero result for a route whose accumulator can be zero |
+| TS1338 | a record that does not confirm: simulated, tampered (digest), made for another rule (rule digest), the instruction not seen in the probed assembly, a feature vector, digit chain or random output that differs, fewer than 10^6 random outputs |
+
+The default AMD route is the int8 engine and stays so: `tcwindow.route_engine(arch)` returns
+`"fp16"` only when the owner switch `ENABLE_MODELLED_AMD_WINDOW` is on AND every instruction the
+route can emit on that arch (`ROUTE_INSTRUCTIONS`: on gfx942 `v_mfma_f32_16x16x16_f16` and
+`v_mfma_f32_32x32x8_f16`) is decided exact with a matching record. Then the fp16 engine would take
+every K block on that arch. Today the switch is off and `tcprobe_records.json` is empty, so the
+generated AMD source is byte for byte the int8 one. Turning the switch on is an owner decision, after
+a confirming MI300X record and a speed measurement show the fp16 engine is worth it there (AMD's
+published MI300X peak int8 rate is twice its fp16 rate, so it may not be; nothing was measured).
+
+### 7.5 What is unknown
+
+Recorded in `tcwindow.UNKNOWN` and not guessed:
+
+* the sign of a zero result (neither paper states it; the simulator returns +0, the probe measures
+  it without comparing);
+* what exponent a zero product reads: Leeds 4.3.2 item 3 says it imposes none, which the simulator
+  follows; MMA-Sim's Algorithm 10 does not say. The lemma does not depend on it (both readings keep
+  every digit exponent below `c`'s);
+* inf and NaN beyond product overflow;
+* which MFMA or WMMA instruction a compiler emits and how it splits K: the probe records the
+  instructions it saw in the compiled assembly, and a record must name the instruction it confirms.
+
+No public bit level model exists for RDNA3 (the 780M), RDNA4 or CDNA4; Leeds Table 1 lists CDNA4
+formats only "for completeness". Those archs refuse (TS1334).
+
+### 7.6 The probe record
+
+`scripts/tc_probe_amd.py run --out DIR` on a ROCm machine writes one JSON record per instruction
+(`truestar.tcprobe/1`, `tcprobe.run_probe`) with: arch, instruction, the rule digest (sha256 of the
+unit parameters, so a changed rule invalidates old records), device name and versions, the matrix
+instructions seen in the compiled kernels, and four measurements:
+
+1. a truncation sweep, after the PyTorch blog post "Some matrix multiplication engines are not as
+   accurate as we thought": the lowest b fraction bits of every float32 output of a random ensemble
+   are cleared for b from 0 to 23, and the largest b that changes no output is the count of low bits
+   the unit never produced (23 minus it is the effective accumulator width; a unit that rounds to
+   nearest uses all 23);
+2. feature vectors aimed at each published parameter (those of section 7.2, the group of 8, a zero
+   product's exponent) and a product window sweep (one product 1 and seven products `2^-k`, k from 20
+   to 34; the last k that survives is the window), each compared with the model bit for bit;
+3. the fp16 engine's digit chains measured directly: three chained instructions from `C`, worst and
+   random digits, K = 16, 64 and 128, against the exact integer sums;
+4. a random ensemble of at least 10^6 outputs in five kinds (normal, normal with C, wide exponents,
+   near cancellation, subnormal products) compared bit for bit with the model.
+
+The verdict is `confirms`, `contradicts` or `no_model` (an arch without a published model: the
+record keeps the measurements and the route still refuses). `scripts/tc_probe_amd.py check FILE`
+prints what review would find; a record enters `src/truestar/kernel/tcprobe_records.json` only after
+review. `selftest` runs the whole probe on the CPU with the model as the device (the record is marked
+simulated and refused, TS1338). `lemma` prints the lemma for every instruction. The GPU runs owed:
+MI300X (confirm the CDNA3 rule) and the 780M (record RDNA3), listed in `OWED_GPU.md`.
+## 8. Checkpoints that declare a unit model
+
+A checkpoint can store the unit model its layers were trained with (a reference arithmetic profile,
+docs/ARITH_PROFILE.md). Loaded into a torch module on the CPU, each declared `torch.nn.Linear` runs
+the unit model of this page bit for bit (`truestar.arithprofile.EmulatedLinear`, the same bits as the
+matching `sim:` profile's addmm). Only the units this page marks validated load by default: sm_120 for
+every format and Ada for fp16, bf16 and tf32. The published units (H100 fp8 among them) need an
+explicit opt in and carry TS1094; the Hopper `mma.sync` fp8 variant (a hypothesis) and Ada fp8
+(contradicted by the L4 run of section 4.5) are refused with TS1105.

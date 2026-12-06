@@ -13,9 +13,9 @@ loads), so the kernels are verified against the float64 reference like every oth
   where the division must be exact. No zero inserted copy of the gradient is ever made.
 * ``conv2d_weight_grad``: ``w_bar[o, c, u, v] = sum over n, i, j of
   x[n, g(o) * Cg + c, i*s + u*d - p, ...] * g[n, o, i, j]``.
-* pooling: ``max_pool2d`` (pad minus infinity), ``avg_pool2d`` (a divisor per output cell computed
-  once at compile time), ``adaptive_avg_pool2d`` (window start ``(i * H) // OH``, per cell weights
-  computed once) and ``max_pool2d_grad`` (each input cell gathers the cotangent of every window
+* pooling: ``max_pool2d`` (pad minus infinity), ``avg_pool2d`` (each cell's divisor computed in the
+  kernel from its index and the input size), ``adaptive_avg_pool2d`` (two passes, each a masked sum
+  over the whole axis divided by the window's row count) and ``max_pool2d_grad`` (each input cell gathers the cotangent of every window
   whose first maximum it is, the tie rule of the reference).
 
 The operand read at strided indices is always a buffer (``Lowering.strided_operand``), because a
@@ -25,6 +25,7 @@ pad value belongs to a stored tensor, not to an expression.
 from __future__ import annotations
 
 import math
+import os
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -114,6 +115,16 @@ def _chain(L, lid: int, sizes, body_fn):
     return e
 
 
+def _windows(node, geo, ceil_mode: bool = False) -> None:
+    """Record the window size rule of each symbolic output spatial dim (lower.window_size); in ceil
+    mode the quotient rounds up (the shape rule admits ceil mode only where torch never drops a last
+    window, ir/shapes.pool_out)."""
+    from .lower import window_size
+    ins, outs = node.inputs[0].type.shape[-2:], node.output.type.shape[-2:]
+    for i, o, (s, p, d, k) in zip(ins, outs, geo):
+        window_size(o, i, 2 * p + (s - 1 if ceil_mode else 0), d, k, s)
+
+
 def _conv_lv(L, node, x, w, b, xshape, wshape, out_shape, geo, widx=None):
     (sh, sw), (ph, pw), (dh, dw), groups = geo
     O, Cg, KH, KW = _ints("the conv2d weight shape", wshape)
@@ -167,6 +178,77 @@ def small_image(shape) -> bool:
             and shape[2] * shape[3] <= SMALL_IMAGE)
 
 
+def _cpu_channel_lanes(L, node, wshape) -> bool:
+    """True for a CPU forward conv whose shared kernel takes the channel lane tiles with weight rows
+    contiguous along (c, u, v) (kernel/cpu_shared.convch_mode 1): at most 32 output pixels in all
+    and more output channels, a 1 x 1 or 3 x 3 kernel (resnet18's layer3 and layer4 at batch 1).
+    There the weight is stored [O, C, kH, kW] contiguous, so each tile streams 8 such rows
+    (measured on the Xeon 8488C, 2 threads: layer4's 3 x 3 conv 0.65 ms with the output channel
+    contiguous layout, 0.45 ms with this one). A 3 x 3 kernel in a float32 program is stored in
+    blocks of output channels instead (_cpu_weight_blocks). Speed only: every CPU kernel reads the
+    weight in the same order."""
+    if L.opts.device != "cpu" or len(wshape) != 4 or int(node.attrs.get("groups", 1)) != 1:
+        return False
+    out = L.shape_of(node.output)
+    if len(out) != 4 or not all(isinstance(d, int) for d in out):
+        return False
+    O, _, KH, KW = wshape
+    nr = out[0] * out[2] * out[3]
+    return (KH, KW) in ((1, 1), (3, 3)) and nr <= 32 and nr < O
+
+
+CPU_BLOCK_PIXELS = 256     # most output pixels of a many pixel 3 x 3 conv with its weight in blocks
+
+
+def _cpu_many_pixel_blocks(L, node, wshape) -> bool:
+    """True for a CPU forward 3 x 3 conv of more than 32 and at most CPU_BLOCK_PIXELS output pixels
+    in all (resnet18's layer1 and layer2 at batch 1), whose shared kernel takes the many pixel tiles
+    (kernel/cpu_shared.convp_ok). Its constant weight is stored in blocks of output channels too
+    (_cpu_weight_blocks): conv_blk_3x3 widens the blocks to float64 in one contiguous pass
+    (cpu_shared._widen_blocks), where conv_pad_3x3 gathers its float64 block copy from the output
+    channel last layout (measured on the Xeon 8488C, 2 threads: layer2's 128 channel conv 0.30 ms
+    through conv_pad_3x3, 0.215 ms widening in the tiles, 0.190 ms on the widened copy; layer1's,
+    256 pixels, 0.205 ms through conv_pad_3x3, 0.199 ms on the widened copy). The blocks are now a
+    wide derived constant, widened once at compile time (conv_blkd_3x3: no widening pass per call;
+    scripts/bench_cpu.py resnet18 on the Xeon 8488C, 2 threads, the two programs in one process in
+    alternating rounds, 5 runs of 41 rounds: 2 to 7 percent faster). Speed only: every CPU kernel
+    reads the weight in the same order."""
+    if L.opts.device != "cpu" or len(wshape) != 4 or int(node.attrs.get("groups", 1)) != 1:
+        return False
+    out = L.shape_of(node.output)
+    if len(out) != 4 or not all(isinstance(d, int) for d in out):
+        return False
+    return tuple(wshape[2:]) == (3, 3) and 32 < out[0] * out[2] * out[3] <= CPU_BLOCK_PIXELS
+
+
+CPU_WEIGHT_BLOCK = 16      # output channels per weight block of kernel/cpu_shared.conv_blk_3x3
+
+
+def _cpu_weight_blocks(L, node, w64, wide: bool = False):
+    """The constant weight of a CPU 3 x 3 conv with the channel lane tiles, stored as
+    [ceil(O / 16), C, kH * kW, 16]: wt[o, c, u, v] at [o // 16, c, u kW + v, o % 16], the channels
+    after O zero (a tile computes those lanes and never stores them). A tile of 16 output channels
+    then loads each tap's 16 weights as two contiguous vectors, with no transposes in registers
+    (kernel/cpu_shared.conv_blk_3x3; measured on the Xeon 8488C, 2 threads: resnet18's layer4 3 x 3
+    conv 0.46 to 0.36 ms, layer3's 0.50 to 0.45 ms). The kernel takes each lane's nested sums in the
+    same order as every other CPU conv: the same bits.
+
+    wide: the blocks are a wide derived constant (Lowering.derived), float64 values that are exactly
+    the float32 weights widened, made once at compile time: the many pixel tiles read them as they
+    are (kernel/cpu_shared.conv_blkd_3x3) where conv_blk_3x3 widened its float32 blocks on every
+    call (_widen_blocks)."""
+    O, C, KH, KW = w64.shape
+    B = CPU_WEIGHT_BLOCK
+    nb = (O + B - 1) // B
+    blk = torch.zeros((nb * B, C, KH * KW), dtype=torch.float64)
+    blk[:O] = w64.reshape(O, C, KH * KW)
+    blk = blk.reshape(nb, B, C, KH * KW).permute(0, 2, 3, 1).contiguous()
+
+    def idx(o, c, u, v):
+        return (group_of(o, B, 1), c, aff([(u, KW), (v, 1)]), _member_of_group(o, B))
+    return L.derived(f"{node.output.name}.weight0", blk, wide=wide), idx
+
+
 def _gemm_weight(L, wv, node, n_axis: int = 0):
     """The weight of a conv as the implicit GEMM's B operand, with the GEMM's N dim contiguous.
     n_axis is the weight dim that is the GEMM's N (0, output channels, for the forward conv;
@@ -187,6 +269,13 @@ def _gemm_weight(L, wv, node, n_axis: int = 0):
     k_axis = 1 - n_axis
     if data is not None and L.is_param(wv) and data.dim() == 4:
         w64 = data.double()
+        if n_axis == 0 and _cpu_channel_lanes(L, node, w.shape):
+            if w.shape[2:] == (3, 3) and L.opts.dtype == "float32":
+                return _cpu_weight_blocks(L, node, w64)
+            # the CPU's few pixel tiles read each output channel's weights along (c, u, v)
+            return L.derived(f"{node.output.name}.weight{n_axis}", w64.contiguous()), same
+        if n_axis == 0 and L.opts.dtype == "float32" and _cpu_many_pixel_blocks(L, node, w.shape):
+            return _cpu_weight_blocks(L, node, w64, wide=True)
         perm = (2, 3, k_axis, n_axis)
         inv = [perm.index(d) for d in range(4)]
         stored = w64.permute(*perm).contiguous().permute(*inv)
@@ -216,9 +305,13 @@ def _conv2d(L, node):
     b = None if bv is None else L.operand(bv)
     if len(x.shape) != 4:
         raise NotLowerable("conv2d needs an [N, C, H, W] input")
-    _ints("conv2d input channels and spatial sizes", x.shape[1:])
+    # the channels are the reduced axis and must be fixed; the spatial sizes may be symbolic
+    # (one compile for every image size: a pixel's sum runs over the same channels and taps)
+    _ints("conv2d input channels", x.shape[1:2])
     out = L.shape_of(node.output)
-    _ints("conv2d output spatial sizes", out[2:])
+    (sh, sw), (ph, pw), (dh, dw), _ = _geometry(node)
+    _, _, KH, KW = _ints("the conv2d weight shape", L.shape_of(wv))
+    _windows(node, ((sh, ph, dh, KH), (sw, pw, dw, KW)))
     return _conv_lv(L, node, x, w, b, x.shape, L.shape_of(wv), out, _geometry(node), widx)
 
 
@@ -526,7 +619,7 @@ def _max_pool2d(L, node):
     x = L.strided_operand(node.inputs[0])
     (kh, kw), (sh, sw), (ph, pw), (dh, dw) = _pool_attrs(node)
     out = L.shape_of(node.output)
-    _ints("max_pool2d spatial sizes", tuple(x.shape[-2:]) + tuple(out[-2:]))
+    _windows(node, ((sh, ph, dh, kh), (sw, pw, dw, kw)), bool(node.attrs.get("ceil_mode")))
     lid = len(L.lvs)
 
     def fn(idx, lo):
@@ -539,26 +632,41 @@ def _max_pool2d(L, node):
     return L.new(out, "f", fn, (x,), heavy=True, node=node)
 
 
+def _cell_value(e) -> "kir.Expr":
+    """An output cell's index as a number (an axis, or a fixed cell)."""
+    if isinstance(e, kir.Axis):
+        return K.index(e)
+    if isinstance(e, int):
+        return K.const(float(e))
+    raise NotLowerable("pooling read at a strided output index")
+
+
+def _window_extent(e, size, s: int, p: int, k: int, include_pad: bool):
+    """The number of rows of cell e's window that count in its average, as the kernel computes it:
+    the window [e s - p, e s - p + k) clipped to the padded input [-p, size + p), and with
+    include_pad False also to the input [0, size). Exact small integers, so one kernel serves every
+    image size (shapes03b) and its quotient is the one a table of divisors gave."""
+    lo_ = _cell_value(e) * float(s) - float(p)
+    hi_ = K.minimum(lo_ + float(k), K.dim(size) + float(p))
+    if include_pad:
+        return hi_ - lo_
+    return K.minimum(hi_, K.dim(size)) - K.maximum(lo_, 0.0)
+
+
 @rule("avg_pool2d")
 def _avg_pool2d(L, node):
-    """Sum over the window of the zero padded input, divided by a per cell divisor computed once
-    at compile time with the reference's formula."""
-    from ..ir import reference as iref
+    """Sum over the window of the zero padded input, divided per output cell by the window size the
+    kernel computes from the cell index and the input size (_window_extent; the reference's formula).
+    The input size may be symbolic, and ceil mode is the same window rule with the last window
+    allowed past the padded input (its reads there are the pad 0, and the extent clips it)."""
     x = L.strided_operand(node.inputs[0])
     a = node.attrs
-    kh, kw = _pair(a["kernel_size"])
-    sh, sw = _pair(a.get("stride") or a["kernel_size"])
-    ph, pw = _pair(a.get("padding", 0))
+    (kh, kw), (sh, sw), (ph, pw), _ = _pool_attrs(node)
     out = L.shape_of(node.output)
-    H, W, OH, OW = _ints("avg_pool2d spatial sizes", tuple(x.shape[-2:]) + tuple(out[-2:]))
-    # the divisor of each cell: the reference pool of a tensor of ones with the sum replaced by a count
-    ones = torch.ones((1, 1, H, W), dtype=torch.float64)
-    mean_of_ones = iref.IMPLS["avg_pool2d"](dict(a), [ones], (1, 1, OH, OW))[0, 0]
-    total = iref.IMPLS["avg_pool2d"](dict(a, divisor_override=1), [ones], (1, 1, OH, OW))[0, 0]
-    div = torch.where(mean_of_ones != 0, total / mean_of_ones, torch.ones_like(total))
-    if a.get("divisor_override"):
-        div = torch.full_like(div, float(a["divisor_override"]))
-    d_lv = L.derived(f"{node.output.name}.divisor", div)
+    H, W = x.shape[-2:]
+    _windows(node, ((sh, ph, 1, kh), (sw, pw, 1, kw)), bool(a.get("ceil_mode")))
+    include = bool(a.get("count_include_pad", True))
+    over = a.get("divisor_override")
     lid = len(L.lvs)
 
     def fn(idx, lo):
@@ -567,64 +675,98 @@ def _avg_pool2d(L, node):
         hi = aff([(i, sh), (u, 1)], -ph)
         wi = aff([(j, sw), (v, 1)], -pw)
         s = kir.Reduce("sum", u, kir.Reduce("sum", v, lo(x, tuple(lead) + (hi, wi), 0.0)))
-        return s / lo(d_lv, (i, j))
+        if over:
+            return s / float(over)
+        return s / (_window_extent(i, H, sh, ph, kh, include) * _window_extent(j, W, sw, pw, kw, include))
 
-    return L.new(out, "f", fn, (x, d_lv), heavy=True, node=node)
+    return L.new(out, "f", fn, (x,), heavy=True, node=node)
 
 
-def _adaptive_weights(size: int, out: int):
-    """(window length bound, weights[out, length]): weight 1/len inside cell i's window, 0 beyond."""
-    starts = [(i * size) // out for i in range(out)]
-    ends = [-(-((i + 1) * size) // out) for i in range(out)]
-    length = max(e - s for s, e in zip(starts, ends))
-    wgt = torch.zeros((out, length), dtype=torch.float64)
-    for i, (s, e) in enumerate(zip(starts, ends)):
-        wgt[i, : e - s] = 1.0 / (e - s)
-    return length, wgt
+def _quotient_plus_one(dim, n: int):
+    """Kernel size of ``floor(dim / n) + 1`` (at least 1 for any dim, so a kernel can bind it from
+    dim with a window size rule)."""
+    from .lower import size_of, window_size
+    if isinstance(dim, int):
+        return dim // n + 1
+    import sympy
+    e = sympy.floor(sympy.sympify(str(dim)) / n) + 1
+    window_size(e, dim, 1, 1, 1, n)          # (dim + 1 - 0 - 1) // n + 1
+    return size_of(e)
+
+
+def _adaptive_bounds(e, size, q1, n: int):
+    """(start, end) of cell e's rows, floor(e size / n) and ceil((e + 1) size / n), with size = n q + r,
+    q = q1 - 1 and 0 <= r < n: start = e q + floor(e r / n), end = (e + 1) q + ceil((e + 1) r / n); the
+    two small quotients are counts of comparisons (e and r are below n), so no floor is needed."""
+    q = K.dim(q1) - 1.0
+    r = K.dim(size) - float(n) * q
+    ev = _cell_value(e)
+    t0, t1 = ev * r, (ev + 1.0) * r
+    f0 = K.const(0.0)
+    c1 = K.const(0.0)
+    for m in range(1, n):
+        f0 = f0 + K.where(t0 >= float(m * n), 1.0, 0.0)
+    for m in range(0, n):
+        c1 = c1 + K.where(t1 > float(m * n), 1.0, 0.0)
+    return ev * q + f0, (ev + 1.0) * q + c1
+
+
+def _adaptive_pass(L, node, x, dim: int, size, ir_size, n: int, out_shape):
+    """One axis of adaptive average pooling: out[..., e, ...] = (sum over the input rows r of cell e's
+    window) / (its row count), the window [floor(e size / n), ceil((e + 1) size / n)) as a mask over
+    every row (its start is not an affine index of a symbolic size)."""
+    q1 = _quotient_plus_one(ir_size, n)
+    lid = len(L.lvs)
+
+    def fn(idx, lo):
+        e = idx[dim]
+        r = K.axis(f"r{lid}", size)
+        ix = list(idx)
+        ix[dim] = r
+        s0, s1 = _adaptive_bounds(e, size, q1, n)
+        ri = K.index(r)
+        inside = (ri >= s0) & (ri < s1)
+        # an order free sum (docs/ORDER_FREE_SUM.md): the row kernel's block size follows the reduced
+        # length, which a symbolic size buckets, so a plain sum gave the static compile other bits on
+        # CUDA (a few elements per output at 5 x 4 inputs); the order free sum has one value for any
+        # block size, and it is closer to the exact sum
+        tot = kir.Reduce("osum", r, K.where(inside, lo(x, tuple(ix)), 0.0))
+        return tot / (s1 - s0)
+
+    lv = L.new(out_shape, "f", fn, (x,), heavy=True, node=node)
+    lv.force_mat = True
+    return lv
 
 
 @rule("adaptive_avg_pool2d")
 def _adaptive_avg_pool2d(L, node):
-    """Output cell i averages input rows (i H) // OH to ceil((i + 1) H / OH): a window that starts at
-    the strided index (i * H) // OH, with per row weights 1 / length inside it and 0 beyond."""
+    """Output cell (i, j) averages input rows floor(i H / OH) to ceil((i + 1) H / OH) and the same
+    columns of W. Two passes, columns then rows, each a sum over the whole axis with the window as
+    a mask and one division by its count (_adaptive_pass, an order free sum): the input size may be symbolic, and the
+    static compile runs the same kernels (shapes03b). The output size is fixed."""
     x = L.strided_operand(node.inputs[0])
     out = L.shape_of(node.output)
-    H, W, OH, OW = _ints("adaptive_avg_pool2d spatial sizes", tuple(x.shape[-2:]) + tuple(out[-2:]))
-    lh, rw = _adaptive_weights(H, OH)
-    lw, cw = _adaptive_weights(W, OW)
-    r_lv = L.derived(f"{node.output.name}.rows", rw)
-    c_lv = L.derived(f"{node.output.name}.cols", cw)
-    lid = len(L.lvs)
-
-    def start(e, size, n):
-        if isinstance(e, int):
-            return (e * size) // n
-        if isinstance(e, kir.Axis):
-            return kir.Term(e, 1, size, n)
-        raise NotLowerable("adaptive pooling of a strided index")
-
-    def fn(idx, lo):
-        *lead, i, j = idx
-        u, v = K.axis(f"r{lid}u", lh), K.axis(f"r{lid}v", lw)
-        si, sj = start(i, H, OH), start(j, W, OW)
-        hi = K.strided(([si] if isinstance(si, kir.Term) else []) + [kir.Term(u)],
-                       0 if isinstance(si, kir.Term) else si)
-        wi = K.strided(([sj] if isinstance(sj, kir.Term) else []) + [kir.Term(v)],
-                       0 if isinstance(sj, kir.Term) else sj)
-        # weight 0 past a cell's window; the where keeps an infinity there out of the sum
-        cwt, rwt = lo(c_lv, (j, v)), lo(r_lv, (i, u))
-        xv = lo(x, tuple(lead) + (hi, wi), 0.0)
-        inner = kir.Reduce("sum", v, K.where(cwt > 0.0, xv * cwt, 0.0))
-        return kir.Reduce("sum", u, K.where(rwt > 0.0, inner * rwt, 0.0))
-
-    return L.new(out, "f", fn, (x, r_lv, c_lv), heavy=True, node=node)
+    OH, OW = _ints("adaptive_avg_pool2d output sizes", out[-2:])
+    H, W = x.shape[-2:]
+    ih, iw = node.inputs[0].type.shape[-2:]
+    rank = len(x.shape)
+    cols = _adaptive_pass(L, node, x, rank - 1, W, iw, OW, list(x.shape[:-1]) + [OW])
+    return _adaptive_pass(L, node, cols, rank - 2, H, ih, OH, list(out))
 
 
 @rule("max_pool2d_grad")
 def _max_pool2d_grad(L, node):
     """x_bar[n, c, h, w] = sum over taps (u, v) whose window (i, j) = ((h + p - u d) / s, ...) is
     exact and in range, of g[n, c, i, j] where x[n, c, h, w] is that window's first maximum in row
-    major order (the window's own taps are scanned with the same strided reads as the forward)."""
+    major order.
+
+    Two kernels (2026-11-30): the first writes each window's winner, the index a * kw + b of its first
+    maximum (-1 for a window holding a NaN), from the same strided reads as the forward; the second
+    gives each input cell the cotangent of the windows whose winner it is, reading that index. The
+    winner was computed again inside the cell kernel for every tap of every cell (k * k windows of
+    2 k * k loads each, 162 loads per cell at 3 x 3) though only ceil(k / s)^2 windows can contain a
+    cell; now each window is decided once. The cell sum is the same sum in the same order, so the
+    bits are the old kernel's. TRUESTAR_POOL_WINNERS=0 keeps the one kernel form."""
     xv, gv = node.inputs
     x = L.strided_operand(xv)
     g = L.strided_operand(gv)
@@ -632,34 +774,79 @@ def _max_pool2d_grad(L, node):
     H, W = _ints("max_pool2d input sizes", x.shape[-2:])
     OH, OW = _ints("max_pool2d output sizes", g.shape[-2:])
     out = L.shape_of(node.output)
-    lid = len(L.lvs)
     BIG = float(kh * kw)
+    winners_on = os.environ.get("TRUESTAR_POOL_WINNERS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+    def first_max(lead, hbase, wbase, tag):
+        """(row major index of the first maximum, -1 for a NaN window) of the window whose top left
+        tap reads x at (hbase, wbase) plus (a d, b d)."""
+        a, b = K.axis(f"{tag}a", kh), K.axis(f"{tag}b", kw)
+        xt = lo_x(lead + (aff(hbase + [(a, dh)], hoff_of(hbase)), aff(wbase + [(b, dw)], woff_of(wbase))))
+        mx = kir.Reduce("max", a, kir.Reduce("max", b, xt))
+        a2, b2 = K.axis(f"{tag}c", kh), K.axis(f"{tag}d", kw)
+        xt2 = lo_x(lead + (aff(hbase + [(a2, dh)], hoff_of(hbase)), aff(wbase + [(b2, dw)], woff_of(wbase))))
+        # a window holding a NaN has no winner (reference.max_pool2d_taps). The max reduction of the
+        # Triton backend drops NaN, so the NaN tap itself says so: -1 is the least index and no tap's
+        return kir.Reduce("min", a2, kir.Reduce("min", b2, K.where(
+            kir.ne(xt2, xt2), -1.0, K.where(K.eq(xt2, mx), K.index(a2) * float(kw) + K.index(b2), BIG))))
+
+    lo_holder = {}
+
+    def lo_x(idx):
+        return lo_holder["lo"](x, idx, -math.inf)
+
+    offs = {}
+
+    def hoff_of(base):
+        return offs[id(base)]
+
+    woff_of = hoff_of
+
+    if winners_on:
+        lid = len(L.lvs)
+
+        def win_fn(idx, lo):
+            *lead, i, j = idx
+            lo_holder["lo"] = lo
+            hb, wb = [(i, sh)], [(j, sw)]
+            offs[id(hb)], offs[id(wb)] = -ph, -pw
+            return first_max(tuple(lead), hb, wb, f"r{lid}w")
+
+        win = L.new(tuple(g.shape), "f", win_fn, (x,), heavy=True, node=node)
+        win.force_mat = True
+        lid = len(L.lvs)
+
+        def fn(idx, lo):
+            *lead, h, w = idx
+            lead = tuple(lead)
+            u, v = K.axis(f"r{lid}u", kh), K.axis(f"r{lid}v", kw)
+            # window (i, j) that reads (h, w) at tap (u, v); i = (h + p - u d) / s exactly
+            i = aff([(h, 1), (u, -dh)], ph, sh)
+            j = aff([(w, 1), (v, -dw)], pw, sw)
+            if not isinstance(i, kir.Strided) or not isinstance(j, kir.Strided):
+                raise NotLowerable("max_pool2d_grad needs strided window indices")
+            mine = K.eq(lo(win, lead + (i, j), -2.0), K.index(u) * float(kw) + K.index(v))
+            gij = lo(g, lead + (i, j), 0.0)
+            return kir.Reduce("sum", u, kir.Reduce("sum", v, K.where(mine, gij, 0.0)))
+
+        return L.new(out, "f", fn, (g, win), heavy=True, node=node)
+
+    lid = len(L.lvs)
 
     def fn(idx, lo):
         *lead, h, w = idx
         lead = tuple(lead)
+        lo_holder["lo"] = lo
         u, v = K.axis(f"r{lid}u", kh), K.axis(f"r{lid}v", kw)
-        a, b = K.axis(f"r{lid}a", kh), K.axis(f"r{lid}b", kw)
         # window (i, j) that reads (h, w) at tap (u, v); i = (h + p - u d) / s exactly
         i = aff([(h, 1), (u, -dh)], ph, sh)
         j = aff([(w, 1), (v, -dw)], pw, sw)
         if not isinstance(i, kir.Strided) or not isinstance(j, kir.Strided):
             raise NotLowerable("max_pool2d_grad needs strided window indices")
         # the window's taps (a, b): x[(i s + a d - p), ...] = x[h + (a - u) d, w + (b - v) d]
-        tap_h = aff([(h, 1), (a, dh), (u, -dh)])
-        tap_w = aff([(w, 1), (b, dw), (v, -dw)])
-        # a tap index is valid only when the window itself is (else the first max is meaningless,
-        # and the cotangent read below is the pad 0 anyway)
-        xt = lo(x, lead + (tap_h, tap_w), -math.inf)
-        # the window's max, then the first tap (row major) that equals it
-        mx = kir.Reduce("max", a, kir.Reduce("max", b, xt))
-        a2, b2 = K.axis(f"r{lid}c", kh), K.axis(f"r{lid}d", kw)
-        xt2 = lo(x, lead + (aff([(h, 1), (a2, dh), (u, -dh)]), aff([(w, 1), (b2, dw), (v, -dw)])),
-                 -math.inf)
-        # a window holding a NaN has no winner (reference.max_pool2d_taps). The max reduction of the
-        # Triton backend drops NaN, so the NaN tap itself says so: -1 is the least index and no tap's
-        first = kir.Reduce("min", a2, kir.Reduce("min", b2, K.where(
-            kir.ne(xt2, xt2), -1.0, K.where(K.eq(xt2, mx), K.index(a2) * float(kw) + K.index(b2), BIG))))
+        hb, wb = [(h, 1), (u, -dh)], [(w, 1), (v, -dw)]
+        offs[id(hb)], offs[id(wb)] = 0, 0
+        first = first_max(lead, hb, wb, f"r{lid}")
         mine = K.eq(first, K.index(u) * float(kw) + K.index(v))
         gij = lo(g, lead + (i, j), 0.0)
         return kir.Reduce("sum", u, kir.Reduce("sum", v, K.where(mine, gij, 0.0)))

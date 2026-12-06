@@ -12,6 +12,7 @@ tensors and returns a tuple of tensors (the logits or hidden states), and gives 
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
@@ -21,6 +22,7 @@ import transformers  # noqa: F401  (ImportError here when transformers is not in
 
 VOCAB = 96
 SEQ = 6
+IMAGE_GRID = (1, 4, 4)     # (frames, patch rows, patch columns) of the grid_lm image
 
 
 class _Wrap(nn.Module):
@@ -31,11 +33,19 @@ class _Wrap(nn.Module):
         self.model = model
         self.kind = kind
 
-    def forward(self, x):
+    def forward(self, x, pixels=None):
+        if self.kind == "pixtral_lm":      # ids with image tokens, one full size image per row: the logits
+            sizes = torch.tensor([[pixels.shape[-2], pixels.shape[-1]]], device=x.device).expand(x.shape[0], 2)
+            return (self.model(input_ids=x, pixel_values=pixels, image_sizes=sizes, use_cache=False).logits,)
+        if self.kind == "grid_lm":         # ids with image tokens, flattened patches of one IMAGE_GRID image per row
+            grid = torch.tensor([IMAGE_GRID], device=x.device).expand(x.shape[0], 3)
+            return (self.model(input_ids=x, pixel_values=pixels, image_grid_thw=grid, use_cache=False).logits,)
         if self.kind == "lm":
             return (self.model(input_ids=x, use_cache=False).logits,)
         if self.kind == "encoder_ids":
             return (self.model(input_ids=x).last_hidden_state,)
+        if self.kind == "text_model":      # a decoder text model with no LM head: its hidden states
+            return (self.model(input_ids=x, use_cache=False).last_hidden_state,)
         if self.kind == "vision":
             return (self.model(pixel_values=x).last_hidden_state,)
         if self.kind == "vision_pooled":   # hidden states and the attention pooling head
@@ -162,7 +172,16 @@ def _convnext():
 def _mobilevit():
     c = transformers.MobileViTConfig(image_size=64, patch_size=2, hidden_sizes=[32, 40, 48],
                                      neck_hidden_sizes=[8, 16, 16, 24, 24, 32, 64], num_attention_heads=4)
-    return transformers.MobileViTModel(c, expand_output=True), "vision"
+    m = transformers.MobileViTModel(c, expand_output=True)
+    # transformers 5 draws every BatchNorm scale from N(0, initializer_range = 0.02) (4.x kept torch's
+    # ones). With running variance 1 in eval mode each of the 20 BatchNorms then shrinks the signal
+    # about 50 times: the float64 output was about 1e-58, below float32's smallest subnormal, so any
+    # float32 run returns zeros and a relative comparison measures nothing. Torch's default scale of 1
+    # (a no op on 4.x) keeps the outputs where float32 represents them.
+    for mod in m.modules():
+        if isinstance(mod, nn.BatchNorm2d):
+            nn.init.ones_(mod.weight)
+    return m, "vision"
 
 
 def _mamba():
@@ -304,7 +323,30 @@ KNOWN_GAPS_2026: Dict[str, str] = {}   # SigLIP2 and Pixtral vision import since
 FIXED_BATCH_2026 = {
     "siglip2_vision": "the position embedding is resized per image in a Python loop over spatial_shapes",
     "pixtral_vision": "each image's patch grid is sliced in a Python loop over image_sizes",
+    "qwen4_exp": "the QSA indexer loops over the batch rows and queries in Python (a traced import, fixed shapes)",
 }
+
+
+# Families that import only through the traced import (ir/trace_import.py): torch.export cannot trace
+# them, so truestar.export (which needs torch.export) refuses them with the reason
+TRACED_IMPORT_2026 = {
+    "qwen4_exp": "the QSA indexer branches in Python on a count of visible keys per query; the traced import "
+                 "takes it, truestar.export needs torch.export and refuses (named branch)",
+}
+
+
+# Families whose compiled program runs these ops on the float64 reference (measured 12-01, CPU on OVH and CUDA
+# on the PC 5070 Ti):
+# Qwen4 exp's traced import writes the selected token indices (int32) per query with slice and select
+# scatters and checks each count with a require; neither executor has a kernel for those steps yet.
+# The result is still checked against the reference on the first call.
+FALLBACK_GAPS_2026 = {"qwen4_exp": ("require", "slice_scatter", "select_scatter"),
+                      # Kolibri 1.1's indexer (traced, hf525 12-03, CPU on OVH): its count checks, the flip
+                      # of the visible mask that finds each row's last document start and an int cast there
+                      "kolibri1_1": ("cast", "flip", "require"),
+                      # Mistral Large 4 with its vision tower (hf525 12-06, CPU): the check that the image
+                      # token count matches the image features
+                      "mistral_large4_full": ("require",)}
 
 
 # Families whose modelling code does not import in a range of transformers releases, measured by
@@ -319,17 +361,11 @@ VERSION_GAPS_2026 = {
 
 
 # Families supported from a transformers release on: below it their modelling code takes a form
-# Truestar does not import or compile without a fallback (measured on the compat matrix, 2026-11-29,
-# transformers 4.57.6 and 5.0.0 failing, 5.24.1 passing; the boundaries in between are not bisected).
-FAMILY_FLOOR_2026 = {
-    "gpt_oss": ((5, 0), "4.x routes experts through a GptOssTopKRouter layout outside truestar.moe.coverage "
-                        "(refused, TS940)"),
-    "qwen3_next": ((5, 24), "4.x has a Qwen3NextSparseMoeBlock layout outside truestar.moe.coverage (TS940); "
-                            "5.0 branches on cache_position values in _update_linear_attn_mask, which "
-                            "torch.export cannot trace"),
-    "siglip2_vision": ((5, 24), "before 5.24 the per image position embeddings run a slice_scatter that "
-                                "falls back to the float64 CPU reference"),
-}
+# Truestar does not import or compile without a fallback. Empty since 2026-11-30: gpt_oss, qwen3_next
+# and siglip2_vision were floored at 5.0 / 5.24 on 11-29 and now pass on 4.57.6 and 5.0.0 too
+# (legacy MoE layouts in truestar.moe.coverage, the traceable linear attention mask in ir.hf_masks,
+# the empty slice_scatter rule). Entry form: "family": ((major, minor), "why").
+FAMILY_FLOOR_2026: Dict[str, Tuple[Tuple[int, int], str]] = {}
 
 
 def below_floor() -> Dict[str, str]:
@@ -362,6 +398,33 @@ def _mamba2():
 
 
 _mamba2.model_type = "mamba2"
+
+def _glm5_next_text():
+    from transformers import AutoConfig, AutoModel
+    cfg = AutoConfig.for_model("glm5_next_text", **{**_LM, "num_key_value_heads": 4, "head_dim": 0},
+                               moe_intermediate_size=16, n_routed_experts=4, num_experts_per_tok=2, kv_lora_rank=8,
+                               q_lora_rank=8, qk_rope_head_dim=0, qk_nope_head_dim=4, v_head_dim=8,
+                               layer_types=["linear_attention", "indexed_attention"], mlp_layer_types=["dense", "sparse"],
+                               index_topk=2, index_head_dim=8, index_n_heads=2, index_kpool=2, linear_head_dim=8,
+                               linear_num_heads=4, hc_mult=2, hc_sinkhorn_iters=3)
+    return AutoModel.from_config(cfg, experts_implementation="eager"), "text_model"
+
+
+_glm5_next_text.model_type = "glm5_next_text"
+
+
+def _qwen4_exp_text():
+    from transformers import AutoConfig, AutoModelForCausalLM
+    cfg = AutoConfig.for_model("qwen4_exp_text", vocab_size=VOCAB, hidden_size=32, num_hidden_layers=2,
+                               num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=64,
+                               pad_token_id=0, bos_token_id=1, eos_token_id=2, tie_word_embeddings=False,
+                               moe_intermediate_size=16, num_experts=4, num_experts_per_tok=2,
+                               layer_types=["linear_attention", "indexed_attention"], indexer_n_heads=2,
+                               indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4, indexer_compress_ratio=2)
+    return AutoModelForCausalLM.from_config(cfg, experts_implementation="eager"), "lm"
+
+
+_qwen4_exp_text.model_type = "qwen4_exp_text"
 
 # Families Truestar refused by name until 2026-11-28 (truestar.ir.refusals, TS940 to TS942): mixture
 # of experts layouts outside the plain one, Gated DeltaNet, Kimi Delta Attention and SSD inside MoE
@@ -412,7 +475,184 @@ IMPORTED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
     # the experts run in a latent space of width 8; group limited routing
     "nemotron_h_latent": _auto_lm("nemotron_h", n_routed_experts=8, n_group=4, topk_group=2, moe_latent_size=8,
                                   **_NEMOTRON),
+    # DeepSeek V4 (import03, 12-01): one heavily compressed and one compressed sparse attention layer
+    # (every 4th and every 2nd token pooled), a hash routed and a top k routed MoE layer, 2 hyper
+    # connection streams (3 Sinkhorn steps: at the default 20 the 1625 node program's CPU float32
+    # compile went over 8 GB on OVH, 12-01), 2 output groups. The lightning indexer keeps the 2 best of the 3 pooled
+    # entries the last query sees, so the 6 token input crosses the top k boundary (adjudicated like
+    # the DSA indexers, ir/refusals.py SPARSE_ADJUDICATED).
+    "deepseek_v4": _auto_lm("deepseek_v4", attn="eager", experts="eager", num_key_value_heads=1, intermediate_size=16,
+                            moe_intermediate_size=16, n_routed_experts=4, num_experts_per_tok=2, q_lora_rank=8,
+                            o_groups=2, o_lora_rank=8, hc_mult=2, hc_sinkhorn_iters=3, sliding_window=4,
+                            partial_rotary_factor=0.5,
+                            layer_types=["heavily_compressed_attention", "compressed_sparse_attention"],
+                            mlp_layer_types=["hash_moe", "moe"],
+                            compress_rates={"compressed_sparse_attention": 2, "heavily_compressed_attention": 4},
+                            index_n_heads=2, index_head_dim=8, index_topk=2),
+    # GLM 5 next's text model (its causal LM is the multimodal composite): one Kimi delta attention
+    # layer, one DSA layer whose indexer scores pools of 2 keys and keeps the 2 best of 3 (the pool
+    # mask is folded at import, ir/mask_fold.py), a dense and a routed MoE layer, no rotary part
+    "glm5_next": _glm5_next_text,
+    # Qwen4 exp: one Gated DeltaNet and one QSA layer, whose indexer loops over rows and queries in
+    # Python with a nonzero per query; torch.export cannot trace it, the traced import records each
+    # nonzero with its count checked (ir/trace_import.py). Its 2 best of 3 pooled blocks of 2 keys
+    # cross the top k boundary at the last query.
+    "qwen4_exp": _qwen4_exp_text,
 }
+
+
+# ----------------------------------------------------------------------------- transformers 5.25 refresh
+#
+# The families of the 2026-10 to 2026-12 window (hf525, 12-03): new in transformers 5.22 to 5.25, so
+# ``available()`` leaves them out on an older release. Each config builds every layer kind of the
+# family at the shared small sizes. Weights a family initializes to a constant (zero residual gates,
+# unit per expert norms, zero routing biases) are drawn at random, so the parts they scale are live.
+
+def _spread(model: nn.Module, suffixes: Tuple[str, ...], seed: int = 3, scale: float = 0.5) -> nn.Module:
+    """Add ``scale`` times a standard normal draw to every parameter or buffer whose name ends with
+    one of ``suffixes``."""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, t in [*model.named_parameters(), *model.named_buffers()]:
+            if t.is_floating_point() and name.endswith(suffixes):
+                t.add_(scale * torch.randn(t.shape, generator=g, dtype=t.dtype))
+    return model
+
+
+def _ergo():
+    # Amazon Ergo 1.0: a sliding window RoPE layer with the dense ReLU squared MLP, then a global NoPE
+    # layer with the logit scale and the MoE (sigmoid top 2 of 4 with a routing bias, non gated ReLU
+    # squared experts each followed by its own RMSNorm, a normed shared expert); sandwich norms and a
+    # learned gate on every residual add, in float32 whatever the branch dtype
+    make = _auto_lm("ergo", experts="eager", head_dim=None, sliding_window=4, global_attention_every_n_layers=2,
+                    global_attention_scale=2.0, first_dense_intermediate_size=64, num_dense_blocks=1, num_experts=4,
+                    num_experts_per_tok=2, moe_intermediate_size=16, shared_intermediate_size=16, rms_norm_eps=1e-6)
+    model, kind = make()
+    return _spread(model, ("residual_gate.weight", "post_expert_norm.weight", "e_score_correction_bias")), kind
+
+
+_ergo.model_type = "ergo"
+
+
+def _beam():
+    # Reflection Beam: a sliding and a global layer (NoPE, with the long context query scale), a dense
+    # and a grouped routing MoE layer (8 experts in 4 groups, the 2 best groups), soft capped logits
+    make = _auto_lm("beam", experts="eager", layer_types=_TWO, mlp_layer_types=["dense", "sparse"], sliding_window=4,
+                    num_experts=8, num_experts_per_tok=2, n_group=4, topk_group=2, moe_intermediate_size=16)
+    model, kind = make()
+    return _spread(model, ("e_score_correction_bias",)), kind
+
+
+_beam.model_type = "beam"
+
+
+def _mistral_large4_text():
+    # Mistral Large 4's text model: MLA with a DSA indexer (keeps 2 of the keys per query), two RoPE
+    # layers and a NoPE layer, the second layer reusing the first's latent KV and its indexer's top k
+    # (KV is shared between layers of the same kind only), learned YaRN frequency multipliers, a
+    # dense and two routed MoE layers
+    from transformers import AutoConfig, AutoModel
+    cfg = AutoConfig.for_model("mistral_large4_text", **{**_LM, "num_key_value_heads": 4, "num_hidden_layers": 3},
+                               moe_intermediate_size=16, n_routed_experts=4, num_experts_per_tok=2, kv_lora_rank=8,
+                               q_lora_rank=8, qk_rope_head_dim=4, qk_nope_head_dim=4, v_head_dim=8,
+                               mlp_layer_types=["dense", "sparse", "sparse"], no_rope_layers=[1, 1, 0],
+                               kv_source_layers=[0, 0, 2], indexer_types=["full", "shared", "full"], index_topk=2,
+                               index_head_dim=8, index_n_heads=2)
+    model = AutoModel.from_config(cfg, experts_implementation="eager")
+    return _spread(model, ("e_score_correction_bias",)), "text_model"
+
+
+_mistral_large4_text.model_type = "mistral_large4_text"
+
+
+def _muse_spark_text():
+    # Meta Muse Spark's text model: a sliding RoPE layer and a global NoPE layer (scaleless QK norm
+    # times a fixed factor), a dense layer and a MoE layer whose experts run at a pooled width of 16,
+    # gated residual adds
+    from transformers import AutoConfig, AutoModel
+    cfg = AutoConfig.for_model("muse_spark_text", **_LM, layer_types=_TWO, sliding_window=4,
+                               mlp_layer_types=["dense", "sparse"], num_local_experts=4, num_experts_per_tok=2,
+                               moe_intermediate_size=16, moe_hidden_size=16)
+    model = AutoModel.from_config(cfg, experts_implementation="eager")
+    return _spread(model, ("residual_gate", "post_expert_norm.weight", "e_score_correction_bias")), "text_model"
+
+
+_muse_spark_text.model_type = "muse_spark_text"
+
+
+def _kolibri1_1():
+    # Aleph Alpha Kolibri 1.1: a dense sliding layer, a MoE sliding layer and an indexed attention layer
+    # (sinks, local keys and the top 2 of the pooled others) whose keys and values are rounded to NVFP4
+    # in the forward pass; heads of 16 (one NVFP4 block)
+    make = _auto_lm("kolibri1_1", experts="eager", head_dim=16, num_hidden_layers=3,
+                    layer_types=["sliding_attention", "sliding_attention", "indexed_attention"], sliding_window=4,
+                    mlp_only_layers=[0], mlp_only_intermediate_size=64, num_experts=4, num_experts_per_tok=2,
+                    moe_intermediate_size=16, shared_expert_intermediate_size=16, index_layers=[2],
+                    kv_source_layers=[0, 1, 2], index_topk=2, index_pool_size=4, index_compression=2,
+                    index_num_heads=2, index_num_local_tokens=2, index_num_sink_tokens=1)
+    model, kind = make()
+    return _spread(model, ("e_score_correction_bias",)), kind
+
+
+_kolibri1_1.model_type = "kolibri1_1"
+
+
+def _mistral_large4_full():
+    # Mistral Large 4 with its Pixtral vision tower: the text model above and the Pixtral vision
+    # config of MODELS_2026; each image's 4 x 4 patch grid is merged 2 x 2 into 4 tokens. The
+    # placeholder count check is a require.
+    text = _mistral_large4_text()[0].config
+    vision = MODELS_2026["pixtral_vision"]()[0].config
+    cfg = transformers.MistralLarge4Config(text_config=text.to_dict(), vision_config=vision.to_dict(),
+                                           image_token_index=10, spatial_merge_size=2)
+    model = transformers.MistralLarge4ForConditionalGeneration._from_config(cfg, attn_implementation="sdpa",
+                                                                           experts_implementation="eager")
+    return _spread(model, ("e_score_correction_bias",)), "pixtral_lm"
+
+
+_mistral_large4_full.model_type = "mistral_large4"
+
+
+def _muse_spark_full():
+    # Muse Spark with its vision and audio towers (the text model above): a 2 layer windowed vision
+    # encoder on IMAGE_GRID patches of 4, merged 2 x 2; a 2 stage audio encoder (built, not called)
+    text = _muse_spark_text()[0].config
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, patch_size=4,
+                  pos_emb_height=4, pos_emb_width=4, max_position_embeddings=16, patch_temporal=2, merge_size=2)
+    audio = dict(patch_sizes=[4, 2], hidden_sizes=[16, 32], depths=[1, 1], num_hidden_layers=2,
+                 out_hidden_size=text.hidden_size)
+    cfg = transformers.MuseSparkConfig(text_config=text.to_dict(), vision_config=vision, audio_config=audio,
+                                       image_token_id=10, video_token_id=11, audio_token_id=12, out_hidden_size=128,
+                                       projector_hidden_size=32)
+    model = transformers.MuseSparkForConditionalGeneration._from_config(cfg, attn_implementation="sdpa",
+                                                                       experts_implementation="eager")
+    return _spread(model, ("residual_gate", "post_expert_norm.weight", "e_score_correction_bias")), "grid_lm"
+
+
+_muse_spark_full.model_type = "muse_spark"
+
+WINDOW_2026_12: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
+    "ergo": _ergo, "beam": _beam, "mistral_large4": _mistral_large4_text, "muse_spark": _muse_spark_text,
+    "kolibri1_1": _kolibri1_1,
+    "lfm3": _auto_lm("lfm3", num_hidden_layers=3, layer_types=["conv", "sliding_attention", "full_attention"],
+                     sliding_window=4, conv_L_cache=3),   # short conv, sliding and partial rotary global attention
+}
+# tested with the families above (import, export, compile, training step)
+IMPORTED_2026.update(WINDOW_2026_12)
+# Kolibri 1.1's indexer loops over each row's document starts in Python (``unique().tolist()``):
+# torch.export cannot trace it, the traced import records the loop with its reads checked
+FIXED_BATCH_2026["kolibri1_1"] = "the indexer loops over each row's document starts in Python (a traced import)"
+# Families whose CPU float32 compile does not finish, with the measured reason. Empty since 2026-12-06:
+# Ergo's learned residual gates printed one 14k character numba line (numba went past 8 GB); the CPU
+# backend now computes a long line's shared subexpressions into locals (kernel/cpu_backend._Gen.share)
+CPU_COMPILE_GAPS_2026: Dict[str, str] = {}
+
+# Families whose traced import reads tensor values into Python (host decisions, ir/trace_import.py): the
+# result is a ProgramChain that checks each read after a run; truestar.ir.grad takes one Program
+CHAIN_IMPORT_2026 = {"kolibri1_1": "the indexer's unique().tolist() of each row's document starts is a host "
+                                   "decision, so the import is a ProgramChain; ir.grad takes one Program"}
+TRACED_IMPORT_2026["kolibri1_1"] = ("the indexer loops over each row's document starts in Python; the traced import "
+                                    "takes it, truestar.export needs torch.export and refuses (named branch)")
 
 # Families Truestar refuses by name; empty since 2026-11-28 (the five above import). Kept so the
 # sweep and the refusal test pick up a family added here.
@@ -452,10 +692,19 @@ LOWERED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
 }
 # Lowered families whose compiled CUDA program is refused, with the measured reason (the test checks
 # they still fail loudly, so a fix shows up as a test to update)
-LOWERED_CUDA_GAPS = {
-    "falcon_h1": "TS1060: the default Falcon H1 layer has a state width of 256 and per step decays down to "
-                 "-12.8 (A up to 128); the Triton kernel's float32 state is 1.2e-4 off float64 there against a "
-                 "tolerance of 7.3e-5, so its own first call check refuses (the chunked form passes on the CPU)",
+LOWERED_CUDA_GAPS: Dict[str, str] = {
+    # empty since 2026-11-30: falcon_h1 was here (TS1060, its state 1.2e-4 off float64 at per step decays
+    # down to -193); the kernels now form the chunk's running sums in float64 (docs/LINEAR_ATTENTION.md
+    # section 15), and its compiled CUDA program passes its first call check
+}
+# Lowered families whose compiled CUDA cached decode (truestar.ir.hf_cache) is refused although the
+# forward program passes, with the measured reason (tests/test_hf_cache.py checks the loud refusal)
+LOWERED_CUDA_DECODE_GAPS: Dict[str, str] = {
+    # empty since 2026-12-01: falcon_h1 was here (falcon_h1_step:%mul_7, in_proj linear times mup_vector, a
+    # float64 kernel checked at 1.25e-9 and 4.3e-7 off on CUDA). Its step program reads two float32 SSM
+    # states larger than its float64 weights, so it was taken as a float32 program and every float64 value
+    # became a float64 island; the program's own dtype now comes from its weights (compiler/lower.py
+    # nominal_float), and a float64 contraction that is a real island computes in float64
 }
 LOWERED_CODES = {"mamba2": "TS942", "falcon_h1": "TS942", "qwen3_5": "TS941", "qwen3_5_moe": "TS941", "bamba": "TS942", "zamba2": "TS942"}
 
@@ -479,6 +728,81 @@ def lowered_families() -> Dict[str, Callable]:
         if ok:
             out[name] = make
     return out
+
+
+def _random_norms(model: nn.Module, seed: int = 1) -> nn.Module:
+    """Every RMSNorm weight of ``model`` drawn at random (scale 0.2 around its initial value), so a
+    zero centered norm (Qwen3 Next's ``x * (1 + w)``, initialized to w = 0) is not the plain one."""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for m in model.modules():
+            if "RMSNorm" in type(m).__name__ and isinstance(getattr(m, "weight", None), torch.Tensor):
+                m.weight.add_(0.2 * torch.randn(m.weight.shape, generator=g, dtype=m.weight.dtype))
+    return model
+
+
+def _qwen3_next_decode():
+    """Qwen3 Next for generation with a cache: the IMPORTED_2026 test config (a Gated DeltaNet layer
+    of the real width, 16 key heads and 32 value heads of 128, kernel 4; a gated full attention layer
+    with a quarter of its head rotated; routed experts with a gated shared expert) with random norm
+    weights (its RMSNorm is zero centered)."""
+    model, kind = IMPORTED_2026["qwen3_next"]()
+    return _random_norms(model), kind
+
+
+_qwen3_next_decode.model_type = "qwen3_next"
+
+# Qwen3 Next at its real layer widths (Qwen/Qwen3-Next-80B-A3B config.json): hidden 2048, Gated
+# DeltaNet 16 key heads and 32 value heads of 128 with a kernel 4 convolution, gated attention 16
+# heads on 2 KV heads of head dim 256 with a quarter rotated, experts of width 512 and a gated
+# shared expert of 512, 4 layers in the real 3 linear : 1 full pattern. Cut to fit a test box: 8
+# routed experts (top 2; the real model has 512, top 10) and a vocabulary of 8192 (the real 151936
+# would put 311M of the 4 layer model's parameters in the embedding and the head). Random weights.
+QWEN3_NEXT_CLASS = dict(vocab_size=8192, hidden_size=2048, num_hidden_layers=4,
+                        layer_types=["linear_attention"] * 3 + ["full_attention"], linear_num_key_heads=16,
+                        linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128,
+                        linear_conv_kernel_dim=4, num_attention_heads=16, num_key_value_heads=2, head_dim=256,
+                        rope_parameters={"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
+                        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=512,
+                        shared_expert_intermediate_size=512, intermediate_size=5120, decoder_sparse_step=1,
+                        max_position_embeddings=4096, tie_word_embeddings=False, pad_token_id=0, bos_token_id=1,
+                        eos_token_id=2)
+
+
+def qwen3_next_class(**over):
+    """A Qwen3 Next of the real layer widths (QWEN3_NEXT_CLASS), random weights (norms included), in
+    float32. ``over`` changes config entries (``num_experts`` for a smaller box)."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+    torch.manual_seed(0)
+    cfg = AutoConfig.for_model("qwen3_next", **{**QWEN3_NEXT_CLASS, **over})
+    model = AutoModelForCausalLM.from_config(cfg, attn_implementation="sdpa", experts_implementation="eager")
+    return _random_norms(model.eval())
+
+
+# Families with linear or SSM layers whose generation with a cache truestar.ir.hf_cache covers
+# beyond LOWERED_2026 (tests/test_hf_cache.py runs them with the lowered families).
+CACHED_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {"qwen3_next": _qwen3_next_decode}
+
+
+def cached_families() -> Dict[str, Callable]:
+    """The families tests/test_hf_cache.py decodes: lowered_families() plus the CACHED_2026 entries
+    the installed transformers builds and imports (Qwen3 Next needs 5.24, FAMILY_FLOOR_2026)."""
+    out = dict(lowered_families())
+    low = below_floor()
+    for name, make in available(CACHED_2026).items():
+        if name not in low:
+            out[name] = make
+    return out
+
+
+def build_cached(name: str, dtype: torch.dtype = torch.float32) -> nn.Module:
+    """The causal LM of a cached_families() entry (CACHED_2026 first), eval mode, ``dtype``."""
+    if name not in CACHED_2026:            # every other family exactly as build() makes it
+        model, _ = build(name, batch=2)
+        return model.model.to(dtype).eval()
+    torch.manual_seed(0)
+    model, _ = CACHED_2026[name]()
+    return model.to(dtype).eval()
 
 
 # Routed MoE families Truestar lowers (truestar.moe; before MoE support each was refused with TS940).
@@ -508,6 +832,148 @@ MOE_2026: Dict[str, Callable[[], Tuple[nn.Module, str]]] = {
                                    q_lora_rank=8, qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=8, n_group=4, num_key_value_heads=4,
                                    topk_group=2),
 }
+
+
+# ----------------------------------------------------------------------------- family registry
+#
+# One place to add a family: a tiny config builder, the transformers model class and an input
+# builder. tests/test_hf_families.py runs every registered family the installed transformers has:
+# import, a CPU run checked against the float64 reference, and two runs compared bit for bit.
+
+
+@dataclass(frozen=True)
+class Family:
+    """A Hugging Face family at a tiny size with random weights.
+
+    ``config()`` returns the transformers config (built in code, nothing downloaded); ``model_class``
+    is the name of the transformers class built from it; ``inputs(batch, seed)`` returns the forward
+    tensors; ``kind`` is the ``_Wrap`` kind that turns the model output into a tuple of tensors;
+    ``min_version`` is the oldest (major, minor) transformers release that has the family.
+    ``builder()``, when set, builds the model and its kind instead (a builder of the tables above,
+    which may set weights after construction); ``refusal`` is (code, names) when Truestar refuses the
+    import by design: the error carries that code and its message names each of ``names``.
+    """
+
+    name: str
+    config: Callable[[], object]
+    model_class: str
+    inputs: Callable[[int, int], Tuple[torch.Tensor, ...]]
+    kind: str = "lm"
+    min_version: Tuple[int, int] = (0, 0)
+    model_kwargs: Dict[str, object] = field(default_factory=dict)
+    builder: Optional[Callable[[], Tuple[nn.Module, str]]] = None
+    refusal: Optional[Tuple[str, Tuple[str, ...]]] = None
+
+
+FAMILIES: Dict[str, Family] = {}
+
+
+def register_family(family: Family) -> Family:
+    """Add ``family`` to FAMILIES and return it.
+
+    Args:
+        family: the Family to add; its name must not be registered yet.
+    """
+    if family.name in FAMILIES:
+        raise ValueError(f"family {family.name!r} is registered already")
+    FAMILIES[family.name] = family
+    return family
+
+
+def transformers_version() -> Tuple[int, int]:
+    """The installed transformers release as (major, minor)."""
+    return tuple(int("".join(c for c in p if c.isdigit()) or 0) for p in transformers.__version__.split(".")[:2])
+
+
+def registered_families() -> Dict[str, Family]:
+    """The FAMILIES entries the installed transformers can build: its release is at least the
+    family's ``min_version`` and it has the ``model_class``."""
+    v = transformers_version()
+    return {k: f for k, f in FAMILIES.items() if v >= f.min_version and hasattr(transformers, f.model_class)}
+
+
+def build_family(name: str, batch: int = 2, seed: int = 0, dtype: torch.dtype = torch.float32):
+    """(wrapped model in eval mode, example args) for a FAMILIES entry.
+
+    Args:
+        name: the family name, a key of FAMILIES.
+        batch: rows of the example inputs.
+        seed: seeds the weights (``torch.manual_seed``) and the inputs.
+        dtype: dtype of the model's floating point weights.
+    """
+    fam = FAMILIES[name]
+    torch.manual_seed(seed)
+    if fam.builder is not None:
+        model, kind = fam.builder()
+    else:
+        cls = getattr(transformers, fam.model_class)
+        model = cls._from_config(fam.config(), **{"attn_implementation": "sdpa", **fam.model_kwargs})
+        kind = fam.kind
+    return _Wrap(model, kind).eval().to(dtype), fam.inputs(batch, seed)
+
+
+def _ids_input(batch: int, seed: int) -> Tuple[torch.Tensor, ...]:
+    return (_ids(batch, seed=seed),)
+
+
+def _image_input(batch: int, seed: int) -> Tuple[torch.Tensor, ...]:
+    return example_inputs("vision", batch, seed)
+
+
+_TINY_LM = dict(vocab_size=VOCAB, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+                num_key_value_heads=2, max_position_embeddings=64)
+
+register_family(Family("llama", lambda: transformers.LlamaConfig(**_TINY_LM), "LlamaForCausalLM", _ids_input))
+register_family(Family("qwen2", lambda: transformers.Qwen2Config(**_TINY_LM), "Qwen2ForCausalLM", _ids_input))
+register_family(Family("gpt2", lambda: transformers.GPT2Config(vocab_size=VOCAB, n_embd=32, n_layer=2, n_head=4,
+                                                               n_positions=64),
+                       "GPT2LMHeadModel", _ids_input))
+register_family(Family("bert", lambda: transformers.BertConfig(vocab_size=VOCAB, hidden_size=32, num_hidden_layers=2,
+                                                               num_attention_heads=4, intermediate_size=64,
+                                                               max_position_embeddings=64),
+                       "BertModel", _ids_input, kind="encoder_ids", model_kwargs={"add_pooling_layer": False}))
+register_family(Family("vit", lambda: transformers.ViTConfig(image_size=32, patch_size=8, num_channels=3, hidden_size=32,
+                                                             num_hidden_layers=2, num_attention_heads=4,
+                                                             intermediate_size=64),
+                       "ViTModel", _image_input, kind="vision", model_kwargs={"add_pooling_layer": False}))
+
+
+def _built_family(name: str, builder: Callable[[], Tuple[nn.Module, str]], model_class: str,
+                  inputs: Callable[[int, int], Tuple[torch.Tensor, ...]] = _ids_input, **kw) -> Family:
+    """Register a family built by one of the builders above (the config is the built model's)."""
+    return register_family(Family(name, lambda: builder()[0].config, model_class, inputs, builder=builder, **kw))
+
+
+def _image_token_ids(batch: int, seed: int, first_free: int, n_image: int = 4, seq: int = 10) -> torch.Tensor:
+    """Ids of tokens from ``first_free`` up, with ``n_image`` image tokens (id 10) from position 1."""
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(first_free, VOCAB, (batch, seq), generator=g)
+    ids[:, 1:1 + n_image] = 10
+    return ids
+
+
+def _pixtral_lm_input(batch: int, seed: int) -> Tuple[torch.Tensor, ...]:
+    # a 32 x 32 image in patches of 8 is a 4 x 4 grid, merged 2 x 2: 4 image tokens per row
+    return _image_token_ids(batch, seed, 11), torch.randn(batch, 3, 32, 32, generator=torch.Generator().manual_seed(seed + 1))
+
+
+def _grid_lm_input(batch: int, seed: int) -> Tuple[torch.Tensor, ...]:
+    # one IMAGE_GRID image per row: 16 patches of 2 frames x 3 channels x 4 x 4, merged 2 x 2 into 4 tokens
+    g = torch.Generator().manual_seed(seed + 1)
+    return _image_token_ids(batch, seed, 13), torch.randn(batch * 16, 2 * 3 * 4 * 4, generator=g)
+
+
+# the transformers 5.25 refresh (WINDOW_2026_12), with their measured gaps in the tables above
+_built_family("ergo", _ergo, "ErgoForCausalLM")
+_built_family("beam", _beam, "BeamForCausalLM")
+_built_family("lfm3", WINDOW_2026_12["lfm3"], "Lfm3ForCausalLM")
+_built_family("kolibri1_1", _kolibri1_1, "Kolibri1_1ForCausalLM")
+_built_family("mistral_large4", _mistral_large4_text, "MistralLarge4TextModel", kind="text_model")
+_built_family("mistral_large4_full", _mistral_large4_full, "MistralLarge4ForConditionalGeneration", _pixtral_lm_input,
+              kind="pixtral_lm")
+_built_family("muse_spark", _muse_spark_text, "MuseSparkTextModel", kind="text_model")
+_built_family("muse_spark_full", _muse_spark_full, "MuseSparkForConditionalGeneration", _grid_lm_input, kind="grid_lm",
+              refusal=("TS2162", ("aten.repeat_interleave.self_Tensor", "aten.unique_consecutive.default")))
 
 
 def available(table) -> Dict[str, Callable]:

@@ -1,4 +1,4 @@
-"""Export a native Truestar model (``@truestar.native`` over ``truestar.nn`` layers) to a ``.tsx`` file.
+"""Export a native Truestar model (``@truestar.native`` over ``truestar.nn`` layers) to a ``.tstar`` file.
 
 No torch.export and no PyTorch module are involved. The program comes straight from the native
 function's own IR: the parameters named in ``weights`` become the artifact's params (their values
@@ -33,12 +33,12 @@ import torch
 
 from ..ir import serialize
 from ..ir.core import Program
-from .exporter import (DEFAULT_TOLERANCE, EVIDENCE_KEY, ExportError, ExportResult, VerificationError,
-                       _BranchRecorder, _compare, _resize_axis, _walk_conds, _weakness, inputs_sha256)
+from .exporter import (CAPTURE, DEFAULT_TOLERANCE, EVIDENCE_KEY, INTEGRITY, ExportError, ExportResult,
+                       VerificationError, _BranchRecorder, _compare, _resize_axis, _walk_conds, _weakness, inputs_sha256)
 
 
 def is_native(obj: Any) -> bool:
-    """True when ``obj`` is a native function (``@truestar.native`` / ``@truestar.function``)."""
+    """True when ``obj`` is a native function (``@truestar.native``)."""
     from ..frontend.function import NativeFunction
     return isinstance(obj, NativeFunction)
 
@@ -78,10 +78,11 @@ def _bake(prog: Program, baked: Sequence[Tuple[int, torch.Tensor, str]]) -> Prog
         t, path = take[i]
         if not all(isinstance(d, int) for d in v.type.shape):
             raise ExportError(f"export refused: weight {path} has a symbolic shape {v.type} in the signature; "
-                              "a stored weight needs a fixed shape. Keep it an input (leave it out of weights=)")
+                              "a stored weight needs a fixed shape. Keep it an input (leave it out of weights=)",
+                              code="TS2180")
         if tuple(t.shape) != tuple(v.type.shape) or t.dtype != v.type.dtype:
             raise ExportError(f"export refused: weight {path} is {str(t.dtype).replace('torch.', '')}"
-                              f"{list(t.shape)} but the signature declares {v.type}")
+                              f"{list(t.shape)} but the signature declares {v.type}", code="TS2180")
         v.kind = "param"
         params.append(v)
         data[v.name] = t.detach().cpu().contiguous().clone()
@@ -153,13 +154,13 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
                   weights: Sequence[str] = (), sizes: Optional[Dict[str, Optional[int]]] = None,
                   reference_fn=None, executors: Sequence[str] = (), tolerance: float = DEFAULT_TOLERANCE,
                   name: Optional[str] = None) -> ExportResult:
-    """Export a native function, called as ``fn(*args, **kwargs)``, to a verified ``.tsx`` artifact.
+    """Export a native function, called as ``fn(*args, **kwargs)``, to a verified ``.tstar`` artifact.
 
     The program is the native function's own IR; torch.export is never called. ``truestar.export.load``
     runs the file with no model source, no layer classes and no weights file.
 
     Args:
-        fn: a function decorated with ``@truestar.native`` (or ``@truestar.function``).
+        fn: a function decorated with ``@truestar.native``.
         args, kwargs: the example call. Static (non tensor) parameters take their values from it.
         weights: names of tensor parameters to store in the artifact (usually the parameter tree,
             ``weights=["p"]``). Their values are the ones in the example call; they must have fixed
@@ -196,7 +197,7 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
             return net(p, x)
 
         p = net.init(seed=0)
-        path = os.path.join(tempfile.mkdtemp(), "mlp.tsx")
+        path = os.path.join(tempfile.mkdtemp(), "mlp.tstar")
         export(predict, (p, torch.randn(4, 8)), path, weights=["p"])   # no torch.export
         runner = load(path)
         x = torch.randn(5, 8)
@@ -207,28 +208,29 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
     from ..ir import reference as ref
 
     if not is_native(fn):
-        raise ExportError(f"export_native takes a native function (@truestar.native), got {type(fn).__name__}")
+        raise ExportError(f"export_native takes a native function (@truestar.native), got {type(fn).__name__}",
+                          code="TS2180")
     args = (args,) if isinstance(args, torch.Tensor) else tuple(args)
     kwargs = dict(kwargs or {})
     name = name or fn.name
     try:
         bound = fn.py_signature.bind(*args, **kwargs)
     except TypeError as e:
-        raise ExportError(f"export refused: the example call does not match {fn.name}: {e}") from None
+        raise ExportError(f"export refused: the example call does not match {fn.name}: {e}", code="TS2180") from None
     bound.apply_defaults()
     tensor_params = [n for n in fn.py_signature.parameters if n in fn.specs or n in fn.trees]
     unknown = [w for w in weights if w not in tensor_params]
     if unknown:
         raise ExportError(f"export refused: weights names {unknown}, which {'is' if len(unknown) == 1 else 'are'} "
-                          f"not tensor parameters of {fn.name} (tensor parameters: {tensor_params})")
+                          f"not tensor parameters of {fn.name} (tensor parameters: {tensor_params})", code="TS2180")
     static = {n: bound.arguments[n] for n in fn.static_params}
     c = fn.specialize(**static)
     if c.key_input or c.program.key is not None:
         raise ExportError(f"export refused: {name} draws random numbers; an artifact with a key input is not "
-                          "supported yet. Pass the noise in as an input.\nNo artifact was written.")
+                          "supported yet. Pass the noise in as an input.\nNo artifact was written.", CAPTURE)
     if c.program.state:
         raise ExportError(f"export refused: {name} carries state between calls (a training program); export "
-                          "the forward function instead.\nNo artifact was written.")
+                          "the forward function instead.\nNo artifact was written.", CAPTURE)
     full_dev = fn._flat_arguments(c, bound)   # program order, checked against the signature
     full = [t.detach().cpu() for t in full_dev]   # the checks run on the CPU; executors on the given device
 
@@ -241,7 +243,7 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
         pos += k
     if pos != len(c.program.inputs):
         raise ExportError(f"internal error: {fn.name} has {len(c.program.inputs)} program inputs, the signature "
-                          f"gives {pos}")
+                          f"gives {pos}", CAPTURE)
     paths = [p for p, _ in c.signature.params]
     baked = [(i, full[i], paths[i]) for w in weights for i in range(*spans[w])]
     kept_params = [n for n in tensor_params if n not in weights]
@@ -316,13 +318,13 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
             want, problem = [], f"the float64 reference failed: {type(e).__name__}: {e}"
         got = []
         if not problem:
-            ref.COND_TRACE = recorder
+            prev_trace = ref.set_cond_trace(recorder)
             try:
                 got = ref.run(shipped, *[t.double() if t.is_floating_point() else t for t in inputs])
             except Exception as e:
                 problem = f"the program cannot run on these inputs: {type(e).__name__}: {e}"
             finally:
-                ref.COND_TRACE = None
+                ref.set_cond_trace(prev_trace)
         if problem:
             max_abs = max_rel = float("inf")
         else:
@@ -352,7 +354,7 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
         for ex_name in executors:
             _ensure_executor(ex_name)
             if ex_name not in EXECUTORS:
-                raise ExportError(f"unknown executor {ex_name!r}; available: {sorted(EXECUTORS)}")
+                raise ExportError(f"unknown executor {ex_name!r}; available: {sorted(EXECUTORS)}", code="TS2180")
             run = EXECUTORS[ex_name]
             first = {}
             try:
@@ -430,15 +432,21 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
     }
     artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, [probe] if probe else None)
     if serialize.loads(artifact, verify=False).program_hash != phash:
-        raise ExportError("internal error: the artifact's program hash changed after verification")
+        raise ExportError("internal error: the artifact's program hash changed after verification", INTEGRITY)
     path = None
     if output:
         serialize.write_bytes(artifact, output)
         path = os.path.abspath(output)
         with open(path, "rb") as f:
             if f.read() != artifact:
-                raise ExportError(f"internal error: {path} does not hold the bytes that were written")
-    return ExportResult(path, shipped, phash, evidence, artifact)
+                raise ExportError(f"internal error: {path} does not hold the bytes that were written", INTEGRITY)
+    def eager(flat_kept):
+        """The function's source run eagerly through PyTorch in the inputs' own dtype (the weights
+        of the example call)."""
+        with torch.no_grad(), source_mode():
+            return pytree.flatten(ref_fn(**call_args([t.detach().cpu() for t in flat_kept])), _is_tensor)[0]
+
+    return ExportResult(path, shipped, phash, evidence, artifact, inputs=list(kept), eager=eager)
 
 
 def _strip_for_unflatten(tree: Dict[str, Any]) -> Dict[str, Any]:

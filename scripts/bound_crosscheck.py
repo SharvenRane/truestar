@@ -11,7 +11,7 @@ bfloat16, this script
    `tolerance.TRANSCENDENTAL_ULPS` unit roundoffs for exp, log, tanh, rsqrt, expm1 and log1p);
 2. runs FPTaylor (MIT, github.com/soarlab/FPTaylor) when it is installed, or reads the cached
    results (tests/data/bound_crosscheck_fptaylor.json);
-3. derives Truestar's bounds on a grid over the same box: the `assert_close` per element bound
+3. derives Truestar's bounds on a grid over the same box: the `assert_derived_close` per element bound
    (`tolerance.derive(...).bound()`), and for softmax and dot products also the worst case
    operator local bound of `truestar.opbounds`;
 4. compares them. FPTaylor's bound is the sup over the box of |kernel - exact|, so

@@ -166,7 +166,7 @@ def compile_dynamic(src: Union[Program, torch.nn.Module], example: Optional[Sequ
     choice that could make a result differ from the static compile of the same shape and refuses
     options that cannot be pinned. Other keywords go to ``compile_program``."""
     if verify not in ("bucket", "shape", "off"):
-        raise ValueError(f"verify must be 'bucket', 'shape' or 'off', not {verify!r}")
+        raise ValueError(f"[TS1823] verify must be 'bucket', 'shape' or 'off', not {verify!r}")
     if bitwise_static:
         if deterministic is False:
             raise DynamicShapeError("TS1421", "bitwise_static needs deterministic launches: without them "
@@ -194,7 +194,7 @@ def compile_dynamic(src: Union[Program, torch.nn.Module], example: Optional[Sequ
         module = src
         prog = import_module(src.eval(), tuple(example), dynamic_shapes=dynamic_shapes)
     else:
-        raise TypeError(f"compile_dynamic takes a Program or a torch.nn.Module, not {type(src).__name__}")
+        raise TypeError(f"[TS023] compile_dynamic takes a Program or a torch.nn.Module, not {type(src).__name__}")
     ranges = _ranges(prog)
     if not ranges:
         raise DynamicShapeError("TS1424", "the program has no symbolic dims: every shape is static, use "
@@ -236,7 +236,31 @@ def _refuse_order_changes(cp, ranges) -> None:
     symbolic channel count but only for a static count of at least 16. Every other launch choice
     of a deterministic program follows the exact sizes, which the static compile sees too."""
     from ..kernel import triton_conv
+    from .runtime import FallbackStep, LibraryStep
+    hazards = list(getattr(cp.plan, "order_hazards", None) or [])
+    for pl, _ in cp.plan.all_steps():
+        hazards += [h for h in (getattr(pl, "order_hazards", None) or []) if h not in hazards]
+    if hazards:
+        # a reduction over neighbouring dims is one merged axis in a static compile at some sizes of
+        # the declared ranges and two axes here (lower._reduce_runs), so the sums run in another order
+        raise DynamicShapeError("TS1429", f"{hazards[0]}; a static compile at those sizes sums in another "
+                                          f"order. Declare ranges whose product stays within the merge "
+                                          f"cap (or above it), keep the dims static, or pass "
+                                          f"bitwise_static=False")
     for _, st in cp.plan.all_steps():
+        if isinstance(st, LibraryStep):
+            # a conv or pool the kernel rules could not take for this use (before shapes03 every
+            # symbolic image size): cuDNN picks its algorithm by shape, and a static compile of
+            # the same size takes the Truestar kernel (CPU, 2026-11-30: 127 of 256 outputs differed)
+            raise DynamicShapeError("TS1423", f"step {st.name} ({st.op}) runs the torch library: "
+                                              f"{st.reason}. The static compile at a fixed size runs a "
+                                              f"Truestar kernel there, so bits would differ; keep that dim "
+                                              f"static or pass bitwise_static=False")
+        if isinstance(st, FallbackStep):
+            raise DynamicShapeError("TS1760", f"step {st.name} runs the float64 reference fallback "
+                                              f"({st.reason}); the static compile at a fixed size may run a "
+                                              f"kernel there, so bits could differ. Keep the dims it reads "
+                                              f"static or pass bitwise_static=False")
         art = getattr(getattr(st, "ck", None), "art", None)
         p = getattr(art, "plan", None)
         if getattr(p, "kind", None) == "attention" and art.backend == "triton" \

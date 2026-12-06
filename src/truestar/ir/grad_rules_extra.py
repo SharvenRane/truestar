@@ -5,7 +5,7 @@ and MobileViT: ``index`` (embeddings), ``pow`` (RMS norms, GELU tanh), ``cast`` 
 masks), ``pad`` (Swin's windows) and the norm ops had no reverse rule. Each rule here is written
 from the derivative of the op's definition in reference.py, and each has a finite difference case
 in tests/test_autodiff.py, which also feeds the forward mode dot product test (tests/test_forward.py)
-and the vmap test (tests/test_vmap.py).
+and the batching test (tests/test_batched.py).
 
 Norm ops (``group_norm``, ``rms_norm``, ``vector_norm``) and ``adaptive_max_pool2d`` are lowered
 (written as primitive ops when a gradient flows through them), like ``layer_norm``: forward mode
@@ -223,7 +223,8 @@ def _pad(e, n, g):
             if lo == 0 and hi == 0:
                 continue
             if lo < 0 or hi < 0:
-                raise UnsupportedOpError("the gradient of a cropping pad over a symbolic dim is not supported")
+                raise UnsupportedOpError("the gradient of a cropping pad over a symbolic dim is not supported",
+                                         code="TS861")
             end = norm_dim(sympy.sympify(x.type.shape[d]) + lo)
             v = e.op("slice", v, dim=d, start=lo, end=end, step=1)
         return v
@@ -397,7 +398,7 @@ def _lower_vector_norm(e, n):
 
     The reverse pass of a finite p norm does not go through this lowering (its backward through
     sqrt or pow is 0/0 = NaN at a zero vector): it uses the dedicated rule below, which gives 0
-    there, as torch does. Forward mode and vmap read the lowering."""
+    there, as torch does. Forward mode and batching read the lowering."""
     (x,) = n.inputs
     dims = n.attrs.get("dims")
     dims = list(range(x.type.rank)) if dims is None or len(dims) == 0 else list(dims)
@@ -498,7 +499,7 @@ def _bin_weights(e, n: int, like, invert: bool):
 def _rfft(e, n, g):
     size = n.inputs[0].type.shape[-1]
     if not isinstance(size, int):
-        raise UnsupportedOpError(f"the gradient of an rfft of symbolic length ({size}) is not supported")
+        raise UnsupportedOpError(f"the gradient of an rfft of symbolic length ({size}) is not supported", code="TS861")
     return [lambda: e.op("irfft", e.op("mul", g, _bin_weights(e, size, g, True)), n=size)]
 
 

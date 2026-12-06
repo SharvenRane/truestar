@@ -1,11 +1,18 @@
 # truestar.models: Hugging Face checkpoints built natively
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/models/` (`config.py`,
+First written 2026-11-24. Code: `src/truestar/models/` (`config.py`,
 `decoder.py`, `loader.py`, `runner.py`), the reader `src/truestar/interop/safetensors_np.py`, tests
 `tests/test_models_native.py`, scripts `scripts/bench_models_native.py`,
 `scripts/models_native_gpu.py`. Codes TS1390 to TS1399, TS1520, TS1521. Extended 2026-11-25:
 mixture of experts families, yarn and longrope, padding masks, the text model of multimodal
 Gemma 3, and `truestar.nn.llama` folded in (one native path).
+
+**Status (2026-12-06).** Which families have a passing test today, with test ids, date and
+environment: [MODEL_ZOO.md](MODEL_ZOO.md). `tests/test_models_native.py` compares against
+transformers, so it skipped on 2026-12-06 on the CPU test box (no transformers there); the
+families of the table below are in the "Not run here" list of MODEL_ZOO.md, and the "Verified"
+sections are the dated runs they name. The native Llama style decoder of
+`examples/llama_kv_decode.py` did pass that day.
 
 ## Use
 
@@ -218,7 +225,5 @@ path (`ir.import_module`) refuses every one of these models (`lazy_load_decompos
 problems), while the native loader needs no change: that is the measured benefit of having no
 exporter in the path.
 
-On an L4 (Modal, `scripts/models_native_gpu.py`, no transformers in the image): a Llama 3 style
-and a Gemma 2 style folder written from native weights, compiled to Truestar CUDA kernels; worst
-error against the float64 reference: float32 1.6e-7 (llama) and 7.0e-7 (gemma2) for the prompt and
-four decode steps, bfloat16 6.6e-3 and 2.5e-2 (weights rounded to bfloat16 included).
+`scripts/models_native_gpu.py` compiles a Llama 3 style and a Gemma 2 style folder to Truestar CUDA
+kernels; no test runs it, so its numbers are not quoted here.

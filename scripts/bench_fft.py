@@ -21,7 +21,7 @@ from truestar.compiler import compile_program, coverage_rules
 
 try:
     from truestar_bench_lock import cpu_phase, timed_region
-except ImportError:   # the lock helper is on wt/benchtools
+except ImportError:   # the lock helper is on a development branch
     cpu_phase = timed_region = contextlib.nullcontext
 
 

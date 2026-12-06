@@ -1,6 +1,6 @@
 # Profile: GPU time per compiled step, mapped to IR ops and source lines
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/compiler/profile.py`, tests in
+First written 2026-11-24. Code: `src/truestar/compiler/profile.py`, tests in
 `tests/test_profile.py`, benchmark in `scripts/bench_profile.py`.
 
 Research item R14 (GAP_PYTORCH_JAX.md) and competitor item 14 (GAP_COMPETITORS.md). Rows served:

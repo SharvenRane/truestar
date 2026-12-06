@@ -10,8 +10,19 @@ import torch
 from truestar.lumen import driver, gemm_f32 as g32
 from truestar.lumen.errors import LumenError, Unsupported
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
-                                reason="needs CUDA and the CUDA driver library")
+@pytest.fixture
+def no_tf32():
+    old = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = old
+
+
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
+                                 reason="needs CUDA and the CUDA driver library"),
+              pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0),
+                                 reason="Lumen float32 GEMMs use cp.async and tf32 PTX (sm_80 or newer); "
+                                        "older GPUs refuse them with TS1600 (tests/test_lumen_sm75.py)")]
 
 CONFIGS = {"fma": g32.SCONFIGS, "tf32": g32.TCONFIGS}
 PREC = {"fma": "strict", "tf32": "tf32"}
@@ -118,14 +129,14 @@ def test_float64_agreement_under_the_checker_policy():
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
         strict = g32.matmul(a, b)
-        tolerance.assert_close(lambda x, y: x @ y, (a, b), strict, tf32=False)
+        tolerance.assert_derived_close(lambda x, y: x @ y, (a, b), strict, tf32=False)
         fused = g32.matmul(a, b, bias=bias, residual=res, relu=True)
-        tolerance.assert_close(lambda x, y, v, r: torch.relu(torch.addmm(v, x, y) + r),
+        tolerance.assert_derived_close(lambda x, y, v, r: torch.relu(torch.addmm(v, x, y) + r),
                                (a, b, bias, res), fused, tf32=False)
         tf = g32.matmul(a, b, precision="tf32")
-        tolerance.assert_close(lambda x, y: x @ y, (a, b), tf, tf32=True)
+        tolerance.assert_derived_close(lambda x, y: x @ y, (a, b), tf, tf32=True)
         with pytest.raises(AssertionError):      # TF32 bits are not a strict float32 result
-            tolerance.assert_close(lambda x, y: x @ y, (a, b), tf, tf32=False)
+            tolerance.assert_derived_close(lambda x, y: x @ y, (a, b), tf, tf32=False)
         exact = a.double() @ b.double()
         absum = a.double().abs() @ b.double().abs()
         assert torch.all((strict.double() - exact).abs() <= K * 2.0 ** -24 * absum)
@@ -241,12 +252,11 @@ def _no_float32_torch_matmul(monkeypatch):
         monkeypatch.setattr(torch, name, guard)
 
 
-def test_lumen_only_run_never_calls_torch(monkeypatch):
+def test_lumen_only_run_never_calls_torch(monkeypatch, no_tf32):
     """Lumen where it takes the operands, else None with the output untouched; never torch."""
     from truestar.kernel import library
     a, b, bias, res = _operands(96, 64, 128, seed=21, epi=True)
     canon = {"bias": bias, "res": res}
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setenv("TRUESTAR_LUMEN", "1")
     _no_float32_torch_matmul(monkeypatch)
     out = torch.full((96, 64), float("nan"), device="cuda")
@@ -256,7 +266,7 @@ def test_lumen_only_run_never_calls_torch(monkeypatch):
     assert library.run(_form(), canon, o2, (a, b[:, :62].contiguous())) is None
     assert torch.isnan(o2).all()
     gelu = library.LibForm("a", (), "b", (), (), None, None, "bias", None, False, True)
-    o3 = torch.full((96, 64), float("nan"), device="cuda")        # GELU_TANH epilogue (wt/gemm32)
+    o3 = torch.full((96, 64), float("nan"), device="cuda")        # GELU_TANH epilogue
     assert library.run(gelu, canon, o3, (a, b)) is o3
     want = g32.spec(a.cpu().numpy(), b.cpu().numpy(), "fma", driver.arch(0), "kn", bias.cpu().numpy(), gelu=True)
     assert np.array_equal(_bits(o3), want.view(np.int32))
@@ -272,7 +282,7 @@ def _gelu_linear():
     return kir.kernel("lin_gelu", [kir.output("y", (m, n), e)])
 
 
-def test_a_gelu_form_under_lumen_keeps_its_gelu(monkeypatch):
+def test_a_gelu_form_under_lumen_keeps_its_gelu(monkeypatch, no_tf32):
     """Before: under TRUESTAR_LUMEN=1 the library call of a GELU form ran Lumen's GEMM without the
     GELU (its epilogue has none), and the first call check refused it."""
     from truestar import kernel as K
@@ -280,7 +290,6 @@ def test_a_gelu_form_under_lumen_keeps_its_gelu(monkeypatch):
     kern = _gelu_linear()
     ck, _, _ = kir.canonicalize(kern)
     assert library.library_form(ck, tb.plan(ck)).gelu
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setenv("TRUESTAR_LUMEN", "1")
     x, w, b = (torch.randn(40, 64, device="cuda"), torch.randn(48, 64, device="cuda"),
                torch.randn(48, device="cuda"))
@@ -290,7 +299,7 @@ def test_a_gelu_form_under_lumen_keeps_its_gelu(monkeypatch):
     assert torch.allclose(y.double(), ref, rtol=1e-5, atol=1e-5)
 
 
-def test_lumen_alone_reaches_the_library_slot_and_never_cublas(monkeypatch, tmp_path):
+def test_lumen_alone_reaches_the_library_slot_and_never_cublas(monkeypatch, tmp_path, no_tf32):
     """By default (no switch): a compiled float32 MLP's contractions duel Lumen against Triton (a
     library duel is recorded), no float32 torch matmul runs, every call is verified or replays a
     verified launch, and a chosen library launch is Lumen's."""
@@ -300,7 +309,6 @@ def test_lumen_alone_reaches_the_library_slot_and_never_cublas(monkeypatch, tmp_
     from truestar.kernel import tune
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))          # duel afresh
     monkeypatch.delenv("TRUESTAR_LUMEN", raising=False)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     torch.manual_seed(0)
     m = nn.Sequential(nn.Linear(256, 512), nn.ReLU(), nn.Linear(512, 256)).eval()
     prog = ir.import_module(m, (torch.randn(4, 256),),
@@ -379,7 +387,7 @@ def test_gelu_matmul_passes_the_float64_check_and_rows_do_not_depend_on_the_batc
     from truestar import tolerance
     a, b, bias, _ = _operands(384, 512, 1024, seed=21, epi=True)
     full = g32.matmul(a, b, bias=bias, gelu=True)
-    tolerance.assert_close(lambda x, y, v: torch.nn.functional.gelu(torch.addmm(v, x, y), approximate="tanh"),
+    tolerance.assert_derived_close(lambda x, y, v: torch.nn.functional.gelu(torch.addmm(v, x, y), approximate="tanh"),
                            (a, b, bias), full, tf32=False)
     for rows in (1, 7, 129):
         part = g32.matmul(a[:rows].contiguous(), b, bias=bias, gelu=True)
@@ -405,10 +413,12 @@ def test_library_route_computes_the_gelu_form_on_lumen(monkeypatch):
         torch.backends.cuda.matmul.allow_tf32 = old
 
 
-def test_autotune_picks_a_schedule_never_the_bits(monkeypatch):
+def test_autotune_picks_a_schedule_never_the_bits(monkeypatch, tmp_path):
     """The first call of a shape times AUTO and keeps the fastest; the result equals the spec and
     every fixed schedule; an in place residual (out is res) is not disturbed by the timing; under
-    TRUESTAR_TUNE=off the untimed default runs, same bits."""
+    TRUESTAR_TUNE=off the untimed default runs, same bits. Its own tune directory: a winner an earlier
+    run kept on disk is read back without a timing (the test then never timed)."""
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
     a, b, bias, res = _operands(200, 136, 520, seed=31, epi=True)
     want = _want(a, b, "fma")
     g32._tuned.clear()
@@ -472,4 +482,202 @@ def test_the_split_order_of_a_weight_gradient(K):
     r0 = acc.clone()
     g32.matmul(a, b, bias=bias, residual=acc, out=acc)
     assert np.array_equal(_bits(acc), _want_km(a, b, bias=bias, res=r0))
-    tolerance.assert_close(lambda x, y: x @ y, (a.contiguous(), b), g32.matmul(a, b), tf32=False)
+    tolerance.assert_derived_close(lambda x, y: x @ y, (a.contiguous(), b), g32.matmul(a, b), tf32=False)
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_small_m_schedules_keep_the_bits_at_every_batch_size(bl):
+    """M = 1 .. 8 on the decode schedules (AUTO_SMALL, the untimed default and the autotuned one):
+    the spec's bits, and each row has the bits it has inside a batch of 64 on the large schedule."""
+    a, b, bias, _ = _operands(64, 1032, 776, seed=11, epi=True)
+    full = _bits(_run(a, b, bl, "fma", g32.SCONFIGS["large"], bias, None, True))
+    assert np.array_equal(full, _want(a, b, "fma", bias=bias, relu=True))
+    for M in range(1, g32.SMALL_M + 1):
+        am = a[:M].contiguous()
+        ran = 0
+        for cfg in g32.AUTO_SMALL + (g32.default_v2(M, 1032, driver.sm_count(0)), None):
+            try:
+                got = _bits(_run(am, b, bl, "fma", cfg, bias, None, True))
+            except LumenError as e:     # a schedule ptxas spills (TS1605) or this layout's body does not
+                # read (TS1600 from cfg.check: TN 2 with B stored [K, N]) is refused, never run
+                layout = "TS1600" in str(e) and cfg is not None and "groups of 4 columns" in str(e)
+                assert ("TS1605" in str(e) or layout) and cfg is not None and cfg != g32.AUTO_SMALL[0], (str(cfg), str(e))
+                continue
+            ran += 1
+            assert np.array_equal(got, full[:M]), (str(cfg), M)
+        assert ran >= 3, M          # the default, the autotuned call and at least one more
+
+
+@pytest.mark.parametrize("bl", ["kn", "nk"])
+def test_gemv_has_the_strict_sgemm_bits_at_every_batch_size(bl):
+    """The one thread per column GEMV (gemv_f32) for M = 1 .. 8: the spec's bits with every
+    epilogue, each row the bits it has inside a batch of 64 on the large SGEMM schedule, a K with a
+    main loop and a tail, a ragged last block; and through bind's launch path."""
+    from truestar.lumen.gemv_f32 import GemvConfig
+    a, b, bias, res = _operands(64, 1036, 1028, seed=13, epi=True)
+    for epi in ((None, None, False), (bias, None, True), (bias, res, True), (None, res, False)):
+        full = _bits(_run(a, b, bl, "fma", g32.SCONFIGS["large"], epi[0], epi[1], epi[2]))
+        assert np.array_equal(full, _want(a, b, "fma", bias=epi[0], res=epi[1], relu=epi[2]))
+        for M in range(1, g32.SMALL_M + 1):
+            r = None if epi[1] is None else epi[1][:M].contiguous()
+            got = _bits(_run(a[:M].contiguous(), b, bl, "fma", GemvConfig(M), epi[0], r, epi[2]))
+            assert np.array_equal(got, full[:M]), (M, epi[2])
+    with pytest.raises(Unsupported):
+        _run(a[:3].contiguous(), b, bl, "fma", GemvConfig(2))           # a GEMV computes exactly MR rows
+    # bind: the autotuned pick (GEMV or a small schedule) launched through the bound path
+    am = a[:4].contiguous()
+    bb = b if bl == "kn" else b.t().contiguous()
+    ref = g32.matmul(am, bb, b_layout=bl)                               # tunes the shape
+    bound = g32.bind(am, bb, b_layout=bl)
+    assert bound is not None
+    out = torch.empty_like(ref)
+    assert bound.run(am.data_ptr(), bb.data_ptr(), out)
+    torch.cuda.synchronize()
+    assert np.array_equal(_bits(out), _bits(ref))
+    assert np.array_equal(_bits(ref), _want(am, b, "fma"))
+
+
+# ---------------------------------------------------------------- the per signature launch (12-04)
+
+@pytest.mark.parametrize("kind", ["fma", "tf32"])
+def test_repeat_call_launches_from_the_kept_signature_with_the_same_bits(kind, monkeypatch):
+    """A signature with its schedule named launches from the kept record (no operand check, no
+    driver query) and gives the first call's bits, epilogue included; an operand of the same shape
+    and strides whose base is off a 16 byte boundary is still refused."""
+    cfg = g32.SgemmConfig(64, 64, 16, 4, 4, 2) if kind == "fma" else g32.GemmConfig(64, 64, 16, 2, 2, 4)
+    g = torch.Generator(device="cuda").manual_seed(11)
+    a_buf = torch.randn(80, 100, device="cuda", generator=g)
+    a = a_buf[:, :96]
+    w = torch.randn(72, 96, device="cuda", generator=g)
+    bias = torch.randn(72, device="cuda", generator=g)
+    first = torch.full((80, 72), float("nan"), device="cuda")
+    g32.matmul(a, w, b_layout="nk", precision=PREC[kind], bias=bias, relu=True, config=cfg, out=first)
+    calls = {"n": 0, "ops": 0}
+    real_attr, real_ops = driver.device_attr, g32._operands
+
+    def counted(*x, **k):
+        calls["n"] += 1
+        return real_attr(*x, **k)
+
+    def counted_ops(*x, **k):
+        calls["ops"] += 1
+        return real_ops(*x, **k)
+    monkeypatch.setattr(driver, "device_attr", counted)
+    monkeypatch.setattr(g32, "_operands", counted_ops)
+    out = torch.full_like(first, float("nan"))
+    g32.matmul(a, w, b_layout="nk", precision=PREC[kind], bias=bias, relu=True, config=cfg, out=out)
+    torch.cuda.synchronize()
+    assert calls == {"n": 0, "ops": 0}
+    assert torch.equal(first.view(torch.int32), out.view(torch.int32))
+    with pytest.raises(Unsupported):
+        g32.matmul(a_buf[:, 1:97], w, b_layout="nk", precision=PREC[kind], bias=bias, relu=True,
+                   config=cfg, out=out)
+
+
+@pytest.mark.parametrize("epi", ["plain", "bias_relu"])
+def test_untimed_schedule_that_does_not_assemble_falls_back(epi, monkeypatch):
+    """TRUESTAR_TUNE=off takes default_v2's schedule untimed; where this chip's ptxas cannot assemble it
+    (12-04: 64 x 64 8 x 4 v2 with an nk B spills on sm_89, TS1605) the call takes the first FALLBACK
+    schedule that assembles and gives the declared order's bits, the same as a named schedule."""
+    monkeypatch.setenv("TRUESTAR_TUNE", "off")
+    M = N = K = 1024
+    g = torch.Generator(device="cuda").manual_seed(21)
+    a = torch.randn(M, K, device="cuda", generator=g)
+    w = torch.randn(N, K, device="cuda", generator=g) + 1.0       # a shape no other test times
+    bias = torch.randn(N, device="cuda", generator=g) if epi == "bias_relu" else None
+    got = g32.matmul(a, w, b_layout="nk", bias=bias, relu=bias is not None)
+    ref = g32.matmul(a, w, b_layout="nk", bias=bias, relu=bias is not None, config=g32.FALLBACK["fma"][0])
+    torch.cuda.synchronize()
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+
+
+def test_tf32_decode_default_gives_the_bits_of_another_schedule(no_tf32):
+    """The 12-05 TF32 decode default (BK 128, 4 stages) is a schedule only: same bits as the mid block."""
+    g = torch.Generator(device="cuda").manual_seed(31)
+    a = torch.randn(3, 1000, device="cuda", generator=g)
+    w = torch.randn(520, 1000, device="cuda", generator=g)
+    got = g32.matmul(a, w, b_layout="nk", precision="tf32")
+    ref = g32.matmul(a, w, b_layout="nk", precision="tf32", config=g32.TCONFIGS["mid"])
+    torch.cuda.synchronize()
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+
+
+def test_small_m_deep_blocks_give_the_bits_of_the_gemv():
+    """The deep K 8 row blocks of AUTO_SMALL (12-05) are schedules only: same bits as the GEMV."""
+    from truestar.lumen.gemv_f32 import GemvConfig
+    g = torch.Generator(device="cuda").manual_seed(41)
+    a = torch.randn(3, 1024, device="cuda", generator=g)
+    w = torch.randn(544, 1024, device="cuda", generator=g)
+    ref = g32.matmul(a, w, b_layout="nk", config=GemvConfig(3))
+    for c in g32.AUTO_SMALL[4:]:
+        got = g32.matmul(a, w, b_layout="nk", config=c)
+        torch.cuda.synchronize()
+        assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), str(c)
+
+
+@pytest.mark.parametrize("bl", ["nk", "kn"])
+def test_mid_m_deep_blocks_give_the_bits_of_the_default_schedule(bl):
+    """AUTO_MID (12-05) is schedules only: at M = 64 and a ragged M every block gives the default's bits."""
+    for M in (64, 37):
+        g = torch.Generator(device="cuda").manual_seed(43)
+        a = torch.randn(M, 1040, device="cuda", generator=g)
+        w = torch.randn(1000, 1040, device="cuda", generator=g)
+        w = w if bl == "nk" else w.t().contiguous()
+        b = torch.randn(1000, device="cuda", generator=g)
+        ref = g32.matmul(a, w, b_layout=bl, bias=b, relu=True, config=g32.default_v2(M, 1000, driver.sm_count(0)))
+        ran = 0
+        for c in g32.AUTO_MID:
+            try:
+                c.check(bl)
+            except Exception:  # noqa: BLE001 (a layout the block's body does not read)
+                continue
+            if c.smem_bytes(bl) > torch.cuda.get_device_properties(0).shared_memory_per_block_optin:
+                continue          # over this GPU's shared memory: the launch refuses it, autotune skips it
+            got = g32.matmul(a, w, b_layout=bl, bias=b, relu=True, config=c)
+            torch.cuda.synchronize()
+            assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), (M, str(c))
+            ran += 1
+        assert ran >= len(g32.AUTO_MID) - 2, ran
+
+
+def test_autotune_times_the_gpu_not_the_host_launch_path(monkeypatch, tmp_path):
+    """The strict autotune timed 3 Python launches between two events, so for a memory bound small M
+    kernel (13 to 40 us) it timed the host path: M = 3 kept an 8 x 64 block at 0.48x cuBLAS. Here a
+    schedule whose launch costs the host 0.2 ms but the GPU nothing must beat one whose launch is free
+    for the host and takes the GPU about 0.1 ms."""
+    import time as _time
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    slow_host, slow_gpu = g32.AUTO[0], g32.AUTO[1]
+    monkeypatch.setattr(g32, "AUTO", (slow_host, slow_gpu))
+    monkeypatch.setattr(g32, "auto_list", lambda M, N, K: (slow_host, slow_gpu))
+    monkeypatch.setattr(g32, "compile_gemm32", lambda *a, **k: None)
+    monkeypatch.setattr(g32, "_prebuild", lambda *a, **k: None)
+    g32._tuned.clear()
+
+    def run(cfg):
+        if cfg == slow_host:
+            t_end = _time.perf_counter() + 0.0002
+            while _time.perf_counter() < t_end:
+                pass
+        else:
+            torch.cuda._sleep(150_000)
+    got = g32.autotune(run, 64, 64, 64, "kn", "mk", g32.PLAIN, 0, driver.sm_count(0))
+    assert got == slow_host, str(got)
+
+
+def test_the_small_m_tune_key_covers_the_small_m_list(monkeypatch, tmp_path):
+    """A small M shape times GEMV, AUTO_SMALL and AUTO; its disk key named AUTO alone, so a winner
+    timed before AUTO_SMALL gained a schedule was read back and the new schedule never timed."""
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    seen = []
+    real = g32._autotune_path
+
+    def path(key, device, auto=g32.AUTO):
+        seen.append(tuple(auto))
+        return real(key, device, auto)
+    monkeypatch.setattr(g32, "_autotune_path", path)
+    g32._tuned.clear()
+    a = torch.randn(3, 256, device="cuda")
+    b = torch.randn(256, 512, device="cuda")
+    g32.matmul(a, b)
+    assert seen and all(set(g32.AUTO_SMALL) <= set(k) for k in seen), [len(k) for k in seen]

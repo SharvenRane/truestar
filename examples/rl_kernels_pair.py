@@ -1,12 +1,12 @@
-"""RL pair on the shared RL kernel set: `truestar rlpair examples/rl_kernels_pair.py --device cuda
---kernels rl --strict --tp 2` exits 0 (bitwise equal logprobs, batch invariant sampler, TP 1 equal
-to a simulated TP 2).
+"""An RL pair for `truestar rlpair` (the outside check): `truestar rlpair examples/rl_kernels_pair.py
+--device cuda --strict` compares the trainer's teacher forced logprobs with the sampler's.
 
-The trainer is a teacher forced forward over the whole sequences of a small Llama style model
-(RMSNorm, rotary, grouped query attention, SwiGLU; random weights, built in code). The sampler
-batches the two rows with a longer third row, so they are left padded by 3, prefills the prompts
-into a KV cache with a key padding mask and decodes one token per step. Without `--kernels rl`
-the same pair runs on PyTorch's own kernels and is not bitwise equal.
+The trainer is a teacher forced forward over the whole sequences of a small Llama style model in
+plain PyTorch (RMSNorm, rotary, grouped query attention, SwiGLU; random weights, built in code). The
+sampler batches the two rows with a longer third row, so they are left padded by 3, prefills the
+prompts into a KV cache with a key padding mask and decodes one token per step. On PyTorch's own
+kernels the pair is not bitwise equal; `rlpair` names where it diverges. `--kernels rl` (the removed
+in torch mode) is refused; the native bitwise path is truestar.onpolicy (docs/ONPOLICY.md).
 """
 
 import torch
@@ -41,8 +41,3 @@ def sample_logits(model, tokens, prompt_len):
     lps = L.decode_logprobs(model, rows, [prompt_len] * len(tokens) + [prompt_len + EXTRA])
     T = tokens.shape[1]
     return torch.stack([lp[prompt_len - 1:T - 1] for lp in lps[:len(tokens)]])
-
-
-def tp_logits(model, tokens, tp):
-    """Logits of the trainer forward with weights split over `tp` simulated ranks (one device)."""
-    return L.tp_train_logits(model, tokens, tp)

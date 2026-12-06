@@ -290,9 +290,17 @@ def test_a_stored_value_joins_the_kernel_of_its_reader(device, monkeypatch):
     assert [_bits(t) for t in cp([t.clone() for t in ins])] == [_bits(t) for t in off([t.clone() for t in ins])]
 
 
-def test_the_default_keeps_one_kernel_per_value_on_the_cpu(monkeypatch):
+def test_the_cpu_default_fuses_only_with_its_loop_nests_on(monkeypatch):
+    """On the CPU the group is one loop nest (cpu_backend.emit_fused), formed by default; with
+    TRUESTAR_CPU_TILE=0 or compiled in checks each value keeps its own kernel, as before."""
     monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT", raising=False)
     cp = compile_program(_momentum_program(), "cpu", "float32")
+    assert len(_multi_steps(cp)) == 1 and cp.num_kernels == 1
+    monkeypatch.setenv("TRUESTAR_CPU_TILE", "0")
+    cp = compile_program(_momentum_program(), "cpu", "float32")
+    assert _multi_steps(cp) == [] and cp.num_kernels == 2
+    monkeypatch.delenv("TRUESTAR_CPU_TILE")
+    cp = compile_program(_momentum_program(), "cpu", "float32", sentinels="nan")
     assert _multi_steps(cp) == [] and cp.num_kernels == 2
 
 
@@ -441,6 +449,34 @@ def _batch(n=16, seed=1):
     return torch.randn(n, 32, generator=g0).cuda(), torch.randint(0, 10, (n,), generator=g0).cuda()
 
 
+def _held_buffers(state):
+    """{name: (address, weak reference to the storage)}: holds no reference, so the step's in place
+    writes (memory.sole_owner counts references) are not changed by looking."""
+    from truestar.train.compiled import _buffers
+    return _buffers(state)
+
+
+def _moved(state, before):
+    """The carried values that are no longer the buffer they were. An address alone is not enough:
+    a value written to a new tensor every step can be handed the block one of its earlier tensors
+    freed by the caching allocator, and whether it is depends on the blocks earlier tests left cached
+    (the nesterov case failed once that way after test_train_memory, 12-01)."""
+    from truestar.train.compiled import _same_buffer
+    return {n for n, t in state.items() if not _same_buffer(t, before[n])}
+
+
+@gpu
+def test_moved_is_not_fooled_by_a_reused_block():
+    """Planted: a tensor freed and a new one of the same size, handed the same cached block."""
+    t = torch.empty(64, device="cuda")
+    before = _held_buffers({"m": t})
+    ptr = t.data_ptr()
+    del t
+    u = torch.empty(64, device="cuda")
+    assert u.data_ptr() == ptr                  # the allocator handed back the same block
+    assert _moved({"m": u}, before) == {"m"}
+
+
 @gpu
 @pytest.mark.parametrize("opt", ["sgd", "adamw"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
@@ -453,6 +489,9 @@ def test_mixed_precision_update_is_one_kernel_per_param_with_the_same_bits(opt, 
     torch.backends.cuda.matmul.allow_tf32 = False
     slots = OPTS[opt][1]
     amp = T.AutocastPolicy.cuda(getattr(torch, dtype))
+    # the update alone (a weight's update in its gradient product's epilogue writes the gradient as
+    # well: test_wgrad_fused_update_keeps_the_bits_of_one_kernel_per_value below)
+    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")
     monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt, amp=amp), "cuda")
     monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
@@ -486,6 +525,7 @@ def test_optimizer_update_is_one_kernel_per_param_with_the_same_bits(opt, monkey
     update keeps its buffer."""
     torch.backends.cuda.matmul.allow_tf32 = False
     slots = OPTS[opt][1]
+    monkeypatch.setenv("TRUESTAR_WGRAD_UPDATE", "0")   # the update alone (see the test below)
     monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt), "cuda", "float32")
     monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
@@ -496,13 +536,13 @@ def test_optimizer_update_is_one_kernel_per_param_with_the_same_bits(opt, monkey
     # an L2 decayed gradient (g + wd p), stored before because the slots each read it, is now inside
     l2 = 6 if opt in ("adam", "nesterov") else 0
     assert on.cp.num_kernels == off.cp.num_kernels - 6 * (slots - 1) - l2
-    ptrs = None
+    first = None
     for k in range(4):
         x, y = _batch(seed=k)
         a, b = off(x, y, lr=1e-2), on(x, y, lr=1e-2)
         assert [_bits(t) for t in a] == [_bits(t) for t in b], k
         if k == 0:
-            ptrs = {n: t.data_ptr() for n, t in on.carried_state().items()}
+            first = _held_buffers(on.carried_state())
     sa, sb = off.carried_state(), on.carried_state()
     assert set(sa) == set(sb)
     for n in sa:
@@ -510,12 +550,42 @@ def test_optimizer_update_is_one_kernel_per_param_with_the_same_bits(opt, monkey
     # every carried value the step with one kernel per value writes over its own buffer still is
     # (the last bias slot and the 0 dim step count are not, in both), and the weights all are
     assert on._aliased == off._aliased
-    moved = {n for n, t in sb.items() if t.data_ptr() != ptrs[n]}
-    assert moved == set(sb) - on._aliased
+    assert _moved(sb, first) == set(sb) - on._aliased
     assert {n for n in sb if n.endswith("weight") or ".weight." in n} <= on._aliased
     # the donated plan (how the step runs) needs no more than with one kernel per value
     assert on.cp.memory_plan({"B": 16}, donate=True).peak_bytes <= \
         off.cp.memory_plan({"B": 16}, donate=True).peak_bytes
+
+
+@gpu
+@pytest.mark.parametrize("opt", sorted(OPTS))
+@pytest.mark.parametrize("amp", [None, "bfloat16"])
+def test_wgrad_fused_update_keeps_the_bits_of_one_kernel_per_value(opt, amp, monkeypatch):
+    """With the default fused weight gradient update (trainstep2) a weight's update kernel also
+    writes its gradient (the non finite check and the norm read it): one extra output on the
+    product kernels only, and four steps keep the bits of the step with one kernel per value.
+    The two tests above ran with it on since 2026-11-29 and failed on the output count."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    slots = OPTS[opt][1]
+    kw = {"amp": T.AutocastPolicy.cuda(torch.bfloat16)} if amp else {}
+    dt = "float32" if amp is None else None
+    monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
+    off = CompiledTrainStep(_step(opt, **kw), "cuda", *([dt] if dt else []))
+    monkeypatch.delenv("TRUESTAR_MULTI_OUTPUT")
+    on = CompiledTrainStep(_step(opt, **kw), "cuda", *([dt] if dt else []))
+    multi = _multi_steps(on.cp)
+    updates = [s for s in multi if s.name.endswith("_new")]       # one per parameter
+    assert len(updates) == 6
+    prod = [s for s in updates if any(n.op in ("matmul", "linear") for n in s.nodes)]
+    assert all(len(s.outs) == slots + 1 for s in prod), [len(s.outs) for s in prod]
+    assert all(len(s.outs) == slots for s in updates if s not in prod), [len(s.outs) for s in updates]
+    for k in range(4):
+        x, y = _batch(seed=k)
+        a, b = off(x, y, lr=1e-2), on(x, y, lr=1e-2)
+        assert [_bits(t) for t in a] == [_bits(t) for t in b], k
+    sa, sb = off.carried_state(), on.carried_state()
+    for n in sa:
+        assert _bits(sa[n]) == _bits(sb[n]), n
 
 
 @gpu

@@ -76,8 +76,12 @@ def test_chunk_depends_on_the_context_length_only(monkeypatch, det):
             for D in (64, 128):
                 p = plan_of(gqa_kernel(B, 4, 4, 1, D, "bfloat16"), det)
                 for N in RULE:
-                    c = tb.default_config(p, {p.j.size.name: N})
-                    got.setdefault(N, set()).add(c["KV_CHUNK"])
+                    env = {p.j.size.name: N}
+                    c = tb.default_config(p, env)
+                    # the leaf sets the bits (kv_leaf); the leaves per program follow the batch and
+                    # the SMs (a launch choice with the same bits, test_kv_leaves.py)
+                    got.setdefault(N, set()).add(tb.kv_leaf(p, env, c))
+                    assert not c["KV_CHUNK"] or c["KV_CHUNK"] % RULE[N] == 0
     assert got == {n: {ch} for n, ch in RULE.items()}
 
 
@@ -85,7 +89,7 @@ def test_candidates_never_change_the_chunk():
     p = plan_of(gqa_kernel(2, 4, 4, 1, 128, "float16"))
     for N in (1000, 4096, 16384):
         env = {p.j.size.name: N}
-        assert {c["KV_CHUNK"] for c in tb.candidates(p, env)} == {RULE[N]}
+        assert {tb.kv_leaf(p, env, c) for c in tb.candidates(p, env)} == {RULE[N]}
 
 
 def test_deterministic_config_check_follows_the_rule():
@@ -123,7 +127,7 @@ def test_the_chunk_merge_runs_as_a_second_kernel_by_default():
     p = plan_of(gqa_kernel(8, 4, 4, 1, 128, "bfloat16"), True)
     env = {p.j.size.name: 2048}
     c = tb.default_config(p, env)
-    assert tb.FUSE_COMBINE is False and c["KV_CHUNK"] == 256
+    assert tb.FUSE_COMBINE is False and tb.kv_leaf(p, env, c) == 256
     assert tb.kv_tickets(p, env, c) == 0     # no tickets: prepare sets FUSE 0, the second kernel merges
 
 
@@ -164,7 +168,8 @@ def test_a_request_alone_has_the_bits_it_has_in_a_batch(det, dtype, D, N):
     for r in (0, 5):
         o1 = one(q=q[r:r + 1].contiguous(), k=k[r:r + 1].contiguous(), v=v[r:r + 1].contiguous())
         assert torch.equal(o1, of[r:r + 1]), f"request {r}"
-    assert full.launch_configs()[0][1]["KV_CHUNK"] == one.launch_configs()[0][1]["KV_CHUNK"] == tb.decode_kv_chunk(N)
+    (Lf,), (Lo,) = full._fast.values(), one._fast.values()
+    assert Lf.meta["KV_LEAF"] == Lo.meta["KV_LEAF"] == tb.decode_kv_chunk(N)
 
 
 @gpu
@@ -199,7 +204,8 @@ def test_fused_merge_with_whole_chunks_masked():
     m[1, ..., 300:] = float("-inf")
     ck = K.compile(gqa_kernel(B, HK, G, 1, D, "float16", mask=True), "cuda", tune=False)
     o = ck(q=q, k=k, v=v, m=m)
-    assert ck.launch_configs()[0][1]["KV_CHUNK"] == 512
+    L, = ck._fast.values()
+    assert L.meta["KV_LEAF"] == 512 and not L.meta["KV_ALL"]
     assert torch.isfinite(o).all() and rel(o, ref(q, k, v, m)) < TOL["float16"]
 
 

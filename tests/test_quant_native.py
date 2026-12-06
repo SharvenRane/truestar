@@ -251,6 +251,9 @@ def test_compiled_quantized_model_on_cuda_runs_the_kernels_checked(tmp_path, act
 
 
 @cuda
+@pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
+                    reason="FP8 kernels need sm_89 or newer; older GPUs refuse them with TS1890 "
+                           "(tests/test_t4_refusals.py)")
 @pytest.mark.parametrize("dt,exdt", [("f16", "float16"), ("bf16", "bfloat16")])
 def test_compiled_fp8_block_model_on_cuda_passes_end_to_end_at_the_existing_bar(tmp_path, dt, exdt):
     """Before 11-29 (01c7f291): every region matched (largest 0.00056) but end to end the float64

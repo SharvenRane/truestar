@@ -1,0 +1,164 @@
+[
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "torch eager",
+  "ms": 0.7707999999790142,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": null,
+  "sha": "207d1f0863",
+  "err": 8.770105066474576e-08
+ },
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "torch.compile",
+  "ms": null,
+  "note": "InductorError: RuntimeError: Compiler: cl is not found.",
+  "load": {
+   "start": null,
+   "end": null
+  }
+ },
+ {
+  "case": "mlp_fwd",
+  "shape": "batch 64, 256-1024-1024-10",
+  "arm": "truestar",
+  "ms": 1.296100002946332,
+  "first_s": 3.6043378000031225,
+  "vs_eager": 0.5947071971505357,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": true,
+  "sha": "a032dd6e43",
+  "err": 1.3114299479699554e-08
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "torch eager",
+  "ms": 3.7769333381826677,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": null,
+  "sha": "0657418935"
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "torch.compile",
+  "ms": null,
+  "note": "InductorError: RuntimeError: Compiler: cl is not found.",
+  "load": {
+   "start": null,
+   "end": null
+  }
+ },
+ {
+  "case": "mlp_train",
+  "shape": "batch 64, 256-1024-1024-10, AdamW",
+  "arm": "truestar",
+  "ms": 8.515233329186836,
+  "first_s": 11.476459799974691,
+  "vs_eager": 0.44355018731393314,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": true,
+  "sha": "a450b726d0"
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "torch eager",
+  "ms": 0.9183666649429748,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": null,
+  "sha": "a2a91acdc8",
+  "err": 3.241976126000523e-06
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "torch.compile",
+  "ms": null,
+  "note": "InductorError: RuntimeError: Compiler: cl is not found.",
+  "load": {
+   "start": null,
+   "end": null
+  }
+ },
+ {
+  "case": "decode",
+  "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+  "arm": "truestar",
+  "ms": 0.8165333323025455,
+  "first_s": 13.85490690000006,
+  "vs_eager": 1.1247142383682844,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": true,
+  "sha": "224f3fad5a",
+  "err": 2.080558642925112e-06
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "torch eager",
+  "ms": 4.909633328982939,
+  "first_s": null,
+  "vs_eager": 1.0,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": null,
+  "sha": "b5a0ab8350",
+  "err": 1.2120181394070784e-06
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "torch.compile",
+  "ms": null,
+  "note": "InductorError: RuntimeError: Compiler: cl is not found.",
+  "load": {
+   "start": null,
+   "end": null
+  }
+ },
+ {
+  "case": "resnet18",
+  "shape": "batch 1, 3x64x64",
+  "arm": "truestar",
+  "ms": 5.023433332098648,
+  "first_s": 85.17636869999114,
+  "vs_eager": 0.9773461703196992,
+  "load": {
+   "start": null,
+   "end": null
+  },
+  "bits": true,
+  "sha": "3c22a4d03f",
+  "err": 3.4340139754007737e-07
+ }
+]

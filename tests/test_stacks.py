@@ -200,6 +200,7 @@ def test_an_ort_cuda_provider_that_is_listed_but_cannot_load_is_unavailable(monk
     unavailable with that reason, in both the stack check and conform, not run and report every
     node as a CPU fallback (TS400)."""
     pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript", reason="the ort stacks export with torch.onnx (dynamo), which needs onnxscript")
     import types
 
     import truestar.stacks as ST

@@ -6,7 +6,7 @@ Enable it in a conftest.py with `pytest_plugins = ["truestar.pytest_plugin"]`, t
         x = torch.randn(64, 1000, dtype=torch.float16)
         assert_derived_close(lambda t: torch.softmax(t, -1), x, my_softmax(x))
 
-The fixture is `truestar.assert_close`: no rtol or atol, the tolerance is derived from a float64
+The fixture is `truestar.assert_derived_close`: no rtol or atol, the tolerance is derived from a float64
 run of the reference function (docs/TOLERANCE.md). A failure is reported as an ordinary assertion
 with the bad elements, their error in ulps, where they sit and a policy that would explain them.
 Loading the plugin does not import torch; the first use does.
@@ -17,9 +17,9 @@ import pytest
 
 @pytest.fixture
 def assert_derived_close():
-    from .tolerance import assert_close
+    from .tolerance import assert_derived_close
 
-    return assert_close
+    return assert_derived_close
 
 
 @pytest.fixture

@@ -1,6 +1,6 @@
 # Conformance of a deployed artifact (`truestar conform`, pain P31)
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 The file that ships is not the model that was tested. A converter rewrites ops (gelu as its tanh
 approximation, layer norm as a sequence of means and square roots, a quantize step), and the
@@ -27,13 +27,14 @@ injected faults in `tests/conform_models.py`. Measurements: `scripts/conform_stu
 ```
 truestar conform model.py model.onnx                       # the format's runtimes that can run here
 truestar conform model.py model.tflite --runtimes tflite:interp,tflite:gpu,tflite:gpu-f32
-truestar conform model.py model.pte --inputs calib.pt --format agent
+truestar conform model.py model.pte --inputs calib.safetensors --format agent
 truestar conform replay model.onnx.tsgold model.onnx       # after a runtime, SDK or driver change
 truestar conform runtimes                                  # every runtime and why it cannot run here
 ```
 
 `model.py` is the file `truestar check` takes (`get_model()`, `get_inputs()`). `--inputs` is a
-`.pt` file holding a list of samples; without it, 8 samples are drawn around `get_inputs()` (the
+`.safetensors` file holding a list of samples (`truestar.interop.safeload.save_structured`; a `.pt`
+file only with `--allow-pickle`, docs/SAFE_LOADING.md); without it, 8 samples are drawn around `get_inputs()` (the
 example itself, then normals with each input's mean and std; shapes stay the example's, since
 deployed files usually have static shapes). The golden bundle goes to `<artifact>.tsgold` unless
 `--golden PATH` or `--no-golden`. Exit codes: 0 every runtime conforms (replay: identical or changed
@@ -61,9 +62,9 @@ results, issues = replay("m.tsgold", "model.tflite")
 | `tflite:gpu` | LiteRT `CompiledModel`, GPU accelerator (WebGPU on Direct3D 12 here), its default precision | as tflite:cpu |
 | `tflite:gpu-f32` | as tflite:gpu with `enforce_f32` | as tflite:cpu |
 | `pte:cpu` | ExecuTorch runtime (`executorch.runtime`) | kernel calls and delegate calls in the program |
-| `tsx:reference`, `tsx:cpu`, `tsx:cuda` | Truestar's IR reference interpreter or compiled executor | one executor |
+| `tstar:reference`, `tstar:cpu`, `tstar:cuda` | Truestar's IR reference interpreter or compiled executor | one executor |
 
-Runtime names use the file format (`tflite`, `pte`, `tsx`), and `ort` as the existing stack
+Runtime names use the file format (`tflite`, `pte`, `tstar`), and `ort` as the existing stack
 backends do. A runtime that cannot run here is refused with the reason (TS621) and nothing else
 runs in its place. A file whose reader is not installed (`onnx` for .onnx, `ai-edge-litert` for
 .tflite, `executorch` for .pte) is refused with TS022 and the pip command, exit 2. Core ML
@@ -83,7 +84,7 @@ next to the ONNX Runtime WebGPU plugin, or on PATH, and refuses `tflite:gpu` whe
 2. **Two verdicts, so the converter and the runtime are told apart.** The file's own math is
    evaluated in float64: the ONNX reference evaluator on a float64 copy of the graph, Truestar's
    float64 rules for the TFLite operators it lists (`tflite_graph._EVAL`), the IR reference
-   interpreter for `.tsx`. *Conversion verdict*: the file in float64 against the model in float64.
+   interpreter for `.tstar`. *Conversion verdict*: the file in float64 against the model in float64.
    *Runtime verdict*: the runtime against the file in float64. The conversion bar is what float32
    rounding of the model itself moves it (constants written in float32, a scalar the model holds in
    float64), never below 1e-7. A file whose float64 math is off is a finding (TS625) even when the
@@ -281,7 +282,7 @@ the same way.
 * `.pte`: no cuts and no float64 meaning (the program keeps neither module names nor a portable
   float64 form), so a wrong `.pte` output is not localized below the outputs (TS631); residency is
   read from the program. ETDump intermediate outputs were not used.
-* `.tsx`: the reference interpreter is the meaning; modules are not mapped.
+* `.tstar`: the reference interpreter is the meaning; modules are not mapped.
 * Not run: the published litert-torch#718 and transformers.js#1728 files (no model downloads in
   this task), DirectML, Core ML (macOS only), LiteRT NPU accelerators, remote targets (AI Hub), ORT
   versions spanning a known fixed bug (the real upgrade above is two installed versions with no

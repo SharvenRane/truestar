@@ -8,6 +8,8 @@ Arms, same weights, same prompt, same device, same process, greedy:
 * ``transformers_compiled``: the same cached loop with ``torch.compile(model, mode="max-autotune")``
   (the baseline's best documented mode; reported as failed with the reason where it does not
   compile, never dropped silently);
+* ``transformers_compiled_nocg``: the same with ``mode="max-autotune-no-cudagraphs"`` (where the graphs of
+  max autotune fail, as on Qwen3 Next, this is the best torch.compile mode that runs);
 * ``truestar_recompute``: the import without a cache, the whole sequence recomputed for every new
   token (all an imported hybrid could do before the state op);
 * ``truestar``: ``truestar.ir.hf_cache`` (the prompt once, then one step per token from the states);
@@ -24,7 +26,14 @@ whole generate call, prompt included).
     python scripts/bench_linattn_decode_model.py --device cpu --dry          # every arm and check once, nothing timed
 
 ``--wide`` adds a Mamba 2 and a Qwen3.5 model of a realistic layer width (random weights) to the
-small test configs. Needs a transformers with the families (5.24 was measured). Run it on an idle
+small test configs. ``--qwen3-next-class`` adds Qwen3 Next at its real layer widths
+(``testing_hf.QWEN3_NEXT_CLASS``: hidden 2048, 3 Gated DeltaNet layers and 1 gated attention layer,
+``--class-experts`` routed experts) and the small Qwen3 Next of ``testing_hf.CACHED_2026``.
+``--conv`` times the short convolution with its state (``causal_conv_state``, section 14) against the
+plain op chain it replaces, at the Qwen3 Next class width (8192 channels, kernel 4) for a prompt and
+for one token: Truestar's compiled op, Truestar's compiled plain chain (the import before the op),
+transformers' functions eager and under torch.compile max autotune. Rows stop by the adaptive rule
+of scripts/truestar_bench_stop.py (at most ``--rounds``); every phase prints its wall seconds. Needs a transformers with the families (5.24 was measured). Run it on an idle
 GPU (on the desktop under tools/gpulock.py).
 """
 
@@ -37,12 +46,23 @@ import json
 import os
 import random
 import statistics
+import sys
 import time
 
 import torch
 
 from truestar import testing_hf as th
 from truestar.ir import hf_cache
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import truestar_bench_stop as ST  # noqa: E402
+
+T0 = time.perf_counter()
+
+
+def phase(what, **kw):
+    """One progress line with the wall seconds since the start (rule 15)."""
+    print(json.dumps({"phase": what, "wall_s": round(time.perf_counter() - T0, 2), **kw}), flush=True)
 
 
 def _sync(device):
@@ -67,10 +87,14 @@ def _wide(name):
     raise ValueError(name)
 
 
-def _build(name):
+def _build(name, args=None):
     torch.manual_seed(0)
     if name.endswith("_wide"):
         model = _wide(name)
+    elif name == "qwen3_next_class":
+        model = th.qwen3_next_class(num_experts=getattr(args, "class_experts", 8))
+    elif name in th.CACHED_2026:
+        model = th.build_cached(name)
     else:
         model = th.build(name, batch=2)[0].model
     model = model.float().eval()
@@ -89,8 +113,8 @@ def _transformers(model, new):
     return run
 
 
-def _transformers_compiled(model, new):
-    compiled = torch.compile(model, mode="max-autotune")
+def _transformers_compiled(model, new, mode="max-autotune"):
+    compiled = torch.compile(model, mode=mode)
     positions = hf_cache.takes_positions(model)
 
     def run(ids):
@@ -152,7 +176,8 @@ def _time(fn, ids, device, warm):
 
 def _case(name, args):
     device = args.device
-    model = _build(name).to(device)
+    phase("build", model=name)
+    model = _build(name, args).to(device)
     vocab = model.config.vocab_size
     g = torch.Generator().manual_seed(1)
     ids = torch.randint(0, vocab, (args.batch, args.prompt), generator=g).to(device)
@@ -163,9 +188,14 @@ def _case(name, args):
     builders = {"truestar": lambda: _truestar(model, example, device, args.new)}
     if not args.no_compiled_baseline:
         builders["transformers_compiled"] = lambda: _transformers_compiled(model, args.new)
+        # the same without CUDA graphs: where max autotune's graphs fail (Qwen3 Next's cache writes),
+        # this is the best torch.compile mode that runs
+        builders["transformers_compiled_nocg"] = lambda: _transformers_compiled(model, args.new,
+                                                                                "max-autotune-no-cudagraphs")
     if not args.no_recompute:
         builders["truestar_recompute"] = lambda: _recompute(model, example, device, args.new)
     for arm, make in builders.items():
+        phase("prepare", model=name, arm=arm)
         try:
             fn = make()
             got = fn(ids)
@@ -200,13 +230,12 @@ def _case(name, args):
     row = {"model": name, "batch": args.batch, "prompt": args.prompt, "new": args.new, "notes": notes, "timed": False}
     if args.dry:
         return row
-    times = {arm: [] for arm in arms}
-    rng = random.Random(0)
-    for _ in range(args.rounds):
-        order = list(arms)
-        rng.shuffle(order)
-        for arm in order:
-            times[arm].append(_time(arms[arm], ids, device, args.warm))
+    phase("timed", model=name, arms=list(arms))
+    stop = ST.Row(list(arms), truestar=[a for a in arms if a.startswith("truestar")], max_rounds=args.rounds)
+    for order in stop.rounds(seed=0):
+        stop.add_round({arm: [_time(arms[arm], ids, device, args.warm)] for arm in order})
+    times = stop.samples()
+    row["stop"] = stop.result()
     row["timed"] = True
     row["arms"] = {}
     for arm, ts in times.items():
@@ -218,6 +247,107 @@ def _case(name, args):
     base = row["arms"]["transformers"]["median_s"]
     for arm, r in row["arms"].items():
         r["speedup_vs_transformers"] = base / r["median_s"]
+    return row
+
+
+# ----------------------------------------------------------------------------- the convolution rows
+
+
+class _ConvOp(torch.nn.Module):
+    """y, S by the op, as the lowerings emit it."""
+
+    def __init__(self, w, width):
+        super().__init__()
+        self.w, self.width = torch.nn.Parameter(w, requires_grad=False), width
+
+    def forward(self, x, s0=None):
+        from truestar.linattn import torch_op  # noqa: F401
+        return tuple(torch.ops.truestar.causal_conv_state(x, s0, self.w, None, self.width, "silu"))
+
+
+class _ConvChain(torch.nn.Module):
+    """y, S by transformers' own functions: the prompt (no state: pad, conv1d, slice, SiLU, the last
+    ``width`` inputs as the state) or one token (cat, copy of the tail into the state, conv1d, slice,
+    SiLU), the plain op chain each lowered layer had before the op."""
+
+    def __init__(self, w, width):
+        super().__init__()
+        self.w, self.width = torch.nn.Parameter(w, requires_grad=False), width
+
+    def forward(self, x, s0=None):
+        from transformers.models.qwen3_next import modeling_qwen3_next as Q
+        if s0 is None:
+            return Q.causal_conv1d_fn(x, self.w, None, activation="silu"), x[..., -self.width:].contiguous()
+        s = s0.clone()
+        return Q.causal_conv1d_update(x, s, self.w, None, "silu"), s
+
+
+def _conv_case(label, B, C, T, args):
+    from truestar import ir
+    from truestar.compiler import compile_program
+    device = args.device
+    g = torch.Generator().manual_seed(2)
+    K, W = 4, 4
+    w = 0.5 * torch.randn(C, K, generator=g)
+    # the layers hand the convolution a transposed view of [B, T, C]
+    x = torch.randn(B, T, C, generator=g).to(device).transpose(1, 2)
+    s0 = None if label == "prompt" else torch.randn(B, C, W, generator=g).to(device)
+    ins = [x] if s0 is None else [x, s0]
+    phase("prepare", row=f"conv_{label}", shape=[B, C, T])
+    sides, notes = {}, {}
+    chain = _ConvChain(w.to(device), W).eval()
+    sides["eager_chain"] = lambda: chain(*ins)
+    want = [t.clone() for t in chain(*ins)]
+    try:
+        cc = torch.compile(chain, mode="max-autotune")
+        cc(*ins)
+        sides["torch_compile_chain"] = lambda: cc(*ins)
+    except Exception as e:   # noqa: BLE001
+        notes["torch_compile_chain"] = {"failed": f"{type(e).__name__}: {str(e).splitlines()[0][:200]}"}
+    for side, mod in (("truestar_op", _ConvOp(w.double(), W)), ("truestar_chain", _ConvChain(w.double(), W))):
+        try:
+            cpu_ins = [t.detach().double().cpu() for t in ins]
+            dyn = ({0: torch.export.Dim("B", min=1, max=64)},) + (({0: torch.export.Dim("B", min=1, max=64)},)
+                                                                    if s0 is not None else ())
+            prog = ir.import_module(mod.eval(), tuple(cpu_ins), dynamic_shapes=dyn if B >= 2 else None)
+            cp = compile_program(prog, device, "float32")
+            got = cp(list(ins))
+            notes[side] = {"ops": prog.op_counts(), "fallbacks": len(cp.report.fallbacks),
+                           "max_abs_vs_eager": max(float((a.double() - b.double()).abs().max())
+                                                   for a, b in zip(got, want)),
+                           "state_exact": bool(torch.equal(got[1].float(), want[1].float()))}
+            sides[side] = (lambda cp=cp: cp(list(ins)))
+        except Exception as e:   # noqa: BLE001
+            notes[side] = {"failed": f"{type(e).__name__}: {str(e).splitlines()[0][:300]}"}
+    row = {"row": f"conv_{label}", "batch": B, "channels": C, "steps": T, "kernel": K, "notes": notes, "timed": False}
+    if args.dry or "truestar_op" not in sides:
+        return row
+
+    def sample(fn):
+        _sync(device)
+        end = time.perf_counter() + args.warm
+        while time.perf_counter() < end:
+            fn()
+        _sync(device)
+        n, t0 = 0, time.perf_counter()
+        while n < 20 or time.perf_counter() - t0 < 0.02:
+            fn()
+            n += 1
+        _sync(device)
+        return (time.perf_counter() - t0) / n
+    phase("timed", row=f"conv_{label}", sides=list(sides))
+    stop = ST.Row(list(sides), truestar=["truestar_op"], max_rounds=args.rounds)
+    for order in stop.rounds(seed=1):
+        stop.add_round({sd: [sample(sides[sd])] for sd in order})
+    times = stop.samples()
+    row["timed"] = True
+    row["stop"] = stop.result()
+    row["sides_us"] = {sd: statistics.median(ts) * 1e6 for sd, ts in times.items()}
+    best = min(v for sd, v in row["sides_us"].items() if not sd.startswith("truestar"))
+    row["op_vs_best_baseline"] = best / row["sides_us"]["truestar_op"]
+    row["verdict"] = ST.verdict(row["op_vs_best_baseline"])
+    if "truestar_chain" in row["sides_us"]:
+        row["op_vs_truestar_chain"] = row["sides_us"]["truestar_chain"] / row["sides_us"]["truestar_op"]
     return row
 
 
@@ -235,19 +365,40 @@ def main():
     ap.add_argument("--no-compiled-baseline", action="store_true")
     ap.add_argument("--no-recompute", action="store_true")
     ap.add_argument("--dry", action="store_true", help="run every arm and check once; time nothing")
+    ap.add_argument("--qwen3-next-class", action="store_true", help="also Qwen3 Next at its real layer widths")
+    ap.add_argument("--class-experts", type=int, default=8)
+    ap.add_argument("--conv", action="store_true", help="also the causal_conv_state rows (prompt, one token)")
+    ap.add_argument("--conv-only", action="store_true", help="only the causal_conv_state rows")
+    ap.add_argument("--only", default="", help="comma separated row names to run (conv_prompt, conv_token, models)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     import transformers
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     names = [n for n in args.families.split(",") if n] + (["mamba2_wide", "qwen3_5_wide"] if args.wide else [])
+    names += ["qwen3_next", "qwen3_next_class"] if args.qwen3_next_class else []
+    if args.conv_only:
+        names = []
+    only = {n for n in args.only.split(",") if n}
+    if only:
+        names = [n for n in names if n in only]
     header = {"device": args.device, "torch": torch.__version__, "transformers": transformers.__version__,
               "gpu": torch.cuda.get_device_name(0) if args.device == "cuda" else None,
               "baseline_kernels": {m: importlib.util.find_spec(m) is not None
                                    for m in ("mamba_ssm", "causal_conv1d", "fla")},
               "rounds": args.rounds, "warm_s": args.warm, "tf32": False}
-    print(json.dumps(header))
+    print(json.dumps(header), flush=True)
     rows = []
+    if args.conv or args.conv_only:
+        for label, B, C, T in (("prompt", 1, 8192, 512), ("token", 1, 8192, 1), ("token_b8", 8, 8192, 1)):
+            if only and f"conv_{label}" not in only:
+                continue
+            try:
+                row = _conv_case(label, B, C, T, args)
+            except Exception as e:   # noqa: BLE001
+                row = {"row": f"conv_{label}", "timed": False, "reason": f"{type(e).__name__}: {str(e).splitlines()[0][:300]}"}
+            rows.append(row)
+            print(json.dumps(row), flush=True)
     for name in names:
         try:
             row = _case(name, args)

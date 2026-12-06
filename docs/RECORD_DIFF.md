@@ -9,6 +9,9 @@ identical over three runs. People notice the end metric and then bisect versions
 names the first module whose own result changed, then the ATen op inside it, and says what kind of
 change it is.
 
+Splice bisection over the same recordings, a one op repro and NaN and Inf provenance are in
+[DEBUGGER.md](DEBUGGER.md).
+
 ## Commands
 
 ```

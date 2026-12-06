@@ -304,4 +304,5 @@ choose them for capacity, as the standalone measurements above say. Rotation cos
   dense step, and `QuantCache.from_dense` converts its cache. Every sequence of a batch has the same
   length (as in the dense step).
 * The compiled executor never chooses the quantized cache by itself: the model opts in.
-* Measured on one 26 SM laptop GPU only; fp8 needs a GPU and Triton with e4m3 loads (sm_89 and up).
+* Measured on one 26 SM laptop GPU only; fp8, int4 and nvfp4 need a GPU and Triton with e4m3 loads
+  (sm_89 and up): below it `decode_attention` refuses them with TS1890 before compiling (int8 runs).

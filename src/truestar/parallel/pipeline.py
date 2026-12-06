@@ -52,6 +52,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from .devices import meet_first_step
+
 SCHEDULES = ("1f1b", "zero_bubble")
 
 
@@ -74,7 +76,7 @@ def schedule(stages: int, micro: int, kind: str = "1f1b") -> List[List[Optional[
     computes the same table."""
     S, k = int(stages), int(micro)
     if kind not in SCHEDULES:
-        raise ValueError(f"schedule {kind!r}: one of {', '.join(SCHEDULES)}")
+        raise ValueError(f"[TS1819] schedule {kind!r}: one of {', '.join(SCHEDULES)}")
     seqs: List[List[Tuple[str, int]]] = []
     for s in range(S):
         if s == S - 1:
@@ -136,7 +138,7 @@ def _place_weight_passes(seqs, S: int, k: int):
             progressed = True
         future = [e for e in list(free) + list(end.values()) if e > t]
         if not progressed and not future:
-            raise RuntimeError(f"zero bubble placement for {S} stages and {k} micro batches cannot advance")
+            raise RuntimeError(f"[TS1822] zero bubble placement for {S} stages and {k} micro batches cannot advance")
         t = min(future) if future else t + 1
     return out
 
@@ -157,7 +159,7 @@ def _ticks(seqs, S: int, k: int) -> List[List[Optional[Tuple[str, int]]]]:
             if all(any(0 <= done.get((q, p, mm), -1) < t for p in ps) for q, ps, mm in _deps(s, op, m, S)):
                 row[s] = (op, m)
         if not any(row):
-            raise RuntimeError(f"pipeline schedule for {S} stages and {k} micro batches cannot advance at tick {t}")
+            raise RuntimeError(f"[TS1822] pipeline schedule for {S} stages and {k} micro batches cannot advance at tick {t}")
         for s, op in enumerate(row):
             if op is not None:
                 pos[s] += 1
@@ -184,7 +186,7 @@ def op_cost(stage: int, stages: int, op: str, kind: str = "1f1b", recompute: boo
         return again + inp + (0 if split else 1)
     if op == "FB":
         return 1 + inp + (0 if split else 1)
-    raise ValueError(op)
+    raise ValueError(f"[TS1829] unknown pipeline op {op!r}")
 
 
 def schedule_time(table, kind: str = "1f1b", recompute: bool = True) -> Tuple[int, float]:
@@ -259,6 +261,9 @@ class StageProgram:
         if not last and len(P.outputs) != 1:
             raise FitError(f"{label} ({fn.name}) must return one tensor, the input of the next {label.split()[0]}",
                            "TS827")
+        if last:     # the head and loss as one op, as fitting.train_step builds them (bitwise the same step)
+            from ..ir.fused_ce import fuse_linear_heads
+            P = fuse_linear_heads(P)
         self.program = P
         self.n_fwd = len(P.outputs)
         self.n_p = len(self.p_in)
@@ -386,7 +391,8 @@ def sharded_update(st, ts, loss_mean, grads: Dict[int, torch.Tensor], dev, loss_
         named[f"sync_grad_{i}"] = g
     st._norm_parts(named, dev, loss_from=loss_from)
     uin = [named[v.name] for v in st.program.inputs]
-    outs = StageProgram._call(st._run, uin)
+    # a first call meets every rank before the next step's first collective (Step._met)
+    outs = st._met_fresh("update", uin, "the sharded update's first call", lambda: StageProgram._call(st._run, uin))
     outs = st._whole_outputs(outs, named, dev, gather=False)
     loss, norm, bad = outs[0], outs[1], bool(outs[2])
     if bad:
@@ -527,6 +533,7 @@ class PipelineStep:
         from ..fitting import StepResult
 
         t0 = time.perf_counter()
+        meet_first_step(self.base, self, "pipeline step")   # every rank, before the first send
         st, comm, r, S = self.step, self.comm, self.rank, self.S
         stage = self.stage
         last = r == S - 1

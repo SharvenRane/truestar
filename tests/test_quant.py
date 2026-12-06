@@ -96,6 +96,12 @@ def test_codes_registered():
 # ----------------------------------------------------------------------------- kernels (CUDA)
 
 
+def _gpu_runs(spec):
+    """Skip a format whose kernels this GPU does not have (FP8 below sm_89: TS1890)."""
+    if spec.startswith("fp8") and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 kernels need sm_89 or newer; older GPUs refuse them with TS1890")
+
+
 def _xw(M, K, N, dtype=torch.float16, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(M, K, device="cuda", generator=g).to(dtype)
@@ -108,7 +114,8 @@ def _xw(M, K, N, dtype=torch.float16, seed=0):
 @pytest.mark.parametrize("M", [1, 33, 200])
 def test_every_format_kernel_passes_verdict_a(spec, M):
     from truestar.quant import verify as V
-    x, w = _xw(M, 512, 200)                         # N = 200: a ragged last tile
+    _gpu_runs(spec)
+    x, w = _xw(M, 512, 200)                        # N = 200: a ragged last tile
     chk = V.verify_kernel(x, F.quantize_weight(w, spec))
     assert chk.ok, chk.message()
     assert chk.ratio <= 1.0 and chk.quantizer_mismatches == 0 and chk.code is None
@@ -168,6 +175,7 @@ INJECTED = [
 @pytest.mark.parametrize("spec,bug,named", INJECTED)
 def test_injected_kernel_bug_is_verdict_a_and_named(spec, bug, named):
     from truestar.quant import verify as V
+    _gpu_runs(spec)
     x, w = _xw(64, 1024, 128)
     qw = F.quantize_weight(w, spec)
     chk = V.verify_kernel(x, qw, inject=bug, layer="mlp.down")

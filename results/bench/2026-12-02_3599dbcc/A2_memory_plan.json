@@ -1,0 +1,425 @@
+{
+ "plan": [
+  {
+   "case": "MLP 1024-2048x2-1000",
+   "batch": 1,
+   "reuse": {
+    "planned": 49152,
+    "planned_requested": 49152,
+    "measured_allocated": 61440,
+    "measured_requested": 61152,
+    "plan_seconds": 0.024551899987272918,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "hold": {
+    "planned": 49152,
+    "planned_requested": 49152,
+    "measured_allocated": 61440,
+    "measured_requested": 61152,
+    "plan_seconds": 0.002529000019421801,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 16384,
+    "measured_requested": 16384
+   }
+  },
+  {
+   "case": "MLP 1024-2048x2-1000",
+   "batch": 64,
+   "reuse": {
+    "planned": 2105344,
+    "planned_requested": 2105344,
+    "measured_allocated": 2873344,
+    "measured_requested": 2873344,
+    "plan_seconds": 0.0018542000034358352,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "hold": {
+    "planned": 2105344,
+    "planned_requested": 2105344,
+    "measured_allocated": 2873344,
+    "measured_requested": 2873344,
+    "plan_seconds": 0.0017547000024933368,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 1048576,
+    "measured_requested": 1048576
+   }
+  },
+  {
+   "case": "MLP 1024-2048x2-1000",
+   "batch": 256,
+   "reuse": {
+    "planned": 8396800,
+    "planned_requested": 8396800,
+    "measured_allocated": 11468800,
+    "measured_requested": 11468800,
+    "plan_seconds": 0.0017905999848153442,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "hold": {
+    "planned": 8396800,
+    "planned_requested": 8396800,
+    "measured_allocated": 11468800,
+    "measured_requested": 11468800,
+    "plan_seconds": 0.0021983000042382628,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Sequential:%relu (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module 2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 4194304,
+    "measured_requested": 4194304
+   }
+  },
+  {
+   "case": "TransformerEncoderLayer d256 seq128",
+   "batch": 1,
+   "reuse": {
+    "planned": 1442816,
+    "planned_requested": 1442816,
+    "measured_allocated": 1836032,
+    "measured_requested": 1836032,
+    "plan_seconds": 0.008375800010981038,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "hold": {
+    "planned": 2229248,
+    "planned_requested": 2229248,
+    "measured_allocated": 2622464,
+    "measured_requested": 2622464,
+    "plan_seconds": 0.0156931999954395,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 786432,
+    "measured_requested": 786432
+   }
+  },
+  {
+   "case": "TransformerEncoderLayer d256 seq128",
+   "batch": 8,
+   "reuse": {
+    "planned": 11535360,
+    "planned_requested": 11535360,
+    "measured_allocated": 14681088,
+    "measured_requested": 14681088,
+    "plan_seconds": 0.0037606999976560473,
+    "inplace_steps": 0,
+    "notes": [
+     "2 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "hold": {
+    "planned": 17826816,
+    "planned_requested": 17826816,
+    "measured_allocated": 20972544,
+    "measured_requested": 20972544,
+    "plan_seconds": 0.014610700018238276,
+    "inplace_steps": 0,
+    "notes": [
+     "1 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 6291456,
+    "measured_requested": 6291456
+   }
+  },
+  {
+   "case": "TransformerEncoderLayer d256 seq128",
+   "batch": 64,
+   "reuse": {
+    "planned": 92275712,
+    "planned_requested": 92275712,
+    "measured_allocated": 117441536,
+    "measured_requested": 117441536,
+    "plan_seconds": 0.0033001000119838864,
+    "inplace_steps": 0,
+    "notes": [
+     "3 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "hold": {
+    "planned": 142607360,
+    "planned_requested": 142607360,
+    "measured_allocated": 167773184,
+    "measured_requested": 167773184,
+    "plan_seconds": 0.02034550000098534,
+    "inplace_steps": 0,
+    "notes": [
+     "2 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "TransformerEncoderLayer:%add_1 (linear.py:134 in forward: return F.linear(input, self.weight, self.bias) (module linear2: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 50331648,
+    "measured_requested": 50331648
+   }
+  },
+  {
+   "case": "resnet18 224px",
+   "batch": 1,
+   "reuse": {
+    "planned": 4014080,
+    "planned_requested": 4014080,
+    "measured_allocated": 4026368,
+    "measured_requested": 4026080,
+    "plan_seconds": 0.00432330000330694,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%max_pool2d (resnet.py:285 in forward: return self._forward_impl(x) (module maxpool: MaxPool2d))"
+   },
+   "hold": {
+    "planned": 10754048,
+    "planned_requested": 10753760,
+    "measured_allocated": 10766336,
+    "measured_requested": 10765760,
+    "plan_seconds": 0.008265600015874952,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%linear (resnet.py:285 in forward: return self._forward_impl(x) (module fc: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 16169984,
+    "measured_requested": 16169519
+   }
+  },
+  {
+   "case": "resnet18 224px",
+   "batch": 16,
+   "reuse": {
+    "planned": 64225280,
+    "planned_requested": 64225280,
+    "measured_allocated": 65465856,
+    "measured_requested": 64417280,
+    "plan_seconds": 0.002735599991865456,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%max_pool2d (resnet.py:285 in forward: return self._forward_impl(x) (module maxpool: MaxPool2d))"
+   },
+   "hold": {
+    "planned": 172000256,
+    "planned_requested": 172000160,
+    "measured_allocated": 174061568,
+    "measured_requested": 172192160,
+    "plan_seconds": 0.004113400005735457,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%linear (resnet.py:285 in forward: return self._forward_impl(x) (module fc: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 113480704,
+    "measured_requested": 112431888
+   }
+  },
+  {
+   "case": "resnet18 224px",
+   "batch": 64,
+   "reuse": {
+    "planned": 256901120,
+    "planned_requested": 256901120,
+    "measured_allocated": 258717696,
+    "measured_requested": 257669120,
+    "plan_seconds": 0.003897799993865192,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%max_pool2d (resnet.py:285 in forward: return self._forward_impl(x) (module maxpool: MaxPool2d))"
+   },
+   "hold": {
+    "planned": 687988736,
+    "planned_requested": 687988640,
+    "measured_allocated": 693999616,
+    "measured_requested": 688756640,
+    "plan_seconds": 0.0030694000015500933,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "ResNet:%linear (resnet.py:285 in forward: return self._forward_impl(x) (module fc: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 411041792,
+    "measured_requested": 411041792
+   }
+  },
+  {
+   "case": "causal attention d256 h8 seq512",
+   "batch": 1,
+   "reuse": {
+    "planned": 3673088,
+    "planned_requested": 3673088,
+    "measured_allocated": 3671040,
+    "measured_requested": 3671040,
+    "plan_seconds": 0.002615999983390793,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Attention:%linear (bench_memory.py:68 in forward: q, k, v = self.qkv(x).reshape(b, t, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4) (module qkv: Linear))"
+   },
+   "hold": {
+    "planned": 4195328,
+    "planned_requested": 4195328,
+    "measured_allocated": 5768192,
+    "measured_requested": 5768192,
+    "plan_seconds": 0.009819800005061552,
+    "inplace_steps": 0,
+    "notes": [],
+    "peak_at": "Attention:%linear_1 (bench_memory.py:70 in forward: return self.out(y.transpose(1, 2).reshape(b, t, d)) (module out: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 3145728,
+    "measured_requested": 2621440
+   }
+  },
+  {
+   "case": "causal attention d256 h8 seq512",
+   "batch": 8,
+   "reuse": {
+    "planned": 16778240,
+    "planned_requested": 16778240,
+    "measured_allocated": 29361152,
+    "measured_requested": 29361152,
+    "plan_seconds": 0.0026335000002291054,
+    "inplace_steps": 0,
+    "notes": [
+     "2 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "Attention:%linear_1 (bench_memory.py:70 in forward: return self.out(y.transpose(1, 2).reshape(b, t, d)) (module out: Linear))"
+   },
+   "hold": {
+    "planned": 33555456,
+    "planned_requested": 33555456,
+    "measured_allocated": 46138368,
+    "measured_requested": 46138368,
+    "plan_seconds": 0.014261100004659966,
+    "inplace_steps": 0,
+    "notes": [
+     "1 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "Attention:%linear_1 (bench_memory.py:70 in forward: return self.out(y.transpose(1, 2).reshape(b, t, d)) (module out: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 20971520,
+    "measured_requested": 20971520
+   }
+  },
+  {
+   "case": "causal attention d256 h8 seq512",
+   "batch": 32,
+   "reuse": {
+    "planned": 67109888,
+    "planned_requested": 67109888,
+    "measured_allocated": 117441536,
+    "measured_requested": 117441536,
+    "plan_seconds": 0.001805200008675456,
+    "inplace_steps": 0,
+    "notes": [
+     "1 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "Attention:%linear_1 (bench_memory.py:70 in forward: return self.out(y.transpose(1, 2).reshape(b, t, d)) (module out: Linear))"
+   },
+   "hold": {
+    "planned": 134218752,
+    "planned_requested": 134218752,
+    "measured_allocated": 184550400,
+    "measured_requested": 184550400,
+    "plan_seconds": 0.011721899994881824,
+    "inplace_steps": 0,
+    "notes": [
+     "1 kernels: a split K or split KV workspace whose config a tuning search picks at the first launch is planned at the largest of its candidates (an upper bound); plan again after a call at this shape for the exact peak"
+    ],
+    "peak_at": "Attention:%linear_1 (bench_memory.py:70 in forward: return self.out(y.transpose(1, 2).reshape(b, t, d)) (module out: Linear))"
+   },
+   "eager": {
+    "measured_allocated": 83886080,
+    "measured_requested": 83886080
+   }
+  }
+ ],
+ "donate": [
+  {
+   "donate": false,
+   "planned": 101733376,
+   "measured": 303188992,
+   "resident": 67678720,
+   "inplace_steps": 1,
+   "bitwise_equal": true,
+   "params_and_state_bytes": 67149828
+  },
+  {
+   "donate": true,
+   "planned": 34345984,
+   "measured": 34345984,
+   "resident": 67678720,
+   "inplace_steps": 5,
+   "bitwise_equal": true,
+   "params_and_state_bytes": 67149828
+  }
+ ],
+ "recompute": [
+  {
+   "variant": "Truestar, every value held (before the planner)",
+   "planned": 529364992,
+   "measured": 587808256,
+   "ms": 7.208720000926405
+  },
+  {
+   "variant": "Truestar, liveness and reuse",
+   "planned": 194845184,
+   "measured": 245995520,
+   "ms": 7.227720000082627
+  },
+  {
+   "variant": "Truestar recompute, budget 75% of the peak",
+   "planned": 145492480,
+   "measured": 145535488,
+   "recomputed": 23,
+   "gradients_bitwise_equal_to_no_recompute": true,
+   "compile_seconds": 1.2475742000096943,
+   "budget_peak": 146133888,
+   "ms": 8.318560000043362
+  },
+  {
+   "variant": "Truestar recompute, budget 50% of the peak",
+   "planned": 97200640,
+   "measured": 97243648,
+   "recomputed": 100,
+   "gradients_bitwise_equal_to_no_recompute": true,
+   "compile_seconds": 2.256038499996066,
+   "budget_peak": 97422592,
+   "ms": 9.321520000230521
+  },
+  {
+   "variant": "Truestar recompute, budget 35% of the peak",
+   "error": "MemoryBudgetError",
+   "message": "[TS420] compiled program 'grad_loss_LM' on cuda (float32) needs 113.11 MiB at B=16 (params and inputs 20.60 MiB, peak during the call 92.51 MiB), over the memory budget of 85.63 MiB."
+  },
+  {
+   "variant": "PyTorch eager",
+   "measured": 189655552,
+   "ms": 6.066020001890138
+  },
+  {
+   "variant": "PyTorch eager, torch.utils.checkpoint per layer",
+   "measured": 66711040,
+   "ms": 10.147699998924509
+  }
+ ]
+}

@@ -113,13 +113,26 @@ def device_attr(attr: int, device: int = 0) -> int:
     return v.value
 
 
+# A device's compute capability and SM count never change while the process runs: read once per
+# device (two driver queries per GEMM call were a fifth of its host time, 2026-12-04).
+_arch: Dict[int, str] = {}
+_sms: Dict[int, int] = {}
+
+
 def arch(device: int = 0) -> str:
-    return f"sm_{device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)}" \
-           f"{device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device)}"
+    a = _arch.get(device)
+    if a is None:
+        a = f"sm_{device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)}" \
+            f"{device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device)}"
+        _arch[device] = a
+    return a
 
 
 def sm_count(device: int = 0) -> int:
-    return device_attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device)
+    n = _sms.get(device)
+    if n is None:
+        n = _sms[device] = device_attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device)
+    return n
 
 
 class Module:

@@ -51,12 +51,27 @@ MAX_DRILL_CONTEXTS = 4
 MAX_MODULES_DRILLED = 6
 MAX_OPS_PER_MODULE = 4
 
+__all__ = ["invariance", "InvarianceReport", "BackendInvariance", "RowResult", "ModuleFinding", "OpFinding",
+           "FlagTrial", "Context", "default_contexts", "to_agent", "BITWISE", "CLOSE", "DIFFERENT", "INVARIANT",
+           "VARIANT", "NONDETERMINISTIC", "DEPENDENT", "ERROR"]
+
 
 # ----------------------------------------------------------------------------- contexts
 
 
 @dataclass(frozen=True)
 class Context:
+    """One placement of a row whose result must not change: repeated alone, inside a batch, or padded.
+
+    Args:
+        name: label such as ``"batch7@3"`` (batch of 7, row at index 3).
+        kind: ``"repeat"`` (the row alone again), ``"batch"`` (random filler rows), ``"pad"`` (zero filler
+            rows) or ``"seqpad"`` (the token sequence right padded with zeros).
+        size: batch size the row runs in.
+        position: the row's index inside that batch.
+        seq_pad: extra sequence positions appended (``seqpad`` only).
+    """
+
     name: str  # "batch7@3"
     kind: str  # "repeat", "batch", "pad" (zero rows), "seqpad" (sequence right padded)
     size: int = 1  # batch size the row runs in
@@ -64,11 +79,25 @@ class Context:
     seq_pad: int = 0  # extra sequence positions (seqpad only)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The context as a JSON ready dict (keys context, kind, batch_size, position, seq_pad)."""
         return {"context": self.name, "kind": self.kind, "batch_size": self.size,
                 "position": self.position, "seq_pad": self.seq_pad}
 
 
 def default_contexts(sizes: Sequence[int] = DEFAULT_SIZES, seq_pad: int = 0) -> List[Context]:
+    """The contexts `invariance` runs each row in.
+
+    One ``repeat``, then for each size of at least 2 a batch with the row at the first, middle and last
+    index, then a batch of 8 zero rows with the row at index 0, then a ``seqpad`` context when
+    `seq_pad` is positive.
+
+    Args:
+        sizes: batch sizes to place the row in; sizes below 2 are skipped.
+        seq_pad: sequence positions to right pad with (0 adds no ``seqpad`` context).
+
+    Returns:
+        The list of `Context` objects, in that order.
+    """
     out = [Context("repeat", "repeat")]
     for n in sizes:
         if n < 2:
@@ -201,6 +230,15 @@ def _cpu_outputs(out: Any) -> List[torch.Tensor]:
 
 @dataclass
 class Compared:
+    """Comparison of a row's outputs in a context against the row run alone.
+
+    Args:
+        cls: ``"bitwise"``, ``"close"`` (within the dtype's tolerance) or ``"different"``.
+        max_abs: largest absolute difference, None when the outputs could not be lined up.
+        rel_err: relative error, None when the outputs could not be lined up.
+        located: False when the row's slice could not be found in the context's outputs.
+    """
+
     cls: str  # bitwise, close, different
     max_abs: Optional[float]
     rel_err: Optional[float]
@@ -248,6 +286,16 @@ def _argmax_flips(ctx_out: List[torch.Tensor], alone_out: List[torch.Tensor],
 
 @dataclass
 class Inputs:
+    """The parsed example inputs of the model.
+
+    Args:
+        args: positional forward arguments.
+        kwargs: keyword forward arguments.
+        batch_dim: the batch dimension of batched tensors.
+        batch: the example batch size; tensors with this size at `batch_dim` are treated as batched.
+        lm: True when a single [B, S] integer tensor (token ids) feeds the model.
+    """
+
     args: Tuple
     kwargs: Dict[str, Any]
     batch_dim: int
@@ -276,11 +324,34 @@ def _filler(t: torch.Tensor, n: int, bd: int, g: torch.Generator, zeros: bool) -
 
 
 def row_inputs(inp: Inputs, row: int) -> Tuple[Tuple, Dict]:
+    """The forward arguments for one row alone (batch size 1); unbatched tensors are passed unchanged.
+
+    Args:
+        inp: the parsed example inputs.
+        row: index of the row along the batch dimension.
+
+    Returns:
+        ``(args, kwargs)`` with every batched tensor narrowed to that row and cloned.
+    """
     f = lambda t: t.narrow(inp.batch_dim, row, 1).clone() if _batched(t, inp) else t
     return map_tensors(inp.args, f), map_tensors(inp.kwargs, f)
 
 
 def context_inputs(inp: Inputs, row: int, c: Context, seed: int) -> Tuple[Tuple, Dict]:
+    """The forward arguments that place one row in a context.
+
+    Filler rows are random with the mean and standard deviation of the example tensor (floats), random
+    in its min..max range (integers), random booleans, or zeros for a ``pad`` context.
+
+    Args:
+        inp: the parsed example inputs.
+        row: index of the row along the batch dimension.
+        c: the context to build.
+        seed: seed of the generator that draws the filler rows.
+
+    Returns:
+        ``(args, kwargs)`` with every batched tensor replaced by its context version.
+    """
     g = torch.Generator().manual_seed(seed)
     bd = inp.batch_dim
 
@@ -308,6 +379,18 @@ def context_inputs(inp: Inputs, row: int, c: Context, seed: int) -> Tuple[Tuple,
 
 @dataclass
 class RowResult:
+    """One row run in one context, compared with the same row run alone on the same backend.
+
+    Args:
+        row: the row's index in the example batch.
+        context: the context it ran in.
+        cmp: the comparison of its outputs with the row alone.
+        argmax_flips: positions whose last dimension argmax differs from the row alone.
+        argmax_total: positions whose argmax was compared.
+        tokens_alone: greedy decoded tokens of the row alone (token models only).
+        tokens_context: greedy decoded tokens of the row in the context (token models only).
+    """
+
     row: int
     context: Context
     cmp: Compared
@@ -318,6 +401,7 @@ class RowResult:
 
     @property
     def token_flip_step(self) -> Optional[int]:
+        """Index of the first greedy token that differs between alone and context, None if none or not decoded."""
         if self.tokens_alone is None or self.tokens_context is None:
             return None
         for i, (a, b) in enumerate(zip(self.tokens_alone, self.tokens_context)):
@@ -326,6 +410,7 @@ class RowResult:
         return None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a JSON ready dict: the context's keys plus row, class, errors and flips."""
         d = self.context.as_dict()
         d.update({
             "row": self.row,
@@ -346,6 +431,21 @@ class RowResult:
 
 @dataclass
 class ModuleFinding:
+    """A module whose row output, replayed alone with the row's alone inputs substituted, still differs.
+
+    Args:
+        key: the module's call key in the recording.
+        name: the module's qualified name in the model.
+        type_name: the module's class name.
+        context: name of the context the difference was seen in.
+        cls: ``"close"`` or ``"different"``.
+        max_abs: largest absolute difference of the row's output slice.
+        own: True when every submodule is invariant, so the cause is this module's own code or kernel.
+        source: where the module's class is defined, when known.
+        rel_err: the row's relative change from the batch context.
+        noise_floor: the module's own rounding error for this row, against the same call in float64 on CPU.
+    """
+
     key: str
     name: str
     type_name: str
@@ -368,6 +468,7 @@ class ModuleFinding:
         return self.rel_err / max(floor or 1.2e-7, 1e-12)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The finding as a JSON ready dict, with the ratio of `rel_err` to the noise floor as noise_ratio."""
         return {"key": self.key, "name": self.name, "type": self.type_name,
                 "context": self.context, "class": self.cls, "max_abs": _num(self.max_abs),
                 "own": self.own, "source": self.source, "rel_err": _num(self.rel_err),
@@ -377,6 +478,21 @@ class ModuleFinding:
 
 @dataclass
 class OpFinding:
+    """An ATen op inside a blamed module whose row output differs when re-run alone with the row's inputs.
+
+    Args:
+        op: the ATen op name, for example ``aten.mm.default``.
+        module: the key of the module it ran in.
+        context: name of the context the difference was seen in.
+        index: 1 based position among the module's compared ops.
+        total: number of the module's compared ops.
+        cls: ``"close"`` or ``"different"``.
+        max_abs: largest absolute difference of the row's output slice.
+        shapes_alone: input shapes of the op with the row alone.
+        shapes_context: input shapes of the op in the context.
+        matched: False when this op ran only in the batch context (a different kernel was chosen).
+    """
+
     op: str
     module: str  # module key
     context: str
@@ -389,6 +505,7 @@ class OpFinding:
     matched: bool = True  # False: this op ran only in the batch context (a different kernel)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The finding as a JSON ready dict."""
         return {"op": self.op, "module": self.module, "context": self.context,
                 "index": self.index, "total": self.total, "class": self.cls,
                 "max_abs": _num(self.max_abs), "input_shapes_alone": self.shapes_alone,
@@ -397,6 +514,16 @@ class OpFinding:
 
 @dataclass
 class FlagTrial:
+    """One torch flag set applied and the whole output check rerun.
+
+    Args:
+        name: the flag set's name.
+        settings: the settings it applies, as text.
+        fixed: True when every (row, context) pair was bitwise identical with the flags on.
+        remaining: (row, context) pairs still not bitwise identical.
+        error: the error raised while applying or running, empty if none.
+    """
+
     name: str
     settings: List[str]
     fixed: bool
@@ -404,12 +531,28 @@ class FlagTrial:
     error: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The trial as a JSON ready dict (an empty error is None)."""
         return {"flags": self.name, "settings": self.settings, "fixed": self.fixed,
                 "remaining": self.remaining, "error": self.error or None}
 
 
 @dataclass
 class BackendInvariance:
+    """The invariance result of one backend.
+
+    Args:
+        backend: the backend checked.
+        status: ``"invariant"``, ``"batch_variant"`` (bits change, within tolerance), ``"nondeterministic"``
+            (only the repeat context differs), ``"batch_dependent"`` (beyond tolerance) or ``"error"``.
+        rows: every (row, context) result.
+        modules: modules found by the drilldown.
+        ops: ops found by the drilldown.
+        flag_trials: the torch flag sets tried.
+        notes: notes for the reader.
+        issues: coded issues raised.
+        error: the error that stopped the check, empty if none.
+    """
+
     backend: Backend
     status: str = INVARIANT
     rows: List[RowResult] = field(default_factory=list)
@@ -421,10 +564,17 @@ class BackendInvariance:
     error: str = ""
 
     def add(self, code: str, msg: str) -> None:
+        """Append an issue for this backend.
+
+        Args:
+            code: the TS code.
+            msg: the message.
+        """
         self.issues.append(Issue(code, msg, self.backend.name))
 
     @property
     def codes(self) -> List[str]:
+        """Distinct codes of this backend's issues, in the order raised."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -433,10 +583,12 @@ class BackendInvariance:
 
     @property
     def failing(self) -> List[RowResult]:
+        """The (row, context) results that are not bitwise identical to the row alone."""
         return [r for r in self.rows if r.cmp.cls != BITWISE]
 
     @property
     def first_module(self) -> Optional[ModuleFinding]:
+        """The own cause module (every submodule invariant) with the worst class and noise ratio, or None."""
         # The own cause whose batch change stands furthest above its own noise floor: a float
         # level difference in an early Linear must not outrank a real dependence later on.
         own = [m for m in self.modules if m.own]
@@ -444,6 +596,7 @@ class BackendInvariance:
 
     @property
     def first_op(self) -> Optional[OpFinding]:
+        """The first op found inside `first_module`, else the first op found at all, or None."""
         fm = self.first_module
         for o in self.ops:
             if fm is not None and o.module == fm.key:
@@ -452,10 +605,12 @@ class BackendInvariance:
 
     @property
     def token_flips(self) -> int:
+        """Number of (row, context) results whose greedy decoded tokens differ from the row alone."""
         return sum(1 for r in self.rows if r.token_flip_step is not None)
 
     @property
     def argmax_flips(self) -> int:
+        """Total argmax flips over every (row, context) result."""
         return sum(r.argmax_flips for r in self.rows)
 
     def non_invariant_ops(self) -> List[Dict[str, Any]]:
@@ -473,6 +628,19 @@ class BackendInvariance:
 
 @dataclass
 class InvarianceReport:
+    """The result of `invariance` over every backend.
+
+    Args:
+        model_name: name shown for the model.
+        dtype: the model's dtype, in which every run is done.
+        contexts: the contexts each row was run in.
+        rows_checked: indices of the example rows checked.
+        decode_steps: greedy tokens decoded per run (0 for models that are not token models).
+        results: one `BackendInvariance` per backend run.
+        skipped: ``(backend, reason)`` for backends not run.
+        notes: notes for the reader.
+    """
+
     model_name: str
     dtype: torch.dtype
     contexts: List[Context]
@@ -484,12 +652,15 @@ class InvarianceReport:
 
     @property
     def status(self) -> str:
+        """``"error"`` if any backend errored, ``"invariant"`` if every backend is invariant, else
+        ``"not_invariant"``."""
         if any(r.status == ERROR for r in self.results):
             return ERROR
         return INVARIANT if all(r.status == INVARIANT for r in self.results) else "not_invariant"
 
     @property
     def codes(self) -> List[str]:
+        """Distinct codes over every backend, in order."""
         out: List[str] = []
         for r in self.results:
             for c in r.codes:
@@ -498,6 +669,7 @@ class InvarianceReport:
         return out
 
     def to_text(self) -> str:
+        """The report as human readable text, as printed by ``truestar invariance``."""
         lines = [f"truestar invariance: {self.model_name} ({str(self.dtype).replace('torch.', '')}),"
                  f" rows {self.rows_checked}, {len(self.contexts)} contexts: "
                  + ", ".join(c.name for c in self.contexts)]
@@ -982,6 +1154,16 @@ def invariance(
         decode_steps: greedy tokens to decode for token models (default 4, 0 disables).
         seq_pad: right padding of the token sequence for token models (default 5, 0 disables).
         try_flags: rerun with torch flag sets to see which, if any, fix the non invariance.
+        kwargs: keyword forward arguments, batched the same way as `inputs`.
+        backends: backend names to check (default: every available backend).
+        batch_dim: the batch dimension of the inputs.
+        drill: name the module and op responsible when a row is not bitwise identical.
+        seed: seed for the filler rows.
+        model_name: name shown in the report (default: the model's class name).
+        train: run in training mode (see `model`).
+
+    Returns:
+        An `InvarianceReport`.
     """
     inp = _parse_inputs(inputs, kwargs, batch_dim)
     if decode_steps is None:
@@ -1217,6 +1399,16 @@ def next_actions(rep: InvarianceReport, model_file: Optional[str] = None) -> Lis
 
 
 def to_agent(rep: InvarianceReport, model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The ``--format agent`` JSON document of an invariance report.
+
+    Args:
+        rep: the report.
+        model_file: the model file checked, written as an absolute path and used in next actions.
+
+    Returns:
+        A dict with schema_version, status, exit_code (0 invariant, 1 not invariant, 2 error), model,
+        settings, codes, issues, backends, skipped, notes and next_actions.
+    """
     from . import __version__
     from .agent import SCHEMA_VERSION, _torch_version
 

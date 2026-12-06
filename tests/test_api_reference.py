@@ -43,3 +43,11 @@ def test_pages_hold_no_machine_paths_or_addresses():
         assert " at 0x" not in text, name
         for marker in ("site-packages", "\\Users\\", "/home/", "/srv/"):
             assert marker not in text, (name, marker)
+
+
+def test_every_name_in_all_resolves():
+    """A name in a module's __all__ that the module cannot give back (truestar.onpolicy listed a
+    segment_linear that tp.py never defined) is a broken import for every reader."""
+    g = _gen()
+    missing = [(m, e["name"]) for m, _, _ in g.MODULES for e in g.describe(m)[1] if e["kind"] == "missing"]
+    assert missing == []

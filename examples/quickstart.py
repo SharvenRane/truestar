@@ -1,4 +1,4 @@
-"""The first ten minutes: a verified compiled training step, a call to the server, an export (docs/GETTING_STARTED.md).
+"""A verified compiled training step, a call to the server, an export (docs/GETTING_STARTED.md).
 
     python examples/quickstart.py        # CPU, about 30 s; needs numba: pip install "truestar[cpu-kernels]"
 
@@ -7,7 +7,7 @@ compiled for the CPU in float32 and checked against Truestar's float64 reference
 before any result is used. Part 2 starts `truestar serve` in this process on a free port (the tiny
 preset: random weights built from a config, a byte tokenizer, nothing downloaded), sends one
 completion request over HTTP and checks that a second, identical request returns the same bits. Part 3
-exports the trained model to a .tsx artifact, which is written only after it verifies, and runs the file in
+exports the trained model to a .tstar artifact, which is written only after it verifies, and runs the file in
 a runner that has no model class.
 """
 
@@ -99,14 +99,14 @@ def predict(p: net.spec, x: Tensor["B", D]) -> Tensor["B", C]:
 def export_once(params):
     from truestar.export import export, load
 
-    path = os.path.join(tempfile.mkdtemp(), "classifier.tsx")
+    path = os.path.join(tempfile.mkdtemp(), "classifier.tstar")
     export(predict, (params, torch.randn(2, D)), path, weights=["p"])   # raises, writing nothing, if it does not verify
     x = torch.randn(5, D)                          # another batch size than the example
     (out,) = load(path)(x)                         # a runner: the file holds the program and the trained weights
     with torch.no_grad():
         want = net(params, x)
     same = bool(torch.allclose(out, want, atol=1e-5))
-    print(f"export: verified .tsx written, no torch.export; the runner matches the trained model at batch 5: {same}")
+    print(f"export: verified .tstar written, no torch.export; the runner matches the trained model at batch 5: {same}")
     return same
 
 

@@ -42,7 +42,8 @@ def add_parser(sub) -> None:
                                                          "bisection (default 6)")
     c.add_argument("--top", type=int, default=60, help="units to list in the text report")
     c.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    c.add_argument("--format", choices=("text", "agent"), default="text")
+    c.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def _module_of(path: str):

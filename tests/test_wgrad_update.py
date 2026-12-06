@@ -126,6 +126,7 @@ class _SplitCheck:
 
     def __init__(self, k):
         self.kernel, self.backend, self.opts = k, "triton", {}
+        self._chk_cfg = {"SPLIT_K": 1}      # as the launch of a Triton contraction: its sum is judged by verify.sum_bound
 
 
 def _split_case(m=48, n=40, k=256):
@@ -222,9 +223,9 @@ def _separate_kernels(m=48, n=40, k=256):
 
 def test_split_check_decides_as_the_separate_kernels_do():
     """The split check is exactly as strict as the checks of the unfused gradient and update kernels:
-    the same verdict for planted errors from 10x to 10000x the measured rounding, in the product and
-    in the update. 10x the measured rounding is inside the derived bound of both (the product's
-    tolerance is about 100x its measured rounding here), 10x the tolerance is refused by both."""
+    the same verdict for planted errors from 1x to 1000x the measured rounding, in the product and
+    in the update: 1x passes, 10x and more is refused by both (the fixed tolerance was 100x the
+    measured rounding and refused from 1000x)."""
     from truestar.kernel.verify import KernelMismatchError
     kern, ins, outs, r = _split_case()
     grad, upd = _separate_kernels()
@@ -236,7 +237,7 @@ def test_split_check_decides_as_the_separate_kernels_do():
         except KernelMismatchError:
             return "refused"
     seen = []
-    for f in (10, 100, 1000, 10000):
+    for f in (1, 10, 100, 1000):
         g = _planted_at(outs["g"], f * r["g"])
         v2 = ins["v"] * 0.9 + g * 0.1
         p2 = ins["p"] - v2 * 0.01
@@ -249,7 +250,7 @@ def test_split_check_decides_as_the_separate_kernels_do():
                                                        {"v2": outs["v2"], "p2": pb}))
         assert (fused, fused_u) == (sep, sep_u), (f, fused, sep, fused_u, sep_u)
         seen.append((f, fused, fused_u))
-    assert seen[0][1:] == ("pass", "pass") and seen[-1][1:] == ("refused", "refused"), seen
+    assert seen[0][1:] == ("pass", "pass") and all(x[1:] == ("refused", "refused") for x in seen[1:]), seen
 
 
 def test_split_check_update_reads_the_stored_product_bits(monkeypatch):
@@ -648,32 +649,35 @@ def test_gpu_ts780_a_stray_reference_to_a_carried_copy_makes_capture_fail():
 
 
 def _ts780_stray_reference():
-    """TS780 made deterministic (2026-11-29): a carried value is written over its own buffer only
-    when the runtime holds its sole reference (memory.sole_owner counts references). The plain calls
-    before capture write the copy in place; a reference held only during capture makes the capture
-    write a new buffer, and capture refuses with TS780. An uncollected reference cycle has the same
-    effect at random, which is how the graph replay test of a step with copies failed now and then."""
+    """TS780 made deterministic: a carried value is written over its own buffer only when the
+    runtime holds its sole reference (memory.sole_owner counts references). The plain calls before
+    capture write it in place; a reference held only during capture makes the capture write a new
+    buffer, and capture refuses with TS780. Since 12-01 a value counts as written in place only when
+    its storage is the same one (train/compiled.py _same_buffer): the weight copies are written to
+    new tensors on every call and are never in place (before, a copy whose new tensor got its old
+    block back from the caching allocator looked in place, which is what this test relied on)."""
     from truestar.train.compiled import GraphCaptureError
     import gc
     torch.backends.cuda.matmul.allow_tf32 = False
     cs = _copies_graph_step()
-    for q in range(2):                      # the warmup plain calls: the copies are written in place
+    for q in range(2):                      # the warmup plain calls
         x, y = _batch(seed=q, device="cuda")
         cs(x, y, lr=1e-2)
-    copy = next(c for c in cs.step_def.weight_copies.values() if c in cs._aliased)   # one written in place
+    copies = set(cs.step_def.weight_copies.values())
+    assert not copies & cs._aliased, sorted(copies & cs._aliased)     # copies are new tensors each call
+    name = next(c for c in sorted(cs._aliased) if c in cs.carried)    # one written in place
     gc.collect()
-    stray = cs.state[copy]                  # held across the capture call only
+    stray = cs.state[name]                  # held across the capture call only
     x, y = _batch(seed=2, device="cuda")
-    with pytest.raises(GraphCaptureError, match=r"TS780.*" + copy.replace(".", r"\.")):
+    with pytest.raises(GraphCaptureError, match=r"TS780.*" + name.replace(".", r"\.")):
         cs(x, y, lr=1e-2)
     del stray
 
 
 @gpu
-@pytest.mark.xfail(strict=True, raises=Exception,
-                   reason="TS780 open (2026-11-29): with copies, capture moves 4.weight.lowp even with no stray "
-                          "reference and every cycle collected; not a garbage collection effect")
 def test_gpu_ts780_without_stray_references_the_copy_step_captures():
+    # TS780 fixed 12-01 (train/compiled.py _same_buffer): a copy written to a new tensor that got its
+    # old block back from the caching allocator is no longer taken for an in place write
     _in_fresh_process("_ts780_clean_capture")
 
 

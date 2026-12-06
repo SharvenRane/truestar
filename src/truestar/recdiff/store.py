@@ -29,7 +29,11 @@ VERSION = 1
 
 
 class RecordError(Exception):
-    """The file is not a valid recording (bad magic, version, truncation or checksum)."""
+    """The file is not a valid recording (bad magic, version, truncation or checksum).
+
+    Args:
+        *args: the message, as for Exception.
+    """
 
 
 class Unreplayable(Exception):

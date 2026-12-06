@@ -25,7 +25,7 @@ import numpy as np
 from ..kernel import ir, reference
 from ..kernel import triton_backend as tb
 from . import driver, ptx, spec, tile
-from .errors import LumenError, Unsupported
+from .errors import I32_MAX, LumenError, Unsupported, refuse_over_i32, require_sm80_forms
 
 _modules: Dict[str, "driver.Module"] = {}
 _lock = threading.Lock()
@@ -50,7 +50,19 @@ def _cdiv(a: int, b: int) -> int:
 
 
 class LumenKernel:
-    """A kernel IR kernel compiled by Lumen (tile loop shape)."""
+    """A kernel IR kernel compiled by Lumen (tile loop shape).
+
+    Calling it with the kernel's input tensors (positional in sorted input name order, or by name)
+    launches the PTX and returns ``{output name: tensor}``; PTX is generated, validated and JIT
+    loaded once per schedule and specialization.
+
+    Args:
+        k: the kernel IR kernel.
+        validate: run the translation validator on every PTX text built (ValidationError, TS1603).
+
+    Raises:
+        Unsupported: TS1600 when the kernel has no GPU loop shape or its loop shape is not a tile kernel.
+    """
 
     def __init__(self, k: ir.Kernel, validate: bool = True):
         self.kernel = k
@@ -153,6 +165,11 @@ class LumenKernel:
         ext = 1 if ext_size is None else (ext_size if isinstance(ext_size, int) else env[ext_size.name])
         tensors = {n: t for (n, _, _), t in zip(prog.inputs, ins)}
         tensors.update({o.name: t for o, t in zip(prog.outputs, outs)})
+        for buf, t in tensors.items():       # element offsets, rows and lanes are 32 bit in the PTX
+            refuse_over_i32(t, f"kernel {self.name}: {buf}")
+        if rows * ext > I32_MAX:
+            raise Unsupported("TS1600", f"kernel {self.name}: {rows} rows of {ext} elements do not "
+                                        f"fit 32 bit indices")
         spec_key = []
         aligned = True
         esize = 4
@@ -195,6 +212,7 @@ class LumenKernel:
         self.prog = self.progs[sched.mode == "looped"]
         t0 = time.perf_counter()
         text = ptx.generate(self.prog, sched, spec_d, arch)
+        require_sm80_forms(text, arch, f"kernel {self.name}")
         t1 = time.perf_counter()
         if self.validate:
             from . import validate
@@ -220,7 +238,15 @@ class LumenKernel:
     # ------------------------------------------------------------------ semantics
     def spec(self, inputs: Dict[str, np.ndarray], launch: Optional[_Launch] = None):
         """Spec emulator bits for the last launch's schedule (or the given one): (outputs, exact).
-        inputs by user name (float32 arrays holding the input values)."""
+        inputs by user name (float32 arrays holding the input values).
+
+        Args:
+            inputs: ``{input name: array}``; converted to float32.
+            launch: the launch whose schedule fixes the reduction trees; None is the last launch.
+
+        Raises:
+            LumenError: TS1607 when there was no launch yet and none is given.
+        """
         L = launch or self.last
         if L is None:
             raise LumenError("TS1607", "no launch yet: the declared trees follow the schedule")
@@ -236,6 +262,11 @@ class LumenKernel:
         return {inv[n]: v for n, v in outs.items()}, exact
 
     def reference(self, inputs: Dict[str, np.ndarray]):
+        """The kernel's real semantics in float64 (every rounding removed): ``{output name: array}``.
+
+        Args:
+            inputs: ``{input name: array}``; converted to float64.
+        """
         self.prog = self.base_prog
         shapes = {n: tuple(v.shape) for n, v in inputs.items()}
         _, env = self._env(shapes)
@@ -246,7 +277,15 @@ class LumenKernel:
 
 
 def compile(k: ir.Kernel, validate: bool = True) -> LumenKernel:
-    """Compile kernel k with Lumen. Raises Unsupported (TS1600/TS1601) for kernels outside E1."""
+    """Compile kernel k with Lumen. Raises Unsupported (TS1600/TS1601) for kernels outside E1.
+
+    Args:
+        k: the kernel IR kernel.
+        validate: run the translation validator on every PTX text built.
+
+    Returns:
+        A ``LumenKernel``; the PTX is built at its first call.
+    """
     return LumenKernel(k, validate=validate)
 
 
@@ -267,7 +306,12 @@ class Routed:
     Triton launch keeps Truestar's float64 verification of the first call, and Lumen's output
     must equal Triton's bit for bit; otherwise the signature stays on Triton (warning TS1610).
     The cross check always runs. Everything else (check, tolerance, keys)
-    delegates to the Triton kernel."""
+    delegates to the Triton kernel.
+
+    Args:
+        tk: the Triton CompiledKernel.
+        lk: the ``LumenKernel`` of the same kernel IR kernel.
+    """
 
     def __init__(self, tk, lk: LumenKernel):
         self._tk = tk
@@ -323,7 +367,16 @@ def _bits_equal(a, b) -> bool:
 
 def route(tk, k: ir.Kernel, opts: Dict):
     """Hook used by kernel.compile when TRUESTAR_LUMEN=1: wrap the Triton kernel in a Routed one
-    when Lumen covers the kernel, else return it unchanged (TS1610 noted only at call time)."""
+    when Lumen covers the kernel, else return it unchanged (TS1610 noted only at call time).
+
+    Args:
+        tk: the Triton CompiledKernel.
+        k: its kernel IR kernel.
+        opts: the compile options; any key other than ``deterministic`` and ``allow_tf32`` returns ``tk``.
+
+    Returns:
+        A ``Routed`` kernel, or ``tk`` when options, the driver or the kernel rule Lumen out.
+    """
     if set(opts) - _ROUTABLE_OPTS or not driver.available():
         return tk
     try:

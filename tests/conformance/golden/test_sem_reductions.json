@@ -1,0 +1,17 @@
+{
+ "reductions/amax_amin_specials": "ddc0c5be49fc33969c6640f1962e763bd5914bd02c1224c8aa79dce761d1a904",
+ "reductions/batch_norm": "d15119aed7a6d459d34bf8fb62e5831b8cd18b6f0cfa528d3f292427001e2e97",
+ "reductions/cumsum_fallback": "56f7f17bdd188241e47e7e31897e416fbeeacec81106ea341b14b69ad80b27a4",
+ "reductions/layer_norm_last": "dad4e660cb21cba77fd11d68af42b1cbd1c04ed9891028606b2c79bc2991c9fd",
+ "reductions/layer_norm_two_dims": "89cc0c3d0d2ffbbc1bf9bdef0f6b053e0c7430154c4ff837362a96395b5efef5",
+ "reductions/mean_wide_rows": "11d3086a3f15b53b25309f43be6f8a18df16d70bd536daa4ff367ecc8d532b72",
+ "reductions/multi_dims": "fa69bb1fe04654d8578e7b86e7d3ae81de693114d8de47eeede45ad908c085b6",
+ "reductions/osum_rows": "7271448871d0d5fa1997379896382b4076e6875c9bcc0ccd34d9d45bec70fdd7",
+ "reductions/rms_group_norm": "b096764bc833aa5a07ade0858c915187dbac953089efc3e030370e28d555ad94",
+ "reductions/softmax": "de1336d849dffcc17736dfa70f268e168040bcc1f246be8209b6322d877945f3",
+ "reductions/softmax_specials": "0d56fde0ee85ab630e95b4a1b048f030f3ee46be528d3c070b03e7aa7dd83807",
+ "reductions/sum_bf16_rows": "c7878ccddced47f27d78a7dcc8f9dac4a1eec425b41742250d2335f2aaf66bc5",
+ "reductions/sum_specials": "9bc8507e731839613bc9b39a4fb2b9b869f16e2e9f79ac86e39fa48aa60441ee",
+ "reductions/sum_spread": "4e0339af796987576cb940d2844dd59ec122dc297ede2d9494d3d1a1fde73fc4",
+ "reductions/sum_wide_rows": "879546f8a5e3428d332c1dc4ae13f6e00dd1bef3df5c22e94753a19289efc4fc"
+}

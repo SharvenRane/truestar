@@ -15,7 +15,7 @@ copied, and ``LoadReport.copied`` names it.
 ``load_weights(path, into=...)`` checks the file against what it is loaded into before anything is
 assigned, and lists every missing, unexpected, mistyped and misshapen tensor at once:
 
-* a native function (``@truestar.function``): its tensor parameters; symbolic dims must bind
+* a native function (``@truestar.native``): its tensor parameters; symbolic dims must bind
   consistently across all weights; parameters not in the file are the data inputs;
 * an IR program: its params (the importer names them like the module's ``state_dict``);
 * a ``torch.nn.Module``: its ``state_dict``. No silent dtype cast (``cast=True`` allows it).
@@ -57,7 +57,8 @@ NAMES = {v: k for k, v in DTYPES.items()}
 
 
 class SafetensorsError(CodedError, ValueError):
-    """A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable.
+    """A file or a load that is wrong. ``problems`` lists every one found; ``code`` is stable (a slug);
+    ``ts_code`` is the TS code, TS2177.
 
     Args:
         code: the stable slug of the problem (for example "safetensors_mismatch"), a str.
@@ -65,6 +66,8 @@ class SafetensorsError(CodedError, ValueError):
         problems: every problem found, one str each, default empty; the message shows the first 50.
         suggestion: how to fix it, a str, default empty; added to the message as a "fix:" line.
     """
+
+    ts_code = "TS2177"
 
     def __init__(self, code: str, summary: str, problems: Sequence[str] = (), suggestion: str = ""):
         self.code = code
@@ -82,9 +85,11 @@ class SafetensorsError(CodedError, ValueError):
         """The error as a JSON ready dict.
 
         Returns:
-            dict with "code", "summary", "problems" (every problem found) and "suggestion".
+            dict with "code" (the slug), "ts_code" (TS2177), "summary", "problems" (every problem found)
+            and "suggestion".
         """
-        return {"code": self.code, "summary": self.summary, "problems": self.problems, "suggestion": self.suggestion}
+        return {"code": self.code, "ts_code": self.ts_code, "summary": self.summary, "problems": self.problems,
+                "suggestion": self.suggestion}
 
 
 # --------------------------------------------------------------------------- header
@@ -92,6 +97,16 @@ class SafetensorsError(CodedError, ValueError):
 
 @dataclass(frozen=True)
 class Entry:
+    """One tensor of a safetensors header, as validated by ``read_header``.
+
+    Args:
+        name: the tensor's name.
+        dtype: its torch dtype.
+        shape: its shape.
+        begin: the start of its bytes, an offset into the data buffer.
+        end: the end of its bytes (exclusive), an offset into the data buffer.
+    """
+
     name: str
     dtype: torch.dtype
     shape: Tuple[int, ...]
@@ -468,7 +483,16 @@ def _check_saveable(tensors, meta, path) -> None:
 
 def plan_shards(tensors: Mapping[str, torch.Tensor], max_shard_bytes: int) -> List[List[str]]:
     """Which tensors go in which shard: names in sorted order, a shard closed when the next tensor
-    would pass ``max_shard_bytes``; a tensor larger than that has a shard of its own."""
+    would pass ``max_shard_bytes``; a tensor larger than that has a shard of its own.
+
+    Args:
+        tensors: a mapping from name to torch tensor; only sizes in bytes are read.
+        max_shard_bytes: the most bytes of tensor data per shard, a positive int.
+    Returns:
+        a list of shards, each a list of tensor names.
+    Raises:
+        SafetensorsError: code "safetensors_cannot_save" when max_shard_bytes is not a positive int.
+    """
     if not isinstance(max_shard_bytes, int) or isinstance(max_shard_bytes, bool) or max_shard_bytes < 1:
         raise SafetensorsError("safetensors_cannot_save", "max_shard_bytes must be a positive int:",
                                [f"got {max_shard_bytes!r}"])
@@ -585,7 +609,15 @@ def save_sharded_async(tensors: Mapping[str, torch.Tensor], folder: str, *, max_
 
 def weyl(shape: Sequence[int], dtype: torch.dtype, salt: int, int_high: int = 2) -> torch.Tensor:
     """Inputs from a formula, the same bits on every machine: entry i of input number ``salt`` is
-    ``frac(0.5 + (i + 7919 salt) / golden ratio)`` mapped to [-1, 1), computed in float64."""
+    ``frac(0.5 + (i + 7919 salt) / golden ratio)`` mapped to [-1, 1), computed in float64.
+
+    Args:
+        shape: the output shape.
+        dtype: the output dtype; a float dtype gets [-1, 1), bool gets u > 0.5, an integer dtype
+            gets floor(u * int_high), with u the fraction in [0, 1).
+        salt: the input's number, which shifts the sequence.
+        int_high: the exclusive upper end of integer values.
+    """
     n = math.prod(shape)
     i = torch.arange(n, dtype=torch.float64) + 7919.0 * salt
     u = torch.remainder(0.5 + i * 0.6180339887498949, 1.0)
@@ -624,7 +656,21 @@ def _run_target(into, weights: Mapping[str, torch.Tensor], spec: Dict[str, Any])
 def make_check(into, weights: Mapping[str, torch.Tensor], inputs: Optional[Sequence[torch.Tensor]] = None,
                sizes: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """The reference record: input shapes and the outputs of ``into`` with ``weights`` on regenerated
-    inputs. Modules need example ``inputs`` (only their shapes and dtypes are used)."""
+    inputs. Modules need example ``inputs`` (only their shapes and dtypes are used).
+
+    Args:
+        into: an ``nn.Module`` in eval mode, or a Truestar native function (inputs from its signature).
+        weights: a mapping from name to torch tensor, passed as the module's state or the function's
+            keyword arguments.
+        inputs: example inputs of a module, default None.
+        sizes: values for a native function's symbolic dims not fixed by the weights, default None (2).
+    Returns:
+        the record, a dict with "version", "generator", "inputs" (name, dtype, shape) and "outputs"
+        (shape, dtype, stride and sampled values as float hex strings).
+    Raises:
+        SafetensorsError: "safetensors_check_training", "safetensors_check_names" or
+            "safetensors_check_inputs" when a module record cannot be made.
+    """
     if isinstance(into, torch.nn.Module):
         if into.training:
             raise SafetensorsError("safetensors_check_training", "the module is in training mode, so its outputs are "
@@ -679,7 +725,19 @@ def _bind_function(fn, weights: Mapping[str, Any], sizes: Dict[str, int]) -> Dic
 
 
 def run_check(into, weights: Mapping[str, torch.Tensor], spec: Dict[str, Any]) -> List[float]:
-    """Rerun the record; returns the relative error per output. Raises on a mismatch."""
+    """Rerun the record; returns the relative error per output. Raises on a mismatch.
+
+    Args:
+        into: the module or native function to run, as for make_check.
+        weights: a mapping from name to torch tensor.
+        spec: the record made by make_check.
+    Returns:
+        the largest error over the largest recorded magnitude, per output (inf for a shape or
+        non finite mismatch).
+    Raises:
+        SafetensorsError: code "safetensors_check_failed" when an output count, shape or value is
+            beyond its dtype's tolerance.
+    """
     outs = _run_target(into, weights, spec)
     if len(outs) != len(spec["outputs"]):
         raise SafetensorsError("safetensors_check_failed", f"the model returns {len(outs)} outputs, the record has "
@@ -713,7 +771,8 @@ def run_check(into, weights: Mapping[str, torch.Tensor], spec: Dict[str, Any]) -
 
 
 def save_weights(path: str, weights: Mapping[str, torch.Tensor], *, check=None, check_inputs=None,
-                 sizes: Optional[Dict[str, int]] = None, metadata: Optional[Mapping[str, str]] = None) -> str:
+                 sizes: Optional[Dict[str, int]] = None, metadata: Optional[Mapping[str, str]] = None,
+                 arith_profile=None) -> str:
     """``save_file`` plus, with ``check=model``, the reference record in ``__metadata__``.
 
     Args:
@@ -723,12 +782,16 @@ def save_weights(path: str, weights: Mapping[str, torch.Tensor], *, check=None, 
         check_inputs: example inputs for the record, needed for a module, default None.
         sizes: values for the symbolic dims of the example inputs, a dict, default None.
         metadata: a mapping from str to str stored under __metadata__, default None.
+        arith_profile: a ``truestar.arithprofile.ArithProfile`` stored under ``truestar.arith_profile``, the
+            accumulation the declared layers were trained with (docs/ARITH_PROFILE.md), default None (no profile).
     Returns:
         path.
     Raises:
         SafetensorsError: code "safetensors_cannot_save" (see save_file) or one of the "safetensors_check_*" codes when the record cannot be made.
     """
     meta = dict(metadata or {})
+    if arith_profile is not None:
+        meta.update(arith_profile.to_metadata())
     if check is not None:
         meta[CHECK_KEY] = json.dumps(make_check(check, weights, check_inputs, sizes), separators=(",", ":"))
     return save_file(weights, path, meta)
@@ -748,6 +811,7 @@ class LoadedWeights(Mapping[str, torch.Tensor]):
         check_errors: per output, the relative error against the recorded reference, a list of float; None when the file has no record.
         program: for an IR program target, the program with these parameters; default None.
         tied: module names filled through a tied weight, mapped to the file name used, a dict, default empty.
+        arith_profile: the ``truestar.arithprofile.ProfileReport`` when the file declares a reference arithmetic profile, default None.
     """
 
     tensors: Dict[str, torch.Tensor]
@@ -756,6 +820,7 @@ class LoadedWeights(Mapping[str, torch.Tensor]):
     check_errors: Optional[List[float]]   # per output; None when the file has no record
     program: Any = None                  # for an IR program: the program with these params
     tied: Dict[str, str] = field(default_factory=dict)   # module names filled through a tied weight
+    arith_profile: Any = None            # the ProfileReport when the file declares a reference arithmetic
 
     def __getitem__(self, k):
         return self.tensors[k]
@@ -776,7 +841,7 @@ def _targets(into) -> Tuple[str, Dict[str, Tuple[torch.dtype, tuple]]]:
         return "program", {p.name: (p.type.dtype, tuple(p.type.shape)) for p in into.params}
     if isinstance(into, torch.nn.Module):
         return "module", {k: (v.dtype, tuple(v.shape)) for k, v in into.state_dict().items()}
-    raise TypeError(f"load_weights loads into a native function, an IR program or a torch.nn.Module, "
+    raise TypeError(f"[TS1818] load_weights loads into a native function, an IR program or a torch.nn.Module, "
                     f"got {type(into).__name__}")
 
 
@@ -800,7 +865,7 @@ def _rename_all(tensors: Dict[str, torch.Tensor], rename, path: str) -> Dict[str
     elif callable(rename):
         fn = rename
     else:
-        raise TypeError(f"rename must be a callable or a dict of name prefixes, got {type(rename).__name__}")
+        raise TypeError(f"[TS1818] rename must be a callable or a dict of name prefixes, got {type(rename).__name__}")
     out: Dict[str, torch.Tensor] = {}
     came: Dict[str, str] = {}
     problems = []
@@ -830,6 +895,7 @@ def _read_checkpoint(path: str, device, mmap: bool, rep: LoadReport) -> Dict[str
     ck = open_checkpoint(path)
     out: Dict[str, torch.Tensor] = {}
     rep.metadata = {}
+    _merge_profile_key(ck, path, rep)
     for f in ck.files:
         part = LoadReport(f.path)
         got = load_file(f.path, device=device, mmap=mmap, report=part)
@@ -838,13 +904,47 @@ def _read_checkpoint(path: str, device, mmap: bool, rep: LoadReport) -> Dict[str
         rep.bytes += part.bytes
         rep.copied += part.copied
         if len(ck.files) == 1:
-            rep.metadata = part.metadata
+            rep.metadata = dict(part.metadata, **rep.metadata)
     rep.mmap = mmap
     return out
 
 
+def _merge_profile_key(ck, path: str, rep: LoadReport) -> None:
+    """A reference arithmetic profile in any shard (or the index) holds for the checkpoint; shards that
+    declare different profiles are TS1104, so no shard's declaration is dropped."""
+    from ..arithprofile import META_KEY, ArithProfileError
+
+    found = {f.path: f.metadata[META_KEY] for f in ck.files if META_KEY in f.metadata}
+    if META_KEY in ck.index_metadata:
+        found[str(path)] = ck.index_metadata[META_KEY]
+    if len(set(found.values())) > 1:
+        raise ArithProfileError("TS1104", f"{path}: the shards declare different reference arithmetic "
+                                f"profiles ({', '.join(sorted(found))})")
+    if found:
+        rep.metadata[META_KEY] = next(iter(found.values()))
+
+
+def _refuse_profile_off_cpu(path: str, device) -> None:
+    """TS1106 when the checkpoint at ``path`` declares a reference arithmetic profile and ``device`` is not the
+    CPU (the headers are read; no tensor is)."""
+    from ..arithprofile import META_KEY, ArithProfile, _refuse_device
+
+    if os.path.isdir(path) or str(path).endswith(".json"):
+        from .safetensors_np import open_checkpoint
+
+        ck = open_checkpoint(path)
+        metas = [f.metadata for f in ck.files] + [ck.index_metadata]
+    else:
+        metas = [read_header(path)[1]]
+    for meta in metas:
+        if META_KEY in meta:
+            ArithProfile.from_metadata(meta)
+            _refuse_device(device, str(path))
+
+
 def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bool = True, cast: bool = False,
-                 verify: bool = True, assign: bool = False, rename=None) -> LoadedWeights:
+                 verify: bool = True, assign: bool = False, rename=None,
+                 allow_published_model: bool = False) -> LoadedWeights:
     """Load ``path`` into a native function, an IR program or a module, after checking every tensor.
 
     path: a .safetensors file, or a Hugging Face sharded checkpoint (its folder or its
@@ -857,6 +957,12 @@ def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bo
     prefixes, applied before the check, for checkpoints whose names differ from the target's
     (``{"model.": ""}``).
 
+    A file whose metadata declares a reference arithmetic profile (``truestar.arith_profile``,
+    docs/ARITH_PROFILE.md) is honoured or refused before anything is loaded: into a module on the CPU
+    the declared layers are replaced by ``truestar.arithprofile.EmulatedLinear`` layers holding the same
+    parameters (``out.arith_profile`` says which); any other target or device is TS1106, an unvalidated
+    unit TS1105, a malformed profile TS1104. A file without it loads exactly as before.
+
     Args:
         path: a .safetensors file, or a Hugging Face sharded checkpoint (its folder or its model.safetensors.index.json).
         into: a native function, an IR program or a torch module to load into.
@@ -867,15 +973,27 @@ def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bo
         verify: rerun the reference record when the file has one, default True.
         assign: a module takes the loaded tensors themselves (zero copy from the memory map) instead of copying into its parameters, default False.
         rename: a callable (file name to name in the target, None leaves the tensor out) or a dict of name prefixes, applied before the check, default None.
+        allow_published_model: emulate a declared unit that follows a published description Truestar never validated on a device (it carries TS1094), default False (TS1105).
     Returns:
         a LoadedWeights.
     Raises:
         SafetensorsError: code "safetensors_mismatch" when names, dtypes or shapes do not fit the target or a rename is not one to one (nothing is loaded), "safetensors_check_failed" when the loaded weights do not reproduce the recorded outputs, "safetensors_check_unsupported" (a record on an IR program), or a file error from read_header.
     """
     rep = LoadReport(path)
+    if torch.device(device).type != "cpu":   # a declared arithmetic is refused before any tensor reaches the device
+        _refuse_profile_off_cpu(path, device)
     tensors = _rename_all(_read_checkpoint(path, device, mmap, rep), rename, path)
     meta = rep.metadata
     kind, targets = _targets(into)
+    profile_plan = None
+    if meta and "truestar.arith_profile" in meta:   # a declared arithmetic: honoured or refused, never dropped
+        from .. import arithprofile
+
+        profile = arithprofile.ArithProfile.from_metadata(meta)
+        if kind != "module":
+            arithprofile.refuse_if_declared(meta, f"{path} loaded into a {kind}")
+        arithprofile.plan(into, profile, device=device, allow_published_model=allow_published_model)
+        profile_plan = profile
     problems = []
     for n in sorted(set(tensors) - set(targets)):
         problems.append(f"{n}: in the file but not in the {kind} ({_fmt(tensors[n].dtype, tensors[n].shape)})")
@@ -942,4 +1060,9 @@ def load_weights(path: str, into, *, device="cpu", mmap: bool = True, strict: bo
             raise SafetensorsError("safetensors_mismatch", "load_state_dict disagreed with the check",
                                    left + list(res.unexpected_keys))
         out.tied = tied
+        if profile_plan is not None:
+            from .. import arithprofile
+
+            out.arith_profile = arithprofile.apply(into, profile_plan, device=device,
+                                                   allow_published_model=allow_published_model)
     return out

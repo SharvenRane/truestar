@@ -20,7 +20,13 @@ def _run(ladder_off, monkeypatch):
         ck = compiler.compile(k, "cuda", tune=False, **kw)
         args = [(torch.randn(tuple(shapes[b.name]), device="cuda", generator=g) * 0.5).to(getattr(torch, b.dtype))
                 for b in k.inputs]
-        res = ck(*args)
+        try:
+            res = ck(*args)
+        except tb.ConfigResourceError as e:     # a T4's 64 KiB: TS700, the case has no launch here
+            if "TS700" not in str(e) or "shared memory" not in str(e):
+                raise
+            out[name] = ("TS700", "", "", 0)
+            continue
         res = res if isinstance(res, (tuple, list)) else (res,)
         h = hashlib.sha256()
         for r in res:

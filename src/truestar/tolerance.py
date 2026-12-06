@@ -1,4 +1,4 @@
-"""Derived tolerances: `truestar.assert_close(fn, inputs, out)` with no rtol or atol to guess.
+"""Derived tolerances: `truestar.assert_derived_close(fn, inputs, out)` with no rtol or atol to guess.
 
 The question a tolerance answers is "how far from exact can a correct implementation of fn be, on
 these inputs, in this precision?". Truestar answers it per element, from fn itself:
@@ -21,7 +21,10 @@ with SAMPLES degrees of freedom, and the multiple is that distribution's quantil
 elements (element_lambda: 8 for small outputs, larger for outputs of many elements). So the rounded run itself always passes, a near tie that the rounded run flips is allowed, and a
 broad accuracy loss (float16 accumulation, TF32 where IEEE float32 was required) fails even when
 each element alone is small. The model is conservative (unit roundoff as the standard deviation of
-a rounding error whose true deviation is u / sqrt(3)), so LAMBDA = 8 sits far out in the tail.
+a rounding error whose true deviation is u / sqrt(3)), so LAMBDA = 8 sits far out in the tail. The
+running sums of a round to nearest accumulation (sums, norms, float32 matmuls without TF32) take
+u / sqrt(3) per step in their probabilistic tier (NEAREST_STEP), the step model of the kernel
+check's sum bound; their rigorous tier and every other op keep u.
 
 Failures say which elements, by how much (also in ulps), whether the error looks like reordering
 noise, where in the tensor the bad elements sit (a tail, one index, a diagonal), and which policy
@@ -112,7 +115,7 @@ _PRECISION_ORDER = [torch.float64, torch.float32, torch.bfloat16, torch.float16]
 
 
 class ToleranceError(AssertionError):
-    """`truestar.assert_close` failed: the output is further off than a correct implementation of
+    """`truestar.assert_derived_close` failed: the output is further off than a correct implementation of
     fn can be on these inputs. `report` holds the full CloseReport."""
 
     def __init__(self, message: str, report: "CloseReport"):
@@ -315,6 +318,8 @@ _MATMUL = {"aten.mm", "aten.bmm", "aten.addmm", "aten.baddbmm", "aten.addbmm", "
            "aten.dot", "aten.mv", "aten.addmv", "aten.linear"}
 _CONV = {"aten.convolution", "aten._convolution", "aten.conv2d", "aten.conv1d", "aten.conv3d"}
 _SUM = {"aten.sum", "aten.mean", "aten.nansum", "aten.cumsum", "aten.logsumexp"}
+# A running product: element i of the scan is i multiplies of the prefix (_cumprod_sigma).
+_CUMPROD = {"aten.cumprod"}
 _SOFTMAX = {"aten._softmax", "aten._log_softmax", "aten.softmax", "aten.log_softmax",
             "aten._safe_softmax"}
 _NORM = {"aten.native_layer_norm", "aten.native_group_norm", "aten._fused_rms_norm"}
@@ -333,7 +338,7 @@ _VAR = {"aten.var", "aten.std", "aten.var_mean", "aten.std_mean", "aten.norm",
 # per derivation; calls past the cap recompute their sigma in every run from that run's own
 # inputs, the rule derive(memo=False) applies to every call (docs/VERIFY_COST.md). Before the cap
 # the memo of a resnet18 training step at batch 32 held about 20 GB (one tensor per op call).
-_MEMO_PACKETS = _MATMUL | _CONV | _SUM | _NORM | _BATCH_NORM | _VAR | _SOFTMAX
+_MEMO_PACKETS = _MATMUL | _CONV | _SUM | _CUMPROD | _NORM | _BATCH_NORM | _VAR | _SOFTMAX
 MEMO_MB = 1024
 _RECOMPUTE = object()
 
@@ -373,7 +378,100 @@ def _env_mb(name: str, default: Optional[float]) -> Optional[int]:
 _GUARD: Dict[str, Any] = {"depth": 0}
 
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+CGROUP_SELF = "/proc/self/cgroup"
+CGROUP_V1_UNLIMITED = 1 << 60   # cgroup v1 writes "no limit" as a page rounded LONG_MAX
+
+
+def _cgroup_left() -> Optional[int]:
+    """Bytes this process may still allocate under its Linux cgroup memory limits, or None without a
+    limit. cgroup v2 (the "0::" line of /proc/self/cgroup): memory.max less memory.current, for its
+    own cgroup and every parent that sets one. cgroup v1 (a line whose controllers include
+    "memory"), when no v2 limit is found: memory.limit_in_bytes less memory.usage_in_bytes under
+    CGROUP_ROOT/memory, again for the cgroup and its parents. The smallest of them is what is left.
+    A job under a hard cap (systemd-run -p MemoryMax, a container) is killed by the kernel at the
+    cap while the host still reports plenty available, so the guards read the cap too (2026-11-30:
+    the 94M Llama first call under an 8 GB cap was killed instead of refused with TS1650)."""
+    try:
+        with open(CGROUP_SELF) as f:
+            lines = [ln.rstrip("\n") for ln in f]
+    except OSError:
+        return None
+    v2 = v1 = None
+    for ln in lines:
+        parts = ln.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[0] == "0" and parts[1] == "":
+            v2 = parts[2].strip()
+        elif "memory" in parts[1].split(","):
+            v1 = parts[2].strip()
+    left = None
+    if v2 is not None:
+        left = _cgroup_walk(CGROUP_ROOT, v2, "memory.max", "memory.current")
+    if left is None and v1 is not None:
+        import os
+        left = _cgroup_walk(os.path.join(CGROUP_ROOT, "memory"), v1, "memory.limit_in_bytes",
+                            "memory.usage_in_bytes")
+    return left
+
+
+def _cgroup_walk(root: str, rel: str, cap_file: str, use_file: str) -> Optional[int]:
+    """The smallest (cap less use plus reclaimable page cache) over the cgroup ``rel`` under ``root``
+    and its parents that set a cap ("max" or a v1 value of CGROUP_V1_UNLIMITED or more is no cap),
+    None when none does. The use counts the group's page cache, and the kernel drops its inactive
+    file pages before it kills anything under the cap, so they are room, as MemAvailable counts
+    them for the whole host (2026-12-01, found by a development branch: pytest workers sharing one 8 GB
+    scope were refused with TS1650 at 0.16 GB 'left' after reading files)."""
+    import os
+    left = None
+    path = rel
+    while True:
+        d = os.path.join(root, path.lstrip("/"))
+        try:
+            with open(os.path.join(d, cap_file)) as f:
+                cap = f.read().strip()
+            if cap != "max" and int(cap) < CGROUP_V1_UNLIMITED:
+                with open(os.path.join(d, use_file)) as f:
+                    cur = int(f.read().strip())
+                v = max(0, int(cap) - cur + _cgroup_inactive_file(d))
+                left = v if left is None else min(left, v)
+        except (OSError, ValueError):
+            pass
+        if path in ("", "/"):
+            break
+        path = os.path.dirname(path.rstrip("/")) or "/"
+    return left
+
+
+def _cgroup_inactive_file(d: str) -> int:
+    """Inactive file page bytes of the cgroup at ``d`` from its memory.stat: cgroup v2's
+    inactive_file, or v1's total_inactive_file (its subtree, as usage_in_bytes is) and else
+    inactive_file. 0 when the file or the field is missing or unreadable."""
+    import os
+    found: Dict[str, int] = {}
+    try:
+        with open(os.path.join(d, "memory.stat")) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] in ("inactive_file", "total_inactive_file"):
+                    found[parts[0]] = max(0, int(parts[1]))
+    except (OSError, ValueError):
+        return 0
+    return found.get("total_inactive_file", found.get("inactive_file", 0))
+
+
 def _host_available() -> Optional[int]:
+    """Bytes of host memory available: the smaller of what the system reports (_system_available)
+    and what the process's cgroup memory limit leaves (_cgroup_left)."""
+    sys_avail = _system_available()
+    left = _cgroup_left()
+    if left is None:
+        return sys_avail
+    return left if sys_avail is None else min(sys_avail, left)
+
+
+def _system_available() -> Optional[int]:
     """Bytes of host memory available. psutil when installed, else the system's own query
     (Windows GlobalMemoryStatusEx, Linux /proc/meminfo): without one the TS1650 host guards were
     silently off (a G14 environment without psutil, 2026-11-28). None only when no query works."""
@@ -508,13 +606,23 @@ def _nbytes64(obj) -> int:
     return sum(t.numel() * 8 for t in flatten_tensors(obj) if isinstance(t, torch.Tensor))
 
 
-def _preflight(args, kwargs, likes, device) -> None:
+def _input_copy_bytes(fn, args, kwargs, device) -> int:
+    """Bytes of the float64 copy of the inputs a CPU derivation makes per run: none when fn widens
+    each input itself at its first reader (``fn.lazy_inputs``, the reference interpreter: derive
+    hands it the caller's tensors, which the host already holds), else every input in float64."""
+    if getattr(fn, "lazy_inputs", False) and torch.device(device).type == "cpu":
+        return 0
+    return _nbytes64((args, kwargs))
+
+
+def _preflight(args, kwargs, likes, device, fn=None) -> None:
     """The derivation holds at least four float64 copies of the outputs (reference, rounded run,
     the sum of squares that becomes sigma, the run in flight) and one of the inputs on top of what
-    the program itself needs: refuse at once when the host cannot hold that (CPU derivations)."""
+    the program itself needs: refuse at once when the host cannot hold that (CPU derivations).
+    The inputs are not counted when fn widens them itself (_input_copy_bytes)."""
     if torch.device(device).type != "cpu" or not likes:
         return
-    need = 4 * _nbytes64(likes) + _nbytes64((args, kwargs)) + block_budget_bytes()
+    need = 4 * _nbytes64(likes) + _input_copy_bytes(fn, args, kwargs, device) + block_budget_bytes()
     _guard_memory(need)
 
 
@@ -534,7 +642,10 @@ def _guarded_run_mode():
 
 def memo_budget_bytes(device=None) -> int:
     """TRUESTAR_VERIFY_MEMO_MB (default 1024); on a CUDA device also at most a quarter of its free
-    memory, so the memo never pushes the derivation off a shared GPU."""
+    memory, so the memo never pushes the derivation off a shared GPU. Not sized from the host's
+    free memory (2026-11-30): a sigma past the budget is recomputed from that run's own inputs,
+    within 1e-3 but not bitwise the same (tests/test_verifycost.py), so a memory sized memo would
+    make a bound depend on what else the host was running."""
     import os
     try:
         b = int(float(os.environ.get("TRUESTAR_VERIFY_MEMO_MB", MEMO_MB)) * 2 ** 20)
@@ -598,6 +709,11 @@ def _tf32_sq(t: torch.Tensor) -> torch.Tensor:
 
 
 CHUNK = 32  # partial sums are checkpointed every CHUNK terms of a reduction
+# Standard deviation of one round to nearest step of a running sum, over u_acc |s|: the discarded
+# part is uniform over the ulp, |d| <= u_acc |s|, so its variance is at most u_acc^2 s^2 / 3. This is
+# the step model the kernel check's sum bound uses (kernel/verify.py sum_bound: "variance at most
+# u^2 / 3"); the probabilistic tiers below share it where the accumulator rounds to nearest.
+NEAREST_STEP = 1.0 / math.sqrt(3.0)
 
 
 def _independent(n_nz: torch.Tensor, s1: torch.Tensor, s2: torch.Tensor,
@@ -615,7 +731,7 @@ def _independent(n_nz: torch.Tensor, s1: torch.Tensor, s2: torch.Tensor,
 
 
 def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float,
-                       want_sq: bool = False):
+                       want_sq: bool = False, nearest: bool = False):
     """Accumulation error of sum_k x[..., k] y[..., k, :], in two tiers.
 
     Rigorous (running error analysis, Wilkinson; Higham, Accuracy and Stability, sec. 3.3):
@@ -628,6 +744,10 @@ def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float,
     Probabilistic (Higham and Mary 2019): when the step errors are independent with mean zero,
     the error has standard deviation about u_acc sqrt(sum_k s_k^2), bounded the same way by
     u_acc sqrt(CHUNK sum_b (|s_b| + a_b)^2): about sqrt(K) times tighter than R on random data.
+    `nearest` (the accumulator rounds to nearest: IEEE float32 or float64 FMA, no TF32, no 16 bit
+    tensor core products, which truncate): each step's deviation is NEAREST_STEP u_acc |s_k|, the
+    shared step model of the kernel check's sum bound, so the probabilistic tier is NEAREST_STEP
+    times the one above. Truncating accumulators keep the step u_acc (their error is not mean zero).
 
     The probabilistic tier is used where `_independent` says its assumption holds; elsewhere R
     (a constant tensor, where every step rounds the same way, needs it: held out sums, means and
@@ -648,12 +768,12 @@ def _partial_sum_sigma(x: torch.Tensor, y: torch.Tensor, u_acc: float,
     tn = max(1, min(n, ops // max(1, yb_n * k), elems // nbatch))
     tm = max(1, min(m, ops // max(1, xb_n * k), elems // max(1, nbatch * tn)))
     if tm >= m and tn >= n:
-        return _partial_sum_tile(x, y, u_acc, want_sq)
+        return _partial_sum_tile(x, y, u_acc, want_sq, nearest)
     sig = torch.empty(batch + (m, n), dtype=x.dtype, device=x.device)
     sq = torch.empty_like(sig) if want_sq else None
     for m0 in range(0, m, tm):
         for n0 in range(0, n, tn):
-            r = _partial_sum_tile(x[..., m0:m0 + tm, :], y[..., :, n0:n0 + tn], u_acc, want_sq)
+            r = _partial_sum_tile(x[..., m0:m0 + tm, :], y[..., :, n0:n0 + tn], u_acc, want_sq, nearest)
             if want_sq:
                 sig[..., m0:m0 + tm, n0:n0 + tn] = r[0]
                 sq[..., m0:m0 + tm, n0:n0 + tn] = r[1]
@@ -680,7 +800,7 @@ def block_budget_bytes() -> int:
     return int(max(1.0, b) * 2 ** 20)
 
 
-def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: bool):
+def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: bool, nearest: bool = False):
     """_partial_sum_sigma on one output tile: the chunks one by one with the running sum and both
     bounds updated in place (no output sized temporary per chunk), or, when the tile is small, a
     block of chunks at once (_partial_sum_sigma_blocked)."""
@@ -692,19 +812,23 @@ def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: b
     per = max(1, math.prod(torch.broadcast_shapes(x.shape[:-2], y.shape[:-2]))) * x.shape[-2] * y.shape[-1]
     cap = min(SIGMA_BLOCK_ELEMENTS, max(1, block_budget_bytes() // (8 * _TILE_ARRAYS)))
     if k > CHUNK and cap // per >= 2:
-        s, acc, lin, smax = _partial_sum_sigma_blocked(x, y, cap)
+        s, acc, lin, smax, ex = _partial_sum_sigma_blocked(x, y, cap)
     else:
-        s = acc = lin = smax = p = a = t = None
+        s = acc = lin = smax = p = a = t = ex = None
         for k0 in range(0, k, CHUNK):
             xb, yb = x[..., k0:k0 + CHUNK], y[..., k0:k0 + CHUNK, :]
             w = float(xb.shape[-1])
+            qb = torch.matmul(xb * xb, yb * yb)
             if s is None:
                 s = torch.matmul(xb, yb)
                 p, a, t = torch.empty_like(s), torch.empty_like(s), torch.empty_like(s)
                 acc, lin = torch.zeros_like(s), torch.zeros_like(s)
+                ex = _chunk_square_sum(w, torch.zeros_like(s), s, qb)
             else:
                 torch.matmul(xb, yb, out=p)
+                ex.add_(_chunk_square_sum(w, s, p, qb))
                 s.add_(p)
+            del qb
             torch.matmul(xb.abs(), yb.abs(), out=a)
             torch.abs(s, out=t)
             smax = t.clone() if smax is None else torch.maximum(smax, t, out=smax)
@@ -715,9 +839,22 @@ def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: b
     nz = torch.matmul((x != 0).to(x.dtype), (y != 0).to(y.dtype))
     sq = torch.matmul(x * x, y * y)
     ok = _independent(nz, s, sq, smax, u_acc)
-    del nz, s, smax
-    sig = torch.where(ok, acc.sqrt_().mul_(u_acc), lin.mul_(u_acc))
+    prob = torch.minimum(acc, ex).sqrt_().mul_(u_acc * (NEAREST_STEP if nearest else 1.0))
+    del nz, s, smax, ex
+    sig = torch.where(ok, prob, lin.mul_(u_acc))
     return (sig, sq) if want_sq else sig
+
+
+def _chunk_square_sum(w, s0: torch.Tensor, c: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Expected sum_j (s0 + P_j)^2 over the w steps of one chunk, P_j the partial sums of its terms taken in
+    random order (terms with sum c and sum of squares q): w s0^2 + s0 c (w + 1) + w c^2 / 3 + max(w q / 2 - c^2 / 2,
+    0) (E P_j = j c / w; E sum_j P_j^2 is the exchangeable running sum model of the kernel check's sum bound,
+    kernel/verify.py sum_bound). The running sum s0 entering the chunk is the true one (checkpointed every CHUNK
+    terms), so an order that grows and then cancels keeps its large partial sums; only the order inside a chunk
+    is modelled. The older chunk term w (|s_b| + a_b)^2 replaces every partial sum by the chunk's absolute sum:
+    about 4x this at K = 64, so a float32 row 10x the rounding passed (credibility_0.3 GAP)."""
+    cc = c * c
+    return (w * s0 * s0 + s0 * c * (w + 1) + w * cc / 3.0 + (w * q / 2.0 - cc / 2.0).clamp_min(0.0)).clamp_min(0.0)
 
 
 def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
@@ -725,8 +862,8 @@ def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
     products of a block are one batched matmul and the running sums one cumsum (the sequential sum
     of the loop: the block starts from the previous block's last running sum), instead of a Python
     loop of small matmuls (651 such calls took half of a resnet18 step's derivation on the CPU).
-    At most `cap` chunk products are held at once. Returns (s, acc, lin, smax): the final running
-    sum, sum_b w_b m_b^2, sum_b w_b m_b and max_b |s_b| (m_b = |s_b| + a_b)."""
+    At most `cap` chunk products are held at once. Returns (s, acc, lin, smax, ex): the final running
+    sum, sum_b w_b m_b^2, sum_b w_b m_b and max_b |s_b| (m_b = |s_b| + a_b), and ex = sum_b of _chunk_square_sum."""
     k = x.shape[-1]
     nb = -(-k // CHUNK)
     pad = nb * CHUNK - k
@@ -741,11 +878,13 @@ def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
     out_shape = torch.broadcast_shapes(X.shape[:-3], Y.shape[:-3]) + (X.shape[-2], Y.shape[-1])
     per = max(1, math.prod(out_shape))
     step = max(1, (cap or SIGMA_BLOCK_ELEMENTS) // per)
-    s = acc = lin = smax = None
+    s = acc = lin = smax = ex = None
     for b0 in range(0, nb, step):
         xb, yb = X[..., b0:b0 + step, :, :], Y[..., b0:b0 + step, :, :]
         p = xb @ yb                                                  # (..., nbb, M, N)
         a = xb.abs() @ yb.abs()
+        qb = (xb * xb) @ (yb * yb)
+        p_chunks = p
         if s is not None:
             p = torch.cat([s.unsqueeze(-3), p], -3)
         run = torch.cumsum(p, -3)
@@ -755,12 +894,15 @@ def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
         w = lens[b0:b0 + step].reshape(-1, 1, 1)
         acc_b, lin_b = (m.pow(2) * w).sum(-3), (m * w).sum(-3)
         smax_b = run.abs().amax(-3)
+        ex_b = _chunk_square_sum(w, run - p_chunks, p_chunks, qb).sum(-3)
+        del qb, p_chunks
         s = run[..., -1, :, :].clone()
         acc = acc_b if acc is None else acc + acc_b
+        ex = ex_b if ex is None else ex + ex_b
         lin = lin_b if lin is None else lin + lin_b
         smax = smax_b if smax is None else torch.maximum(smax, smax_b)
         del p, a, run, m
-    return s, acc, lin, smax
+    return s, acc, lin, smax, ex
 
 
 DUP_MAX = 0.5  # the probabilistic tier needs at most this share of nonzero terms to repeat a value
@@ -778,7 +920,7 @@ def _repeat_share(t: torch.Tensor) -> torch.Tensor:
     return same.sum(-1).to(t.dtype) / nz.to(t.dtype)
 
 
-def _running_sigma(t: torch.Tensor, u_acc: float) -> torch.Tensor:
+def _running_sigma(t: torch.Tensor, u_acc: float, nearest: bool = True) -> torch.Tensor:
     """Accumulation error of sum_k t[..., k], per row, for terms given one by one (sums, means and
     the statistics of a norm), in two tiers. With the terms at hand the running sums s_k are one
     cumsum, so no chunk checkpoints are needed (unlike _partial_sum_sigma's matmul).
@@ -787,8 +929,9 @@ def _running_sigma(t: torch.Tensor, u_acc: float) -> torch.Tensor:
     (Wilkinson; proved as T5 in proofs/lean-analysis/TruestarAnalysis/RunningBound.lean, to first
     order: the exact factor is (1 + u_acc)^(K - 1)).
 
-    Probabilistic, used where its assumption holds: P + B, with P = u_acc sqrt(sum_k s_k^2)
-    (Higham and Mary 2019) and B the sum of |t_k| over the terms below one ulp, 2 u_acc
+    Probabilistic, used where its assumption holds: P + B, with P = NEAREST_STEP u_acc sqrt(sum_k s_k^2)
+    (Higham and Mary 2019; the round to nearest step deviation of the kernel check's sum model; `nearest`
+    False keeps u_acc) and B the sum of |t_k| over the terms below one ulp, 2 u_acc
     (|s_k| + |t_k|), of the running sum. Round to nearest drops such a term or rounds it up by
     less than itself, with a sign the term sets, not at random (a sum of squares loses its small
     squares: held out layer and group norms of 0.5 to 4 million terms were 6x to 45x over P
@@ -805,17 +948,17 @@ def _running_sigma(t: torch.Tensor, u_acc: float) -> torch.Tensor:
         flat = t.reshape(rows, k)
         out = torch.empty(rows, dtype=t.dtype, device=t.device)
         for r0 in range(0, rows, tr):
-            out[r0:r0 + tr] = _running_sigma_rows(flat[r0:r0 + tr], u_acc)
+            out[r0:r0 + tr] = _running_sigma_rows(flat[r0:r0 + tr], u_acc, nearest)
             _guard_memory()
         return out.reshape(t.shape[:-1])
-    return _running_sigma_rows(t, u_acc)
+    return _running_sigma_rows(t, u_acc, nearest)
 
 
-def _running_sigma_rows(t: torch.Tensor, u_acc: float) -> torch.Tensor:
+def _running_sigma_rows(t: torch.Tensor, u_acc: float, nearest: bool = True) -> torch.Tensor:
     s = torch.cumsum(t, -1)
     sa = s.abs()
     rig = u_acc * sa.sum(-1)
-    prob = u_acc * torch.sqrt((s * s).sum(-1))
+    prob = (u_acc * (NEAREST_STEP if nearest else 1.0)) * torch.sqrt((s * s).sum(-1))
     ta = t.abs()
     small = (ta * (ta < 2.0 * u_acc * (sa + ta))).sum(-1)
     nz = (t != 0).sum(-1).to(t.dtype)
@@ -841,7 +984,10 @@ def _matmul_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Polic
         x = x.unsqueeze(0)
     yy = y.unsqueeze(-1) if y.dim() == 1 else y
     want = bool(tf32 or pol.reduced_precision_reduction)
-    sig = _partial_sum_sigma(x, yy, pol.u_acc, want_sq=want)
+    # Round to nearest accumulation: IEEE float32 / float64 FMA. TF32 and 16 bit operands run on tensor
+    # cores, which add their products by truncation, so they keep the u_acc step.
+    nearest = not want and pol.dtype in (torch.float32, torch.float64)
+    sig = _partial_sum_sigma(x, yy, pol.u_acc, want_sq=want, nearest=nearest)
     if want:
         sig, sq = sig
     if packet == "aten.addbmm":
@@ -920,11 +1066,41 @@ def _sum_sigma(func, packet: str, args, kwargs, out: torch.Tensor, pol: Policy) 
     return math.sqrt(k) * pol.u_acc * absout
 
 
+def _cumprod_sigma(args, kwargs, out: torch.Tensor, pol: Policy) -> torch.Tensor:
+    """Error of a running product p_i = x_0 x_1 ... x_i in the accumulation precision. Element i is
+    i multiplies of the prefix, each rounded once: p_i (1 + d_1) ... (1 + d_i) with |d_j| <= u_acc,
+    so to first order its relative error is the sum of i step errors. Two tiers, as for cumsum:
+
+    * rigorous: u_acc i |p_i| (the first order of ((1 + u_acc)^i - 1) |p_i|);
+    * probabilistic, where the steps round independently: NEAREST_STEP u_acc sqrt(i) |p_i| (each
+      round to nearest step has variance at most u_acc^2 / 3). The test is the cumsum one: at most
+      DUP_MAX of the row's nonzero factors repeat a value (a repeated factor rounds alike).
+
+    Element 0 is the input itself: no multiply, no error here. Before this rule a cumprod was an
+    op without a rule (4 ulp): a correct sequential float32 running product of 4096 factors in
+    [0, 3) was over it by 2.4x in RMS (examples/verify/cumprod_sequential.py, edge03 times 3)."""
+    x = args[0]
+    if x.dim() == 0:
+        return torch.zeros_like(out)
+    dim = (args[1] if len(args) > 1 else kwargs["dim"]) % x.dim()
+    n = x.shape[dim]
+    shape = [1] * x.dim()
+    shape[dim] = n
+    i = torch.arange(n, dtype=out.dtype, device=out.device).reshape(shape)
+    mag = out.abs()
+    rig = pol.u_acc * i * mag
+    if n < 2:
+        return rig
+    prob = (NEAREST_STEP * pol.u_acc) * i.sqrt() * mag
+    ok = (_repeat_share(x.movedim(dim, -1)) <= DUP_MAX).unsqueeze(-1).movedim(-1, dim)
+    return torch.where(ok, prob, rig)
+
+
 def _stats_sigma(xr: torch.Tensor, eps: float, u_acc: float, rms: bool = False) -> torch.Tensor:
     """Error of the normalized value x_hat = (x - mean) rsqrt(var + eps) per element of xr [R, K]
     (one normalization group per row), for a stable algorithm in the accumulation precision: two
     pass or Welford (the one pass E[x^2] - E[x]^2 cancels and is a fault, see
-    kernelbench.ln_one_pass). First order, both sums with the two tier running bound
+    kernelcases.ln_one_pass). First order, both sums with the two tier running bound
     (_running_sigma):
 
     * mean: d_mu = E(sum x) / K + u_acc |mu|;
@@ -1025,6 +1201,8 @@ def _op_sigma(func, args, kwargs, out: torch.Tensor, pol: Policy,
         return _conv_sigma(args, kwargs, out, pol, pol.tf32_conv) + local
     if packet in _SUM:
         return _sum_sigma(func, packet, args, kwargs, out, pol) + local
+    if packet in _CUMPROD:
+        return _cumprod_sigma(args, kwargs, out, pol) + _out_round(out.abs(), pol)
     if packet in _SOFTMAX:
         x = args[0]
         dim = args[1] if len(args) > 1 else kwargs.get("dim", -1)
@@ -1094,7 +1272,7 @@ _DEFER = object()  # a memo entry the first perturbed run fills (see _error_mode
 # Ops whose sigma the clean pass sets (their tier tests look at the terms); every other op's sigma
 # comes from the first perturbed run as before: the correctly rounded exactness rule must see the
 # rounded inputs a real kernel has, not exact values that may happen to be representable.
-_CLEAN_SIGMA = _SUM | _NORM | _BATCH_NORM
+_CLEAN_SIGMA = _SUM | _CUMPROD | _NORM | _BATCH_NORM
 
 
 PREFETCH_MB = 64   # TRUESTAR_VERIFY_PREFETCH_MB: CPU noise drawn ahead of the error model run (0: off)
@@ -1440,7 +1618,12 @@ def _ulp(ref: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
 
 
 def _abs_floor(ref: torch.Tensor, pol: Policy) -> torch.Tensor:
-    fin = ref[torch.isfinite(ref)]
+    """ABS_FLOOR u times the RMS of the reference over the elements the working dtype can hold:
+    a float64 value past the dtype's largest finite value is no output of that dtype, and its size
+    would lift the floor of every other element (a running product of 4096 factors in [0, 3)
+    reaches 1e175 in float64, which made the floor about 1e164 for elements near 1)."""
+    big = torch.finfo(pol.dtype).max if pol.dtype.is_floating_point else math.inf
+    fin = ref[torch.isfinite(ref) & (ref.abs() <= big)]
     rms = float(fin.pow(2).mean().sqrt()) if fin.numel() else 0.0
     return torch.tensor(ABS_FLOOR * pol.u * rms, dtype=torch.float64, device=ref.device)
 
@@ -1624,7 +1807,7 @@ def _run(fn, args, kwargs) -> List[torch.Tensor]:
 
 def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Optional[bool] = None,
            accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
-           cache: bool = True, memo: bool = True) -> Tolerance:
+           cache: bool = True, memo: bool = True, policy: Optional[Policy] = None) -> Tolerance:
     """Derive the per element tolerance of fn on `inputs`.
 
     Args:
@@ -1639,7 +1822,9 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
             float32 for half types). memo: keep every op's sigma from the first error model run
             for the others (faster; holds one sigma tensor per op call, so a large training step
             may not fit on its device without it). With memo=False the sigmas of sums and norms
-            from the clean pass are still kept (their tier tests need the exact terms).
+            from the clean pass are still kept (their tier tests need the exact terms). policy: a
+            ``Policy`` that replaces the one dtype, device, tf32 and accumulate would give (the
+            check of a CUDA backend derives on the CPU under the CUDA policy); default None.
     """
     t0 = time.perf_counter()
     args = _as_tuple(inputs)
@@ -1649,10 +1834,12 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
         device = likes[0].device if likes else next(
             (t.device for t in flatten_tensors(args) if isinstance(t, torch.Tensor)), "cpu")
     device = torch.device(device)
+    if device.type == "mps":
+        device = torch.device("cpu")    # MPS has no float64: the float64 runs are on the host
     if dtype is None:
         dtype = lowest_precision([t.dtype for t in flatten_tensors((args, kwargs)) + likes
                                   if t.is_floating_point()])
-    pol = policy_for(dtype, device, tf32, accumulate)
+    pol = policy if policy is not None else policy_for(dtype, device, tf32, accumulate)
     key = None
     fsig = _fn_sig(fn) if cache else _UNCACHEABLE
     if fsig is not _UNCACHEABLE:
@@ -1663,7 +1850,7 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
         if hit is not None:
             return hit
     with _memory_guard():
-        _preflight(args, kwargs, likes, device)
+        _preflight(args, kwargs, likes, device, fn)
         info: dict = {}
         try:
             tol = _derive_runs(fn, args, kwargs, device, pol, samples, seed, memo, t0, likes, info=info)
@@ -1684,6 +1871,8 @@ def _fresh64(obj, device):
     for each run. Widening is exact, so every run sees the same values as a widened master copy
     and its clones did, without holding that master copy for the whole derivation."""
     def f(t: torch.Tensor):
+        if t.is_floating_point() and t.device.type == "mps":   # no float64 on MPS: copy, then widen
+            return t.detach().to(device).to(torch.float64, copy=True)
         if t.is_floating_point():
             return t.detach().to(device=device, dtype=torch.float64, copy=True)
         return t.detach().to(device, copy=True)
@@ -1798,6 +1987,14 @@ def _hold_plan(device, likes, force_host: bool = False):
     return torch.device("cpu"), False
 
 
+def _div_exact_(a: torch.Tensor, n: int) -> torch.Tensor:
+    """``a.div_(n)``, the IEEE quotient on every device: torch's CUDA division by a Python number
+    multiplies by its rounded reciprocal (one ulp off for a count that is not a power of two), while
+    its CPU division divides. Dividing by a 0 dim tensor on ``a``'s own device divides on both, so a
+    CUDA derivation held on the host gives the sigma of the same derivation held on the device."""
+    return a.div_(torch.full((), float(n), dtype=a.dtype, device=a.device))
+
+
 def _sqrt_exact_(a: torch.Tensor, held: bool) -> torch.Tensor:
     """``a.sqrt_()``, correctly rounded where torch is not: torch 2.11's CPU float64 sqrt (the AVX512
     path) is one ulp off on about 1.2% of elements (838 of 65536 on the G14, 2026-11-29), while CUDA's
@@ -1812,6 +2009,89 @@ def _sqrt_exact_(a: torch.Tensor, held: bool) -> torch.Tensor:
     return a.sqrt_()
 
 
+# Scans whose running value the range model follows (_range_scans_mode).
+_RANGE_SCANS = {"aten.cumprod", "aten.cumsum"}
+
+
+def _sticky_range(packet: str, x: torch.Tensor, r: torch.Tensor, dim: int,
+                  dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """The working dtype range model of a scan: `r` is the scan rounded per element (float64 holding
+    `dtype` values), `x` its rounded input.
+
+    cumprod: a kernel that keeps its running product in `dtype` rounds every step, and once the
+    running value leaves the normal range it no longer carries the exact prefix: past the largest
+    finite value it is an infinity that every later finite factor keeps (a zero factor makes it
+    NaN); below the smallest normal value it keeps only the subnormal bits, and at 0 it stays 0
+    whatever comes after (a correct product that underflows to 0 while its float64
+    prefix comes back). So from the first element whose rounded value is outside [tiny, max] (or
+    infinite) on, the model is that kernel itself: m_k = rnd(m_{k-1} x_k), the product of two
+    `dtype` values being exact in float64, so one rounding to `dtype` is the correctly rounded
+    multiply. Before that element the model is `r`.
+
+    cumsum: past the largest finite value a sequential sum holds the infinity of the first one
+    (inf plus a finite term keeps it). A tree scan can also add an infinity of the other sign
+    (inf - inf = NaN) when some contiguous block of terms of the other sign can overflow; that is
+    impossible when all of the row's terms of that sign add up, with every rounding (at most a
+    factor exp(n u)), to at most the largest finite value. In those rows the model is the
+    infinity; in the others it is NaN (any non finite value, a finite one judged by the bound)."""
+    if r.dim() == 0 or r.shape[dim] < 2:
+        return r
+    fin = torch.finfo(dtype)
+    if packet == "aten.cumprod":
+        mag = r.abs()
+        left = (torch.isinf(r) | (mag < fin.tiny)) & ~torch.isnan(r)
+        if not bool(left.any()):
+            return r
+        started = torch.cumsum(left.to(torch.int32), dim) > 0
+        rm, xm, sm = r.movedim(dim, -1), x.movedim(dim, -1), started.movedim(dim, -1)
+        out = rm.clone()
+        first = int(sm.reshape(-1, sm.shape[-1]).any(0).nonzero()[0])
+        m = rm[..., first]
+        for k in range(first + 1, rm.shape[-1]):
+            nxt = (m * xm[..., k]).to(dtype).to(torch.float64)
+            m = torch.where(sm[..., k - 1], nxt, rm[..., k])
+            out[..., k] = torch.where(sm[..., k], m, rm[..., k])
+        return out.movedim(-1, dim)
+    over = torch.isinf(r) & torch.isfinite(x)
+    if not bool(over.any()):
+        return r
+    started = torch.cumsum(over.to(torch.int32), dim) > 0
+    inf = torch.tensor(math.inf, dtype=r.dtype, device=r.device)
+    n = r.shape[dim]
+    shape = [1] * r.dim()
+    shape[dim] = n
+    pos = torch.arange(n, device=r.device).reshape(shape).expand_as(r)
+    first = torch.cummin(torch.where(over, pos, torch.full_like(pos, n)), dim).values.clamp_max(n - 1)
+    sgn = torch.gather(torch.sign(r), dim, first)
+    grow = math.exp(n * UNIT_ROUNDOFF.get(dtype, 2.0 ** -24))
+    neg = (x.clamp_max(0.0).abs().sum(dim, keepdim=True) * grow) > fin.max
+    pos_ = (x.clamp_min(0.0).sum(dim, keepdim=True) * grow) > fin.max
+    other = torch.where(sgn > 0, neg.expand_as(r), pos_.expand_as(r))
+    model = torch.where(other, torch.full_like(r, math.nan), sgn * inf)
+    return torch.where(started, model, r)
+
+
+def _range_scans_mode(dtype: torch.dtype = torch.float32):
+    """Entered inside gradcheck._rounding_mode for derive's rounded run: each cumprod and cumsum
+    result (already rounded per element) becomes its range model (_sticky_range). The check
+    (_check_one) then accepts, where the model is not finite but float64 is, either the model's
+    infinity or a finite value within the derived bound, and refuses an infinity of the other sign."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class RangeScans(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            out = func(*args, **kwargs)
+            if (str(func.overloadpacket) in _RANGE_SCANS and func._overloadname == "default"
+                    and isinstance(out, torch.Tensor) and out.dtype == torch.float64
+                    and isinstance(args[0], torch.Tensor) and args[0].dtype == torch.float64):
+                dim = (args[1] if len(args) > 1 else kwargs["dim"]) % max(1, out.dim())
+                return _sticky_range(str(func.overloadpacket), args[0], out, dim, dtype)
+            return out
+
+    return RangeScans()
+
+
 def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int, memo: bool,
                  t0: float, likes=(), force_host: bool = False, info: Optional[dict] = None) -> Tolerance:
     """The float64 runs of derive. Memory: the reference, the rounded run (compact), the sum of
@@ -1821,6 +2101,21 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
     (_hold_plan)."""
     cell = [None]
     cell[0], defer = _hold_plan(device, likes, force_host)
+    if getattr(fn, "lazy_inputs", False) and torch.device(device).type == "cpu":
+        # fn widens each input at its first reader and never writes one (the reference interpreter,
+        # 2026-11-30): no float64 copy of every input per run. Widening is exact, so each run sees
+        # the values the copies held; the rounded run gets the inputs rounded to the working dtype.
+        def fresh(obj, device):
+            return map_tensors(obj, lambda t: t.detach())
+
+        def _rounded_inputs(obj):
+            return map_tensors(obj, lambda t: t.detach().to(pol.dtype) if t.is_floating_point() else t.detach())
+    else:
+        fresh = _fresh64
+
+        def _rounded_inputs(obj):
+            return map_tensors(_fresh64(obj, device),
+                               lambda t: t.to(pol.dtype).to(torch.float64) if t.is_floating_point() else t)
 
     def keep(ts):
         return ts if cell[0] is None else [t.to(cell[0]) for t in ts]
@@ -1830,7 +2125,7 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
         torch.cuda.synchronize(dev)
         base = torch.cuda.memory_allocated(dev)
         torch.cuda.reset_peak_memory_stats(dev)
-        ref = _run(f64, *_fresh64((args, kwargs), device))
+        ref = _run(f64, *fresh((args, kwargs), device))
         peak = max(0, torch.cuda.max_memory_allocated(dev) - base)
         free = torch.cuda.mem_get_info(dev)[0] + max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
         total = torch.cuda.get_device_properties(dev).total_memory
@@ -1839,7 +2134,7 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
             cell[0] = torch.device("cpu")
         ref = keep(ref)
     else:
-        ref = keep(_run(f64, *_fresh64((args, kwargs), device)))
+        ref = keep(_run(f64, *fresh((args, kwargs), device)))
     hold = cell[0]
     if info is not None:
         info["hold"] = "host" if hold is not None else "device"
@@ -1848,9 +2143,8 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
     if pol.dtype == torch.float64:
         rounded = [r.clone() for r in ref]
     else:
-        ar, kr = map_tensors(_fresh64((args, kwargs), device),
-                             lambda t: t.to(pol.dtype).to(torch.float64) if t.is_floating_point() else t)
-        with _rounding_mode(pol.dtype, pol.tf32_conv, pol.tf32_mm):
+        ar, kr = _rounded_inputs((args, kwargs))
+        with _rounding_mode(pol.dtype, pol.tf32_conv, pol.tf32_mm), _range_scans_mode(pol.dtype):
             rounded = keep(_run(f64, ar, kr))
         del ar, kr
         rounded = _Compact(rounded, pol.dtype)
@@ -1862,13 +2156,13 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
     # pass sigmas of sums and norms, which only the clean pass can set (see _memo_keep).
     memo_list: list = _Memo(memo_budget_bytes(device) if memo else 0)
     with _error_mode(pol, gen, seed * 1000003, unknown, memo_list, clean=True):
-        again = keep(_run(f64, *_fresh64((args, kwargs), device)))  # no error: a second float64 run (audit H2)
+        again = keep(_run(f64, *fresh((args, kwargs), device)))  # no error: a second float64 run (audit H2)
     if len(again) == len(ref):
         again = [_differences(r, o) for r, o in zip(ref, again)]
     plan: dict = {}
     for s in range(samples):
         with _error_mode(pol, gen, seed * 1000003 + s, unknown, memo_list, noise_plan=plan):
-            outs = _run(f64, *_fresh64((args, kwargs), device))
+            outs = _run(f64, *fresh((args, kwargs), device))
         seen = set()
         for i, (o, r) in enumerate(zip(outs, ref)):
             if hold is not None:    # one output at a time: the device copy is freed as soon as the host has it
@@ -1891,7 +2185,7 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
         outs = o = d = None
         _guard_memory()
     n = max(1, samples)
-    sigma = [_sqrt_exact_(a.div_(n), hold is not None) if a.is_floating_point() else torch.sqrt(a / n)
+    sigma = [_sqrt_exact_(_div_exact_(a, n), hold is not None) if a.is_floating_point() else torch.sqrt(a / n)
              for a in acc]
     del acc
     _check_deterministic(ref, again, sigma)
@@ -2125,18 +2419,31 @@ def _check_one(i: int, o: torch.Tensor, ref: torch.Tensor, tol: Tolerance,
         same = bool(torch.equal(o.detach().to(ref.device), ref.to(o.dtype).to(ref.device)))
         return OutputReport(i, shape, same, bad=0 if same else 1, total=ref.numel(),
                             detail="" if same else "integer or boolean values differ")
-    x = o.detach().to(device=ref.device, dtype=torch.float64)
+    if o.device.type == "mps":      # MPS has no float64: copy first, then widen (exact) on the reference's device
+        x = o.detach().to(ref.device).to(torch.float64)
+    else:
+        x = o.detach().to(device=ref.device, dtype=torch.float64)
     rnd = tol.rounded[i]
     n = ref.numel()
     fin_ref, fin_x = torch.isfinite(ref), torch.isfinite(x)
-    # Where the rounded run is not finite but float64 is, the working dtype itself overflows:
-    # a correct kernel may or may not (it can keep a wider intermediate); accept both.
+    # Where the rounded run (with its range model of scans, _sticky_range) is not finite but
+    # float64 is, the working dtype itself leaves its range: a correct kernel may or may not (it
+    # can keep a wider intermediate). Accept both, each judged: a finite value against the derived
+    # bound like any other element, a non finite one only as the model's infinity where the model is
+    # infinite (an infinity of the other sign or a NaN is refused: a review finding, no correct kernel of the
+    # model gives NaN there), any non finite value where the model is NaN.
     unres = fin_ref & ~torch.isfinite(rnd)
     # Non finite pattern: where float64 is NaN or infinite, the output must be the same value.
     nf_bad = (~fin_ref) & ~(torch.isnan(ref) & torch.isnan(x)) & ~(torch.isinf(ref) & (x == ref))
-    nf_bad |= fin_ref & ~fin_x & ~unres
+    # an infinity of the reference's sign where float64 itself is past the dtype's largest finite
+    # value is that value correctly rounded: right whatever the model holds there (a float32 cumprod
+    # model that underflowed to 0 stays 0 while a kernel with a wider running value rounds to inf)
+    big = torch.finfo(tol.policy.dtype).max if tol.policy.dtype.is_floating_point else math.inf
+    rounded_inf = fin_ref & torch.isinf(x) & (ref.abs() > big) & (torch.sign(x) == torch.sign(ref))
+    nf_bad |= fin_ref & ~fin_x & ~unres & ~rounded_inf
+    nf_bad |= unres & ~fin_x & torch.isinf(rnd) & (x != rnd) & ~rounded_inf
     nonfinite = int(nf_bad.sum())
-    use = fin_ref & fin_x & ~unres
+    use = fin_ref & fin_x
     rep = OutputReport(i, shape, True, total=n, unresolved=int(unres.sum()),
                        nonfinite_mismatch=nonfinite)
     if bool(use.any()):
@@ -2265,12 +2572,112 @@ def close_report(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] 
     Returns:
         A CloseReport with ``ok``, the derived policy and a report per output.
     """
-    tol = derive(fn, inputs, like=out, dtype=dtype, tf32=tf32, accumulate=accumulate,
-                 samples=samples, seed=seed, kwargs=kwargs, memo=memo)
-    return tol.check(out, explain=explain, fn=fn, inputs=inputs, kwargs=kwargs)
+    outs = [t for t in flatten_tensors(out)]
+    groups = _output_groups(fn, _as_tuple(inputs), dict(kwargs or {}), outs)
+    if groups is None:
+        tol = derive(fn, inputs, like=out, dtype=dtype, tf32=tf32, accumulate=accumulate,
+                     samples=samples, seed=seed, kwargs=kwargs, memo=memo)
+        return tol.check(out, explain=explain, fn=fn, inputs=inputs, kwargs=kwargs)
+    return _grouped_report(fn, inputs, outs, groups, dtype, tf32, accumulate, samples, seed, kwargs, memo)
 
 
-def assert_close(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
+GROUP_ENV = "TRUESTAR_VERIFY_GROUP_MB"
+
+
+def _output_groups(fn, args, kwargs, outs) -> Optional[List[List[int]]]:
+    """Output index groups for a CPU derivation that cannot hold four float64 copies of all its
+    outputs (_preflight): runs of consecutive outputs whose own four copies fit what the host leaves
+    after the reserve, the inputs and the block budget. None (one derivation, as before) when the
+    whole fits, on a device, or for one output. TRUESTAR_VERIFY_GROUP_MB sets the group size
+    instead. Without ``fn.subset`` (fn of the selected outputs only) a run still has every output in
+    flight, so a group then counts three copies plus all the outputs. Inputs fn widens itself
+    (``fn.lazy_inputs``) are not counted: no float64 copy of them is made (_input_copy_bytes)."""
+    if len(outs) < 2:
+        return None
+    sizes = [_nbytes64(t) for t in outs]
+    sub = callable(getattr(fn, "subset", None))
+    forced = _env_mb(GROUP_ENV, None)
+    if forced:
+        budget = forced
+    else:
+        if any(t.device.type != "cpu" for t in outs):
+            return None
+        avail = _host_available()
+        if avail is None:
+            return None
+        reserve = _env_mb("TRUESTAR_VERIFY_RESERVE_MB", RESERVE_MB) or 0
+        free = avail - reserve - _input_copy_bytes(fn, args, kwargs, "cpu") - block_budget_bytes()
+        if 4 * sum(sizes) <= free:
+            return None
+        budget = free // 4 if sub else (free - sum(sizes)) // 3
+        if budget < max(sizes):
+            return None         # not even one output fits: derive refuses with TS1650 as before
+    groups: List[List[int]] = []
+    cur: List[int] = []
+    tot = 0
+    for k, n in enumerate(sizes):
+        if cur and tot + n > budget:
+            groups.append(cur)
+            cur, tot = [], 0
+        cur.append(k)
+        tot += n
+    groups.append(cur)
+    return groups if len(groups) > 1 else None
+
+
+def _subset_fn(fn, keep: List[int]):
+    """fn returning only the outputs ``keep``: ``fn.subset(keep)`` when fn offers it (a program whose
+    other outputs are dropped as they are computed), else the full call, the others dropped on
+    return."""
+    sub = getattr(fn, "subset", None)
+    if callable(sub):
+        return sub(list(keep))
+
+    def picked(*a, **k):
+        r = fn(*a, **k)
+        r = list(r) if isinstance(r, (list, tuple)) else [r]
+        return tuple(r[i] for i in keep)
+    return picked
+
+
+def _grouped_report(fn, inputs, outs, groups, dtype, tf32, accumulate, samples, seed, kwargs,
+                    memo) -> CloseReport:
+    """close_report one output group at a time (_output_groups): each group is derived from the
+    same float64 runs of fn (every op runs and draws its noise as in one derivation of all outputs;
+    only the group's outputs are kept), checked, and dropped before the next. Every output gets the
+    bound one derivation of all outputs gives it, so the verdicts are the same; the float64 runs
+    repeat once per group."""
+    args = _as_tuple(inputs)
+    if dtype is None:
+        dtype = lowest_precision([t.dtype for t in flatten_tensors((args, dict(kwargs or {}))) + outs
+                                  if t.is_floating_point()])
+    device = outs[0].device
+    reports: List[OutputReport] = []
+    notes: List[str] = []
+    policy = None
+    secs = [0.0, 0.0]
+    for g in groups:
+        part = [outs[k] for k in g]
+        tol = derive(_subset_fn(fn, g), inputs, like=part, dtype=dtype, device=device, tf32=tf32,
+                     accumulate=accumulate, samples=samples, seed=seed, kwargs=kwargs, cache=False,
+                     memo=memo)
+        rep = tol.check(part, explain=False)
+        del tol
+        policy = rep.policy
+        for k, o in zip(g, rep.outputs):
+            o.index = k
+            reports.append(o)
+        notes = notes or list(rep.notes)
+        secs[0] += rep.derive_seconds
+        secs[1] += rep.check_seconds
+    ok = all(r.ok for r in reports)
+    noise = all(r.rms_ratio <= 1.0 and not r.nonfinite_mismatch and not r.shape_mismatch for r in reports)
+    notes = notes + [f"derived in {len(groups)} output groups (host memory, {GROUP_ENV})"]
+    return CloseReport(ok, policy, reports, consistent_with_noise=noise, derive_seconds=secs[0],
+                       check_seconds=secs[1], notes=notes)
+
+
+def assert_derived_close(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] = None,
                  accumulate=None, samples: int = SAMPLES, seed: int = 0, kwargs=None,
                  msg: Optional[str] = None) -> CloseReport:
     """Assert that ``out`` is what a correct implementation of ``fn`` returns on ``inputs``.
@@ -2308,11 +2715,11 @@ def assert_close(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] 
             return torch.softmax(t, -1)
 
         good = softmax(x)
-        report = truestar.assert_close(softmax, x, good)
+        report = truestar.assert_derived_close(softmax, x, good)
         assert report.ok
         bad = good * 1.001                      # a 0.1% scale error is thousands of float32 ulps
         try:
-            truestar.assert_close(softmax, x, bad, msg="softmax")
+            truestar.assert_derived_close(softmax, x, bad, msg="softmax")
         except ToleranceError as e:
             assert not e.report.ok and str(e).startswith("softmax:"), e
         else:

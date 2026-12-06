@@ -1,6 +1,6 @@
 # What determinism costs: Truestar against PyTorch, torch.compile, vLLM and SGLang
 
-Author: Sharven Rane. First written 2026-11-27.
+First written 2026-11-27.
 
 Harness: `scripts/bench_determinism.py`. Raw data: `docs/data/determinism/`.
 

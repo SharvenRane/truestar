@@ -1,0 +1,176 @@
+{
+ "torch": "2.11.0+cu128",
+ "transformers": "5.24.0",
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "rows": [
+  {
+   "family": "qwen3",
+   "T": 8192,
+   "E": 64,
+   "k": 8,
+   "H": 2048,
+   "I": 768,
+   "dtype": "float32",
+   "ts_forward_verified": {
+    "max_error": 3.2319600183286197e-06,
+    "bar": 0.0001788854381999832,
+    "near_ties": []
+   },
+   "ts_train_verified": {
+    "max_error": 4.536766743028397e-06,
+    "bar": 0.00028844410203711916,
+    "near_ties": []
+   },
+   "ts_compile_s": 136.75383749997127,
+   "ts_bitwise_two_runs": true,
+   "ts_bitwise_graph_replay": true,
+   "ts_fp64_rel_out": 1.648568424675776e-06,
+   "ts_fp64_rel_grads": {
+    "x": 1.2454514710658892e-06,
+    "experts.gate_up_proj": 2.058376520711508e-06,
+    "experts.down_proj": 2.411268598060989e-06,
+    "gate.weight": 1.3934185144925752e-06
+   },
+   "hf_eager_fp64_same_routes_rel_out": 1.1742686998440268e-06,
+   "routing_tokens_differing_from_fp64": 0,
+   "hf_eager_fp64_rel_out": 1.1668387542360907e-06,
+   "hf_eager_fp64_rel_grads": {
+    "x": 7.188692130605644e-07,
+    "experts.gate_up_proj": 1.025971941723952e-06,
+    "experts.down_proj": 1.391839089715192e-06,
+    "gate.weight": 8.233318236567031e-07
+   },
+   "hf_eager_bitwise_two_runs": true,
+   "hf_grouped_mm_bitwise_two_runs": true,
+   "hf_compile_fwd_mode": "max-autotune",
+   "hf_compile_fwd_rel_to_eager": 3.451649689417906e-06,
+   "hf_compile_fwd_tokens_off_eager": 0.0,
+   "hf_compile_fwd_compile_s": 18.66498309999588,
+   "hf_compile_fwd_rejected": {},
+   "forward": {
+    "ts_compiled": {
+     "median": 49.085166931152344,
+     "p10": 48.98252868652344,
+     "p90": 49.86489486694336,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 1721.9436645507812,
+     "p10": 55.79132843017578,
+     "p90": 1769.633544921875,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 74.3569450378418,
+     "p10": 49.519775390625,
+     "p90": 75.53900909423828,
+     "n": 30
+    },
+    "ts_kernel_segments_cublas": {
+     "median": 2313.5906982421875,
+     "p10": 2296.054443359375,
+     "p90": 2351.870361328125,
+     "n": 30
+    },
+    "ts_kernel_tf32": {
+     "median": 87.75199890136719,
+     "p10": 20.38787269592285,
+     "p90": 91.76739501953125,
+     "n": 30
+    },
+    "hf_eager_tf32": {
+     "median": 854.1898193359375,
+     "p10": 39.708736419677734,
+     "p90": 888.6563720703125,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 2341.0919189453125,
+     "p10": 2329.974853515625,
+     "p90": 2383.76904296875,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 63.07139205932617,
+     "p10": 57.478721618652344,
+     "p90": 66.20559692382812,
+     "n": 30
+    }
+   },
+   "hf_compile_train_mode": "max-autotune-no-cudagraphs",
+   "hf_compile_train_rel_to_eager": 2.4319434394196007e-06,
+   "hf_compile_train_tokens_off_eager": 0.0,
+   "hf_compile_train_compile_s": 24.65999099999317,
+   "hf_compile_train_rejected": {
+    "max-autotune": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or ",
+    "max-autotune + cudagraph_mark_step_begin": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or "
+   },
+   "train": {
+    "ts_compiled": {
+     "median": 237.8900146484375,
+     "p10": 232.10195922851562,
+     "p90": 251.92445373535156,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 798.4188842773438,
+     "p10": 788.0149536132812,
+     "p90": 861.580322265625,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 208.93009185791016,
+     "p10": 204.89430236816406,
+     "p90": 217.89208984375,
+     "n": 30
+    },
+    "ts_kernel_segments_cublas": {
+     "median": 549.8533020019531,
+     "p10": 542.8477783203125,
+     "p90": 562.8482055664062,
+     "n": 30
+    },
+    "ts_kernel_tf32": {
+     "median": 89.03272247314453,
+     "p10": 87.9208984375,
+     "p90": 91.7574691772461,
+     "n": 30
+    },
+    "hf_eager_tf32": {
+     "median": 734.7041931152344,
+     "p10": 727.2431640625,
+     "p90": 764.590087890625,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 562.9751281738281,
+     "p10": 547.4019775390625,
+     "p90": 592.751953125,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 1319.2879638671875,
+     "p10": 1304.7401123046875,
+     "p90": 1336.10986328125,
+     "n": 30
+    }
+   },
+   "forward_roofline": {
+    "expert_flops": 618475290624.0,
+    "ts_tflops": 12.600044561149879,
+    "peak_frac": 0.41584305482342837,
+    "weight_bytes": 1207959552,
+    "min_time_ms_compute": 20.411725763168317,
+    "min_time_ms_weights": 4.02653184
+   },
+   "train_roofline": {
+    "expert_flops": 1855425871872.0,
+    "ts_tflops": 20.839819566695414,
+    "peak_frac": 0.687782823983347,
+    "weight_bytes": 1207959552,
+    "min_time_ms_compute": 61.235177289504946,
+    "min_time_ms_weights": 12.07959552
+   }
+  }
+ ]
+}

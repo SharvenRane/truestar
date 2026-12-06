@@ -1,8 +1,8 @@
 # Interop: DLPack and safetensors
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
-STRATEGY.md section 7 asks for zero copy exchange through DLPack and for loading safetensors weights
+The design asks for zero copy exchange through DLPack and for loading safetensors weights
 directly. Both are here, and both check before they share or load anything. Code in
 `src/truestar/interop/`, tests in `tests/test_dlpack.py` (18) and `tests/test_safetensors.py` (15),
 measurements by `scripts/dlpack_bench.py` and `scripts/safetensors_bench.py`. No new dependency: the
@@ -38,7 +38,9 @@ tests at every supported dtype).
 **Streams.** For a CUDA producer the consumer stream is passed to `__dlpack__` as the array API
 standard says: by default the current torch stream on the producer's device, sent as 1 for the
 legacy default stream (0 is ambiguous and refused), `stream=-1` for no synchronization, or any
-`torch.cuda.Stream` or handle. A CPU producer with a stream is an error. A torch tensor is passed
+`torch.cuda.Stream` or handle. On ROCm (a ROCm producer, or a torch GPU tensor on a HIP build) the
+default stream is 0 and streams 1 and 2 are refused, as the standard says ("Using 1 and 2 is not
+supported"); a stream below -1 is refused everywhere. A CPU producer with a stream is an error. A torch tensor is passed
 through without a capsule, so Truestar does the producer's part itself: the consumer stream waits on
 the stream current at the call (the producer's), and `record_stream` tells the caching allocator the
 consumer uses the memory, so a free on the producer stream cannot hand the block to new work while

@@ -24,6 +24,13 @@ dim):
 | `fp8_e4m3:b128` | FP8 E4M3 | float32 per block of 128 x 128 weights; activations per token and 128 inputs |
 | `nvfp4` | E2M1 | E4M3 per block of 16 inputs, times one float32 per tensor (amax / (448 * 6)) |
 | `mxfp4` | E2M1 | E8M0 per block of 32 inputs: 2^(floor(log2 amax) - 2) |
+| `affineB:gG`, `affineB:gG:dD` | unsigned B bit codes u (1 <= B <= 8), packed B bits each along the row (K B a multiple of 8) | float32 scale s and float32 zero z per group of G inputs (g0: one per output channel); the value is (u - z) s / D (D = 1 unless given) |
+
+`affine` is the general layout of imported checkpoints the INT4 kernels cannot take as they are:
+GPTQ 8 bit and groups other than 32, 64 and 128, HQQ (a float zero point per group, any bit
+width) and bitsandbytes LLM.int8 (`affine8:g0:d127`: u = q + 128, z = 128, s = the row absmax).
+Its value is exact in float64 when D = 1 and the scale and zero came from float16 or bfloat16;
+with D > 1 it is the float64 nearest the real value (one rounding).
 
 The FP8, FP4 and `int8_dyn` specs also quantize the activations at run time (W8A8, W4A4): FP8
 and INT8 per token (row), `fp8_e4m3:b128` per token and block of 128 inputs, FP4 per block of the
@@ -214,6 +221,8 @@ class Format:
     scale: str = "channel"    # fp8 weight scale: channel, tensor or block
     spec: str = ""
     zp: bool = False          # int4 with a zero point per group (asymmetric)
+    nbits: int = 0            # affine: bits per code (1 to 8)
+    div: int = 1              # affine: the value is (u - z) * s / div
 
     @property
     def activations(self) -> bool:
@@ -222,6 +231,8 @@ class Format:
 
     @property
     def bits(self) -> int:
+        if self.kind == "affine":
+            return self.nbits
         return {"int8": 8, "int8_dyn": 8, "int4": 4, "fp8": 8, "nvfp4": 4, "mxfp4": 4, "nf4": 4}[self.kind]
 
 
@@ -282,7 +293,29 @@ def parse(spec: str) -> Format:
         return Format("mxfp4", 32, elem="e2m1", spec=s)
     if s == "nf4":
         return Format("nf4", NF4_BLOCK, spec=s)
+    if s.startswith("affine"):
+        return _parse_affine(spec, s)
     raise FormatError(f"unknown format {spec!r}; known: {', '.join(SPECS)}")
+
+
+def _parse_affine(spec: str, s: str) -> Format:
+    """`affineB:gG` or `affineB:gG:dD` (B bits 1..8, G inputs per group, 0 = per output channel,
+    D a positive integer divisor)."""
+    parts = s.split(":")
+    head = parts[0][len("affine"):]
+    bad = FormatError(f"{spec!r}: write affineB:gG or affineB:gG:dD (B bits 1 to 8, G inputs per "
+                      "group or 0 for one per channel, D a positive integer)")
+    if not head.isdigit() or not 1 <= int(head) <= 8 or len(parts) not in (2, 3):
+        raise bad
+    if not parts[1].startswith("g") or not parts[1][1:].isdigit():
+        raise bad
+    div = 1
+    if len(parts) == 3:
+        if not parts[2].startswith("d") or not parts[2][1:].isdigit() or int(parts[2][1:]) < 1:
+            raise bad
+        div = int(parts[2][1:])
+    b, g = int(head), int(parts[1][1:])
+    return Format("affine", g, spec=f"affine{b}:g{g}" + (f":d{div}" if div != 1 else ""), nbits=b, div=div)
 
 
 @dataclass
@@ -305,6 +338,9 @@ class QuantWeight:
     * nvfp4: `data` uint8 [N, K / 2], two E2M1 codes per byte, input 2i in the low nibble (the
       layout of `tl.dot_scaled`); `scale` float8_e4m3fn [N, K / 16]; `tensor_scale` float32.
     * mxfp4: `data` as nvfp4; `scale` uint8 E8M0 codes [N, K / 32].
+    * affine: `data` uint8 [N, K B / 8]: each row's codes as a little endian bit stream, code k at
+      bit k B (byte k B // 8, from bit k B % 8 up, crossing into the next byte where it must);
+      `scale` and `zero` float32 [N, K / G] ([N, 1] for g0); the value is (u - zero) * scale / div.
     """
 
     fmt: Format
@@ -334,6 +370,8 @@ class QuantWeight:
     def _codes(self) -> torch.Tensor:
         N, K = self.shape
         k = self.fmt.kind
+        if k == "affine":
+            return unpack_codes(self.data, self.fmt.bits)
         if k in ("int8", "int8_dyn"):
             return self.data.long()
         if k in ("int4", "nf4"):
@@ -359,7 +397,7 @@ class QuantWeight:
         N, K = self.shape
         if self.zero is None:
             return torch.zeros((N, K), dtype=F64, device=self.data.device)
-        z = self.zero.to(F64).repeat_interleave(self.fmt.group, dim=1)
+        z = self.zero.to(F64).repeat_interleave(self.fmt.group or K, dim=1)
         return self._model_order(z)
 
     def _scales(self) -> torch.Tensor:
@@ -373,6 +411,8 @@ class QuantWeight:
             s = self.scale.to(F64)
             s = s.expand(N) if s.numel() == 1 else s
             return s[:, None].expand(N, K)
+        if k == "affine":
+            return self.scale.to(F64).repeat_interleave(self.fmt.group or K, dim=1)
         if k == "nvfp4":
             s = E4M3.decode(self.scale.view(torch.uint8)) * self.tensor_scale.to(F64)
         elif k == "mxfp4":
@@ -385,7 +425,7 @@ class QuantWeight:
         """Decoded element values (before scaling, zero point subtracted), float64 [N, K]."""
         k = self.fmt.kind
         c = self.codes()
-        if k in ("int8", "int8_dyn", "int4"):
+        if k in ("int8", "int8_dyn", "int4", "affine"):
             return c.to(F64) - self.zeros_f64()
         if k == "fp8":
             return FP8[self.fmt.elem].decode(c)
@@ -394,12 +434,16 @@ class QuantWeight:
         return E2M1.decode(c)
 
     def dequantize(self) -> torch.Tensor:
-        """The weight the format promises, exactly, as float64 [N, K]."""
-        return self.elements_f64() * self.scales_f64()
+        """The weight the format promises, exactly, as float64 [N, K] (affine with a divisor:
+        the float64 nearest it, one rounding)."""
+        w = self.elements_f64() * self.scales_f64()
+        return w / self.fmt.div if self.fmt.div != 1 else w
 
     def nbytes(self) -> int:
         n = self.data.numel() * self.data.element_size() + self.scale.numel() * self.scale.element_size()
-        if self.zero is not None:
+        if self.zero is not None and self.fmt.kind == "affine":
+            n += self.zero.numel() * self.zero.element_size()
+        elif self.zero is not None:
             n += (self.zero.numel() + 1) // 2         # 4 bit zero points as stored in checkpoints
         return n + (4 if self.tensor_scale is not None else 0)
 
@@ -446,6 +490,8 @@ def quantize_weight(w: torch.Tensor, spec) -> QuantWeight:
     fmt = parse(spec) if isinstance(spec, str) else spec
     if w.dim() != 2:
         raise FormatError(f"weights must be 2D [N, K], got shape {tuple(w.shape)}")
+    if not w.dtype.is_floating_point:   # a complex weight would lose its imaginary part in .to(F64)
+        raise FormatError(f"[TS2192] quantize_weight needs a real floating point weight, got {w.dtype}")
     N, K = w.shape
     dev = w.device
     w64 = w.detach().to(F64)
@@ -457,6 +503,8 @@ def quantize_weight(w: torch.Tensor, spec) -> QuantWeight:
     def safe_div(a, s):
         return torch.where(s > 0, a / torch.where(s > 0, s, torch.ones_like(s)), torch.zeros_like(a))
 
+    if fmt.kind == "affine":
+        return _quantize_affine(w64, fmt)
     if fmt.kind in ("int8", "int8_dyn"):
         s = (w64.abs().amax(dim=1) / 127).to(torch.float32)
         q = round_half_even_int(safe_div(w64, s.to(F64)[:, None]), -127, 127)
@@ -537,6 +585,73 @@ def quantize_weight(w: torch.Tensor, spec) -> QuantWeight:
         packed = (c[:, 0::2] | (c[:, 1::2] << 4)).to(torch.uint8)
         return QuantWeight(fmt, (N, K), packed.contiguous(), scale.contiguous(), ts)
     raise FormatError(f"no quantizer for {fmt.spec}")
+
+
+def _quantize_affine(w64: torch.Tensor, fmt: Format) -> QuantWeight:
+    """Min max affine quantization per group: scale (max - min) / (2^B - 1) as float16 (stored
+    as float32), integer zero round(-min / scale), codes round half to even of w / s + z; D = 1."""
+    if fmt.div != 1:
+        raise FormatError(f"{fmt.spec}: quantize_weight writes divisor 1 affine weights only")
+    N, K = w64.shape
+    G = fmt.group or K
+    top = (1 << fmt.nbits) - 1
+    g = w64.view(N, K // G, G)
+    lo = g.amin(dim=2).clamp(max=0)
+    hi = g.amax(dim=2).clamp(min=0)
+    s = ((hi - lo) / top).to(torch.float16)
+    if torch.isinf(s).any():
+        raise FormatError(f"{fmt.spec}: a group scale overflows float16")
+    s64 = s.to(F64)
+    ok = s64 > 0
+    z = torch.where(ok, torch.round(-lo / torch.where(ok, s64, torch.ones_like(s64))), torch.zeros_like(s64))
+    z = z.clamp(0, top)
+    sf = s64.repeat_interleave(G, dim=1)
+    zf = z.repeat_interleave(G, dim=1)
+    q = torch.where(sf > 0, w64 / torch.where(sf > 0, sf, torch.ones_like(sf)), torch.zeros_like(w64))
+    u = round_half_even_int(q + zf, 0, top)
+    if (K * fmt.bits) % 8:
+        raise FormatError(f"{fmt.spec}: K B = {K * fmt.bits} bits per row is not a whole number of bytes")
+    return QuantWeight(fmt, (N, K), pack_codes(u, fmt.bits), s.to(torch.float32).contiguous(),
+                       zero=z.to(torch.float32).contiguous())
+
+
+def pack_codes(u: torch.Tensor, bits: int) -> torch.Tensor:
+    """Unsigned codes [N, K] (B bits each) packed along each row as a little endian bit stream:
+    uint8 [N, K B / 8] (K B a multiple of 8). 8 bit codes stay one per byte."""
+    N, K = u.shape
+    if (K * bits) % 8:
+        raise FormatError(f"{K} codes of {bits} bits are not a whole number of bytes")
+    u = u.to(torch.int64)
+    if bits == 8:
+        return u.to(torch.uint8).contiguous()
+    sh = torch.arange(bits, device=u.device)
+    stream = ((u[:, :, None] >> sh) & 1).to(torch.uint8).reshape(N, K * bits // 8, 8)
+    w = torch.arange(8, device=u.device, dtype=torch.uint8)
+    return (stream << w).sum(dim=2, dtype=torch.int64).to(torch.uint8).contiguous()
+
+
+def unpack_codes(data: torch.Tensor, bits: int) -> torch.Tensor:
+    """The int64 codes [N, W 8 / B] of a packed uint8 [N, W] (``pack_codes``)."""
+    d = data.view(torch.uint8)
+    if bits == 8:
+        return d.long()
+    N, W = d.shape
+    w = torch.arange(8, device=d.device, dtype=torch.uint8)
+    stream = ((d[:, :, None] >> w) & 1).reshape(N, W * 8 // bits, bits).long()
+    sh = torch.arange(bits, device=d.device)
+    return (stream << sh).sum(dim=2)
+
+
+def affine_weight(bits: int, group: int, u: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor,
+                  div: int = 1, meta: Optional[Dict] = None, perm: Optional[torch.Tensor] = None) -> QuantWeight:
+    """An `affineB:gG` weight from unpacked codes u [N, K] (kernel order): B bits per packed code when
+    K B is a whole number of bytes, else 8 (the same values, one code per byte)."""
+    N, K = u.shape
+    if (K * bits) % 8:
+        bits = 8
+    spec = f"affine{bits}:g{group}" + (f":d{div}" if div != 1 else "")
+    return QuantWeight(parse(spec), (N, K), pack_codes(u, bits), scale.to(torch.float32).contiguous(),
+                       meta=dict(meta or {}), zero=zero.to(torch.float32).contiguous(), perm=perm)
 
 
 def pack_int4(q: torch.Tensor, G: int) -> torch.Tensor:

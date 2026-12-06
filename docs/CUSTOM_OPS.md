@@ -1,6 +1,6 @@
 # Native functions as PyTorch custom ops
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain row served: P17 (custom ops need C++ and CUDA builds that are slow and break across torch and
 CUDA versions, research item N5 in docs/PAIN_RESEARCH_2.md). Code in `src/truestar/customop/`,
@@ -24,7 +24,7 @@ torch.compile(model, fullgraph=True)            # the op is one node, no graph b
 torch.library.opcheck(rms_norm_residual.overload, (x, r, w))
 ```
 
-`truestar.torch_op` takes a plain typed function or an existing `@truestar.function`. Options:
+`truestar.torch_op` takes a plain typed function or an existing `@truestar.native`. Options:
 `name=` (default: the function name; a taken name gets `_2`, `_3`), `static=` (values for non tensor
 parameters, baked in), `dims=` (symbol ranges), `kernels=False` (force the reference interpreter),
 `autograd=False`. The result is a `TorchOp` with `.overload` (the `OpOverload`), `.op` (the

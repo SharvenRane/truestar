@@ -1,6 +1,6 @@
 # AMD GPUs (ROCm, HIP)
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/kernel/rocm.py`,
+First written 2026-11-24. Code: `src/truestar/kernel/rocm.py`,
 `src/truestar/kernel/rocm_cases.py`; tests `tests/test_rocm.py`; scripts
 `scripts/rocm_compile_matrix.py`, `scripts/rocm_validate.py`; manual workflow
 `.github/workflows/rocm.yml`. Ledger row P43.
@@ -155,7 +155,7 @@ DigitalOcean ROCm image docs, not yet followed by us):
    container (`docker exec -it rocm bash`); use the Python where torch prints a HIP version. If
    there is none, install the ROCm wheel of torch that pytorch.org lists for the image's ROCm
    version, and Triton comes with it (`pytorch-triton-rocm`).
-3. Copy the repo (a git bundle: `git bundle create truestar.bundle wt/rocm` here, `scp` it, then
+3. Copy the repo (a git bundle: `git bundle create truestar.bundle HEAD` here, `scp` it, then
    `git clone truestar.bundle truestar`), and `pip install numpy pytest numba`.
 4. `cd truestar && PYTHONPATH=src python scripts/rocm_validate.py --out rocm-results` (about an hour
    for the full set; `--quick` for tests/test_rocm.py and test_kernel.py only).

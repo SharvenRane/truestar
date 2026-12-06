@@ -44,6 +44,16 @@ import sys
 import time
 
 
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
+
+
 def _ensure_transformers():
     try:
         import transformers  # noqa: F401
@@ -67,6 +77,8 @@ from truestar.moe import routed as R  # noqa: E402
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchspec as BS  # noqa: E402  (bench gate: per case preflight)
 
 PEAK = {"bfloat16": 121e12, "float32": 30.3e12}   # L4 dense tensor (bf16) and FP32 peaks, NVIDIA's sheet
 BW = 300e9                                          # L4 memory bandwidth, bytes/s
@@ -202,7 +214,7 @@ def warm(fn, seconds=0.5):
 
 
 def measure(cands, rounds, reps):
-    times = {k: [] for k in cands}
+    times = {k: [] for k in cands}       # one list of reps per round (the Row raw layout)
     failed = {}
     for _ in range(rounds):
         order = [k for k in cands if k not in failed]
@@ -210,18 +222,19 @@ def measure(cands, rounds, reps):
         for k in order:
             try:
                 warm(cands[k])
-                times[k] += timed(cands[k], reps)
+                times[k].append(timed(cands[k], reps))
             except Exception as e:  # noqa: BLE001 (one side never costs the row the others)
                 failed[k] = f"{type(e).__name__}: {str(e)[:200]}"
                 torch.cuda.empty_cache()
     res = {}
-    for k, ts in times.items():
+    for k, rounds_ in times.items():
         if k in failed:
             res[k] = dict(error=failed[k])
             continue
-        ts = sorted(ts)
+        ts = sorted(v for r in rounds_ for v in r)
         q = lambda p: ts[min(len(ts) - 1, int(p * len(ts)))]  # noqa: E731
-        res[k] = dict(median=statistics.median(ts), p10=q(0.1), p90=q(0.9), n=len(ts))
+        res[k] = dict(median=statistics.median(ts), p10=q(0.1), p90=q(0.9), n=len(ts),
+                      raw=[[float(v) for v in r] for r in rounds_], raw_unit="ms")
     return res
 
 
@@ -239,6 +252,7 @@ def ts_programs(blk, x):
 
 
 def row(fam, T, dtype, rounds, reps, verify):
+    _fresh_compile()
     dts = str(dtype).replace("torch.", "")
     kind, E, k, H, I = FAMILIES[fam]
     res = {"family": fam, "T": T, "E": E, "k": k, "H": H, "I": I, "dtype": dts}
@@ -431,7 +445,8 @@ def main():
     p.add_argument("--only", default="mixtral,qwen3")
     p.add_argument("--tokens", default="512,2048,8192")
     p.add_argument("--dtypes", default="bfloat16,float32")
-    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--rounds", type=int, default=BS.MIN_ROUNDS,
+                   help="interleaved rounds per side (default benchspec.MIN_ROUNDS: fewer is PROVISIONAL)")
     p.add_argument("--reps", type=int, default=10)
     p.add_argument("--budget-s", dest="budget_s", type=float, default=2400.0,
                    help="start no new row after this many seconds (the Modal run must return its output)")
@@ -456,11 +471,14 @@ def main():
                     out["rows"].append({"family": fam, "T": T, "dtype": dts, "error": "skipped: time budget"})
                     print(json.dumps(out["rows"][-1]), flush=True)
                     continue
+                pre = BS.gate_case(f"{fam} T{T} {dts}")   # inside the gate: refuse / record per row
                 try:
                     r = row(fam, T, getattr(torch, dts), a.rounds, a.reps, verify=(i == 0 or a.verify_all))
                 except Exception as e:  # noqa: BLE001
                     import traceback
                     r = {"family": fam, "T": T, "dtype": dts, "error": traceback.format_exc()[-1500:]}
+                if pre is not None:
+                    r["preflight"], r["precision_state"] = pre, BS.precision_state()
                 out["rows"].append(r)
                 print(json.dumps(r, default=str), flush=True)
                 torch.cuda.empty_cache()

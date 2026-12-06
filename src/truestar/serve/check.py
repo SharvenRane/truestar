@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+from .buckets import LAYOUTS, PAD_KINDS, DecodeBuckets, as_buckets
 from .engine import Engine, Request, StepRunner
 from .model import ServeConfig, TinyLM, config
 
@@ -51,7 +52,10 @@ def _key(s) -> Tuple:
     return tuple(s.out), tuple(s.logprobs), tuple(tuple(t) for t in s.top)
 
 
-def check_invariance(model: TinyLM, runner: StepRunner, reference: Optional[StepRunner] = None) -> Dict:
+def check_invariance(model: TinyLM, runner: StepRunner, reference: Optional[StepRunner] = None,
+                     buckets=None) -> Dict:
+    """The guarantee scenarios (module docstring) against the alone run; ``buckets`` (sizes or a
+    DecodeBuckets) adds the bucket scenarios of ``bucket_scenarios``."""
     c = model.c
     targets, others, warm = _requests(c)
     runs: Dict[str, Dict] = {}
@@ -79,6 +83,18 @@ def check_invariance(model: TinyLM, runner: StepRunner, reference: Optional[Step
     scenario("chunked prefill (5 tokens)", False, 5, False)
     scenario("batched, chunked (3 tokens)", False, 3, True)
     scenario("batched, prefix cache, chunked (3 tokens)", True, 3, True)
+    if buckets is not None:
+        for name, b in bucket_scenarios(as_buckets(buckets).sizes):
+            out = {}
+            chunk = None if b.largest >= max(len(r.prompt) for r in targets + others) else b.largest
+            for t in targets:
+                eng = Engine(model, runner=runner, prefix_cache=False, chunk=chunk, max_batch=8,
+                             max_rows=b.largest, buckets=b)
+                arrivals = [(0, o) for o in others[:3]] + [(0, t)] + [(2, others[3]), (4, others[4]),
+                                                                       (5, others[5]), (9, others[6])]
+                s = next(x for x in drive(eng, arrivals) if x.req.rid == t.rid)
+                out[t.rid] = {"key": _key(s), "cached_tokens": s.cached, "steps": eng.steps}
+            runs[name] = out
     base = runs["alone"]
     rows, ok = [], True
     for name, out in runs.items():
@@ -98,6 +114,13 @@ def check_invariance(model: TinyLM, runner: StepRunner, reference: Optional[Step
         rep["float64"] = check_reference(model, runner, reference, targets[0])
         rep["codes"].append("TS1402" if not rep["float64"]["ok"] else "TS1408")
     return rep
+
+
+def bucket_scenarios(sizes: Sequence[int]) -> List[Tuple[str, DecodeBuckets]]:
+    """(name, DecodeBuckets) for every pad content and live row layout over ``sizes``."""
+    label = ",".join(str(s) for s in sorted(sizes))
+    return [(f"decode buckets {label}, pad {p}, layout {lay}", DecodeBuckets(tuple(sizes), pad=p, layout=lay, seed=17))
+            for p in PAD_KINDS for lay in LAYOUTS]
 
 
 def check_reference(model: TinyLM, runner: StepRunner, reference: StepRunner, req: Request,
@@ -128,12 +151,12 @@ def check_reference(model: TinyLM, runner: StepRunner, reference: StepRunner, re
             "reference_vs_no_cache_logprob_error": ref_lp_err, "tokens": len(s32.out)}
 
 
-def run_check(preset: str = "tiny", device: str = "cpu", with_reference: bool = True) -> Dict:
+def run_check(preset: str = "tiny", device: str = "cpu", with_reference: bool = True, buckets=None) -> Dict:
     c = config(preset)
     model = TinyLM(c)
     runner = StepRunner(model, device)
     ref = StepRunner(model, "reference") if with_reference else None
-    rep = check_invariance(model, runner, ref)
+    rep = check_invariance(model, runner, ref, buckets=buckets)
     rep["fallbacks"] = runner.fallbacks
     rep["preset"] = preset
     return rep

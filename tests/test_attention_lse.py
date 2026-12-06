@@ -91,14 +91,16 @@ def test_the_pair_is_planned_as_one_attention_program_only_when_the_scores_are_t
     with pytest.raises(tb.Unschedulable):
         tb.plan(kir.canonicalize(_attention_kernel(2, 2, 64, 32, lse_scale=0.5))[0])
     src, _ = tb.generate(kir.canonicalize(_attention_kernel(2, 2, 64, 32))[0], {})
-    # one store per place the rows finish: the unsplit program, the fused split KV merge in the main
-    # kernel (the last chunk program of a decode, FUSE), and the second kernel kern_splitkv
-    assert src.count("tl.log2(l0)") == 3
+    # one store per place the rows finish: the unsplit program, a split KV program that runs every
+    # leaf (KV_ALL), the fused split KV merge in the main kernel (the last chunk program of a decode,
+    # FUSE), and the second kernel kern_splitkv
+    assert src.count("tl.log2(l0)") == 4
     main, second = src.split("def kern_splitkv")
     split_branch = main[main.index("    if KV_CHUNK > 0:"):]
     split_branch, unsplit = split_branch.split("\n    else:\n", 1)
     fused = split_branch[split_branch.index("if FUSE:"):]
-    assert fused.count("tl.log2(l0)") == 1 and unsplit.count("tl.log2(l0)") == 1
+    every = split_branch[split_branch.rindex("if KV_ALL:"):split_branch.index("if FUSE:")]
+    assert fused.count("tl.log2(l0)") == 1 and unsplit.count("tl.log2(l0)") == 1 and every.count("tl.log2(l0)") == 1
     assert second.count("tl.log2(l0)") == 1
     assert "tl.log2" not in tb.generate(kir.canonicalize(_attention_kernel(2, 2, 64, 32, lse=False))[0], {})[0]
 
@@ -194,7 +196,7 @@ def test_both_split_kv_merges_store_the_log_sum_exp_of_float64(dt, T_, N, det, m
         ck = K.compile(_decode_kernel(B, H, T_, N, D, dt), "cuda", tune=False, deterministic=det)
         r = ck(q, k, v)
         L, = ck._fast.values()
-        assert L.config["KV_CHUNK"] == tb.decode_kv_chunk(N) > 0
+        assert L.meta["KV_LEAF"] == tb.decode_kv_chunk(N) > 0
         assert bool(L.meta.get("FUSE")) == fuse and (L.post is None) == fuse
         assert torch.isfinite(r["lse"]).all()
         assert (r["lse"].double() - want).abs().max().item() < 2e-5 * max(1.0, want.abs().max().item())
@@ -245,7 +247,7 @@ def backward(monkeypatch):
     real = attention_bwd.attention_grad
     calls = []
 
-    def spy(q, k, v, o, do, scale, causal, tf32=False, lse=None):
+    def spy(q, k, v, o, do, scale, causal, tf32=False, lse=None, **kw):
         if q.device.type != "meta":
             err = None
             if lse is not None and CHECK["on"] and not torch.cuda.is_current_stream_capturing():   # no host read in a capture
@@ -256,8 +258,8 @@ def backward(monkeypatch):
                 err = (lse.double() - torch.logsumexp(s, -1)).abs().max().item()
             calls.append((lse is not None, None if lse is None else (tuple(lse.shape), lse.dtype), err))
         if BACKWARD_READS_LSE:
-            return real(q, k, v, o, do, scale, causal, tf32=tf32, lse=lse)
-        return real(q, k, v, o, do, scale, causal, tf32=tf32)
+            return real(q, k, v, o, do, scale, causal, tf32=tf32, lse=lse, **kw)
+        return real(q, k, v, o, do, scale, causal, tf32=tf32, **kw)
 
     monkeypatch.setattr(attention_bwd, "attention_grad", spy)
     return calls

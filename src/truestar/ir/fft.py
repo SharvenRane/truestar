@@ -5,7 +5,7 @@ complex64 (complex128) is a real float32 (float64) tensor of shape ``S + (2,)``:
 of the last dim, imaginary part at index 1. That is exactly ``torch.view_as_real``, so a complex
 program input is passed as ``torch.view_as_real(z)`` and a complex output is read back with
 ``torch.view_as_complex``. Every complex operation is written with real IR ops on the two parts, so
-autodiff, forward mode, vmap, the compiler and the exporter see only real tensors and need nothing
+autodiff, forward mode, batching, the compiler and the exporter see only real tensors and need nothing
 new, and a real loss differentiated through complex values gets the gradient PyTorch gives
 (``d loss / d re + i d loss / d im``).
 
@@ -43,7 +43,7 @@ import functools
 import math
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
-import sympy
+from .._sympy import sympy
 import torch
 
 from . import reference, shapes
@@ -285,13 +285,14 @@ if hasattr(torch, "complex32"):
 def real_dtype_of(dtype: torch.dtype) -> torch.dtype:
     """The dtype of each part of a complex dtype (complex64 -> float32)."""
     if dtype not in _REAL_OF:
-        raise UnsupportedOpError(f"complex dtype {dtype} has no pair layout (complex64 and complex128 do)")
+        raise UnsupportedOpError(f"complex dtype {dtype} has no pair layout (complex64 and complex128 do)",
+                                 code="TS860")
     return _REAL_OF[dtype]
 
 
 def complex_dtype_of(dtype: torch.dtype) -> torch.dtype:
     if dtype not in _COMPLEX_OF:
-        raise UnsupportedOpError(f"no complex dtype has {dtype} parts")
+        raise UnsupportedOpError(f"no complex dtype has {dtype} parts", code="TS860")
     return _COMPLEX_OF[dtype]
 
 
@@ -402,7 +403,7 @@ def _axis(z: Value, axis: int, what: str) -> int:
 def _size(z: Value, axis: int, what: str) -> int:
     n = z.type.shape[axis]
     if not isinstance(n, int):
-        raise UnsupportedOpError(f"{what} along a symbolic dim ({n}) needs a fixed size here")
+        raise UnsupportedOpError(f"{what} along a symbolic dim ({n}) needs a fixed size here", code="TS861")
     return n
 
 
@@ -439,7 +440,7 @@ _NORMS = (None, "backward", "ortho", "forward")
 
 def _norm_factor(norm: Optional[str], n: int, inverse: bool, what: str) -> float:
     if norm not in _NORMS:
-        raise UnsupportedOpError(f"{what}: norm={norm!r} is not one of 'backward', 'ortho', 'forward'")
+        raise UnsupportedOpError(f"{what}: norm={norm!r} is not one of 'backward', 'ortho', 'forward'", code="TS860")
     if norm == "ortho":
         return 1.0 / math.sqrt(n)
     if (norm in (None, "backward")) == inverse:
@@ -466,7 +467,8 @@ def r2c(E: Ops, x: Value, axes: Sequence[int], onesided: bool = True) -> Value:
     axes = [a % r for a in axes]
     last = axes[-1]
     if not isinstance(x.type.shape[last], int):
-        raise UnsupportedOpError(f"rfft along a symbolic dim ({x.type.shape[last]}) needs a fixed size here")
+        raise UnsupportedOpError(f"rfft along a symbolic dim ({x.type.shape[last]}) needs a fixed size here",
+                                 code="TS861")
     if not onesided:
         return c2c(E, to_pair(E, x), [last] + axes[:-1], False)
     if last == r - 1:
@@ -491,7 +493,7 @@ def c2r(E: Ops, z: Value, axes: Sequence[int], last_n: int) -> Value:
     a = axes[-1]
     n = last_n
     if n < 1:
-        raise UnsupportedOpError(f"irfft: invalid output length {n}")
+        raise UnsupportedOpError(f"irfft: invalid output length {n}", code="TS860")
     half = _resize(E, z, a, n // 2 + 1, "irfft")
     r = _lrank(half)
     if a == r - 1:
@@ -516,7 +518,7 @@ def _default_axes(rank: int, dim, s, what: str) -> List[int]:
     if isinstance(dim, int):
         return [dim]
     if len(dim) == 0:
-        raise UnsupportedOpError(f"{what}: an empty dim list is not supported")
+        raise UnsupportedOpError(f"{what}: an empty dim list is not supported", code="TS860")
     return [int(d) for d in dim]
 
 
@@ -557,7 +559,7 @@ def rfftn(E: Ops, x: Value, s=None, dim=None, norm=None) -> Value:
     for a in axes:
         n = x.type.shape[a]
         if not isinstance(n, int):
-            raise UnsupportedOpError(f"rfft along a symbolic dim ({n}) needs a fixed size here")
+            raise UnsupportedOpError(f"rfft along a symbolic dim ({n}) needs a fixed size here", code="TS861")
         total *= n
     return _scale(E, r2c(E, x, axes), _norm_factor(norm, total, False, "rfft"))
 
@@ -608,7 +610,7 @@ def _window(E: Ops, window: Optional[Value], win_length: int, n_fft: int, like: 
         if w.type.rank != 1 or w.type.shape[0] != win_length:
             raise ShapeError(what, f"window must be 1D of length win_length={win_length}", [("window", w.type)])
     if win_length > n_fft or win_length < 1:
-        raise UnsupportedOpError(f"{what}: win_length {win_length} must be in [1, n_fft={n_fft}]")
+        raise UnsupportedOpError(f"{what}: win_length {win_length} must be in [1, n_fft={n_fft}]", code="TS860")
     left = (n_fft - win_length) // 2
     if win_length < n_fft:
         w = E.op("pad", w, pads=[left, n_fft - win_length - left], value=0.0)
@@ -620,7 +622,8 @@ def _pad_index(L: int, pad: int, mode: str) -> Optional[torch.Tensor]:
     i = torch.arange(-pad, L + pad)
     if mode == "reflect":
         if pad >= L:
-            raise UnsupportedOpError(f"stft: reflect padding {pad} must be smaller than the signal length {L}")
+            raise UnsupportedOpError(f"stft: reflect padding {pad} must be smaller than the signal length {L}",
+                                     code="TS860")
         period = 2 * (L - 1) if L > 1 else 1
         i = i.abs() % period
         return torch.where(i >= L, period - i, i)
@@ -628,11 +631,12 @@ def _pad_index(L: int, pad: int, mode: str) -> Optional[torch.Tensor]:
         return i.clamp(0, L - 1)
     if mode == "circular":
         if pad > L:
-            raise UnsupportedOpError(f"stft: circular padding {pad} must not exceed the signal length {L}")
+            raise UnsupportedOpError(f"stft: circular padding {pad} must not exceed the signal length {L}",
+                                     code="TS860")
         return i % L
     if mode == "constant":
         return None
-    raise UnsupportedOpError(f"stft: pad_mode={mode!r} is not supported")
+    raise UnsupportedOpError(f"stft: pad_mode={mode!r} is not supported", code="TS860")
 
 
 def _i64(E: Ops, value: int) -> Value:
@@ -668,7 +672,7 @@ def padded_source(E: Ops, i: Value, L, lo: int, hi: int, mode: str) -> Value:
         src = E.op("remainder", i, size)
         need = max(lo, hi)
     else:
-        raise UnsupportedOpError(f"pad mode {mode!r} is not supported on a symbolic dim")
+        raise UnsupportedOpError(f"pad mode {mode!r} is not supported on a symbolic dim", code="TS861")
     if need <= 1:
         return src
     return E.op("where", E.op("ge", size, _i64(E, need)), src, size)
@@ -705,7 +709,7 @@ def stft(E: Ops, x: Value, n_fft: int, hop_length: Optional[int] = None, win_len
     hop = hop_length if hop_length is not None else n_fft // 4
     win = win_length if win_length is not None else n_fft
     if hop < 1:
-        raise UnsupportedOpError(f"stft: hop_length must be positive, got {hop}")
+        raise UnsupportedOpError(f"stft: hop_length must be positive, got {hop}", code="TS860")
     t_axis = x.type.rank - (2 if complex_input else 1)
     L = x.type.shape[t_axis]
     pad = n_fft // 2 if center else 0
@@ -720,7 +724,8 @@ def stft(E: Ops, x: Value, n_fft: int, hop_length: Optional[int] = None, win_len
                 x = E.op("pad", x, pads=pads, value=0.0)
         Lp = L + 2 * pad
         if Lp < n_fft:
-            raise UnsupportedOpError(f"stft: n_fft={n_fft} is longer than the (padded) signal, {Lp} samples")
+            raise UnsupportedOpError(f"stft: n_fft={n_fft} is longer than the (padded) signal, {Lp} samples",
+                                     code="TS860")
         frames = 1 + (Lp - n_fft) // hop
         idx = (torch.arange(frames) * hop).reshape(-1, 1) + torch.arange(n_fft).reshape(1, -1)
         if src is not None:
@@ -794,7 +799,7 @@ def _check_nola(data: Optional[torch.Tensor], win: int, n_fft: int, hop: int, T:
     if not low > 1e-11:
         raise UnsupportedOpError(f"istft: the overlap added squared window is {low:.3g} at a kept sample, so the "
                                  "signal cannot be recovered there (torch.istft raises too); use center=True or "
-                                 "a window and hop that overlap everywhere")
+                                 "a window and hop that overlap everywhere", code="TS860")
 
 
 def _symbolic_trim(E: Ops, y: Value, env: Value, window, win: int, n_fft: int, hop: int, T, start: int,
@@ -838,9 +843,9 @@ def istft(E: Ops, z: Value, n_fft: int, hop_length: Optional[int] = None, win_le
     hop = hop_length if hop_length is not None else n_fft // 4
     win = win_length if win_length is not None else n_fft
     if hop < 1:
-        raise UnsupportedOpError(f"istft: hop_length must be positive, got {hop}")
+        raise UnsupportedOpError(f"istft: hop_length must be positive, got {hop}", code="TS860")
     if onesided is False:
-        raise UnsupportedOpError("istft with onesided=False (a two sided spectrum) is not supported yet")
+        raise UnsupportedOpError("istft with onesided=False (a two sided spectrum) is not supported yet", code="TS860")
     r = _lrank(z)
     if r < 2:
         raise ShapeError("istft", "input must be [..., bins, frames] complex", [("z", z.type)])
@@ -867,7 +872,7 @@ def istft(E: Ops, z: Value, n_fft: int, hop_length: Optional[int] = None, win_le
         end = expected - n_fft // 2 if center else expected
     stop = min(end, expected)
     if stop <= start:
-        raise UnsupportedOpError(f"istft: no samples left after trimming (start {start}, end {stop})")
+        raise UnsupportedOpError(f"istft: no samples left after trimming (start {start}, end {stop})", code="TS860")
     if window is None or E.known(window) is not None:
         _check_nola(None if window is None else E.known(window), win, n_fft, hop, T, start, stop)
     y = E.op("slice", y, dim=-1, start=start, end=stop, step=1)

@@ -1,6 +1,6 @@
 # Training spikes: float64 shadow and `truestar replay`
 
-Author: Sharven Rane. First written 2026-11-24. Ledger row P35 (docs/QUALITY_BAR.md), research
+First written 2026-11-24. Ledger row P35 (docs/QUALITY_BAR.md), research
 item R9 in `<research>/PAIN_RESEARCH_3.md`.
 
 When a run spikes, teams spend days deciding between bad data, the optimizer and numerics. The

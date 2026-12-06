@@ -17,6 +17,13 @@ examples/, so relative example paths resolve and nothing lands in the checkout):
 * the pages in PAGE_SCRIPTS (docs/PORTING.md and docs/tutorials/): every block of the page, in order,
   as one script, which must exit 0. These pages are tutorials, so a block may not lean on a name the
   reader supplies.
+* the shell commands of the pages in SHELL_PAGES (README.md, docs/GETTING_STARTED.md,
+  docs/DEBUGGER.md, docs/EXPORT.md, docs/TASKS.md): every ``truestar ...`` and ``python ...`` line of their plain,
+  ``sh`` and ``bash`` blocks (in a transcript block, the ``$ `` lines), in page order, in one
+  directory, after the page's setup code. A line exits 0, or the N of an ``# exit N`` comment on it,
+  or the code SHELL_EXITS gives it, with no traceback. ``PYTHONPATH=dir`` on a line puts that folder
+  in front of this checkout's src. Lines that need what a CPU box lacks are in SKIP, or in
+  SHELL_NEEDS with the optional module they wait for.
 
 The GPU is hidden with ``CUDA_VISIBLE_DEVICES=-1``, threads are capped, and each item has a timeout.
 (An empty ``CUDA_VISIBLE_DEVICES=`` is not enough: with torch 2.11 on Windows the CUDA runtime still
@@ -50,6 +57,9 @@ EXAMPLES = os.path.join(ROOT, "examples")
 
 # (path relative to ROOT, text that appears in the block or command, category, reason)
 SKIP = [
+    ("docs/TPU_BACKEND.md", "from truestar.tpu import same_bits as SB", "hardware",
+     "needs JAX with 64 bit types (TPU or XLA CPU) and a case's inputs the reader supplies; the runnable form is "
+     "scripts/tpu_xvendor_bits.py, tested in tests/test_tpu_ieeeint.py"),
     ("docs/FRONTEND.md", "if h.sum() > 0: h = relu(h)", "schematic",
      "pseudo code of a benchmark case; the runnable version is scripts/frontend_vs_torch_compile.py"),
     ("docs/FRONTEND.md", "h = zeros(B, 32)", "schematic",
@@ -77,6 +87,15 @@ SKIP = [
     ("docs/TRAINING.md", 'comm = join_from_env(device="cuda")', "hardware",
      "joins a multi process job from a launcher's environment (RANK, WORLD_SIZE, MASTER_ADDR); the CPU "
      "version runs in docs/tutorials/distributed.md"),
+    ("README.md", "truestar check examples/check_model.py --backends cpu,cuda", "gpu",
+     "a transcript of a run on a CUDA machine; the CPU form runs in docs/GETTING_STARTED.md"),
+    ("docs/EXPORT.md", "truestar export rnn_model.py", "schematic",
+     "the reader's recurrent model with a scan over xs; the Python form of these dynamic dims is tested in "
+     "tests/test_export.py"),
+    ("docs/EXPORT.md", "--dynamic extras.mask:1=T", "schematic",
+     "the reader's model taking x and a dict with a mask; the Python form is tested in tests/test_export.py"),
+    ("docs/EXPORT.md", "--executor cuda --verify-device", "gpu", "runs the artifact on a CUDA device"),
+    ("docs/EXPORT.md", "--runtime ort:cuda", "gpu", "runs the written file in ONNX Runtime on CUDA"),
     ("examples/fix_demo.py", "--backends cuda", "gpu", "the simulated bad kernel is a CUDA addmm"),
     ("examples/rl_kernels_pair.py", "--device cuda", "gpu", "the RL kernel set runs on CUDA (Triton)"),
     ("examples/nn_mlp.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
@@ -108,7 +127,7 @@ SETUP = [
     ("docs/KERNEL_CHECK.md", "check_kernel(reference, my_kernel, (x, w))",
      "import torch\ndef reference(x, w):\n    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w\n"
      "my_kernel = reference\nx, w = torch.randn(16, 64), torch.rand(64) + 0.5\n"),
-    ("docs/TOLERANCE.md", "truestar.assert_close(lambda x: torch.softmax(x, -1)",
+    ("docs/TOLERANCE.md", "truestar.assert_derived_close(lambda x: torch.softmax(x, -1)",
      "import torch\nx = torch.randn(4, 32)\nmy_softmax = lambda x: torch.softmax(x, -1)\n"
      "my_ref = lambda a, b: a @ b\na, b = torch.randn(8, 16), torch.randn(16, 4)\nout = a @ b\n"),
     ("docs/NN.md", "loss(p, torch.randn(8, 16), torch.randint(0, 3, (8,)))",
@@ -192,8 +211,12 @@ def to_argv(words):
     env, k = {}, 0
     while k < len(words) and re.match(r"^[A-Z_][A-Z0-9_]*=", words[k]):
         name, _, value = words[k].partition("=")
-        if name != "PYTHONPATH":           # `PYTHONPATH=src` means this checkout's src, set already
+        if name != "PYTHONPATH":
             env[name] = value
+        elif value not in ("src", "src/", ""):
+            # `PYTHONPATH=src` means this checkout's src, set already; another folder goes in front of it
+            parts = [x for x in value.split(":") if x not in ("src", "src/")]
+            env[name] = os.pathsep.join(parts + [SRC])
         k += 1
     words = words[k:]
     if words[0] == "truestar":
@@ -223,6 +246,102 @@ def notebook_script(path):
 # Pages whose Python blocks are one program, run top to bottom as one script that must pass: no
 # fragments, no sketches, nothing the reader supplies (tests/test_tutorials.py).
 PAGE_SCRIPTS = ("docs/PORTING.md", "docs/tutorials/")
+
+
+# Pages whose shell commands run, in order, in one directory (see the module docstring). The value is
+# Python run in that directory before the commands: the files the page's commands name that a
+# reader brings (a model file, its inputs).
+_EXPORT_SETUP = r'''
+import shutil, subprocess, sys
+shutil.copy("examples/export_model.py", "model.py")
+subprocess.run([sys.executable, "model.py", "inputs.safetensors"], check=True)
+open("native_model.py", "w", encoding="utf-8").write("""
+import torch
+import truestar
+from truestar import Tensor, nn
+
+net = nn.Sequential(nn.Linear(20, 64), nn.GELU(), nn.Linear(64, 5))
+
+
+@truestar.native
+def predict(p: net.spec, x: Tensor["B", "T", 20]) -> Tensor["B", "T", 5]:
+    return net(p, x)
+
+
+def get_model():
+    return predict
+
+
+def get_inputs():
+    torch.manual_seed(0)
+    return (net.init(seed=0), torch.randn(2, 3, 20))
+""")
+'''
+SHELL_PAGES = {
+    "README.md": "",
+    "docs/GETTING_STARTED.md": "",
+    "docs/DEBUGGER.md": "",
+    "docs/EXPORT.md": _EXPORT_SETUP,
+    "docs/TASKS.md": "",
+}
+
+# (path, text in the line, exit code the page gives the line in its prose) for lines with no
+# `# exit N` comment.
+SHELL_EXITS = [
+    ("docs/GETTING_STARTED.md", "truestar check examples/check_model.py --backends cpu", 1),
+    ("docs/GETTING_STARTED.md", "python truestar_repro/cpu_norm_0/repro.py", 1),
+    ("docs/DEBUGGER.md", "PYTHONPATH=examples/splice_bad_build truestar splice good.tsrec --backend cpu", 1),
+]
+
+# (path, text in the line, module): the line runs when the module is installed, else it is skipped.
+SHELL_NEEDS = [
+    ("docs/EXPORT.md", "--to onnx -o model.onnx", "onnxruntime"),
+    ("docs/EXPORT.md", "--to litert -o model.tflite", "ai_edge_litert"),
+    ("docs/EXPORT.md", "--to executorch -o model.pte", "executorch"),
+    ("docs/EXPORT.md", "--to coreml -o model.mlpackage", "coremltools"),
+]
+
+
+def shell_lines(text):
+    """(line number, command) of every truestar or python command in a page's shell blocks."""
+    out, lines, i = [], text.splitlines(), 0
+    while i < len(lines):
+        m = FENCE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        fence, lang = m.group("fence"), m.group("info").lower()
+        close = re.compile(r"^[ \t]*" + re.escape(fence[0]) + "{%d,}[ \t]*$" % len(fence))
+        body, j = [], i + 1
+        while j < len(lines) and not close.match(lines[j]):
+            body.append((j + 1, lines[j].strip()))
+            j += 1
+        if lang in ("", "sh", "bash", "shell", "console"):
+            prompts = [(n, ln[2:].strip()) for n, ln in body if ln.startswith("$ ")]
+            for n, ln in (prompts if prompts else body):
+                if CMD.match(ln):
+                    out.append((n, ln))
+        i = j + 1
+    return out
+
+
+def shell_exit(rel, line):
+    """The exit code a page's command line must have: its `# exit N` comment, SHELL_EXITS, else 0."""
+    m = re.search(r"#\s*exits?\s+(\d+)", line)
+    if m:
+        return int(m.group(1))
+    for path, needle, code in SHELL_EXITS:
+        if path == rel and needle in line:
+            return code
+    return 0
+
+
+def shell_needs(rel, line):
+    """The optional module a page's command line waits for (SHELL_NEEDS), or None."""
+    for path, needle, mod in SHELL_NEEDS:
+        if path == rel and needle in line:
+            return mod
+    return None
 
 
 def is_page_script(rel):
@@ -255,6 +374,12 @@ def collect(only=None):
         rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
         with open(path, encoding="utf-8") as f:
             blocks = extract_blocks(f.read())
+        if rel in SHELL_PAGES:
+            with open(path, encoding="utf-8") as f:
+                cmds = shell_lines(f.read())
+            if cmds:
+                items.append({"id": rel + ":shell", "kind": "shell", "rel": rel,
+                              "text": "\n".join(c for _, c in cmds), "lines": cmds, "setup": SHELL_PAGES[rel]})
         if is_page_script(rel):
             if blocks:
                 code = "".join(f"# --- {rel}, block at line {line}\n{c}\n" for line, c in blocks)
@@ -416,8 +541,54 @@ def grade_sketch(res, item, err, work):
         res.update(status="gpu", reason="needs CUDA; truestar names and keywords resolve")
 
 
+# Packages a docs item may need that a minimal install (torch, numpy, sympy and the wheel) does not
+# have: top level module -> how to get it. A block that stops ONLY because one of these is not
+# installed is a skip with that reason (category "extra"), never a fail, so the public CI install job
+# on a bare venv stays green; with the package installed the block runs and is graded as usual.
+OPTIONAL_MODULES = {
+    "onnx": "pip install 'truestar[onnx]'", "onnxruntime": "pip install 'truestar[onnx]'",
+    "safetensors": "pip install 'truestar[serving]'", "ai_edge_litert": "pip install 'truestar[litert]'",
+    "executorch": "pip install 'truestar[executorch]'", "mcp": "pip install 'truestar[mcp]'",
+    "transformers": "pip install transformers", "sklearn": "pip install scikit-learn",
+    "hypothesis": "pip install hypothesis", "diffusers": "pip install diffusers",
+    "accelerate": "pip install accelerate", "peft": "pip install peft", "datasets": "pip install datasets",
+    "timm": "pip install timm", "torchvision": "pip install torchvision", "huggingface_hub": "pip install huggingface_hub",
+}
+_NO_MODULE = re.compile(r"ModuleNotFoundError: No module named '([\w.]+)'")
+
+
+def missing_optional(text):
+    """The optional module (OPTIONAL_MODULES) whose absence stopped a run, from the LAST
+    ModuleNotFoundError in its output, when that module really is not installed here; else None."""
+    import importlib.util
+    found = _NO_MODULE.findall(text or "")
+    if not found:
+        return None
+    top = found[-1].split(".")[0]
+    if top not in OPTIONAL_MODULES:
+        return None
+    try:
+        if importlib.util.find_spec(top) is not None:
+            return None             # installed: the import failed for another reason, a real failure
+    except (ImportError, ValueError):
+        pass
+    return top
+
+
 def run_item(item, timeout=120.0):
-    """Run one item; returns a result dict with status pass, fail, timeout or skip."""
+    """Run one item; returns a result dict with status pass, fail, timeout or skip. A fail caused only
+    by an optional package that is not installed is a skip, category "extra", naming the package."""
+    res = _run_item(item, timeout)
+    if res.get("status") in ("fail", "fragment"):
+        mod = missing_optional(str(res.get("tail", "")) + " | " + str(res.get("reason", "")))
+        if mod:
+            res.update(status="skip", category="extra",
+                       reason=f"needs the optional package {mod!r}, not installed here ({OPTIONAL_MODULES[mod]})")
+    return res
+
+
+def _run_item(item, timeout=120.0):
+    """run_item before the optional package check."""
     res = {"id": item["id"], "kind": item["kind"]}
     if item.get("covered_by"):
         res.update(status="skip", category="covered", reason="runs as part of " + item["covered_by"])
@@ -433,6 +604,8 @@ def run_item(item, timeout=120.0):
             res.update(status="skip", category=skipped[0][1][0], reason=skipped[0][1][1])
             return res
         item = dict(item, cmds=[w for w, _ in cmds])
+    elif item["kind"] == "shell":
+        pass                                # skips are per line, in _run_shell
     else:
         skip = skip_reason(item["rel"], item["text"])
         if skip:
@@ -463,6 +636,8 @@ def run_item(item, timeout=120.0):
                 status = "gpu"              # stopped up front, saying it needs CUDA
             res.update(status=status, seconds=round(total, 1), rc=last["rc"], tail=last["tail"])
             return res
+        if item["kind"] == "shell":
+            return _run_shell(item, work, timeout, res)
         cwd = item.get("cwd", work)
         if item["kind"] == "page":
             rc, out, err, took = run_code(item["code"], work, timeout)
@@ -510,6 +685,42 @@ def run_item(item, timeout=120.0):
         return res
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _run_shell(item, work, timeout, res):
+    """The command lines of one SHELL_PAGES page, in order, in one directory; stops at the first bad one."""
+    import importlib.util
+
+    total, steps, skipped = 0.0, [], []
+    if item.get("setup"):
+        rc, out, err, took = run_code(item["setup"], work, timeout)
+        total += took
+        if rc != 0:
+            res.update(status="timeout" if rc is None else "fail", rc=rc, seconds=round(total, 1),
+                       reason="the page's setup code fails", tail=(out + err)[-1500:])
+            return res
+    for lineno, line in item["lines"]:
+        why = skip_reason(item["rel"], line)
+        mod = shell_needs(item["rel"], line)
+        if not why and mod and importlib.util.find_spec(mod) is None:
+            why = ("extra", f"needs the optional package {mod!r}, not installed here")
+        if why:
+            skipped.append({"line": lineno, "cmd": line, "category": why[0], "reason": why[1]})
+            continue
+        want = shell_exit(item["rel"], line)
+        env, argv = to_argv(shlex.split(line, comments=True, posix=True))
+        rc, out, err, took = run_proc(argv, work, timeout, env)
+        total += took
+        steps.append({"line": lineno, "cmd": line, "rc": rc, "want": want, "seconds": round(took, 1)})
+        if rc is None or rc != want or has_traceback(err):
+            why = "timed out" if rc is None else (f"exits {rc}, the page says {want}" if rc != want
+                                                   else "prints a traceback")
+            res.update(status="timeout" if rc is None else "fail", rc=rc, seconds=round(total, 1),
+                       reason=f"line {lineno}: {line}: {why}", tail=(out + err)[-1500:], steps=steps,
+                       skipped=skipped)
+            return res
+    res.update(status="pass", rc=0, seconds=round(total, 1), steps=steps, skipped=skipped, tail="")
+    return res
 
 
 def main(argv=None):

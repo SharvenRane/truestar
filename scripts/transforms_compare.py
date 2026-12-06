@@ -1,4 +1,4 @@
-"""vmap and forward mode: Truestar against torch.func, on the cases torch.func rejects and on speed.
+"""batching and forward mode: Truestar against torch.func, on the cases torch.func rejects and on speed.
 
 Run: PYTHONPATH=src python scripts/transforms_compare.py
 CPU only, float64 everywhere (the Truestar runs use the float64 reference interpreter and, where it
@@ -17,8 +17,8 @@ from torch.func import functional_call, grad as tgrad, hessian as thessian, jacf
 import truestar
 from truestar import Tensor, ir, ops
 from truestar.ir.autodiff import grad
-from truestar.ir.forward import hessian, jacfwd
-from truestar.ir.vmap import vmap
+from truestar.ir.forward import hessian, jacobian
+from truestar.ir.batching import batched
 
 F64 = torch.float64
 torch.manual_seed(0)
@@ -55,7 +55,7 @@ def outcome(fn):
 print("## 1. Cases torch.func.vmap rejects or degrades (torch", torch.__version__, ")\n")
 
 
-@truestar.function
+@truestar.native
 def branchy(x: Tensor[16]) -> Tensor[16]:
     if x.sum() > 0:
         x = ops.relu(x) * 2.0
@@ -77,7 +77,7 @@ def torch_branchy(x):
 
 
 xs = (torch.randn(256, 16, dtype=F64) * 3).float().double()
-vb = vmap(branchy)
+vb = batched(branchy)
 got = ir.run(vb, xs)[0]
 loop = torch.stack([torch_branchy(x) for x in xs])
 rows = [("if and while on tensor data", outcome(lambda: tvmap(torch_branchy)(xs)),
@@ -87,25 +87,25 @@ drop = lambda x: torch.nn.functional.dropout(x, 0.5, training=True)  # noqa: E73
 b = ir.Builder("sample")
 p = b.input("p", F64, (5,))
 prog_s = b.build([b.op("multinomial", p, seed=3, num_samples=2, replacement=True)])
-vs = ir.run(vmap(prog_s), torch.rand(4, 5, dtype=F64) + 0.1)[0]
+vs = ir.run(batched(prog_s), torch.rand(4, 5, dtype=F64) + 0.1)[0]
 rows.append(("random op, default flags", outcome(lambda: tvmap(drop)(torch.randn(4, 8))),
              f"runs; per element streams, 4 elements give {len({tuple(r.tolist()) for r in vs})} distinct draws"))
 rows.append(("torch._foreach_add (pytorch#200456)",
              outcome(lambda: tvmap(lambda a, c: torch._foreach_add([a], [c])[0])(torch.randn(4, 3), torch.randn(4, 3))),
              "no foreach op in the IR; elementwise add batches by rule"))
 q = torch.randn(4, 1, 3, 8)
-rows.append(("vmap(grad) through CPU attention",
+rows.append(("batched(grad) through CPU attention",
              outcome(lambda: tvmap(tgrad(lambda a: torch.nn.functional.scaled_dot_product_attention(a, a, a).sum()))(q)),
              "attention batches by rule (one fused op, no fallback)"))
 rows.append(("nonzero (data dependent shape)", outcome(lambda: tvmap(torch.nonzero)(torch.randn(4, 3))),
              "not an IR op: shapes are types, refused at import"))
-print("| case | torch.func.vmap | truestar vmap |\n|---|---|---|")
+print("| case | torch.func.vmap | truestar batched |\n|---|---|---|")
 for r in rows:
     print(f"| {r[0]} | {r[1]} | {r[2]} |")
 
-# ----------------------------------------------------------------------------- 2. speed: vmap vs a loop
+# ----------------------------------------------------------------------------- 2. speed: batched vs a loop
 
-print("\n## 2. vmap against a Python loop (CPU, float64, best of 21)\n")
+print("\n## 2. batched against a Python loop (CPU, float64, best of 21)\n")
 
 
 class Loss(torch.nn.Module):
@@ -125,7 +125,7 @@ prog = ir.import_module(mod, (x[0], y[0]))
 names = [n for n, _ in mod.named_parameters()]
 t0 = time.perf_counter()
 gp = grad(prog, names)
-ps = vmap(gp, in_axes={prog.inputs[0].name: 0, prog.inputs[1].name: 0})
+ps = batched(gp, in_axes={prog.inputs[0].name: 0, prog.inputs[1].name: 0})
 t_transform = time.perf_counter() - t0
 ts_vmap = timeit(lambda: ir.run(ps, x, y))
 ts_loop = timeit(lambda: [ir.run(gp, x[k], y[k]) for k in range(B)])
@@ -153,7 +153,7 @@ tl = timeit(lambda: [torch_branchy(xx) for xx in xs])
 rows.append(("branchy if and while, batch 256", ts_bl, ts_bv, tl, None))
 print(f"per sample gradients: transform {t_transform * 1e3:.0f} ms, nodes {len(gp.nodes)} -> {len(ps.nodes)}, "
       f"agreement with torch.func {err:.1e}\n")
-print("| workload | truestar loop | truestar vmap | speedup | torch loop | torch.func.vmap | speedup |")
+print("| workload | truestar loop | truestar batched | speedup | torch loop | torch.func.vmap | speedup |")
 print("|---|---|---|---|---|---|---|")
 for name, a, bb, c, d in rows:
     tv = f"{d * 1e3:.2f} ms" if d else "refused"
@@ -184,7 +184,7 @@ net = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.Tanh(), torch.nn.Lin
 x8 = torch.randn(8, 16, dtype=F64)
 pj = ir.import_module(net, (x8,))
 t0 = time.perf_counter()
-jf = jacfwd(pj, [pj.inputs[0].name])
+jf = jacobian(pj, [pj.inputs[0].name], mode="forward")
 t_jf = time.perf_counter() - t0
 r_jf = timeit(lambda: ir.run(jf, x8))
 tj = timeit(lambda: tjacfwd(net)(x8))
@@ -211,7 +211,7 @@ th = timeit(lambda: thessian(sc)(x8))
 e_h = rel(ir.run(hp, x8)[1], thessian(sc)(x8))
 print("| quantity | truestar transform | truestar run | torch.func | agreement | nodes |")
 print("|---|---|---|---|---|---|")
-print(f"| jacfwd, MLP 16-32-16, input [8, 16] (128 x 128) | {t_jf * 1e3:.0f} ms | {r_jf * 1e3:.2f} ms | "
+print(f"| jacobian(mode=\"forward\"), MLP 16-32-16, input [8, 16] (128 x 128) | {t_jf * 1e3:.0f} ms | {r_jf * 1e3:.2f} ms | "
       f"{tj * 1e3:.2f} ms | {e_jf:.1e} | {len(pj.nodes)} -> {len(jf.nodes)} |")
 print(f"| hessian, same MLP, scalar loss (128 x 128) | {t_h * 1e3:.0f} ms | {r_h * 1e3:.2f} ms | "
       f"{th * 1e3:.2f} ms | {e_h:.1e} | {len(ph.nodes)} -> {len(hp.nodes)} |")

@@ -177,14 +177,14 @@ def orchestrate(a):
             env["TRITON_CACHE_DIR"] = os.path.join(d, "triton", "bin")
         env.update({k: v for k, v in (x.split("=", 1) for x in a.env)})
         row = {"workload": w}
-        tsx = os.path.join(d, "_program.tsx")
+        tstar_path = os.path.join(d, "_program.tstar")
         for phase in ("cold", "warm", "warm_tsx"):
             out = os.path.join(d, f"_{phase}.json")
             cmd = [py, os.path.abspath(__file__), "--one", w, "--device", a.device, "--out", out]
             if phase == "cold":
-                cmd += ["--inproc", "--save", tsx]
+                cmd += ["--inproc", "--save", tstar_path]
             if phase == "warm_tsx":
-                cmd += ["--load", tsx]
+                cmd += ["--load", tstar_path]
             t0 = time.perf_counter()
             p = subprocess.run(cmd, env=env, capture_output=True, text=True)
             if p.returncode:
@@ -201,7 +201,7 @@ def orchestrate(a):
               f"(verify {c['first_verify_s']:.2f})  warm in process {c['again_first_result_s']:.3f} "
               f"(verify {c['again_verify_s']:.3f})  warm new process {wm['first_first_result_s']:.3f} "
               f"(verify {wm['first_verify_s']:.3f}, import {wm['import_truestar_s']:.2f})  "
-              f"| from .tsx: load {wt['export_s']:.3f} first result {wt['first_first_result_s']:.3f} process start "
+              f"| from .tstar: load {wt['export_s']:.3f} first result {wt['first_first_result_s']:.3f} process start "
               f"to first result {wt['process_to_first_result_s']:.2f} (torch import {wt['import_torch_s']:.2f})  "
               f"bitwise {row['bitwise_equal']}  verify {wm['first_cache'].get('verify')}", flush=True)
     if a.json:
@@ -214,8 +214,8 @@ def main():
     ap.add_argument("--one")
     ap.add_argument("--out")
     ap.add_argument("--inproc", action="store_true")
-    ap.add_argument("--save", help="also write the imported program to this .tsx")
-    ap.add_argument("--load", help="read the program from this .tsx instead of torch.export")
+    ap.add_argument("--save", help="also write the imported program to this .tstar")
+    ap.add_argument("--load", help="read the program from this .tstar instead of torch.export")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workloads", nargs="*", default=list(WORKLOADS))
     ap.add_argument("--env", nargs="*", default=[], help="KEY=VALUE for the child processes")

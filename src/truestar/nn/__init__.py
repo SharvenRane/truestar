@@ -24,6 +24,8 @@ from .layers_more import (ALiBi, ConvTranspose2d, Conv1d, EmbeddingBag, GatedMLP
                           LSTM, PixelShuffle, Rotary, SwiGLU, Upsample)
 from .layers_pool import (AdaptiveAvgPool2d, AdaptiveMaxPool2d, AvgPool1d, AvgPool3d, Conv3d, MaxPool1d,
                           MaxPool3d)
+from .velo import (Veloformer, VeloBlock, VeloPatch, VeloTime, flow_interpolate, flow_matching_loss, flow_timesteps,
+                  shift_scale, to_patches, grid_waves, time_waves, from_patches)
 from .metrics import auroc, f1_score, precision_recall_f1, top_k_accuracy
 from .hooks import capture, hook
 from .masks import document_ids, document_mask, document_positions
@@ -48,6 +50,8 @@ __all__ = [
     "AdaptiveAvgPool2d", "AdaptiveMaxPool2d", "AvgPool1d", "AvgPool3d", "Conv3d", "MaxPool1d", "MaxPool3d",
     "document_ids", "document_mask", "document_positions",
     "save_params", "load_params",
+    "Veloformer", "VeloBlock", "VeloPatch", "VeloTime", "flow_interpolate", "flow_matching_loss", "flow_timesteps",
+    "shift_scale", "to_patches", "grid_waves", "time_waves", "from_patches",
 ]
 
 

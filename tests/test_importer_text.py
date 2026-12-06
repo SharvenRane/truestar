@@ -152,7 +152,7 @@ def test_runtime_check_on_an_item_is_a_require_that_stops_a_rejected_input():
 
 class _DataDependent(nn.Module):
     def forward(self, x):
-        if (x > 0).sum().item() > 2:
+        if x.sum().item() > 2:      # a float read: the traced import (ir/trace_import.py) refuses it too
             return x * 2.0
         return x
 
@@ -163,8 +163,33 @@ def test_export_failure_on_a_data_dependent_branch_names_the_model_line():
         ir.import_module(_DataDependent(), (x,))
     msg = str(info.value)
     assert msg.startswith("torch.export cannot trace _DataDependent: test_importer_text.py:")
-    assert "if (x > 0).sum().item() > 2:" in msg and "nothing was imported" in msg
+    assert "if x.sum().item() > 2:" in msg and "nothing was imported" in msg
     assert type(info.value.__cause__).__name__ == "GuardOnDataDependentSymNode"
+    assert "A traced import without torch.export was tried too and failed" in msg and "TS1772" in msg
+
+
+class _NoLowering(nn.Module):
+    def forward(self, x):
+        return torch.special.bessel_j0(x) + 1.0     # an ATen op truestar.ir has no lowering for
+
+
+class _BranchThenNoLowering(nn.Module):
+    def forward(self, x):
+        if x.sum() > 0:             # torch.export cannot trace it; the traced import meets bessel_j0
+            return torch.special.bessel_j0(x)
+        return x
+
+
+@pytest.mark.parametrize("model", [_NoLowering(), _BranchThenNoLowering()], ids=["export", "traced"])
+def test_an_op_with_no_lowering_is_refused_with_ts2162_naming_the_op(model):
+    """TS2162 on both import paths: the code is on the error and the message names the op and node,
+    also when the op is met by the traced import after torch.export failed."""
+    with pytest.raises(UnsupportedOpError) as info:
+        ir.import_module(model, (torch.rand(3, 4, dtype=torch.float64),))
+    msg = str(info.value)
+    assert info.value.code == "TS2162"
+    assert "unsupported op aten.special_bessel_j0.default (node %special_bessel_j0)" in msg
+    assert "fix (TS2162)" in msg
 
 
 class _Merge(nn.Module):
@@ -308,3 +333,65 @@ def test_integer_pad_runs_on_the_device_not_the_float64_fallback():
     cp = compile_program(prog, "cpu", "float32")
     assert _rel(cp([x])[0], M()(x.double())) < 1e-6
     assert not [f for f in cp.report.fallbacks if "pad" in f["ops"]], cp.report.fallbacks
+
+
+class _VmapMaskTensorCheck(nn.Module):
+    """A vmap built mask plus transformers' torch_compilable_check of the image tokens while tracing:
+    torch._check_tensor_all of a tensor comparison (export writes item, a bool to int cast, == 1 and
+    _assert_scalar). unlimited_ocr has both; the vmap retrace failed inside torch (12-01, OD17)."""
+
+    def forward(self, ids, feats):
+        m = torch.vmap(lambda r: r > r.mean())(feats)
+        n = (ids == 7).sum()
+        torch._check_tensor_all(n * feats.shape[-1] == feats.numel())
+        return torch.where(m, feats, -feats) * 2.0
+
+
+def test_tensor_check_beside_a_vmap_mask_is_a_require_after_the_retrace():
+    """Before: RuntimeError 'Piecewise((1, Eq(u0, 1)), (0, True)) ... is not tracked with proxy' from
+    run_decompositions. Now the check asserts the bool itself: imported, torch's values, and an input
+    the model rejects stops the program (TS505)."""
+    from truestar.ir.require import RuntimeRequirementError
+
+    ids = torch.tensor([[7, 7, 1, 2]])
+    feats = torch.randn(1, 2, 3, generator=torch.Generator().manual_seed(9), dtype=torch.float64)
+    prog = ir.import_module(_VmapMaskTensorCheck(), (ids, feats))
+    assert any(n.op == "require" for n in prog.nodes)
+    assert torch.equal(ir.run(prog, ids, feats)[0], _VmapMaskTensorCheck()(ids, feats))
+    with pytest.raises(RuntimeRequirementError):
+        ir.run(prog, torch.tensor([[7, 1, 1, 2]]), feats)
+
+
+class _TensorCheckOnly(nn.Module):
+    """torch._check_tensor_all of a tensor comparison with no vmap (no retrace): torch 2.11 exports the
+    bool to int cast as cast_symbool_to_symint_guardless, torch 2.14 as sym_ite(b, 1, 0)."""
+
+    def forward(self, ids, feats):
+        n = (ids == 7).sum()
+        torch._check_tensor_all(n * feats.shape[-1] == feats.numel())
+        return feats * 2.0
+
+
+def test_tensor_check_is_a_require_under_either_cast_torch_writes():
+    """public CI (torch 2.14.1): the check's cast came as sym_ite and the read as _local_scalar_dense
+    after a retrace, so the importer refused it; both are the same check and lower to a require."""
+    from truestar.ir.require import RuntimeRequirementError
+
+    ids = torch.tensor([[7, 7, 1, 2]])
+    feats = torch.randn(1, 2, 3, generator=torch.Generator().manual_seed(9), dtype=torch.float64)
+    prog = ir.import_module(_TensorCheckOnly(), (ids, feats))
+    assert any(n.op == "require" for n in prog.nodes)
+    assert torch.equal(ir.run(prog, ids, feats)[0], feats * 2.0)
+    with pytest.raises(RuntimeRequirementError):
+        ir.run(prog, torch.tensor([[7, 1, 1, 2]]), feats)
+
+
+def test_a_sym_ite_other_than_the_bool_cast_is_not_a_check_op():
+    import torch.fx as fx
+    from truestar.ir.importer_text import _check_op
+
+    g = fx.Graph()
+    b = g.placeholder("b")
+    assert _check_op(g.call_function(torch.sym_ite, (b, 1, 0))) == "cast"
+    assert _check_op(g.call_function(torch.sym_ite, (b, 2, 0))) is None
+    assert _check_op(g.call_function(torch.sym_ite, (b, True, False))) is None

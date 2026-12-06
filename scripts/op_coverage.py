@@ -127,7 +127,7 @@ def _gen_models(only):
 
 def _ir_tables():
     from truestar.compiler import lower
-    from truestar.ir import forward, vmap
+    from truestar.ir import batching, forward
     try:
         from truestar.compiler import coverage_rules
     except ImportError:       # a run at a commit before the op coverage work
@@ -140,8 +140,8 @@ def _ir_tables():
         native_reads, native_args = (), ()
     if not hasattr(lower, "INT_RESULT_OPS"):
         lower.INT_RESULT_OPS = ()
-    batching = vmap.batching_table()
-    jvp = forward.jvp_rule_table()
+    batching = batching.batching_table()
+    pushforward = forward.pushforward_rule_table()
 
     def info(op: str) -> Dict[str, str]:
         if op.endswith("[int]"):         # an integer use of an op (see _ir_ops_by_aten)
@@ -157,7 +157,7 @@ def _ir_tables():
             rev = "control flow"
         else:
             rev = "missing"
-        fwd = jvp.get(op, "missing")
+        fwd = pushforward.get(op, "missing")
         bat = batching.get(op, "missing")
         if op in lower.CONTROL_OPS:
             comp = "regions"

@@ -13,8 +13,11 @@ and the optimizer), run once. Between them, on the host:
 
 With equal micro batches and a loss that is a mean over its rows this is the whole batch mean, and
 every replica then runs the same update program on the same inputs, so replicas stay bitwise equal.
-The backward pass itself is one executor call, so its compute cannot overlap the transfers here;
-the layout runtime (gradsync.py) overlaps with torch autograd instead.
+On the compiled executor the backward pass reports each gradient from its launch loop (``on_output``),
+so a full bucket's sum starts while later layers' gradients are still being computed (BucketSum,
+``overlap``); buckets start strictly in order on every rank, so the bits are those of the sum after
+the backward pass. Once in its bucket a gradient output of the backward pass is dropped, so a replica
+holds one gradient copy through the update.
 """
 
 from __future__ import annotations

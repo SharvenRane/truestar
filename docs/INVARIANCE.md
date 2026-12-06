@@ -198,6 +198,20 @@ dependence (TS052) on CPU in training mode. Training batch norm normalizes a row
 of its batch, so it is reported batch dependent (TS052), which it is by definition; `BatchNorm1d`
 cannot run one row alone and the report says so instead of failing.
 
+### Convolution weight gradients (sample split, 0.3)
+
+A weight gradient sums over the batch, so it cannot equal a batch 1 result; its batch property is
+stated over image groups instead. The native CUDA weight gradient (compiler/conv_bwd.py) cuts its sum
+into chunks of m whole images, m from one image's shapes and the dtype (`wgrad_images`, never the
+batch), and adds the chunk partials left to right in float32. So for a float32 (or TF32) weight
+gradient over N images: the result is bitwise `((g_0 + g_1) + g_2) + ...` where g_i is the weight
+gradient of images i m .. i m + m - 1 computed alone, with the last group the ragged remainder.
+Accumulating gradients over consecutive micro batches of exactly m images, left to right in float32,
+gives the bits of the full batch. A 16 bit weight gradient rounds once at the end, so the property
+holds for its float32 partials, not for 16 bit per group results. The number of chunks grows with the
+batch (no cap), and when their partials would pass 64 MiB they are added in passes of a running sum
+that keeps the same adds. Tests: tests/test_conv_bwd_native.py, sample split section.
+
 ## Limits
 
 * The reference is the same backend at batch 1. A kernel wrong at every batch size is

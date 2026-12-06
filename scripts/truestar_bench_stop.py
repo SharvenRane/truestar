@@ -48,6 +48,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import sys
 
 THRESHOLDS = (0.95, 1.0, 1.15)       # the gate's two lines plus "ahead or behind"
 GATE_THRESHOLDS = (0.95, 1.15)       # only the lines that change a WIN / TIE / LOSS verdict
@@ -213,8 +214,17 @@ class Row:
 
     def __init__(self, sides, truestar, baselines=None, pairs=None, min_rounds: int = DEFAULT_MIN_ROUNDS,
                  max_rounds: int = 20, alpha: float = DEFAULT_ALPHA, thresholds=THRESHOLDS, n_boot: int = 4000,
-                 seed: int = 0, adaptive: bool | None = None, label: str = "", rel_precision: float | None = None):
+                 seed: int = 0, adaptive: bool | None = None, label: str = "", rel_precision: float | None = None,
+                 tf32: bool | None = None, side_precision: dict | None = None):
         self.sides = list(sides)
+        # What the row declares: tf32 True for a TF32 row (the script turned TF32 on for it), else
+        # float32 math runs with TF32 off. side_precision names how a side multiplies by its own
+        # argument (Lumen precision="tf32", Triton input_precision="tf32"); torch sides follow the flags.
+        self.tf32 = tf32
+        self.side_precision = dict(side_precision or {})
+        self.tf32_seen = {s: [] for s in self.sides}   # side -> TF32 state per round (recorded, never set)
+        self.preflight = _gate(tf32)  # inside the gate: refuses a busy or shared GPU, records the flags
+        self.env_start = _spec_env()  # the fair benchmark spec's environment (scripts/benchspec.py)
         self.truestar = [s for s in truestar if s in self.sides]
         self.baselines = [s for s in (baselines if baselines is not None else self.sides)
                           if s in self.sides and s not in self.truestar]
@@ -259,6 +269,9 @@ class Row:
             if not v:
                 raise ValueError(f"[benchstop] {self.label}: empty round for {s}")
             self.raw[s].append(v)
+            st = _tf32_now()
+            if st is not None and st not in self.tf32_seen[s]:
+                self.tf32_seen[s].append(st)
         self._check()
 
     def rounds(self, seed: int | None = None, shuffle: bool = True):
@@ -297,6 +310,20 @@ class Row:
         return bool(self.last) and all(p["decisive"] for p in self.last.values())
 
     # results ------------------------------------------------------------------------------------
+    def precision(self) -> dict:
+        """The TF32 state each side's rounds ran under (torch's flags, read after each round) with what
+        the row declares. tf32_matches: a declared TF32 row saw TF32 on (matmul or cuDNN) in every
+        round of every side, a float32 row saw it off; None when nothing was recorded."""
+        sides = {s: {"tf32_matmul_cudnn": self.tf32_seen[s], "own_precision": self.side_precision.get(s)}
+                 for s in self.sides}
+        ons = [True if True in st else (None if None in st else False)
+               for s in self.sides for st in self.tf32_seen[s]]
+        if not ons or None in ons:
+            match = None
+        else:
+            match = all(ons) if self.tf32 else not any(ons)
+        return {"tf32_declared": self.tf32, "sides": sides, "tf32_matches": match}
+
     def samples(self) -> dict:
         """{side: flat list of every sample}, in round order: what the fixed loops returned."""
         n = self.rounds_done()
@@ -317,8 +344,63 @@ class Row:
                "checks": self.checks}
         if keep_raw:
             out["raw"] = {s: self.raw[s][:n] for s in self.sides}
+        out["env_start"], out["env"] = self.env_start, _spec_env()
+        if self.preflight is not None:
+            out["preflight"] = self.preflight
+        out["precision"] = self.precision()
         assert claimable(out), "a row stopped early while ambiguous"
         return out
+
+
+def _gate(tf32=None):
+    """Inside the bench gate (benchspec.GATE_ENV set by scripts/bench_run.py --result): refuse a busy
+    or shared GPU before the row's first sample (benchspec.gate_row, which exits with
+    benchspec.REFUSE_EXIT and writes nothing) and record the precision flags the row starts under.
+    The row never changes the flags (the harness pinned TF32 off once, before the script). Outside
+    the gate: None. Never silently skipped inside."""
+    if os.environ.get("TRUESTAR_BENCH_GATE") != "1":
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import benchspec
+    return benchspec.gate_row(tf32)
+
+
+def _tf32_now():
+    """(matmul, cudnn) TF32 on now, from torch's flag values (benchspec.tf32_state); None when torch
+    is not loaded or benchspec is not importable. Read between samples, never inside a timing."""
+    if "torch" not in sys.modules:
+        return None
+    try:
+        import benchspec
+    except ImportError:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        try:
+            import benchspec
+        except ImportError:
+            return None
+    st = benchspec.tf32_state(benchspec._flags())
+    return [st["matmul"], st["cudnn"]]
+
+
+def _spec_env():
+    """benchspec.environment() when scripts/benchspec.py is importable (it is next to this file),
+    else None; never fails a benchmark."""
+    try:
+        import benchspec
+    except ImportError:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import benchspec
+        except ImportError:
+            return None
+    try:
+        return benchspec.environment()
+    except Exception:
+        return None
 
 
 def claimable(result: dict) -> bool:

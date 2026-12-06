@@ -1,6 +1,5 @@
 # Cost of float64 verification of a training step
 
-Author: Sharven Rane
 Date: 2026-11-25
 
 The first call of a compiled training step is verified against float64: region checks, an end to
@@ -253,3 +252,155 @@ Tried and not shipped: Triton compiles in worker processes (Triton's front end, 
 the GIL for 9.2 s of the batch 32 profile). The workers' binaries were not found under the key the
 process computes, so every compile ran twice: resnet18 batch 32 first result 14.2 s against 8.0 s.
 Removed.
+
+## Projection checks (2026-12-05)
+
+Plan 0.4 item 3. Code: `src/truestar/kernel/projcheck.py`, wired into `CompiledKernel.check` and the
+kernel launch paths (`kernel/compiler.py`), the recompute loop (`compiler/runtime.py`) and
+`train.Trainer`. Tests: `tests/test_projcheck.py`, `tests/test_checks_later.py`. Bench:
+`scripts/projcheck_bench.py`, rows in `results/projcheck/`. Every switch below is off by default, and
+with all of them off nothing runs and no bits change: the default first call verification is the one
+described above, and every compiled program is checked against float64 on its first call in each
+process.
+
+### The rule
+
+A projection of a GEMM's error `D = C - A B` onto a random vector r sees `D r`, a weighted sum of a
+row's errors, never the largest one. Truestar's first call check judges every element (its bar, the
+rounding bound of a float32 sum, and the sign test TS960). So a projection is only a prefilter: it
+may accept a kernel only where an argument shows that every element would pass the full check, it
+defers to the full float64 reference everywhere else, and it never refuses anything on its own.
+
+**When the prefilter accepts** (`TRUESTAR_VERIFY_PROJECT=accept`), all of these hold, and only then:
+
+1. The kernel is one plain contraction, `out[b, m, n] = sum_k a[...] b[...]`, every index a plain
+   axis, no epilogue (the product half of a fused weight gradient update counts, as the full check
+   splits it). Anything else defers with reason `not_gemm` (and is not counted).
+2. TF32 is off for float32 operands (else `tf32`).
+3. Every value of A and of B is finite and an integer multiple of a power of two, `2**ga` and
+   `2**gb`.
+4. The exact product needs at most `2**23` units of the grid `2**(ga+gb)` per element, bounded in
+   O(n^2) as `min(max_i sum_k |A'_ik| max |B'|, max |A'| max_j sum_k |B'_kj|)` (`2**52` for a float64
+   output), and the grid lies inside the output format (at or above `2**-149` for float32). Then
+   every partial sum of every correct float32 accumulation, in any order, split or fused, and of the
+   float64 reference, is an integer on the grid below `2**24` units: exact. Else `range` (short
+   integers, too many of them) or `float` (general float data).
+5. Every output value is finite and on that grid (else `mismatch`: the full check decides).
+6. The exact modular check passes: `C' r == A' (B' r)` modulo `p = 2**61 - 1` for 2 vectors r drawn
+   uniformly from the field by a seeded generator (`TRUESTAR_VERIFY_PROJECT_SEED`, mixed with the
+   kernel name and shape); when the integers could reach `2**61` also modulo `2**31 - 1` with 4
+   vectors.
+
+**Stated miss probability.** If `C' != A'B'` and every `|D_ij| < p`, some row of D is a nonzero
+linear form over the field, which vanishes for exactly a fraction `1/p` of uniform vectors; with t
+independent vectors the chance that every one misses is at most `p**-t`: `2**-121.9` with the
+defaults (`2**-124` for the second prime, which covers `|D_ij|` up to `2**92`; larger integers defer).
+The bound holds for any fault that does not depend on r (a bug, not an adversary that reads the
+seed). Measured with the prime 31: an off by one element was missed in 1/31 of 6200 seeded runs with
+one vector and 1/961 with two, within 4.5 standard deviations (`test_miss_probability_measured_with_a_small_prime`).
+
+**Why an accept means the full check passes.** Given `C' == A'B'`, C is the exact product and so is
+the float64 reference; every element's error is 0, inside the elementwise bar, inside the sum
+rounding bound (at least one ulp) and with nothing for the sign test to find. The tests run the full
+check on every accepted case and it passes; on seeded faults (an off by one, a half, a sign flip, a
+large element, a row) the prefilter never accepts and the verdict equals the full check's alone.
+
+**Why a float GEMM never accepts.** (a) k projections of a row of N errors leave a null space of
+dimension N minus k, so error rows exist with every projection 0 and an element as large as one
+wants. (b) A randomized accept (dense Gaussian vector g: chance at most `sqrt(2/pi) tau / T` that a
+row with an element over its bar T projects within tau) needs every element's bar, and the bar of a
+float32 sum needs `(A**2)(B**2)`, a GEMM as costly as the reference. Its O(n^2) lower bound keeps
+only the drift term `lambda (u / sqrt 3) sqrt(K / 3) |c_ij|`, which goes to 0 with the element. (c) The
+sign test reads every element. Measured below: with the true bar the chance bound per vector is 0.01
+to 5 on the median row; with the O(n^2) lower bound it is 6 to 29,000, above 1 on 58 of 64 resnet18
+rows and on 99.6% or more of the rows of every Llama GEMM. So every float GEMM defers (reason
+`float`), and the first call cost is cut only for integer valued GEMMs.
+
+The integer path where an exact contraction is natural is the sliced float64 reference itself
+(docs/SLICED_F64.md): with `TRUESTAR_VERIFY_PROJECT` not off, the `int_mm` engine's int64 sum of
+each digit weight is checked by the same modular check, every entry covered (the existing 64 row CPU
+comparison stays); a differing residue is confirmed by an exact int64 CPU product before TS1085 is
+raised. The Triton engine adds the digit sums inside its kernel, so it is noted as not checked.
+
+### Checks beyond the first call (opt in)
+
+* `TRUESTAR_VERIFY_SAMPLE=rate` (0 to 1, default 0) and `TRUESTAR_VERIFY_SAMPLE_SEED`: a later
+  call of a verified GEMM kernel is picked with that probability by a generator seeded with the seed
+  and the kernel's key, and gets the float projection: `res = C R - A (B R)` with a block sign
+  matrix R (`TRUESTAR_VERIFY_PROJECT_K` blocks, default 8). Two screens decide whether the call goes
+  on to the full float64 check of that call: the worst case every correct GEMM satisfies in any order
+  (`gamma_K(2**-23) |A||B||R| + u_out |C||R|` plus the float64 evaluation error of the projection) and,
+  for float32 operands without TF32, lambda standard deviations of the random rounding model of the
+  sum bound (computed in O(n^2) from `A**2 (B**2 |R|)` and `C**2 |R|`). A consistent call runs on; an
+  inconsistent one runs the full check, which refuses a wrong result (`KernelMismatchError`) or
+  passes it. `graphed()` refuses a replay while the switch is set (TS800), as for
+  `TRUESTAR_VERIFY=all`.
+* `TRUESTAR_RECOMPUTE_HASH=1`: a later call of a program with recompute steps (docs/MEMORY.md)
+  keeps a sha256 of each value a recompute replaces, where a check run would copy it, hashes the
+  recomputed value and refuses a difference (TS1950, `RecomputeHashMismatchError`, nothing
+  returned). No copy is held, so the memory plan stands; the cost is reading each recomputed value
+  twice, on the host. Without it a later call with a corrupted recompute returns wrong numbers
+  (`test_recompute_hash_catches_a_corrupted_later_recompute` shows both).
+* Checkpoint canaries: `Trainer.save(path, canary=batch)` runs the step once on the batch from the
+  saved state without applying it and stores a sha256 of every output (the loss, the gradient norm,
+  and each new param and optimizer state, so one per layer) with the batch, the learning rate and
+  where it ran (executor, device, torch and Truestar versions). `Trainer.load(path,
+  check_canary=True)` reruns it before restoring anything: other bits are TS1951 naming the outputs,
+  a checkpoint without a canary or recorded elsewhere is TS1952 (bits are claimed only for the same
+  executor, device and versions, so no comparison is made there rather than a false alarm). The
+  `.tstar` checkpoint format already carries a sha256 per tensor for storage faults; the canary
+  checks the computation, as a decoded picture hash checks a decoder.
+
+The opt in `accept` mode skips a kernel's own float64 reference where it accepts; the program's
+region and end to end float64 checks still run on that first call. Making any of these checks the
+default is an owner decision ("Checking beyond the first call": opt in first, default only after the
+overhead is measured on the ranking machine); none of them stands for a new process.
+
+### Measured (CPU dev box only, not a ranking number)
+
+Box F, a 16 core CPU shared with other jobs (load average 37 to 68 during these runs, NumPy's BLAS on
+16 threads, torch on 4), 2026-12-05. `full f64` is the float64 product `A @ B` alone, the least the
+kernel check's reference computes (its whole check also computes the squares' product and the sign
+test). Projection times include both screens; `bare` is the residual `C R - A (B R)` alone. C is
+torch's CPU float32 GEMM of the float32 operands. Rows: `results/projcheck/cpu*.jsonl`.
+
+| GEMM (M x K x N) | full f64 s | projection k = 5 / 8 / 10, s | prefilter | stat screen | chance bound, true bar / O(n^2) bound (median row) | rows above 1 with the O(n^2) bound |
+|---|---|---|---|---|---|---|
+| resnet18 b32 stem weight gradient, 64 x 401,408 x 147 | 17.3 | 2.60 / 1.87 / 2.02 | defer (float) | 0.011 | 0.010 / 6.2 | 58 of 64 |
+| resnet18 b8 stem weight gradient, 64 x 100,352 x 147 | 3.84 | 0.42 / 0.34 / 0.43 | defer (float) | 0.02 | 0.016 / 10 | 58 of 64 |
+| the b8 stem shape with int8 values | 4.73 | 0.75 / 0.75 / 0.66 at k = 8 | defer (range) | | exact integer product checked by the modular check in 0.45 s, an off by one caught | |
+| 64 x 4096 x 147 with int4 values | 0.18 | 0.10 / 0.12 / 0.12 | **accept (exact)**, miss `2**-122` | | modular check 0.045 s | |
+| 94M Llama b8, block 0 q, k, v, o: forward, input and weight gradient (12 GEMMs, 4096 x 1024 x 1024 and 1024 x 4096 x 1024) | 0.06 to 0.18 | 0.11 to 0.46 at k = 8 | 12 defer (float) | 0.10 to 0.23 | 0.19 to 0.45 / 674 to 1,400 | 99.7% to 100% |
+| 94M Llama b8, block 0 gate, up, down (9 GEMMs, with 2816) | 0.11 to 0.21 | 0.19 to 0.44 at k = 8 | 9 defer (float) | 0.12 to 0.22 | 0.23 to 0.84 / 723 to 5,850 | 99.6% to 100% |
+| 94M Llama b8, head forward, input and weight gradient (vocab 8192) | 0.32 to 0.47 | 0.50 to 1.03 at k = 8 | 3 defer (float) | 0.10 to 0.20 | 1.0 to 5.0 / 446 to 29,000 | 99.6% to 100% |
+| 94M Llama block 0 q forward, operands rounded to int8 values (K 1024) | 0.12 | 0.23 at k = 8 | **accept (exact)**, miss `2**-122` | | modular check 0.17 s, an off by one caught | |
+| the same, int4 values | 0.07 | 0.16 at k = 8 | **accept (exact)**, miss `2**-122` | | modular check 0.20 s, an off by one caught | |
+
+Accept and defer: all 27 float GEMMs deferred (reason `float`); 0 of 27 clean float GEMMs reached
+the full check through the screens (largest statistical ratio 0.23, largest worst case ratio
+`2.5e-4`); every integer valued GEMM whose exact product fits accepted (3 of 3, and the compiled
+kernel below); int8 values at the stem's K (`100,352 * 127**2` units at batch 8, far past
+`2**23`) are not exact in float32 and defer (`range`). The batch 32 integer rows did not finish on
+the shared host (the process ended without output while 3 GB of the 30 GB were free) and are not
+reported.
+
+The bare residual against the float64 product, on Gaussian float64 operands, best of 3
+(`scripts/projcheck_bench.py --bare`, `results/projcheck/cpu_bare.jsonl`): 0.11 s against 13.5 s on the
+resnet18 stem shape (122x; an earlier run of the same code gave 0.14 s against 7.7 s, 55x: the float64
+product of this skinny shape runs far below the BLAS peak on the loaded box, so the ratio moves with
+the load; the plan's internal estimate was about 58x), 0.042 s against 0.102 s on a 4096 x 1024 x
+1024 Llama shape (2.4x), 0.056 s against 0.56 s on the head shape (10x). The screens cost more than
+the residual (they read `|A|`, `|B|`, `A**2` and `B**2`): 0.94 s, 0.31 s and 1.03 s there, so on this
+CPU a screened projection of a Llama shape is slower than a float64 dgemm.
+On a GPU whose float64 runs at 1/64 of float32 the balance differs; that measurement is owed on the
+L40S (OWED_GPU.md).
+
+Compiled CPU kernels (numba, `results/projcheck/cpu_shadow_kernels.jsonl`): a float 4096 x 1024 x
+1024 GEMM under `shadow` spent 0.38 s in the prefilter (defer) and 0.50 s in the full check. An int4
+valued 4096 x 1024 x 1000 GEMM: full check 0.90 s with the switch off; under `accept` the prefilter
+accepted in 1.17 s and the full check did not run. On this box the exact modular check (NumPy limb
+products) is slower than the float64 check it replaces at this size, so `accept` does not pay here.
+
+One observation outside Truestar's kernels: on the head weight gradient, torch's CPU float32 GEMM
+has an element 1.56 times the sum rounding bound the full check would hold a Truestar float32 sum
+to (its blocked order is not the order that bound models); the Truestar kernels are not affected.

@@ -3,6 +3,7 @@ float64 reference and compiled in float32, and compared with the same PyTorch mo
 with onnxruntime."""
 
 import io
+import math
 
 import numpy as np
 import pytest
@@ -74,12 +75,44 @@ def _export(model, x, dynamic=None):
     return buf.getvalue()
 
 
+_LayerNormF64 = None    # the truth's own ops (_layer_norm_f64_op), built once onnx is imported
+
+
+def _layer_norm_f64_op():
+    """Erf and LayerNormalization for the float64 truth. LayerNormalization: mean and variance in the input's dtype (float64). onnx 1.22's
+    reference evaluator honours stash_type (default 1, float32 statistics) and refuses stash_type 11, so the
+    truth brings its own op; onnx 1.17 computed in the input dtype anyway."""
+    from onnx.reference.op_run import OpRun
+
+    class LayerNormalization(OpRun):
+        def _run(self, X, Scale, B=None, axis=-1, epsilon=1e-5, stash_type=1):  # noqa: N803  (ONNX names)
+            ax = axis if axis >= 0 else X.ndim + axis
+            dims = tuple(range(ax, X.ndim))
+            mean = X.mean(axis=dims, keepdims=True)
+            d = X - mean
+            var = (d * d).mean(axis=dims, keepdims=True)
+            inv = 1.0 / np.sqrt(var + epsilon)
+            y = d * inv * Scale
+            if B is not None:
+                y = y + B
+            return (y.astype(X.dtype), mean.astype(X.dtype), inv.astype(X.dtype))
+
+    class Erf(OpRun):
+        # onnx 1.22's reference Erf is an approximation (2.2e-8 off math.erf in float64); the truth is exact
+        def _run(self, x):  # noqa: D102
+            return (np.vectorize(math.erf, otypes=[x.dtype])(x),)
+
+    return [LayerNormalization, Erf]
+
+
 def _onnx_f64(data, x):
     """The model's own float64 truth: every float tensor (weights, constants, the input) widened to
     float64, evaluated by ONNX's reference evaluator. Its constants keep their float32 values (the
     exporter writes LayerNorm's eps and GELU's 1/sqrt 2 as float32), as the import does."""
     from onnx import TensorProto, numpy_helper
     from onnx.reference import ReferenceEvaluator
+    global _LayerNormF64
+    _LayerNormF64 = _layer_norm_f64_op()
 
     mo = onnx.load_from_string(data)
     g = mo.graph
@@ -96,7 +129,7 @@ def _onnx_f64(data, x):
     for vi in list(g.input) + list(g.output):
         if vi.type.tensor_type.elem_type == TensorProto.FLOAT:
             vi.type.tensor_type.elem_type = TensorProto.DOUBLE
-    (y,) = ReferenceEvaluator(mo).run(None, {"x": x.double().numpy()})
+    (y,) = ReferenceEvaluator(mo, new_ops=_LayerNormF64).run(None, {"x": x.double().numpy()})
     return torch.from_numpy(y)
 
 

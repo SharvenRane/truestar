@@ -75,3 +75,30 @@ def test_magnitude_is_per_element_so_a_small_wrong_element_still_fails():
     out["o"][3] *= 1.5
     with pytest.raises(verify.KernelMismatchError, match=r"element \[3\]"):
         verify.check_outputs(k, "numpy", out, ref, verify.tolerance(k, {"M": 512}), mag)
+
+
+def _strided_window_sum():
+    """o[i] = sum_u x[2 i + u - 1] over a symbolic H: the output size dOH = (H - 1) // 2 + 1 is in no
+    input dim, so the kernel binds it by its rule only."""
+    x = ir.buffer("x", [ir.sym("H")], "float32")
+    i, u = ir.axis("i", ir.sym("dOH")), ir.axis("u", 3)
+    load = ir.Load(x, (ir.strided([(i, 2), (u, 1)], -1),), pad=0.0)
+    k = ir.kernel("win", [ir.output("o", [i], ir.reduce_sum(u, load)),
+                          ir.output("p", [i], ir.reduce_sum(u, load * load))])
+    k.derive_size("dOH", ir.Derived("H", -1, 2, 1))
+    return k
+
+
+def test_kernels_the_check_derives_keep_the_derived_sizes():
+    """Before: magnitude_kernel (and the other kernels verify builds from k) dropped k.derived, and the
+    check of a kernel over a dynamic spatial size failed on its error path with 'symbol dOH is not
+    the size of any input dim'."""
+    k = _strided_window_sum()
+    x = np.array([1.0, -2.0, 3.0, -4.0, 5.0])
+    mk = verify.magnitude_kernel(k)
+    assert reference.bind_sizes(mk, {"x": x.shape})["dOH"] == 3
+    assert np.allclose(reference.run_reference(mk, {"x": x})["o"], [3.0, 9.0, 9.0])
+    for name, sub in verify.output_kernels(k).items():
+        assert sub.derived == k.derived, name
+        assert reference.bind_sizes(sub, {"x": x.shape})["dOH"] == 3
+    assert reference.bind_sizes(verify.sumsq_kernel(k), {"x": x.shape})["dOH"] == 3

@@ -43,6 +43,20 @@ def _broadcast(*shapes: Sequence[Size]) -> Tuple[Size, ...]:
 
 
 class Tensor:
+    """A node of a Graph: an op, its argument tensors, a shape and a dtype. Arithmetic operators
+    (``+ - * /``, unary ``-``) add elementwise ops to the graph, ``@`` a matmul. Build through
+    Graph methods, not directly.
+
+    Args:
+        graph: the Graph the node belongs to; the node is appended to ``graph.nodes``.
+        op: the op name (input, const, ew, reduce, softmax, layer_norm, matmul, transpose).
+        args: the argument tensors, a tuple.
+        shape: the output shape, a sequence of sizes.
+        dtype: the dtype name, a str.
+        attrs: op attributes, a dict, default None (empty).
+        name: the input name for an input node, default None.
+    """
+
     def __init__(self, graph: "Graph", op: str, args: Tuple["Tensor", ...], shape, dtype: str,
                  attrs: Optional[Dict] = None, name: Optional[str] = None):
         self.graph = graph
@@ -57,6 +71,7 @@ class Tensor:
 
     @property
     def ndim(self):
+        """The number of dims, an int."""
         return len(self.shape)
 
     def __repr__(self):
@@ -77,19 +92,39 @@ class Tensor:
     def __matmul__(self, o): return self.graph.matmul(self, o)
 
     def transpose(self, d0: int, d1: int) -> "Tensor":
+        """This tensor with dims d0 and d1 swapped (Graph.transpose).
+
+        Args:
+            d0: a dim, negative counts from the end.
+            d1: the other dim, negative counts from the end.
+        """
         return self.graph.transpose(self, d0, d1)
 
     @property
     def T(self):
+        """This tensor with its last two dims swapped."""
         return self.transpose(-1, -2)
 
 
 class Graph:
+    """A graph of tensor ops, fused into kernels by ``fuse`` and compiled by ``compile``.
+
+    Args:
+        The class takes no arguments.
+    """
+
     def __init__(self):
         self.nodes: List[Tensor] = []
 
     # ------------------------------------------------------------------ building
     def input(self, name: str, shape: Sequence[Size], dtype: str = "float32") -> Tensor:
+        """A named graph input. Raises IRError for an unsupported dtype or a repeated name.
+
+        Args:
+            name: the input name, a str; the compiled graph takes it as a keyword.
+            shape: a sequence of sizes, each an int or a Sym.
+            dtype: float16, bfloat16, float32 or float64, default float32.
+        """
         if dtype not in ir.DTYPES:
             raise IRError(f"unsupported dtype {dtype!r}")
         if any(t.op == "input" and t.name == name for t in self.nodes):
@@ -118,25 +153,115 @@ class Graph:
 
         With with_index=True, fn also receives the index of every output dim (as expressions)
         after the values, so masks and position terms can be written directly:
-        `lambda s, b, h, i, j: K.where(j <= i, s, K.NEG_INF)`.
+        `lambda s, b, h, i, j: K.where(j <= i, s, K.NEG_INF)`. Inputs broadcast; the result has
+        the dtype of the first non constant input.
+
+        Args:
+            fn: a function of the input values (IR expressions) returning an expression.
+            *xs: the input tensors or numbers.
+            with_index: also pass the output index of every dim to fn, default False.
+            name: the op name used in kernel names, default "map".
         """
         return self._ew(fn, name, *xs, with_index=with_index)
 
-    def exp(self, x): return self._ew(ir.exp, "exp", x)
-    def log(self, x): return self._ew(ir.log, "log", x)
-    def sqrt(self, x): return self._ew(ir.sqrt, "sqrt", x)
-    def rsqrt(self, x): return self._ew(ir.rsqrt, "rsqrt", x)
-    def sigmoid(self, x): return self._ew(ir.sigmoid, "sigmoid", x)
-    def tanh(self, x): return self._ew(ir.tanh, "tanh", x)
-    def relu(self, x): return self._ew(ir.relu, "relu", x)
-    def abs(self, x): return self._ew(ir.abs_, "abs", x)
-    def maximum(self, a, b): return self._ew(ir.maximum, "maximum", a, b)
-    def minimum(self, a, b): return self._ew(ir.minimum, "minimum", a, b)
-    def scale(self, x, c: float): return self._ew(lambda a: a * float(c), "scale", x)
-    def where(self, c, a, b): return self._ew(ir.where, "where", c, a, b)
+    def exp(self, x):
+        """Elementwise e to the power x.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.exp, "exp", x)
+    def log(self, x):
+        """Elementwise natural logarithm.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.log, "log", x)
+    def sqrt(self, x):
+        """Elementwise square root.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.sqrt, "sqrt", x)
+    def rsqrt(self, x):
+        """Elementwise 1 / sqrt(x).
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.rsqrt, "rsqrt", x)
+    def sigmoid(self, x):
+        """Elementwise logistic sigmoid.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.sigmoid, "sigmoid", x)
+    def tanh(self, x):
+        """Elementwise hyperbolic tangent.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.tanh, "tanh", x)
+    def relu(self, x):
+        """Elementwise maximum(x, 0).
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.relu, "relu", x)
+    def abs(self, x):
+        """Elementwise absolute value.
+
+        Args:
+            x: a Tensor or a number.
+        """
+        return self._ew(ir.abs_, "abs", x)
+    def maximum(self, a, b):
+        """Elementwise larger of a and b (broadcast).
+
+        Args:
+            a: a Tensor or a number.
+            b: a Tensor or a number.
+        """
+        return self._ew(ir.maximum, "maximum", a, b)
+    def minimum(self, a, b):
+        """Elementwise smaller of a and b (broadcast).
+
+        Args:
+            a: a Tensor or a number.
+            b: a Tensor or a number.
+        """
+        return self._ew(ir.minimum, "minimum", a, b)
+    def scale(self, x, c: float):
+        """Elementwise x times the constant float(c).
+
+        Args:
+            x: a Tensor or a number.
+            c: the factor, a number.
+        """
+        return self._ew(lambda a: a * float(c), "scale", x)
+    def where(self, c, a, b):
+        """Elementwise a where c is true, else b (broadcast).
+
+        Args:
+            c: the condition, a boolean Tensor.
+            a: the value where c holds, a Tensor or a number.
+            b: the value elsewhere, a Tensor or a number.
+        """
+        return self._ew(ir.where, "where", c, a, b)
 
     def mask(self, x, keep, fill: float = ir.NEG_INF):
-        """x where keep is true, else fill (keep is a boolean tensor, or computed from indices)."""
+        """x where keep is true, else fill (keep is a boolean tensor, or computed from indices).
+
+        Args:
+            x: a Tensor.
+            keep: a boolean Tensor.
+            fill: the value where keep is false, default minus infinity.
+        """
         return self._ew(lambda v, k: ir.where(k, v, float(fill)), "mask", x, keep)
 
     def _axis(self, x: Tensor, axis: int) -> int:
@@ -146,15 +271,43 @@ class Graph:
         return a
 
     def sum(self, x, axis: int = -1, keepdims: bool = False) -> Tensor:
+        """Sum of x over one dim. Raises ShapeError for a dim out of range.
+
+        Args:
+            x: a Tensor.
+            axis: the dim reduced, negative counts from the end, default -1.
+            keepdims: keep the reduced dim with size 1, default False.
+        """
         return self._reduce("sum", x, axis, keepdims)
 
     def max(self, x, axis: int = -1, keepdims: bool = False) -> Tensor:
+        """Maximum of x over one dim. Raises ShapeError for a dim out of range.
+
+        Args:
+            x: a Tensor.
+            axis: the dim reduced, negative counts from the end, default -1.
+            keepdims: keep the reduced dim with size 1, default False.
+        """
         return self._reduce("max", x, axis, keepdims)
 
     def min(self, x, axis: int = -1, keepdims: bool = False) -> Tensor:
+        """Minimum of x over one dim. Raises ShapeError for a dim out of range.
+
+        Args:
+            x: a Tensor.
+            axis: the dim reduced, negative counts from the end, default -1.
+            keepdims: keep the reduced dim with size 1, default False.
+        """
         return self._reduce("min", x, axis, keepdims)
 
     def mean(self, x, axis: int = -1, keepdims: bool = False) -> Tensor:
+        """Mean of x over one dim. Raises ShapeError for a dim out of range.
+
+        Args:
+            x: a Tensor.
+            axis: the dim reduced, negative counts from the end, default -1.
+            keepdims: keep the reduced dim with size 1, default False.
+        """
         x = self._wrap(x)
         a = self._axis(x, axis)
         n = x.shape[a]
@@ -172,10 +325,25 @@ class Graph:
         return Tensor(self, "reduce", (x,), shape, x.dtype, {"op": op, "axis": a, "keep": keepdims})
 
     def softmax(self, x, axis: int = -1) -> Tensor:
+        """Softmax of x over one dim, lowered as exp(x - max) / sum(exp(x - max)).
+
+        Args:
+            x: a Tensor.
+            axis: the dim normalized, negative counts from the end, default -1.
+        """
         x = self._wrap(x)
         return Tensor(self, "softmax", (x,), x.shape, x.dtype, {"axis": self._axis(x, axis)})
 
     def layer_norm(self, x, weight=None, bias=None, eps: float = 1e-5) -> Tensor:
+        """Layer norm of x over its last dim: (x - mean) * rsqrt(var + eps), times weight, plus bias.
+        Raises ShapeError when weight or bias is not of shape [last dim].
+
+        Args:
+            x: a Tensor.
+            weight: a Tensor of shape [last dim], or None, default None.
+            bias: a Tensor of shape [last dim], or None, default None.
+            eps: added to the variance, default 1e-5.
+        """
         x = self._wrap(x)
         n = x.shape[-1]
         args = [x]
@@ -189,6 +357,13 @@ class Graph:
                       {"eps": float(eps), "w": weight is not None, "b": bias is not None})
 
     def matmul(self, a, b) -> Tensor:
+        """Matrix product over the last two dims, leading dims broadcast; the dtype is a's. Raises
+        ShapeError for fewer than 2 dims or inner dims that differ.
+
+        Args:
+            a: a Tensor of shape [..., M, K].
+            b: a Tensor of shape [..., K, N].
+        """
         a, b = self._wrap(a), self._wrap(b)
         if a.ndim < 2 or b.ndim < 2:
             raise ShapeError(f"matmul needs at least 2 dims, got {list(a.shape)} @ {list(b.shape)}")
@@ -200,6 +375,13 @@ class Graph:
         return Tensor(self, "matmul", (a, b), shape, a.dtype)
 
     def transpose(self, x, d0: int, d1: int) -> Tensor:
+        """x with dims d0 and d1 swapped. Raises ShapeError for a dim out of range.
+
+        Args:
+            x: a Tensor.
+            d0: a dim, negative counts from the end.
+            d1: the other dim, negative counts from the end.
+        """
         x = self._wrap(x)
         d0, d1 = self._axis(x, d0), self._axis(x, d1)
         perm = list(range(x.ndim))
@@ -211,7 +393,14 @@ class Graph:
         return Buffer(t.name if t.op == "input" else f"t{t.id}", t.shape, t.dtype)
 
     def lower(self, t: Tensor, idx: Tuple, mat: set, root: Tensor) -> Expr:
-        """IR expression for element idx of t, inlining every producer not in mat."""
+        """IR expression for element idx of t, inlining every producer not in mat.
+
+        Args:
+            t: the Tensor.
+            idx: the index of the element, one Axis or int per dim of t.
+            mat: ids of the tensors materialized as buffers (read with a Load).
+            root: the tensor whose kernel is being built; it is lowered even when in mat.
+        """
         if t.op == "input" or (t.id in mat and t is not root):
             return Load(self._buffer(t), tuple(idx))
         if t.op == "const":
@@ -294,6 +483,13 @@ class Graph:
         raise IRError(f"unknown graph op {t.op}")
 
     def kernel_for(self, root: Tensor, mat: set, name: Optional[str] = None) -> ir.Kernel:
+        """The one output kernel that computes root, reading the tensors in mat as buffers.
+
+        Args:
+            root: the Tensor computed.
+            mat: ids of the tensors materialized as buffers.
+            name: the output name, default None (the root's buffer name).
+        """
         bname = self._buffer(root).name if root.op != "input" else root.name
         axes = tuple(Axis(f"{bname}_{k}", s) for k, s in enumerate(root.shape))
         e = self.lower(root, axes, mat, root)
@@ -318,7 +514,16 @@ class Graph:
 
     # ------------------------------------------------------------------ fusion + compile
     def fuse(self, outputs: Dict[str, Tensor], backend: str = "cuda"):
-        """Split the graph into kernels. Returns [(root tensor, kernel)] in execution order."""
+        """Split the graph into kernels. Returns [(root tensor, kernel)] in execution order.
+
+        For a GPU backend, a kernel the scheduler refuses gets its nearest heavy producer (else its
+        nearest producer) materialized, and the split is tried again; Unschedulable when nothing is
+        left to split. Raises IRError when an output is an input or a constant.
+
+        Args:
+            outputs: output name -> Tensor.
+            backend: "cuda", "rocm", "cpu" or "metal", default "cuda".
+        """
         from .compiler import _BACKENDS
         be = _BACKENDS[backend]
         for nm, t in outputs.items():
@@ -353,7 +558,18 @@ class Graph:
 
     def compile(self, outputs: Union[Dict[str, Tensor], Tensor], backend: str = "cuda",
                 allow_tf32: bool = False, tune=None, math: str = "default") -> "CompiledGraph":
-        """Compile every fused kernel; math="round_once" as in K.compile (docs/ROUND_ONCE.md)."""
+        """Compile every fused kernel; math="round_once" as in K.compile (docs/ROUND_ONCE.md).
+
+        Args:
+            outputs: output name -> Tensor, or one Tensor (named "out").
+            backend: "cuda", "rocm", "cpu" or "metal", default "cuda".
+            allow_tf32: let float32 dot products use TF32, default False.
+            tune: as K.compile's tune, default None.
+            math: "default" or "round_once", default "default".
+
+        Returns:
+            a CompiledGraph.
+        """
         if isinstance(outputs, Tensor):
             outputs = {"out": outputs}
         from .compiler import compile as kcompile
@@ -363,7 +579,15 @@ class Graph:
         return CompiledGraph(self, outputs, compiled)
 
     def reference(self, outputs: Dict[str, Tensor], inputs: Dict) -> Dict:
-        """Float64 result of the whole graph with nothing fused away (one expression per output)."""
+        """Float64 result of the whole graph with nothing fused away (one expression per output).
+
+        Args:
+            outputs: output name -> Tensor.
+            inputs: input name -> tensor or array.
+
+        Returns:
+            output name -> float64 NumPy array.
+        """
         from .compiler import _to_f64
         from .reference import run_reference
         res = {}
@@ -374,6 +598,15 @@ class Graph:
 
 
 class CompiledGraph:
+    """A compiled Graph: call it with the inputs by name to get {output name: tensor}. Kernels run
+    in order, each reading the graph inputs and earlier kernels' results.
+
+    Args:
+        graph: the Graph.
+        outputs: output name -> Tensor.
+        kernels: a list of (root tensor, CompiledKernel) in execution order.
+    """
+
     def __init__(self, graph: Graph, outputs: Dict[str, Tensor], kernels):
         self.graph = graph
         self.outputs = outputs
@@ -381,9 +614,11 @@ class CompiledGraph:
 
     @property
     def num_kernels(self) -> int:
+        """The number of compiled kernels, an int."""
         return len(self.kernels)
 
     def describe(self) -> str:
+        """One line per kernel, ``name: plan kind``."""
         return "\n".join(f"{ck.name}: {ck.plan_kind}" for _, ck in self.kernels)
 
     def __call__(self, **inputs):

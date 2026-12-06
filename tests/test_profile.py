@@ -48,7 +48,7 @@ def get_inputs():
 def test_every_step_accounted_and_mapped_to_lines():
     ex = CompiledExecutor("cuda")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def f(x: Tensor["B", 64], w: Tensor[64, 64]) -> Tensor["B", 64]:
         h = ops.tanh(x @ w)
         return ops.softmax(h * 2.0, -1)
@@ -71,7 +71,7 @@ def test_every_step_accounted_and_mapped_to_lines():
 def test_loop_steps_are_counted_per_iteration():
     ex = CompiledExecutor("cuda")
 
-    @truestar.function(executor=ex)
+    @truestar.native(executor=ex)
     def rnn(x: Tensor["B", "T", 16], w: Tensor[16, 16]) -> Tensor["B", 16]:
         h = ops.zeros((x.shape[0], 16))
         for t in range(x.shape[1]):

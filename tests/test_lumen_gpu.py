@@ -11,8 +11,12 @@ from truestar import kernel as K, lumen
 from truestar.lumen import driver, validate
 from truestar.lumen.errors import DriverError, ValidationError
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
-                                reason="needs CUDA and the CUDA driver library")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available() or not driver.available(),
+                                 reason="needs CUDA and the CUDA driver library"),
+              pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0),
+                                 reason="Lumen row kernels use max.NaN and bf16 PTX (sm_80 or newer); older "
+                                        "GPUs refuse them with TS1600 and Triton runs the kernel "
+                                        "(tests/test_lumen_sm75.py)")]
 
 TD = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
 
@@ -74,7 +78,7 @@ SHAPES = [(64, 1024), (37, 1000), (16, 4096), (8, 9000), (4, 20000), (300, 16)]
                                   "silu", "affine"])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_bitwise_equal_to_triton_float32(name, shape):
-    # since every Triton launch pins enable_fp_fusion=False (R1-4) the looped aligned layer norm
+    # since every Triton launch pins enable_fp_fusion=False the looped aligned layer norm
     # matches too; a looped row whose length is not a multiple of 16 still differs (section 7a)
     if name in ("layernorm", "rmsnorm") and shape[1] > 4096 and shape[1] % 16:
         pytest.skip("looped unaligned norm rows: documented divergence (docs/LUMEN.md 7a)")

@@ -51,7 +51,7 @@ class CondBranch(nn.Module):
 def test_cond_exports_with_both_sides_verified(tmp_path):
     torch.manual_seed(0)
     m = CondBranch().eval()
-    path = tmp_path / "c.tsx"
+    path = tmp_path / "c.tstar"
     res = export(m, torch.rand(2, 3) + 0.5, str(path))   # every check takes the then side
     (b,) = res.evidence["branches"]
     assert b["then_taken"] >= 2 and b["else_taken"] == 0
@@ -69,7 +69,7 @@ def test_wrong_untaken_branch_is_caught_and_nothing_written(tmp_path, monkeypatc
     """The else side uses neg; break neg in the reference. No check takes that side, so only the
     branch check can see it, and it must refuse."""
     monkeypatch.setitem(reference.IMPLS, "neg", lambda attrs, args, shape: args[0] * 1.001)
-    path = tmp_path / "bad.tsx"
+    path = tmp_path / "bad.tstar"
     with pytest.raises(VerificationError) as err:
         export(CondBranch().eval(), torch.rand(2, 3) + 0.5, str(path))
     assert "never taken by the checks, disagrees with torch's captured else branch" in str(err.value)
@@ -92,7 +92,7 @@ class ScanRNN(nn.Module):
 def test_scan_rnn_exports_with_symbolic_length_and_batch(tmp_path):
     torch.manual_seed(1)
     m = ScanRNN()
-    path = tmp_path / "rnn.tsx"
+    path = tmp_path / "rnn.tstar"
     res = export(m, (torch.randn(6, 2, 4), torch.randn(2, 5)), str(path), dynamic_batch=False,
                  dynamic_dims={"xs": {0: "T", 1: "B"}, "h0": {0: "B"}})
     names = [c["name"] for c in res.evidence["checks"]]
@@ -144,7 +144,7 @@ def test_nested_inputs_outputs_and_kwargs_round_trip(tmp_path):
     torch.manual_seed(2)
     m = Structured().eval()
     args, kwargs = _structured_call()
-    path = tmp_path / "s.tsx"
+    path = tmp_path / "s.tstar"
     res = export(m, args, str(path), kwargs=kwargs)
     io = res.evidence["io"]
     assert io["arg_names"] == ["batch", "extras"]
@@ -173,7 +173,7 @@ def test_nested_inputs_outputs_and_kwargs_round_trip(tmp_path):
 def test_structure_mismatch_names_the_leaf(tmp_path, bad, where):
     m = Structured().eval()
     args, kwargs = _structured_call()
-    path = tmp_path / "s.tsx"
+    path = tmp_path / "s.tstar"
     export(m, args, str(path), kwargs=kwargs)
     a, k = bad(*_structured_call())
     with pytest.raises(pytree.StructureError) as err:
@@ -203,7 +203,7 @@ def test_structured_artifact_in_a_fresh_process(tmp_path):
     class DictModel(nn.Module):
         def forward(self, d, k):
             return {"sum": d["a"] + d["b"][0] * k, "pair": (d["a"] * 2, d["b"][0])}
-    path = tmp_path / "d.tsx"
+    path = tmp_path / "d.tstar"
     export(DictModel(), ({"a": torch.randn(2, 2), "b": [torch.randn(2, 2)]},), str(path), kwargs={"k": torch.randn(2, 1)})
     script = tmp_path / "go.py"
     script.write_text(FRESH)
@@ -219,7 +219,7 @@ def test_structured_artifact_in_a_fresh_process(tmp_path):
 
 def test_batch_is_unbounded_by_default_and_bounded_on_request(tmp_path):
     m = nn.Linear(3, 2)
-    path = tmp_path / "u.tsx"
+    path = tmp_path / "u.tstar"
     res = export(m, torch.randn(2, 3), str(path))
     assert res.evidence["batch_range"] == [1, None] and "in [1, inf]" in res.to_text()
     x = torch.randn(5000, 3)
@@ -253,14 +253,16 @@ def test_cli_dynamic_flag(tmp_path, capsys):
         def get_kwargs():
             return {"gain": torch.ones(2, 1)}
     '''))
-    path = tmp_path / "rnn.tsx"
+    path = tmp_path / "rnn.tstar"
     rc = cli_main(["export", str(src), "-o", str(path), "--static-batch", "--dynamic", "xs:0=T"])
     out = capsys.readouterr()
     assert rc == 0, out.err
     assert "check second_T" in out.out
-    torch.save({"xs": torch.randn(9, 2, 4), "h0": torch.randn(2, 4), "gain": torch.ones(2, 1)}, tmp_path / "in.pt")
-    # inputs.pt as a dict runs as keyword arguments: positional parameters cannot go there, so this fails by name
-    assert cli_main(["run", str(path), str(tmp_path / "in.pt")]) == 2
+    from truestar.interop.safeload import save_structured
+    save_structured({"xs": torch.randn(9, 2, 4), "h0": torch.randn(2, 4), "gain": torch.ones(2, 1)},
+                    str(tmp_path / "in.safetensors"))
+    # inputs as a dict run as keyword arguments: positional parameters cannot go there, so this fails by name
+    assert cli_main(["run", str(path), str(tmp_path / "in.safetensors")]) == 2
     assert "exported with 2 positional argument(s)" in capsys.readouterr().err
 
 

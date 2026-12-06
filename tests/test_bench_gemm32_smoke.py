@@ -18,7 +18,17 @@ def test_bench_gemm32_setup_path(tmp_path, capsys):
     import bench_gemm32 as B
     B.main(["--mode", "tune", "--smoke", "--json", str(tmp_path / "tune.json")])
     out = capsys.readouterr().out
-    assert "PROBE FAILED" not in out and out.count("TUNE ") >= 3, out[-3000:]
+    assert "PROBE FAILED" not in out, out[-3000:]
+    # one TUNE row per (A layout, B layout) pair the run has: the probed library calls plus the
+    # square rows (A untransposed, B kn and nk). The pair count follows the probe, never a fixed
+    # number: since the weight gradient products left the library slot (fused with the update),
+    # no probed call has a transposed A and the smoke has 2 pairs, not 3.
+    import json
+    probed = json.loads(next(ln for ln in out.splitlines() if ln.startswith("PROBE "))[len("PROBE "):])
+    pairs = {(s[4], s[5]) for s in probed} | {(False, "kn"), (False, "nk")}
+    tuned = [json.loads(ln[len("TUNE "):]) for ln in out.splitlines() if ln.startswith("TUNE ")]
+    assert sorted((r["a_t"], r["b_layout"]) for r in tuned) == sorted(pairs), out[-3000:]
+    assert all(r["n_schedules"] >= 1 for r in tuned), out[-3000:]
     assert '"bitwise_all_schedules": false' not in out
     B.main(["--mode", "gate", "--smoke", "--only", "llama,square", "--json", str(tmp_path / "gate.json")])
     out = capsys.readouterr().out

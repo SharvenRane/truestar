@@ -77,6 +77,31 @@ class Rope(torch.nn.Module):
         return (x * cos + rot * sin).square().sum()
 
 
+def _rope_bounds(x, cos, sin):
+    """Worst case float32 error bounds of Rope's outputs, derived (u = 2^-24, gamma_m = m u / (1 - m u),
+    Higham's bounds for products and sums in any order): y = x cos + rot(x) sin is within gamma_3 Ty of
+    its exact value, Ty = |x cos| + |rot(x)| |sin|; the loss sum(y^2) of N terms within gamma_(N+5) sum(Ty^2)
+    (square 1, the sum of N terms in any order N - 1, y 3, products of the gammas folded in); the
+    gradient 2 y cos + rot^T(2 y sin) within gamma_6 of 2 Ty |cos| + |rot|^T(2 Ty |sin|) per element
+    (y 3, the times 2 exact, a product 1, the add 1, one spare). Before (12-03) a fixed 1e-5 was used,
+    under one float32 rounding of a loss near 1666 (its spacing is 1.2e-4): it passed on x86's torch.randn
+    draw by luck and failed on aarch64's (OVH ATEN_CPU_CAPABILITY=default reproduces those draws)."""
+    x, cos, sin = x.double(), cos.double(), sin.double()
+    u = 2.0 ** -24
+
+    def gamma(m):
+        return m * u / (1 - m * u)
+    h = x.shape[-1] // 2
+
+    def abs_rot(v):                          # |rot(v)| and |rot^T(v)|: the halves swapped, signs dropped
+        return torch.cat([v[..., h:].abs(), v[..., :h].abs()], dim=-1)
+    ty = (x * cos).abs() + abs_rot(x) * sin.abs()
+    n = ty.numel()
+    loss = torch.tensor(gamma(n + 5) * float((ty * ty).sum()), dtype=torch.float64)
+    grad = gamma(6) * (2 * ty * cos.abs() + abs_rot(2 * ty * sin.abs()))
+    return [loss, grad]
+
+
 def _rope_program():
     x = torch.randn(2, 3, 16, 8, generator=_g(3))
     cos, sin = torch.randn(16, 8, generator=_g(4)), torch.randn(16, 8, generator=_g(5))
@@ -97,8 +122,10 @@ def test_rope_cat_is_a_kernel_and_matches_float64(device, monkeypatch):
         got = cp([t.to(device) for t in a])
         assert cp.verified
         ref = ir.run(p, *[t.double() for t in a])
-        for g, r in zip(got if isinstance(got, (list, tuple)) else [got], ref):
-            assert (g.double().cpu() - r).abs().max().item() < 1e-5
+        bounds = _rope_bounds(*a)
+        for g, r, b in zip(got if isinstance(got, (list, tuple)) else [got], ref, bounds):
+            err = (g.double().cpu() - r).abs()
+            assert bool((err <= b).all()), (err.max().item(), b.max().item())
     monkeypatch.setenv("TRUESTAR_KERNEL_CAT", "0")
     cp = compile_program(prog, device=device, dtype="float32")
     assert any(type(s).__name__ == "ImplStep" and s.nodes[0].op == "cat" for s in cp.plan.steps)
@@ -132,6 +159,18 @@ def test_gradient_norm_reduces_a_matrix_in_two_kernels():
 # ----------------------------------------------------------------------------- attention backward dq
 
 
+def _fixed(call):
+    """A direct ``_triton`` launch at the shared tile table and a fixed stage count; a skip where that
+    fixed launch is over this GPU's shared memory (RTX 5060 laptop, T4): the product path
+    (attention_grad) fits it and is checked by test_attention_backward_is_two_ownership_kernels."""
+    try:
+        return call()
+    except Exception as e:  # noqa: BLE001
+        if type(e).__name__ == "OutOfResources":
+            pytest.skip(f"the fixed launch needs more shared memory than this GPU has: {e}")
+        raise
+
+
 @pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("T,D,dtype", [(77, 64, torch.float32), (200, 40, torch.float32), (256, 128, torch.float32),
@@ -147,11 +186,11 @@ def test_attention_backward_allocates_nothing_score_sized_and_is_bitwise_at_ever
     q, k, v, do = (torch.randn((B, T, H, D), generator=g).cuda().to(dtype).transpose(1, 2) for _ in range(4))
     o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal).contiguous()
     do = do.contiguous()
-    a = AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=1)     # compiles the kernels
+    a = _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=1))   # compiles the kernels
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
-    b = AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=2)
+    b = _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=2))
     torch.cuda.synchronize()
     extra = torch.cuda.max_memory_allocated() - base
     out_bytes = 3 * q.numel() * q.element_size()
@@ -160,7 +199,7 @@ def test_attention_backward_allocates_nothing_score_sized_and_is_bitwise_at_ever
     ds = AB.ds_heads(T, B * H, dtype) * T * T * 4 if AB.stores_ds(dtype, T) else 0
     assert extra <= out_bytes + rows + ds + 4 * 512, (extra, out_bytes, rows, ds)      # allocator rounds to 512 B
     assert torch.equal(a, b)
-    assert torch.equal(a, AB._triton(q, k, v, o, do, D ** -0.5, causal, False))
+    assert torch.equal(a, _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False)))
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
@@ -190,19 +229,27 @@ def test_attention_backward_is_two_ownership_kernels(causal, T, D, dtype, tol):
     o = torch.matmul(torch.softmax(s, -1), v.double()).to(dtype)
     want = torch.stack(reference_grad(q.double(), k.double(), v.double(), do.double(), scale, causal))
     for given in (None, lse):
+        # the product path fits every GPU (fewer stages, else the smaller tiles where the table is over,
+        # an RTX 5060 laptop or a T4): within the bar here, whatever the GPU's shared memory
+        fit = AB.attention_grad(q, k, v, o, do, scale, causal, lse=given)
+        assert float((fit.double() - want).abs().max() / want.abs().max()) < tol
+    for given in (None, lse):
         ev = []
-        got = AB._triton(q, k, v, o, do, scale, causal, False, events=ev, lse=given)
+        got = _fixed(lambda: AB._triton(q, k, v, o, do, scale, causal, False, events=ev, lse=given))
         # recompute with lse: before, between, after (two kernels), one more for the row statistics
         # without it; the stored schedule (float32) marks before, after the first dk and dv, at the end
-        assert len(ev) == (3 if given is not None or dtype == torch.float32 else 4)
+        # (the stored schedule is float32 under the IEEE products only: x3, the float32 default, recomputes)
+        stored = AB.stores_ds(dtype, T, prec=AB.precision(dtype, False))
+        assert len(ev) == (3 if given is not None or stored else 4)
         err = float((got.double() - want).abs().max() / want.abs().max())
         assert err < tol, (err, given is not None)
         assert torch.equal(got, AB._triton(q, k, v, o, do, scale, causal, False, lse=given))
-    if dtype == torch.float32:
-        # float32 takes the stored schedule (five products per tile pair): its workspace is the row
-        # statistics and the score gradients of the heads held at once, 64 MiB at most, and groups
-        # of heads give the bits of one group (each head is its own programs)
-        assert AB.stores_ds(dtype, T) and not AB.stores_ds(torch.bfloat16, T)
+    if stored:
+        # float32 under IEEE products takes the stored schedule (five products per tile pair): its
+        # workspace is the row statistics and the score gradients of the heads held at once, 64 MiB at
+        # most, and groups of heads give the bits of one group (each head is its own programs). The
+        # float32 default (x3 products) recomputes, so this block runs with TRUESTAR_ATTENTION_F32=ieee.
+        assert not AB.stores_ds(torch.bfloat16, T)
         assert not AB.stores_ds(dtype, AB.DS_MAX_T + 1)
         assert AB.workspace_bytes(q, k, v, o, do, has_lse=True) == [B * H * T * 4] * 2 + [B * H * T * T * 4]
         whole = AB._triton(q, k, v, o, do, scale, causal, False, lse=lse)

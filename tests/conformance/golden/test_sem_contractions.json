@@ -1,0 +1,16 @@
+{
+ "adaptive_avg_pool2d/7x10_to_3x4": "081988f494c2423fea46bb59addfa2c6159c042d96f14404df3c25f106d1e654",
+ "adaptive_max_pool2d/5x7_to_2x3": "a075c664a8b17c9488bcfcf89b2155832c98efeab44bc6a60424036a6ec6e209",
+ "attention/bool_mask": "f7fe613b8a5a4fafc5f1eb50cd5d14d8f443976e0629a5d5a67f38d7056aad72",
+ "attention/gqa_causal_window": "7caec889b922088fd268367ed02693a4f9298179ccace1986455bd9c1f721b5b",
+ "avg_pool2d/k3": "50e1d10caa8d7e7a561fce0a55838dab9cb4c5dae33ae5e1298aee6811837373",
+ "conv2d/pad1_nested": "1a810535c83ac148262237e5a20da2b6d4f369e89064dc2398db02c9d06c0ca3",
+ "conv2d/stride_dilation_groups": "b1f66dced5abdd6c522258d9f00704915a9216f08681c6dcc5d06145ad02780d",
+ "conv_transpose2d/s2_p1_op1": "26133d1cea198f849a8c6a60bbe8a7447b520536635571f6f0299d528cdf1adc",
+ "linear/bias": "368233b89001540ac8c26f74d12a4d158c53ad36a211d78076fdb0dab99d0e82",
+ "matmul/broadcast": "11cc6a8ccefc191c35b2f7dcb3c522cca81c9cc8fc9bf19f25279236fbff6feb",
+ "matmul/m37_k300_n130": "556e9b10a5564bb8f7d740c825cfc2293f1d04b95cf480c00f4fe37e6e945af8",
+ "matmul/specials": "aa9497b125a833b67c58b4e277005347370a8dd73a2e413890c3ff4a6581677f",
+ "max_pool2d/k3_s2_p1": "8306313f020babe60d3b4a4c7dc43397c03820d5dc6f60a08a085861a0bb70ae",
+ "quant_linear/int4_g32_zp": "dd75bc0676f242af8ef7c8ac7ef541b3217526e089dad931b862fdc462e1ce93"
+}

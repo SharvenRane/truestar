@@ -38,8 +38,8 @@ def no_room(monkeypatch):
     """A full card: the program has reached no peak beyond what it holds, no headroom, and nothing is
     free beyond the reserve (runtime.free_less_reserve, the room a call that writes no state may also
     use since 2026-11-29): no float64 run fits. The headroom constants are set, not
-    TRUESTAR_VERIFY_HEADROOM_MB: that variable is part of the compile cache key, and a changed key
-    would make every call a miss instead of a hit or a recheck."""
+    TRUESTAR_VERIFY_HEADROOM_MB, which would also turn the strict rule on for every call (it was part
+    of the compile cache key until 2026-12-01)."""
     monkeypatch.setattr(R, "GPU_HEADROOM_MB", 0)
     monkeypatch.setattr(R, "GPU_HEADROOM_STATE_MB", 0)
     monkeypatch.setattr(R, "free_less_reserve", lambda device: 0)

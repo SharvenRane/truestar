@@ -37,6 +37,39 @@ def _next_pow2(n: int) -> int:
 if triton is not None:
 
     @triton.jit
+    def _ce_count(TARGET, N, IGNORE, OUT, LOW, BLOCK: tl.constexpr):
+        """The scalars of a mean loss in one launch: OUT = [count, 1 / max(count, 1), LOW,
+        (1 / max(count, 1)) / LOW] in float32, count = the targets that are not IGNORE. The count is
+        an integer sum (exact); the divisions round to nearest (IEEE), as torch's reciprocal and
+        division do, so these are the bits of the torch ops they replace."""
+        acc = tl.zeros((BLOCK,), tl.int32)
+        for start in range(0, N, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            t = tl.load(TARGET + offs, mask=offs < N, other=IGNORE)
+            acc += (t != IGNORE).to(tl.int32)
+        cnt = tl.sum(acc, axis=0).to(tl.float32)
+        inv = tl.div_rn(tl.full((), 1.0, tl.float32), tl.maximum(cnt, 1.0))
+        low = tl.full((), LOW, tl.float32)
+        tl.store(OUT + 0, cnt)
+        tl.store(OUT + 1, inv)
+        tl.store(OUT + 2, low)
+        tl.store(OUT + 3, tl.div_rn(inv, low))
+
+    @triton.jit
+    def _ce_check(TARGET, N, C, IGNORE, FLAG, FIRST: tl.constexpr, BLOCK: tl.constexpr):
+        """FLAG = (FIRST ? 0 : FLAG) | any(target outside [0, C) and not IGNORE), one launch."""
+        bad = tl.zeros((BLOCK,), tl.int32)
+        for start in range(0, N, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            t = tl.load(TARGET + offs, mask=offs < N, other=IGNORE)
+            bad |= (((t < 0) | (t >= C)) & (t != IGNORE)).to(tl.int32)
+        hit = tl.max(bad, axis=0)
+        if FIRST:
+            tl.store(FLAG, hit.to(tl.uint8))
+        else:
+            tl.store(FLAG, (tl.load(FLAG).to(tl.int32) | hit).to(tl.uint8))
+
+    @triton.jit
     def _fused_ce_fwd(LOGITS, TARGET, LOSS, IGNORE, C, stride_n, stride_c, GRAD, INV, grad_stride_n,
                       BLOCK_C: tl.constexpr, F64: tl.constexpr, GRADS: tl.constexpr):
         row = tl.program_id(0).to(tl.int64)
@@ -95,18 +128,17 @@ def fused_cross_entropy(logits: torch.Tensor, target: torch.Tensor, reduction: s
                         ignore_index: int) -> torch.Tensor:
     """Forward only: returns the 0 dim loss in ``logits``' dtype. Used by INDEX_IMPLS in runtime.py."""
     if reduction not in ("mean", "sum"):
-        raise ValueError(f"fused_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
+        raise ValueError(f"[TS1823] fused_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
     N, C = logits.shape
     acc = _acc_dtype(logits.dtype)
     if triton is not None and logits.device.type == "cuda":
         nll = torch.empty(N, dtype=acc, device=logits.device)
         if N:
             block = min(CHUNK, _next_pow2(C))
-            _fused_ce_fwd[(N,)](logits, target, nll, int(ignore_index), C,
-                                logits.stride(0), logits.stride(1), nll, nll, 0, BLOCK_C=block,
-                                F64=acc == torch.float64, GRADS=False,
-                                num_warps=max(1, min(8, block // 256)),
-                                enable_fp_fusion=False)
+            _launch(_fused_ce_fwd, (N,), (logits, target, nll, int(ignore_index), C,
+                                          logits.stride(0), logits.stride(1), nll, nll, 0),
+                    dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=False,
+                         num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
         counted = target != ignore_index
     else:
         with torch.no_grad():
@@ -175,10 +207,26 @@ GEMM_TILES = {
 }
 
 
-def gemm_config(dtype: torch.dtype, role: str = "logits"):
+# A 16 bit dx with enough output tiles takes the wide tile: its sum over the classes is long, and a
+# 32 x 64 tile reloads the gradient block 4 times as often. Measured on an L40S (2026-12-05, the op
+# alone, bfloat16, rows x classes x features): 2040 x 4096 x 512 (the Llama step's head) dx from 0.078
+# to 0.046 ms, 512 x 1024 x 4096 (the mlp step's) 0.049 to 0.026 ms; with fewer than DX_WIDE_TILES
+# tiles of 64 x 128 (8192 x 32000 x 1024: blocks of 512 rows, 64 tiles) the small tile keeps more
+# programs running and stays. Only BM and BN move, which change
+# no sum's order (BK and the K walk are the table's), so the bits are the same.
+DX_WIDE = (64, 128, 32, 4, 3)
+DX_WIDE_TILES = 128
+
+
+def gemm_config(dtype: torch.dtype, role: str = "logits", m: int = 0, n: int = 0):
     """(BM, BN, BK, warps, stages) of ``_lce_gemm`` for one of the op's three products: a function of
-    the dtype and the product only, so the order of every sum is fixed by the shapes."""
+    the dtype, the product and its output sizes (m, n) only, never of the GPU or a timing; BK and
+    the K walk are the dtype's and the product's, so the order of every sum is fixed by the shapes.
+    A large product may run another tile of the same BK (``_tuned``: it follows the GPU, its bits
+    are this config's)."""
     key = "low" if dtype in (torch.float16, torch.bfloat16) else ("f64" if dtype == torch.float64 else "f32")
+    if key == "low" and role == "dx" and -(-m // DX_WIDE[0]) * -(-n // DX_WIDE[1]) >= DX_WIDE_TILES:
+        return DX_WIDE
     return GEMM_TILES[(key, role)]
 
 
@@ -229,21 +277,196 @@ if triton is not None:
 
 def _gemm(a, b, c, m, n, k, sa, sb, bias=None, acc=False, tf32=False, scale=None, overflow=0.0, role="logits"):
     """Launch ``_lce_gemm``: ``sa`` = (stride of A along m, along k), ``sb`` = (along n, along k)."""
-    bm, bn, bk, warps, stages = gemm_config(a.dtype, role)
+    base = gemm_config(a.dtype, role, m, n)
     f64 = a.dtype == torch.float64
     prec = "tf32" if tf32 and a.dtype == torch.float32 else "ieee"
-    _lce_gemm[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
-        a, b, c, bias if bias is not None else c, scale if scale is not None else c, m, n, k,
-        sa[0], sa[1], sb[0], sb[1], c.stride(0), c.stride(1),
-        HAS_BIAS=bias is not None, HAS_SCALE=scale is not None, ACC=acc, F64=f64, OVERFLOW=float(overflow),
-        BM=bm, BN=bn, BK=bk, PREC=prec,
-        num_warps=warps, num_stages=stages, enable_fp_fusion=False)
+    args = (a, b, c, bias if bias is not None else c, scale if scale is not None else c, m, n, k,
+            sa[0], sa[1], sb[0], sb[1], c.stride(0), c.stride(1))
+    flags = dict(HAS_BIAS=bias is not None, HAS_SCALE=scale is not None, ACC=acc, F64=f64,
+                 OVERFLOW=float(overflow), PREC=prec)
+    bm, bn, bk, warps, stages = _tuned(base, role, args, flags, m, n, k)
+    _launch(_lce_gemm, (triton.cdiv(m, bm), triton.cdiv(n, bn)), args,
+            dict(flags, BM=bm, BN=bn, BK=bk, num_warps=warps, num_stages=stages, enable_fp_fusion=False))
+
+
+# Tuned tiles of the head's products (2026-12-06). Every (BM, BN, warps, stages) of ``_lce_gemm``
+# sums each output element over k ascending in steps of the table's BK, one tl.dot per step, so a
+# config that keeps BK writes the same bits as the table's (measured: 144 configs per product on
+# the Llama head 2040 x 4096 x 512 and the mlp head 512 x 1024 x 4096, bfloat16, every one equal
+# bit for bit on an A10G). Which of them is fastest follows the GPU (A10G, Llama head: logits 221
+# to 169 us, dw 250 to 202 us; mlp head: logits 148 to 111, dx 140 to 96), so a product of at
+# least TUNE_WORK multiply adds takes the fastest of TUNE_TILES with the table's BK, found by the
+# kernel layer's search (kernel/tune.py: TRUESTAR_TUNE, its budget and its on disk cache), and the
+# winner is compared bit for bit with the table's config on the call's own operands before it is
+# used: a winner that differs is not used, and the table's config runs. So the bits are the
+# table's in every mode: tuned, untuned (TRUESTAR_TUNE=off), cached, or a call made while a CUDA
+# graph records (that call never searches: it uses a config found before, or the table's).
+TUNE_WORK = 1 << 30
+TUNE_TILES = ((64, 128, 4, 3), (128, 64, 4, 3), (128, 64, 8, 4), (128, 64, 8, 5), (64, 64, 4, 3),
+              (128, 32, 4, 3), (128, 128, 4, 3), (128, 128, 8, 3), (64, 256, 8, 3), (128, 256, 8, 3))
+_TUNED: dict = {}
+
+
+def tune_candidates(base):
+    """The configs a search times: the table's first, then TUNE_TILES with the table's BK."""
+    out = [tuple(base)]
+    for bm, bn, warps, stages in TUNE_TILES:
+        c = (bm, bn, base[2], warps, stages)
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def _tuned(base, role, args, flags, m, n, k):
+    """The config of one product: the table's, or the tuned one (TUNE_TILES above)."""
+    if flags["F64"] or m * n * k < TUNE_WORK:
+        return base
+    a = args[0]
+    key = (role, a.dtype, args[2].dtype, m, n, k, args[8:14], tuple(sorted(flags.items())), a.device.index)
+    got = _TUNED.get(key)
+    if got is not None:
+        return got
+    from ..kernel import tune as T
+    if T.mode() == "off" or torch.cuda.is_current_stream_capturing():
+        return base
+    got = _search(base, role, args, flags, m, n, k)
+    _TUNED[key] = got
+    return got
+
+
+def _flags_text(flags) -> str:
+    return ",".join(f"{k}={v}" for k, v in sorted(flags.items()))
+
+
+def _search(base, role, args, flags, m, n, k):
+    """The tuned config of one product (``_tuned``), checked bit for bit against ``base``."""
+    from ..kernel import tune as T
+    base = tuple(base)
+    cands = tune_candidates(base)
+    c = args[2]
+    dev = torch.cuda.get_device_name(c.device)
+    tkey = T.tune_key(f"lce_gemm-{role}", {"m": m, "n": n, "k": k},
+                      [str(args[0].dtype), str(c.dtype), _flags_text(flags), str(list(args[8:14]))], dev)
+
+    def ok(cfg):
+        return None if isinstance(cfg, list) and tuple(cfg) in cands else "not a candidate tile"
+
+    def launch_into(cfg, out, build=False):
+        bm, bn, bk, warps, stages = cfg
+        extra = tuple(out if t is c else t for t in args[3:5])
+        full = (args[0], args[1], out, *extra, *args[5:12], out.stride(0), out.stride(1))
+        meta = dict(flags, BM=bm, BN=bn, BK=bk, num_warps=warps, num_stages=stages, enable_fp_fusion=False)
+        grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+        if build:       # compile without launching (the search builds its candidates in threads)
+            _lce_gemm.warmup(*full, grid=grid, **meta)
+        else:
+            _lce_gemm[grid](*full, **meta)
+
+    cached = T.load(tkey, ok)
+    rec = None
+    if cached is not None:
+        best = tuple(cached)
+    else:
+        scratch = torch.zeros_like(c)
+
+        def make(cfg_d):
+            cfg = tuple(cfg_d["tile"])
+            return (lambda: launch_into(cfg, scratch)), (lambda: launch_into(cfg, scratch, build=True))
+        try:
+            best_d, rec = T.search(make, [{"tile": list(cfg)} for cfg in cands])
+        except Exception:  # noqa: BLE001 (the table's config runs, as without tuning)
+            return base
+        best = tuple(best_d["tile"])
+    if best != base:
+        # the winner against the table's config, bit for bit, on this call's operands (an
+        # accumulating product reads its output: both start from a copy of it)
+        ref, got = c.clone(), c.clone()
+        launch_into(base, ref)
+        launch_into(best, got)
+        w = {2: torch.int16, 4: torch.int32, 8: torch.int64}[c.element_size()]
+        if not torch.equal(ref.view(w), got.view(w)):
+            return base
+    if rec is not None:
+        T.store(tkey, list(best), rec)
+    return best
+
+
+class _LaunchSlot:
+    """The lean launch state (kernel/compiler._lean_launch) of one launch form of this module's kernels."""
+
+    __slots__ = ("lean",)
+
+    def __init__(self):
+        self.lean = [None, None]
+
+
+_SLOTS: dict = {}
+SLOTS_MAX = 512     # launch forms kept; any further one launches through Triton's JIT call
+
+
+def _launch(fn, grid, args, meta):
+    """``fn[grid](*args, **meta)`` (``meta`` pins enable_fp_fusion=False) through the kernel layer's
+    lean launch: the binary Triton compiled for this form, called through its C launcher. A form is
+    the grid, the meta values and every argument (a tensor's dtype, an int's value), so whatever Triton
+    specializes on is in the key; the pointers' alignment is checked per call by the lean launch. The
+    same binary as the JIT call, so the same bits (tests/test_plain_step_host.py)."""
+    from ..kernel import compiler as KC
+    T = torch.Tensor     # (the key holds id(fn): hashing a JITFunction runs Python code; fn is a module constant)
+    try:
+        key = (id(fn), grid, tuple([a.dtype if type(a) is T else a for a in args]), tuple(meta.items()))
+        slot = _SLOTS.get(key)
+    except TypeError:                     # an unhashable argument: the JIT call
+        slot, key = None, None
+    if slot is None:
+        if key is None or len(_SLOTS) >= SLOTS_MAX:
+            fn[grid](*args, **meta)
+            return
+        slot = _SLOTS[key] = _LaunchSlot()
+    KC._lean_launch(slot, 0, fn, grid, meta, list(args))
 
 
 LOW_SCALE = {torch.float16: 256.0, torch.bfloat16: 1.0}
 
 
-def linear_workspace_bytes(x, w, grads: bool, out_dtype=None):
+def check_targets_into(target: torch.Tensor, classes: int, ignore_index: int, flag: torch.Tensor,
+                       first: bool) -> bool:
+    """runtime._ce_targets in one launch (_ce_check) for a contiguous 1 dim CUDA target: False when
+    it does not apply (the caller runs the torch ops). The verdict is a boolean, the same either way."""
+    if triton is None or not fold_scalars() or target.device.type != "cuda" or target.dim() != 1 \
+            or not target.is_contiguous() or target.dtype not in (torch.int64, torch.int32) \
+            or flag.dtype != torch.bool or flag.numel() != 1 or not flag.is_contiguous():
+        return False
+    _launch(_ce_check, (1,), (target, target.numel(), int(classes), int(ignore_index), flag.view(torch.uint8)),
+            dict(FIRST=bool(first), BLOCK=1024, num_warps=4, enable_fp_fusion=False))
+    return True
+
+
+def fold_scalars() -> bool:
+    """TRUESTAR_CE_SCALARS=0 computes a mean loss's count and scales with torch ops (seven small
+    launches) instead of one _ce_count launch; the same bits either way."""
+    import os
+    return os.environ.get("TRUESTAR_CE_SCALARS", "1") != "0"
+
+
+def _lumen_path(x, grads: bool, tf32: bool, out_dtype, logits_dtype, cublas: bool) -> bool:
+    """The strict float32 blocks run on Lumen's GEMM (_lumen_mm), as _linear_triton decides it."""
+    return (x.dtype == torch.float32 and cublas and not tf32 and (out_dtype or x.dtype) == torch.float32
+            and logits_dtype is None)
+
+
+def _dw_split_elems(x, w, grads: bool, lum: bool) -> int:
+    """float32 elements of the split partials of the weight gradient block product on Lumen (its
+    left factor is the block's logit gradient transposed, [classes, rows] read along rows), held
+    once for every block; 0 when there is none."""
+    if not (grads and lum) or x.shape[0] == 0:
+        return 0
+    from ..lumen.gemm_f32 import split_workspace_elems
+    rows = min(x.shape[0], block_rows(w.shape[0]))
+    return split_workspace_elems(w.shape[0], x.shape[1], rows, "km")
+
+
+def linear_workspace_bytes(x, w, grads: bool, out_dtype=None, tf32: bool = False, logits_dtype=None,
+                           cublas: bool = False):
     """Bytes of each temporary the CUDA path allocates for these operands (meta tensors are fine)."""
     n_rows, classes = x.shape[0], w.shape[0]
     if n_rows == 0:
@@ -256,17 +479,20 @@ def linear_workspace_bytes(x, w, grads: bool, out_dtype=None):
         out.append(rows * classes * x.element_size())
         if (out_dtype or x.dtype) in LOW_SCALE:
             out.append(w.numel() * 4)
+    split = _dw_split_elems(x, w, grads, _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas))
+    if split:
+        out.append(split * 4)
     return out
 
 
-def _lumen_mm(a, bm, out, b_layout: str, bias=None, residual=None) -> bool:
+def _lumen_mm(a, bm, out, b_layout: str, bias=None, residual=None, workspace=None) -> bool:
     """One strict float32 product of a block on Lumen's GEMM (lumen/gemm_f32.py: the declared
     ascending FMA chain, the same bits whatever the rows of the block); False where Lumen does not
     take the operands (the Triton product then runs)."""
     from ..lumen import gemm_f32
     from ..lumen.errors import LumenError
     try:
-        gemm_f32.matmul(a, bm, b_layout=b_layout, bias=bias, residual=residual, out=out)
+        gemm_f32.matmul(a, bm, b_layout=b_layout, bias=bias, residual=residual, out=out, workspace=workspace)
     except LumenError:
         return False
     return True
@@ -282,21 +508,33 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
         x = x.contiguous()
     if w.stride(1) != 1:
         w = w.contiguous()
-    counted = target != ignore_index
     nll = torch.empty(n_rows, dtype=acc, device=dev)
+    count = None
     # 1 / max(count, 1) on the device (no host read: the step may be recorded into a CUDA graph)
-    if reduction == "mean":
-        inv = torch.reciprocal(torch.clamp(counted.sum().to(acc), min=1.0)).reshape(1)
+    if reduction == "mean" and acc == torch.float32 and fold_scalars() and target.dim() == 1 \
+            and target.is_contiguous():
+        # one launch for the count, its reciprocal, the gradient coefficient and its scale (_ce_count)
+        sc = torch.empty(4, dtype=acc, device=dev)
+        _launch(_ce_count, (1,), (target, n_rows, int(ignore_index), sc, float(LOW_SCALE.get(x.dtype, 1.0))),
+                dict(BLOCK=1024, num_warps=4, enable_fp_fusion=False))
+        count, inv = sc[0], sc[1:2]
+        coef, scale = inv, None
+        if grads and low:
+            coef, scale = sc[2:3], sc[3:4]
     else:
-        inv = torch.ones(1, dtype=acc, device=dev)
+        counted = target != ignore_index
+        if reduction == "mean":
+            inv = torch.reciprocal(torch.clamp(counted.sum().to(acc), min=1.0)).reshape(1)
+        else:
+            inv = torch.ones(1, dtype=acc, device=dev)
+        coef, scale = inv, None
+        if grads and low:
+            # the stored gradient of the logits is (softmax - one hot) * LOW_SCALE; the products undo it
+            coef = torch.full((1,), LOW_SCALE[x.dtype], dtype=acc, device=dev)
+            scale = inv / LOW_SCALE[x.dtype]
     rows = min(n_rows, block_rows(classes))
     work = torch.empty((rows, classes), dtype=acc, device=dev)
     gbuf = torch.empty((rows, classes), dtype=x.dtype, device=dev) if grads and low else work
-    coef, scale = inv, None
-    if grads and low:
-        # the stored gradient of the logits is (softmax - one hot) * LOW_SCALE; the products undo it
-        coef = torch.full((1,), LOW_SCALE[x.dtype], dtype=acc, device=dev)
-        scale = inv / LOW_SCALE[x.dtype]
     dx = dw = db = dw_acc = None
     if grads:
         dx = torch.empty((n_rows, d), dtype=out_dtype, device=dev)
@@ -306,8 +544,11 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
             db = torch.empty((classes, 1), dtype=acc, device=dev)
             ones = torch.ones((1, rows), dtype=x.dtype, device=dev)
     block = min(CHUNK, _next_pow2(classes))
-    lum = (x.dtype == torch.float32 and cublas and not tf32 and out_dtype == torch.float32
-           and logits_dtype is None and scale is None)
+    lum = _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas) and scale is None
+    # the split partials of the weight gradient product, one buffer for every block (planned by
+    # linear_workspace_bytes; a buffer per block would be a temporary the plan does not see)
+    split = _dw_split_elems(x, w, grads, lum)
+    dw_ws = torch.empty(split, dtype=torch.float32, device=dev) if split else None
     first = True
     for lo in range(0, n_rows, rows):
         hi = min(n_rows, lo + rows)
@@ -317,23 +558,28 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
         if not (lum and _lumen_mm(xb, w, work[:m], "nk", bias=b)):
             _gemm(xb, w, work, m, classes, d, (xb.stride(0), 1), (w.stride(0), 1), bias=b, tf32=tf32,
                   overflow=_ir.overflow_threshold(logits_dtype) if logits_dtype is not None else 0.0)
-        _fused_ce_fwd[(m,)](work, target[lo:hi], nll[lo:hi], int(ignore_index), classes, work.stride(0), 1,
-                            gbuf, coef, gbuf.stride(0), BLOCK_C=block, F64=acc == torch.float64, GRADS=grads,
-                            num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False)
+        _launch(_fused_ce_fwd, (m,), (work, target[lo:hi], nll[lo:hi], int(ignore_index), classes,
+                                      work.stride(0), 1, gbuf, coef, gbuf.stride(0)),
+                dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads,
+                     num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
         if grads:
             # dx[m, k] = sum_c g[m, c] w[c, k]
             if not (lum and _lumen_mm(gbuf[:m], w, dx[lo:hi], "kn")):
                 _gemm(gbuf, w, dx[lo:hi], m, d, classes, (gbuf.stride(0), 1), (1, w.stride(0)), tf32=tf32,
                       scale=scale, role="dx")
             # dw[c, k] += sum_m g[m, c] x[m, k]
-            if not (lum and _lumen_mm(gbuf[:m].t(), xb, dw_acc, "kn", residual=None if first else dw_acc)):
+            if not (lum and _lumen_mm(gbuf[:m].t(), xb, dw_acc, "kn", residual=None if first else dw_acc,
+                                      workspace=dw_ws)):
                 _gemm(gbuf, xb, dw_acc, classes, d, m, (1, gbuf.stride(0)), (1, xb.stride(0)), acc=not first,
                       tf32=tf32, scale=scale, role="dw")
             if db is not None:
                 _gemm(gbuf, ones, db, classes, 1, m, (1, gbuf.stride(0)), (1, 1), acc=not first, tf32=tf32,
                       scale=scale, role="dw")
         first = False
-    loss = _ir.reduce_rows(nll, counted, reduction).to(out_dtype)
+    if count is not None:
+        loss = (nll.sum() / count).to(out_dtype)     # _ir.reduce_rows with the count computed above
+    else:
+        loss = _ir.reduce_rows(nll, counted, reduction).to(out_dtype)
     if not grads:
         return [loss]
     if dw_acc is not dw:
@@ -349,7 +595,7 @@ def linear_cross_entropy(x, w, b, target, reduction: str, ignore_index: int, gra
     """[loss] or, with ``grads``, [loss, dx, dw(, db)] (the gradients for a seed of 1), every result
     in ``out_dtype`` (default: the dtype of x)."""
     if reduction not in ("mean", "sum"):
-        raise ValueError(f"linear_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
+        raise ValueError(f"[TS1823] linear_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
     dt = out_dtype or x.dtype
     if x.device.type == "meta":
         out = [torch.empty((), dtype=dt, device="meta")]

@@ -1,8 +1,10 @@
 """The truestar ops namespace for native functions.
 
-Inside an ``@truestar.function`` these calls are translated to IR ops at compile time. Outside a
+Inside an ``@truestar.native`` these calls are translated to IR ops at compile time. Outside a
 compiled function each one runs eagerly through PyTorch, so the same source can be executed as plain
-Python (``f.python(...)``) for comparison.
+Python (``f.python(...)``) for comparison. A Python float constant is used at its exact double value
+inside a compiled function and rounded to float32 first by eager PyTorch, so in float32 the two can
+differ in the last bit (docs/SEMANTICS.md, SEM-ELEM-5).
 
     from truestar import ops
     y = ops.softmax(ops.relu(x @ w), dim=-1)
@@ -15,7 +17,7 @@ from typing import Optional, Sequence
 import torch
 import torch.nn.functional as F
 
-from .types import DTYPES
+from .types import DTYPES  # noqa: F401
 
 
 def _op(name: str):
@@ -28,7 +30,8 @@ def _op(name: str):
 def _dt(dtype):
     if dtype is None:
         return torch.float32
-    return DTYPES[dtype] if isinstance(dtype, str) else dtype
+    from .types import native_dtype_of
+    return native_dtype_of(dtype, "dtype")     # the refusals of the native function (TS2190, TS2191)
 
 
 # ----------------------------------------------------------------------------- elementwise
@@ -39,6 +42,8 @@ def relu(x):
     """max(x, 0) elementwise.
 
     Eagerly this is torch.relu; inside a ``@truestar.native`` function it becomes the IR ``relu`` op.
+    The two differ on -0: torch.relu(-0.0) is -0.0, the IR op gives +0.0 (docs/IR.md, signed zero in
+    min and max).
 
     Args:
         x: a tensor of any shape.
@@ -84,7 +89,8 @@ def sigmoid(x):
     Args:
         x: a tensor of any shape.
     Returns:
-        A tensor of the shape and dtype of ``x`` with every entry in (0, 1); 0 maps to 0.5.
+        A tensor of the shape and dtype of ``x`` with every entry in [0, 1]; 0 maps to 0.5, -inf to 0
+        and inf to 1, and in float32 the result rounds to 1 above about 17 and to 0 below about -104.
     Example:
         import torch
         from truestar import ops
@@ -192,7 +198,7 @@ def rsqrt(x):
     """1 / sqrt(x) elementwise.
 
     Args:
-        x: a tensor of any shape; 0 gives inf and negative entries give NaN.
+        x: a tensor of any shape; +0 gives inf, -0 gives -inf and negative entries give NaN.
     Returns:
         A tensor of the shape and dtype of ``x``.
     Example:
@@ -279,8 +285,9 @@ def maximum(a, b):
         assert torch.allclose(both.double(), torch.maximum(a, b))
         assert torch.allclose(with_zero.double(), torch.maximum(a, torch.zeros_like(a)))
     """
+    from ..ir.reference import zero_tie_max
     a, b = _pair(a, b)
-    return torch.where(a > b, a, b)
+    return zero_tie_max(a, b, torch.where((a > b) | (a != a), a, b))
 
 
 @_op("minimum")
@@ -310,8 +317,9 @@ def minimum(a, b):
         assert torch.allclose(both.double(), torch.minimum(a, b))
         assert torch.allclose(with_zero.double(), torch.minimum(a, torch.zeros_like(a)))
     """
+    from ..ir.reference import zero_tie_min
     a, b = _pair(a, b)
-    return torch.where(a < b, a, b)
+    return zero_tie_min(a, b, torch.where((a < b) | (a != a), a, b))
 
 
 def _pair(a, b):
@@ -327,7 +335,8 @@ def where(condition, a, b):
     """a where ``condition`` is True, else b, with broadcasting.
 
     Args:
-        condition: a bool tensor.
+        condition: a bool tensor. Inside a native function a tensor of another dtype is accepted and
+            means ``condition != 0``; eager torch.where refuses it.
         a: the values taken where ``condition`` is True; a tensor or a value that broadcasts.
         b: the values taken where it is False.
     Returns:
@@ -351,7 +360,8 @@ def sum(x, dim=None, keepdim: bool = False):  # noqa: A001
     """Sum over ``dim`` (an int, a list of ints, or None for every dim).
 
     Inside a ``@truestar.native`` function this is the IR ``sum`` reduction; ``dim`` and ``keepdim``
-    are compile time values. The result keeps the dtype of ``x``. A ``dim`` outside the rank of ``x``
+    are compile time values. The result keeps the dtype of a float or int64 ``x``. A sum of int32,
+    int16, int8, uint8 or bool gives int64, as torch does. A ``dim`` outside the rank of ``x``
     is a shape error raised when the function is translated, before any data exists.
 
     Args:
@@ -785,7 +795,8 @@ def cat(tensors, dim: int = 0):
     """Join a list of tensors along ``dim``; the other dims must match.
 
     Args:
-        tensors: a list or tuple of tensors of the same rank and dtype.
+        tensors: a list or tuple of tensors of the same rank. Mixed dtypes are accepted and promoted
+            with ``torch.promote_types``.
         dim: default 0; the dim to join along (negative counts from the end).
     Returns:
         A tensor whose size along ``dim`` is the sum of the inputs' sizes.
@@ -948,7 +959,8 @@ def full_like(x, value):
 
     Args:
         x: the tensor whose shape and dtype the result copies; its values are not read.
-        value: the number to fill with; a compile time value inside a native function.
+        value: the number to fill with; a compile time value inside a native function. A float value
+            for an integer ``x`` is truncated toward zero, not refused as ``ops.full`` refuses it.
     Returns:
         A tensor with the shape and dtype of ``x``. Every element is ``value``.
     Example:
@@ -1044,11 +1056,13 @@ def log(x):
 
 @_op("cast")
 def cast(x, dtype):
-    """x converted to ``dtype``, rounding to nearest even.
+    """x converted to ``dtype``: to a float dtype rounding to nearest even, from a float to an integer
+    dtype truncating toward zero, and to bool as ``x != 0``.
 
     Args:
         x: a tensor.
-        dtype: a name such as "f32", "bf16", "f16", "i64", or a torch dtype.
+        dtype: a name such as "f32", "bf16", "f16", "i64", or a torch dtype; a complex or wide unsigned
+            dtype is refused (TS2190), an unknown name too (TS2191).
     Returns:
         A tensor of the shape of ``x`` in the new dtype.
     Example:
@@ -1072,7 +1086,7 @@ def cast(x, dtype):
 def expm1(x):
     """exp(x) - 1, accurate near 0 (no cancellation).
 
-    It is a degree 9 series on [-1/2, 1/2] and exp(x) - 1 outside, where the subtraction loses at most
+    It is a degree 17 series on [-1/2, 1/2] and exp(x) - 1 outside, where the subtraction loses at most
     about one bit.
 
     Args:
@@ -1090,6 +1104,28 @@ def expm1(x):
         assert abs(y[2].item() - 1.718281828) < 1e-6
     """
     return torch.expm1(x)
+
+
+@_op("frozen")
+def frozen(x):
+    """x itself, with no derivative: gradients do not flow through it (the IR op ``frozen``).
+
+    ``w + ops.frozen(q - w)`` has the value q and the gradient of w: the straight through
+    estimator of quantization aware training (``truestar.quant.qat``).
+
+    Args:
+        x: a tensor of any shape.
+    Returns:
+        A tensor equal to ``x`` whose derivative with respect to anything is zero.
+    Example:
+        import torch
+        from truestar import ops
+
+        x = torch.tensor([1.5, -2.0], requires_grad=True)
+        y = ops.frozen(x * 3.0)
+        assert y.tolist() == [4.5, -6.0] and not y.requires_grad
+    """
+    return x.detach()
 
 
 @_op("log_softmax")
@@ -1155,6 +1191,10 @@ def conv_transpose2d(x, weight, bias=None, stride=1, padding=0, output_padding=0
     """The adjoint of conv2d over [N, C_in, H, W] with weight [C_in, C_out / groups, kH, kW]; the
     output size is (H - 1) stride - 2 padding + dilation (k - 1) + output_padding + 1 (added
     2026-11-24 with the op coverage work; IR ``conv2d_input_grad``).
+
+    The bias is a separate ``add`` after the convolution: on the compiled executor the sum is rounded
+    to the working dtype and then the bias is added and rounded again (two roundings), unlike
+    ``conv2d`` and ``linear``, which round once (docs/SEMANTICS.md, SEM-CONV_TRANSPOSE2D-3).
 
     Args:
         x: the input [N, C_in, H, W]; inside a native function H, W and the kernel size are fixed ints.
@@ -1225,7 +1265,8 @@ def group_norm(x, num_groups: int, weight=None, bias=None, eps: float = 1e-5):
 
 @_op("max_pool2d")
 def max_pool2d(x, kernel_size, stride=None, padding=0):
-    """Max over kernel_size windows of [N, C, H, W] with the given stride (default kernel_size) and zero padding.
+    """Max over kernel_size windows of [N, C, H, W] with the given stride (default kernel_size); padding
+    entries are -inf, so they never win.
 
     Args:
         x: the input [N, C, H, W].
@@ -1347,7 +1388,10 @@ def adaptive_max_pool2d(x, output_size):
 
 @_op("arange")
 def arange(start, end=None, step: int = 1, dtype="i64"):
-    """Integers from start (inclusive) to end (exclusive) by step; ``arange(n)`` is 0 to n - 1.
+    """Values from start (inclusive) to end (exclusive) by step; ``arange(n)`` is 0 to n - 1.
+
+    Inside a native function float arguments and float dtypes are accepted. Eagerly the arguments are
+    truncated to ints first (open: BUG-IDX-9, docs/SEMANTICS.md, Deviations).
 
     Args:
         start: the first value, or the count when ``end`` is None.
@@ -1662,7 +1706,8 @@ def index_select(x, dim: int, index):
     Args:
         x: the source tensor.
         dim: the dim to pick along.
-        index: a 1 dim int64 tensor of positions along ``dim``.
+        index: a 1 dim int64 tensor of positions along ``dim``. Inside a native function an entry in
+            [-size, 0) counts from the end; eager torch.index_select refuses a negative entry.
     Returns:
         A tensor of the shape of ``x`` with size ``len(index)`` along ``dim``.
     Example:
@@ -1689,7 +1734,8 @@ def embedding(weight, ids):
 
     Args:
         weight: the table [V, D]: one row per id.
-        ids: an int64 tensor of row numbers in [0, V), any shape.
+        ids: an int64 tensor of row numbers in [0, V), any shape. Inside a native function ids in
+            [-V, 0) count from the end; eager F.embedding refuses them.
     Returns:
         A tensor of shape ``ids.shape + [D]`` with the dtype of ``weight``.
     Example:
@@ -1720,7 +1766,8 @@ def index_copy(x, dim: int, index, src):
     Args:
         x: the tensor to write into; it is not changed.
         dim: the dim the positions index.
-        index: a 1 dim int64 tensor of positions along ``dim``, no repeats.
+        index: a 1 dim int64 tensor of positions along ``dim``, no repeats. Inside a native function
+            an entry in [-size, 0) counts from the end; eager torch.index_copy refuses a negative entry.
         src: the new slices, the shape of ``x`` except size ``len(index)`` along ``dim``.
     Returns:
         A new tensor of the shape of ``x`` with those slices replaced.
@@ -1743,10 +1790,13 @@ def masked_fill(x, mask, value):
 
     Args:
         x: the input tensor.
-        mask: a bool tensor broadcast to the shape of ``x``.
+        mask: a bool tensor that broadcasts with ``x``. Inside a native function a mask of another
+            dtype is accepted and means ``mask != 0``.
         value: the number written where ``mask`` is True.
     Returns:
-        A tensor of the shape and dtype of ``x``.
+        A tensor of the broadcast shape of ``x`` and ``mask``, with the dtype of ``x``. Inside a native
+        function a float value for an integer ``x``, or an int value for a bool ``x``, promotes the
+        result instead (open: BUG-IDX-7, docs/SEMANTICS.md, Deviations).
     Example:
         import torch
         import truestar
@@ -1771,7 +1821,8 @@ def repeat_interleave(x, repeats: int, dim: int):
 
     Args:
         x: the input tensor.
-        repeats: how many times each slice is repeated; a positive int.
+        repeats: how many times each slice is repeated; a non negative int (0 gives size 0 along
+            ``dim``).
         dim: the dim whose slices are repeated.
     Returns:
         A tensor of the shape of ``x`` with size ``repeats`` times larger along ``dim``.
@@ -1796,11 +1847,12 @@ def repeat_interleave(x, repeats: int, dim: int):
 
 @_op("chunk")
 def chunk(x, chunks: int, dim: int = 0):
-    """A tuple of ``chunks`` near equal pieces of x along ``dim``.
+    """A tuple of at most ``chunks`` near equal pieces of x along ``dim``, as torch.chunk.
 
     Args:
         x: the tensor to cut.
-        chunks: the number of pieces; the pieces have size ceil(size / chunks), the last may be smaller.
+        chunks: the most pieces; the pieces have size ceil(size / chunks), the last may be smaller, so
+            there can be fewer than ``chunks`` (6 in 4 chunks gives 3 pieces).
         dim: default 0; the dim to cut along.
     Returns:
         A tuple of tensors, the pieces of ``x`` in order.
@@ -1861,7 +1913,7 @@ def _window_mask(q, k, mask, is_causal, window):
     if window is None:
         return mask, is_causal
     if not is_causal:
-        raise ValueError("window needs is_causal=True")
+        raise ValueError("[TS1813] window needs is_causal=True")
     i = torch.arange(q.shape[-2]).reshape(-1, 1)
     j = torch.arange(k.shape[-2]).reshape(1, -1)
     keep = (j <= i) & (j > i - window)
@@ -1878,14 +1930,17 @@ def multinomial(weights, num_samples: int = 1, seed: int = 0, offset=None):
     deterministic for a given seed and offset, identical inside and outside a compiled function.
 
     Args:
-        weights: non negative weights [K] or [..., K], not required to sum to 1; each row needs a positive
-            entry.
+        weights: non negative weights [K] or [N, K] (rank 1 or 2), not required to sum to 1; each row
+            needs a positive entry.
         num_samples: default 1; draws per row (with replacement).
         seed: default 0; the seed of the counter based generator.
         offset: default None, 0; an int or a scalar int64 tensor that moves the stream on, for example the
             decoding step.
     Returns:
-        An int64 tensor [..., num_samples] of category indices.
+        An int64 tensor [num_samples] or [N, num_samples] of category indices. Eagerly a negative,
+        infinite or NaN weight, a row without a positive weight, a seed outside [0, 2**64), weights of
+        another rank or an integer dtype, or num_samples below 1 raise ValueError, as the compiled op
+        refuses them.
     Example:
         import torch
         import truestar
@@ -1905,11 +1960,22 @@ def multinomial(weights, num_samples: int = 1, seed: int = 0, offset=None):
     """
     from ..ir.reference import uniform01
 
+    # the refusals of the compiled op (ir/shapes.py _multinomial, ir/reference.py _multinomial)
+    if not isinstance(weights, torch.Tensor) or not weights.dtype.is_floating_point or weights.dim() not in (1, 2):
+        raise ValueError("[TS2193] ops.multinomial: weights must be a float tensor of rank 1 or 2")
+    if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2 ** 64:
+        raise ValueError(f"[TS2193] ops.multinomial: seed must be an int in [0, 2**64), got {seed!r}")
+    if not isinstance(num_samples, int) or isinstance(num_samples, bool) or num_samples < 1:
+        raise ValueError(f"[TS2193] ops.multinomial: num_samples must be a positive int, got {num_samples!r}")
     off = 0 if offset is None else int(offset)
     rows = weights.reshape(1, -1) if weights.dim() == 1 else weights
     out = torch.zeros((rows.shape[0], num_samples), dtype=torch.int64)
     for r in range(rows.shape[0]):
         w = rows[r].double()
+        if not bool(torch.isfinite(w).all()) or bool((w < 0).any()):
+            raise ValueError(f"[TS2193] ops.multinomial: row {r} has a negative, infinite or NaN weight")
+        if not bool((w > 0).any()):
+            raise ValueError(f"[TS2193] ops.multinomial: row {r} has no positive weight")
         cum = torch.cumsum(w, 0)
         last = int(torch.nonzero(w > 0).max())
         for s in range(num_samples):
@@ -1925,7 +1991,11 @@ def top_p_filter(logits, p: float, min_keep: int = 1):
 
     Args:
         logits: the scores [..., V]; inside a native function V is a fixed int.
-        p: the probability mass to keep, in (0, 1]; a compile time number.
+        p: the probability mass to keep, meant to be in (0, 1]; a compile time number. It is not checked:
+            p = 0 keeps only the ``min_keep`` best tokens and p > 1 keeps every token. p = 1 still drops a
+            token whose probability is 0 in the working dtype (an underflow); where that underflow
+            differs from float64 the first call check refuses a compiled float32 program
+            (ProgramMismatchError).
         min_keep: default 1; the number of best tokens that are always kept.
     Returns:
         A tensor of the shape and dtype of ``logits``: the dropped entries are -inf, the others unchanged.
@@ -1952,21 +2022,22 @@ def top_p_filter(logits, p: float, min_keep: int = 1):
     sorted_logits, idx = torch.sort(logits, dim=-1, descending=False, stable=True)
     cum = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
     remove = cum <= (1 - p)
-    remove[..., -min_keep:] = False
+    if min_keep > 0:          # min_keep = 0 forces no token (a -0: slice would be the whole row)
+        remove[..., -min_keep:] = False
     remove = remove.scatter(-1, idx, remove)
     return logits.masked_fill(remove, float("-inf"))
 
 # ----------------------------------------------------------------------------- random and training (docs/RANDOM.md)
 #
 # Every draw is a pure function of (key, name, element index), the same bits on every backend. Inside
-# an @truestar.function the key defaults to one derived from the function's seed and call count and
+# an @truestar.native the key defaults to one derived from the function's seed and call count and
 # the name to the op's site in the source (``fn/dropout#0``), so neither needs writing. Eagerly there
 # is no function to derive them from: ``key`` is required and ``name`` defaults to the op's name.
 
 
 def _eager_key(op: str, key) -> int:
     if key is None:
-        raise TypeError(f"ops.{op} outside an @truestar.function needs key= (an int): eager code has no "
+        raise TypeError(f"[TS1813] ops.{op} outside an @truestar.native needs key= (an int): eager code has no "
                         "function seed and call count to derive one from. Inside a compiled function the key "
                         "is derived for you (docs/RANDOM.md)")
     if isinstance(key, torch.Tensor):
@@ -1986,7 +2057,7 @@ def _draw(op, dist, shape, dtype, key, name, device="cpu", **kw):
 def rand(shape, dtype="f32", *, key=None, name=None):
     """Uniform in [0, 1), a pure function of (key, name, element index): the same bits on every backend.
 
-    Inside an ``@truestar.function`` the key defaults to one derived from the function's seed and call
+    Inside an ``@truestar.native`` the key defaults to one derived from the function's seed and call
     count; eagerly there is no function to derive it from, so ``key`` is required (a TypeError otherwise).
 
     Args:
@@ -2012,7 +2083,7 @@ def rand(shape, dtype="f32", *, key=None, name=None):
 def randn(shape, dtype="f32", *, key=None, name=None):
     """Standard normal draws, a pure function of (key, name, element index): the same bits on every backend.
 
-    Eagerly ``key`` is required (a TypeError otherwise); inside an ``@truestar.function`` it defaults to
+    Eagerly ``key`` is required (a TypeError otherwise); inside an ``@truestar.native`` it defaults to
     one derived from the function's seed and call count.
 
     Args:
@@ -2036,6 +2107,10 @@ def randn(shape, dtype="f32", *, key=None, name=None):
 @_op("normal")
 def normal(shape, mean=0.0, std=1.0, dtype="f32", *, key=None, name=None):
     """mean + std * a standard normal draw.
+
+    A compiled function applies ``std`` and ``mean`` at their float64 values with each op rounded once
+    to the working dtype, while eager PyTorch rounds them to float32 first, so in float32 the two can
+    differ in the last bit (``normal(shape, 1.3, 0.7)``, for example).
 
     Args:
         shape: a list or tuple of ints (or one int inside a native function): the dims of the new tensor.
@@ -2116,7 +2191,7 @@ def bernoulli(shape, p=0.5, dtype="bool", *, key=None, name=None):
 def randint(low, high, shape, dtype="i64", *, key=None, name=None):
     """Integers in [low, high), a pure function of (key, name, element index).
 
-    Eagerly ``key`` is required (a TypeError otherwise); inside an ``@truestar.function`` it defaults to
+    Eagerly ``key`` is required (a TypeError otherwise); inside an ``@truestar.native`` it defaults to
     one derived from the function's seed and call count.
 
     Args:
@@ -2216,19 +2291,23 @@ def randn_like(x, *, key=None, name=None):
 def dropout(x, p=0.5, training=True, *, key=None, name=None):
     """Inverted dropout with a keyed mask; identity when ``training`` is False or p is 0.
 
-    Kept entries are scaled by 1 / (1 - p). The mask is a pure function of (key, name, element index), so
+    Kept entries are scaled by 1 / (1 - p). A compiled function multiplies by that constant at its
+    float64 value and rounds once to the working dtype, while eager PyTorch rounds the constant to
+    float32 first, so in float32 the two can differ in the last bit (at p = 0.1 or 0.3, for example).
+    The mask is a pure function of (key, name, element index), so
     it is the same on every backend. Eagerly ``key`` is required when dropout is active (a TypeError
-    otherwise); inside an ``@truestar.function`` it defaults to one derived from the function's seed and
+    otherwise); inside an ``@truestar.native`` it defaults to one derived from the function's seed and
     call count.
 
     Args:
-        x: a floating point tensor.
+        x: a tensor; an integer x is accepted and gives a float32 result.
         p: default 0.5; the probability of dropping an entry, in [0, 1).
         training: default True; False returns ``x`` unchanged.
         key: the integer key of the mask (keyword only).
         name: default None, "dropout"; a label that separates masks sharing a key (keyword only).
     Returns:
-        A tensor of the shape and dtype of ``x`` whose entries are 0 or the input scaled by 1 / (1 - p).
+        A tensor of the shape and dtype of ``x`` (float32 for an integer ``x``) whose entries are 0 or the
+        input scaled by 1 / (1 - p).
     Example:
         import torch
         from truestar import ops
@@ -2298,7 +2377,7 @@ def checkpoint(fn, *args, **kwargs):
     """Gradient checkpointing (torch.utils.checkpoint): ``fn``'s intermediate values are not kept for the backward.
 
     The backward recomputes them from ``fn``'s inputs. Eagerly this is ``fn(*args)``; inside a native
-    function it is one ``custom_vjp`` node (frontend/checkpoint.py, docs/AUTODIFF.md).
+    function it is one ``custom_grad`` node (frontend/checkpoint.py, docs/AUTODIFF.md).
 
     Args:
         fn: the function to run, of tensors.
@@ -2354,4 +2433,16 @@ def debug_print(x, label: str = "", summary: bool = False):
     return x
 
 
-__all__ = [n for n, v in dict(globals()).items() if hasattr(v, "__truestar_op__")]
+@_op("_cross_entropy_rows")
+def _cross_entropy_rows(logits, targets, ignore_index: int = -100):
+    """Mean negative log likelihood of the int64 ``targets`` [N] under ``logits`` [N, C], rows whose
+    target equals ``ignore_index`` left out: the loss ``nn.cross_entropy`` emits (not public API).
+
+    Inside a ``@truestar.native`` function this is the IR ``fused_cross_entropy`` op (ir/fused_ce.py):
+    one op with its own gradient rule, so a training step can take the linear head into it and never
+    hold the [N, C] log probabilities or their gradient. Eagerly it is torch's cross entropy.
+    """
+    return F.cross_entropy(logits, targets, ignore_index=ignore_index)
+
+
+__all__ = [n for n, v in dict(globals()).items() if hasattr(v, "__truestar_op__") and not n.startswith("_")]

@@ -40,11 +40,38 @@ EPS = {torch.float16: 2.0 ** -10, torch.bfloat16: 2.0 ** -7, torch.float32: 2.0 
 
 
 class ReplayError(ValueError):
-    """The run directory cannot replay this step (TS697)."""
+    """The run directory cannot replay this step (TS697).
+
+    Args:
+        *args: the message, as for ValueError.
+    """
 
 
 @dataclasses.dataclass
 class ReplayReport:
+    """The verdict of `replay` for one step, with the three arms' losses.
+
+    Args:
+        step: the step replayed.
+        checkpoint: the checkpoint step the replay started from.
+        dtype: the run's dtype name.
+        verdict: ``"numerics"``, ``"data"``, ``"optimizer"``, ``"none"`` (no spike) or ``"not_reproduced"``.
+        code: the TS code of the verdict (TS692 to TS696).
+        message: the verdict explained.
+        baseline: median of the up to 20 finite logged losses before the step.
+        logged: the logged losses from the checkpoint to the step (None where not finite).
+        lowp: the replayed losses in the run's precision.
+        f64: the losses of the float64 arm from the same checkpoint.
+        batch_on_checkpoint: the step's batch loss in float64 on the checkpoint weights.
+        first_module: for numerics, the first module whose own error is above 50 epsilons of the dtype.
+        module_errors: for numerics, the own error of each leaf module at the step.
+        step_errors: per replayed step, the relative error of the low precision loss against the same
+            weights and batch in float64.
+        first_gap_step: the first step whose `step_errors` entry is above 5%, or None.
+        rows: for data, ``(row, loss, share of the batch loss)`` of the rows that carry the loss.
+        seconds: wall time of the replay.
+    """
+
     step: int
     checkpoint: int
     dtype: str
@@ -65,9 +92,11 @@ class ReplayReport:
 
     @property
     def status(self) -> str:
+        """``"ok"`` for no spike, ``"error"`` when not reproduced, else ``"spike"``."""
         return {"none": "ok", "not_reproduced": "error"}.get(self.verdict, "spike")
 
     def to_text(self) -> str:
+        """The report as human readable text, as printed by ``truestar replay``."""
         f = lambda v: "nan" if v is None else f"{v:.6g}"  # noqa: E731
         lines = [f"truestar replay: step {self.step} from checkpoint {self.checkpoint} ({self.dtype}), "
                  f"{self.step - self.checkpoint + 1} steps replayed, {self.seconds:.2f} s",
@@ -81,6 +110,11 @@ class ReplayReport:
         return "\n".join(lines)
 
     def to_agent(self, run_dir: Optional[str] = None) -> dict:
+        """The ``--format agent`` JSON document (exit_code 0 for no spike, else 1).
+
+        Args:
+            run_dir: the run directory, written as an absolute path.
+        """
         from ..agent import _envelope
         from ..codes import Issue
 
@@ -135,6 +169,21 @@ def _spiked(v: float, base: float, factor: float) -> bool:
 
 
 def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: int = 3) -> ReplayReport:
+    """Rerun `step` of a `SpikeWatch` run from the last checkpoint before it and classify the spike.
+
+    Args:
+        run_dir: the run directory written by `SpikeWatch`.
+        step: the step to replay.
+        spec_path: the spec file (default: the one recorded in the run's meta.json).
+        rows_top: for a data verdict, the most rows to name.
+
+    Returns:
+        A `ReplayReport`.
+
+    Raises:
+        ReplayError: the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
+            loss was logged before it.
+    """
     t0 = time.perf_counter()
     with open(os.path.join(run_dir, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)

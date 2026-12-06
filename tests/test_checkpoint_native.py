@@ -75,10 +75,10 @@ def _torch_loss(p, x, use_ckpt):
     return (h * h).mean()
 
 
-def test_ir_holds_a_custom_vjp_per_block():
+def test_ir_holds_a_custom_grad_per_block():
     text = ckpt.ir_text()
-    assert text.count("custom_vjp") >= DEPTH
-    assert "custom_vjp" not in plain.ir_text()
+    assert text.count("custom_grad") >= DEPTH
+    assert "custom_grad" not in plain.ir_text()
 
 
 def test_gradients_bitwise_equal_without_checkpoint_and_match_torch():

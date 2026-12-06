@@ -171,7 +171,7 @@ def _tensors(o) -> List[torch.Tensor]:
 def _split_batch(x, n: int, i: int):
     if isinstance(x, torch.Tensor) and x.dim() > 0:
         if x.shape[0] % n:
-            raise ValueError(f"batch of {x.shape[0]} rows does not split into {n} equal pieces")
+            raise ValueError(f"[TS1819] batch of {x.shape[0]} rows does not split into {n} equal pieces")
         return x.chunk(n, dim=0)[i]
     return x
 
@@ -181,7 +181,7 @@ def make_optimizer(params, name: str, lr: float) -> torch.optim.Optimizer:
         return torch.optim.SGD(params, lr=lr, momentum=0.9)
     if name == "adamw":
         return torch.optim.AdamW(params, lr=lr, weight_decay=0.01)
-    raise ValueError(f"optimizer {name!r}: sgd or adamw")
+    raise ValueError(f"[TS1819] optimizer {name!r}: sgd or adamw")
 
 
 class _Recorder:

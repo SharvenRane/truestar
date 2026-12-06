@@ -17,7 +17,7 @@ k are ``[B, T, H, dk]``, v ``[B, T, H, dv]``, g ``[B, T, H]``, ``[B, T, H, dk]``
   ``truestar.linattn.linear_attention`` (the Triton kernels on CUDA, the chunked PyTorch form on
   the CPU), the two derivative ops run autograd and forward AD through the chunked form at chunk
   16. Every step is checked against these references on its first run, like a library kernel.
-* vmap: the exact per element loop (the ops are pure).
+* batching: the exact per element loop (the ops are pure).
 
 The importer maps ``torch.ops.truestar.linear_attention`` (truestar/linattn/torch_op.py) to
 ``linear_attention``; the Hugging Face lowerings in ``hf_linattn.py`` produce that op.
@@ -32,8 +32,8 @@ is the state before the first step (absent: zeros) and enters before that step's
   (5 is the state); either cotangent may be absent (zero), not both.
 * Forward mode: ``linear_attention_state_jvp(q, k, v, g, beta, s0, tq, tk, tv, tg, tbeta, ts0)``,
   the tangents of ``o`` and ``S``.
-* Compiled and vmap as above: the kernels with ``initial_state`` and the final state on CUDA, the
-  chunked form on the CPU, the per element loop under vmap.
+* Compiled and batching as above: the kernels with ``initial_state`` and the final state on CUDA, the
+  chunked form on the CPU, the per element loop under batching.
 """
 
 from __future__ import annotations
@@ -49,6 +49,9 @@ OPS = ("linear_attention", "linear_attention_vjp", "linear_attention_jvp")
 STATE_OPS = ("linear_attention_state", "linear_attention_state_vjp", "linear_attention_state_jvp")
 NAMES = ["q", "k", "v", "g", "beta"]
 STATE_NAMES = NAMES + ["s0"]
+# the anchored decode of one layer (truestar.linattn.anchored.anchored_call): no derivative (it samples)
+ANCHORED_OPS = ("linear_attention_anchored",)
+ANCHORED_NAMES = NAMES + ["sb", "tail", "n"]
 
 
 def _same(a: Sequence, b: Sequence) -> bool:
@@ -166,6 +169,29 @@ def _shape_state_jvp(types, attrs):
     return out, state
 
 
+@shapes.rule("linear_attention_anchored")
+def _shape_anchored(types, attrs):
+    op = "linear_attention_anchored"
+    if len(types) != 8:
+        raise ShapeError(op, f"takes 8 operands (q, k, v, g, beta, sb, tail, n), got {len(types)}")
+    out = _check(op, types[:5], attrs)
+    q, v, sb, tail, n = types[0], types[2], types[5], types[6], types[7]
+    labels = shapes._labels(types, ANCHORED_NAMES)
+    dk, dv = q.shape[3], v.shape[3]
+    if not isinstance(dk, int) or not isinstance(dv, int):
+        raise ShapeError(op, f"the head dims must be fixed, got dk {dk} and dv {dv}", labels)
+    from ..linattn.anchored import tail_shape
+    C, TW = tail_shape(dk, dv)
+    dtype = torch.float64 if v.dtype == torch.float64 else torch.float32
+    B, H = q.shape[0], q.shape[2]
+    want = {"sb": TensorType(dtype, (B, H, dk, dv)), "tail": TensorType(dtype, (B, H, C, TW)),
+            "n": TensorType(torch.int32, (B,))}
+    for name, got in zip(("sb", "tail", "n"), (sb, tail, n)):
+        if got is None or not got.same_as(want[name]):
+            raise ShapeError(op, f"{name} must be {want[name]}, got {got}", labels)
+    return out, want["sb"], want["tail"], want["n"]
+
+
 # ----------------------------------------------------------------------------- float64 references
 
 
@@ -225,6 +251,14 @@ def _ref_state(attrs, args, shape):
     return list(_recurrent_state(attrs)(*_f64(args[:6])))
 
 
+@reference.impl("linear_attention_anchored")
+def _ref_anchored(attrs, args, shape):
+    from ..linattn.anchored import anchored_reference
+    q, k, v, g, beta, sb, tail = _f64(args[:7])
+    n = args[7].to(torch.int32)
+    return list(anchored_reference(q, k, v, g, beta, sb, tail, n, rule=attrs["rule"], scale=float(attrs["scale"])))
+
+
 @reference.impl("linear_attention_state_vjp")
 def _ref_state_vjp(attrs, args, shape):
     ins, (do, dS) = _f64(args[:6]), _f64(args[6:8])
@@ -256,7 +290,7 @@ def _ref_state_jvp(attrs, args, shape):
 
 
 # ----------------------------------------------------------------------------- derivative rules
-# Called at the end of grad_rules.py, forward.py, vmap.py and importer.py, so each registry gets the
+# Called at the end of grad_rules.py, forward.py, batching.py and importer.py, so each registry gets the
 # rule when it is loaded and this module never imports them at its own import (no cycle).
 
 
@@ -285,8 +319,8 @@ def register_grad_multi(rules: dict) -> None:
     rules["linear_attention_state"] = _grad_state
 
 
-def register_jvp(jvp_rule) -> None:
-    @jvp_rule("linear_attention_state")
+def register_pushforward(pushforward_rule) -> None:
+    @pushforward_rule("linear_attention_state")
     def _jvp_state(e, n, ts):
         ts = list(ts) + [None] * (6 - len(ts))
         if all(t is None for t in ts):
@@ -294,7 +328,7 @@ def register_jvp(jvp_rule) -> None:
         return list(e.op_multi("linear_attention_state_jvp", *n.inputs, *ts, rule=n.attrs["rule"],
                                scale=n.attrs["scale"]))
 
-    @jvp_rule("linear_attention")
+    @pushforward_rule("linear_attention")
     def _jvp(e, n, ts):
         ts = list(ts) + [None] * (5 - len(ts))
         if all(t is None for t in ts):
@@ -302,8 +336,8 @@ def register_jvp(jvp_rule) -> None:
         return [e.op("linear_attention_jvp", *n.inputs, *ts, rule=n.attrs["rule"], scale=n.attrs["scale"])]
 
 
-def register_vmap(loop_fallback: set) -> None:
-    loop_fallback.update(OPS + STATE_OPS)
+def register_batching(loop_fallback: set) -> None:
+    loop_fallback.update(OPS + STATE_OPS + ANCHORED_OPS)
 
 
 def register_import(aten) -> None:
@@ -321,3 +355,11 @@ def register_import(aten) -> None:
         from .importer import _emit_multi
         ins = [None if a.get(n) is None else c.tensor(a[n]) for n in STATE_NAMES]
         return _emit_multi(c, "linear_attention_state", ins, rule=str(a["rule"]), scale=float(a["scale"]))
+
+    @aten("truestar.linear_attention_anchored.default")
+    def _import_anchored(c, a):
+        """torch.ops.truestar.linear_attention_anchored: one layer's anchored decode call (the cached
+        lowerings of hf_linattn.py in decode mode "trainer")."""
+        from .importer import _emit_multi
+        ins = [None if a.get(n) is None else c.tensor(a[n]) for n in ANCHORED_NAMES]
+        return _emit_multi(c, "linear_attention_anchored", ins, rule=str(a["rule"]), scale=float(a["scale"]))

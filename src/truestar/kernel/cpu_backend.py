@@ -3,37 +3,131 @@
 Every kernel is schedulable on CPU. Each output gets a loop nest over its axes; the outermost loop
 runs in parallel (prange). A reduction is computed once at the shallowest loop depth where all the
 axes it depends on are bound, so softmax statistics are computed once per row, not once per
-element. Elementwise subexpressions are inlined and left to LLVM to simplify.
+element. Elementwise subexpressions are inlined and left to LLVM to simplify; a line that would
+print more than SHARE_NODES nodes computes its shared and its deep subexpressions into locals first
+(_Gen.share: the same values, in a source linear in the expression graph).
 
 Arithmetic is mixed inside the loops: numba computes two float32 loads in float32, and anything
 with a Python float literal, a reduction's accumulator or a helper's result in float64. The result
-is rounded to the output dtype on store, and a float32 value fused into another value's kernel is
+is rounded to the output dtype on store; for float16 and bfloat16 the store rounds through float32
+(_rnd16), so a float64 value such as a sum or a contraction result is rounded twice (docs/SEMANTICS.md,
+SEM-SUM-7 and SEM-MATMUL-6). A float32 value fused into another value's kernel is
 rounded where its store would have been (round32, emitted by compiler/lower.py), so a kernel
 gives the same bits whether its operands were stored or fused. float16 and bfloat16 inputs are
 widened to float32 before the call, since numba has no half precision arithmetic.
+
+One exception to the float32 arithmetic: the top level product a sum adds (a matmul, a convolution
+window, attention scores) takes its float32 operands widened to float64 (kernel/cpu_wide.py), so
+it is exact and the only rounding is the add to the float64 accumulator (contract version
+cpu_backend.PRODUCT_VERSION, in every numba kernel's cache key). Order free sums keep their own steps.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import platform
 from typing import Dict, List, Sequence, Set
 
 from . import checks as _checks
 from . import ir
 from .ir import Axis, Binary, Const, Dim, Expr, Index, Kernel, Load, Reduce, Unary, Where, free_axes
 
-TILE_VERSION = "3"   # in the cache key of every numba kernel while tiling is on (kernel/compiler._key_text)
+
+def _shared_digest(name: str = "cpu_shared.py") -> str:
+    """A short hash of kernel/cpu_shared.py (or another module the generated kernels call): numba
+    links the shared kernels into each cached generated kernel, and its disk cache never sees a
+    change in them, so the key carries it."""
+    import hashlib
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as fh:
+        return hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()[:10]
+
+
+# in the cache key of every numba kernel while tiling is on (kernel/compiler._key_text);
+# 4: register tiles in cpu_shared, plus the hash of cpu_shared.py
+# 5: two value max / min as a count (emit_two_value); 6: every canonical NaN store is one integer
+# store without a branch (store(), kernel/cpu_bits.py)
+TILE_VERSION = "6." + _shared_digest()
+# the hash of kernel/cpu_bits.py, whose intrinsics the stores call: in the same keys as TILE_VERSION
+BITS_VERSION = _shared_digest("cpu_bits.py")
+CONV_TAPS = ((1, 1), (3, 3), (5, 5), (7, 7))   # cpu_shared.CONV_TAPS (tests/test_cpu_tiles.py checks)
 TILE_ROWS = 4         # rows per tile of the vector form
+ROWSUM_ROWS = 16      # rows per call of the row sums (emit_rowsum; cpu_bits.ROWSUM_ROWS, a test checks they match)
 TILE_COLS = 128       # columns per tile of the vector form (float64 accumulators: 4 KiB per tile)
 UNROLL = 8            # columns per tile of the scalar form
 HOIST_ROWS = 16       # below this many rows a hoisted inner contraction is one tiled product (emit_hoisted)
 HOIST_ELEMS = 1 << 21  # float64 entries per hoisted product buffer in a shared kernel (16 MiB), by row chunks
+# printed nodes of one line above which its shared subexpressions become locals (_Gen.share)
+SHARE_NODES = 256
+SHARE_CHUNK = 64      # printed nodes per statement once a line is cut (_Gen.share)
+
+
+# The product of the CPU contraction contract (kernel/cpu_wide.py), in the cache key of every numba
+# kernel (kernel/compiler._key_text). Kept here, not in cpu_wide, because cpu_wide imports numba:
+# reading the key from it raised a raw ModuleNotFoundError without numba before the generated file's
+# import is translated to TS022 (tests/test_optional_deps.py, 2026-12-01).
+# 1: products of float32 operands taken in float64 (exact); before it they were float32 products
+PRODUCT_VERSION = "1"
+# 1: the plain loop nests store a NaN of an output with sqrt, rsqrt, log, div or osum as the
+# canonical NaN (_Gen.plain_store; before it its bits came from whichever of LLVM's vector or scalar
+# loops ran it, which depended on the element's position, the tensor size and numba's thread count)
+NAN_STORE_VERSION = "1"
+PLAIN_CHUNK = 1024   # elements per prange step of a one axis plain loop with canonical NaN stores
+
+# several elementwise outputs computed in one loop nest (_Gen.emit_fused), in the cache key of every
+# numba kernel with more than one output while tiling is on (kernel/compiler._key_text)
+MULTI_VERSION = "1"
+
+
+def _vexp_platform() -> bool:
+    """Linux x86_64 with glibc 2.28 or later: the C library whose exp and expf error bounds
+    kernel/cpu_vexp.py relies on (tests/test_cpu_vexp.py checks the bits on this platform)."""
+    import platform
+    import sys
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        return False
+    lib, ver = platform.libc_ver()
+    try:
+        return lib == "glibc" and tuple(int(p) for p in ver.split(".")[:2]) >= (2, 28)
+    except ValueError:
+        return False
+
+
+_VEXP_PLATFORM = _vexp_platform()
+
+
+def vexp_enabled() -> bool:
+    """exp in the generated kernels' flat loops runs vectorized (kernel/cpu_vexp.py, the same bits);
+    TRUESTAR_CPU_VEXP=0 brings back the scalar math.exp in the loop."""
+    return _VEXP_PLATFORM and os.environ.get("TRUESTAR_CPU_VEXP", "1") != "0"
+
+
+def _vexp_digest() -> str:
+    """A short hash of kernel/cpu_vexp.py, in the cache key of a kernel that calls it (numba's disk
+    cache never sees a change in it)."""
+    import hashlib
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_vexp.py"), "rb") as fh:
+        return hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()[:10]
+
+
+VEXP_VERSION = "1." + _vexp_digest()
+VEXP_MIN = 128        # a flat loop of fewer static elements keeps the scalar math.exp
 
 
 def tile_enabled() -> bool:
     """TRUESTAR_CPU_TILE=0 brings back the plain loop nests (same bits, slower)."""
     return os.environ.get("TRUESTAR_CPU_TILE", "1") != "0"
+
+
+# The CPU NaN rules (docs/SEMANTICS.md, SEM-ELEM-12): a NaN that + - * / or sqrt, sin, cos make
+# from non NaN operands is the x86 default NaN (sign bit set, quiet bit set: 0xFFC00000 in float32,
+# 0xFFF8000000000000 in float64), and a NaN operand of sin, cos and sqrt comes back quieted with its
+# sign and payload. x86_64 hardware and its libm give these bits already, so there the generated
+# source stays the plain one. arm64 makes the default NaN with the sign bit clear (0x7FC00000) and
+# macOS cosf drops a NaN operand's sign, so there the generated source routes these ops through
+# the helpers of _NAN_HEADER. In the cache key of every numba kernel while on (compiler._key_text).
+NAN_RULE = platform.machine().lower() in ("arm64", "aarch64")
+NAN_RULE_VERSION = "2"
 
 
 HEADER = '''import math
@@ -45,12 +139,22 @@ OS_SHIFT = OS_BITS - 24
 
 @numba.njit(inline="always")
 def _max(a, b):
-    return a if (a >= b or a != a) else b
+    # NaN wins; -0 < +0 (IEEE 754-2019 maximum): a zero tie is a + b, +0 unless both are -0
+    if a > b or a != a:
+        return a
+    if a == b and a == 0:
+        return a + b
+    return b
 
 
 @numba.njit(inline="always")
 def _min(a, b):
-    return a if (a <= b or a != a) else b
+    # NaN wins; -0 < +0 (IEEE 754-2019 minimum): a zero tie is -((-a) + (-b)), -0 unless both are +0
+    if a < b or a != a:
+        return a
+    if a == b and a == 0:
+        return -((-a) + (-b))
+    return b
 
 
 @numba.njit(inline="always")
@@ -59,8 +163,15 @@ def _sigmoid(x):
 
 
 @numba.njit(inline="always")
+def _sigmoid_e(x, e):
+    # _sigmoid(x) given e = math.exp(-abs(x)): the exp(-x) of x >= 0 and the exp(x) below it are
+    # that value (exp of the same number), and the rest is _sigmoid's arithmetic
+    return 1.0 / (1.0 + e) if x >= 0 else e / (1.0 + e)
+
+
+@numba.njit(inline="always")
 def _rsqrt(x):
-    return 1.0 / math.sqrt(x) if x > 0 else (math.inf if x == 0 else math.nan)
+    return 1.0 / math.sqrt(x) if x > 0 else (math.copysign(math.inf, x) if x == 0 else math.nan)
 
 
 @numba.njit(inline="always")
@@ -165,6 +276,79 @@ def _os_finish(tot, emax, nan, pinf, ninf):
 '''
 
 
+# the NaN rule helpers (NAN_RULE), in the generated source only where they are used. -abs(r) of
+# the arm64 default NaN 0x7FC00000 is the x86 one 0xFFC00000 (fneg and fabs only touch the sign
+# bit); every helper returns the type the plain expression has, so no float32 op is widened
+_NAN_HEADER = '''
+@numba.njit
+def _nmade(r, a, b):
+    # r is a op b: a NaN made from two non NaN operands gets the sign bit
+    return -abs(r) if r != r and a == a and b == b else r
+
+
+@numba.njit
+def _nadd(a, b):
+    return _nmade(a + b, a, b)
+
+
+@numba.njit
+def _nsub(a, b):
+    return _nmade(a - b, a, b)
+
+
+@numba.njit
+def _nmul(a, b):
+    return _nmade(a * b, a, b)
+
+
+@numba.njit
+def _ndiv(a, b):
+    # _div, with a / b under the rule (0 / 0 stays its math.nan constant)
+    if b != 0:
+        return _nmade(a / b, a, b)
+    return _div(a, b)
+
+
+@numba.njit
+def _nunary(r, x):
+    # r is f(x): a NaN operand comes back quieted (x + x), a NaN made from a number gets the sign bit
+    if x != x:
+        return x + x
+    return -abs(r) if r != r else r
+
+
+@numba.njit
+def _nsqrt(x):
+    # _sqrt's float64 result; the hardware square root quiets a NaN operand and makes the NaN of
+    # a negative number, so one select (a branch per element keeps LLVM from vectorizing)
+    r = np.float64(math.sqrt(x))
+    return -abs(r) if r != r and x == x else r
+
+
+@numba.njit
+def _nsin(x):
+    return _nunary(math.sin(x), x)
+
+
+@numba.njit
+def _ncos(x):
+    return _nunary(math.cos(x), x)
+
+
+'''
+
+
+# _divc under the NaN rule, in the generated source only where a kernel with checks uses it
+_NAN_CHECK_HEADER = '''
+@numba.njit
+def _ndivc(a, b, chk):
+    if b == 0:
+        chk[3] = 1
+    return _ndiv(a, b)
+
+'''
+
+
 class _Gen:
     def __init__(self, k: Kernel, opts):
         self.k = k
@@ -178,7 +362,20 @@ class _Gen:
         self.tile = tile_enabled()
         self.local: Set[str] = set()   # hoisted buffers written like outputs (emit_hoisted)
         self.uses_shared = False       # calls kernel/cpu_shared.py (emit_shared)
+        self.uses_wide = False         # a sum takes exact products (summand)
+        self.uses_bits = False         # stores through kernel/cpu_bits.py (store, emit_fused)
+        self.uses_rowcopy = False      # row copies of kernel/cpu_shared.py (emit_copy_rows)
         self.flat_row = ""              # the row index of the current emit_flat loop
+        # exp of a flat loop's elements computed vectorized before the loop (vector_math)
+        self.vexp = (vexp_enabled() and self.tile and opts.get("math") != "round_once"
+                     and not opts.get("_break"))
+        self.uses_vexp = False
+        self.vtypes: Dict[Expr, str] = {}   # float type of a value computed by vector_math
+        # inside the row loop of emit_flat: (type, size, argument with the axis as a placeholder) ->
+        # the vexp buffer of that row already computed (vector_math), else None
+        self.vx_rows = None
+        self.nan_raw = NAN_RULE         # emit the NaN rule helpers (emit_output)
+        self.nan_used = False           # some helper of _NAN_HEADER was emitted
 
     def line(self, s):
         self.lines.append("    " * self.ind + s)
@@ -189,6 +386,94 @@ class _Gen:
     def fresh(self, p):
         self.n += 1
         return f"{p}{self.n}"
+
+    def summand(self, r: Reduce) -> str:
+        """The term a float64 accumulated sum adds: a top level product takes its float32 operands
+        widened to float64 (kernel/cpu_wide.py), so the product of two float32 values is exact and
+        rounds once, in the add, as the shared kernels' fused multiply adds do."""
+        e = r.body
+        if r.op != "sum" or not isinstance(e, Binary) or e.op != "mul" or e in self.values:
+            return self.ex(e)
+        self.uses_wide = True
+        a, b = f"_wide({self.ex(e.a)})", f"_wide({self.ex(e.b)})"
+        if "mul" in self.opts.get("_break", {}):
+            return self.opts["_break"]["mul"](a, b)
+        if self.nan_raw:
+            self.nan_used = True
+            return f"_nmul({a}, {b})"
+        return f"({a} * {b})"
+
+    def share(self, roots: Sequence[Expr]) -> List[Expr]:
+        """Bind the shared subexpressions of an oversized line to locals, emitted here, before it.
+
+        A kernel expression is a graph: lowering builds a value read twice at one index once
+        (compiler/lower.py, Lowering.expr), but ``ex`` prints it as a tree, once per reader. Below
+        SHARE_NODES printed nodes a line is printed as before. Above it (Ergo's learned residual
+        gate, a log1p series whose argument every term reads, printed 14k characters on one line
+        and numba's SSA pass went past 8 GB on it), every node read from two places or more is
+        computed once into a local, children first, so the printed size is linear in the graph;
+        and a node that would still print more than SHARE_CHUNK nodes is a local too, so no line
+        of an oversized expression prints more than SHARE_CHUNK nodes plus its operands' names
+        (a deep chain read once per node is cut into statements as well).
+
+        The bits are the same: a local holds the value its expression has inline, in the same
+        numba type (a float64 intermediate stays a float64 local; round32 and the store round
+        where they did), and numba compiles with fastmath off, so LLVM reassociates nothing
+        either way. A node under a where() branch is then computed whatever the condition; kernel
+        expressions do not raise (division, log and sqrt go through the guarded helpers, loads
+        index in bounds), so only the time changes.
+
+        Args:
+            roots: the expressions the next emitted line prints.
+
+        Returns:
+            the nodes bound, for ``unshare`` once the line is emitted."""
+        size: Dict[Expr, int] = {}
+        order: List[Expr] = []
+
+        def leaf(n) -> bool:
+            return n in self.values or isinstance(n, (Const, Dim, Index, Load, Reduce))
+
+        for r in roots:
+            stack = [(r, False)]
+            while stack:
+                n, done = stack.pop()
+                if done:
+                    if n not in size:
+                        size[n] = 1 + sum(size[c] for c in n.children())
+                        order.append(n)
+                    continue
+                if n in size:
+                    continue
+                if leaf(n):
+                    size[n] = 1
+                    continue
+                stack.append((n, True))
+                stack.extend((c, False) for c in n.children() if c not in size)
+        if sum(size[r] for r in roots) <= SHARE_NODES:
+            return []
+        uses: Dict[Expr, int] = {}
+        for n in order:
+            for c in n.children():
+                uses[c] = uses.get(c, 0) + 1
+        added = []
+        left: Dict[Expr, int] = {}   # printed nodes of n once its bound children print as names
+        for n in order:              # children first: a bound node prints its bound children by name
+            left[n] = 1 + sum(1 if c in self.values else left.get(c, 1) for c in n.children())
+            if n not in self.values and (uses.get(n, 0) >= 2 or left[n] > SHARE_CHUNK):
+                v = self.fresh("cs")
+                self.line(f"{v} = {self.ex(n)}")
+                self.values[n] = v
+                added.append(n)
+        return added
+
+    def unshare(self, added: Sequence[Expr]) -> None:
+        """Forget the locals ``share`` bound: they are defined only where its line is.
+
+        Args:
+            added: what ``share`` returned."""
+        for n in added:
+            self.values.pop(n, None)
 
     def ex(self, e: Expr) -> str:
         if e in self.values:
@@ -215,7 +500,7 @@ class _Gen:
         if isinstance(e, Unary):
             x = self.ex(e.x)
             code = {"neg": f"(-{x})", "exp": f"math.exp({x})", "log": f"_log({x})",
-                    "sqrt": f"_sqrt({x})", "rsqrt": f"_rsqrt({x})", "sigmoid": f"_sigmoid({x})",
+                    "sqrt": f"_bsqrt({x})", "rsqrt": f"_rsqrt({x})", "sigmoid": f"_sigmoid({x})",
                     "tanh": f"math.tanh({x})", "abs": f"abs({x})", "not": f"(not {x})",
                     "erf": f"math.erf({x})", "cos": f"math.cos({x})", "sin": f"math.sin({x})",
                     "expm1": f"math.expm1({x})",
@@ -223,6 +508,8 @@ class _Gen:
                     "round32": f"np.float32({x})",
 
                     "rnd_bfloat16": f"_rnd_bfloat16({x})", "rnd_float16": f"_rnd_float16({x})"}[e.op]
+            if e.op == "sqrt":
+                self.uses_bits = True    # _bsqrt: kernel/cpu_bits.sqrt, the bits of _sqrt
             if self.opts.get("math") == "round_once":
                 # docs/ROUND_ONCE.md: the same float64 sequence as the GPU, rounded once to float32;
                 # sqrt of a float32 value in float64 rounded to float32 is the IEEE float32 sqrt
@@ -230,6 +517,9 @@ class _Gen:
                     code = f"_ro_{e.op}({x})"
                 elif e.op == "sqrt":
                     code = f"np.float32(math.sqrt(np.float64(np.float32({x}))))"
+            if self.nan_raw and e.op in ("sqrt", "sin", "cos") and code.startswith(("_sqrt(", "_bsqrt(", "math.")):
+                self.nan_used = True
+                code = f"_n{e.op}({x})"
             if e.op in self.opts.get("_break", {}):
                 code = self.opts["_break"][e.op](x)
             return code
@@ -237,12 +527,21 @@ class _Gen:
             a, b = self.ex(e.a), self.ex(e.b)
             sym = {"add": "+", "sub": "-", "mul": "*", "lt": "<", "le": "<=", "gt": ">",
                    "ge": ">=", "eq": "==", "ne": "!=", "and": "and", "or": "or"}
-            if e.op in sym:
+            n = "_n" if self.nan_raw else "_"
+            if self.nan_raw and e.op in ("add", "sub", "mul", "div"):
+                self.nan_used = True
+            if self.nan_raw and e.op in ("add", "sub", "mul"):
+                code = f"_n{e.op}({a}, {b})"
+            elif e.op in sym:
                 code = f"({a} {sym[e.op]} {b})"
             elif e.op == "div" and "div" in self.checks and _checks.may_be_zero(e.b):
-                code = f"_divc({a}, {b}, chk)"
+                code = f"{n}divc({a}, {b}, chk)"
             elif e.op == "div":
-                code = f"_div({a}, {b})"
+                if self.nan_raw:
+                    code = f"_ndiv({a}, {b})"   # the NaN rule's division (arm64 only)
+                else:
+                    code = f"_bdiv({a}, {b})"   # kernel/cpu_bits.div, the bits of _div
+                    self.uses_bits = True
             elif e.op == "maximum":
                 code = f"_max({a}, {b})"
             else:
@@ -256,9 +555,187 @@ class _Gen:
             raise ir.IRError("internal: reduction used before it was computed")
         raise ir.IRError(f"cpu backend cannot emit {type(e).__name__}")
 
+    def ftype(self, e: Expr):
+        """'f32' or 'f64': the numba type of e's value in the generated code, for the few forms
+        whose type is certain (float loads, Python float literals, float64 accumulators, add, sub,
+        mul, neg, abs, round32 of them); None for anything else. The store into vector_math's buffer
+        checks it when numba compiles the kernel (cpu_vexp.as32 / as64)."""
+        if e in self.values:
+            if e in self.vtypes:
+                return self.vtypes[e]   # a buffer of vector_math (bound only inside its loop)
+            if isinstance(e, Reduce):
+                return "f64"          # a float64 accumulator or a float64 buffer of them
+            if isinstance(e, Load) and not e.is_strided:
+                return {"float32": "f32", "float64": "f64"}.get(e.buffer.dtype)
+            return None
+        if isinstance(e, Const):
+            return "f64" if isinstance(e.value, float) else None
+        if isinstance(e, Load):
+            return None if e.is_strided else {"float32": "f32", "float64": "f64"}.get(e.buffer.dtype)
+        if isinstance(e, Unary):
+            t = self.ftype(e.x)
+            if t is None:
+                return None
+            if e.op in ("neg", "abs"):
+                return t
+            return "f32" if e.op == "round32" else None
+        if isinstance(e, Binary) and e.op in ("add", "sub", "mul"):
+            a, b = self.ftype(e.a), self.ftype(e.b)
+            if a is None or b is None:
+                return None
+            return "f32" if a == b == "f32" else "f64"
+        return None
+
+    def gelu_nodes(self, root: Expr, j: Axis, root_f32: bool) -> List[Expr]:
+        """Nodes of root that are (0.5 * X) * (1.0 + erf(X * GELU_C)) with X a float32 value
+        depending on j (torch's erf GELU as lowered), used only rounded to float32: under round32,
+        or as root itself when root_f32 (stored into a float32 output)."""
+        from .ir import walk
+        parents: Dict[Expr, List[Expr]] = {}
+        for n in walk(root):
+            for c in n.children():
+                parents.setdefault(c, []).append(n)
+
+        def is_gelu(n):
+            if not (isinstance(n, Binary) and n.op == "mul" and isinstance(n.a, Binary) and n.a.op == "mul"
+                    and isinstance(n.b, Binary) and n.b.op == "add"):
+                return False
+            half, x = n.a.a, n.a.b
+            one, e = n.b.a, n.b.b
+            if not (isinstance(half, Const) and half.value == 0.5 and isinstance(one, Const) and one.value == 1.0
+                    and isinstance(e, Unary) and e.op == "erf" and isinstance(e.x, Binary) and e.x.op == "mul"):
+                return False
+            c = e.x.b
+            return (e.x.a == x and isinstance(c, Const) and isinstance(c.value, float)
+                    and c.value == _GELU_C and self.ftype(x) == "f32" and j in free_axes(x))
+
+        # candidates as vector_math visits them (never inside a reduction: its axis is not bound
+        # here); parents everywhere, reductions included, since the binding applies there too
+        out: List[Expr] = []
+        seen: Set[Expr] = set()
+
+        def go(n):
+            if n in seen or n in self.values or isinstance(n, Reduce):
+                return
+            seen.add(n)
+            for c in n.children():
+                go(c)
+            if is_gelu(n):
+                ps = parents.get(n, [])
+                if all(isinstance(p, Unary) and p.op == "round32" for p in ps) and (ps or (n is root and root_f32)):
+                    out.append(n)
+
+        go(root)
+        return out
+
+    def vector_math(self, root: Expr, j: Axis, root_f32: bool = False):
+        """Before a flat loop over j, for the whole row: every exp of root whose argument depends
+        on j and has a certain float type runs in kernel/cpu_vexp.py (vectorized, the bits of
+        math.exp); every erf, tanh, expm1, cos and sin calls its math function in a loop of its own.
+        The argument is the loop's own expression and the loop reads the result back: the value
+        math.* gave. With no C library call left inside, LLVM vectorizes the loop itself (its store
+        is branch free, store_flat). Returns whether anything was moved."""
+        if not self.vexp or (isinstance(j.size, int) and j.size < VEXP_MIN):
+            return False
+        moved = False
+        size = self.size(j.size)
+        for n in self.gelu_nodes(root, j, root_f32):
+            # the erf GELU of a float32 value, rounded to float32 where it is used: cpu_vexp.gelu32
+            # gives that float32 for the whole row (the scalar expression's bits)
+            self.uses_vexp = True
+            buf, lv = self.fresh("vx"), self.fresh("v")
+            keep = self.loopvar.get(j)
+            self.loopvar[j] = lv
+            arg = f"_vx.as32({self.ex(n.a.b)})"
+            self.loopvar[j] = keep
+            self.line(f"{buf} = np.empty((2, {size}), dtype=np.float32)")
+            self.line(f"for {lv} in range({size}):")
+            self.line(f"    {buf}[0, {lv}] = {arg}")
+            self.line(f"_vx.gelu32({buf}[0], {buf}[1], {size})")
+            self.values[n] = (lambda buf=buf: f"{buf}[1, {self.loopvar[j]}]")
+            self.vtypes[n] = "f32"
+            moved = True
+        found: List[Unary] = []
+        seen: Set[Expr] = set()
+
+        def go(n):
+            if n in seen or n in self.values or isinstance(n, Reduce):
+                return
+            seen.add(n)
+            for c in n.children():
+                go(c)
+            if isinstance(n, Unary) and (n.op in _VECTOR_MATH or n.op == "sigmoid") and j in free_axes(n.x):
+                found.append(n)
+
+        go(root)
+        size = self.size(j.size)
+        for n in found:
+            t = self.ftype(n.x)
+            if t is None:
+                continue
+            self.uses_vexp = True
+            buf, lv = self.fresh("vx"), self.fresh("v")
+            dt, w = ("np.float32", "32") if t == "f32" else ("np.float64", "64")
+            keep = self.loopvar.get(j)
+            self.loopvar[j] = lv
+            arg = f"_vx.as{w}({self.ex(n.x)})"
+            self.loopvar[j] = keep
+            key = None
+            if n.op == "exp" and self.vx_rows is not None:
+                # the same exp over the same row already computed (a softmax's sum, then its
+                # output): read that buffer, the same values
+                self.loopvar[j] = "\u00a7"
+                key = (t, size, self.ex(n.x))
+                self.loopvar[j] = keep
+                if key in self.vx_rows:
+                    self.values[n] = (lambda buf=self.vx_rows[key]: f"{buf}[1, {self.loopvar[j]}]")
+                    self.vtypes[n] = t
+                    moved = True
+                    continue
+                self.vx_rows[key] = buf
+            if n.op == "sigmoid":
+                # the exp of a sigmoid runs in cpu_vexp too: exp(-|x|) is the one call _sigmoid
+                # makes on either side of 0, and _sigmoid_e finishes with _sigmoid's arithmetic
+                self.line(f"{buf} = np.empty((2, {size}), dtype={dt})")
+                self.line(f"for {lv} in range({size}):")
+                keep = self.loopvar.get(j)
+                self.loopvar[j] = lv
+                self.line(f"    {buf}[0, {lv}] = _vx.as{w}((-abs({self.ex(n.x)})))")
+                self.loopvar[j] = keep
+                self.line(f"_vx.vexp{'32' if t == 'f32' else ''}({buf}[0], {buf}[1], {size})")
+                self.values[n] = (lambda buf=buf, n=n: f"_sigmoid_e({self.ex(n.x)}, {buf}[1, {self.loopvar[j]}])")
+            elif n.op == "exp":
+                self.line(f"{buf} = np.empty((2, {size}), dtype={dt})")
+                self.line(f"for {lv} in range({size}):")
+                self.line(f"    {buf}[0, {lv}] = {arg}")
+                self.line(f"_vx.vexp{'32' if t == 'f32' else ''}({buf}[0], {buf}[1], {size})")
+                self.values[n] = (lambda buf=buf: f"{buf}[1, {self.loopvar[j]}]")
+            else:
+                self.line(f"{buf} = np.empty({size}, dtype={dt})")
+                self.line(f"for {lv} in range({size}):")
+                self.line(f"    {buf}[{lv}] = math.{n.op}({arg})")
+                self.values[n] = (lambda buf=buf: f"{buf}[{self.loopvar[j]}]")
+            if n.op != "sigmoid":   # _sigmoid_e is a float64 value, as _sigmoid (no certain type)
+                self.vtypes[n] = t
+            moved = True
+        return moved
+
     def strided_load(self, e: Load) -> str:
         """buf[...] where every strided index is exact and in range, else the load's pad value.
         Python integer semantics (floor division, nonnegative modulo), as in the reference."""
+        ix, conds = self.load_parts(e)
+        load = f"{e.buffer.name}[{', '.join(ix)}]"
+        if not conds or e.pad is None:
+            return load
+        return f"({load} if ({' and '.join(conds)}) else {self.pad_text(e.pad)})"
+
+    @staticmethod
+    def pad_text(pad) -> str:
+        return "math.inf" if pad == math.inf else "(-math.inf)" if pad == -math.inf else \
+            "math.nan" if pad != pad else f"({pad!r})"
+
+    def load_parts(self, e: Load):
+        """(index text per dim, conditions under which a strided index is exact and in range)."""
         ix, conds = [], []
         for d, a in enumerate(e.index):
             if isinstance(a, Axis):
@@ -281,16 +758,10 @@ class _Gen:
                 num = f"({num}) // {a.exact}"
             v = f"({num})"
             size = self.size(e.buffer.shape[d])
-            if not a.always_valid(e.buffer.shape[d]):
+            if d not in e.inside and not a.always_valid(e.buffer.shape[d]):
                 conds.append(f"0 <= {v} < {size}")
             ix.append(v)
-        load = f"{e.buffer.name}[{', '.join(ix)}]"
-        if not conds or e.pad is None:
-            return load
-        pad = e.pad
-        pv = "math.inf" if pad == math.inf else "(-math.inf)" if pad == -math.inf else \
-            "math.nan" if pad != pad else f"({pad!r})"
-        return f"({load} if ({' and '.join(conds)}) else {pv})"
+        return ix, conds
 
     def pending(self, roots: Sequence[Expr], bound: Set[Axis]) -> List[Reduce]:
         """Reductions needed by roots, computable with the bound axes, not yet computed."""
@@ -320,24 +791,86 @@ class _Gen:
             return self.emit_osum(r, bound)
         acc = self.fresh("acc")
         init = {"sum": "0.0", "max": "-math.inf", "min": "math.inf"}[r.op]
+        if r.op in ("max", "min") and self._two_value(r.body) and tile_enabled():
+            return self.emit_two_value(r, bound, acc, init)
         self.line(f"{acc} = {init}")
+        outside = dict(self.values)
+        self.vector_math(r.body, r.axis)   # exp of the body for the whole axis first (same values)
         lv = self.fresh("r")
         self.loopvar[r.axis] = lv
         self.line(f"for {lv} in range({self.size(r.axis.size)}):")
         self.ind += 1
         inner = bound | {r.axis}
-        saved = dict(self.values)
+        raw = self.nan_raw
+        if r.op == "sum":
+            self.nan_raw = False     # this loop only finds whether the sum is NaN (below)
         for sub in self.pending([r.body], inner):
             self.emit_reduce(sub, inner)
+        self.share([r.body])
         v = self.ex(r.body)
         if r.op == "sum":
-            self.line(f"{acc} += {v}")
+            self.line(f"{acc} += {self.summand(r)}")
         elif r.op == "max":
             self.line(f"{acc} = _max({acc}, {v})")
         else:
             self.line(f"{acc} = _min({acc}, {v})")
-        self.values = saved  # values computed inside the loop are not visible outside
+        self.nan_raw = raw
+        self.values = outside  # values computed inside the loop are not visible outside
         self.ind -= 1
+        if r.op == "sum" and self.nan_raw:
+            # the NaN rule (NAN_RULE): a sum that ends in NaN is summed again with the helpers,
+            # which decide its bits; a select on the accumulator's chain at every step made a
+            # plain 1024 x 1024 float32 row sum 4.1 times slower on one M1 core, the second pass
+            # costs nothing measurable (0.92 ms both)
+            self.line(f"if {acc} != {acc}:")
+            self.ind += 1
+            self.line(f"{acc} = {init}")
+            self.line(f"for {lv} in range({self.size(r.axis.size)}):")
+            self.ind += 1
+            for sub in self.pending([r.body], inner):
+                self.emit_reduce(sub, inner)
+            self.nan_used = True
+            self.line(f"{acc} = _nadd({acc}, {self.summand(r)})")
+            self.values = outside
+            self.ind -= 2
+        self.values[r] = acc
+
+    @staticmethod
+    def _two_value(body) -> bool:
+        """A select between two float constants that differ as numbers and are not NaN (a non
+        finite guard: where(not finite(x), 1.0, 0.0)): its max or min over an axis is decided by
+        whether the larger (smaller) constant occurs at all, whatever the order."""
+        if not isinstance(body, Where) or not isinstance(body.a, Const) or not isinstance(body.b, Const):
+            return False
+        a, b = body.a.value, body.b.value
+        return (isinstance(a, float) and isinstance(b, float) and a == a and b == b and a != b)
+
+    def emit_two_value(self, r: Reduce, bound: Set[Axis], acc: str, init: str):
+        """max / min of a two value select as a count of the elements that take the winning
+        constant (an integer sum, order free, which LLVM vectorizes): the same value as the
+        sequential _max / _min (the two constants differ as numbers, so never a +0 / -0 tie),
+        and the start value over an empty axis. Before: a branchy float chain, 0.7 ms per 1M
+        element guard in the MLP train step."""
+        a, b = r.body.a.value, r.body.b.value
+        win_a = (a > b) == (r.op == "max")
+        hit, lv = self.fresh("hit"), self.fresh("r")
+        self.loopvar[r.axis] = lv
+        self.line(f"{hit} = 0")
+        self.line(f"for {lv} in range({self.size(r.axis.size)}):")
+        self.ind += 1
+        inner = bound | {r.axis}
+        saved = dict(self.values)
+        for sub in self.pending([r.body.cond], inner):
+            self.emit_reduce(sub, inner)
+        self.share([r.body.cond])
+        c = self.ex(r.body.cond)
+        self.line(f"{hit} += 1 if ({c}) else 0" if win_a else f"{hit} += 0 if ({c}) else 1")
+        self.values = saved
+        self.ind -= 1
+        win, lose = (a, b) if win_a else (b, a)
+        n = self.size(r.axis.size)
+        lit = lambda v: "math.inf" if v == math.inf else "(-math.inf)" if v == -math.inf else repr(v)  # noqa: E731
+        self.line(f"{acc} = {lit(win)} if {hit} > 0 else ({lit(lose)} if {n} > 0 else {init})")
         self.values[r] = acc
 
     def emit_osum(self, r: Reduce, bound: Set[Axis]):
@@ -357,6 +890,7 @@ class _Gen:
             for sub in self.pending([r.body], inner):
                 self.emit_reduce(sub, inner)
             v = self.fresh("ov")
+            self.share([r.body])
             self.line(f"{v} = float(np.float32({self.ex(r.body)}))")
             if step == 0:
                 self.line(f"{emax} = max({emax}, _os_exp({v}))")
@@ -507,8 +1041,63 @@ class _Gen:
             n *= a.size
         return n
 
-    def emit_tiled(self, o: ir.Output, chains):
+    def rowsum_plan(self, o: ir.Output, chains):
+        """(load, squared) when o is one sum per row of a float32 matrix with a fixed number of
+        rows (a multiple of ROWSUM_ROWS) and columns (a multiple of 8): o[j] = sum over r of
+        x[j, r], or of round32(x[j, r] * x[j, r]) (a gradient norm's sum of squares per row),
+        stored as float32. Else None."""
+        if len(chains) != 1 or len(chains[0]) != 1 or len(o.axes) != 1 or o.dtype != "float32":
+            return None
+        r = chains[0][0]
+        if o.expr is not r or o.name in self.local or self.checks or r.op != "sum":
+            return None
+        body, sq = r.body, False
+        if isinstance(body, Unary) and body.op == "round32" and isinstance(body.x, Binary) \
+                and body.x.op == "mul" and body.x.a == body.x.b:
+            body, sq = body.x.a, True
+        if not isinstance(body, Load) or body.is_strided or body.buffer.dtype != "float32":
+            return None
+        j = o.axes[0]
+        if len(body.index) != 2 or body.index[0] != j or body.index[1] != r.axis:
+            return None
+        N, R = j.size, r.axis.size
+        if not (isinstance(N, int) and isinstance(R, int) and N > 0 and R > 0):
+            return None
+        if N % ROWSUM_ROWS or R % 8 or body.buffer.shape[1] != R:
+            return None
+        return body, sq
+
+    def emit_rowsum(self, o: ir.Output, chains) -> bool:
+        """Row sums ROWSUM_ROWS rows at a time with the rows transposed in registers
+        (kernel/cpu_bits.rowsum16): each lane is one row's float64 accumulator from 0.0, r in
+        order, and the float32 store with the canonical NaN, the bits of the scalar form, which
+        runs when the operand's rows or the output are not contiguous (measured 0.21 to 0.085 ms
+        for mlp_train's 1024 x 1024 gradient on 2 threads)."""
+        plan = self.rowsum_plan(o, chains)
+        if plan is None:
+            return False
+        ld, sq = plan
+        self.uses_bits = True
+        b = ld.buffer.name
+        fr = self.fresh("f")
+        self.line("# row sums (kernel/cpu_bits.rowsum16)")
+        self.line(f"if {b}.strides[1] == 4 and {o.name}.strides[0] == 4:")
+        self.ind += 1
+        self.line(f"for {fr} in numba.prange({o.axes[0].size // ROWSUM_ROWS}):")
+        self.line(f"    {'_rowsumsq16' if sq else '_rowsum16'}(np.int64({b}.ctypes.data) + {ROWSUM_ROWS} * {fr} * "
+                  f"{b}.strides[0], {b}.strides[0], {chains[0][0].axis.size}, "
+                  f"np.int64({o.name}_bits.ctypes.data) + {4 * ROWSUM_ROWS} * {fr})")
+        self.ind -= 1
+        self.line("else:")
+        self.ind += 1
+        self.emit_tiled(o, chains, rowsum=False)
+        self.ind -= 1
+        return True
+
+    def emit_tiled(self, o: ir.Output, chains, rowsum=True):
         if self.emit_shared(o, chains):
+            return
+        if rowsum and self.emit_rowsum(o, chains):
             return
         outer, j = list(o.axes[:-1]), o.axes[-1]
         vec = self.vector_column(o, chains)
@@ -585,7 +1174,7 @@ class _Gen:
                 for c, chain in enumerate(chains):
                     if k + 1 < depth:
                         self.values[chain[k + 1]] = accs[k + 1][u][c]
-                    self.line(f"{accs[k][u][c]} += {self.ex(chain[k].body)}")
+                    self.line(f"{accs[k][u][c]} += {self.summand(chain[k])}")
             self.ind -= 1
 
         level(0)
@@ -611,7 +1200,9 @@ class _Gen:
             self.loopvar[j] = jv
             for chain, a in zip(chains, col):
                 self.values[chain[0]] = a
+            bound = self.share([o.expr])
             self.store(o, f"{ix + ', ' if ix else ''}{jv}", self.ex(o.expr))
+            self.unshare(bound)          # one column's locals; the next column binds its own
         self.ind -= 1
         self.line("else:")
         self.ind += 1
@@ -622,7 +1213,9 @@ class _Gen:
         self.loopvar[j] = jj
         for chain, a in zip(chains, accs[0]):
             self.values[chain[0]] = a
+        bound = self.share([o.expr])
         self.store(o, f"{ix + ', ' if ix else ''}{jj}", self.ex(o.expr))
+        self.unshare(bound)
         self.ind -= 3
 
     def emit_vector(self, o, chains, c, rest, nr, cols, moved):
@@ -703,7 +1296,9 @@ class _Gen:
         for ch, t in zip(chains, tops):
             self.values[ch[0]] = t
         ix = ", ".join(self.loopvar[a] for a in o.axes)
+        bound = self.share([o.expr])
         self.store(o, ix, self.ex(o.expr))
+        self.unshare(bound)
         self.ind -= 3
         self.values = base
 
@@ -774,7 +1369,7 @@ class _Gen:
                 hv = self.fresh("h")
                 self.line(f"{hv} = {self.ex(h)}")
                 self.values[h] = hv
-            bodies.append(self.ex(ch[k].body))
+            bodies.append(self.summand(ch[k]))
         self.line(f"for {u} in range({n}):")
         for v, b in enumerate(bodies):
             self.line(f"    {accs[v][ci][k]}[{u}] += {b}")
@@ -920,12 +1515,13 @@ class _Gen:
             return body.a, body.b
         return None
 
-    def _view(self, ld: Load, targets) -> str:
+    def _view(self, ld: Load, targets, fix=None) -> str:
         """as_strided view of ld's buffer with one dim per target (an Axis, or None for a size 1
         pad dim); constant indices are sliced off first, an axis the load does not index gets
-        stride 0."""
-        idx = [str(a) if isinstance(a, int) else ":" for a in ld.index]
-        dims = [a for a in ld.index if isinstance(a, Axis)]
+        stride 0. fix: (axis, variable name), an axis indexed at that variable (sliced off too)."""
+        fa, fv = fix if fix is not None else (None, None)
+        idx = [str(a) if isinstance(a, int) else fv if a == fa else ":" for a in ld.index]
+        dims = [a for a in ld.index if isinstance(a, Axis) and a != fa]
         base = ld.buffer.name if all(i == ":" for i in idx) else f"{ld.buffer.name}[{', '.join(idx)}]"
         if base != ld.buffer.name:
             nm = self.fresh("bv")
@@ -947,11 +1543,15 @@ class _Gen:
             loads = self._product_loads(ch[-1].body)
             if loads is None:
                 return None
-            if len(ch) == 1 and len(outer) <= 3:
+            if len(ch) == 1 and len(outer) <= 4:
                 a, b = loads
                 if j in a.axes():
                     a, b = b, a
                 if j in a.axes() or j not in b.axes() or a.is_strided or b.is_strided:
+                    return None
+                if len(outer) == 4 and b.index[-1] != ch[0].axis:
+                    # four row axes when the weight is read along k (attention scores: contract's
+                    # wide form); contiguous columns (the values) keep the tiled loop nest here
                     return None
                 ok = set(outer) | {ch[0].axis}
                 if not set(a.axes()) <= ok or not set(b.axes()) <= ok | {j}:
@@ -971,7 +1571,10 @@ class _Gen:
         n, oc, i, jx = o.axes
         c, u, v = (r.axis for r in ch)
         for x, w in (loads, loads[::-1]):
-            if not x.is_strided or w.is_strided or tuple(w.index) != (oc, c, u, v):
+            if not x.is_strided:
+                continue
+            blocked = self._weight_blocks(w, oc, c, u, v)
+            if not blocked and (w.is_strided or tuple(w.index) != (oc, c, u, v)):
                 continue
             if len(x.index) != 4 or x.index[0] != n or x.index[1] != c:
                 continue
@@ -989,9 +1592,39 @@ class _Gen:
                 win.append((m[out_ax], m[tap], -a.offset))
             if len(win) != 2:
                 continue
-            padded = x.pad is not None
+            padded = "blk" if blocked else x.pad is not None
             return (x, w, win, padded)
         return None
+
+    @staticmethod
+    def _weight_blocks(w, oc, c, u, v) -> bool:
+        """Whether w is a 3 x 3 conv weight stored in blocks of output channels
+        (compiler/conv_rules._cpu_weight_blocks): w[oc // B, c, 3 u + v, oc % B] of a float32
+        [ceil(O / B), C, 9, B] buffer, B = cpu_shared.CONVB_MB, or of a float64 one (a wide derived
+        constant: conv_blkd_KxK)."""
+        from .cpu_shared import CONVB_MB, CONVB_TAPS
+        if len(w.index) != 4 or len(w.buffer.shape) != 4 or w.buffer.dtype not in ("float32", "float64") \
+                or w.index[1] != c:
+            return False
+        if (u.size, v.size) not in CONVB_TAPS or tuple(w.buffer.shape[2:]) != (u.size * v.size, CONVB_MB):
+            return False
+
+        def terms(a):
+            if not isinstance(a, ir.Strided) or a.exact != 1 or a.offset != 0:
+                return None
+            return sorted((t.axis.name, t.coeff, t.mul, t.div, t.mod) for t in a.terms)
+        return (terms(w.index[0]) == [(oc.name, 1, 1, CONVB_MB, 0)]
+                and terms(w.index[3]) == [(oc.name, 1, 1, 1, CONVB_MB)]
+                and terms(w.index[2]) == sorted([(u.name, v.size, 1, 1, 0), (v.name, 1, 1, 1, 0)]))
+
+    def _product_only(self, o: ir.Output, plan) -> bool:
+        """Whether o is one float32 product of two float32 loads over two axes and nothing else
+        (no epilogue, no compiled in checks): contract32 writes it."""
+        if len(plan) != 1 or plan[0][0] != "gemm" or self.checks or o.name in self.local or len(o.axes) != 2:
+            return False
+        _, ch, (a, b) = plan[0]
+        return (o.expr is ch[0] and o.dtype == "float32" and a.buffer.dtype == "float32"
+                and b.buffer.dtype == "float32")
 
     def emit_shared(self, o: ir.Output, chains) -> bool:
         plan = self.shared_plan(o, chains)
@@ -1001,10 +1634,33 @@ class _Gen:
         outer, j = list(o.axes[:-1]), o.axes[-1]
         pad_outer = [None] * (3 - len(outer)) + outer if len(outer) <= 3 else outer
         self.line("# shared contraction kernels (kernel/cpu_shared.py)")
+        if self._product_only(o, plan):
+            # the output is the product itself (a weight gradient dW = dY^T X): contract32 stores
+            # the float32 results from its register tiles, the epilogue's rounding and NaN store
+            (_, ch, (a, b)), = plan
+            va = self._view(a, pad_outer + [ch[0].axis])
+            vb = self._view(b, pad_outer + [ch[0].axis, j])
+            self.line(f"_sh.contract32({va}, {vb}, {o.name}, 0, {self._rows_count(outer)})")
+            return True
         saved = dict(self.values)
         for kind, ch, det in plan:
             cn = self.fresh("cs")
-            if kind == "gemm":
+            if kind == "gemm" and len(outer) == 4:
+                # four row axes (attention over [batch, kv head, group, query]): one call per index
+                # of axis 0, on its block of rows (contract takes three row axes); the rows are
+                # the flat rows' order, so each element is the same sum
+                a, b = det
+                rows, rest = self._rows_count(outer), self._rows_count(outer[1:])
+                self.line(f"{cn} = np.empty(({rows}, {self.size(j.size)}))")
+                g = self.fresh("g")
+                self.line(f"for {g} in range({self.size(outer[0].size)}):")
+                self.ind += 1
+                va = self._view(a, outer[1:] + [ch[0].axis], fix=(outer[0], g))
+                vb = self._view(b, outer[1:] + [ch[0].axis, j], fix=(outer[0], g))
+                self.line(f"_sh.contract({va}, {vb}, {cn}[{g} * ({rest}):({g} + 1) * ({rest})], 0, {rest})")
+                self.ind -= 1
+                self.values[ch[0]] = (lambda cn=cn: f"{cn}[{self.flat_row}, {self.loopvar[j]}]")
+            elif kind == "gemm":
                 a, b = det
                 va = self._view(a, pad_outer + [ch[0].axis])
                 vb = self._view(b, pad_outer + [ch[0].axis, j])
@@ -1019,16 +1675,136 @@ class _Gen:
                 self.line(f"{cn} = np.empty(({', '.join(shp)},))")
                 pv = "0.0" if x.pad is None else repr(float(x.pad)) if x.pad == x.pad and abs(x.pad) != math.inf \
                     else ("math.nan" if x.pad != x.pad else ("math.inf" if x.pad > 0 else "(-math.inf)"))
-                self.line(f"_sh.conv_{'pad' if padded else 'plain'}({x.buffer.name}, {w.buffer.name}, {cn}, "
+                taps = tuple(w.buffer.shape[2:4])
+                # one shared kernel per kernel size with register tiles (cpu_shared.CONV_TAPS)
+                suffix = f"_{taps[0]}x{taps[1]}" if taps in CONV_TAPS else ""
+                if padded == "blk":     # the weight in blocks of output channels (_weight_blocks)
+                    k = ch[1].axis.size
+                    # float64 blocks (a wide derived constant): conv_blkd reads them without widening
+                    mode, suffix = "blkd" if w.buffer.dtype == "float64" else "blk", f"_{k}x{k}"
+                else:
+                    mode = "pad" if padded else "plain"
+                self.line(f"_sh.conv_{mode}{suffix}({x.buffer.name}, {w.buffer.name}, {cn}, "
                           f"{sh}, {sw}, {ph}, {pw}, {dh}, {dw}, {pv})")
                 self.values[ch[0]] = (lambda cn=cn: f"{cn}[" + ", ".join(self.loopvar[t] for t in o.axes) + "]")
         self.emit_flat(o)
         self.values = saved
         return True
 
+    # ------------------------------------------------------------------ row copies
+    # A flat kernel whose element is, under conditions on the row alone, a load of one input of the
+    # output's dtype along the last axis (a copy; torch.cat and torch.stack lower to a chain of
+    # wheres on the row index over such loads) stores each row by a copy of addresses
+    # (cpu_shared.rowcopy32 / 64): the where conditions and the bounds of a strided index are
+    # decided once per row, not per element, and each chunk of rows steps its row indices instead
+    # of dividing the row number on every row. The stored bits are those of store(): a value of
+    # the output's dtype stored as itself (a float32 load widened to float64 by the where and
+    # rounded back is the same value), a NaN as the canonical one, the pad value rounded as the
+    # store rounds it. The S7 decode step's two stacks of the KV cache measured 40 us each before.
+
+    COPY_LEAVES = 16   # most row copies (where branches) per kernel of the copy form
+
+    def copy_plan(self, o: ir.Output):
+        """The where tree of o as ("if", cond, then, else) and ("copy", load) nodes when every
+        condition depends on the row alone and every leaf is a row copy, else None."""
+        outer, j = list(o.axes[:-1]), o.axes[-1]
+        if not outer or o.dtype not in ("float32", "float64") or o.name in self.local or self.checks \
+                or not self.tile or self.opts.get("_break") or o.expr in self.values:
+            return None
+        rowax = set(outer)
+        count = [0]
+
+        def row_only(e):
+            return all(not isinstance(n, Reduce) and n not in self.values for n in ir.walk(e)) \
+                and set(free_axes(e)) <= rowax
+
+        def go(e):
+            if isinstance(e, Where):
+                if not row_only(e.cond):
+                    return None
+                a, b = go(e.a), go(e.b)
+                return None if a is None or b is None else ("if", e.cond, a, b)
+            if not isinstance(e, Load) or e.buffer.dtype != o.dtype or e.index[-1] != j:
+                return None
+            for a in e.index[:-1]:
+                axes = (a,) if isinstance(a, Axis) else a.axes() if not isinstance(a, int) else ()
+                if not set(axes) <= rowax:
+                    return None
+            count[0] += 1
+            return ("copy", e) if count[0] <= self.COPY_LEAVES else None
+
+        return go(o.expr)
+
+    def emit_copy_rows(self, o: ir.Output, plan):
+        outer, j = list(o.axes[:-1]), o.axes[-1]
+        self.uses_bits = True
+        self.uses_rowcopy = True
+        w = "32" if o.dtype == "float32" else "64"
+        nr, nch, ch, lo, hi, f = (self.fresh(p) for p in ("nr", "nch", "ch", "lo", "hi", "f"))
+        self.line(f"# row copies (kernel/cpu_shared.rowcopy{w})")
+        self.line(f"{nr} = {self._rows_count(outer)}")
+        self.line(f"{nch} = min({nr}, numba.get_num_threads())")
+        self.line(f"for {ch} in numba.prange({nch}):")
+        self.ind += 1
+        self.line(f"{lo} = {ch} * {nr} // {nch}")
+        self.line(f"{hi} = ({ch} + 1) * {nr} // {nch}")
+        names = self.emit_rows(outer, lo)
+        self.loopvar.update(names)
+        self.line(f"for {f} in range({lo}, {hi}):")
+        self.ind += 1
+        self.flat_row = f
+        n = self.size(j.size)
+        self.loopvar[j] = "0"     # the last index of a row copy's load: the row starts at element 0
+        ob = f"{o.name}_bits"
+        last = len(o.axes) - 1
+        dst = " + ".join([f"{ob}.ctypes.data"] + [f"{names[a]} * {ob}.strides[{d}]" for d, a in enumerate(outer)])
+        dstride = f"{ob}.strides[{last}]"
+
+        def node(t):
+            if t[0] == "if":
+                self.line(f"if {self.ex(t[1])}:")
+                self.ind += 1
+                node(t[2])
+                self.ind -= 1
+                self.line("else:")
+                self.ind += 1
+                node(t[3])
+                self.ind -= 1
+                return
+            e = t[1]
+            ix, conds = self.load_parts(e) if e.is_strided else ([self.loopvar[a] if isinstance(a, Axis) else str(a)
+                                                                for a in e.index], [])
+            b = e.buffer.name
+            src = " + ".join([f"{b}.ctypes.data"] + [f"({x}) * {b}.strides[{d}]" for d, x in enumerate(ix[:-1])])
+            copy = f"_rowcopy{w}({src}, {b}.strides[{len(ix) - 1}], {dst}, {dstride}, {n})"
+            if not conds or e.pad is None:
+                self.line(copy)
+                return
+            cast = "np.float32" if w == "32" else "np.float64"
+            self.line(f"if {' and '.join(conds)}:")
+            self.line(f"    {copy}")
+            self.line("else:")
+            self.line(f"    _rowfill{w}({dst}, {dstride}, {n}, _f{w}bits({cast}({self.pad_text(e.pad)})))")
+
+        node(plan)
+        # the next row's indices: the last row axis fastest
+        for d in range(len(outer) - 1, 0, -1):
+            v = names[outer[d]]
+            self.line(f"{v} += 1")
+            self.line(f"if {v} == {self.size(outer[d].size)}:")
+            self.ind += 1
+            self.line(f"{v} = 0")
+        self.line(f"{names[outer[0]]} += 1")
+        self.ind -= len(outer) - 1
+        self.ind -= 2
+
     def emit_flat(self, o: ir.Output, groups=(), rows=None):
         """rows: (first row, row count) variable names for a chunk of the rows, else all rows.
         self.flat_row is the row's index inside the loop (from 0), for buffers kept per chunk."""
+        if not groups and rows is None:
+            plan = self.copy_plan(o)
+            if plan is not None:
+                return self.emit_copy_rows(o, plan)
         outer, j = list(o.axes[:-1]), o.axes[-1]
         saved = dict(self.values)
         nr, f = self.fresh("nr"), self.fresh("f")
@@ -1038,6 +1814,8 @@ class _Gen:
         self.flat_row = f
         self.loopvar.update(self.emit_rows(outer, f if rows is None else f"({rows[0]} + {f})"))
         bound = set(outer)
+        vx_outer = self.vx_rows
+        self.vx_rows = {}
         for key, ca, members in groups:
             pb, cc = self.fresh("pb"), self.fresh("c")
             self.line(f"{pb} = np.empty({self.size(ca.size)})")
@@ -1053,6 +1831,7 @@ class _Gen:
                 self.values[m] = (lambda pb=pb, c=c: f"{pb}[{self.loopvar[c]}]")
         for r in self.pending([o.expr], bound):
             self.emit_reduce(r, bound)
+        moved = self.vector_math(o.expr, j, o.dtype == "float32" and o.name not in self.local and not self.checks)
         jl = self.fresh("i")
         self.loopvar[j] = jl
         self.line(f"for {jl} in range({self.size(j.size)}):")
@@ -1061,7 +1840,12 @@ class _Gen:
         for r in self.pending([o.expr], bound):
             self.emit_reduce(r, bound)
         ix = ", ".join(self.loopvar[a] for a in o.axes)
-        self.store(o, ix, self.ex(o.expr))
+        shared = self.share([o.expr])
+        if moved:
+            self.store_flat(o, ix, self.ex(o.expr))
+        else:
+            self.store(o, ix, self.ex(o.expr))
+        self.unshare(shared)
         if "nan" in self.checks:
             self.line(f"if {o.name}[{ix}] != {o.name}[{ix}]:")
             self.line(f"    chk[{_checks.SLOT['nan']}] = 1")
@@ -1070,6 +1854,7 @@ class _Gen:
             self.line(f"    chk[{_checks.SLOT['inf']}] = 1")
         self.ind -= 2
         self.values = saved
+        self.vx_rows = vx_outer
 
     # ------------------------------------------------------------------ canonical NaN stores
     # The tiled, hoisted and flat forms store every NaN result as the one canonical quiet NaN
@@ -1085,6 +1870,15 @@ class _Gen:
             # not see written through the integer one)
             self.line(f"{o.name}[{ix}] = {value}")
             return
+        if o.dtype in ("float32", "float64"):
+            # one integer store per element, without a branch: the value rounded to the output
+            # dtype as the float store rounds it, its bits with a NaN as the canonical one
+            # (kernel/cpu_bits.py). Only the integer view is written, so numba cannot reorder two
+            # views' stores (it may treat the views of one array as not aliasing)
+            self.uses_bits = True
+            fn, cast = ("_f32bits", "np.float32") if o.dtype == "float32" else ("_f64bits", "np.float64")
+            self.line(f"{o.name}_bits[{ix}] = {fn}({cast}({value}))")
+            return
         v = self.fresh("sv")
         self.line(f"{v} = {value}")
         # one store per element, through the integer view for a NaN: numba may treat the two
@@ -1094,18 +1888,101 @@ class _Gen:
         self.line("else:")
         self.line(f"    {o.name}[{ix}] = {v}")
 
+    def store_flat(self, o: ir.Output, ix: str, value: str):
+        """store() of a flat loop whose C library calls vector_math moved out: one integer store of
+        the value's bits, the canonical NaN for a NaN (cpu_vexp.nan_bits32 / nan_bits64): the same
+        bits as store(), and no branch, so LLVM can vectorize the loop. Loops that had no call keep
+        store() (branch free there measured 3 to 9 percent slower on resnet18's short rows)."""
+        if not self.vexp or o.name in self.local or self.checks or o.dtype not in ("float32", "float64"):
+            return self.store(o, ix, value)
+        self.uses_vexp = True
+        self.line(f"{o.name}_bits[{ix}] = _vx.nan_bits{'64' if o.dtype == 'float64' else '32'}({value})")
+
     def emit_output(self, o: ir.Output):
-        if self.tile and o.name not in self.local:
+        # the NaN rule helpers (NAN_RULE) where the NaN bits reach the output: the plain loop nests
+        # and kernels with compiled in checks store the value as computed; the other forms store
+        # the canonical NaN, so there the helpers would change no bit and only cost time
+        self.nan_raw = NAN_RULE
+        if o.name not in self.local and (self.tile or self.canonical_nans(o)):
             self.line(f"{o.name}_bits = {o.name}.view({'np.int64' if o.dtype == 'float64' else 'np.int32'})")
         if self.tile and not self.checks and not self.opts.get("_break") and self.flat_ok(o):
             groups = self.inner_groups(o)
             if groups:
+                self.nan_raw = False
                 return self.emit_hoisted(o, groups)
         return self.emit_plain(o)
+
+    # ------------------------------------------------------------------ several outputs, one pass
+    # A kernel with several elementwise outputs over the same axes (an optimizer update: the new
+    # moments and the new param, compiler/lower.py _output_groups) is one loop nest: every element
+    # loads its operands once and computes every output, and a member the head reads (inlined
+    # there as the member's expression rounded the way its store rounds) is the member's own
+    # value, computed once. Before it each output had its own loop nest and the head recomputed
+    # every member: three passes over the param for one AdamW update.
+    #
+    # The same bits as one kernel per output: a float32 member is held as np.float32(expr), the
+    # number its store writes and its reader would load, and the head's arithmetic is unchanged.
+    # Every value of an element is computed before any of them is stored, so an output written
+    # over one of the kernel's inputs (a donated step) is never read back after its store. With
+    # two or more axes each output is stored as the flat form stores (store(): one integer store,
+    # kernel/cpu_bits.py); one axis keeps the plain loop nest's store, as one kernel per output.
+
+    def fused_ok(self) -> bool:
+        outs = self.k.outputs
+        if len(outs) < 2 or not self.tile or self.checks:
+            return False
+        axes = outs[0].axes
+        if not axes or any(o.axes != axes or o.name in self.local for o in outs):
+            return False
+        return not any(isinstance(n, Reduce) for o in outs for n in ir.walk(o.expr))
+
+    def emit_fused(self, outs: Sequence[ir.Output]):
+        axes = outs[0].axes
+        for o in outs:
+            self.line(f"{o.name}_bits = {o.name}.view({'np.int64' if o.dtype == 'float64' else 'np.int32'})")
+        saved = dict(self.values)
+        if len(axes) >= 2:
+            outer, j = list(axes[:-1]), axes[-1]
+            nr, f = self.fresh("nr"), self.fresh("f")
+            self.line(f"{nr} = {self._rows_count(outer)}")
+            self.line(f"for {f} in numba.prange({nr}):")
+            self.ind += 1
+            self.loopvar.update(self.emit_rows(outer, f))
+            jl = self.fresh("i")
+            self.loopvar[j] = jl
+            self.line(f"for {jl} in range({self.size(j.size)}):")
+            self.ind += 1
+            depth = 2
+        else:
+            lv = self.fresh("i")
+            self.loopvar[axes[0]] = lv
+            self.line(f"for {lv} in numba.prange({self.size(axes[0].size)}):")
+            self.ind += 1
+            depth = 1
+        ix = ", ".join(self.loopvar[a] for a in axes)
+        vals = []
+        for o in outs:
+            v = self.fresh("mo")
+            if o.dtype == "float32":
+                self.line(f"{v} = np.float32({self.ex(o.expr)})")
+                self.values[Unary("round32", o.expr)] = v
+            else:
+                self.line(f"{v} = {self.ex(o.expr)}")
+                self.values[o.expr] = v
+            vals.append(v)
+        for o, v in zip(outs, vals):
+            if depth == 1:
+                self.line(f"{o.name}[{ix}] = {v}")    # the plain loop nest's store (emit_plain)
+            else:
+                self.store(o, ix, v)
+        self.ind -= depth
+        self.values = saved
 
     def emit_plain(self, o: ir.Output):
         if self.tile:
             rs = self.tiled_reduces(o)
+            if rs is not None or self.flat_ok(o):
+                self.nan_raw = NAN_RULE and bool(self.checks)
             if rs is not None:
                 return self.emit_tiled(o, rs)
             if self.flat_ok(o):
@@ -1115,29 +1992,107 @@ class _Gen:
         for r in self.pending([o.expr], bound):
             self.emit_reduce(r, bound)
         depth = 0
+        canon = self.canonical_nans(o)
         for d, a in enumerate(o.axes):
             lv = self.fresh("i")
             self.loopvar[a] = lv
-            rng = "numba.prange" if d == 0 else "range"
-            self.line(f"for {lv} in {rng}({self.size(a.size)}):")
+            if canon and len(o.axes) == 1:
+                # the integer store of plain_store directly in a prange body is lost (numba 0.68
+                # drops it for an if/else of the two views), so a one axis output runs in chunks
+                # of PLAIN_CHUNK, the store in an inner range loop as the flat form has it
+                n, c = self.size(a.size), self.fresh("c")
+                self.line(f"for {c} in numba.prange(({n} + {PLAIN_CHUNK - 1}) // {PLAIN_CHUNK}):")
+                self.ind += 1
+                depth += 1
+                self.line(f"for {lv} in range({c} * {PLAIN_CHUNK}, min({n}, {c} * {PLAIN_CHUNK} + {PLAIN_CHUNK})):")
+            else:
+                rng = "numba.prange" if d == 0 else "range"
+                self.line(f"for {lv} in {rng}({self.size(a.size)}):")
             self.ind += 1
             depth += 1
             bound = bound | {a}
             for r in self.pending([o.expr], bound):
                 self.emit_reduce(r, bound)
         ix = ", ".join(self.loopvar[a] for a in o.axes) if o.axes else "0"
-        self.line(f"{o.name}[{ix}] = {self.ex(o.expr)}")
-        if "nan" in self.checks:
-            self.line(f"if {o.name}[{ix}] != {o.name}[{ix}]:")
-            self.line(f"    chk[{_checks.SLOT['nan']}] = 1")
-        if "inf" in self.checks:
-            self.line(f"if abs({o.name}[{ix}]) == math.inf:")
-            self.line(f"    chk[{_checks.SLOT['inf']}] = 1")
+        bound = self.share([o.expr])
+        if canon:
+            self.plain_store(o, ix, self.ex(o.expr))
+        else:
+            self.line(f"{o.name}[{ix}] = {self.ex(o.expr)}")
+            if "nan" in self.checks:
+                self.line(f"if {o.name}[{ix}] != {o.name}[{ix}]:")
+                self.line(f"    chk[{_checks.SLOT['nan']}] = 1")
+            if "inf" in self.checks:
+                self.line(f"if abs({o.name}[{ix}]) == math.inf:")
+                self.line(f"    chk[{_checks.SLOT['inf']}] = 1")
+        self.unshare(bound)
         self.ind -= depth
         self.values = saved
 
+    def canonical_nans(self, o: ir.Output) -> bool:
+        """Whether the plain loop nest stores ``o``'s NaNs as the canonical NaN: a float output
+        whose expression has an op of _NAN_CONSTANT_OPS. Other outputs keep the bits the hardware
+        gives (an input NaN's payload through add or mul, copies and selections exact,
+        SEM-ELEM-12), which do not depend on the loop form."""
+        return o.name not in self.local and o.dtype in ("float32", "float64") and _makes_nan_constant(o.expr)
+
+    def plain_store(self, o: ir.Output, ix: str, value: str):
+        """Store ``value`` with every NaN written as the canonical quiet NaN on the integer bits
+        (as ``store``), and run the compiled in checks on the value itself, not on a read back.
+
+        LLVM vectorizes a plain loop nest and treats a NaN's bits as free: in the vector body it
+        folds ``x if x >= 0 else nan`` of ``_sqrt`` to the bare square root (0xFFC00000 for a
+        negative x, an input NaN's payload kept), while the scalar remainder returns the constant.
+        Which elements run in which part depends on their position and on how numba splits the
+        prange across its threads, so without this the bits changed with NUMBA_NUM_THREADS
+        (BUG-GEN-1) and with the position (BUG-ELEM-11)."""
+        v = self.fresh("sv")
+        self.line(f"{v} = {value}")
+        self.line(f"if {v} != {v}:")
+        self.line(f"    {o.name}_bits[{ix}] = {'0x7FF8000000000000' if o.dtype == 'float64' else '0x7FC00000'}")
+        if "nan" in self.checks:
+            self.line(f"    chk[{_checks.SLOT['nan']}] = 1")
+        self.line("else:")
+        self.line(f"    {o.name}[{ix}] = {v}")
+        if "inf" in self.checks:
+            self.line(f"    if abs({v}) == math.inf:")
+            self.line(f"        chk[{_checks.SLOT['inf']}] = 1")
+
+
+# the ops whose numba helpers return a NaN constant (_sqrt, _rsqrt, _log, _div, _os_finish): LLVM may
+# fold that constant into the hardware result in a vectorized loop and keep it in the scalar one
+_NAN_CONSTANT_OPS = ("sqrt", "rsqrt", "log", "div", "osum")
+
+
+def _makes_nan_constant(e: Expr) -> bool:
+    """True when an op of ``e`` is one of _NAN_CONSTANT_OPS (division by a constant included).
+    A walk over the expression graph with each shared node visited once (chains are long)."""
+    todo, seen = [e], set()
+    while todo:
+        x = todo.pop()
+        if id(x) in seen:
+            continue
+        seen.add(id(x))
+        if isinstance(x, Unary):
+            kids = (x.x,)
+        elif isinstance(x, Binary):
+            kids = (x.a, x.b)
+        elif isinstance(x, Where):
+            kids = (x.cond, x.a, x.b)
+        elif isinstance(x, Reduce):
+            kids = (x.body,)
+        else:
+            continue
+        if getattr(x, "op", None) in _NAN_CONSTANT_OPS:
+            return True
+        todo.extend(kids)
+    return False
+
 
 _ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
+# unary ops whose code is one C library call, moved out of a flat loop by vector_math
+_VECTOR_MATH = ("exp", "erf", "tanh", "expm1", "cos", "sin")
+_GELU_C = 0.7071067811865475   # cpu_vexp.GELU_C: 1 / sqrt(2) in torch's erf GELU
 
 
 def generate(k: Kernel, opts) -> str:
@@ -1151,11 +2106,38 @@ def generate(k: Kernel, opts) -> str:
     args += [f"S_{s.name}" for s in sorted(k.symbols(), key=lambda s: s.name)]
     if g.checks:
         args.append("chk")    # int32 flag words (kernel/checks.py)
-    for o in k.outputs:
-        g.emit_output(o)
+    if g.fused_ok():
+        g.emit_fused(k.outputs)
+    else:
+        for o in k.outputs:
+            g.emit_output(o)
     body = "\n".join(g.lines)
+    if g.nan_used:
+        head += _NAN_HEADER
+        if "_ndivc(" in body:
+            head += _NAN_CHECK_HEADER
+    if g.uses_wide:
+        head += "from truestar.kernel.cpu_wide import wide as _wide\n\n\n"
+    if g.uses_vexp:
+        head += "from truestar.kernel import cpu_vexp as _vx\n\n\n"
+    if g.uses_bits:
+        head += ("from truestar.kernel.cpu_bits import f32bits as _f32bits, f64bits as _f64bits, "
+                 "div as _bdiv, sqrt as _bsqrt, rowsum16 as _rowsum16, rowsumsq16 as _rowsumsq16\n\n\n")
+    if g.uses_rowcopy:
+        head += ("from truestar.kernel.cpu_shared import rowcopy32 as _rowcopy32, rowcopy64 as _rowcopy64, "
+                 "rowfill32 as _rowfill32, rowfill64 as _rowfill64\n\n\n")
     if g.uses_shared:
+        import re
+        used = sorted(set(re.findall(r"_sh\.(\w+)\(", body)))
+        # the shared kernels are external symbols of the kernel (cpu_shared.need): registered
+        # here, before numba compiles kern or loads it from its cache
         head += ("from numpy.lib.stride_tricks import as_strided as _as_strided\n"
-                 "from truestar.kernel import cpu_shared as _sh\n\n\n")
-    return (head + "@numba.njit(parallel=True, cache=True, fastmath=False)\n"
+                 "from truestar.kernel import cpu_shared as _sh\n"
+                 + "".join(f"_sh.need({n!r})\n" for n in used) + "\n\n")
+    # a body without a parallel loop of its own (one call of a shared kernel, contract32: its loops
+    # run in parallel inside cpu_shared) is compiled serial: parallel=True there only made numba
+    # warn (NumbaPerformanceWarning, "no transformation for parallel execution was possible")
+    # opts serial: the same body compiled serial (CompiledKernel.serial_kern, for tiny launches)
+    par = "True" if "numba.prange(" in body and not opts.get("serial") else "False"
+    return (head + f"@numba.njit(parallel={par}, cache=True, fastmath=False)\n"
             + f"def kern({', '.join(args)}):\n{body}\n")

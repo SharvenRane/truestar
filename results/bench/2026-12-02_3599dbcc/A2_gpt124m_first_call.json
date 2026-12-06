@@ -1,0 +1,599 @@
+{
+ "args": {
+  "model": "gpt",
+  "dim": 768,
+  "depth": 12,
+  "heads": 12,
+  "vocab": 50304,
+  "ctx": 1024,
+  "batch": 2,
+  "steps": 2,
+  "out": "<local_path>",
+  "max_seconds": 0,
+  "batch_total": 2
+ },
+ "torch": "2.11.0+cu128",
+ "device": "NVIDIA GeForce RTX 5070 Ti",
+ "total_mb": 16302.5625,
+ "after_init_mb": 1870.46923828125,
+ "peak_after_step0_mb": 12265.080078125,
+ "peak_after_step1_mb": 12265.080078125,
+ "step_s": [
+  34.32361960000708,
+  0.7522133000020403
+ ],
+ "ok": true,
+ "wall_s": 633.0072706000064,
+ "peak_mb": 12265.080078125,
+ "fault_stack": null,
+ "decisions": [
+  [
+   "gpu_room MB",
+   342.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   288.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1485.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   318.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   270.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1497.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   296.7,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1473.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   296.7,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1473.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   296.7,
+   true
+  ],
+  [
+   "gpu_room MB",
+   296.7,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1473.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   1473.8,
+   true
+  ],
+  [
+   "gpu_room MB",
+   3242.3,
+   true
+  ]
+ ],
+ "estimates": [
+  [
+   "program estimate MB",
+   null,
+   7402.0
+  ]
+ ],
+ "large_room_asks": [
+  [
+   "gpu_room MB",
+   3242.3,
+   true
+  ],
+  [
+   "gpu_room MB",
+   2358.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   3242.3,
+   true
+  ],
+  [
+   "gpu_room MB",
+   2358.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   7402.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   3701.0,
+   true
+  ],
+  [
+   "gpu_room MB",
+   3701.0,
+   true
+  ]
+ ],
+ "rows": {
+  "program reference run": {
+   "calls": 4,
+   "max_extra_mb": 7373.48974609375,
+   "max_peak_mb": 12191.39111328125,
+   "failed": 0
+  },
+  "kernel reference on GPU": {
+   "calls": 517,
+   "max_extra_mb": 5647.2578125,
+   "max_peak_mb": 9719.89306640625,
+   "failed": 0
+  },
+  "kernel check": {
+   "calls": 1069,
+   "max_extra_mb": 5647.2578125,
+   "max_peak_mb": 9719.89306640625,
+   "failed": 0
+  },
+  "region check": {
+   "calls": 1060,
+   "max_extra_mb": 1768.5029296875,
+   "max_peak_mb": 5693.76025390625,
+   "failed": 0
+  },
+  "lean_test (50304, 768)": {
+   "calls": 6,
+   "max_extra_mb": 338.3779296875,
+   "max_peak_mb": 5295.26318359375,
+   "failed": 0
+  },
+  "compare_chunked (50304, 768)": {
+   "calls": 26,
+   "max_extra_mb": 268.59423828125,
+   "max_peak_mb": 9649.7353515625,
+   "failed": 0
+  },
+  "compare_torch (50304, 768)": {
+   "calls": 26,
+   "max_extra_mb": 268.59423828125,
+   "max_peak_mb": 9649.7353515625,
+   "failed": 0
+  },
+  "compare_torch (2, 1024, 3072)": {
+   "calls": 72,
+   "max_extra_mb": 96.00244140625,
+   "max_peak_mb": 3440.3681640625,
+   "failed": 0
+  },
+  "compare_torch (3, 2, 12, 1024, 64)": {
+   "calls": 12,
+   "max_extra_mb": 72.00244140625,
+   "max_peak_mb": 3373.623046875,
+   "failed": 0
+  },
+  "compare_torch (2048, 768)": {
+   "calls": 3,
+   "max_extra_mb": 56.00244140625,
+   "max_peak_mb": 3630.12548828125,
+   "failed": 0
+  },
+  "compare_torch (768, 3072)": {
+   "calls": 168,
+   "max_extra_mb": 36.75244140625,
+   "max_peak_mb": 9418.0185546875,
+   "failed": 0
+  },
+  "compare_torch (3072, 768)": {
+   "calls": 168,
+   "max_extra_mb": 36.75244140625,
+   "max_peak_mb": 9418.0185546875,
+   "failed": 0
+  },
+  "compare_torch (2, 1024, 768)": {
+   "calls": 346,
+   "max_extra_mb": 24.00244140625,
+   "max_peak_mb": 3335.380859375,
+   "failed": 0
+  },
+  "compare_torch (2, 12, 1024, 64)": {
+   "calls": 24,
+   "max_extra_mb": 24.00244140625,
+   "max_peak_mb": 3104.1552734375,
+   "failed": 0
+  },
+  "compare_torch (1024, 768)": {
+   "calls": 6,
+   "max_extra_mb": 12.00244140625,
+   "max_peak_mb": 9394.0185546875,
+   "failed": 0
+  },
+  "compare_torch (768, 768)": {
+   "calls": 384,
+   "max_extra_mb": 9.75244140625,
+   "max_peak_mb": 9391.0185546875,
+   "failed": 0
+  },
+  "compare_torch (50304,)": {
+   "calls": 6,
+   "max_extra_mb": 1.15380859375,
+   "max_peak_mb": 2531.4443359375,
+   "failed": 0
+  },
+  "compare_torch (2, 12, 1024)": {
+   "calls": 12,
+   "max_extra_mb": 0.56494140625,
+   "max_peak_mb": 3092.7177734375,
+   "failed": 0
+  },
+  "compare_torch (2, 3072)": {
+   "calls": 12,
+   "max_extra_mb": 0.09619140625,
+   "max_peak_mb": 3281.5322265625,
+   "failed": 0
+  },
+  "compare_torch (3072,)": {
+   "calls": 108,
+   "max_extra_mb": 0.07275390625,
+   "max_peak_mb": 9382.0654296875,
+   "failed": 0
+  },
+  "compare_torch (2, 1024, 1)": {
+   "calls": 50,
+   "max_extra_mb": 0.03369140625,
+   "max_peak_mb": 3140.0458984375,
+   "failed": 0
+  },
+  "compare_torch (2, 1, 768)": {
+   "calls": 50,
+   "max_extra_mb": 0.02587890625,
+   "max_peak_mb": 3293.4453125,
+   "failed": 0
+  },
+  "compare_torch (2, 768)": {
+   "calls": 60,
+   "max_extra_mb": 0.02587890625,
+   "max_peak_mb": 3272.40625,
+   "failed": 0
+  },
+  "compare_torch (768,)": {
+   "calls": 696,
+   "max_extra_mb": 0.02001953125,
+   "max_peak_mb": 9382.0302734375,
+   "failed": 0
+  },
+  "compare_torch (1, 1, 768)": {
+   "calls": 50,
+   "max_extra_mb": 0.01416015625,
+   "max_peak_mb": 3293.416015625,
+   "failed": 0
+  },
+  "compare_torch ()": {
+   "calls": 32,
+   "max_extra_mb": 0.005859375,
+   "max_peak_mb": 9382.02197265625,
+   "failed": 0
+  },
+  "kernel reference on CPU": {
+   "calls": 552,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3492.1279296875,
+   "failed": 0
+  },
+  "compare_numpy (1, 1, 768)": {
+   "calls": 50,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3293.39013671875,
+   "failed": 0
+  },
+  "compare_numpy (768,)": {
+   "calls": 924,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3492.1279296875,
+   "failed": 0
+  },
+  "compare_numpy (3072,)": {
+   "calls": 96,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3474.140625,
+   "failed": 0
+  },
+  "compare_numpy (1024, 768)": {
+   "calls": 7,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 2983.9267578125,
+   "failed": 0
+  },
+  "compare_numpy (1024,)": {
+   "calls": 3,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 2529.95947265625,
+   "failed": 0
+  },
+  "compare_numpy (1,)": {
+   "calls": 399,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 2530.24267578125,
+   "failed": 0
+  },
+  "lean_test (1,)": {
+   "calls": 399,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 2530.24267578125,
+   "failed": 0
+  },
+  "compare_numpy ()": {
+   "calls": 569,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 2530.24267578125,
+   "failed": 0
+  },
+  "compare_numpy (768, 768)": {
+   "calls": 288,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3451.58154296875,
+   "failed": 0
+  },
+  "_end_to_end_device": {
+   "calls": 1,
+   "max_extra_mb": 0.0,
+   "max_peak_mb": 3777.87841796875,
+   "failed": 0
+  }
+ }
+}

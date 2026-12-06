@@ -9,12 +9,14 @@ Attributes: ``label_smoothing`` (float, must be 0: smoothing takes the unfused c
 ``ignore_index`` (int), ``reduction`` ("mean" or "sum").
 
 Semantics, the same on every path (the reference, the lowering, the CUDA kernel, the CPU
-fallback): a row whose target equals ``ignore_index`` adds 0 and is not counted; a row whose
-target is outside [0, C) and is not ``ignore_index`` adds 0 and is counted (as the unfused
-one hot pick does); "mean" over no counted row is 0/0 = NaN, like torch.
+fallback): a row whose target equals ``ignore_index`` adds 0 and is not counted; "mean" over no
+counted row is 0/0 = NaN, like torch. A target outside [0, C) that is not ``ignore_index`` is refused
+at run time, as torch refuses it (the reference raises, compiled steps raise TS504 after the run).
+The kernels and the lowering still give such a row 0 rather than read out of
+bounds, but no result of a run with one is returned.
 
-The lowering (the op as its definition in IR ops) serves forward mode (jvp, and a Hessian, which
-is forward over reverse) and vmap; the reverse pass keeps the op whole and uses the grad rule.
+The lowering (the op as its definition in IR ops) serves forward mode (pushforward, and a Hessian, which
+is forward over reverse) and batched; the reverse pass keeps the op whole and uses the grad rule.
 """
 
 from __future__ import annotations
@@ -73,10 +75,23 @@ def reduce_rows(nll: torch.Tensor, counted: torch.Tensor, reduction: str) -> tor
     return total
 
 
+def check_targets(op: str, target: torch.Tensor, classes: int, ignore_index: int) -> None:
+    """Every target a class in [0, classes) or ``ignore_index``, as torch requires (
+    a label outside the classes trained on a loss of 0 for its row, still counted in the mean)."""
+    from .core import IRError
+    t = target.to(torch.int64)
+    bad = (t != ignore_index) & ((t < 0) | (t >= classes))
+    if bool(bad.any()):
+        first = int(bad.reshape(-1).nonzero()[0])
+        raise IRError(f"[TS504] {op}: target {int(t.reshape(-1)[first])} at position {first} is out of range "
+                      f"for {classes} classes (and is not ignore_index {ignore_index})")
+
+
 @reference.impl(OP)
 def _ref(attrs, args, shape):
     logits, target = args
-    nll, counted = rows(logits.to(reference.COMPUTE_DTYPE), target, int(attrs.get("ignore_index", -100)))
+    check_targets(OP, target, logits.shape[1], int(attrs.get("ignore_index", -100)))
+    nll, counted = rows(logits.to(reference.compute_dtype()), target, int(attrs.get("ignore_index", -100)))
     return reduce_rows(nll, counted, attrs["reduction"])
 
 
@@ -287,7 +302,8 @@ def linear_reference(x, w, b, target, reduction: str, ignore_index: int, grads: 
 @reference.impl(LINEAR_OP)
 def _linear_ref(attrs, args, shape):
     x, w, b, target = args
-    dt = reference.COMPUTE_DTYPE
+    check_targets(LINEAR_OP, target, w.shape[0], int(attrs.get("ignore_index", -100)))
+    dt = reference.compute_dtype()
     out = linear_reference(x.to(dt), w.to(dt), None if b is None else b.to(dt), target, attrs["reduction"],
                            int(attrs.get("ignore_index", -100)), bool(attrs.get("grads", False)),
                            logits_dtype=attrs.get("logits_dtype"))
@@ -400,3 +416,78 @@ def linear_head(nodes, logits):
         return None
     drop.append(m)
     return m, drop
+
+
+def fuse_linear_heads(prog):
+    """``prog`` with every ``fused_cross_entropy`` whose logits come from a linear head (through
+    reshapes and float casts that nothing else reads) turned into one ``linear_cross_entropy`` that
+    never holds the [N, C] logits, their log probabilities or their gradient. The loss value keeps its
+    name and identity; the head's input is reshaped to [N, D] first when it has more dims. Every other
+    node is kept as it was, in its order. TRUESTAR_LINEAR_CROSS_ENTROPY=0 returns ``prog`` itself.
+
+    A training step (fitting.train_step) runs this on its forward program before the reverse pass:
+    ``nn.cross_entropy`` emits ``fused_cross_entropy``, and ``linear_cross_entropy``'s gradient rule
+    then gives the loss and the head's gradients from one walk over the rows in blocks."""
+    import dataclasses
+
+    from .core import Node, Value
+    if not linear_enabled() or not any(n.op == OP for n in prog.nodes):
+        return prog
+    names = {v.name for v in list(prog.inputs) + list(prog.params)}
+    for n in prog.nodes:
+        names.update(o.name for o in n.outputs)
+
+    def fresh(base):
+        name, k = base, 0
+        while name in names:
+            k += 1
+            name = f"{base}_{k}"
+        names.add(name)
+        return name
+
+    outs = {id(v) for v in prog.outputs}
+    nodes = list(prog.nodes)
+    changed = False
+    for n in [m for m in prog.nodes if m.op == OP and not m.extra_outputs]:
+        if float(n.attrs.get("label_smoothing", 0.0)) != 0.0:
+            continue
+        logits, target = n.inputs
+        if id(logits) in outs:
+            continue
+        head = linear_head([m for m in nodes if m is not n], logits)
+        if head is None:
+            continue
+        lin, drop = head
+        if any(id(o) in outs for m in drop for o in m.outputs):
+            continue
+        x, w, b = lin.inputs
+        rows = logits.type.shape[0]
+        new = []
+        if x.type.rank != 2:
+            t = shapes.infer("reshape", [x.type], {"shape": [rows, w.type.shape[1]]})
+            xr = Value(fresh("ce_head_rows"), t, "op")
+            new.append(Node("reshape", (x,), {"shape": [rows, w.type.shape[1]]}, xr, lin.source))
+            x = xr
+        attrs = {"reduction": n.attrs["reduction"], "ignore_index": int(n.attrs.get("ignore_index", -100))}
+        if n.output.type.dtype != x.type.dtype:
+            attrs["out_dtype"] = n.output.type.dtype
+        if torch.finfo(lin.output.type.dtype).bits < 32:     # the 16 bit logits' overflow is kept
+            attrs["logits_dtype"] = lin.output.type.dtype
+        t = shapes.infer(LINEAR_OP, [x.type, w.type, None if b is None else b.type, target.type], attrs)
+        if not t.same_as(n.output.type):
+            continue
+        new.append(Node(LINEAR_OP, (x, w, b, target), attrs, n.output, lin.source or n.source))
+        gone = {id(m) for m in drop}
+        out = []
+        for m in nodes:
+            if m is n:
+                out.extend(new)
+            elif id(m) not in gone:
+                out.append(m)
+        nodes = out
+        changed = True
+    if not changed:
+        return prog
+    fused = dataclasses.replace(prog, nodes=nodes)
+    fused.verify()
+    return fused

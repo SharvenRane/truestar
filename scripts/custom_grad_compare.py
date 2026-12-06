@@ -66,7 +66,7 @@ def run_torch(bug):
 
 
 def run_truestar(bug):
-    @truestar.function
+    @truestar.native
     def affine(x: Tensor["B", 4], w: Tensor[4], b: Tensor[4]) -> Tensor["B", 4]:
         return ops.tanh(x * w) + b
 

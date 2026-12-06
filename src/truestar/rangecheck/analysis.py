@@ -70,7 +70,26 @@ def parse_source(src: str) -> Where:
 
 @dataclass
 class Site:
-    """One place where the target leaves its format's range or precision."""
+    """One place where the target leaves its format's range or precision.
+
+    Args:
+        kind: ``overflow``, ``hidden_overflow``, ``near_overflow``, ``underflow``, ``precision_loss``,
+            ``constant_saturated`` or ``hidden_in_fused``.
+        node: the IR node, or None.
+        value: the IR value name, plus the hidden intermediate's name when hidden.
+        op: the IR op.
+        where: the ATen op, source line and module the node came from.
+        peak: observed float64 peak magnitude.
+        headroom_bits: log2(max / peak); negative overflows by that many bits.
+        static_peak: static interval bound of the magnitude (inf when no rule proves anything).
+        static_headroom_bits: headroom of the static bound.
+        share_below_normal: share of nonzero values below the format's smallest normal.
+        precision_bits: correct bits the op keeps when replayed alone with inputs rounded to the format.
+        hidden: name of the hidden intermediate, empty for a stored value.
+        effect: ``harmful``, ``benign`` or ``untested``.
+        origin: True when every float input is inside the range, so this op is where the value leaves it.
+        remedy: the remedy chosen for it, empty if none.
+    """
 
     kind: str               # overflow, hidden_overflow, near_overflow, underflow, precision_loss,
     #                         constant_saturated, hidden_in_fused
@@ -91,9 +110,11 @@ class Site:
 
     @property
     def proven(self) -> bool:
+        """True when the static bound fits the format, so the value is safe for every input in the box."""
         return math.isfinite(self.static_headroom_bits) and self.static_headroom_bits >= 0
 
     def as_dict(self) -> Dict[str, Any]:
+        """The site as a JSON ready dict, with its source location flattened in."""
         w = self.where
         return {
             "kind": self.kind, "value": self.value, "op": self.op, "hidden": self.hidden or None,
@@ -124,6 +145,24 @@ class Attempt:
 
 @dataclass
 class RangeReport:
+    """The result of `range_check`.
+
+    Args:
+        model_name: name shown for the model.
+        target: the target emulated.
+        headroom_bits: the near overflow margin used.
+        status: ``ok``, ``at_risk``, ``overflow`` or ``remedied``.
+        sites: findings.
+        info: range events that changed nothing on the calibration inputs, and other information.
+        twin: the range unlimited twin's outputs compared with float64.
+        target_run: the target's outputs compared with float64.
+        attempts: the remedies tried.
+        chosen: the first remedy that passed, or None.
+        counts: float values, values proven safe statically, and values safe on calibration only.
+        seconds: wall time per phase and in total.
+        calibration: number of calibration inputs.
+    """
+
     model_name: str
     target: Target
     headroom_bits: float
@@ -140,6 +179,7 @@ class RangeReport:
 
     @property
     def codes(self) -> List[str]:
+        """Distinct TS3xx codes of the report, in order: one per site kind, then TS309 and the run codes."""
         out: List[str] = []
         for c in [_KIND_CODE.get(s.kind) for s in self.sites] + ["TS309" for _ in self.info[:1]] + self._run_codes():
             if c and c not in out:
@@ -161,11 +201,21 @@ class RangeReport:
         return codes
 
     def to_text(self, top: int = 12) -> str:
+        """The report as human readable text, as printed by ``truestar range``.
+
+        Args:
+            top: the most sites to list.
+        """
         from .output import report_text
 
         return report_text(self, top)
 
     def to_agent(self, model_file: Optional[str] = None) -> Dict[str, Any]:
+        """The ``--format agent`` JSON document (exit_code 0 when the status is ok, else 1).
+
+        Args:
+            model_file: the model file checked, written as an absolute path and used in next actions.
+        """
         from .output import report_agent
 
         return report_agent(self, model_file)
@@ -207,7 +257,22 @@ def range_check(model, inputs, target: str = "fp16", headroom_bits: float = 1.0,
                 calibration: Optional[Sequence] = None, remedies: bool = True,
                 model_name: Optional[str] = None, program: Optional[Program] = None) -> RangeReport:
     """Run the range analysis. ``inputs`` are the forward arguments (as for `truestar check`);
-    ``calibration`` optionally a list of more forward argument tuples of the same shapes."""
+    ``calibration`` optionally a list of more forward argument tuples of the same shapes.
+
+    Args:
+        model: the nn.Module to analyse; imported to the tensor IR with torch.export unless `program` is given.
+        inputs: a tensor, a tuple of tensors, or a list of forward argument tuples.
+        target: a name in `TARGETS` (``fp16``, ``bf16``, ``fp8-e4m3``, ``fp8-e5m2``, ``ane``, ``webgpu-f16``);
+            an unknown name raises ValueError.
+        headroom_bits: a peak within this many bits of the format's largest value is a near overflow.
+        calibration: more forward argument tuples, each observed and emulated like `inputs`.
+        remedies: when the target fails, build and verify remedies (rescale, float32 regions, clamps).
+        model_name: name shown in the report (default the program's name).
+        program: an already imported IR program to analyse instead of importing `model`.
+
+    Returns:
+        A `RangeReport`.
+    """
     from .. import ir
 
     tgt = get_target(target)

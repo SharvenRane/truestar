@@ -2,7 +2,7 @@
 
 > History: the dated log this page held until 2026-11-28, kept as written (measurements, design notes, decisions). The current guide is [../COMPILER.md](../COMPILER.md). Numbers here are from their dates and may be superseded.
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 The compiler connects the two halves of Truestar that existed side by side: the shape typed tensor
 IR (docs/IR.md, the importer, the native front end, the export format) and the kernel layer
@@ -28,7 +28,7 @@ from truestar.compiler import CompiledExecutor, compile_program
 # 1. the executor seam of native functions
 ex = CompiledExecutor("cuda", dtype="float32")           # or "cpu"; dtype float32, float16, bfloat16
 
-@truestar.function(executor=ex)
+@truestar.native(executor=ex)
 def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
     h = ops.zeros((x.shape[0], 32))
     for t in range(x.shape[1]):          # a loop over a symbolic length
@@ -279,7 +279,7 @@ max and sum), and threw it away; the backward then ran a pass over all keys to g
   drop and remake one value per step, so the attention output stays its kernel's one output).
 
 The backward of this branch does not take `lse=` yet (it arrives with the flash style backward of
-`wt/gapattnbwd`, commit d45d3b6), so here the path is exercised by tests that put a backward with
+commit d45d3b6), so here the path is exercised by tests that put a backward with
 the argument in place. Run against that branch's backward (its module loaded over this one's,
 nothing merged, 2026-11-28, RTX 5070 Ti): a training step of one attention block passed every
 float64 check with the forward's log sum exp read by the backward (largest region error 8.1e-7
@@ -661,7 +661,7 @@ input's order or decisions (comparisons, `argmax`, `argmin`, `sort` with `argsor
 and `median`, `topk`, max pool winners, `searchsorted`, `unique`) are keyed on their input values,
 so even within one process a record made on one input never stands for another order.
 
-Cost, measured on the OVH CPU box on toy sizes (INTEGRATION_LOG round 11, median of 7): 22 to 131
+Cost, measured on the OVH CPU box on toy sizes (median of 7): 22 to 131
 ms more on the first call of a restarted process than a trusted record. CUDA numbers:
 `reports/cachecheck.md`. Tests: `tests/test_compile_cache.py`.
 

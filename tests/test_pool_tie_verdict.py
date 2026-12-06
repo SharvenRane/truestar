@@ -142,7 +142,10 @@ def test_a_pool_winner_changed_on_a_near_tie_is_adjudicated_not_refused(device):
     [tie] = cp.near_ties
     assert tie["op"] == "max_pool2d_grad" and tie["at"] == [0, 0, 0, 0] and tie["count"] == 1 and tie["near"]
     assert tie["lhs_value"] == 3.0 and tie["rhs_value"] == 3.0 and tie["max_margin"] == 0.0
-    assert "max_pool2d_grad" in str(rec[0].message)
+    # the TS783 warning names the op (another warning may come first: with a Triton outside
+    # DIRECT_LAUNCH_VERSIONS the lean launch warns that it is off, Kaggle T4 on Triton 3.6.0)
+    near = [w for w in rec if issubclass(w.category, R.NearTieWarning)]
+    assert near and "max_pool2d_grad" in str(near[0].message)
     # the routing of this run was returned, and every output was held to its float32 noise bar
     assert float(out[0, 0, 1, 1]) == 3.0 and float(out[0, 0, 0, 0]) == 0.0
     assert all(r["error"] == 0.0 and r["bar"] < 2e-4 for r in cp.noise_bounds)

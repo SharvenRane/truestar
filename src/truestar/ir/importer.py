@@ -155,7 +155,7 @@ def whole_sizes(expr, ranges: Dict[str, Tuple[int, Optional[int]]], where: str):
         coeff, rest = arg.as_coeff_Mul()
         if not isinstance(rest, to_float):
             raise UnsupportedOpError(f"{where}: the size {trunc(arg)} is float arithmetic this importer cannot "
-                                     "write as an integer expression")
+                                     "write as an integer expression", code="TS2170")
         inner, f = whole_sizes(rest.args[0], ranges, where), float(coeff)
         if f >= 1 and f.is_integer():
             want = int(f) * inner
@@ -163,13 +163,13 @@ def whole_sizes(expr, ranges: Dict[str, Tuple[int, Optional[int]]], where: str):
             want = sympy.floor(inner / int(1.0 / f))
         else:
             raise UnsupportedOpError(f"{where}: a symbolic size scaled by {f} is supported for a whole factor or "
-                                     "its reciprocal only")
+                                     "its reciprocal only", code="TS2170")
         syms = sorted(inner.free_symbols, key=str)
         lo, hi = ranges.get(str(syms[0]), (1, None)) if len(syms) == 1 else (1, None)
         if len(syms) != 1 or hi is None or hi - lo >= _MAX_CHECKED_SIZES:
             raise UnsupportedOpError(f"{where}: the size int({f} * ({inner})) is float arithmetic; give its dim a "
                                      f"max (torch.export.Dim(name, max=...), at most {_MAX_CHECKED_SIZES} values) so "
-                                     "every value can be checked against the integer form")
+                                     "every value can be checked against the integer form", code="TS2170")
         v = np.arange(lo, hi + 1, dtype=np.int64)
         size = np.broadcast_to(np.asarray(sympy.lambdify(syms, inner, "numpy")(v)), v.shape)
         got = np.trunc(f * size.astype(np.float64)).astype(np.int64)
@@ -177,7 +177,8 @@ def whole_sizes(expr, ranges: Dict[str, Tuple[int, Optional[int]]], where: str):
         if not np.array_equal(got, exact):
             bad = int(v[np.argmax(got != exact)])
             raise UnsupportedOpError(f"{where}: at {syms[0]}={bad} PyTorch's int({f} * size) is not {want}: the float "
-                                     "product rounds across an integer, so the model's shapes change there")
+                                     "product rounds across an integer, so the model's shapes change there",
+                                     code="TS2170")
         return want
 
     return expr.replace(trunc, fix)
@@ -279,7 +280,7 @@ class _Ctx:
         if isinstance(x, torch.fx.Node):
             v = self.env[x.name]
             if isinstance(v, _Missing):
-                raise UnsupportedOpError(f"{_describe(self.node)} uses {v.reason}")
+                raise UnsupportedOpError(f"{_describe(self.node)} uses {v.reason}", code="TS2171")
             return v
         if isinstance(x, (list, tuple)):
             return [self.val(e) for e in x]
@@ -288,13 +289,13 @@ class _Ctx:
     def tensor(self, x: Any) -> Optional[Value]:
         v = self.val(x)
         if v is not None and not isinstance(v, Value):
-            raise UnsupportedOpError(f"{_describe(self.node)}: expected a tensor operand, got {v!r}")
+            raise UnsupportedOpError(f"{_describe(self.node)}: expected a tensor operand, got {v!r}", code="TS2171")
         return v
 
     def dim(self, x: Any) -> Dim:
         v = self.val(x)
         if isinstance(v, Value):
-            raise UnsupportedOpError(f"{_describe(self.node)}: a tensor is used as a size")
+            raise UnsupportedOpError(f"{_describe(self.node)}: a tensor is used as a size", code="TS2170")
         return norm_dim(v)
 
     def dims(self, xs: Sequence[Any]) -> List[Dim]:
@@ -329,7 +330,7 @@ class _Ctx:
             # time value as a 0 dim tensor, typed as PyTorch types a Python int next to ``like``
             lt = like.type.dtype
             return self.emit("dim_scalar", [], expr=norm_dim(v), dtype=lt if lt != torch.bool else torch.int64)
-        raise UnsupportedOpError(f"{_describe(self.node)}: unsupported operand {v!r}")
+        raise UnsupportedOpError(f"{_describe(self.node)}: unsupported operand {v!r}", code="TS2171")
 
     def emit(self, op: str, inputs: Sequence[Optional[Value]], **attrs: Any) -> Value:
         node = self.node
@@ -339,7 +340,7 @@ class _Ctx:
         except ShapeError as e:
             raise e.with_source(src) from None
         except UnsupportedOpError as e:
-            raise UnsupportedOpError(f"{src}: {e}") from None
+            raise UnsupportedOpError(f"{src}: {e}", code=getattr(e, "code", None) or "TS2171") from None
         out = Value(self.fresh(node.name), t, "op")
         self.nodes.append(Node(op, tuple(inputs), dict(attrs), out, src))
         return out
@@ -354,9 +355,9 @@ class _Ctx:
             missing = [s for s in expr.free_symbols if s not in self.sym_map]
             if missing:
                 raise UnsupportedOpError(f"{_describe(self.node)}: size depends on symbols {missing} that "
-                                         "are not input dims (data dependent shapes are not supported)")
+                                         "are not input dims (data dependent shapes are not supported)", code="TS2170")
             return norm_dim(whole_sizes(_plain_sympy(expr.subs(self.sym_map)), self.ranges, _describe(self.node)))
-        raise UnsupportedOpError(f"unexpected size {d!r}")
+        raise UnsupportedOpError(f"unexpected size {d!r}", code="TS2170")
 
     def meta_type(self, fake) -> TensorType:
         dims = tuple(self.ir_dim(d) for d in fake.shape)
@@ -418,8 +419,9 @@ def supported_aten_ops() -> List[str]:
     return sorted(k for k in HANDLERS if k.startswith("aten."))
 
 
-def _unsupported(c: _Ctx, why: str):
-    raise UnsupportedOpError(f"{_describe(c.node)}: {why}")
+def _unsupported(c: _Ctx, why: str, code: str = "TS860"):
+    """Refuse the node: TS860, a setting its lowering cannot express exactly, unless ``code`` says otherwise."""
+    raise UnsupportedOpError(f"{_describe(c.node)}: {why}", code=code)
 
 
 @aten("aten.conv2d.default")
@@ -442,16 +444,30 @@ def _convolution(c, a):
                   groups=a["groups"])
 
 
+def _recorded_float(c, xs):
+    """Operands of a product in the float dtype torch.export recorded for its result. They differ only in
+    a float64 copy of a model that casts its activations to float32 next to a float32 weight it
+    created (Inkling 2's router: .float() of the input, a weight that .double() made float64): the
+    product runs in float32 as in the model, never in the wider dtype."""
+    fake = c.node.meta.get("val")
+    want = getattr(fake, "dtype", None)
+    floats = {x.type.dtype for x in xs if x is not None and x.type.dtype.is_floating_point}
+    if want is None or not want.is_floating_point or len(floats) < 2:
+        return xs
+    return [x if x is None or not x.type.dtype.is_floating_point or x.type.dtype == want
+            else c.emit("cast", [x], dtype=want) for x in xs]
+
+
 @aten("aten.linear.default")
 def _linear(c, a):
-    return c.emit("linear", [c.tensor(a["input"]), c.tensor(a["weight"]), c.tensor(a["bias"])])
+    return c.emit("linear", _recorded_float(c, [c.tensor(a["input"]), c.tensor(a["weight"]), c.tensor(a["bias"])]))
 
 
 @aten("aten.mm.default", "aten.bmm.default", "aten.matmul.default")
 def _mm(c, a):
     x = c.tensor(a["self"])
     y = c.tensor(a["mat2"] if "mat2" in a else a["other"])
-    return c.emit("matmul", [x, y])
+    return c.emit("matmul", _recorded_float(c, [x, y]))
 
 
 @aten("aten.addmm.default")
@@ -699,6 +715,18 @@ def _reduce(op):
             x = _cast_if(c, x, torch.int64)      # torch sums bool and small integers as int64
         dim = a.get("dim")
         dims = None if dim is None else ([dim] if isinstance(dim, int) else list(dim))
+        r = x.type.rank
+        run = sorted({d % r for d in dims}) if dims is not None and r >= 3 else []
+        if op == "mean" and len(run) >= 2 and run[0] >= 1:
+            keep = bool(a.get("keepdim", False))
+            if run == list(range(run[0], run[-1] + 1)):
+                return image_mean(c, x, keep, run[0], run[-1] + 1)
+            # dims apart (x.mean((1, 3)) of [N, H, C, W]): the kept dims first, the reduced ones last
+            rest = [d for d in range(r) if d not in run]
+            m = image_mean(c, c.emit("permute", [x], dims=rest + run), False, len(rest), r)
+            if keep:
+                m = c.emit("reshape", [m], shape=[1 if d in run else x.type.shape[d] for d in range(r)])
+            return m
         return c.emit(op, [x], dims=dims, keepdim=bool(a.get("keepdim", False)))
     return fn
 
@@ -970,9 +998,33 @@ def _max_pool2d(c, a):
     return out
 
 
+def image_mean(c, x: Value, keepdim: bool, start: int = -2, stop: Optional[int] = None) -> Value:
+    """The mean over the adjacent dims ``start:stop`` (the last two by default) as one reduction: a
+    view of [..., H, W, ...] as [..., H * W, ...] and a mean over that one dim. A classifier's pooling
+    to one cell (and ``x.mean((-2, -1))``) is that mean, and so is a channels last image's
+    ``x.mean((1, 2))``; imported this way it is one reduced axis whose size a kernel binds from its
+    input whether H and W are fixed or symbolic, so a model over images of any size runs on one
+    compile with the static compile's bits (shapes03; as two reductions the second kernel had no
+    input carrying W, on the CPU too when the dims are not the last two, shapes03b)."""
+    shape = list(x.type.shape)
+    r = len(shape)
+    start = start % r
+    stop = r if stop is None else stop
+    n = shape[start]
+    for d in shape[start + 1:stop]:
+        n = n * d
+    flat = c.emit("reshape", [x], shape=shape[:start] + [n] + shape[stop:])
+    m = c.emit("mean", [flat], dims=[start], keepdim=False)
+    return c.emit("reshape", [m], shape=shape[:start] + [1] * (stop - start) + shape[stop:]) if keepdim else m
+
+
 @aten("aten.adaptive_avg_pool2d.default", "aten._adaptive_avg_pool2d.default")
 def _adaptive_avg_pool2d(c, a):
-    return c.emit("adaptive_avg_pool2d", [c.tensor(a["self"])], output_size=c.dims(a["output_size"]))
+    x = c.tensor(a["self"])
+    size = c.dims(a["output_size"])
+    if list(size) == [1, 1] and x.type.rank >= 3:
+        return image_mean(c, x, True)
+    return c.emit("adaptive_avg_pool2d", [x], output_size=size)
 
 
 @aten("aten.sym_size.int")
@@ -1404,9 +1456,9 @@ def _view_as(c, a):
 
 @aten("aten.as_strided.default")
 def _as_strided(c, a):
-    """Only the case that is a plain reshape: a contiguous input, offset 0, and the contiguous strides
-    of the new size (strides of size 1 dims do not matter). Anything else reads memory the IR has no
-    notion of and is refused."""
+    """A plain reshape (a contiguous input, offset 0, the contiguous strides of the new size; strides of
+    size 1 dims do not matter), or with fixed sizes a gather of the input's elements (_strided_gather).
+    A view that reads memory outside the input's elements is refused: the IR has no notion of it."""
     x = c.tensor(a["self"])
     size, stride = c.dims(a["size"]), c.dims(a["stride"])
     offset = a.get("storage_offset")
@@ -1420,10 +1472,65 @@ def _as_strided(c, a):
         want.insert(0, norm_dim(acc))
         acc = acc * sympy.sympify(d)
     same = all(dims_equal(d, 1) or dims_equal(s, w) for d, s, w in zip(size, stride, want))
-    if not (contiguous and (offset in (None, 0)) and same):
-        _unsupported(c, f"as_strided(size={size}, stride={stride}, offset={offset}) is not a plain reshape of "
-                        "a contiguous tensor; general strided views are not supported")
-    return _reshape_if(c, x, size)
+    if contiguous and (offset in (None, 0)) and same:
+        return _reshape_if(c, x, size)
+    # import03 (2026-11-30): a general strided view with fixed sizes (Longformer's overlapping chunks)
+    # is a gather. The input's own elements sit at storage positions offset_x + sum(j_k * stride_x_k)
+    # (its strides as torch.export recorded them); the view's element (i0, i1, ...) reads position
+    # offset + sum(i_k * stride_k). Each such position is mapped back to the input element stored there,
+    # a constant table read with index_select. Taken only when every position read holds an element of
+    # the input (no read of memory around it) and no two input elements share a position.
+    got = _strided_gather(c, x, fake, size, stride, offset)
+    if got is not None:
+        return got
+    _unsupported(c, f"as_strided(size={size}, stride={stride}, offset={offset}) is not a plain reshape of "
+                    "a contiguous tensor, and not a fixed size view whose reads stay inside it; general "
+                    "strided views are not supported")
+
+
+def _strided_positions(size, stride, start) -> torch.Tensor:
+    """The storage position of every element of a strided view, in row major order."""
+    pos = torch.full(tuple(size), start, dtype=torch.int64)
+    for k, (d, st) in enumerate(zip(size, stride)):
+        shape = [1] * len(size)
+        shape[k] = d
+        pos = pos + (torch.arange(d, dtype=torch.int64) * st).reshape(shape)
+    return pos
+
+
+def _strided_gather(c, x: Value, fake, size, stride, offset) -> Optional[Value]:
+    """as_strided as a gather of x's elements, or None when some read is not one of them."""
+    if fake is None or not all(isinstance(v, int) for v in list(size) + list(stride) + list(x.type.shape)):
+        return None
+    try:
+        xs, xt, xo = [int(d) for d in fake.shape], [int(t) for t in fake.stride()], int(fake.storage_offset())
+    except Exception:  # noqa: BLE001  (symbolic strides: not a fixed layout)
+        return None
+    if offset is not None and not isinstance(offset, int):
+        return None
+    numel = 1
+    for d in xs:
+        numel *= d
+    if numel == 0 or numel > (1 << 24):
+        return None
+    held = _strided_positions(xs, xt, xo).reshape(-1)
+    lo, hi = int(held.min()), int(held.max())
+    if hi - lo + 1 > 4 * numel + 64:
+        return None
+    where = torch.full((hi - lo + 1,), -1, dtype=torch.int64)
+    where[held - lo] = torch.arange(numel, dtype=torch.int64)
+    if int((where >= 0).sum()) != numel:          # two elements of x share a position (an expanded input)
+        return None
+    reads = _strided_positions(size, stride, xo if offset is None else offset).reshape(-1)
+    if reads.numel() and (int(reads.min()) < lo or int(reads.max()) > hi):
+        return None
+    table = where[reads - lo] if reads.numel() else reads
+    if table.numel() and int(table.min()) < 0:
+        return None
+    from .importer_gen import _declared
+    flat = _reshape_if(c, x, [numel])
+    index = _declared(c, "strided_positions", table, torch.int64)
+    return _reshape_if(c, c.emit("index_select", [flat, index], dim=0), list(size))
 
 
 @aten("aten.pad.default")
@@ -1546,8 +1653,13 @@ def _cumsum(c, a):
     x = c.tensor(a["self"])
     dtype = a.get("dtype")
     if dtype is not None:
+        if dtype == torch.int32:
+            # an int32 running sum (Kolibri 1.1's tie ranks): summed in int64 and cast back, the same
+            # bits as int32 accumulation, wraparound included (the cast keeps the low 32 bits)
+            s = c.emit("cumsum", [_cast_if(c, x, torch.int64)], dim=a["dim"])
+            return _cast_if(c, s, torch.int32)
         if not (dtype.is_floating_point or dtype == torch.int64):
-            _unsupported(c, f"cumsum with dtype={dtype} is not supported (float dtypes and int64 are)")
+            _unsupported(c, f"cumsum with dtype={dtype} is not supported (float dtypes, int64 and int32 are)")
         x = _cast_if(c, x, dtype)
     return c.emit("cumsum", [x], dim=a["dim"])
 
@@ -1722,7 +1834,7 @@ def _bind(node: torch.fx.Node) -> Dict[str, Any]:
         elif arg.has_default_value():
             out[arg.name] = arg.default_value
         else:
-            raise UnsupportedOpError(f"{_describe(node)}: missing argument {arg.name}")
+            raise UnsupportedOpError(f"{_describe(node)}: missing argument {arg.name}", code="TS2171")
     return out
 
 
@@ -1735,17 +1847,17 @@ def _check_inplace(node: torch.fx.Node, order: Dict[str, int]):
         raise UnsupportedOpError(f"{_describe(node)} mutates the program input or weight %{target.name}; "
                                  "the IR has value semantics and cannot express that (a model in training mode does this: "
                                  "import with training=True to make its buffers explicit state, or call "
-                                 "model.eval() before torch.export)")
+                                 "model.eval() before torch.export)", code="TS2169")
     me = order[node.name]
     for user in target.users:
         if user is not node and order[user.name] > me:
             raise UnsupportedOpError(f"{_describe(node)} mutates %{target.name}, which %{user.name} reads "
-                                     "afterwards; the IR has value semantics and cannot express that")
+                                     "afterwards; the IR has value semantics and cannot express that", code="TS2169")
     # Added 2026-11-24: the change is also visible through every other view of the same storage.
     root = _alias_root(target)
     if root.op == "placeholder" and root is not target:
         raise UnsupportedOpError(f"{_describe(node)} mutates a view of the program input or weight %{root.name}; "
-                                 "the IR has value semantics and cannot express that")
+                                 "the IR has value semantics and cannot express that", code="TS2169")
     _check_alias_family(node, order, root, skip={target.name})
 
 
@@ -1759,6 +1871,10 @@ def _check_inplace(node: torch.fx.Node, order: Dict[str, int]):
 # view or a program input) is refused.
 
 _VIEW_CHAIN = {"aten.slice.Tensor", "aten.select.int"}
+# torch.export writes a slice that covers the whole dim (x[..., :n] of a width n) as an alias: an in place
+# change of an alias of a fresh tensor is a change of the whole tensor (GLM 5 next's expand_kv with no
+# rotary part, import03 12-01); an alias of a view keeps the plain in place check
+_WHOLE_ALIAS = "aten.alias.default"
 _ALIAS_OPS = {
     "aten.view.default", "aten._unsafe_view.default", "aten.reshape.default", "aten.permute.default",
     "aten.transpose.int", "aten.t.default", "aten.expand.default", "aten.unsqueeze.default",
@@ -1784,6 +1900,14 @@ def _alias_source(n: torch.fx.Node) -> Optional[torch.fx.Node]:
         if _target_name(src) in _MULTI_VIEW_OPS and isinstance(src.args[0], torch.fx.Node):
             return src.args[0]
     return None
+
+
+def _whole_alias(n: torch.fx.Node) -> bool:
+    """An alias of a tensor that owns fresh storage (not a program input, not itself a view)."""
+    if _target_name(n) != _WHOLE_ALIAS or not n.args or not isinstance(n.args[0], torch.fx.Node):
+        return False
+    src = n.args[0]
+    return src.op != "placeholder" and _alias_source(src) is None
 
 
 def _alias_root(n: torch.fx.Node) -> torch.fx.Node:
@@ -1821,22 +1945,22 @@ def _check_alias_family(node: torch.fx.Node, order: Dict[str, int], root: torch.
             if u is not node and order[u.name] > me:
                 raise UnsupportedOpError(
                     f"{_describe(node)} changes the storage that %{m.name} shares, and %{u.name} reads "
-                    f"%{m.name} afterwards; the IR has value semantics and cannot express that")
+                    f"%{m.name} afterwards; the IR has value semantics and cannot express that", code="TS2169")
 
 
 def _plan_view_mutation(node: torch.fx.Node, order: Dict[str, int], last_mut: Dict[str, List[Tuple[int, str]]]):
     chain = []
     t = node.args[0]
-    while isinstance(t, torch.fx.Node) and _target_name(t) in _VIEW_CHAIN:
+    while isinstance(t, torch.fx.Node) and (_target_name(t) in _VIEW_CHAIN or (not chain and _whole_alias(t))):
         chain.append(t)
         t = t.args[0]
     base = t
     if not isinstance(base, torch.fx.Node):
-        raise UnsupportedOpError(f"{_describe(node)}: cannot find the tensor this view belongs to")
+        raise UnsupportedOpError(f"{_describe(node)}: cannot find the tensor this view belongs to", code="TS2169")
     if base.op == "placeholder":
         raise UnsupportedOpError(f"{_describe(node)} mutates a slice of the program input or weight %{base.name}; "
                                  "the IR has value semantics and cannot express that (a model in training mode "
-                                 "does this: call model.eval() before torch.export)")
+                                 "does this: call model.eval() before torch.export)", code="TS2169")
     root = base
     if _alias_source(base) is not None:
         # a base that only renames a fresh tensor (Gemma 3n: ``x = mul(..); x += y;
@@ -1847,7 +1971,8 @@ def _plan_view_mutation(node: torch.fx.Node, order: Dict[str, int], last_mut: Di
             root = _alias_source(root)
         if _alias_source(root) is not None:
             raise UnsupportedOpError(f"{_describe(node)} mutates a slice of %{base.name}, which is itself a view of "
-                                     f"%{_alias_source(base).name}; only slices of a fresh tensor can be rewritten")
+                                     f"%{_alias_source(base).name}; only slices of a fresh tensor can be rewritten",
+                                     code="TS2169")
     # a view taken before an in place change of its base is stale, unless every such change was
     # written through this same view: _scatter_back then updated the view's value too (Qwen3.5's
     # rotary embedding writes two slices of ``freq[0]`` one after the other, P60)
@@ -1856,7 +1981,7 @@ def _plan_view_mutation(node: torch.fx.Node, order: Dict[str, int], last_mut: Di
     if stale:
         raise UnsupportedOpError(f"{_describe(node)} mutates the view %{top}, which was taken before an "
                                  f"earlier in place change of %{base.name} through %{stale[-1]}; take the view "
-                                 "again after that change")
+                                 "again after that change", code="TS2169")
     _check_alias_family(node, order, root, skip={v.name for v in chain} | {base.name})
     return chain, base
 
@@ -1884,14 +2009,17 @@ def _scatter_back(c: "_Ctx", node: torch.fx.Node, chain, base: torch.fx.Node, re
     tv = c.val(chain[0])
     if not isinstance(result, Value) or result.type.rank != tv.type.rank or not all(
             dims_equal(a, b) for a, b in zip(result.type.shape, tv.type.shape)):
-        raise UnsupportedOpError(f"{_describe(node)}: the in place result does not have the view's shape")
+        raise UnsupportedOpError(f"{_describe(node)}: the in place result does not have the view's shape",
+                                 code="TS2169")
     result = _cast_if(c, result, tv.type.dtype)  # an in place op keeps the target's dtype
     cur = result
     for v in chain:
         parent = c.val(v.args[0])
         c.env[v.name] = cur
         a = _bind(v)
-        if _target_name(v) == "aten.slice.Tensor":
+        if _target_name(v) == _WHOLE_ALIAS:
+            pass                         # the view is the whole tensor: its new value is the parent's
+        elif _target_name(v) == "aten.slice.Tensor":
             cur = c.emit("slice_scatter", [parent, cur], **_slice_args(c, parent, a))
         else:
             cur = c.emit("select_scatter", [parent, cur], dim=a["dim"] % parent.type.rank, index=c.dim(a["index"]))
@@ -1992,7 +2120,7 @@ def _convert_graph(c: "_Ctx", graph: torch.fx.Graph, owner: torch.nn.Module,
             state_target = c.state_of[id(c.env[node.args[0].name])]   # num_batches_tracked += 1
         elif _INPLACE.match(tname):
             tgt = node.args[0]
-            if isinstance(tgt, torch.fx.Node) and _target_name(tgt) in _VIEW_CHAIN:
+            if isinstance(tgt, torch.fx.Node) and (_target_name(tgt) in _VIEW_CHAIN or _whole_alias(tgt)):
                 chain, base = _plan_view_mutation(node, order, last_mut)
             else:
                 _check_inplace(node, order)
@@ -2007,7 +2135,7 @@ def _convert_graph(c: "_Ctx", graph: torch.fx.Graph, owner: torch.nn.Module,
             fake = node.meta.get("val")
             if isinstance(fake, torch.Tensor):
                 expect = c.meta_type(fake)
-                if not result.type.same_as(expect):
+                if not result.type.agrees_with(expect, c.ranges):
                     raise IRError(f"internal error: the IR shape rule gives {result.type} but torch.export "
                                   f"recorded {expect} for {_describe(node)}")
     return outputs
@@ -2018,6 +2146,36 @@ def _convert_graph(c: "_Ctx", graph: torch.fx.Graph, owner: torch.nn.Module,
 # flat_apply wrapper around the mask function.
 _TRACED_TRANSFORM_CALLS = {"_add_batch_dim", "_remove_batch_dim", "_vmap_increment_nesting",
                            "_vmap_decrement_nesting", "lazy_load_decompositions"}
+
+
+def _plain_bool_checks(ep: "torch.export.ExportedProgram") -> "torch.export.ExportedProgram":
+    """Before a retrace (``run_decompositions``): a runtime check written as
+    ``_assert_scalar(cast_symbool_to_symint_guardless(item(b)) == 1)`` asserts ``item(b)`` itself.
+    torch 2.11 cannot replay the cast: the integer it makes from the unbacked bool is not tracked by
+    the retracing proxy mode ("Piecewise((1, Eq(u0, 1)), (0, True)) ... is not tracked with proxy"),
+    so a model that both builds a mask through vmap and checks a tensor (transformers'
+    ``torch_compilable_check`` of the image tokens, unlimited_ocr) could not be imported. The check is
+    kept, on the bool it was cast from (importer_text.lower_check lowers it to a ``require``)."""
+    from torch.fx.experimental.symbolic_shapes import cast_symbool_to_symint_guardless as cast
+    import operator
+    g = ep.graph_module.graph
+    changed = False
+    for node in list(g.nodes):
+        if not (node.op == "call_function" and node.target is operator.eq and len(node.args) == 2
+                and node.args[1] == 1 and isinstance(node.args[0], torch.fx.Node)
+                and node.args[0].op == "call_function" and node.args[0].target is cast):
+            continue
+        if not all(u.op == "call_function" and _target_name(u) == "aten._assert_scalar.default" for u in node.users):
+            continue
+        casted = node.args[0]
+        node.replace_all_uses_with(casted.args[0])
+        g.erase_node(node)
+        if not casted.users:
+            g.erase_node(casted)
+        changed = True
+    if changed:
+        ep.graph_module.recompile()
+    return ep
 
 
 def _apply_traced_transforms(ep: "torch.export.ExportedProgram") -> "torch.export.ExportedProgram":
@@ -2037,7 +2195,7 @@ def _apply_traced_transforms(ep: "torch.export.ExportedProgram") -> "torch.expor
 
     if not any(traced_transform(n) for n in ep.graph.nodes):
         return ep
-    return ep.run_decompositions({})
+    return _plain_bool_checks(ep).run_decompositions({})
 
 
 def _torch_decomposition(target):
@@ -2095,6 +2253,17 @@ def _decompose_unknown(ep: "torch.export.ExportedProgram") -> "torch.export.Expo
     return ep
 
 
+_WIDE_UNSIGNED = tuple(getattr(torch, n) for n in ("uint16", "uint32", "uint64") if hasattr(torch, n))
+
+
+def _refuse_wide_unsigned(dtype: torch.dtype, what: str) -> None:
+    """uint16, uint32 and uint64 have no arithmetic in torch's CPU kernels, which the reference
+    runs: refused at import (TS2190) instead of a raw NotImplementedError at the first op."""
+    if dtype in _WIDE_UNSIGNED:
+        raise UnsupportedOpError(f"[TS2190] {what} has dtype {dtype}, which Truestar does not compute with; "
+                                 "cast it to int32 or int64 in the model (docs/DTYPES.md)")
+
+
 def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
                     dim_names: Optional[Dict[Tuple[str, int], str]] = None,
                     input_shapes: Optional[Dict[str, Sequence[Union[int, str]]]] = None,
@@ -2102,16 +2271,23 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
                     draw_plan=None, _decompose: bool = True) -> Program:
     """Convert an ExportedProgram to a shape checked IR program.
 
-    dim_names: names for dynamic input dims, keyed by (input name, axis). Defaults to "{input}_{axis}".
-    input_shapes: optional override of user input shapes (ints or symbol names). Every op is re shape
-      checked against the new shapes, so a mismatch is reported here, before anything runs.
-    training: import a training graph. Mutated buffers become explicit state (``Program.state``,
-      initial values in ``Program.state_init``), dropout reads the key input ``Program.key``.
     Random ops (rand, randn, randint and their _like forms) are keyed draws (importer_random.py,
-      docs/RANDOM.md): the program gets the int64 input ``Program.key`` after the user inputs.
-    seed: fix that key at import instead; the program then has no key input.
-    row_keys: the key input holds one key per batch row, shape [B].
-    draw_plan: the sites of the random ops, taken before ``ep`` was decomposed (import_module does it).
+    docs/RANDOM.md): the program gets the int64 input ``Program.key`` after the user inputs.
+
+    Args:
+        ep: the ExportedProgram.
+        name: the program name.
+        dim_names: names for dynamic input dims, keyed by (input name, axis). Defaults to
+            "{input}_{axis}".
+        input_shapes: optional override of user input shapes (ints or symbol names). Every op is re
+            shape checked against the new shapes, so a mismatch is reported here, before anything runs.
+        training: import a training graph. Mutated buffers become explicit state (``Program.state``,
+            initial values in ``Program.state_init``), dropout reads the key input ``Program.key``.
+        seed: fix the random key at import instead; the program then has no key input.
+        row_keys: the key input holds one key per batch row, shape [B].
+        draw_plan: the sites of the random ops, taken before ``ep`` was decomposed (import_module
+            does it).
+        _decompose: internal.
     """
     if seed is not None:
         from ..rng import as_i64
@@ -2119,7 +2295,7 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
     if row_keys and (seed is not None or training):
         raise UnsupportedOpError("row_keys=True takes one key per row as a program input, so it cannot be combined "
                                  "with " + ("seed=" if seed is not None else "training=True (dropout masks read one "
-                                            "scalar key)"))
+                                            "scalar key)"), code="TS023")
     from .refusals import check_exported
     check_exported(ep, name)    # MoE, chunked linear attention, chunked SSM: refused by name (TS940 to TS942)
     from .importer_random import draw_plan as plan_draws, match_draws
@@ -2127,7 +2303,7 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
         draw_plan = plan_draws(_inline_wrappers(ep.graph_module))
     from .importer_text import has_vmap
     if has_vmap(ep):            # torch.vmap inside the model (transformers' custom attention masks)
-        ep = ep.run_decompositions({})
+        ep = _plain_bool_checks(ep).run_decompositions({})
     else:
         ep = _apply_traced_transforms(ep)   # a flat_apply or other traced transform left in the graph
     if _decompose:   # ops without a handler: torch's decomposition, when all of it imports
@@ -2175,7 +2351,7 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
             continue
         if node.op == "call_function" and _target_name(node) == "aten.index.Tensor" and any(
                 isinstance(i, torch.fx.Node) and getattr(i.meta.get("val"), "dtype", None) in (torch.bool, torch.uint8)
-                for i in node.args[1]):
+                for i in node.args[1]) and not _foldable_mask_index(node):
             problems.append(f"  boolean mask indexing x[mask] at {_describe(node)} has a data dependent shape and is "
                             "not supported; keep the shape with torch.where(mask, x, fill) (the assignment "
                             "x[mask] = value is supported)")
@@ -2196,9 +2372,13 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
             problems.append(f"  the program mutates {spec.target} ({spec.kind.name}); export the model in "
                             "eval mode or import with training=True, the IR has value semantics")
     if problems:
-        raise UnsupportedOpError(f"truestar.ir cannot import {name} ({len(problems)} problem(s); nothing was "
-                                 "skipped):\n" + "\n".join(problems)
+        unknown = any(p.startswith("  unsupported op ") for p in problems)
+        err = UnsupportedOpError(("[TS2162] " if unknown else "") + f"truestar.ir cannot import {name} "
+                                 f"({len(problems)} problem(s); nothing was skipped):\n" + "\n".join(problems)
                                  + "\nSupported ATen ops: truestar.ir.supported_aten_ops()")
+        if unknown:     # an op with no lowering (TS2162); the other problems name their own fix
+            err.code = "TS2162"
+        raise err
 
     c = _Ctx(ep, name, check_against_export=input_shapes is None)
     c.training = training
@@ -2219,7 +2399,8 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
             continue
         fake = ph.meta.get("val")
         if not isinstance(fake, torch.Tensor):
-            raise UnsupportedOpError(f"input {ph.name} is a {type(fake).__name__}; only tensor inputs are supported")
+            raise UnsupportedOpError(f"input {ph.name} is a {type(fake).__name__}; only tensor inputs are supported",
+                                     code="TS023")
         for axis, d in enumerate(fake.shape):
             if isinstance(d, torch.SymInt) and is_a(d.node.expr, "Symbol") and d.node.expr not in c.sym_map:
                 nm = dim_names.get((ph.name, axis), f"{ph.name}_{axis}")
@@ -2252,6 +2433,7 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
                 t = TensorType(ph.meta["val"].dtype, tuple(dims))
             else:
                 t = c.meta_type(ph.meta["val"])
+            _refuse_wide_unsigned(t.dtype, f"input {ph.name}")
             v = Value(c.fresh(ph.name), t, "input")
             c.inputs.append(v)
             c.env[ph.name] = v
@@ -2264,8 +2446,9 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
         elif kind in ("BUFFER", "CONSTANT_TENSOR"):
             data = ep.constants[spec.target]
         else:
-            raise UnsupportedOpError(f"input {ph.name} of kind {kind} is not supported")
+            raise UnsupportedOpError(f"input {ph.name} of kind {kind} is not supported", code="TS023")
         data = data.detach()
+        _refuse_wide_unsigned(data.dtype, f"{kind.lower()} {spec.target}")
         if data.is_complex():   # a complex weight or buffer: stored in the pair layout (ir/fft.py)
             data = torch.view_as_real(data.resolve_conj()).clone()
         if spec.target in state_targets:   # explicit state: an input now, an output after the ops
@@ -2338,7 +2521,11 @@ def _state_buffers(ep) -> List[str]:
 
 
 def initial_state(prog: Program) -> List[torch.Tensor]:
-    """The state inputs of an imported training program at their starting values, in input order."""
+    """The state inputs of an imported training program at their starting values, in input order.
+
+    Args:
+        prog: a program imported with ``training=True``.
+    """
     return [prog.state_init[t].clone() for t, _, _ in getattr(prog, "state", [])]
 
 
@@ -2379,14 +2566,14 @@ def _inline_wrappers(gm: torch.fx.GraphModule) -> torch.fx.Graph:
                 body_at = _WRAPPER_HOPS[name]
                 if name == "wrap_with_autocast" and bool(n.args[2]):
                     raise UnsupportedOpError(f"an enabled torch.autocast region at %{n.name} changes dtypes inside "
-                                             "the model; export it without autocast")
+                                             "the model; export it without autocast", code="TS860")
                 body = getattr(src_gm, n.args[body_at].target)
                 sub_env: Dict[torch.fx.Node, Any] = {}
                 operands = [env[a] if isinstance(a, torch.fx.Node) else a for a in n.args[body_at + 1:]]
                 phs = [p for p in body.graph.nodes if p.op == "placeholder"]
                 if len(phs) != len(operands):
                     raise UnsupportedOpError(f"%{n.name}: {name} passes {len(operands)} operands to a body with "
-                                             f"{len(phs)} inputs")
+                                             f"{len(phs)} inputs", code="TS2171")
                 for p, a in zip(phs, operands):
                     sub_env[p] = a
                 hop_out[n] = copy_into(body, body.graph, sub_env)
@@ -2417,7 +2604,7 @@ def _refuse_aliased_args(args) -> None:
         if key in seen:
             raise UnsupportedOpError(f"example inputs {seen[key]} and {i} (counting tensors in order) share storage; "
                                      "torch.export would keep only one of them and the imported program would ignore "
-                                     "the other. Pass distinct tensors, for example t.clone()")
+                                     "the other. Pass distinct tensors, for example t.clone()", code="TS2169")
         seen[key] = i
 
 
@@ -2455,11 +2642,54 @@ def _export_tracking_constants(model, args, dynamic_shapes, kwargs=None):
             return _export_tracking_constants_once(model, args, dynamic_shapes, kwargs)
 
 
+@_contextlib.contextmanager
+def floor_pool_sizes():
+    """torch's pooling shape function (``_meta_registrations.div_rtn``) rounds a quotient toward
+    minus infinity in C style: a floor division, then a branch on whether the remainder is nonzero.
+    Over a symbolic image size that branch becomes a guard on the size's parity, which export keeps
+    as an assertion the importer cannot prove (TS861): a max pool after a symbolic image size was
+    refused, or valid only for half the sizes. Python's ``//`` on sizes already rounds toward minus
+    infinity for either sign, so the branch never changes the result; during export the function is
+    that division alone (shapes03)."""
+    try:
+        import torch._meta_registrations as mr
+    except ImportError:          # pragma: no cover (every supported torch has it)
+        yield
+        return
+    old = getattr(mr, "div_rtn", None)
+    if old is None:
+        yield
+        return
+    old_pad_lr = getattr(mr, "pooling_output_shape_pad_lr", None)
+
+    def window_count(size, k, pad_l, pad_r, stride, dilation, ceil_mode):
+        # ceil mode: torch drops a last window that would start past the input and its left pad. That
+        # can only happen when pad_r + stride - 1 > dilation (k - 1); otherwise the comparison is
+        # skipped, because over a size that is itself a quotient (a ceil mode pool after another pool)
+        # export kept it as a guard its constraint solver then rejects (shapes03b). Where it can
+        # happen it is kept, and ir/shapes.pool_out refuses that case over a symbolic size.
+        span = size + pad_l + pad_r - dilation * (k - 1) - 1
+        out = (span + (stride - 1 if ceil_mode else 0)) // stride + 1
+        if ceil_mode and pad_r + stride - 1 > dilation * (k - 1) and (out - 1) * stride >= size + pad_l:
+            out -= 1
+        return out
+
+    mr.div_rtn = lambda x, y: x // y
+    if old_pad_lr is not None:
+        mr.pooling_output_shape_pad_lr = window_count
+    try:
+        yield
+    finally:
+        mr.div_rtn = old
+        if old_pad_lr is not None:
+            mr.pooling_output_shape_pad_lr = old_pad_lr
+
+
 def _export_tracking_constants_once(model, args, dynamic_shapes, kwargs=None):
     import torch._subclasses.fake_tensor as fake_tensor
 
     def run():
-        with plain_einsum():
+        with plain_einsum(), floor_pool_sizes():
             try:
                 return torch.export.export(model, tuple(args), kwargs=kwargs or None, dynamic_shapes=dynamic_shapes)
             except Exception as exc:   # noqa: BLE001
@@ -2510,17 +2740,40 @@ def import_module(model: torch.nn.Module, args: Tuple[Any, ...], dynamic_shapes:
                   name: Optional[str] = None, decompose: bool = False, **kw) -> Program:
     """Export ``model`` with torch.export and import it. Dim names come from torch.export.Dim objects.
 
-    decompose=True imports the core ATen graph (``run_decompositions()``) instead. training=True
-    imports the training graph with explicit state (see ``import_exported``); the model must then
-    be in training mode, and nothing about it is changed (torch.export does not run it).
+    Args:
+        model: the module to import.
+        args: its forward arguments.
+        dynamic_shapes: as for ``torch.export.export``.
+        name: the program name; default the model's class name.
+        decompose: import the core ATen graph (``run_decompositions()``) instead.
+        **kw: passed on to ``import_exported``. ``training=True`` imports the training graph with
+            explicit state; the model must then be in training mode, and nothing about it is
+            changed (torch.export does not run it).
     """
     if kw.get("training") and not model.training:
         raise UnsupportedOpError("import_module(..., training=True) needs the model in training mode: call "
-                                 "model.train() first")
+                                 "model.train() first", code="TS023")
     _refuse_aliased_args(args)
     from ..moe.coverage import lowered
-    with lowered(model):        # covered MoE experts export in their static form (truestar.moe)
+    from .hub_kernels import reference_forwards
+    # hub kernels (transformers 5.25 kernelizes on load) off: the layers' own forwards are imported
+    with reference_forwards(model), lowered(model):   # covered MoE experts export in their static form
         return _import_module(model, args, dynamic_shapes, name, decompose, **kw)
+
+
+def _trace_note(traced: BaseException) -> str:
+    """The line naming why the traced import failed too, then each op it had no lowering for."""
+    lines = str(traced).strip().splitlines() or [type(traced).__name__]
+    note = f"A traced import without torch.export was tried too and failed: {type(traced).__name__}: {lines[0][:300]}"
+    ops = [ln for ln in lines[1:] if ln.startswith("  unsupported op ")]   # TS2162: each op with no lowering
+    return "\n".join([note, *ops[:12]] + ([f"  ... and {len(ops) - 12} more"] if len(ops) > 12 else []))
+
+
+def _add_trace_note(err: BaseException, traced: BaseException) -> None:
+    """Name why the traced import (tried after torch.export failed) failed too, on ``err``."""
+    err.traced_failure = traced
+    if hasattr(err, "add_note"):
+        err.add_note(_trace_note(traced))
 
 
 def _import_module(model, args, dynamic_shapes, name, decompose, **kw) -> Program:
@@ -2530,13 +2783,33 @@ def _import_module(model, args, dynamic_shapes, name, decompose, **kw) -> Progra
     # Mamba 2 SSD, Gated DeltaNet and Kimi Delta Attention layers -> linear_attention (P60)
     from .hf_vision import lowered as vision_lowered      # Qwen and Idefics image layouts
     from .export_twins import twins          # one_hot, gaussian_nll_loss: traceable twins
-    with lowered(model), vision_lowered(model):
+    from .hf_masks import traceable_linear_masks    # Qwen3 Next before transformers 5.24
+    from .import_rnn import symbolic_rnns    # LSTM, GRU, RNN over a symbolic length: one IR loop
+    with lowered(model), vision_lowered(model), traceable_linear_masks(model), symbolic_rnns(model):
         try:
             with twins():
                 ep = _export_tracking_constants(model, args, dynamic_shapes)
         except Exception as e:  # noqa: BLE001  (a data dependent size is named at the model's line)
             from .importer_text import explain_export_failure
-            explain_export_failure(e, name or type(model).__name__)
+            from .trace_import import fallback_eligible, import_traced
+            if fallback_eligible(model, dynamic_shapes, kw):
+                # torch.export cannot trace it: run it and record its calls instead (ir/trace_import.py);
+                # every value it reads into Python is a checked decision. Its own refusal is added below.
+                try:
+                    return import_traced(model, args, name=name, decompose=decompose, **kw)
+                except Exception as traced:  # noqa: BLE001
+                    _add_trace_note(e, traced)
+            try:
+                explain_export_failure(e, name or type(model).__name__)
+            except UnsupportedOpError as explained:
+                if getattr(e, "traced_failure", None) is None:
+                    raise
+                both = UnsupportedOpError(f"{explained}\n{_trace_note(e.traced_failure)}")
+                # the code of either refusal (torch.export's explained one first) reaches the caller
+                code = getattr(explained, "code", None) or getattr(e.traced_failure, "code", None)
+                if code:
+                    both.code = code
+                raise both from e
             why = vmap_export_failure(e)   # torch 2.8 failing inside a torch.vmap: name the cause
             if why is None:
                 raise
@@ -2554,7 +2827,9 @@ def _import_module(model, args, dynamic_shapes, name, decompose, **kw) -> Progra
     if decompose:
         from .importer_random import draw_plan
         kw = dict(kw, draw_plan=draw_plan(_inline_wrappers(ep.graph_module)))   # before the module paths are lost
-        ep = ep.run_decompositions()
+        # "functional" (traced imports, ir/trace_import.py): only functionalized, writes through views
+        # become scatters, every other op is kept
+        ep = ep.run_decompositions({}) if decompose == "functional" else ep.run_decompositions()
     dim_names: Dict[Tuple[str, int], str] = {}
     if dynamic_shapes is not None:
         user = [s.arg.name for s in ep.graph_signature.input_specs if s.kind.name == "USER_INPUT"]
@@ -2590,7 +2865,7 @@ def _emit_multi(c: _Ctx, op: str, inputs: Sequence[Optional[Value]], **attrs: An
     except ShapeError as e:
         raise e.with_source(src) from None
     except UnsupportedOpError as e:
-        raise UnsupportedOpError(f"{src}: {e}") from None
+        raise UnsupportedOpError(f"{src}: {e}", code=getattr(e, "code", None) or "TS2171") from None
     outs = tuple(Value(c.fresh(node.name if i == 0 else f"{node.name}_{i}"), t, "op") for i, t in enumerate(ts))
     c.nodes.append(Node(op, tuple(inputs), dict(attrs), outs[0], src, outs[1:]))
     return outs
@@ -2610,13 +2885,15 @@ def repeat_heads(emit, x: Value, n: Dim, d: int) -> Value:
 def gqa_factor(q: TensorType, k: TensorType) -> int:
     """How many query heads share one KV head; raises UnsupportedOpError when it is not a fixed int."""
     if q.rank < 3 or k.rank != q.rank:
-        raise UnsupportedOpError("grouped query attention needs q and k of the same rank with a heads dim at -3")
+        raise UnsupportedOpError("grouped query attention needs q and k of the same rank with a heads dim at -3",
+                                 code="TS2171")
     hq, hk = q.shape[-3], k.shape[-3]
     if not (isinstance(hq, int) and isinstance(hk, int)):
-        raise UnsupportedOpError(f"grouped query attention needs fixed head counts, got q heads {hq} and kv heads {hk}")
+        raise UnsupportedOpError(f"grouped query attention needs fixed head counts, got q heads {hq} and kv heads {hk}",
+                                 code="TS2171")
     if hk == 0 or hq % hk:
         raise UnsupportedOpError(f"grouped query attention needs the q heads ({hq}) to be a multiple of the kv "
-                                 f"heads ({hk})")
+                                 f"heads ({hk})", code="TS2171")
     return hq // hk
 
 
@@ -2859,13 +3136,36 @@ def _index_put(c, a):
 _plain_index = _index
 
 
+def _is_bool_fx(i) -> bool:
+    return isinstance(i, torch.fx.Node) and getattr(i.meta.get("val"), "dtype", None) in (torch.bool, torch.uint8)
+
+
+def _foldable_mask_index(node) -> bool:
+    """x[:, ..., mask] with one rank 1 bool mask of a fixed size: ir/mask_fold.py decides at the op
+    (folded when no input value reaches the mask, refused there otherwise)."""
+    from .mask_fold import candidate
+    idx = list(node.args[1])
+    d = candidate(idx, _is_bool_fx)
+    if d is None:
+        return False
+    fake = idx[d].meta.get("val")
+    return fake is not None and fake.dtype == torch.bool and fake.dim() == 1 and isinstance(fake.shape[0], int)
+
+
 @aten("aten.index.Tensor")
 def _index_bool_checked(c, a):
-    for t in c.val(a["indices"]):
-        if isinstance(t, Value) and t.type.dtype in (torch.bool, torch.uint8):
-            _unsupported(c, "boolean mask indexing x[mask] has a data dependent shape and is not supported; "
-                            "keep the shape with torch.where(mask, x, fill) or x.masked_fill(~mask, fill) "
-                            "(the assignment x[mask] = value is supported)")
+    vals = c.val(a["indices"])
+    if any(isinstance(t, Value) and t.type.dtype in (torch.bool, torch.uint8) for t in vals):
+        from .mask_fold import candidate, fold_mask_index
+        d = candidate(list(vals), lambda t: isinstance(t, Value) and t.type.dtype == torch.bool)
+        if d is not None:
+            out = fold_mask_index(c, c.tensor(a["self"]), vals[d], d, c.node.meta.get("val") if c.node else None)
+            if out is not None:
+                return out
+        _unsupported(c, "boolean mask indexing x[mask] has a data dependent shape and is not supported "
+                        "(a rank 1 mask that only sizes and weights reach is folded, ir/mask_fold.py; this one "
+                        "is not); keep the shape with torch.where(mask, x, fill) or x.masked_fill(~mask, fill) "
+                        "(the assignment x[mask] = value is supported)")
     return _plain_index(c, a)
 
 
@@ -3000,7 +3300,7 @@ def _import_region(c: _Ctx, gm: torch.fx.GraphModule, in_types: Sequence[TensorT
         fake = ph.meta.get("val")
         if c.check and isinstance(fake, torch.Tensor):
             want = c.meta_type(fake)
-            if not want.same_as(t):
+            if not want.agrees_with(t, c.ranges):
                 raise IRError(f"internal error: {label} of {_describe(hop)} declares {ph.name}: {want} but "
                               f"receives {t}")
         v = Value(sub.fresh(ph.name), t, "input")
@@ -3134,5 +3434,7 @@ from . import importer_complex  # noqa: E402,F401  (complex values, torch.fft, s
 from . import importer_random  # noqa: E402,F401  (rand, randn, randint as keyed draws)
 from . import linattn_ops as _linattn_ops  # noqa: E402  (torch.ops.truestar.linear_attention, P60)
 _linattn_ops.register_import(aten)
+from . import conv_state_ops as _conv_state_ops  # noqa: E402  (torch.ops.truestar.causal_conv_state)
+_conv_state_ops.register_import(aten)
 from . import moe_ops as _moe_ops  # noqa: E402  (torch.ops.truestar.moe_experts, truestar.moe.lowered)
 _moe_ops.register_import(aten)

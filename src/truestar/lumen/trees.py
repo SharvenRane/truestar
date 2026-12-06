@@ -229,7 +229,8 @@ class Tree:
             raise LumenError("TS1609", f"tree over {self.extent} entries applied to {x.shape[-1]}")
         lead = x.shape[:-1]
         neu = np.full(lead, neutral, dtype=dtype)
-        fn: Callable = {"add": np.add, "max": np.fmax, "min": np.fmin}[op]
+        # max and min keep a NaN, as the tile PTX (max.NaN.f32) and Triton (_ts_max) do
+        fn: Callable = {"add": np.add, "max": np.maximum, "min": np.minimum}[op]
         vals = {}
 
         def get(h):

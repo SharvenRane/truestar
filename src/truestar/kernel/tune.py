@@ -24,6 +24,12 @@ first round's best leads the runner up by CLEAR_LEAD).
 
 Correctness does not depend on tuning: every config runs the same generated source, and the
 config that is used is the one the first call verifies against the float64 reference.
+
+Bits do not depend on tuning either, in any mode (since 2026-12-03, R21-H4): where a kernel's bits
+can follow its config (triton_backend.bits_follow_config) the search times only the default config
+and the configs that differ from it in order free parameters (triton_backend.order_candidates), the
+winner is checked bitwise against the default, and a cached config with another summation order is
+refused. So a cold, warm, cleared or older cache, a noisy timing or tuning off gives the same bits.
 """
 
 from __future__ import annotations
@@ -41,13 +47,17 @@ from typing import Callable, Dict, List, Optional, Tuple
 TUNE_VERSION = 1
 # Bumped when triton_backend's default configs or candidates change, so configs tuned over an old
 # search space are looked up under a new key (a plain miss, no warning) and searched again.
-SEARCH_SPACE = 14   # 13: pruned convolution candidates (triton_conv.CONV_GRID); 14: pointwise programs of 512 elements, unrolled short reductions
+SEARCH_SPACE = 15   # 13: pruned convolution candidates (triton_conv.CONV_GRID); 14: pointwise programs of 512 elements, unrolled short reductions; 15: only order free parameters are timed in every mode (R21-H4)
 DEFAULT_BUDGET_S = 30.0
 CLEAR_LEAD = 1.15   # a first round winner this much faster than the runner up is not timed again
 
 
 class TuneCacheWarning(UserWarning):
-    """A cached launch config was unreadable or invalid and was tuned again."""
+    """A cached launch config was unreadable or invalid and was tuned again.
+
+    Args:
+        message: the warning text, a str.
+    """
 
 
 @dataclass

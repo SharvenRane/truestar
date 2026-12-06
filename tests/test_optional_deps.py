@@ -76,6 +76,32 @@ def test_generated_file_import_is_translated(no_numba, monkeypatch, tmp_path):
     assert list((tmp_path / "numba").glob("k_*.py"))  # the file was written, then refused
 
 
+_COLD = r"""
+import sys
+sys.modules["numba"] = None
+from truestar import deps, kernel as K
+deps.require = lambda *a, **k: None     # past the up front check, as the in process test
+M = K.sym("M")
+x = K.buffer("x", (M,))
+i = K.axis("i", M)
+try:
+    K.compile(K.kernel("scale", [K.output("y", (i,), x[i] * 3.5 + 0.25)]), "cpu")
+except deps.MissingDependencyError as e:
+    print("TS022" if e.code == "TS022" and e.module == "numba" else "WRONG", flush=True)
+"""
+
+
+def test_a_cold_process_without_numba_gets_ts022(tmp_path):
+    """test_generated_file_import_is_translated in a fresh process, where no earlier test has
+    imported a numba module: in suite order it passed, alone the cache key's import of
+    kernel/cpu_wide.py (numba at its top) raised a raw ModuleNotFoundError past the up front check
+    (m192, 2026-12-01). Without the bypass the up front check gives TS022 first."""
+    import subprocess
+    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_DIR=str(tmp_path))
+    p = subprocess.run([sys.executable, "-c", _COLD], capture_output=True, text=True, env=env, timeout=300)
+    assert p.stdout.strip() == "TS022", (p.returncode, p.stdout[-500:], p.stderr[-2000:])
+
+
 def test_other_import_errors_are_not_relabelled(monkeypatch, tmp_path):
     monkeypatch.setattr(compiler, "_memory", {})
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
@@ -119,10 +145,11 @@ def test_run_cli_with_cpu_executor_exits_2_with_the_hint(no_numba, tmp_path, cap
     from truestar.export import runner
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 3)).eval()
-    path = str(tmp_path / "m.tsx")
+    path = str(tmp_path / "m.tstar")
     export.export(model, (torch.randn(2, 4),), path)
-    inp = str(tmp_path / "x.pt")
-    torch.save(torch.randn(2, 4), inp)
+    inp = str(tmp_path / "x.safetensors")
+    from truestar.interop.safeload import save_structured
+    save_structured(torch.randn(2, 4), inp)
     assert runner.main([path, inp, "--executor", "cpu"]) == 2
     err = capsys.readouterr().err
     assert "TS022" in err and 'pip install "truestar[cpu-kernels]"' in err
@@ -135,10 +162,11 @@ def test_truestar_run_forwards_the_executor(no_numba, tmp_path, capsys):
     from truestar import export
     from truestar.cli import main
     torch.manual_seed(1)
-    path = str(tmp_path / "m.tsx")
+    path = str(tmp_path / "m.tstar")
     export.export(nn.Sequential(nn.Linear(4, 3)).eval(), (torch.randn(2, 4),), path)
-    inp = str(tmp_path / "x.pt")
-    torch.save(torch.randn(2, 4), inp)
+    inp = str(tmp_path / "x.safetensors")
+    from truestar.interop.safeload import save_structured
+    save_structured(torch.randn(2, 4), inp)
     assert main(["run", path, inp, "--executor", "cpu"]) == 2
     assert "TS022" in capsys.readouterr().err
     assert main(["run", path, inp]) == 0

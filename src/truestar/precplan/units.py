@@ -50,7 +50,11 @@ _CONV = (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.ConvTranspose1d, nn.ConvTranspose2d
 
 
 class PlanError(RuntimeError):
-    """The planner cannot build or run a plan for this model (the message says why)."""
+    """The planner cannot build or run a plan for this model (the message says why).
+
+    Args:
+        message: the error text, with its TS code when it has one.
+    """
 
 
 def kind_of(mod: nn.Module) -> str:

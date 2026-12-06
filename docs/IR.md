@@ -1,6 +1,6 @@
 # Truestar IR (Stage 2 foundation)
 
-Author: Sharven Rane. First written 2026-11-23.
+First written 2026-11-23.
 
 The IR is the layer every later stage builds on: the compiler lowers it, the verification layer
 checks compiled kernels against its reference interpreter, and the native front end will emit it.
@@ -139,7 +139,7 @@ compiler) applies with nothing new:
   float32 in a float64 program).
 
 A setting a lowering cannot express exactly is refused with TS860 (for example `avg_pool3d` with
-`divisor_override`, `embedding_bag` with `include_last_offset`, recurrent projections), a size that
+`divisor_override`, `embedding_bag` with `include_last_offset`), a size that
 must be fixed with TS861; both name the op and the user's line.
 
 Guarantees:
@@ -173,6 +173,35 @@ Guarantees:
   range read before.
 * **Shape checks against new shapes.** `import_exported(ep, input_shapes={"x": ["B", 4, 64, 64]})`
   re types the program for different input shapes; every mismatch is reported at import.
+* **Strided views as gathers (2026-11-30).** `as_strided` of fixed sizes that is not a plain reshape
+  (Longformer's overlapping chunks) imports as an `index_select` of the input's elements through a
+  constant table of positions, computed from the strides torch.export recorded. A view that reads
+  memory outside its input's elements, or an input whose elements share a position, stays refused.
+
+### Traced import without torch.export (added 2026-11-30, `trace_import.py`)
+
+torch.export traces with symbolic values, so a Python `if` on a tensor value (Longformer's
+`if is_global_attn:`) stops it and nothing is imported. When torch.export fails and no `dynamic_shapes` were asked, `import_module` runs the model
+once on the example inputs under a torch function mode that records every torch call with its real
+tensors (model libraries see `torch.compiler.is_compiling()` as True, so they take the paths they keep
+for torch.export). The straight line graph is exported and imported through the ordinary path, with
+the functionalized and then the core ATen graph tried when a write through a view is refused.
+`ir.import_traced(model, args, examples=[...])` calls it directly.
+
+* **Decisions, never baked in.** Every read of tensor values into Python (`item`, `bool`, `int`,
+  `tolist`, `numpy`, `torch.equal`, `allclose`, `x in t`) is a decision: the tensor read is an extra
+  output of the program, and the result is a `ProgramChain` with a `guarded` stage. After each run the
+  host compares the decisions with the traced values in order; another value selects the program of an
+  example that took that branch, and with none it is refused with TS1771 (the line, both values),
+  before any output is returned. Two examples that take the same branches give one program.
+* **Refused at import.** A read of floating point values (TS1772: a value that changes with every
+  input cannot select a program), a tensor the trace cannot place (TS1773: held in a list or cache),
+  `dynamic_shapes` or examples of other shapes (TS1775: every size is recorded as a number).
+* **Compiled.** `compile_program` compiles every option; each is the ordinary bitwise program with its
+  first call float64 check. `graphed()` is refused (TS1774): the host reads the decisions.
+* Measured (transformers 5.24, OVH): Longformer imports and matches float64 (3.4e-16) with one
+  decision, `is_global_attn`; global attention on any token is refused with TS1771 unless an example
+  with it was given.
 
 ### Training graphs (added 2026-11-24, docs/RANDOM.md)
 
@@ -194,7 +223,7 @@ statistics; `scripts/train_mode_resnet18.py`).
 The IR has no complex dtype. A complex tensor of shape `S` is a real tensor of shape `S + (2,)`, real
 part first: the layout of `torch.view_as_real`. complex64 has float32 parts, complex128 float64
 parts. Pass a complex program input as `torch.view_as_real(z)` and read a complex output with
-`torch.view_as_complex`. Autodiff, forward mode, vmap, the compiler and the serializer see real
+`torch.view_as_complex`. Autodiff, forward mode, batching, the compiler and the serializer see real
 tensors only. The gradient of a real loss is PyTorch's (`d loss / d re + i d loss / d im`).
 
 Four ops were added:
@@ -286,6 +315,29 @@ not by calling the fused PyTorch op:
   explicit coordinate grids and bounds checks; `pad` as a filled tensor with the input copied in.
   None of them calls the fused PyTorch op.
 
+#### Signed zero in min and max (owner decision 2026-12-01)
+
+`maximum`, `minimum`, `fmax`, `fmin`, `amax`, `amin` and `relu` (a maximum with +0) follow IEEE
+754-2019 `maximum` and `minimum`: -0 counts as less than +0. So `max(+0, -0) = max(-0, +0) = +0`,
+`min(+0, -0) = min(-0, +0) = -0`, `relu(-0) = +0`, and `amax` (`amin`) over a slice holding both
+zeros is +0 (-0) whatever the order of the slice. The result never depends on operand order or on the
+order in which lanes reduce. `fmax` and `fmin` keep their NaN rule (the number wins over a NaN) with
+the same zero order; `maximum`, `minimum`, `amax` and `amin` propagate NaN. The rule holds in
+`ir.run`, in the kernel layer's CPU backend (numba `_max` / `_min`) and Metal (`ts_max` / `ts_min`, not run: no Mac),
+in the compiled executor's lowering and in the kernel float64 references. Where both operands are
+zero the result is computed as `a + b` (maximum) or `-((-a) + (-b))` (minimum), which under round
+to nearest gives exactly that order without reading the sign bit. OPEN on CUDA: Triton kernel outputs on the RTX 5060 come back +0 where
+the rule (and a plain negation of +0) gives -0, even with the zero tie and the negation written on
+the bits; the CUDA legs of tests/test_signed_zero.py are strict xfails until that is found.
+
+torch keeps one operand on a zero tie (its binary ops on the CPU the first, its vectorized `amax`
+either), so results can differ from torch in the sign of a zero, and only there. `cummax` and
+`cummin` are unchanged: they also return indices, and their values stay `x[indices]` as in torch.
+`max_pool2d` and `adaptive_max_pool2d` do not follow the rule yet: the reference `max_pool2d` keeps
+the first zero of a tie, the compiled CPU one follows the rule, and `adaptive_max_pool2d` keeps the
+first maximum on both paths (open: BUG-CON-3, docs/SEMANTICS.md, Deviations).
+Fixed by tests/test_signed_zero.py and the fuzz tests in tests/test_fuzz_ir.py.
+
 Before running, input shapes are matched against the declared types and every symbol is solved and
 range checked. After every node the produced tensor's shape and dtype are compared with the
 declared type, so a kernel that returns the wrong shape is an error. Scalar constants keep their
@@ -333,10 +385,12 @@ arithmetic, masked and causal attention also matches in both graph forms.
   since the op coverage work.) Reading with a boolean mask (`x[mask]`, a data dependent
   shape) is refused with a suggestion; the assignment `x[mask] = value` is supported (docs/LLM.md).
 * Data dependent shapes (`nonzero`, boolean masking). Symbolic slices with symbolic bounds, ceil
-  mode or adaptive pooling over a symbolic spatial dim.
+  mode where torch drops a last window at some sizes, or `adaptive_max_pool2d` over a symbolic
+  spatial dim (`adaptive_avg_pool2d` and ceil mode otherwise import, docs/DYNAMIC_SHAPES.md).
 * Reductions with `dtype=` (except `cumsum` to a float dtype or int64). `cast` exists since
-  2026-11-24, but the interpreter still computes every float in float64; the declared dtype is kept
-  for the compiler, not used by the reference (a cast to float16 does not round).
+  2026-11-24; the interpreter computes every float in float64, so a cast to float32 or wider is
+  exact there, while a cast to float16, bfloat16 or an 8 bit float rounds through the target dtype
+  (and can overflow).
 * Splitting or chunking along a symbolic dim into unequal pieces, or into a piece count that depends on
   the dim (equal pieces of a provable integer size, such as two halves of `2*T`, are supported since
   the decoder LLM work). Rolling along a symbolic dim.

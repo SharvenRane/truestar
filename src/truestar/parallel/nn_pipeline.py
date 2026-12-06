@@ -59,7 +59,7 @@ class _Head(torch.nn.Module):
 
 def _ann(t: torch.Tensor) -> str:
     if t.dtype not in _DTYPE:
-        raise TypeError(f"no native annotation for dtype {t.dtype}")
+        raise TypeError(f"[TS1801] no native annotation for dtype {t.dtype}")
     dims = ['"B"'] + [str(int(d)) for d in t.shape[1:]]
     return "Tensor[" + ", ".join(dims + [f'"{_DTYPE[t.dtype]}"']) + "]"
 
@@ -131,7 +131,7 @@ def check_optimizer(name: str, lr: float):
         return optim.SGD(lr=lr, momentum=0.9)
     if name == "adamw":
         return optim.AdamW(lr=lr, weight_decay=0.01)
-    raise ValueError(f"optimizer {name!r}: sgd or adamw")
+    raise ValueError(f"[TS1819] optimizer {name!r}: sgd or adamw")
 
 
 def run_native_pipeline_rank(rank: int, world: int, device: str, backend: str, model: torch.nn.Module, inputs,

@@ -6,6 +6,9 @@ import pytest
 torch = pytest.importorskip("torch")
 if not torch.cuda.is_available():
     pytest.skip("needs a CUDA GPU", allow_module_level=True)
+if torch.cuda.get_device_capability() < (8, 0):
+    pytest.skip("the CRT and portable Ozaki II kernels need int8 tensor cores of sm_80 or newer; "
+                "older GPUs refuse them with TS1430 (tests/test_lumen_sm75.py)", allow_module_level=True)
 pytest.importorskip("triton")
 
 from truestar.kernel import ozaki2 as O  # noqa: E402

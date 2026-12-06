@@ -1,4 +1,4 @@
-"""The divergent cutoff (R1-1, audit H3): DIVERGENT_CAP is a hard ceiling for every threshold up to
+"""The divergent cutoff (audit H3): DIVERGENT_CAP is a hard ceiling for every threshold up to
 DIVERGENT_CAP / 2 (the float32, TF32, float16 and bfloat16 floors), a threshold above it keeps a
 2x SUSPECT band, a result within its threshold is never DIVERGENT, and an error over the cap that
 only a measured noise floor keeps from DIVERGENT is reported (TS016, TS189)."""

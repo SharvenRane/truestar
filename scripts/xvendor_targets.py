@@ -19,7 +19,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--targets", default="gfx942,gfx1103,sm_80,sm_90")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--skip", default="", help="comma separated case names to leave out (recorded as skipped), "
+                    "e.g. a case whose compile needs more memory than the build machine allows")
     a = ap.parse_args(argv)
+    skip = {c for c in a.skip.split(",") if c}
     from truestar.kernel import nvaot, rocm
     from truestar.kernel.rocm_cases import cases
     rows = []
@@ -27,6 +30,11 @@ def main(argv=None) -> int:
         for name, k, shapes, kw in cases():
             kw = {x: y for x, y in kw.items() if x == "allow_tf32"}
             row = {"target": arch, "case": name}
+            if name in skip:
+                row.update(ok=None, skipped="--skip")
+                rows.append(row)
+                print(json.dumps(row), flush=True)
+                continue
             try:
                 if arch.startswith("gfx"):
                     b = rocm.build(k, arch, shapes, same_bits=True, **kw)

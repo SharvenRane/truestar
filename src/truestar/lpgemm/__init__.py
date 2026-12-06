@@ -48,6 +48,16 @@ FP8_DT = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
 
 @dataclasses.dataclass(frozen=True)
 class Gemm:
+    """Formats and kernel of one GEMM y = a @ b^T in a recipe.
+
+    Args:
+        a: element format of the left operand: "e4m3", "e5m2", "nvfp4", "bf16" or "f32".
+        b: element format of the right operand; "fwd" means the forward's dequantized weight (bf16 dgrad).
+        a_scale: FP8 scale granularity of a: "row" or "tensor".
+        b_scale: FP8 scale granularity of b: "tensor" or "channel".
+        arm: kernel: "truestar" (Triton), "cublas" (torch._scaled_mm or torch.matmul) or "torch".
+    """
+
     a: str            # element format of the left operand: e4m3, e5m2, nvfp4, bf16, f32
     b: str
     a_scale: str = "row"      # row or tensor (fp8)
@@ -57,6 +67,16 @@ class Gemm:
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
+    """The three GEMM formats of a linear layer's training step.
+
+    Args:
+        name: recipe name, a key of RECIPES for the built in ones.
+        fwd: the forward GEMM x W^T.
+        dgrad: the input gradient GEMM dY W.
+        wgrad: the weight gradient GEMM dY^T X.
+        consistent_weight: whether the input gradient reads the forward's dequantized weight.
+    """
+
     name: str
     fwd: Gemm
     dgrad: Gemm
@@ -80,7 +100,11 @@ RECIPES = {
 
 class LowPrecisionKernelError(RuntimeError):
     """A low precision GEMM's output is off the float64 product of its own dequantized operands by
-    more than float32 accumulation allows (TS1042)."""
+    more than float32 accumulation allows (TS1042). ``record`` holds the GemmRecord, ``code`` is "TS1042".
+
+    Args:
+        rec: the GemmRecord whose kernel verdict failed.
+    """
 
     def __init__(self, rec: "GemmRecord"):
         self.record = rec
@@ -92,6 +116,18 @@ class LowPrecisionKernelError(RuntimeError):
 
 @dataclasses.dataclass
 class GemmRecord:
+    """Verdicts of one low precision GEMM call against float64.
+
+    Args:
+        layer: name of the LPLinear.
+        which: "fwd", "dgrad" or "wgrad".
+        fmt: description of the operand formats, scales and kernel.
+        shape: (M, N, K).
+        format_loss: ||ref(dequantized) - ref(exact)||_F / ||ref(exact)||_F, what the format costs.
+        kernel_error: max |y - ref(dequantized)|.
+        kernel_ratio: max over entries of that error over its float32 accumulation bound.
+    """
+
     layer: str
     which: str                # fwd, dgrad, wgrad
     fmt: str
@@ -102,11 +138,24 @@ class GemmRecord:
 
     @property
     def ok(self) -> bool:
+        """True when kernel_ratio <= 1, that is the kernel is within the accumulation bound."""
         return self.kernel_ratio <= 1.0
 
 
 @dataclasses.dataclass
 class LayerRecord:
+    """Records of one LPLinear's last forward and backward.
+
+    Args:
+        layer: name of the LPLinear.
+        recipe: recipe name.
+        gemms: GemmRecord of each verified GEMM call, in call order.
+        weight_mismatch: entries where the backward's weight differs from the forward's dequantized weight.
+        weight_mismatch_max: largest such difference, relative to max |W|.
+        dw_error: ||dW - dW_f64||_F / ||dW_f64||_F, set by grad_report.
+        dx_error: the same relative error for the layer's input gradient, set by grad_report when both exist.
+    """
+
     layer: str
     recipe: str
     gemms: List[GemmRecord] = dataclasses.field(default_factory=list)
@@ -117,6 +166,7 @@ class LayerRecord:
 
     @property
     def consistent(self) -> bool:
+        """True when the backward multiplied by bitwise the forward's dequantized weight."""
         return self.weight_mismatch == 0
 
 
@@ -179,7 +229,21 @@ def gemm(a: torch.Tensor, b: torch.Tensor, g: Gemm, layer: str = "", which: str 
          ) -> Tuple[torch.Tensor, Optional[GemmRecord], torch.Tensor, Optional[WeightFactor]]:
     """y = a @ b^T (a [M, K], b [N, K]) in the format ``g``; returns (y float32, the verdict record,
     the dequantized b in float64, its WeightFactor for NVFP4). ``b_deq`` (format "fwd"): a
-    WeightFactor whose exact values are used as b."""
+    WeightFactor whose exact values are used as b.
+
+    The record holds format loss and kernel error against float64 when ``record``. Raises ValueError for
+    an unknown element format or for mixed FP8 formats on the Truestar kernel.
+
+    Args:
+        a: left operand [M, K].
+        b: right operand [N, K].
+        g: the GEMM's formats and kernel.
+        layer: layer name stored in the record.
+        which: "fwd", "dgrad" or "wgrad", stored in the record.
+        b_deq: WeightFactor used as b when g.b is "fwd" (bf16 or f32 left operand).
+        record: compute the float64 verdict record; None is returned in its place otherwise.
+        inject: truestar.quant kernel bug name passed to the Truestar kernels (tests only).
+    """
     wf = None
     M, K = a.shape
     N = b.shape[0]
@@ -263,7 +327,13 @@ def quantize_dequantize(w: torch.Tensor, scheme: str) -> torch.Tensor:
     """W as a recipe's weight quantizer leaves it, in float64. Schemes: ``fp8_tensor``,
     ``fp8_channel`` (per output row), ``nvfp4`` (E4M3 scale per 1 x 16 block along the input dim,
     as inference uses) and ``nvfp4_2d`` (one E4M3 scale per 16 x 16 tile, the training layout
-    of the NVFP4 pretraining recipe)."""
+    of the NVFP4 pretraining recipe). Raises ValueError for another scheme, or for ``nvfp4_2d`` when a
+    dim is not a multiple of 16.
+
+    Args:
+        w: the weight [N, K].
+        scheme: "fp8_tensor", "fp8_channel", "nvfp4" or "nvfp4_2d".
+    """
     from ..quant.formats import E2M1, E4M3, quantize_weight
 
     if scheme == "fp8_tensor":
@@ -293,7 +363,12 @@ def quantize_dequantize(w: torch.Tensor, scheme: str) -> torch.Tensor:
 
 def transpose_consistency(w: torch.Tensor, scheme: str) -> Tuple[int, float]:
     """(entries where quantize(W)^T != quantize(W^T), the largest difference over max |W|): 0 means
-    the forward and the input gradient multiply by the same weight."""
+    the forward and the input gradient multiply by the same weight.
+
+    Args:
+        w: the weight [N, K].
+        scheme: a ``quantize_dequantize`` scheme.
+    """
     a = quantize_dequantize(w, scheme).T
     b = quantize_dequantize(w.T.contiguous(), scheme)
     d = (a - b).abs()
@@ -353,7 +428,17 @@ class LPLinear(torch.nn.Module):
     """A Linear whose three GEMMs run in ``recipe`` with float64 verdicts on every call when
     ``verify`` (the records of the last call are in ``record``). ``strict`` raises
     LowPrecisionKernelError (TS1042) at the GEMM whose kernel verdict fails, before its result is
-    used. ``inject`` maps fwd, dgrad or wgrad to a truestar.quant kernel bug name (tests only)."""
+    used. ``inject`` maps fwd, dgrad or wgrad to a truestar.quant kernel bug name (tests only).
+
+    The layer shares ``lin``'s weight and bias parameters. Gradients for the bias are dY summed over rows.
+
+    Args:
+        lin: the nn.Linear whose parameters are used.
+        recipe: a RECIPES name or a Recipe.
+        name: layer name used in records and messages.
+        verify: record float64 verdicts on every GEMM call.
+        strict: raise LowPrecisionKernelError at a GEMM whose kernel verdict fails.
+    """
 
     def __init__(self, lin: torch.nn.Linear, recipe: str, name: str = "", verify: bool = True, strict: bool = False):
         super().__init__()
@@ -372,13 +457,25 @@ class LPLinear(torch.nn.Module):
             raise LowPrecisionKernelError(rec)
 
     def forward(self, x):
+        """x W^T + b through the recipe's forward GEMM; resets ``record`` for this call.
+
+        Args:
+            x: input [..., in_features].
+        """
         self.record = LayerRecord(self.name, self.recipe.name)
         return _LPLinearFn.apply(x, self.weight, self.bias, self)
 
 
 def convert(model: torch.nn.Module, recipe: str = "fp8", keep: Sequence[str] = (), verify: bool = True
             ) -> torch.nn.Module:
-    """Replace every nn.Linear (except those named in ``keep``) by an LPLinear in place."""
+    """Replace every nn.Linear (except those named in ``keep``) by an LPLinear in place; returns ``model``.
+
+    Args:
+        model: the module to convert.
+        recipe: a RECIPES name.
+        keep: qualified names of Linear layers to leave as they are.
+        verify: passed to each LPLinear.
+    """
     for name, mod in list(model.named_modules()):
         for cname, child in list(mod.named_children()):
             full = f"{name}.{cname}" if name else cname
@@ -388,6 +485,11 @@ def convert(model: torch.nn.Module, recipe: str = "fp8", keep: Sequence[str] = (
 
 
 def layers(model: torch.nn.Module) -> List[LPLinear]:
+    """Every LPLinear in ``model``, in module order.
+
+    Args:
+        model: the module to search.
+    """
     return [m for m in model.modules() if isinstance(m, LPLinear)]
 
 
@@ -396,12 +498,22 @@ def layers(model: torch.nn.Module) -> List[LPLinear]:
 
 @dataclasses.dataclass
 class GradReport:
+    """Result of ``grad_report``: per layer records of one low precision step against float64.
+
+    Args:
+        recipe: recipe name of the low precision model.
+        layers: one LayerRecord per LPLinear.
+        loss: the low precision model's loss.
+        loss_f64: the float64 model's loss.
+    """
+
     recipe: str
     layers: List[LayerRecord]
     loss: float
     loss_f64: float
 
     def issues(self) -> List[Issue]:
+        """TS1042 per GEMM whose kernel verdict failed and TS1043 per layer whose weights differ."""
         out = []
         for l in self.layers:
             for g in l.gemms:
@@ -415,6 +527,7 @@ class GradReport:
         return out
 
     def table(self) -> str:
+        """Text table: losses, then per layer gradient errors, format losses, worst kernel ratio, consistency."""
         rows = [f"recipe {self.recipe}: loss {self.loss:.6g} (float64 {self.loss_f64:.6g})",
                 "layer | dW err vs f64 | dX err vs f64 | fwd loss | dgrad loss | wgrad loss | worst kernel / bound | W fwd == W bwd"]
         for l in self.layers:
@@ -431,7 +544,15 @@ def grad_report(model_f64: torch.nn.Module, model_lp: torch.nn.Module, loss_fn: 
                 y: torch.Tensor) -> GradReport:
     """One forward and backward of the low precision model and of its float64 twin (same weights,
     every GEMM in float64) on one batch: per layer weight and input gradient errors against
-    float64, with the GEMM verdicts of the low precision step."""
+    float64, with the GEMM verdicts of the low precision step.
+
+    Args:
+        model_f64: the float64 model on the CPU, with the same weights and module names.
+        model_lp: the model after ``convert``.
+        loss_fn: callable(output, target) returning a scalar loss.
+        x: input batch (cast to float64 on the CPU for the reference).
+        y: target batch.
+    """
     dev = next(model_lp.parameters()).device
     lps = layers(model_lp)
     names = [l.name for l in lps]
@@ -483,7 +604,21 @@ def plan(make_model: Callable[[], torch.nn.Module], recipe: str, loss_fn: Callab
     """Which layers stay in ``high`` precision so that every layer's weight gradient error against
     float64 is within ``budget``: measure with every layer in ``recipe``, move the layer with the
     worst error to ``high``, measure again (an upstream layer's error flows down through dX), until
-    every layer is within budget. Returns (layers kept high, the report of each round)."""
+    every layer is within budget. Returns (layers kept high, the report of each round).
+
+    Stops after ``max_rounds`` rounds even when a layer is still over budget.
+
+    Args:
+        make_model: callable returning a fresh model with the same weights on every call.
+        recipe: RECIPES name for the low precision layers.
+        loss_fn: callable(output, target) returning a scalar loss.
+        x: input batch.
+        y: target batch.
+        budget: largest allowed relative weight gradient error against float64.
+        high: RECIPES name the kept layers run in.
+        device: device of the low precision model.
+        max_rounds: largest number of measure and move rounds.
+    """
     kept: List[str] = []
     hist: List[GradReport] = []
     for _ in range(max_rounds):

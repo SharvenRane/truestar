@@ -28,9 +28,40 @@ static form also covers transposed weights, biases, a module's own gate and unga
 Llama 4's dense block: gpt-oss, Llama 4, Nemotron H, Qwen3 Next and Kimi Linear import
 (docs/MODEL_COVERAGE.md, Coverage 3). `use_grouped` covers the plain layout above only.
 
-Not covered, refused with TS940 and the reason in the message: a norm after each expert, per expert
-modules, Switch Transformers and NLLB MoE (expert capacity dropping), and any layer exported outside the
-lowering.
+Since 2026-12-03 (transformers 5.25 refresh) a norm after each expert is covered too, between the down
+projection and the routing weight: the module's own `post_expert_norm` when the class declares
+`has_post_expert_norm` (Muse Spark), and an RMSNorm with one weight row per expert in a subclass listed
+in `truestar.moe.coverage.PER_EXPERT_NORM` (Ergo). Before, Ergo's experts were lowered as their
+parent class and the import dropped that norm: a wrong result 0.77 off float64 with no refusal
+(tests/test_hf_models.py `ergo`, fail before on the release head 91dcc840). Any other subclass that
+replaces the experts forward with steps of its own is now refused with TS940, naming the class.
+
+Two guards since 2026-12-03 (hf525x, `truestar.moe.known`) close that class of bug for every experts
+module the lowering replaces, whatever its parent:
+
+* TS943 `moe_experts_forward_unknown`: the forward the module runs must be the single implementation
+  the lowering reads. Every class on the MRO that defines `forward` counts (transformers'
+  `use_experts_implementation` dispatch is read through to the forward it wraps); exactly one may
+  remain, written in its own class body, and none may sit on the instance. A subclass with a forward
+  of its own over its parent's (a scale, a norm, a clamp around `super().forward`) is refused, unless it
+  is listed with the steps the lowering writes (`PER_EXPERT_NORM`). The same rule holds for the
+  Llama 4 dense block and the 4.x Qwen3 Next block. Before, a subclass of a plain experts class adding
+  one step imported 0.47 off float64 (0.54 for the post expert norm layout), no refusal (REVIEW_03
+  R21-H3).
+* TS944 `moe_lowering_float64_mismatch`: before an import uses the static form, it runs against the
+  module's own forward in float64 on a small generated case (the module's first two or three experts
+  with generated weights, eight tokens, two routes each; casts to float32 kept in float64 on both
+  sides as the reference interpreter reads them). Over `8 * (H + I + k + 8) * 2**-53` of the largest
+  output, the module is refused. This catches a step inside a single forward that TS943 cannot see.
+  Cached per class, layout, shapes and activation: measured on OVH (2 threads) 1.7 ms for a tiny
+  layer, 70 ms for a Qwen3 30B A3B layer, 0.97 s for a Mixtral 8x7B layer, 0.1 ms cached.
+
+A recurrent subclass of `torch.nn.RNN`, `LSTM` or `GRU` with a forward of its own is no longer
+replaced by `rnn_seq` over a symbolic length (that dropped its steps the same way); torch.export
+traces it as written.
+
+Not covered, refused with TS940 and the reason in the message: per expert modules, Switch Transformers and NLLB MoE (expert
+capacity dropping), and any layer exported outside the lowering.
 
 ## How it is lowered
 
@@ -40,7 +71,7 @@ lowering.
   calls `torch.ops.truestar.moe_experts`, which imports as the IR op `moe_experts(x, idx, w, gate_up,
   down) act=` (`truestar/ir/moe_ops.py`): output [T, H], no data dependent shapes, float64
   reference (the per slot definition). Its reverse rule emits one `moe_experts_grad` node with the
-  four cotangents (x, w, gate_up, down); forward mode and vmap use its lowering, the static form
+  four cotangents (x, w, gate_up, down); forward mode and batching use its lowering, the static form
   below. Any other activation keeps the static form at import.
 * **Compiled** (`truestar.moe.routed`, an index step checked against float64 on its first run):
   only the routed experts run. Every dtype the kernels take (float32, bfloat16, float16) runs the
@@ -67,6 +98,14 @@ lowering.
   (TEMPORARY, removed once the strict float32 tiles are measured at parity; on an L4 the first
   float32 tiles config reached 3 to 6 TF/s of the 30 TF/s float32 peak, see below, and the new
   config is not measured yet).
+  **GPUs without Triton tensor core dots** (NVIDIA below sm_80, e.g. the T4, sm_75): Triton 3.7
+  compiles every `tl.dot` there to float32 fused multiply adds (no mma.sync for sm_75, any dtype),
+  and the tensor core tiles then spill 21 to 70 KB per thread (ptxas -v at the T4 MoE row). Those
+  GPUs take `routed.FMA_RULE` (64 row tiles, reduction block 16, at most 32 accumulators per thread,
+  no spills, strict float32 products), picked by `routed.fma_only` from the architecture. The same
+  kernels, plan, slot order and combine run, and there each output element is one fused multiply
+  add chain in order, so the rule changes no bit against the tensor core tiles on that GPU
+  (tests/test_moe_sm75.py; `routed.LAUNCHES` counts launches per rule and kernel).
   In a gradient program the `moe_experts` step keeps its buffers (the sort, `h`, `a`, `y`) for the
   `moe_experts_grad` step on the same operands, so the routed forward runs once per call, not twice.
 * **Static form** (`truestar.moe.static_experts`, the lowering of `moe_experts`): every expert on
@@ -228,8 +267,60 @@ router near ties (float32 on cpu, bound from float64)
     TS1182 token 0 (0, 0): experts 2 and 1 differ by 3.820e-09 in float64, bound 1.398e-05 (flipped)
 ```
 
+## Expert parallel (2026-11-30)
+
+`truestar.moe.expert_parallel` spreads a routed layer's experts over the ranks of an expert group:
+member p of n holds experts p E / n to (p + 1) E / n - 1 and its own tokens with their routing.
+
+```python
+from truestar.moe import expert_parallel as EP
+groups = EP.make_expert_parallel_groups(world, ep)      # expert groups, data parallel groups, all ranks
+comm = DeviceComm(rank, world, device, backend, groups)  # truestar.parallel.devices
+eg, dg = EP.expert_parallel_groups(world, ep)
+group = EP.ExpertGroup(comm, [g for g in eg if rank in g][0], num_experts)
+out = EP.ep_routed_experts(x, idx, w, gate_up[group.local()], down[group.local()], "silu", group)
+```
+
+One call: an all gather of a small header (layout, gradients wanted, a bad index flag and the pair
+counts), an all to all of the token rows, expert index and weight grouped by destination member in
+(token, slot) order, the local experts through the single device routed path with the block sizes
+the single device call over the group's tokens picks, the reverse all to all of the unweighted
+outputs, and the combine on the token's rank in slot order (on CUDA the routed combine kernel).
+Backward is the reverse exchange; expert weight gradients stay on their member; with data parallel
+over expert groups, an expert's gradient is summed over its data parallel group by the fixed rank
+order all reduce, like the router's.
+
+Bitwise, not close: each expert receives its rows from the members in group order, each member
+sends in (token, slot) order, so the rows reach the expert in the order the single device call's
+stable sort gives them, in the same tiles. Nothing depends on which member answers first.
+Measured (tests/test_moe_expert_parallel.py, gloo ranks, silu, E 8, k 4, unequal tokens per rank):
+the output, dx, dw, every expert gradient, the router gradient and the parameters after one AdamW
+step equal one process, every bit, on the CPU at ep 2, ep 4 and ep 2 x dp 2 (float32, and float64
+and bfloat16 at ep 2) and on one shared GPU at ep 2 (float32, bfloat16; Triton tiles). The one
+process runs the single device layer over each expert group's tokens; at ep 2 x dp 2 that is a data
+parallel run of the single device layer (each group's gradients, summed over groups in group order).
+Skewed load is covered: every token routed to half the experts, so some members receive no rows,
+and a rank with no tokens; such a member runs nothing and still joins every exchange. A planted
+arrival order combine is caught on both. Not checked against float64 on its own, as
+`routed.routed_experts` is not (`grouped_experts` and the compiled `moe_experts` step are).
+
+No member is left waiting: whatever one member alone gets wrong is raised on every member before
+any row moves (TS680, the parallel layout code): an expert count the group size does not divide,
+the wrong number of local experts, bad shapes, dtypes or activation, inputs on two devices, and
+members that disagree on k, width, dtypes, activation, gradients wanted, device type, TF32, the
+Triton kernels or the method (`TRUESTAR_MOE_METHOD=segments` is refused); members must be listed
+in ascending rank order. An expert index out of range on any member raises TS1180 on every member,
+and a failure inside one member's local experts (out of memory, say) is met with a flag before the
+next exchange and raised on every member. Every member must run the backward of every call it ran
+forward; one that skips it leaves the others waiting. Not built: placements other than contiguous
+blocks, capacity limits (tokens are never dropped), overlap of the exchange with compute, and a
+fused dispatch kernel; on gloo with CUDA tensors every exchange is staged through the host.
+`scripts/ep_dispatch_bench.py` times the layer at world n against one GPU and the exchange share.
+
 ## Codes
 
-TS1180 an expert index outside 0..E-1; TS1181 grouped experts differ from float64; TS1182 router near
-tie; TS1183 routing change that is not a near tie; TS1184 router rule not bounded. They are defined in
+TS943 an experts forward the lowering does not know; TS944 the static form differs from the module's
+forward in float64 (see What is covered). TS1180 an expert index outside 0..E-1; TS1181 grouped experts differ from float64; TS1182 router near
+tie; TS1183 routing change that is not a near tie; TS1184 router rule not bounded. Expert parallel
+layouts the path does not run raise the parallel layout code TS680. They are defined in
 `truestar.moe.codes` and move into `truestar.codes` with their rows in docs/AGENT_INTERFACE.md.

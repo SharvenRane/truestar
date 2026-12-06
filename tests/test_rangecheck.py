@@ -163,6 +163,7 @@ def test_bert_base_is_clean_in_float16_and_decomposed():
 
 
 def test_resnet50_is_clean_in_float16():
+    pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     model = rm.resnet_calibrated("resnet50")
     x = torch.randn(2, 3, 96, 96, generator=torch.Generator().manual_seed(3))
     rep = range_check(model, (x,), target="fp16")
@@ -217,6 +218,7 @@ def test_static_bounds_contain_every_observed_value(name):
     elif name == "gemma":
         model, x = rm.gemma3_like(layers=8), rm.gemma_inputs(seq=8)
     elif name == "resnet18":
+        pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
         model, x = rm.resnet_calibrated("resnet18", size=64), torch.randn(2, 3, 64, 64)
     else:
         sys.path.insert(0, os.path.join(ROOT, "examples"))

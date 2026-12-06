@@ -27,7 +27,11 @@ RULES = ("add", "delta")
 
 
 class LinAttnError(ValueError):
-    """A call the linear attention kernels refuse (bad shapes, rule, dtype or device), TS1061."""
+    """A call the linear attention kernels refuse (bad shapes, rule, dtype or device), TS1061.
+
+    Args:
+        *args: the message, as for ValueError.
+    """
 
     code = "TS1061"
 
@@ -74,7 +78,19 @@ def recurrent(q, k, v, g=None, beta=None, *, rule: str = "add", scale: float = 1
 
     ``dtype`` is the arithmetic: float64 for the reference. Any other dtype gives the plain
     sequential scan in that precision (the baseline the chunked kernels are measured against).
-    Differentiable: the float64 gradients of this function are the gradient reference."""
+    Differentiable: the float64 gradients of this function are the gradient reference.
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` (S += k v^T) or ``"delta"`` (S += k (beta (v - k^T S))^T).
+        scale: factor on the outputs ``q^T S``.
+        initial_state: state [B, H, dk, dv] before the first token; None is zeros.
+        dtype: dtype of the arithmetic; the outputs and state are in it.
+    """
     B, T, H, dk, dv = check_args(q, k, v, g, beta, rule, initial_state)
     kind = decay_kind(g, k)
     q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)

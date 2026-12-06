@@ -26,7 +26,7 @@ from __future__ import annotations
 from typing import Tuple
 
 from ..frontend import ops
-from ..nn.core import Layer, Param, layer, ones, zeros
+from ..nn.core import Layer, Param, fan_in_uniform, layer, ones, zeros
 from ..nn.layers import Embedding, Linear
 
 
@@ -60,7 +60,8 @@ class QuantizedLinear(Layer):
 
     @property
     def zp(self) -> bool:
-        return self.quant.partition("+")[0].endswith(":zp")
+        spec = self.quant.partition("+")[0]
+        return spec.endswith(":zp") or spec.startswith("affine")
 
     @property
     def perm(self) -> bool:
@@ -79,11 +80,68 @@ class QuantizedLinear(Layer):
         return ops.quant_linear(x, p["qdata"], p["qscale"], z, q, b, spec=self.spec_name)
 
 
-def _lin(d_in: int, d_out: int, bias: bool, dtype: str, quant: str = ""):
-    """A plain Linear, or a QuantizedLinear when the model was loaded from a quantized folder."""
+def _lin(d_in: int, d_out: int, bias: bool, dtype: str, quant: str = "", segs: int = 1):
+    """A plain Linear, a QuantizedLinear when the model was loaded from a quantized folder, or a
+    TreeLinear when the row parallel contraction is split into ``segs`` fixed segments."""
     if quant:
         return QuantizedLinear(d_in, d_out, quant, bias, dtype)
+    if segs > 1:
+        return TreeLinear(d_in, d_out, bias, dtype, segs)
     return Linear(d_in, d_out, bias, dtype)
+
+
+@layer
+class TreeLinear(Layer):
+    """``x W^T + b`` with the input features cut into ``segs`` (2 or 4) equal contiguous segments, each
+    contracted on its own and the segment results added as a balanced tree, ``(s0 + s1) + (s2 + s3)``,
+    then the bias. The parameters are a Linear's (``w`` [d_out, d_in], ``b``). A tensor parallel rank
+    that holds a contiguous half (quarter) of the input features computes the subtree ``s0 + s1``
+    (``s0``) of the same tree, so TP 2 and TP 4 finish the very sum of one device
+    (truestar.onpolicy.tp).
+
+    Args:
+        d_in: input features, an int divisible by segs.
+        d_out: output features, an int.
+        bias: has a bias, default False.
+        dtype: parameter dtype name, default "f32".
+        segs: 2 or 4, default 4.
+    """
+
+    d_in: int
+    d_out: int
+    bias: bool = False
+    dtype: str = "f32"
+    segs: int = 4
+
+    def params(self):
+        """The parameter spec: ``{"w": [d_out, d_in]}`` and ``"b"`` [d_out] with ``bias``."""
+        out = {"w": Param((self.d_out, self.d_in), fan_in_uniform(self.d_in))}
+        if self.bias:
+            out["b"] = Param((self.d_out,), zeros)
+        return out
+
+    def forward(self, p, x):
+        """The segment tree contraction.
+
+        Args:
+            p: ``{"w", "b"}``.
+            x: tensor [..., d_in].
+        Returns:
+            tensor [..., d_out].
+        """
+        k = self.d_in // self.segs
+        w = p["w"]
+        s0 = ops.linear(x[..., 0:k], w[:, 0:k])
+        s1 = ops.linear(x[..., k:2 * k], w[:, k:2 * k])
+        if self.segs == 2:
+            y = s0 + s1
+        else:
+            s2 = ops.linear(x[..., 2 * k:3 * k], w[:, 2 * k:3 * k])
+            s3 = ops.linear(x[..., 3 * k:4 * k], w[:, 3 * k:4 * k])
+            y = (s0 + s1) + (s2 + s3)
+        if self.bias:
+            y = y + p["b"]
+        return y
 
 
 @layer
@@ -298,6 +356,9 @@ class DecoderAttention(Layer):
         upcast: dtype name of the softmax and norm math, default "f32".
         dtype: parameter dtype name, default "f32".
         quant: format of a quantized folder, a str, default "" (plain linears).
+        segs: 1 (default), 2 or 4: o_proj as a ``TreeLinear`` segment tree.
+        anchor_row: False (default); True means ``keep`` carries one leading anchor query row (see DecoderLM
+            ``pad_attend_valid``) that is attended for and dropped.
     """
 
     dim: int
@@ -317,6 +378,8 @@ class DecoderAttention(Layer):
     upcast: str = "f32"
     dtype: str = "f32"
     quant: str = ""               # a quantized folder's format: q, k, v, o are QuantizedLinear
+    segs: int = 1                 # > 1: o_proj is a TreeLinear (tensor parallel invariant rows)
+    anchor_row: bool = False      # keep has one leading anchor query row (truestar.onpolicy, DecoderLM pad_attend_valid)
 
     def children(self):
         """The child layers, under Hugging Face names.
@@ -329,7 +392,7 @@ class DecoderAttention(Layer):
         out = {"q_proj": _lin(self.dim, q, self.qkv_bias, self.dtype, self.quant),
                "k_proj": _lin(self.dim, kv, self.qkv_bias, self.dtype, self.quant),
                "v_proj": _lin(self.dim, kv, self.qkv_bias, self.dtype, self.quant),
-               "o_proj": _lin(q, self.dim, self.o_bias, self.dtype, self.quant),
+               "o_proj": _lin(q, self.dim, self.o_bias, self.dtype, self.quant, self.segs),
                "rotate": RotateHalf(self.rot, self.head_dim),
                "core": ScoreAttention(self.heads, self.kv_heads, self.scale, self.softcap, self.upcast)}
         if self.qk_norm:
@@ -339,7 +402,7 @@ class DecoderAttention(Layer):
             out["k_norm"] = DecoderNorm(nk, self.eps, self.norm_kind, self.upcast, self.dtype)
         return out
 
-    def forward(self, p, x, cos, sin, keep, cache=None, pos=None):
+    def forward(self, p, x, cos, sin, keep, cache=None, pos=None, raw=False):
         """Attend over the keys and values of the new tokens, or of the cache after writing them.
 
         Args:
@@ -351,6 +414,8 @@ class DecoderAttention(Layer):
                 [B, heads, T, S].
             cache: optional {"k": [B, kv_heads, S, head_dim], "v": ...} to write into.
             pos: int64 [T] slots of the new tokens in the cache; used with ``cache``.
+            raw: return the attention output before o_proj, [B, T, heads * head_dim] (a tensor parallel
+                rank contracts it per segment, truestar.onpolicy.tp); no cache.
         Returns:
             y [B, T, dim]; with ``cache``, the pair (y, {"k", "v"}) holding the updated cache.
         """
@@ -379,8 +444,18 @@ class DecoderAttention(Layer):
         if cache is not None:
             k = ops.index_copy(cache["k"], 2, pos, k)
             v = ops.index_copy(cache["v"], 2, pos, v)
-        a = self.core(q, k, v, keep)
-        y = self.o_proj(p["o_proj"], ops.reshape(ops.permute(a, [0, 2, 1, 3]), [B, T, self.heads * hd]))
+        if self.anchor_row:
+            # the anchor query (zeros, finite) whose mask is the row's real keys: the policy invariant
+            # attention aligns its key blocks to the first of them (docs/ONPOLICY.md); dropped after
+            q = ops.cat([ops.amax(q, dim=2, keepdim=True) * 0.0, q], dim=2)
+            a = self.core(q, k, v, keep)
+            a = a[:, :, 1:]
+        else:
+            a = self.core(q, k, v, keep)
+        a = ops.reshape(ops.permute(a, [0, 2, 1, 3]), [B, T, self.heads * hd])
+        if raw:
+            return a
+        y = self.o_proj(p["o_proj"], a)
         if cache is None:
             return y
         return y, {"k": k, "v": v}
@@ -407,6 +482,8 @@ class LatentAttention(Layer):
         bias: the projections have biases, default False.
         upcast: dtype name of the softmax and norm math, default "f32".
         dtype: parameter dtype name, default "f32".
+        quant: format of a quantized folder, a str, default "" (plain linears): every projection is then
+            a QuantizedLinear (the two norms stay float).
     """
 
     dim: int
@@ -421,6 +498,7 @@ class LatentAttention(Layer):
     bias: bool = False
     upcast: str = "f32"
     dtype: str = "f32"
+    quant: str = ""
 
     def children(self):
         """The child layers, under Hugging Face names.
@@ -431,16 +509,17 @@ class LatentAttention(Layer):
         """
         qk = self.nope + self.rope
         out = {}
+        qt = self.quant
         if self.q_lora > 0:
-            out["q_a_proj"] = Linear(self.dim, self.q_lora, self.bias, self.dtype)
+            out["q_a_proj"] = _lin(self.dim, self.q_lora, self.bias, self.dtype, qt)
             out["q_a_layernorm"] = DecoderNorm(self.q_lora, 1e-6, "llama", self.upcast, self.dtype)
-            out["q_b_proj"] = Linear(self.q_lora, self.heads * qk, False, self.dtype)
+            out["q_b_proj"] = _lin(self.q_lora, self.heads * qk, False, self.dtype, qt)
         else:
-            out["q_proj"] = Linear(self.dim, self.heads * qk, False, self.dtype)
-        out["kv_a_proj_with_mqa"] = Linear(self.dim, self.kv_lora + self.rope, self.bias, self.dtype)
+            out["q_proj"] = _lin(self.dim, self.heads * qk, False, self.dtype, qt)
+        out["kv_a_proj_with_mqa"] = _lin(self.dim, self.kv_lora + self.rope, self.bias, self.dtype, qt)
         out["kv_a_layernorm"] = DecoderNorm(self.kv_lora, 1e-6, "llama", self.upcast, self.dtype)
-        out["kv_b_proj"] = Linear(self.kv_lora, self.heads * (self.nope + self.v_dim), False, self.dtype)
-        out["o_proj"] = Linear(self.heads * self.v_dim, self.dim, self.bias, self.dtype)
+        out["kv_b_proj"] = _lin(self.kv_lora, self.heads * (self.nope + self.v_dim), False, self.dtype, qt)
+        out["o_proj"] = _lin(self.heads * self.v_dim, self.dim, self.bias, self.dtype, qt)
         out["rotate"] = RotateHalf(self.rope, self.rope, self.interleave)
         out["core"] = ScoreAttention(self.heads, self.heads, self.scale, 0.0, self.upcast)
         return out
@@ -502,6 +581,7 @@ class DecoderMLP(Layer):
         bias: the projections have biases, default False.
         dtype: parameter dtype name, default "f32".
         quant: format of a quantized folder, a str, default "" (plain linears).
+        segs: 1 (default), 2 or 4: down_proj as a ``TreeLinear`` segment tree.
     """
 
     dim: int
@@ -510,6 +590,7 @@ class DecoderMLP(Layer):
     bias: bool = False
     dtype: str = "f32"
     quant: str = ""               # a quantized folder's format: the three projections are QuantizedLinear
+    segs: int = 1                 # > 1: down_proj is a TreeLinear (tensor parallel invariant rows)
 
     def children(self):
         """The child layers.
@@ -519,14 +600,15 @@ class DecoderMLP(Layer):
         """
         return {"gate_proj": _lin(self.dim, self.hidden, self.bias, self.dtype, self.quant),
                 "up_proj": _lin(self.dim, self.hidden, self.bias, self.dtype, self.quant),
-                "down_proj": _lin(self.hidden, self.dim, self.bias, self.dtype, self.quant)}
+                "down_proj": _lin(self.hidden, self.dim, self.bias, self.dtype, self.quant, self.segs)}
 
-    def forward(self, p, x):
+    def forward(self, p, x, raw=False):
         """down_proj(act(gate_proj x) * up_proj x).
 
         Args:
             p: the parameter tree of this layer.
             x: hidden states [..., dim].
+            raw: return the input of down_proj, [..., hidden] (truestar.onpolicy.tp).
         Returns:
             tensor [..., dim]. ``act`` "silu" and "gelu" are exact; any other value is the tanh approximate gelu.
         """
@@ -537,7 +619,10 @@ class DecoderMLP(Layer):
             g = ops.gelu(a)
         else:
             g = ops.gelu(a, approximate="tanh")
-        return self.down_proj(p["down_proj"], g * self.up_proj(p["up_proj"], x))
+        h = g * self.up_proj(p["up_proj"], x)
+        if raw:
+            return h
+        return self.down_proj(p["down_proj"], h)
 
 
 @layer
@@ -663,14 +748,18 @@ class SparseMoE(Layer):
             out["shared_expert_gate"] = Linear(self.dim, 1, False, self.dtype)
         return out
 
-    def forward(self, p, x):
+    def forward(self, p, x, route=None, give_route=False):
         """Route each token to its top ``k`` experts and add the shared expert.
 
         Args:
             p: the parameter tree of this layer.
             x: hidden states [B, T, dim].
+            route: optional int64 [B * T, k], experts to use instead of the router's choice (a
+                sampler's recorded routes replayed by the trainer, truestar.onpolicy); the weights
+                are still the router's probabilities of those experts.
+            give_route: also return the experts used, int64 [B * T, k].
         Returns:
-            tensor [B, T, dim].
+            tensor [B, T, dim]; with ``give_route`` the pair (it, the experts used).
         """
         B = x.shape[0]
         T = x.shape[1]
@@ -696,8 +785,11 @@ class SparseMoE(Layer):
                 chosen = ops.reshape(gorder[:, :tg], [N, tg, 1]) == ops.reshape(ops.arange(G), [1, 1, G])
                 gkeep = ops.reshape(ops.any(chosen, dim=1), [N, G, 1])
                 sel = ops.reshape(ops.where(gkeep, gs, ops.full_like(gs, float("-inf"))), [N, E])
-        _, order = ops.sort(sel, dim=-1, descending=True)
-        idx = order[:, :self.k]
+        if route is None:
+            _, order = ops.sort(sel, dim=-1, descending=True)
+            idx = order[:, :self.k]
+        else:
+            idx = route
         w = ops.gather(probs, 1, idx)
         if self.norm_topk:
             if self.norm_eps > 0.0:
@@ -713,7 +805,10 @@ class SparseMoE(Layer):
             if self.shared_gate:
                 s = ops.sigmoid(self.shared_expert_gate(p["shared_expert_gate"], h)) * s
             out = out + s
-        return ops.reshape(out, [B, T, self.dim])
+        out = ops.reshape(out, [B, T, self.dim])
+        if give_route:
+            return out, idx
+        return out
 
 
 @layer
@@ -745,6 +840,7 @@ class DecoderBlock(Layer):
         upcast: dtype name of the norm and softmax math, default "f32".
         dtype: parameter dtype name, default "f32".
         quant: format of a quantized folder, default "".
+        segs: 1 (default), 2 or 4: o_proj and the dense down_proj as ``TreeLinear`` segment trees.
     """
 
     dim: int
@@ -770,6 +866,8 @@ class DecoderBlock(Layer):
     upcast: str = "f32"
     dtype: str = "f32"
     quant: str = ""               # quantized attention and dense MLP projections (QuantizedLinear)
+    segs: int = 1                 # > 1: row parallel projections as segment trees (TreeLinear)
+    anchor_row: bool = False      # keep carries a leading anchor query row (DecoderLM pad_attend_valid)
 
     def children(self):
         """The child layers, under Hugging Face names.
@@ -784,24 +882,26 @@ class DecoderBlock(Layer):
         if self.mla:
             q_lora, kv_lora, nope, rope, v_dim, inter, bias = self.mla
             attn = LatentAttention(self.dim, self.heads, q_lora, kv_lora, nope, rope, v_dim, self.scale, inter, bias,
-                                   self.upcast, self.dtype)
+                                   self.upcast, self.dtype, quant=self.quant)
         else:
             attn = DecoderAttention(self.dim, self.heads, self.kv_heads, self.head_dim, self.rot, self.scale,
                                     self.qkv_bias, self.o_bias, self.qk_norm, self.norm_kind, self.eps, self.softcap,
-                                    self.qk_norm_full, self.clip_qkv, self.upcast, self.dtype, quant=self.quant)
+                                    self.qk_norm_full, self.clip_qkv, self.upcast, self.dtype, quant=self.quant,
+                                    segs=self.segs, anchor_row=self.anchor_row)
         if self.moe:
             E, k, inter, router, norm_topk, norm_eps, route_scale, groups, tg, sb, sh, shg, shn = self.moe
             mlp = SparseMoE(self.dim, E, k, inter, self.act, router, norm_topk, norm_eps, route_scale, groups, tg,
                             sb, sh, shg, shn, self.upcast, self.dtype, quant=self.quant)
         else:
-            mlp = DecoderMLP(self.dim, self.hidden, self.act, self.mlp_bias, self.dtype, quant=self.quant)
+            mlp = DecoderMLP(self.dim, self.hidden, self.act, self.mlp_bias, self.dtype, quant=self.quant,
+                             segs=self.segs)
         out = {"input_layernorm": norm(), "self_attn": attn, "post_attention_layernorm": norm(), "mlp": mlp}
         if self.sandwich:
             out["pre_feedforward_layernorm"] = norm()
             out["post_feedforward_layernorm"] = norm()
         return out
 
-    def forward(self, p, x, cos, sin, keep, cache=None, pos=None):
+    def forward(self, p, x, cos, sin, keep, cache=None, pos=None, route=None, give_route=False):
         """Run one decoder layer with its residual connections.
 
         Args:
@@ -812,9 +912,13 @@ class DecoderBlock(Layer):
             keep: bool mask, True where a query may attend to a key slot.
             cache: optional {"k", "v"} of this layer's attention.
             pos: int64 [T] cache slots of the new tokens; used with ``cache``.
+            route: optional int64 [B * T, k] experts replayed in a routed block (``SparseMoE``).
+            give_route: a routed block also returns the experts it used (last in the result).
         Returns:
-            x [B, T, dim]; with ``cache``, the pair (x, updated {"k", "v"}).
+            x [B, T, dim]; with ``cache``, the pair (x, updated {"k", "v"}); with ``give_route`` on a
+            routed block, the experts used [B * T, k] are appended.
         """
+        routed = bool(self.moe)
         h = self.input_layernorm(p["input_layernorm"], x)
         if cache is None:
             a = self.self_attn(p["self_attn"], h, cos, sin, keep)
@@ -826,7 +930,16 @@ class DecoderBlock(Layer):
             x = x + self.post_feedforward_layernorm(p["post_feedforward_layernorm"], m)
         else:
             x = x + a
-            x = x + self.mlp(p["mlp"], self.post_attention_layernorm(p["post_attention_layernorm"], x))
+            hm = self.post_attention_layernorm(p["post_attention_layernorm"], x)
+            if routed and (give_route or route is not None):
+                m, idx = self.mlp(p["mlp"], hm, route, True)
+            else:
+                m = self.mlp(p["mlp"], hm)
+            x = x + m
+        if routed and give_route:
+            if cache is None:
+                return x, idx
+            return x, cache, idx
         if cache is None:
             return x
         return x, cache
@@ -881,6 +994,12 @@ class DecoderLM(Layer):
         upcast: dtype name of the norm and softmax math, default "f32".
         dtype: parameter dtype name, default "f32".
         quant: format of a quantized folder, default "".
+        row_segments: 1 (default), 2 or 4: o_proj and the dense down_proj contract their input features as that
+            many fixed segments added as a balanced tree (``TreeLinear``), the form tensor parallel ranks
+            reproduce bitwise (truestar.onpolicy.tp).
+        pad_attend_valid: False (default); True makes a padding query attend its row's real keys instead of
+            only its own slot (its output is never used either way), so every query of a row has the same
+            first attended key, the anchor of the policy invariant attention (truestar.onpolicy).
     """
 
     vocab: int
@@ -919,6 +1038,8 @@ class DecoderLM(Layer):
     upcast: str = "f32"
     dtype: str = "f32"
     quant: str = ""               # a quantized folder (GPTQ, AWQ, FP8): every block's linear layers stay quantized
+    row_segments: int = 1         # 2 or 4: o_proj and the dense down_proj as segment trees (truestar.onpolicy.tp)
+    pad_attend_valid: bool = False   # a padding query attends its row's real keys, not only its own slot
 
     @property
     def has_local(self) -> bool:
@@ -965,7 +1086,8 @@ class DecoderLM(Layer):
                                         self.scale, self.act, self.eps, self.norm_kind, self.qkv_bias, self.o_bias,
                                         self.mlp_bias, self.qk_norm, self.sandwich, self.attn_softcap,
                                         self.qk_norm_full, self.clip_qkv, self.moe if routed else (), self.mla,
-                                        self.upcast, self.dtype, quant=self.quant)
+                                        self.upcast, self.dtype, quant=self.quant, segs=self.row_segments,
+                                        anchor_row=self.pad_attend_valid and not self.mla)
         out["norm"] = DecoderNorm(self.dim, self.eps, self.norm_kind, self.upcast, self.dtype)
         if not self.tie:
             out["lm_head"] = Linear(self.dim, self.vocab, False, self.dtype)
@@ -990,7 +1112,7 @@ class DecoderLM(Layer):
                 p[k] = {"inv": inv.clone().to(torch.float32)}
         return p
 
-    def forward(self, p, ids, pos=None, cache=None, valid=None, rpos=None):
+    def forward(self, p, ids, pos=None, cache=None, valid=None, rpos=None, routes=None, give_routes=False):
         """Compute next token logits.
 
         Args:
@@ -1000,8 +1122,12 @@ class DecoderLM(Layer):
             cache: optional cache from ``init_cache``; the keys and values are written at slots ``pos``.
             valid: optional bool [B, S] marking key slots that hold real tokens (padded batches).
             rpos: optional int64 [B, T] rotary positions per row (padded batches).
+            routes: optional int64 [routed layers, B, T, k], the experts each routed layer uses
+                instead of its router's choice (replay of a sampler's routes, truestar.onpolicy).
+            give_routes: also return the experts every routed layer used, int64 [routed layers, B, T, k].
         Returns:
-            logits [B, T, vocab]; with ``cache``, the pair (logits, new cache dict).
+            logits [B, T, vocab]; with ``cache``, the pair (logits, new cache dict); with ``give_routes``
+            the routes are appended.
         """
         T = ids.shape[1]
         if pos is None:
@@ -1032,9 +1158,15 @@ class DecoderLM(Layer):
         causal = cols <= rws
         own = cols == rws
         vk = causal
+        qv = None
         if valid is not None:
             vk = ops.reshape(valid, [valid.shape[0], 1, 1, S])
+            if self.pad_attend_valid:
+                qv = ops.reshape(ops.index_select(valid, 1, pos), [valid.shape[0], 1, T, 1])
         new = ()
+        used = ()
+        nr = 0
+        B = ids.shape[0]
         for i in range(self.depth):
             key = "l" + str(i)
             w = self.windows[i]
@@ -1044,15 +1176,39 @@ class DecoderLM(Layer):
             if valid is not None:
                 keep = ops.where(keep, vk, keep)
                 keep = ops.where(keep, keep, own)
+                if qv is not None:
+                    # a padding query attends the row's real keys (its output is never read)
+                    keep = ops.where(qv, keep, vk)
+            if self.pad_attend_valid and not self.mla:
+                # the anchor query row: the row's real keys only (no causality, no window), the first
+                # row of every attention call; the policy invariant kernel aligns key blocks to its
+                # first key, the sequence's first real token (truestar.onpolicy)
+                if valid is None:
+                    keep = ops.cat([cols >= 0, keep], dim=0)
+                else:
+                    keep = ops.cat([ops.where(vk, vk, vk), keep], dim=2)
             c = cos
             s = sin
             if self.local_rope[i]:
                 c = cos_l
                 s = sin_l
-            if cache is None:
-                x = self.parts[key](p[key], x, c, s, keep)
+            routed = bool(self.moe_layers) and self.moe_layers[i]
+            r = None
+            if routed and routes is not None:
+                r = ops.reshape(routes[nr], [B * T, routes.shape[3]])
+            if routed and (give_routes or routes is not None):
+                nr = nr + 1
+            if routed and give_routes:
+                if cache is None:
+                    x, idx = self.parts[key](p[key], x, c, s, keep, None, None, r, True)
+                else:
+                    x, kv, idx = self.parts[key](p[key], x, c, s, keep, cache[key], pos, r, True)
+                    new = new + (kv,)
+                used = used + (ops.reshape(idx, [1, B, T, idx.shape[1]]),)
+            elif cache is None:
+                x = self.parts[key](p[key], x, c, s, keep, None, None, r)
             else:
-                x, kv = self.parts[key](p[key], x, c, s, keep, cache=cache[key], pos=pos)
+                x, kv = self.parts[key](p[key], x, c, s, keep, cache=cache[key], pos=pos, route=r)
                 new = new + (kv,)
         h = self.norm(p["norm"], x)
         if self.tie:
@@ -1061,9 +1217,19 @@ class DecoderLM(Layer):
             logits = self.lm_head(p["lm_head"], h)
         if self.final_softcap > 0.0:
             logits = ops.tanh(logits / self.final_softcap) * self.final_softcap
+        if give_routes:
+            rt = ops.cat(used, dim=0)
+            if cache is None:
+                return logits, rt
+            return logits, dict(zip(cache.keys(), new)), rt
         if cache is None:
             return logits
         return logits, dict(zip(cache.keys(), new))
+
+    @property
+    def routed_layers(self) -> int:
+        """Number of layers with routed experts (the first dim of ``routes``)."""
+        return sum(1 for r in self.moe_layers if r) if self.moe else 0
 
     def _kv_dims(self):
         return self.head_dim, (self.v_dim or self.head_dim)

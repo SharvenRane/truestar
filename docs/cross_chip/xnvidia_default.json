@@ -1,0 +1,64 @@
+{
+ "codegen": "23",
+ "commit": "21ce5901",
+ "agreed_on": [
+  {
+   "gpu": "NVIDIA GeForce RTX 5070 Ti",
+   "cc": [
+    12,
+    0
+   ],
+   "torch": "2.11.0+cu128",
+   "triton": "3.7.1",
+   "date": "2026-12-01",
+   "codegen": "23"
+  },
+  {
+   "gpu": "Tesla T4",
+   "cc": [
+    7,
+    5
+   ],
+   "torch": "2.11.0+cu130",
+   "triton": "3.7.1",
+   "date": "2026-12-01",
+   "where": "Kaggle sharvenrane/truestar-xnvidia-t4 v2, commit b0c5c829",
+   "codegen": "22 (v2) and 24 (v5, commit d27fa943): the five cases equal at both"
+  }
+ ],
+ "cases": {
+  "pointwise_float32": {
+   "inputs": "8e0ad841cfacbcb3",
+   "sha": "c78eaef6302d9646",
+   "run_to_run": true
+  },
+  "softmax_float32": {
+   "inputs": "087636d026798ec8",
+   "sha": "0c7e90d43908d46c",
+   "run_to_run": true
+  },
+  "linear_1024_float32": {
+   "inputs": "d83ccf3e8944f774",
+   "sha": "0371dc7e79afbe6f",
+   "run_to_run": true
+  },
+  "attention_d64_float32": {
+   "inputs": "b9f010eb45f945f0",
+   "sha": "eb60507a4b2c536c",
+   "run_to_run": true,
+   "not_on_cc": {
+    "7.5": "measured different, not a shrink: Kaggle truestar-xnvidia-t4 v5 (commit d27fa943, CODEGEN 24) ran the fitted config BM 64, 3 stages (the default BM 128 needs 120 KiB, sm_75 has 64 KiB) and gave 468cd0751ad153a2; on sm_120 that config gives the default's bits (tests/test_shared_fit.py), eb60507a4b2c536c. Float32 attention (three float16 tensor core products) is not claimed equal between sm_75 and sm_120; the likely cause, the tensor core instruction shape of sm_75, is not isolated"
+   }
+  },
+  "exp_div_float32": {
+   "inputs": "0c401a979ad4bf87",
+   "sha": "1502bd44a866fa19",
+   "run_to_run": true
+  },
+  "exp_scaled_float32": {
+   "inputs": "087636d026798ec8",
+   "sha": "083cd420d7cd4878",
+   "run_to_run": true
+  }
+ }
+}

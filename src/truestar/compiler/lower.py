@@ -34,7 +34,7 @@ from .. import kernel as K
 from ..ir import reference as iref
 from ..ir.core import IRError, Node, Program, UnsupportedOpError, Value
 from ..kernel import ir as kir
-from ..kernel.triton_backend import Unschedulable, plan as gpu_plan
+from ..kernel.triton_backend import Unschedulable, plan as gpu_plan, unrolled
 
 
 class NotLowerable(Exception):
@@ -49,6 +49,53 @@ class NotLowerable(Exception):
 
 _SIZE_NAMES: Dict[str, K.Sym] = {}
 _SIZE_TAKEN: Dict[str, str] = {}
+# kernel symbol -> {source symbol: rule}: how a kernel binds it from another size when no input dim
+# carries it (the output size of a strided window over a symbolic input size, window_size below).
+# Like _SIZE_NAMES, a name stands for one dim expression, so each rule holds in every program.
+_SIZE_RULES: Dict[str, Dict[str, "kir.Derived"]] = kir.WINDOW_SIZES
+
+
+def window_size(out_dim, in_dim, pad_total: int, dilation: int, taps: int, stride: int) -> None:
+    """Record how a kernel binds the output size ``out_dim`` of a window (convolution or pooling
+    without ceil mode) over the symbolic input size ``in_dim``: ``(in + pad_total - dilation *
+    (taps - 1) - 1) // stride + 1``. The dim expressions are checked to agree at 64 sizes, so a rule
+    never binds another value than the one the program's shapes give; NotLowerable otherwise."""
+    if isinstance(out_dim, int) or isinstance(in_dim, int):
+        return
+    so, si = size_of(out_dim), size_of(in_dim)
+    if so == si:                  # the same size (a stride 1 window that keeps the size)
+        return
+    add = int(pad_total) - int(dilation) * (int(taps) - 1) - 1
+    rule = kir.Derived(si.name, add, int(stride), 1)
+    if _SIZE_RULES.get(so.name, {}).get(si.name) == rule:
+        return
+    eo, ei = sympy.sympify(str(out_dim)), sympy.sympify(str(in_dim))
+    free = sorted(ei.free_symbols | eo.free_symbols, key=str)
+    for n in range(1, 65):
+        env = {x: n + 3 * k for k, x in enumerate(free)}
+        vi = int(ei.subs(env))
+        if vi + add < 0:
+            continue
+        if int(eo.subs(env)) != rule.value(vi):
+            raise NotLowerable(f"output size {out_dim} is not the window size of {in_dim} "
+                               f"(stride {stride}, {taps} taps)")
+    _SIZE_RULES.setdefault(so.name, {})[si.name] = rule
+
+
+def _with_rules(k):
+    """Attach the rule of every kernel symbol no input dim carries (window_size)."""
+    carried = {s.name for b in k.inputs for s in b.shape if isinstance(s, kir.Sym)}
+    need = [s.name for s in k.symbols() if s.name not in carried]
+    while need:
+        nm = need.pop()
+        rules = _SIZE_RULES.get(nm)
+        if not rules or nm in k.derived:
+            continue
+        r = next((r for s, r in rules.items() if s in carried), None) or next(iter(rules.values()))
+        k.derive_size(nm, r)
+        if r.src not in carried:
+            need.append(r.src)
+    return k
 
 
 def size_of(d) -> kir.Size:
@@ -119,10 +166,20 @@ class DimTable:
 
 
 def nominal_float(prog, opts=None) -> Optional[torch.dtype]:
-    """The program's own float dtype: the float dtype that holds the most elements among its params
-    and inputs (a symbolic dim counts as 1). An import of ``model.double()`` is float64 throughout;
+    """The program's own float dtype: the float dtype that holds the most elements among its
+    weights, the params of rank 1 or more (a symbolic dim counts as 1); a program without such
+    params counts its params and inputs. An import of ``model.double()`` is float64 throughout;
     float32 quantization scales next to float64 weights, or float32 constants next to float64
     inputs, are the minority and so do not decide it. Ties go to the first seen.
+
+    Inputs do not count when there are weights: a decode step's inputs hold the state a module
+    keeps in its own dtype, whatever the weights' (transformers' Falcon H1 and Mamba 2 keep the SSM
+    state in float32 in a float64 model). Two such float32 states of the Falcon H1 test model hold
+    524288 elements against its 296230 float64 weight elements, so the step program was taken as
+    float32 and every float64 value in it became a float64 island, while its prefill program, whose
+    inputs are token ids, had none. Rank 0
+    params are traced literals (``torch.tensor(1.0)``), whose dtype is torch's default, not the
+    model's.
 
     With ``opts.mixed`` (a mixed precision program compiled in a 16 bit working precision, such as an
     autocast training step) the program's own dtype is the working precision: every value declared
@@ -131,7 +188,8 @@ def nominal_float(prog, opts=None) -> Optional[torch.dtype]:
     if opts is not None and getattr(opts, "mixed", False):
         return opts.torch_dtype
     weight: Dict[torch.dtype, int] = {}
-    for v in list(prog.params) + list(prog.inputs):
+    weights = [v for v in prog.params if v.type.dtype.is_floating_point and v.type.shape]
+    for v in weights or list(prog.params) + list(prog.inputs):
         dt = v.type.dtype
         if not dt.is_floating_point:
             continue
@@ -246,6 +304,30 @@ class LV:
         # a 16 bit value that a store used to round before its reader loaded it: computed inline it
         # is rounded with the kernel IR's rnd, so the reader uses the number the buffer held
         self.rnd_inline = False
+
+
+def row_drop(head_shape, row_shape) -> int:
+    """1 when ``row_shape`` is ``head_shape`` without its last dim (or with a 1 there), 2 when it
+    is without its last two dims (or with 1s there; the head has at least three dims), else 0."""
+    if head_shape is None or row_shape is None:
+        return 0
+    hs, rs = tuple(head_shape), tuple(row_shape)
+    if len(hs) >= 2 and rs in (hs[:-1], hs[:-1] + (1,)):
+        return 1
+    if len(hs) >= 3 and rs in (hs[:-2], hs[:-2] + (1, 1)):
+        return 2
+    return 0
+
+
+def same_storage(members: Sequence["LV"]) -> bool:
+    """True when the values one kernel would write side by side are all IR values or all steps
+    inside a longer reduction (no IR value, no store of their own). The runtime checks a kernel of
+    several outputs against float64 with each IR value's own bound; a kernel whose head stores no
+    IR value carries the head's bound to its reader instead (compiler/runtime.py _kernel_step). A
+    stored value next to an unstored partial sum would then go unchecked, so such a kernel is
+    never formed (_reduction_pairs, _row_bundles refuse it; _fuse raises if one reaches it)."""
+    has = {m.value is not None for m in members}
+    return len(has) <= 1
 
 
 def bidx(a_shape, out_shape, idx):
@@ -452,33 +534,128 @@ def _where(L, node):
     return L.pointwise(L.new(shape, kind, fn, (a, b, c), node=node))
 
 
+# Longest reduction a run of merged dims makes (_reduce_runs): a row of up to this many terms is
+# one tile program per row; a longer merged row would leave few programs for the whole tensor (a
+# loss's mean over 256 x 512 per sample ran as one program per sample), so the dims stay apart.
+REDUCE_MERGE_MAX = 16384
+
+
+def _size_bounds(L, s) -> Tuple[int, Optional[int]]:
+    """(least, greatest) value of the kernel size ``s`` over the program's declared symbol ranges;
+    greatest None when a symbol is unbounded or the dim expression is not a sum of products of
+    symbols with positive coefficients (the only form whose extremes are at the range ends)."""
+    if isinstance(s, int):
+        return s, s
+    e = sympy.sympify(_SIZE_TAKEN.get(s.name, s.name))
+    free = sorted(e.free_symbols, key=str)
+    ranges = {str(k): v for k, v in (getattr(getattr(L, "prog", None), "symbols", None) or {}).items()}
+    try:
+        coeffs = sympy.Poly(e, *free).coeffs() if free else [e]
+    except Exception:   # noqa: BLE001  (not a polynomial: no proof)
+        return 1, None
+    if any(c < 0 for c in coeffs):
+        return 1, None
+    los = {x: int(ranges.get(str(x), (1, None))[0] or 1) for x in free}
+    his = {x: ranges.get(str(x), (1, None))[1] for x in free}
+    lo = max(int(e.subs(los)), 1)
+    if any(h is None for h in his.values()):
+        return lo, None
+    return lo, int(e.subs({x: int(h) for x, h in his.items()}))
+
+
+def _product_size(sym: "kir.Sym", n: int) -> "kir.Sym":
+    """The kernel size ``sym * n`` (a merged reduction axis: a symbolic outer dim times the static
+    inner count), bound at call time from ``sym`` (kir.Derived with factor ``n``)."""
+    so = size_of(sympy.expand(sympy.sympify(_SIZE_TAKEN.get(sym.name, sym.name)) * int(n)))
+    _SIZE_RULES.setdefault(so.name, {})[sym.name] = kir.Derived(sym.name, 0, 1, 0, int(n))
+    return so
+
+
+def _reduce_runs(x: LV, dims: List[int], L=None) -> List[List[int]]:
+    """``dims`` as runs of neighbouring dims, last run first. A run of several dims is reduced as one
+    axis over their product when it holds at most REDUCE_MERGE_MAX terms: a batch norm's
+    weight gradient over (N, H, W) is two kernels, H * W then N, where one kernel per axis made
+    three. TRUESTAR_REDUCE_MERGE=0 reduces one axis per kernel as before.
+
+    A run whose outer dim is symbolic (static inner dims) merges when its product stays within
+    the cap over the WHOLE declared range of the symbol, so a program compiled with the dim fixed
+    at any size in the range reduces in the same order (2026-12-01: a full mean over
+    [B, 6, 10] summed 180 terms as one axis at B = 3 and 60 then B with B symbolic). When the range
+    crosses the cap, or the run cannot be one axis (a symbolic inner dim), the run stays apart and
+    the lowering records an order hazard: a static compile merges it at some sizes of the range,
+    so compile_dynamic(bitwise_static=True) refuses the program (TS1429)."""
+    ds = sorted(dims)
+    if os.environ.get("TRUESTAR_REDUCE_MERGE", "1").strip().lower() in ("0", "off", "false", "no"):
+        return [[d] for d in reversed(ds)]
+    runs: List[List[int]] = []
+    for d in ds:
+        if runs and runs[-1][-1] == d - 1:
+            run = runs[-1] + [d]
+            sizes = [x.shape[k] for k in run]
+            if all(isinstance(z, int) for z in sizes):
+                ok = math.prod(sizes) <= REDUCE_MERGE_MAX
+            else:
+                bounds = [_size_bounds(L, z) for z in sizes]
+                least = math.prod(b[0] for b in bounds)
+                one_axis = not isinstance(sizes[0], int) and all(isinstance(z, int) for z in sizes[1:])
+                most = None if any(b[1] is None for b in bounds) else math.prod(b[1] for b in bounds)
+                ok = L is not None and one_axis and most is not None and most <= REDUCE_MERGE_MAX
+                if not ok and least <= REDUCE_MERGE_MAX and L is not None:
+                    L.order_hazards.append(
+                        f"a reduction over sizes {[str(z) for z in sizes]} is one merged axis in a static "
+                        f"compile while its product is at most {REDUCE_MERGE_MAX} (least {least}, greatest "
+                        f"{'unbounded' if most is None else most} over the declared ranges)")
+            if ok:
+                runs[-1].append(d)
+                continue
+        runs.append([d])
+    return list(reversed(runs))
+
+
 def _reduce_chain(L: "Lowering", node: Node, x: LV, op: str, dims: List[int], keep: bool, first=None) -> LV:
-    """Reduce ``x`` over ``dims`` one axis at a time (the GPU tile shape takes one reduced size)."""
+    """Reduce ``x`` over ``dims``, one run of neighbouring dims at a time (the GPU tile shape takes
+    one reduced size; ``_reduce_runs``)."""
     cur = x
-    for n, d in enumerate(sorted(dims, reverse=True)):
-        src, size = cur, cur.shape[d]
+    for n, run in enumerate(_reduce_runs(x, dims, L)):
+        src = cur
+        sizes = [src.shape[d] for d in run]
+        if all(isinstance(z, int) for z in sizes):
+            size = math.prod(sizes)
+        else:                                   # a symbolic outer dim, static inner dims (_reduce_runs)
+            size = sizes[0] if len(sizes) == 1 else _product_size(sizes[0], math.prod(sizes[1:]))
         shape = list(src.shape)
         if keep:
-            shape[d] = 1
+            for d in run:
+                shape[d] = 1
         else:
-            del shape[d]
+            del shape[run[0]:run[-1] + 1]
         lid = len(L.lvs)
         conv = first if (first is not None and n == 0) else (lambda e, k: _num(e, k))
 
-        def fn(idx, lo, src=src, d=d, size=size, lid=lid, conv=conv):
+        def fn(idx, lo, src=src, run=run, sizes=sizes, size=size, lid=lid, conv=conv):
             r = K.axis(f"r{lid}", size)
+            if len(run) == 1:
+                parts = [r]
+            else:                                       # the last dim of the run varies fastest
+                parts, rest = [], 1
+                for k in range(len(run) - 1, -1, -1):
+                    parts.append(kir.Strided([kir.Term(r, 1, 1, rest, sizes[k] if k else 0)], 0, 1))
+                    if k:
+                        rest *= sizes[k]
+                parts.reverse()
             ix = list(idx)
             if keep:
-                ix[d] = r
+                for d, e in zip(run, parts):
+                    ix[d] = e
             else:
-                ix.insert(d, r)
+                ix[run[0]:run[0]] = parts
             return kir.Reduce(op, r, conv(lo(src, tuple(ix)), src.kind))
 
         cur = L.new(shape, "f", fn, (src,), heavy=True, node=node)
         if keep:
-            # the entry at the reduced dim is replaced by the reduction's axis, so any index may
-            # stand there (an expand of the kept dim reads it at 0); the other dims hand theirs on
-            cur.sdims = frozenset({d} | {k for k in L.sd(src) if k != d})
+            # the entries at the reduced dims are replaced by the reduction's axis, so any index may
+            # stand there (an expand of a kept dim reads it at 0); the other dims hand theirs on
+            cur.sdims = frozenset(set(run) | {k for k in L.sd(src) if k not in run})
     return cur
 
 
@@ -510,6 +687,25 @@ def _stored(node: Node, out: LV) -> LV:
     return out
 
 
+def _count(sizes):
+    """The element count of a mean as one divisor: a float literal when every size is fixed, else
+    the product of the sizes (and the fixed part) as a float. One division either way, so the mean of
+    a symbolic program rounds as the static compile's does at the same sizes (before shapes03 a mean
+    over two symbolic dims divided twice). Exact while the count is below 2**24."""
+    static, syms = 1, []
+    for n in sizes:
+        if isinstance(n, int):
+            static *= n
+        else:
+            syms.append(n)
+    if not syms:
+        return float(static)
+    d = K.dim(syms[0])
+    for n in syms[1:]:
+        d = d * K.dim(n)
+    return d * float(static) if static != 1 else d
+
+
 @rule("mean")
 def _mean(L, node):
     x = L.operand(node.inputs[0])
@@ -523,10 +719,8 @@ def _mean(L, node):
 
     def fn(idx, lo):
         e = _num(lo(s, idx), s.kind)
-        for n in sizes:
-            if not isinstance(n, int):
-                e = e / K.dim(n)
-        return e / float(static) if static != 1 else e + 0.0
+        c = _count(sizes)
+        return e + 0.0 if isinstance(c, float) and c == 1.0 else e / c
 
     return L.pointwise(L.new(s.shape, "f", fn, (s,), node=node))
 
@@ -609,7 +803,41 @@ def _log_softmax(L, node):
     return L.new(x.shape, "f", fn, (x,), heavy=True, node=node)
 
 
-def _matmul_lv(L: "Lowering", node: Node, a: LV, b: LV, shape) -> LV:
+_EXACT_UNARY = ("neg", "abs", "not")
+
+
+def _computes(e) -> bool:
+    """True when e does rounding arithmetic: anything but loads, constants, selects (where, the pieces
+    of a cat, a padded read) and the exact neg and abs."""
+    for n in kir.walk(e):
+        if isinstance(n, kir.Binary) and n.op in ("add", "sub", "mul", "div"):
+            return True
+        if isinstance(n, kir.Unary) and n.op not in _EXACT_UNARY and n.op not in kir.ROUND_OPS:
+            return True
+        if isinstance(n, kir.Reduce):
+            return True
+    return False
+
+
+def _dot_rounded(*operands):
+    """The operands of one attention product as its tensor core dot reads them: when every buffer they
+    load is of one 16 bit dtype the Triton kernel rounds each operand to that dtype for the dot
+    (triton_backend._dot_dtype), so an operand computed inside the kernel (a rotary query: x cos +
+    rotate_half(x) sin) is the 16 bit number its store used to hold, said in the kernel IR (rnd) for the
+    float64 check's rounded run and error model. Loads and exact selects are left as they are. A fused
+    rotary attention with large scores was otherwise judged against an unrounded query and failed its
+    first call check (12-02, a float16 EXL2 model's B 1 prefill: 0.00311 > 0.003)."""
+    dts = {n.buffer.dtype for x in operands for n in kir.walk(x) if isinstance(n, kir.Load)}
+    if len(dts) != 1 or next(iter(dts)) not in kir.ROUND_OPS.values():
+        return operands
+    dt = next(iter(dts))
+    return tuple(kir.rnd(x, dt) if _computes(x) and not (isinstance(x, kir.Unary) and x.op in kir.ROUND_OPS)
+                 else x for x in operands)
+
+
+def _matmul_lv(L: "Lowering", node: Node, a: LV, b: LV, shape, round_b: bool = False) -> LV:
+    """``round_b``: the attention's weights times v: v is read as the product's dot reads it
+    (``_dot_rounded``)."""
     if len(a.shape) < 2 or len(b.shape) < 2:
         raise NotLowerable("matmul with a one dim operand has no kernel rule yet")
     lid = len(L.lvs)
@@ -620,7 +848,10 @@ def _matmul_lv(L: "Lowering", node: Node, a: LV, b: LV, shape) -> LV:
         r = K.axis(f"r{lid}", inner)
         ia = bidx(a.shape[:-2], shape[:nb], idx[:nb]) + (idx[-2], r)
         ib = bidx(b.shape[:-2], shape[:nb], idx[:nb]) + (r, idx[-1])
-        return kir.Reduce("sum", r, _num(lo(a, ia), a.kind) * _num(lo(b, ib), b.kind))
+        eb = _num(lo(b, ib), b.kind)
+        if round_b:
+            eb = _dot_rounded(eb)[0]
+        return kir.Reduce("sum", r, _num(lo(a, ia), a.kind) * eb)
 
     lv = L.new(shape, "f", fn, (a, b), heavy=True, node=node)
     lv.contract = True
@@ -763,6 +994,10 @@ def _layer_norm(L, node):
     return L.new(x.shape, "f", fn, args, heavy=True, node=node)
 
 
+# Ops in a value computed again in each reader (Lowering._recomputable_cheap): at most four of the
+# value's own size, and at most this many in all (the rest on broadcast operands).
+CHEAP_MAX_OPS = 8
+
 ATTENTION_MAX_HEAD = 256  # limit of the GPU attention loop shape (docs/KERNEL_IR.md, section 8)
 
 
@@ -786,7 +1021,8 @@ def _attention(L, node):
         c = K.axis(f"r{lid}", e)
         iq = bidx(q.shape[:-2], batch, idx[:nb]) + (idx[-2], c)
         ik = bidx(k.shape[:-2], batch, idx[:nb]) + (idx[-1], c)
-        s = kir.Reduce("sum", c, lo(q, iq) * lo(k, ik))
+        eq, ek = _dot_rounded(lo(q, iq), lo(k, ik))
+        s = kir.Reduce("sum", c, eq * ek)
         if scale is not None:
             s = s * float(scale)
         elif isinstance(e, int):
@@ -806,7 +1042,7 @@ def _attention(L, node):
     heads = [d for d in (e, v.shape[-1])]
     if any(not isinstance(d, int) or d > ATTENTION_MAX_HEAD for d in heads):
         s_lv.force_mat = w_lv.force_mat = True   # too wide for the fused attention shape: three kernels
-    out = _matmul_lv(L, node, w_lv, v, out_shape)
+    out = _matmul_lv(L, node, w_lv, v, out_shape, round_b=True)
     if mask is None and not s_lv.force_mat:
         L.attention_scores[out.id] = s_lv      # for a log sum exp output of the same kernel (request_lse)
     return out
@@ -836,6 +1072,9 @@ INDEX_OPS = ("sort", "topk", "gather", "scatter_add", "index_select", "index_cop
              "linear_attention", "linear_attention_vjp", "linear_attention_jvp",   # truestar.linattn (P60)
              # the same with a recurrent state in and out (generation with a cache)
              "linear_attention_state", "linear_attention_state_vjp", "linear_attention_state_jvp",
+             "linear_attention_anchored",   # the anchored decode of one layer (linattn/anchored.py)
+             # the short causal convolution with its state (truestar.linattn.conv_state)
+             "causal_conv_state", "causal_conv_state_vjp", "causal_conv_state_jvp",
              "attention_grad",   # the fused attention backward (compiler/attention_bwd.py)
              "fused_cross_entropy",   # fused cross entropy forward (compiler/fused_ce.py, EW-12)
              "moe_experts", "moe_experts_grad",   # routed mixture of experts (truestar.moe.routed)
@@ -850,30 +1089,50 @@ INT_DEVICE_OPS = ("add", "sub", "mul", "neg", "abs", "remainder", "fmod", "maxim
 # run by the reference implementation on the device's own tensors, checked exactly (2026-11-24).
 INT_RESULT_OPS = ("cast", "argmax", "argmin",
                   "require")      # the identity on a bool tensor, raising on a False entry (ir/require.py)
+# Ops whose result is bool when every operand is bool (docs/DTYPES.md): run like INT_DEVICE_OPS
+BOOL_ARITH_OPS = ("add", "mul", "maximum", "minimum", "relu", "clamp")
 CONTROL_OPS = ("cond", "loop")
 HOST_OPS = ("dim_scalar",)
 # Convolution gradients that can run as Truestar's native implicit GEMM kernels on CUDA
 # (compiler/conv_bwd.py) whenever conv_grad_native accepts the use. On by default since 2026-11-29
 # (measured ahead of the kernel rules: resnet18 fp32 train step 1.24x on the G14, conv backward
-# 1.1x to 1.2x more on the RTX 5070 Ti with the layer tiles); TRUESTAR_NATIVE_CONV_GRAD=0 keeps the
-# kernel rule lowering (conv_rules.py).
+# 1.1x to 1.2x more on the RTX 5070 Ti with the layer tiles); mixed precision steps too since
+# 2026-12-05 (portable tensor cores still take the kernel rules); TRUESTAR_NATIVE_CONV_GRAD=0 keeps
+# the kernel rule lowering (conv_rules.py).
 CONV_GRAD_OPS = ("conv2d_weight_grad", "conv2d_input_grad")
 
 
 def conv_grad_native(node: Node, opts: "Options") -> Optional[str]:
     """None when a convolution gradient runs as compiler/conv_bwd.py's kernel, else why not.
-    On by default; TRUESTAR_NATIVE_CONV_GRAD=0 keeps the kernel rule lowering."""
+    On by default; TRUESTAR_NATIVE_CONV_GRAD=0 keeps the kernel rule lowering.
+
+    Portable tensor cores (and same_bits, which turns them on) keep the kernel rule: its 16 bit and
+    TF32 dot products are exact tensor core blocks (kernel/tcexact.py), the same bits on every GPU,
+    which conv_bwd.py's tl.dot does not promise. A mixed precision program (``mixed=True``, an
+    autocast training step) runs the native kernel when both operands and the result are stored in
+    one dtype (storage_dtype): 16 bit operands multiply in that dtype with float32 accumulation and
+    the result is rounded once to it, as the kernel rule's contraction does; a float32 island
+    multiplies in IEEE float32 (TF32 only ever in a float32 program). Operands stored in two dtypes
+    keep the kernel rule (conv_bwd.py would round the wider one to the narrower). Either way the
+    step is checked against float64 on its first call and the program end to end against the bars
+    of the declared precision (TS1480), which do not depend on the kernels."""
     if os.environ.get("TRUESTAR_NATIVE_CONV_GRAD", "1") == "0":
         return "turned off (TRUESTAR_NATIVE_CONV_GRAD=0)"
     if opts.device != "cuda" or opts.platform == "rocm":
         return "CUDA only"
-    if opts.portable_tensor_cores or opts.mixed:
-        return "portable tensor cores or mixed precision ask for the kernel rule"
+    if opts.portable_tensor_cores:
+        return "portable tensor cores ask for the kernel rule (exact tensor core blocks, the same bits on every GPU)"
     if opts.dtype not in ("float32", "float16", "bfloat16"):
         return f"working dtype {opts.dtype}"
     a, b = node.inputs
     if a is None or b is None:
         return "a missing operand"
+    if opts.mixed:
+        # a mixed program's nominal dtype is its working precision (nominal_float)
+        stored = {storage_dtype(opts, opts.torch_dtype, v.type.dtype) for v in (a, b, node.output)}
+        if len(stored) != 1:
+            return ("mixed precision operands stored in "
+                    + " and ".join(sorted(str(d).replace("torch.", "") for d in stored)) + " ask for the kernel rule")
     from .conv_bwd import native_reason
     if node.op == "conv2d_weight_grad":
         return native_reason(node.op, a.type.shape, b.type.shape, node.attrs)
@@ -925,10 +1184,20 @@ class Options:
     attention_lse: bool = True   # the attention forward also stores its rows' log sum exp when the backward reads it (request_lse)
     row_outputs: bool = True     # a row statistic is stored by the kernel that reads the same rows (Lowering._row_groups)
     same_bits: bool = False      # every kernel round once and order free too: the cross vendor mode (docs/CROSS_VENDOR.md)
+    policy_invariant: bool = False   # one attention launch config per dtype, no split KV, deterministic (docs/ONPOLICY.md)
 
     def kernel_mode(self) -> Dict[str, Any]:
         """K.compile options of the cross vendor mode: round once math and order free row sums."""
-        return {"math": "round_once", "order_free": True} if self.same_bits else {}
+        mode = {"math": "round_once", "order_free": True} if self.same_bits else {}
+        if self.policy_invariant:
+            # truestar.onpolicy: every row reduction sum is order free too. A tl.sum's tree follows the
+            # block width and the layout, which follow the row length: a softmax written out (an
+            # imported eager attention: matmul, softmax, matmul) sums a trainer row of T keys and a
+            # step row of S keys in other trees, so the sampler's bits moved (Qwen3.5 attention,
+            # the backlog; docs/ONPOLICY.md)
+            mode["policy_invariant"] = True
+            mode["order_free"] = True
+        return mode
 
     @property
     def torch_dtype(self) -> torch.dtype:
@@ -977,13 +1246,18 @@ class Lowering:
         self.opts = opts
         self.table = table
         self.path = path
+        # reductions a static compile would merge into one axis at some sizes of the declared ranges
+        # but this one keeps apart (_reduce_runs): compile_dynamic's bitwise_static refuses them
+        self.order_hazards: List[str] = []
         self.lvs: List[LV] = []
         self.vals: Dict[int, LV] = {}
         self.node_index: Dict[int, int] = {id(n): i for i, n in enumerate(prog.nodes)}
         self.nslots = 0
+        self.vec_caps: Dict[int, set] = {}   # reader id -> 16 bit values it loads 4 wide (_same_width_loads)
         self._pos = 0.0
         self.events: List[Tuple[float, str, Any]] = []      # (position, kind, payload) for non kernel steps
         self.derived_params: List[Tuple[LV, torch.Tensor]] = []
+        self.wide_derived: set = set()     # ids of the wide derived constants (derived): no islands
         self.adapters: List[LV] = []
         self._param_ids = {id(p) for p in prog.params}
         self.nominal = nominal_float(prog, opts)
@@ -1065,14 +1339,16 @@ class Lowering:
 
     def _skip(self, part: str) -> bool:
         """Measurement hook: TRUESTAR_FUSE_SKIP names parts of view fusion and of the groupings to
-        leave out (comma separated: cat, views, rnd, reduce_inline, rows, rowonly, rowpairs, pairs),
+        leave out (comma separated: cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs,
+        redpairs, rowbundles, normfold, foldinline),
         to find which one a difference comes from (the program record key includes it).
 
         The parts in ``REORDERING`` are left out unless TRUESTAR_ROW_FUSION=1. Each computes a row
         reduction inside a kernel that also does other work: an RMSNorm forward that stores its
         mean of squares next to the normalized output (``rows``), an RMSNorm backward whose row sum
         is computed inside the kernel that reads it (``rowonly``), a value rounded inline into a
-        kernel that reduces (``reduce_inline``). Triton sums a block in the order of the register
+        kernel that reduces (``reduce_inline``; the float32 values of float32 loads only stay on by
+        default, ``reduce_same``, _same_width_loads). Triton sums a block in the order of the register
         layout it picks for the whole kernel, so the same sum over the same row can come out in
         other float32 bits than in the kernel that computed it alone. Measured on the two block
         Llama step (bfloat16, AdamW, RTX 5070 Ti, gpu bisect of 2026-11-28): with these parts the
@@ -1162,10 +1438,15 @@ class Lowering:
             self.marks.append((len(self.lvs), lv, "round_only", True))
         return lv
 
-    def derived(self, name: str, data: torch.Tensor) -> LV:
-        """A constant computed at compile time from params (float64 in, working dtype at run time)."""
+    def derived(self, name: str, data: torch.Tensor, wide: bool = False) -> LV:
+        """A constant computed at compile time from params (float64 in, working dtype at run time).
+        wide: stored as float64 holding the working dtype's values exactly (each value rounded to
+        the working dtype, then widened back: runtime.build_plan), for a kernel that reads its
+        operand widened anyway (the CPU conv weight blocks of conv_rules._cpu_weight_blocks)."""
         lv = LV(len(self.lvs), tuple(int(s) for s in data.shape), "f", leaf=True, pos=self.tick(), name=name)
-        lv.fdtype = self.opts.dtype
+        lv.fdtype = "float64" if wide else self.opts.dtype
+        if wide:
+            self.wide_derived.add(lv.id)
         lv.slot = lv.kslot = self.slot()
         self.lvs.append(lv)
         self.derived_params.append((lv, data))
@@ -1213,12 +1494,39 @@ class Lowering:
     # ---- kernel construction
     def buffer(self, lv: LV):
         dtype = "float32" if lv.kind == "i" else (lv.fdtype or self.opts.dtype) if lv.kind == "f" else self.opts.dtype
-        return K.Buffer(f"b{lv.id}", lv.shape or (1,), dtype)   # a scalar is loaded as one element
+        # a 16 bit value read in float32 sized vectors by the kernel being built (_same_width_loads)
+        vec = 4 if lv.id in self.__dict__.get("_kernel_caps", ()) else 0
+        return K.Buffer(f"b{lv.id}", lv.shape or (1,), dtype, vec)   # a scalar is loaded as one element
 
-    def expr(self, lv: LV, idx, mat, root: LV, pad=None):
+    def _caps_of(self, roots) -> set:
+        caps = self.__dict__.get("vec_caps") or {}
+        out: set = set()
+        for r in roots:
+            out |= caps.get(r.id, set())
+        return out
+
+    def expr(self, lv: LV, idx, mat, root: LV, pad=None, memo: Optional[Dict] = None):
         """Expression of ``lv`` at ``idx``. ``pad`` is for strided reads (convolution and pooling):
         the value read where a strided index falls outside the tensor. Only a buffer can be read
-        that way, so the reader's rule marks its operand ``force_mat``."""
+        that way, so the reader's rule marks its operand ``force_mat``.
+
+        ``memo``: the expressions already built in this kernel, keyed by (value id, index, pad). One
+        top level call (``memo`` None) builds one kernel's expression with fixed ``mat`` and ``root``,
+        so a value read twice at the same index is the same expression, and it is built once: a
+        shared subexpression read by both sides of a where() used to be rebuilt per reader, so a
+        chain of n such steps built 2^n nodes (the QAT binary search exponent scan, 19 GB). The
+        result is equal (kernel IR expressions compare by structure), so the kernels are the same."""
+        if memo is None:
+            memo = {}
+        key = (lv.id, tuple(idx), pad)
+        hit = memo.get(key)
+        if hit is not None:
+            return hit
+        e = self._expr(lv, idx, mat, root, pad, memo)
+        memo[key] = e
+        return e
+
+    def _expr(self, lv: LV, idx, mat, root: LV, pad, memo: Dict):
         if lv.const is not None:
             return kir.Const(bool(lv.const) if lv.kind == "b" else float(lv.const))
         if lv.leaf or (lv.id in mat and lv is not root):
@@ -1231,7 +1539,8 @@ class Lowering:
         # with the same value outside (only a load of a buffer at a strided index uses it)
         below = pad if strided else None
         e = kir.as_expr(lv.fn(tuple(idx), lambda a, ix, pad=None: self.expr(a, ix, mat, root,
-                                                                           below if pad is None else pad)))
+                                                                           below if pad is None else pad,
+                                                                           memo)))
         if lv is not root:
             if lv.rnd_inline:
                 e = kir.rnd(e, lv.fdtype or self.opts.dtype)     # the rounding its store used to do
@@ -1260,6 +1569,13 @@ class Lowering:
         return kir.round32(e)
 
     def kernel_for(self, root: LV, mat) -> Any:
+        self._kernel_caps = self._caps_of([root])
+        try:
+            return self._kernel_for(root, mat)
+        finally:
+            self._kernel_caps = set()
+
+    def _kernel_for(self, root: LV, mat) -> Any:
         axes = tuple(K.axis(f"o{root.id}_{k}", s) for k, s in enumerate(root.shape))
         e = self.expr(root, axes, mat, root)
         if root.kind == "b":
@@ -1267,9 +1583,17 @@ class Lowering:
         if not axes:   # a scalar is computed as one element; the runtime drops the unit dim
             axes = (K.axis(f"o{root.id}_unit", 1),)
         dt = (root.fdtype or self.opts.dtype) if root.kind == "f" else self.opts.dtype
-        return K.kernel(self.kernel_name(root), [K.output(f"o{root.id}", axes, e, dt)])
+        return _with_rules(K.kernel(self.kernel_name(root), [K.output(f"o{root.id}", axes, e, dt)]))
 
     def kernel_for_group(self, roots: Sequence[LV], stored, rows: Sequence[LV] = ()) -> Any:
+        """One kernel writing every root of a group, with the capabilities of its roots and rows."""
+        self._kernel_caps = self._caps_of(list(roots) + list(rows))
+        try:
+            return self._kernel_for_group(roots, stored, rows)
+        finally:
+            self._kernel_caps = set()
+
+    def _kernel_for_group(self, roots: Sequence[LV], stored, rows: Sequence[LV] = ()) -> Any:
         """One kernel that writes every value of ``roots`` (``_output_groups``; the head last).
         ``stored``: the stored values outside the group, the only ones loaded. The outputs share one
         set of axes, and a member read by another member is its expression there, not a load, so the
@@ -1278,19 +1602,27 @@ class Lowering:
         (plus a unit axis for a kept dim)."""
         head = roots[-1]
         axes = tuple(K.axis(f"o{head.id}_{k}", s) for k, s in enumerate(head.shape))
+        # scalars (the monitor's flag and sum of one length, _reduction_pairs) are computed as one
+        # element over a unit axis, as kernel_for writes a scalar: the same tile program
+        oaxes = axes or (K.axis(f"o{head.id}_unit", 1),)
         outs = []
         for r in roots:
             e = self.expr(r, axes, stored, r)
             if r.kind == "b":           # a bool is stored as 0 or 1 in the working dtype (kernel_for)
                 e = K.where(e, 1.0, 0.0)
-            outs.append(K.output(f"o{r.id}", axes, e, (r.fdtype or self.opts.dtype) if r.kind == "f" else self.opts.dtype))
+            outs.append(K.output(f"o{r.id}", oaxes, e, (r.fdtype or self.opts.dtype) if r.kind == "f" else self.opts.dtype))
         for h in rows:
-            hax = axes[:-1] if len(h.shape) == len(axes) - 1 else axes[:-1] + (K.axis(f"o{h.id}_unit", 1),)
+            # without the last dim, or without the last two (a sum over a channel's pixels next
+            # to an output over [B, C, H, W], _split_rows), then unit axes for kept dims
+            d = row_drop(head.shape, h.shape) or 1
+            units = tuple(K.axis(f"o{h.id}_unit" + (str(j) if j else ""), 1)
+                          for j in range(len(h.shape) - (len(axes) - d)))
+            hax = axes[:-d] + units
             e = self.expr(h, hax, stored, h)
             if h.kind == "b":
                 e = K.where(e, 1.0, 0.0)
             outs.append(K.output(f"o{h.id}", hax, e, (h.fdtype or self.opts.dtype) if h.kind == "f" else self.opts.dtype))
-        return K.kernel(self.kernel_name(head), outs)
+        return _with_rules(K.kernel(self.kernel_name(head), outs))
 
     def kernel_name(self, root: LV) -> str:
         out = root.node.output.name if root.node is not None else root.name
@@ -1455,17 +1787,101 @@ class Lowering:
                 continue
             if len(readers) > 1 and not self._repeat_cost(lv, readers, trial):
                 continue
+            caps = None
             if self._skip("reduce_inline") and any(r.heavy or any(m.heavy for m in self.inlined(r, trial))
-                                                   for r in readers):
+                                                   for r in readers) \
+                    and (self._skip("reduce_same") or (caps := self._same_width_loads(lv, readers, mat, trial)) is None):
                 continue
             was = lv.rnd_inline
             lv.rnd_inline = was or self.is_16bit(lv)
             if all(self.accepts(r, trial) for r in readers):
                 mat = trial
+                if caps:
+                    for r in readers:
+                        self.vec_caps.setdefault(r.id, set()).update(caps)
             else:
                 lv.rnd_inline = was
             self._verdicts = {}
+        # a 16 bit product stored only to round it, whose one reader is an elementwise value of its
+        # shape (the encoder layer's ``d_add_6 = d_add_5 + float32(dW1 product)``): that reader
+        # becomes the product's epilogue, the accumulator rounded to 16 bits there (rnd) as its
+        # store did (``epi_round``)
+        if not self._skip("epi_round"):
+            for lid in sorted(mat, reverse=True):
+                lv = self.lvs[lid]
+                if not (lv.contract and lv.round_only and lv.force_mat and not lv.must_mat and self.is_16bit(lv)):
+                    continue
+                trial = mat - {lid}
+                readers = kernel_readers(lv, trial)
+                if len(readers) != 1:
+                    continue
+                r = readers[0]
+                if r.heavy or r.contract or r.kind != "f" or tuple(r.shape or ()) != tuple(lv.shape) \
+                        or (r.fdtype or self.opts.dtype) not in ("float32",) \
+                        or any(m.contract and m is not lv for m in self.inlined(r, trial)) \
+                        or any(m.heavy and not m.contract for m in self.inlined(r, trial)):
+                    continue
+                was = lv.rnd_inline
+                lv.rnd_inline = True
+                if self.accepts(r, trial):
+                    mat = trial
+                else:
+                    lv.rnd_inline = was
+                self._verdicts = {}
         return mat
+
+    def _same_width_loads(self, lv: LV, readers: List[LV], mat, trial) -> Optional[set]:
+        """None when ``lv`` may not join its reducing readers on this rule, else the ids of the 16
+        bit values it loads (each then read in vectors of 4 elements there, below). True when every load ``lv`` brings into a kernel that reduces has the element width of
+        ``lv``'s own store: a float32 value computed from float32 values only (broadcast scalars
+        aside). Such a value inlined into its reducing reader leaves that reader's loads as wide as
+        the load of the stored value they replace, so Triton gives the reduction the register
+        layout, and the order of its sums, of the kernel that read the stored value: the step keeps
+        its bits (measured on the encoder layer and Llama steps, tests/test_reduce_same_width.py).
+        A 16 bit or integer load next to it (a residual add of a 16 bit product, cast up) makes
+        Triton vectorize that load wider and lay the whole block out for it, and the same sum then
+        comes out in other float32 bits; that fusion stays behind TRUESTAR_ROW_FUSION=1. No reader
+        may come to compute a reduction again that it did not compute before, and no load may be a
+        reduction's result (a matrix product's is fine): the row grouping (_row_groups) computes a row statistic inside the
+        kernel that reads it, and a LayerNorm's row statistics recomputed inside a column sum came
+        out in that kernel's layout (measured, tel step).
+
+        A 16 bit load is allowed where the block's layout can still be the float32 one: ``lv`` is
+        elementwise over values of its own shape, read at the reader's own index, each reader
+        reduces over the last dim (a row reduction, or a row program over ``lv``'s shape), and the
+        reader loads nothing narrower than float32 itself. Such a buffer is then loaded in vectors
+        of 4 elements (ir.Buffer.vec, the Triton backend's max_contiguous on the lanes), the vector
+        a float32 load gets, so Triton lays the block out as for the float32 loads (the residual
+        add of the encoder layer's 16 bit products into its LayerNorm statistics)."""
+        mine = self._bytes_per(lv, lv)
+        if lv.kind != "f" or mine != 4:
+            return None
+        for r in readers:
+            had = {m.id for m in self.inlined(r, mat) if m.heavy}
+            if any(m.heavy and m.id not in had for m in self.inlined(r, trial)):
+                return None
+        narrow: set = set()
+        members = [lv] + self.inlined(lv, trial)
+        for m in members:
+            for a in m.args:
+                if a.const is None and (a.leaf or a.id in trial):
+                    w = self._bytes_per(a, lv)
+                    if a.heavy and not a.contract:     # a reduction's result (a product's is a buffer)
+                        return None
+                    if w and w != mine:
+                        if w != 2 or a.kind != "f" or a.shape != lv.shape:
+                            return None
+                        narrow.add(a.id)
+        if narrow:
+            if self._skip("reduce_vec") or self.opts.device != "cuda" or not lv.shape \
+                    or any(m.shape != lv.shape for m in members):
+                return None
+            for r in readers:
+                if not r.shape or tuple(r.shape[:-1]) != tuple(lv.shape[:-1]):
+                    return None
+                if any(self._bytes_per(self.lvs[i], lv) not in (0, mine) for i in self._reads(r, mat)):
+                    return None
+        return narrow
 
     def _repeat_cost(self, lv: LV, readers: List[LV], mat) -> bool:
         """True when computing ``lv`` again in each of ``readers`` moves no more bytes than storing
@@ -1519,6 +1935,40 @@ class Lowering:
             return False
         return all(mine <= 32 or (r.kind == "f" and self._BITS.get(r.fdtype or self.opts.dtype, 0) >= mine)
                    for r in readers)
+
+    def _fold_inline(self, lv: LV, readers: List[LV], mat) -> bool:
+        """A shared elementwise value whose readers are one stored value D of its shape and first
+        stage sums over the last two dims of that shape: the readers of a batch norm backward that
+        _split_rows writes from one row program (the relu backward ``where(x > 0, g, 0)`` read by
+        the input gradient and by the bias and weight gradient first stages). Not stored: the row
+        program computes it from the loads of its operands, once in the sums and once in D
+        (_split_outputs), as each would compute it inlined. A float32 value or a mask only: inlined it is the float32
+        number or the flag its buffer held (_keeps_rounding).
+        TRUESTAR_FUSE_SKIP=normfold stores it as before. When the row program does not form after
+        all, each reader computes the value itself: the same bits, one load more per reader.
+        TRUESTAR_FUSE_SKIP=foldinline stores it and keeps the row program."""
+        if not self.row_outputs_on() or self._skip("normfold") or self._skip("foldinline") \
+                or self.opts.device != "cuda":
+            return False
+        if lv.leaf or lv.kind not in "fb" or lv.heavy or lv.contract or lv.must_mat or lv.force_mat \
+                or lv.shape is None or len(lv.shape) < 3:
+            return False
+        if (lv.kind == "f" and (lv.fdtype or self.opts.dtype) != "float32") or (lv.kind == "b" and lv.need_true):
+            return False        # a float32 value or a mask (the relu mask x > 0 the value reads)
+        if any(m.heavy or m.contract for m in self.inlined(lv, mat)):
+            return False
+        heads = [r for r in readers if r.value is not None]
+        parts = [r for r in readers if r.value is None]
+        if len(heads) != 1 or not parts:
+            return False
+        d = heads[0]
+        finals = {self.vals[id(v)].id for v in self.prog.outputs if not self.vals[id(v)].leaf}
+        if d.kind != "f" or d.shape is None or tuple(d.shape) != tuple(lv.shape) or d.id in finals \
+                or d.heavy or d.contract:
+            return False
+        if not all(r.kind == "f" and row_drop(d.shape, r.shape) == 2 and r.heavy for r in parts):
+            return False
+        return self._keeps_rounding(lv, readers)
 
     def _recomputable(self, lv: LV, readers: List[LV], mat) -> bool:
         """The one rule for computing a shared elementwise value again in each of its readers
@@ -1635,7 +2085,7 @@ class Lowering:
         program): the mixed precision islands."""
         isl = island_dtype(self.opts)
         return [lv for lv in self.lvs if lv.kind == "f" and isl is not None and lv.fdtype == isl
-                and (lv.value is not None or lv.leaf)]
+                and (lv.value is not None or lv.leaf) and lv.id not in self.wide_derived]
 
     def _lower_node(self, node: Node, handlers) -> None:
         op = node.op
@@ -1688,6 +2138,12 @@ class Lowering:
             # buffer, so it runs on the device by the reference implementation, checked exactly
             handlers.int_device(self, node)
             return
+        if op in BOOL_ARITH_OPS and hasattr(handlers, "int_device") and kinds == ["b"] \
+                and all(x is None or kind_of(x.type.dtype) == "b" for x in node.inputs):
+            # bool arithmetic (relu, clamp, x + y, x * y, maximum of bools) has a bool result; the float
+            # kernel rules would store it as float32, so it runs by the reference implementation, exactly
+            handlers.int_device(self, node)
+            return
         if op in RULES and kinds[0] in "fb" and len(node.outputs) == 1:
             why = self._try_rule(node)
             if why is None:
@@ -1706,7 +2162,7 @@ class Lowering:
             return
         if op not in iref.IMPLS:
             raise UnsupportedOpError(f"{op} has no kernel lowering and no reference implementation "
-                                     f"({node.source or 'no source'}); the program cannot be compiled")
+                                     f"({node.source or 'no source'}); the program cannot be compiled", code="TS2179")
         reason = (f"{op} has no kernel lowering yet" if op not in RULES
                   else f"{op} with an integer result has no kernel type")
         handlers.fallback(self, node, reason)
@@ -1746,6 +2202,11 @@ class Lowering:
             memo[id(v)] = hit
         return hit
 
+    def _expand_adds_symbol(self, node: Node, x: "LV") -> bool:
+        """True when the expand's result has a symbolic size that no dim of its input has."""
+        have = {s.name for s in x.shape if isinstance(s, K.Sym)}
+        return any(isinstance(s, K.Sym) and s.name not in have for s in self.shape_of(node.output))
+
     def _view_wanted(self, node: Node) -> bool:
         """A ``slice``, ``reshape``, ``permute`` or ``expand`` is lowered as an index map (VIEW_RULES)
         when its input is a value kernels compute inline (elementwise over stored values, or
@@ -1759,12 +2220,83 @@ class Lowering:
         if x is None or x.leaf or x.shape is None or x.kind != "f" or x.contract or x.must_mat \
                 or (x.force_mat and not x.round_only) or x.sdims is None:
             return False
+        if x.node is not None and x.node.attrs.get("out_order") is not None:
+            return False        # stored in the order its layout readers view (layout_chain.choose_source_orders)
         if x.heavy and node.op != "expand":
             return False
+        if node.op == "expand" and self._expand_adds_symbol(node, x):
+            # an expand that brings a symbolic size its input does not have (transformers 5 Swin:
+            # a shift mask built from constants, expand(B, ...) then reshape(-1, ...)): read through
+            # a layout reader that may refuse its own rule (a reshape merging B with a static dim),
+            # the map would be stored as a kernel with no input carrying B, which cannot bind it
+            # (ShapeError at the first call). The layout step expands the stored input instead.
+            if any(u is None or u.op in VIEW_RULES for u in self._users(node.output)):
+                return False
         if (x.fdtype or self.opts.dtype) == "float64" or self.value_fdtype(node.output) == "float64":
             return False
         memo = self.__dict__.setdefault("_view_memo", {})
-        return self._view_readers_inline(node.output, memo)
+        return self._view_readers_inline(node.output, memo) or self._view_ends_copy(node)
+
+    def _view_ends_copy(self, node: Node) -> bool:
+        """True when ``node`` is in a chain of permutes and reshapes over an inlined elementwise value,
+        each read only by the next, whose layout steps on the stored value would copy: torch
+        cannot view the chain's last reshape (a merge of dims a permute moved apart). Lowered as
+        index maps up to that reshape, the chain's result is stored by the kernel that computes the
+        value, at the result's own index: the tensor the copy made (contiguous, the same entries),
+        without storing the value in its own order first and copying it (an encoder layer's in_proj
+        gradient: its q, k and v parts stacked, then [3, S, B, E] to [S, B, 3E], 25 MB a step).
+        Readers after it see the stored result, as they saw the copy. TRUESTAR_VIEW_STORE=0 turns
+        it off."""
+        if os.environ.get("TRUESTAR_VIEW_STORE", "1") == "0" or node.op not in ("permute", "reshape"):
+            return False
+        chain_ops = ("permute", "reshape")
+
+        def single(v):
+            us = self._users(v)
+            return us[0] if len(us) == 1 and us[0] is not None and len(us[0].outputs) == 1 else None
+
+        def producer(v):
+            pm = self.__dict__.get("_producer_map")
+            if pm is None:
+                pm = self._producer_map = {id(o): n for n in self.prog.nodes for o in n.outputs}
+            return pm.get(id(v))
+
+        # the chain's start: walk back over permutes and reshapes each read only by the next
+        start = node
+        while True:
+            p = producer(start.inputs[0])
+            if p is None or p.op not in chain_ops or len(p.outputs) != 1 or single(p.output) is not start:
+                break
+            start = p
+        src = start.inputs[0]
+        if src is None or single(src) is not start:
+            return False
+        sx = self.vals.get(id(src))
+        if sx is None or sx.leaf or sx.heavy or sx.contract or sx.kind != "f" or sx.must_mat \
+                or (sx.force_mat and not sx.round_only) or sx.sdims is None:
+            return False
+        from .layout_chain import _concrete
+        from ..ir import reference as iref
+        shape = _concrete(src.type.shape)
+        if shape is None:
+            return False
+        t = torch.empty(shape, dtype=torch.int8)
+        m, seen = start, False
+        while m is not None and m.op in chain_ops:
+            seen = seen or m is node
+            oshape = _concrete(m.output.type.shape)
+            if oshape is None:
+                return False
+            try:
+                impl = iref.IMPLS[m.op]
+                y = impl(m.attrs, [t], oshape)
+            except Exception:  # noqa: BLE001
+                return False
+            if y.untyped_storage().data_ptr() != t.untyped_storage().data_ptr():
+                return seen          # the copy: the chain is stored here
+            t = y
+            m = single(m.output)
+        return False
 
     def _recompute_on(self) -> bool:
         return self.opts.device != "cpu" and os.environ.get("TRUESTAR_RECOMPUTE_CHEAP", "1") != "0"
@@ -1784,7 +2316,11 @@ class Lowering:
         if lv.heavy or lv.contract or lv.kind != "f" or not lv.shape:
             return False
         sub = [lv] + self.inlined(lv, mat)
-        if len(sub) > 4 or any(m.heavy or m.contract or m.kind != "f" for m in sub):
+        if any(m.heavy or m.contract or m.kind != "f" for m in sub):
+            return False
+        # ops of the value's own size count; ops on a broadcast operand (a batch norm's per channel
+        # ``sqrt(var + eps)``) are cheap at any count as long as the chain stays short
+        if sum(1 for m in sub if m.shape == lv.shape) > 4 or len(sub) > CHEAP_MAX_OPS:
             return False
         full = {a.id for m in sub for a in m.args
                 if (a.leaf or a.id in mat) and a.const is None and a.shape == lv.shape}
@@ -1885,7 +2421,8 @@ class Lowering:
                     roots.setdefault(m.id, []).append(self.lvs[lid])
             prologue = self._step_prologue(mat)
             shared = [i for i, n in readers.items()
-                      if n > 1 and i not in prologue and not self._recomputable(self.lvs[i], roots[i], mat)]
+                      if n > 1 and i not in prologue and not self._recomputable(self.lvs[i], roots[i], mat)
+                      and not self._fold_inline(self.lvs[i], roots[i], mat)]
             if shared:
                 # a shared reduction first: once it is stored, the elementwise chain over it may be
                 # cheap enough to compute again in each reader (_recomputable)
@@ -1898,6 +2435,10 @@ class Lowering:
         specs = []
         groups = self._output_groups(mat)
         rowparts, rowpos, rowonly = self._row_groups(mat, groups)
+        self._split_rows(mat, groups, rowparts, rowpos, rowonly)
+        # values one row program writes (a batch norm's first stage sums next to its input
+        # gradient): their second stages pair as those of a first stage pair do (_reduction_pairs)
+        self._rowmates = {x: head for head, hs in rowparts.items() for x in hs}
         busy = {x for ids, _ in groups.values() for x in ids} | set(rowparts)
         busy |= {x for hs in rowparts.values() for x in hs} | {x for hs in rowonly.values() for x in hs}
         # where each grouped value's kernel runs (a row group runs at its last member's position)
@@ -1910,12 +2451,16 @@ class Lowering:
             inner = list(rowonly.pop(first, ())) + list(rowonly.pop(later, ()))
             groups[later] = (inner + [first, later], [first, later])
             rowpos[later] = rowpos.pop(first, self.lvs[first].pos)      # the kernel runs where the first value did
+        self._row_bundles(mat, groups, rowpos, runs_at)
         groups, where = self._wgrad_groups(mat, groups, busy, runs_at)
         for x, at in where.items():
             rowpos.setdefault(x, at)
         absorbed = {x for head, (ids, _) in groups.items() for x in ids if x != head}
         absorbed |= {x for hs in rowparts.values() for x in hs} | {x for hs in rowonly.values() for x in hs}
-        for lid in sorted(mat):
+        # kernels in the order they run: a row program that runs before its head's own position
+        # (_split_rows) writes first stage sums whose readers (the second stages) come before the
+        # head in id order, and each reader takes their carried check nodes from it
+        for lid in sorted(mat, key=lambda x: (rowpos.get(x, self.lvs[x].pos), x)):
             if lid in absorbed:
                 continue                # computed by the kernel of its group's head
             root = self.lvs[lid]
@@ -1964,6 +2509,10 @@ class Lowering:
             else:
                 ids, out_ids = groups[lid]
                 roots = [self.lvs[x] for x in out_ids]
+                if not same_storage(roots):
+                    raise IRError(f"internal: the kernel of {self.kernel_name(root)} would write a stored value "
+                                  "next to an unstored partial sum, and the stored value would skip its float64 "
+                                  "check (same_storage)")
                 stored = set(mat) - set(ids)
                 k = self.kernel_for_group(roots, stored)
                 members = {}
@@ -1986,6 +2535,18 @@ class Lowering:
             ordered = sorted(nodes.values(), key=lambda n: self.node_index[id(n)])
             if root.value is None:
                 carried[root.id] = ordered
+            for r in roots or ():
+                if r.value is None and r is not root:
+                    # a step inside a longer reduction paired with another (_reduction_pairs): its
+                    # own nodes go to its reader's region check, as from a kernel of its own
+                    own = {}
+                    for m in [r] + self.inlined(r, stored):
+                        if m.node is not None:
+                            own[id(m.node)] = m.node
+                        for a in m.args:
+                            for n in carried.get(a.id, ()):
+                                own[id(n)] = n
+                    carried[r.id] = sorted(own.values(), key=lambda n: self.node_index[id(n)])
             if any(n.op == "cast" and n.attrs.get("directed") for n in ordered):
                 # a rounding the program means to lean (stochastic rounding finds the next bfloat16
                 # number by rounding up on purpose): exempt from the lean test only (kernel/verify.py)
@@ -2100,6 +2661,8 @@ class Lowering:
                 continue
             pairs[bid] = aid
             used.update((aid, bid))
+        if not self._skip("redpairs"):
+            self._reduction_pairs(mat, busy, finals, reads, runs_at, pairs, used)
         cands = [] if self._skip("pairs") else [lid for lid in roots if plain(self.lvs[lid]) and lid not in used]
         for bid in cands:
             b = self.lvs[bid]
@@ -2140,6 +2703,354 @@ class Lowering:
                 break
         return pairs
 
+    # kernels of row values one bundle holds at most: each row program loads one row of every
+    # member's tensor, so a bundle's registers grow with its size
+    BUNDLE_MAX = 4
+
+    def _row_bundles(self, mat, groups, rowpos, runs_at) -> None:
+        """Joins kernels of row reductions with outputs per row only and one loop shape into one
+        kernel, in place in ``groups`` (head id -> (ids, out ids)) and ``rowpos``. The monitor's
+        row flags and row sums of squares (train/optim.py ``monitor``), paired per gradient by
+        ``_sibling_pairs``, read a matrix gradient as [rows, row length]; a model's weights of one
+        shape (ResNet-18: four 64 x 576 convolutions, three each of 128 x 1152, 256 x 2304 and
+        512 x 4608) gave one kernel each, now one kernel per shape (up to ``BUNDLE_MAX``).
+
+        A later group G joins an earlier one A (the bundle runs at A's position) when
+
+        * both are groups of several outputs whose kernel plans as a tile reduction with outputs
+          per row only (no lane), no member is a program output, and their plans have the same
+          rows and reduced size; joined, the kernel plans with the same rows, reduced size and
+          written out form (``unrolled``). The launch config of a tile program comes from those
+          only (``triton_backend.default_config``), and each row program reduces each member's
+          row over the same block layout as alone, so every output keeps its bits;
+        * neither reads a value of the other, and everything G loads exists before A's position;
+          G's outputs, values per row and so smaller than what they reduce, are held from there.
+
+        Each output is checked against float64 with its own bound, as in every kernel with
+        several outputs. TRUESTAR_FUSE_SKIP=rowbundles keeps the kernels apart."""
+        if not self.row_outputs_on() or self._skip("rowbundles") or self.opts.device != "cuda":
+            return      # CUDA only: the CPU backend runs each output as its own loop nest, no launch to save
+        finals = {self.vals[id(v)].id for v in self.prog.outputs if not self.vals[id(v)].leaf}
+        head_of = {x: h for h, (ids, _) in groups.items() for x in ids}
+
+        def kpos(h: int) -> float:
+            return rowpos.get(h, self.lvs[h].pos)
+
+        def at(x: int) -> float:
+            h = head_of.get(x)
+            return kpos(h) if h is not None else runs_at.get(x, self.lvs[x].pos)
+
+        def key_of(k) -> Optional[tuple]:
+            try:
+                p = gpu_plan(kir.canonicalize(k)[0])
+            except (kir.IRError, NotLowerable, Unschedulable):
+                return None
+            if p.kind != "tile" or not p.reduces or p.rsize is None or p.lane is not None:
+                return None
+            return (tuple(str(a.size) for a in p.rows), str(p.rsize), unrolled(p))
+
+        cands = []
+        for h, (ids, outs) in groups.items():
+            if len(outs) < 2 or any(x in finals or self.lvs[x].kind not in "fb" for x in ids)                     or not same_storage([self.lvs[x] for x in outs]):
+                continue
+            stored = set(mat) - set(ids)
+            try:
+                key = key_of(self.kernel_for_group([self.lvs[x] for x in outs], stored))
+            except (kir.IRError, NotLowerable, Unschedulable):
+                key = None
+            if key is not None:
+                cands.append((kpos(h), h, key))
+        cands.sort()
+        bundles: List[Tuple[int, tuple, List[int]]] = []     # (head, key, heads joined into it)
+        for pos, h, key in cands:
+            ids, outs = groups[h]
+            loads = set().union(*(self._reads(self.lvs[x], mat) for x in ids)) - set(ids)
+            for n_, (a, akey, joined) in enumerate(bundles):
+                if akey != key or len(joined) >= self.BUNDLE_MAX:
+                    continue
+                aids, aouts = groups[a]
+                if loads & set(aids) or not all(at(x) < kpos(a) for x in loads):
+                    continue
+                if any(x in set(ids) for m in aids for x in self._reads(self.lvs[m], mat)):
+                    continue
+                new_ids, new_outs = list(aids) + list(ids), list(aouts) + list(outs)
+                if not same_storage([self.lvs[x] for x in new_outs]):
+                    continue
+                try:
+                    k = self.kernel_for_group([self.lvs[x] for x in new_outs], set(mat) - set(new_ids))
+                    if key_of(k) != key:
+                        continue
+                except (kir.IRError, NotLowerable, Unschedulable):
+                    continue
+                groups[a] = (new_ids, new_outs)
+                del groups[h]
+                rowpos.pop(h, None)
+                rowpos[a] = kpos(a)
+                for x in ids:
+                    head_of[x] = a
+                    runs_at[x] = kpos(a)
+                joined.append(h)
+                break
+            else:
+                bundles.append((h, key, [h]))
+
+    def _reduction_pairs(self, mat, busy, finals, reads, runs_at, pairs: Dict[int, int], used: set) -> None:
+        """Adds to ``pairs`` {later id: earlier id} for two reductions of one loop shape that one
+        kernel computes side by side, each in the order it had alone. A batch norm backward sums
+        the incoming gradient (the bias gradient) and the gradient times the normalized input (the
+        weight gradient) over the same axes: two kernels per stage over the same tensor, and the
+        second stage of each reads only the first stage's partial sums. Paired, the first stage
+        reads the gradient once and the second is one launch.
+
+        B (later) joins A (earlier) and the kernel runs at A's position when
+
+        * both are reductions (no product), floats or flags of one shape, not program outputs
+          (``_output_groups``) and in no other group; a step inside a longer reduction counts too,
+          and so does a scalar whose kernel adds or ors reductions (the monitor's chain over the
+          per gradient sums or flags of one length: its flag and its sum are one kernel);
+        * they load a common stored tensor of the shape they reduce, or every tensor B loads is
+          the partner (``pairs``) of a tensor A loads: the second stages of a first stage pair;
+        * everything B loads exists before A's position, and B does not read A;
+        * the pair plans as one tile program whose rows, lane and reduced size are those of each
+          reduction alone. The launch config of a tile program comes from those sizes only
+          (``triton_backend.default_config``), so each sum runs over the same block layout in the
+          same order as in its own kernel: the same bits. B's result is held from A's position,
+          a reduction's output, smaller than what it reduced."""
+
+        def red(lv: LV) -> bool:
+            # a scalar counts (shape ()), and so does a value whose kernel ends in elementwise work
+            # over its reductions: the monitor's chain that adds or ors the per gradient sums of one
+            # length (train/optim.py monitor) is one kernel of one reduced size
+            if lv.leaf or lv.kind not in "fb" or lv.shape is None or lv.contract or lv.id in finals \
+                    or lv.id in busy or lv.id in used or (lv.fdtype or self.opts.dtype) == "float64" \
+                    or (lv.kind == "b" and lv.need_true):
+                return False
+            sub = [lv] + self.inlined(lv, mat)
+            return any(m.heavy for m in sub) and not any(m.contract for m in sub)
+
+        def loop_key(k) -> Optional[tuple]:
+            try:
+                p = gpu_plan(kir.canonicalize(k)[0])
+            except (kir.IRError, NotLowerable, Unschedulable):
+                return None
+            if p.kind != "tile" or not p.reduces or p.rsize is None:
+                return None
+            # a sum written out term by term has its order in the source (unrolled); with an any
+            # beside it, it would become a block reduction: another order
+            return (tuple(str(a.size) for a in p.rows), str(p.lane.size) if p.lane is not None else None,
+                    str(p.rsize), unrolled(p))
+
+        cands = [lid for lid in sorted(mat) if red(self.lvs[lid])]
+        alone: Dict[int, Optional[tuple]] = {}
+        for n_, bid in enumerate(cands):
+            if bid in used:
+                continue
+            b = self.lvs[bid]
+            for aid in reversed(cands[:n_]):
+                if aid in used:
+                    continue
+                a = self.lvs[aid]
+                if tuple(a.shape) != tuple(b.shape) or aid in reads[bid] or bid in reads[aid]:
+                    continue
+                if runs_at.get(aid, a.pos) != a.pos or runs_at.get(bid, b.pos) != b.pos:
+                    continue
+                big = {x for x in reads[aid] & reads[bid]
+                       if self.lvs[x].shape is not None and len(self.lvs[x].shape) >= len(b.shape)
+                       and tuple(self.lvs[x].shape) != tuple(b.shape)}
+                partner = {pairs.get(x, x) for x in reads[bid]}
+                mates = getattr(self, "_rowmates", None) or {}
+                # or each reads first stages that one row program writes (_split_rows)
+                same_row = bool(reads[bid]) and reads[aid] != reads[bid] and \
+                    all(x in mates for x in reads[aid] | reads[bid]) and \
+                    {mates[x] for x in reads[aid]} == {mates[x] for x in reads[bid]}
+                if not big and not same_row and \
+                        not (reads[bid] and partner == set(reads[aid]) and partner != reads[bid]):
+                    continue
+                # a value paired earlier in this pass is written at its partner's position
+                if not all(runs_at.get(pairs.get(x, x), self.lvs[pairs.get(x, x)].pos) < a.pos for x in reads[bid]):
+                    continue
+                for x in (aid, bid):
+                    if x not in alone:
+                        try:
+                            alone[x] = loop_key(self.kernel_for(self.lvs[x], mat))
+                        except (kir.IRError, NotLowerable, Unschedulable):
+                            alone[x] = None
+                if not same_storage([a, b]):
+                    continue        # a stored value next to an unstored partial (same_storage)
+                if alone[aid] is None or alone[aid] != alone[bid]:
+                    continue
+                try:
+                    both = loop_key(self.kernel_for_group([a, b], set(mat) - {aid, bid}))
+                except (kir.IRError, NotLowerable, Unschedulable):
+                    both = None
+                if both != alone[aid]:
+                    continue
+                pairs[bid] = aid
+                used.update((aid, bid))
+                break
+
+    def _split_rows(self, mat, groups, rowparts, rowpos, rowonly) -> None:
+        """Adds to ``rowparts`` and ``rowpos`` (in place) the first stage sums over the last two dims
+        that a stored elementwise value's kernel also writes. A batch norm backward with stored
+        statistics (eval mode BN, the ResNet-18 training benchmark) reads the incoming gradient g
+        [B, C, H, W] three times: for the input gradient (g * weight / sqrt(var + eps), a
+        pointwise kernel) and twice for the first stages of the bias and weight gradients (sums of
+        g and of g times the normalized input over each (b, c) row of H * W pixels, one kernel since
+        _reduction_pairs). Here they are one row program over the rows (B, C) whose lane runs over
+        H * W (triton_backend._lane_split): one launch and one read of g fewer per norm.
+
+        A value S joins the kernel of a head D when
+
+        * D is a stored float IR value of at least three dims, elementwise (no reduction or product
+          inside), not a program output and in no other group; S is a step inside a longer
+          reduction (no IR value), a float of the shape of D without its last two dims (or 1s
+          there), in no group, and reduces over the merged last two dims (the first stage);
+        * S and D load or compute inlined a common tensor of the shape of D (the relu backward of
+          the norm, stored, or inlined by _fold_inline); candidates join nearest to D first;
+        * the kernel runs at the position of its first member: everything a member loads exists
+          before it, every reader of a member outside the kernel (a kernel or another step) comes
+          after it. The buffer of D is taken earlier, past the steps between, which are the other
+          first stage of the norm and its second stages only (both small);
+        * each S alone plans as a tile reduction with no lane (not written out term by term,
+          ``unrolled``), and the kernel plans as one row program with the lane over H * W and the
+          same reduced size. The launch config of a tile reduction follows the reduced size only,
+          the program reduces each row in the block layout of the kernel of S alone, and the
+          outputs over [B, C, H, W] are emitted apart from the sums
+          (triton_backend._split_outputs): the same bits.
+
+        Each output is checked against float64 with its own bound (D as an IR value in the region
+        check of the step, S with its reader). TRUESTAR_FUSE_SKIP=normfold keeps the kernels apart."""
+        if not self.row_outputs_on() or self._skip("normfold") or self.opts.device != "cuda":
+            return
+        roots = sorted(mat)
+        reads = {lid: self._reads(self.lvs[lid], mat) for lid in roots}
+        kreaders: Dict[int, List[int]] = {}
+        for lid in roots:
+            for a in reads[lid]:
+                kreaders.setdefault(a, []).append(lid)
+        finals = {self.vals[id(v)].id for v in self.prog.outputs if not self.vals[id(v)].leaf}
+        head_of = {x: h for h, (ids, _) in groups.items() for x in ids}
+        for h, hs in list(rowparts.items()) + list(rowonly.items()):
+            head_of[h] = h
+            for x in hs:
+                head_of[x] = h
+        taken = set(head_of)
+        # what each kernel loads or computes inlined
+        touch = {lid: reads[lid] | {m.id for m in self.inlined(self.lvs[lid], mat)} for lid in roots}
+        touchers: Dict[int, List[int]] = {}
+        for lid in roots:
+            for a in touch[lid]:
+                touchers.setdefault(a, []).append(lid)
+
+        def at(x: int) -> float:
+            h = head_of.get(x)
+            if h is None:
+                return self.lvs[x].pos
+            return rowpos.get(h, self.lvs[h].pos)
+
+        def pure(lv: LV) -> bool:
+            return not any(m.heavy or m.contract for m in [lv] + self.inlined(lv, mat))
+
+        def first_stage(lv: LV, head: LV) -> bool:
+            if lv.leaf or lv.kind != "f" or lv.value is not None or lv.shape is None or lv.contract \
+                    or (lv.fdtype or self.opts.dtype) == "float64" or row_drop(head.shape, lv.shape) != 2:
+                return False
+            sub = [lv] + self.inlined(lv, mat)
+            return any(m.heavy for m in sub) and not any(m.contract for m in sub)
+
+        def alone_key(lv: LV) -> Optional[str]:
+            try:
+                p = gpu_plan(kir.canonicalize(self.kernel_for(lv, mat))[0])
+            except (kir.IRError, NotLowerable, Unschedulable):
+                return None
+            if p.kind != "tile" or not p.reduces or p.lane is not None or p.rsize is None or unrolled(p):
+                return None
+            return str(p.rsize)
+
+        for rid in roots:
+            r = self.lvs[rid]
+            if rid in taken or r.leaf or r.kind != "f" or r.value is None or r.shape is None \
+                    or len(r.shape) < 3 or rid in finals or (r.fdtype or self.opts.dtype) == "float64" \
+                    or not pure(r):
+                continue
+            # first stages that load or compute inlined a tensor of the shape of D that D touches
+            # too, nearest to D first; each joins when the kernel can still run at its first
+            # member's position (a first stage of another norm reading the same gradient through
+            # a residual cannot: what it loads is written later)
+            near: List[int] = []
+            for a in sorted(touch[rid]):
+                if self.lvs[a].shape is None or tuple(self.lvs[a].shape) != tuple(r.shape):
+                    continue
+                near.extend(q for q in touchers[a] if q != rid and q not in taken and q not in near
+                            and first_stage(self.lvs[q], r))
+            near.sort(key=lambda q: (abs(self.lvs[q].pos - r.pos), q))
+
+            def fits(members: List[int]) -> Optional[float]:
+                P = min(self.lvs[x].pos for x in members)
+                inside = set(members)
+                if not all(self.lvs[x].need_pos > P for x in members):
+                    return None
+                if not all(q in inside or at(q) > P for x in members for q in kreaders.get(x, ())):
+                    return None
+                if not all(a in inside or at(a) < P for x in members for a in reads[x]):
+                    return None
+                return P
+
+            cands: List[int] = []
+            key = None
+            for q in near:
+                kq = alone_key(self.lvs[q])
+                if kq is None or (key is not None and kq != key) or fits([rid] + cands + [q]) is None:
+                    continue
+                cands.append(q)
+                key = kq
+            if not cands:
+                continue
+            members = [rid] + cands
+            P = fits(members)
+            inside = set(members)
+            try:
+                k = self.kernel_for_group([r], set(mat) - inside, [self.lvs[q] for q in cands])
+                p = gpu_plan(kir.canonicalize(k)[0])
+            except (kir.IRError, NotLowerable, Unschedulable):
+                continue
+            if p.kind != "tile" or not getattr(p, "lane_split", ()) or str(p.rsize) != key:
+                continue
+            rowparts[rid] = cands
+            rowpos[rid] = P
+            taken.update(members)
+            for x in members:
+                head_of[x] = rid
+
+    def _has_16bit_copy(self, r: LV) -> bool:
+        """A 16 bit value computed from ``r`` alone (its cast), which the output groupings store from
+        r's kernel: a 16 bit store there lays the row program out for 8 element vectors (measured,
+        the encoder layer's ``d_add_5`` and its cast), so no row value is computed inside it."""
+        users = self.__dict__.get("_users_of")
+        if users is None:
+            users = {}
+            for t in self.lvs:
+                for a in t.args:
+                    users.setdefault(a.id, []).append(t)
+            self._users_of = users
+        return any(self.is_16bit(u) and all(a.id == r.id or a.const is not None for a in u.args)
+                   for u in users.get(r.id, ()))
+
+    def _float32_only(self, like: LV, stored: Sequence[LV], loads, capped=frozenset()) -> bool:
+        """True when every value in ``stored`` is stored as float32 and every load in ``loads`` is
+        float32 (or a broadcast scalar): a row program over such values gets the register layout of
+        the row reduction kernel that computed its row value alone (both read float32 rows only), so
+        the row value has that kernel's bits. With TRUESTAR_ROW_FUSION off this is the only row
+        output fusion formed (``rows_same``; the encoder layer's LayerNorm mean joins the kernel that
+        centers its rows, tests/test_reduce_same_width.py); a 16 bit load or store lays the block
+        out for 8 element vectors and the same sum takes other bits (an RMSNorm forward that writes
+        its 16 bit output, measured on the Llama step). A 16 bit load this kernel reads 4 wide
+        (``capped``, _same_width_loads) counts as a float32 one."""
+        for m in stored:
+            if m.kind != "f" or self._bytes_per(m, like) not in (0, 4) or (m.fdtype or self.opts.dtype) != "float32":
+                return False
+        return all(self._bytes_per(self.lvs[a], like) in (0, 4) or a in capped for a in loads)
+
     def _row_groups(self, mat, groups) -> Tuple[Dict[int, List[int]], Dict[int, float], Dict[int, List[int]]]:
         """({head id: ids of the row values its kernel also stores}, {head id: the position its
         step runs at}, {head id: ids of row values only its members read: computed in the kernel,
@@ -2170,7 +3081,9 @@ class Lowering:
         Each output is checked against float64 with its own bound as for every kernel with several
         outputs, a row value that is an IR value in the step's region check too, and one that is a
         step inside a longer reduction with its reader, as before."""
-        if not self.row_outputs_on() or self._skip("rows"):
+        rows_all = not self._skip("rows")
+        self._users_of = None          # _has_16bit_copy: built from the values as they are now
+        if not self.row_outputs_on() or (not rows_all and (self._skip("rows_same") or self.opts.device != "cuda")):
             return {}, {}, {}
         roots = sorted(mat)
         reads = {lid: self._reads(self.lvs[lid], mat) for lid in roots}
@@ -2216,6 +3129,8 @@ class Lowering:
             if (r.fdtype or self.opts.dtype) == "float64":
                 continue
             mine = set().union(*(reads[x] for x in ids))
+            if not rows_all and not self._float32_only(r, [self.lvs[x] for x in ids], mine, self._caps_of(full)):
+                continue
             big = {a for a in mine if self.lvs[a].shape is not None and tuple(self.lvs[a].shape) == tuple(r.shape)}
             cands = []
             for a in sorted(big):
@@ -2228,6 +3143,8 @@ class Lowering:
                     if h.kind == "b" and h.need_true:
                         continue        # a step that is not a kernel reads it as a bool tensor
                     if (h.fdtype or self.opts.dtype) == "float64":
+                        continue
+                    if not rows_all and not self._float32_only(r, [h], reads[q], self._caps_of(full + [h])):
                         continue
                     if q not in mine and not with_updates:
                         continue        # no member reads it: it pairs with its sibling instead (_sibling_pairs)
@@ -2266,7 +3183,11 @@ class Lowering:
                     # a row value nothing outside the kernel reads is not stored
                     keep = [x for x in cands if self.lvs[x].must_mat
                             or any(q not in inside for q in kreaders.get(x, ()))]
-                    if len(keep) < len(cands) and self._skip("rowonly"):
+                    # rowonly: with TRUESTAR_ROW_FUSION off only for the float32 row programs above
+                    # (rows_same), whose in kernel sum is the one the row value's own kernel computes
+                    if len(keep) < len(cands) and self._skip("rowonly") \
+                            and (rows_all or self._skip("rows_same") or self._skip("rowonly_same")
+                                 or self._has_16bit_copy(r)):
                         cands = []
                         break
                     try:
@@ -2361,14 +3282,22 @@ class Lowering:
 
     # ---- kernels with several outputs
     def multi_output_on(self) -> bool:
-        """Kernels with several outputs are formed for CUDA programs (TRUESTAR_MULTI_OUTPUT=0 turns
-        them off: one kernel per stored value, as before; =all also forms them on the CPU backend,
-        where each output keeps its own loop nest, for tests of the runtime path without a GPU)."""
+        """Kernels with several outputs are formed for CUDA programs and, with the CPU loop nests
+        on (TRUESTAR_CPU_TILE, the default) and no compiled in checks, for CPU programs, where the
+        outputs share one loop nest (kernel/cpu_backend.py emit_fused: an AdamW update is one pass
+        over the param instead of three). TRUESTAR_MULTI_OUTPUT=0 turns them off: one kernel per
+        stored value, as before; =all also forms them with TRUESTAR_CPU_TILE=0, where each output
+        keeps its own loop nest."""
         v = os.environ.get("TRUESTAR_MULTI_OUTPUT", "1").strip().lower()
         if v in ("0", "off", "false", "no"):
             return False
         if v in ("all", "force"):
             return self.opts.device in ("cuda", "cpu")
+        if self.opts.device == "cpu":
+            from ..kernel import cpu_backend
+            # compiled in checks keep a loop nest per output (emit_fused refuses them), where the
+            # head would recompute its members: one kernel per value there, as before
+            return cpu_backend.tile_enabled() and not self.opts.checks
         return self.opts.device == "cuda"
 
     def _output_groups(self, mat) -> Dict[int, Tuple[List[int], List[int]]]:
@@ -2602,11 +3531,11 @@ class Lowering:
         gradient tensor is then not written at all, unless something else reads it (a gradient norm,
         a non finite check, a program output): then the same kernel stores it too.
 
-        The bits are those of the separate kernels: the product's K walk and block order are the
-        product's own under the same launch config (kernel/compiler.py shares the tuned config of
-        the product alone through the operand key; two caches tuned apart can differ, as two
-        machines can), and the epilogue computes the update from the accumulator, which is the number the
-        product would store. A gradient declared in 16 bits is rounded to that dtype first
+        The bits are those of the separate kernels: the product's K walk is the product's own (one
+        plan, one default; a tuned config moves only the output tile, warps, stages and program
+        order, which keep the summation order, so kernel/compiler.py tunes the fused kernel on its
+        own epilogue rather than reusing the product's tile), and the epilogue computes the update
+        from the accumulator, which is the number the product would store. A gradient declared in 16 bits is rounded to that dtype first
         (``rnd_inline``), as its store would round it.
 
         Where it runs: at the gradient's position, in the backward pass, so the product's inputs are

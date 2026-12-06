@@ -1,0 +1,944 @@
+"""CPU tapes: the ordinary (verified, unchecked) call of a CPU plan replayed from a list made once
+per input signature, the CPU counterpart of the automatic CUDA graphs.
+
+A CPU plan's step loop paid, per numba kernel launch, for a signature tuple, a dict lookup, the
+mode tests, ``Tensor.numpy()`` of every argument, new output arrays and ``torch.from_numpy`` (about
+10 us on a 2 thread decode step, where the kernels themselves run 1 to 4 us). A tape keeps, per
+kernel step, the numba kernel, the numpy arrays it reads and its output arrays, all found once:
+
+* an intermediate value a kernel writes has one buffer for the life of the tape (the step writes
+  every element of it on every call, as it writes a new array on an ordinary call);
+* a value of the caller's inputs, or one a torch side step (layout, index, create) makes, is read
+  as ``Tensor.numpy()`` of the value of this call;
+* a program output gets a new array on every call, as on an ordinary call; an output that shares
+  memory with a kept buffer (a view of an intermediate) is copied before it is returned;
+* a layout step whose inputs are all such values and whose result views a kept buffer gives the
+  same view on every call: it is kept, not run again;
+* an ``index_copy`` (the KV cache write of a decode step) whose result is an intermediate writes a
+  buffer of the tape: its input (a select of the caller's cache, read as a numpy view when nothing
+  else reads that select) is copied in, then the new rows are written over it in place. The
+  out of place ``index_copy`` is that same copy and those same writes (indices are checked unique,
+  through the same check as the ordinary step), so the result has the same bits, and the input,
+  the caller's cache, is only read;
+* a read (``index``, ``index_select``) that Truestar's numba gather kernel runs launches that kernel
+  with the plan and launch parameters found once (an intermediate result in a buffer of the tape),
+  and records its index check flag on every call as the ordinary step does;
+* a kernel with several outputs (MultiKernelStep: a training step's fused optimizer update) is
+  launched the same way, each output a kept buffer or, for a program output, a new array on every
+  call; a scalar input of a kernel (shape ()) is passed as its one element view, as ``Step.run``
+  passes it, and a scalar result is given shape () as ``Step.run`` gives it;
+* every other step runs as it does in the ordinary loop (``Step.run``), in the same order;
+* a plan constant (a weight) a kernel reads is passed as its numpy view found once, while it is
+  the same tensor with the same storage address, shape, strides and dtype (checked at the start
+  of every replay; a call where one is not replays the steps as recorded, reading every constant
+  as ``Tensor.numpy()``), and the kept views are put in their slots before the first step: the same
+  arrays reach the same kernels in the same order (:func:`_lean_ops`).
+
+Region checks run only on checked calls, which never replay a tape. A tape's kept buffers serve one
+call at a time: a call from another thread that finds the tape in use runs the ordinary loop.
+
+The same kernels run on the same values in the same order, so the outputs are the ordinary call's
+bit for bit; the tape is checked once: the call that makes it runs the ordinary loop first and the
+tape after it, and keeps the tape only if every output is bitwise equal (else that signature stays
+on the ordinary loop, with the reason in ``Plan.tape_refusals``). A tape is made on the second
+unchecked call of a signature. Plans with steps whose result is not a function of the call's
+inputs alone (random ops, host steps, branches and loops, library calls, recompute, offload) or
+calls that write their inputs (donation, ``update``) never take one. ``TRUESTAR_CPU_TAPE=0`` turns
+tapes off."""
+
+from __future__ import annotations
+
+import os
+from bisect import bisect_right
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import torch
+
+TAPES_MAX = 8                 # signatures with a tape per plan
+KEEP_BYTES = 256 << 20        # kept intermediate buffers per tape at most (else no tape)
+
+_PLAIN = ("KernelStep", "MultiKernelStep", "ImplStep", "IndexStep", "CreateStep", "DimScalarStep", "IntStep", "AdapterStep")
+
+
+def enabled() -> bool:
+    """Whether CPU tapes are on (TRUESTAR_CPU_TAPE, default 1)."""
+    return os.environ.get("TRUESTAR_CPU_TAPE", "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def plan_reason(plan) -> Optional[str]:
+    """Why a plan never takes a tape, or None."""
+    for st in plan.steps:
+        name = type(st).__name__
+        if name not in _PLAIN:
+            return f"step {st.name} ({name})"
+    return None
+
+
+class Tape:
+    """The recorded steps of one input signature: (0, step) runs a step, (1, entry, argument specs,
+    output spec, symbols, slot) launches a numba kernel, (2, slot, view) puts a kept view, (3, step,
+    dim, buffer) runs an ``index_copy`` into a kept buffer, (4, step, ...) launches a gather kernel
+    (:func:`_gather_op`), (7, entry, argument specs, per output (slot, kept array or None, its tensor
+    or its (shape, dtype, has axes)), symbols) launches a kernel with several outputs. ``lean``
+    holds the same ops as replayed while the constants hold, with (8, ...) and (9, ...) for kernel
+    launches whose arguments are all arrays found once (:func:`_lean_ops`)."""
+
+    __slots__ = ("ops", "kept", "spans", "starts", "lock", "serial", "lean", "preset", "consts")
+
+    def __init__(self):
+        import threading
+        self.lock = threading.Lock()         # one replay at a time (the kept buffers are shared)
+        self.ops: List[tuple] = []
+        self.kept: List[np.ndarray] = []     # buffers that live with the tape
+        self.spans: List[tuple] = []         # their address ranges, sorted
+        self.starts: List[int] = []          # the first address of each span
+        self.serial: List[str] = []          # kernel steps launched in their serial form
+        self.lean: Optional[List[tuple]] = None   # the ops as replayed while the constants hold (_lean_ops)
+        self.preset: List[tuple] = []        # (slot, value) of every op (2, ...): put before the others
+        self.consts: List[tuple] = []        # (slot, tensor, address, shape, strides, dtype) read as arrays
+
+
+def _lean(st, env):
+    """(the kernel step's lean numba plan, the positions of its scalar inputs) when the step
+    launches on its lean path on this call (a verified signature, no compiled in checks, plain
+    tensors), else None. The signature is the one of the arguments ``Step.run`` passes: a scalar
+    input as its one element view."""
+    from ..kernel import compiler as KC
+    ck = st.ck
+    if st.chk_view is not None or getattr(ck, "art", None) is None or ck.art.backend != "numba" \
+            or not (KC._LEAN[0] and KC._CPU_LEAN[0]) or len(st.in_slots) != len(ck._in_names):
+        return None
+    args = [env[s] for s in st.in_slots]
+    T = torch.Tensor
+    if any(type(v) is not T for v in args):
+        return None
+    scal = frozenset(st.scalar_ins)
+    if any(v.dim() == 0 for i, v in enumerate(args) if i not in scal):
+        return None
+    for i in scal:
+        args[i] = args[i].reshape(1)
+    sig = tuple([(v.shape, v.stride(), v.dtype, v.device) for v in args])
+    L = ck._fast.get(sig)
+    if L is None or not L.verified:
+        return None
+    if L.cpu_lean is None:
+        L.cpu_lean = ck._cpu_lean_plan(L)
+    plan = L.cpu_lean
+    if not plan:
+        return None
+    return plan, scal
+
+
+def _in_specs(st, env, pos, scal, kept_ids):
+    """Per kernel argument: a kept buffer's array (a scalar input as its one element view), the
+    slot (read as ``Tensor.numpy()`` on every call), or (slot,) for a scalar input read on every
+    call and viewed as one element (:func:`_arrays`)."""
+    specs = []
+    for i in pos:
+        s = st.in_slots[i]
+        a = kept_ids.get(id(env[s]))
+        if i in scal:
+            specs.append(a.reshape(1) if a is not None else (s,))
+        else:
+            specs.append(a if a is not None else s)
+    return specs
+
+
+def _arrays(specs, env):
+    """The kernel's input arrays of this call from the specs of :func:`_in_specs`."""
+    return [s if s.__class__ is np.ndarray else
+            (_np(env[s]) if s.__class__ is int else _np(env[s[0]]).reshape(1)) for s in specs]
+
+
+def _kernel_entry(st, env, rt, out_slots, tape: Tape, kept_ids: Dict[int, np.ndarray]):
+    """(kernel, argument specs, output specs, symbols) of a numba kernel step on its lean path, or
+    None when the step is not one (it then runs as a plain step)."""
+    if type(st).__name__ != "KernelStep":
+        return None
+    if st.true_slot is not None and (st.true_slot in out_slots or st.out in out_slots):
+        return None
+    got = _lean(st, env)
+    if got is None:
+        return None
+    (pos, outs, syms, kern, _), scal = got
+    if len(st.ck.kernel.outputs) != 1:
+        return None
+    specs = _in_specs(st, env, pos, scal, kept_ids)
+    shape, dt, axes = outs[0]
+    if st.scalar:      # a scalar result: the kernel writes one unit axis, the step gives shape ()
+        if st.true_slot is not None or shape != (1,):
+            return None
+        axes = False
+    if st.true_slot is not None and not axes:
+        return None
+    if st.out in out_slots:
+        ospec = (None, shape, dt, axes)
+    else:
+        arr = np.empty(shape, dtype=dt)
+        t = torch.from_numpy(arr if axes else arr.reshape(()))
+        tape.kept.append(arr)
+        ospec = (arr, t)
+    return kern, specs, ospec, syms
+
+
+def _multi_entry(st, env, out_slots, kept_ids: Dict[int, np.ndarray]):
+    """(kernel, argument specs, per output (slot, shape, numpy dtype, has axes, kept), symbols) of
+    a numba kernel with several outputs (MultiKernelStep) on its lean path, or None (it then runs
+    as a plain step). The kept buffers are made by :func:`build`."""
+    if type(st).__name__ != "MultiKernelStep":
+        return None
+    got = _lean(st, env)
+    if got is None:
+        return None
+    (pos, outs, syms, kern, _), scal = got
+    names = [o.name for o in st.ck.kernel.outputs]
+    if len(outs) != len(st.outs) or names != list(st.out_names) or len(set(st.outs)) != len(st.outs):
+        return None
+    specs = _in_specs(st, env, pos, scal, kept_ids)
+    return kern, specs, [(s, shape, dt, axes, s not in out_slots) for s, (shape, dt, axes) in zip(st.outs, outs)], syms
+
+
+def build(plan, env: List[Any], rt) -> Tape:
+    """Run the plan's steps once on ``env`` while making the tape (the outputs are in ``env``)."""
+    tape = Tape()
+    out_slots = frozenset(plan.out_slots)
+    kept_ids: Dict[int, np.ndarray] = {}
+    ins = frozenset(plan.in_slots)
+    # values that are the same tensor object on every replay: kept buffers, views of them, and the
+    # plan's constants
+    stable = {id(v) for i, v in enumerate(env) if isinstance(v, torch.Tensor) and i not in ins}
+    spans: List[tuple] = []
+    consts = set()           # ids of values that are the same on every call: CreateStep results and
+    casts: Dict[tuple, torch.Tensor] = {}     # what is made from them; kept bool casts by source
+    reads = _reads(plan)
+    total = 0
+
+    def keep(t, arr, span=None):
+        nonlocal total
+        total += arr.nbytes
+        if total > KEEP_BYTES:
+            raise _TooBig(total)
+        tape.kept.append(arr)
+        stable.add(id(t))
+        try:
+            kept_ids[id(t)] = _np(t)
+        except (RuntimeError, TypeError):
+            pass
+        spans.append(span or (arr.ctypes.data, arr.ctypes.data + max(arr.nbytes, 1)))
+
+    for st in plan.steps:
+        e = _kernel_entry(st, env, rt, out_slots, tape, kept_ids)
+        m = _multi_entry(st, env, out_slots, kept_ids) if e is None else None
+        if m is not None:
+            kern, specs, oss, syms = m
+            arrays = _arrays(specs, env)
+            res, ospecs = [], []
+            for slot, shape, dt, axes, kept in oss:
+                arr = np.empty(shape, dtype=dt)
+                t = torch.from_numpy(arr if axes else arr.reshape(()))
+                res.append(arr)
+                if kept:          # an intermediate: one buffer for the life of the tape
+                    total += arr.nbytes
+                    if total > KEEP_BYTES:
+                        raise _TooBig(total)
+                    tape.kept.append(arr)
+                    kept_ids[id(t)] = arr
+                    stable.add(id(t))
+                    spans.append((arr.ctypes.data, arr.ctypes.data + max(arr.nbytes, 1)))
+                    ospecs.append((slot, arr, t))
+                else:             # a program output: a new array on every call
+                    ospecs.append((slot, None, (shape, dt, axes)))
+                env[slot] = t
+            kern(*arrays, *res, *syms)
+            k2 = _serial_if_faster(st.ck, kern, arrays, res, syms)
+            if k2 is not kern:
+                tape.serial.append(st.name)
+                kern = k2
+            tape.ops.append((7, _entry(kern, [*arrays, *res, *syms]), specs, tuple(ospecs), syms))
+            continue
+        if e is None and _gather_step(st):
+            st.run(env, rt)
+            g = _gather_op(st, env, rt, out_slots, stable)
+            if g is None:
+                tape.ops.append((0, st))
+                continue
+            tape.ops.append(g)
+            if g[7] is not None:
+                env[st.out] = g[6]
+                keep(g[6], g[7])
+            continue
+        if e is None and _copy_step(st, out_slots):
+            st.run(env, rt)
+            buf = _copy_buffer(st, env, rt)
+            if buf is not None:
+                op = _copy_op(st, st.attrs["dim"] % buf.dim(), buf, env, rt, stable)
+                sel = _fold_select(tape, st, env, reads)
+                if sel is not None:
+                    op = op[:9] + (sel,)
+                tape.ops.append(op)
+                env[st.out] = buf
+                keep(buf, buf.numpy())
+            else:
+                tape.ops.append((0, st))
+            continue
+        if e is None and _const_step(st, env, consts, out_slots):
+            st.run(env, rt)
+            o = st.dst if type(st).__name__ == "AdapterStep" else st.out
+            v = env[o]
+            if isinstance(v, torch.Tensor) and v.device.type == "cpu" and v.numel() and not v.requires_grad:
+                # the same value on every call (its inputs are): kept, not made again
+                tape.ops.append((2, o, v))
+                consts.add(id(v))
+                us = v.untyped_storage()
+                keep(v, np.empty(0, np.uint8), (us.data_ptr(), us.data_ptr() + max(us.nbytes(), 1)))
+            else:
+                tape.ops.append((0, st))
+            continue
+        if e is None and _bool_cast(st, env, stable, spans, out_slots):
+            st.run(env, rt)
+            src, v = env[st.src], env[st.dst]
+            k = (src.untyped_storage().data_ptr(), src.storage_offset(), tuple(src.shape), src.stride(), v.dtype)
+            hit = casts.get(k)
+            if hit is not None and hit.shape == v.shape and hit.stride() == v.stride() and torch.equal(hit, v):
+                tape.ops.append((2, st.dst, hit))      # the same cast of the same bytes: its buffer
+                env[st.dst] = hit
+                continue
+            casts[k] = v
+            tape.ops.append((6, st.src, st.dst, _np(src), _np(v), v))
+            keep(v, _np(v))
+            continue
+        if e is None:
+            tape.ops.append((0, st))
+            st.run(env, rt)
+            v = _stable_view(st, env, out_slots, stable, spans)
+            if v is not None:          # a layout step over kept buffers: the same view every call
+                tape.ops[-1] = (2, st.out, v)
+                stable.add(id(v))
+                try:
+                    kept_ids[id(v)] = _np(v)
+                except (RuntimeError, TypeError):
+                    pass
+            continue
+        kern, specs, ospec, syms = e
+        arrays = _arrays(specs, env)
+        if ospec[0] is None:
+            _, shape, dt, axes = ospec
+            arr = np.empty(shape, dtype=dt)
+            kern(*arrays, arr, *syms)
+            env[st.out] = torch.from_numpy(arr if axes else arr.reshape(()))
+        else:
+            arr, t = ospec
+            total += arr.nbytes
+            if total > KEEP_BYTES:
+                raise _TooBig(total)
+            kern(*arrays, arr, *syms)
+            env[st.out] = t
+            kept_ids[id(t)] = arr
+            stable.add(id(t))
+            spans.append((arr.ctypes.data, arr.ctypes.data + max(arr.nbytes, 1)))
+        k2 = _serial_if_faster(st.ck, kern, arrays, [arr], syms)
+        if k2 is not kern:
+            tape.serial.append(st.name)
+            kern = k2
+        if st.true_slot is not None:   # the kernel's bool result (out != 0) in a kept buffer too
+            tb = np.empty(arr.shape, dtype=np.bool_)
+            np.not_equal(arr, 0, out=tb)
+            tt = torch.from_numpy(tb)
+            if not torch.equal(tt, env[st.out] != 0):
+                raise RuntimeError("[TS1829] the kept bool result of a kernel differs")
+            env[st.true_slot] = tt
+            keep(tt, tb)
+            tape.ops.append((5, _entry(kern, [*arrays, arr, *syms]), specs, ospec, syms, st.out, st.true_slot, arr, tb, tt))
+            continue
+        tape.ops.append((1, _entry(kern, [*arrays, arr, *syms]), specs, ospec, syms, st.out))
+    tape.spans = sorted(set(spans))
+    tape.starts = [lo for lo, _ in tape.spans]
+    _lean_ops(tape, plan)
+    return tape
+
+
+def _lean_ops(tape: Tape, plan) -> None:
+    """The ops a replay runs while the plan's constants are the tensors the tape was made with
+    (:func:`consts_hold`), each with the same kernel, arguments and order as ``tape.ops``:
+
+    * an op (2, slot, value) puts the same value on every call, into a slot that no other op writes
+      (every value has its own slot): all of them go into ``tape.preset``, put before the first op;
+    * a kernel argument that is a plan constant (a weight: a CPU tensor of ``plan.template``, not an
+      input) is read as its numpy view, found once, instead of ``Tensor.numpy()`` on every call;
+    * a kernel step (1, ...) whose arguments are then all arrays found once, its output a kept
+      buffer, becomes (8, entry, all its arguments, out slot, result tensor): one call, no list made;
+      with a new output array on every call it becomes (9, entry, input arrays, shape, dtype, has
+      axes, symbols, out slot).
+
+    A call whose constants do not hold (a constant replaced, or its tensor given other storage,
+    shape, strides or dtype) replays ``tape.ops`` as they were recorded."""
+    ins = frozenset(plan.in_slots)
+    tmpl = plan.template
+    T = torch.Tensor
+    consts: Dict[int, np.ndarray] = {}
+    written = _written(plan)
+
+    def const(s):
+        if s in consts:
+            return consts[s]
+        t = tmpl[s] if s < len(tmpl) else None
+        a = None
+        if s not in ins and s not in written and type(t) is T and t.device.type == "cpu":
+            try:
+                a = _np(t)
+            except (RuntimeError, TypeError):
+                a = None
+            if a is not None:
+                tape.consts.append((s, t, t.data_ptr(), tuple(t.shape), t.stride(), t.dtype))
+        consts[s] = a
+        return a
+
+    def lean_specs(specs):
+        res = []
+        for sp in specs:
+            if sp.__class__ is int:
+                a = const(sp)
+                res.append(sp if a is None else a)
+            elif sp.__class__ is tuple:
+                a = const(sp[0])
+                res.append(sp if a is None else a.reshape(1))
+            else:
+                res.append(sp)
+        return res
+
+    lean: List[tuple] = []
+    for op in tape.ops:
+        k = op[0]
+        if k == 2:
+            tape.preset.append((op[1], op[2]))
+            continue
+        if k == 1:
+            _, kern, specs, ospec, syms, out = op
+            specs = lean_specs(specs)
+            if all(sp.__class__ is np.ndarray for sp in specs):
+                if ospec[0] is not None:
+                    lean.append((8, kern, (*specs, ospec[0], *syms), out, ospec[1]))
+                else:
+                    _, shape, dt, axes = ospec
+                    lean.append((9, kern, tuple(specs), shape, dt, axes, tuple(syms), out))
+                continue
+            lean.append((1, kern, specs, ospec, syms, out))
+            continue
+        if k == 5:
+            lean.append(op[:2] + (lean_specs(op[2]),) + op[3:])
+            continue
+        if k == 7:
+            lean.append(op[:2] + (lean_specs(op[2]),) + op[3:])
+            continue
+        lean.append(op)
+    tape.lean = lean
+
+
+def _written(plan) -> frozenset:
+    """Every slot a step of the plan writes: never read as a constant's view found once."""
+    got = set()
+    for st in plan.steps:
+        for name in ("out", "dst", "true_slot", "lse_slot"):
+            s = getattr(st, name, None)
+            if s.__class__ is int:
+                got.add(s)
+        for s in getattr(st, "outs", None) or ():
+            if s.__class__ is int:
+                got.add(s)
+            elif s.__class__ is tuple:
+                got.update(x for x in s if x.__class__ is int)
+    return frozenset(got)
+
+
+def consts_hold(tape: Tape, env: List[Any]) -> bool:
+    """Whether every constant the lean ops read as a numpy view found once is still that tensor with
+    the same storage address, shape, strides and dtype (so its view is what ``Tensor.numpy()``
+    gives on this call)."""
+    for s, t, p, shape, stride, dt in tape.consts:
+        v = env[s]
+        if v is not t or v.data_ptr() != p or v.dtype is not dt or v.stride() != stride or v.shape != shape:
+            return False
+    return True
+
+
+SERIAL_MAX = 1 << 15          # output elements of a kernel a tape may launch serial at most
+SERIAL_TRIES = 5
+
+
+def _serial_if_faster(ck, kern, arrays, outs, syms):
+    """The kernel a tape launches: the serial form of a small parallel numba kernel
+    (CompiledKernel.serial_kern) when it is bitwise the parallel one on this call's operands and
+    measures faster (a parallel launch costs microseconds of thread wake up, more than a tiny
+    body), else ``kern``. ``outs`` (the kernel's output arrays, in its argument order) hold the
+    parallel kernel's results of this call."""
+    import time
+    if max(a.size for a in outs) > SERIAL_MAX or not callable(getattr(ck, "serial_kern", None)):
+        return kern
+    try:
+        ser = ck.serial_kern()
+    except Exception:  # noqa: BLE001 (the parallel kernel stands)
+        return kern
+    if ser is None:
+        return kern
+    want = [a.copy() for a in outs]
+    probe = [np.empty_like(a) for a in outs]
+    try:
+        ser(*arrays, *probe, *syms)
+    except Exception:  # noqa: BLE001
+        return kern
+    if any(p.tobytes() != w.tobytes() for p, w in zip(probe, want)):
+        return kern
+    best = {}
+    for name, f, out in (("par", kern, outs), ("ser", ser, probe), ("par", kern, outs), ("ser", ser, probe)):
+        for _ in range(SERIAL_TRIES):
+            t0 = time.perf_counter()
+            f(*arrays, *out, *syms)
+            dt = time.perf_counter() - t0
+            if dt < best.get(name, 1e9):
+                best[name] = dt
+    if any(a.tobytes() != w.tobytes() for a, w in zip(outs, want)):
+        return kern
+    return ser if best["ser"] < best["par"] else kern
+
+
+def _const_step(st, env, consts, out_slots) -> bool:
+    """Whether ``st`` gives the same value on every call of the signature: a CreateStep (arange,
+    full: a function of the dims alone) or a layout or cast step whose inputs all are such values,
+    and its result is an intermediate."""
+    name = type(st).__name__
+    if name == "CreateStep":
+        return not st.in_slots and st.out not in out_slots
+    if name == "ImplStep":
+        return bool(st.in_slots) and st.out not in out_slots and all(id(env[s]) in consts for s in st.in_slots)
+    if name == "AdapterStep":
+        return st.dst not in out_slots and id(env[st.src]) in consts
+    return False
+
+
+def _bool_cast(st, env, stable, spans, out_slots) -> bool:
+    """Whether ``st`` is an AdapterStep casting a bool view of a kept buffer to a float dtype (exact:
+    0 or 1) on the CPU, its result an intermediate: the tape casts into a kept buffer."""
+    if type(st).__name__ != "AdapterStep" or st.dst in out_slots:
+        return False
+    v = env[st.src]
+    if not (isinstance(v, torch.Tensor) and v.dtype == torch.bool and id(v) in stable and v.numel()
+            and v.device.type == "cpu" and st.dtype in (torch.float32, torch.float64)
+            and str(st.device) == "cpu"):
+        return False
+    p = v.untyped_storage().data_ptr()
+    return any(lo <= p < hi for lo, hi in spans)
+
+
+def _gather_step(st) -> bool:
+    """Whether ``st`` is an ``index`` or ``index_select`` step that Truestar's numba kernel runs."""
+    return (type(st).__name__ == "IndexStep" and st.node.op in ("index", "index_select")
+            and st.native == "numba" and not st.moe_keep and st.lse_slot is None)
+
+
+def _gather_op(st, env, rt, out_slots, stable) -> Optional[tuple]:
+    """The tape op of a gather step the ordinary run just ran (its result in ``env[st.out]``):
+    (4, step, plan, kernel entry, input array or None, launch parameters, kept result tensor or None,
+    its bits as a flat numpy array or None, the index dim size), or None when this call is not one
+    the kernel took or the op's launch is not bitwise the step's result."""
+    from . import gather_native as GN
+    from .runtime import _index_size
+    args = [None if s is None else env[s] for s in st.in_slots]
+    x, idx = args[0], args[1:]
+    got = env[st.out]
+    if not isinstance(x, torch.Tensor) or not isinstance(got, torch.Tensor) or x.device.type != "cpu" \
+            or any(t is not None and not isinstance(t, torch.Tensor) for t in idx):
+        return None
+    key = (st.node.op, st.attrs.get("dim"), "numba", x.dtype, x.device, tuple(x.shape), x.stride(),
+           tuple(None if t is None else (t.dtype, t.device, tuple(t.shape), t.stride()) for t in idx))
+    p = GN._PLANS.get(key)
+    if not p or p.launch is None or got.shape != p.out_shape or got.dtype != x.dtype or not got.is_contiguous():
+        return None
+    xa = GN._flat(GN._bits(x)) if id(x) in stable else None
+    keep = st.out not in out_slots
+    out = torch.empty(p.out_shape, dtype=x.dtype) if keep else None
+    oarr = GN._bits(out).reshape(-1).numpy() if keep else None
+    kern = GN._numba_kernels()[0]
+    ts = p.index_tensors(idx)
+    K = p.launch[9]
+    ix = [GN._flat(ts[k]) if k < K else _DUMMY for k in range(GN.K_MAX)]
+    flag = np.zeros(1, np.int8)
+    o = oarr if keep else GN._bits(torch.empty(p.out_shape, dtype=x.dtype)).reshape(-1).numpy()
+    try:
+        entry = _entry(kern, [xa if xa is not None else GN._flat(GN._bits(x)), o, flag, *ix[:3], *p.launch])
+    except Exception:  # noqa: BLE001
+        return None
+    op = (4, st, p, entry, xa, p.launch, out, oarr, _index_size(st.node.op, st.attrs, args))
+    pend = len(rt.pending)
+    res = _gather_run(op, env, rt)
+    del rt.pending[pend:]            # the ordinary run's flag stands for this call
+    if not same_bits([got], [res]):
+        return None
+    return op
+
+
+def _gather_run(op, env, rt) -> torch.Tensor:
+    """Launch the gather of a tape op (4, ...) on this call's index tensors; its result."""
+    GN = _GN[0]
+    if GN is None:
+        from . import gather_native as GN
+        _GN[0] = GN
+    _, st, p, kern, xa, launch, out, oarr, size = op
+    rt.node = st.node
+    ins = st.in_slots
+    x = env[ins[0]]
+    ts = p.index_tensors([None if s is None else env[s] for s in ins[1:]])
+    if xa is None:
+        xa = GN._flat(GN._bits(x))
+    if out is None:
+        out = torch.empty(p.out_shape, dtype=x.dtype)
+        oarr = GN._bits(out).reshape(-1).numpy()
+    flag = torch.zeros(1, dtype=torch.int8)
+    K = launch[9]
+    i0 = GN._flat(ts[0]) if K > 0 else _DUMMY
+    i1 = GN._flat(ts[1]) if K > 1 else _DUMMY
+    i2 = GN._flat(ts[2]) if K > 2 else _DUMMY
+    kern(xa, oarr, flag.numpy(), i0, i1, i2, *launch)
+    rt.pending.append((flag, f"{st.node.op}: an index is out of range", st.node.op, st.node, ts[0], size, False))
+    env[st.out] = out
+    return out
+
+
+_DUMMY = np.zeros(1, np.int64)
+_GN = [None]
+
+
+def _copy_step(st, out_slots) -> bool:
+    """Whether ``st`` is a plain torch ``index_copy`` whose result is an intermediate."""
+    return (type(st).__name__ == "IndexStep" and st.node.op == "index_copy" and not st.native
+            and not st.moe_keep and st.lse_slot is None and st.out not in out_slots)
+
+
+def _copy_buffer(st, env, rt) -> Optional[torch.Tensor]:
+    """A buffer holding what the ordinary step just wrote to ``env[st.out]``, written by
+    :func:`_index_copy_into`, or None when this call's tensors are not ones it takes (a strided or
+    differently typed input, or a result that differs in any bit)."""
+    x = env[st.in_slots[0]]
+    got = env[st.out]
+    src = env[st.in_slots[2]]
+    if not (isinstance(x, torch.Tensor) and isinstance(got, torch.Tensor) and isinstance(src, torch.Tensor)) \
+            or x.device.type != "cpu" or src.dtype != x.dtype or src.device != x.device \
+            or got.device.type != "cpu" or x.requires_grad or got.requires_grad or x.numel() == 0 \
+            or not x.is_contiguous() or not got.is_contiguous() or x.shape != got.shape \
+            or x.dtype != got.dtype:
+        return None
+    buf = torch.empty(got.shape, dtype=got.dtype)
+    try:
+        _index_copy_into(st, st.attrs["dim"] % buf.dim(), buf, env, rt)
+    except Exception:  # noqa: BLE001 (a dtype numpy or numba has no form of: the torch step stands)
+        return None
+    if not same_bits([got], [buf]):
+        return None
+    return buf
+
+
+def _index_copy_into(st, d: int, buf: torch.Tensor, env, rt) -> None:
+    """``index_copy`` of the step's operands written into ``buf`` (contiguous), by the kernel of
+    :func:`_copy_kernel` (see :func:`_copy_op`)."""
+    _copy_run(_copy_op(st, d, buf, env, rt, set()), env, rt)
+
+
+def _copy_op(st, d: int, buf: torch.Tensor, env, rt, stable) -> tuple:
+    """The tape op (3, step, (source, its array) or None, buffer, its flat array, outer, n, inner,
+    kernel) of a kept ``index_copy`` along dim ``d``; the source array is found once when the
+    source is a stable value (a kept buffer)."""
+    xs = tuple(buf.shape)
+    inner = 1
+    for n in xs[d + 1:]:
+        inner *= n
+    src = env[st.in_slots[2]]
+    sa = None
+    if id(src) in stable:
+        try:
+            sa = (src, _np(src))
+        except (RuntimeError, TypeError):
+            sa = None
+    bflat = buf.numpy().reshape(-1)
+    outer = buf.numel() // (xs[d] * inner) if buf.numel() else 0
+    kern = _copy_kernel()
+    try:     # the compiled entry for this call's argument types (the same on every replay)
+        i = _checked(rt, "index_copy", env[st.in_slots[1]], xs[d], unique=True)
+        kern = _entry(kern, [_np(env[st.in_slots[0]]), sa[1] if sa else _np(src), _np(i), bflat, outer, xs[d], inner])
+    except Exception:  # noqa: BLE001 (the dispatcher then types every launch)
+        pass
+    return (3, st, sa, buf, bflat, outer, xs[d], inner, kern, None)
+
+
+def _checked(rt, op, index, size, unique=False):
+    """runtime._checked (bound on first use: this module is imported by runtime)."""
+    from .runtime import _checked as f
+    globals()["_checked"] = f
+    return f(rt, op, index, size, unique)
+
+
+def _copy_run(op, env, rt) -> None:
+    """Replay a kept ``index_copy``: the indices through runtime._index_copy's check (a bad index is
+    reported after the call as on the ordinary loop, and the rows written are the clamped ones),
+    then one serial numba kernel copies the input whole and writes the source's rows over it: the
+    same bytes as torch's out of place copy. With ``sel`` (a select folded in, :func:`_fold_select`)
+    the input is that select of ``env[sel[0]]``, taken as a numpy view."""
+    _, st, sa, buf, bflat, outer, n, inner, kern, sel = op
+    rt.node = st.node
+    ins = st.in_slots
+    xn = _np(env[ins[0]]) if sel is None else _np(env[sel[0]])[sel[1]]
+    i = _checked(rt, "index_copy", env[ins[1]], n, unique=True)
+    sn = sa[1] if sa is not None else _np(env[ins[2]])
+    if xn.dtype != bflat.dtype or sn.dtype != bflat.dtype or i.dtype != torch.int64:
+        raise RuntimeError(f"[TS1829] index_copy of the tape got an input {xn.dtype} and a source {sn.dtype}, "
+                           f"its buffer is {tuple(buf.shape)} {buf.dtype}")
+    if not kern(xn, sn, _np(i), bflat, outer, n, inner):
+        raise RuntimeError(f"[TS1829] index_copy of the tape got a source of {sn.size} entries or an "
+                           f"input that is not contiguous, for a buffer {tuple(buf.shape)}")
+    env[st.out] = buf
+
+
+def _reads(plan) -> Optional[Dict[int, int]]:
+    """How many times each slot is read by the plan's steps and outputs, or None when a step reads
+    slots this does not know of."""
+    n: Dict[int, int] = {}
+    for st in plan.steps:
+        name = type(st).__name__
+        if name == "AdapterStep":
+            got = [st.src]
+        elif name == "DimScalarStep":
+            got = []
+        elif name in ("KernelStep", "MultiKernelStep", "ImplStep", "IndexStep", "CreateStep", "IntStep"):
+            got = list(st.in_slots)
+            if name == "IndexStep" and st.lse_slot is not None:
+                got.append(st.lse_slot)
+        else:
+            return None
+        for s in got:
+            if s is not None:
+                n[s] = n.get(s, 0) + 1
+    for s in plan.out_slots:
+        n[s] = n.get(s, 0) + 1
+    return n
+
+
+def _fold_select(tape, st, env, reads) -> Optional[tuple]:
+    """(input slot, numpy index) when the op recorded last is a select whose result only the
+    ``index_copy`` step ``st`` reads (as its input): the copy then takes that select as a numpy
+    view and the select step is dropped from the tape. None otherwise."""
+    if reads is None or not tape.ops or tape.ops[-1][0] != 0:
+        return None
+    sel = tape.ops[-1][1]
+    if type(sel).__name__ != "ImplStep" or sel.nodes[0].op != "select" or len(sel.in_slots) != 1 \
+            or sel.out != st.in_slots[0] or reads.get(sel.out) != 1:
+        return None
+    b = env[sel.in_slots[0]]
+    x = env[sel.out]
+    if not isinstance(b, torch.Tensor) or not isinstance(x, torch.Tensor):
+        return None
+    d = sel.attrs["dim"] % b.dim()
+    ix = (slice(None),) * d + (int(sel.attrs["index"]),)
+    try:
+        v = _np(b)[ix]
+    except Exception:  # noqa: BLE001
+        return None
+    xn = _np(x)
+    if v.shape != xn.shape or v.strides != xn.strides or v.ctypes.data != xn.ctypes.data:
+        return None
+    tape.ops.pop()
+    return sel.in_slots[0], ix
+
+
+_COPY = [None]
+
+
+def _copy_kernel():
+    """The serial numba kernel of a kept ``index_copy``: ``o`` = ``x``, then row ``i[j]`` of the
+    middle dim (of size ``n``, between ``outer`` and ``inner`` elements) = row ``j`` of ``s``.
+    False (nothing written) when the sizes do not fit or ``x`` or ``s`` is not contiguous."""
+    k = _COPY[0]
+    if k is None:
+        import numba
+
+        @numba.njit(cache=True, nogil=True)
+        def ts_tape_index_copy(x, s, i, o, outer, n, inner):
+            m = i.size
+            if x.size != o.size or o.size != outer * n * inner or s.size != outer * m * inner \
+                    or not x.flags.c_contiguous or not s.flags.c_contiguous:
+                return False
+            xf = x.reshape(x.size)
+            sf = s.reshape(s.size)
+            fi = i.ravel()
+            o[:] = xf
+            for a in range(outer):
+                for j in range(m):
+                    ob = (a * n + fi[j]) * inner
+                    sb = (a * m + j) * inner
+                    for c in range(inner):
+                        o[ob + c] = sf[sb + c]
+            return True
+
+        k = _COPY[0] = ts_tape_index_copy
+    return k
+
+
+def _stable_view(st, env, out_slots, stable, spans):
+    """The output of a layout step whose inputs are all stable values and whose result is a view
+    into a kept buffer (so it has the same storage, offset, shape and strides on every replay and
+    always shows that buffer's current contents), or None."""
+    if type(st).__name__ != "ImplStep" or st.out in out_slots or not spans:
+        return None
+    for s in st.in_slots:
+        v = env[s]
+        if not (isinstance(v, torch.Tensor) and id(v) in stable):
+            return None
+    o = env[st.out]
+    if not isinstance(o, torch.Tensor) or o.numel() == 0:
+        return None
+    p = o.untyped_storage().data_ptr()
+    return o if any(lo <= p < hi for lo, hi in spans) else None
+
+
+def _entry(kern, args):
+    """The compiled entry of the numba kernel for these argument types (the dispatcher's own
+    type lookup skipped on every replay), or the dispatcher itself. A kernel wrapped by
+    kernel/cpu_threads.locked is unwrapped: run() then holds the launch lock for the whole replay."""
+    kern = getattr(kern, "ts_unlocked", kern)
+    try:
+        sig = tuple(kern.typeof_pyval(a) for a in args)
+        f = kern.overloads[sig].entry_point
+        return f if callable(f) else kern
+    except Exception:  # noqa: BLE001
+        return kern
+
+
+class _TooBig(Exception):
+    pass
+
+
+def _np(v):
+    try:
+        return v.numpy()
+    except RuntimeError:      # a tensor that requires grad
+        return v.detach().numpy()
+
+
+def run(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
+    """Replay ``tape`` on ``env`` (the plan's constants and this call's inputs); the outputs.
+    On numba's workqueue threading layer the whole replay holds the process wide launch lock
+    (kernel/cpu_threads.py, TS1835): two threads never launch parallel kernels at once."""
+    from ..kernel import cpu_threads as CT
+    s = CT.SERIAL[0]
+    if s is None:
+        s = CT.ensure()
+    if s:
+        with CT.LOCK:
+            return _replay(tape, plan, env, rt)
+    return _replay(tape, plan, env, rt)
+
+
+def _replay(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
+    from_numpy = torch.from_numpy
+    ops = tape.lean
+    if ops is not None and consts_hold(tape, env):
+        for s, v in tape.preset:
+            env[s] = v
+    else:
+        ops = tape.ops
+    for op in ops:
+        k = op[0]
+        if k == 8:
+            op[1](*op[2])
+            env[op[3]] = op[4]
+            continue
+        if k == 9:
+            _, kern, arrays, shape, dt, axes, syms, out = op
+            arr = np.empty(shape, dtype=dt)
+            kern(*arrays, arr, *syms)
+            env[out] = from_numpy(arr if axes else arr.reshape(()))
+            continue
+        if k == 0:
+            op[1].run(env, rt)
+            continue
+        if k == 2:
+            env[op[1]] = op[2]
+            continue
+        if k == 3:
+            _copy_run(op, env, rt)
+            continue
+        if k == 4:
+            _gather_run(op, env, rt)
+            continue
+        if k == 5:
+            _, kern, specs, ospec, syms, out, ts, arr, tb, tt = op
+            kern(*_arrays(specs, env), arr, *syms)
+            np.not_equal(arr, 0, out=tb)
+            env[out] = ospec[1]
+            env[ts] = tt
+            continue
+        if k == 6:
+            np.copyto(op[4], op[3], casting="unsafe")
+            env[op[2]] = op[5]
+            continue
+        if k == 7:
+            _, kern, specs, ospecs, syms = op
+            res = []
+            for slot, arr, t in ospecs:
+                if arr is None:
+                    shape, dt, axes = t
+                    arr = np.empty(shape, dtype=dt)
+                    env[slot] = from_numpy(arr if axes else arr.reshape(()))
+                else:
+                    env[slot] = t
+                res.append(arr)
+            kern(*_arrays(specs, env), *res, *syms)
+            continue
+        _, kern, specs, ospec, syms, out = op
+        arrays = _arrays(specs, env)
+        arr = ospec[0]
+        if arr is None:
+            _, shape, dt, axes = ospec
+            arr = np.empty(shape, dtype=dt)
+            kern(*arrays, arr, *syms)
+            env[out] = from_numpy(arr if axes else arr.reshape(()))
+        else:
+            kern(*arrays, arr, *syms)
+            env[out] = ospec[1]
+    return own_outputs(tape, [env[s] for s in plan.out_slots])
+
+
+def own_outputs(tape: Tape, outs: List[torch.Tensor]) -> List[torch.Tensor]:
+    """Outputs that share memory with a kept buffer (a view of an intermediate) are copied: the
+    next call writes that buffer again."""
+    if not tape.kept:
+        return outs
+    spans, starts = tape.spans, tape.starts
+    res = []
+    for o in outs:
+        if isinstance(o, torch.Tensor) and o.numel():
+            p = o.untyped_storage().data_ptr()
+            j = bisect_right(starts, p) - 1
+            if j >= 0 and p < spans[j][1]:
+                o = o.clone()
+        res.append(o)
+    return res
+
+
+def same_bits(a: List[Any], b: List[Any]) -> bool:
+    """Whether two output lists are equal bit for bit (floats compared as bytes, NaN payloads too)."""
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if not isinstance(x, torch.Tensor):
+            if x != y:
+                return False
+            continue
+        if x.shape != y.shape or x.dtype != y.dtype:
+            return False
+        if x.is_floating_point() or x.is_complex():
+            xb = x.detach().contiguous().reshape(-1).view(torch.uint8)
+            yb = y.detach().contiguous().reshape(-1).view(torch.uint8)
+            if not torch.equal(xb, yb):
+                return False
+        elif not torch.equal(x, y):
+            return False
+    return True

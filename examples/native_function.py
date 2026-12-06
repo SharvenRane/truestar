@@ -1,4 +1,4 @@
-"""Example for the native front end: `@truestar.function`, typed shapes and real control flow.
+"""Example for the native front end: `@truestar.native`, typed shapes and real control flow.
 
     python examples/native_function.py
 
@@ -16,7 +16,7 @@ import truestar
 from truestar import Tensor, ops
 
 
-@truestar.function
+@truestar.native
 def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
     h = ops.zeros((x.shape[0], 32))
     for t in range(x.shape[1]):          # a loop over a symbolic length
@@ -36,7 +36,7 @@ def eager(x, wx, wh):
 
 def shape_bug_demo():
     try:
-        @truestar.function
+        @truestar.native
         def buggy(h: Tensor["B", 32], w: Tensor[64, 32]) -> Tensor["B", 32]:
             return h @ w                 # inner dims differ: 32 vs 64
     except Exception as exc:             # raised at decoration, no data needed

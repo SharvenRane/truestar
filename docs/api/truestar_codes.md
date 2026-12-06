@@ -10,7 +10,7 @@ Codes never change meaning once released. New findings get new codes. They appea
 report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 ```
 
-7 public names, 7 with a docstring.
+8 public names, 8 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -20,6 +20,7 @@ report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 | [`explain`](#explain) | function | Everything known about one code: code, severity, slug, meaning and fix (``truestar explain``). |
 | [`fix_line`](#fix_line) | function | For an error message that names a TS code (or for ``code``, when the error carries it apart from |
 | [`CodedError`](#codederror) | class | Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the |
+| [`ts_code_of`](#ts_code_of) | function | The TS code an exception carries: its ``code`` attribute when that is a TS code, else the first |
 | [`Issue`](#issue) | class | One finding of a report: its code, the message and the backend it is about (empty for the report). |
 
 ## severity
@@ -135,10 +136,27 @@ class: `CodedError()`
 
 ```text
 Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the
-error's ``code`` attribute (docs/ERRORS.md). Put it first in the bases: ``class E(CodedError, ValueError)``.
+error's ``code`` attribute, or of its ``ts_code`` attribute when ``code`` is a slug (the errors of
+the native front end, DLPack and safetensors keep their slug in ``code``) (docs/ERRORS.md). Put it
+first in the bases: ``class E(CodedError, ValueError)``.
 
 Args:
     The arguments are those of the exception class it is mixed into; the mixin adds none.
+```
+
+## ts_code_of
+
+function: `ts_code_of(err)`
+
+```text
+The TS code an exception carries: its ``code`` attribute when that is a TS code, else the first
+TS code its message names, else its ``ts_code`` attribute (the class's code for errors whose
+``code`` is a slug), else None.
+
+Args:
+    err: an exception.
+Returns:
+    a TS code in CODES, a str, or None.
 ```
 
 ## Issue

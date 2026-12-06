@@ -1,6 +1,6 @@
 # Quantized kernels with two verdicts
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/quant/` (`formats.py`,
+First written 2026-11-24. Code: `src/truestar/quant/` (`formats.py`,
 `kernels.py`, `verify.py`, `model.py`); tests in `tests/test_quant.py`; study in
 `scripts/quant_study.py`; speed in `scripts/bench_quant.py`; what Triton runs natively in
 `scripts/probe_quant_triton.py`.
@@ -104,10 +104,16 @@ So NVFP4 and MXFP4 both run on native block scaled FP4 tensor cores here; nothin
   MXFP4 scales come from the exponent bits. Result: every activation code equals the format's
   rule exactly. With a plain correctly rounded division instead, 35 of 262144 E4M3 codes and 72
   of 131072 NVFP4 codes differed from the rule (all at double rounding ties), and 7 tests fail.
+  FP8 quotients are rounded onto the E4M3 or E5M2 grid in float32 before the cast, so the codes do
+  not depend on Triton's cast route (below sm_90 it casts through float16, which double rounds
+  next to the FP8 midpoints); a quotient beyond the format's largest value saturates to it, and a
+  NaN input stays NaN (the format's NaN code; in NVFP4 a NaN input gives a NaN tensor scale and an
+  infinite one a NaN block scale). Tests: tests/test_fp8_cast_route.py.
 * Tile shapes are fixed per M bucket (M up to 16, up to 64, above), chosen by a sweep over the
   shapes of the benchmark; no autotuning and no split K.
 * No fallback: a CPU tensor, a float32 activation, an unknown format or a K that the FP4 tiles
-  cannot cover raises `QuantKernelError` or `FormatError`.
+  cannot cover raises `QuantKernelError` or `FormatError`; an FP8 kernel or quantizer on a GPU below
+  sm_89 raises `QuantKernelError` TS1890 before compiling.
 
 ## Verdict (a): the bound
 
@@ -258,8 +264,8 @@ against 65 (4096 x 11008); at M = 2048 1.5x to 2.1x of cuBLAS for ours against 1
   symmetric (no zero point); no GPTQ or AWQ style calibration, round to nearest only.
 * Compared against torchao: not installed. Against `torch._scaled_mm`: tensorwise only (rowwise
   unsupported here).
-* No published NVFP4 checkpoint decoded byte for byte (no downloads); the format tables are
-  checked against torch's float8 casts and the GPU's own FP4 MMA, not against a vendor file.
+* (Closed 12-03: published MXFP4, MXFP8 and NVFP4 files are now decoded byte for byte, see
+  "MXFP4, MXFP8 and NVFP4 checkpoints" below.)
 * One GPU (sm_120). Other GPUs, ROCm and the Hopper 14 bit FP8 accumulator are not tested; on a
   GPU whose FP8 MMA accumulates in fewer bits the bound would flag it (by design), which is not
   yet seen on hardware.
@@ -465,6 +471,15 @@ Refused (TS464, `QuantImportError`): bits other than 4, group sizes other than 3
 that float16 (int4) or float32 (FP8) cannot hold exactly, FP8 blocks other than 128 x 128 E4M3.
 A static FP8 `input_scale` is replaced by per token scaling (TS466).
 
+GPTQ group scales stored in bfloat16 (TheBloke's and other AutoGPTQ 8 bit exports) that float16 cannot
+hold are imported exactly as `affineB:gG` with float32 scales, so the float64 reference reads the stored
+bfloat16 values; 2 to 4 bit layers whose scales all fit float16 stay `int4:gG:zp`. The all zero bias
+AutoGPTQ writes for every quantized linear is left out of a model that has no bias there (the names are
+listed in `lm.info.ignored`); a bias with any nonzero or NaN entry is refused as unused (TS1393). Adding
+zero changes no value but one: where a product element is exactly -0, adding a +0 bias makes it +0, and
+without the bias it stays -0 (IEEE sum of opposite zeros), so the model with the bias left out matches the
+folder without that bias bit for bit, and the folder with it up to the sign of an exact zero. Both are tested on AutoGPTQ's own tensors (tests/test_quant_real_gptq.py).
+
 ### Not done
 
 * compressed-tensors `pack_quantized` int4, bitsandbytes NF4 and int8, HQQ, Marlin and exllama
@@ -570,3 +585,121 @@ against the bf16 nn.Linear step on cuBLAS:
 
 The quantizers (two per row passes and two tensor passes per step, unfused) take what the FP8 MMA saves at
 M = 2048; fusing them into the GEMM prologues is the next lever.
+
+## Checkpoint breadth, quantization aware training and quantized latent attention (0.3, 12-01)
+
+Closes the "Not done" lines above for GPTQ 2, 3 and 8 bit, bitsandbytes int8, HQQ, Marlin, exllama
+(EXL2) and latent attention projections. Every importer keeps the checkpoint's numbers: `dequantize()`
+equals the format's formula bit for bit, against packers written in the tests from the documented
+layouts (not from the importer) and, where the producer runs on a CPU, against the producer itself.
+
+| checkpoint | tensors per linear | Truestar format |
+|---|---|---|
+| GPTQ 2, 3, 4, 8 bit (`bits`), any group size, act order | `qweight`, `qzeros`, `scales`, `g_idx`: codes and zeros as a little endian bit stream (32 codes per `bits` int32 words; 3 bit codes straddle words) | `int4:gG:zp` for 2 to 4 bits with G 32, 64, 128 (per channel: g128 with the scale repeated), else `affineB:gG` |
+| bitsandbytes LLM.int8 (`load_in_8bit`) | `weight` int8 [N, K], `SCB` float32 [N], `weight_format` | `affine8:g0:d127` (u = q + 128, zero 128, scale SCB; the value q SCB / 127) |
+| HQQ (`W_q` with its meta fields) | 1, 2, 3, 4, 8 bit packings (`1bit_u8` .. `8bit_u8`, `3bit_32`), float16 or bfloat16 scale and float zero, axis 0 or 1 | `affineB:gG` (strided axis 0 groups and groups across rows: one scale and zero per weight, TS1895); integer zeros with 4 bits or fewer and a kernel group: `int4:gG:zp` |
+| Marlin (`quant_method: marlin`, or `checkpoint_format: marlin`) | `B` int32 [K / 16, 2 N] (16 x 16 tiles, each 1024 value chunk in the mma fragment order), `s` float16 with its column order | `int4:g128` (symmetric, q + 8 stored) |
+| EXL2 (exllama v2) | `q_weight`, `q_invperm`, `q_scale` (4 bit qs - 1), `q_scale_max`, `q_groups` (bits, first word row) | `affineB:gG` with the act order permutation; scale = float16 qs^2 (q_scale_max / 256), weight (q - 2^(bits - 1)) scale |
+
+`affineB:gG[:dD]` (`formats.py`) holds unsigned B bit codes one per byte, a float32 scale and zero per
+group (g0 one per channel) and an optional integer divisor: (u - z) s / D. Its CUDA kernel
+(`quant/affine.py`) decodes each K tile in float32, rounds it to the activation dtype and multiplies on
+the tensor cores; verdict (a) bounds each weight by (u + 3 u32) |w| (three float32 roundings and the
+cast). Layers whose widths differ (EXL2 picks them per layer) are joined to one native format by
+`ckpt.unify` (`affineB:gG`, B the widest, G the largest common group, every value unchanged).
+
+Checked against the producers on OVH (CPU, `bitsandbytes` 0.50.2, `hqq` 0.2.8.post1, Marlin's own
+`Layer.pack`): bitsandbytes int8 3 of 3 shapes (our float64 value equals CB SCB / 127, and its own
+float32 dequantization is reproduced bit for bit from our leaves), HQQ 29 of 29 (bits 1 to 8, axis 0
+and 1, groups inside and across rows: the codes, scales and zeros equal the producer's, and its own
+float16 dequantization is reproduced bit for bit), Marlin 4 of 4 (grouped and per channel). Found:
+HQQ's 1 bit packing drops rows when the group count is not a multiple of 8 (36 groups pack 32), and
+its own `dequantize()` then fails; Truestar refuses such a file (TS464) instead of reading
+past it. GPTQ 2, 3 and 8 bit and EXL2 are checked against packers written from the producers'
+packing code (AutoGPTQ's 3 bit word recipe, exllamav2's `pack_columns` and `pack_rows_4`); their
+producers need CUDA builds and did not run here.
+
+Latent attention (DeepSeek V2/V3): `q_a_proj`, `q_b_proj` (or `q_proj`), `kv_a_proj_with_mqa`,
+`kv_b_proj` and `o_proj` load as `QuantizedLinear`; the two latent norms stay float.
+
+### Quantization aware training (`quant/qat.py`)
+
+`qat.wrap(model, spec)` replaces each `nn.Linear` (default every one but `lm_head`) by a `QATLinear` with
+the same parameters. Its forward multiplies by `w + ops.frozen(fq(w) - w)`: the value is the
+fake quantized weight exactly (the difference is exact, Sterbenz) and the gradient is the float
+weight's (straight through). fq is the format's own quantizer written in the program in float64:
+amax scales rounded to the stored float32 or float16 by exact arithmetic (the reference interpreter
+keeps float32 casts exact by design, so a cast would not round there), round half to even by exact
+comparisons, FP8 by its exponent bins with saturation. FP8 formats also fake quantize the
+activations per token by the W8A8 kernels' rule (amax / max correctly rounded to float32), so the
+deployed model computes what was trained. Formats: `int8`, `int4:gG`, `int4:gG:zp`, `fp8_e4m3` and
+`fp8_e5m2` per channel or per tensor (TS1896 otherwise). `qat.convert(model, p)` returns the
+`QuantWeight` of each layer and checks it against the forward's weight bit for bit (TS1897);
+`qat.deploy(model, p)` gives quantized layers (`quant_linear`) and their leaves.
+`ops.frozen` (the IR op `frozen`) is new in the native ops for this.
+
+Tests: tests/test_quant_breadth.py (formats, importers, refusals, native folders, the affine kernel
+and its planted bugs, MLA folders, EXL2), tests/test_quant_qat.py (fake quant equals the format's
+quantizer bit for bit on random and tie weights, the in program forward and gradient against a
+torch reference in float64, training, convert, deploy, a planted converter error, bitwise replay,
+the compiled step on CUDA).
+
+## MXFP4, MXFP8 and NVFP4 checkpoints (0.3, 12-03)
+
+The block scaled releases of the 0.3 window ship their experts in these formats (Ergo MXFP4 and MXFP8,
+Kimi K3.1 MXFP4, Nemotron 3 Ultra and Muse Spark NVFP4). `ckpt.import_linears` reads them without
+decoding: an FP4 weight keeps the file's bytes as the `mxfp4` / `nvfp4` QuantWeight (input 2i in the
+low nibble, the layout of `tl.dot_scaled`), an MXFP8 weight becomes an `mx.MXTensor` on the file's
+bytes and runs on `mx_kernels.MXLinear` (the MX kernel, MXFP8 activations, the float64 first call
+check, TS460 on failure).
+
+| producer | tensors | Truestar |
+|---|---|---|
+| transformers / gpt-oss (`quant_method: mxfp4`) | `<p>_blocks` uint8 [..., N, K/32, 16], `<p>_scales` UE8M0 uint8 [..., N, K/32] | `mxfp4` |
+| Ergo (`quant_method: mxfp4`) | `<p>` uint8 [E, N, K/2], `<p>_scale` uint8 [E, N, K/32] | `mxfp4`, one per expert `<p>.<e>` |
+| Ergo (`quant_method: mxfp8`, `weight_block_size` [1, 32]) | `<p>` float8_e4m3fn [E, N, K], `<p>_scale` uint8 [E, N, K/32] | MXFP8 E4M3 |
+| compressed tensors `mxfp4-pack-quantized` (Kimi K3, K3.1) | `weight_packed` uint8 [N, K/2], `weight_scale` uint8 [N, K/32] | `mxfp4` |
+| compressed tensors `mxfp8-quantized` | `weight` float8_e4m3fn [N, K], `weight_scale` uint8 [N, K/32] | MXFP8 E4M3 |
+| ModelOpt NVFP4 (Nemotron, Muse Spark) | `weight` uint8 [N, K/2], `weight_scale` E4M3 [N, K/16], `weight_scale_2` float32 | `nvfp4` (tensor scale = `weight_scale_2`); `input_scale` unused, TS466 |
+| compressed tensors `nvfp4-pack-quantized` | `weight_packed`, `weight_scale` E4M3, `weight_global_scale` g | `nvfp4` with tensor scale 1/g only when 1/g is exact in float32, else TS464 |
+
+Refused with TS464: an MX scale byte 255 (NaN), MX scales not one per 32 inputs, an NVFP4 block scale
+that is NaN or has its sign bit set (the kernel reads UE4M3), a tensor scale that is not finite, an FP4
+weight with a zero point, MXFP8 NaN codes, `weight_block_size` other than [1, 32], MX blocks without a
+`quant_method`. A compressed tensors MXFP4 linear (Kimi K3, K3.1) was refused with TS464 by the int4
+pack-quantized reader (uint8 packed codes), now supported.
+
+Proof (tests/test_quant_mx_ckpt.py):
+
+* Producer fixtures (`scripts/quant_fixtures_block_scaled.py`, compressed-tensors 0.20.1 and ModelOpt
+  0.48.0 on a seeded 128 x 256 weight): Truestar's dequantized values equal the producer's own
+  dequantization bit for bit for compressed tensors MXFP4 and MXFP8. ModelOpt's float32 dequantization
+  is reproduced bit for bit from Truestar's codes and scales by ModelOpt's own arithmetic, which rounds
+  the block scale times the tensor scale to float32 first (1785 of 2048 products inexact in the
+  fixture, so 3612 values differ from the exact NVFP4 value, all within two float32 roundings) and reads
+  the E2M1 code 8 (negative zero) as +0. Truestar keeps the exact product and -0.
+* Real files, read by HTTP range requests at pinned revisions (`scripts/fetch_lowbit_ckpt_slices.py`,
+  about 9 MB kept, not committed; the tests skip without them): 256 rows of one expert from Ergo
+  (MXFP4 up and down, MXFP8 up), gpt-oss-20b, Kimi K3.1 Pro and Nemotron 3 Ultra NVFP4. Truestar's
+  values hash to the same sha256 as transformers 5.25.0 (gpt-oss, Ergo MXFP8), compressed-tensors 0.20.1
+  (Kimi) and ModelOpt 0.48.0 (Nemotron, with its +0 for code 8; Nemotron's tensor scale has 3
+  significant bits, so no block scale product rounds). Ergo has no producer dequantizer for MXFP4 in
+  transformers (its card says to load the BF16 release); its BF16 release settles the layout instead:
+  every MXFP4 and MXFP8 code of the slice is the round to nearest even of the BF16 weight over its block
+  scale, and all 65536 block scales follow the `ceil` rule (2^ceil(log2(amax / max_elem))), not the OCP
+  `floor` rule (27427 MXFP4 blocks differ from it); a nibble swap fails the same check.
+* Kernels: every imported MXFP4 and NVFP4 weight (fixtures and real slices with K a multiple of 128)
+  runs on the FP4 kernel with the float64 first call check, and every MXFP8 weight on `MXLinear`; a
+  planted kernel bug (the next block's scale) raises TS460.
+
+Out of scope: serving Ergo the way its reference does (MXFP4 weights with MXFP8 activations, W4A8,
+vLLM's H200 path). This reader decodes and checks the files only; Truestar runs MXFP4 weights with MXFP4
+activations (W4A4) or MXFP8 with MXFP8, and has no W4A8 kernel.
+
+Not done:
+gpt-oss's K = 2880 is not a multiple of 128, so its experts dequantize exactly but do not run on the FP4
+kernel. compressed tensors NVFP4 with a general global scale (every real one) is refused, since its
+value is a division a float32 tensor scale cannot hold; a divisor tensor scale would fix it. Muse Spark
+NVFP4 is gated on the Hub and was not read; its ModelOpt tag says the same layout as Nemotron
+(assumption). The compressed tensors MXFP8 fixture's scales follow none of the three MX scale rules
+(185 of 1024 blocks differ from `floor`); the reader does not depend on the rule.

@@ -78,12 +78,44 @@ SWITCHES: Dict[str, Switch] = {
         "native", "native, sliced, crt", "checks", "user", "kernel/reference.py",
         "On CUDA, large float64 reference contractions run as the sliced or CRT float64 matmul on "
         "int8 tensor cores, proven at least as accurate as native float64 (docs/SLICED_F64.md)."),
+    "TRUESTAR_VERIFY_PROJECT": S(
+        "off", "off, shadow, accept", "checks", "user", "kernel/projcheck.py",
+        "The projection prefilter of a GEMM kernel's first call check (docs/VERIFY_COST.md, Projection "
+        "checks). shadow runs it and records its decision and cost, the full float64 check always runs; "
+        "accept also skips the kernel's own float64 reference where the exact modular check proves an "
+        "integer valued GEMM exact (miss probability below 2**-121), the program's region and end to "
+        "end float64 checks still run. Float GEMMs always defer."),
+    "TRUESTAR_VERIFY_PROJECT_K": S(
+        "8", "integer, at least 1", "checks", "user", "kernel/projcheck.py",
+        "Projections per float projection check (the column blocks of the sign matrix)."),
+    "TRUESTAR_VERIFY_PROJECT_SEED": S(
+        "0", "integer", "checks", "user", "kernel/projcheck.py",
+        "Seed of the random vectors of the projection prefilter, mixed with the kernel name and shape."),
+    "TRUESTAR_VERIFY_SAMPLE": S(
+        "0", "rate in [0, 1]", "checks", "user", "kernel/projcheck.py",
+        "Share of later calls of a verified GEMM kernel that get the float projection check; an "
+        "inconsistent projection runs the full float64 check on that call. 0 checks no later call."),
+    "TRUESTAR_VERIFY_SAMPLE_SEED": S(
+        "0", "integer", "checks", "user", "kernel/projcheck.py",
+        "Seed that picks the sampled later calls (with the kernel's key) and draws their vectors."),
+    "TRUESTAR_RECOMPUTE_HASH": S(
+        "0", "0, 1", "checks", "user", "compiler/runtime.py",
+        "Later calls of a program with recompute steps hash every recomputed value and the stored value "
+        "it replaces and refuse a difference (TS1950); the first call compares them bitwise anyway."),
     "TRUESTAR_VERIFY_BIAS": S(
         "on", "on, warn, off", "checks", "user", "kernel/verify.py",
         "The systematic bias test of a kernel's error (TS960, docs/BIAS.md): refuse, warn, or skip."),
     "TRUESTAR_BIAS_LOG": S(
         "unset", "file path", "none", "measure", "kernel/verify.py",
         "Appends one JSON line per output the bias test looked at (for false positive studies)."),
+    "TRUESTAR_CHECK_BOUND": S(
+        "on", "on, off", "checks", "user", "checkbound.py",
+        "truestar check: judge each replayed leaf module within the fixed floors also by the "
+        "derived per element and per slice bound of a correct kernel (TS017), or skip that test."),
+    "TRUESTAR_CHECK_KEEP64": S(
+        "on", "on, off", "checks", "user", "check.py",
+        "truestar check: keep the float64 reference in float64 through the model's own narrowing "
+        "casts (TS018), or let them round it as before."),
     "TRUESTAR_VERIFY_NOISE": S(
         "exact", "exact, fast", "checks", "user", "tolerance.py",
         "The CPU error model noise: torch's serial generator, or counter keyed PCG64 streams on "
@@ -104,6 +136,11 @@ SWITCHES: Dict[str, Switch] = {
         "1024", "MB", "checks", "user", "tolerance.py",
         "Host memory the tolerance derivation leaves free; below it the check stops by name before "
         "the process faults (TS1650)."),
+    "TRUESTAR_VERIFY_GROUP_MB": S(
+        "unset (from the host memory left)", "MB", "checks", "user", "tolerance.py",
+        "Output group size of a CPU derivation done one output group at a time; unset, groups are made "
+        "only when four float64 copies of all outputs do not fit the host or its cgroup limit (same "
+        "reports per output)."),
     "TRUESTAR_VERIFY_MEM_MB": S(
         "unset (no budget)", "MB", "checks", "user", "tolerance.py",
         "A cap on how much the process may grow while a tolerance is derived (TS1650)."),
@@ -125,7 +162,8 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_GRAPHS": S(
         "auto", "auto, off", "same", "user", "compiler/runtime.py",
         "Automatic CUDA graph replay from the second call at a signature, each replay checked bitwise "
-        "against the verified call it was recorded after."),
+        "against the verified call it was recorded after; a call with a planned working set over 1 GB stays "
+        "ordinary."),
     "TRUESTAR_VIEW_FUSION": S(
         "1", "1, 0, all", "same", "user", "compiler/lower.py",
         "Cat, slice, reshape, permute and expand of an elementwise value read inside the kernel that "
@@ -136,7 +174,8 @@ SWITCHES: Dict[str, Switch] = {
         "Turns on the fusion parts that move a row reduction into a kernel with other work; measured "
         "to change the bits of RMSNorm weight gradients, so off by default."),
     "TRUESTAR_FUSE_SKIP": S(
-        "unset", "cat, views, rnd, reduce_inline, rows, rowonly, rowpairs, pairs", "same", "measure",
+        "unset", "cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs, redpairs, rowbundles, normfold, foldinline", "same",
+        "measure",
         "compiler/lower.py",
         "Leaves the named fusion parts out, to bisect which part a difference comes from (part of the "
         "program record key)."),
@@ -146,7 +185,8 @@ SWITCHES: Dict[str, Switch] = {
         "Bitwise on against off on a Llama training step, CUDA and CPU (tests/test_switch_bits.py)."),
     "TRUESTAR_MULTI_OUTPUT": S(
         "1", "1, 0, all", "same", "user", "compiler/lower.py",
-        "Kernels with several outputs instead of one kernel per stored value (CUDA; all: also CPU). "
+        "Kernels with several outputs instead of one kernel per stored value (CUDA, and CPU with "
+        "TRUESTAR_CPU_TILE on: one loop nest for an optimizer update; all: also CPU with it off). "
         "Bitwise on against off on a Llama training step, CUDA and CPU (tests/test_switch_bits.py)."),
     "TRUESTAR_ATTENTION_LSE": S(
         "1", "1, 0", "other", "user", "compiler/lower.py",
@@ -169,21 +209,94 @@ SWITCHES: Dict[str, Switch] = {
         "1", "1, 0", "same", "user", "compiler/lower.py",
         "The optimizer update of a weight runs in the epilogue of the kernel that computes its gradient "
         "(CUDA, with the fpstrict stage hook); the bits of the separate kernels (tests/test_wgrad_update.py)."),
+    "TRUESTAR_BRANCHED_REPLAY": S(
+        "0", "1, 0", "same", "user", "compiler/branched.py",
+        "A training step captured with graph=True is rebuilt as a dependency graph from the memory each "
+        "plan step reads and writes, so independent kernels run side by side; every kernel computes what "
+        "it computes in the chain, and 3 replays are compared bit for bit with a plain call at capture "
+        "(TS780; tests/test_branched_replay.py)."),
+    "TRUESTAR_FOLDED_TUNE": S(
+        "1", "1, 0", "same", "user", "kernel/triton_backend.py",
+        "A folded contraction (batch axes in its rows) of at least FOLDED_TUNE_WORK multiply adds times "
+        "wider tiles on its frozen K walk and keeps one only when its output equals FOLDED_TILE's bit for "
+        "bit on seeded operands of the call's shapes (never the call's data; checked again in every process); 0 keeps FOLDED_TILE."),
     "TRUESTAR_PDL": S(
         "0", "1, 0", "same", "measure", "kernel/compiler.py",
         "Programmatic dependent launch (sm_90 and newer): each kernel waits for the previous grid as its "
         "first statement, so it can start while the one before drains; timing only, the same bits."),
+    "TRUESTAR_LAYOUT_COMPOSE": S(
+        "1", "1, 0", "same", "user", "compiler/layout_chain.py",
+        "A chain of reshape, permute, select, slice and expand over a stored result (a product, attention) "
+        "runs as one strided view when the composed chain is one; 0 keeps the chain as imported (copies "
+        "where torch cannot view a step; same bits)."),
+    "TRUESTAR_CE_SCALARS": S(
+        "1", "1, 0", "same", "user", "compiler/fused_ce.py",
+        "A mean linear cross entropy's target count, its reciprocal and the gradient scales in one launch, "
+        "and the range check of its targets in one more; 0 runs the torch ops (about 13 small launches; "
+        "the same bits)."),
+    "TRUESTAR_SOURCE_ORDER": S(
+        "1", "1, 0", "same", "user", "compiler/layout_chain.py",
+        "The attention backward's stacked dq, dk and dv, and the attention output, are stored in the dim "
+        "order their layout readers view without a copy, when every kernel then reads the shapes and "
+        "strides it read before (the backward reads o with its output gradient's strides); 0 keeps the "
+        "plain order (copies where torch cannot view a step; same bits)."),
+    "TRUESTAR_CAST_ORDER": S(
+        "1", "1, 0", "same", "user", "compiler/layout_chain.py",
+        "A cast whose only readers are layout ops (a LayerNorm backward's 16 bit output, permuted and "
+        "merged into the rows of a product's gradient) is stored by its kernel in the dim order those "
+        "readers view without a copy, when every later reader sees the shapes and strides it saw "
+        "before; 0 keeps the plain order and the permute kernel (same bits)."),
+    "TRUESTAR_VIEW_STORE": S(
+        "1", "1, 0", "same", "user", "compiler/lower.py",
+        "A permute and reshape chain over an inlined elementwise value, whose last reshape torch cannot "
+        "view, is stored there by the value's own kernel; 0 stores the value and copies it (same bits)."),
+    "TRUESTAR_POOL_WINNERS": S(
+        "1", "1, 0", "same", "user", "compiler/conv_rules.py",
+        "max_pool2d_grad as two kernels: each window's winner once, then each cell gathers the cotangent "
+        "of the windows it won; 0 keeps the one kernel form (same bits)."),
+    "TRUESTAR_REDUCE_MERGE": S(
+        "1", "1, 0", "other", "user", "compiler/lower.py",
+        "A reduction over neighbouring static dims (product up to 16384) runs as one axis; 0 reduces one "
+        "axis per kernel as before (other summation order)."),
+    "TRUESTAR_WGRAD_CL": S(
+        "1", "1, 0", "other", "user", "compiler/conv_bwd.py",
+        "Convolution weight gradient per tap over channels last operands; 0 keeps the gather kernel."),
     "TRUESTAR_NATIVE_CONV_GRAD": S(
         "1", "1, 0", "other", "user", "compiler/lower.py",
-        "Convolution gradients on Truestar's own implicit GEMM kernels (compiler/conv_bwd.py); 0 keeps "
-        "the kernel rule lowering (conv_rules.py)."),
+        "Convolution gradients on Truestar's own implicit GEMM kernels (compiler/conv_bwd.py), mixed "
+        "precision steps included; portable tensor cores keep the kernel rules; 0 keeps the kernel rule "
+        "lowering (conv_rules.py)."),
+    "TRUESTAR_CONV_WINOGRAD": S(
+        "0", "0, 1", "other", "user", "compiler/conv_winograd.py",
+        "1: the float32 3 x 3 stride 1 convolution input gradient as a Winograd F(2x2,3x3) correlation in a "
+        "fixed order (deterministic, batch invariant), checked on its first call against a bound derived from "
+        "that order; 0 keeps the direct kernel."),
     "TRUESTAR_NATIVE_INDEX_COPY": S(
         "1", "1, 0", "same", "user", "compiler/gather_native.py",
         "Truestar's own index_copy with its index checks; 0 keeps torch's index_copy_ (a copy either way)."),
+    "TRUESTAR_GRAPH_EARLY_VERDICT": S(
+        "1", "1, 0", "same", "measure", "compiler/graphs.py",
+        "A graphed call syncs on its index verdicts, copied to the host inside the graph right after the last "
+        "step that checks an index, so the steps after them overlap the host turnaround; 0 syncs on the end of "
+        "the graph. A bad index raises before the call returns either way."),
+    "TRUESTAR_SCATTER_OWNER": S(
+        "1", "1, 0", "same", "measure", "compiler/gather_native.py",
+        "A CPU scatter_add of whole rows (an embedding gradient) runs as owner computes gather: one stable "
+        "counting sort of the ids, then each output row adds its rows in position order, the same additions "
+        "in the same order (tests/test_scatter_owner.py); 0 keeps the column walker for timing."),
+    "TRUESTAR_SCATTER_ORDER": S(
+        "position", "position, order_free", "other", "user", "compiler/scatter_owner.py",
+        "order_free: a float32 CPU row scatter sums each output row's terms by the order free sum "
+        "(docs/SCATTER.md), other bits that no order of the ids changes; position keeps the increasing "
+        "position order. Any other value is refused (TS2151)."),
     "TRUESTAR_ATTENTION_PAIR": S(
         "1", "1, 0", "same", "measure", "compiler/attention_bwd.py",
         "The causal attention backward gives each program block i and its mirror n - 1 - i (equal tile counts), "
         "each block computed as alone, same bits; 0 keeps one block per program for timing."),
+    "TRUESTAR_ATTENTION_F32": S(
+        "x3", "x3, ieee", "other", "user", "compiler/attention_bwd.py",
+        "float32 attention products (CUDA, no TF32): x3 runs each as three float16 tensor core products "
+        "of power of two scaled operands; ieee keeps the FMA kernels (slower, a different bit pattern)."),
     "TRUESTAR_FUSED_ATTENTION_GRAD": S(
         "1", "1, 0", "other", "measure", "ir/attention_grad.py",
         "The fused attention backward (three Truestar kernels); 0 keeps the old lowering for timing."),
@@ -195,6 +308,34 @@ SWITCHES: Dict[str, Switch] = {
         "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
         "The CPU executor runs contractions through shared tiled kernels (kernel/cpu_shared.py), same bits; "
         "0 brings back the plain loop nests for timing."),
+    "TRUESTAR_CPU_VEXP": S(
+        "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
+        "Linux x86_64 glibc only: the CPU executor's flat loops compute exp vectorized (kernel/cpu_vexp.py, "
+        "a lane is kept only when it is certain to be the C library's bits, else math.exp), the erf GELU of "
+        "float32 values the same way, move erf, tanh, expm1, cos and sin out of the loop, which then stores branch free, "
+        "same bits; 0 keeps the scalar loops for timing."),
+    "TRUESTAR_LINATTN_DECODE": S(
+        "fast", "fast, trainer", "other", "user", "linattn/op.py",
+        "Linear attention decode: fast runs a call of one token from a state on the one step kernel "
+        "(deterministic, batch invariant); trainer keeps the chunk kernels and makes LinAttnDecoder run the "
+        "anchored decode, whose outputs are bitwise the whole sequence call's (what a trainer computes). "
+        "Set it for a policy invariant executor or RL sampling: truestar.options(linattn_decode=\"trainer\")."),
+    "TRUESTAR_CPU_LAUNCH_LOCK": S(
+        "auto", "auto, 1, 0", "same", "measure", "kernel/cpu_threads.py",
+        "Compiled CPU kernels launched from several threads take one process wide lock: auto only on numba's "
+        "workqueue threading layer (which aborts on concurrent parallel launches, TS1835), 1 on any layer, 0 "
+        "never (safe only when one thread calls compiled CPU programs). Each prange iteration writes its own "
+        "outputs, so the bits never change."),
+    "TRUESTAR_CPU_TAPE": S(
+        "1", "1, 0", "same", "measure", "compiler/cpu_tape.py",
+        "A CPU program's ordinary call is replayed from a tape made on its second unchecked call per input "
+        "signature (kept intermediate buffers, no per launch lookups), checked bitwise once; 0 keeps the "
+        "step loop for timing."),
+    "TRUESTAR_L2_PERSIST": S(
+        "0", "0, 1", "same", "user", "compiler/l2persist.py",
+        "1: a graphed program's graphs are recorded with a persisting L2 access policy window over its "
+        "constants, and the device's persisting L2 limit is set only around each replay (the previous "
+        "limit is put back after it). A cache hint: the same kernels and bits (tests/test_l2persist.py)."),
     "TRUESTAR_TUNE": S(
         "auto", "auto, on, off", "other", "user", "kernel/tune.py",
         "Launch config search: launches big enough to matter, every launch, or the default config. "
@@ -220,14 +361,17 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_LOGPROB_KERNEL": S(
         "1", "1, 0", "same", "user", "serve/logprob_kernel.py",
         "Serving logprobs in one kernel on CUDA; 0 gives the same bits from the other forms."),
+    "TRUESTAR_TP_TREE_KERNEL": S(
+        "1", "1, 0", "same", "measure", "onpolicy/tp.py",
+        "The tensor parallel rank tree and residual add as one Triton kernel on CUDA; 0 runs the torch ops, "
+        "the same adds in the same order (tests/test_onpolicy.py compares the bits)."),
     "TRUESTAR_TREE_KERNEL": S(
         "1", "1, 0", "same", "measure", "parallel/tree_kernel.py",
         "The fixed tree contraction as one Triton kernel; bitwise the torch arm 0 runs instead."),
     "TRUESTAR_MOE_METHOD": S(
         "tiles", "tiles, segments", "other", "temporary", "moe/routed.py",
         "TEMPORARY: segments runs one cuBLAS matmul per expert as the vendor baseline of "
-        "moe_routed_bench; it goes away once the strict float32 tiles are at parity (docs/MOE.md, "
-        "NEXT_QUEUE.md)."),
+        "moe_routed_bench; it goes away once the strict float32 tiles are at parity (docs/MOE.md)."),
     # ---------------------------------------------------------------- Lumen
     "TRUESTAR_LUMEN": S(
         "0", "0, 1", "other", "user", "lumen/backend.py",
@@ -243,6 +387,27 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_PTXAS": S(
         "Triton's bundled ptxas", "file path", "none", "user", "lumen/gemm.py",
         "The ptxas Lumen pins; without one the driver JIT is used and the record says so."),
+    "TRUESTAR_LUMEN_PREBUILD": S(
+        "procs", "procs, threads", "same", "user", "lumen/gemm_f32.py",
+        "How the Lumen float32 GEMM prebuild runs its schedules: procs (worker processes, each "
+        "validating and assembling some schedules into the disk cache) or threads (one process, "
+        "GIL bound). Workers hold no CUDA context and exit when the caller exits."),
+    "TRUESTAR_TRITON_PROCS": S(
+        "1", "1, 0", "same", "user", "kernel/triton_procs.py",
+        "Triton compiles that miss the cache run in worker processes (no torch, no CUDA context), "
+        "which write the binary into the same TRITON_CACHE_DIR the calling thread then reads; 0 "
+        "compiles in the calling process's threads (GIL bound). Workers exit when the caller exits."),
+    "TRUESTAR_LUMEN_TUNE_AHEAD": S(
+        "1", "1, 0", "same", "user", "lumen/gemm_f32.py",
+        "While a cold first call waits for a Triton compile, the GEMMs later in the program whose "
+        "schedule prebuild is over time their schedules on zero filled operands of their shapes (a "
+        "schedule's time does not depend on the values; every schedule gives the same bits); 0 "
+        "times each at its own first call."),
+    "TRUESTAR_LUMEN_DISK_CACHE": S(
+        "1", "1, 0", "none", "user", "lumen/gemm.py",
+        "Passed validations, assembled cubins and timed schedule winners of Lumen kernels are kept "
+        "under TRUESTAR_CACHE_DIR/lumen, keyed on the exact PTX text, the validator source and the "
+        "pinned ptxas; 0 validates, assembles and times again in every process."),
     # ---------------------------------------------------------------- Metal
     "TRUESTAR_METAL_SIMDGROUP": S(
         "probe", "0, 1", "other", "user", "kernel/metal_backend.py",
@@ -338,6 +503,9 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_LOCAL_WORLD": S(
         "none", "integer", "none", "internal", "parallel/launch.py",
         "Set by truestar launch for every rank: the number of ranks on this node."),
+    "TRUESTAR_HANG_TIMEOUT": S(
+        "1800", "seconds, a positive number", "none", "user", "parallel/devices.py",
+        "How long a rank of a parallel job that is alive (its heartbeat beats) may do no work (no kernel compiled, no program called, no meeting reached) while the others wait for it at a first step meeting before the job fails with TS1821 as hung."),
 }
 del S
 

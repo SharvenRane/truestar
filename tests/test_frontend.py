@@ -1,4 +1,4 @@
-"""Tests for the native front end (@truestar.function): translation, shape errors, control flow."""
+"""Tests for the native front end (@truestar.native): translation, shape errors, control flow."""
 
 import json
 import math
@@ -59,7 +59,7 @@ def rnd(*shape, scale=1.0):
 # ----------------------------------------------------------------------------- straight line code
 
 
-@truestar.function
+@truestar.native
 def mlp(x: Tensor["B", 16, "f32"], w1: Tensor[16, 32], b1: Tensor[32], w2: Tensor[32, 8]) -> Tensor["B", 8]:
     h = ops.gelu(x @ w1 + b1)
     h = ops.layer_norm(h, [32], eps=1e-5)
@@ -75,7 +75,7 @@ def test_mlp_matches_pytorch_and_hand_written_reference():
     assert str(mlp.signature) == "mlp(x: f32[B, 16], w1: f32[16, 32], b1: f32[32], w2: f32[32, 8]) -> f32[B, 8]"
 
 
-@truestar.function
+@truestar.native
 def elementwise_zoo(x: Tensor["B", 6], y: Tensor["B", 6]):
     a = ops.relu(x) * 2.0 - y / 3 + 1
     b = ops.exp(-ops.abs(x)) + ops.sigmoid(y) + ops.tanh(x) + ops.silu(y)
@@ -89,7 +89,7 @@ def test_elementwise_and_reductions_match_pytorch():
     check(elementwise_zoo, rnd(5, 6), rnd(5, 6))
 
 
-@truestar.function
+@truestar.native
 def shapes_zoo(x: Tensor["B", 4, 6], w: Tensor[6, 4]):
     y = x.transpose(1, 2)                 # [B, 6, 4]
     z = y.reshape(x.shape[0], 24)
@@ -106,7 +106,7 @@ def test_shape_ops_and_indexing_match_pytorch():
     check(shapes_zoo, rnd(3, 4, 6), rnd(6, 4))
 
 
-@truestar.function
+@truestar.native
 def attn(q: Tensor["B", 2, "L", 8], k: Tensor["B", 2, "L", 8], v: Tensor["B", 2, "L", 8]):
     causal = ops.attention(q, k, v, is_causal=True)
     return causal + torch.softmax(q @ k.transpose(-2, -1) / math.sqrt(8), dim=-1) @ v
@@ -121,7 +121,7 @@ def test_attention_and_torch_aliases_match_pytorch():
 # ----------------------------------------------------------------------------- static control flow
 
 
-@truestar.function
+@truestar.native
 def static_branches(x: Tensor["B", 128], scale: float = 2.0, depth: int = 3, act: str = "relu"):
     if x.shape[1] == 128 and depth > 0:      # shape fact and static args: decided at compile time
         x = x * scale
@@ -156,7 +156,7 @@ def test_static_args_compile_once_per_value():
 # ----------------------------------------------------------------------------- data dependent control flow
 
 
-@truestar.function
+@truestar.native
 def data_branch(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 4]:
     h = x @ w
     if h.sum() > 0:
@@ -168,19 +168,19 @@ def data_branch(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 4]:
     return h * k
 
 
-@truestar.function
+@truestar.native
 def early_return(x: Tensor["N"]):
     if x.mean() > 0:
         return x * 2.0, x.sum()
     return -x, x.mean()
 
 
-@truestar.function
+@truestar.native
 def select_lowering(x: Tensor["B", 4], y: Tensor["B", 4]):
     return x if x.sum() > y.sum() else y * 2.0
 
 
-@truestar.function
+@truestar.native
 def nested_branches(x: Tensor["B", 4]):
     s = x.sum()
     if s > 0:
@@ -234,7 +234,7 @@ def test_nested_data_dependent_branches():
 # ----------------------------------------------------------------------------- loops
 
 
-@truestar.function
+@truestar.native
 def rnn(x: Tensor["B", "T", 8], wx: Tensor[8, 16], wh: Tensor[16, 16]) -> Tensor["B", 16]:
     h = ops.zeros((x.shape[0], 16), dtype=x.dtype)
     for t in range(x.shape[1]):
@@ -242,7 +242,7 @@ def rnn(x: Tensor["B", "T", 8], wx: Tensor[8, 16], wh: Tensor[16, 16]) -> Tensor
     return h
 
 
-@truestar.function
+@truestar.native
 def loop_with_branch(x: Tensor["T", 4]):
     acc = ops.zeros((4,))
     count = 0
@@ -256,7 +256,7 @@ def loop_with_branch(x: Tensor["T", 4]):
     return acc, count
 
 
-@truestar.function
+@truestar.native
 def halve_until_small(x: Tensor["N"]):
     steps = 0
     while x.abs().sum() > 1.0:
@@ -265,7 +265,7 @@ def halve_until_small(x: Tensor["N"]):
     return x, steps
 
 
-@truestar.function
+@truestar.native
 def newton_sqrt(a: Tensor["N"]):
     y = a * 0.0 + 1.0
     err = ((y * y - a) / a).abs().sum()
@@ -304,12 +304,12 @@ def test_while_loop_on_tensor_data():
 # ----------------------------------------------------------------------------- composition
 
 
-@truestar.function
+@truestar.native
 def block(x: Tensor["B", 16], w: Tensor[16, 16]) -> Tensor["B", 16]:
     return x + ops.relu(x @ w)
 
 
-@truestar.function
+@truestar.native
 def two_blocks(x: Tensor["B", 16], w1: Tensor[16, 16], w2: Tensor[16, 16]):
     y = block(block(x, w1), w2)
     if y.mean() > 0:
@@ -334,7 +334,7 @@ def test_calling_another_native_function_inlines_it():
 
 
 def test_one_compile_serves_every_batch_size():
-    @truestar.function
+    @truestar.native
     def layer(x: Tensor["B", 16], w: Tensor[16, 8]) -> Tensor["B", 8]:
         h = x @ w
         if h.mean() > 0:
@@ -361,7 +361,7 @@ def test_one_compile_serves_every_batch_size():
 
 def test_matmul_shape_error_names_line_op_shapes_and_fix():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 128, "f32"], w: Tensor[64, 128, "f32"]):
             h = ops.relu(x)
             return h @ w  # E:matmul
@@ -382,7 +382,7 @@ def test_matmul_shape_error_names_line_op_shapes_and_fix():
 
 def test_broadcast_error_and_untaken_branch_checked_at_definition():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 4], y: Tensor[4, "B"]):
             if x.sum() > 1e30:  # practically never true at run time, still checked now
                 x = x + y  # E:bcast
@@ -394,7 +394,7 @@ def test_broadcast_error_and_untaken_branch_checked_at_definition():
 
 def test_symbolic_dims_must_match_exactly():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8], y: Tensor["C", 8]):
             return x - y  # E:symbolic
     assert ei.value.line == line_of("E:symbolic")
@@ -403,7 +403,7 @@ def test_symbolic_dims_must_match_exactly():
 
 def test_shape_error_inside_symbolic_loop_body():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", "T", 8], wx: Tensor[8, 16], wh: Tensor[8, 16]):
             h = ops.zeros((x.shape[0], 16))
             for t in range(x.shape[1]):
@@ -416,7 +416,7 @@ def test_shape_error_inside_symbolic_loop_body():
 
 def test_loop_carried_type_change_is_an_error():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", "T", 8]):
             h = ops.zeros((x.shape[0], 8))
             for t in range(x.shape[1]):  # E:carried
@@ -429,7 +429,7 @@ def test_loop_carried_type_change_is_an_error():
 
 def test_branch_type_mismatch_is_an_error():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8]):
             if x.sum() > 0:  # E:branches
                 y = x
@@ -443,12 +443,12 @@ def test_branch_type_mismatch_is_an_error():
 
 def test_return_annotation_and_annotated_assignment_are_checked():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 8]:
             return x @ w  # E:retann
     assert ei.value.line == line_of("E:retann") and ei.value.code == "annotation_mismatch"
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad2(x: Tensor["B", 8], w: Tensor[8, 4]):
             h: Tensor["B", 8] = x @ w  # E:annassign
             return h
@@ -457,12 +457,12 @@ def test_return_annotation_and_annotated_assignment_are_checked():
 
 def test_linear_and_layer_norm_errors_suggest_a_fix():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 16], w: Tensor[16, 4]):
             return ops.linear(x, w)  # E:linear
     assert ei.value.line == line_of("E:linear") and "[out, in]" in ei.value.suggestion
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad2(x: Tensor["B", 16]):
             return ops.layer_norm(x, [8])  # E:ln
     assert ei.value.line == line_of("E:ln") and "[16]" in ei.value.suggestion
@@ -470,7 +470,7 @@ def test_linear_and_layer_norm_errors_suggest_a_fix():
 
 def test_condition_on_non_scalar_tensor_is_an_error():
     with pytest.raises(FrontendShapeError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8]):
             if x > 0:  # E:ambiguous
                 x = -x
@@ -482,7 +482,7 @@ def test_condition_on_non_scalar_tensor_is_an_error():
 
 def test_branch_on_symbolic_dim_is_not_silently_specialized():
     with pytest.raises(StaticValueError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8]):
             if x.shape[0] == 1:  # E:symbranch
                 return x * 2.0
@@ -492,7 +492,7 @@ def test_branch_on_symbolic_dim_is_not_silently_specialized():
 
 def test_undefined_after_one_sided_branch_or_loop():
     with pytest.raises(FrontendError) as ei:
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", 8]):
             if x.sum() > 0:
                 y = x
@@ -566,7 +566,7 @@ def _make_unsupported(kind):
 def test_unsupported_construct_fails_loudly_with_line(kind):
     what, marker = UNSUPPORTED[kind]
     with pytest.raises(UnsupportedConstructError) as ei:
-        truestar.function(_make_unsupported(kind))
+        truestar.native(_make_unsupported(kind))
     e = ei.value
     assert e.line == line_of(marker), str(e)
     assert what in e.message, e.message
@@ -601,7 +601,7 @@ def test_executor_seam_is_pluggable():
                 return inner(inputs)
             return run
 
-    @truestar.function(executor=Counting())
+    @truestar.native(executor=Counting())
     def f(x: Tensor["B", 4]):
         return ops.relu(x) + 1.0
 
@@ -612,7 +612,7 @@ def test_executor_seam_is_pluggable():
 
 
 def test_lazy_compile_and_symbol_ranges():
-    @truestar.function(dims={"B": (1, 4)}, eager=False)
+    @truestar.native(dims={"B": (1, 4)}, eager=False)
     def f(x: Tensor["B", 4]):
         return x * 2.0
 

@@ -1,6 +1,6 @@
 """Where the time of one truestar serve decode step goes, at 1, 8 and 32 rows.
 
-    python D:/dev/truestar-research/tools/gpulock.py -- env PYTHONPATH=src python \
+    python <research>/tools/gpulock.py -- env PYTHONPATH=src python \
         scripts/profile_b32_step.py --preset bench --json out.json
 
 One process, one GPU, interleaved shuffled rounds (every tool warmed for --warm seconds right

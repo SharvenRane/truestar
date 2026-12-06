@@ -23,6 +23,18 @@ import torch
 
 @dataclass(frozen=True)
 class Format:
+    """A low precision number format.
+
+    Args:
+        name: ``fp16``, ``bf16``, ``fp8-e4m3`` or ``fp8-e5m2``.
+        dtype: the PyTorch dtype that rounds to it.
+        max: largest finite value.
+        min_normal: smallest positive normal value.
+        min_subnormal: smallest positive value.
+        bits: significand bits, implicit bit included (float16: 11).
+        has_inf: False when overflow gives NaN instead of infinity (float8 e4m3fn).
+    """
+
     name: str
     dtype: torch.dtype
     max: float           # largest finite value
@@ -32,17 +44,31 @@ class Format:
     has_inf: bool
 
     def round(self, x: torch.Tensor) -> torch.Tensor:
-        """Round a float64 tensor to this format; the result is float64 again."""
+        """Round a float64 tensor to this format; the result is float64 again.
+
+        Args:
+            x: the float64 tensor.
+        """
         return x.to(self.dtype).to(torch.float64)
 
     def round_mantissa(self, x: torch.Tensor) -> torch.Tensor:
-        """Round to ``bits`` significand bits with no exponent limits (the twin run)."""
+        """Round to ``bits`` significand bits with no exponent limits (the twin run).
+
+        Args:
+            x: the float64 tensor.
+        """
         m, e = torch.frexp(x)
         scale = float(2 ** self.bits)
         return torch.ldexp(torch.round(m * scale) / scale, e)
 
     def headroom_bits(self, peak: float) -> float:
-        """log2(max / peak): bits left before overflow; negative when the peak overflows."""
+        """log2(max / peak): bits left before overflow; negative when the peak overflows.
+
+        A zero peak gives inf, a non finite or negative peak gives -inf.
+
+        Args:
+            peak: the peak magnitude.
+        """
         if peak <= 0 or not math.isfinite(peak):
             return math.inf if peak == 0 else -math.inf
         return math.log2(self.max / peak)
@@ -77,6 +103,13 @@ class Target:
       arXiv 2606.22283).
     Accumulation inside matmul, conv and reductions is float32 on every preset (each op is computed
     exactly and its output rounded once); a float16 accumulator is not modelled.
+
+    Args:
+        name: the preset name, a key of `TARGETS`.
+        fmt: the storage format.
+        decomposed: composite ops run unfused with every intermediate stored in `fmt`.
+        nan_to_inf: NaN becomes +infinity.
+        description: one line description shown in reports.
     """
 
     name: str
@@ -101,6 +134,14 @@ TARGETS: Dict[str, Target] = {
 
 
 def get_target(name: str) -> Target:
+    """The preset target of that name.
+
+    Args:
+        name: a key of `TARGETS`.
+
+    Raises:
+        ValueError: the name is not a known target.
+    """
     if name not in TARGETS:
         raise ValueError(f"unknown target {name!r}; choose one of {', '.join(TARGETS)}")
     return TARGETS[name]

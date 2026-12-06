@@ -115,12 +115,12 @@ def test_wrong_lowering_is_refused_and_nothing_written(tmp_path, monkeypatch):
     """A writer that emits gelu as its tanh approximation: the file's float64 math disagrees."""
     real = onnx_writer.write
 
-    def bad(low):
+    def bad(low, *a, **k):
         import dataclasses
 
         low.nodes = [dataclasses.replace(n, attrs=dict(n.attrs, approximate="tanh")) if n.op == "gelu" else n
                      for n in low.nodes]
-        return real(low)
+        return real(low, *a, **k)
 
     monkeypatch.setattr(onnx_writer, "write", bad)
     m, x = Z.mlp()
@@ -155,15 +155,17 @@ def test_runtime_mismatch_refused_unless_forced(tmp_path, monkeypatch):
 
 
 class Cum(nn.Module):
+    """An op the ONNX writer has no lowering for (sort; cumsum is CumSum since export03)."""
+
     def forward(self, x):
-        return torch.cumsum(x, dim=1) * 2
+        return torch.sort(x, dim=1).values * 2
 
 
 def test_op_without_lowering_names_the_node(tmp_path):
     out = tmp_path / "c.onnx"
     with pytest.raises(DeployError) as e:
         export_to(Cum(), torch.randn(3, 4), str(out), to="onnx")
-    assert e.value.code == "TS1412" and "cumsum" in str(e.value) and not out.exists()
+    assert e.value.code == "TS1412" and "sort" in str(e.value) and not out.exists()
 
 
 def test_usage_errors():

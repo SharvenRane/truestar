@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from .devices import meet_first_step
+
 
 class FlatShard:
     def __init__(self, params: Sequence[Tuple[str, torch.nn.Parameter]], group_rank: int, group_size: int):
@@ -90,7 +92,7 @@ class FlatShard:
 # the same shapes, and computes each owned tensor's share of the norm with the single device ops; the
 # shares are combined in parameter order. Nothing is associated differently, so the step is bitwise
 # the unsharded data parallel step, clipping included (exact statement per executor: docs/TRAINING.md,
-# Sharded state). The price is balance (see `assign_owners`).
+# Several devices). The price is balance (see `assign_owners`).
 
 
 _ALIGN = 64   # entries: pieces start on a 256 byte boundary (float32), as in the bucket sums of native.py
@@ -402,6 +404,7 @@ class LayerShardStep:
 
         t0 = time.perf_counter()
         st, comm = self.step, self.comm
+        meet_first_step(comm, self, "layer sharded step")      # before the first collective
         st._replicas_hold_equal_batches(batch, batch_kw)
         micro = self._micro(self._batch(batch, batch_kw))
         leaves = st._leaves_of(ts.params)
@@ -431,6 +434,12 @@ class LayerShardStep:
             note("gathered", extra)
             return st._unflatten_params(full)[self.keys[j]], extra
 
+        def met(j, kind, named, call, cot=None):
+            # a layer program's first call meets every replica before the next all gather (Step._met): one
+            # replica's float64 check can outlast the collectives' timeout (NCCL's watchdog, 600 s)
+            args = [named[n] for n in sorted(named)] + ([cot] if cot is not None else [])
+            return st._met_fresh((f"layer {j}", kind), args, f"layer {j}'s {kind} first call", call)
+
         sums: List[Optional[List[torch.Tensor]]] = [None] * L
         loss_sum = None
         reduced: Dict[int, torch.Tensor] = {}
@@ -446,7 +455,7 @@ class LayerShardStep:
                 inp[j] = h
                 del w
                 if j < L - 1:
-                    h = sp.forward(named)
+                    h = met(j, "forward", named, lambda: sp.forward(named))
                     del named
                     note("gathered", -nb)
                 else:
@@ -461,7 +470,7 @@ class LayerShardStep:
                     w, nb = gather(j)
                     named = sp.inputs(w, inp[j], (), {n: kw[n] for n in sp.batch_names})
                     del w
-                loss_v, grads, cot = sp.backward(named, cot)
+                loss_v, grads, cot = met(j, "backward", named, lambda: sp.backward(named, cot), cot)
                 del named
                 note("gathered", -nb)
                 inp.pop(j, None)

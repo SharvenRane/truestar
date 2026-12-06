@@ -20,15 +20,15 @@ from ..interop.safetensors import load_file, save_file
 def _flatten(tree: Any, prefix: str, out: Dict[str, torch.Tensor]) -> None:
     if isinstance(tree, torch.Tensor):
         if not prefix:
-            raise TypeError("save_params takes a tree of tensors (a dict), not a single tensor")
+            raise TypeError("[TS1805] save_params takes a tree of tensors (a dict), not a single tensor")
         out[prefix] = tree.detach().contiguous().cpu()
         return
     if not isinstance(tree, dict):
-        raise TypeError(f"save_params: {prefix or 'the tree'} is a {type(tree).__name__}; a parameter tree is "
+        raise TypeError(f"[TS1805] save_params: {prefix or 'the tree'} is a {type(tree).__name__}; a parameter tree is "
                         f"nested dicts with tensors at the leaves")
     for k, v in tree.items():
         if not isinstance(k, str) or not k or "." in k:
-            raise TypeError(f"save_params: key {k!r} under {prefix or 'the root'} must be a non empty string "
+            raise TypeError(f"[TS1805] save_params: key {k!r} under {prefix or 'the root'} must be a non empty string "
                             f"without a dot")
         _flatten(v, f"{prefix}.{k}" if prefix else k, out)
 
@@ -86,7 +86,16 @@ def load_params(path: str, device="cpu") -> Dict[str, Any]:
         A nested dict of tensors, copies that do not depend on the file.
     Raises:
         ValueError: when a name sits under a tensor of the same name.
+        ArithProfileError: TS1106 when the file declares a reference arithmetic profile (docs/ARITH_PROFILE.md):
+            ``truestar.nn`` layers compile to Truestar kernels and cannot emulate it.
     """
+    from ..interop.safetensors import read_header
+
+    meta = read_header(path)[1]
+    if "truestar.arith_profile" in meta:
+        from ..arithprofile import refuse_if_declared
+
+        refuse_if_declared(meta, f"truestar.nn.load_params({path!r})")
     flat = load_file(path, device=device, mmap=False)
     tree: Dict[str, Any] = {}
     for name in sorted(flat):
@@ -95,6 +104,6 @@ def load_params(path: str, device="cpu") -> Dict[str, Any]:
         for k in path_keys:
             node = node.setdefault(k, {})
             if not isinstance(node, dict):
-                raise ValueError(f"load_params: {name} sits under a tensor of the same name in {path}")
+                raise ValueError(f"[TS1805] load_params: {name} sits under a tensor of the same name in {path}")
         node[leaf] = flat[name]
     return tree

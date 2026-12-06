@@ -33,9 +33,10 @@ from typing import Dict, Optional
 import numpy as np
 
 from . import checks as checks_mod
-from . import ir, reference, tune, verify
+from . import ir, projcheck, reference, tune, verify
+from .. import progress as _progress
 
-CODEGEN_VERSION = "16"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention (wt/decattn); 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue, wt/trainstep2) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention, wt/xvendor)
+CODEGEN_VERSION = "24"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged)
 
 _BACKENDS = {"cuda": "triton", "gpu": "triton", "triton": "triton", "rocm": "triton", "hip": "triton",
              "cpu": "numba", "numba": "numba", "metal": "metal"}
@@ -44,6 +45,8 @@ _NUMBA_PURPOSE = "The kernel layer's 'cpu' backend"
 
 
 def cache_dir() -> Path:
+    """The kernel compile cache directory: TRUESTAR_CACHE_DIR when set, else ``~/.cache/truestar/kernels``.
+    Nothing is created here."""
     d = os.environ.get("TRUESTAR_CACHE_DIR")
     return Path(d) if d else Path.home() / ".cache" / "truestar" / "kernels"
 
@@ -61,6 +64,9 @@ class CacheStats:
 stats = CacheStats()
 _memory: Dict[str, "_Artifact"] = {}
 _verified: set = set()  # (artifact key, input signature) already checked against the reference
+# what each check in _verified measured (verify.check_outputs: the output closest to its bar), so a
+# kernel that skips its check because an identical launch was checked keeps the number (profile)
+_checked_errors: dict = {}
 # A verification group (compiler/dynamic.py, shape buckets): while one is set, a kernel is checked
 # once per (group, binary) instead of once per shape signature. The binary is everything Triton
 # compiles a variant for (function, constexpr meta, launch config, the 1 and divisible by 16
@@ -114,6 +120,7 @@ class _Artifact:
     plan: object
     path: Path
     source: str
+    serial_path: Optional[Path] = None   # numba: the same body compiled serial (CompiledKernel.serial_kern)
 
 
 def _vkey(key: str, L, sig, got, backend: str) -> tuple:
@@ -162,6 +169,7 @@ def clear_memory_cache():
     process has verified (compile_cache.checked_here): what a new process starts from."""
     _memory.clear()
     _verified.clear()
+    _checked_errors.clear()
     from .. import compile_cache
     compile_cache.forget_process()
 
@@ -176,9 +184,27 @@ def _opts_text(opts: Dict) -> str:
     return ";".join(parts)
 
 
-UNROLL_VERSION = "1"        # 1: short row reductions written out term by term (triton_backend.unrolled)
+UNROLL_VERSION = "2"        # 1: short row reductions written out term by term (triton_backend.unrolled); 2: also a symbolic size at run time (unrolled_when_short)
 UNROLL_KEY_MAX = 8          # triton_backend.UNROLL_MAX (tests check they match)
 MULTI_OUTPUT_VERSION = "1"  # 1: a Triton tile program computes every output's block before any store
+OSUM_STACK_VERSION = "1"    # 1: the order free sums of a one row tile program side by side (triton_backend._emit_osum_stack)
+SHARED_LOOP_VERSION = "1"   # 1: the reductions of a looped tile program share one chunk loop (triton_backend.looped_groups)
+
+
+def _shares_a_loop(ck: ir.Kernel) -> bool:
+    """True when the looped tile program of ck runs two reductions in one chunk loop
+    (triton_backend.looped_groups) or its outputs over the row in its reduction loop
+    (triton_backend.outputs_in_reduction_loop): another program than before those rules."""
+    if not any(r.op != "osum" for r in ck.reduces()):
+        return False
+    from . import triton_backend as tb
+    try:
+        p = tb.plan(ck)
+    except Exception:  # noqa: BLE001  no tile plan: nothing of these rules applies
+        return False
+    if getattr(p, "kind", None) != "tile" or not p.reduces:
+        return False
+    return any(len(g) > 1 for g in tb.looped_groups(p.reduces)) or tb.outputs_in_reduction_loop(p)
 
 
 def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
@@ -192,16 +218,54 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
     text = f"v{CODEGEN_VERSION}\n{be}\n{_opts_text(opts)}\n{ck.to_text()}"
     if be == "triton" and len(ck.outputs) > 1:
         text += f"\nmulti_output=v{MULTI_OUTPUT_VERSION}"
+    if be == "metal":
+        from . import metal_backend
+        text += f"\nmetal=v{metal_backend.SOURCE_VERSION}"
     if be == "triton" and any(isinstance(r.axis.size, int) and r.axis.size <= UNROLL_KEY_MAX for r in ck.reduces()):
         # a short reduction may be written out term by term (triton_backend.unrolled): another
         # program and another summation order than the block reduction generated before
         text += f"\nunroll=v{UNROLL_VERSION}"
+    if be == "triton" and sum(1 for r in ck.reduces() if r.op == "osum") >= 2:
+        # a one row tile kernel computes its order free sums side by side (triton_backend.stacks_osums):
+        # another program with the same bits, never the one compiled before that rule
+        text += f"\nosum_stack=v{OSUM_STACK_VERSION}"
+    if be == "triton" and _shares_a_loop(ck):
+        # its looped program runs two or more sums, maxima or minima in one chunk loop, or its
+        # outputs over the row in that loop (_shares_a_loop): another program with the same bits,
+        # never the one compiled before that rule
+        text += f"\nshared_loop=v{SHARED_LOOP_VERSION}"
+    if be == "triton" and opts.get("math") == "round_once":
+        from . import roundonce
+        if roundonce.FAST_FUNCTIONS:
+            # certified float32 pairs (roundonce.FAST_FUNCTIONS): another program with the same bits;
+            # a cached float64 only program is not reused, so the speed reaches warm caches. The key
+            # names the fast functions and hashes the generated helpers (roundonce.fast_key), so a
+            # program built under another FAST_FUNCTIONS or fallback is never reused
+            text += f"\nro_fast={roundonce.fast_key()}"
     if be == "numba":
-        from . import cpu_backend
+        from . import cpu_backend   # not cpu_wide: it imports numba (TS022 must come from _build)
+        # exact products in every float64 accumulated sum (kernel/cpu_wide.py): other bits than the
+        # float32 products before it, with tiling on or off
+        text += f"\ncpu_product=v{cpu_backend.PRODUCT_VERSION}"
+        # the canonical NaN stores of the plain loop nests (cpu_backend.NAN_STORE_VERSION)
+        text += f"\ncpu_nan_store=v{cpu_backend.NAN_STORE_VERSION}"
+        if cpu_backend.NAN_RULE:
+            # the NaN rule helpers (cpu_backend.NAN_RULE, arm64): other NaN bits than the plain
+            # source; off on x86_64, whose keys stay the ones from before
+            text += f"\ncpu_nan=v{cpu_backend.NAN_RULE_VERSION}"
         if cpu_backend.tile_enabled():
             # tiled contractions (cpu_backend.emit_tiled): another program, the same bits; with
             # TRUESTAR_CPU_TILE=0 the key and the loop nests are the ones from before
-            text += f"\ncpu_tile=v{cpu_backend.TILE_VERSION}"
+            text += f"\ncpu_tile=v{cpu_backend.TILE_VERSION}\ncpu_bits={cpu_backend.BITS_VERSION}"
+            if len(ck.outputs) > 1:
+                # several outputs in one loop nest (cpu_backend.emit_fused): another program, the
+                # same bits as the loop nest per output generated before it
+                text += f"\ncpu_multi=v{cpu_backend.MULTI_VERSION}"
+            if cpu_backend.vexp_enabled() and opts.get("math") != "round_once":
+                # flat loops with vector math (kernel/cpu_vexp.py: exp vectorized, other C library
+                # calls moved out of the loop, branch free stores): another program, the same bits;
+                # with TRUESTAR_CPU_VEXP=0 (or off Linux glibc x86_64) the key from before
+                text += f"\ncpu_vexp=v{cpu_backend.VEXP_VERSION}"
     return text
 
 
@@ -244,8 +308,9 @@ def _load_module(path: Path, name: str, tries: int = 20):
 def _publish(tmp, path, src: str) -> None:
     """Move a freshly written kernel source into the cache. Several ranks of one job compile the same
     kernel at the same moment; on Windows the rename is refused (WinError 5) while another process
-    holds the target open or has just renamed its own copy there. The file name is the hash of the
-    source, so a target that already holds `src` is the result wanted: keep it and drop the copy."""
+    holds the target open or has just renamed its own copy there. A target that already holds `src`
+    is the result wanted: keep it and drop the copy. Used for a file no other program can be
+    written to (_own_path); the key's own file is created with _create, never replaced."""
     import time
 
     for attempt in range(40):
@@ -264,6 +329,30 @@ def _publish(tmp, path, src: str) -> None:
                 pass
             time.sleep(0.05 * (attempt + 1))
     os.replace(tmp, path)
+
+
+def _own_path(path: Path, src: str) -> Path:
+    """The file of ``src`` when the key's file holds another program: named by the digest of the
+    source itself, so two programs never share it."""
+    return path.with_name(f"{path.stem}_{hashlib.sha256(src.encode()).hexdigest()[:16]}{path.suffix}")
+
+
+def _create(tmp: Path, path: Path, src: str) -> bool:
+    """Put the written ``tmp`` at ``path`` only if no file is there (a hard link: atomic, and it never
+    replaces a file another process may be loading); False when one is. On a file system without
+    hard links: _publish."""
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        return False
+    except OSError:
+        _publish(tmp, path, src)
+        return True
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return True
 
 
 def _build(ck: ir.Kernel, backend: str, opts: Dict, key: str) -> _Artifact:
@@ -289,13 +378,44 @@ def _build(ck: ir.Kernel, backend: str, opts: Dict, key: str) -> _Artifact:
         except OSError:
             pass
     else:
+        # The key hashes the kernel IR, the backend and the options, not the source: another checkout
+        # or version of Truestar sharing this cache, or a patched generator, can hold another program
+        # under the same key. Replacing that file let a process load the other program between its own
+        # write and its import (2 processes, 7 of 300 loads, docs/FLAKY_TESTS.md); the key's file is
+        # now created and never replaced, and a program that finds another one there gets a file of its own.
         stats.misses += 1
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(src, encoding="utf-8")
-        _publish(tmp, path, src)
+        if not _create(tmp, path, src) and not _same_text(path, src):
+            path = _own_path(path, src)
+            if _same_text(path, src):
+                tmp.unlink(missing_ok=True)
+            else:
+                _publish(tmp, path, src)
+        else:
+            tmp.unlink(missing_ok=True)
+    serial_path = None
+    if backend == "numba" and "numba.prange(" in src and "_sh." not in src:
+        # the same body compiled serial (opts serial), written with the kernel and counted with it:
+        # a tape that launches it later (CompiledKernel.serial_kern) asks the kernel cache for
+        # nothing. Loading it costs about a millisecond; numba compiles it only when it is called
+        ssrc = cb.generate(ck, dict(opts, serial=True))
+        serial_path = path.with_name(f"{path.stem}_serial.py")   # follows _own_path: one per program
+        if not _same_text(serial_path, ssrc):
+            tmp = serial_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(ssrc, encoding="utf-8")
+            _publish(tmp, serial_path, ssrc)
     if backend == "metal":   # the library compiled by torch.mps.compile_shader, and its kernel
         from . import metal_backend as mb
         return _Artifact(key, backend, mb.load(src, ck.name, str(path)), plan, path, src)
+    if backend == "numba":
+        # the threading layer is chosen before numba compiles a parallel loop: compiling one starts
+        # numba's layer in its default order (kernel/cpu_threads.py, TS1835)
+        try:
+            from . import cpu_threads
+            cpu_threads.ensure()
+        except ModuleNotFoundError:
+            pass                             # no numba: _load_module raises TS022 below
     try:
         mod = _load_module(path, f"truestar_kernel_{backend}_{key}")
     except ModuleNotFoundError as e:
@@ -306,11 +426,25 @@ def _build(ck: ir.Kernel, backend: str, opts: Dict, key: str) -> _Artifact:
     if backend == "triton":
         from . import triton_index
         triton_index.wrap_module(mod, src)   # a known compile request loads its binary directly
-    return _Artifact(key, backend, mod, plan, path, src)
+    return _Artifact(key, backend, mod, plan, path, src, serial_path)
 
 
 class CompiledKernel:
-    """A kernel compiled for one backend. Call it with the input tensors (by name or position)."""
+    """A kernel compiled for one backend. Call it with the input tensors (by name or position).
+    Built by ``compile``, not directly.
+
+    Args:
+        k: the kernel as the user built it.
+        backend: the code generator, "triton", "numba" or "metal".
+        art: the compiled artifact (cache key, source, plan).
+        ck: the canonicalized kernel the artifact was built from.
+        in_map: input name -> canonical input name.
+        out_map: output name -> canonical output name.
+        opts: the compile options (allow_tf32, deterministic, checks and so on), a dict.
+        tune_mode: True, False or None, as ``compile``'s ``tune``.
+        force_config: a launch config to use instead of tuning, or None.
+        library: True when the library slot (Lumen's GEMM) may run the kernel, default False.
+    """
 
     def __init__(self, k: ir.Kernel, backend: str, art: _Artifact, ck: ir.Kernel,
                  in_map: Dict[str, str], out_map: Dict[str, str], opts: Dict,
@@ -326,6 +460,7 @@ class CompiledKernel:
         self.opts = opts
         self.verify_seconds = 0.0
         self.streamed_checks = 0       # first call checks made a reference block at a time (G19)
+        self.projcheck = projcheck.Stats()   # opt in projection prefilter and later call samples
         self.tune_seconds = 0.0
         self._tuned: Dict[str, dict] = {}   # tune key -> config chosen in this process
         self.tune_mode = tune_mode
@@ -336,14 +471,18 @@ class CompiledKernel:
 
     @property
     def key(self) -> str:
+        """The compile cache key of the artifact, a hex str."""
         return self.art.key
 
     @property
     def source(self) -> str:
+        """The generated source code of the artifact, a str."""
         return self.art.source
 
     @property
     def plan_kind(self) -> str:
+        """The GPU loop shape the kernel was scheduled as (e.g. contraction, attention, conv), or
+        "loops" when it has no plan (the plain loop nest)."""
         return "loops" if self.art.plan is None else self.art.plan.kind
 
     @property
@@ -365,7 +504,8 @@ class CompiledKernel:
         'shape cache' (tuned for another kernel with the same operands and sizes), 'reused' (a
         config this kernel already compiled for another size, see _reuse), 'pinned' (the default,
         because the kernel is compiled deterministic and its bits depend on the config, see
-        triton_backend.bits_follow_config) or 'forced' (the _config test hook)."""
+        triton_backend.bits_follow_config) or 'forced' (the _config test hook); a default or forced
+        config over the GPU's shared memory reads '<source>, fitted to shared memory (same bits)'."""
         return [(L.shape_sig, L.config, L.config_source) for L in self._fast.values()
                 if L.config is not None]
 
@@ -417,15 +557,61 @@ class CompiledKernel:
             for su, sc in zip(b.shape, cb.shape):
                 if isinstance(sc, ir.Sym):
                     env[sc.name] = env_user[su.name]
+        if self.ck.derived:
+            ir.bind_derived(self.ck, env)
         out_specs = []
-        for o, co in zip(self.kernel.outputs, self.ck.outputs):
+        orders = self.__dict__.get("out_orders") or ()
+        for i, (o, co) in enumerate(zip(self.kernel.outputs, self.ck.outputs)):
             shape = tuple(a.size if isinstance(a.size, int) else env[a.size.name] for a in co.axes)
+            if i < len(orders) and orders[i] is not None and len(orders[i]) == len(shape):
+                shape = _OShape(shape, orders[i])
             out_specs.append((o.name, co.name, shape, o.dtype))
         canon_to_user = {c: u for u, c in self.in_map.items()}
         in_order = [canon_to_user[b.name] for b in sorted(self.ck.inputs, key=lambda b: b.name)]
         sym_vals = [env[s.name] for s in sorted(self.ck.symbols(), key=lambda s: s.name)]
-        return _Launch(env_user=env_user, env=env, out_specs=out_specs, in_order=in_order,
-                       sym_vals=sym_vals, shape_sig=tuple((n, shapes[n]) for n in sorted(shapes)))
+        L = _Launch(env_user=env_user, env=env, out_specs=out_specs, in_order=in_order,
+                    sym_vals=sym_vals, shape_sig=tuple((n, shapes[n]) for n in sorted(shapes)))
+        if self.art.backend == "triton":
+            L.wide = _wide_launch(got, out_specs)
+        return L
+
+    def _art_for(self, L: "_Launch") -> _Artifact:
+        """The artifact a launch runs: the kernel's own, or its wide form for tensors past 2**31
+        elements (triton_backend.widen: the same program with 64 bit offsets, same bits)."""
+        return self.wide_art() if L.wide else self.art
+
+    def wide_art(self) -> _Artifact:
+        """The wide form of this Triton kernel (opts idx64), built on first use."""
+        art = self.__dict__.get("_wide_art")
+        if art is None:
+            opts = dict(self.opts, idx64=True)
+            key = hashlib.sha256(_key_text(self.ck, self.art.backend, opts).encode()).hexdigest()[:32]
+            with _lock:
+                art = _memory.get(key)
+                if art is None:
+                    art = _memory[key] = _build(self.ck, self.art.backend, opts, key)
+            self.__dict__["_wide_art"] = art
+        return art
+
+    def serial_kern(self):
+        """This numba kernel compiled serial (opts serial: the same body with parallel=False, so
+        its parallel loop runs in order on the calling thread), or None for another backend or a
+        body without a parallel loop of its own or with a shared kernel call (cpu_shared runs its
+        own parallel loops). Each iteration of a parallel loop writes its own outputs and reduces
+        in a fixed order inside itself (kernel/cpu_backend.py), so the bits are the parallel
+        kernel's; a tape launches it when it measures faster (compiler/cpu_tape.py). Its source
+        was written with the kernel (_build): this asks the kernel cache for nothing."""
+        art = self.art
+        if art.backend != "numba" or art.serial_path is None:
+            return None
+        mod = self.__dict__.get("_serial_mod")
+        if mod is None:
+            with _lock:
+                mod = self.__dict__.get("_serial_mod")
+                if mod is None:
+                    mod = _load_module(art.serial_path, f"truestar_kernel_numba_{art.key}_serial")
+                    self.__dict__["_serial_mod"] = mod
+        return mod.kern
 
     def _prepare(self, got, sig) -> "_Launch":
         """First call with a new input signature: bind sizes, check inputs, plan the launch."""
@@ -476,10 +662,18 @@ class CompiledKernel:
                 self.art.plan.kind in ("contraction", "conv", "attention") and self._nv_ladder(L.device)))
             try:
                 kernels = self._set_launch(got, L, env, cfg, strides + sym_vals)
-            except tb.ConfigResourceError:
-                if not relieve:
+            except tb.ConfigResourceError as e:
+                if getattr(e, "shared", None) and L.config_source in ("default", "pinned", "forced"):
+                    # the default config needs more shared memory than this GPU has (a T4's 64 KiB):
+                    # a smaller config with the same bits, else TS700 with the device limit. A forced
+                    # config only drops pipeline stages (its tile, key block and warps stay as asked:
+                    # sm_120's 101376 B against 110592 B for a float32 split decode, BN 64, 2 stages)
+                    kernels = self._fit_shared(got, L, env, strides + sym_vals, e)
+                    relieve = relieve and bool(_spills(kernels))
+                elif not relieve:
                     raise
-                kernels = None
+                else:
+                    kernels = None
             if relieve and (kernels is None or _spills(kernels)):
                 self._relieve(got, L, env, strides + sym_vals, None if kernels is None else _spills(kernels))
         elif self.art.backend == "metal":
@@ -498,7 +692,11 @@ class CompiledKernel:
         memory or on disk), else every candidate of its search. The first call waits for these
         compiles before it plans its launch (no binary is compiled twice) and finds them in Triton's
         cache, so the compiles of all kernels of a program overlap instead of running one kernel
-        after the other. A binary is the same whoever compiles it, so results do not change."""
+        after the other. A binary is the same whoever compiles it, so results do not change.
+
+        Args:
+            args: the positional inputs, as a call would take them.
+        """
         import torch
         if self.art.backend != "triton" or self.art.plan is None or "amd_arch" in self.opts:
             return None
@@ -511,13 +709,18 @@ class CompiledKernel:
                 return None
         sig = self._signature(got)
         L = self._bind(got)
+        if L.wide:      # tensors past 2**31 elements: the first call compiles the wide form itself
+            return None
         dev = next((got[b.name].device for b in self.kernel.inputs), None) or \
             torch.device("cuda", torch.cuda.current_device())
         L.device = dev
         dts = [getattr(torch, dt) for *_, dt in L.out_specs]
-        outs = [torch.zeros(shape, dtype=dt, device=dev) for (_, _, shape, _), dt in zip(L.out_specs, dts)]
+        outs = [_out_empty(shape, dt, dev).zero_() for (_, _, shape, _), dt in zip(L.out_specs, dts)]
         res = outs[0] if len(outs) == 1 else {spec[0]: t for spec, t in zip(L.out_specs, outs)}
         if sig in self._fast or sig in self._prefetched:
+            return res
+        if self._lib_form is not None and self._prefetch_library(got, L):
+            self._prefetched[sig] = []      # Lumen's launch: no Triton binary for the first call
             return res
         p, env = self.art.plan, L.env
         ints = []
@@ -546,9 +749,32 @@ class CompiledKernel:
                 # no tensor, so the dry run's zeros are freed while the call runs
                 a = tuple(_PtrArg(x) if isinstance(x, torch.Tensor) else x for x in (*ins, *ptrs, *ints, *extra, *tail_c))
                 ident = (self.key, _sig_text(sig), repr(sorted(cc.items())))
+                _compile_early(ident, fn, a, meta, dev)
                 futs.append(_submit_prefetch(ident, fn, grid, meta, post, a, dev))
         self._prefetched[sig] = futs
         return res
+
+    def _prefetch_library(self, got, L) -> bool:
+        """A launch the route rule (library.covers) gives to Lumen: start building the schedules its
+        first call times (library.prefetch_lumen), so the prebuilds of every GEMM of the program
+        overlap, and return True (its first call compiles no Triton binary: _choose_config). The
+        call decides the route again, the same rule on the same operands."""
+        try:
+            mats = self._slot_mats(got, L)
+            if mats is None:
+                return False
+            from . import library
+            names = sorted(b.name for b in self.ck.inputs)
+            canon = dict(zip(names, [got[n] for n in L.in_order]))
+            if not library.covers(self._lib_form, canon, mats):
+                return False
+        except Exception:  # noqa: BLE001 (a dry run never fails the call)
+            return False
+        try:
+            library.prefetch_lumen(self._lib_form, canon, mats)
+        except Exception:  # noqa: BLE001
+            pass
+        return True
 
     def _planned_configs(self, L: "_Launch", sig) -> list:
         """The launch configs (None for the default) the first call at this signature compiles:
@@ -559,7 +785,7 @@ class CompiledKernel:
         p, env = self.art.plan, L.env
         if self.force_config is not None:
             return [dict(self.force_config)]
-        ordered = bool(self.opts.get("deterministic") or _row_invariant(p)) and tb.bits_follow_config(p, env)
+        ordered = tb.bits_follow_config(p, env)     # in every mode (_choose_triton_config)
         if ordered and len(tb.order_candidates(p, env)) < 2:
             return [None]
         m = tune.mode(self.tune_mode)
@@ -571,13 +797,24 @@ class CompiledKernel:
             return [None]
         dev_name = torch.cuda.get_device_name(L.device)
         dtypes = [str(x[2]) for x in sig]
-        key = tune.tune_key(self.tune_base_key, env, dtypes, dev_name, ignore=batch, coarse=coarse)
+        # a folded contraction's tile is kept only where it gives FOLDED_TILE's bits, a fact about
+        # this GPU, its driver and this Truestar: its choices are keyed by all three
+        folded = ordered and p.kind == "contraction" and bool(getattr(p, "fold", False))
+        fdev = f"{dev_name}|driver {tb.driver_version()}|truestar {_truestar_version()}" if folded else dev_name
+        key = tune.tune_key(self.tune_base_key, env, dtypes, fdev, ignore=batch, coarse=coarse)
         okey = tb.order_key(p, env, tb.default_config(p, env)) if ordered else None
+
+        def gate(cfg, src):
+            # a folded choice read from the disk cache is checked bitwise against the default on
+            # this process's first use (_folded_gate); a choice this process tuned was checked then
+            if not folded:
+                return cfg, src
+            return self._folded_gate(got, L, int_prefix, key, cfg, src, dry)
 
         def check(c):
             why = tb.check_config(p, env, c)
             if why is None and ordered and tb.order_key(p, env, c) != okey:
-                why = "changes the summation order of a deterministic kernel"
+                why = "changes the summation order (only order free parameters are tuned, in every mode)"
             return why
         c = self._tuned.get(key)
         if c is not None and check(c) is None:
@@ -632,7 +869,7 @@ class CompiledKernel:
         import torch
         from . import triton_backend as tb
         with torch.cuda.device(L.device):
-            fn, grid, extra, meta = tb.prepare(self.art.module, self.ck, self.art.plan, env, config=cfg)
+            fn, grid, extra, meta = tb.prepare(self._art_for(L).module, self.ck, self.art.plan, env, config=cfg)
             L.config = tb.default_config(self.art.plan, env) if cfg is None else cfg
             if "amd_arch" in self.opts:
                 from . import rocm
@@ -641,7 +878,7 @@ class CompiledKernel:
         L.int_args = list(ints) + extra
         L.has_ws = self.art.plan.kind in ("contraction", "attention")
         L.ws_numel = 0
-        L.post = tb.split_k_epilogue(self.art.module, self.art.plan, env, L.config, meta)
+        L.post = tb.split_k_epilogue(self._art_for(L).module, self.art.plan, env, L.config, meta)
         if L.post is not None or meta.get("FUSE"):     # FUSE: split KV merged in the main kernel
             L.ws_numel = tb.launch_workspace_elems(self.art.plan, env, L.config)
         if L.reserved:                  # a library slot step the duel gave to Triton: the step's
@@ -691,12 +928,20 @@ class CompiledKernel:
         self._set_launch(got, L, env, best[1], ints)
         L.config_source = "default, spill relief (still spills)"
 
-    def planned_workspace_elems(self, got) -> Optional[int]:
+    def planned_workspace_elems(self, got, unknown_offset=()) -> Optional[int]:
         """float32 elements of the workspace (split K partials, split KV chunks) a launch on inputs
         shaped like ``got`` (meta tensors are fine) allocates and frees inside its call, for the
         memory planner (compiler/memory.py), without launching anything. The launch of that shape
-        if it exists, else the config the first launch would choose; None when that choice needs a
-        launch first (a tuning search or a library duel still to run)."""
+        if it exists, else the config the first launch would choose. Where that choice needs a
+        tuning search first, a WorkspaceBound: the largest workspace of the configs the search may
+        pick (2026-12-01: the plan of a never launched program left a tuning
+        contraction's split K partials out, 2 to 4.7 MB short). 0 for a kernel that is not a Triton
+        contraction or attention.
+
+        Args:
+            got: input name -> tensor (meta tensors are fine).
+            unknown_offset: names of inputs whose storage offset the plan cannot know, default ().
+        """
         import torch
         from . import triton_backend as tb
         p = self.art.plan
@@ -705,7 +950,16 @@ class CompiledKernel:
         L = self._bind(got)
         for F in self._fast.values():
             if F.shape_sig == L.shape_sig:
-                return F.reserve if F.lib is not None else F.ws_numel
+                if F.lib is None:
+                    return F.ws_numel
+                # the duel gave this signature to the library: what its call allocates (the
+                # reservation, F.reserve, is only the bound held before the side is known)
+                from . import library
+                if not library.torch_precision_is(bool(getattr(p, "tf32", False))):
+                    return F.reserve
+                canon = dict(zip(F.lib_names, [got[n] for n in F.in_order]))
+                loose = {c for c, n in zip(F.lib_names, F.in_order) if n in set(unknown_offset)}
+                return library.call_elems(F.lib, canon, F.reserve, loose)
         if self.force_config is not None:
             if self.force_config.get("LIB"):
                 return 0
@@ -714,25 +968,46 @@ class CompiledKernel:
         sig = self._signature(got)
         form = self._lib_form
         mats = self._slot_mats(got, L)
+        pending = False
         try:
             with torch.cuda.device(L.device):
                 cfg, _ = self._choose_triton_config(got, L, [], sig, dry=True)
                 cfg = tb.default_config(p, L.env) if cfg is None else cfg
+            ws = tb.launch_workspace_elems(p, L.env, cfg)
         except _NeedsLaunch:
-            return None
-        ws = tb.launch_workspace_elems(p, L.env, cfg)
-        if mats is not None:            # the library duel decides at the first launch; its step
-            from . import library       # reserves the larger workspace of the sides (_choose_config)
-            ws = max(ws, tb.launch_workspace_elems(p, L.env, tb.default_config(p, L.env)))
-            return library.reserve_elems(*mats, bool(getattr(p, "tf32", False)), ws)
-        return ws
+            pending = True
+            ws = self._candidates_workspace(L)
+        bound = WorkspaceBound if pending else int
+        if mats is not None:            # the route rule (library.covers) gives the side before any
+            from . import library       # launch: the library side plans its call (and holds the
+            names = sorted(b.name for b in self.ck.inputs)   # reservation for a refused call's
+            canon = dict(zip(names, [got[n] for n in L.in_order]))       # Triton fallback, _alt)
+            if self._route_choice(got, L, form, canon, mats)[0].get("LIB"):
+                ws = max(ws, tb.launch_workspace_elems(p, L.env, tb.default_config(p, L.env)))
+                reserve = library.reserve_elems(*mats, bool(getattr(p, "tf32", False)), ws)
+                loose = {c for c, n in zip(names, L.in_order) if n in set(unknown_offset)}
+                return library.call_elems(form, canon, reserve, loose)
+        return bound(ws)
+
+    def _candidates_workspace(self, L) -> int:
+        """The largest float32 workspace among the configs a tuning search of this launch may pick:
+        the candidates it times (tb.order_candidates where the bits follow the config, else
+        tb.candidates) and the default it falls back to, whether or not a candidate later fails its
+        resource check. Shapes only: nothing is compiled or launched."""
+        from . import triton_backend as tb
+        p, env = self.art.plan, L.env
+        ordered = tb.bits_follow_config(p, env)     # in every mode (_choose_triton_config)
+        cands = list(tb.order_candidates(p, env) if ordered else tb.candidates(p, env))
+        cands.append(tb.default_config(p, env))
+        return max(tb.launch_workspace_elems(p, env, c) for c in cands)
 
     def _slot_mats(self, got, L):
-        """The (A, B) views of the library slot when the duel will run for this launch (a library
-        form, the slot allowed, nothing forced, tuning on, PyTorch's precision the kernel's), else
-        None. Shapes and strides only: meta tensors are fine."""
+        """The (A, B) views of the library slot when the route rule applies to this launch (a
+        library form, the slot allowed, nothing forced, PyTorch's precision the kernel's), else
+        None. Shapes and strides only: meta tensors are fine. The tune mode plays no part: the
+        side is a rule, so TRUESTAR_TUNE=off gives the same bits as a tuned run."""
         form = self._lib_form
-        if form is None or not self.library or self.force_config is not None or tune.mode(self.tune_mode) == "off":
+        if form is None or not self.library or self.force_config is not None:
             return None
         from . import library
         if not library.torch_precision_is(bool(getattr(self.art.plan, "tf32", False))):
@@ -741,149 +1016,45 @@ class CompiledKernel:
         canon = dict(zip(names, [got[n] for n in L.in_order]))
         return library.views(form, canon)
 
+    def _route_choice(self, got, L, form, canon, mats) -> tuple:
+        """The library slot's side for this launch by the route rule (library.covers): ({"LIB": 1}
+        where Lumen takes the operands, else {"LIB": 0}, record). Nothing is timed and nothing is
+        read from or written to the tune cache, so a cleared, warm or older cache gives the same
+        side (R21-H4: the two sides give different bits; until 2026-12-03 a timed duel chose)."""
+        from . import library
+        lib = library.covers(form, canon, mats)
+        return {"LIB": int(lib)}, {"chosen": "library" if lib else "triton", "rule": "library.covers",
+                                   "tune_seconds": 0.0}
+
     def _choose_config(self, got, L: "_Launch", int_prefix: list, sig) -> tuple:
         """(launch config or None for the default, source): the Triton config, then, for a
-        contraction the library slot can compute, the faster of it and the slot (library.py:
-        Lumen's float32 GEMM), measured once per shape bucket and cached with the tuned configs."""
-        cfg, src = self._choose_triton_config(got, L, int_prefix, sig)
+        contraction the library slot can compute, the slot (library.py: Lumen's float32 GEMM) where
+        the route rule says it takes the operands. The rule, not a timing, picks the side: the two
+        sides give different bits (R21-H4)."""
         form = self._lib_form
-        if form is None or not self.library or self.force_config is not None or tune.mode(self.tune_mode) == "off":
-            return cfg, src
+        mats = self._slot_mats(got, L)
+        if mats is None:
+            return self._choose_triton_config(got, L, int_prefix, sig)
         from . import library
         from . import triton_backend as tb
         import torch
         p, env = self.art.plan, L.env
-        if not library.torch_precision_is(bool(getattr(p, "tf32", False))):
-            return cfg, src
         names = sorted(b.name for b in self.ck.inputs)
         canon = dict(zip(names, [got[n] for n in L.in_order]))
-        mats = library.views(form, canon)
-        if mats is None:
-            return cfg, src
-        # the Triton side may be this launch's config or, after a later refusal by Lumen (pointer
-        # alignment), the default config of the fallback launch (_alt): the larger of the two
-        L.reserve = library.reserve_elems(*mats, bool(getattr(p, "tf32", False)), max(
-            tb.launch_workspace_elems(p, env, tb.default_config(p, env) if cfg is None else cfg),
-            tb.launch_workspace_elems(p, env, tb.default_config(p, env))))
+        choice, rec = self._route_choice(got, L, form, canon, mats)
+        rec.update(kernel=self.name, kernel_key=self.key, plan="contraction library", sizes=dict(env),
+                   device=torch.cuda.get_device_name(L.device))
+        tune.stats.log.append(rec)
+        if not choice.get("LIB"):
+            return self._choose_triton_config(got, L, int_prefix, sig)
+        # Lumen's side: no Triton config is chosen (2026-12-05: a tuning search compiled and timed
+        # candidates no launch ran). The Triton side of a call Lumen refuses after all (a LumenError
+        # the shapes do not show) is the fallback launch _alt, always the default config: the step
+        # reserves its workspace beside Lumen's split partials
+        L.reserve = library.reserve_elems(*mats, bool(getattr(p, "tf32", False)),
+                                          tb.launch_workspace_elems(p, env, tb.default_config(p, env)))
         L.reserved = True
-        dev_name = torch.cuda.get_device_name(L.device)
-        dtypes = [str(x[2]) for x in sig]
-        # the Lumen slot duels on its own key (":library" was the removed cuBLAS slot's)
-        key = tune.tune_key(self.tune_base_key + ":library:lumen:rows", env, dtypes, dev_name,
-                            ignore=tb.batch_symbols(p) + tb.coarse_symbols(p))
-
-        def check(c):
-            ok = isinstance(c, dict) and set(c) == {"LIB"} and c["LIB"] in (0, 1)
-            return None if ok else "not a library choice"
-        choice = self._tuned.get(key) or tune.load(key, check)
-        if choice is None:
-            choice, rec = self._canonical_duel(got, L, form, sig)
-            rec.update(kernel=self.name, kernel_key=self.key, plan="contraction library",
-                       sizes=dict(env), device=dev_name)
-            tune.stats.log.append(rec)
-            tune.store(key, choice, rec)
-        self._tuned[key] = choice
-        if choice.get("LIB"):
-            return {"LIB": 1}, "library (Lumen only)"
-        return cfg, src
-
-    def _canonical_duel(self, got, L, form, sig):
-        """The duel on inputs with DUEL_ROWS rows in place of the call's (the weights and every input
-        without a row axis are the call's own): ({"LIB": 0 or 1}, record)."""
-        from . import library
-        import torch
-        p = self.art.plan
-        rows = set(tb_row_symbols(p))
-        env_c = dict(L.env)
-        for s in rows:
-            env_c[s] = 1
-        m = p.m.size
-        if not isinstance(m, int) and m.name in rows:
-            env_c[m.name] = DUEL_ROWS
-        elif rows:                      # static M, symbolic folded batch axes: rows = M x fold
-            env_c[sorted(rows)[0]] = max(1, DUEL_ROWS // max(1, int(m) if isinstance(m, int) else 1))
-        user = {}
-        for b in self.kernel.inputs:
-            cb = next(x for x in self.ck.inputs if x.name == self.in_map[b.name])
-            for su, sc in zip(b.shape, cb.shape):
-                if isinstance(su, ir.Sym) and isinstance(sc, ir.Sym):
-                    user[su.name] = env_c[sc.name]
-        got_c = {}
-        g = torch.Generator(device=L.device).manual_seed(0)
-        for b in self.kernel.inputs:
-            t = got[b.name]
-            shape = tuple(user[s.name] if isinstance(s, ir.Sym) else int(s) for s in b.shape)
-            if shape == tuple(t.shape):
-                got_c[b.name] = t
-            else:
-                got_c[b.name] = torch.randn(shape, device=L.device, dtype=torch.float32,
-                                            generator=g).to(t.dtype)
-        L_c = self._bind(got_c)
-        L_c.device = L.device
-        strides = []
-        for n in L_c.in_order:
-            strides += list(got_c[n].stride())
-        for _, _, shape, _ in L_c.out_specs:
-            strides += _contiguous_strides(shape)
-        L_c.torch_dtypes = list(L.torch_dtypes)
-        ints = strides + L_c.sym_vals
-        sig_c = self._signature(got_c)
-        cfg_c, _ = self._choose_triton_config(got_c, L_c, ints, sig_c)
-        names = sorted(b.name for b in self.ck.inputs)
-        canon_c = dict(zip(names, [got_c[n] for n in L_c.in_order]))
-        mats_c = library.views(form, canon_c)
-        if mats_c is None:
-            return {"LIB": 0}, {"chosen": "triton", "lumen": "no views at the duel rows", "tune_seconds": 0.0}
-        choice, rec = self._duel(got_c, L_c, ints, cfg_c, form, canon_c, mats_c)
-        rec["duel_rows"] = DUEL_ROWS
-        return choice, rec
-
-    def _duel(self, got, L, int_prefix, cfg, form, canon, mats):
-        """Time the Triton launch against Lumen's GEMM on these inputs: ({"LIB": 0 or 1}, record).
-        Where Lumen does not take these operands the Triton launch is kept without timing (the
-        record says so)."""
-        from . import library
-        from . import triton_backend as tb
-        import torch
-        p, env = self.art.plan, L.env
-        ins = [got[n] for n in L.in_order]
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
-                for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
-        c = tb.default_config(p, env) if cfg is None else cfg
-        fn, grid, extra, meta = tb.prepare(self.art.module, self.ck, p, env, config=c)
-        post = tb.split_k_epilogue(self.art.module, p, env, c)
-        ws = (torch.empty(tb.k_slots(p, env, c) * tb.workspace_elems(p, env), dtype=torch.float32,
-                          device=L.device) if post is not None else outs[0])
-        ints = int_prefix + extra
-
-        def run_triton():
-            fn[grid](*ins, *outs, *ints, ws, **meta)
-            if post is not None:
-                post[0][post[1]](*ins, *outs, *ints, ws, **post[2])
-
-        def run_lib():
-            return library.run(form, canon, outs[0], mats)
-        t0 = time.perf_counter()
-        with torch.cuda.device(L.device):
-            run_triton()          # compiles the Triton binary (needed anyway when it wins)
-            if run_lib() is None:     # Lumen refuses these operands: Triton runs
-                torch.cuda.synchronize()
-                rec = {"triton_ms": None, "library_ms": None, "chosen": "triton", "lumen": "refused",
-                       "tune_seconds": time.perf_counter() - t0, "config": c}
-                return {"LIB": 0}, rec
-            torch.cuda.synchronize()
-            # the fastest of interleaved rounds: on a shared GPU a median can hold another job's time
-            t_tri = t_lib = float("inf")
-            for _ in range(3):   # the fastest of up to three interleaved rounds
-                t_tri = min(t_tri, tune._bench(run_triton, 5, "min"))
-                t_lib = min(t_lib, tune._bench(run_lib, 5, "min"))
-                if max(t_tri, t_lib) >= tune.CLEAR_LEAD * min(t_tri, t_lib):
-                    break       # a clear winner after a round: more rounds would not change it
-        lib = t_lib < t_tri
-        rec = {"triton_ms": t_tri, "library_ms": t_lib, "chosen": "library" if lib else "triton",
-               "tune_seconds": time.perf_counter() - t0, "config": c}
-        self.tune_seconds += rec["tune_seconds"]
-        return {"LIB": int(lib)}, rec
+        return {"LIB": 1}, "library (Lumen only)"
 
     def _choose_triton_config(self, got, L: "_Launch", int_prefix: list, sig, dry: bool = False) -> tuple:
         """(launch config or None for the default, source) for a new input signature. ``dry``: the
@@ -894,13 +1065,19 @@ class CompiledKernel:
         p, env = self.art.plan, L.env
         if self.force_config is not None:
             return dict(self.force_config), "forced"
-        # deterministic and the bits follow the config: only the parameters that keep the summation
-        # order are tuned (tb.ORDER_FREE), so every choice gives the default's bits on any GPU
-        ordered = bool(self.opts.get("deterministic") or _row_invariant(p)) and tb.bits_follow_config(p, env)
+        # the bits follow the config: in EVERY mode only the parameters that keep the summation order
+        # are tuned (tb.ORDER_FREE, each pick checked bitwise against the default), so a timing never
+        # chooses bits: the order setting parameters are the default's, a fixed rule. Before
+        # 2026-12-03 (R21-H4) the default mode timed every candidate of an attention, a convolution or
+        # a row reduction, and a program's bits followed its tune cache.
+        ordered = tb.bits_follow_config(p, env)
         # a contraction keeps its K walk and may move its tile: its default is a plain default and
         # the reuse rule (which keeps the K walk as well) still serves it; folded rows tune nothing
         tiled = ordered and p.kind == "contraction" and not getattr(p, "fold", False)
-        fixed = "pinned" if ordered and not tiled else "default"
+        # the source label: "pinned" in deterministic mode (no relief ladder, _build), "default" in
+        # the default mode as before (the ladder is a rule from the compiled spills, not a timing)
+        det = bool(self.opts.get("deterministic") or _row_invariant(p))
+        fixed = "pinned" if det and ordered and not tiled else "default"
         m = tune.mode(self.tune_mode)
         if ordered and len(tb.order_candidates(p, env)) < 2:
             return self._reuse(p, env, L.device) if tiled and m != "off" else (None, fixed)
@@ -918,50 +1095,63 @@ class CompiledKernel:
             return None, fixed
         dev_name = torch.cuda.get_device_name(L.device)
         dtypes = [str(x[2]) for x in sig]
-        key = tune.tune_key(self.tune_base_key, env, dtypes, dev_name, ignore=batch, coarse=coarse)
+        # a folded contraction's tile is kept only where it gives FOLDED_TILE's bits, a fact about
+        # this GPU, its driver and this Truestar: its choices are keyed by all three
+        folded = ordered and p.kind == "contraction" and bool(getattr(p, "fold", False))
+        fdev = f"{dev_name}|driver {tb.driver_version()}|truestar {_truestar_version()}" if folded else dev_name
+        key = tune.tune_key(self.tune_base_key, env, dtypes, fdev, ignore=batch, coarse=coarse)
         okey = tb.order_key(p, env, tb.default_config(p, env)) if ordered else None
+
+        def gate(cfg, src):
+            # a folded choice read from the disk cache is checked bitwise against the default on
+            # this process's first use (_folded_gate); a choice this process tuned was checked then
+            if not folded:
+                return cfg, src
+            return self._folded_gate(got, L, int_prefix, key, cfg, src, dry)
 
         def check(c):
             why = tb.check_config(p, env, c)
             if why is None and ordered and tb.order_key(p, env, c) != okey:
-                why = "changes the summation order of a deterministic kernel"
+                why = "changes the summation order (only order free parameters are tuned, in every mode)"
             return why
-        if getattr(self.kernel, "wgrad_update", False):
-            # a product with the optimizer update in its epilogue: the config its product alone was
-            # tuned to comes first, so the K walk (and the bits) are the separate kernel's
-            shared = self.tune_shape_key(env, dtypes, dev_name, batch, coarse)
-            cfg = tune.load(shared, check) if shared is not None else None
-            if cfg is not None:
-                return cfg, "shape cache"
+        # A product with the optimizer update in its epilogue never takes the config its product
+        # alone was tuned to: its epilogue loads and stores the param and every slot (AdamW: 26
+        # bytes per output against the product's 2 to 4), so the product's best tile is not its
+        # own (mlp AdamW, 4096 x 4096 x 512 bfloat16 on an L40S, 2026-12-05: the product's 64 x 128
+        # tile 922 us, its own search's 64 x 64 685 us). The bits do not move: a tuned config keeps
+        # the default's K walk (check above), and the default is the product's (one plan).
+        wgrad = bool(getattr(self.kernel, "wgrad_update", False))
         cfg = self._tuned.get(key)
         if cfg is not None and check(cfg) is None:
             return cfg, "order tuned" if ordered else "cache"
         cfg = tune.load(key, check)
         if cfg is not None:
+            cfg, src = gate(cfg, "cache")
             self._tuned[key] = cfg
-            return cfg, "cache"
+            return cfg, src
         # a config tuned for another kernel with the same operands and sizes (only the epilogue
         # differs): the operand loads and the tile loop are what the timing measured
-        shape_key = self.tune_shape_key(env, dtypes, dev_name, batch, coarse)
+        shape_key = None if wgrad else self.tune_shape_key(env, dtypes, fdev, batch, coarse)
         if shape_key is not None:
             cfg = tune.load(shape_key, check)
             if cfg is not None:
+                cfg, src = gate(cfg, "shape cache")
                 self._tuned[key] = cfg
-                return cfg, "shape cache"
+                return cfg, src
         if not worth:
-            return (None, "pinned") if ordered and not tiled else self._reuse(p, env, L.device)
+            return (None, fixed) if ordered and not tiled else self._reuse(p, env, L.device)
         if dry:
             raise _NeedsLaunch("a tuning search")
         ins = [got[n] for n in L.in_order]
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
+        outs = [_out_empty(shape, dt, L.device)
                 for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
         if self.checks:   # a scratch flag buffer: tuning launches never report
             outs.append(torch.zeros(checks_mod.WORDS, dtype=torch.int32, device=L.device))
 
         def make_launch(c):
-            fn, grid, extra, meta = tb.prepare(self.art.module, self.ck, p, env, config=c)
+            fn, grid, extra, meta = tb.prepare(self._art_for(L).module, self.ck, p, env, config=c)
             ints = int_prefix + extra
-            post = tb.split_k_epilogue(self.art.module, p, env, c, meta)
+            post = tb.split_k_epilogue(self._art_for(L).module, p, env, c, meta)
             tail = []
             if p.kind in ("contraction", "attention"):
                 tail = [torch.empty(tb.launch_workspace_elems(p, env, c), dtype=torch.float32,
@@ -976,21 +1166,40 @@ class CompiledKernel:
                 ks = [fn.warmup(*ins, *outs, *ints, *tail, grid=grid, **meta)]
                 if post is not None:
                     ks.append(post[0].warmup(*ins, *outs, *ints, *tail, grid=post[1], **post[2]))
-                why = tb.check_resources(ks, c)
+                try:
+                    why = tb.check_resources(ks, c)
+                except Exception as e:   # noqa: BLE001 (Triton's OutOfResources: never raw, as _check_resources)
+                    raise _resource_error(e, self.name, c, L.device) from None
                 if why is not None:     # the search records the reason and skips the config
                     raise tb.ConfigResourceError(f"[TS700] {why}")
             return run, build
 
         with torch.cuda.device(L.device):
-            best, rec = tune.search(make_launch, tb.order_candidates(p, env) if ordered else tb.candidates(p, env))
+            try:
+                best, rec = tune.search(make_launch, tb.order_candidates(p, env) if ordered else tb.candidates(p, env))
+            except tb.ConfigResourceError as e:
+                if not getattr(e, "shared", None):
+                    raise
+                # the default (the search's first candidate) is over this GPU's shared memory (a T4's
+                # 64 KiB): no search; the default path fits it with the same bits or raises TS700
+                # (_fit_shared). Before, Triton's OutOfResources escaped from here (Kaggle T4 suite)
+                return None, "default"
             if ordered and best != tb.default_config(p, env):
                 # the order argument checked on these inputs: the choice must give the default's bits
-                outs_ref = []
-                for c in (tb.default_config(p, env), best):
-                    make_launch(c)[0]()
-                    outs_ref.append([o.clone() for o in outs[:len(L.out_specs)]])
-                if not all(torch.equal(a, b) for a, b in zip(*outs_ref)):
+                if folded:
+                    # on fixed seeded operands, never the call's: a zero first call (a zero
+                    # initialized weight) gives every tile the same zeros
+                    same = self._same_output(got, L, int_prefix, tb.default_config(p, env), best)
+                else:
+                    outs_ref = []
+                    for c in (tb.default_config(p, env), best):
+                        make_launch(c)[0]()
+                        outs_ref.append([o.clone() for o in outs[:len(L.out_specs)]])
+                    same = all(torch.equal(a, b) for a, b in zip(*outs_ref))
+                if not same:
                     rec["order_check"] = "failed: kept the default"
+                    if folded:
+                        _folded_refused(self.name, best, "tuning")
                     best = tb.default_config(p, env)
                 else:
                     rec["order_check"] = "bitwise equal to the default"
@@ -1004,9 +1213,199 @@ class CompiledKernel:
         self._tuned[key] = best
         return best, "order tuned" if ordered else "tuned"
 
+    def _folded_gate(self, got, L, int_prefix, key, cfg, src, dry) -> tuple:
+        """(config, source) for a folded contraction's cached choice: the choice when it equals the
+        default or when its output equals the default's bit for bit (check_operands), checked
+        once per process and choice on seeded operands (FOLDED_CHECKED); else the default, with TS1790."""
+        from . import triton_backend as tb
+        import torch
+        p, env = self.art.plan, L.env
+        d = tb.default_config(p, env)
+        if cfg == d:
+            return cfg, src
+        mark = (key, repr(sorted(cfg.items())))
+        ok = FOLDED_CHECKED.get(mark)
+        if ok is None:
+            if dry:
+                raise _NeedsLaunch("the bitwise check of a cached folded tile")
+            need = self._same_output_bytes(got, L, d, cfg)
+            piece = None
+            if L.device.type == "cuda" and not verify.fits_gpu(need, L.device):
+                piece = self._fold_piece(got, L, d, cfg)
+            if L.device.type == "cuda" and piece is None and not verify.fits_gpu(need, L.device):
+                # the check's seeded operands, outputs and workspaces do not fit beside the program
+                # (verify.set_gpu_room): the default tile runs, whose bits the cached choice could
+                # only match, and nothing is recorded, so a call with room checks the choice
+                # (2026-12-01: an encoder layer's first call capped at 1.2x eager's steady peak ran
+                # out of GPU memory in this check, tests/test_memory_rows.py)
+                tune.stats.log.append({"kernel": self.name, "plan": "contraction folded", "config": dict(cfg),
+                                       "order_check": "not run: no GPU room, kept the default", "source": src})
+                return d, "pinned (no GPU room for the folded check)"
+            ok = FOLDED_CHECKED[mark] = self._same_output(got, L, int_prefix, d, cfg, piece)
+            tune.stats.log.append({"kernel": self.name, "plan": "contraction folded", "config": dict(cfg),
+                                   "order_check": "bitwise equal to the default" if ok
+                                   else "failed: kept the default", "source": src})
+        if ok:
+            return cfg, src
+        _folded_refused(self.name, cfg, src)
+        return d, "pinned (folded check failed)"
+
+    def _fold_axes(self, L):
+        """{symbol name: ([axis of each input in in_order, or None], [axis of each output])} for the
+        symbols that size exactly one axis of every output and at most one of every input: a
+        launch on a slice of such an axis computes the same elements, the same way, as the whole
+        launch does on those rows (every config fixes the tile and the K walk; the size is a
+        runtime argument)."""
+        by_name = {b.name: b for b in self.ck.inputs}
+        canon = {u: c for u, c in self.in_map.items()}
+        found = {}
+        for sym in sorted(self.ck.symbols(), key=lambda x: x.name):
+            ins_ax, ok = [], True
+            for n in L.in_order:
+                axes = [i for i, d in enumerate(by_name[canon[n]].shape)
+                        if isinstance(d, ir.Sym) and d.name == sym.name]
+                if len(axes) > 1:
+                    ok = False
+                ins_ax.append(axes[0] if axes else None)
+            outs_ax = []
+            for co in self.ck.outputs:
+                axes = [i for i, a in enumerate(co.axes) if isinstance(a.size, ir.Sym) and a.size.name == sym.name]
+                if len(axes) != 1:
+                    ok = False
+                outs_ax.append(axes[0] if axes else None)
+            if ok and not self.ck.derived:
+                found[sym.name] = (ins_ax, outs_ax)
+        return found
+
+    def _fold_piece(self, got, L, a: dict, b: dict):
+        """(symbol, rows per piece) for a bitwise config check made a slice of the folded batch at
+        a time, when the whole check does not fit beside the program (verify.fits_gpu) and a
+        slice does; else None. Every element is still compared: the pieces cover the whole axis,
+        on the same seeded operands (sliced, never drawn again)."""
+        import torch
+        from . import triton_backend as tb
+        p, env = self.art.plan, L.env
+        axes = self._fold_axes(L)
+        if not axes:
+            return None
+        name = max(axes, key=lambda n: env.get(n, 0))
+        size = int(env.get(name, 0))
+        ins = sum(int(got[n].numel()) * got[n].element_size() for n in L.in_order
+                  if isinstance(got[n], torch.Tensor))
+        outs = 0
+        for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes):
+            n = 1
+            for d in shape:
+                n *= int(d)
+            outs += n * torch.empty((), dtype=dt).element_size()
+        rows = size // 2
+        while rows >= 1:
+            sub = dict(env, **{name: rows})
+            ws = max(4 * int(tb.launch_workspace_elems(p, sub, c)) for c in (a, b))
+            if verify.fits_gpu(ins + 2 * (outs * rows // max(size, 1)) + ws, L.device):
+                return name, rows
+            rows //= 2
+        return None
+
+    def _same_output(self, got, L, int_prefix, a: dict, b: dict, piece=None) -> bool:
+        """True when launch configs a and b give the same output bits on check operands: the
+        call's shapes, strides and dtypes filled from a fixed seed (check_operands), never the
+        call's values, so a check cannot pass because the call's data hides the difference.
+        ``piece`` (symbol, rows): the check runs a slice of that axis at a time (_fold_piece)."""
+        from . import triton_backend as tb
+        import torch
+        p, env = self.art.plan, L.env
+        ins = check_operands([got[n] for n in L.in_order])
+        if piece is not None:
+            name, rows = piece
+            in_ax, out_ax = self._fold_axes(L)[name]
+            size = int(env[name])
+            syms = [x.name for x in sorted(self.ck.symbols(), key=lambda x: x.name)]
+            for lo in range(0, size, rows):
+                n = min(rows, size - lo)
+                sub_env = dict(env, **{name: n})
+                sub_ins = [t.narrow(ax, lo, n) if ax is not None else t for t, ax in zip(ins, in_ax)]
+                shapes = [tuple(n if i == ax else d for i, d in enumerate(shape))
+                          for (_, _, shape, _), ax in zip(L.out_specs, out_ax)]
+                strides = []
+                for t in sub_ins:
+                    if isinstance(t, torch.Tensor):
+                        strides += list(t.stride())
+                for shp in shapes:
+                    strides += _contiguous_strides(shp)
+                ints = strides + [sub_env[x] for x in syms]
+                if not self._same_on(sub_ins, shapes, L, p, sub_env, ints, a, b):
+                    return False
+            return True
+        res = []
+        with torch.cuda.device(L.device):
+            for c in (a, b):
+                outs = [_out_empty(shape, dt, L.device)
+                        for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
+                if self.checks:
+                    outs.append(torch.zeros(checks_mod.WORDS, dtype=torch.int32, device=L.device))
+                fn, grid, extra, meta = tb.prepare(self._art_for(L).module, self.ck, p, env, config=c)
+                post = tb.split_k_epilogue(self._art_for(L).module, p, env, c, meta)
+                tail = [torch.empty(tb.launch_workspace_elems(p, env, c), dtype=torch.float32,
+                                    device=L.device) if post is not None or meta.get("FUSE") else outs[0]]
+                ints = int_prefix + extra
+                fn[grid](*ins, *outs, *ints, *tail, **meta)
+                if post is not None:
+                    post[0][post[1]](*ins, *outs, *ints, *tail, **post[2])
+                res.append(outs[:len(L.out_specs)])     # fresh for each config: kept, not cloned
+                del outs, tail
+        return all(torch.equal(x, y) for x, y in zip(*res))
+
+    def _same_on(self, ins, shapes, L, p, env, int_prefix, a: dict, b: dict) -> bool:
+        """_same_output's comparison on given operands, output shapes, sizes and integer arguments."""
+        from . import triton_backend as tb
+        import torch
+        res = []
+        with torch.cuda.device(L.device):
+            for c in (a, b):
+                outs = [_out_empty(shape, dt, L.device) for shape, dt in zip(shapes, L.torch_dtypes)]
+                if self.checks:
+                    outs.append(torch.zeros(checks_mod.WORDS, dtype=torch.int32, device=L.device))
+                fn, grid, extra, meta = tb.prepare(self._art_for(L).module, self.ck, p, env, config=c)
+                post = tb.split_k_epilogue(self._art_for(L).module, p, env, c, meta)
+                tail = [torch.empty(tb.launch_workspace_elems(p, env, c), dtype=torch.float32,
+                                    device=L.device) if post is not None or meta.get("FUSE") else outs[0]]
+                ints = int_prefix + extra
+                fn[grid](*ins, *outs, *ints, *tail, **meta)
+                if post is not None:
+                    post[0][post[1]](*ins, *outs, *ints, *tail, **post[2])
+                res.append(outs[:len(shapes)])
+                del outs, tail
+        return all(torch.equal(x, y) for x, y in zip(*res))
+
+    def _same_output_bytes(self, got, L, a: dict, b: dict) -> int:
+        """GPU bytes _same_output holds at its peak: the seeded operands, both configs' outputs and
+        the larger split workspace."""
+        from . import triton_backend as tb
+        import torch
+        p, env = self.art.plan, L.env
+        ins = sum(int(got[n].numel()) * got[n].element_size() for n in L.in_order
+                  if isinstance(got[n], torch.Tensor))
+        outs = 0
+        for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes):
+            n = 1
+            for d in shape:
+                n *= int(d)
+            outs += n * torch.empty((), dtype=dt).element_size()
+        ws = max(4 * int(tb.launch_workspace_elems(p, env, c)) for c in (a, b))
+        return ins + 2 * outs + ws
+
     def tune_shape_key(self, env, dtypes, dev_name, batch, coarse) -> Optional[str]:
-        """Tuning cache key of a contraction's operands and sizes, without its epilogue, or None
-        for other loop shapes (their best config depends on the whole expression)."""
+        """Tuning cache key of a contraction's (or convolution's) operands and sizes, without its
+        epilogue, or None for other loop shapes (their best config depends on the whole expression).
+
+        Args:
+            env: canonical symbol name -> size, an int.
+            dtypes: the input dtypes, in the kernel's input order.
+            dev_name: the device name the key is for, a str.
+            batch: symbol names left out of the size bucket (batch like symbols).
+            coarse: symbol names bucketed to a power of four instead of two.
+        """
         p = self.art.plan
         if p is not None and p.kind == "conv":
             # the layers of a network repeat a convolution with another epilogue (batch norm and
@@ -1083,19 +1482,29 @@ class CompiledKernel:
 
         ``_env``: ``_call_env()`` read once by the caller for a whole program call (the verify mode
         and the Lumen switch), so a step does not read the process environment again; None reads
-        it here."""
-        T = _torch_tensor()
+        it here.
+
+        Args:
+            args: the positional input tensors.
+            _chk: the int32 check flag buffer, or None.
+            _env: the call environment read by the caller, or None.
+
+        Returns:
+            the output tensor for one output, else a dict output name -> tensor.
+        """
+        T = _TORCH_TENSOR[0] if _TORCH_TENSOR else _torch_tensor()
         if self.art.backend == "numba" and _LEAN[0] and _CPU_LEAN[0] and _chk is None and T is not None \
                 and len(args) == len(self._in_names):
-            return self._run_cpu_lean(args, T)
-        if not _LEAN[0] or self.art.backend != "triton" or T is None or len(args) != len(self._in_names):
+            return self._run_cpu_lean(args, T, _env)
+        names = self.__dict__.get("_in_names_cached") or self._in_names     # (the property, without its call)
+        if not _LEAN[0] or self.art.backend != "triton" or T is None or len(args) != len(names):
             return self(*args, _chk=_chk)
         try:     # a torch.Size hashes and compares as the tuple of its sizes (_signature's key)
             sig = tuple([(v.shape, v.stride(), v.dtype, v.device) for v in args])
         except AttributeError:
             return self(*args, _chk=_chk)
         L = self._fast.get(sig)
-        if L is None or not L.verified or (_chk is None and self.checks) or                 getattr(_tls, "collect", None) is not None or                 (verify.verify_mode() if _env is None else _env[0]) == "all" or                 any([type(v) is not T for v in args]):
+        if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or                 getattr(_tls, "collect", None) is not None or                 ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) or                 any([type(v) is not T for v in args]):
             return self(*args, _chk=_chk)
         go = L.go
         if go is None:
@@ -1110,7 +1519,7 @@ class CompiledKernel:
         precision or Lumen switch differs from the bound one): the same launch through
         ``_run_triton``."""
         import torch
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
+        outs = [_out_empty(shape, dt, L.device)
                 for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
         got = dict(zip(self._in_names, args))
         res = self._run_triton(got, L, outs) if _chk is None else self._run_triton(got, L, outs, _chk)
@@ -1152,13 +1561,103 @@ class CompiledKernel:
                 group_skips[0] += 1
             if mode == "all" or vkey not in _verified:
                 t = time.perf_counter()
+                self._chk_cfg = None if L.lib is not None else L.config
                 self.check(got, outs, L.env_user)
                 self.verify_seconds += time.perf_counter() - t
                 _verified.add(vkey)
+                _checked_errors[vkey] = getattr(self, "checked_error", None)
+            elif getattr(self, "checked_error", None) is None:
+                self.checked_error = _checked_errors.get(vkey)
             L.verified = True
+        elif mode == "first":
+            self._sample_later(got, outs, L)
         if len(outs) == 1:
             return next(iter(outs.values()))
         return outs
+
+    def _sample_later(self, got: Dict, outs: Dict, L) -> None:
+        """TRUESTAR_VERIFY_SAMPLE (opt in, kernel/projcheck.py): a later call of a verified GEMM shaped
+        kernel is picked with that probability (a generator seeded by TRUESTAR_VERIFY_SAMPLE_SEED and the
+        kernel's key) and gets the float projection check. A consistent projection lets the call go on;
+        an inconsistent one runs the full float64 check on this call, which refuses a wrong result
+        (KernelMismatchError) or passes it. The projection never refuses on its own."""
+        rate = projcheck.sample_rate()
+        if rate <= 0.0 or projcheck.gemm_form(self.kernel) is None:
+            return
+        rng = self.__dict__.get("_sample_rng")
+        if rng is None:
+            import zlib
+            rng = self._sample_rng = np.random.default_rng(
+                [projcheck.sample_seed() & 0xFFFFFFFF, zlib.crc32(repr(getattr(self, "key", self.name)).encode())])
+        if rng.random() >= rate:
+            return
+        st = self.__dict__.setdefault("projcheck", projcheck.Stats())
+        t = time.perf_counter()
+        fr = projcheck.later_call(self.kernel, got, outs, rng, tf32=bool(self.opts.get("allow_tf32")))
+        dt = time.perf_counter() - t
+        st.samples += 1
+        st.sample_seconds += dt
+        if fr.consistent:
+            st.consistent += 1
+            projcheck.record_total(lambda tt: tt.add(projcheck.Stats(samples=1, consistent=1, sample_seconds=dt)))
+            return
+        st.escalations += 1
+        projcheck.record_total(lambda tt: tt.add(projcheck.Stats(samples=1, escalations=1, sample_seconds=dt)))
+        t = time.perf_counter()
+        self._chk_cfg = None if L.lib is not None else L.config
+        try:
+            self._check_full(got, outs, L.env_user)
+        finally:
+            self.verify_seconds += time.perf_counter() - t
+
+    def run_into_args(self, js, args, _chk=None, _env=None):
+        """``call_into`` for the compiled program's in place steps, with the targets named by
+        position: ``js`` is an input position (one output kernel) or a tuple with one position or -1
+        (a new buffer) per output; ``args`` the positional inputs. A signature already planned and
+        verified, while no check runs on this call, launches through the bound in place launch of
+        that signature and target choice (``_bind_into``: target shapes, dtypes and contiguity are
+        fixed by the signature, so they are judged once); the per call rule that two targets never
+        share a storage still runs. Anything else is ``call_into`` with the same targets, which
+        plans, checks and raises as before. Same launch, same bits (tests/test_plain_step_host.py).
+
+        Args:
+            js: an input position, or a tuple with one input position or -1 per output.
+            args: the positional input tensors.
+            _chk: the int32 check flag buffer, or None.
+            _env: the call environment read by the caller, or None.
+        """
+        T = _TORCH_TENSOR[0] if _TORCH_TENSOR else _torch_tensor()
+        multi = js.__class__ is tuple
+        names = self.__dict__.get("_in_names_cached") or self._in_names     # (the property, without its call)
+        if not _LEAN[0] or self.art.backend != "triton" or T is None or len(args) != len(names):
+            return self._into_slow(js, args, _chk, multi)
+        try:
+            sig = tuple([(v.shape, v.stride(), v.dtype, v.device) for v in args])
+        except AttributeError:
+            return self._into_slow(js, args, _chk, multi)
+        L = self._fast.get(sig)
+        if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or \
+                getattr(_tls, "collect", None) is not None or \
+                ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) or \
+                any([type(v) is not T for v in args]):
+            return self._into_slow(js, args, _chk, multi)
+        into = L.into
+        if into is None:
+            into = L.into = {}
+        go = into.get(js)
+        if go is None:
+            go = into[js] = _bind_into(self, L, js, sig)
+        if go is False:
+            return self._into_slow(js, args, _chk, multi)
+        return go(args, _chk)
+
+    def _into_slow(self, js, args, _chk, multi):
+        """``run_into_args`` through ``call_into`` (targets as the compiled program passed them)."""
+        if multi:
+            targets = [args[j] if j >= 0 else None for j in js]
+            targets = [t.reshape(1) if t is not None and t.dim() == 0 else t for t in targets]
+            return self.call_into(targets, *args, _chk=_chk)
+        return self.call_into(args[js], *args, _chk=_chk)
 
     def call_into(self, out, *args, _chk=None):
         """Like ``__call__`` for a one output Triton kernel, but the result is written into ``out``,
@@ -1174,7 +1673,16 @@ class CompiledKernel:
         of an input (a fused optimizer update writes the param and both moments over the old ones):
         the generated tile program computes every output's block before it stores any of them
         (triton_backend.gen_tile), so the rule above holds for an input that is loaded, at the
-        outputs' own index, by any of the outputs. Two targets must not share a storage."""
+        outputs' own index, by any of the outputs. Two targets must not share a storage.
+
+        Args:
+            out: the target tensor, or for several outputs a list or tuple of tensors or None.
+            *args: the input tensors, in the kernel's input order.
+            _chk: the int32 check flag buffer, required when compiled with checks, else None.
+
+        Returns:
+            ``out`` for one output, else a dict output name -> tensor.
+        """
         import torch
         got = self._gather(args, {})
         sig = self._signature(got)
@@ -1200,7 +1708,7 @@ class CompiledKernel:
                 raise TypeError(f"kernel {self.name}: call_into was given one storage for two outputs")
             bases.add(b)
         if multi:
-            targets = [torch.empty(shape, dtype=dt, device=L.device) if t is None else t
+            targets = [_out_empty(shape, dt, L.device) if t is None else t
                        for t, (_, _, shape, _), dt in zip(targets, L.out_specs, L.torch_dtypes)]
         mode = verify.verify_mode()
         vkey = _vkey(self.key, L, sig, got, self.art.backend)
@@ -1218,29 +1726,92 @@ class CompiledKernel:
             group_skips[0] += 1
         seen = got
         if check:   # the launch overwrites an input: the check reads the values it had before
-            seen = {n: (v.clone() if isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() in bases
-                        else v) for n, v in got.items()}
+            over = [n for n, v in got.items()
+                    if isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() in bases]
+            nbytes = sum(int(got[n].numel()) * got[n].element_size() for n in over)
+            # on the GPU only when they fit beside the program (verify.set_gpu_room), else on the
+            # host, the same values: an AdamW update's parameter and moments were cloned whole on the
+            # GPU in a first call capped near eager's peak (2026-12-01, tests/test_memory_rows.py)
+            host = bool(over) and L.device.type == "cuda" and not verify.fits_gpu(nbytes, L.device)
+            if host:
+                verify.commit_guard(nbytes)
+            seen = dict(got)
+            for n in over:
+                seen[n] = got[n].detach().to("cpu", copy=True) if host else got[n].clone()
         if self.checks and _chk is None:
             raise TypeError(f"kernel {self.name} was compiled with checks; pass the flag buffer as _chk")
         outs = self._run_triton(got, L, targets) if _chk is None else self._run_triton(got, L, targets, _chk)
         if mode == "all" or (mode == "first" and not L.verified):
             if check:
                 t = time.perf_counter()
+                self._chk_cfg = None if L.lib is not None else L.config
                 self.check(seen, outs, L.env_user)
                 self.verify_seconds += time.perf_counter() - t
                 _verified.add(vkey)
             L.verified = True
+        elif mode == "first" and col is None and not any(
+                isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() in bases for v in got.values()):
+            # a GEMM never writes over its own input (memory planner: elementwise kernels only), so the
+            # inputs are the values the launch read
+            self._sample_later(got, outs, L)
         return outs if multi else out
 
     def tolerance(self, env: Dict[str, int]) -> float:
+        """The error bound the outputs are checked against at these sizes (verify.tolerance), with
+        the kernel's allow_tf32 setting.
+
+        Args:
+            env: symbol name -> size, an int.
+        """
         return verify.tolerance(self.kernel, env, allow_tf32=bool(self.opts.get("allow_tf32")))
 
     def tolerances(self, env: Dict[str, int]) -> Dict[str, float]:
-        """{output name: tolerance}: each output against its own bound (verify.output_tolerances)."""
+        """{output name: tolerance}: each output against its own bound (verify.output_tolerances).
+
+        Args:
+            env: symbol name -> size, an int.
+        """
         return verify.output_tolerances(self.kernel, env, allow_tf32=bool(self.opts.get("allow_tf32")))
 
     def check(self, inputs: Dict, outs: Dict, env: Optional[Dict[str, int]] = None):
-        """Compare outputs with the float64 reference; raise KernelMismatchError on mismatch."""
+        """Compare outputs with the float64 reference; raise KernelMismatchError on mismatch.
+
+        ``TRUESTAR_VERIFY_PROJECT`` (kernel/projcheck.py, off by default): ``shadow`` runs the
+        projection prefilter first and records its decision and cost (``self.projcheck``), then this
+        check as always; ``accept`` also skips this kernel's own float64 reference when the prefilter
+        accepts, which it does only for an integer valued GEMM proven exact by the modular check (every
+        element's error is then 0, so this check would pass). Every other decision defers to it.
+
+        Args:
+            inputs: input name -> tensor the kernel was called with.
+            outs: output name -> tensor the kernel returned.
+            env: symbol name -> size, default None (bound from the input shapes).
+        """
+        # stand in objects in the tests borrow only ``check``: they get the class's full check
+        full = getattr(self, "_check_full", None) or (lambda *a: CompiledKernel._check_full(self, *a))
+        pmode = projcheck.first_call_mode()
+        if pmode != "off" and projcheck.gemm_form(self.kernel) is not None:
+            d = projcheck.prefilter(self.kernel, inputs, outs, tf32=bool(self.opts.get("allow_tf32")),
+                                    project=pmode == "shadow")
+            st = self.__dict__.setdefault("projcheck", projcheck.Stats())
+            st.record(d)
+            projcheck.record_total(lambda t: t.record(d))
+            if pmode == "accept" and d.accept:
+                o = self.kernel.outputs[0].name
+                self.checked_error = {"error": 0.0, "tolerance": self.tolerances(env or reference.bind_sizes(
+                    self.kernel, {n: tuple(v.shape) for n, v in inputs.items()}))[o], "value": o, "ratio": 0.0}
+                return
+            t = time.perf_counter()
+            try:
+                return full(inputs, outs, env)
+            finally:
+                dt = time.perf_counter() - t
+                st.full_seconds += dt
+                projcheck.record_total(lambda tt: setattr(tt, "full_seconds", tt.full_seconds + dt))
+        return full(inputs, outs, env)
+
+    def _check_full(self, inputs: Dict, outs: Dict, env: Optional[Dict[str, int]] = None):
+        """``check`` without the projection prefilter: the kernel's own float64 reference."""
         k = getattr(self, "kernel", None)
         split = verify.split_product_epilogue(k) if getattr(k, "wgrad_update", False) else None
         if split is not None:
@@ -1259,6 +1830,7 @@ class CompiledKernel:
         if env is None:
             env = reference.bind_sizes(self.kernel, {n: tuple(v.shape) for n, v in inputs.items()})
         dev = _reference_device(inputs, outs)
+        left_gpu = False    # a CUDA check moved off the GPU for room: the torch interpreter on the host
         if dev is not None and verify.verify_device() == "auto" and                 reference.work_estimate(self.kernel, env) < reference.GPU_MIN_WORK:
             dev = None  # small: the NumPy reference is faster than the GPU's fixed costs
         if dev is not None:
@@ -1271,16 +1843,30 @@ class CompiledKernel:
                 # time on the GPU (G19: a 124M GPT step's checks fell to the NumPy reference here and
                 # took over 20 minutes); a failing or undecided output goes to the whole check below
                 n = verify.stream_block_elements(self.kernel, inputs, dev)
-                if n and verify.check_streamed(self.kernel, outs, inputs, dev, self.tolerances(env), n):
+                if n and verify.stream_blocks(self.kernel, inputs, n) <= verify.STREAM_MAX_BLOCKS and                         verify.check_streamed_within_memory(self.kernel, outs, inputs, dev, self.tolerances(env), n):
                     self.streamed_checks = getattr(self, "streamed_checks", 0) + 1
                     return
                 dev = None
-        if dev is None and verify.verify_device() != "cpu" and _host_tensors(inputs, outs) and                 reference.work_estimate(self.kernel, env) >= reference.CPU_TORCH_MIN_WORK:
+                left_gpu = True
+        if dev is None and not left_gpu and _host_and_cuda(inputs, outs):
+            left_gpu = True     # inputs kept on the host for room (call_into): checked as one that left the GPU
+        mps = dev is None and _on_mps(inputs, outs)     # a Metal kernel: no float64 on its device
+        if dev is None and verify.verify_device() != "cpu" and (left_gpu or mps or _host_tensors(inputs, outs)) and                 reference.work_estimate(self.kernel, env) >= reference.CPU_TORCH_MIN_WORK:
             # a big kernel on the CPU: the same float64 interpreter in torch (its gathers and
             # einsums are threaded and use BLAS), 25x faster than the NumPy one on resnet18's
-            # convolutions; same math as on a GPU device (docs/VERIFY_COST.md, Cold compile)
+            # convolutions; same math as on a GPU device (docs/VERIFY_COST.md, Cold compile). Also a
+            # CUDA kernel whose check left the GPU for room (2026-11-30: it took the one threaded
+            # NumPy reference before): its inputs and outputs are copied to the host first
             import torch
             dev = torch.device("cpu")
+            if left_gpu or mps:
+                # the host copies go through the Windows commit guard as every host float64 check does
+                # (TS1650 instead of the allocator's access violation)
+                verify.commit_guard(sum(int(v.numel()) * v.element_size() for v in list(inputs.values())
+                                        + list(outs.values()) if isinstance(v, torch.Tensor)))
+                inputs = {n: v.detach().cpu()
+                          if isinstance(v, torch.Tensor) else v for n, v in inputs.items()}
+                outs = {n: v.detach().cpu() if isinstance(v, torch.Tensor) else v for n, v in outs.items()}
         if dev is not None:
             import torch    # a CUDA reference device means torch is there
             try:
@@ -1303,8 +1889,16 @@ class CompiledKernel:
             def rounded():
                 return _derived_runs(self.kernel, {n: _to_f64(v) for n, v in inputs.items()},
                                      {o.name: refs[o.name] for o in self.kernel.outputs})
-            verify.check_outputs(self.kernel, self.backend, dict(outs), refs, self.tolerances(env), mag,
-                                 bool(self.opts.get("allow_tf32")), rounded)
+            lens = verify.chunk_lengths_within(
+                _sum_lengths(self.kernel, env, getattr(self, '_chk_cfg', None), getattr(self, 'art', None)),
+                {n: int(v.numel()) for n, v in refs.items()})
+            def sq():
+                # on the host: the chunk sums hold (terms / chunk) values per output element, which on
+                # the GPU raised a GPT step's first call peak from 552 MiB (eager) to 1243 MiB
+                sk = verify.chunked_sumsq_kernel(self.kernel, lens)
+                return None if sk is None else reference.run_reference_torch(sk, inputs, "cpu")
+            self.checked_error = verify.check_outputs(self.kernel, self.backend, dict(outs), refs, self.tolerances(env), mag,
+                                 bool(self.opts.get("allow_tf32")), rounded, sq, lens)
             return
         np_in = {n: _to_f64(v) for n, v in inputs.items()}
         refs = reference.run_reference(self.kernel, np_in)
@@ -1315,13 +1909,19 @@ class CompiledKernel:
             return None if mk is None else reference.run_reference(mk, np_in)
         def rounded_np():
             return _derived_runs(self.kernel, np_in, refs)
-        verify.check_outputs(self.kernel, self.backend, np_out, refs, self.tolerances(env), mag_np,
-                             bool(self.opts.get("allow_tf32")), rounded_np)
+        lens = verify.chunk_lengths_within(
+            _sum_lengths(self.kernel, env, getattr(self, '_chk_cfg', None), getattr(self, 'art', None)),
+            {n: int(np.size(v)) for n, v in refs.items()})
+        def sq_np():
+            sk = verify.chunked_sumsq_kernel(self.kernel, lens)
+            return None if sk is None else reference.run_reference(sk, np_in)
+        self.checked_error = verify.check_outputs(self.kernel, self.backend, np_out, refs, self.tolerances(env), mag_np,
+                             bool(self.opts.get("allow_tf32")), rounded_np, sq_np, lens)
 
     def _run_triton(self, got, L: "_Launch", outs=None, chk=None):
         import torch
         if outs is None:
-            outs = [torch.empty(shape, dtype=dt, device=L.device)
+            outs = [_out_empty(shape, dt, L.device)
                     for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
         if L.lib is not None:
             from . import library
@@ -1359,7 +1959,7 @@ class CompiledKernel:
                 strides += list(got[n].stride())
             for _, _, shape, _ in L.out_specs:
                 strides += _contiguous_strides(shape)
-            fn, grid, extra, meta = tb.prepare(self.art.module, self.ck, self.art.plan, L.env)
+            fn, grid, extra, meta = tb.prepare(self._art_for(L).module, self.ck, self.art.plan, L.env)
             if "amd_arch" in self.opts:   # the same AMD launch options as _set_launch
                 from . import rocm
                 meta = dict(meta, **rocm.launch_options(rocm.current_target(L.device), self.art.plan.kind))
@@ -1368,7 +1968,7 @@ class CompiledKernel:
             A.fn, A.grid, A.meta = fn, grid, meta
             A.int_args = strides + L.sym_vals + extra
             A.has_ws = True
-            A.post = tb.split_k_epilogue(self.art.module, self.art.plan, L.env, A.config)
+            A.post = tb.split_k_epilogue(self._art_for(L).module, self.art.plan, L.env, A.config)
             if A.post is not None:
                 A.ws_numel = tb.k_slots(self.art.plan, L.env, A.config) * tb.workspace_elems(self.art.plan, L.env)
             if L.reserved:              # the step's reservation covers this launch's workspace: the
@@ -1378,7 +1978,7 @@ class CompiledKernel:
 
     def _run_metal(self, got, L: "_Launch"):
         import torch
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
+        outs = [_out_empty(shape, dt, L.device)
                 for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
         if L.meta["work"] > 0:
             ins = []
@@ -1398,11 +1998,13 @@ class CompiledKernel:
         import torch
         from concurrent.futures import ThreadPoolExecutor
         ins = [got[n] for n in L.in_order]
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
-                for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
+        # a compile reads only the dtype and the 16 byte alignment of a pointer: one element stand
+        # ins (the caching allocator aligns every block to 512 bytes) instead of the outputs and the
+        # workspace at full size (a 64 MiB workspace ran a capped first call out of memory, 2026-11-30)
+        outs = [torch.empty(1, dtype=dt, device=L.device) for dt in L.torch_dtypes]
         if self.checks:   # a scratch flag buffer for the compile launches
             outs.append(torch.zeros(checks_mod.WORDS, dtype=torch.int32, device=L.device))
-        ws = torch.empty(L.ws_numel, dtype=torch.float32, device=L.device)
+        ws = torch.empty(1, dtype=torch.float32, device=L.device)
         fn2, grid2, meta2 = L.post
         with torch.cuda.device(L.device), ThreadPoolExecutor(2) as ex:
             jobs = [ex.submit(L.fn.warmup, *ins, *outs, *L.int_args, ws, grid=L.grid, **L.meta),
@@ -1415,8 +2017,7 @@ class CompiledKernel:
         """Compile the launch's kernel before its first run, so its resources are checked."""
         import torch
         ins = [got[n] for n in L.in_order]
-        outs = [torch.empty(shape, dtype=dt, device=L.device)
-                for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
+        outs = [torch.empty(1, dtype=dt, device=L.device) for dt in L.torch_dtypes]   # see _build_split
         tail = [outs[0]] if L.has_ws else []    # no split: the workspace pointer is not read
         if L.has_ws and L.ws_numel:             # a fused split KV decode: its float32 workspace
             tail = [torch.empty(1, dtype=torch.float32, device=L.device)]
@@ -1430,10 +2031,36 @@ class CompiledKernel:
     def _check_resources(self, kernels, L: "_Launch"):
         import torch
         from . import triton_backend as tb
-        with torch.cuda.device(L.device):   # reading the spill count loads each binary on its device
-            why = tb.check_resources(kernels, L.config)
+        try:
+            with torch.cuda.device(L.device):   # reading the spill count loads each binary on its device
+                why = tb.check_resources(kernels, L.config)
+        except Exception as e:   # noqa: BLE001 (only Triton's OutOfResources is turned into TS700)
+            raise _resource_error(e, self.name, L.config, L.device) from None
         if why is not None:
             raise tb.ConfigResourceError(f"[TS700] kernel {self.name}: {why}")
+
+    def _fit_shared(self, got, L: "_Launch", env, ints, first) -> list:
+        """The default (or forced) config is over this GPU's shared memory: walk triton_backend.same_bits_shrinks
+        (fewer pipeline stages, and for a default attention config fewer query rows per program; neither moves a
+        bit) and keep the first config that loads. A forced config only drops stages. None loads: TS700 naming
+        the config's need and the device limit."""
+        from . import triton_backend as tb
+        start = dict(L.config)
+        kind = "forced" if L.config_source == "forced" else "default"
+        for c in tb.same_bits_shrinks(self.art.plan, start, stages_only=kind == "forced"):
+            try:
+                ks = self._set_launch(got, L, env, c, ints)
+            except tb.ConfigResourceError as e:
+                if getattr(e, "shared", None):
+                    continue
+                raise
+            L.config_source = f"{kind}, fitted to shared memory (same bits)"
+            return ks
+        need, limit = first.shared
+        what = "fewer stages" if kind == "forced" else "fewer stages, fewer rows per program"
+        raise tb.ConfigResourceError(
+            f"[TS700] kernel {self.name}: the {kind} config {start} needs {need} bytes of shared memory and this "
+            f"GPU allows {limit}; no config with the same bits fits ({what})")
 
     @staticmethod
     def _launch(L: "_Launch", ins, outs):
@@ -1451,29 +2078,36 @@ class CompiledKernel:
             fn, grid, meta = L.post
             _lean_launch(L, 1, fn, grid, meta, args)
 
-    def _run_cpu_lean(self, args, T):
+    def _run_cpu_lean(self, args, T, _env=None):
         """The numba launch of a signature already planned and verified, with no check running:
         the arrays go to the kernel in the order _run_cpu passes them, without its name keyed
         dicts. Anything else (a first call, TRUESTAR_VERIFY=all, a check collection, half
-        precision values, inputs that are not plain CPU tensors) is ``__call__``."""
-        try:
-            sig = tuple([(tuple(v.shape), v.stride(), v.dtype, v.device) for v in args])
+        precision values, inputs that are not plain CPU tensors) is ``__call__``.
+
+        ``_env``: the program call's ``_call_env()`` (verify mode first), read once per program
+        call (run_args) instead of the process environment on every launch."""
+        try:     # a torch.Size hashes and compares as the tuple of its sizes (_signature's key)
+            sig = tuple([(v.shape, v.stride(), v.dtype, v.device) for v in args])
         except AttributeError:
             return self(*args)
         L = self._fast.get(sig)
         plan = None if L is None else L.cpu_lean
-        if plan is None or not L.verified or self.checks or getattr(_tls, "collect", None) is not None \
-                or verify.verify_mode() == "all" or any(type(v) is not T for v in args):
+        # a plan exists only for a kernel without compiled in checks (_cpu_lean_plan)
+        if plan is None or not L.verified or getattr(_tls, "collect", None) is not None \
+                or ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) \
+                or any([type(v) is not T for v in args]):
             if L is not None and plan is None and L.verified:
                 L.cpu_lean = self._cpu_lean_plan(L)
             return self(*args)
         if plan is False:
             return self(*args)
-        pos, outs, syms = plan
-        from_numpy = _from_numpy()
-        arrays = [args[i].detach().numpy() for i in pos]
+        pos, outs, syms, kern, from_numpy = plan
+        try:     # .numpy() refuses a tensor that requires grad: detach only then
+            arrays = [args[i].numpy() for i in pos]
+        except RuntimeError:
+            arrays = [args[i].detach().numpy() for i in pos]
         res = [np.empty(shape, dtype=dt) for shape, dt, _ in outs]
-        self.art.module.kern(*arrays, *res, *syms)
+        kern(*arrays, *res, *syms)
         if len(res) == 1:
             arr = res[0]
             return from_numpy(arr.reshape(()) if not outs[0][2] else arr)
@@ -1482,10 +2116,11 @@ class CompiledKernel:
 
     def _cpu_lean_plan(self, L: "_Launch"):
         """(input positions in the kernel's argument order, [(shape, numpy dtype, has axes)] per
-        output, symbol values), or False when a value needs the conversions of _run_cpu."""
+        output, symbol values, the numba kernel, torch.from_numpy), or False when a value needs
+        the conversions of _run_cpu or the kernel has compiled in checks."""
         import torch
         half = (torch.float16, torch.bfloat16)
-        if any(b.dtype in ("float16", "bfloat16") for b in self.kernel.inputs) or \
+        if self.checks or any(b.dtype in ("float16", "bfloat16") for b in self.kernel.inputs) or \
                 any(o.dtype not in ("float32", "float64") for o in self.kernel.outputs) or \
                 any(dt in half for dt in L.torch_dtypes or ()):
             return False
@@ -1502,7 +2137,8 @@ class CompiledKernel:
             shape = tuple(a.size if isinstance(a.size, int) else env[a.size.name] for a in co.axes)
             outs.append((shape if shape else (1,), np.float64 if o.dtype == "float64" else np.float32, bool(shape)))
         syms = tuple(env[s.name] for s in sorted(self.ck.symbols(), key=lambda s: s.name))
-        return pos, outs, syms
+        from . import cpu_threads     # workqueue layer: concurrent launches take one lock (TS1835)
+        return pos, outs, syms, cpu_threads.locked(self.art.module.kern), _from_numpy()
 
     def _run_cpu(self, got, L: "_Launch", chk=None):
         env = L.env
@@ -1534,7 +2170,12 @@ class CompiledKernel:
         if chk is not None:
             words = np.zeros(checks_mod.WORDS, dtype=np.int32)
             args.append(words)
-        self.art.module.kern(*args)
+        from . import cpu_threads
+        if cpu_threads.ensure():      # numba's workqueue layer: one parallel launch at a time (TS1835)
+            with cpu_threads.LOCK:
+                self.art.module.kern(*args)
+        else:
+            self.art.module.kern(*args)
         res = {}
         for o, co in zip(self.kernel.outputs, self.ck.outputs):
             arr = outs_np[co.name]
@@ -1581,6 +2222,8 @@ class _Launch:
     lib_geom: object = None     # library.run: the [rows, K] and [K, N] view geometry of this signature
     in_pos: Optional[tuple] = None   # positions of in_order in the kernel's inputs (run_args)
     go: object = None           # the bound launch of this signature (_bind_launch), made on first use
+    into: Optional[dict] = None   # the bound in place launches of this signature by target choice (_bind_into)
+    wide: bool = False          # tensors past 2**31 elements: the wide form runs (CompiledKernel._art_for)
 
 
 _TORCH_TENSOR = []
@@ -1606,7 +2249,7 @@ class _Lean:
     take Triton's own path, which also fills the table. The binary is the one Triton launches, so the
     bits are the same."""
 
-    __slots__ = ("tail", "kernels", "grid", "ok", "ptrs")
+    __slots__ = ("tail", "kernels", "grid", "ok", "ptrs", "direct")
 
     def __init__(self, fn, grid, meta, n_pos):
         g = tuple(grid)
@@ -1614,6 +2257,7 @@ class _Lean:
         self.kernels: Dict[tuple, object] = {}
         self.tail = []
         self.ptrs = None      # positions of the tensor arguments (the same at every call)
+        self.direct = {}      # per alignment pattern: the C launch of that kernel (_direct_launch), or None
         params = getattr(fn, "params", None)
         names = getattr(fn, "arg_names", None)
         self.ok = (len(g) <= 3 and all(type(x) is int for x in g) and params is not None
@@ -1648,15 +2292,75 @@ def _no_hook(h) -> bool:
     return h is None or (type(h).__name__ == "HookChain" and not getattr(h, "calls", True))
 
 
+# Triton versions whose CUDA launcher (backends/nvidia/driver.py CudaLauncher) was read for
+# _direct_launch: its __call__ takes exactly the parameters below and passes them, with the fixed
+# values _direct_launch reads, to its C launch function in the order _lean_launch calls it.
+DIRECT_LAUNCH_VERSIONS = ("3.7.1",)
+_LAUNCHER_PARAMS = ("self", "gridX", "gridY", "gridZ", "stream", "function", "kernel_metadata",
+                    "launch_metadata", "launch_enter_hook", "launch_exit_hook", "args")
+_DIRECT_OK: list = []     # [bool]: decided once per process (_direct_allowed)
+
+
+class DirectLaunchOff(UserWarning):
+    """The direct C launch of the lean path is off for this Triton (another version, or a launcher
+    whose call does not have the parameters it was written for): launches take Triton's launcher."""
+
+
+def _direct_allowed(run) -> bool:
+    """True when this process's Triton is a version in DIRECT_LAUNCH_VERSIONS and its launcher's
+    __call__ has exactly _LAUNCHER_PARAMS; else False, with one DirectLaunchOff warning per process."""
+    if _DIRECT_OK:
+        return _DIRECT_OK[0]
+    why = None
+    try:
+        import inspect
+        import triton
+        ver = getattr(triton, "__version__", "?")
+        if ver not in DIRECT_LAUNCH_VERSIONS:
+            why = f"Triton {ver} is not one of {', '.join(DIRECT_LAUNCH_VERSIONS)}"
+        else:
+            params = tuple(inspect.signature(type(run).__call__).parameters)
+            if params != _LAUNCHER_PARAMS:
+                why = f"the launcher's call takes ({', '.join(params)})"
+    except Exception as e:  # noqa: BLE001 (anything unreadable: the launcher's own call)
+        why = f"the launcher could not be read ({type(e).__name__})"
+    _DIRECT_OK.append(why is None)
+    if why is not None:
+        warnings.warn(f"the lean launch calls Triton's launcher, not its C launch: {why}", DirectLaunchOff,
+                      stacklevel=3)
+    return why is None
+
+
+def _direct_launch(k):
+    """(C launch function, cooperative grid, PDL, argument annotations, kernel signature) of a compiled
+    Triton kernel whose launcher needs no scratch memory, or None. Triton's Python launcher object
+    (``k.run``) only allocates the global and profile scratch (none when both sizes are 0) and then
+    calls this C function with these fixed values, so calling it directly issues the same launch of
+    the same binary. Only for a Triton version and launcher this was written against
+    (``_direct_allowed``); anything else is None and keeps ``k.run``."""
+    run = getattr(k, "run", None)
+    try:
+        if type(run).__name__ != "CudaLauncher" or run.global_scratch_size or run.profile_scratch_size:
+            return None
+        if not _direct_allowed(run):
+            return None
+        return (run.launch, run.launch_cooperative_grid, run.launch_pdl, run.arg_annotations,
+                run.kernel_signature)
+    except AttributeError:
+        return None
+
+
 def _lean_launch(L, slot, fn, grid, meta, args):
     lean = L.lean[slot]
     if lean is None:
         lean = L.lean[slot] = _Lean(fn, grid, meta, len(args))
     if lean.ok and _LEAN[0]:
-        knobs, driver = _triton_rt()
+        knobs, driver = _TRITON_RT[0] if _TRITON_RT else _triton_rt()
         rt = knobs.runtime
-        if _no_hook(rt.launch_enter_hook) and _no_hook(rt.launch_exit_hook):
-            T = _torch_tensor()
+        h0, h1 = rt.launch_enter_hook, rt.launch_exit_hook
+        # _no_hook, written out (two calls per launch)
+        if (h0 is None or (type(h0).__name__ == "HookChain" and not getattr(h0, "calls", True))) and                 (h1 is None or (type(h1).__name__ == "HookChain" and not getattr(h1, "calls", True))):
+            T = _TORCH_TENSOR[0] if _TORCH_TENSOR else _torch_tensor()
             pos = lean.ptrs
             if pos is None:
                 pos = lean.ptrs = tuple(i for i, a in enumerate(args) if type(a) is T)
@@ -1668,21 +2372,32 @@ def _lean_launch(L, slot, fn, grid, meta, args):
             align = tuple([vals[i] & 15 for i in pos])
             k = lean.kernels.get(align)
             if k is not None:
-                drv = driver.active
+                # the active driver: DriverConfig.active returns its _active once set (a call less)
+                drv = getattr(driver, "_active", None) or driver.active
                 # the device torch.cuda.current_device() returns (Triton's get_current_device),
                 # without its lazy init wrapper: a kernel has launched, so CUDA is initialized
-                stream = drv.get_current_stream(_cuda_device())
+                stream = drv.get_current_stream(_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device())
                 g = lean.grid
+                d = lean.direct.get(align)
+                if d is not None:
+                    c_launch = d[0]
+                    c_launch(g[0], g[1], g[2], stream, k.function, d[1], d[2], k.packed_metadata, None, None, None,
+                         None, None, d[3], d[4], (*vals, *lean.tail))
+                    return
                 k.run(g[0], g[1], g[2], stream, k.function, k.packed_metadata, None, None, None, *vals, *lean.tail)
                 return
             k = fn[grid](*args, **meta)
             if k is not None and getattr(k, "function", None) is not None:
                 lean.kernels[align] = k
+                lean.direct[align] = _direct_launch(k)
             return
     fn[grid](*args, **meta)
 
 
 _CUDA_DEVICE = []
+
+
+_GET_DEVICE = None    # torch's device getter once _cuda_device has run
 
 
 def _cuda_device() -> int:
@@ -1691,16 +2406,19 @@ def _cuda_device() -> int:
     if not _CUDA_DEVICE:
         import torch
         _CUDA_DEVICE.append(torch._C._cuda_getDevice)
+    global _GET_DEVICE
+    _GET_DEVICE = _CUDA_DEVICE[0]       # the hot paths call it by this name, without this function
     get_device = _CUDA_DEVICE[0]          # a device getter, not a kernel[grid] launch (test_fp_fusion_lint)
     return get_device()
 
 
 def _call_env(mode: Optional[str] = None) -> tuple:
     """What a kernel launch reads from the process environment, read once for a whole program call
-    (compiler/runtime.py passes it to run_args): (TRUESTAR_VERIFY's mode, TRUESTAR_LUMEN on).
+    (compiler/runtime.py passes it to run_args): (TRUESTAR_VERIFY's mode, TRUESTAR_LUMEN on,
+    TRUESTAR_VERIFY_SAMPLE above 0: later calls of verified kernels take ``__call__`` to be sampled).
     ``mode``: the verify mode when the caller has already read it."""
     from . import library
-    return (verify.verify_mode() if mode is None else mode, library._lumen_requested())
+    return (verify.verify_mode() if mode is None else mode, library._lumen_requested(), projcheck.sample_rate() > 0)
 
 
 def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
@@ -1723,7 +2441,8 @@ def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
         if go is not None:
             return go
         return lambda args, chk, env: ck._run_args_unbound(args, chk, L)
-    specs = [(tuple(shape), dt) for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
+    specs = [(shape if getattr(shape, "order", None) is not None else tuple(shape), dt)
+             for (_, _, shape, _), dt in zip(L.out_specs, L.torch_dtypes)]
     out_names = [spec[0] for spec in L.out_specs]
     dev = L.device
     dev_index = dev.index
@@ -1731,12 +2450,13 @@ def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
     launch = CompiledKernel._launch
     if len(specs) == 1:
         (shape0, dt0), = specs
+        plain0 = getattr(shape0, "order", None) is None
 
         def go(args, chk, env):
-            out = empty(shape0, dtype=dt0, device=dev)
+            out = empty(shape0, dtype=dt0, device=dev) if plain0 else _out_empty(shape0, dt0, dev)
             ins = [args[i] for i in pos]
             ptrs = [out] if chk is None else [out, chk]
-            if dev_index is not None and dev_index != _cuda_device():
+            if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
                 with torch.cuda.device(dev):
                     launch(L, ins, ptrs)
             else:
@@ -1744,15 +2464,91 @@ def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
             return out
         return go
 
+    plain = all(getattr(shape, "order", None) is None for shape, _ in specs)
+
     def go_multi(args, chk, env):
-        outs = [empty(shape, dtype=dt, device=dev) for shape, dt in specs]
+        outs = ([empty(shape, dtype=dt, device=dev) for shape, dt in specs] if plain else
+                [_out_empty(shape, dt, dev) for shape, dt in specs])
         ins = [args[i] for i in pos]
         ptrs = outs if chk is None else outs + [chk]
-        if dev_index is not None and dev_index != _cuda_device():
+        if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
             with torch.cuda.device(dev):
                 launch(L, ins, ptrs)
         else:
             launch(L, ins, ptrs)
+        return dict(zip(out_names, outs))
+    return go_multi
+
+
+def _bind_into(ck: "CompiledKernel", L: "_Launch", js, sig: tuple):
+    """The in place launch of one planned and verified signature and one choice of targets (``js``,
+    as ``run_into_args`` takes it) as a closure ``go(args, chk)``, or False when ``call_into`` must
+    take it (a library slot launch, a routed kernel, or targets ``call_into`` refuses: it then raises
+    its own error). What ``call_into`` checks of a target from its shape, strides, dtype and device
+    is fixed by the signature, so it is checked here once; what depends on the tensors themselves
+    (two targets on one storage) is checked on every call."""
+    import torch
+    if L.lib is not None or type(ck)._run_triton is not CompiledKernel._run_triton:
+        return False
+    names = ck._in_names
+    try:
+        pos = tuple(names.index(n) for n in L.in_order)
+    except ValueError:
+        return False
+    multi = js.__class__ is tuple
+    jl = list(js) if multi else [js]
+    if len(jl) != len(L.out_specs):
+        return False
+    flat = []        # per output: (input position or -1, reshape a 0 dim target to (1,), shape, dtype)
+    for j, (_, _, shape, _), dt in zip(jl, L.out_specs, L.torch_dtypes):
+        shape = tuple(shape)
+        if j < 0:
+            if not multi:
+                return False
+            flat.append((-1, False, shape, dt))
+            continue
+        if j >= len(sig):
+            return False
+        tshape, tstride, tdt, tdev = sig[j]
+        tshape, tstride = tuple(tshape), tuple(tstride)
+        unit = multi and len(tshape) == 0
+        if unit:
+            tshape, tstride = (1,), (1,)
+        if tshape != shape or tdt != dt or tdev != L.device or not _is_contiguous(tshape, tstride):
+            return False
+        flat.append((j, unit, shape, dt))
+    dev = L.device
+    dev_index = dev.index
+    launch = CompiledKernel._launch
+    empty = torch.empty
+
+    def issue(ins, ptrs):
+        if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
+            with torch.cuda.device(dev):
+                launch(L, ins, ptrs)
+        else:
+            launch(L, ins, ptrs)
+
+    if not multi:
+        j0 = jl[0]
+
+        def go(args, chk):
+            out = args[j0]
+            issue([args[i] for i in pos], [out] if chk is None else [out, chk])
+            return out
+        return go
+    out_names = [spec[0] for spec in L.out_specs]
+    shared = [j for j, *_ in flat if j >= 0]
+    check_shared = len(shared) > 1
+
+    def go_multi(args, chk):
+        if check_shared:
+            ptrs = [args[j].untyped_storage().data_ptr() for j in shared]
+            if len(set(ptrs)) != len(ptrs):       # call_into raises its error for this call
+                return ck._into_slow(js, args, chk, True)
+        outs = [empty(shape, dtype=dt, device=dev) if j < 0 else (args[j].reshape(1) if unit else args[j])
+                for j, unit, shape, dt in flat]
+        issue([args[i] for i in pos], outs if chk is None else outs + [chk])
         return dict(zip(out_names, outs))
     return go_multi
 
@@ -1797,6 +2593,22 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
             return lambda args: args[p]
         return lambda args: args[p].as_strided(s_, t_, args[p].storage_offset())
     va, vb = view(pa, sa, ta), view(pb, sb, tb_)
+    # a left factor stored [K, M] that library.run copies to row order (library._km_copy, R21-M8: Lumen
+    # reads it in place only where that gives the row order bits) is copied here as well, so the bound
+    # launch has the first call's bits; it handed Lumen the [K, M] view, and K above SPLIT_KM summed in
+    # the km split order after the first call (2026-12-05). The copy's buffer is the one the plan counts
+    # (library.call_elems). _km_copy reads the geometry and the precision; go() runs only while the
+    # precision is the kernel's, so the answer is the kernel precision's, fixed per signature.
+    meta_a = torch.empty_strided(sa, ta, device="meta")
+    if library._km_copy(meta_a, tf32):
+        va_view = va
+
+        def va(args):
+            return va_view(args).contiguous()
+        meta_a = torch.empty(sa, device="meta")
+        a_ptr = None                       # the copy's address, per call
+    else:
+        a_ptr = pa
     vr = None
     if pres is not None:
         rshape, rstride = tuple(sig[pres][0]), tuple(sig[pres][1])
@@ -1810,12 +2622,16 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
             def vr(args):
                 return args[pres].reshape(rows, N)
 
-    reserve = L.reserve
+    # Lumen's split partials of this signature (0 for a one pass GEMM): what a call allocates. The
+    # step's reservation (L.reserve) is the memory plan's upper bound; library.run says why the
+    # rest of it is not allocated on every call
+    meta_b = torch.empty_strided(sb, tb_, device="meta")
+    split = library._pad4(library.lumen_workspace_elems(meta_a, meta_b, tf32)) if L.reserve else 0
     bound = [None]          # gemm_f32.BoundGemm of this signature, False where it cannot bind
 
     def gemm(args):
         o = empty((rows, N), dtype=dt, device=dev)
-        ws = empty(reserve, dtype=torch.float32, device=dev) if reserve else None   # the step's reservation
+        ws = empty(split, dtype=torch.float32, device=dev) if split else None   # the split partials
         ok = lumen(va(args), vb(args), o, None if pbias is None else args[pbias],
                    None if vr is None else vr(args), form.relu, form.gelu, ws)
         return o if ok else None
@@ -1844,11 +2660,12 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
         if g is False:
             return gemm(args)
         o = empty((rows, N), dtype=dt, device=dev)
-        # the split partials in the step's reservation (it covers them); a one pass launch writes no
-        # workspace, so none is allocated (the plan's reservation is an upper bound)
-        ws = empty(max(reserve, g.ws_need), dtype=torch.float32, device=dev) if g.S > 1 else None
+        # the split partials alone; a one pass launch writes no workspace, so none is allocated
+        # (the plan's reservation is an upper bound)
+        ws = empty(g.ws_need, dtype=torch.float32, device=dev) if g.S > 1 else None
         r = vr(args) if vr is not None else None
-        if g.run(args[pa].data_ptr(), args[pb].data_ptr(), o,
+        A = args[a_ptr] if a_ptr is not None else va(args)     # (held until the launch is issued)
+        if g.run(A.data_ptr(), args[pb].data_ptr(), o,
                  args[pbias].data_ptr() if pbias is not None else 0,
                  r.data_ptr() if r is not None else 0, ws):
             return o
@@ -1857,7 +2674,7 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
     def go(args, chk, env):
         if not precision_is(tf32):
             return ck._run_args_unbound(args, chk, L)
-        if dev_index is not None and dev_index != _cuda_device():
+        if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
             with torch.cuda.device(dev):
                 o = fast(args)
         else:
@@ -1868,22 +2685,16 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
     return go
 
 
-def tb_row_symbols(p) -> list:
-    """The symbolic sizes that set a contraction's row count (its M and folded batch axes)."""
-    from . import triton_backend as tb
-    return list(tb.coarse_symbols(p))
-
-
 def _row_invariant(p) -> bool:
     """A contraction: its K walk is a function of the weight alone in every mode
     (triton_backend.generate), so tuning moves only the parameters that keep the summation order."""
     return p is not None and p.kind == "contraction" and bool(getattr(p, "deterministic", False))
 
 
-# The library duel (Lumen's GEMM against the Triton launch) is timed at this row count, whatever
-# rows the call has, and keyed without the rows: one choice per weight, so a row never changes
-# sides with the batch it is in (the two sides give other bits: tests/test_batch_invariance.py).
-DUEL_ROWS = 32
+# The library slot's side (Lumen's GEMM or the Triton launch, which give other bits) is the route
+# rule library.covers, never a timing (R21-H4, 2026-12-03). Until then a timed duel at 32 rows picked
+# it and the tune cache kept the winner under keys ending ":library:lumen:rows" (":v2" from the
+# morning of 2026-12-03); such entries are never read now.
 
 
 def _is_contiguous(shape, stride) -> bool:
@@ -1921,6 +2732,34 @@ _FLOAT_RE = re.compile(r"(?<![\w.])(?:\d+\.\d*(?:e[-+]?\d+)?|\d+e[-+]?\d+)")
 _prefetch_pool = None
 _prefetch_lock = threading.Lock()
 _prefetch_inflight: Dict[tuple, object] = {}   # (kernel key, signature, config) -> future
+_driver_thread: Optional[threading.Thread] = None
+
+
+def warm_triton_driver() -> None:
+    """Start building Triton's driver (in a cold cache its C utilities, a host C compile of 0.3 to
+    0.4 s) in a background thread, once per process: from the compile of the first kernel whose
+    first call compiles a Triton binary, so the build overlaps the rest of the compile and the
+    first call's start instead of holding up the first prefetch (encoder cold first result: the
+    dry run started 0.12 s after compile_program, resnet18 0.6 s). The first prefetch waits for it;
+    nothing else changes (the same driver, built once)."""
+    global _driver_thread
+    with _prefetch_lock:
+        if _driver_thread is not None:
+            return
+
+        def build():
+            try:    # the Triton compile workers (kernel/triton_procs.py) start beside the driver
+                from . import triton_procs
+                triton_procs.start()
+            except Exception:  # noqa: BLE001 (no worker: the threads compile, as before)
+                pass
+            try:
+                from triton.runtime import driver
+                driver.active.get_current_device()
+            except Exception:  # noqa: BLE001 (the compiles raise their own)
+                pass
+        _driver_thread = threading.Thread(target=build, daemon=True, name="truestar-triton-driver")
+        _driver_thread.start()
 
 
 def prefetch_enabled() -> bool:
@@ -1945,6 +2784,25 @@ def _sig_text(sig) -> str:
     return repr(tuple((s[0], s[1], str(s[2])) for s in sig))
 
 
+_early_sent: set = set()
+
+
+def _compile_early(ident, fn, args, meta, device) -> None:
+    """While Triton's driver is still building (warm_triton_driver), hand a prefetch's compile to
+    a worker process now (triton_procs.compile_early) instead of after the driver; the prefetch
+    job's warmup then waits for that compile. Once per binary; nothing when the driver is ready."""
+    t = _driver_thread
+    if t is None or not t.is_alive() or ident in _early_sent:
+        return
+    try:
+        import torch
+        from . import triton_procs
+        _early_sent.add(ident)
+        triton_procs.compile_early(fn, args, meta, torch.cuda.get_device_capability(device))
+    except Exception:  # noqa: BLE001 (the prefetch compiles it, as before)
+        pass
+
+
 def _submit_prefetch(ident, fn, grid, meta, post, args, device):
     """One background compile (Triton warmup: compile and load, no launch), shared by every kernel
     object with the same binary."""
@@ -1955,14 +2813,24 @@ def _submit_prefetch(ident, fn, grid, meta, post, args, device):
         if f is not None:
             return f
         if _prefetch_pool is None:
+            if _driver_thread is not None:      # warm_triton_driver started it: wait, never twice
+                _driver_thread.join()
+            else:
+                try:    # Triton's driver (it builds its C utilities in a cold cache) once, here: else
+                    from triton.runtime import driver   # every pool thread builds the same one at once
+                    driver.active.get_current_device()
+                except Exception:  # noqa: BLE001 (the compiles raise their own)
+                    pass
             _prefetch_pool = ThreadPoolExecutor(tune._workers(), thread_name_prefix="truestar-prefetch")
 
         def job():
             import torch
             with torch.cuda.device(device):
-                fn.warmup(*args, grid=grid, **meta)
+                ks = [fn.warmup(*args, grid=grid, **meta)]
                 if post is not None:
-                    post[0].warmup(*args, grid=post[1], **post[2])
+                    ks.append(post[0].warmup(*args, grid=post[1], **post[2]))
+                for k in ks:
+                    _prebuild_launcher(k)
         f = _prefetch_pool.submit(job)
         _prefetch_inflight[ident] = f
         if len(_prefetch_inflight) > 4096:      # done futures are only a dedupe hint
@@ -1971,8 +2839,44 @@ def _submit_prefetch(ident, fn, grid, meta, post, args, device):
         return f
 
 
+launcher_prebuilds = [0]    # launchers a prefetch built (tests read it)
+
+
+def _prebuild_launcher(k) -> None:
+    """Build the C launcher of a compiled kernel's signature into Triton's cache (Triton compiles
+    one with the host C compiler, 0.2 to 0.3 s, at the kernel's first load), here in the prefetch
+    thread instead of on the calling thread at the first launch. The kernel object is not touched
+    (nothing is loaded on the GPU): its own first load finds the launcher in the cache."""
+    if k is None or getattr(k, "module", None) is not None:
+        return
+    try:
+        from triton.runtime import driver
+        driver.active.launcher_cls(k.src, k.metadata)
+        launcher_prebuilds[0] += 1
+    except Exception:  # noqa: BLE001 (the first load builds it and raises what it raises)
+        pass
+
+
 def prefetch_wait(futs) -> None:
-    """Wait for prefetch compiles; a failed one is compiled (and its error raised) by the call."""
+    """Wait for prefetch compiles; a failed one is compiled (and its error raised) by the call.
+    Meanwhile the GEMMs later in the program time their Lumen schedules (gemm_f32.tune_ahead)."""
+    if futs and any(not f.done() for f in futs):
+        try:
+            from ..lumen import gemm_f32
+            if gemm_f32._ahead:
+                from concurrent.futures import FIRST_COMPLETED, wait as fwait
+
+                def pending():
+                    return [f for f in futs if not f.done()]
+
+                def nap(s):     # True while a compile is still running after s seconds
+                    left = pending()
+                    if left:
+                        fwait(left, timeout=s, return_when=FIRST_COMPLETED)
+                    return bool(pending())
+                gemm_f32.tune_ahead(lambda: bool(pending()), nap)
+        except Exception:  # noqa: BLE001 (each GEMM's first call times it, as before)
+            pass
     for f in futs:
         try:
             f.result()
@@ -1980,8 +2884,61 @@ def prefetch_wait(futs) -> None:
             pass
 
 
+# (tuning key, config) of a folded contraction's cached tile -> its bitwise check on this process
+# passed (True) or failed (False). Every process checks a cached choice before its first use.
+FOLDED_CHECKED: Dict[tuple, bool] = {}
+
+
+class FoldedTileRefused(UserWarning):
+    """A folded contraction's tile gave other bits than FOLDED_TILE here; FOLDED_TILE runs instead."""
+
+
+CHECK_SEED = 0x5EED_F01D
+
+
+def check_operands(ins: list) -> list:
+    """Operands for a bitwise config check: every float tensor of ``ins`` replaced by standard
+    normal values from CHECK_SEED (one generator per device, input i draws after inputs 0..i-1)
+    with the same shape, strides (stride 0 included) and dtype; other inputs (indices, flags) are the call's. The
+    same shapes give the same operands in every process."""
+    import torch
+    gens: Dict[str, object] = {}
+    out = []
+    for t in ins:
+        if not isinstance(t, torch.Tensor) or not t.is_floating_point():
+            out.append(t)
+            continue
+        g = gens.get(str(t.device))
+        if g is None:
+            g = gens[str(t.device)] = torch.Generator(device=t.device).manual_seed(CHECK_SEED)
+        # a flat seeded buffer over the operand's whole extent, viewed with its exact sizes and
+        # strides: a broadcast (stride 0) or otherwise overlapping operand keeps its layout, and
+        # the elements it shares are one value as in the call (writing randn through the view
+        # itself fails on overlapping memory)
+        extent = 1 + sum((n - 1) * st for n, st in zip(t.size(), t.stride())) if t.numel() else 0
+        base = torch.randn(max(extent, 1), generator=g, device=t.device, dtype=torch.float32).to(t.dtype)
+        out.append(base.as_strided(t.size(), t.stride()))
+    return out
+
+
+def _folded_refused(name: str, cfg: dict, src: str) -> None:
+    warnings.warn(f"[TS1790] kernel {name}: the folded tile {dict(cfg)} ({src}) gave other bits than "
+                  f"FOLDED_TILE on this GPU; the launch keeps FOLDED_TILE (slower, the reference bits)",
+                  FoldedTileRefused, stacklevel=3)
+
+
+def _truestar_version() -> str:
+    from .. import __version__
+    return __version__
+
+
 class _NeedsLaunch(Exception):
     """A launch config question the memory planner cannot answer before the first launch."""
+
+
+class WorkspaceBound(int):
+    """A planned workspace (float32 elements) that is an upper bound, not the exact size: the
+    launch config is chosen by a tuning search at the first launch (planned_workspace_elems)."""
 
 
 _PDL_DEVICES: Dict[int, bool] = {}
@@ -2014,11 +2971,73 @@ def _spills(kernels) -> int:
 
 
 def _contiguous_strides(shape) -> list:
+    order = getattr(shape, "order", None)
+    if order is not None:      # an output stored in another dim order (_OShape): its logical strides
+        phys = _contiguous_strides(tuple(shape[d] for d in order))
+        return [phys[order.index(k)] for k in range(len(shape))]
     st, acc = [], 1
     for x in reversed(shape):
         st.append(acc)
         acc *= x
     return list(reversed(st))
+
+
+class _OShape(tuple):
+    """An output's shape whose buffer is stored in the dim ``order`` (outermost first, the last dim
+    innermost): ``CompiledKernel.out_orders``, set by the compiled program for a kernel whose layout
+    readers view that order without a copy (compiler/layout_chain.py choose_source_orders). The
+    kernel writes through the strides it is given, so the entries are the same in any order."""
+
+    order: tuple = ()
+
+    def __new__(cls, shape, order):
+        t = super().__new__(cls, shape)
+        t.order = tuple(int(d) for d in order)
+        return t
+
+
+def _out_empty(shape, dtype, device):
+    """A new output buffer: contiguous, or stored in ``shape.order`` for an _OShape."""
+    import torch
+    order = getattr(shape, "order", None)
+    if order is None:
+        return torch.empty(shape, dtype=dtype, device=device)
+    phys = torch.empty([shape[d] for d in order], dtype=dtype, device=device)
+    return phys.permute(*[order.index(k) for k in range(len(shape))])
+
+
+def _resource_error(e: Exception, name: str, config, device) -> Exception:
+    """TS700 for Triton's OutOfResources (loading a binary found it over a hardware limit: never a raw
+    Triton error; ``.shared`` = (need, limit) for shared memory); any other exception unchanged."""
+    if type(e).__name__ != "OutOfResources":
+        return e
+    import torch
+    from . import triton_backend as tb
+    err = tb.ConfigResourceError(
+        f"[TS700] kernel {name}: launch config {config} needs {getattr(e, 'required', '?')} "
+        f"bytes of {getattr(e, 'name', 'a resource')}, this GPU ({torch.cuda.get_device_name(device)}) "
+        f"allows {getattr(e, 'limit', '?')}")
+    if getattr(e, "name", "") == "shared memory":
+        err.shared = (int(e.required), int(e.limit))
+    return err
+
+
+def _wide_launch(got, out_specs) -> bool:
+    """True when a Triton launch on these inputs (and outputs of these specs) addresses an element
+    past triton_backend.WIDE_ELEMS, so it needs the wide form (64 bit offsets). An input's reach
+    is its extent from its own first element (the kernel is passed that element's address)."""
+    from . import triton_backend as tb
+    ext = []
+    for v in got.values():
+        if hasattr(v, "stride") and callable(v.stride):
+            ext.append(tb.extent(tuple(v.shape), v.stride()))
+    for spec in out_specs:
+        shape = spec[2]
+        n = 1
+        for x in shape:
+            n *= int(x)
+        ext.append(n)
+    return tb.needs_wide(ext)
 
 
 def _reference_device(inputs: Dict, outs: Dict):
@@ -2039,6 +3058,26 @@ def _reference_device(inputs: Dict, outs: Dict):
             return None
         dev = v.device
     return dev
+
+
+def _host_and_cuda(inputs: Dict, outs: Dict) -> bool:
+    """Some tensors of a check on the CPU and the others on a CUDA device (inputs of an in place
+    launch copied to the host for room, call_into)."""
+    try:
+        import torch
+    except ImportError:
+        return False
+    kinds = {v.device.type for v in list(inputs.values()) + list(outs.values()) if isinstance(v, torch.Tensor)}
+    return "cpu" in kinds and "cuda" in kinds
+
+
+def _on_mps(inputs: Dict, outs: Dict) -> bool:
+    """Some tensor of a check on an MPS device (a Metal kernel's buffers)."""
+    try:
+        import torch
+    except ImportError:
+        return False
+    return any(isinstance(v, torch.Tensor) and v.device.type == "mps" for v in list(inputs.values()) + list(outs.values()))
 
 
 def _host_tensors(inputs: Dict, outs: Dict) -> bool:
@@ -2066,11 +3105,32 @@ def _to_f64(v) -> np.ndarray:
     return np.asarray(v, dtype=np.float64)
 
 
+def _f32_x3(ck, opts) -> bool:
+    """True when canonical kernel ck is a float32 attention whose products take the split float16
+    path (TRUESTAR_ATTENTION_F32, default x3): not with TF32, round once math or portable tensor cores
+    (those keep their own product), and only for an attention plan."""
+    if opts.get("allow_tf32") or opts.get("math") or opts.get("portable_tc"):
+        return False
+    try:
+        from . import triton_backend as tb
+        p = tb.plan(ck)
+    except Exception:  # noqa: BLE001 (not schedulable here: generate reports it)
+        return False
+    if getattr(p, "kind", None) != "attention":
+        return False
+    # the switch lives in a torch free module: this runs for every float32 kernel, also in the torch
+    # free runtime, where truestar.compiler (attention_bwd's package) cannot be imported
+    from .f32products import f32_products
+    if f32_products() != "x3":
+        return False
+    return any(tb._dot_dtype(t.q, t.kk) == "float32" for t in p.terms) or tb._dot_dtype(p.v) == "float32"
+
+
 def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
             tune: Optional[bool] = None, deterministic: bool = False, checks=None,
             check_loads: Optional[Dict[str, tuple]] = None, library: bool = False,
             order_free: bool = False, math: str = "default", portable_tensor_cores: bool = False,
-            **hidden) -> CompiledKernel:
+            policy_invariant: bool = False, **hidden) -> CompiledKernel:
     """Compile kernel k for backend 'cuda' (Triton), 'rocm' (Triton on an AMD GPU), 'cpu'
     (numba) or 'metal' (Metal Shading Language compiled at run time on macOS, docs/METAL.md).
 
@@ -2086,8 +3146,18 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
 
     deterministic: contraction results must not depend on the launch config, and so not on the
     batch size: split K is never used, the K sum starts from a zero Triton cannot fold an epilogue
-    add into, and tuning keeps the default's K walk (see docs/KERNEL_IR.md, determinism). Every kernel is
-    deterministic run to run in either mode (no atomics; split K adds partials in a fixed order).
+    add into, and tuning keeps the default's K walk (see docs/KERNEL_IR.md, determinism).
+
+    Run to run, in either mode: the same kernel, inputs (shapes, strides, dtypes, values), options,
+    GPU model, driver, Truestar, Triton and PyTorch versions give the same output bits in every
+    call and every process, with the tune cache cold, warm, cleared or written by an older version,
+    and with tuning on or off. No kernel uses atomics; split K adds partials in a fixed order; and
+    no choice that can change bits is made by a timing (since 2026-12-03, R21-H4): tuning times
+    only parameters that keep the summation order (triton_backend.ORDER_FREE, each pick checked
+    bitwise against the default, a cached pick with another order refused), the order setting
+    parameters are the default's, a rule of the shapes and the GPU's SM count, and the library
+    slot's side (Lumen's GEMM or the Triton launch) is the route rule library.covers. Across GPU
+    models the default mode promises nothing (deterministic=True does, where measured).
 
     tune: True autotunes every GPU launch config, False never does (fixed heuristic), None
     follows TRUESTAR_TUNE (default auto: tune launches big enough to matter). Tuned configs are
@@ -2118,6 +3188,29 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     (integer matrix instructions only there, docs/CROSS_VENDOR.md). Implies deterministic. Refused,
     never downgraded: a backend other than Triton (TS1330), an NVIDIA GPU below sm_80 (TS1331), a
     dot product K block outside 16 to 128 (TS1332).
+
+    policy_invariant: every attention launch takes one config per dtype and never splits the keys,
+    so a row's bits do not depend on its query count, key count or padding. Implies deterministic.
+
+    Raises ValueError for an unknown backend and TypeError for an unknown keyword.
+
+    Args:
+        k: the Kernel.
+        backend: "cuda", "rocm", "cpu" or "metal", default "cuda".
+        allow_tf32: let float32 dot products use TF32, default False.
+        tune: True, False or None (follow TRUESTAR_TUNE), default None.
+        deterministic: make contraction results independent of the launch config, default False.
+        checks: runtime check classes such as "nan,div", default None.
+        check_loads: input name -> check classes applied where that input is loaded, default None.
+        library: allow the library slot (Lumen's GEMM) for a float32 contraction, default False.
+        order_free: turn every sum of a row reduction kernel into an order free sum, default False.
+        math: "default" or "round_once", default "default".
+        portable_tensor_cores: run 16 bit and TF32 dot products as exact tensor core blocks, default False.
+        policy_invariant: pin attention configs per dtype, default False.
+        **hidden: test and measurement hooks (``_break``, ``_sched``, ``_config``); others raise TypeError.
+
+    Returns:
+        a CompiledKernel.
     """
     of_note = None
     if order_free:
@@ -2163,6 +3256,12 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
         tcexact.check_device()   # NVIDIA below sm_80: TS1331; AMD: the int8 engine everywhere
         opts["portable_tc"] = True
         deterministic = True
+    if policy_invariant:
+        # truestar.onpolicy: every attention launch of this kernel takes one config per dtype
+        # (triton_backend.POLICY_ATTENTION), never a split KV chunk, so a row's bits do not depend
+        # on its query count, key count or padding; contractions are deterministic (no cuBLAS)
+        opts["policy_invariant"] = True
+        deterministic = True
     if deterministic:
         opts["deterministic"] = True
     chk = checks_mod.text(checks_mod.parse(checks))
@@ -2183,6 +3282,8 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     if hidden:
         raise TypeError(f"unknown compile options: {', '.join(hidden)}")
     ck, in_map, out_map = ir.canonicalize(k)
+    if be == "triton" and amd is None and _f32_x3(ck, opts):
+        opts["f32_x3"] = True     # float32 attention products as three float16 products (X3_SOURCE)
     if check_loads and chk and be == "triton":
         # input buffer name -> classes checked on every load of it (the GPU backend only)
         parts = sorted(f"{in_map[n]}:{'+'.join(c for c in checks_mod.CLASSES if c in set(cls))}"
@@ -2200,7 +3301,15 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
             _memory[key] = art
     out = CompiledKernel(k, _DEVICE_OF[be], art, ck, in_map, out_map, opts,
                          tune_mode=tune, force_config=force, library=library)
+    _progress.tick()            # one kernel more: a cold compile shows as work, not a hang (truestar.progress)
     out.order_free = of_note
+    if be == "triton" and amd is None and art.plan is not None and _driver_thread is None and prefetch_enabled():
+        try:
+            lib = out._lib_form
+        except Exception:  # noqa: BLE001 (the call computes it again and raises there)
+            lib = True
+        if lib is None:         # a kernel no library slot can take: its first call compiles Triton
+            warm_triton_driver()
     if be == "triton" and amd is None and (os.environ.get("TRUESTAR_LUMEN_DECODE") == "1"
                                            or os.environ.get("TRUESTAR_LUMEN") == "1"):
         from ..lumen import decode as lumen_decode   # opt in: Lumen decode attention (docs/LUMEN.md 12)
@@ -2217,6 +3326,11 @@ def _order_free_kernel(k: ir.Kernel):
     sums = sum(1 for r in k.reduces() if r.op == "sum")
     if not sums:
         return k, {"applied": False, "sums": 0, "reason": "no sum to rewrite"}
+    if any(b.dtype == "float64" for b in k.inputs) or any(o.dtype == "float64" for o in k.outputs):
+        # osum is a float32 algorithm (2**-40 grid, docs/ORDER_FREE_SUM.md): a float64 island's row sum
+        # keeps its exact float64 path (a policy invariant program forced it through osum and its own
+        # float64 first call check refused it)
+        return k, {"applied": False, "sums": sums, "reason": "float64 kernel: keeps its float64 sum"}
     try:
         kind = tb.plan(k).kind
     except tb.Unschedulable as e:
@@ -2226,13 +3340,36 @@ def _order_free_kernel(k: ir.Kernel):
                    "reason": f"loop shape {kind}: only row reductions take order free sums"}
     new = ir.Kernel(k.name, [ir.Output(o.name, o.axes, ir.to_order_free(o.expr), o.dtype)
                              for o in k.outputs])
+    # the sizes no input dim carries (a reduction over a symbolic batch folded with a static dim,
+    # d64xB) are bound from the same rules: before (2026-12-03) the rewrite dropped them and a same
+    # bits training step over a dynamic batch failed its first call with a ShapeError
+    for nm, rule in (getattr(k, "derived", None) or {}).items():
+        new.derive_size(nm, rule)
     return new, {"applied": True, "sums": sums, "reason": ""}
+
+
+def _sum_lengths(kernel, env: Dict[str, int], cfg=None, art=None) -> Dict[str, tuple]:
+    """{output name: (terms, chunks)} of the outputs judged by verify.sum_bound: a float32 sum of a Triton
+    contraction launched with a known config (``cfg``: its SPLIT_K gives the chunks), in float32 (no TF32).
+    Anything else (a library launch, a convolution, TF32, the CPU loops) keeps the fixed tolerance."""
+    if not cfg:
+        return {}
+    plan = getattr(art, "plan", None) if art is not None else None
+    if art is not None and (plan is None or plan.kind != "contraction" or getattr(plan, "tf32", False)):
+        return {}
+    lens = {}
+    for o in verify.bounded_sum_outputs(kernel):
+        n = o.expr.axis.size
+        n = n if isinstance(n, int) else env.get(n.name)
+        if n:
+            lens[o.name] = (int(n), int(cfg.get("SPLIT_K", 1)))
+    return lens
 
 
 def _derived_runs(k, np_in, refs, samples: int = 8):
     """{output: (rounded run, sigma)} of kernel k on these inputs (NumPy, float64): the run with every
     node rounded to float32 and the spread of ``samples`` error model runs around the float64 result
-    (reference.RoundedEvaluator, reference.ErrorModelEvaluator; docs/TOLERANCE.md, Kernels)."""
+    (reference.RoundedEvaluator, reference.ErrorModelEvaluator; docs/TOLERANCE.md, The compiled executor's first call checks)."""
     import numpy as np
     from . import verify as _v
     rr = reference.run_reference(k, np_in, reference.RoundedEvaluator)

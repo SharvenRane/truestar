@@ -1,6 +1,5 @@
 # Truestar design
 
-Author: Sharven Rane
 First written: 2026-11-23
 
 ## One line

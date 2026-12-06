@@ -23,7 +23,8 @@
   `quant_act_i8` is its per token quantizer (round half to even of x / (amax / 127)).
 * `fp8b`: FP8 E4M3 with 128 x 128 weight blocks and per token, per 128 input activation scales
   (`fp8_e4m3:b128`, the layout of block scaled FP8 checkpoints): each 128 wide K step is one
-  float32 `tl.dot`, scaled by its two scales and added; `quant_act_fp8_groups` is its quantizer.
+  float32 `tl.dot`, times its activation scale, added by one fused multiply add with its weight
+  scale (`acc = fma(dot * sa, sb, acc)`); `quant_act_fp8_groups` is its quantizer.
 
 Tile shapes are fixed per M bucket (no autotuning, no split K). `inject=` compiles a deliberately
 wrong variant of a kernel (a `BUG` constexpr) so tests can show that verification names the
@@ -76,6 +77,29 @@ def _need_cuda(t: torch.Tensor, what: str) -> None:
                                "tensor (no CPU fallback)")
 
 
+# test hook (tests/test_fp8_cast_route.py): the quantizers cast to float16 before float8, the route
+# Triton 3.7 takes below sm_90, so that route's codes are checked on any GPU
+_CAST_VIA_F16 = False
+FP8_MIN_CC = (8, 9)     # Triton's float8 E4M3 type and float8 dots (Kaggle T4 suite: fp8e4nv refused on sm_75)
+# Every float8 tl.dot here says max_num_imprecise_acc=0. Without it Triton's NVIDIA backend takes
+# 2**30 on sm_90 alone (max_num_imprecise_acc_default), and wgmma then sums the whole K loop in its
+# reduced precision float8 accumulator: the result misses the float32 accumulation error bound by
+# 3 to 6 times on an H100. With 0 (Triton 3.6 and 3.9, compiled offline for sm_90) the dot leaves
+# wgmma: float8 widens exactly to float16 and mma.sync m16n8k16 accumulates in float32, the
+# float32 accumulation the bound assumes (a value of 32 to 128 would keep wgmma and add each
+# wgmma result to a float32 sum, but a 32 term float8 partial would still be reduced precision).
+# Other targets already take 0: their PTX is byte identical with and without it
+# (tests/test_quant_sm90.py checks the argument on every float8 dot).
+
+
+def _need_cc(t: torch.Tensor, what: str, cc=FP8_MIN_CC) -> None:
+    """Refuse (TS1890) a kernel whose instructions this GPU does not have, before Triton compiles it."""
+    got = tuple(torch.cuda.get_device_capability(t.device))
+    if got < tuple(cc):
+        raise QuantKernelError(f"[TS1890] {what}: needs an NVIDIA GPU of sm_{cc[0]}{cc[1]} or newer; this "
+                               f"GPU is sm_{got[0]}{got[1]} (no other format is run in its place)")
+
+
 def _bug(kind: str, inject: Optional[str]) -> int:
     if inject is None:
         return 0
@@ -84,9 +108,28 @@ def _bug(kind: str, inject: Optional[str]) -> int:
     return BUGS[kind][inject]
 
 
-def _tiles(M: int, kind: str):
+# int4 at M >= W4_BIG_M (0.64 to 0.71x of cuBLAS, the zero point layout included):
+# the dequantization of a weight tile (nibble split, mantissa trick, zero point) is paid once per
+# BM rows, so 128 row tiles halve it per output. Candidates only: each sums every group's two dots
+# in the same K order as the 64 x 128 tile (same bits, tests/test_quant_tiles.py), and none is the
+# default until the locked pass has timed them; W4_BIG None
+# keeps the 64 x 128 tile. Two stages: three stages of a 128 x 128 tile at group 128 need 120 KB of
+# shared memory, above the 99 KB of an sm_120 block.
+W4_BIG_M = 256
+# Only the spill free tile of the four surveyed with ptxas through Triton (2026-12-01, sm_120, group
+# 128): 128 x 64 with 8 warps, 216 registers (244 with the zero point); 128 x 128 at 8 warps spilled
+# 54 to 120 bytes, 128 x 64 and 128 x 128 at 4 warps 30 to 240 bytes (tests/test_quant_tiles.py).
+W4_BIG_CANDIDATES = ((128, 64, 0, 8, 2),)
+W4_BIG = None
+
+
+def _tiles(M: int, kind: str, cc=None):
     """Fixed tile shapes per M bucket: (BM, BN, BK, warps, stages). Chosen from a sweep on an RTX
-    5070 Ti over the Llama 7B class shapes of scripts/bench_quant.py (docs/QUANT.md)."""
+    5070 Ti over the Llama 7B class shapes of scripts/bench_quant.py (docs/QUANT.md).
+
+    cc is the device capability. On (9, 0) a 64 row w8 tile lowers to wgmma and the 16 and 32
+    row tiles to mma.sync, whose float32 sums round differently, so a row's bits would depend on
+    the batch size; there every w8 bucket above 16 rows keeps the 32 row tile (mma.sync)."""
     if kind == "fp4":
         if M <= 16:
             return 16, 64, 128, 4, 3
@@ -94,6 +137,8 @@ def _tiles(M: int, kind: str):
             return 64, 64, 128, 4, 3
         return 128, 128, 128, 8, 3
     if kind == "w4":                      # BK is the group
+        if M >= W4_BIG_M and W4_BIG is not None:
+            return W4_BIG
         if M <= 16:
             return 16, 32, 0, 4, 4
         if M <= 64:
@@ -102,7 +147,7 @@ def _tiles(M: int, kind: str):
     if kind == "w8":
         if M <= 16:
             return 16, 32, 128, 4, 4
-        if M <= 64:
+        if M <= 64 or tuple(cc or ()) == (9, 0):
             return 32, 64, 128, 4, 3
         return 64, 64, 128, 4, 3
     if M <= 16:                           # fp8
@@ -136,7 +181,7 @@ if triton is not None:
                 # exact INT8 to float16: q + 128 in the mantissa of 1024, minus 1152
                 u = (b.to(tl.int16, bitcast=False) + 128) | 0x6400
                 bw = u.to(tl.float16, bitcast=True) - 1152.0
-            acc = tl.dot(a, bw, acc)
+            acc = tl.dot(a, bw, acc, input_precision="ieee")  # pinned: never TF32, whatever reaches it
         sn = rn
         if BUG == 1:
             sn = tl.minimum(rn + 1, N - 1)
@@ -203,7 +248,8 @@ if triton is not None:
                 sl = tl.load(s_ptr + il, mask=(rn < N) & (il < N * NG), other=0.0).to(tl.float32)
                 sh = tl.load(s_ptr + il + 1, mask=(rn < N) & (il + 1 < N * NG),
                              other=0.0).to(tl.float32)
-                acc += tl.dot(xl, lo) * sl[None, :] + tl.dot(xh, hi) * sh[None, :]
+                acc += (tl.dot(xl, lo, input_precision="ieee") * sl[None, :]
+                        + tl.dot(xh, hi, input_precision="ieee") * sh[None, :])  # pinned IEEE
             else:
                 gi = g
                 if BUG == 1:
@@ -212,7 +258,7 @@ if triton is not None:
                     # an off by one at the last group boundary: it reuses the previous scale
                     gi = tl.where(g == NG - 1, g - 1, g)
                 s = tl.load(s_ptr + rn * NG + gi, mask=rn < N, other=0.0).to(tl.float32)
-                part = tl.dot(xh, hi, tl.dot(xl, lo))
+                part = tl.dot(xh, hi, tl.dot(xl, lo, input_precision="ieee"), input_precision="ieee")  # pinned IEEE
                 acc += part * s[None, :]
         tl.store(y_ptr + rm[:, None] * sym + rn[None, :] * syn, acc.to(y_ptr.dtype.element_ty),
                  mask=mm & nm)
@@ -237,9 +283,9 @@ if triton is not None:
             b = tl.load(w_ptr + rn[None, :] * swn + kk[:, None] * swk,
                         mask=(rn[None, :] < N) & (kk[:, None] < K), other=0.0)
             if BUG == 4:
-                acc16 = tl.dot(a, b, acc16, out_dtype=tl.float16)
+                acc16 = tl.dot(a, b, acc16, out_dtype=tl.float16, max_num_imprecise_acc=0)
             else:
-                acc = tl.dot(a, b, acc)
+                acc = tl.dot(a, b, acc, max_num_imprecise_acc=0)  # tf32-guard: float8 operands
         if BUG == 4:
             acc = acc16.to(tl.float32)
         sx = tl.load(sx_ptr + rm, mask=rm < M, other=0.0)
@@ -269,7 +315,7 @@ if triton is not None:
                         mask=(rm[:, None] < M) & (kk[None, :] < K), other=0)
             b = tl.load(w_ptr + rn[None, :] * swn + kk[:, None] * swk,
                         mask=(rn[None, :] < N) & (kk[:, None] < K), other=0)
-            acc = tl.dot(a, b, acc, out_dtype=tl.int32)   # exact: |acc| <= 127 * 127 * K < 2^31
+            acc = tl.dot(a, b, acc, out_dtype=tl.int32)   # exact: check_i8_accumulator proved |acc| < 2^31
         sx = tl.load(sx_ptr + rm, mask=rm < M, other=0.0)
         if BUG == 2:
             sx = sx.to(tl.bfloat16).to(tl.float32)
@@ -309,16 +355,24 @@ if triton is not None:
     @triton.jit
     def _fp8b_kernel(x_ptr, sx_ptr, w_ptr, sw_ptr, y_ptr, M, N, K, KB, sxm, sxk, swn, swk,
                      sym, syn, BM: tl.constexpr, BN: tl.constexpr, B: tl.constexpr,
-                     BUG: tl.constexpr):
+                     BUG: tl.constexpr, ONE_BLOCK: tl.constexpr):
         # x fp8 [M, K], sx float32 [M, KB]; w fp8 [N, K], sw float32 [ceil(N / B), KB]; KB = K / B
+        # Per K step: part = the step's float32 dot, then acc = fma(part * sa, sb, acc): a multiply
+        # and a fused multiply add per output instead of two multiplies and an add.
+        # sa * sb is never formed on its own: two tiny scales give a subnormal or zero product even
+        # where part * sa * sb is a normal number, and the step lost that precision (
+        # a first form fma(part, sa * sb, acc)). ONE_BLOCK: BN divides B, so a tile's columns all
+        # lie in one weight block and sb is one scalar.
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BM + tl.arange(0, BM)
         rn = pid_n * BN + tl.arange(0, BN)
         rk = tl.arange(0, B)
         nb = rn // B
+        nb0 = (pid_n * BN) // B
         if BUG == 1:
             nb = tl.minimum(nb + 1, (N - 1) // B)
+            nb0 = tl.minimum(nb0 + 1, (N - 1) // B)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for kb in range(0, KB):
             kk = kb * B + rk
@@ -330,15 +384,19 @@ if triton is not None:
             if BUG == 2:
                 ka = (kb + 1) % KB
             sa = tl.load(sx_ptr + rm * KB + ka, mask=rm < M, other=0.0)
-            sb = tl.load(sw_ptr + nb * KB + kb, mask=rn < N, other=0.0)
-            part = tl.dot(a, b)
-            acc += part * sa[:, None] * sb[None, :]
+            part = tl.dot(a, b, max_num_imprecise_acc=0)  # tf32-guard: float8 operands
+            pa = part * sa[:, None]
+            if ONE_BLOCK:
+                acc = tl.fma(pa, tl.load(sw_ptr + nb0 * KB + kb), acc)
+            else:
+                sb = tl.load(sw_ptr + nb * KB + kb, mask=rn < N, other=0.0)
+                acc = tl.fma(pa, sb[None, :], acc)
         tl.store(y_ptr + rm[:, None] * sym + rn[None, :] * syn, acc.to(y_ptr.dtype.element_ty),
                  mask=(rm[:, None] < M) & (rn[None, :] < N))
 
     @triton.jit
     def _quant_fp8_groups(x_ptr, q_ptr, s_ptr, K, KB, sxm, sxk, FMAX: tl.constexpr,
-                          B: tl.constexpr):
+                          B: tl.constexpr, VIA16: tl.constexpr = False):
         row = tl.program_id(0)
         kb = tl.program_id(1)
         r = kb * B + tl.arange(0, B)
@@ -347,7 +405,9 @@ if triton is not None:
         s = tl.math.div_rn(amax, FMAX)
         tl.store(s_ptr + row * KB + kb, s)
         q = _div_odd(v, tl.where(s > 0, s, 1.0))
-        q = tl.minimum(tl.maximum(q, -FMAX), FMAX)
+        q = _fp8_clamp_grid(q, FMAX)
+        if VIA16:
+            q = q.to(tl.float16)
         tl.store(q_ptr + row * K + r, q.to(q_ptr.dtype.element_ty))
 
     @triton.jit
@@ -397,8 +457,39 @@ if triton is not None:
         return bits.to(tl.float32, bitcast=True)
 
     @triton.jit
+    def _fp8_clamp_grid(q, FMAX: tl.constexpr):
+        # saturate at +-FMAX, then _fp8_grid; a NaN stays NaN (tl.minimum and tl.maximum return
+        # the other operand for a NaN, so a NaN input became the code of -FMAX or FMAX: review
+        # 12-04), and the cast writes the format's NaN code
+        c = tl.minimum(tl.maximum(q, -FMAX), FMAX)
+        return _fp8_grid(tl.where(q != q, q, c), FMAX)
+
+    @triton.jit
+    def _fp8_grid(q, FMAX: tl.constexpr):
+        # q (float32, already clamped to +-FMAX) rounded to nearest even onto the E4M3 grid
+        # (FMAX 448: 3 mantissa bits, smallest normal exponent -6) or the E5M2 grid (FMAX 57344:
+        # 2 bits, -14), still a float32. The cast to float8 after it is then exact on every
+        # GPU. Triton 3.7 casts float32 to float8 through float16 below sm_90 (a first rounding to
+        # float16, then one to float8: wrong codes next to the float8 midpoints, AWS L40S 12-03);
+        # the cast is direct from sm_90. Every float8 value is a float16 value, so the route no
+        # longer matters. The scaling by a power of two is exact; (y + 2^23) - 2^23 is the round
+        # to nearest even of 0 <= y < 2^22; q's sign bit is kept (a negative zero stays one).
+        qb = q.to(tl.int32, bitcast=True)
+        e = ((qb >> 23) & 0xFF) - 127
+        if FMAX == 448.0:
+            qe = tl.maximum(e, -6) - 3                    # exponent of one step of the grid at |q|
+        else:
+            qe = tl.maximum(e, -14) - 2
+        step = ((qe + 127) << 23).to(tl.float32, bitcast=True)
+        inv = ((127 - qe) << 23).to(tl.float32, bitcast=True)
+        y = tl.abs(q) * inv
+        r = (y + 8388608.0) - 8388608.0
+        g = (r * step).to(tl.int32, bitcast=True) | ((qb >> 31) << 31)
+        return g.to(tl.float32, bitcast=True)
+
+    @triton.jit
     def _quant_fp8_rows(x_ptr, q_ptr, s_ptr, K, sxm, sxk, FMAX: tl.constexpr,
-                        BLOCK: tl.constexpr):
+                        BLOCK: tl.constexpr, VIA16: tl.constexpr = False):
         row = tl.program_id(0)
         r = tl.arange(0, BLOCK)
         am = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -412,7 +503,9 @@ if triton is not None:
         for k0 in range(0, K, BLOCK):
             v = tl.load(x_ptr + row * sxm + (k0 + r) * sxk, mask=k0 + r < K, other=0.0)
             q = _div_odd(v.to(tl.float32), d)
-            q = tl.minimum(tl.maximum(q, -FMAX), FMAX)
+            q = _fp8_clamp_grid(q, FMAX)
+            if VIA16:
+                q = q.to(tl.float16)
             tl.store(q_ptr + row * K + k0 + r, q.to(q_ptr.dtype.element_ty), mask=k0 + r < K)
 
     @triton.jit
@@ -449,7 +542,7 @@ if triton is not None:
             if (row == 0) & (cb == 0):
                 tl.store(ts_ptr, ts)
             bs = tl.math.div_rn(tl.math.div_rn(amax, 6.0), tl.where(ts > 0, ts, 1.0))
-            bs8 = bs.to(tl.float8e4nv)
+            bs8 = _fp8_clamp_grid(bs, 448.0).to(tl.float8e4nv)
             tl.store(s_ptr + row * (K // G) + bi, bs8, mask=bm)
             y = _div_odd(v, tl.where(ts > 0, ts, 1.0))
             u = tl.where(ts > 0, bs8.to(tl.float32), 0.0)
@@ -500,7 +593,7 @@ if triton is not None:
             s = tl.load(s_ptr + rn * NG + gi, mask=rn < N, other=0.0)
             wl = (tl.load(t_ptr + lo) * s[None, :]).to(xl.dtype)
             wh = (tl.load(t_ptr + hi) * s[None, :]).to(xh.dtype)
-            acc = tl.dot(xh, wh, tl.dot(xl, wl, acc))
+            acc = tl.dot(xh, wh, tl.dot(xl, wl, acc, input_precision="ieee"), input_precision="ieee")  # pinned IEEE
         tl.store(y_ptr + rm[:, None] * sym + rn[None, :] * syn, acc.to(y_ptr.dtype.element_ty),
                  mask=mm & nm)
 
@@ -521,7 +614,7 @@ def matmul_w8(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = None) ->
     _check_x(x, K, "int8 matmul")
     M = x.shape[0]
     y = torch.empty((M, N), device=x.device, dtype=x.dtype)
-    BM, BN, BK, nw, ns = _tiles(M, "w8")
+    BM, BN, BK, nw, ns = _tiles(M, "w8", torch.cuda.get_device_capability(x.device))
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
     _w8_kernel[grid](x, qw.data, qw.scale, y, M, N, K, x.stride(0), x.stride(1),
                      qw.data.stride(0), qw.data.stride(1), y.stride(0), y.stride(1),
@@ -584,6 +677,41 @@ def quant_act_i8(x: torch.Tensor, inject: Optional[str] = None) -> QuantAct:
     return QuantAct(parse("int8_dyn"), q, s)
 
 
+def i8_accumulator_plan(qw: QuantWeight):
+    """The range contract of the `i8` kernel's int32 accumulator for this weight (kernel/accwidth.py):
+    per output channel L1 norms of the int8 codes, computed once on the weight's device and cached
+    on the object (keyed by storage, version and shape), against the int8 activation bound 128."""
+    from ..kernel import accwidth
+    d = qw.data
+    key = (d.device.type, d.data_ptr(), d._version, tuple(d.shape))
+    hit = getattr(qw, "_acc_plan", None)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    l1 = d.to(torch.int32).abs().sum(dim=1, dtype=torch.int64).cpu().tolist() if d.numel() else [0] * d.shape[0]
+    wmax = int(d.to(torch.int32).abs().max()) if d.numel() else 0
+    plan = accwidth.plan_from_norms(l1, d.shape[1], accwidth.INT8_MAG, wmax)
+    qw._acc_plan = (key, plan)
+    return plan
+
+
+def check_i8_accumulator(xq: QuantAct, qw: QuantWeight):
+    """Refuse (TS1341) an `i8` call whose int32 accumulator could wrap. Free when the weight's plan
+    is int32 against any int8 activation (the usual case: no read of the activations); otherwise
+    this call's max |a| is read once and the triangle bound max|a| * max_n L1_n must fit int32."""
+    from ..kernel import accwidth
+    plan = i8_accumulator_plan(qw)
+    if plan.width == "int32":
+        return plan
+    x = xq.data
+    amax = int(x.to(torch.int32).abs().max()) if x.numel() else 0
+    if amax * plan.l1_max <= accwidth.INT32_MAX:
+        return plan
+    raise accwidth.AccumulatorWidthError(
+        f"int8 matmul: K = {plan.k}, max |a| = {amax} and the largest channel L1 norm "
+        f"{plan.l1_max} give a bound {amax * plan.l1_max} above 2**31 - 1: the kernel's int32 "
+        f"accumulator could wrap, so the call is refused")
+
+
 def matmul_i8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
               inject: Optional[str] = None) -> torch.Tensor:
     N, K = qw.shape
@@ -591,6 +719,7 @@ def matmul_i8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     _need_cuda(x, "int8 matmul")
     if x.dtype != torch.int8 or qw.data.dtype != torch.int8:
         raise QuantKernelError(f"int8 matmul: needs int8 operands, got {x.dtype} and {qw.data.dtype}")
+    check_i8_accumulator(xq, qw)
     M = x.shape[0]
     y = torch.empty((M, N), device=x.device, dtype=out_dtype)
     BM, BN, BK, nw, ns = _tiles(M, "fp8")
@@ -607,13 +736,15 @@ def quant_act_fp8_groups(x: torch.Tensor, block: int = 128) -> QuantAct:
     """Per token and per `block` inputs FP8 E4M3 quantization (the activation side of
     `fp8_e4m3:b128`): scale = amax / 448 per group, codes round to nearest even, saturating."""
     _need_cuda(x, "fp8 group activation quantizer")
+    _need_cc(x, "fp8 group activation quantizer")
     M, K = x.shape
     if K % block:
         raise QuantKernelError(f"fp8 block activations need K a multiple of {block}, got {K}")
     q = torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn)
     s = torch.empty((M, K // block), device=x.device, dtype=torch.float32)
     _quant_fp8_groups[(M, K // block)](x, q, s, K, K // block, x.stride(0), x.stride(1),
-                                       FMAX=448.0, B=block, num_warps=4, enable_fp_fusion=False)
+                                       FMAX=448.0, B=block, VIA16=_CAST_VIA_F16, num_warps=4,
+                                       enable_fp_fusion=False)
     return QuantAct(parse("fp8_e4m3:b128"), q, s)
 
 
@@ -622,6 +753,7 @@ def matmul_fp8_block(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     N, K = qw.shape
     x = xq.data
     _need_cuda(x, "fp8 block matmul")
+    _need_cc(x, "fp8 block matmul")
     B = qw.fmt.group
     if K % B:
         raise QuantKernelError(f"fp8 block matmul needs K a multiple of {B}, got {K}")
@@ -632,7 +764,7 @@ def matmul_fp8_block(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     _fp8b_kernel[grid](x, xq.scale, qw.data, qw.scale, y, M, N, K, K // B, x.stride(0),
                        x.stride(1), qw.data.stride(0), qw.data.stride(1), y.stride(0),
                        y.stride(1), BM=BM, BN=BN, B=B, BUG=_bug("fp8b", inject),
-                       num_warps=nw, num_stages=ns, enable_fp_fusion=False)
+                       ONE_BLOCK=B % BN == 0, num_warps=nw, num_stages=ns, enable_fp_fusion=False)
     return y
 
 
@@ -641,12 +773,13 @@ def quant_act_fp8(x: torch.Tensor, elem: str) -> QuantAct:
     codes = round to nearest even of x / scale, saturating."""
     from .formats import FP8
     _need_cuda(x, "fp8 activation quantizer")
+    _need_cc(x, "fp8 activation quantizer")
     M, K = x.shape
     dt = torch.float8_e4m3fn if elem == "e4m3" else torch.float8_e5m2
     q = torch.empty((M, K), device=x.device, dtype=dt)
     s = torch.empty((M,), device=x.device, dtype=torch.float32)
     _quant_fp8_rows[(M,)](x, q, s, K, x.stride(0), x.stride(1), FMAX=FP8[elem].max_finite,
-                          BLOCK=1024, num_warps=4, enable_fp_fusion=False)
+                          BLOCK=1024, VIA16=_CAST_VIA_F16, num_warps=4, enable_fp_fusion=False)
     return QuantAct(parse(f"fp8_{elem}:channel"), q, s)
 
 
@@ -681,6 +814,7 @@ def matmul_fp8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     N, K = qw.shape
     x = xq.data
     _need_cuda(x, "fp8 matmul")
+    _need_cc(x, "fp8 matmul")
     if x.dtype != qw.data.dtype:
         raise QuantKernelError(f"fp8 matmul: activation {x.dtype} and weight {qw.data.dtype} differ")
     M = x.shape[0]

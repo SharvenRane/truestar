@@ -40,7 +40,7 @@ from . import pytree, rng
 from .frontend.function import Executor, NativeFunction, ReferenceExecutor, emit_call
 from .ir.core import IRError, Program, Value
 from .train.edit import Editor
-from .train.optim import any_nonfinite
+from .train.optim import any_nonfinite, monitor
 
 # safetensors metadata key of the data loader position in a step checkpoint (docs/DATA.md)
 LOADER_KEY = "truestar.loader"
@@ -101,6 +101,18 @@ class TrainState:
 
 @dataclasses.dataclass
 class StepResult:
+    """What one training step did.
+
+    Args:
+        step: the step index, counted from 0, an int.
+        loss: the loss, a float.
+        grad_norm: the gradient norm the step program returned, a float.
+        lr: the learning rate used, a float.
+        skipped: the update was skipped (a non finite step under loss scaling), a bool, default False.
+        aux: the loss function's extra outputs, default None.
+        seconds: wall time of the step, a float, default 0.0.
+    """
+
     step: int
     loss: float
     grad_norm: float
@@ -299,7 +311,8 @@ class Step:
                    "float16": torch.float16}.get(precision)
             if low is None:
                 raise FitError(f"precision must be 'f32', 'bf16' or 'f16', got {precision!r}")
-            policy = AutocastPolicy(low, fp32_ops=frozenset({"log_softmax", "softmax", "layer_norm"}))
+            policy = AutocastPolicy(low, fp32_ops=frozenset({"log_softmax", "softmax", "layer_norm",
+                                                             "fused_cross_entropy"}))
             try:
                 prog = autocast(prog, policy)
             except IRError as e:
@@ -315,6 +328,9 @@ class Step:
             s_loss = e0.op("mul", prog.outputs[0], e0.op("cast", sc, dtype=prog.outputs[0].type.dtype),
                            name="scaled_loss")
             prog = e0.build([s_loss] + list(prog.outputs))
+        # nn.cross_entropy after a linear head: one op that never holds the [N, C] logits
+        from .ir.fused_ce import fuse_linear_heads
+        prog = fuse_linear_heads(prog)
         n_fwd = len(prog.outputs)
         G = train_ops.grad(prog, self._p_names, of=[0], loop_memory=loop_memory, name=f"grad_{P.name}")
         if self.split:
@@ -368,13 +384,24 @@ class Step:
         slot_vals = {s: [e.input(f"opt_{s}_{v.name}", v.type.dtype, optimizer.slot_shape(s, tuple(v.type.shape)))
                          for v in pvals] for s in slots}
         tracker = None
+        # A single device step whose update reads neither the norm nor the non finite flag (no clipping
+        # by norm, no loss scaling) computes both with ``train.optim.monitor``: each gradient's row flags
+        # and row sums of squares come out of the kernel that reads it for its update, and the rest is
+        # one reduction per distinct row count, not two to four kernels per parameter (the small flow
+        # transformer step: 546 kernels before). The parameters and optimizer state are the same bits
+        # (nothing they compute reads the norm); the flag is the same bool; the reported norm adds the
+        # same per tensor sums in another fixed order, so its last bits may differ from ``global_norm``,
+        # whose bits already depended on the executor's fusion. ``canonical_norm=True`` keeps the
+        # parameter order norm.
+        monitored = (not scaled and clip is None and not self.split and not self.shard
+                     and not self.canonical_norm)
         if scaled:
             scale = by_name["amp_scale"]
             tracker = e.input("amp_growth", torch.float64, ())
             inv = e.op("div", e.const(1.0, torch.float32), scale, name="inv_scale")
             grads = [e.op("mul", g, e.op("cast", inv, dtype=g.type.dtype)) for g in grads]
             nonfinite = any_nonfinite(e, grads)
-        elif not self.shard_gradients:
+        elif not self.shard_gradients and not monitored:
             nonfinite = any_nonfinite(e, [loss_v] + grads)
         part_out = []
         # The clipping factor and the optimizer's per step scalars have several readers in the single
@@ -415,7 +442,14 @@ class Step:
                 norm = emit_call(e, norm_fn, grads, self.clip_norm_type) if self.canonical_norm else None
                 grads, norm = emit_call(e, _optim.clip_by_global_norm, grads, float(clip), norm, self.clip_norm_type)
             else:
-                norm = emit_call(e, norm_fn, grads, self.clip_norm_type)
+                norm = None
+                if monitored and self.clip_norm_type == 2.0:
+                    monitor_grads = grads
+                else:
+                    norm = emit_call(e, norm_fn, grads, self.clip_norm_type)
+                    if monitored:     # a reported 1 or inf norm keeps its own reduction
+                        monitored = False
+                        nonfinite = any_nonfinite(e, [loss_v] + grads)
                 if clip_value is not None:
                     grads = emit_call(e, _optim.clip_by_value, grads, float(clip_value))
         ks = {}
@@ -435,6 +469,10 @@ class Step:
             new_p.append(q)
             for s in slots:
                 new_slots[s].append(sl[s])
+        if monitored:
+            # after the updates, so each gradient's row values follow its update kernel (compiler/lower.py
+            # _row_groups); the flag and the norm read nothing the update wrote
+            nonfinite, norm = monitor(e, [loss_v], monitor_grads)
         carried_new = new_p + [v for s in slots for v in new_slots[s]]
         carried_old = [pvals[i] for i in own] + [slot_vals[s][i] for s in slots for i in own]
         extra = []
@@ -648,10 +686,10 @@ class Step:
         names = [n for n in self.loss_fn.py_signature.parameters
                  if n not in (self.params_name, self.state_name) and n not in self.static]
         if len(args) > len(names):
-            raise TypeError(f"{len(args)} batch values for {len(names)} batch parameters {names}")
+            raise TypeError(f"[TS1811] {len(args)} batch values for {len(names)} batch parameters {names}")
         for n, a in zip(names, args):
             if n in call:
-                raise TypeError(f"{n} given twice")
+                raise TypeError(f"[TS1811] {n} given twice")
             call[n] = a
         return self.loss_fn.py_signature.bind(**call)
 
@@ -716,10 +754,15 @@ class Step:
         from .parallel.native import BucketSum, reduce_mean, replicas_agree
 
         dp = self.dp is not None and self.dp.world > 1
-        # with micro batches the check stays first: a replica whose rows do not split into them raises
-        # TS823 by itself, and the others would wait in a sum; with one micro batch any row count runs
-        # the same collectives, so the verdict can wait for the update
-        verdict = self._replicas_hold_equal_batches(batch, batch_kw, wait=self.accumulate > 1) if dp else None
+        # The check is judged first, before any compute. Judged before the update instead (all_gather_start),
+        # reading the replicas' row counts synchronized the host with the backward pass mid step, and
+        # the host work between the sums and the update was no longer hidden behind the GPU: 2 x T4
+        # MLP 5.80 ms a step against 4.97 with the check first (Kaggle, 11-29, different trees). At the
+        # start of a step the GPU is idle after the last step's read of its loss, so it costs one
+        # small collective there.
+        if dp and self._fresh_call("step start", ()):
+            self._meet_first_step()
+        verdict = self._replicas_hold_equal_batches(batch, batch_kw) if dp else None
         if self.shard == 2:
             ts = self._gather_params(ts)
         G = self.grad_program
@@ -763,8 +806,8 @@ class Step:
             if mb == 0:
                 aux = [o.detach() for o in outs[1:n_fwd]]
             if dp and not sums.ready:   # the first step lays the buckets out from its own results
-                if mb == 0:
-                    loss_sum, grad_sums = loss.clone(), [g.clone() for g in grads]
+                if mb == 0:   # one micro batch: its outputs are the sums (a later call could reuse them)
+                    loss_sum, grad_sums = (loss, grads) if self.accumulate == 1 else                         (loss.clone(), [g.clone() for g in grads])
                 else:
                     loss_sum = loss_sum + loss
                     grad_sums = [a + g for a, g in zip(grad_sums, grads)]
@@ -777,6 +820,7 @@ class Step:
         world = 1 if self.dp is None else self.dp.world
         count = float(self.accumulate * world)
         if dp:
+            loss_shape = loss.shape
             if not sums.ready:
                 sums.setup(loss_sum, grad_sums)
                 sums.begin()
@@ -785,7 +829,11 @@ class Step:
                     sums.add(0, i, grad_sums[i])
                 sums.add(0, -1, loss_sum)
                 sums.k = k
-            loss_m, grad_m = sums.finish(count, loss.shape, n_g)
+            # Every gradient now sits in its bucket: the backward pass's own outputs are dropped before
+            # the update runs, so a replica holds one gradient copy there (the buckets) instead of two
+            # (2026-12-01, dist04: the update's peak was the new state plus both copies).
+            outs = grads = loss = loss_sum = grad_sums = None
+            loss_m, grad_m = sums.finish(count, loss_shape, n_g)
         else:
             loss_m, grad_m = reduce_mean(self.dp, loss_sum, grad_sums, count, self.bucket_bytes)
         if verdict is not None:
@@ -808,6 +856,19 @@ class Step:
             replicas_agree(self.dp, self._p_names, outs[3:3 + self._n_params], ts.step)
         return outs, aux, uin
 
+    def _meet_first_step(self) -> None:
+        """Before the first collective of this step's first call, every replica meets the others
+        through the key value store (``DeviceComm.rendezvous``, up to FIRST_CALL_WAIT_S). Replicas reach
+        their first step at different times: a cold compile or a long load on one node, a warm cache on
+        another. Without the meeting the first replica's equal shards all gather waited for the last
+        one under the job's collective timeout (``join_from_env(timeout=...)``, 120 s by default),
+        which is meant for steady steps, and a slow but healthy start failed the job. The
+        meeting tells a slow replica from a dead one by its heartbeat: a replica that stopped answering
+        fails the meeting within the job timeout. Steady steps keep the job timeout."""
+        from .parallel.devices import meet_first_step
+
+        meet_first_step(self.dp, self, "data parallel step")
+
     def _fresh_call(self, which: str, args) -> bool:
         """True the first time this step runs program ``which`` on these argument shapes and dtypes:
         the call that runs its first call float64 checks. Every replica sees the same shapes in the
@@ -819,6 +880,14 @@ class Step:
             return False
         seen.add(key)
         return True
+
+    def _met_fresh(self, which, args, what: str, call):
+        """``call()`` of program ``which`` on ``args``, meeting the other replicas after it when it is a
+        first call (``_fresh_call`` and ``_met``). For the programs whose next collective comes from
+        outside ``_run_split``: the gradient norm shares (their all gather), the sharded update (the next
+        step's first collective) and the layers of a layer sharded step (the next layer's all gather)."""
+        fresh = self.dp is not None and self.dp.world > 1 and self._fresh_call(which, args)
+        return self._met(fresh, what, call)
 
     def _met(self, fresh: bool, what: str, call):
         """``call()``; when ``fresh`` (a call that runs its first call checks), every replica then
@@ -866,7 +935,7 @@ class Step:
         pin = [named[v.name] for v in self.parts_program.inputs]
         if getattr(self._parts_run, "binds_symbols", False):
             self._parts_run.bind(pin)
-        pouts = self._parts_run(pin)
+        pouts = self._met_fresh("parts", pin, "the gradient norm shares' first call", lambda: self._parts_run(pin))
         n = self._n_params
         row = torch.zeros(1, n + 2, dtype=torch.float64)
         row[0, 0] = 1.0 if bool(pouts[0]) else 0.0
@@ -1003,6 +1072,12 @@ class Step:
                 "max_error": max((float(cp.max_error) for cp in ran), default=0.0)}
 
     def config(self) -> Dict[str, Any]:
+        """The step's settings (loss, optimizer, clipping, precision, parameter names) as a JSON ready dict;
+        checkpoints store it, and a load checks it matches.
+
+        Returns:
+            a dict.
+        """
         cfg = {"loss": self.loss_fn.name, "optimizer": self.optimizer.config(), "clip": self.clip,
                "precision": self.precision, "params": self.params_name, "state": self.state_name}
         if self.clip_value is not None or self.clip_norm_type != 2.0:
@@ -1053,11 +1128,27 @@ class Step:
             meta[LOADER_KEY] = json.dumps(loader.state_dict(), sort_keys=True)
         return self._named(ts), meta
 
-    def load(self, path: str, device=None, loader: Any = None) -> TrainState:
+    def load(self, path: str, device=None, loader: Any = None, weights_only: bool = False) -> TrainState:
         """Read a checkpoint written by ``save`` of the same step program. Refuses another program
-        (different model, loss, optimizer settings or precision) and names every missing, extra,
-        misshapen or mistyped tensor at once. With ``loader``, restores the loader position the
-        checkpoint holds (TS1389 when it holds none; the loader's own checks give TS1382 and TS1383)."""
+        (different model, loss, optimizer settings or precision, or the same model saved by a Truestar
+        version whose step program differs) and names every missing, extra, misshapen or mistyped
+        tensor at once. With ``loader``, restores the loader position the checkpoint holds (TS1389 when
+        it holds none; the loader's own checks give TS1382 and TS1383).
+
+        Args:
+            path: the checkpoint file.
+            device: where to put the tensors (default None, as saved).
+            loader: a data loader whose position to restore (default None).
+            weights_only: True reads the parameters (and model state) of a checkpoint of another step
+                program with the same parameter names, shapes and dtypes, and starts new optimizer state
+                from them with ``init``; the step count is kept, so a schedule goes on where it was. Use
+                it to move a run to a step whose program changed (default False).
+        Returns:
+            The TrainState.
+        Raises:
+            TS764 (FitError): the checkpoint was written by another step program (without ``weights_only``).
+            TS765 (FitError): not a training checkpoint, or its tensors do not match this step.
+        """
         from .interop.safetensors import LoadReport, load_file
 
         rep = LoadReport(path)
@@ -1065,9 +1156,14 @@ class Step:
         meta = rep.metadata or {}
         if meta.get("truestar.kind") != "train_state":
             raise FitError(f"{path} is not a truestar training checkpoint (no truestar.kind=train_state metadata)", "TS765")
+        if weights_only:
+            return self._load_weights(path, data, meta, device, loader)
         if meta.get("truestar.program") != self.hash:
             raise FitError(f"{path} was written by another step program (hash {meta.get('truestar.program', '?')[:12]}, "
-                           f"this one {self.hash[:12]}); its config: {meta.get('truestar.config')}", "TS764")
+                           f"this one {self.hash[:12]}); its config: {meta.get('truestar.config')}. The model, loss, "
+                           "optimizer or precision differ, or another Truestar version built the step: to resume, "
+                           "load it with the version that wrote it, or keep its weights and start new optimizer "
+                           "state with step.load(path, weights_only=True)", "TS764")
         step = int(meta["truestar.step"])
         like = self._named(self._template())
         problems = []
@@ -1102,6 +1198,34 @@ class Step:
                                           "over the loader)")
             loader.load_state_dict(json.loads(meta[LOADER_KEY]))
         return TrainState(params, opt, step, ms, amp)
+
+    def _load_weights(self, path, data, meta, device, loader) -> TrainState:
+        """``load(weights_only=True)``: the parameters and model state of the file, new optimizer state."""
+        like = {k: v for k, v in self._named(self._template()).items()
+                if k.startswith("params") or k.startswith("model_state")}
+        problems = []
+        for k, ref in like.items():
+            if k not in data:
+                problems.append(f"missing {k}")
+            elif data[k].dtype != ref.dtype or tuple(data[k].shape) != tuple(ref.shape):
+                problems.append(f"{k}: {data[k].dtype} {list(data[k].shape)}, expected {ref.dtype} {list(ref.shape)}")
+        if problems:
+            raise FitError(f"{path} has other weights than this step: " + "; ".join(problems), "TS765")
+
+        def tree(prefix, spec):
+            def get(k):
+                x = data[k].clone()
+                return x if device is None else x.to(device)
+            if spec is None:
+                return get(prefix)
+            return pytree.unflatten(spec, [get(pth) for pth in pytree.leaf_paths(spec, prefix)])
+
+        ms = tree("model_state", self._state_tree) if self.state_name is not None else None
+        ts = self.init(tree("params", self._param_tree), ms)
+        ts.step = int(meta.get("truestar.step", 0))
+        if loader is not None and LOADER_KEY in meta:
+            loader.load_state_dict(json.loads(meta[LOADER_KEY]))
+        return ts
 
     # ------------------------------------------------------------------ replica checkpoints
 
@@ -1328,7 +1452,7 @@ def train_step(loss_fn: NativeFunction, optimizer, *, params: str = "p", state: 
     scale. Nothing is hidden inside the step, so a resumed run takes the same steps (see the module docstring).
 
     data_parallel: a communicator over the replicas (``truestar.parallel.devices.DeviceComm``, docs/TRAINING.md,
-    Multi GPU): each rank passes its own rows, the step averages loss and gradients over ranks in fixed
+    Several devices): each rank passes its own rows, the step averages loss and gradients over ranks in fixed
     buckets before clipping and the update, so every replica takes the single device step of the whole
     batch. accumulate: split the batch into that many equal micro batches, one forward and backward each.
     check_replicas: every that many steps, compare parameter fingerprints across replicas (TS824).
@@ -1346,6 +1470,10 @@ def train_step(loss_fn: NativeFunction, optimizer, *, params: str = "p", state: 
     canonical_norm: compute the gradient norm as every tensor's stored share combined in parameter order
     (``optim.canonical_norm``), one tree on every executor and in every layout. The default norm has the
     same ops, but a compiled executor may fuse them into one reduction kernel with other last bits. A
+    single device step without clipping by norm and without loss scaling (nothing in its update reads the
+    norm or the non finite flag) computes both with ``train.optim.monitor`` by default: row values
+    stored by the update kernels, then one reduction per distinct row count, so the reported norm adds
+    the per tensor sums in that fixed order; the parameters and optimizer state are the same bits. A
     step with sharded gradients or pipeline stages always computes the canonical norm, so it is bitwise
     the single device step built with ``canonical_norm=True`` on every executor, and bitwise the default
     step on the reference executor (docs/history/TRAINING_LOG.md, Sharded state).
@@ -1449,7 +1577,8 @@ def train_step(loss_fn: NativeFunction, optimizer, *, params: str = "p", state: 
 
 def fit(step: Step, state: TrainState, batches: Iterable, *, steps: Optional[int] = None, log_every: int = 0,
         checkpoint: Optional[str] = None, checkpoint_every: int = 0, async_checkpoint: bool = False,
-        on_step: Optional[Callable[[TrainState, StepResult], None]] = None) -> Tuple[TrainState, List[StepResult]]:
+        on_step: Optional[Callable[[TrainState, StepResult], None]] = None,
+        callbacks: Optional[List[Any]] = None) -> Tuple[TrainState, List[StepResult]]:
     """Run ``step`` over ``batches`` (each a tuple of positional batch values or a dict of keyword
     ones) for at most ``steps`` steps. Writes ``checkpoint`` every ``checkpoint_every`` steps and at
     the end when given. Returns the final state and one StepResult per step.
@@ -1474,6 +1603,11 @@ def fit(step: Step, state: TrainState, batches: Iterable, *, steps: Optional[int
             those of ``step.save``, and ``fit`` waits for the last write (and raises a write error)
             before it returns. Default False.
         on_step: called as ``on_step(state, result)`` after every step; default None.
+        callbacks: objects with any of ``begin(run)``, ``after_step(run, result)``, ``after_save(run, path)``
+            and ``end(run)`` (``truestar.track``: ``JsonlSink``, ``MLflowSink``, ``WandbSink`` or a
+            ``track.Callback`` subclass); each runs on rank 0 only unless it sets ``every_rank = True``.
+            ``end`` runs also when a step raises. ``after_save`` gets each checkpoint once it is on disk
+            (with ``async_checkpoint`` only the final one). Default None.
     Returns:
         ``(state, history)``: the final ``TrainState`` (``params``, ``opt``, ``step``,
         ``model_state``, ``amp``) and a list with one ``StepResult`` per step (``step``, ``loss``,
@@ -1514,31 +1648,62 @@ def fit(step: Step, state: TrainState, batches: Iterable, *, steps: Optional[int
     # a loader's position counts every batch it hands out, so the checkpoints carry it, and no batch
     # is taken that will not be trained on (a resumed run would skip it)
     loader = batches if hasattr(batches, "state_dict") and hasattr(batches, "load_state_dict") else None
+    cbs = None
+    if callbacks:
+        from . import track
+        rk, wd = track.rank_and_world()
+        run = track.FitRun(step=step, state=state, history=history, rank=rk, world=wd,
+                           config=track.environment(step), started=time.time())
+        cbs = track.Callbacks(callbacks, run)
+        cbs.call("begin")
+
+    def saved(path):
+        if cbs is not None:
+            cbs.run.state = state
+            cbs.call("after_save", path)
+
     it = iter(batches)
     i = -1
-    while steps is None or i + 1 < steps:
-        try:
-            batch = next(it)
-        except StopIteration:
-            break
-        i += 1
-        if isinstance(batch, dict):
-            state, r = step(state, **batch)
-        else:
-            state, r = step(state, *(batch if isinstance(batch, (tuple, list)) else (batch,)))
-        history.append(r)
-        if log_every and (r.step % log_every == 0):
-            print(f"step {r.step:6d}  loss {r.loss:.6f}  grad norm {r.grad_norm:.4f}  lr {r.lr:.3g}"
-                  + ("  skipped" if r.skipped else ""))
-        if checkpoint and checkpoint_every and state.step % checkpoint_every == 0:
+    try:
+        while steps is None or i + 1 < steps:
+            try:
+                batch = next(it)
+            except StopIteration:
+                break
+            i += 1
+            if isinstance(batch, dict):
+                state, r = step(state, **batch)
+            else:
+                state, r = step(state, *(batch if isinstance(batch, (tuple, list)) else (batch,)))
+            history.append(r)
+            if log_every and (r.step % log_every == 0):
+                print(f"step {r.step:6d}  loss {r.loss:.6f}  grad norm {r.grad_norm:.4f}  lr {r.lr:.3g}"
+                      + ("  skipped" if r.skipped else ""))
+            if cbs is not None:
+                cbs.run.state = state
+                cbs.call("after_step", r)
+            if checkpoint and checkpoint_every and state.step % checkpoint_every == 0:
+                (step.save_async if async_checkpoint else step.save)(checkpoint, state, loader=loader)
+                if not async_checkpoint:   # an async write may not be on disk yet: only the last one is reported
+                    saved(checkpoint)
+            if on_step is not None:
+                on_step(state, r)
+        if checkpoint:
             (step.save_async if async_checkpoint else step.save)(checkpoint, state, loader=loader)
-        if on_step is not None:
-            on_step(state, r)
-    if checkpoint:
-        (step.save_async if async_checkpoint else step.save)(checkpoint, state, loader=loader)
-    if async_checkpoint and checkpoint:
-        from .interop.safetensors import flush_saves
-        flush_saves()
+        if async_checkpoint and checkpoint:
+            from .interop.safetensors import flush_saves
+            flush_saves()
+        if checkpoint:
+            saved(checkpoint)
+    except BaseException as e:
+        if cbs is not None:
+            cbs.run.error = e
+            cbs.call("end")
+            cbs = None
+        raise
+    if cbs is not None:
+        cbs.run.state = state
+        cbs.call("end")
     return state, history
 
 

@@ -14,8 +14,8 @@ Names are `<format>:<target>`:
 | tflite:gpu-f32 | as tflite:gpu with `enforce_f32` | as tflite:cpu |
 | tflite:npu | LiteRT `CompiledModel`, NPU with CPU fallback (as the LiteRT docs write it) | LiteRT's own log (compiler plugin, dispatch library, partitions), then one compile per operator; DISPATCH_OP partitions of an AOT file |
 | pte:cpu | ExecuTorch runtime (`executorch.runtime`) | kernel calls and delegate calls in the program |
-| tsx:reference | Truestar's IR reference interpreter (float64, cast to the declared dtypes) | trivially resident |
-| tsx:cpu, tsx:cuda | Truestar's compiled executor | trivially resident |
+| tstar:reference | Truestar's IR reference interpreter (float64, cast to the declared dtypes) | trivially resident |
+| tstar:cpu, tstar:cuda | Truestar's compiled executor | trivially resident |
 
 A runtime that cannot run here is refused with the reason, never replaced by another one.
 """
@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .artifact import ONNX, PTE, TFLITE, TSX, Artifact
+from .artifact import ONNX, PTE, TFLITE, TSTAR, Artifact
 
 RUNTIMES: Dict[str, Tuple[str, str]] = {
     "ort:cpu": (ONNX, "cpu"),
@@ -51,15 +51,15 @@ RUNTIMES: Dict[str, Tuple[str, str]] = {
     "tflite:gpu-f32": (TFLITE, "gpu-f32"),
     "tflite:npu": (TFLITE, "npu"),
     "pte:cpu": (PTE, "cpu"),
-    "tsx:reference": (TSX, "reference"),
-    "tsx:cpu": (TSX, "cpu"),
-    "tsx:cuda": (TSX, "cuda"),
+    "tstar:reference": (TSTAR, "reference"),
+    "tstar:cpu": (TSTAR, "cpu"),
+    "tstar:cuda": (TSTAR, "cuda"),
 }
 
 # Which runtimes run by default for each format (the ones a user of that format reaches first).
 DEFAULTS = {ONNX: ["ort:cpu", "ort:cuda", "ort:webgpu"],
             TFLITE: ["tflite:interp", "tflite:cpu", "tflite:gpu"],
-            PTE: ["pte:cpu"], TSX: ["tsx:reference", "tsx:cuda"]}
+            PTE: ["pte:cpu"], TSTAR: ["tstar:reference", "tstar:cuda"]}
 
 
 class RuntimeUnavailable(RuntimeError):
@@ -383,12 +383,14 @@ def _quiet_fd2(into: Optional[str] = None):
     """LiteRT logs to the C stderr; keep it out of the JSON on stdout and the user's terminal.
     `into`: a file path that receives the log instead of the null device (the NPU residency is
     read from it)."""
+    # native code writes to fd 2 whatever sys.stderr is (a test runner's capture gives
+    # sys.stderr a temporary file with another descriptor)
+    fd = 2
     try:
-        fd = sys.stderr.fileno()
-    except Exception:
+        saved = os.dup(fd)
+    except OSError:
         yield
         return
-    saved = os.dup(fd)
     win = platform.system() == "Windows"
     with open(into or os.devnull, "a" if into else "w") as null:
         os.dup2(null.fileno(), fd)
@@ -487,6 +489,36 @@ def _litert_env():
     return _LITERT_ENV["env"]
 
 
+_NO_ADAPTER = re.compile(r"No adapters found|Failed to initialize WebGPU environment[^\r\n]*", re.I)
+
+
+def _no_gpu_adapter(log: str) -> Optional[str]:
+    """Why LiteRT's GPU accelerator has no device, from the log of a failed CompiledModel
+    creation; None when the log names some other cause (a real compile failure).
+
+    Args:
+        log: the native log captured while the CompiledModel was created.
+    """
+    m = _NO_ADAPTER.search(log or "")
+    if m is None:
+        return None
+    return ("LiteRT's GPU accelerator found no GPU adapter on this machine "
+            f"({m.group(0).strip()[:200]}), so the GPU runtime cannot run here")
+
+
+def _note_gpu_log(log: str) -> Optional[str]:
+    """Read one GPU CompiledModel log for a missing adapter and remember it for the process:
+    LiteRT says so once, on the first GPU compile, and fails later compiles without a word.
+
+    Args:
+        log: the native log captured while a GPU CompiledModel was created.
+    """
+    why = _no_gpu_adapter(log)
+    if why:
+        _LITERT_ENV["no_gpu"] = why
+    return why or _LITERT_ENV.get("no_gpu")
+
+
 def _release(*objs) -> None:
     import gc
 
@@ -513,6 +545,8 @@ class TfliteRuntime(Runtime):
             if not hasattr(HA, "NPU"):
                 return "this ai-edge-litert has no NPU accelerator option (LiteRT 2.x CompiledModel needed)"
         if self.target.startswith("gpu"):
+            if _LITERT_ENV.get("no_gpu"):
+                return _LITERT_ENV["no_gpu"]
             if platform.system() == "Windows" and _preload_dxc() is None:
                 return ("LiteRT's GPU accelerator (WebGPU on Direct3D 12) needs dxcompiler.dll and none "
                         "was found (set TRUESTAR_DXC_DIR, or install onnxruntime-ep-webgpu which ships one)")
@@ -571,6 +605,9 @@ class TfliteRuntime(Runtime):
                 cm = CompiledModel.from_buffer(data, options=opts, environment=env)
                 full = bool(cm.is_fully_accelerated())
         except Exception as exc:
+            why = _note_gpu_log(_read_log(model_log)) if self.requested == "gpu" else None
+            if why:
+                raise RuntimeUnavailable(why) from exc
             raise RuntimeFailed(f"LiteRT CompiledModel ({self.target}) could not compile the model: "
                                 f"{str(exc).encode('ascii', 'replace').decode()[:300]}") from exc
         ib = cm.create_input_buffers(0)
@@ -600,6 +637,8 @@ class TfliteRuntime(Runtime):
 
         info = {"engine": "CompiledModel", "fully_accelerated": full}
         mlog = _read_log(model_log)
+        if self.requested == "gpu":
+            _note_gpu_log(mlog)
         if self.target == "npu":
             info["npu"] = npu_log_facts(_LITERT_ENV.get("log", ""), mlog)
         s = Session(run, info, close)
@@ -634,15 +673,20 @@ class TfliteRuntime(Runtime):
 
         opts = (Options(HA.CPU) if self.target == "cpu" else
                 Options(HA.GPU, gpu_options=GpuOptions(enforce_f32=self.target == "gpu-f32")))
+        log = _log_path()
         try:
             env = _litert_env()
-            with _quiet_fd2():
+            with _quiet_fd2(log):
                 cm = CompiledModel.from_buffer(data, options=opts, environment=env)
                 full = bool(cm.is_fully_accelerated())
             _release(cm)
             return full
         except Exception:
             return None
+        finally:
+            text = _read_log(log)
+            if self.target != "cpu":
+                _note_gpu_log(text)
 
     def residency(self, artifact, session):
         g = artifact.graph
@@ -820,7 +864,7 @@ class PteRuntime(Runtime):
 
 # ----------------------------------------------------------------------------- Truestar export
 
-class TsxRuntime(Runtime):
+class TstarRuntime(Runtime):
     def __init__(self, name, options=None):
         super().__init__(name, options)
         self.requested = "cuda" if self.target == "cuda" else "cpu"
@@ -864,5 +908,5 @@ def make(name: str, options: Optional[Dict[str, Any]] = None) -> Runtime:
     if name not in RUNTIMES:
         raise KeyError(name)
     fmt = RUNTIMES[name][0]
-    cls = {ONNX: OrtRuntime, TFLITE: TfliteRuntime, PTE: PteRuntime, TSX: TsxRuntime}[fmt]
+    cls = {ONNX: OrtRuntime, TFLITE: TfliteRuntime, PTE: PteRuntime, TSTAR: TstarRuntime}[fmt]
     return cls(name, options)

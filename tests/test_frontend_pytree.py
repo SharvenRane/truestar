@@ -29,7 +29,7 @@ class Out(NamedTuple):
     norm: Tensor[()]
 
 
-@truestar.function
+@truestar.native
 def layer(p: Params, x: Tensor["B", 4], extra: {"scale": Tensor[()], "shift": [Tensor[3], Tensor[3]]}) -> Out:
     h = x @ p.w + p.b
     h = h * extra["scale"] + extra["shift"][0] - extra["shift"][1]
@@ -81,7 +81,7 @@ def test_mismatch_names_the_leaf(change, message):
 
 
 def test_returned_dict_and_annotation_check():
-    @truestar.function
+    @truestar.native
     def heads(x: Tensor["B", 4]) -> {"mean": Tensor["B"], "max": Tensor["B"]}:
         return {"mean": x.mean(-1), "max": ops.amax(x, -1)}
 
@@ -89,14 +89,14 @@ def test_returned_dict_and_annotation_check():
     assert list(out) == ["mean", "max"] and out["max"].tolist() == [3.0, 7.0]
 
     with pytest.raises(FrontendError, match="declares {'mean': T} but the function returns {'avg': T}"):
-        @truestar.function
+        @truestar.native
         def renamed(x: Tensor["B", 4]) -> {"mean": Tensor["B"]}:
             return {"avg": x.mean(-1)}
 
 
 def test_structure_not_made_of_tensors_is_refused_at_decoration():
     with pytest.raises(FrontendError, match="every leaf of a structured parameter must be annotated Tensor"):
-        @truestar.function
+        @truestar.native
         def mixed(x: {"a": Tensor[3], "n": 3}) -> Tensor[3]:
             return x["a"]
 
@@ -115,7 +115,7 @@ def test_structured_program_exports_and_round_trips(tmp_path):
 # ----------------------------------------------------------------------------- truestar.grad
 
 
-@truestar.function
+@truestar.native
 def rnn_loss(params: {"wx": Tensor[4, 5], "wh": Tensor[5, 5]}, x: Tensor["B", "T", 4], y: Tensor["B", 5]) -> Tensor[()]:
     h = ops.zeros((x.shape[0], 5))
     for t in range(x.shape[1]):
@@ -151,7 +151,7 @@ def test_grad_has_the_structure_of_its_parameter(T, memory):
 
 
 def test_grad_with_respect_to_several_arguments_and_a_dataclass():
-    @truestar.function
+    @truestar.native
     def loss(p: Params, x: Tensor["B", 4]) -> Tensor[()]:
         return ops.tanh(x @ p.w + p.b).sum()
 

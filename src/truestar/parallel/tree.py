@@ -353,7 +353,7 @@ def _make_opt(params, name: str, lr: float):
         return torch.optim.SGD(params, lr=lr, momentum=0.9, foreach=False)
     if name == "adamw":
         return torch.optim.AdamW(params, lr=lr, weight_decay=0.01, foreach=False)
-    raise ValueError(f"optimizer {name!r}: sgd or adamw")
+    raise ValueError(f"[TS1819] optimizer {name!r}: sgd or adamw")
 
 
 def run_step(model: nn.Module, inputs: Sequence, targets, loss, plan: Plan, *, optimizer: str = "adamw",
@@ -364,6 +364,9 @@ def run_step(model: nn.Module, inputs: Sequence, targets, loss, plan: Plan, *, o
     optimizer step). `tree=False` is the plain step: F.linear and, under tp, the rank order sums of
     truestar.parallel.runtime (for contrast with the tree)."""
     rec = StepRecord()
+    if tp > 1 and comm is not None:
+        from .devices import meet_first_step
+        meet_first_step(comm, comm, "tensor parallel step")    # before the first collective
     t0 = time.perf_counter()
     ways = odd_part(tp) if ways is None else int(ways)
     if tree:
@@ -405,7 +408,7 @@ def _run_threads(model, inputs, targets, loss, plan, tp, kw, timeout=120.0) -> L
     autograd engine thread per device, so a rank's backward collective would wait forever for a peer
     whose backward is queued behind it. CUDA ranks run as processes (ranks="gloo")."""
     if any(p.is_cuda for p in model.parameters()):
-        raise ValueError("thread ranks are CPU only (one CUDA autograd thread per device serializes the "
+        raise ValueError("[TS1819] thread ranks are CPU only (one CUDA autograd thread per device serializes the "
                          "ranks' backward passes); use ranks='gloo' with a model file")
     hub = _Hub(timeout)
     recs: List[Optional[StepRecord]] = [None] * tp

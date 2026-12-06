@@ -44,16 +44,19 @@ def test_the_cpu_reference_frees_dead_values_with_the_same_bits():
 
 def _loop_sigma(x, y, u):
     s = acc = lin = smax = None
+    ex = 0.0
     for k0 in range(0, x.shape[-1], TL.CHUNK):
         xb, yb = x[..., k0:k0 + TL.CHUNK], y[..., k0:k0 + TL.CHUNK, :]
         p, a = xb @ yb, xb.abs() @ yb.abs()
+        s0 = torch.zeros_like(p) if s is None else s
+        ex = ex + TL._chunk_square_sum(float(xb.shape[-1]), s0, p, (xb * xb) @ (yb * yb))
         s = p if s is None else s + p
         m = s.abs() + a
         acc = m.pow(2) * xb.shape[-1] if acc is None else acc + m.pow(2) * xb.shape[-1]
         lin = m * xb.shape[-1] if lin is None else lin + m * xb.shape[-1]
         smax = s.abs() if smax is None else torch.maximum(smax, s.abs())
     ok = TL._independent((x != 0).to(x.dtype) @ (y != 0).to(y.dtype), s, (x * x) @ (y * y), smax, u)
-    return torch.where(ok, u * torch.sqrt(acc), u * lin)
+    return torch.where(ok, u * torch.sqrt(torch.minimum(acc, ex)), u * lin)
 
 
 @pytest.mark.parametrize("xs,ys", [((40, 1000), (1000, 9)), ((2, 1, 6, 70), (4, 70, 5)), ((8, 33), (33, 1))])

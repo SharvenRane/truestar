@@ -1,0 +1,5 @@
+{
+  "schema": "truestar.tcprobe-records/1",
+  "note": "Reviewed probe records of AMD matrix instructions (docs/TENSOR_CORE_MODELS.md section 7). A record is added here only after review of a run of scripts/tc_probe_amd.py on the device. None exists yet: no AMD block leaves the int8 engine.",
+  "records": []
+}

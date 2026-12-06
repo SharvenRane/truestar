@@ -2,8 +2,12 @@
 
 A row is (case, dtype, arm, batch). Its status is ``equal`` (every output hash equal),
 ``different``, ``not_comparable`` (the two files did not start from the same weights or inputs),
-``error`` (one side failed) or ``only_a`` / ``only_b``. Only ``truestar_det`` rows carry a claim;
-a different one is TS743 and the comparison exits 1. Every other difference is reported as data.
+``error`` (one side failed) or ``only_a`` / ``only_b``. Only ``truestar_det`` float32 rows (TF32 off)
+carry a claim, the claim docs/CROSS_CHIP.md states (float16, bfloat16 and TF32 are not claimed there;
+the opt in ``truestar_portable`` arm claims every dtype), and only between two files of the same
+Truestar code: a different one is TS743 and the comparison exits 1. Two files of different Truestar
+code (version or commit) test no claim: their differences are listed, the claim line says so, and
+the exit status is 0. Every other difference is reported as data.
 
 Files from the first cross chip script (``{"env": ..., "results": [...]}``, cases mlp, transformer
 and resnet18 at batch 4) are read too: their cases become ``legacy_*`` with the arms
@@ -25,7 +29,11 @@ ENV_KEYS = ("gpu", "capability", "sm_count", "gpu_memory_mib", "driver", "cuda_r
 
 
 class FingerprintFileError(Exception):
-    """Not a fingerprint file (TS749)."""
+    """Not a fingerprint file (TS749).
+
+    Args:
+        message: the path and why it was refused.
+    """
 
 
 def _legacy(doc: dict) -> dict:
@@ -59,6 +67,16 @@ def _legacy(doc: dict) -> dict:
 
 
 def load(path: str) -> dict:
+    """Read a fingerprint JSON file; a file of the first cross chip script is converted to the current schema.
+
+    Args:
+        path: the JSON file written by ``truestar fingerprint --json``.
+
+    Returns:
+        The fingerprint document as a dict.
+
+    Raises FingerprintFileError when the file cannot be read, is not JSON, or has another schema.
+    """
     try:
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
@@ -84,12 +102,45 @@ def _diff_dicts(a: dict, b: dict, prefix: str = "") -> List[dict]:
     return out
 
 
+def claimed(claim: Optional[str], arm: str, dtype: str) -> bool:
+    """A row whose bits are claimed equal across GPUs: deterministic mode in float32 (TF32 off), or
+    the opt in portable tensor core arm in every dtype (docs/CROSS_CHIP.md, docs/PORTABLE_TC.md)."""
+    return claim == "bitwise" and (arm != "truestar_det" or dtype == "float32")
+
+
+def other_code(ea: dict, eb: dict) -> Optional[str]:
+    """Why two fingerprints come from different Truestar code (version or commit; a short commit
+    matches its full form), or None when they do not, or when it is not recorded."""
+    va, vb = ea.get("truestar"), eb.get("truestar")
+    if va and vb and va != vb:
+        return f"Truestar {va} against {vb}"
+    ca, cb = (ea.get("git") or {}).get("commit"), (eb.get("git") or {}).get("commit")
+    if ca and cb and not (str(ca).startswith(str(cb)) or str(cb).startswith(str(ca))):
+        return f"commit {str(ca)[:8]} against {str(cb)[:8]}"
+    return None
+
+
 def _configs(g: dict) -> Dict[Tuple[str, str], dict]:
     return {(c["step"], json.dumps(c["shapes"])): c for c in g.get("configs", [])}
 
 
 @dataclass
 class Comparison:
+    """What differs between two fingerprints: environment, settings, data and the output bits per row.
+
+    Args:
+        a_name: the label of the first file (its path for :func:`compare_files`).
+        b_name: the label of the second file.
+        a_env: the ``env`` dict of the first fingerprint.
+        b_env: the ``env`` dict of the second fingerprint.
+        env_diff: one dict per environment key that differs, with ``key``, ``a`` and ``b``.
+        settings_diff: one dict per setting that differs, with ``where``, ``key``, ``a`` and ``b``.
+        data: per case, whether the weights and the inputs hash equal on both.
+        rows: one dict per (case, dtype, arm, batch) with its ``status`` (equal, different, error,
+            not_comparable, only_a, only_b) and ``claim``.
+        issues: the TS74x codes found, each a dict with ``code`` and ``message``.
+    """
+
     a_name: str
     b_name: str
     a_env: dict
@@ -102,9 +153,11 @@ class Comparison:
 
     @property
     def claim_ok(self) -> bool:
+        """False when a claimed row (truestar_det, bitwise) gave different bits on the two machines (TS743)."""
         return not any(i["code"] in ("TS743",) for i in self.issues)
 
     def summary(self) -> Dict[str, Dict[str, int]]:
+        """Per arm, the number of rows with each status, for example ``{"eager": {"equal": 3}}``."""
         out: Dict[str, Dict[str, int]] = {}
         for r in self.rows:
             s = out.setdefault(r["arm"], {})
@@ -112,14 +165,23 @@ class Comparison:
         return out
 
     def as_dict(self) -> dict:
+        """The comparison as a JSON ready dict: both environments, the diffs, the summary, rows and issues."""
         return {"a": {"file": self.a_name, **{k: self.a_env.get(k) for k in ENV_KEYS},
                       "commit": (self.a_env.get("git") or {}).get("commit")},
                 "b": {"file": self.b_name, **{k: self.b_env.get(k) for k in ENV_KEYS},
                       "commit": (self.b_env.get("git") or {}).get("commit")},
-                "claim_ok": self.claim_ok, "env_diff": self.env_diff, "settings_diff": self.settings_diff,
+                "claim_ok": self.claim_ok, "claim_tested": self.claim_tested,
+                "other_code": other_code(self.a_env, self.b_env), "env_diff": self.env_diff, "settings_diff": self.settings_diff,
                 "data": self.data, "summary": self.summary(), "rows": self.rows, "issues": self.issues}
 
+    @property
+    def claim_tested(self) -> bool:
+        """False when the two files come from different Truestar code: no claim covers that."""
+        return other_code(self.a_env, self.b_env) is None
+
     def to_text(self) -> str:
+        """A human readable report: the two machines, what differs, a line per row that is not equal, the
+        issues, and whether the claim holds, is broken or was not tested."""
         def who(env):
             return (f"{env.get('gpu')} (cc {env.get('capability')}, {env.get('sm_count')} SMs), "
                     f"torch {env.get('torch')}, Triton {env.get('triton')}, CUDA {env.get('cuda_runtime')}, "
@@ -153,13 +215,29 @@ class Comparison:
         lines.append("")
         for i in self.issues:
             lines.append(f"[{i['code']}] {i['message']}")
-        lines.append("claim (truestar_det bitwise equal on both): " + ("holds" if self.claim_ok else "BROKEN"))
+        why = other_code(self.a_env, self.b_env)
+        lines.append("claim (truestar_det float32 bitwise equal on both): "
+                     + (f"not tested, the files come from different Truestar code ({why}); compare two "
+                        "fingerprints of one version" if why else "holds" if self.claim_ok else "BROKEN"))
         return "\n".join(lines)
 
 
 def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Comparison:
+    """Compare two fingerprint documents row by row and collect the TS742 to TS748 issues.
+
+    Args:
+        a: the first fingerprint document (from :func:`load` or :func:`run`).
+        b: the second fingerprint document.
+        a_name: the label of ``a`` in the report.
+        b_name: the label of ``b`` in the report.
+
+    Returns:
+        A :class:`Comparison`. Rows of a case whose weights or inputs differ are ``not_comparable``;
+        no row carries a claim when the two files come from different Truestar code.
+    """
     ea, eb = a.get("env", {}), b.get("env", {})
     cmp = Comparison(a_name, b_name, ea, eb)
+    code_differs = other_code(ea, eb) is not None
     cmp.env_diff = [{"key": k, "a": ea.get(k), "b": eb.get(k)} for k in ENV_KEYS if ea.get(k) != eb.get(k)]
     ga, gb = (ea.get("git") or {}), (eb.get("git") or {})
     if ga.get("commit") != gb.get("commit"):
@@ -192,7 +270,8 @@ def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Compariso
             for r in g["rows"]:
                 cmp.rows.append(dict(base, batch=r["batch"], claim=g["claim"], status="only_a" if g2 is None else "only_b"))
             continue
-        claim = "bitwise" if "bitwise" in (g1.get("claim"), g2.get("claim")) else "none"
+        claim = ("bitwise" if any(claimed(g.get("claim"), arm, dtype) for g in (g1, g2)) and not code_differs
+                 else "none")
         for d in _diff_dicts(g1.get("settings", {}), g2.get("settings", {})):
             if (arm, dtype, d["key"]) not in settings_seen:
                 settings_seen.add((arm, dtype, d["key"]))
@@ -247,8 +326,10 @@ def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Compariso
                            + ", ".join(sorted({f"{d['where']} {d['key']}" for d in cmp.settings_diff}))[:600]})
     unclaimed = sum(1 for r in cmp.rows if r["status"] == "different" and r["claim"] != "bitwise")
     if unclaimed:
-        cmp.issues.append({"code": "TS746", "message": f"{unclaimed} rows of arms without a claim (eager, "
-                                                       f"inductor, truestar_default) differ; recorded, not a finding"})
+        cmp.issues.append({"code": "TS746", "message": f"{unclaimed} rows without a claim (eager, inductor, "
+                                                       f"truestar_default, deterministic half precision or TF32, "
+                                                       f"or files of different Truestar code) differ; recorded, "
+                                                       f"not a finding"})
     only = sum(1 for r in cmp.rows if r["status"] in ("only_a", "only_b"))
     if only:
         cmp.issues.append({"code": "TS748", "message": f"{only} rows are in one file only"})
@@ -256,12 +337,29 @@ def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Compariso
 
 
 def compare_files(path_a: str, path_b: str) -> Comparison:
+    """:func:`load` two fingerprint files and :func:`compare` them, labelled with their paths.
+
+    Args:
+        path_a: the first fingerprint JSON file.
+        path_b: the second fingerprint JSON file.
+
+    Raises FingerprintFileError when either file is not a fingerprint.
+    """
     return compare(load(path_a), load(path_b), path_a, path_b)
 
 
 def match_table(docs: List[Tuple[str, dict]], arm: str = "truestar_det") -> List[dict]:
     """For several fingerprints: per (case, dtype, batch) of ``arm``, the output hash prefix on each,
-    used to build the table in docs/CROSS_CHIP.md."""
+    used to build the table in docs/CROSS_CHIP.md.
+
+    Args:
+        docs: (name, fingerprint document) pairs; the name labels that machine's column.
+        arm: the arm whose rows are tabulated.
+
+    Returns:
+        One dict per (case, dtype, batch) with ``cells`` (name to the first 8 hex digits of each output
+        hash, joined by commas, or ``"error"``) and ``all_equal`` (every document has the row and all cells match).
+    """
     keys: Dict[Tuple, Dict[str, Optional[str]]] = {}
     for name, doc in docs:
         for g in doc.get("groups", []):

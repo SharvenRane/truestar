@@ -493,8 +493,11 @@ def test_fused_plan_of_a_llama_step():
     exact, _ = _specs(step)
     assert not any(s.rows for s in exact)
     assert len(new) < len(exact) <= len(old) - 40, (len(old), len(exact), len(new))
-    assert sum(1 for s in exact if s.roots and len(s.roots) == 2 and {"any", "sum"} <= set(_ops(s))
-               and "expm1" not in _ops(s)) == 15
+    # the row flags and row sums of each matrix gradient (train/optim.py monitor): one kernel per
+    # pair, or one per weight shape once the pairs of one shape are bundled (Lowering._row_bundles);
+    # a scalar flag next to a scalar sum is the monitor tail (Lowering._reduction_pairs)
+    assert sum(1 for s in exact if s.roots and {"any", "sum"} <= set(_ops(s)) and "expm1" not in _ops(s)
+               for r in s.roots if r.node is not None and r.node.op == "any" and r.shape) == 15
     assert len(new) <= len(old) - 50, (len(old), len(new))
     layouts = lambda steps: sum(1 for s in steps if s.kind == "layout")     # noqa: E731
     assert layouts(new_steps) <= layouts(old_steps) - 12
@@ -528,9 +531,11 @@ def test_fused_plan_of_a_llama_step():
     # every matrix gradient's row flags and row sums of squares come from one row program (two
     # outputs per row, one pass over the gradient); the update stays a pointwise kernel, which
     # measured faster than an update that also reduces (triton_backend.POINTWISE_ELEMS)
-    rowpairs = [s for s in new if s.roots and len(s.roots) == 2 and {"any", "sum"} <= set(_ops(s))
-                and "expm1" not in _ops(s)]
-    assert len(rowpairs) == 15 and all([r.kind for r in s.roots] == ["b", "f"] for s in rowpairs)
+    # (gradients of one shape share one such program: Lowering._row_bundles, flag then sum per gradient)
+    rowpairs = [s for s in new if s.roots and len(s.roots) % 2 == 0 and {"any", "sum"} <= set(_ops(s))
+                and "expm1" not in _ops(s) and all(r.shape for r in s.roots)]
+    assert sum(len(s.roots) // 2 for s in rowpairs) == 15
+    assert all([r.kind for r in s.roots] == ["b", "f"] * (len(s.roots) // 2) for s in rowpairs)
     assert all(tb.plan(kir.canonicalize(s.kernel)[0]).lane is None for s in rowpairs)
     # an AdamW update writes the param and its two moments; inside its weight gradient's kernel
     # (Lowering._wgrad_groups) that kernel also stores the gradient the monitoring reads
@@ -813,7 +818,10 @@ def test_fused_step_has_the_bits_of_the_unfused_step_cuda(dtype, opt):
     multi = [s for _, s in cs.cp.plan.all_steps() if type(s).__name__ == "MultiKernelStep"]
     assert multi
     if dtype == torch.bfloat16:      # every matrix gradient's row flags and row sums from one kernel
-        assert sum(1 for s in multi if len(s.outs) == 2 and {"any", "sum"} <= {n.op for n in s.nodes}) == 15
+        # (gradients of one shape share it: Lowering._row_bundles; the scalar flag and sum pairs of
+        # the monitor tail have outputs of shape () and are not counted)
+        assert sum(len(s.outs) // 2 for s in multi if len(s.outs) % 2 == 0 and {"any", "sum"} <= {n.op for n in s.nodes}
+                   and all(len(z) > 0 for z in s.outs_sizes)) == 15
 
 
 def _measure(fn):
@@ -849,7 +857,8 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     assert fused == ((2 if lce else 3) if fpstrict.installed() else 0)
     assert all(len(s.outs) == 4 for s in multi if getattr(s.ck.kernel, "wgrad_update", False))
     assert outs.count(3) == 6 - fused and outs.count(2) >= 3 and len(outs) == outs.count(2) + 6   # the weights' row values
-    assert sum(1 for s in multi if {"any", "sum"} <= {n.op for n in s.nodes} and len(s.outs) == 2) == 3
+    assert sum(1 for s in multi if {"any", "sum"} <= {n.op for n in s.nodes} and len(s.outs) == 2
+               and all(len(z) > 0 for z in s.outs_sizes)) == 3     # row pairs; the scalar monitor tail pair has shape ()
     g0 = torch.Generator().manual_seed(1)
     base = []
     for v in step.program.inputs:
@@ -887,12 +896,13 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
 
 
 @gpu
-@pytest.mark.xfail(strict=True, raises=Exception,
-                   reason="open bug (2026-11-29): with weight copies a copy (blocks.0.k.weight.lowp) moves to "
-                          "another buffer during graph capture, TS780; weight copies stay off by default")
 def test_fused_step_with_weight_copies_replays_from_a_cuda_graph_cuda():
-    # in a fresh process: whether capture moves a copy follows reference counts, which the tests
-    # run before in one process change (it failed alone and passed after the file's other GPU tests)
+    # TS780 (fixed 12-01, train/compiled.py _same_buffer): the weight copies are written to new
+    # tensors on every call; a copy whose new tensor got its old block back from the caching
+    # allocator was taken for an in place write, and capture (its own pool) then moved it. Which
+    # copies did followed the plan's allocation order: this test xfailed at e3c7f4e6 and passed at
+    # 5b7b0138 with no fix. Strict now. In a fresh process: the allocation pattern before capture
+    # follows what ran before in the process.
     import subprocess
     import sys
     here = os.path.dirname(os.path.abspath(__file__))

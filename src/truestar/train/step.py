@@ -26,7 +26,8 @@ from .amp import AutocastPolicy, LossScaler, autocast, stochastic_round
 from .distributed import all_reduce_mean
 from .edit import Editor, _numel, inputs_to_group, params_to_inputs
 from .losses import Loss, attach_loss
-from .optim import ROW, Optimizer, any_nonfinite, clip_by_global_norm, global_norm, monitor
+from .optim import ROW, Optimizer, any_nonfinite, clip_by_global_norm, global_norm
+from .optim import monitor as monitor_grads
 
 N_HEAD = 3  # loss, grad_norm, nonfinite
 
@@ -155,7 +156,7 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
                      amp: Optional[AutocastPolicy] = None, scaler: Union[LossScaler, None, str] = "auto",
                      data_parallel: bool = False, name: Optional[str] = None, param_group: bool = False,
                      weights: str = "float32", sr_seed: int = 0,
-                     weight_copies: bool = False) -> TrainStep:
+                     weight_copies: bool = False, monitor: bool = True) -> TrainStep:
     """Compose forward, loss, gradient and update into one program.
 
     Args:
@@ -186,6 +187,12 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
           that passed its own float64 bar. Needs a policy with float32 master weights and no param group
           or data parallel average. Off by default while a step with copies cannot always be replayed
           from a CUDA graph (TS780: a copy moved to another buffer during capture, 2026-11-29).
+        monitor: True (default) computes ``grad_norm`` and the non finite flag over every gradient.
+          False (no loss scaler, no clipping: they read both) checks the loss alone for the flag and
+          returns ``grad_norm`` as NaN (not computed). Nothing then reads a weight gradient but its
+          update, so the compiled step updates each weight in the epilogue of the kernel that
+          computes its gradient and stores no gradient (docs/MEMORY.md, Training steps without
+          gradient monitoring). The new params and state have the bits of the monitored step.
     """
     names = _resolve_params(model, params)
     if weights not in ("float32", "bfloat16_sr"):
@@ -280,6 +287,9 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
     # pass over the gradient instead of three, compiler/lower.py _row_groups). The values are the
     # same either way; only the order of the nodes differs.
     late = scaler is None and clip_grad_norm is None
+    if not monitor and not late:
+        raise IRError("monitor=False needs scaler=None and clip_grad_norm=None: a loss scaler and a clip "
+                      "read the gradient norm or the non finite flag")
     if not late:
         if scaler is None:
             nonfinite = any_nonfinite(e, [loss_v] + grads)
@@ -302,8 +312,12 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
                                source=WEIGHT_COPY_SOURCE)
         e.source = saved
 
-    if late:
-        nonfinite, norm = monitor(e, [loss_v], grads)
+    if late and monitor:
+        nonfinite, norm = monitor_grads(e, [loss_v], grads)
+    elif late:
+        e.source = "truestar.train non finite check (the loss)"
+        nonfinite = any_nonfinite(e, [loss_v])
+        norm = e.const(float("nan"), torch.float32)
     if sr:
         e.source = "truestar.train stochastic rounding"
         new_p = [stochastic_round(e, q, sr_key, f"truestar.train.sr.{n}") for n, q in zip(names, new_p)]

@@ -15,7 +15,7 @@ from .order import mix_array
 def key_ints_batch(keys: np.ndarray, count: int, high: int, site: str = "truestar.data/aug") -> np.ndarray:
     """``key_ints`` for many keys at once: an int64 array ``[len(keys), count]``."""
     if not 1 <= high <= 1 << 31:
-        raise ValueError(f"high must be in [1, 2**31], got {high}")
+        raise ValueError(f"[TS1810] high must be in [1, 2**31], got {high}")
     k = np.asarray(keys, dtype=np.int64).reshape(-1).view(np.uint64)
     K = mix_array(mix_array(k) ^ np.uint64(rng.site_id(site)))          # rng.stream_key(key, site)
     h = mix_array(K[:, None] ^ np.arange(count, dtype=np.uint64)[None, :])

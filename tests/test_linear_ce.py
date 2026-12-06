@@ -24,7 +24,7 @@ from truestar import ir
 from truestar import train as T
 from truestar.compiler import fused_ce as CE
 from truestar.ir import fused_ce as IRCE
-from truestar.ir.forward import jvp
+from truestar.ir.forward import pushforward
 
 F64 = torch.float64
 CUDA = torch.cuda.is_available()
@@ -153,7 +153,7 @@ def test_forward_mode_reads_the_lowering():
     x, w, b, t = _data()
     prog = _loss_prog(x.shape[0], w.shape[0], x.shape[1], True)
     tx = torch.randn_like(x)
-    loss, dl = ir.run(jvp(prog, ["x"]), x, w, b, t, tx)[:2]
+    loss, dl = ir.run(pushforward(prog, ["x"]), x, w, b, t, tx)[:2]
     want = _torch(x, w, b, t, "mean")
     assert _rel(loss, want[0]) < 1e-12
     assert abs(float(dl) - float((want[1] * tx).sum())) < 1e-12 * max(1.0, abs(float(dl)))
@@ -322,6 +322,9 @@ def test_cuda_float32_results_from_16_bit_operands(dtype, tol, monkeypatch):
 
 
 @gpu
+@pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 0),
+                    reason="counts Lumen GEMM launches; below sm_80 Lumen refuses (TS1600) and Triton runs "
+                           "every product (tests/test_lumen_sm75.py)")
 @pytest.mark.parametrize("bias", [True, False])
 def test_cuda_float32_products_on_lumen_when_the_program_follows_pytorch(bias, monkeypatch):
     """A float32 program that follows PyTorch's precision (cublas=True, the old name) runs the op's
@@ -368,3 +371,32 @@ def test_every_logits_dtype_fuses_the_head_by_default(dtype, monkeypatch):
     assert fused()
     monkeypatch.setenv("TRUESTAR_LINEAR_CROSS_ENTROPY", "0")
     assert not fused()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA path")
+def test_the_planned_peak_covers_the_lumen_weight_gradient_split():
+    """The strict float32 weight gradient of a head block runs on Lumen split along the block's
+    rows (more than 256): its partials are one planned buffer, not a temporary per block the memory
+    plan misses (2 MiB over the plan on the LM step of bench_memory, 2026-12-06)."""
+    from truestar import ir, train as T
+    from truestar.compiler import compile_program
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(64, 64), nn.Tanh(), nn.Linear(64, 512)).eval()
+    names = [n for n, _ in model.named_parameters()]
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 64, 64),), dynamic_shapes=({0: Dim("B", max=64)},))
+    gp, _, _ = T.step.loss_and_grad(prog, T.CausalLM(), names)
+    g = torch.Generator().manual_seed(1)
+    inputs = [torch.randn(32, 64, 64, generator=g).cuda(), torch.randint(0, 512, (32, 64), generator=g).cuda()]
+    inputs += [dict(model.named_parameters())[n].detach().cuda() for n in names]
+    cp = compile_program(gp, "cuda", "float32", accept_ill_conditioned=True, graphs="off")
+    ref = cp(inputs)
+    cp(inputs)
+    planned = cp.memory_plan({"B": 32}).peak_bytes
+    torch.cuda.synchronize()
+    b0 = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    got = cp(inputs)
+    torch.cuda.synchronize()
+    over = torch.cuda.max_memory_allocated() - b0 - planned
+    assert over <= 64 * 1024, f"the call peaks {over} bytes over its plan"
+    assert all(torch.equal(a, c) for a, c in zip(got, ref))

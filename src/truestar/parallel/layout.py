@@ -369,4 +369,4 @@ def unshard(pieces: List[torch.Tensor], style: Style, pname: str) -> torch.Tenso
         return torch.cat([pieces[r][p * per:(p + 1) * per] for p in range(parts) for r in range(tp)], dim=0)
     if style.kind == "row" and pname == "weight":
         return torch.cat(pieces, dim=1)
-    raise ValueError("not a sharded parameter")
+    raise ValueError("[TS1819] not a sharded parameter")

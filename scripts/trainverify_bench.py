@@ -29,7 +29,7 @@ ends with ``speedup_vs_best``: the faster of the two baselines over Truestar (ov
 faster). A machine where torch.compile cannot build says so in ``compiled_error`` and the ratio is
 then against eager alone (``best_baseline`` names which). ``--baselines eager`` skips the compiled one.
 
-    python D:/dev/truestar-research/tools/gpulock.py -- python scripts/trainverify_bench.py --time
+    python <research>/tools/gpulock.py -- python scripts/trainverify_bench.py --time
         --configs resnet18:adamw:plain,resnet18:adamw:graph,resnet18:sgd:plain,resnet18:sgd:graph --json out.jsonl
 """
 

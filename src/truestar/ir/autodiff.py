@@ -191,14 +191,16 @@ def _resolve(program: Program, wrt: Sequence[Union[str, Value]]) -> List[Value]:
         v = by_name.get(w) if isinstance(w, str) else w
         if v is None or by_name.get(v.name) is not v:
             raise IRError(f"grad: {w!r} is not an input or param of program {program.name}. "
-                          f"Inputs: {[x.name for x in program.inputs]}. Params: {[x.name for x in program.params]}")
+                          f"Inputs: {[x.name for x in program.inputs]}. Params: {[x.name for x in program.params]}",
+                          code="TS023")
         if not v.type.dtype.is_floating_point:
-            raise IRError(f"grad: cannot differentiate with respect to {v.ref}: {v.type}, it is not floating point")
+            raise IRError(f"grad: cannot differentiate with respect to {v.ref}: {v.type}, it is not floating point",
+                          code="TS023")
         if any(v is u for u in out):
-            raise IRError(f"grad: {v.ref} is listed twice in wrt")
+            raise IRError(f"grad: {v.ref} is listed twice in wrt", code="TS023")
         out.append(v)
     if not out:
-        raise IRError("grad: wrt is empty, name at least one input or param")
+        raise IRError("grad: wrt is empty, name at least one input or param", code="TS023")
     return out
 
 
@@ -206,13 +208,21 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
          seed: str = "auto", name: Optional[str] = None, loop_memory: str = "auto") -> Program:
     """Transform ``program`` into a program that also returns gradients.
 
-    wrt: names (or values) of the inputs and params to differentiate with respect to.
-    of: indices of the outputs to differentiate. Default: every output.
-    seed: where the cotangent of each differentiated output comes from.
-      "auto" (default): a scalar (rank 0) output is seeded with 1, so its entries are plain
-        gradients; any other output gets a new program input holding its cotangent.
-      "input": every differentiated output gets a cotangent input.
-      "ones": every differentiated output is seeded with ones (the gradient of its sum).
+    Args:
+        program: the program.
+        wrt: names (or values) of the inputs and params to differentiate with respect to.
+        of: indices of the outputs to differentiate. Default: every output.
+        seed: where the cotangent of each differentiated output comes from.
+            "auto" (default): a scalar (rank 0) output is seeded with 1, so its entries are plain
+            gradients; any other output gets a new program input holding its cotangent.
+            "input": every differentiated output gets a cotangent input.
+            "ones": every differentiated output is seeded with ones (the gradient of its sum).
+        name: the new program's name; default ``grad_<program name>``.
+        loop_memory: where the backward of a ``loop`` gets each iteration's carried values (see
+            autodiff_cf.py and docs/AUTODIFF.md): "store" keeps them in buffers (memory grows with
+            the trip count), "recompute" reruns the forward body (constant memory, quadratic
+            compute), "auto" (default) stores when the iteration count has a bound and recomputes
+            otherwise.
 
     The returned program has
       inputs:  the original inputs, then one cotangent input per seeded output, named ``d_<output>``;
@@ -220,28 +230,24 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
                shape of its ``wrt`` value;
       params:  the original params (same names, data shared) plus constants the backward pass needs.
 
-    loop_memory: where the backward of a ``loop`` gets each iteration's carried values (see
-      autodiff_cf.py and docs/AUTODIFF.md): "store" keeps them in buffers (memory grows with the
-      trip count), "recompute" reruns the forward body (constant memory, quadratic compute),
-      "auto" (default) stores when the iteration count has a bound and recomputes otherwise.
-
     A ``wrt`` value that no differentiated output depends on gets a gradient of zeros.
     Raises UnsupportedOpError naming every op on the gradient path that has no gradient rule.
     """
     if seed not in ("auto", "input", "ones"):
-        raise IRError(f"grad: seed must be 'auto', 'input' or 'ones', got {seed!r}")
+        raise IRError(f"grad: seed must be 'auto', 'input' or 'ones', got {seed!r}", code="TS023")
     if loop_memory not in LOOP_MEMORY:
-        raise IRError(f"grad: loop_memory must be one of {list(LOOP_MEMORY)}, got {loop_memory!r}")
+        raise IRError(f"grad: loop_memory must be one of {list(LOOP_MEMORY)}, got {loop_memory!r}", code="TS023")
     wrt_values = _resolve(program, wrt)
     indices = list(range(len(program.outputs))) if of is None else list(of)
     for i in indices:
         if not isinstance(i, int) or not 0 <= i < len(program.outputs):
             raise IRError(f"grad: of={list(of)} names output {i!r}, program {program.name} has "
-                          f"{len(program.outputs)} outputs")
+                          f"{len(program.outputs)} outputs", code="TS023")
     targets = [program.outputs[i] for i in indices]
     for t in targets:
         if not t.type.dtype.is_floating_point:
-            raise IRError(f"grad: output {t.ref}: {t.type} is not floating point and cannot be differentiated")
+            raise IRError(f"grad: output {t.ref}: {t.type} is not floating point and cannot be differentiated",
+                          code="TS023")
 
     e = _Emitter(program)
     e.loop_memory = loop_memory
@@ -354,3 +360,5 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
 
 from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention_state: two results)
 _linattn_ops.register_grad_multi(MULTI_RULES)
+from . import conv_state_ops as _conv_state_ops  # noqa: E402  (causal_conv_state: two results)
+_conv_state_ops.register_grad_multi(MULTI_RULES)

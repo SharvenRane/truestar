@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as d:
 or inside a `truestar.native` function. The layer computes
 `y = x W^T + b + (alpha / rank) dropout(x) A^T B^T`, with A uniform on +-1/sqrt(d_in) (drawn at a key
 derived from the seed and the layer path) and B zero. Dropout is the keyed `ops.dropout`: its mask
-depends on the step's key and the call site only, so it is the same on every chip and after a
+depends on the step's key and the call site only, so it does not depend on the device and is the same after a
 resume. The training program has one random op per adapter, the evaluation program none. Two runs
 from the same seed and batches give bit identical adapters (`lora.assert_bitwise`, TS1377).
 

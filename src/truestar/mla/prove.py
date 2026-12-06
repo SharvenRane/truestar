@@ -26,6 +26,16 @@ TOL = 1e-9     # relative to a point's largest magnitude; a correct absorption m
 
 @dataclass
 class AbsorptionReport:
+    """The result of ``prove_absorption``.
+
+    Args:
+        tol: the relative bound per point.
+        steps: the decode steps asked for.
+        points: one ``(step, name, relative difference)`` per compared point (each layer's latent
+            cache and attention output, then the logits).
+        first_bad: the first point over ``tol``, None when all held.
+    """
+
     tol: float
     steps: int
     points: List[tuple] = field(default_factory=list)    # (step, name, relative difference)
@@ -33,13 +43,16 @@ class AbsorptionReport:
 
     @property
     def ok(self) -> bool:
+        """True when no point exceeded ``tol``."""
         return self.first_bad is None
 
     @property
     def worst(self) -> float:
+        """The largest relative difference over all points; raises ValueError when there are none."""
         return max(p[2] for p in self.points)
 
     def message(self) -> str:
+        """A one line summary: the point count and worst difference, or the TS1201 text naming the first bad point."""
         if self.ok:
             return (f"absorbed MLA decode equals the expanded decode in float64 at {len(self.points)} points over "
                     f"{self.steps} steps (worst relative difference {self.worst:.2e}, bound {self.tol:.0e})")
@@ -50,7 +63,11 @@ class AbsorptionReport:
 
 
 class MLAAbsorptionError(AssertionError):
-    """TS1201: the absorbed decode does not compute the expanded decode in float64."""
+    """TS1201: the absorbed decode does not compute the expanded decode in float64.
+
+    Args:
+        report: the failing ``AbsorptionReport``; kept as ``.report``, its ``message()`` is the error text.
+    """
     code = "TS1201"
 
     def __init__(self, report: AbsorptionReport):
@@ -66,7 +83,23 @@ def _rel(a, b) -> float:
 def prove_absorption(model: MLAModel, prompt: torch.Tensor, steps: int = 4, capacity: Optional[int] = None,
                      tol: float = TOL, raise_on_error: bool = True, mode: str = "absorb") -> AbsorptionReport:
     """Prompt [B, T] plus ``steps - 1`` greedy tokens, in float64 on the model's device. ``mode`` is
-    the absorbed mode checked against the expanded one: ``"absorb"`` or ``"fused"`` (mla/latent.py)."""
+    the absorbed mode checked against the expanded one: ``"absorb"`` or ``"fused"`` (mla/latent.py).
+
+    Args:
+        model: the MLA model; a float32 model is deep copied to float64, a float64 one is used as is.
+        prompt: int64 ids [B, T].
+        steps: decode steps compared (the prompt step counts as one).
+        capacity: cache capacity; None is ``T + steps``.
+        tol: relative bound per point, against that point's largest magnitude.
+        raise_on_error: raise ``MLAAbsorptionError`` when a point exceeds ``tol``.
+        mode: the absorbed mode compared with ``"expand"``.
+
+    Returns:
+        The ``AbsorptionReport``; comparison stops at the step of the first bad point.
+
+    Raises:
+        MLAAbsorptionError: TS1201, when a point exceeds ``tol`` and ``raise_on_error`` is set.
+    """
     m = model if next(model.parameters()).dtype == F64 else copy.deepcopy(model).double()
     dev = next(m.parameters()).device
     b, t0 = prompt.shape

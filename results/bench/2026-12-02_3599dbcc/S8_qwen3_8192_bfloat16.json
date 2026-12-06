@@ -1,0 +1,143 @@
+{
+ "torch": "2.11.0+cu128",
+ "transformers": "5.24.0",
+ "gpu": "NVIDIA GeForce RTX 5070 Ti",
+ "rows": [
+  {
+   "family": "qwen3",
+   "T": 8192,
+   "E": 64,
+   "k": 8,
+   "H": 2048,
+   "I": 768,
+   "dtype": "bfloat16",
+   "ts_forward_verified": {
+    "max_error": 0.012792017024562381,
+    "bar": 0.1,
+    "near_ties": [
+     {
+      "op": "topk",
+      "count": 1785,
+      "max_margin": 0.06854086026972786,
+      "noise": 0.004247078864555218
+     }
+    ]
+   },
+   "ts_train_end_to_end_refusal": "raising. A larger page file also helps. Run the first call on a machine with more memory, or on a CUDA device (TRUESTAR_VERIFY_DEVICE=gpu), lower TRUESTAR_VERIFY_MEMO_MB or TRUESTAR_VERIFY_BLOCK_MB, or set TRUESTAR_VERIFY=0 to skip verification (docs/VERIFY_COST.md).); the result is not returned.\n  fix: every region matched alone, so the error grows across regions or a value is stored narrower than declared. Try float32 or verify=\"all\" to see the region errors; `accept_ill_conditioned=True` only when an independent float32 run is as far from float64 (docs/COMPILER.md, Ill conditioned outputs).",
+   "ts_compile_s": 383.19395590000204,
+   "ts_bitwise_two_runs": true,
+   "ts_bitwise_graph_replay": true,
+   "ts_fp64_rel_out": 0.21923994901957852,
+   "ts_fp64_rel_grads": {
+    "x": 0.22282617098958973,
+    "experts.gate_up_proj": 0.1487237801116432,
+    "experts.down_proj": 0.14633133502008333,
+    "gate.weight": 0.06125962521275913
+   },
+   "hf_eager_fp64_same_routes_rel_out": 0.013465447233496141,
+   "routing_tokens_differing_from_fp64": 181,
+   "hf_eager_fp64_rel_out": 0.21923994901957852,
+   "hf_eager_fp64_rel_grads": {
+    "x": 0.2232013505519134,
+    "experts.gate_up_proj": 0.1487237801116432,
+    "experts.down_proj": 0.14633133502008333,
+    "gate.weight": 0.0633187896056396
+   },
+   "hf_eager_bitwise_two_runs": true,
+   "hf_grouped_mm_bitwise_two_runs": true,
+   "hf_compile_fwd_mode": "max-autotune",
+   "hf_compile_fwd_rel_to_eager": 0.004329004329004329,
+   "hf_compile_fwd_tokens_off_eager": 0.0,
+   "hf_compile_fwd_compile_s": 22.406866100005573,
+   "hf_compile_fwd_rejected": {},
+   "forward": {
+    "ts_compiled": {
+     "median": 9.592112064361572,
+     "p10": 9.566240310668945,
+     "p90": 10.116288185119629,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 34.60777473449707,
+     "p10": 33.80441665649414,
+     "p90": 36.377471923828125,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 10.442512035369873,
+     "p10": 10.119359970092773,
+     "p90": 10.95199966430664,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 15.913280010223389,
+     "p10": 15.821215629577637,
+     "p90": 16.548288345336914,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 36.023088455200195,
+     "p10": 33.989952087402344,
+     "p90": 41.26579284667969,
+     "n": 30
+    }
+   },
+   "hf_compile_train_mode": "max-autotune-no-cudagraphs",
+   "hf_compile_train_rel_to_eager": 0.0030120481927710845,
+   "hf_compile_train_tokens_off_eager": 0.0,
+   "hf_compile_train_compile_s": 4.865591299982043,
+   "hf_compile_train_rejected": {
+    "max-autotune": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or ",
+    "max-autotune + cudagraph_mark_step_begin": "RuntimeError: Trying to backward through the graph a second time (or directly access saved tensors after they have already been freed). Saved intermediate values of the graph are freed when you call .backward() or "
+   },
+   "train": {
+    "ts_compiled": {
+     "median": 48.67607879638672,
+     "p10": 33.31711959838867,
+     "p90": 54.16883087158203,
+     "n": 30
+    },
+    "hf_eager": {
+     "median": 1606.55419921875,
+     "p10": 1536.9554443359375,
+     "p90": 1875.3778076171875,
+     "n": 30
+    },
+    "ts_kernel": {
+     "median": 129.09388732910156,
+     "p10": 29.7893123626709,
+     "p90": 145.40774536132812,
+     "n": 30
+    },
+    "hf_grouped_mm": {
+     "median": 1225.0263671875,
+     "p10": 55.94095993041992,
+     "p90": 1278.111572265625,
+     "n": 30
+    },
+    "hf_compile": {
+     "median": 1596.1856689453125,
+     "p10": 1558.740234375,
+     "p90": 1675.646484375,
+     "n": 30
+    }
+   },
+   "forward_roofline": {
+    "expert_flops": 618475290624.0,
+    "ts_tflops": 64.47748801037012,
+    "peak_frac": 0.532871801738596,
+    "weight_bytes": 603979776,
+    "min_time_ms_compute": 5.111366038214876,
+    "min_time_ms_weights": 2.01326592
+   },
+   "train_roofline": {
+    "expert_flops": 1855425871872.0,
+    "ts_tflops": 38.117817165045146,
+    "peak_frac": 0.315023282355745,
+    "weight_bytes": 603979776,
+    "min_time_ms_compute": 15.334098114644627,
+    "min_time_ms_weights": 6.03979776
+   }
+  }
+ ]
+}

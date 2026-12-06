@@ -1,6 +1,6 @@
 # Runtime: host overhead and CUDA graphs
 
-Author: Sharven Rane. First written 2026-11-24. Code: `src/truestar/runtime/`, benchmark
+First written 2026-11-24. Code: `src/truestar/runtime/`, benchmark
 `scripts/bench_overhead.py`, tests `tests/test_runtime.py`.
 
 Question this answers: where does Python cost time when Truestar launches kernels, how much of it
@@ -200,7 +200,7 @@ When to revisit (the condition, with the number to watch):
   is the one thing a small C++ extension would buy. Until then, `static=` and the static buffers
   avoid the copies from Python.
 
-## Lean launch (2026-11-27, branch wt/gapinfer)
+## Lean launch (2026-11-27)
 
 An ordinary compiled call (automatic graphs off, or the first two calls at a signature) launches
 every kernel from Python. Two changes in `kernel/compiler.py` cut that cost; neither changes a bit.
@@ -222,12 +222,12 @@ Setting `truestar.kernel.compiler._LEAN[0] = False` restores the old path, for m
 tests and scripts/bench_gapinfer.py do; the environment switch was removed on 2026-11-28).
 Tests: tests/test_lean_launch.py (8 of its 13 fail on the code before the change).
 
-### Bound launch (2026-11-29, branch wt/launchpath)
+### Bound launch (2026-11-29)
 
 The first verified `run_args` call of a signature builds a closure (`_bind_launch`) that holds what
 used to be worked out on every call from the signature alone: the argument positions, the output
 shapes and dtypes, the device, and for a library slot step the view geometry and the argument
-positions of the factors, bias and residual. Since wt/gemm32 that step is one Lumen launch with
+positions of the factors, bias and residual. Since Lumen's float32 GEMM became the default, that step is one Lumen launch with
 the fused epilogue (the cuBLAS call is removed), the same launch the unbound path makes, so the
 bits are the same; where Lumen does not take a call's operands the unbound path runs the Triton
 launch. A program call reads `TRUESTAR_VERIFY` and `TRUESTAR_LUMEN`

@@ -133,7 +133,7 @@ def summary(layer: Layer, name: str = None) -> Summary:
             raise AssertionError("a non layer must be refused")
     """
     if not isinstance(layer, Layer):
-        raise TypeError(f"summary takes a truestar.nn layer, got {type(layer).__name__}")
+        raise TypeError(f"[TS1803] summary takes a truestar.nn layer, got {type(layer).__name__}")
     rows = _rows(layer, "params") + _rows(layer, "state")
     return Summary(name or type(layer).__name__, tuple(rows))
 

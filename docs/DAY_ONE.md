@@ -1,6 +1,6 @@
 # Day one on a new chip
 
-Author: Sharven Rane. Written 2026-11-28.
+Written 2026-11-28.
 
 When time on a new accelerator becomes available, one command gives one result row: every case
 verified against float64 on its first call, checked bitwise run to run and batch invariant, and timed
@@ -93,7 +93,7 @@ PYTHONPATH=src python3 scripts/dayone.py --platform metal --out dayone-m2
 PYTHONPATH=src python3 scripts/metal_e2e.py --json metal-e2e.json
 ```
 
-The Metal backend emits `fp contract(off)` (NEXT_QUEUE smallfix); the first real Mac day should
+The Metal backend emits `fp contract(off)`; the first real Mac day should
 confirm that the bits stay the same with contraction off, and that erf meets its bar (METAL.md
 section 6). No bfloat16 case on Metal.
 

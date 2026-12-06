@@ -1,8 +1,7 @@
 # Docs site for Truestar. Built locally with `mkdocs build --strict`; not deployed anywhere.
 # GitHub Pages: .github/workflows/docs.yml (manual dispatch only). Read the Docs: .readthedocs.yaml.
-# See docs/LAUNCH_CHECKLIST.md for the owner steps before either goes live.
 site_name: Truestar
-site_description: "The same answer on every chip: find where an ML model's results diverge across backends."
+site_description: "An ML framework whose compiled programs are checked against float64: find where a model's results diverge across backends and chips."
 site_author: Sharven Rane
 site_url: https://sharvenrane.github.io/truestar/
 repo_url: https://github.com/SharvenRane/truestar
@@ -16,12 +15,9 @@ theme:
   name: readthedocs
   navigation_depth: 3
 
-# Internal notes and unfiled upstream drafts stay in the repo but out of the site.
+# Unfiled upstream drafts stay in the repo but out of the site.
 exclude_docs: |
   upstream/
-  STRATEGY.md
-  IDEA_LOG.md
-  PUBLICATION_REVIEW.md
 
 validation:
   links:
@@ -32,15 +28,18 @@ validation:
 
 nav:
   - Home: index.md
+  - The first ten minutes: FIRST_TEN_MINUTES.md
   - Getting started: GETTING_STARTED.md
   - Switching to Truestar: SWITCHING.md
   - Porting from PyTorch: PORTING.md
   - Tutorials:
       - Overview: tutorials/index.md
-      - The first ten minutes: tutorials/first_steps.md
+      - First steps: tutorials/first_steps.md
       - Train a model: tutorials/train.md
       - Clip, accumulate, schedule, resume: tutorials/train_options.md
       - Find the op behind a NaN: tutorials/debug_step.md
+      - Read a refused result: tutorials/debug_mismatch.md
+      - Where time and error go: tutorials/profile.md
       - Fine tune with LoRA: tutorials/finetune.md
       - A Hugging Face checkpoint: tutorials/huggingface.md
       - A quantized checkpoint: tutorials/quantized.md
@@ -68,6 +67,8 @@ nav:
       - truestar.diag: api/truestar_diag.md
       - truestar.customop: api/truestar_customop.md
       - truestar.runtime: api/truestar_runtime.md
+      - truestar.track: api/truestar_track.md
+      - truestar.manifest: api/truestar_manifest.md
       - truestar.codes: api/truestar_codes.md
   - Error codes and fixes: ERRORS.md
   - Environment switches: SWITCHES.md
@@ -93,14 +94,22 @@ nav:
       - Port check: PORT_CHECK.md
       - Engines and other frameworks as ports: PORT_ENGINES.md
       - Kernel check and verified autotune: KERNEL_CHECK.md
+      - Judge a foreign kernel: VERIFY.md
+      - Numerics bisect and bits gate: BISECT.md
+      - Vendor migration audit: MIGRATE_CHECK.md
+      - Evaluation certificates: EVAL_CERT.md
       - Derived tolerances: TOLERANCE.md
+      - How speed is measured: BENCHMARKING.md
       - Export and run: EXPORT.md
       - Verified fixes: FIX.md
       - Low precision range: RANGE.md
+      - Rounding models and slope tests for verifiers: ROUNDING_MODEL.md
       - Precision planner: PRECISION.md
       - RL trainer and sampler pair: RL_PAIR.md
       - Simulated devices, size sweeps, special values: DEVICES.md
       - Parallel layouts: PARALLEL.md
+      - Exact distributed training: DISTRIBUTED.md
+      - Mixed vendor all reduce: MIXED_VENDOR_ALLREDUCE.md
       - Training spikes and replay: SPIKES.md
       - Cross chip fingerprint: CROSS_CHIP.md
       - Prefix cache check: PREFIX_CHECK.md
@@ -116,8 +125,11 @@ nav:
       - Custom ops: CUSTOM_OPS.md
       - IR: IR.md
       - Autodiff: AUTODIFF.md
-      - vmap and forward mode: TRANSFORMS.md
+      - Batching and forward mode: TRANSFORMS.md
       - Interop (DLPack, safetensors): INTEROP.md
+      - Safe loading: SAFE_LOADING.md
+      - Experiment tracking: TRACKING.md
+      - Signed releases and certificates: RELEASES.md
       - Training: TRAINING.md
       - Data loading and checkpoints: DATA.md
       - Training numerics: TRAIN_NUMERICS.md
@@ -146,4 +158,3 @@ nav:
       - Design: DESIGN.md
       - Quality bar and status log: QUALITY_BAR.md
       - Pain research: PAIN_RESEARCH_2.md
-      - Launch checklist: LAUNCH_CHECKLIST.md

@@ -4,7 +4,9 @@ Per module call the recording holds the inputs (copied before forward, so in pla
 change them), the outputs, a hash of the module's parameters and buffers, and a hash of the
 inputs. On request it also holds an ATen op trace for chosen modules: every op's inputs and
 outputs, in order, with the module path it ran under. The environment fingerprint
-(fingerprint.py) is stored next to it.
+(fingerprint.py) is stored next to it, and so is the NaN and Inf provenance of the run
+(provenance.py): every op that produced a non finite value from finite inputs, the module it ran
+under, and which of those reach the model output. Traced ops carry the same bit each.
 
 `outputs_only=True` keeps only module outputs, input hashes and the model's own inputs, for a
 much smaller file. Such a recording can still be diffed: a module whose inputs hash the same in
@@ -25,13 +27,18 @@ from ..capture import ROOT, Call, Recorder, flatten_tensors
 from ..opdrill import _comparable, _cpu_copy, _leaves
 from . import store as S
 from .fingerprint import fingerprint
+from .provenance import NonfiniteWatch, origin_kind
 
 DEFAULT_MAX_BYTES = 1 << 30  # 1 GiB
 MAX_TRACED_OPS = 50000
 
 
 class RecordTooLarge(Exception):
-    """The recording would exceed the size bound (code TS070)."""
+    """The recording would exceed the size bound (code TS070).
+
+    Args:
+        *args: the message, as for Exception.
+    """
 
 
 def _model_dtype(model: nn.Module) -> torch.dtype:
@@ -107,18 +114,37 @@ class _OpTracer:
                     tracer.truncated = True
                     return func(*args, **kwargs)
                 memo: Dict[int, Any] = {}
-                a = S.alias_map(args, _cpu_copy, memo)
-                k = S.alias_map(kwargs, _cpu_copy, memo)
+                rec.in_hook = True  # the copies are bookkeeping, not the model's ops
+                try:
+                    a = S.alias_map(args, _cpu_copy, memo)
+                    k = S.alias_map(kwargs, _cpu_copy, memo)
+                finally:
+                    rec.in_hook = False
                 out = func(*args, **kwargs)
+                rec.in_hook = True
+                try:
+                    outs = [_cpu_copy(t) for t in _leaves(out)]
+                finally:
+                    rec.in_hook = False
                 tracer.ops.append({"func": func, "path": [c.key for c in stack], "args": a,
-                                   "kwargs": k, "outputs": [_cpu_copy(t) for t in _leaves(out)]})
+                                   "kwargs": k, "outputs": outs})
                 return out
 
         self.mode = Mode()
 
 
 class Recording:
-    """A recording in memory: the header (calls, env, ops) and the tensor blobs."""
+    """A recording in memory: the header (calls, env, ops) and the tensor blobs.
+
+    Made by `record` or `load`, not usually built directly.
+
+    Args:
+        header: the decoded header (calls, env, model, ops trace, blob entries).
+        entries: the blob entries of the header.
+        blob_of: callable that returns blob i as a tensor.
+        raw: the whole file's bytes.
+        path: the file it was read from or saved to, or None.
+    """
 
     def __init__(self, header: Dict[str, Any], entries: List[Dict[str, Any]], blob_of,
                  raw: bytes, path: Optional[str] = None):
@@ -135,37 +161,73 @@ class Recording:
     # -- access
     @property
     def env(self) -> Dict[str, Any]:
+        """The environment fingerprint of the recorded run (see `fingerprint`)."""
         return self.header["env"]
 
     @property
     def dtype(self) -> torch.dtype:
+        """The model dtype recorded."""
         return S.dtype_from(self.header["model"]["dtype"])
 
     @property
     def device(self) -> str:
+        """The device the run was recorded on."""
         return self.header["device"]
 
     @property
     def outputs_only(self) -> bool:
+        """True when only the final outputs were recorded, not every module call."""
         return self.header["mode"] == "outputs_only"
 
     def tensor(self, i: int) -> torch.Tensor:
+        """Blob i as a CPU tensor, decoded once and cached.
+
+        Args:
+            i: the blob index.
+        """
         if i not in self._cache:
             self._cache[i] = self._blob_of(i)
         return self._cache[i]
 
     def outputs(self, call: Dict[str, Any]) -> List[torch.Tensor]:
+        """The recorded output tensors of a call.
+
+        Args:
+            call: one entry of `calls`.
+        """
         return [self.tensor(i) for i in call["out"]]
 
     def inputs(self, call: Dict[str, Any]):
-        """(args, kwargs) as CPU tensors; raises store.Unreplayable when not stored."""
+        """(args, kwargs) as CPU tensors; raises store.Unreplayable when not stored.
+
+        Args:
+            call: one entry of `calls`.
+        """
         return S.decode_call(call["args"], call["kwargs"], self.tensor)
 
+    @property
+    def nonfinite(self) -> Optional[Dict[str, Any]]:
+        """NaN and Inf provenance of the recorded run (provenance.py); None in older files."""
+        return self.header.get("nonfinite")
+
     def ops_under(self, key: str) -> List[Dict[str, Any]]:
+        """The traced ATen ops that ran inside a module call (empty without an op trace).
+
+        Args:
+            key: the module call's key.
+        """
         return [o for o in self.ops if key in o["path"]]
 
     # -- file
     def save(self, path: str) -> str:
+        """Write the recording to a file and remember the path.
+
+        Args:
+            path: the file to write (conventionally ``.tsrec``).
+
+        Returns:
+            The path.
+        """
         with open(path, "wb") as f:
             f.write(self.raw)
         self.path = path
@@ -173,10 +235,19 @@ class Recording:
 
     @property
     def nbytes(self) -> int:
+        """Total bytes of the stored tensor blobs."""
         return sum(e["nbytes"] for e in self.entries)
 
 
 def load(path: str) -> Recording:
+    """Read a recording file.
+
+    Args:
+        path: the ``.tsrec`` file.
+
+    Raises:
+        RecordError: the file is missing or not a valid recording.
+    """
     if not os.path.isfile(path):
         raise S.RecordError(f"{path} not found")
     with open(path, "rb") as f:
@@ -208,6 +279,20 @@ def record(
 
     ops: None (no op traces), "all", or module names whose ATen ops are traced (with everything
     they call). The model is copied, never modified, and run in eval mode without gradients.
+
+    Args:
+        model: the model; its dtype is the recording's dtype.
+        inputs: a tensor or a sequence of positional forward arguments.
+        kwargs: keyword forward arguments.
+        device: where to run.
+        outputs_only: record only the final outputs, not every module call.
+        ops: which ATen ops to trace (see above); a module name that does not exist raises ValueError.
+        max_bytes: size bound of the recording (default 1 GiB).
+        model_name: name stored in the recording (default the model's class name).
+        model_file: the model file, stored in the recording.
+
+    Raises:
+        RecordTooLarge: the recording would exceed `max_bytes`.
     """
     from ..check import _cast_inputs, _sync
 
@@ -239,7 +324,10 @@ def record(
     with torch.no_grad():
         plain = [t.detach().cpu() for t in flatten_tensors(m(*plain_args, **plain_kwargs))]
     _sync(device)
-    with torch.no_grad(), AliasRecorder(m, keep_inputs=True, count_ops=True) as rec:
+    # The provenance watch is entered first, so it is the outermost dispatch mode: it sees each
+    # op once, after the op counter and the tracer, and skips the recorder's own copies.
+    with torch.no_grad(), NonfiniteWatch(m, skip=lambda: rec.in_hook) as watch, \
+            AliasRecorder(m, keep_inputs=True, count_ops=True) as rec:
         tracer = _OpTracer(rec, select) if select != set() else None
         if tracer is not None:
             with tracer.mode:
@@ -286,6 +374,8 @@ def record(
                 "args": a_h if outputs_only else a_t,
                 "kwargs": k_h if outputs_only else k_t,
                 "out": [st.add(t) for t in o["outputs"]],
+                # the provenance bit: this op made a NaN or Inf from finite inputs
+                "nonfinite_origin": origin_kind(o["args"], o["kwargs"], o["outputs"]),
             })
             if st.nbytes > max_bytes:
                 raise RecordTooLarge(_too_large(st.nbytes, max_bytes, outputs_only))
@@ -305,6 +395,7 @@ def record(
         "instrumented_matches_plain": same_path,
         "calls": calls,
         "ops_trace": op_list,
+        "nonfinite": watch.summary(),
     }
     return _from_store(header, st)
 

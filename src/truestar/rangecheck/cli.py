@@ -33,7 +33,8 @@ def add_parser(sub) -> None:
     r.add_argument("--no-remedy", action="store_true", help="report sites only, do not try remedies")
     r.add_argument("--top", type=int, default=12, help="sites to list in the text report")
     r.add_argument("--json", dest="json_path", help="also write the agent JSON here")
-    r.add_argument("--format", choices=("text", "agent"), default="text")
+    r.add_argument("--format", choices=("text", "agent"), default="text",
+                   help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
 
 
 def run(a) -> int:

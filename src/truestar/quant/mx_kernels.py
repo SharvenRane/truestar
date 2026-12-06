@@ -110,3 +110,65 @@ def probe(device: str = "cuda") -> Dict[str, Optional[str]]:
         except Exception as e:  # recorded, never hidden
             out[f] = f"error: {type(e).__name__}: {str(e).splitlines()[0][:160]}"
     return out
+
+
+class MXKernelMismatchError(AssertionError):
+    """TS460: the MX kernel's output differs from the exact float64 product of its dequantized MX
+    operands by more than the verdict (a) bound allows. Never ignored silently."""
+
+    code = "TS460"
+
+    def __init__(self, layer: str, shape, ratio: float):
+        self.layer, self.shape, self.ratio = layer, tuple(shape), ratio
+        super().__init__(f"TS460: MX kernel for {layer or 'an MX linear'} (M, N, K) = {self.shape} is "
+                         f"{ratio:.4g}x its float64 bound (<= 1 is correct)")
+
+
+class MXLinear(torch.nn.Module):
+    """nn.Linear on an MX weight (an imported MXFP8 checkpoint, `quant/ckpt.py`): the activations are
+    quantized to the weight's MX format by the exact rule of `truestar.quant.mx` (`act_rule`), the
+    product runs on `matmul`, and the first call of every new input shape and dtype is checked against
+    the float64 product of the dequantized operands (verdict a); a failure raises TS460."""
+
+    def __init__(self, weight: MXTensor, bias: Optional[torch.Tensor] = None, name: str = "",
+                 verify: bool = True, act_rule: str = "floor"):
+        super().__init__()
+        self.w = weight
+        self.bias = None if bias is None else torch.nn.Parameter(bias.detach().clone(), requires_grad=False)
+        self.name, self.verify, self.act_rule = name, verify, act_rule
+        self.checks = []
+        self._seen = set()
+
+    @property
+    def in_features(self) -> int:
+        return self.w.codes.shape[1]
+
+    @property
+    def out_features(self) -> int:
+        return self.w.codes.shape[0]
+
+    def _apply(self, fn, *args, **kwargs):  # keep the MX weight on the module's device
+        super()._apply(fn, *args, **kwargs)
+        dev = fn(torch.zeros(1, device=self.w.codes.device)).device   # a dtype change keeps the device
+        if dev != self.w.codes.device:
+            self.w = MXTensor(self.w.fmt, self.w.codes.to(dev), self.w.scale_codes.to(dev), self.w.rule)
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from . import mx
+        N, K = self.out_features, self.in_features
+        shp = x.shape
+        x2 = x.reshape(-1, K)
+        a = mx.quantize(x2, self.w.fmt, self.act_rule)
+        y = matmul(a, self.w)
+        key = (x2.shape[0], x2.dtype)
+        if self.verify and key not in self._seen:
+            self._seen.add(key)
+            r = verdict(a, self.w, y)
+            self.checks.append(((x2.shape[0], N, K), r))
+            if not r <= 1:
+                raise MXKernelMismatchError(self.name, (x2.shape[0], N, K), r)
+        y = y.to(x.dtype)
+        if self.bias is not None:
+            y = y + self.bias.to(y.dtype)
+        return y.reshape(*shp[:-1], N)

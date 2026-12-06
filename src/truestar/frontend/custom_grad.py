@@ -1,6 +1,6 @@
 """User written gradients for native functions, verified when they are registered.
 
-    @truestar.function
+    @truestar.native
     def softplus(x: Tensor["N"]) -> Tensor["N"]:
         return ops.where(x > 20.0, x, ops.log(1.0 + ops.exp(ops.minimum(x, 20.0))))
 
@@ -26,7 +26,7 @@ A rule that disagrees is refused with ``CustomGradientError`` naming every wrong
 its error. ``unverified="reason"`` skips the numeric check for a rule that differs on purpose (a
 straight through estimator); the reason is kept in the report.
 
-Inside other native functions a call to such a function becomes one IR ``custom_vjp`` node, so the
+Inside other native functions a call to such a function becomes one IR ``custom_grad`` node, so the
 rule is what ``truestar.ir.grad`` and ``truestar.torch_op`` differentiate.
 """
 
@@ -374,11 +374,11 @@ def translate_region(src: FunctionSource, name: str, in_types: List[Tuple[str, T
 
 
 def wrap_program(primal: Program, fwd: Program, bwd: Program, fn_name: str, source: str) -> Program:
-    """The top level program of a function with a custom gradient: one ``custom_vjp`` node."""
+    """The top level program of a function with a custom gradient: one ``custom_grad`` node."""
     b = Builder(primal.name)
     b.symbols = dict(primal.symbols)
     ins = [b.input(v.name, v.type.dtype, v.type.shape) for v in primal.inputs]
-    y = b.op("custom_vjp", *ins, name=fn_name, fwd=fwd, bwd=bwd, source=source)
+    y = b.op("custom_grad", *ins, name=fn_name, fwd=fwd, bwd=bwd, source=source)
     return b.build([y])
 
 
@@ -395,4 +395,4 @@ def emit_call(tr: Translator, fn, bound: Dict[str, Any], e, scope: Scope):
         else:
             static[pname] = v
     fwd, bwd = cg.regions(in_types, static, scope.b.symbols)
-    return tr.emit(scope, "custom_vjp", args, e, name=fn.name, fwd=fwd, bwd=bwd)
+    return tr.emit(scope, "custom_grad", args, e, name=fn.name, fwd=fwd, bwd=bwd)

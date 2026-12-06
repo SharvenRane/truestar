@@ -403,11 +403,36 @@ def _reduce_all(e: Editor, op: str, v: Value, f=None) -> Value:
     return _reduce_rest(e, op, *_reduce_rows(e, op, v, f))
 
 
+def _weight_rows(e: Editor, v: Value) -> Optional[Value]:
+    """A convolution weight's gradient [O, C, KH, KW] as [O, C * KH * KW]: one row per output
+    channel, one row reduction, where a reduction over three trailing dims ran as three kernels
+    (compiler/lower.py _reduce_chain reduces one axis per kernel). None for any other value.
+
+    One view per value: the flag and the sum of squares then read the same tensor and pair into
+    one row program (compiler/lower.py _sibling_pairs)."""
+    shape = v.type.shape
+    if len(shape) <= 2 or not all(isinstance(d, int) for d in shape):
+        return None
+    views = e.__dict__.setdefault("_row_views", {})
+    x = views.get(id(v))
+    if x is None:
+        n = 1
+        for d in shape[1:]:
+            n *= d
+        x = views[id(v)] = e.op("reshape", v, shape=[shape[0], n], name=f"{v.name}_rows")
+    return x
+
+
 def _reduce_rows(e: Editor, op: str, v: Value, f=None, **attrs) -> Tuple[Value, bool]:
     """The first kernel of ``_reduce_all``: (``f(v)`` reduced over its rows, True), or (``f(v)``,
     False) for a value that one program reduces whole. ``attrs`` go on the row reduction."""
     shape = v.type.shape
-    r = _rows(e, v)
+    x = _weight_rows(e, v)
+    r = None if x is not None else _rows(e, v)
+    if x is not None:
+        if f is not None:
+            x = f(x)
+        return e.op(op, x, dims=[1], keepdim=False, **attrs), True
     x = r if r is not None else v
     if f is not None:
         x = f(x)
@@ -501,7 +526,12 @@ def monitor(e: Editor, first: Sequence[Value], grads: Sequence[Value]) -> Tuple[
       (the number of rows of a matrix, the length of a vector): the results of one group are
       combined first, in parameter order, and then the groups, shortest first. Reductions of one
       length combined by one chain compile to one kernel, so a model's flags and sums take one
-      kernel per distinct length and not one per parameter.
+      kernel per distinct length and not one per parameter;
+    * the flags of the groups are combined like the sums (the same chain shape), and the flags of
+      ``first`` join them last: the flag and the sum of one length are then two values of one
+      kernel's shape, which the compiled step writes from one kernel (compiler/lower.py
+      ``_reduction_pairs``). With the loss flag first, the chain of flags split at another group
+      than the chain of sums, and two of the lengths took two kernels each.
 
     The flag is the same bool either way (an or has no rounding). The norm is the same sum of the
     same per gradient sums, added in this fixed order instead of the parameter order, so it can
@@ -512,6 +542,11 @@ def monitor(e: Editor, first: Sequence[Value], grads: Sequence[Value]) -> Tuple[
     for v in first:
         bad = _reduce_all(e, "any", v, lambda x: _bad_of(e, x))
         flag = bad if flag is None else e.op("logical_or", flag, bad)
+    # every convolution gradient's row view first (a view, no copy): each row program then finds
+    # every gradient of its shape in place, and the row programs of one shape run as one kernel
+    # (compiler/lower.py _row_bundles)
+    for g in grads:
+        _weight_rows(e, g)
     rows = []
     for g in grads:
         e.source = "truestar.train non finite check"
@@ -531,6 +566,7 @@ def monitor(e: Editor, first: Sequence[Value], grads: Sequence[Value]) -> Tuple[
     for item in rows:
         groups.setdefault(length(item), []).append(item)
     total = None
+    gflags = None
     for key in sorted(groups):
         gflag = gsum = None
         for bad_rows, sq_rows in groups[key]:
@@ -541,9 +577,11 @@ def monitor(e: Editor, first: Sequence[Value], grads: Sequence[Value]) -> Tuple[
             s = _reduce_rest(e, "sum", *sq_rows)
             gsum = s if gsum is None else e.op("add", gsum, s)
         e.source = "truestar.train non finite check"
-        flag = gflag if flag is None else e.op("logical_or", flag, gflag)
+        gflags = gflag if gflags is None else e.op("logical_or", gflags, gflag)
         e.source = "truestar.train global gradient norm"
         total = gsum if total is None else e.op("add", total, gsum)
+    if gflags is not None:
+        flag = gflags if flag is None else e.op("logical_or", gflags, flag)
     e.source = "truestar.train global gradient norm"
     return flag, e.op("sqrt", total, name="grad_norm")
 

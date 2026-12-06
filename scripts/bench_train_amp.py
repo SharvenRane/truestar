@@ -12,13 +12,28 @@ Sides:
   truestar   CompiledTrainStep on build_train_step(amp=AutocastPolicy.cuda(dtype)), compiled with
              mixed=True (default verification: every kernel and the step end to end on the first
              call, end to end bars derived for the declared mixed precision, TS1480)
-  graph      the same step replayed from one CUDA graph after its checked calls
+  graph      the same step replayed from one CUDA graph after its checked calls (Truestar's own
+             graphed step: a measured side, not a baseline)
   eager      torch.autocast(dtype) forward and loss, torch.amp.GradScaler for float16 (disabled for
              bfloat16), the --opt optimizer: torch.optim.SGD(momentum=0.9) by default or AdamW,
              fused=True on CUDA
+  eager_graph  the eager AMP step (autocast forward and loss, backward, the fused --opt optimizer,
+             capturable=True for AdamW) captured whole into one torch.cuda.graph after warm up steps
+             on a side stream, then replayed: PyTorch's eager CUDA graph baseline (as bench_train.py).
+             autocast runs with cache_enabled=False inside the graph. float16: dynamic loss
+             scaling on device inside the graph, the work GradScaler does without its host syncs:
+             the loss times a device scale tensor, torch._amp_foreach_non_finite_check_and_unscale_
+             (found_inf), the fused optimizer step reading found_inf (optimizer.found_inf, the
+             attribute GradScaler sets; it skips the update on an inf), torch._amp_update_scale_
+             (GradScaler's defaults: 2**16, growth 2, backoff 0.5, interval 2000). bfloat16 has no
+             loss scale, as on the eager side
   compile    the same step with the forward plus loss under torch.compile (default) and the
              optimizer step compiled, as the torch.compile docs train
   autotune   the same under torch.compile(mode="max-autotune") (CUDA graphs on)
+
+--tools (default truestar,graph,eager,eager_graph,compile,autotune: every side the bench gate
+requires for a training row, benchspec.SIDES) picks the sides; a run without one of the required
+baselines (eager, eager_graph, compile, autotune) gives rows benchspec rates PROVISIONAL.
 
 Models (the fair benchmark sizes, docs FAIR_BENCH_2026_11): mlp 1024-4096-4096-1024 batch 512,
 cross entropy; tel TransformerEncoderLayer d512 h8 ff2048 batch 32 x 256, MSE; llama two Llama
@@ -157,6 +172,16 @@ class ResNet18(nn.Module):
         return self.fc(self.blocks(self.stem(x)).mean((2, 3)))
 
 
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
+
+
 def make_case(name, batch=None, small=False):
     """(model, example input, batch generator g -> (x, y), truestar loss, torch loss fn, dynamic shapes)."""
     from truestar import train as T
@@ -255,6 +280,81 @@ def torch_step(model, loss_fn, dtype, mode=None, device="cuda", opt_kind="sgd"):
     return step, m
 
 
+EAGER_GRAPH_LOSS_SCALE = "dynamic loss scale, on device"   # what the float16 eager_graph row records
+SCALE_INIT, SCALE_GROWTH, SCALE_BACKOFF, SCALE_INTERVAL = 2.0 ** 16, 2.0, 0.5, 2000   # GradScaler defaults
+
+
+def eager_graph_step(model, loss_fn, dtype, x, y, opt_kind="sgd", warm_steps=3, device="cuda",
+                     init_scale=SCALE_INIT, growth_interval=SCALE_INTERVAL):
+    """The eager AMP training step captured whole into one CUDA graph. Returns (replay, module): the
+    warm up steps run for real on a side stream (optimizer state, cuDNN and cuBLAS picks), the
+    capture runs nothing, every replay is one more step on the same parameters from the static batch
+    (the replay ignores its arguments, like bench_train.py's eager_graph). Gradients live in the
+    graph's pool (zero_grad(set_to_none=True) right before the capture). float16: dynamic loss
+    scaling with the scale, growth tracker and found_inf as device tensors (``replay.amp``), all
+    inside the graph. Off the GPU (tests) the same body runs uncaptured."""
+    m = copy.deepcopy(model).to(device).eval()
+    cap = device == "cuda"
+    opt = (torch.optim.SGD(m.parameters(), lr=LR, momentum=0.9, fused=True) if opt_kind == "sgd"
+           else torch.optim.AdamW(m.parameters(), lr=LR, weight_decay=0.01, fused=True, capturable=cap))
+    params = [p for p in m.parameters() if p.requires_grad]
+    sx, sy = x.clone(), y.clone()          # static inputs the graph reads
+    dynamic = dtype == torch.float16
+    amp = None
+    if dynamic:
+        amp = {"scale": torch.full((), init_scale, dtype=torch.float32, device=device),
+               "growth_tracker": torch.zeros((), dtype=torch.int32, device=device),
+               "found_inf": torch.zeros((), dtype=torch.float32, device=device),
+               "inv_scale": torch.zeros((), dtype=torch.float32, device=device)}
+
+    def body():
+        with torch.autocast(device, dtype=dtype, cache_enabled=False):
+            out = m(sx)
+        loss = loss_fn(out.float(), sy)
+        if not dynamic:
+            loss.backward()
+            opt.step()
+            return loss
+        (loss * amp["scale"]).backward()
+        amp["found_inf"].zero_()
+        torch.reciprocal(amp["scale"], out=amp["inv_scale"])
+        grads = [p.grad for p in params if p.grad is not None]
+        torch._amp_foreach_non_finite_check_and_unscale_(grads, amp["found_inf"], amp["inv_scale"])
+        # the gradients are unscaled already: grad_scale None, found_inf makes the fused step skip
+        # on an inf (exactly what GradScaler.step sets for a fused optimizer after unscale_)
+        opt.grad_scale, opt.found_inf = None, amp["found_inf"]
+        opt.step()
+        torch._amp_update_scale_(amp["scale"], amp["growth_tracker"], amp["found_inf"],
+                                 SCALE_GROWTH, SCALE_BACKOFF, growth_interval)
+        return loss
+
+    if device != "cuda":                    # no graph off the GPU (tests): the same body, called
+        def call(_x=None, _y=None):
+            opt.zero_grad(set_to_none=True)
+            return body()
+        call.amp = amp
+        return call, m
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(warm_steps):
+            opt.zero_grad(set_to_none=True)
+            body()
+    torch.cuda.current_stream().wait_stream(side)
+    g = torch.cuda.CUDAGraph()
+    opt.zero_grad(set_to_none=True)
+    with torch.cuda.graph(g):
+        static_loss = body()
+    torch.cuda.synchronize()
+
+    def replay(_x=None, _y=None):
+        g.replay()
+        return static_loss
+    # the graph reads sx and sy by address: they must outlive it
+    replay.graph, replay.static_inputs, replay.amp = g, (sx, sy), amp
+    return replay, m
+
+
 def time_sides(sides, x, y, rounds, reps, stop=None):
     """{side: [ms]}: ``rounds`` rounds, each side ``reps`` steps per round (fixed side order, as
     before). Rounds go through truestar_bench_stop: below its minimum of 6 rounds (the default 4 or
@@ -303,7 +403,8 @@ def main():
     ap.add_argument("--dtype", default="bfloat16", help="bfloat16, float16 or both (comma separated)")
     ap.add_argument("--batch", type=int, default=None)
     ap.add_argument("--opt", default="sgd", choices=["sgd", "adamw"])
-    ap.add_argument("--tools", default="truestar,graph,eager,compile")
+    ap.add_argument("--tools", default="truestar,graph,eager,eager_graph,compile,autotune",
+                    help="sides to run (the default is every side the bench gate requires)")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=3)
@@ -343,6 +444,7 @@ def _mem_peak_mib(base: int) -> float:
 
 
 def run_case(a, model_name, dtype_name, extra):
+    _fresh_compile()
     dtype = getattr(torch, dtype_name)
     a.model, a.dtype = model_name, dtype_name
     torch.manual_seed(0)
@@ -409,6 +511,21 @@ def run_case(a, model_name, dtype_name, extra):
             print(json.dumps({"model": a.model, "dtype": a.dtype, "side": name,
                               "breakdown": {k: (v[:12] if k == "top" else v) for k, v in bd.items()}}), flush=True)
         sides[name] = f
+    if "eager_graph" in tools:
+        try:
+            mb = _mem_base()
+            t0 = time.perf_counter()
+            f, m = eager_graph_step(model, loss_fn, dtype, x, y, opt_kind=a.opt)
+            f(x, y)
+            torch.cuda.synchronize()
+            info["eager_graph"] = {"first_call_s": round(time.perf_counter() - t0, 2),
+                                   "first_call_peak_mib": _mem_peak_mib(mb),
+                                   "loss_scale": EAGER_GRAPH_LOSS_SCALE if dtype == torch.float16 else None}
+            info["eager_graph"]["held_mib"] = round((torch.cuda.memory_allocated() - mb) / 2 ** 20, 1)
+            sides["eager_graph"] = f
+        except Exception as e:  # noqa: BLE001 (a failed side is a row: benchspec reads it PROVISIONAL)
+            print(json.dumps({"model": a.model, "dtype": a.dtype, "side": "eager_graph",
+                              "failed": f"{type(e).__name__}: {str(e)[:600]}"}), flush=True)
     for f in sides.values():
         for _ in range(a.warmup):
             f(x, y)

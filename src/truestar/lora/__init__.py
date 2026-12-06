@@ -51,7 +51,7 @@ from ..codes import CodedError
 
 
 class LoRAError(CodedError, ValueError):
-    """A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1379.
+    """A LoRA configuration, tree or adapter file that Truestar refuses; ``code`` is TS1370 to TS1377.
 
     It is a ``ValueError`` and a ``CodedError``: ``str(e)`` starts with the code in brackets and ``e.code`` is the
     code. The codes it carries are TS1370 (invalid configuration), TS1371 (no Linear matches ``targets``),

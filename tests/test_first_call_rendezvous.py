@@ -88,3 +88,78 @@ def test_a_refusal_on_one_replica_stops_every_replica_at_once_with_its_code(tmp_
     assert got[0]["error"].startswith("ReplicaRefused") and got[0]["code"] == "TS1655", got[0]
     assert "replica 1 refused" in got[0]["error"]
     assert got[0]["seconds"] < 60                                    # at once, not after the 6 h wait
+
+
+class _Slow:
+    """A prepared program whose first call on this replica sleeps SLOW seconds (a float64 check on the
+    CPU, say); every attribute (binds_symbols, bind, ...) is the real program's."""
+
+    def __init__(self, real):
+        self._real, self._first = real, True
+
+    def __call__(self, *a, **k):
+        if self._first:
+            self._first = False
+            time.sleep(SLOW)
+        return self._real(*a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _sharded_rank(rank, world, d, target):
+    """NQ299 rest: the first calls whose next collective comes from outside the data parallel step's
+    grad and update meetings. 'parts': the gradient norm shares of a step with sharded gradients (its
+    all gather follows at once). With shard=2 and layers: 'layer_forward' (layer 0's forward, then layer
+    1's all gather), 'layer_backward' (layer 1's backward, then layer 0's all gather) and
+    'sharded_update' (the update, then the next step's first collective)."""
+    import test_pipeline_step as P
+    from truestar.parallel.comm import file_init_method
+    from truestar.parallel.devices import DeviceComm, join, leave
+    import torch.distributed as dist
+    import datetime
+
+    P._SRC_DIR = os.path.join(d, f"src{rank}")
+    os.makedirs(P._SRC_DIR, exist_ok=True)
+    info = join(rank, world, file_init_method(os.path.join(d, "init")), device="cpu", timeout=4)
+    g = tuple(range(world))
+    comm = DeviceComm(rank, world, "cpu", info.backend, {g: dist.new_group(list(g), timeout=datetime.timedelta(seconds=4))})
+    truestar, optim, whole, layers, init = P._model(3)
+    if target == "parts":
+        step = truestar.train_step(whole, optim.AdamW(lr=1e-2), clip=0.05, data_parallel=comm, shard=1,
+                                   shard_gradients=True)
+        owner, attr = step, "_parts_run"
+    else:
+        step = truestar.train_step(whole, optim.AdamW(lr=1e-2), clip=0.05, data_parallel=comm, shard=2, layers=layers)
+        owner, attr = {"layer_forward": (step.layers[0], "fwd_run"), "layer_backward": (step.layers[1], "grad_run"),
+                       "sharded_update": (step.step, "_run")}[target]
+    if rank == 1:
+        setattr(owner, attr, _Slow(getattr(owner, attr)))
+    ts = step.init(init)
+    gen = torch.Generator().manual_seed(1)
+    out = {"rank": rank}
+    t0 = time.time()
+    try:
+        for _ in range(3):
+            x, y = torch.randn(8, 8, generator=gen), torch.randint(0, 3, (8,), generator=gen)
+            ts, r = step(ts, x.chunk(world)[rank], y.chunk(world)[rank])
+        out["loss"] = float(r.loss)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"[:400]
+    out["seconds"] = time.time() - t0
+    torch.save(out, os.path.join(d, f"r{rank}.pt"))
+    leave()
+
+
+@needs_gloo
+@pytest.mark.parametrize("target", ["parts", "layer_forward", "layer_backward", "sharded_update"])
+def test_a_slow_first_call_of_a_sharded_step_does_not_time_out_the_others(tmp_path, target):
+    """Before: replica 0's next collective (an all gather, or the next step's batch check) gave up after the
+    group's 4 s timeout while replica 1 ran its slow first call."""
+    codes = _spawn(_sharded_rank, 2, str(tmp_path), target, timeout=180)
+    got = [torch.load(os.path.join(str(tmp_path), f"r{r}.pt"), weights_only=False)
+           if os.path.exists(os.path.join(str(tmp_path), f"r{r}.pt")) else {"error": "no result"} for r in range(2)]
+    assert codes == [0, 0], (codes, got)
+    assert all("error" not in g for g in got), got
+    assert got[0]["loss"] == got[1]["loss"]
+    assert got[0]["seconds"] > SLOW          # replica 0 waited for the slow call instead of skipping it

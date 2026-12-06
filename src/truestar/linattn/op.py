@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, Optional
 
 import torch
@@ -35,7 +36,11 @@ from .reference import LinAttnError, check_args, decay_kind, recurrent
 
 
 class LinAttnMismatchError(KV.KernelMismatchError):
-    """The chunked kernel disagrees with the float64 recurrence (TS1060). Never silently ignored."""
+    """The chunked kernel disagrees with the float64 recurrence (TS1060). Never silently ignored.
+
+    Args:
+        *args: the message, as for AssertionError.
+    """
 
     code = "TS1060"
 
@@ -43,6 +48,42 @@ class LinAttnMismatchError(KV.KernelMismatchError):
 _verified: set = set()
 _last: Dict[str, object] = {}
 STATS = {"checks": 0, "grad_checks": 0}
+
+
+DECODE_MODES = ("fast", "trainer")
+
+
+def decode_mode(decode: Optional[str] = None) -> str:
+    """The decode mode a call runs in: ``decode`` when given, else the switch
+    ``TRUESTAR_LINATTN_DECODE`` (set it for a block with ``truestar.options(linattn_decode=...)``),
+    else ``"fast"``.
+
+    * ``"fast"`` (the default, plain generation): a call of at most ``triton_kernels.STEP_MAX_T``
+      steps from a state runs the one step kernel. Deterministic and batch invariant (a row alone and
+      inside any batch give the same bits), but its sums run in another order than the chunked whole
+      sequence call, so its logits differ from a trainer's in the last bits.
+    * ``"trainer"`` (a trainer, RL sampling, a policy invariant executor): short calls run the chunk
+      kernels, and ``LinAttnDecoder`` runs the anchored decode (anchored.py), whose outputs are bitwise
+      the whole sequence call's.
+
+    Args:
+        decode: ``"fast"``, ``"trainer"`` or None (use the switch, then the default).
+
+    Raises:
+        LinAttnError: TS1061 for any other value.
+    Example:
+        import truestar
+        from truestar.linattn import decode_mode
+
+        assert decode_mode() == "fast"
+        with truestar.options(linattn_decode="trainer"):
+            assert decode_mode() == "trainer"
+    """
+    m = decode if decode is not None else (os.environ.get("TRUESTAR_LINATTN_DECODE") or "fast")
+    if m not in DECODE_MODES:
+        raise LinAttnError(f"[TS1061] the linear attention decode mode is one of {DECODE_MODES}, got {m!r} "
+                           "(keyword decode= or TRUESTAR_LINATTN_DECODE)")
+    return m
 
 
 def last_call() -> Dict[str, object]:
@@ -168,7 +209,7 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
                      initial_state: Optional[torch.Tensor] = None, chunk: Optional[int] = None,
                      deterministic: Optional[bool] = None, impl: Optional[str] = None,
                      allow_tf32: bool = False, output_final_state: bool = False,
-                     passes: Optional[int] = None, carry: Optional[str] = None):
+                     passes: Optional[int] = None, carry: Optional[str] = None, decode: Optional[str] = None):
     """Chunked linear attention / state space recurrence (reference.py has the math and shapes).
 
     Returns ``o`` [B, T, H, dv] in v's dtype, or ``(o, final_state)`` with
@@ -180,7 +221,37 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
     state chunk to chunk, pass 2 writes every chunk's outputs in parallel; ``carry`` picks what pass
     1 leaves for pass 2, ``"proj"`` (the default) or ``"state"``), None = triton_kernels.TWO_PASS_MIN_T
     decides from T. Both give the same result in exact arithmetic and are checked against float64
-    alike."""
+    alike.
+
+    ``decode``: ``"fast"`` or ``"trainer"`` (None: ``decode_mode()``). Calls of at most
+    ``triton_kernels.STEP_MAX_T`` steps run the one step kernel in fast mode and the chunk kernels in
+    trainer mode (see ``decode_mode``).
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` or ``"delta"``.
+        scale: factor on the outputs; None is 1.
+        initial_state: state [B, H, dk, dv] before the first token; None is zeros.
+        chunk: chunk size; None lets the implementation choose.
+        deterministic: pin the deterministic chunk; None follows ``torch.are_deterministic_algorithms_enabled()``.
+        impl: ``"triton"``, ``"metal"``, ``"chunked"`` or None (Triton on CUDA, Metal on MPS when it
+            supports the call, else chunked PyTorch).
+        allow_tf32: run the Triton dot products in TF32.
+        output_final_state: also return the final state.
+        passes: 1, 2 or None (Triton only, see above).
+        carry: ``"proj"``, ``"state"`` or None (two pass Triton only).
+        decode: ``"fast"``, ``"trainer"`` or None.
+
+    Raises:
+        LinAttnError: TS1061 for bad shapes, options or an impl that cannot run the call; TS1063 for a
+            chunk other than DET_CHUNK in deterministic chunked mode.
+        LinAttnMismatchError: TS1060 when a checked call differs from the float64 recurrence.
+    """
+    dmode = decode_mode(decode)
     if passes not in (None, 1, 2):
         raise LinAttnError(f"[TS1061] passes must be 1, 2 or None, got {passes!r}")
     if carry is not None and carry not in TK.CARRIES:
@@ -228,11 +299,12 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
             cfg = TK.two_pass_config(dk, dv, deterministic=deterministic, chunk=chunk, allow_tf32=allow_tf32,
                                      carry=carry)
             TK.check_two_pass_config(cfg, dk, dv, deterministic)
-        elif T <= TK.STEP_MAX_T and chunk is None:
+        elif T <= TK.STEP_MAX_T and chunk is None and dmode == "fast":
             # decode: the step kernel (no chunk to pad to); the choice depends on the dims only
             cfg = TK.step_config(dk, dv)
         else:
-            cfg = TK.config(B, H, dk, dv, deterministic=deterministic, chunk=chunk)
+            cfg = TK.config(B, H, dk, dv, deterministic=deterministic, chunk=chunk, allow_tf32=allow_tf32,
+                            decay=kind)
             TK.check_config(cfg, dk, dv, deterministic)
         if torch.is_grad_enabled() and any(x is not None and x.requires_grad
                                            for x in (q, k, v, g, beta, initial_state)):
@@ -268,7 +340,7 @@ def linear_attention(q, k, v, g=None, beta=None, *, rule: str = "add", scale: Op
         checked = True
     _last.clear()
     _last.update({"impl": impl, "config": dict(cfg), "deterministic": bool(deterministic), "checked": checked,
-                  "errors": errors, "decay": kind, "rule": rule})
+                  "errors": errors, "decay": kind, "rule": rule, "decode": dmode})
     return (o, S) if output_final_state else o
 
 
@@ -276,7 +348,22 @@ def check_gradients(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, initia
                     deterministic=None, impl=None, seed: int = 0):
     """Gradients of ``linear_attention`` (impl as chosen) against the float64 gradients of the
     sequential recurrence, for a random upstream gradient. Returns {input name: per element error}
-    with the tolerance under ``"tol"``. The inputs are not modified."""
+    with the tolerance under ``"tol"``. The inputs are not modified.
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` or ``"delta"``.
+        scale: factor on the outputs.
+        initial_state: state [B, H, dk, dv] before the first token; None is zeros.
+        chunk: chunk size passed to ``linear_attention``.
+        deterministic: passed to ``linear_attention``.
+        impl: passed to ``linear_attention``.
+        seed: seed of the CPU generator that draws the upstream gradient.
+    """
     STATS["grad_checks"] += 1
     names = ["q", "k", "v", "g", "beta", "initial_state"]
     ins = [q, k, v, g, beta, initial_state]

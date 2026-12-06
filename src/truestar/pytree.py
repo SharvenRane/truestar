@@ -25,9 +25,11 @@ LEAF: Spec = {"kind": "leaf"}
 class StructureError(TypeError):
     """A value does not have the structure the signature declares. ``path`` names the leaf."""
 
-    def __init__(self, path: str, message: str):
+    def __init__(self, path: str, message: str, code: Optional[str] = None):
         self.path = path
         super().__init__(f"{path}: {message}" if path else message)
+        if code:
+            self.code = code    # the TS code of the caller's refusal (TS2167 for a .tstar artifact call)
 
 
 def _is_namedtuple(x) -> bool:

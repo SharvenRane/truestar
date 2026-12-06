@@ -84,7 +84,9 @@ class Model(nnx.Module):
     def __init__(self, vocab, eps=1e-5, theta=10000.0, pairs=False, rngs=None):
         rngs = rngs or nnx.Rngs(0)
         self.tok = nnx.Embed(vocab, DIM, dtype=F64, param_dtype=F64, rngs=rngs)
-        self.blocks = [Block(eps, theta, pairs, rngs) for _ in range(LAYERS)]
+        blocks = [Block(eps, theta, pairs, rngs) for _ in range(LAYERS)]
+        # flax 0.12 refuses a plain list of modules as a static attribute; older NNX has no nnx.List
+        self.blocks = nnx.List(blocks) if hasattr(nnx, "List") else blocks
         self.norm = RMSNorm(DIM, eps)
         self.head = _lin(DIM, vocab, rngs)
 

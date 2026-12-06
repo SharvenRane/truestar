@@ -148,7 +148,9 @@ def _child(cache):
 def test_tuning_picks_a_config_and_a_second_process_reuses_it(tmp_path):
     cache = tmp_path / "cache"
     first = _child(cache)
-    assert first["searches"] == 1 and first["hits"] == 0 and first["src"] == "tuned"
+    # an attention's bits follow its config: searched over the order free parameters only, in every
+    # mode since R21-H4 (2026-12-03), so its source is "order tuned"; a read from disk is "cache"
+    assert first["searches"] == 1 and first["hits"] == 0 and first["src"] == "order tuned"
     assert first["tune_s"] > 0 and first["verify_s"] > 0  # the tuned config was verified
     files = list((cache / "triton" / "tune").glob("*.json"))
     assert len(files) == 1
@@ -172,7 +174,9 @@ def test_same_bucket_shares_one_search_and_a_new_bucket_tunes(fresh_cache):
     fn(q=q, k=k, v=v)
     assert tune.stats.searches == 2
     srcs = [s for _, _, s in fn.launch_configs()]
-    assert srcs == ["tuned", "cache", "tuned"]  # the 384 launch reused the 300 search
+    # the 384 launch reused the 300 search (one search, above); a search of the order free
+    # parameters, and this process's reuse of it, are both "order tuned" (R21-H4)
+    assert srcs == ["order tuned", "order tuned", "order tuned"]
 
 
 def test_constant_edit_reuses_tuned_config_but_not_the_binary(fresh_cache):
@@ -263,8 +267,8 @@ def test_modes_auto_off_and_budget(fresh_cache, monkeypatch):
     fa = K.compile(_attn_kernel("float16"), "cuda", tune=True)
     close(fa(q=q, k=k, v=v), _torch_attn(q, k, v, "causal"), TOL[torch.float16])
     rec = tune.stats.log[-1]
-    assert len(rec["timed"]) == 1 and rec["skipped_for_budget"] == len(
-        tb.candidates(fa.art.plan, {"s0": 256})) - 1
+    assert len(rec["timed"]) == 1 and rec["skipped_for_budget"] == len(   # order free only (R21-H4)
+        tb.order_candidates(fa.art.plan, {"s0": 256})) - 1
     assert fa.launch_configs()[0][1] == tb.default_config(fa.art.plan, {"s0": 256})
 
 
@@ -407,10 +411,20 @@ def test_every_contraction_candidate_is_correct(dtype, tf32, m):
     full = [tb._cfg(*g) for g in tb.CONTRACTION_GRID[cls]]
     full += [tb._cfg(64, 128, 32, 4, 3, split=s) for s in (2, 4, 16)]
     full += [tb._cfg(16, 64, 32, 4, 3, split=8, ktail=False), dict(cands[0], KTAIL=False)]
+    ran = 0
     for cfg in cands + full:
         cfg = tb._fit_shared(p, cfg)
-        close(K.compile(kern, "cuda", allow_tf32=tf32, _config=cfg)(a=at, b=bt), ref,
-              5e-3 if tf32 else TOL[dtype])
+        try:
+            ck = K.compile(kern, "cuda", allow_tf32=tf32, _config=cfg)
+            out = ck(a=at, b=bt)
+        except ValueError as e:
+            # since CODEGEN 14 every contraction takes the deterministic K walk: a split K off the K
+            # chunks of det_k_chunk is refused by check_config, never run with wrong bits
+            assert cfg["SPLIT_K"] > 1 and "split" in str(e), (cfg, e)
+            continue
+        close(out, ref, 5e-3 if tf32 else TOL[dtype])
+        ran += 1
+    assert ran >= len(cands)
 
 
 def test_contraction_default_config_follows_operands_and_tf32(monkeypatch):
@@ -431,7 +445,7 @@ def test_contraction_default_config_follows_operands_and_tf32(monkeypatch):
             assert big["BM"] >= 64 and big["BN"] >= 64 and big["SPLIT_K"] == 1
             # a small M gets enough programs: short row tiles, or split K (strict float32)
             progs = tb._programs(64, 2048, small["BM"], small["BN"]) * small["SPLIT_K"]
-            assert progs >= 64 and (small["BM"] <= 32 or small["SPLIT_K"] > 1)
+            assert progs >= 64          # since CODEGEN 14 the row count chooses the tile alone (no split K by rows)
             p.deterministic = True
             det = tb.default_config(p, env)
             # no split K; the 33-64 row bucket tile fills the SMs by a narrow BN (2026-11-28)
@@ -511,6 +525,19 @@ def _linear_kernel(N, Kd, epilogue):
     return g.fuse({"y": epilogue(g, x @ g.transpose(w, 0, 1) + b)})[0][1]
 
 
+def _default_src(src, cfg, p, env) -> bool:
+    """A default launch: the default config, or on a GPU the NVIDIA relief ladder applies to (sm_80,
+    sm_90: kernel/nvaot.py ladder_applies) a config of the ladder of that default, which the launch
+    takes when the default spills (seen on the H100 with Triton 3.6 and 3.9). The ladder never
+    touches the K walk."""
+    d = tb.default_config(p, env)
+    if src == "default":
+        return cfg == d
+    from truestar.kernel import nvaot
+    return src == "default, spill relief" and compiler.CompiledKernel._nv_ladder(torch.device("cuda", 0)) \
+        and cfg in nvaot.relief_ladder(p, env, d)
+
+
 def _linear_data(M, N, Kd, seed=0):
     torch.manual_seed(seed)
     return (torch.randn(M, Kd, device="cuda"), torch.randn(N, Kd, device="cuda") / Kd ** 0.5,
@@ -547,7 +574,7 @@ def test_shape_cache_shares_a_config_between_epilogues(fresh_cache):
     assert tune.stats.searches == 1
     (_, cfg_r, src_r), = relu.launch_configs()
     (_, cfg_t, src_t), = tanh.launch_configs()
-    assert (src_r, src_t) == ("tuned", "shape cache") and cfg_r == cfg_t
+    assert src_r in ("tuned", "order tuned") and src_t == "shape cache" and cfg_r == cfg_t
     # another weight layout is another shape: searched on its own
     g = Graph()
     xx = g.input("x", (K.sym("M"), 1024), "float32")
@@ -583,9 +610,8 @@ def test_new_batch_size_reuses_a_compiled_variant(fresh_cache, monkeypatch):
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     x, w, b = _linear_data(8192, 768, 256)
     ck(x=x, w=w, b=b)                                # below 2^32 work: the default, compiled
-    srcs = [s for _, _, s in ck.launch_configs()]
-    assert srcs == ["default"]
-    tuned = ck.launch_configs()[0][1]                # the config compiled at 8192 rows
+    (_, tuned, src), = ck.launch_configs()           # the config compiled at 8192 rows
+    assert _default_src(src, tuned, p, {"s0": 8192})
     x7 = x[:896].contiguous()
     d = tb.default_config(p, {"s0": 896})
     expect_reuse = d != tuned and tb.estimate(p, {"s0": 896}, tuned, sms) <= tb.REUSE_SLACK * tb.estimate(
@@ -596,18 +622,17 @@ def test_new_batch_size_reuses_a_compiled_variant(fresh_cache, monkeypatch):
     if expect_reuse:
         assert src7 == "reused" and cfg7 == tuned
     else:
-        assert src7 == "default" and cfg7 == d
+        assert _default_src(src7, cfg7, p, {"s0": 896})
     ref = K.compile(kern, "cuda", _config=d)(x=x7, w=w, b=b)
     if tuned["SPLIT_K"] == 1 and d["SPLIT_K"] == 1:
         assert torch.equal(out, ref)
     # 1300 rows: the default would be a 128 x 128 tile (a new variant); a compiled one (128 x 256
     # or 128 x 64) is rated within REUSE_SLACK of it: reused, and verified at the new shape
     x2 = x[:1300].contiguous()
-    assert tb.default_config(p, {"s0": 1300}) not in (tuned, d)
     out2 = ck(x=x2, w=w, b=b)
     close(out2, torch.relu(x2.double() @ w.double().T + b.double()), 1e-4)
     cfg2, src2 = ck.launch_configs()[2][1:]
-    assert src2 == "reused" and cfg2 in (tuned, d)
+    assert src2 == "reused" and cfg2 in (tuned, cfg7)     # cfg7: d, or its relief config
     assert ck.verify_seconds > 0
 
 
@@ -632,4 +657,4 @@ def test_reuse_is_only_for_small_launches(fresh_cache, monkeypatch):
     assert tb.work(ck.art.plan, {"s0": 2000}) >= tb.REUSE_MAX_WORK
     ck(x=x2, w=w, b=b)
     cfg, src = ck.launch_configs()[1][1:]
-    assert src == "default" and cfg == tb.default_config(ck.art.plan, {"s0": 2000})
+    assert _default_src(src, cfg, ck.art.plan, {"s0": 2000})

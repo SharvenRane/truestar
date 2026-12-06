@@ -1,6 +1,6 @@
 # Export and deploy
 
-`truestar.export.export` turns a PyTorch model into a `.tsx` artifact and verifies it before it
+`truestar.export.export` turns a PyTorch model into a `.tstar` artifact and verifies it before it
 writes anything: the imported program is run by Truestar's float64 reference and compared with the
 model at the example batch size and a second one. An artifact that does not verify is not written.
 The runner then executes the file with no model class, no `torch.export` and no source. Every block
@@ -22,7 +22,7 @@ torch.manual_seed(0)
 model = torch.nn.Sequential(torch.nn.Conv2d(3, 8, 3, padding=1), torch.nn.ReLU(),
                             torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(8, 4)).eval()
 tmp = tempfile.mkdtemp()
-path = os.path.join(tmp, "model.tsx")
+path = os.path.join(tmp, "model.tstar")
 res = export(model, torch.randn(2, 3, 16, 16), path)
 print(res.to_text())
 ```
@@ -50,11 +50,13 @@ print(runner.signature())
 The artifact carries its program and weights; nothing of the model's code is needed to run it.
 
 ```python
-x_path, y_path = os.path.join(tmp, "x.pt"), os.path.join(tmp, "y.pt")
-torch.save(x, x_path)
+from truestar.interop.safeload import load_structured, save_structured
+
+x_path, y_path = os.path.join(tmp, "x.safetensors"), os.path.join(tmp, "y.safetensors")
+save_structured(x, x_path)                      # safetensors: Truestar never unpickles inputs by default
 cli = [sys.executable, "-m", "truestar", "run", path, x_path, "-o", y_path]
 subprocess.run(cli, check=True, capture_output=True)
-saved = torch.load(y_path, weights_only=True)
+saved = load_structured(y_path)
 saved = saved[0] if isinstance(saved, (list, tuple)) else saved
 assert torch.equal(saved, out)
 info = subprocess.run([sys.executable, "-m", "truestar", "run", path, "--info"], capture_output=True, text=True)
@@ -64,9 +66,9 @@ print(info.stdout[:400])                        # signature, program hash, verif
 The same from a shell, for a model file that defines `get_model()` and `get_inputs()`:
 
 ```
-truestar export model.py -o model.tsx
-truestar run model.tsx inputs.pt -o outputs.pt
-truestar run model.tsx --info
+truestar export model.py -o model.tstar
+truestar run model.tstar inputs.safetensors -o outputs.safetensors
+truestar run model.tstar --info
 ```
 
 ## 4. Deploy formats

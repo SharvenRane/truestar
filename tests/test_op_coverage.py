@@ -6,7 +6,7 @@ ways, all in float64:
 1. the imported program against the PyTorch module (bar 1e-10 relative to the largest output);
 2. its gradient (a random cotangent on output 0, with respect to every float param, or every float
    input for a module without params) against torch.autograd (bar 1e-10 relative);
-3. vmap of the program over a new leading axis against the program run once per element (1e-12);
+3. batched of the program over a new leading axis against the program run once per element (1e-12);
 4. forward mode against a fourth order central difference along a random direction, and the dot
    product test against the reverse mode program (the bars of tests/test_forward.py).
 
@@ -23,7 +23,7 @@ import torch
 import test_forward as tf
 from truestar import ir
 from truestar.ir.autodiff import grad
-from truestar.ir.vmap import vmap
+from truestar.ir.batching import batched
 from truestar.testing_ops import core_ops, current_ops, nn_layers
 
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -126,12 +126,12 @@ def _batched_args(a64, n=3):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_vmap_equals_the_per_element_loop(name):
+def test_batched_equals_the_per_element_loop(name):
     _, a64, prog = _program(name)
     flags = [a.is_floating_point() for a in a64]
     if not any(flags):   # integer inputs (embeddings): batch them too, the per element meaning is the same
         flags = [True] * len(a64)
-    vp = vmap(prog, in_axes=[0 if f else None for f in flags])
+    vp = batched(prog, in_axes=[0 if f else None for f in flags])
     args = _batched_args(a64)
     args = [b if f else a for a, b, f in zip(a64, args, flags)]
     got = _outs(ir.run(vp, *args))
@@ -184,7 +184,7 @@ def test_forward_mode_matches_finite_differences_and_reverse_mode(name):
         x = args[0]
         perm = torch.randperm(x.numel(), generator=torch.Generator().manual_seed(3)).to(F64)
         args[0] = ((perm - x.numel() / 2 + 0.5) * 0.11).reshape(x.shape)
-    fd, ts, jt, fouts = tf.fd_jvp_error(prog, args)
+    fd, ts, jt, fouts = tf.fd_pushforward_error(prog, args)
     assert fd < tf.FD_TOL, (name, fd)
     dot = tf.dot_error(prog, args, ts, jt, fouts)
     assert dot < tf.DOT_TOL, (name, dot)
@@ -312,7 +312,7 @@ def test_a_broken_lowering_is_caught(monkeypatch, break_it):
 
 def test_frozen_carries_no_derivative():
     """frozen(x) is x with no derivative: d/dx (x * frozen(x)) = frozen(x), in both modes."""
-    from truestar.ir.forward import jvp
+    from truestar.ir.forward import pushforward
     b = ir.Builder("f")
     x = b.input("x", F64, (3, 4))
     prog = b.build([b.op("mul", x, b.op("frozen", x))])
@@ -321,7 +321,7 @@ def test_frozen_carries_no_derivative():
     g = ir.run(grad(prog, ["x"], seed="ones"), xv)[1]
     assert torch.equal(g, xv)
     t = torch.randn(3, 4, dtype=F64)
-    assert torch.equal(ir.run(jvp(prog, ["x"]), xv, t)[1], t * xv)
+    assert torch.equal(ir.run(pushforward(prog, ["x"]), xv, t)[1], t * xv)
 
 
 @pytest.mark.parametrize("fn", [torch.nn.functional.relu6, lambda x: torch.nn.functional.hardtanh(x, -1.0, 2.0),

@@ -10,14 +10,16 @@ chunked prefill (docs/SERVE.md).
 * serve/model.py: the model (a Llama style decoder from a config in code) and its one step program,
   every token a row of a paged KV cache step.
 * serve/engine.py: continuous batching, KV blocks with a prefix cache, chunked prefill, keyed sampling.
+* serve/buckets.py: opt in fixed size decode buckets (declared step row counts, pad rows kept apart).
 * serve/check.py: the guarantee, checked bit for bit, and the float64 check.
 * serve/http.py: the OpenAI compatible HTTP subset (/v1/completions, /v1/chat/completions, /v1/models).
 ```
 
-10 public names, 10 with a docstring.
+11 public names, 11 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
+| [`DecodeBuckets`](#decodebuckets) | class | Declared row counts of the serving step, with the pad rows' content and the live rows' layout. |
 | [`Engine`](#engine) | class | ``max_batch`` running sequences at most; ``chunk`` prefill tokens per step (None: whole prompts, |
 | [`Request`](#request) | class | One generation request: ``prompt`` token ids, ``max_tokens``, sampling (``temperature``, ``top_p``, |
 | [`ServeError`](#serveerror) | exception | A request the engine refuses; ``code`` is a TS14xx code. |
@@ -29,9 +31,111 @@ chunked prefill (docs/SERVE.md).
 | [`TinyLM`](#tinylm) | class | RMSNorm, rotary positions, grouped query attention, SwiGLU, untied head. |
 | [`config`](#config) | function | A ServeConfig: the preset named ``name_or_cfg`` ("tiny", "bench") or the config given, with the |
 
+## DecodeBuckets
+
+class: `DecodeBuckets(sizes, pad='zeros', layout='front', seed=0)`
+
+```text
+Declared row counts of the serving step, with the pad rows' content and the live rows' layout.
+
+Args:
+    sizes: the declared row counts, positive ints (any order, stored sorted). The engine requires
+        the largest to equal its ``max_rows``.
+    pad: "zeros" (default: token 0 at position 0 over the first scratch block), "random" or "nan"
+        (random pad tokens, positions and scratch blocks, scratch slots filled with random values or
+        NaN before every step; for proofs, see the module docstring).
+    layout: "front" (default: live rows first), "back" (live rows last) or "spread" (live rows at
+        random bucket positions in a random order).
+    seed: the seed of the pad and layout draws (default 0).
+Raises:
+    TS1439: no size, a size that is not a positive int, a repeated size, or an unknown pad or layout.
+Example:
+    from truestar.serve.buckets import DecodeBuckets
+
+    b = DecodeBuckets((32, 1, 8))
+    assert b.sizes == (1, 8, 32) and b.size_for(1) == 1 and b.size_for(5) == 8
+    assert DecodeBuckets.parse("1,8,32") == b
+```
+
+### DecodeBuckets.parse
+
+method: `parse(cls, text, **kw)`
+
+```text
+Sizes from a comma separated list such as ``"1,8,32"``.
+
+Args:
+    text: the sizes separated by commas.
+    kw: the other fields (``pad``, ``layout``, ``seed``).
+Returns:
+    The DecodeBuckets.
+Raises:
+    TS1439: a part is not an integer, or the sizes are refused (see the class).
+```
+
+### DecodeBuckets.largest
+
+property
+
+```text
+The largest declared size: the engine's rows per step.
+```
+
+### DecodeBuckets.size_for
+
+method: `size_for(self, n)`
+
+```text
+The smallest declared size that holds ``n`` live rows.
+
+Args:
+    n: the live rows of a step, at least 1.
+Returns:
+    The bucket size.
+Raises:
+    TS1439: ``n`` is above the largest size (the engine's ``max_rows`` check prevents it).
+```
+
+### DecodeBuckets.lay_out
+
+method: `lay_out(self, rng, real, nb, ids, pos, slots, tables, pad_base, n_blocks, block, scratch_blocks, vocab)`
+
+```text
+Place the live rows in a bucket and fill the pad rows. Pad rows write the scratch slots
+``pad_base + 0 .. nb - real - 1`` and read scratch blocks only.
+
+Args:
+    rng: the generator of the random pad content and of the spread layout.
+    real: the live rows, the first ``real`` entries of the arrays.
+    nb: the bucket size.
+    ids, pos, slots: int64 arrays of at least ``real`` entries (token, position, pool slot).
+    tables: int64 block tables [at least ``real``, width].
+    pad_base: the first scratch slot.
+    n_blocks: the KV blocks of the pool; scratch block indices start there.
+    block: the tokens per block.
+    scratch_blocks: the scratch blocks past the pool's blocks.
+    vocab: the vocabulary size (random pad tokens are below it).
+Returns:
+    ``(ids, pos, slots, tables, at)`` of ``nb`` rows, ``at[i]`` the bucket position of live row ``i``.
+```
+
+### DecodeBuckets.fill_scratch
+
+method: `fill_scratch(self, rng, kp, vp, pad_base)`
+
+```text
+Before a step, ``pad="random"`` writes random values and ``pad="nan"`` NaN into every scratch
+slot of both pools; ``pad="zeros"`` leaves them as the pad rows last wrote them.
+
+Args:
+    rng: the generator of the random values.
+    kp, vp: the K and V pools [slots, layers, kv heads, head dim], written in place.
+    pad_base: the first scratch slot.
+```
+
 ## Engine
 
-class: `Engine(model, executor='cpu', *, runner=None, max_batch=32, chunk=None, prefix_cache=True, max_rows=512, tokenizer=None)`
+class: `Engine(model, executor='cpu', *, runner=None, max_batch=32, chunk=None, prefix_cache=True, max_rows=512, tokenizer=None, buckets=None)`
 
 ```text
 ``max_batch`` running sequences at most; ``chunk`` prefill tokens per step (None: whole prompts,
@@ -54,6 +158,9 @@ Args:
     max_rows: default 512; token rows per step, decodes plus prefill.
     tokenizer: default None, the byte tokenizer; else an object with ``encode(str) -> ids`` and
         ``decode(ids) -> bytes``.
+    buckets: default None, rows padded to a power of two; a :class:`~truestar.serve.buckets.DecodeBuckets`,
+        a sequence of sizes or a string such as "1,8,32" pads every step's rows to the smallest declared
+        size instead (serve/buckets.py); the largest size must equal ``max_rows``.
 Returns:
     An idle engine with an empty queue and a zeroed KV pool from its runner.
 Raises:
@@ -62,6 +169,7 @@ Raises:
         finite, or ``top_p`` outside (0, 1].
     TS1403: ``validate`` refuses a prompt plus ``max_tokens`` beyond ``c.max_len`` or beyond the
         KV blocks of the pool, or (with ``chunk`` None) a prompt longer than ``max_rows``.
+    TS1439: ``buckets`` is refused, or its largest size is not ``max_rows``.
 Example:
     from truestar.serve import Engine, Request, ServeError, StepRunner, TinyLM, config, encode
 
@@ -215,7 +323,8 @@ method: `warmup(self)`
 
 ```text
 Run every row bucket once (each new row count is a new shape for the compiled program's first
-call checks), then drop what the warm up cached.
+call checks, and on CUDA a recorded graph), then drop what the warm up cached. With ``buckets``
+the declared sizes; without, every power of two up to ``max_rows``.
 ```
 
 ## Request

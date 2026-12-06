@@ -314,7 +314,7 @@ def test_bool_mask_indexing_is_refused_loudly():
 
 def test_uneven_chunk_of_symbolic_dim_is_refused_in_the_front_end():
     with pytest.raises(FrontendError, match="equal pieces"):
-        @truestar.function
+        @truestar.native
         def bad(x: Tensor["B", "T", 4]):
             a, b = ops.chunk(x, 2, dim=1)
             return a + b
@@ -426,7 +426,7 @@ def test_multinomial_is_deterministic_per_seed_and_offset_and_follows_the_weight
         ir.run(_sampler(seed=7), torch.zeros(2, 10, dtype=F64))
 
 
-@truestar.function
+@truestar.native
 def sample_step(logits: Tensor["B", 16, "f64"], step: Tensor["i64"]) -> Tensor["B", 1, "i64"]:
     probs = ops.softmax(ops.top_p_filter(logits, 0.8), dim=-1, temperature=0.7)
     return ops.multinomial(probs, num_samples=1, seed=42, offset=step)
@@ -443,7 +443,7 @@ def test_native_top_p_temperature_and_sampling_match_eager():
     assert ops_["sort"] == 2 and ops_["cumsum"] == 1 and ops_["multinomial"] == 1
 
 
-@truestar.function
+@truestar.native
 def top_p_only(logits: Tensor["B", 12, "f64"]) -> Tensor["B", 12, "f64"]:
     return ops.top_p_filter(logits, 0.75)
 
@@ -474,7 +474,7 @@ def ncheck(fn, *inputs):
     return got
 
 
-@truestar.function
+@truestar.native
 def n_sort_topk(x: Tensor["B", 9, "f64"]):
     v, i = ops.sort(x, dim=-1, descending=True)
     tv, ti = ops.topk(x, 3, dim=-1, largest=False)
@@ -482,24 +482,24 @@ def n_sort_topk(x: Tensor["B", 9, "f64"]):
             ops.amax(x, dim=-1), ops.amin(x, dim=(0, 1), keepdim=True), x.amax(0))
 
 
-@truestar.function
+@truestar.native
 def n_gather_cumsum(x: Tensor["B", 6, "f64"], i: Tensor["B", 3, "i64"], j: Tensor[4, "i64"]):
     return ops.gather(x, 1, i), ops.index_select(x, 1, j), ops.cumsum(x, dim=1), x.flip(1).cumsum(1)
 
 
-@truestar.function
+@truestar.native
 def n_cache_write(cache: Tensor["B", 2, "S", 4, "f64"], pos: Tensor["T", "i64"], new: Tensor["B", 2, "T", 4, "f64"]):
     return ops.index_copy(cache, 2, pos, new), cache.index_copy(2, pos, new * 2)
 
 
-@truestar.function
+@truestar.native
 def n_chunks(x: Tensor["B", "2*T", 6, "f64"]):
     a, b = ops.chunk(x, 2, dim=1)
     c, d, e = ops.split(x, 2, dim=2)
     return a * b, c + d - e
 
 
-@truestar.function
+@truestar.native
 def n_attention(q: Tensor["B", 6, "T", 8, "f64"], k: Tensor["B", 2, "T", 8, "f64"], v: Tensor["B", 2, "T", 8, "f64"]):
     full = ops.attention(q, k, v, is_causal=True, enable_gqa=True)
     win = ops.attention(q, k, v, is_causal=True, enable_gqa=True, window=3)
@@ -510,7 +510,7 @@ def n_attention(q: Tensor["B", 6, "T", 8, "f64"], k: Tensor["B", 2, "T", 8, "f64
     return full, win, mqa, full - rep
 
 
-@truestar.function
+@truestar.native
 def n_misc(x: Tensor["B", 5, "f64"], m: Tensor["B", 5, "bool"], ids: Tensor["B", 3, "i64"], w: Tensor[7, 5, "f64"]):
     return (ops.softmax(x, dim=-1, temperature=0.5), ops.masked_fill(x, m, -1.0), ops.embedding(w, ids),
             ops.rms_norm(x, [5], w[0], eps=1e-5), ops.cos(x) + ops.sin(x) + ops.log(x * x + 1.0),

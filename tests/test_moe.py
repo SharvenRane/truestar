@@ -35,13 +35,18 @@ class TinyTopKRouter(nn.Module):
         return logits, top / top.sum(-1, keepdim=True), idx
 
 
-class TinyExperts(nn.Module):
+class _TinyExpertWeights(nn.Module):
+    """The weights of TinyExperts without a forward (classes with a forward of their own build on it:
+    a forward over another forward is refused with TS943, hf525x)."""
+
     def __init__(self, E, H, inter):
         super().__init__()
         self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * inter, H) * 0.2)
         self.down_proj = nn.Parameter(torch.randn(E, H, inter) * 0.2)
         self.act_fn = nn.SiLU()
 
+
+class TinyExperts(_TinyExpertWeights):
     def forward(self, hidden_states, top_k_index, top_k_weights):
         out = torch.zeros_like(hidden_states)
         for e in range(self.gate_up_proj.shape[0]):
@@ -411,14 +416,14 @@ def test_ir_grad_uses_one_moe_experts_grad_node():
 
 
 def test_moe_experts_reference_and_lowering_agree():
-    """The op's float64 reference, its static lowering (forward mode, vmap) and the eager loop agree."""
-    from truestar.ir.forward import jvp
+    """The op's float64 reference, its static lowering (forward mode, batching) and the eager loop agree."""
+    from truestar.ir.forward import pushforward
     model, args = _model()
     m64 = copy.deepcopy(model).double()
     a64 = tuple(a.double() for a in args)
     prog = ir.import_module(m64, a64)
     t = torch.randn(2, 5, 16, generator=torch.Generator().manual_seed(4), dtype=torch.float64)
-    jp = jvp(prog, wrt=[prog.inputs[0].name])
+    jp = pushforward(prog, wrt=[prog.inputs[0].name])
     got = ir.run(jp, *a64, t)
     want_out, want_tan = torch.func.jvp(lambda x: m64(x), a64, (t,))
     assert (got[0] - want_out).abs().max() < 1e-12
@@ -689,7 +694,8 @@ def test_cuda_eager_float32_follows_the_tf32_policy_reader(monkeypatch):
     try:
         for prec, tf32 in (("tf32", True), ("ieee", False)):
             m.fp32_precision = prec
-            assert R._tf32_allowed(x) is tf32
+            # below sm_80 there are no TF32 units: the products stay strict float32 (routed.fma_only)
+            assert R._tf32_allowed(x) is (tf32 and not R.fma_only(x.device))
             got = R.routed_experts(x, idx, w, gu, dn, "silu")
             assert torch.equal(got, R.forward(x, idx, w, gu, dn, "silu", tf32=tf32)[0])
     finally:
@@ -761,9 +767,7 @@ class TinyGptOssExperts(nn.Module):
         return out
 
 
-class TinyUngatedExperts(nn.Module):
-    """up_proj [E, I, H], down_proj [E, H, I], act(up x) with no gate (Nemotron H)."""
-
+class _TinyUngatedWeights(nn.Module):
     has_gate = False
 
     def __init__(self, E, H, inter):
@@ -771,6 +775,10 @@ class TinyUngatedExperts(nn.Module):
         self.up_proj = nn.Parameter(torch.randn(E, inter, H) * 0.4)
         self.down_proj = nn.Parameter(torch.randn(E, H, inter) * 0.4)
         self.act_fn = _relu2
+
+
+class TinyUngatedExperts(_TinyUngatedWeights):
+    """up_proj [E, I, H], down_proj [E, H, I], act(up x) with no gate (Nemotron H)."""
 
     def forward(self, hidden_states, top_k_index, top_k_weights):
         out = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
@@ -900,7 +908,7 @@ def test_a_dense_block_with_a_replaced_forward_stays_refused():
     block.forward = lambda h: (h, None)
     with pytest.raises(UnsupportedOpError, match="block's forward is replaced") as err:
         check_module(model, "llama4")
-    assert err.value.code == "TS940"
+    assert err.value.code == "TS943"        # hf525x: a forward the lowering does not know
 
 
 @pytest.mark.slow
@@ -910,6 +918,14 @@ def test_many_experts_compile_on_the_cpu():
     from truestar.compiler import compile_program
     model, args = _model(E=256, inter=2)
     model.moe.experts.act_fn = nn.Tanh()      # not a routed activation: the static form
+    prog = ir.import_module(model, args)
+    # compile_program writes and loads every kernel's source, where the 256 deep expression failed
+    # to parse. Its first call is not run at 256: numba compiling those kernels took 330 s (Python
+    # 3.10) to over the 600 s cap (3.12) on the public CI repro; the values are checked at 24 experts.
+    cp = compile_program(prog, "cpu", "float32")
+    assert not cp.report.fallbacks
+    model, args = _model(E=24, inter=2)
+    model.moe.experts.act_fn = nn.Tanh()
     prog = ir.import_module(model, args)
     cp = compile_program(prog, "cpu", "float32")
     out = cp(list(args))[0]
@@ -943,7 +959,7 @@ def test_the_routed_op_is_used_for_the_plain_layout_only():
     """moe_experts reads gate_up_proj as [E, 2I, H] and knows no biases. A transposed module with a
     SiLU gate would be a shape error there; one of the plain shapes with biases would run, without
     its biases and without a word. Only the plain layout gets the routed op."""
-    class Biased(TinyExperts):
+    class Biased(_TinyExpertWeights):
         has_bias = True
 
         def __init__(self, E, H, inter):
@@ -972,7 +988,7 @@ def test_the_routed_op_is_used_for_the_plain_layout_only():
         want = b64(*x64)
     assert (ir.run(prog, *x64)[0] - want).abs().max() <= 1e-13 * want.abs().max()
 
-    class Transposed(TinyExperts):
+    class Transposed(_TinyExpertWeights):
         is_transposed = True
 
         def forward(self, hidden_states, top_k_index, top_k_weights):
@@ -997,3 +1013,94 @@ def test_the_routed_op_is_used_for_the_plain_layout_only():
     assert (ir.run(prog, *a64)[0] - want).abs().max() <= 1e-13 * want.abs().max()
     plain, args = _model()
     assert _ops(ir.import_module(plain, args)).count("moe_experts") == 1
+
+
+# ----------------------------------------------------------------------------- norms after each expert (hf525)
+
+
+class _ExpertRMSNorm(nn.Module):
+    def __init__(self, H):
+        super().__init__()
+        self.weight = nn.Parameter(1.0 + 0.3 * torch.randn(H))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * self.weight
+
+
+class TinyPostNormExperts(_TinyUngatedWeights):
+    """The ungated layout with a norm after each expert, declared as transformers declares it
+    (``has_post_expert_norm``, Muse Spark): down, then the norm, then the routing weight."""
+
+    has_post_expert_norm = True
+
+    def __init__(self, E, H, inter):
+        super().__init__(E, H, inter)
+        self.post_expert_norm = _ExpertRMSNorm(H)
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        out = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
+        for e in range(self.up_proj.shape[0]):
+            pos, tok = torch.where((top_k_index == e).t())
+            if tok.numel() == 0:
+                continue
+            y = F.linear(self.act_fn(F.linear(hidden_states[tok], self.up_proj[e])), self.down_proj[e])
+            y = self.post_expert_norm(y)
+            out.index_add_(0, tok, (y * top_k_weights[tok, pos, None]).to(out.dtype))
+        return out.to(hidden_states.dtype)
+
+
+def _dispatching(cls):
+    """A stand in for transformers' ``use_experts_implementation``: the class forward replaced by one
+    that wraps it (``functools.wraps``), the form the MoE scan reads."""
+    import functools
+    own = cls.forward
+
+    @functools.wraps(own)
+    def forward(self, *args, **kwargs):
+        return own(self, *args, **kwargs)
+    cls.forward = forward
+    return cls
+
+
+@_dispatching
+class TinyDispatchedExperts(TinyUngatedExperts):
+    pass
+
+
+class TinyWrappingExperts(TinyDispatchedExperts):
+    """A subclass that adds a step of its own around the dispatched experts forward (as Ergo's
+    per expert norm does): the static form would run the parent's forward without it."""
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        return 2.0 * super().forward(hidden_states, top_k_index, top_k_weights)
+
+
+@pytest.mark.parametrize("cls", [TinyPostNormExperts])
+def test_post_expert_norm_and_dispatched_experts_import_and_match_float64(cls):
+    """hf525: a declared norm after each expert was refused (TS940); it is lowered into the static
+    form, between the down projection and the routing weight."""
+    model, args = _layout_model(cls, seed=4)
+    m64 = copy.deepcopy(model).double()
+    a64 = tuple(a.double() for a in args)
+    prog = ir.import_module(m64, a64)
+    with torch.no_grad():
+        want = m64(*a64)
+    got = ir.run(prog, *a64)
+    got = got[0] if isinstance(got, (list, tuple)) else got
+    assert (got - want).abs().max() <= 1e-13 * want.abs().max()
+
+
+def test_a_subclass_wrapping_the_experts_forward_is_refused_not_lowered_without_its_steps():
+    """hf525: Ergo's experts subclass the dispatched class and add a norm per expert in their own
+    forward; the scan took the parent's layout and the import dropped the norm (0.77 off float64, no
+    refusal). A wrapping subclass outside PER_EXPERT_NORM is refused with the reason. hf525x: refused
+    with TS943 whatever the parent (a hand made dispatch stand in is not transformers' dispatch either,
+    so TinyDispatchedExperts is refused too)."""
+    from truestar.ir.refusals import check_module
+    for cls, words in ((TinyWrappingExperts, "TinyWrappingExperts has a forward of its own"),
+                       (TinyDispatchedExperts, "TinyDispatchedExperts has a forward of its own")):
+        model, _ = _layout_model(cls)
+        with pytest.raises(UnsupportedOpError) as err:
+            check_module(model, "tiny")
+        assert err.value.code == "TS943", str(err.value)
+        assert words in str(err.value)

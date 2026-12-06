@@ -1,9 +1,9 @@
-"""``@truestar.function``: typed native functions compiled ahead of time from source.
+"""``@truestar.native``: typed native functions compiled ahead of time from source.
 
     import truestar
     from truestar import Tensor, ops
 
-    @truestar.function
+    @truestar.native
     def layer(x: Tensor["B", 128, "f32"], w: Tensor[128, 64, "f32"]) -> Tensor["B", 64, "f32"]:
         h = x @ w
         if h.sum() > 0:          # tensor data: an IR cond, both branches compiled
@@ -229,7 +229,7 @@ def _annotation_tree(ann, resolve) -> Optional[Dict[str, Any]]:
     if kids is None or all(k is None for k in kids):
         return None
     if any(k is None for k in kids):
-        raise TypeError("every leaf of a structured parameter must be annotated Tensor[...]; mixing tensors "
+        raise TypeError("[TS1813] every leaf of a structured parameter must be annotated Tensor[...]; mixing tensors "
                         "and static values in one structure is not supported")
     node["children"] = kids
     return node
@@ -675,13 +675,13 @@ class NativeFunction:
 
     def __repr__(self) -> str:
         try:
-            return f"<truestar.function {self.signature}>"
+            return f"<truestar.native {self.signature}>"
         except FrontendError:
-            return f"<truestar.function {self.name} (not compiled)>"
+            return f"<truestar.native {self.name} (not compiled)>"
 
 
-def function(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = None,
-             executor: Optional[Executor] = None, eager: bool = True, seed: int = 0):
+def native(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = None,
+           executor: Optional[Executor] = None, eager: bool = True, seed: int = 0):
     """Compile a typed Python function to Truestar IR from its source.
 
     Works as ``@truestar.native``, ``@truestar.native(dims=..., executor=...)`` or ``native(f)``.
@@ -745,9 +745,6 @@ def function(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = 
     return wrap(fn) if fn is not None else wrap
 
 
-native = function  # the Truestar name of the decorator (docs/NN.md); ``function`` stays as an alias
-
-
 def _random_sites(prog: Program):
     for n in prog.nodes:
         if n.op == "random":
@@ -781,7 +778,7 @@ class GradFunction:
 
     def __init__(self, fn: "NativeFunction", wrt, loop_memory: str = "auto"):
         if not isinstance(fn, NativeFunction):
-            raise TypeError(f"truestar.grad takes a @truestar.function, got {type(fn).__name__}")
+            raise TypeError(f"[TS1813] truestar.grad takes a @truestar.native, got {type(fn).__name__}")
         self.fn = fn
         self.single = isinstance(wrt, str)
         self.wrt = [wrt] if self.single else list(wrt)
@@ -1026,7 +1023,7 @@ def emit_call(builder, fn, *args, **kwargs):
     if not isinstance(fn, NativeFunction):
         hook = getattr(fn, "__truestar_inline__", None)
         if hook is None:
-            raise TypeError(f"emit_call needs a native function or an object with __truestar_inline__, got {fn!r}")
+            raise TypeError(f"[TS1813] emit_call needs a native function or an object with __truestar_inline__, got {fn!r}")
         fn, lead = hook()
     try:
         bound = fn.py_signature.bind(*lead, *args, **kwargs)

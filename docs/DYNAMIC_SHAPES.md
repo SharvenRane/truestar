@@ -1,7 +1,7 @@
 # Dynamic shapes
 
-Author: Sharven Rane. 2026-11-24. Code: `src/truestar/compiler/dynamic.py`, tests
-`tests/test_dynamic_shapes.py`, benchmark `scripts/bench_dynshape.py`, half precision sweep `scripts/probe_dynshape_half.py`. Codes TS1420 to TS1428.
+Written 2026-11-24. Code: `src/truestar/compiler/dynamic.py`, tests
+`tests/test_dynamic_shapes.py`, benchmark `scripts/bench_dynshape.py`, half precision sweep `scripts/probe_dynshape_half.py`. Codes TS1420 to TS1429.
 
 One compile serves every batch size and sequence length inside declared ranges, and the result at
 every shape is bitwise the result of compiling that exact shape statically.
@@ -43,6 +43,14 @@ next power of two, so those are the buckets in which Triton compiles a variant. 
     Tuning search space bumped to 12.
   * a convolution's tap loop is taken for a symbolic channel count and for a static one only from
     16: refused with TS1425 when the declared minimum is below 16.
+  * neighbouring reduced dims merge into one axis in a static compile while their product is at
+    most 16384 terms (`lower.REDUCE_MERGE_MAX`). A run with a symbolic outer dim merges when the
+    product stays within the cap over the whole declared range and stays apart when it is always
+    above; a range across the cap (or a symbolic inner dim) is refused with TS1429 (
+    2026-12-01: a full mean over [B, 6, 10] summed 60 then B where the static compile summed B * 60).
+  * a row reduction over at most 8 terms is written out first to last in a static CUDA kernel;
+    over a symbolic size the kernel branches at run time and does the same up to 8 terms
+    (`triton_backend.unrolled_when_short`; before, a symbolic batch of 7 was a tree sum).
   * non deterministic launches (split K by row count, timed reduction blocks): TS1421.
   * library ops (cuDNN picks algorithms by shape): TS1423.
   Padding does not enter the sums: masked lanes load the reduction's neutral element inside the
@@ -105,10 +113,92 @@ encoder layer and prefill block at T 384, float16 0.965 to 1.010, bfloat16 0.976
 this version (still verified against float64 on the first call); the causal prefill and float32
 had matched before and still match.
 
+## Image sizes and sequence lengths of recurrent layers (2026-11-30)
+
+A CNN over a symbolic height and width runs on one compile with Truestar kernels only, and an
+imported LSTM, GRU or RNN runs on one compile for every sequence length:
+
+```python
+dp = compile_dynamic(resnet, (x,), axes=[{2: "H", 3: "W"}], dims={"H": (32, 256), "W": (32, 256)})
+dp = compile_dynamic(Seq(nn.LSTM(8, 16, batch_first=True)), (x,), axes=[{1: "T"}], dims={"T": (2, 64)})
+```
+
+What was missing, and what each part does:
+
+* **Convolution and max pooling over a symbolic image size.** Before, every conv with a symbolic
+  height or width went to the torch library. Under `bitwise_static` that silently broke the promise:
+  on the CPU, 127 of 256 outputs differed from the static compile. Only the channels (the reduced
+  axis) must be fixed now. The output size of a strided window, `(in + 2 pad - dil (k - 1) - 1) // s + 1`,
+  is a size no kernel input carries. A kernel binds it from its input's size at call time with a
+  derived size rule (`kernel/ir.py` `Derived`, kept through canonical names and in the cache key).
+* **In bounds reads over a symbolic size.** A static compile drops the pad of a window read that
+  provably stays inside the input (a 1 x 1 conv, or a strided conv without padding). The CPU then
+  multiplies in float32 instead of float64. The symbolic compile now proves the same from the window
+  rule, so both read in the same precision (`Strided._always_valid_symbolic`, `Load.inside`).
+  Without that proof, 3174 of 8192 outputs of a 1 x 1 conv differed.
+* **A max pool after a symbolic size** was refused at import. torch's pooling shape function
+  branches on a remainder, and export kept that branch as an assertion on the size's parity
+  (TS861), or as a program valid for half the sizes. During export that function is now a plain
+  floor division, which gives the same result for every sign (`importer.floor_pool_sizes`).
+* **Pooling to one cell and `x.mean((-2, -1))`** import as one mean over a `[..., H * W]` view, so
+  the GPU tile has one reduced axis whose size the kernel binds from its input. As two reductions,
+  the second kernel had no input carrying W. Fixed sizes take the same form, so the bits of an
+  imported classifier head changed once with this version; they are still checked against float64.
+* **Dim expressions in other forms.** torch.export and the IR shape rules write one size in
+  different forms, such as `floor(floor(H/2 - 1/2)/2) + 1` and `floor(H/4 - 1/4) + 1`, or
+  `ceiling(T/2)` and `floor(T/2 + 1/2)`. `dims_equal` now proves quasi affine dims equal on a grid
+  of two periods per symbol. That proof also admits a strided slice `x[:, ::2]` of a symbolic dim.
+* **Recurrent layers** (`ir/import_rnn.py`). Over a symbolic length, each layer calls
+  `truestar::rnn_seq` during export, and the importer emits one IR `loop` per layer and direction:
+  `select_dynamic` of `x[t]`, the same cell ops as the unrolled import, and `index_copy` of `h` at
+  `t`. Step k of a reverse direction reads and writes position `T - 1 - k`. A fixed length keeps the unrolled import.
+* **Refusals under the bitwise promise.** A library step that a symbolic dim causes is TS1423, and
+  the step is named. A float64 fallback step is TS1760. Before, both compiled and only `prove` found
+  the difference.
+
+Added in shapes03b (12-01):
+
+* **`avg_pool2d` over a symbolic size** is a Truestar kernel. Each output cell's divisor is computed
+  in the kernel from the cell index and the input size, with the reference's formula (the window
+  clipped to the padded input, or to the input without `count_include_pad`), instead of a table
+  computed at compile time. The divisor is the same exact integer, so a static compile keeps its
+  bits (checked on the CPU against the table version).
+* **Adaptive pooling to more than one cell** is two kernels, columns then rows. Each is a sum over
+  the whole axis with cell e's window `[floor(e H / OH), ceil((e + 1) H / OH))` as a mask, divided once
+  by the window's row count. The bounds use `H = OH q + r` with `q` a derived size, so no floor op is
+  needed. A static compile takes the same kernels, so the bits of adaptive pooling to more than one
+  cell changed once (one division per axis instead of a weight per element; float64 checked).
+* **Ceil mode** for max and average pooling over a symbolic size, where torch never drops a last
+  window: `padding + stride - 1 <= dilation (kernel - 1)` (3 x 3 stride 2 with padding 0 or 1, 2 x 2
+  stride 2). The size rule is then one rounded up quotient. Other settings drop the last window at
+  some sizes only, and the import refuses them by name.
+* **A mean over two or more symbolic dims that are not the last two** (`x.mean((1, 2))` of a
+  channels last image, `x.mean((1, 3))`): adjacent dims import as one mean over their product, and
+  dims apart are first moved together by a permute. One reduced axis, so the kernel binds every size
+  on the CPU and on CUDA. Before, the divisor kernel had no input carrying W (ShapeError).
+* **LSTM with `proj_size`**, fixed or symbolic length: the cell ends with `h = (o * tanh(c)) w_hr^T`,
+  h is `[B, P]` and c `[B, H]`. Before, the import refused projections at any length.
+
+Tests: `tests/test_dynamic_spatial.py` checks a small resnet (7 x 7 stride 2 stem, max pool, two
+residual blocks, pooling to one cell, linear) at 6 image sizes from 32 x 32 to 224 x 224, every conv
+geometry of the rule, and the mean. `tests/test_dynamic_rnn.py` checks LSTM, a 2 layer bidirectional
+GRU and a ReLU RNN at 6 lengths from 2 to 64. Each case is bitwise the static compile at every size,
+within 1e-4 of torch in float64, and runs on one compile, on the CPU and on CUDA. shapes03b adds
+grouped and depthwise convs, a pooling chain (average with and without the padding count, ceil mode
+max and average, adaptive to 2 x 3), adaptive pooling to 5 x 7 from inputs smaller than the grid, the
+means over dims (1, 2) and (1, 3), and LSTMs with `proj_size` (2 layer bidirectional, no bias), each at
+6 sizes, with TS1420 and no compile outside the declared range.
+Timings against torch.compile with `dynamic=True` and with `mark_dynamic` come from
+`scripts/bench_dynspatial.py`, measured in the final locked pass.
+
 ## Limits
 
 * Half precision measured on the RTX 5070 Ti only (float32 on the L4 and the 5070 Ti).
 * `verify="bucket"` trusts a kernel binary verified at one shape for the others of its bucket; tail
   paths at other sizes are covered by the kernel test suite, not per call.
 * `prove` needs the torch module (TS1427 for an IR program).
-* A symbolic spatial size of a convolution is not lowered at all (docs/COMPILER.md, Limits).
+* Ceil mode pooling where torch drops a last window at some sizes (`padding + stride - 1 >
+  dilation (kernel - 1)`, for example 3 x 3 stride 3 padding 1) is refused at import over a symbolic
+  size; keep that dim static.
+* Recurrent layers with unbatched input or training dropout keep the unrolled import for a fixed
+  length.

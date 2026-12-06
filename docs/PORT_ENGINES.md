@@ -1,6 +1,6 @@
 # Engines and other frameworks as port candidates
 
-Author: Sharven Rane. First written 2026-11-24.
+First written 2026-11-24.
 
 Pain row P32 (docs/QUALITY_BAR.md). Research items 11 and 12 of
 `<research>/GAP_DEVICES_FRAMEWORKS.md`, with their redesign sections. Code in

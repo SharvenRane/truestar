@@ -1,0 +1,65 @@
+{
+ "torch": "2.11.0+cu128",
+ "hip": null,
+ "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+ "cases": {
+  "attention_causal_d64_float32_s520": {
+   "inputs": "3ef13d5938a41192",
+   "det": {
+    "sha": "cd3eececa5fea8ee",
+    "err64": 2.293954249156811e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 520, 64)), ('q', (2, 8, 520, 64)), ('v', (2, 8, 520, 64))), {'BM': 64, 'BN': 64, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "7c873fae5161cc51",
+    "err64": 2.1291391890201938e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 520, 64)), ('q', (2, 8, 520, 64)), ('v', (2, 8, 520, 64))), {'BM': 64, 'BN': 32, 'num_warps': 4, 'num_stages': 2, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  },
+  "attention_causal_d64_float32_s1024": {
+   "inputs": "b9f010eb45f945f0",
+   "det": {
+    "sha": "4e25c7d1670b17b1",
+    "err64": 2.589363218713814e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 64, 'BN': 64, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "4a2e65f69953d3cb",
+    "err64": 2.6102340777459603e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 1024, 64)), ('q', (2, 8, 1024, 64)), ('v', (2, 8, 1024, 64))), {'BM': 64, 'BN': 32, 'num_warps': 4, 'num_stages': 2, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  },
+  "attention_causal_d64_float32_s2048": {
+   "inputs": "cae1e902941e0fa9",
+   "det": {
+    "sha": "f118b67a526e248e",
+    "err64": 2.0134542119365402e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 2048, 64)), ('q', (2, 8, 2048, 64)), ('v', (2, 8, 2048, 64))), {'BM': 128, 'BN': 64, 'num_warps': 8, 'num_stages': 2, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   },
+   "same_bits": {
+    "sha": "9869e1c427c1958b",
+    "err64": 1.9700013570787022e-07,
+    "run_to_run": true,
+    "configs": [
+     "((('k', (2, 8, 2048, 64)), ('q', (2, 8, 2048, 64)), ('v', (2, 8, 2048, 64))), {'BM': 64, 'BN': 32, 'num_warps': 4, 'num_stages': 2, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0}, 'pinned')"
+    ]
+   }
+  }
+ },
+ "triton": "3.7.1"
+}

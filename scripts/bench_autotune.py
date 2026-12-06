@@ -1,6 +1,6 @@
 """R7 benchmark: `@truestar.verified_autotune` against `@triton.autotune` (CUDA and Triton only).
 
-Kernels (truestar.kernelbench_triton style, written here):
+Kernels (truestar.kernelcases_triton style, written here):
 
 * mm_nokmask: a tiled matmul with no K mask, so it is right only for configs whose BK divides K.
   At K=1040 only BK=16 divides; the BK=32 and 64 configs read past each row and are faster.
@@ -25,7 +25,7 @@ import torch
 import triton
 
 from truestar.autotune import VerifiedAutotuneWarning, verified_autotune
-from truestar.kernelbench_triton import (AUTOTUNE_MM_CONFIGS as MM_CONFIGS,
+from truestar.kernelcases_triton import (AUTOTUNE_MM_CONFIGS as MM_CONFIGS,
                                          AUTOTUNE_SM_CONFIGS as SM_CONFIGS,
                                          autotune_mm_kernel as mm_kernel,
                                          autotune_softmax_kernel as softmax_kernel)

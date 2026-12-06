@@ -7,7 +7,7 @@
             h = ops.checkpoint(block, p["blocks"][i], h)    # block's activations are not kept
         return ops.mean(h * h)
 
-Inside a native function the call becomes one ``custom_vjp`` node. Its ``fwd`` region is ``fn``'s
+Inside a native function the call becomes one ``custom_grad`` node. Its ``fwd`` region is ``fn``'s
 body translated with every tensor it reads as a region input (arguments, captured tensors, the
 random key); its ``bwd`` region is the reverse mode gradient of ``fwd`` (``truestar.ir.grad`` with
 the output cotangent as an input). So differentiating the caller never stores a value computed
@@ -75,7 +75,7 @@ def emit_checkpoint(tr: Translator, args: List[Any], kwargs: Dict[str, Any], e, 
     if not operands:   # a constant: nothing to recompute from, no gradient flows
         return tr.inline(target, lead + rest, kwargs, e, scope)
     bwd = backward_region(fwd)
-    return tr.emit(scope, "custom_vjp", operands, e, name=f"checkpoint:{target.name}", fwd=fwd, bwd=bwd)
+    return tr.emit(scope, "custom_grad", operands, e, name=f"checkpoint:{target.name}", fwd=fwd, bwd=bwd)
 
 
 def backward_region(fwd: Program) -> Program:

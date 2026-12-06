@@ -72,3 +72,45 @@ def test_cpu_profile_cli_agent_json(tmp_path, capsys):
     code = main(["profile", str(f), "--device", "cpu", "--iters", "2", "--warmup", "0"])
     out = capsys.readouterr().out
     assert code == 0 and "on the CPU" in out
+
+
+def test_profile_attributes_error_against_float64_per_step(monkeypatch):
+    """Every checked kernel step carries its first call error against float64 and its share of the
+    bar; the text ranks steps by that share next to the time table. (An error over the bar is refused
+    instead: tests/test_mismatch_message.py.) A first call answered from this process's compile cache
+    record checks no kernel, so the test starts as a new process does, with the cache off."""
+    from truestar.kernel import compiler as K
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "0")
+    K.clear_memory_cache()
+    prog, x = _program()
+    cp = compile_program(prog, "cpu", "float32")
+    p = P.profile_program(cp, [x], iters=3, warmup=1)
+    checked = [r for r in p["steps"] if r.get("error")]
+    assert checked, [r["step"] for r in p["steps"]]
+    for r in checked:
+        e = r["error"]
+        assert 0.0 <= e["error"] <= e["tolerance"] and 0.0 <= e["ratio"] <= 1.0 and e["value"] in r["values"]
+    text = P.to_text(p)
+    assert "error against float64" in text and "of bar" in text
+    ranked = P.error_ranking(p)
+    assert [r["error"]["ratio"] for r in ranked] == sorted((r["error"]["ratio"] for r in ranked), reverse=True)
+
+
+def test_a_first_call_answered_by_the_compile_cache_record_keeps_the_step_errors(monkeypatch, tmp_path):
+    """The second compile of a program in one process has its first call answered by the record the
+    first one wrote (TS1350), which checks no kernel: its profile rows used to show no error. The
+    record now stores each step's measured error and the hit restores it."""
+    from truestar.kernel import compiler as K
+    monkeypatch.setenv("TRUESTAR_COMPILE_CACHE", "1")
+    monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
+    K.clear_memory_cache()
+    prog, x = _program()
+    first = compile_program(prog, "cpu", "float32")
+    p1 = P.profile_program(first, [x], iters=2, warmup=1)
+    want = {r["step"]: r["error"] for r in p1["steps"] if r.get("error")}
+    assert want, [r["step"] for r in p1["steps"]]
+    again = compile_program(prog, "cpu", "float32")
+    p2 = P.profile_program(again, [x], iters=2, warmup=1)
+    assert again.compile_cache.get("verify") == "hit", again.compile_cache
+    got = {r["step"]: r["error"] for r in p2["steps"] if r.get("error")}
+    assert got == want

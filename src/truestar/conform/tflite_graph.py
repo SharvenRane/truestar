@@ -43,13 +43,16 @@ class TfliteGraph:
     data: bytes
     model: object = None
     ops: List[Op] = field(default_factory=list)
+    subgraph: int = 0      # which subgraph this view reads (0: the main graph; others: WHILE bodies)
 
     def __post_init__(self):
         S = _schema()
         self.S = S
-        self.model = S.ModelT.InitFromPackedBuf(bytearray(self.data), 0)
+        if self.model is None:
+            self.model = S.ModelT.InitFromPackedBuf(bytearray(self.data), 0)
+        self._views: Dict[int, "TfliteGraph"] = {}
         names = {v: k for k, v in vars(S.BuiltinOperator).items() if not k.startswith("_")}
-        sg = self.model.subgraphs[0]
+        sg = self.model.subgraphs[self.subgraph]
         self.sg = sg
         for i, o in enumerate(sg.operators or []):
             oc = self.model.operatorCodes[o.opcodeIndex]
@@ -136,6 +139,14 @@ class TfliteGraph:
     def outputs(self) -> List[int]:
         return [int(x) for x in self.sg.outputs]
 
+    def view(self, index: int) -> "TfliteGraph":
+        """The graph of subgraph ``index`` of the same model (a loop condition or body)."""
+        if index == self.subgraph:
+            return self
+        if index not in self._views:
+            self._views[index] = TfliteGraph(self.data, model=self.model, subgraph=index)
+        return self._views[index]
+
     def producers(self) -> Dict[int, int]:
         return {t: op.index for op in self.ops for t in op.outputs}
 
@@ -186,6 +197,26 @@ class TfliteGraph:
         sg.inputs = [remap[i] for i in inputs]
         sg.outputs = [remap[i] for i in outputs]
         m.subgraphs = [sg]
+        for other in self.model.subgraphs[1:]:   # loop conditions and bodies keep their indices
+            o_sg = copy.copy(other)
+            o_sg.tensors = []
+            for t in other.tensors or []:
+                t = copy.copy(t)
+                if t.buffer:
+                    b = S.BufferT()
+                    b.data = self.model.buffers[t.buffer].data
+                    m.buffers.append(b)
+                    t.buffer = len(m.buffers) - 1
+                o_sg.tensors.append(t)
+            o_sg.operators = []
+            for o in other.operators or []:
+                o = copy.copy(o)
+                if o.opcodeIndex not in codes:
+                    codes[o.opcodeIndex] = len(m.operatorCodes)
+                    m.operatorCodes.append(self.model.operatorCodes[o.opcodeIndex])
+                o.opcodeIndex = codes[o.opcodeIndex]
+                o_sg.operators.append(o)
+            m.subgraphs.append(o_sg)
         sig = S.SignatureDefT()
         sig.signatureKey = "serving_default"
         sig.subgraphIndex = 0
@@ -225,7 +256,7 @@ class TfliteGraph:
             if all(o in vals for o in op.outputs):
                 continue
             fn = _EVAL.get(op.name)
-            if fn is None:
+            if fn is None and op.name != "WHILE":
                 return None
             args = []
             for i in op.inputs:
@@ -238,6 +269,13 @@ class TfliteGraph:
                     if c is None:
                         return None
                     args.append(c)
+            if op.name == "WHILE":
+                res = self._while64(args, op.options)
+                if res is None:
+                    return None
+                for o, r in zip(op.outputs, res):
+                    vals[o] = np.asarray(r, dtype=np.float64).reshape(self.shape(o))
+                continue
             try:
                 res = fn(args, op.options)
             except KeyError:
@@ -252,6 +290,22 @@ class TfliteGraph:
             return [vals[i] for i in wanted]
         except KeyError:
             return None
+
+    def _while64(self, args, opts, limit: int = 1 << 20) -> Optional[List[np.ndarray]]:
+        """WHILE in float64: the condition subgraph on the loop values, then the body, until the
+        condition is false. Every value stays a real number (the counter too)."""
+        cond, body = self.view(int(opts.condSubgraphIndex)), self.view(int(opts.bodySubgraphIndex))
+        cur = [np.asarray(a, dtype=np.float64) for a in args]
+        for _ in range(limit):
+            c = cond.evaluate64(dict(zip(cond.inputs, cur)), cond.outputs)
+            if c is None:
+                return None
+            if not bool(np.asarray(c[0]).reshape(-1)[0]):
+                return cur
+            cur = body.evaluate64(dict(zip(body.inputs, cur)), body.outputs)
+            if cur is None:
+                return None
+        return None
 
 
 # ----------------------------------------------------------------------------- float64 rules
@@ -429,4 +483,74 @@ _EVAL.update({
     "LOG": lambda a, o: np.log(a[0]),
     "MAXIMUM": lambda a, o: np.maximum(a[0], a[1]),
     "MINIMUM": lambda a, o: np.minimum(a[0], a[1]),
+})
+
+
+# float64 rules for the transformer and linear attention operators of truestar export --to litert
+
+def _reduce(fn):
+    def rule(a, o):
+        axes = tuple(int(v) for v in np.asarray(a[1]).reshape(-1))
+        keep = bool(getattr(o, "keepDims", False)) if o is not None else False
+        return fn(a[0], axis=axes, keepdims=keep)
+    return rule
+
+
+def _depthwise(a, o):
+    x, w = a[0], a[1]            # x NHWC, w [1, kh, kw, C * multiplier]
+    if int(getattr(o, "depthMultiplier", 1) or 1) != 1:
+        raise KeyError("depthwise multiplier other than 1")
+    win = _window(x, w.shape[1], w.shape[2], o.strideH, o.strideW, o.dilationHFactor or 1, o.dilationWFactor or 1,
+                  o.padding, 0.0)
+    y = np.einsum("nhwuvc,uvc->nhwc", win, w[0])
+    if len(a) > 2 and a[2] is not None:
+        y = y + a[2]
+    return _act(y, o)
+
+
+def _cast(a, o):
+    """Values are real numbers: a cast to an integer type truncates toward zero, to bool tests != 0
+    (TensorType codes 2 INT32, 4 INT64, 6 BOOL), to a float type keeps the value."""
+    out = int(getattr(o, "outDataType", 0) or 0) if o is not None else 0
+    if out in (2, 4):
+        return np.trunc(a[0])
+    if out == 6:
+        return np.asarray(a[0]) != 0
+    return a[0]
+
+
+def _pack(a, o):
+    return np.stack([np.asarray(x) for x in a], axis=int(getattr(o, "axis", 0) or 0))
+
+
+def _dynamic_update_slice(a, o):
+    """x with ``update`` written at ``start`` (one index per dim), each start clamped so the
+    update fits, as TFLite (and XLA) define it."""
+    x, u = np.array(a[0], dtype=np.float64), np.asarray(a[1])
+    st = np.asarray(a[2]).astype(np.int64).reshape(-1)
+    st = [int(min(max(st[i], 0), x.shape[i] - u.shape[i])) for i in range(x.ndim)]
+    x[tuple(slice(b, b + n) for b, n in zip(st, u.shape))] = u
+    return x
+
+
+_EVAL.update({
+    "SUM": _reduce(np.sum),
+    "REDUCE_MAX": _reduce(np.max),
+    "REDUCE_MIN": _reduce(np.min),
+    "CONCATENATION": lambda a, o: _act(np.concatenate(a, axis=int(o.axis)), o),
+    "BROADCAST_TO": lambda a, o: np.broadcast_to(a[0], tuple(np.asarray(a[1]).astype(np.int64).reshape(-1))),
+    "EQUAL": lambda a, o: a[0] == a[1],
+    "NOT_EQUAL": lambda a, o: a[0] != a[1],
+    "POW": lambda a, o: np.power(a[0], a[1]),
+    "LESS": lambda a, o: a[0] < a[1],
+    "LESS_EQUAL": lambda a, o: a[0] <= a[1],
+    "GREATER": lambda a, o: a[0] > a[1],
+    "GREATER_EQUAL": lambda a, o: a[0] >= a[1],
+    "LOGICAL_AND": lambda a, o: np.logical_and(np.asarray(a[0]).astype(bool), np.asarray(a[1]).astype(bool)),
+    "LOGICAL_OR": lambda a, o: np.logical_or(np.asarray(a[0]).astype(bool), np.asarray(a[1]).astype(bool)),
+    "CAST": lambda a, o: _cast(a, o),
+    "PACK": _pack,
+    "DEPTHWISE_CONV_2D": _depthwise,
+    "DYNAMIC_UPDATE_SLICE": _dynamic_update_slice,
+    "FILL": lambda a, o: np.full(tuple(np.asarray(a[0]).astype(np.int64).reshape(-1)), np.asarray(a[1]).reshape(())),
 })

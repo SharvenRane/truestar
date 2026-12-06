@@ -1,12 +1,20 @@
-"""One kernel set for the RL trainer and sampler (pain P15 part b, docs/RL_KERNELS.md).
+"""A small Llama style decoder in plain PyTorch (``truestar.rlkernels.llama``), kept as a reference
+model for tests and studies.
 
-`rl_mode()` routes a plain PyTorch model's contractions, attention, norms, softmaxes and sums to
-batch and position invariant Triton kernels, so the training forward, the prefill and token by
-token decoding against a KV cache give bitwise equal logprobs. `tp` simulates tensor parallel
-splits on one device with a fixed all reduce order. CUDA only.
+``rl_mode`` (a TorchFunctionMode that routed a plain PyTorch model's ops to batch invariant Triton
+kernels), ``KernelTrace``, ``RLModeError`` and the kernels behind them were removed in 0.3: Truestar
+is a destination and does not run inside PyTorch. For bitwise equal trainer and sampler logprobs use
+``truestar.onpolicy`` on ``CompiledExecutor(device, dtype, policy_invariant=True)`` (docs/ONPOLICY.md).
 """
 
-from .kernels import RLKernelError, available  # noqa: F401
-from .mode import KERNEL_OPS, KernelTrace, RLModeError, rl_mode  # noqa: F401
+__all__ = []
 
-__all__ = ["rl_mode", "RLModeError", "RLKernelError", "KernelTrace", "KERNEL_OPS", "available"]
+_REMOVED = ("rl_mode", "KernelTrace", "RLModeError", "RLKernelError", "KERNEL_OPS", "available")
+
+
+def __getattr__(name):
+    if name in _REMOVED:
+        raise AttributeError(f"truestar.rlkernels.{name} was removed in 0.3: Truestar does not run inside "
+                             "PyTorch. Use truestar.onpolicy.PolicyModel on CompiledExecutor(device, dtype, "
+                             "policy_invariant=True) (docs/ONPOLICY.md)")
+    raise AttributeError(f"module 'truestar.rlkernels' has no attribute {name!r}")

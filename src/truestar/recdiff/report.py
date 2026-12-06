@@ -89,6 +89,12 @@ def render_text(rep: DiffReport, top: int = 8) -> str:
         for m in changed[:top]:
             rel = m.diff.rel_err if m.diff is not None else None
             lines.append(f"  {m.key:<32} {m.type_name:<24} {m.cls:<10} {_fmt(rel)}")
+    from .provenance import describe
+
+    for side in ("recorded", "current"):
+        line = describe(rep.nonfinite.get(side))
+        if line is not None:
+            lines.append(f"NaN/Inf origin, {side} run: {line}")
     if rep.issues:
         lines.append("")
         for i in rep.issues:
@@ -175,6 +181,14 @@ def next_actions(rep: DiffReport, recorded_path: Optional[str] = None,
                 f"Record in the old environment with --ops {b.name} so diff can feed every op "
                 "the inputs it had there and name the op exactly.",
                 f"truestar record <model.py> -o run.tsrec --ops {b.name}")
+    for side in ("current", "recorded"):
+        o = (rep.nonfinite.get(side) or {}).get("named_origin")
+        if o is not None and (rep.nonfinite.get(side) or {}).get("output_nonfinite"):
+            add("inspect_nonfinite_origin",
+                f"In the {side} run, {o['op']} under {o['module']} made the NaN or Inf that "
+                "reaches the output; look at its inputs (the recording holds them with --ops).",
+                op=o["op"], module=o["module"], side=side)
+            break
     if "TS068" in codes:
         target = f'"{recorded_path}"' if recorded_path else "a.tsrec"
         add("replay_for_isolation",
@@ -224,6 +238,7 @@ def to_agent(rep: DiffReport, recorded_path: Optional[str] = None,
             "path": os.path.abspath(rep.op_repro_path),
             "command": f'"{sys.executable}" "{os.path.abspath(rep.op_repro_path)}"'},
         "notes": list(rep.notes),
+        "nonfinite": rep.nonfinite,
         "next_actions": next_actions(rep, recorded_path, model_file),
     })
     return doc

@@ -264,7 +264,7 @@ def test_tap_wrapper_returns_intermediates_safe_from_inplace():
 
 
 def test_default_taps_resnet18_block_level():
-    import torchvision
+    torchvision = pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
 
     m = torchvision.models.resnet18(num_classes=10).eval()
     taps = qq.default_taps(m, (torch.randn(1, 3, 64, 64),))
@@ -417,6 +417,7 @@ def test_layer_blame_rejects_mismatched_lengths():
 
 
 def test_synthetic_task_is_deterministic_and_meaningful():
+    pytest.importorskip("torchvision", reason="torchvision is not installed (an optional test dependency)")
     t1 = __import__("truestar.remote.synthetic", fromlist=["build_task"]).build_task(
         num_classes=10, image_size=64, n_eval=64, n_calib=16, n_train_per_class=8)
     t2 = __import__("truestar.remote.synthetic", fromlist=["build_task"]).build_task(

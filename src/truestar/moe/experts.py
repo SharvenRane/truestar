@@ -34,7 +34,11 @@ from ..kernel import verify as KV
 
 
 class MoEMismatchError(KV.KernelMismatchError):
-    """The grouped experts disagree with the float64 computation (TS1181). Never silently ignored."""
+    """The grouped experts disagree with the float64 computation (TS1181). Never silently ignored.
+
+    Args:
+        *args: the message, as for AssertionError.
+    """
 
     code = "TS1181"
 
@@ -89,7 +93,19 @@ def grouped_experts_unchecked(x: torch.Tensor, idx: torch.Tensor, w: torch.Tenso
 
 
 def reference_experts(x, idx, w, gate_up, down, act) -> torch.Tensor:
-    """The same math in float64 on the CPU, one token slot at a time (the check's reference)."""
+    """The same math in float64 on the CPU, one token slot at a time (the check's reference).
+
+    Args:
+        x: tokens [T, H].
+        idx: int expert indices [T, k] (values in 0 .. E - 1).
+        w: routing weights [T, k].
+        gate_up: stacked gate and up projections [E, 2I, H] (gate rows first).
+        down: stacked down projections [E, H, I].
+        act: the activation applied to the gate half (``act(gate) * up``).
+
+    Returns:
+        out [T, H] float64 on the CPU: ``sum_j w[:, j] * expert_{idx[:, j]}(x)``.
+    """
     x, w, gu, dn = (KV.to_host_f64(t) for t in (x, w, gate_up, down))
     idx = idx.detach().to("cpu")
     out = torch.zeros(x.shape[0], dn.shape[1], dtype=torch.float64)
@@ -117,7 +133,24 @@ def _tf32(x: torch.Tensor) -> bool:
 def grouped_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up: torch.Tensor,
                     down: torch.Tensor, act: Callable, name: str = "experts") -> torch.Tensor:
     """Grouped, bitwise reproducible routed experts (see the module docstring); checked against
-    float64 on the first call per signature."""
+    float64 on the first call per signature.
+
+    Args:
+        x: tokens [T, H].
+        idx: int expert indices [T, k] (values in 0 .. E - 1).
+        w: routing weights [T, k].
+        gate_up: stacked gate and up projections [E, 2I, H] (gate rows first).
+        down: stacked down projections [E, H, I].
+        act: the activation applied to the gate half (``act(gate) * up``).
+        name: the module name used in the error message.
+
+    Returns:
+        out [T, H] in x's dtype.
+
+    Raises:
+        ValueError: TS1180, an expert index outside 0 .. E - 1.
+        MoEMismatchError: TS1181, the checked call differs from the float64 reference.
+    """
     out = grouped_experts_unchecked(x, idx, w, gate_up, down, act)
     sig = (tuple(x.shape), tuple(idx.shape), tuple(gate_up.shape), x.dtype, w.dtype, str(x.device))
     mode = KV.verify_mode()
@@ -142,7 +175,19 @@ def grouped_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up
 
 def static_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up: torch.Tensor,
                    down: torch.Tensor, act: Callable) -> torch.Tensor:
-    """Every expert on every token, the routed ones kept by a mask (the importer's form)."""
+    """Every expert on every token, the routed ones kept by a mask (the importer's form).
+
+    Args:
+        x: tokens [T, H].
+        idx: int expert indices [T, k] (values in 0 .. E - 1).
+        w: routing weights [T, k].
+        gate_up: stacked gate and up projections [E, 2I, H] (gate rows first).
+        down: stacked down projections [E, H, I].
+        act: the activation applied to the gate half (``act(gate) * up``).
+
+    Returns:
+        out [T, H] in x's dtype; unrouted experts add an exact zero.
+    """
     return static_experts_fn(x, idx, w, gate_up.shape[0], lambda h, e: _apply(h, gate_up[e], down[e], act))
 
 

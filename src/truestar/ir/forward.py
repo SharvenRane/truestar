@@ -1,13 +1,15 @@
 """Forward mode autodiff and the Jacobian family as program transformations.
 
-* ``jvp(program, wrt)``: a program that also takes one tangent per ``wrt`` value and returns the
+* ``pushforward(program, wrt)``: a program that also takes one tangent per ``wrt`` value and returns the
   Jacobian vector product ``J t`` of each output. Emitted as ordinary IR nodes beside the primal
   nodes, so no tape, no dual tensor type, one program for every batch size.
-* ``jacfwd(program, wrt)``: the full Jacobian, as ``vmap`` of ``jvp`` over the columns of an
-  identity matrix built inside the program (``arange`` and ``eq``, so symbolic sizes work).
-* ``jacrev(program, wrt)``: the full Jacobian as ``vmap`` of the reverse mode ``grad`` over the rows.
-* ``hessian(program, wrt)``: forward over reverse, ``jacfwd(grad(program))``: one program.
-* ``linearize(program, wrt)``: the ``jvp`` program split in two, a primal program that returns the
+* ``jacobian(program, wrt, mode="forward")``: the full Jacobian, as ``batched`` of ``pushforward``
+  over the columns of an identity matrix built inside the program (``arange`` and ``eq``, so
+  symbolic sizes work). ``mode="reverse"``: the same Jacobian as ``batched`` of the reverse mode
+  ``grad`` over the rows.
+* ``hessian(program, wrt)``: forward over reverse, ``jacobian(grad(program), mode="forward")``: one
+  program.
+* ``linearize(program, wrt)``: the ``pushforward`` program split in two, a primal program that returns the
   outputs and the values the tangent code reads (residuals), and a linear program from residuals
   and tangents to output tangents, so repeated Jacobian vector products skip the primal work.
 
@@ -31,24 +33,24 @@ from .core import IRError, Node, Program, TensorType, UnsupportedOpError, Value,
 from .grad_rules import LOWERINGS, NONDIFF
 from .transform_util import Emitter, as_program, numel, prune
 
-__all__ = ["jvp", "jacfwd", "jacrev", "hessian", "linearize", "JVP_RULES", "jvp_rule_table"]
+__all__ = ["pushforward", "jacobian", "hessian", "linearize", "PUSHFORWARD_RULES", "pushforward_rule_table"]
 
 Rule = Callable[[Emitter, Node, List[Optional[Value]]], List[Optional[Value]]]
-JVP_RULES: Dict[str, Rule] = {}
+PUSHFORWARD_RULES: Dict[str, Rule] = {}
 _CONTROL_FLOW: Dict[str, Callable[..., None]] = {}
 
 
-def jvp_rule(*names: str):
+def pushforward_rule(*names: str):
     def deco(fn):
         for n in names:
-            JVP_RULES[n] = fn
+            PUSHFORWARD_RULES[n] = fn
         return fn
     return deco
 
 
-def jvp_rule_table() -> Dict[str, str]:
+def pushforward_rule_table() -> Dict[str, str]:
     """Every op forward mode knows: "rule", "lowered", "control flow" or "no tangent"."""
-    table = {op: "rule" for op in JVP_RULES}
+    table = {op: "rule" for op in PUSHFORWARD_RULES}
     table.update({op: "lowered" for op in LOWERINGS})
     table.update({op: "control flow" for op in _CONTROL_FLOW})
     table.update({op: "no tangent" for op in NONDIFF})
@@ -74,13 +76,13 @@ def _forward(e: Emitter, nodes: Sequence[Node], tan: Dict[int, Value]) -> None:
         if all(t is None for t in ts) or n.op in NONDIFF or not any(_float(o) for o in n.outputs):
             e.append(n)
             continue
-        e.context = f"jvp of {n.op} {_where_from(n)}"
+        e.context = f"pushforward of {n.op} {_where_from(n)}"
         if n.op in _CONTROL_FLOW:
             _CONTROL_FLOW[n.op](e, n, ts, tan)
             continue
-        if n.op in JVP_RULES:
+        if n.op in PUSHFORWARD_RULES:
             e.append(n)
-            outs = JVP_RULES[n.op](e, n, ts)
+            outs = PUSHFORWARD_RULES[n.op](e, n, ts)
         elif n.op in LOWERINGS:
             tmp = Emitter(set(e.names), e.prefix)
             tmp.context = f"lowered {n.op} {_where_from(n)}"
@@ -91,16 +93,16 @@ def _forward(e: Emitter, nodes: Sequence[Node], tan: Dict[int, Value]) -> None:
             _forward(e, tmp.nodes, tan)
             continue
         else:
-            raise UnsupportedOpError(f"jvp cannot differentiate {n.op} ({_where_from(n)}): no forward mode rule. "
-                                     f"Ops with rules: {sorted(set(JVP_RULES) | set(LOWERINGS) | set(_CONTROL_FLOW))}")
+            raise UnsupportedOpError(f"pushforward cannot differentiate {n.op} ({_where_from(n)}): no forward mode rule. "
+                                     f"Ops with rules: {sorted(set(PUSHFORWARD_RULES) | set(LOWERINGS) | set(_CONTROL_FLOW))}")
         if len(outs) != len(n.outputs):
-            raise IRError(f"internal error: the jvp rule of {n.op} returned {len(outs)} tangents for "
+            raise IRError(f"internal error: the pushforward rule of {n.op} returned {len(outs)} tangents for "
                           f"{len(n.outputs)} values")
         for o, t in zip(n.outputs, outs):
             if t is None or not _float(o):
                 continue
             if not t.type.same_as(o.type):
-                raise IRError(f"internal error: the jvp rule of {n.op} ({_where_from(n)}) gives a tangent of "
+                raise IRError(f"internal error: the pushforward rule of {n.op} ({_where_from(n)}) gives a tangent of "
                               f"type {t.type} for {o.ref}: {o.type}")
             tan[id(o)] = t
 
@@ -112,7 +114,7 @@ def _missing(nodes: Sequence[Node], active: Set[int]) -> List[Node]:
             continue
         if n.op in NONDIFF or not any(_float(o) for o in n.outputs):
             continue
-        if n.op not in JVP_RULES and n.op not in LOWERINGS and n.op not in _CONTROL_FLOW:
+        if n.op not in PUSHFORWARD_RULES and n.op not in LOWERINGS and n.op not in _CONTROL_FLOW:
             out.append(n)
         active.update(id(o) for o in n.outputs if _float(o))
     return out
@@ -127,14 +129,16 @@ def _resolve(prog: Program, wrt: Sequence[Union[str, Value]], what: str) -> List
         v = by_name.get(w) if isinstance(w, str) else w
         if v is None or by_name.get(v.name) is not v:
             raise IRError(f"{what}: {w!r} is not an input or param of program {prog.name}. "
-                          f"Inputs: {[x.name for x in prog.inputs]}. Params: {[x.name for x in prog.params]}")
+                          f"Inputs: {[x.name for x in prog.inputs]}. Params: {[x.name for x in prog.params]}",
+                          code="TS023")
         if not _float(v):
-            raise IRError(f"{what}: cannot differentiate with respect to {v.ref}: {v.type}, it is not floating point")
+            raise IRError(f"{what}: cannot differentiate with respect to {v.ref}: {v.type}, it is not floating point",
+                          code="TS023")
         if any(v is u for u in out):
-            raise IRError(f"{what}: {v.ref} is listed twice in wrt")
+            raise IRError(f"{what}: {v.ref} is listed twice in wrt", code="TS023")
         out.append(v)
     if not out:
-        raise IRError(f"{what}: wrt is empty, name at least one input or param")
+        raise IRError(f"{what}: wrt is empty, name at least one input or param", code="TS023")
     return out
 
 
@@ -144,18 +148,23 @@ def _outputs(prog: Program, of: Optional[Sequence[int]], what: str) -> List[int]
     idx = [of] if isinstance(of, int) else list(of)
     for i in idx:
         if not isinstance(i, int) or not 0 <= i < len(prog.outputs):
-            raise IRError(f"{what}: of={idx} names output {i!r}, program {prog.name} has {len(prog.outputs)} outputs")
+            raise IRError(f"{what}: of={idx} names output {i!r}, program {prog.name} has {len(prog.outputs)} outputs",
+                          code="TS023")
         if not _float(prog.outputs[i]):
-            raise IRError(f"{what}: output {prog.outputs[i].ref}: {prog.outputs[i].type} is not floating point")
+            raise IRError(f"{what}: output {prog.outputs[i].ref}: {prog.outputs[i].type} is not floating point",
+                          code="TS023")
     return idx
 
 
-def jvp(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
+def pushforward(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
         name: Optional[str] = None) -> Program:
     """Forward mode: a program that also returns Jacobian vector products.
 
-    wrt: names (or values) of the inputs and params that get a tangent.
-    of: indices of the outputs whose tangents are returned. Default: every floating point output.
+    Args:
+        program: an IR ``Program`` or a ``@truestar.native`` function.
+        wrt: names (or values) of the inputs and params that get a tangent.
+        of: indices of the outputs whose tangents are returned. Default: every floating point output.
+        name: the new program's name; default ``pushforward_<program name>``.
 
     The returned program has
       inputs:  the original inputs, then one tangent input per ``wrt`` entry, named ``t_<name>``,
@@ -167,14 +176,14 @@ def jvp(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[in
     UnsupportedOpError naming every op on the tangent path without a forward mode rule.
     """
     prog = as_program(program)
-    wrt_values = _resolve(prog, wrt, "jvp")
-    idx = _outputs(prog, of, "jvp")
+    wrt_values = _resolve(prog, wrt, "pushforward")
+    idx = _outputs(prog, of, "pushforward")
     missing = _missing(prog.nodes, {id(v) for v in wrt_values})
     if missing:
         lines = [f"  no forward mode rule for IR op {n.op!r} ({_where_from(n)})" for n in missing]
-        raise UnsupportedOpError(f"jvp cannot differentiate program {prog.name} ({len(missing)} op(s) on the tangent "
+        raise UnsupportedOpError(f"pushforward cannot differentiate program {prog.name} ({len(missing)} op(s) on the tangent "
                                  "path have no rule; nothing was skipped):\n" + "\n".join(lines)
-                                 + f"\nOps with forward mode rules: {sorted(jvp_rule_table())}")
+                                 + f"\nOps with forward mode rules: {sorted(pushforward_rule_table())}")
     e = Emitter(Emitter.names_of(prog), "t_", prog.params, prog.param_data)
     e.inputs = list(prog.inputs)
     tan: Dict[int, Value] = {}
@@ -187,7 +196,7 @@ def jvp(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[in
         v = prog.outputs[i]
         t = tan.get(id(v))
         outs.append(t if t is not None else e.zeros(v.type.shape, v.type.dtype))
-    out = Program(name or f"jvp_{prog.name}", e.inputs, e.params, e.param_data, e.nodes,
+    out = Program(name or f"pushforward_{prog.name}", e.inputs, e.params, e.param_data, e.nodes,
                   list(prog.outputs) + outs, dict(prog.symbols))
     return prune(out)
 
@@ -239,60 +248,60 @@ def _replay(e: Emitter, n: Node, ts: List[Optional[Value]], linear: Sequence[int
 # ----------------------------------------------------------------------------- elementwise
 
 
-@jvp_rule("neg")
+@pushforward_rule("neg")
 def _neg(e, n, ts):
     return [e.op("neg", ts[0])]
 
 
-@jvp_rule("exp")
+@pushforward_rule("exp")
 def _exp(e, n, ts):
     return [e.op("mul", ts[0], n.output)]
 
 
-@jvp_rule("sqrt")
+@pushforward_rule("sqrt")
 def _sqrt(e, n, ts):
     """d sqrt(x) = t / (2 sqrt(x))."""
     return [e.op("div", e.scale(ts[0], 0.5), n.output)]
 
 
-@jvp_rule("rsqrt")
+@pushforward_rule("rsqrt")
 def _rsqrt(e, n, ts):
     """d x^(-1/2) = -t x^(-3/2) / 2 = -t y^3 / 2."""
     y = n.output
     return [e.op("mul", e.scale(ts[0], -0.5), e.op("mul", e.op("mul", y, y), y))]
 
 
-@jvp_rule("tanh")
+@pushforward_rule("tanh")
 def _tanh(e, n, ts):
     y = n.output
     return [e.op("mul", ts[0], e.op("sub", e.const(1.0, y), e.op("mul", y, y)))]
 
 
-@jvp_rule("sigmoid")
+@pushforward_rule("sigmoid")
 def _sigmoid(e, n, ts):
     y = n.output
     return [e.op("mul", ts[0], e.op("sub", y, e.op("mul", y, y)))]
 
 
-@jvp_rule("erf")
+@pushforward_rule("erf")
 def _erf(e, n, ts):
     (x,) = n.inputs
     return [e.op("mul", ts[0], e.scale(e.op("exp", e.op("neg", e.op("mul", x, x))), 2.0 / math.sqrt(math.pi)))]
 
 
-@jvp_rule("expm1")
+@pushforward_rule("expm1")
 def _expm1(e, n, ts):
     (x,) = n.inputs
     return [e.op("mul", ts[0], e.op("exp", x))]
 
 
-@jvp_rule("relu")
+@pushforward_rule("relu")
 def _relu(e, n, ts):
     (x,) = n.inputs
     return [e.op("where", e.op("gt", x, _zero(e, x)), ts[0], _zero(e, ts[0]))]
 
 
-@jvp_rule("silu")
+@pushforward_rule("silu")
 def _silu(e, n, ts):
     """d (x s(x)) = (s + x s (1 - s)) t."""
     (x,) = n.inputs
@@ -301,7 +310,7 @@ def _silu(e, n, ts):
     return [e.op("mul", ts[0], e.op("add", s, e.op("sub", xs, e.op("mul", xs, s))))]
 
 
-@jvp_rule("gelu")
+@pushforward_rule("gelu")
 def _gelu(e, n, ts):
     (x,) = n.inputs
     t = ts[0]
@@ -321,14 +330,14 @@ def _gelu(e, n, ts):
     return [e.op("mul", t, e.op("add", phi_cdf, e.op("mul", x, pdf)))]
 
 
-@jvp_rule("hardsigmoid")
+@pushforward_rule("hardsigmoid")
 def _hardsigmoid(e, n, ts):
     (x,) = n.inputs
     inside = e.op("logical_and", e.op("gt", x, e.const(-3.0, x)), e.op("lt", x, e.const(3.0, x)))
     return [e.op("where", inside, e.scale(ts[0], 1.0 / 6.0), _zero(e, ts[0]))]
 
 
-@jvp_rule("hardswish")
+@pushforward_rule("hardswish")
 def _hardswish(e, n, ts):
     """Slope 0 below -3, x / 3 + 1 / 2 on [-3, 3], 1 above (PyTorch's conventions at the kinks)."""
     (x,) = n.inputs
@@ -338,7 +347,7 @@ def _hardswish(e, n, ts):
     return [e.op("where", e.op("lt", x, e.const(-3.0, x)), _zero(e, t), upper)]
 
 
-@jvp_rule("clamp")
+@pushforward_rule("clamp")
 def _clamp(e, n, ts):
     """Slope 1 where min <= x <= max (bounds included, as torch.clamp before 2.14), else 0; with
     ``strict`` (hardtanh, relu6, torch 2.14 and later clamp) only strictly inside."""
@@ -354,28 +363,28 @@ def _clamp(e, n, ts):
     return [ts[0] if keep is None else e.op("where", keep, ts[0], _zero(e, ts[0]))]
 
 
-@jvp_rule("log")
+@pushforward_rule("log")
 def _log(e, n, ts):
     return [_fit(e, e.op("div", ts[0], n.inputs[0]), n.output)]
 
 
-@jvp_rule("sin")
+@pushforward_rule("sin")
 def _sin(e, n, ts):
     return [_fit(e, e.op("mul", ts[0], e.op("cos", n.inputs[0])), n.output)]
 
 
-@jvp_rule("cos")
+@pushforward_rule("cos")
 def _cos(e, n, ts):
     return [_fit(e, e.op("neg", e.op("mul", ts[0], e.op("sin", n.inputs[0]))), n.output)]
 
 
-@jvp_rule("reciprocal")
+@pushforward_rule("reciprocal")
 def _reciprocal(e, n, ts):
     y = n.output
     return [e.op("neg", e.op("mul", ts[0], e.op("mul", y, y)))]
 
 
-@jvp_rule("abs")
+@pushforward_rule("abs")
 def _abs(e, n, ts):
     """Slope sign(x), 0 at 0 (as PyTorch)."""
     (x,) = n.inputs
@@ -384,19 +393,19 @@ def _abs(e, n, ts):
     return [e.op("where", e.op("gt", x, _zero(e, x)), t, neg)]
 
 
-@jvp_rule("cast")
+@pushforward_rule("cast")
 def _cast(e, n, ts):
     return [e.op("cast", ts[0], dtype=n.attrs["dtype"])]
 
 
-@jvp_rule("debug_print")
+@pushforward_rule("debug_print")
 def _debug_print(e, n, ts):
     """The identity: the primal is printed, its tangent passes through unprinted (as the reverse rule
     passes the cotangent)."""
     return [ts[0]]
 
 
-@jvp_rule("softmax")
+@pushforward_rule("softmax")
 def _softmax(e, n, ts):
     """dy = y (t - sum(t y)) along the softmax dim."""
     y = n.output
@@ -405,7 +414,7 @@ def _softmax(e, n, ts):
     return [e.op("mul", y, e.op("sub", ts[0], inner))]
 
 
-@jvp_rule("log_softmax")
+@pushforward_rule("log_softmax")
 def _log_softmax(e, n, ts):
     """y = x - logsumexp(x): dy = t - sum(softmax(x) t) along the dim (op of truestar.train)."""
     d = n.attrs["dim"] % max(n.output.type.rank, 1)
@@ -416,12 +425,12 @@ def _log_softmax(e, n, ts):
 # ----------------------------------------------------------------------------- binary
 
 
-@jvp_rule("add")
+@pushforward_rule("add")
 def _add(e, n, ts):
     return [_total(e, ts, n.output)]
 
 
-@jvp_rule("sub")
+@pushforward_rule("sub")
 def _sub(e, n, ts):
     ta, tb = ts
     if ta is not None and tb is not None:
@@ -429,7 +438,7 @@ def _sub(e, n, ts):
     return [_fit(e, ta if ta is not None else e.op("neg", tb), n.output)]
 
 
-@jvp_rule("mul")
+@pushforward_rule("mul")
 def _mul(e, n, ts):
     a, b = n.inputs
     ta, tb = ts
@@ -437,7 +446,7 @@ def _mul(e, n, ts):
                    n.output)]
 
 
-@jvp_rule("div")
+@pushforward_rule("div")
 def _div(e, n, ts):
     """d (a / b) = ta / b - y tb / b."""
     a, b = n.inputs
@@ -448,7 +457,7 @@ def _div(e, n, ts):
     return [_total(e, parts, y)]
 
 
-@jvp_rule("atan2")
+@pushforward_rule("atan2")
 def _atan2(e, n, ts):
     """d atan2(y, x) = (x ty - y tx) / (x^2 + y^2)."""
     y, x = n.inputs
@@ -459,7 +468,7 @@ def _atan2(e, n, ts):
     return [_total(e, parts, n.output)]
 
 
-@jvp_rule("pow")
+@pushforward_rule("pow")
 def _pow(e, n, ts):
     """d a^b = b a^(b-1) ta + a^b log(a) tb; the first term is 0 where b == 0 (as PyTorch)."""
     a, b = n.inputs
@@ -475,7 +484,7 @@ def _pow(e, n, ts):
     return [_total(e, parts, y)]
 
 
-@jvp_rule("maximum", "minimum")
+@pushforward_rule("maximum", "minimum")
 def _maximum(e, n, ts):
     """The tangent of the larger (smaller) operand; at a tie the mean of both (as PyTorch)."""
     a, b = n.inputs
@@ -488,7 +497,7 @@ def _maximum(e, n, ts):
     return [e.op("where", first, ta, e.op("where", tie, half, tb))]
 
 
-@jvp_rule("fmod", "remainder")
+@pushforward_rule("fmod", "remainder")
 def _fmod(e, n, ts):
     """y = a - q(a / b) b with q = trunc (fmod) or floor (remainder), piecewise constant: dy = ta - q tb
     (added 2026-11-24 with the op coverage work)."""
@@ -503,7 +512,7 @@ def _fmod(e, n, ts):
     return [_total(e, parts, y)]
 
 
-@jvp_rule("where")
+@pushforward_rule("where")
 def _where(e, n, ts):
     c, a, b = n.inputs
     _, ta, tb = ts
@@ -514,7 +523,7 @@ def _where(e, n, ts):
 # ----------------------------------------------------------------------------- linear algebra
 
 
-@jvp_rule("matmul")
+@pushforward_rule("matmul")
 def _matmul(e, n, ts):
     a, b = n.inputs
     ta, tb = ts
@@ -522,7 +531,7 @@ def _matmul(e, n, ts):
                    n.output)]
 
 
-@jvp_rule("linear")
+@pushforward_rule("linear")
 def _linear(e, n, ts):
     x, w, b = n.inputs
     tx, tw, tb = ts
@@ -531,7 +540,7 @@ def _linear(e, n, ts):
     return [_total(e, parts, n.output)]
 
 
-@jvp_rule("conv2d")
+@pushforward_rule("conv2d")
 def _conv2d(e, n, ts):
     x, w, b = n.inputs
     tx, tw, tb = ts
@@ -541,7 +550,7 @@ def _conv2d(e, n, ts):
     return [_total(e, parts, n.output)]
 
 
-@jvp_rule("conv2d_input_grad", "conv2d_weight_grad")
+@pushforward_rule("conv2d_input_grad", "conv2d_weight_grad")
 def _conv2d_grads(e, n, ts):
     """Both conv gradient ops are bilinear in their two operands."""
     a, b = n.inputs
@@ -551,7 +560,7 @@ def _conv2d_grads(e, n, ts):
     return [_total(e, parts, n.output)]
 
 
-@jvp_rule("max_pool2d_grad")
+@pushforward_rule("max_pool2d_grad")
 def _max_pool2d_grad(e, n, ts):
     """Linear in g; x only chooses which tap each window sends to, so its tangent adds nothing."""
     return [_replay(e, n, ts, [1])]
@@ -568,27 +577,27 @@ def _linear_rule(positions: Sequence[int], **override):
 
 for _op in ("sum", "mean", "permute", "reshape", "expand", "select", "slice", "flip", "triu", "tril", "cumsum",
             "avg_pool2d", "adaptive_avg_pool2d"):
-    JVP_RULES[_op] = _linear_rule([0])
+    PUSHFORWARD_RULES[_op] = _linear_rule([0])
 for _op in ("select_dynamic", "index_select", "gather", "index"):
-    JVP_RULES[_op] = _linear_rule([0])
-JVP_RULES["pad"] = _linear_rule([0], value=0.0)
-JVP_RULES["fft"] = _linear_rule([0])   # the DFT is linear (ir/fft.py)
-JVP_RULES["rfft"] = JVP_RULES["irfft"] = _linear_rule([0])
-JVP_RULES["all_reduce"] = _linear_rule([0])  # a sum (or mean) across ranks: linear
+    PUSHFORWARD_RULES[_op] = _linear_rule([0])
+PUSHFORWARD_RULES["pad"] = _linear_rule([0], value=0.0)
+PUSHFORWARD_RULES["fft"] = _linear_rule([0])   # the DFT is linear (ir/fft.py)
+PUSHFORWARD_RULES["rfft"] = PUSHFORWARD_RULES["irfft"] = _linear_rule([0])
+PUSHFORWARD_RULES["all_reduce"] = _linear_rule([0])  # a sum (or mean) across ranks: linear
 for _op in ("slice_scatter", "select_scatter"):
-    JVP_RULES[_op] = _linear_rule([0, 1])
-JVP_RULES["scatter_add"] = _linear_rule([0, 2])
-JVP_RULES["index_copy"] = _linear_rule([0, 2])
+    PUSHFORWARD_RULES[_op] = _linear_rule([0, 1])
+PUSHFORWARD_RULES["scatter_add"] = _linear_rule([0, 2])
+PUSHFORWARD_RULES["index_copy"] = _linear_rule([0, 2])
 
 
-@jvp_rule("cat")
+@pushforward_rule("cat")
 def _cat(e, n, ts):
     if all(t is None or not _float(x) for x, t in zip(n.inputs, ts)):
         return [None]
     return [_replay(e, n, ts, list(range(len(n.inputs))))]
 
 
-@jvp_rule("amax", "amin")
+@pushforward_rule("amax", "amin")
 def _amax(e, n, ts):
     """The mean of the tangents of the entries equal to the result (ties split evenly, as the
     reverse rule and PyTorch)."""
@@ -606,7 +615,7 @@ def _amax(e, n, ts):
     return [e.op("div", num, den)]
 
 
-@jvp_rule("sort", "topk")
+@pushforward_rule("sort", "topk")
 def _sort(e, n, ts):
     """values = x at indices along dim, so their tangent is the tangent read at the indices."""
     (x,) = n.inputs
@@ -617,7 +626,7 @@ def _sort(e, n, ts):
     return [e.op("gather", ts[0], idx, dim=d), None]
 
 
-@jvp_rule("max_pool2d")
+@pushforward_rule("max_pool2d")
 def _max_pool2d(e, n, ts):
     """The tangent of the first maximum of each window (row major order, as PyTorch): the forward
     kernel's taps over the -inf padded input, with the tangent padded by zeros alongside."""
@@ -671,7 +680,7 @@ def _max_pool2d(e, n, ts):
 
 def _region(region: Program, flags: Sequence[bool], force: Optional[Sequence[bool]] = None
             ) -> Tuple[Program, List[bool]]:
-    """The jvp of a region: inputs are its inputs, then a tangent for each input flagged in
+    """The pushforward of a region: inputs are its inputs, then a tangent for each input flagged in
     ``flags``; outputs are its outputs, then a tangent for each floating point output that has one
     (or is forced by ``force``). Returns the region and which outputs got a tangent."""
     e = Emitter(Emitter.names_of(region), "t_", region.params, region.param_data)
@@ -718,7 +727,7 @@ def _cond(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, Value])
 
 
 def _loop(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, Value]) -> None:
-    """Tangents ride along as extra carried values: the body's jvp maps (values, tangents) to (new
+    """Tangents ride along as extra carried values: the body's pushforward maps (values, tangents) to (new
     values, new tangents). Nothing is stored per iteration."""
     k = n.attrs["n_carried"]
     carried, caps = list(n.inputs[:k]), list(n.inputs[k:])
@@ -760,8 +769,8 @@ def _loop(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, Value])
             tan[id(o)] = next(it)
 
 
-def _custom_vjp(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, Value]) -> None:
-    """The primal stays the custom_vjp node; the tangent is the forward mode derivative of its
+def _custom_grad(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, Value]) -> None:
+    """The primal stays the custom_grad node; the tangent is the forward mode derivative of its
     ``fwd`` region (the primal function). A rule registered with ``unverified=`` (a straight through
     estimator) is a reverse mode rule only, and the dot product test exposes the difference."""
     e.append(n)
@@ -770,11 +779,11 @@ def _custom_vjp(e: Emitter, n: Node, ts: List[Optional[Value]], tan: Dict[int, V
     if not has:
         return
     outs = e.inline(fwd2, list(n.inputs) + [t for t in ts if t is not None],
-                    label=f"jvp of custom_vjp {n.attrs.get('name', '')}")
+                    label=f"pushforward of custom_grad {n.attrs.get('name', '')}")
     tan[id(n.output)] = outs[1]
 
 
-_CONTROL_FLOW.update({"cond": _cond, "loop": _loop, "custom_vjp": _custom_vjp})
+_CONTROL_FLOW.update({"cond": _cond, "loop": _loop, "custom_grad": _custom_grad})
 
 
 # ----------------------------------------------------------------------------- the Jacobian family
@@ -795,29 +804,57 @@ def _block(prog: Program, what: str):
     return e
 
 
-def jacfwd(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
-           name: Optional[str] = None) -> Program:
-    """The Jacobian by forward mode: ``vmap`` of ``jvp`` over the columns of the identity.
+JACOBIAN_MODES = ("forward", "reverse")
+
+
+def jacobian(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None, *,
+             mode: str, name: Optional[str] = None) -> Program:
+    """The full Jacobian of ``program`` with respect to ``wrt``, as one program.
 
     Outputs: the original outputs, then for each ``of`` output (default: every floating point
-    output) and each ``wrt`` value in order, the Jacobian of shape ``out.shape + wrt.shape`` (the
-    torch.func.jacfwd layout). One ``vmap`` per ``wrt`` value; sizes may be symbolic."""
-    from .vmap import vmap
+    output) and each ``wrt`` value in order, the Jacobian of shape ``out.shape + wrt.shape``. Both
+    modes give the same layout and the same values; they differ in cost.
+
+    Args:
+        program: an IR ``Program`` or a ``@truestar.native`` function.
+        wrt: the inputs or params to differentiate with respect to (names or values).
+        of: indices of the outputs to differentiate; default None, every floating point output.
+        mode: ``"forward"``: ``batched`` of ``pushforward`` over the columns of the identity, one
+            ``batched`` per ``wrt`` value (cheaper when ``wrt`` is smaller than the outputs).
+            ``"reverse"``: ``batched`` of ``grad`` over the rows of the identity, one per output
+            (cheaper when the outputs are smaller). Sizes may be symbolic in both.
+        name: name of the new program; default ``jacobian_<program name>``.
+    Raises:
+        IRError: when ``mode`` is not "forward" or "reverse", or ``wrt`` / ``of`` name nothing in
+            the program.
+    """
+    if mode == "forward":
+        return _jacobian_forward(program, wrt, of, name)
+    if mode == "reverse":
+        return _jacobian_reverse(program, wrt, of, name)
+    raise IRError(f"jacobian: mode must be one of {JACOBIAN_MODES}, got {mode!r}", code="TS023")
+
+
+def _jacobian_forward(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
+                      name: Optional[str] = None) -> Program:
+    """``jacobian(mode="forward")``: ``batched`` of ``pushforward`` over the columns of the identity."""
+    from .batching import batched
 
     prog = as_program(program)
-    wrt_values = _resolve(prog, wrt, "jacfwd")
-    idx = _outputs(prog, of, "jacfwd")
-    e = _block(prog, "jacfwd")
+    what = 'jacobian(mode="forward")'
+    wrt_values = _resolve(prog, wrt, what)
+    idx = _outputs(prog, of, what)
+    e = _block(prog, what)
     jac: Dict[Tuple[int, int], Value] = {}
     primal = None
     for j, w in enumerate(wrt_values):
-        jp = jvp(prog, [w], of=idx)
+        jp = pushforward(prog, [w], of=idx)
         m = numel(w.type.shape)
         tname = jp.inputs[len(prog.inputs)].name
         no = len(prog.outputs)
-        vp = vmap(jp, in_axes={tname: 0}, size=m, out_axes=[None] * no + [0] * len(idx))
+        vp = batched(jp, in_axes={tname: 0}, size=m, out_axes=[None] * no + [0] * len(idx))
         basis = _eye(e, m, w.type.shape, w.type.dtype)
-        outs = e.inline(vp, list(prog.inputs) + [basis], label=f"jacfwd column block of {w.ref}")
+        outs = e.inline(vp, list(prog.inputs) + [basis], label=f"forward jacobian column block of {w.ref}")
         if primal is None:
             primal = outs[:no]
         for i, t in zip(idx, outs[no:]):
@@ -828,22 +865,23 @@ def jacfwd(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence
                 t = e.op("permute", t, dims=list(range(rw, rw + ro)) + list(range(rw)))
             jac[(i, j)] = t
     outputs = list(primal) + [jac[(i, j)] for i in idx for j in range(len(wrt_values))]
-    out = Program(name or f"jacfwd_{prog.name}", e.inputs, e.params, e.param_data, e.nodes, outputs,
+    out = Program(name or f"jacobian_{prog.name}", e.inputs, e.params, e.param_data, e.nodes, outputs,
                   dict(prog.symbols))
     return prune(out)
 
 
-def jacrev(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
-           name: Optional[str] = None) -> Program:
-    """The Jacobian by reverse mode: ``vmap`` of ``grad`` over the rows of the identity. Same
-    layout as ``jacfwd``."""
+def _jacobian_reverse(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
+                      name: Optional[str] = None) -> Program:
+    """``jacobian(mode="reverse")``: ``batched`` of ``grad`` over the rows of the identity. Same layout
+    as the forward mode."""
     from .autodiff import grad
-    from .vmap import vmap
+    from .batching import batched
 
     prog = as_program(program)
-    wrt_values = _resolve(prog, wrt, "jacrev")
-    idx = _outputs(prog, of, "jacrev")
-    e = _block(prog, "jacrev")
+    what = 'jacobian(mode="reverse")'
+    wrt_values = _resolve(prog, wrt, what)
+    idx = _outputs(prog, of, what)
+    e = _block(prog, what)
     outputs_by: Dict[Tuple[int, int], Value] = {}
     primal = None
     no = len(prog.outputs)
@@ -852,9 +890,9 @@ def jacrev(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence
         gp = grad(prog, wrt_values, of=[i], seed="input")
         cname = gp.inputs[len(prog.inputs)].name
         m = numel(o.type.shape)
-        vp = vmap(gp, in_axes={cname: 0}, size=m, out_axes=[None] * no + [0] * len(wrt_values))
+        vp = batched(gp, in_axes={cname: 0}, size=m, out_axes=[None] * no + [0] * len(wrt_values))
         basis = _eye(e, m, o.type.shape, o.type.dtype)
-        outs = e.inline(vp, list(prog.inputs) + [basis], label=f"jacrev row block of {o.ref}")
+        outs = e.inline(vp, list(prog.inputs) + [basis], label=f"reverse jacobian row block of {o.ref}")
         if primal is None:
             primal = outs[:no]
         for j, (w, g) in enumerate(zip(wrt_values, outs[no:])):
@@ -862,16 +900,23 @@ def jacrev(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence
     if primal is None:
         primal = list(prog.outputs)
     outputs = list(primal) + [outputs_by[(i, j)] for i in idx for j in range(len(wrt_values))]
-    out = Program(name or f"jacrev_{prog.name}", e.inputs, e.params, e.param_data, e.nodes, outputs,
+    out = Program(name or f"jacobian_{prog.name}", e.inputs, e.params, e.param_data, e.nodes, outputs,
                   dict(prog.symbols))
     return prune(out)
 
 
 def hessian(program: Any, wrt: Sequence[Union[str, Value]], of: int = 0, name: Optional[str] = None) -> Program:
-    """Second derivatives of a scalar output, forward over reverse: ``jacfwd(grad(program))``.
+    """Second derivatives of a scalar output, forward over reverse: ``jacobian(grad(program), mode="forward")``.
 
     Outputs: the original outputs, then for each pair (i, j) of ``wrt`` values in order the block
-    of shape ``wrt[i].shape + wrt[j].shape`` (the torch.func.hessian layout)."""
+    of shape ``wrt[i].shape + wrt[j].shape`` (the torch.func.hessian layout).
+
+    Args:
+        program: an IR ``Program`` or a ``@truestar.native`` function.
+        wrt: the inputs or params to differentiate with respect to (names or values).
+        of: the index of the scalar output.
+        name: the new program's name; default ``hessian_<program name>``.
+    """
     from .autodiff import grad
 
     prog = as_program(program)
@@ -879,11 +924,12 @@ def hessian(program: Any, wrt: Sequence[Union[str, Value]], of: int = 0, name: O
     (i,) = _outputs(prog, [of], "hessian")
     if prog.outputs[i].type.rank != 0:
         raise IRError(f"hessian: output {prog.outputs[i].ref}: {prog.outputs[i].type} is not a scalar; take the "
-                      "jacfwd of a jacrev program for the second derivatives of a tensor output")
+                      'jacobian(mode="forward") of a jacobian(mode="reverse") program for the second derivatives '
+                      "of a tensor output", code="TS023")
     g = grad(prog, wrt_values, of=[i], seed="auto")
     no = len(prog.outputs)
     gnames = [v.name for v in wrt_values]
-    jf = jacfwd(g, gnames, of=list(range(no, no + len(wrt_values))))
+    jf = _jacobian_forward(g, gnames, of=list(range(no, no + len(wrt_values))))
     # jf outputs: g's outputs (originals, then gradients), then the blocks; keep originals and blocks
     keep = jf.outputs[:no] + jf.outputs[no + len(wrt_values):]
     out = Program(name or f"hessian_{prog.name}", jf.inputs, jf.params, jf.param_data, jf.nodes, keep,
@@ -893,7 +939,7 @@ def hessian(program: Any, wrt: Sequence[Union[str, Value]], of: int = 0, name: O
 
 def linearize(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequence[int]] = None,
               name: Optional[str] = None) -> Tuple[Program, Program]:
-    """Split the jvp program into a primal part and a linear part.
+    """Split the pushforward program into a primal part and a linear part.
 
     Returns ``(primal, linear)``:
       primal: the original inputs -> the original outputs, then the residuals (every value the
@@ -902,11 +948,18 @@ def linearize(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Seque
               output. It is linear in the tangents and contains no node that depends only on the
               primal, so each further Jacobian vector product costs only the tangent work.
 
-    ``linear(*residuals, *tangents)`` equals the tangent outputs of ``jvp(program, wrt, of)``.
+    ``linear(*residuals, *tangents)`` equals the tangent outputs of ``pushforward(program, wrt, of)``.
     Through a ``cond`` or ``loop`` whose operands have tangents the primal of that node is computed
-    again inside the linear program, since the node computes both together."""
+    again inside the linear program, since the node computes both together.
+
+    Args:
+        program: an IR ``Program`` or a ``@truestar.native`` function.
+        wrt: names (or values) of the inputs and params that get a tangent.
+        of: indices of the outputs whose tangents are returned. Default: every floating point output.
+        name: the base of the two program names; default ``linearize_<program name>``.
+    """
     prog = as_program(program)
-    jp = jvp(prog, wrt, of=of)
+    jp = pushforward(prog, wrt, of=of)
     n_in = len(prog.inputs)
     tangents = jp.inputs[n_in:]
     dep = {id(v) for v in tangents}
@@ -945,4 +998,6 @@ def linearize(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Seque
 
 
 from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention, P60)
-_linattn_ops.register_jvp(jvp_rule)
+_linattn_ops.register_pushforward(pushforward_rule)
+from . import conv_state_ops as _conv_state_ops  # noqa: E402  (causal_conv_state)
+_conv_state_ops.register_pushforward(pushforward_rule)

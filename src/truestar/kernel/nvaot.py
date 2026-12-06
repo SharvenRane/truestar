@@ -33,6 +33,7 @@ GiB = 1024 ** 3
 
 @dataclass(frozen=True)
 class NvTarget:
+    """One NVIDIA target: arch, compute capability, product, SMs, shared memory per block, device memory."""
     arch: str            # "sm_80"
     cc: int              # 80
     product: str
@@ -44,6 +45,9 @@ class NvTarget:
 TARGETS: Dict[str, NvTarget] = {
     "sm_80": NvTarget("sm_80", 80, "A100 SXM4 80GB", 108, 163 * 1024, 80 * GiB),
     "sm_90": NvTarget("sm_90", 90, "H100 SXM5 80GB", 132, 227 * 1024, 80 * GiB),
+    # B200: 227 KB per block (Blackwell tuning guide, compute capability 10.0), 148 enabled SMs,
+    # 180 GB (HGX B200); added 2026-11-30 for the credit day runbook (docs/HARDWARE_DAYS.md)
+    "sm_100": NvTarget("sm_100", 100, "B200 180GB", 148, 227 * 1024, 180 * GiB),
 }
 
 
@@ -58,6 +62,7 @@ class NvSmemError(ValueError):
 
 
 def target(arch: str) -> NvTarget:
+    """The table's NvTarget for arch ('sm_80', 'sm80', 'sm_90', 'sm_100'); TS887 for an unknown one."""
     a = str(arch).lower()
     if re.fullmatch(r"sm\d+", a):
         a = "sm_" + a[2:]
@@ -70,6 +75,35 @@ def ptxas() -> Optional[Tuple[str, str]]:
     """The pinned ptxas (Triton's bundled one, or TRUESTAR_PTXAS), shared with Lumen."""
     from ..lumen import gemm
     return gemm.ptxas()
+
+
+def _triton_picks_blackwell(cc: int) -> bool:
+    """Whether the installed Triton assembles cc with its ``ptxas-blackwell``: asked of its own
+    get_ptxas (Triton 3.9 picks it from 90 on and writes PTX .version 9.4 for sm_90, which the
+    older bundled ptxas refuses; 3.6 and 3.7 pick it from 100 on). Without that function the
+    rule of 3.6 and 3.7 stands."""
+    try:
+        from triton.backends.nvidia.compiler import get_ptxas
+        tool = get_ptxas(int(cc))
+        return os.path.basename(tool.path).startswith("ptxas-blackwell")
+    except Exception:
+        return cc >= 100
+
+
+def triton_ptxas(cc: int) -> Optional[Tuple[str, str]]:
+    """The assembler Triton itself uses for compute capability cc: its bundled ``ptxas-blackwell``
+    where Triton's NVIDIA backend picks it (its PTX there names an ISA version the older bundled
+    ptxas refuses), else the pinned ptxas. TRUESTAR_PTXAS still wins."""
+    pa = ptxas()
+    if pa is None or os.environ.get("TRUESTAR_PTXAS") or not _triton_picks_blackwell(cc):
+        return pa
+    for n in ("ptxas-blackwell.exe", "ptxas-blackwell"):
+        path = os.path.join(os.path.dirname(pa[0]), n)
+        if os.path.exists(path):
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30).stdout
+            m = re.search(r"V(\d+\.\d+\.\d+)", out)
+            return path, (m.group(1) if m else out.strip().splitlines()[-1] if out.strip() else "?")
+    return pa
 
 
 def compile_available() -> Tuple[bool, str]:
@@ -91,10 +125,11 @@ def compile_available() -> Tuple[bool, str]:
     return True, ""
 
 
-def ptxas_usage(ptx_text: str, arch: str, fmad: bool = True) -> Dict:
-    """Assemble PTX for arch with the pinned ptxas -v and read what it reports: registers, spill
-    stores and loads, static shared memory. Raises NvCompileError when ptxas refuses it."""
-    pa = ptxas()
+def ptxas_usage(ptx_text: str, arch: str, fmad: bool = True, assembler=None) -> Dict:
+    """Assemble PTX for arch with the pinned ptxas -v (or `assembler`, a (path, version) pair) and
+    read what it reports: registers, spill stores and loads, static shared memory. Raises
+    NvCompileError when ptxas refuses it."""
+    pa = assembler or ptxas()
     if pa is None:
         raise NvCompileError("[TS887] no ptxas found (Triton's bundled ptxas or TRUESTAR_PTXAS)")
     with tempfile.TemporaryDirectory(prefix="truestar_nvaot_") as d:
@@ -127,6 +162,7 @@ def ptxas_usage(ptx_text: str, arch: str, fmad: bool = True) -> Dict:
 
 @dataclass
 class NvFunction:
+    """One compiled Triton function of a build: warps, shared memory, registers, spills, cubin size."""
     name: str
     num_warps: int
     shared: int           # bytes the launch allocates (Triton metadata: static plus dynamic)
@@ -140,6 +176,7 @@ class NvFunction:
 
 @dataclass
 class NvBuild:
+    """An ahead of time build of one kernel for one target: plan kind, launch config, functions, notes."""
     kernel: str
     target: NvTarget
     plan_kind: str
@@ -148,6 +185,7 @@ class NvBuild:
     notes: List[str]
 
     def as_dict(self) -> Dict:
+        """The build as a JSON ready dict."""
         return dict(kernel=self.kernel, target=self.target.arch, plan_kind=self.plan_kind,
                     config=self.config, notes=list(self.notes),
                     functions=[dict(vars(f)) for f in self.functions])
@@ -193,7 +231,7 @@ def _compile_fn(fn, t: NvTarget, ck: ir.Kernel, meta: Dict):
 
 def _build_launch(k: ir.Kernel, t: NvTarget, ck, art, p, env, cfg) -> List[NvFunction]:
     from . import triton_backend as tb
-    with tb.target_limits(t.sms, t.smem, t.memory):
+    with tb.target_limits(t.sms, t.smem, t.memory, nvidia=True, cc=divmod(t.cc, 10)):
         why = tb.check_config(p, env, cfg)
         if why is not None and why.startswith(tb.SMEM_REFUSAL):
             raise NvSmemError(f"[TS888] kernel {k.name} on {t.arch}: launch config {cfg}: {why}")
@@ -208,7 +246,7 @@ def _build_launch(k: ir.Kernel, t: NvTarget, ck, art, p, env, cfg) -> List[NvFun
             raise NvCompileError(f"[TS887] kernel {k.name} ({p.kind}, function {f.__name__}) did not compile "
                                  f"for {t.arch} with launch config {cfg}: {type(e).__name__}: {e}") from e
         md = cb.metadata
-        use = ptxas_usage(cb.asm["ptx"], t.arch)
+        use = ptxas_usage(cb.asm["ptx"], t.arch, assembler=triton_ptxas(t.cc))
         nf = NvFunction(name=f.__name__, num_warps=int(getattr(md, "num_warps", used.get("num_warps", 4))),
                         shared=int(getattr(md, "shared", 0) or 0), regs=use["regs"],
                         spill_stores=use["spill_stores"], spill_loads=use["spill_loads"],
@@ -244,6 +282,11 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
         k, _ = compiler._order_free_kernel(k)
         opts.update(deterministic=True, math="round_once", portable_tc=True)
     ck, in_map, _ = ir.canonicalize(k)
+    if compiler._f32_x3(ck, opts):
+        # what compile() builds on the GPU: float32 attention products as three float16 products
+        # (X3_SOURCE). Without it a build checked the IEEE product, whose tiles hold no float16 parts
+        # (sm_75 float32 head dim 128: 65536 B here against 98304 B on a real T4).
+        opts["f32_x3"] = True
     key = compiler.kernel_key(k, "triton", opts)
     with compiler._lock:
         art = compiler._memory.get(key)
@@ -258,7 +301,7 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
         for su, sc in zip(b.shape, cb.shape):
             if isinstance(sc, ir.Sym):
                 env[sc.name] = env_user[su.name]
-    with tb.target_limits(t.sms, t.smem, t.memory):
+    with tb.target_limits(t.sms, t.smem, t.memory, nvidia=True, cc=divmod(t.cc, 10)):
         cfg = tb.default_config(p, env) if config is None else dict(config)
     fns = _build_launch(k, t, ck, art, p, env, cfg)
     notes = [f"[TS889] compiled for {t.arch} and not run: no float64 verification until it runs on the GPU"]
@@ -277,6 +320,9 @@ def build(k: ir.Kernel, arch, shapes: Dict[str, Sequence[int]], *, allow_tf32: b
         if cfg != start:
             notes.append(f"[TS890] the default config {start} needs local memory on {t.arch}; {cfg} from the "
                          f"relief ladder " + ("has none" if best[0] == 0 else f"still needs {best[0]} bytes per thread"))
+        elif best[0]:
+            notes.append(f"[TS890] the default config {start} needs {best[0]} bytes of local memory per thread on "
+                         f"{t.arch} and no order neutral relief removes it: built spilling (slower, same bits)")
     if any(f.spill_stores for f in fns):
         notes.append(f"ptxas reports register spills on {t.arch}: "
                      + ", ".join(f"{f.name} {f.spill_stores} B" for f in fns if f.spill_stores))
@@ -299,7 +345,11 @@ def relief_ladder(p, env: Dict[str, int], cfg: Dict) -> List[Dict]:
     """Configs to try, in order, when the default cfg of a contraction, convolution or attention needs
     local memory (spills registers) on an NVIDIA GPU. Each step keeps the last one's changes and adds one:
     twice the warps (up to 16), at most 2 then 1 pipeline stage, then the larger tile side halved
-    down to 16 (BN before BM on a tie; attention halves BM only).
+    down to 16 (BN before BM on a tie). An attention takes the pipeline stage steps only: its BM and
+    its warps set which rows and which key blocks a program combines, so they change its bits
+    (measured: BM 16 or 32 for 64 at N 1024, 8 warps for 4), and Truestar promises the same bits for
+    a kernel on every NVIDIA chip (maintainer decision 12-02). An attention that still
+    spills after those steps keeps its default tiles and is built spilling, with the TS890 note.
 
     The choice depends on the config and the kernel's shape class only, never on the batch: the steps
     are the ones the code already lets follow the row count (tile, warps and stages). They never touch
@@ -311,8 +361,11 @@ def relief_ladder(p, env: Dict[str, int], cfg: Dict) -> List[Dict]:
     from . import triton_backend as tb
     if p.kind not in ("contraction", "conv", "attention"):
         return []
-    sides = ("BM",) if p.kind == "attention" else ("BM", "BN")
-    steps = [("warps",), ("stages", 2), ("stages", 1)] + [("tile",)] * 8
+    sides = ("BM", "BN")
+    if p.kind == "attention":
+        steps = [("stages", 2), ("stages", 1)]      # order neutral only (see above)
+    else:
+        steps = [("warps",), ("stages", 2), ("stages", 1)] + [("tile",)] * 8
     out, c = [], dict(cfg)
     for st in steps:
         if st[0] == "warps":

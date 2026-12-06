@@ -180,11 +180,14 @@ def test_token_sparse_selection_is_refused_first():
                 "SomeNewDsaIndexer"):
         assert classify(cls) == "sparse", cls
     assert classify("DeepseekV3Attention") is None
-    mods = [("model.layers.1.mlp", "DeepseekV32MoE"), ("model.layers.0.self_attn.indexer", "DeepseekV4Indexer")]
+    # an indexer not yet adjudicated is refused before the MoE (DeepSeek V4's imports since import03-indexers, m193)
+    mods = [("model.layers.1.mlp", "DeepseekV32MoE"), ("model.layers.0.self_attn.indexer", "SomeNewDsaIndexer")]
     code, what, cls, path = refusal_for(mods)
-    assert (code, cls, path) == ("TS1202", "DeepseekV4Indexer", "model.layers.0.self_attn.indexer")
-    # DeepSeek V3.2's and GLM 5.2's indexers are imported since cover4, their top k adjudicated as a route
-    assert refusal_for([("model.layers.0.self_attn.indexer", "DeepseekV32Indexer")]) is None
+    assert (code, cls, path) == ("TS1202", "SomeNewDsaIndexer", "model.layers.0.self_attn.indexer")
+    # DeepSeek V3.2's and GLM 5.2's indexers are imported since cover4, DeepSeek V4's, GLM 5 next's and
+    # Qwen4 exp's since import03-indexers: their top k adjudicated as a route
+    for cls in ("DeepseekV32Indexer", "DeepseekV4Indexer", "Glm5NextTextIndexer", "Qwen4ExpTextQSAIndexer"):
+        assert refusal_for([("model.layers.0.self_attn.indexer", cls)]) is None, cls
 
 
 # ----------------------------------------------------------------------------- Hugging Face DeepSeek V3

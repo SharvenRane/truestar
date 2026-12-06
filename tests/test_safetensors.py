@@ -52,7 +52,7 @@ def test_a_real_hub_checkpoint_reads_bit_for_bit():
                                                 "snapshots/*/model.safetensors")))
     if not files:
         pytest.skip("no cached GPT2 safetensors file")
-    from safetensors import safe_open
+    safe_open = pytest.importorskip("safetensors", reason="the safetensors package (truestar[serving]) is not installed").safe_open
     ours = load_file(files[0])
     with safe_open(files[0], "pt") as f:
         keys = list(f.keys())
@@ -132,7 +132,7 @@ def test_unaligned_tensor_is_copied_and_named(tmp_path):
 # ----------------------------------------------------------------------------- into a native function
 
 
-@truestar.function
+@truestar.native
 def mlp(x: Tensor["B", 4], w1: Tensor["H", 4], b1: Tensor["H"], w2: Tensor[3, "H"]) -> Tensor["B", 3]:
     return ops.linear(ops.tanh(ops.linear(x, w1, b1)), w2)
 
@@ -170,7 +170,7 @@ def test_native_function_mismatches_listed_together(tmp_path):
 
 
 def test_swapped_same_shape_tensors_refused_by_the_reference_record(tmp_path):
-    @truestar.function
+    @truestar.native
     def two(x: Tensor["B", 4], wa: Tensor[4, 4], wb: Tensor[4, 4]) -> Tensor["B", 4]:
         return ops.tanh(x @ wa) @ wb
 

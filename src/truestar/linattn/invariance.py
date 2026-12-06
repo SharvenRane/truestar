@@ -36,6 +36,28 @@ def _per_element(out: torch.Tensor, ref: torch.Tensor, floor: float = 2.0) -> to
 def chunk_invariance(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, initial_state=None,
                      chunks: Iterable[int] = (16, 32, 64), impl: Optional[str] = None,
                      passes: Optional[int] = None, carry: Optional[str] = None) -> Dict[str, object]:
+    """Run ``linear_attention`` at several chunk sizes and measure each against the float64 recurrence and each other.
+
+    Errors are per element, ``|out - ref| / max(|ref|, 2 rms(ref))`` (the floor capped at max |ref|).
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` or ``"delta"``.
+        scale: factor on the outputs.
+        initial_state: state [B, H, dk, dv] before the first token; None is zeros.
+        chunks: the chunk sizes to run.
+        impl: ``"triton"``, ``"metal"``, ``"chunked"`` or None (as ``linear_attention``).
+        passes: Triton passes (as ``linear_attention``).
+        carry: two pass carry (as ``linear_attention``).
+
+    Returns:
+        ``{"vs_float64": {chunk: {"o", "final_state"}}, "pairs": {"a-b": {"bitwise_equal", "max_abs",
+        "per_element", "elements_differing"}}, "dtype", "T"}``.
+    """
     with torch.no_grad():
         ref, sref = recurrent(q, k, v, g, beta, rule=rule, scale=scale, initial_state=initial_state)
         outs = {}
@@ -60,6 +82,27 @@ def chunk_invariance(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, initi
 
 def chain_error(q, k, v, g=None, beta=None, *, rule="add", scale=1.0, chunk=64, impl=None,
                 deterministic=False, passes: Optional[int] = None, carry: Optional[str] = None) -> Dict[str, object]:
+    """How the per element error against the float64 recurrence grows chunk by chunk along the sequence.
+
+    Args:
+        q: queries [B, T, H, dk].
+        k: keys [B, T, H, dk].
+        v: values [B, T, H, dv].
+        g: log decay, [B, T, H] (scalar per head) or [B, T, H, dk] (per key channel); None for no decay.
+        beta: delta rule write strengths [B, T, H]; None for the add rule.
+        rule: ``"add"`` or ``"delta"``.
+        scale: factor on the outputs.
+        chunk: chunk size, also the width of each measured span.
+        impl: ``"triton"``, ``"metal"``, ``"chunked"`` or None.
+        deterministic: passed to ``linear_attention``.
+        passes: Triton passes.
+        carry: two pass carry.
+
+    Returns:
+        ``{"per_chunk": worst error per chunk, "slope_per_chunk", "last_over_first" (mean of the last
+        quarter of chunks over the first), "worst", "chunks", "chunk", "code"}``; ``code`` is
+        ``"TS1062"`` when ``last_over_first`` exceeds ``GROWTH_WARN`` (4), else None.
+    """
     with torch.no_grad():
         ref, _ = recurrent(q, k, v, g, beta, rule=rule, scale=scale)
         o = linear_attention(q, k, v, g, beta, rule=rule, scale=scale, chunk=chunk, impl=impl,

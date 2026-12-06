@@ -23,7 +23,7 @@ def _mm(tuned, a, b, kmask):
 
 def _tuned(configs=None):
     import truestar
-    from truestar.kernelbench_triton import AUTOTUNE_MM_CONFIGS, autotune_mm_kernel
+    from truestar.kernelcases_triton import AUTOTUNE_MM_CONFIGS, autotune_mm_kernel
 
     return truestar.verified_autotune(configs or AUTOTUNE_MM_CONFIGS, key=["M", "N", "K"],
                                       reference=lambda a, b: a @ b, inputs=["a_ptr", "b_ptr"],
@@ -77,7 +77,7 @@ def test_no_right_config_raises_instead_of_returning_a_wrong_answer():
 
 def test_bad_argument_names_are_refused():
     import truestar
-    from truestar.kernelbench_triton import autotune_softmax_kernel
+    from truestar.kernelcases_triton import autotune_softmax_kernel
 
     with pytest.raises(ValueError, match="not an argument"):
         truestar.verified_autotune([], key=["N"], reference=lambda x: x, inputs=["x"],

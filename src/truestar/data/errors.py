@@ -1,5 +1,5 @@
 """Error codes of the data loader and the checkpoint format (TS1380 to TS1389), replica checkpoints
-and the stream loader (TS1700 to TS1704).
+and the stream loader (TS1700 to TS1704), checkpoint canaries (TS1951, TS1952).
 
 The codes live in ``truestar.codes.CODES`` with their rows in docs/AGENT_INTERFACE.md;
 ``DATA_CODES`` is the view of that range. Every error raised by ``truestar.data`` and by checkpoint
@@ -17,6 +17,8 @@ from ..ir.core import IRError
 DATA_CODES: Dict[str, Tuple[str, str, str]] = {c: CODES[c] for c in (f"TS{i}" for i in range(1380, 1390))}
 # replica checkpoints and the stream loader
 DATA_CODES.update({c: CODES[c] for c in (f"TS{i}" for i in range(1700, 1705))})
+# checkpoint canaries (train.Trainer.save(..., canary=) and load(..., check_canary=True))
+DATA_CODES.update({c: CODES[c] for c in ("TS1951", "TS1952")})
 
 
 class DataError(IRError):
@@ -31,7 +33,7 @@ class DataError(IRError):
 
     def __init__(self, code: str, message: str):
         if code not in DATA_CODES:
-            raise ValueError(f"unknown data code {code}")
+            raise ValueError(f"[TS1810] unknown data code {code}")
         self.code = code
         self.slug = DATA_CODES[code][1]
         self.detail = message

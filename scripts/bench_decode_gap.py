@@ -12,6 +12,10 @@ written at position N - 1 and fully live). Tools:
   efficient, cudnn), and ``sdpa_default`` with PyTorch's own choice; the fastest forced one is also
   timed replayed from a CUDA graph (``sdpa_graph``).
 * ``compile_maxat``: torch.compile(mode="max-autotune") (CUDA graphs included).
+* ``compile_ro``: torch.compile(mode="reduce-overhead"): default inductor kernels replayed from CUDA
+  graph trees, PyTorch's own low launch overhead mode (``--tools`` ``ro``). For both compiled sides
+  ``cudagraph_skips`` records how many graphs inductor declined (an in place cache write can make
+  it skip; the side then runs ungraphed and the row says so).
 * ``truestar``: compile_program, default mode, called as a user does (automatic graphs from the
   second call); ``truestar_graph``: cp.graphed(); ``truestar_det``: deterministic=True, graphed
   (fixed split KV chunk of DET_KV_CHUNK keys). Every Truestar first call is checked against float64
@@ -39,6 +43,7 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import truestar_bench_stop as ST  # noqa: E402
+import bench_compile_state as CS  # noqa: E402
 LAST_STOP = {}
 import torch.nn.functional as F
 import warnings
@@ -112,6 +117,16 @@ class DecodeBlockInplace(DecodeBlock):
         vc.index_copy_(2, pos, v)
         o = F.scaled_dot_product_attention(q, kc, vc, enable_gqa=True)
         return self.tail(x, o)
+
+
+def _fresh_compile():
+    """every case starts from a clean torch.compile state (scripts/bench_compile_state.py),
+    before its torch.compile sides are built and outside every timer."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from bench_compile_state import fresh_compile_state
+    fresh_compile_state()
 
 
 def rope(pos, hd=HD, theta=10000.0):
@@ -233,6 +248,55 @@ def lumen_launches():
         return None
 
 
+def compiled_side(make, mode, call_args, ref, info, tools, key):
+    """torch.compile(make(), mode=mode) as side ``key``: static shapes on a code object of this side's
+    own (bench_compile_state.strict_compile), two warm calls, error against ``ref`` and
+    the CUDA graph skips inductor counted while it compiled."""
+    from torch._dynamo.utils import counters
+    skips0 = counters["inductor"].get("cudagraph_skips", 0)
+    t0 = time.perf_counter()
+    cf = CS.strict_compile(make(), mode)
+
+    def cc():
+        torch.compiler.cudagraph_mark_step_begin()
+        with torch.no_grad():
+            return cf(*call_args)
+    cc()
+    o = cc()
+    o = (o[0] if isinstance(o, tuple) else o).clone()
+    sync()
+    info[key] = {"err": rel(o, ref), "compile_s": time.perf_counter() - t0, "mode": mode,
+                 "cudagraph_skips": counters["inductor"].get("cudagraph_skips", 0) - skips0}
+    tools[key] = cc
+
+
+def forced_failure(e):
+    """A forced SDPA backend that failed: torch's "No available kernel" (no kernel for this GPU or
+    these inputs) is "not available on this GPU", not an error (the attention gate's rule, R21-L21);
+    any other failure stays "failed" (benchspec: arm error, PROVISIONAL)."""
+    msg = str(e).splitlines()[0][:120] if str(e) else type(e).__name__
+    if "No available kernel" in str(e):
+        return {"not_available": f"not available on this GPU: {msg}"}
+    return {"failed": msg}
+
+
+def eager_graph_side(make, call_args, ref, info, tools, key="eager_graph"):
+    """The eager decode block (``make()``, the in place KV cache form) captured whole in one CUDA graph
+    and replayed: PyTorch's eager CUDA graph baseline for the block rows (the attention rows replay
+    the fastest eager SDPA backend as sdpa_graph). Error against ``ref`` from an uncaptured call."""
+    t0 = time.perf_counter()
+    m = make()
+
+    def call():
+        with torch.no_grad():
+            return m(*call_args)
+    o = call()
+    o = (o[0] if isinstance(o, tuple) else o).clone()
+    sync()
+    tools[key] = graph_of(call)
+    info[key] = {"err": rel(o, ref), "build_s": time.perf_counter() - t0}
+
+
 def bitwise_same(a, b):
     return a.shape == b.shape and torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))
 
@@ -240,6 +304,7 @@ def bitwise_same(a, b):
 def attn_case(B, N, dtype, a, log):
     from truestar import ir
     from truestar.compiler import compile_program
+    _fresh_compile()
     g = torch.Generator().manual_seed(1234 + B * 7 + N)
     ex = (torch.randn(B, H, 1, HD, generator=g), torch.randn(B, KV, N, HD, generator=g),
           torch.randn(B, KV, N, HD, generator=g))
@@ -254,20 +319,12 @@ def attn_case(B, N, dtype, a, log):
             info[f"sdpa_{be}"] = {"err": rel(o, ref)}
             tools[f"sdpa_{be}"] = f
         except RuntimeError as e:
-            info[f"sdpa_{be}"] = {"failed": str(e).splitlines()[0][:120]}
+            info[f"sdpa_{be}"] = forced_failure(e)
     tools["sdpa_default"] = lambda: F.scaled_dot_product_attention(*xs, enable_gqa=True)   # PyTorch's own pick
     info["sdpa_default"] = {"err": rel(tools["sdpa_default"](), ref)}
-    if "compile" in a.tools:
-        t0 = time.perf_counter()
-        cf = torch.compile(DecodeAttn(), mode="max-autotune")
-
-        def cc():
-            torch.compiler.cudagraph_mark_step_begin()
-            return cf(*xs)
-        o = cc()
-        o = cc().clone()
-        info["compile_maxat"] = {"err": rel(o, ref), "compile_s": time.perf_counter() - t0}
-        tools["compile_maxat"] = cc
+    for tool, key, mode in (("compile", "compile_maxat", "max-autotune"), ("ro", "compile_ro", "reduce-overhead")):
+        if tool in a.tools.split(","):
+            compiled_side(DecodeAttn, mode, xs, ref, info, tools, key)
     prog = ir.import_module(DecodeAttn(), tuple(t.float() for t in ex), name=f"kvattn_b{B}_n{N}")
     tsdt = str(dtype).replace("torch.", "")
     sides = (("truestar", None), ("truestar_det", True)) + ((("truestar_lumen", None),) if a.lumen else ())
@@ -320,6 +377,7 @@ def attn_case(B, N, dtype, a, log):
 def block_case(B, N, dtype, a, log):
     from truestar import ir
     from truestar.compiler import compile_program
+    _fresh_compile()
     torch.manual_seed(0)
     g = torch.Generator().manual_seed(4321 + B * 7 + N)
     m64 = DecodeBlock().double().eval()
@@ -341,22 +399,14 @@ def block_case(B, N, dtype, a, log):
     def dev_in():
         return [t.to("cuda", dtype) if t.is_floating_point() else t.to("cuda") for t in ex]
     tools, info = {}, {}
-    if "compile" in a.tools:
-        t0 = time.perf_counter()
+    def inplace_block():
         mi = DecodeBlockInplace()
         mi.load_state_dict(m64.state_dict())
-        mi = mi.to("cuda", dtype).eval()
-        xs_c = dev_in()
-        cf = torch.compile(mi, mode="max-autotune")
-
-        def cc():
-            torch.compiler.cudagraph_mark_step_begin()
-            with torch.no_grad():
-                return cf(*xs_c)
-        cc()
-        o = cc().clone()
-        info["compile_maxat"] = {"err": rel(o, ref), "compile_s": time.perf_counter() - t0}
-        tools["compile_maxat"] = cc
+        return mi.to("cuda", dtype).eval()
+    for tool, key, mode in (("compile", "compile_maxat", "max-autotune"), ("ro", "compile_ro", "reduce-overhead")):
+        if tool in a.tools.split(","):
+            compiled_side(inplace_block, mode, dev_in(), ref, info, tools, key)
+    eager_graph_side(inplace_block, dev_in(), ref, info, tools)     # the required eager CUDA graph side
     m32 = DecodeBlock()
     m32.load_state_dict(m64.state_dict())
     m32 = m32.float().eval()
@@ -390,7 +440,8 @@ def main():
     ap.add_argument("--batches", default="1,8")
     ap.add_argument("--contexts", default="1024,2048,4096,8192,16384")
     ap.add_argument("--dtypes", default="bfloat16,float16")
-    ap.add_argument("--tools", default="compile")
+    ap.add_argument("--tools", default="compile,ro",
+                    help="torch.compile sides: compile (max-autotune), ro (reduce-overhead), static")
     ap.add_argument("--rounds", type=int, default=20)
     ap.add_argument("--samples", type=int, default=3)
     ap.add_argument("--warm", type=float, default=0.5)
@@ -410,7 +461,10 @@ def main():
                 for N in map(int, a.contexts.split(",")):
                     fn = attn_case if what == "attn" else block_case
                     try:
-                        t, info, by = fn(B, N, dtype, a, print)
+                        with CS.CompileGuard() as guard:     # a degraded compiled side fails the row
+                            t, info, by = fn(B, N, dtype, a, print)
+                        if guard.problems:
+                            raise RuntimeError("compiled baseline degraded: " + "; ".join(guard.problems))
                     except Exception as e:      # one failing case is recorded, the rest still run
                         print(f"{what} {dts} B{B} N{N} FAILED {type(e).__name__}: {str(e)[:300]}", flush=True)
                         rows.append(dict(what=what, dtype=dts, B=B, N=N, failed=f"{type(e).__name__}: {e}"[:600]))

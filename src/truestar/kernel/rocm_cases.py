@@ -105,3 +105,17 @@ def cases() -> List[Tuple[str, object, Dict[str, tuple], Dict]]:
     add("conv3x3_s2_float16", _conv("float16", stride=2))
     add("maxpool3x3_s2_float32", _maxpool("float32"))
     return out
+
+
+CAUSAL_F32_KEYS = (520, 1024, 2048)
+
+
+def causal_float32_cases() -> List[Tuple[str, object, Dict[str, tuple], Dict]]:
+    """Causal float32 attention past 512 keys (outside the 19 case matrix): where the vendor tuned
+    float32 tiles took key block 64 on NVIDIA and 32 on AMD, so the same bits mode must pin it
+    (triton_backend.SAME_BITS_F32_BN; tests/test_xvendor.py)."""
+    out = []
+    for n in CAUSAL_F32_KEYS:
+        k, shapes = _attention("float32", 64, S=n, causal=True)
+        out.append((f"attention_causal_d64_float32_s{n}", k, shapes, {}))
+    return out

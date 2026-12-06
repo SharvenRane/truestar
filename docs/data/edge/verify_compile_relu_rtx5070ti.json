@@ -1,0 +1,330 @@
+{
+ "schema_version": 1,
+ "tool": "truestar",
+ "command": "verify",
+ "truestar_version": "0.2.1",
+ "torch_version": "2.11.0+cu128",
+ "status": "ok",
+ "exit_code": 0,
+ "reference": {
+  "file": "examples/verify/relu_ref.py"
+ },
+ "candidate": {
+  "file": null,
+  "kind": "torch.compile(reference, mode=max-autotune, backend=inductor)",
+  "source": {
+   "file": ".venvs/ts/Lib/site-packages/torch/_dynamo/eval_frame.py",
+   "line": 8,
+   "qualname": "reference"
+  }
+ },
+ "device": "cuda",
+ "tolerance": "derived per element from float64 (truestar.tolerance)",
+ "numerics": "ok",
+ "codes": [],
+ "issues": [],
+ "variants": [
+  {
+   "name": "example inputs",
+   "kind": "base",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 1.3858
+  },
+  {
+   "name": "domain: inputs times 0.01",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0215
+  },
+  {
+   "name": "domain: inputs negated",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0083
+  },
+  {
+   "name": "domain: NaN at the first element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0075
+  },
+  {
+   "name": "domain: NaN at the last element",
+   "kind": "domain",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0073
+  },
+  {
+   "name": "d0=513 (was 512)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.6361
+  },
+  {
+   "name": "d0=511 (was 512)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.4399
+  },
+  {
+   "name": "d1=2049 (was 2048)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.4281
+  },
+  {
+   "name": "d1=2047 (was 2048)",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.4308
+  },
+  {
+   "name": "all sizes odd d0=513, d1=2049",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.4367
+  },
+  {
+   "name": "all sizes small d0=7, d1=7",
+   "kind": "shape",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.5505
+  },
+  {
+   "name": "large values (max |x| = 100)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0111
+  },
+  {
+   "name": "large offset (x + 64 rms)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0081
+  },
+  {
+   "name": "small values (x / 128)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0073
+  },
+  {
+   "name": "constant tensor (ties)",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0071
+  },
+  {
+   "name": "NaN in one element",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.007
+  },
+  {
+   "name": "outputs driven down by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0072
+  },
+  {
+   "name": "outputs driven down by 0.75 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0073
+  },
+  {
+   "name": "outputs driven up by 0.5 of their rms",
+   "kind": "family",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.0072
+  },
+  {
+   "name": "non contiguous inputs: transposed storage",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.101
+  },
+  {
+   "name": "non contiguous inputs: sliced storage (step 2)",
+   "kind": "stride",
+   "status": "ok",
+   "code": "",
+   "message": "",
+   "worst_ulps": 0.0,
+   "worst_ratio": 0.0,
+   "location": "",
+   "seconds": 0.434
+  }
+ ],
+ "variant_counts": {
+  "ok": 21
+ },
+ "first_failure": null,
+ "blamed_op": null,
+ "op_note": "",
+ "seconds": 5.235,
+ "notes": [],
+ "symbolic": {
+  "verdict": "unknown",
+  "code": "TS1572",
+  "reason": "unmodeled: where with a condition computed from floats",
+  "seconds": 0.0381,
+  "trials": 1,
+  "modulus": 2147483579,
+  "detail": {
+   "elements_checked": 0,
+   "elements_left_out": 1048576
+  }
+ },
+ "policy": {
+  "tf32_on_float32": "fail",
+  "exceedance": {
+   "per_million": 1.0,
+   "minimum": 1,
+   "cap": 1.5,
+   "tile": 16
+  },
+  "degeneracy": true
+ },
+ "task": "ok",
+ "degeneracy": {
+  "degenerate": false,
+  "draws": 1,
+  "max_change": 2694677.5513006076
+ },
+ "candidate_kind": "torch.compile(reference, mode=max-autotune, backend=inductor)",
+ "protocols": [
+  {
+   "name": "fixed_tol_v01",
+   "passed": true,
+   "tolerance": "rtol=atol=0.01",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.029
+  },
+  {
+   "name": "fixed_tol_current",
+   "passed": true,
+   "tolerance": "rtol=atol=0.0001",
+   "draws": 5,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.025
+  },
+  {
+   "name": "fixed_tol_verified",
+   "passed": true,
+   "tolerance": "rtol=atol=0.001",
+   "draws": 8,
+   "failed_on": "",
+   "worst_abs": 0.0,
+   "note": "",
+   "seconds": 0.036
+  }
+ ],
+ "disagreements": [],
+ "next_actions": []
+}

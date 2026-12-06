@@ -4,6 +4,10 @@ import TruestarProofs.TCWindow
 import TruestarProofs.Determinism
 import TruestarProofs.Digits
 import TruestarProofs.Instances
+import TruestarProofs.TCWindowLate
+import TruestarProofs.AmdInstances
 import TruestarProofs.Binned
 import TruestarProofs.Crt
 import TruestarProofs.Fp8
+import TruestarProofs.AccConstants
+import TruestarProofs.AccWidth

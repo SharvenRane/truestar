@@ -194,7 +194,7 @@ def test_an_injected_bug_is_refused(bug, base, watch):
     s = strict_verdict(cp_good, lst, outs)         # the derived bound alone: refused, every bug
     assert watch in s and not s[watch], s
     v = verdict(cp_good, lst, outs)                # end_to_end="bar": the bar, then the derived bound over it
-    if bug is AdamWWrongDecaySign or bug == "cast":
+    if bug is AdamWWrongDecaySign or (bug == "cast" and base is T.AdamW):
         assert v[watch]     # within the fixed bar (decay sign 2e-5, bar 5.3e-4): only the strict verdict refuses it
     else:
         assert not v[watch], v

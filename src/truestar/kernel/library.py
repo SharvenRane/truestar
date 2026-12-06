@@ -27,11 +27,14 @@ strides do not allow a view, and the duel then times the copy too), and the outp
 rows then N. Anything else keeps the Triton kernel; so do operands Lumen does not take (K or N not a
 multiple of 4, strides, alignment).
 
-Whether it runs is measured, not assumed: the first launch of each shape bucket times the Triton
-config against this one and keeps the faster (``CompiledKernel._choose_config``); the choice is
-cached with the tuned configs. Like every launch config it is a different binary, so it is checked
-against the float64 reference on its first call at every new shape signature. The cuBLAS call that
-used to fill this slot (its TEMPORARY switch) was removed in wt/gemm32 once Lumen's GEMM measured at
+Whether it runs is a fixed rule, never a timing (``covers``, since 2026-12-03, R21-H4): Lumen
+whenever it takes the call's operands (shapes, strides, dtypes; a misaligned base is copied), the
+Triton launch otherwise. The two sides give different bits, so a timed choice made a program's bits
+follow its tune cache: until 2026-12-03 the first launch of each weight timed the two and the tune
+cache kept the winner. Nothing about the route is read from the tune cache now. Like every launch
+config it is a different binary, so it is checked against the float64 reference on its first call
+at every new shape signature. The cuBLAS call that
+used to fill this slot (its TEMPORARY switch) was removed in a development branch once Lumen's GEMM measured at
 parity or better on the float32 MLP and Llama rows (reports/gemm32.md).
 
 Precision: only float32 kernels, and only when PyTorch's float32 matmul precision at the call is
@@ -251,21 +254,64 @@ def views_of_signature(form: LibForm, by_canon: Dict[str, object], launch):
         sa, ta, sb, tb = g
         a, b = by_canon[form.a], by_canon[form.b]
         return a.as_strided(sa, ta, a.storage_offset()), b.as_strided(sb, tb, b.storage_offset())
-    mats = views(form, by_canon)
-    if g is None and mats is not None:
-        viewed = _matrix(by_canon[form.a], form.a_axes, form.rows, form.k) is not None
-        A, B = mats
-        launch.lib_geom = (tuple(A.shape), A.stride(), tuple(B.shape), B.stride()) if viewed else False
-    return mats
+    # (None, B) where the left factor needs a row order copy: ``run`` writes it into the step's
+    # reservation (2026-11-30: a fresh copy beside the reservation put a linear step 64 KiB above its
+    # memory plan, TinyLM in_proj at B 8)
+    B = _matrix(by_canon[form.b], form.b_axes, (form.k,), form.n)
+    if B is None:
+        return None
+    A = _matrix(by_canon[form.a], form.a_axes, form.rows, form.k)
+    if g is None:
+        launch.lib_geom = (tuple(A.shape), A.stride(), tuple(B.shape), B.stride()) if A is not None else False
+    return A, B
+
+
+def _row_copy(form: LibForm, by_canon: Dict[str, object], ws, skip: int):
+    """The left factor [rows, K] copied in row order (as ``views`` does) into ``ws`` from float32
+    element ``skip`` on, and the next free element; a buffer of its own when ``ws`` has no room or
+    another dtype. The same values either way."""
+    t = by_canon[form.a]
+    perm = [form.a_axes.index(a) for a in form.rows] + [form.a_axes.index(form.k)]
+    v = t.permute(perm)
+    n = v.numel()
+    if ws is not None and v.dtype == ws.dtype and skip + n <= ws.numel():
+        dst = ws.view(-1)[skip: skip + n].view(v.shape)
+        dst.copy_(v)
+        return dst.view(-1, v.shape[-1]), skip + _pad4(n)
+    return v.reshape(-1, v.shape[-1]), skip
 
 
 def run(form: LibForm, by_canon: Dict[str, object], out, mats=None, reserve: int = 0):
     """Compute the kernel's output into ``out`` (contiguous, the output's shape) on Lumen's GEMM and
     return ``out``; return None, ``out`` untouched, where Lumen does not take the operands (the
     caller then runs the Triton launch). ``reserve``: float32 elements of the step's workspace
-    (``reserve_elems``), allocated here whatever Lumen uses of it, so the memory plan holds
-    whichever side of the duel runs."""
+    (``reserve_elems``), the memory plan's upper bound for whichever side of the duel runs. Lumen's
+    side allocates only its split partials (none for a one pass GEMM); the aligned copies of a
+    refused call get buffers of their own when they are made. Allocating the whole reservation on
+    every call held the room of a 64 MiB copy of the left factor that an aligned call never makes
+    (2026-12-01: an encoder layer's first call capped at 1.2x eager's steady peak ran out of GPU
+    memory on an 82 MiB reservation, tests/test_memory_rows.py). The split order is fixed by the
+    shapes (lumen/gemm_f32.py), so the bits do not depend on the workspace's size."""
     A, B = views(form, by_canon) if mats is None else mats
+    import torch
+    if _km_copy(A):          # a buffer of its own (call_elems counts it), always 16 byte aligned
+        A = A.contiguous()
+    ws = None
+    skip = split = 0
+    if A is None:       # views_of_signature: the left factor is copied into the workspace, after
+        t = by_canon[form.a]    # Lumen's split partials
+        rows = 1
+        for a in form.rows:
+            rows *= int(t.shape[form.a_axes.index(a)])
+        shape_a = torch.empty((rows, int(B.shape[0])), dtype=t.dtype, device="meta")
+        split = _pad4(lumen_workspace_elems(shape_a, B, torch_precision_is(True))) if reserve else 0
+        if reserve:
+            ws = torch.empty(split + _pad4(rows * int(B.shape[0])), dtype=torch.float32, device=out.device)
+        A, skip = _row_copy(form, by_canon, ws, split)
+    elif reserve:
+        split = _pad4(lumen_workspace_elems(A, B, torch_precision_is(True)))
+        if split:
+            ws = torch.empty(split, dtype=torch.float32, device=out.device)
     o2 = out.view(A.shape[0], B.shape[1])
     bias = by_canon[form.bias] if form.bias else None
     R2 = None
@@ -275,23 +321,115 @@ def run(form: LibForm, by_canon: Dict[str, object], out, mats=None, reserve: int
             R2 = R.view(A.shape[0], B.shape[1])
         else:
             R2 = R.reshape(A.shape[0], B.shape[1])
-    ws = None
-    if reserve:
-        import torch
-        ws = torch.empty(reserve, dtype=torch.float32, device=out.device)
     if _lumen(A, B, o2, bias, R2, form.relu, form.gelu, ws):
         return out
     # Lumen refused this call's operands. Where only their placement is the reason (a base not 16
     # bytes aligned, as a row slice of a larger tensor is), the slot still runs Lumen on aligned
     # copies: the Triton launch would give other bits, so a row's bits would follow where its
     # memory happened to be allocated (tests/test_batch_invariance.py). The copies of A, the bias
-    # and the residual sit in the step's reservation after Lumen's split partials (reserve_elems
-    # counts them); a misaligned weight gets a buffer of its own.
-    re = _realigned(A, B, bias, R2, ws, lumen_workspace_elems(A, B, torch_precision_is(True)))
+    # and the residual get buffers of their own when they are made (the plan's reservation,
+    # reserve_elems, counts them; see the docstring).
+    re = _realigned(A, B, bias, R2, ws, max(skip, split))
     if re is None:
         return None
     A2, B2, b2, R3 = re
     return out if _lumen(A2, B2, o2, b2, R3, form.relu, form.gelu, ws) else None
+
+
+def covers(form: LibForm, by_canon: Dict[str, object], mats=None) -> bool:
+    """The route rule of a library slot (R21-H4, 2026-12-03): True when Lumen's GEMM takes this
+    call's operands, decided from their shapes, strides and dtypes and PyTorch's float32 matmul
+    precision alone (``gemm_f32.takes``: B a [K, N] or [N, K] matrix with a contiguous axis, K and
+    N multiples of 4, row strides multiples of 4, offsets within 32 bits). An A stored [K, M] is
+    read in place only where that gives the row order bits, else copied to row order (_km_copy), so
+    the rule never reads the row count M (R21-M8). Where an operand's base is off Lumen's alignment ``run``
+    copies it to an aligned place, so the address is never a reason. Meta tensors are fine.
+
+    The slot's two sides give different bits (Lumen's declared order against the Triton launch's), so
+    which side runs is this rule and never a timing: a timed duel stored its winner in the tune cache,
+    and the same program on the same GPU changed bits when the cache was cleared, the codegen
+    version moved or one noisy round flipped the choice (the B64 MLP on an RTX 5070 Ti went from
+    Lumen to Triton, while an RTX 5060 kept Lumen)."""
+    m = views(form, by_canon) if mats is None else mats
+    if m is None:
+        return False
+    A, B = m
+    import torch
+    K, N = int(B.shape[0]), int(B.shape[1])
+    if A is None:                                   # the row order copy (views_of_signature)
+        t = by_canon[form.a]
+        rows = 1
+        for a in form.rows:
+            rows *= int(t.shape[form.a_axes.index(a)])
+        A = torch.empty((rows, K), dtype=t.dtype, device="meta")
+    if _km_copy(A):          # run reads a row order copy
+        A = torch.empty(tuple(A.shape), dtype=A.dtype, device="meta")
+    M = int(A.shape[0])
+    if B.shape[1] == 1 or B.stride(1) == 1:
+        Bm, layout = B, "kn"
+    elif B.stride(0) == 1:
+        Bm, layout = B.t(), "nk"
+    else:
+        return False
+    bias = by_canon[form.bias] if form.bias else None
+    R2 = None
+    if form.res is not None:
+        R = by_canon[form.res]
+        R2 = R.view(M, N) if R.is_contiguous() else torch.empty((M, N), dtype=R.dtype, device="meta")
+    out = torch.empty((M, N), dtype=torch.float32, device="meta")
+    from ..lumen import gemm_f32
+    return gemm_f32.takes(A, Bm, layout, "tf32" if torch_precision_is(True) else "strict", bias, R2,
+                          out, form.gelu)
+
+
+def prefetch_lumen(form: LibForm, by_canon: Dict[str, object], mats=None) -> bool:
+    """The dry run of a launch ``covers`` gives to Lumen (CompiledKernel.prefetch): start building
+    the schedules its first call times, from the operands ``run`` would pass (shapes, strides and
+    dtypes only; meta tensors are fine). Nothing is launched, timed or chosen (gemm_f32.prefetch_tune)."""
+    m = views(form, by_canon) if mats is None else mats
+    if m is None:
+        return False
+    A, B = m
+    import torch
+    K, N = int(B.shape[0]), int(B.shape[1])
+    if A is None or _km_copy(A):        # run reads a row order copy
+        t = by_canon[form.a]
+        rows = 1
+        for a in form.rows:
+            rows *= int(t.shape[form.a_axes.index(a)])
+        A = torch.empty((rows, K), dtype=t.dtype, device="meta")
+    M = int(A.shape[0])
+    if B.shape[1] == 1 or B.stride(1) == 1:
+        Bm, layout = B, "kn"
+    elif B.stride(0) == 1:
+        Bm, layout = B.t(), "nk"
+    else:
+        return False
+    bias = by_canon[form.bias] if form.bias else None
+    R2 = None
+    if form.res is not None:
+        R2 = torch.empty((M, N), dtype=by_canon[form.res].dtype, device="meta")
+    from ..lumen import gemm_f32
+    return gemm_f32.prefetch_tune(A, Bm, layout, "tf32" if torch_precision_is(True) else "strict", bias, R2,
+                                  form.relu, form.gelu)
+
+
+
+def _km_copy(A, tf32=None) -> bool:
+    """True when the left factor ``A`` [M, K] is stored [K, M] (a transposed view, unit stride along
+    M: Lumen's km layout, strict float32) and is copied to row order before Lumen runs. Lumen reads a
+    km factor in place only with M a multiple of 4 and K up to one split chunk (gemm_f32.SPLIT_KM):
+    there its bits are the row order product's. Elsewhere it refused (M % 4) or split K into chunks
+    (K > SPLIT_KM), other bits than row order, and at one row a transposed view IS row order. So the
+    side and a row's bits followed the batch size (R21-M8, 2026-12-03: 8 rows ran Lumen, 6, 7 and 9
+    the Triton launch). Copied, every batch size and both layouts give the row order bits.
+    ``tf32``: the precision the GEMM runs at (None: PyTorch's float32 matmul precision now)."""
+    if A is None or A.dim() != 2 or A.numel() == 0 or A.shape[1] <= 1 or A.stride(1) == 1:
+        return False
+    if not (A.shape[0] == 1 or A.stride(0) == 1) or (torch_precision_is(True) if tf32 is None else tf32):
+        return False
+    from ..lumen import gemm_f32
+    return int(A.shape[0]) % 4 != 0 or int(A.shape[1]) > gemm_f32.SPLIT_KM
 
 
 def _misaligned(t, align: int) -> bool:
@@ -341,6 +479,65 @@ def lumen_workspace_elems(A, B, tf32: bool) -> int:
         return 0
     return gemm_f32.split_workspace_elems(int(A.shape[0]), int(B.shape[1]), int(A.shape[1]),
                                           gemm_f32.a_layout_of(A))
+
+
+def call_elems(form: LibForm, by_canon: Dict[str, object], reserve: int, loose=()) -> int:
+    """float32 elements one ``run`` call allocates beside its output, from the inputs' shapes,
+    strides and storage offsets alone (meta tensors are fine): what the memory plan of a step the
+    duel gave to the library holds. Lumen's split partials (when ``reserve``), the row order copy of
+    a left factor without a 2D view, a reshaped residual that is not contiguous, and the buffers of
+    the aligned copies when an operand's storage offset leaves it off Lumen's alignment (inputs
+    start on the caching allocator's 512 byte blocks, so the offset decides). The reservation
+    (``reserve_elems``) stays the bound before the duel has picked a side (2026-12-01: run stopped
+    allocating the whole reservation, a development branch, while the plan still held it: a library linear
+    planned 197376 bytes it never allocates, tests/test_memory.py left factor copy). ``loose``:
+    canonical names of inputs whose storage offset the plan cannot know (a program input may be a
+    slice 4 bytes into a buffer); an operand read in place from one of them gets
+    its aligned copy planned as a bound, whatever offset its meta tensor shows."""
+    import torch
+    B = _matrix(by_canon[form.b], form.b_axes, (form.k,), form.n)
+    if B is None:
+        return int(reserve)
+    t = by_canon[form.a]
+    A = _matrix(t, form.a_axes, form.rows, form.k)
+    tf32 = torch_precision_is(True)
+    K, N = int(B.shape[0]), int(B.shape[1])
+    if A is None:                                   # the row order copy (_row_copy)
+        rows = 1
+        for a in form.rows:
+            rows *= int(t.shape[form.a_axes.index(a)])
+        shape_a = torch.empty((rows, K), dtype=t.dtype, device="meta")
+        n = _pad4(lumen_workspace_elems(shape_a, B, tf32)) + _pad4(rows * K) if reserve else rows * K
+        A_left = None                               # the copy is aligned: never realigned
+        M = rows
+    else:
+        copied = _km_copy(A)                        # a row order copy of a km factor (run)
+        if copied:
+            A = torch.empty(tuple(A.shape), dtype=A.dtype, device="meta")
+        n = _pad4(lumen_workspace_elems(A, B, tf32)) if reserve else 0
+        A_left, M = (None if copied else A), int(A.shape[0])
+    loose = set(loose)
+    extra = 0                                       # bytes of buffers of their own
+    if A is not None and A_left is None:            # the km row order copy (aligned, never realigned)
+        extra += int(A.numel()) * A.element_size()
+    R2, r_name = None, None
+    if form.res is not None:
+        R = by_canon[form.res]
+        if R.is_contiguous():
+            R2, r_name = R.view(M, N), form.res
+        else:
+            R2 = torch.empty((M, N), dtype=R.dtype, device="meta")
+            extra += M * N * R.element_size()
+    bias = by_canon[form.bias] if form.bias else None
+
+    def off(x, align, name):
+        if x is None or x.numel() == 0 or align <= x.element_size():
+            return False        # a pointer to an element is always aligned to the element's size
+        return name in loose or (x.storage_offset() * x.element_size()) % align != 0
+    need = [(A_left, 16, form.a), (B, 16, form.b), (bias, 4, form.bias), (R2, 4, r_name)]
+    if any(off(x, a, nm) for x, a, nm in need):
+        extra += sum(_span(x) * x.element_size() for x, a, nm in need if off(x, a, nm))
+    return n + -(-extra // 4)
 
 
 def reserve_elems(A, B, tf32: bool, triton_ws: int) -> int:

@@ -262,7 +262,9 @@ def _ref_file(tmp_path, prompt=True):
 
 
 def _cli(tmp_path, *argv):
-    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (os.path.join(ROOT, "src"),
+                                                            os.environ.get("PYTHONPATH")) if p),
+               PYTHONIOENCODING="utf-8")
     return subprocess.run([sys.executable, "-m", "truestar", "port", *argv], cwd=tmp_path, env=env,
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 

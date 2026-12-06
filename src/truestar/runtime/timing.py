@@ -71,7 +71,9 @@ def device_time(fn: Callable, k: int = 20, repeats: int = 7, spin: float = 0.1) 
             fn()
     torch.cuda.current_stream().wait_stream(s)
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    from .recording import collector_paused
+    from .graphs import capturing
+    with collector_paused(), capturing(g):
         for _ in range(k):
             fn()
     _spin(g.replay, spin)

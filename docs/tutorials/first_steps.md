@@ -1,9 +1,9 @@
-# The first ten minutes: install, train, compile, export
+# First steps: install, train, compile, export
 
 From an empty folder to a trained model, checked against float64, saved as a file and run without
 its source. The shell lines are not run by the tests; every Python block runs, in order, as one
 script on a CPU (`tests/test_tutorials.py`). `examples/quickstart.py` is the same path with a server
-call added; [GETTING_STARTED.md](../GETTING_STARTED.md) has the timed install.
+call added; [FIRST_TEN_MINUTES.md](../FIRST_TEN_MINUTES.md) has the measured install.
 
 ## 1. Install
 
@@ -70,7 +70,7 @@ print(step.verification())
 
 ## 5. Export the trained model
 
-`export` writes the `.tsx` file only after the program it holds matches the native program bit for
+`export` writes the `.tstar` file only after the program it holds matches the native program bit for
 bit. The trained weights are inside the file.
 
 ```python
@@ -82,7 +82,7 @@ def predict(p: net.spec, x: Tensor["B", D]) -> Tensor["B", C]:
     return net(p, x)
 
 
-path = os.path.join(tempfile.mkdtemp(), "classifier.tsx")
+path = os.path.join(tempfile.mkdtemp(), "classifier.tstar")
 export(predict, (ts.params, torch.randn(2, D)), path, weights=["p"])
 print("written:", os.path.getsize(path), "bytes")
 ```

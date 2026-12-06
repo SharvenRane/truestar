@@ -3,7 +3,7 @@
     python examples/switching/import_once.py        # CPU, about 20 s
 
 Step 1 needs the PyTorch class: import the model into a Truestar program (shapes typed, batch
-symbolic), check it against the module in float64, save it as a `.tsx` file.
+symbolic), check it against the module in float64, save it as a `.tstar` file.
 Step 2 does not: load the file, fine tune it with Truestar's trainer (one program per step), write
 the trained program back to a file and run it compiled. If `transformers` is installed, a small
 random weight Llama goes through step 1 as well.
@@ -100,8 +100,8 @@ def step1_hugging_face():
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
-        diff = step1_import(os.path.join(tmp, "classifier.tsx"))
-        trained = step2_keep_working(os.path.join(tmp, "classifier.tsx"), os.path.join(tmp, "classifier_tuned.tsx"))
+        diff = step1_import(os.path.join(tmp, "classifier.tstar"))
+        trained = step2_keep_working(os.path.join(tmp, "classifier.tstar"), os.path.join(tmp, "classifier_tuned.tstar"))
     hf_ok = step1_hugging_face()
     ok = diff < 1e-12 and trained and hf_ok
     print("OK" if ok else "FAILED")

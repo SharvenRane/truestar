@@ -2,7 +2,8 @@
 
 RMSNorm, rotary positions, grouped query attention through `F.scaled_dot_product_attention`
 (4 query heads on 2 KV heads by default), a SwiGLU MLP and an untied lm head; random weights, no
-download. Plain `torch.nn`: under `rl_mode()` the same code runs on the RL kernel set.
+download. Plain `torch.nn`, a reference model for tests and studies (the RL kernel mode that ran
+it inside PyTorch was removed in 0.3; truestar.onpolicy is the native path).
 
 * `train_logprobs`: the trainer's teacher forced forward over whole sequences, right padded,
   causal attention without a mask.
@@ -12,9 +13,6 @@ download. Plain `torch.nn`: under `rl_mode()` the same code runs on the RL kerne
   one token per step against the cache, rows in lockstep, finished rows fed a masked pad.
   `cache="dynamic"` appends to the cache, `cache="static"` writes into a preallocated buffer of
   fixed capacity whose unwritten slots are masked.
-* `tp_train_logits`, `tp_train_logprobs`: the trainer forward with the weights split over `tp` simulated tensor
-  parallel ranks on one device (see `tp.py`). It is a simulation: one process, one GPU, no
-  communication library.
 
 Every function returns, per row, the logprobs of tokens 1..T-1 of that row (float32 [T - 1]).
 """
@@ -28,8 +26,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from . import kernels as K
-from . import tp as TP
 
 
 @dataclass
@@ -216,7 +212,7 @@ def make_rows(n: int, seed: int, vocab: int, min_len: int = 6, max_len: int = 24
 
 def _lp(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     """log_softmax over the vocab in float32, then the targets' entries (as `truestar rlpair`
-    computes them from logits). Runs routed under rl_mode."""
+    computes them from logits)."""
     return torch.log_softmax(logits.float(), dim=-1).gather(-1, targets[..., None]).squeeze(-1)
 
 
@@ -304,68 +300,3 @@ def decode_logprobs(model: Llama, rows: Sequence[torch.Tensor], prompt_lens: Seq
         last = logits[:, -1]
         next_pos = next_pos + live.long()
     return [torch.cat(x) for x in per_row]
-
-
-# ----------------------------------------------------------------------------- tensor parallel
-
-
-@torch.no_grad()
-def tp_train_logprobs(model: Llama, rows: Sequence[torch.Tensor], tp: int) -> List[torch.Tensor]:
-    """`train_logprobs` with the weights split over `tp` simulated ranks (`tp_train_logits`)."""
-    dev = next(model.parameters()).device
-    T = max(len(r) for r in rows)
-    ids = torch.full((len(rows), T), PAD, dtype=torch.long)
-    for b, r in enumerate(rows):
-        ids[b, :len(r)] = r
-    ids = ids.to(dev)
-    logits = tp_train_logits(model, ids, tp)
-    lp = _lp(logits[:, :-1], ids[:, 1:])
-    return [lp[b, :len(r) - 1] for b, r in enumerate(rows)]
-
-
-@torch.no_grad()
-def tp_train_logits(model: Llama, ids: torch.Tensor, tp: int) -> torch.Tensor:
-    """The trainer forward with every weight split Megatron style over `tp` simulated ranks.
-
-    Column parallel (no reduction changes): q, k, v, gate and up projections, the lm head (vocab
-    split, gathered by concatenation). Row parallel (each rank holds a contiguous 1/tp of K):
-    o_proj and down_proj; each rank returns float32 partials over its K segments and
-    `tp.all_reduce` adds them in a fixed binary tree. Attention runs per rank on its heads.
-    Must run under `rl_mode()` (norms, attention and log_softmax route to the RL kernels).
-    SIMULATION: all ranks run in this process on one device."""
-    c = model.c
-    if c.heads % tp or c.kv_heads % tp or c.hidden % tp or c.vocab % tp:
-        raise ValueError(f"tp {tp} does not divide heads, kv heads, hidden size and vocab")
-    if K.SEGMENTS % tp:
-        raise ValueError(f"tp {tp} must divide the kernel's K segment count {K.SEGMENTS}")
-    dev = next(model.parameters()).device
-    ids = ids.to(dev)
-    B, T = ids.shape
-    hd = c.dim // c.heads
-    cos, sin = model.rotary(torch.arange(T, device=dev).expand(B, T))
-    x = model.embed(ids)
-    for blk in model.blocks:
-        a = blk.attn
-        h = blk.input_norm(x)
-        ys = []
-        for r in range(tp):
-            qw = TP.shard_rows(a.q_proj.weight, tp, r)
-            kw = TP.shard_rows(a.k_proj.weight, tp, r)
-            vw = TP.shard_rows(a.v_proj.weight, tp, r)
-            q = F.linear(h, qw).view(B, T, -1, hd).transpose(1, 2)
-            k = F.linear(h, kw).view(B, T, -1, hd).transpose(1, 2)
-            v = F.linear(h, vw).view(B, T, -1, hd).transpose(1, 2)
-            cs, sn = cos[:, None].to(q.dtype), sin[:, None].to(q.dtype)
-            q, k = q * cs + _rotate_half(q) * sn, k * cs + _rotate_half(k) * sn
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-            ys.append(y.transpose(1, 2).reshape(B, T, -1))
-        x = x + TP.row_parallel_linear(ys, a.o_proj.weight, tp)
-        h = blk.post_norm(x)
-        ms = []
-        for r in range(tp):
-            g = F.linear(h, TP.shard_rows(blk.mlp.gate_proj.weight, tp, r))
-            u = F.linear(h, TP.shard_rows(blk.mlp.up_proj.weight, tp, r))
-            ms.append(F.silu(g) * u)
-        x = x + TP.row_parallel_linear(ms, blk.mlp.down_proj.weight, tp)
-    h = model.norm(x)
-    return TP.all_gather([F.linear(h, TP.shard_rows(model.lm_head.weight, tp, r)) for r in range(tp)])

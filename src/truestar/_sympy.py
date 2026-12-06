@@ -1,7 +1,7 @@
 """sympy, imported on first use.
 
 Importing sympy costs about 0.4 s, most of what ``import truestar`` costs. A program whose dims
-are all integers never needs it: lowering, compiling and running it (or loading it from a .tsx)
+are all integers never needs it: lowering, compiling and running it (or loading it from a .tstar)
 only asks "is this dim symbolic?", and no symbolic dim can exist before sympy has been imported.
 So the package's modules write ``from .._sympy import sympy, is_a`` (an object that imports the
 real module on its first attribute access) and ask ``is_a(d, "Basic")`` instead of an

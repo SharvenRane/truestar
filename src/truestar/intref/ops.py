@@ -28,6 +28,12 @@ def _conv(c: Union[str, Convention]) -> Convention:
 
 
 def qrange(bits: int, signed: bool = True) -> Tuple[int, int]:
+    """Inclusive integer range of a `bits` wide integer, as (lo, hi).
+
+    Args:
+        bits: width in bits.
+        signed: True for two's complement (-2^(bits-1) to 2^(bits-1) - 1), False for 0 to 2^bits - 1.
+    """
     if signed:
         return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     return 0, (1 << bits) - 1
@@ -65,7 +71,23 @@ def _per_channel(v, n: int) -> np.ndarray:
 def conv_accumulator(x: np.ndarray, w: np.ndarray, bias: Optional[np.ndarray], x_zp, w_zp,
                      stride=1, padding=0, dilation=1, groups: int = 1) -> np.ndarray:
     """int64 accumulator of a 2D conv: sum (x - x_zp) * (w - w_zp) + bias, NCHW and OIHW.
-    Padding holds the zero point, so padded taps add nothing (as in TFLite and ONNX)."""
+    Padding holds the zero point, so padded taps add nothing (as in TFLite and ONNX).
+
+    Args:
+        x: integer input, NCHW.
+        w: integer weight, OIHW (I is input channels per group).
+        bias: integer bias of length O, or None.
+        x_zp: input zero point (scalar).
+        w_zp: weight zero point, scalar or one per output channel.
+        stride: int or (h, w) pair.
+        padding: int or (h, w) pair, applied on both sides.
+        dilation: int or (h, w) pair.
+        groups: number of channel groups.
+
+    Returns:
+        int64 array [N, O, OH, OW]. Raises ValueError when the shapes do not fit the groups or
+        the accumulator bound is not exact in float64.
+    """
     x = np.asarray(x, dtype=np.int64) - np.asarray(x_zp, dtype=np.int64)
     w = np.asarray(w, dtype=np.int64)
     O = w.shape[0]
@@ -103,8 +125,20 @@ def _is16(x) -> bool:
 
 
 def conv2d(x, w, bias, p: Params, convention) -> np.ndarray:
-    """Quantized conv. p: x_zp, w_zp, sx, sw (scalar or per output channel), sy, y_zp, stride,
-    padding, dilation, groups, out_bits, act_min, act_max."""
+    """Quantized conv: the exact accumulator requantized by sx * sw / sy with the convention's conv
+    rule (the int16 rule for int16 inputs), plus y_zp, clamped to the output range.
+
+    Args:
+        x: integer input, NCHW (int8 or int16).
+        w: integer weight, OIHW.
+        bias: integer bias of length O, or None.
+        p: params x_zp, w_zp, sx, sw (scalar or per output channel), sy, y_zp, stride, padding,
+            dilation, groups, out_bits, act_min, act_max, and optional int16 to force the int16 rule.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array [N, O, OH, OW] of output integers.
+    """
     c = _conv(convention)
     acc = conv_accumulator(x, w, bias, p.get("x_zp", 0), p.get("w_zp", 0), p.get("stride", 1),
                            p.get("padding", 0), p.get("dilation", 1), int(p.get("groups", 1)))
@@ -117,7 +151,19 @@ def conv2d(x, w, bias, p: Params, convention) -> np.ndarray:
 
 
 def fully_connected(x, w, bias, p: Params, convention, op: str = "fully_connected") -> np.ndarray:
-    """Quantized fully connected: x [N, K], w [O, K]; same params as conv2d."""
+    """Quantized fully connected: x [N, K], w [O, K]; same params as conv2d.
+
+    Args:
+        x: integer input [N, K].
+        w: integer weight [O, K].
+        bias: integer bias of length O, or None.
+        p: params x_zp, w_zp, sx, sw, sy, y_zp, out_bits, act_min, act_max, int16 (as in conv2d).
+        convention: a `Convention` or the name of one in CONVENTIONS.
+        op: op name used to pick the convention's requantization rule.
+
+    Returns:
+        int64 array [N, O].
+    """
     c = _conv(convention)
     xz = np.asarray(x, dtype=np.int64) - int(p.get("x_zp", 0))
     w = np.asarray(w, dtype=np.int64)
@@ -134,7 +180,17 @@ def fully_connected(x, w, bias, p: Params, convention, op: str = "fully_connecte
 
 
 def matmul(a, b, p: Params, convention) -> np.ndarray:
-    """Quantized a @ b (ONNX QLinearMatMul, TFLite BATCH_MATMUL): p: a_zp, b_zp, sa, sb, sy, y_zp."""
+    """Quantized a @ b (ONNX QLinearMatMul, TFLite BATCH_MATMUL), clamped to the int8 range by default.
+
+    Args:
+        a: integer left operand.
+        b: integer right operand.
+        p: params a_zp, b_zp, sa, sb, sy, y_zp, out_bits, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array of shape a @ b.
+    """
     c = _conv(convention)
     az = np.asarray(a, dtype=np.int64) - int(p.get("a_zp", 0))
     bz = np.asarray(b, dtype=np.int64) - int(p.get("b_zp", 0))
@@ -150,6 +206,15 @@ def add(a, b, p: Params, convention) -> np.ndarray:
     TFLite structure (TFLite, CMSIS-NN): both inputs are shifted left by 20 (15 for int16),
     rescaled to twice the larger input scale, summed and rescaled to the output, each step through
     the convention's rule. Float structure (ONNX): float32 (sa/sy)(a - za) + (sb/sy)(b - zb).
+
+    Args:
+        a: integer input (int8 or int16).
+        b: integer input, broadcastable with a.
+        p: params a_zp, b_zp, sa, sb, sy, y_zp, out_bits, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array, broadcast shape of a and b.
     """
     c = _conv(convention)
     ai = np.asarray(a, dtype=np.int64) - int(p.get("a_zp", 0))
@@ -171,7 +236,14 @@ def add(a, b, p: Params, convention) -> np.ndarray:
 
 
 def mul(a, b, p: Params, convention) -> np.ndarray:
-    """Quantized elementwise mul: (a - za)(b - zb) rescaled by sa sb / sy."""
+    """Quantized elementwise mul: (a - za)(b - zb) rescaled by sa sb / sy, plus y_zp, clamped.
+
+    Args:
+        a: integer input (int8 or int16).
+        b: integer input, broadcastable with a.
+        p: params a_zp, b_zp, sa, sb, sy, y_zp, out_bits, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+    """
     c = _conv(convention)
     acc = (np.asarray(a, dtype=np.int64) - int(p.get("a_zp", 0))) * \
           (np.asarray(b, dtype=np.int64) - int(p.get("b_zp", 0)))
@@ -199,7 +271,17 @@ def _windows(x: np.ndarray, p: Params, pad_value: int):
 
 def avg_pool(x, p: Params, convention) -> np.ndarray:
     """Average pool with the same input and output quantization; padding is not counted
-    (TFLite and CMSIS-NN; ONNX count_include_pad=0)."""
+    (TFLite and CMSIS-NN; ONNX count_include_pad=0). The window sum is divided by the count of
+    valid taps with the convention's pool rounding.
+
+    Args:
+        x: integer input, NCHW.
+        p: params kernel, stride (default kernel), padding, out_bits, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array [N, C, OH, OW].
+    """
     c = _conv(convention)
     vals, cnt = _windows(x, p, 0)
     acc = np.sum(vals, axis=0)
@@ -208,7 +290,17 @@ def avg_pool(x, p: Params, convention) -> np.ndarray:
 
 
 def max_pool(x, p: Params, convention=None) -> np.ndarray:
-    """Max pool: exact in every convention (a control: a device that differs here is not rounding)."""
+    """Max pool: exact in every convention (a control: a device that differs here is not rounding).
+    Padded taps hold a value below the integer range, so they never win.
+
+    Args:
+        x: integer input, NCHW.
+        p: params kernel, stride (default kernel), padding.
+        convention: ignored; accepted so every op has the same signature.
+
+    Returns:
+        int64 array [N, C, OH, OW].
+    """
     lo = qrange(16 if _is16(x) else 8)[0]
     vals, _ = _windows(x, p, lo - 1)
     return np.max(vals, axis=0)
@@ -216,7 +308,13 @@ def max_pool(x, p: Params, convention=None) -> np.ndarray:
 
 def requantize(x, p: Params, convention) -> np.ndarray:
     """Rescale integers to new quantization: (x - x_zp) * sx / sy + y_zp (TFLite REQUANTIZE,
-    int8 to int16 and back)."""
+    int8 to int16 and back).
+
+    Args:
+        x: integer input.
+        p: params x_zp, sx, sy, y_zp, out_bits (default 8), out_signed, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+    """
     c = _conv(convention)
     acc = np.asarray(x, dtype=np.int64) - int(p.get("x_zp", 0))
     y = c.rule_for("requantize").requant(acc, float(p["sx"]) / float(p["sy"])) + int(p.get("y_zp", 0))
@@ -224,7 +322,16 @@ def requantize(x, p: Params, convention) -> np.ndarray:
 
 
 def quantize(x, p: Params, convention) -> np.ndarray:
-    """Float to integer with the convention's quantizer: round(x / scale) + zp, saturated."""
+    """Float to integer with the convention's quantizer: round(x / scale) + zp, saturated.
+
+    Args:
+        x: float input array.
+        p: params scale, zp, out_bits (default 8), out_signed, act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array of the same shape as x.
+    """
     c = _conv(convention)
     q = QUANTIZERS[c.quantizer](x, float(p["scale"])).astype(np.int64) + int(p.get("zp", 0))
     return _clamp(q, p, int(p.get("out_bits", 8)))
@@ -235,7 +342,16 @@ def softmax(x, p: Params, convention) -> np.ndarray:
     quantizer (default output scale 1/256, zero point -128, the TFLite int8 spec).
 
     TFLite's and CMSIS-NN's own int8 softmax use fixed point exp tables; those are not modelled
-    here, so softmax distinguishes conventions only by their final rounding (docs/INTREF.md)."""
+    here, so softmax distinguishes conventions only by their final rounding (docs/INTREF.md).
+
+    Args:
+        x: integer input; softmax runs over the last axis.
+        p: params x_zp, sx, sy (default 1/256), y_zp (default -128), act_min, act_max.
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 array of the same shape as x, clamped to int8.
+    """
     c = _conv(convention)
     v = (np.asarray(x, dtype=np.int64) - int(p.get("x_zp", 0))).astype(np.float64) * float(p["sx"])
     v = v - v.max(axis=-1, keepdims=True)
@@ -261,7 +377,19 @@ OPS = {
 
 
 def run_op(op: str, inputs: Dict[str, np.ndarray], params: Params, convention) -> np.ndarray:
-    """Run one op under one convention."""
+    """Run one op under one convention.
+
+    Args:
+        op: op name, a key of OPS (conv, fully_connected, matmul, add, mul, avg_pool, max_pool,
+            softmax, requantize, quantize).
+        inputs: integer input arrays by name (x, w, b for conv and fully_connected; a, b for matmul,
+            add and mul; x for the rest).
+        params: quantization and shape parameters of the op (see each op function).
+        convention: a `Convention` or the name of one in CONVENTIONS.
+
+    Returns:
+        int64 output array. Raises ValueError for an unknown op.
+    """
     if op not in OPS:
         raise ValueError(f"unknown op {op!r}; known: {', '.join(OPS)}")
     return OPS[op](inputs, params, convention)

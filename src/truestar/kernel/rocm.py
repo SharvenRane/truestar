@@ -73,6 +73,10 @@ class AmdTarget:
 TARGETS: Dict[str, AmdTarget] = {
     "gfx942": AmdTarget("gfx942", "AMD Instinct MI300X (CDNA3)", 64, 304, LDS_PER_WORKGROUP, 192 * GiB,
                         "mfma", True),
+    # MI355X (CDNA4): 256 CUs, 160 KiB LDS per CU, 288 GB HBM3E (ROCm GPU specifications and the
+    # MI350 series microarchitecture page); no xf32 MFMA in Triton off gfx942. Added 2026-11-30.
+    "gfx950": AmdTarget("gfx950", "AMD Instinct MI355X (CDNA4)", 64, 256, 160 * 1024, 288 * GiB,
+                        "mfma", False),
     "gfx1100": AmdTarget("gfx1100", "AMD Radeon RX 7900 XTX (RDNA3)", 32, 96, LDS_PER_WORKGROUP, 24 * GiB,
                          "wmma", False),
     "gfx1103": AmdTarget("gfx1103", "AMD Radeon 780M iGPU (RDNA3)", 32, 12, LDS_PER_WORKGROUP, 8 * GiB,

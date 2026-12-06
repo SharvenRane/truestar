@@ -31,7 +31,7 @@ def gloo_rank(rank: int, world: int, directory: str, timeout: float) -> None:
                                 timeout=datetime.timedelta(seconds=timeout))
         groups = {(r,): None for r in range(world)}
         for g in lay.groups():      # every tp, dp and pp group, in the same order on every rank
-            groups[g] = dist.new_group(list(g))
+            groups[g] = dist.new_group(list(g), timeout=datetime.timedelta(seconds=timeout))
         comm = GlooComm(rank, world, groups)
         rec = run_rank(comm, model, pay["inputs"], pay["targets"], pay["loss"], lay, pay["plan"], pay["optimizer"],
                        pay["lr"], pay["clip"], pay["faults"], abort=lambda: None)

@@ -38,7 +38,7 @@ Thunk = Optional[Callable[[], Value]]
 GRAD_RULES: Dict[str, Callable[[Any, Node, Value], List[Thunk]]] = {}
 LOWERINGS: Dict[str, Callable[[Any, Node], None]] = {}
 # ops with both a grad rule and a lowering whose reverse pass uses the grad rule (the lowering is
-# for forward mode, vmap and anything else that looks inside the op)
+# for forward mode, batched and anything else that looks inside the op)
 # (op name -> predicate on the node; True keeps that node whole)
 REVERSE_KEEPS_WHOLE: Dict[str, Callable[[Node], bool]] = {}
 NONDIFF = frozenset({"eq", "ne", "lt", "le", "gt", "ge", "logical_and", "logical_or", "logical_not",
@@ -93,7 +93,8 @@ def _same_shape(a: Sequence[Dim], b: Sequence[Dim]) -> bool:
 def _fixed(op: str, what: str, dims: Sequence[Dim]) -> List[int]:
     if not all(isinstance(d, int) for d in dims):
         raise UnsupportedOpError(f"the gradient of {op} needs fixed {what}, got [{', '.join(map(str, dims))}] "
-                                 "(a symbolic batch dim is fine, symbolic sizes here are not supported yet)")
+                                 "(a symbolic batch dim is fine, symbolic sizes here are not supported yet)",
+                                 code="TS861")
     return list(dims)
 
 
@@ -627,7 +628,8 @@ def _slice(e, n, g):
         else:
             start = start or 0
             if step != 1:
-                raise UnsupportedOpError("the gradient of slice with a step over a symbolic dim is not supported yet")
+                raise UnsupportedOpError("the gradient of slice with a step over a symbolic dim is not supported yet",
+                                         code="TS861")
         return scatter_strided(e, g, d, start, step, size, "slice")
     return [fn]
 
@@ -652,7 +654,7 @@ def _cat(e, n, g):
             if not all(isinstance(s, int) for s in sizes[:i]) or not (isinstance(sizes[i], int) or last):
                 raise UnsupportedOpError("the gradient of cat along a symbolic dim needs every operand to have a "
                                          "fixed size, except the last one (sizes along dim "
-                                         f"{d}: [{', '.join(map(str, sizes))}])")
+                                         f"{d}: [{', '.join(map(str, sizes))}])", code="TS861")
             start = sum(sizes[:i])
             if isinstance(g.type.shape[d], int):
                 return e.op("slice", g, dim=d, start=start, end=start + sizes[i], step=1)
@@ -706,6 +708,49 @@ def _lower_layer_norm(e, n):
         y = e.op("mul", y, w, out=n.output if b is None else None)
     if b is not None:
         e.op("add", y, b, out=n.output)
+
+
+def _whole_layer_norm(n) -> bool:
+    """A parameter free layer norm over one fixed size last dim keeps its forward whole in the reverse
+    pass: one fused kernel (the compiler's layer_norm rule, both row statistics in one pass over the
+    row) instead of the four to five kernels of its lowering, and the backward below."""
+    x, w, b = n.inputs
+    shape = n.attrs.get("normalized_shape") or []
+    return (w is None and b is None and len(shape) == 1 and x.type.rank >= 1
+            and isinstance(x.type.shape[-1], int) and x.type.shape[-1] == shape[0])
+
+
+REVERSE_KEEPS_WHOLE["layer_norm"] = _whole_layer_norm
+
+
+@grad_rule("layer_norm")
+def _layer_norm_whole_grad(e, n, g):
+    """y = (x - mean) / sqrt(var + eps) over the last dim, no weight and no bias (only reached for the
+    nodes ``_whole_layer_norm`` keeps whole). With y the stored output and s = sqrt(var + eps)
+    recomputed from x: x_bar = (g - mean(g) - y mean(g y)) / s, the row means over the last dim, as the one op
+    ``norm_rows_grad`` (one compiled kernel). Every
+    row statistic is a mean over one row in a fixed order, so the backward is the same bits on every run."""
+    x, w, b = n.inputs
+    y = n.output
+
+    def fn():
+        # one op (ir/norm_rows_grad.py): the compiled backward is one kernel with the four row means
+        return e.op("norm_rows_grad", x, y, g, eps=float(n.attrs["eps"]))
+    return [fn, None, None]
+
+
+@lowering("norm_rows_grad")
+def _lower_norm_rows_grad(e, n):
+    """norm_rows_grad written as its primitive ops in the reference's order, for forward mode (pushforward,
+    hessian) and a second reverse pass through a parameter free layer norm's gradient."""
+    x, y, g = n.inputs
+    d = [x.type.rank - 1]
+    mu = e.op("mean", x, dims=d, keepdim=True)
+    c = e.op("sub", x, mu)
+    s = e.op("sqrt", e.op("add", e.op("mean", e.op("mul", c, c), dims=d, keepdim=True), e.const(n.attrs["eps"], x)))
+    a = e.op("mean", g, dims=d, keepdim=True)
+    b = e.op("mean", e.op("mul", g, y), dims=d, keepdim=True)
+    e.op("div", e.op("sub", e.op("sub", g, a), e.op("mul", y, b)), s, out=n.output)
 
 
 @lowering("attention")
@@ -841,6 +886,7 @@ def rule_table() -> Dict[str, str]:
 
 
 from . import grad_rules_extra  # noqa: E402,F401  (rules added with the op coverage work)
+from . import norm_rows_grad as _norm_rows_grad  # noqa: E402,F401  (the whole layer norm's backward op)
 
 from . import linattn_ops as _linattn_ops  # noqa: E402  (linear_attention, P60)
 _linattn_ops.register_grad(grad_rule)
@@ -852,7 +898,7 @@ _attention_grad.register_lowering(lowering)   # its definition, for forward mode
 from . import fused_ce as _fused_ce  # noqa: E402, F811  (fused cross entropy, EW-12)
 
 # Ops with both a gradient rule and a lowering whose reverse mode keeps the op whole (the rule's fused
-# backward); forward mode and vmap still use the lowering.
+# backward); forward mode and batching still use the lowering.
 KEEP_WHOLE: set = set()
 from . import moe_ops as _moe_ops  # noqa: E402  (moe_experts: the routed experts and their fused backward)
 _moe_ops.register_grad(grad_rule, lowering, KEEP_WHOLE)

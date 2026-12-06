@@ -21,15 +21,76 @@ DTYPES: Dict[str, torch.dtype] = {
     "bool": torch.bool,
     "float64": torch.float64, "float32": torch.float32, "float16": torch.float16,
     "bfloat16": torch.bfloat16, "int64": torch.int64, "int32": torch.int32,
+    "int16": torch.int16, "int8": torch.int8, "uint8": torch.uint8,
 }
+
+# the dtypes a native function computes with (docs/DTYPES.md): the names above and the 8 bit floats,
+# which the reference and the casts round to their grid. Complex and the wide unsigned dtypes are
+# refused (TS2190): the reference has no float64 form for them and their ops fail or drop parts.
+NATIVE_DTYPES = frozenset(DTYPES.values()) | frozenset(
+    getattr(torch, n) for n in ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz")
+    if hasattr(torch, n))
+
+_DTYPE_LIKE = None
+
+
+def looks_like_dtype(name: str) -> bool:
+    """True when ``name`` reads as a dtype name Truestar does not know (``"f8"``, ``"c64"``,
+    ``"complex64"``, ``"uint16"``), which would otherwise be parsed as a symbolic dim.
+
+    Args:
+        name: a string item of a ``Tensor[...]`` annotation or a ``dtype=`` argument.
+    Returns:
+        True for a torch dtype attribute name or a short form like ``f8``, ``bf8``, ``c64``, ``u16``.
+    """
+    global _DTYPE_LIKE
+    if _DTYPE_LIKE is None:
+        _DTYPE_LIKE = frozenset(n for n in dir(torch) if isinstance(getattr(torch, n, None), torch.dtype))
+    import re
+    return name in _DTYPE_LIKE or re.fullmatch(r"(?:f|bf|fp|c|i|u|int|uint)(?:4|8|16|32|64|128)", name) is not None
+
+
+def check_native_dtype(dtype: torch.dtype, where: str) -> torch.dtype:
+    """``dtype`` when a native function can compute with it, else TypeError [TS2190].
+
+    Args:
+        dtype: the torch dtype of an annotation or of a cast, arange or random draw.
+        where: what carries the dtype, for the message (``"Tensor[...]"``, ``"ops.cast"``).
+    Returns:
+        ``dtype`` itself.
+    """
+    if dtype not in NATIVE_DTYPES:
+        kind = "complex dtype" if dtype.is_complex else "dtype"
+        raise TypeError(f"[TS2190] {where}: {kind} {dtype} is not supported by native functions; use "
+                        "float64, float32, float16, bfloat16, an 8 bit float, int64, int32, int16, int8, uint8 "
+                        "or bool (a complex tensor as two float tensors, real and imaginary parts)")
+    return dtype
+
+
+def native_dtype_of(dt: Any, where: str) -> torch.dtype:
+    """The torch dtype a ``dtype=`` argument or annotation item names, checked by check_native_dtype.
+
+    Args:
+        dt: a name of ``DTYPES`` or a ``torch.dtype``.
+        where: what carries the dtype, for the message.
+    Returns:
+        The torch dtype. Raises TypeError [TS2191] for a name that is not in ``DTYPES``.
+    """
+    if isinstance(dt, torch.dtype):
+        return check_native_dtype(dt, where)
+    if isinstance(dt, str) and dt in DTYPES:
+        return DTYPES[dt]
+    if isinstance(dt, str) and isinstance(getattr(torch, dt, None), torch.dtype):
+        return check_native_dtype(getattr(torch, dt), where)     # "float8_e4m3fn", "complex64"
+    raise TypeError(f"[TS2191] {where}: unknown dtype {dt!r}; accepted names: {', '.join(DTYPES)}, or a torch.dtype")
 
 
 def parse_dim(d: Any) -> Dim:
     if isinstance(d, bool):
-        raise TypeError(f"a dim cannot be a bool: {d!r}")
+        raise TypeError(f"[TS1815] a dim cannot be a bool: {d!r}")
     if isinstance(d, int):
         if d < 0:
-            raise TypeError(f"a dim must be non negative, got {d}")
+            raise TypeError(f"[TS1815] a dim must be non negative, got {d}")
         return d
     if is_a(d, "Basic"):
         return norm_dim(d)
@@ -38,8 +99,8 @@ def parse_dim(d: Any) -> Dim:
         try:
             return norm_dim(sympy.sympify(d, locals=names))
         except (sympy.SympifyError, TypeError) as e:
-            raise TypeError(f"cannot parse dim {d!r}: {e}") from None
-    raise TypeError(f"a dim must be an int, a symbol name or an expression string, got {d!r}")
+            raise TypeError(f"[TS1815] cannot parse dim {d!r}: {e}") from None
+    raise TypeError(f"[TS1815] a dim must be an int, a symbol name or an expression string, got {d!r}")
 
 
 def _identifiers(s: str):
@@ -83,7 +144,7 @@ class TensorSpec:
     def __call__(self, *a, **k):
         # Callable only so typing.NamedTuple accepts Tensor[...] as a field annotation (it checks
         # callable()); a spec is never meant to be called.
-        raise TypeError(f"{self} is a shape annotation, not a constructor")
+        raise TypeError(f"[TS1815] {self} is a shape annotation, not a constructor")
 
 
 class Tensor:
@@ -129,7 +190,7 @@ class Tensor:
     """
 
     def __init__(self, *a, **k):
-        raise TypeError("truestar.Tensor is an annotation, write Tensor[\"B\", 128, \"f32\"]")
+        raise TypeError("[TS1815] truestar.Tensor is an annotation, write Tensor[\"B\", 128, \"f32\"]")
 
     def __class_getitem__(cls, items) -> TensorSpec:
         if not isinstance(items, tuple):
@@ -137,9 +198,15 @@ class Tensor:
         dtype = torch.float32
         dims = list(items)
         if dims and isinstance(dims[-1], torch.dtype):
-            dtype = dims.pop()
+            dtype = check_native_dtype(dims.pop(), "Tensor[...]")
         elif dims and isinstance(dims[-1], str) and dims[-1] in DTYPES:
             dtype = DTYPES[dims.pop()]
+        elif dims and isinstance(dims[-1], str) and looks_like_dtype(dims[-1]):
+            dtype = native_dtype_of(dims.pop(), "Tensor[...]")
         if any(isinstance(d, str) and d in DTYPES for d in dims):
-            raise TypeError(f"the dtype must be the last item of Tensor[...], got {items!r}")
+            raise TypeError(f"[TS1815] the dtype must be the last item of Tensor[...], got {items!r}")
+        for d in dims:
+            if isinstance(d, torch.dtype) or (isinstance(d, str) and looks_like_dtype(d)):
+                native_dtype_of(d, "Tensor[...]")     # TS2190 or TS2191 instead of a symbolic dim named f8
+                raise TypeError(f"[TS1815] the dtype must be the last item of Tensor[...], got {items!r}")
         return TensorSpec(tuple(parse_dim(d) for d in dims), dtype)

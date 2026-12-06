@@ -1,6 +1,6 @@
 # Truestar compiler
 
-The compiler turns an IR program (a native function, an imported PyTorch model, an exported `.tsx`) into fused
+The compiler turns an IR program (a native function, an imported PyTorch model, an exported `.tstar`) into fused
 Truestar kernels, runs control flow as compiled regions, and checks the result against the float64 reference
 interpreter the first time each program runs in a process. Code: `src/truestar/compiler/`. API:
 [api/truestar_compiler.md](api/truestar_compiler.md). The dated measurements, design notes and decisions this
@@ -8,9 +8,9 @@ page used to hold are in [history/COMPILER_LOG.md](history/COMPILER_LOG.md); num
 
 | you have | use |
 |---|---|
-| a function written with `truestar.function` or `truestar.native` | `CompiledExecutor(...)` as its `executor=` |
+| a function written with `truestar.native` | `CompiledExecutor(...)` as its `executor=` |
 | a PyTorch model | `ir.import_module(...)`, then `compile_program(...)` |
-| an exported `.tsx` | `export.load(path, executor="cpu")`, or `truestar run model.tsx inputs.pt --executor cpu` |
+| an exported `.tstar` | `export.load(path, executor="cpu")`, or `truestar run model.tstar inputs.pt --executor cpu` |
 | a training step | `truestar.train_step` and `truestar.fit` compile it for you ([TRAINING.md](TRAINING.md)) |
 
 ## Use
@@ -28,7 +28,7 @@ from truestar.compiler import CompiledExecutor
 ex = CompiledExecutor("cpu", "float32")          # "cuda" on a GPU; float32, float16 or bfloat16
 
 
-@truestar.function(executor=ex)
+@truestar.native(executor=ex)
 def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tensor["B", 32]:
     h = ops.zeros((x.shape[0], 32))
     for t in range(x.shape[1]):                  # a loop over a symbolic length
@@ -96,9 +96,11 @@ Every op takes exactly one path, and the compile report lists which.
 * **Control flow** (`cond loop`): the predicate or trip count is read on the host; the regions are compiled.
 * **Fallback:** an op or use with no kernel rule runs as the float64 reference of that one op on the CPU:
   correct, slow, listed with its reason; no rule and no reference stops the compile with `UnsupportedOpError`.
-  Today: `layer_norm` over more than the last dim on the GPU, `matmul` with a one dim operand, integer results
-  outside the exact list (casts to integer or bool, `triu`, `cumsum`), `pow` with an exponent other than
-  2, 3, 1, 0.5, -0.5 or -1, and `cat` of mixed dtypes.
+  Today: `layer_norm` over more than the last dim (on every device), a float `cumsum`, `matmul` with a one
+  dim operand, integer results outside the exact list (casts to integer or bool, `triu`), `pow` with an
+  exponent other than 2, 3, 1, 0.5, -0.5 or -1, and `cat` of mixed dtypes. An integer `cumsum` of integer
+  operands is no fallback: it runs as a torch integer step on the device (`INT_DEVICE_OPS`), checked
+  exactly, like integer `sum`, `amax` and `amin`.
 
 ## Fusion
 
@@ -165,9 +167,20 @@ computes it once, stores it and uses it. It is stored in the dtype the kernel co
 number used is the number stored: on every optimizer of the tests (SGD with momentum, Nesterov
 with weight decay, Adam, AdamW, float32 and mixed precision in bfloat16 and float16) the fused
 step gives the same bits as one kernel per value, for every carried value and the loss
-(`tests/test_multi_output.py`). `TRUESTAR_MULTI_OUTPUT=0` turns the grouping off; `=all` also
-forms groups on the CPU backend (each output keeps its own loop nest there; off by default because
-it was not measured).
+(`tests/test_multi_output.py`). `TRUESTAR_MULTI_OUTPUT=0` turns the grouping off.
+
+**On the CPU.** With the CPU loop nests on (`TRUESTAR_CPU_TILE`, the default) and no compiled in
+checks the groups are formed for CPU programs too, and a group whose outputs are elementwise over
+one set of axes is one numba loop nest (`cpu_backend._Gen.emit_fused`): each element loads p, g, m
+and v once, computes the new moments, uses them for the new param and stores all three. Before it
+each output had its own loop nest and the param's nest computed both moments again, three passes
+over every parameter (no gain, measured in round 1 of the S7 work). A float32 member is held as
+`np.float32(expr)`, the number its store writes and its reader would load, and every value of an
+element is computed before any is stored. Same bits as `TRUESTAR_MULTI_OUTPUT=0` on AdamW steps
+with weight decay at update 1 and later, zeros, huge, subnormal, infinite and NaN values
+(`tests/test_cpu_fused_update.py`); a numba kernel with several outputs carries
+`cpu_backend.MULTI_VERSION` in its cache key. `=all` also forms the groups with
+`TRUESTAR_CPU_TILE=0`, where each output keeps its own loop nest.
 
 **Verification, output by output.** The kernel layer checks every output against the float64
 reference with its own bound (`verify.output_tolerances`): the tolerance and the element floor of
@@ -236,7 +249,7 @@ max and sum), and threw it away; the backward then ran a pass over all keys to g
   backward compute the log sum exp itself, with other bits (2026-11-29).
 
 The backward of this branch does not take `lse=` yet (it arrives with the flash style backward of
-`wt/gapattnbwd`, commit d45d3b6), so here the path is exercised by tests that put a backward with
+commit d45d3b6), so here the path is exercised by tests that put a backward with
 the argument in place. Run against that branch's backward (its module loaded over this one's,
 nothing merged, 2026-11-28, RTX 5070 Ti): a training step of one attention block passed every
 float64 check with the forward's log sum exp read by the backward (largest region error 8.1e-7
@@ -290,7 +303,19 @@ readers, rounded there, when
   every output tile);
 * it has one reader, or computing it again in each reader moves no more bytes than storing it once
   and loading it in each (SwiGLU's `silu(gate)`: the product and the backward both load `gate`);
-* no reader reduces, unless `TRUESTAR_ROW_FUSION=1`.
+* a 16 bit matrix product stored only to be cast up, whose one reader is a float32 elementwise
+  value of its shape, is that reader's epilogue instead, the accumulator rounded to 16 bits there
+  as its store rounded it (`epi_round`, `tests/test_reduce_same_width.py`);
+* no reader reduces, unless `TRUESTAR_ROW_FUSION=1`, or the value is float32 and keeps the reducing
+  reader's register layout (`_same_width_loads`): every load it brings is float32, or 16 bit at the
+  reader's own index in a reader that reduces over the last dim and loads nothing narrower itself;
+  such a 16 bit buffer is loaded in vectors of 4 elements (`Buffer.vec`, `tl.max_contiguous` on
+  the lanes), the vector a float32 load gets, so Triton sums in the order of the kernel that read
+  the stored value. No load may be another reduction's result. Measured on the encoder layer and
+  Llama training steps (bfloat16, float16, SGD, AdamW, 12 graphed steps): every carried value and
+  loss has the unfused step's bits; the encoder layer step runs 70 kernels instead of 78
+  (`tests/test_reduce_same_width.py`; `TRUESTAR_FUSE_SKIP=reduce_same,reduce_vec` restores the
+  plan before).
 
 The float64 reference reads `rnd` as the identity; a kernel that rounds inside is judged with the
 tolerance of a kernel that reads or writes a 16 bit buffer (`verify.rounded_dtypes`). Off with
@@ -299,7 +324,7 @@ compiled in checks (`checks=`): the overflow check sits on the 16 bit store this
 **3. One kept value per kernel.** `_output_groups` (above) joins an optimizer's new values. Values
 kept for later readers each had a kernel. Three more groupings, all in `compiler/lower.py`:
 
-* *Row outputs* (`_row_groups`, only with `TRUESTAR_ROW_FUSION=1`). A row reduction kernel can also store values with one entry per
+* *Row outputs* (`_row_groups`, with `TRUESTAR_ROW_FUSION=1`; without it only for row programs that load and store float32 values alone, 16 bit loads read 4 wide counting as float32: `rows_same`, and a row value only that program reads is computed inside it, `rowonly_same`, unless a 16 bit cast of the head would be stored from the same kernel; such a program sums its rows in the layout of the row value's own kernel, so the step keeps its bits, `tests/test_reduce_same_width.py`). A row reduction kernel can also store values with one entry per
   row (`triton_backend._plan_tile_rows`). A stored row value joins the kernel of a stored
   elementwise value over the same rows when that kernel reads it and both read the same tensor: an
   RMSNorm's mean of squares is stored by the kernel that writes the normalized output (the forward
@@ -433,9 +458,12 @@ wrong op (`error.op`) after compiling each alone. The result is not returned and
 on the next call. `verify="all"` checks every call; `TRUESTAR_VERIFY=0` is for debugging only.
 
 **Ill conditioned outputs.** Some outputs are far from float64 in every correct float32 run (AdamW's first step
-divides each gradient entry by its own magnitude). An output over the bar is refused and the error says how far
-an independent float32 evaluation is from float64; `accept_ill_conditioned=True` accepts outputs within 4 times
-that distance (`cp.conditioning`, TS782). A float32 call that writes the caller's state (`update=`,
+divides each gradient entry by its own magnitude). An output over the bar is judged by the bound derived from the
+program ([TOLERANCE.md](TOLERANCE.md)): within it, it is returned with a TS784 warning that names it with its numbers
+(`cp.derived_accepts`; the kernels match a correct float32 execution, the program itself loses the digits, and
+`truestar check` names the op); beyond it, it is refused and the error says how far an independent float32
+evaluation is from float64. `accept_ill_conditioned=True` accepts outputs within 4 times that distance
+(`cp.conditioning`, TS782). No output over the bar is accepted silently. A float32 call that writes the caller's state (`update=`,
 `donate=True`, a training step) is judged by the noise verdict: each output within 8 times that distance, with
 decisions taken the other way at near ties named in `cp.near_ties` (TS783). Policy and constants:
 [history/TRAINING_LOG.md](history/TRAINING_LOG.md), Verified by default, and [TOLERANCE.md](TOLERANCE.md).
@@ -443,7 +471,7 @@ decisions taken the other way at near ties named in `cp.near_ties` (TS783). Poli
 ### What is verified, and what is not
 
 With `first`, the first call of a compiled program in a process runs all three layers, also when the program
-comes from the persistent compile cache (a restarted process, a resumed training run, a loaded `.tsx`, a
+comes from the persistent compile cache (a restarted process, a resumed training run, a loaded `.tstar`, a
 `graphed()` program). Sources, binaries and tuned configs still come from disk, so a new process does not
 compile or tune again; it verifies again, then compares the record with what the call did (TS1355 when equal,
 TS1354 and a rewrite when not). A record is accepted without the float64 checks (TS1350) only when this same
@@ -532,7 +560,7 @@ Owner decision, 2026-11-28: a cache record never stands for a new process.
 **Verified.** With `TRUESTAR_VERIFY=first` (the default) the first call of a compiled program in a
 process runs all three layers against float64. This holds when the program comes from the
 persistent compile cache too: a restarted process, a training run restarted from a checkpoint (or
-from the very state the record was made on), an exported `.tsx` loaded and run, the serve
+from the very state the record was made on), an exported `.tstar` loaded and run, the serve
 engine's step program, a `graphed()` program and the automatic graphs (the recording follows the
 verified ordinary call). Kernel sources, Triton binaries and tuned configs still come from disk,
 so a new process does not compile or tune again; it does verify again. After that verification
@@ -547,12 +575,18 @@ per process. `kernel.clear_memory_cache()` forgets those keys, as a new process 
 **Not verified.** Later calls of a verified program in the same process run without the float64
 reference, on whatever values they get (kernels, regions and branches not seen before are still
 checked on their first run, as above). So a fault that only shows on the values of a later call
-is not caught by `first`; `verify="all"` checks every call. Programs whose verdict depends on the
+is not caught by `first`; `verify="all"` checks every call. Three cheaper checks of later calls are
+opt in and off by default ([VERIFY_COST.md](VERIFY_COST.md), Projection checks): `TRUESTAR_VERIFY_SAMPLE`
+gives a sampled share of a GEMM kernel's later calls an O(n^2) projection check that hands an
+inconsistent call to the full float64 check, `TRUESTAR_RECOMPUTE_HASH=1` compares a hash of every
+recomputed value with the stored one's (TS1950), and a training checkpoint saved with `canary=batch`
+reruns that step at `load(..., check_canary=True)` and compares its output hashes (TS1951). None of
+them replaces the first call verification. Programs whose verdict depends on the
 input's order or decisions (comparisons, `argmax`, `argmin`, `sort` with `argsort`, `kthvalue`
 and `median`, `topk`, max pool winners, `searchsorted`, `unique`) are keyed on their input values,
 so even within one process a record made on one input never stands for another order.
 
-Cost, measured on the OVH CPU box on toy sizes (INTEGRATION_LOG round 11, median of 7): 22 to 131
+Cost, measured on the OVH CPU box on toy sizes (median of 7): 22 to 131
 ms more on the first call of a restarted process than a trusted record. CUDA numbers:
 `reports/cachecheck.md`. Tests: `tests/test_compile_cache.py`.
 
@@ -572,7 +606,7 @@ from truestar.compiler import CompiledExecutor, SentinelError
 ex = CompiledExecutor("cpu", sentinels="nan")             # True is nan and div; "all"; or "nan,inf"
 
 
-@truestar.function(executor=ex)
+@truestar.native(executor=ex)
 def f(x: Tensor["B", 32]) -> Tensor["B", 32]:
     return ops.softmax(ops.sqrt(x - 0.5), -1) * 2.0 + 1.0
 
@@ -601,6 +635,10 @@ From the second ordinary call of a CUDA program at the same input shapes, dtypes
 call is replayed from a CUDA graph. The second call is recorded and replayed once, and the replay must equal it
 bit for bit or the graph is refused (TS801). Later calls copy the inputs into the graph's buffers, replay and
 return fresh outputs with the ordinary call's bits; `cp.graphed()` records explicit graphs the same way.
+A call whose planned working set is above `CompiledProgram.AUTO_GRAPHS_POOL_MB` (1024) is not recorded: the
+graph would hold a second working set in its own pool for a call of long kernels, where a replay saves only a
+few microseconds per launch (124M GPT step, 2 blocks, batch 2 x 1024, RTX 5070 Ti: 103 ms graphed against 99 ms
+plain, steady peak 7966 MB against 2682 MB); `cp.auto_graph_refusals` names it.
 `cp.auto_graph_replays` counts replays.
 
 | class | code | what fires it | where it is checked |
@@ -766,8 +804,10 @@ differs at a call, that call runs the Triton launch, so cuBLAS never rounds to T
 program's back. Never in deterministic mode (cuBLAS picks its algorithm
 by shape, so a row's bits could depend on the batch size), never for kernels compiled directly with
 `truestar.kernel.compile` (opt in with `library=True`), never with compiled in sentinels.
-Since wt/gemm32 the slot is Lumen's own float32 GEMM (docs/LUMEN.md, section 11), with the
-Triton launch where Lumen does not take the operands; the cuBLAS call and its TEMPORARY switch
+Since Lumen's float32 GEMM became the default, the slot is Lumen's own float32 GEMM (docs/LUMEN.md, section 11), with the
+Triton launch where Lumen does not take the operands. Since 2026-12-03 (R21-H4) nothing is timed
+between the two: the side is the rule `library.covers` (Lumen whenever it takes the operands), since
+the two give other bits and a timed choice made the bits follow the tune cache; the cuBLAS call and its TEMPORARY switch
 `TRUESTAR_LIBRARY` are removed (Lumen measured at parity or better on the float32 MLP and Llama
 rows, reports/gemm32.md). A choice measured while another job loads the GPU can be the
 slower one on an idle GPU (Triton contraction kernels that need a whole SM suffered most from
@@ -823,6 +863,34 @@ replay may overwrite. A slot that cannot be recorded (TS801, out of memory) leav
 clones (`ring_refusals`). An adopted recording made during a call with `update=` now returns that
 call's outputs instead of replaying it a second time, which applied the update twice.
 
+**Slots in a pool of their own (2026-12-05).** The copy into a slot's buffers moves every output
+once more per call. For a program whose outputs are most of its memory, such as the weight gradients
+of a backward, that is real time: a Mixtral expert layer's float32 backward at 512 tokens returns
+340 MiB, and the copy cost 1.1 ms of its 5.8 ms call on an L40S. When the first recording's working
+set (its memory pool's size, measured when the pool was new to it) is at most twice its outputs
+(`OWN_POOL_SLACK`) and the outputs are at least 16 MiB (`OWN_POOL_MIN`), a slot is recorded in a
+CUDA graph memory pool of its own and returns the graph's own output memory, with no copy (4.7 ms
+there). Only that slot's replays write that pool, and a slot is replayed only while it is free, so
+the rule above holds unchanged. An output that is not memory of the slot's pool (an input or a
+constant returned as it is) or that shares its storage with an earlier output is still copied,
+inside the graph, into memory of that pool. Each such slot holds at most twice a copying slot's
+memory; the peak of the measured Mixtral rows went down (no separate slot buffers beside the first
+recording's pool). `own_pool_slots` and `slot_copied` count them (tests/test_graph_own_pool.py).
+
+**A graphed training step's batch, read where it is (2026-12-05).** `CompiledTrainStep(graph=True)`
+copied every batch tensor into the graph's own buffer on each replay: two 16 MB copies, 69 us of a
+1.88 ms encoder layer step (L40S), which the eager CUDA graph baseline does not make. A batch tensor
+the caller passed as the same memory on the last plain call and on the capture call (one batch
+buffer the loader fills in place, or the same batch) is now recorded where it is (`bound_batch`):
+a replay passed that same memory copies nothing and reads what the caller wrote into it since. The
+graph holds a reference to it, so its memory cannot go to another tensor while bound. A replay
+passed other memory for a bound input records the step again with copying buffers (`recaptures`),
+checked bit for bit against a plain call as the first recording is; the caller's tensors are never
+written. Also: the plan's loop that fills its slots from the inputs left its variable on the last
+input during the call, so a donated call never wrote over its last input in place, and a captured
+step copied that carried value back on every replay (a Llama head's second moment, 8 MB)
+(tests/test_train_step_speed.py).
+
 ```python
 cp = compile_program(prog, "cuda", "bfloat16")
 step = cp.graphed(update={4: 1, 5: 2})        # inputs 4 and 5 are the K and V caches
@@ -850,8 +918,14 @@ is passed; an input is not a CUDA tensor; ``TRUESTAR_VERIFY=all``; the program w
 compiled with ``memory_budget``, ``recompute`` or ``sentinel_read="deferred"``; a step syncs with the
 host (a float64 normal draw reads its key on the host; since 2026-11-25 every other random op on
 CUDA derives its stream key on the device, `rng.stream_key_tensor`, the same 64 bits, so a training step
-with dropout is recorded); the
-recording was refused; or the program already holds ``AUTO_GRAPHS_MAX`` (8) graphs. ``truestar
+with dropout is recorded); the program has a step that reads the host on every run
+(``cp.host_reads()``: a `require`, a `cond`, a loop with a condition, also inside branches and loop
+bodies; such a program is never recorded, since the read is not allowed during a capture, and
+`graphed()` raises TS800 before recording, 2026-12-01); the
+recording was refused; or the program already holds ``AUTO_GRAPHS_MAX`` (8) graphs. A recording that
+fails on a host read no listed step announces still ends its capture and gives the stream back
+(`runtime.graphs.capturing`), so the call returns the ordinary call's result and later calls run
+(before 2026-12-01 the next call failed with cudaErrorStreamCaptureInvalidated). ``truestar
 profile`` measures the ordinary call. Opt out with ``compile_program(..., graphs="off")`` or
 ``TRUESTAR_GRAPHS=off``. Memory: each graph keeps a pool for its call's working set, in addition to
 the caching allocator's (docs/MEMORY.md); a memory budget therefore turns automatic graphs off.
@@ -1261,17 +1335,17 @@ binaries included. Before = 9a9ad96.
 | decode step, cpu | 5.8 to 6.0 s | 0.023 / 0.029 s | 1.17 / 1.06 s | 0.03 s | bitwise equal |
 
 Bitwise equal means the cold call, the warm in process call, the warm new process call and a new
-process that reads the program from a `.tsx` give the same output bytes (sha256). On CUDA every
+process that reads the program from a `.tstar` give the same output bytes (sha256). On CUDA every
 warm new process first result is now under 1 s (0.26 to 0.61 s); on the CPU three of four are
 about 1 s or less, and resnet18 is its run time (2 s of numba compute at batch 2). What is left in a
 warm CUDA process: Triton's first launch of each cached binary (about 10 ms per kernel, 0.22 s for
 resnet18's 22 kernels), loading the generated modules (0.11 s), lowering and fusion (0.1 s) and
-the record key (0.065 s, mostly hashing the weights; a `.tsx` load supplies the hash it already
+the record key (0.065 s, mostly hashing the weights; a `.tstar` load supplies the hash it already
 checked). On the CPU, numba's first load of cached functions costs about 0.45 s per process.
 
 **Not covered: the front end.** `torch.export` costs 0.6 to 1.4 s per process here, and importing
 torch 1.2 to 1.7 s and Truestar 0.35 to 0.45 s, so a restarted script that exports again still
-spends 2 to 3 s before its first result. Exporting once and loading the `.tsx` (`truestar
+spends 2 to 3 s before its first result. Exporting once and loading the `.tstar` (`truestar
 export`, `ir.serialize.load`, 0.01 to 0.08 s) removes the export: first result from the loaded
 program 0.30 to 0.48 s on CUDA. A cache of torch.export keyed on Python model code cannot be made
 safe (the forward can call any function), so there is none.
@@ -1291,7 +1365,7 @@ Three costs of a restarted process were removed:
   keyed on the input values and a call on new values is verified again.
 * **Importing sympy** (about 0.4 s of the 0.45 s `import truestar`): every module takes the
   `truestar._sympy` proxy, which imports sympy on first use, and the shape rules keep integer
-  dims as integers. A program with integer dims loaded from a `.tsx`, compiled and run never
+  dims as integers. A program with integer dims loaded from a `.tstar`, compiled and run never
   imports it; `import truestar` is about 0.05 s.
 * **Triton's cache key** (`triton_key()`, a hash of Triton's sources and of the whole libtriton
   binary, about 80 ms per process here): `kernel/triton_index.py` keys each compile request of a
@@ -1302,7 +1376,7 @@ Three costs of a restarted process were removed:
 
 What is left in a warm CUDA process: importing Triton (about 70 ms, it imports its experimental
 packages too), cuBLAS initialisation at the first library call (about 70 ms, every framework pays
-it), loading the `.tsx` (it checks the weights' sha256: 0.1 to 0.2 s for 100 MB of weights),
+it), loading the `.tstar` (it checks the weights' sha256: 0.1 to 0.2 s for 100 MB of weights),
 lowering and fusion, the canary (a few ms of device work) and the first launch of each binary.
 `scripts/bench_warm_start.py` measures it against torch.compile and JAX (results below).
 
@@ -1396,7 +1470,9 @@ dedicated GPU measures fairly; verification (2 to 5 s for resnet18) is untouched
   the MLP at batch 64 runs in 0.170 ms (eager 0.239, torch.compile 0.163); the transformer layer
   0.90 ms against eager 0.67, and large strict float32 products remain 1.03x to 1.4x behind cuBLAS.
 * **Convolution and pooling** are Truestar kernels since 2026-11-24 (strided indices). Left: a
-  symbolic spatial size, `adaptive_max_pool2d`, `avg_pool2d` gradients and convolutions other than
+  symbolic spatial size of `avg_pool2d`, adaptive pooling to more than one cell or ceil mode (conv,
+  max pool and pooling to one cell take symbolic sizes since 2026-11-30, docs/DYNAMIC_SHAPES.md),
+  `adaptive_max_pool2d`, `avg_pool2d` gradients and convolutions other than
   2D go to the library or the fallback, named in the report. Deep layers with few output pixels and a
   long K trail cuDNN (the conv shape has no split K, see docs/KERNEL_IR.md limits); the weight gradient sums over batch
   and pixels in one flat K and is the slowest of the three conv kernels.

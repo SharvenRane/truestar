@@ -51,7 +51,7 @@ import subprocess
 import sys
 import time
 
-DEFAULT_GPULOCK = "D:/dev/truestar-research/tools/gpulock.py"
+DEFAULT_GPULOCK = "<research>/tools/gpulock.py"
 WARM_S = 0.5
 IDLE_PCT = 20
 IDLE_S = 5

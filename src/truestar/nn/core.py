@@ -47,7 +47,7 @@ def fans(shape: Tuple[int, ...]) -> Tuple[int, int]:
         ValueError: when ``shape`` has no dims.
     """
     if len(shape) == 0:
-        raise ValueError("fan in and fan out need a tensor of at least one dim")
+        raise ValueError("[TS1800] fan in and fan out need a tensor of at least one dim")
     if len(shape) == 1:
         return int(shape[0]), int(shape[0])
     rf = math.prod(shape[2:]) if len(shape) > 2 else 1
@@ -79,7 +79,7 @@ def gain(nonlinearity: str = "linear", param: Optional[float] = None) -> float:
         return math.sqrt(2.0 / (1 + a ** 2))
     if nonlinearity == "selu":
         return 3.0 / 4
-    raise ValueError(f"no gain for nonlinearity {nonlinearity!r}")
+    raise ValueError(f"[TS1800] no gain for nonlinearity {nonlinearity!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -161,7 +161,7 @@ class Init:
             b = 2.0 * _normal_cdf(self.hi / self.scale) - 1.0
             z = torch.erfinv(a + (b - a) * u) * (self.scale * math.sqrt(2.0))
             return z.clamp(self.lo, self.hi).to(dtype)
-        raise ValueError(f"unknown initializer kind {self.kind!r}")
+        raise ValueError(f"[TS1800] unknown initializer kind {self.kind!r}")
 
 
 def _normal_cdf(x: float) -> float:
@@ -239,7 +239,7 @@ def trunc_normal(std: float = 1.0, lo: float = -2.0, hi: float = 2.0) -> Init:
             raise AssertionError("lo must be below hi")
     """
     if not lo < hi or not std > 0:
-        raise ValueError(f"need lo < hi and std > 0, got {lo}, {hi}, {std}")
+        raise ValueError(f"[TS1800] need lo < hi and std > 0, got {lo}, {hi}, {std}")
     return Init("trunc_normal", float(std), float(lo), float(hi))
 
 
@@ -284,7 +284,7 @@ def xavier_normal(gain: float = 1.0) -> Init:
 
 def _kaiming(kind, a, mode, nonlinearity):
     if mode not in ("fan_in", "fan_out"):
-        raise ValueError(f"mode must be 'fan_in' or 'fan_out', got {mode!r}")
+        raise ValueError(f"[TS1800] mode must be 'fan_in' or 'fan_out', got {mode!r}")
     return Init(kind, gain(nonlinearity, a), mode=mode)
 
 
@@ -355,7 +355,7 @@ def _dtype(name: str) -> torch.dtype:
     try:
         return DTYPES[name]
     except KeyError:
-        raise ValueError(f"unknown dtype {name!r}; use one of f32, f64, bf16, f16") from None
+        raise ValueError(f"[TS1801] unknown dtype {name!r}; use one of f32, f64, bf16, f16") from None
 
 
 def param_key(seed: int, path: str) -> int:
@@ -483,10 +483,10 @@ def _rule_fn(rules):
     if rules is None or callable(rules):
         return rules
     if not isinstance(rules, dict):
-        raise TypeError(f"rules must be a dict of pattern -> Init or a function, got {type(rules).__name__}")
+        raise TypeError(f"[TS1800] rules must be a dict of pattern -> Init or a function, got {type(rules).__name__}")
     for k, v in rules.items():
         if not isinstance(v, Init):
-            raise TypeError(f"rules[{k!r}] must be an Init, got {type(v).__name__}")
+            raise TypeError(f"[TS1800] rules[{k!r}] must be an Init, got {type(v).__name__}")
 
     def rule(path, prm):
         for pat, init in rules.items():

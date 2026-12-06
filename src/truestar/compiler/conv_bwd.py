@@ -9,12 +9,25 @@ the A operand's layout hardly matters (12.7 and 13.0). Both kernels are built so
 Weight gradient, ``w_bar[o, c, u, v] = sum over (n, i, j) of x[n, c, i s + u d - p, ...] * g[n, o, i, j]``:
 a GEMM with M = (c, u, v), N = o and a long K = (n, i, j). A is x read in place through strided
 addresses (zero padding is a load mask, no unfolded copy). B is the cotangent as [N, OH, OW, O], a
-channels last copy made once per call (contiguous along o). Few outputs and a long K leave one
-kernel short of programs, so K is cut into S chunks of equal length (split K): program
-(tile, s) sums its chunk of k = n OH OW + p in increasing order into a float32 partial,
-and a second kernel adds the partials in the order 0, 1, ..., S - 1. The split and the tiles come
-from the shapes and dtype only (``wgrad_plan``, ``wgrad_tiles``), never from the data, the GPU or
-a timing, and there are no atomics: the same bits on every call and after a recompile.
+channels last copy made once per call (contiguous along o). The default for 16 or more input channels
+is the per tap kernel (_wgrad_cl_kernel: one GEMM per tap (u, v) with M = o, N = c), which reads both
+operands through their strides, in place or as the channels last copies its per layer config asks for
+(wgrad_cl_config; resnet18's 1 x 1 stride 2 layers make no copy); it writes its partials tap major
+[KH KW, O, C] (contiguous stores) and the last pass of the ordered sum turns them to [O, C, KH, KW]
+(_ordered_sum_taps: same adds, same order). On the layers of WG_IMAGE_BLOCKS its k blocks start at
+every image's first pixel, so a block never spans two images and an NCHW cotangent is read in place
+with loads contiguous along k. Few outputs and a long K leave one
+kernel short of programs, so K is cut into chunks of m whole images (sample split): program
+(tile, s) sums chunk s, the k = n OH OW + p of images s m .. s m + m - 1, in increasing order into a
+float32 partial, and a second kernel adds the partials in the order 0, 1, ..., S - 1 with
+S = ceil(N / m). m comes from one image's problem and the dtype (``wgrad_images``), never from the
+batch, so a larger batch runs more chunks side by side, and chunk s's partial is the same sum
+whatever images follow it: in float32 the weight gradient of a batch is bitwise the left to right
+float32 sum of the gradients of its consecutive groups of m images. When more partials than
+WG_PART_BYTES would be held, the chunks run in passes whose running sum keeps the same left to right
+adds (``wgrad_pass_chunks``: the bits do not depend on the pass size). Tiles, chunks and passes
+come from the shapes and dtype only (``wgrad_split``, ``wgrad_tiles``), never from the data, the GPU
+or a timing, and there are no atomics: the same bits on every call and after a recompile.
 
 Input gradient, ``x_bar[n, c, h, w] = sum over (o, u, v) of g[n, o, (h + p - u d) / s, ...] * w[o, c, u, v]``
 with the division exact: a GEMM with M = pixels of one image, N = c, K = (taps, o); B is the
@@ -41,6 +54,7 @@ ConvGradStep).
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -53,12 +67,16 @@ except Exception:  # noqa: BLE001
 
 INT32_MAX = 2 ** 31 - 1
 WG_TARGET_PROGRAMS = 232     # programs wanted for the weight gradient (four per SM of an L4); shapes only
-WG_MIN_CHUNK = 512           # do not cut a pixel chunk below this many terms
-WG_MAX_SPLITS = 64
+WG_MIN_CHUNK = 512           # do not cut a pixel chunk below this many terms (wgrad_plan)
+WG_IMAGE_TERMS = 2048        # least terms of an image chunk (wgrad_images): partials cost <= 4 / 2048 bytes per flop
+WG_MAX_SPLITS = 64           # wgrad_plan only (no layer key); the image chunks of wgrad_split have no cap
+WG_PART_BYTES = 64 << 20     # float32 partials held at once; more chunks run in passes (wgrad_pass_chunks)
 DG_ACROSS_BELOW = 0           # input gradient grids below this many pixels tile across images (off: measured slower)
 
 
 def _pair(v):
+    if type(v) is tuple and len(v) == 2 and type(v[0]) is int and type(v[1]) is int:
+        return v
     if isinstance(v, int):
         return v, v
     v = list(v)
@@ -107,7 +125,7 @@ LAYER_TILES = {
         (512, 512, 3, 3, 1, 7, 7): (64, 128, 32, 4, 3),   # l4_3x3, 1.75x
     },
     ("b16", "wgrad"): {
-        (3, 64, 7, 7, 2, 112, 112): (32, 64, 32, 4, 3),   # stem7x7s2, 1.27x
+        (3, 64, 7, 7, 2, 112, 112): (16, 64, 32, 4, 3),   # stem7x7s2: L40S 2026-12-05, 0.309 ms (32 x 64 x 32: 0.396)
         (64, 64, 3, 3, 1, 56, 56): (32, 64, 32, 4, 3),   # l1_3x3, 1.39x
         (64, 128, 3, 3, 2, 28, 28): (32, 64, 32, 4, 3),   # l2_3x3s2, 1.25x
         (64, 128, 1, 1, 2, 28, 28): (64, 64, 32, 4, 3),   # l2_1x1s2, 1.06x
@@ -131,8 +149,11 @@ LAYER_TILES = {
         (256, 512, 1, 1, 2, 14, 14): (64, 64, 16, 4, 3),   # l4_1x1s2, 1.14x
         (512, 512, 3, 3, 1, 7, 7): (64, 128, 32, 4, 3),   # l4_3x3, 1.45x
     },
+    ("tf32", "wgrad"): {
+        (3, 64, 7, 7, 2, 112, 112): (16, 64, 16, 4, 3),   # stem7x7s2 with g in place: L40S 2026-12-05, 0.277 ms (class tile 0.65)
+    },
     ("f32", "wgrad"): {
-        (3, 64, 7, 7, 2, 112, 112): (32, 64, 32, 4, 3),   # stem7x7s2, 1.32x
+        (3, 64, 7, 7, 2, 112, 112): (16, 64, 32, 4, 3),   # stem7x7s2: L40S 2026-12-05, 0.487 ms (32 x 64 x 32: 0.609; 48 programs at 32 rows)
         (64, 64, 3, 3, 1, 56, 56): (128, 64, 16, 4, 3),   # l1_3x3, 1.08x
         (64, 128, 3, 3, 2, 28, 28): (64, 128, 32, 4, 3),   # l2_3x3s2, 1.1x
         (64, 128, 1, 1, 2, 28, 28): (32, 64, 32, 4, 3),   # l2_1x1s2, 1.1x
@@ -173,38 +194,45 @@ def dgrad_tiles(dtype: torch.dtype, tf32: bool, key=None):
 FWD_DGRAD_TILES = {
     # resnet18's layers, G14 (RTX 5060 Laptop, sm_120) sweeps of 2026-11-29 at batch 16: every flag on the
     # table tile (--sweep --small), then every tile and flag on the 3 x 3 stride 1 layers (--sweep). Entries
-    # only where the best beat the class default by 3% or more; times in the comment are G14 ms.
+    # only where the best beat the class default by 3% or more; times in the comment are G14 ms. Then the
+    # L40S (sm_89, 2520 MHz) sweep of 2026-12-05 (bench_conv_bwd.py --sweep, every 3 x 3 layer, batch 16,
+    # event per call with the one launch layout copies): its best replaced an entry where it beat it by 3%
+    # or more ("L40S" times, ms).
     "f32": {
-        (64, 64, 3, 3, 1, 56, 56): (128, 64, 16, 4, 3, False, False, False),   # l1_3x3 0.598 (default 0.675)
-        (64, 128, 3, 3, 2, 56, 56): (64, 64, 16, 4, 3, True, False, False),    # l2_3x3s2 0.384 (0.472)
-        (128, 256, 3, 3, 2, 28, 28): (64, 128, 32, 4, 3, False, True, True),   # l3_3x3s2 0.410 (0.459)
-        (256, 256, 3, 3, 1, 14, 14): (64, 64, 32, 4, 3, False, True, True),    # l3_3x3 0.612 (0.676)
-        (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 2, False, True, True),    # l4_3x3s2 0.395 (0.414)
-        (512, 512, 3, 3, 1, 7, 7): (64, 128, 32, 4, 3, False, True, True),     # l4_3x3 0.575 (0.915)
+        (64, 64, 3, 3, 1, 56, 56): (128, 64, 16, 4, 3, False, False, False),   # l1_3x3 0.598 (default 0.675); L40S 0.154, best of the sweep
+        (64, 128, 3, 3, 2, 56, 56): (64, 64, 32, 4, 3, True, False, True),     # l2_3x3s2 L40S 0.108 (G14 entry 0.114)
+        (128, 128, 3, 3, 1, 28, 28): (64, 64, 32, 4, 3, False, False, True),   # l2_3x3 L40S 0.156 (residue 0.167)
+        (128, 256, 3, 3, 2, 28, 28): (64, 64, 64, 4, 2, False, True, True),    # l3_3x3s2 L40S 0.107 (G14 entry 0.127)
+        (256, 256, 3, 3, 1, 14, 14): (64, 64, 32, 4, 3, False, True, True),    # l3_3x3 0.612 (0.676); L40S 0.164, best
+        (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 2, False, True, True),    # l4_3x3s2 0.395 (0.414); L40S 0.132, best
+        (512, 512, 3, 3, 1, 7, 7): (64, 64, 32, 4, 3, False, True, False),     # l4_3x3 L40S 0.174 (G14 entry 0.287)
     },
     "tf32": {
-        (64, 128, 3, 3, 2, 56, 56): (64, 64, 16, 4, 3, True, False, False),    # l2_3x3s2 0.264 (0.348)
-        (128, 128, 3, 3, 1, 28, 28): (64, 128, 32, 4, 3, False, False, False),  # l2_3x3 0.379 (0.415)
-        (128, 256, 3, 3, 2, 28, 28): (64, 64, 16, 4, 3, False, True, True),    # l3_3x3s2 0.285 (0.326)
-        (256, 256, 3, 3, 1, 14, 14): (64, 64, 32, 4, 3, False, True, True),    # l3_3x3 0.378 (0.509)
-        (256, 512, 3, 3, 2, 14, 14): (64, 64, 16, 4, 3, False, True, True),    # l4_3x3s2 0.265 (0.320)
-        (512, 512, 3, 3, 1, 7, 7): (64, 64, 32, 4, 3, False, True, True),      # l4_3x3 0.394 (0.564)
+        (64, 64, 3, 3, 1, 56, 56): (128, 64, 32, 4, 3, False, False, True),    # l1_3x3 L40S 0.097 (class 0.121)
+        (64, 128, 3, 3, 2, 56, 56): (64, 64, 32, 4, 3, True, False, True),     # l2_3x3s2 L40S 0.068 (G14 entry 0.075)
+        (128, 128, 3, 3, 1, 28, 28): (64, 128, 32, 4, 3, False, False, True),  # l2_3x3 L40S 0.095 (G14 entry 0.104)
+        (128, 256, 3, 3, 2, 28, 28): (64, 64, 32, 4, 3, True, False, True),    # l3_3x3s2 L40S 0.073 (G14 entry 0.080)
+        (256, 256, 3, 3, 1, 14, 14): (128, 64, 32, 4, 3, False, False, True),  # l3_3x3 L40S 0.087 (G14 entry 0.098)
+        (256, 512, 3, 3, 2, 14, 14): (64, 64, 32, 4, 3, True, False, True),    # l4_3x3s2 L40S 0.101 (G14 entry 0.108)
+        (512, 512, 3, 3, 1, 7, 7): (64, 64, 64, 4, 3, False, True, True),      # l4_3x3 L40S r2 0.098 (BK 32: 0.103)
     },
     "b16": {
-        (64, 64, 3, 3, 1, 56, 56): (64, 64, 32, 4, 3, False, False, False),    # l1_3x3 0.267 (table 0.296)
-        (128, 256, 3, 3, 2, 28, 28): (64, 128, 16, 4, 3, True, False, True),   # l3_3x3s2 0.178 (0.209)
-        (256, 256, 3, 3, 1, 14, 14): (64, 128, 32, 4, 3, False, False, True),  # l3_3x3 0.246 (0.303)
-        (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 2, True, False, True),    # l4_3x3s2 0.186 (0.192)
-        (512, 512, 3, 3, 1, 7, 7): (64, 128, 32, 4, 3, False, True, True),     # l4_3x3 0.241 (0.314)
+        (64, 64, 3, 3, 1, 56, 56): (64, 64, 64, 4, 4, False, True, True),     # l1_3x3 L40S r2 0.067 (0.075)
+        (64, 128, 3, 3, 2, 56, 56): (128, 64, 32, 4, 3, True, False, True),    # l2_3x3s2 L40S 0.054 (class 0.060)
+        (128, 128, 3, 3, 1, 28, 28): (64, 64, 64, 4, 4, False, True, True),    # l2_3x3 L40S r2 0.068 (0.072)
+        (128, 256, 3, 3, 2, 28, 28): (64, 64, 64, 4, 3, False, True, True),    # l3_3x3s2 L40S 0.053 (G14 entry 0.064)
+        (256, 256, 3, 3, 1, 14, 14): (64, 64, 64, 4, 3, False, True, True),    # l3_3x3 L40S 0.063 (G14 entry 0.067)
+        (256, 512, 3, 3, 2, 14, 14): (64, 64, 64, 4, 3, False, True, True),    # l4_3x3s2 L40S 0.054 (G14 entry 0.067)
+        (512, 512, 3, 3, 1, 7, 7): (64, 64, 64, 4, 3, False, True, True),      # l4_3x3 L40S 0.064 (G14 entry 0.088)
     },
 }
 
 # Layers where the residue kernels (impl "residue") measured faster than every forward convolution
 # config: the default impl runs them there. Same bits either way (tests: test_fwd_input_grad_has_the_
 # residue_kernels_bits), so this too is a speed choice per shape and dtype only.
-FWD_DGRAD_RESIDUE = {
-    ("f32", (128, 128, 3, 3, 1, 28, 28)),    # l2_3x3: residue 0.548 ms, best forward config 0.577 (G14)
-}
+FWD_DGRAD_RESIDUE: set = set()
+# was ("f32", l2_3x3): residue 0.548 ms against 0.577 on the G14; on the L40S (2026-12-05) the forward
+# config of FWD_DGRAD_TILES is faster (0.156 against 0.167 ms)
 
 
 def _default_pair(elem_size: int, KW: int, sw: int) -> bool:
@@ -222,6 +250,141 @@ def fwd_dgrad_config(dtype: torch.dtype, tf32: bool, key, KW: int, sw: int):
     return t
 
 
+# The channels last weight gradient (_wgrad_cl_kernel): (BO, BC, BK, warps, stages) per dtype class,
+# BK the class plan tile's (_TILES), so the chunks of wgrad_split are whole blocks. Untimed defaults
+# (2026-11-30); a sweep belongs to the measurement pass. TRUESTAR_WGRAD_CL=0 keeps _wgrad_kernel.
+WGRAD_CL_TILES = {
+    "f32": (64, 64, 32, 4, 3),
+    "tf32": (64, 64, 16, 4, 3),
+    "b16": (64, 64, 32, 4, 3),
+}
+
+# Operand layouts of the per tap kernel per dtype class: (cotangent channels last, input channels
+# last). A layout is a copy per call (the kernel reads either through strides); without one the
+# operand is read in place. The bits do not depend on it (same chunks, same order of k).
+WGRAD_CL_LAYOUT = {
+    "f32": (True, True),
+    "tf32": (True, True),
+    "b16": (True, True),
+}
+
+# Per layer configs of the per tap kernel: dtype class -> {layer key (C, O, KH, KW, stride, OH, OW):
+# (BO, BC, BK, warps, stages, cotangent channels last, input channels last)}. Speed only: every entry
+# sums the chunks of wgrad_split in the same order of k (tests/test_conv_bwd_native.py, per tap
+# layouts section, checks each entry against the class default's bits). Entries: torchvision
+# resnet18's layers, the fastest of 7 tiles x 4 layouts at batch 16 timed like scripts/bench_conv_bwd.py
+# (one CUDA event pair per call, host time included; L40S at 2520 MHz, 2026-12-05) where it beat the
+# class default by 3% or more; "tap major stores" entries from the resweep of the 3 x 3 layers after
+# the partials became tap major (6 tiles x 4 layouts, 5% or more). A 1 x 1 stride 2 layer reads both
+# operands in place (no copy at all):
+# its NCHW cotangent is contiguous along the pixels, so the two copies cost more than they save.
+# "r2" entries: the L40S r2 sweep (2026-12-05) of tiles, stages (3, 4), 8 warp tiles, layouts, m and
+# WG_IMAGE_BLOCKS together, taken where the best beat the current config by 4% or more; with image blocks
+# the in place NCHW cotangent (False in the 6th place) usually wins, as its k loads are contiguous.
+WGRAD_CL_LAYER: dict = {
+    "f32": {
+        (64, 128, 1, 1, 2, 28, 28): (32, 32, 32, 4, 3, False, False),    # l2_1x1s2 0.081 ms (0.160); r2 image blocks 0.059
+        (128, 256, 1, 1, 2, 14, 14): (64, 64, 16, 4, 3, False, False),   # l3_1x1s2 0.063 (0.144)
+        (256, 512, 1, 1, 2, 7, 7): (64, 64, 32, 4, 3, False, False),     # l4_1x1s2 r2, image blocks, m 1: 0.054 (0.065)
+        (128, 128, 3, 3, 1, 28, 28): (64, 64, 16, 4, 3, False, True),    # l2_3x3 r2, image blocks, m 1: 0.160 (0.171)
+    },
+    "tf32": {
+        (64, 64, 3, 3, 1, 56, 56): (64, 64, 32, 4, 3, False, True),      # l1_3x3 r2, image blocks: 0.117 (0.136)
+        (128, 128, 3, 3, 1, 28, 28): (128, 64, 32, 8, 3, False, True),   # l2_3x3 r2, image blocks: 0.097 (0.115)
+        (64, 128, 3, 3, 2, 28, 28): (64, 64, 32, 4, 3, False, True),     # l2_3x3s2 r2, image blocks, m 1: 0.072 (0.094)
+        (64, 128, 1, 1, 2, 28, 28): (32, 32, 32, 4, 3, False, False),    # l2_1x1s2 0.058 (0.129)
+        (128, 256, 1, 1, 2, 14, 14): (32, 32, 32, 4, 3, False, False),   # l3_1x1s2 0.059 (0.107)
+        (256, 512, 1, 1, 2, 7, 7): (32, 32, 32, 4, 3, False, False),     # l4_1x1s2 0.053 (0.093); r2 image blocks 0.042
+    },
+    "b16": {
+        (64, 64, 3, 3, 1, 56, 56): (64, 64, 64, 4, 3, False, True),      # l1_3x3 r2, image blocks: 0.067 (0.080)
+        (64, 128, 3, 3, 2, 28, 28): (64, 64, 64, 4, 3, True, True),      # l2_3x3s2 0.100 (0.109), tap major stores
+        (64, 128, 1, 1, 2, 28, 28): (32, 64, 32, 4, 3, False, False),    # l2_1x1s2 0.061 (0.110)
+        (128, 128, 3, 3, 1, 28, 28): (64, 64, 64, 4, 3, False, True),    # l2_3x3 r2, image blocks: 0.061 (0.068)
+        (128, 256, 3, 3, 2, 14, 14): (64, 64, 64, 4, 3, True, True),     # l3_3x3s2 0.097 (0.104), tap major stores
+        (128, 256, 1, 1, 2, 14, 14): (64, 32, 32, 4, 3, False, False),   # l3_1x1s2 0.057 (0.104)
+        (256, 512, 3, 3, 2, 7, 7): (64, 64, 32, 4, 3, True, False),      # l4_3x3s2 0.110 (0.117)
+        (256, 512, 1, 1, 2, 7, 7): (64, 64, 64, 4, 3, False, False),     # l4_1x1s2 0.057 (0.108)
+    },
+}
+
+
+def wgrad_cl_config(dtype: torch.dtype, tf32: bool, key=None):
+    """(BO, BC, BK, warps, stages, g channels last, x channels last) of the per tap weight gradient
+    for the layer key (C, O, KH, KW, stride, OH, OW): shapes and dtype only, never the batch."""
+    kind = _kind(dtype, tf32)
+    t = WGRAD_CL_LAYER.get(kind, {}).get(tuple(key)) if key is not None else None
+    return tuple(t) if t is not None else tuple(WGRAD_CL_TILES[kind]) + tuple(WGRAD_CL_LAYOUT[kind])
+
+
+# Fewest input channels the channels last weight gradient takes. Its programs are per tap, with a
+# channel tile of at least 16 (a tl.dot block), so a layer with fewer channels computes mostly
+# masked lanes and reads the whole cotangent once per tap: resnet18's stem (C 3, 7 x 7) took
+# 28.5 ms against the gather kernel's 1.5 ms (G14, batch 16; the training step 92.9 -> 119.3 ms,
+# reports/regfixA). Below it the gather kernel runs; both sum every k of a chunk in the same order,
+# so the bits are the same (tests/test_conv_bwd_native.py, every resnet18 layer at batch 4 and 16).
+WGRAD_CL_MIN_C = 16
+
+
+# Layers whose gather weight gradient (_wgrad_kernel, fewer than WGRAD_CL_MIN_C input channels) reads
+# the cotangent in place instead of a channels last copy: dtype class -> {layer key}. Speed only (the
+# same k in the same order). Entries: L40S at 2520 MHz, batch 16, timed like scripts/bench_conv_bwd.py
+# (2026-12-05): float32 and bfloat16 keep the copy (in place: 1.01 against 0.59 ms float32).
+WGRAD_GATHER_G_IN_PLACE: dict = {
+    "tf32": {(3, 64, 7, 7, 2, 112, 112)},      # resnet18's stem: 0.277 ms against 0.377 with the copy (16 x 64 x 16)
+}
+
+
+# Layers whose few channel weight gradient runs _wgrad_gt_kernel (the cotangent as A, read in place;
+# x gathered as B) on (BO, BM, BK, warps, stages): dtype class -> {layer key: tiles}. Speed only: a plan
+# takes an entry only where its blocks are the gather kernel's (one image per chunk or BK dividing OH OW),
+# so the bits are _wgrad_kernel's (tests/test_conv_bwd_native.py). Entries: resnet18's stem, L40S r2
+# (2026-12-05, 2520 MHz, batch 16, GPU time per launch): bfloat16 101 us and TF32 159 us against the
+# gather kernel's 277 and 247 (with its copy of g for bfloat16); float32 IEEE keeps the gather kernel
+# (858 us turned around against 458).
+WGRAD_GATHER_T: dict = {
+    "b16": {(3, 64, 7, 7, 2, 112, 112): (64, 16, 64, 4, 3)},
+    "tf32": {(3, 64, 7, 7, 2, 112, 112): (64, 32, 32, 8, 3)},
+}
+
+
+def wgrad_gather_t_config(dtype: torch.dtype, tf32: bool, key):
+    """(BO, BM, BK, warps, stages) of _wgrad_gt_kernel for the layer key, or None: shapes and dtype only."""
+    t = WGRAD_GATHER_T.get(_kind(dtype, tf32), {}).get(tuple(key)) if key is not None else None
+    return tuple(t) if t is not None else None
+
+
+def wgrad_gather_g_in_place(dtype: torch.dtype, tf32: bool, key) -> bool:
+    """True when the gather kernel reads g in place for this layer key: shapes and dtype only."""
+    return tuple(key) in WGRAD_GATHER_G_IN_PLACE.get(_kind(dtype, tf32), ())
+
+
+# Layers whose per tap weight gradient blocks k per image (_wgrad_cl_kernel's IMG): dtype class -> {layer
+# key}. Each block starts at an image's first pixel (the last block of an image is masked), so a block
+# never spans two images and an NCHW cotangent is read in place with loads contiguous along k. The
+# chunks, their images and the increasing order of k are those of wgrad_split; a 16 bit or TF32 dot
+# rounds per block, so the table, like WG_FIXED_CHUNK, is part of the bits rule of the layer and the dtype
+# (keyed by shapes and dtype only; every per tap config gives the same bits on either rule).
+# Entries: L40S r2 sweeps (2026-12-05, batch 16, per call timing like scripts/bench_conv_bwd.py, 2520 MHz)
+# of the 3 x 3 and 1 x 1 layers over tiles, stages, layouts and m, where image blocks were the fastest by 4% or
+# more (a 1 x 1 stride 2 layer's in place NCHW cotangent loads vectorize along k: float32 l2_1x1s2 0.075 -> 0.059).
+WG_IMAGE_BLOCKS: dict = {
+    "tf32": {(64, 64, 3, 3, 1, 56, 56), (64, 128, 3, 3, 2, 28, 28), (128, 128, 3, 3, 1, 28, 28),
+             (256, 512, 1, 1, 2, 7, 7)},
+    "b16": {(64, 64, 3, 3, 1, 56, 56), (128, 128, 3, 3, 1, 28, 28)},
+    "f32": {(128, 128, 3, 3, 1, 28, 28), (64, 128, 1, 1, 2, 28, 28), (256, 512, 1, 1, 2, 7, 7)},
+}
+
+
+def wgrad_image_blocks(dtype: torch.dtype, tf32: bool, key) -> bool:
+    """True when the per tap kernel blocks k per image for this layer key: shapes and dtype only."""
+    return key is not None and tuple(key) in WG_IMAGE_BLOCKS.get(_kind(dtype, tf32), ())
+
+
+def wgrad_cl_on() -> bool:
+    return os.environ.get("TRUESTAR_WGRAD_CL", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
 def wgrad_plan(CKK: int, O: int, K: int, BM: int, BN: int, BK: int) -> Tuple[int, int]:
     """(splits S, chunk length) of the weight gradient's K = N x OH x OW: the smallest S that gives
     WG_TARGET_PROGRAMS programs, chunks of at least WG_MIN_CHUNK terms and a multiple of BK, at
@@ -234,44 +397,84 @@ def wgrad_plan(CKK: int, O: int, K: int, BM: int, BN: int, BK: int) -> Tuple[int
     return _cdiv(K, chunk), chunk
 
 
-def wgrad_split(dtype: torch.dtype, tf32: bool, CKK: int, O: int, K: int, key=None) -> Tuple[int, int]:
-    """The weight gradient's (splits, chunk length): wgrad_plan over the dtype class's plan tile
-    (_TILES), never over the tile a launch uses. The partial sums, their boundaries and their order
-    are then a function of the shapes and the dtype alone, so a tile from the table (or a later
-    retune) changes the speed and never the bits.
+def wgrad_images(dtype: torch.dtype, tf32: bool, key) -> int:
+    """Images per weight gradient chunk (the sample split) for the layer key (C, O, KH, KW, stride,
+    OH, OW): WG_FIXED_CHUNK's measured entry, else the fewest whole images that give a chunk of at
+    least WG_IMAGE_TERMS terms, times ceil(tiles / WG_TARGET_PROGRAMS) for a layer whose one image
+    problem already fills WG_TARGET_PROGRAMS tiles of the class plan tile (_TILES), so a wide
+    output does not hold a partial per few images. The key has no batch: m is a function of one
+    image's shapes and the dtype only (tests/test_conv_bwd_native.py checks every N gives one m)."""
+    kind = _kind(dtype, tf32)
+    key = tuple(int(v) for v in key)
+    m = WG_FIXED_CHUNK.get(kind, {}).get(key)
+    if m:
+        return int(m)
+    C, O, KH, KW, _, OH, OW = key
+    BM, BN = _TILES[kind][:2]
+    tiles = _cdiv(C * KH * KW, BM) * _cdiv(O, BN)
+    terms = WG_IMAGE_TERMS * max(1, _cdiv(tiles, WG_TARGET_PROGRAMS))
+    return max(1, _cdiv(terms, max(1, OH * OW)))
 
-    With a layer ``key`` (C, O, KH, KW, stride, OH, OW) that WG_FIXED_CHUNK lists, the chunks are
-    fixed instead: m whole images (m OH OW terms) each, so S = ceil(N / m) grows with the batch and
-    every chunk's partial is the same sum whatever the batch around it. Still shapes and dtype only."""
+
+def wgrad_split(dtype: torch.dtype, tf32: bool, CKK: int, O: int, K: int, key=None) -> Tuple[int, int]:
+    """The weight gradient's (splits S, chunk length).
+
+    With the layer ``key`` (C, O, KH, KW, stride, OH, OW), which both callers pass: the sample
+    split, chunks of m = wgrad_images(...) whole images (m OH OW terms) each, so S = ceil(N / m)
+    grows with the batch (a large batch runs wide) and every chunk's partial is the same sum
+    whatever the batch around it. The chunk length depends on the key and dtype only; only S
+    depends on K = N OH OW.
+
+    Without a key: wgrad_plan over the dtype class's plan tile (_TILES), never over the tile a
+    launch uses. Either way the partial sums, their boundaries and their order are a function of
+    the shapes and the dtype alone, so a tile from the table (or a later retune) changes the speed
+    and never the bits."""
     if key is not None:
-        m = WG_FIXED_CHUNK.get(_kind(dtype, tf32), {}).get(tuple(key))
-        if m:
-            P = int(key[5]) * int(key[6])
-            chunk = m * P
-            return max(1, _cdiv(K, chunk)), chunk
+        chunk = wgrad_images(dtype, tf32, key) * max(1, int(key[5]) * int(key[6]))
+        return max(1, _cdiv(K, chunk)), chunk
     BM, BN, BK = _TILES[_kind(dtype, tf32)][:3]
     return wgrad_plan(CKK, O, K, BM, BN, BK)
 
 
-# Weight gradient layers whose split K uses fixed chunks of m whole images (wgrad_split): dtype class ->
-# {layer key: m}. Entries only where a measured sweep showed it faster than the plan split.
+def wgrad_pass_chunks(S: int, E: int) -> int:
+    """Chunks per pass when S partials of E float32 values would pass WG_PART_BYTES: each pass
+    adds its partials onto the running float32 sum in chunk order, the adds of one left to right
+    sum, so the pass size changes the memory and never the bits."""
+    return max(1, min(S, WG_PART_BYTES // max(1, 4 * E)))
+
+
+# Weight gradient layers whose chunk of m whole images is measured, not derived (wgrad_images): dtype
+# class -> {layer key: m}. Entries only where a measured sweep showed it faster than the plan split.
+# "L40S r2" entries: the sweep of m in {1, 2, 4, the derived m} (8 and 16 for 7 x 7 outputs) jointly with
+# the per tap configs and WG_IMAGE_BLOCKS (2026-12-05, batch 16, 2520 MHz). Like every entry, m is a
+# function of the layer key and the dtype only, so the result stays the left to right sum of the
+# results of consecutive groups of m images for every batch.
 WG_FIXED_CHUNK = {
     # G14 (RTX 5060, sm_120) small sweep 2026-11-29, batch 16: fixed chunks of 1, 2, 4, 8 images on the table tile, entries only
     # where the best beat the default by 3% or more (scripts/bench_conv_bwd.py --sweep --small)
     "f32": {
+        (64, 128, 1, 1, 2, 28, 28): 1,   # l2_1x1s2, L40S 2026-12-05 (WGRAD_CL_LAYER sweep): 0.081 ms against 0.158 at m 3 on the same config
+        (128, 256, 1, 1, 2, 14, 14): 1,   # l3_1x1s2, L40S 2026-12-05: 0.063 ms against 0.277 at m 11
         (64, 128, 3, 3, 2, 28, 28): 1,   # l2_3x3s2, 1.12x over the plan split
-        (128, 256, 3, 3, 2, 14, 14): 8,   # l3_3x3s2, 1.04x over the plan split
+        (128, 256, 3, 3, 2, 14, 14): 1,   # l3_3x3s2, L40S r2: 0.109 ms against 0.126 at m 8 (was 8, G14)
+        (128, 128, 3, 3, 1, 28, 28): 1,   # l2_3x3, L40S r2: 0.160 ms (image blocks) against 0.171 at m 3
+        (256, 512, 3, 3, 2, 7, 7): 4,     # l4_3x3s2, L40S r2: 0.113 ms against 0.121 at m 84
         (256, 256, 3, 3, 1, 14, 14): 4,   # l3_3x3, 1.03x over the plan split
-        (256, 512, 1, 1, 2, 7, 7): 8,   # l4_1x1s2, 1.04x over the plan split
+        (256, 512, 1, 1, 2, 7, 7): 1,   # l4_1x1s2, L40S r2: 0.054 ms (image blocks) against 0.065 at m 8 (was 8, G14)
     },
     "tf32": {
-        (128, 256, 3, 3, 2, 14, 14): 8,   # l3_3x3s2, 1.04x over the plan split
+        (64, 128, 1, 1, 2, 28, 28): 1,   # l2_1x1s2, L40S 2026-12-05 (WGRAD_CL_LAYER sweep): 0.058 ms against 0.086 at m 3 on the same config
+        (128, 256, 3, 3, 2, 14, 14): 2,   # l3_3x3s2, L40S r2 2026-12-05: 0.072 ms against 0.091 at m 8 (was 8, G14)
         (128, 256, 1, 1, 2, 14, 14): 2,   # l3_1x1s2, 1.09x over the plan split
+        (64, 128, 3, 3, 2, 28, 28): 1,    # l2_3x3s2, L40S r2: 0.072 ms (image blocks) against 0.094 at m 3
+        (256, 256, 3, 3, 1, 14, 14): 2,   # l3_3x3, L40S r2: 0.112 ms against 0.129 at m 11
+        (256, 512, 3, 3, 2, 7, 7): 8,     # l4_3x3s2, L40S r2: 0.074 ms against 0.081 at m 84
     },
     "b16": {
         (64, 128, 1, 1, 2, 28, 28): 1,   # l2_1x1s2, 1.03x over the plan split
         (128, 256, 3, 3, 2, 14, 14): 4,   # l3_3x3s2, 1.08x over the plan split
         (128, 256, 1, 1, 2, 14, 14): 1,   # l3_1x1s2, 1.06x over the plan split
+        (256, 256, 3, 3, 1, 14, 14): 4,   # l3_3x3, L40S r2: 0.066 ms (class per tap config) against 0.073 at m 11
         (256, 512, 1, 1, 2, 7, 7): 8,   # l4_1x1s2, 1.05x over the plan split
     },
 }
@@ -282,12 +485,13 @@ WG_FIXED_CHUNK = {
 if triton is not None:
 
     @triton.jit
-    def _wgrad_kernel(X, GT, Pt, C, H, W, O, OW, P, KTOT, CHUNK, KW, KKW, CKK,
-                      sxn, sxc, sxh, sxw, sh, sw, ph, pw, dh, dw,
+    def _wgrad_kernel(X, GT, Pt, C, H, W, O, OW, P, KTOT, CHUNK, S0, KW, KKW, CKK,
+                      sxn, sxc, sxh, sxw, sh, sw, ph, pw, dh, dw, sgn, sgo, sgh, sgw,
                       BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
                       BIG: tl.constexpr):
-        """acc[(c, u, v), o] over k = n P + p in chunk s: x read in place (A, gathered), the
-        cotangent GT as [N P, O] (B: row k, contiguous along o)."""
+        """acc[(c, u, v), o] over k = n P + p in chunk S0 + s (partial slot s): x read in place
+        (A, gathered), the cotangent GT through its strides (B: the channels last copy, contiguous
+        along o, or g in place where wgrad_gather_g_in_place says so)."""
         pid = tl.program_id(0)
         s = tl.program_id(1)
         tn = tl.cdiv(O, BN)
@@ -302,7 +506,7 @@ if triton is not None:
         hoff = (uv // KW) * dh - ph
         woff = (uv % KW) * dw - pw
         xm = c * sxc + hoff * sxh + woff * sxw
-        k0 = s * CHUNK
+        k0 = (S0 + s) * CHUNK
         k1 = tl.minimum(k0 + CHUNK, KTOT)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for kb in range(k0, k1, BK):
@@ -311,9 +515,6 @@ if triton is not None:
             nimg = kk // P
             if BIG:
                 nimg = nimg.to(tl.int64)
-                kg = kk.to(tl.int64)
-            else:
-                kg = kk
             p = kk % P
             i = p // OW
             j = p % OW
@@ -322,20 +523,221 @@ if triton is not None:
             am = mm[:, None] & mk[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
             a = tl.load(X + xm[:, None] + (nimg * sxn + i * (sh * sxh) + j * (sw * sxw))[None, :],
                         mask=am, other=0.0)
-            b = tl.load(GT + kg[:, None] * O + rn[None, :], mask=mk[:, None] & mn[None, :], other=0.0)
+            b = tl.load(GT + (nimg * sgn + i * sgh + j * sgw)[:, None] + rn[None, :] * sgo,
+                        mask=mk[:, None] & mn[None, :], other=0.0)
             acc += tl.dot(a, b, input_precision=PREC)
         out = Pt + s * (O * CKK) + rn[None, :] * CKK + rm[:, None]
         tl.store(out, acc.to(Pt.dtype.element_ty), mask=mm[:, None] & mn[None, :])
 
     @triton.jit
-    def _ordered_sum(Pt, OUT, E, S, BE: tl.constexpr):
-        """OUT[e] = Pt[0, e] + Pt[1, e] + ... + Pt[S - 1, e], left to right."""
+    def _wgrad_cl_kernel(X, G, Pt, C, H, W, O, OW, P, KTOT, CHUNK, S0, KW, KKW, CKK,
+                         sh, sw, ph, pw, dh, dw, sxn, sxc, sxh, sxw, sgn, sgo, sgh, sgw,
+                         BO: tl.constexpr, BC: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
+                         BIG: tl.constexpr, IMG: tl.constexpr = False, FLAT_G: tl.constexpr = False):
+        """One tap (u, v) of the weight gradient as a plain product: acc[o, c] over k = n P + p in
+        chunk S0 + s (partial slot s) of g[n, o, p] * x[n, c, h, w] with (h, w) the pixel tap (u, v)
+        of output pixel p reads. Both operands are read in place through their strides (NCHW, or
+        the channels last copies a plan makes where they measured faster: B contiguous along c);
+        the pixel index is decoded once per k, not once per (row, k) as in _wgrad_kernel.
+
+        IMG (wgrad_image_blocks): the k blocks start at every image's first pixel (KTOT is then N
+        and CHUNK the images per chunk, the last block of an image masked), so a block never spans
+        two images; FLAT_G: g is NCHW with contiguous pixels, its address n sgn + p contiguous
+        along k (the loads vectorize, A contiguous along K). Same k, same increasing order; only
+        the blocks the dot groups differ (the bits of a 16 bit or TF32 dot follow its blocks)."""
+        pid = tl.program_id(0)
+        t = tl.program_id(1)
+        s = tl.program_id(2)
+        tc = tl.cdiv(C, BC)
+        po = pid // tc
+        pc = pid % tc
+        ro = po * BO + tl.arange(0, BO)
+        rc = pc * BC + tl.arange(0, BC)
+        mo = ro < O
+        mc = rc < C
+        hoff = (t // KW) * dh - ph
+        woff = (t % KW) * dw - pw
+        acc = tl.zeros((BO, BC), dtype=tl.float32)
+        if IMG:
+            n0 = (S0 + s) * CHUNK
+            PB = tl.cdiv(P, BK)
+            for kb in range(0, (tl.minimum(n0 + CHUNK, KTOT) - n0) * PB):
+                q = kb // PB
+                nimg = n0 + q
+                if BIG:
+                    nimg = nimg.to(tl.int64)
+                p = (kb - q * PB) * BK + tl.arange(0, BK)
+                mk = p < P
+                i = p // OW
+                j = p - i * OW
+                hi = i * sh + hoff
+                wi = j * sw + woff
+                ok = mk & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+                if FLAT_G:
+                    grow = nimg * sgn + p
+                else:
+                    grow = nimg * sgn + i * sgh + j * sgw
+                xrow = nimg * sxn + hi * sxh + wi * sxw
+                a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
+                b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
+                acc += tl.dot(a, b, input_precision=PREC)
+        else:
+            k0 = (S0 + s) * CHUNK
+            k1 = tl.minimum(k0 + CHUNK, KTOT)
+            for kb in range(k0, k1, BK):
+                kk = kb + tl.arange(0, BK)
+                mk = kk < k1
+                nimg = kk // P
+                p = kk % P
+                i = p // OW
+                j = p % OW
+                hi = i * sh + hoff
+                wi = j * sw + woff
+                ok = mk & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+                if BIG:
+                    nimg = nimg.to(tl.int64)
+                grow = nimg * sgn + i * sgh + j * sgw
+                xrow = nimg * sxn + hi * sxh + wi * sxw
+                a = tl.load(G + grow[None, :] + ro[:, None] * sgo, mask=mo[:, None] & mk[None, :], other=0.0)
+                b = tl.load(X + xrow[:, None] + rc[None, :] * sxc, mask=ok[:, None] & mc[None, :], other=0.0)
+                acc += tl.dot(a, b, input_precision=PREC)
+        # tap major [KKW, O, C] (contiguous along c): the [O, C, KH, KW] order would scatter the
+        # stores KKW apart (bfloat16 l4_3x3: 78 us against 31, the stores serialize the program's end)
+        out = Pt + s * (O * CKK) + t * (O * C) + ro[:, None] * C + rc[None, :]
+        tl.store(out, acc.to(Pt.dtype.element_ty), mask=mo[:, None] & mc[None, :])
+
+    @triton.jit
+    def _wgrad_gt_kernel(X, G, Pt, C, H, W, O, OW, P, NTOT, MIMG, S0, KW, KKW, CKK,
+                         sxn, sxc, sxh, sxw, sh, sw, ph, pw, dh, dw, sgn, sgo, sgh, sgw,
+                         BO: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
+                         BIG: tl.constexpr, FLAT_G: tl.constexpr):
+        """The gather weight gradient turned around: acc[o, (c, u, v)] over the k = n P + p of chunk
+        S0 + s (MIMG whole images, partial slot s) with the cotangent as A, read in place (FLAT_G:
+        NCHW with contiguous pixels, so its loads are contiguous along k) and x gathered as B. The
+        k blocks start at each image's first pixel; a plan runs it only where those are the gather
+        kernel's blocks (one image per chunk, or BK dividing OH OW), so the products and their order
+        are _wgrad_kernel's: the same bits. Partials [O, C KH KW] as _wgrad_kernel's."""
+        pid = tl.program_id(0)
+        s = tl.program_id(1)
+        tm = tl.cdiv(CKK, BM)
+        po = pid // tm
+        pm = pid % tm
+        ro = po * BO + tl.arange(0, BO)
+        rm = pm * BM + tl.arange(0, BM)          # (c, u, v)
+        mo = ro < O
+        mm = rm < CKK
+        c = rm // KKW
+        uv = rm % KKW
+        hoff = (uv // KW) * dh - ph
+        woff = (uv % KW) * dw - pw
+        xm = c * sxc + hoff * sxh + woff * sxw
+        n0 = (S0 + s) * MIMG
+        PB = tl.cdiv(P, BK)
+        acc = tl.zeros((BO, BM), dtype=tl.float32)
+        for kb in range(0, (tl.minimum(n0 + MIMG, NTOT) - n0) * PB):
+            q = kb // PB
+            nimg = n0 + q
+            if BIG:
+                nimg = nimg.to(tl.int64)
+            p = (kb - q * PB) * BK + tl.arange(0, BK)
+            mk = p < P
+            i = p // OW
+            j = p - i * OW
+            hi = i[:, None] * sh + hoff[None, :]
+            wi = j[:, None] * sw + woff[None, :]
+            bm = mk[:, None] & mm[None, :] & (hi >= 0) & (hi < H) & (wi >= 0) & (wi < W)
+            if FLAT_G:
+                gk = p
+            else:
+                gk = i * sgh + j * sgw
+            a = tl.load(G + nimg * sgn + ro[:, None] * sgo + gk[None, :], mask=mo[:, None] & mk[None, :], other=0.0)
+            b = tl.load(X + nimg * sxn + xm[None, :] + (i * (sh * sxh) + j * (sw * sxw))[:, None], mask=bm, other=0.0)
+            acc += tl.dot(a, b, input_precision=PREC)
+        out = Pt + s * (O * CKK) + ro[:, None] * CKK + rm[None, :]
+        tl.store(out, acc.to(Pt.dtype.element_ty), mask=mo[:, None] & mm[None, :])
+
+    @triton.jit
+    def _pcopy_part(S, D, q, D1, D2, D3, s0, s1, s2, s3, NR, BR: tl.constexpr, BC: tl.constexpr,
+                    BIG: tl.constexpr):
+        """Rows q of D[r, c] = S[d0, d1, d2, c] (D contiguous [D0 D1 D2, D3], S through strides)."""
+        ncb = tl.cdiv(D3, BC)
+        r = (q // ncb) * BR + tl.arange(0, BR)
+        c = (q % ncb) * BC + tl.arange(0, BC)
+        if BIG:
+            r = r.to(tl.int64)
+        d2 = r % D2
+        t = r // D2
+        d1 = t % D1
+        d0 = t // D1
+        m = (r < NR)[:, None] & (c < D3)[None, :]
+        v = tl.load(S + (d0 * s0 + d1 * s1 + d2 * s2)[:, None] + c[None, :] * s3, mask=m)
+        tl.store(D + r[:, None] * D3 + c[None, :], v, mask=m)
+
+    @triton.jit
+    def _permute_copy(S1, D1p, a1, a2, a3, as0, as1, as2, as3, NR1, NP1,
+                      S2, D2p, b1, b2, b3, bs0, bs1, bs2, bs3, NR2,
+                      BR1: tl.constexpr, BC1: tl.constexpr, BR2: tl.constexpr, BC2: tl.constexpr,
+                      TWO: tl.constexpr, BIG: tl.constexpr):
+        """One launch for the operand layout copies of a call (one or two): programs below NP1 copy
+        the first, the rest the second. A copy moves the values only (same dtype): no bits change."""
+        pid = tl.program_id(0)
+        if pid < NP1:
+            _pcopy_part(S1, D1p, pid, a1, a2, a3, as0, as1, as2, as3, NR1, BR1, BC1, BIG)
+        elif TWO:
+            _pcopy_part(S2, D2p, pid - NP1, b1, b2, b3, bs0, bs1, bs2, bs3, NR2, BR2, BC2, BIG)
+
+    @triton.jit
+    def _ordered_sum_taps(Pt, ACC, OUT, O, C, KKW, S, BO: tl.constexpr, BC: tl.constexpr, KKP: tl.constexpr,
+                          FIRST: tl.constexpr):
+        """The last pass of the left to right sum of the per tap kernel's tap major partials
+        Pt[k, t, o, c]: FIRST starts from Pt[0], else from the running float32 sum ACC (tap major);
+        adds Pt[k] for k in order, the adds of _ordered_sum, and stores OUT[o, c, t] in OUT's dtype
+        (the [O, C, KH, KW] weight gradient), the tile turned in registers so both sides coalesce."""
+        pid = tl.program_id(0)
+        tcn = tl.cdiv(C, BC)
+        po = pid // tcn
+        pc = pid % tcn
+        t = tl.arange(0, KKP)[:, None, None]
+        o = (po * BO + tl.arange(0, BO))[None, :, None]
+        c = (pc * BC + tl.arange(0, BC))[None, None, :]
+        m = (t < KKW) & (o < O) & (c < C)
+        E = O * C * KKW
+        idx = t * (O * C) + o * C + c
+        if FIRST:
+            acc = tl.load(Pt + idx, mask=m, other=0.0).to(tl.float32)
+            k0 = 1
+        else:
+            acc = tl.load(ACC + idx, mask=m, other=0.0)
+            k0 = 0
+        for k in range(k0, S):
+            acc += tl.load(Pt + k * E + idx, mask=m, other=0.0)
+        acc = tl.permute(acc, (1, 2, 0))
+        t2 = tl.arange(0, KKP)[None, None, :]
+        o2 = (po * BO + tl.arange(0, BO))[:, None, None]
+        c2 = (pc * BC + tl.arange(0, BC))[None, :, None]
+        m2 = (t2 < KKW) & (o2 < O) & (c2 < C)
+        tl.store(OUT + o2 * (C * KKW) + c2 * KKW + t2, acc.to(OUT.dtype.element_ty), mask=m2)
+
+    @triton.jit
+    def _ordered_sum(Pt, ACC, OUT, E, S, BE: tl.constexpr, FIRST: tl.constexpr, LAST: tl.constexpr):
+        """One pass of the left to right sum of the partials: FIRST starts from Pt[0, e], else from
+        the running float32 sum ACC[e]; then adds Pt[k, e] for k in order. LAST stores the sum in
+        OUT's dtype, else in ACC. Passes over consecutive partials make the adds of one pass
+        OUT[e] = Pt[0, e] + Pt[1, e] + ... + Pt[S - 1, e]: the same bits."""
         e = tl.program_id(0) * BE + tl.arange(0, BE)
         me = e < E
-        acc = tl.load(Pt + e, mask=me, other=0.0)
-        for k in range(1, S):
+        if FIRST:
+            acc = tl.load(Pt + e, mask=me, other=0.0)
+            k0 = 1
+        else:
+            acc = tl.load(ACC + e, mask=me, other=0.0)
+            k0 = 0
+        for k in range(k0, S):
             acc += tl.load(Pt + k * E + e, mask=me, other=0.0)
-        tl.store(OUT + e, acc.to(OUT.dtype.element_ty), mask=me)
+        if LAST:
+            tl.store(OUT + e, acc.to(OUT.dtype.element_ty), mask=me)
+        else:
+            tl.store(ACC + e, acc, mask=me)
 
     @triton.jit
     def _dgrad_kernel(G, Wt, DX, N, C, H, W, O, OH, OW, KH, KW,
@@ -618,6 +1020,218 @@ if triton is not None:
                  both.to(DX.dtype.element_ty), mask=mn[:, None] & oke[None, :])
 
 
+# =========================================================================== launches
+
+# A call is planned once per signature (shapes, strides, dtypes, device, attributes and the module's
+# switches) into a _Plan: the buffers it allocates, the copies it makes and its launches (_Run), each
+# with its kernel, grid, constexprs and every int argument fixed. The plan is a function of that
+# signature only, so a repeat call does exactly what the first one did. A launch's first run for an
+# alignment of its pointers (Triton specializes on a pointer's 16 byte alignment, and every int is
+# fixed by the plan) goes through Triton's JIT, which compiles or finds the binary; later runs call
+# that binary's launcher directly with the same arguments (no argument binding or kernel cache lookup
+# per launch: most of a small layer's host time). A Triton launch hook (a profiler) keeps Triton's
+# own launch path. Tests: tests/test_conv_bwd_native.py, launch path section.
+_PLANS: dict = {}
+_PLAN_MAX = 4096             # signatures kept; a process that sees more starts over
+_RT: list = []               # [triton knobs.runtime, triton driver] once imported
+
+
+def _rt():
+    if not _RT:
+        from triton import knobs
+        from triton.runtime import driver
+        _RT.extend((knobs.runtime, driver))
+    return _RT
+
+
+def _hooks_off(rt) -> bool:
+    for h in (rt.launch_enter_hook, rt.launch_exit_hook):
+        if h is not None and not (type(h).__name__ == "HookChain" and not getattr(h, "calls", True)):
+            return False
+    return True
+
+
+class _Run:
+    """One launch of a plan: ``fn[grid](*args, **meta)`` where a str in ``args`` names a buffer of
+    the call (bound per call) and every other argument is fixed."""
+
+    __slots__ = ("fn", "grid", "grid3", "args", "tslots", "meta", "tail", "bins")
+
+    def __init__(self, fn, grid, args, meta):
+        self.fn, self.grid, self.args, self.meta = fn, tuple(grid), tuple(args), dict(meta)
+        self.grid3 = self.grid + (1,) * (3 - len(self.grid))
+        self.tslots = tuple((i, a) for i, a in enumerate(self.args) if isinstance(a, str))
+        names = getattr(fn, "arg_names", None)        # None: a stand in (the tests' launch counters)
+        rest = list(names)[len(self.args):] if names is not None else None
+        # the constexpr values in parameter order, passed after the arguments as Triton's launch does
+        self.tail = tuple(self.meta[n] for n in rest) if rest is not None and all(n in self.meta for n in rest) else None
+        self.bins = {}
+
+    def __call__(self, bufs, ctx) -> None:
+        """ctx = (device, stream, no launch hook): read once per planned call (_Plan.__call__)."""
+        vals = list(self.args)
+        al = []
+        for i, nm in self.tslots:
+            p = bufs[nm].data_ptr()
+            vals[i] = p
+            al.append(p & 15)
+        al.append(ctx[0])
+        al = tuple(al)
+        k = self.bins.get(al)
+        if k is not None and ctx[2]:
+            g = self.grid3
+            if k[1] is not None:     # no scratch: the launcher's C launch itself
+                try:
+                    k[1](g[0], g[1], g[2], ctx[1], k[0].function, k[2], k[3], None, None, k[0].packed_metadata,
+                         None, None, None, *vals, *self.tail)
+                    return
+                except TypeError:
+                    # another Triton's C launch (3.9 takes 16 parameters, the arguments as one
+                    # tuple): it refused the call before launching; keep Triton's own launcher
+                    # for this binary from now on (the same kernel, the same bits)
+                    k = self.bins[al] = (k[0], None, None, None)
+            k[0].run(g[0], g[1], g[2], ctx[1], k[0].function, k[0].packed_metadata, None, None, None,
+                     *vals, *self.tail)
+            return
+        for i, nm in self.tslots:
+            v = bufs[nm]
+            vals[i] = v.tensor() if isinstance(v, _Ptr) else v
+        k = self.fn[self.grid](*vals, **self.meta)
+        if self.tail is not None and k is not None and getattr(k, "function", None) is not None:
+            r = k.run
+            direct = (getattr(r, "launch", None) is not None and not getattr(r, "global_scratch_size", 1)
+                      and not getattr(r, "profile_scratch_size", 1))
+            self.bins[al] = ((k, r.launch, r.launch_cooperative_grid, r.launch_pdl) if direct else (k, None, None, None))
+
+
+class _Ptr:
+    """A buffer of a call's workspace: what a launch needs of a tensor (data_ptr, dtype); tensor()
+    makes the view (Triton's JIT path, the tests' stand ins)."""
+
+    __slots__ = ("ws", "off", "shape", "dtype", "ptr")
+
+    def __init__(self, ws, off, shape, dtype):
+        self.ws, self.off, self.shape, self.dtype = ws, off, shape, dtype
+        self.ptr = ws.data_ptr() + off
+
+    def data_ptr(self) -> int:
+        return self.ptr
+
+    def tensor(self) -> torch.Tensor:
+        n = 1
+        for d in self.shape:
+            n *= d
+        return self.ws[self.off:self.off + n * self.dtype.itemsize].view(self.dtype).view(self.shape)
+
+
+def _copy_args(src, dst, shape, strides):
+    """_permute_copy's arguments for dst = the contiguous [D0, D1, D2, D3] whose (d0, d1, d2, d3)
+    entry is src at the strides ``strides``: (src, dst, D1, D2, D3, s0, s1, s2, s3, rows)."""
+    D0, D1, D2, D3 = (int(v) for v in shape)
+    return (src, dst, D1, D2, D3, *(int(v) for v in strides), D0 * D1 * D2)
+
+
+def _copy_tile(c):
+    # few rows (a weight's taps): wide row tiles
+    return (16, 256) if c[-1] <= 64 else (64, 64)
+
+
+def _copy_run(copies, big) -> "_Run":
+    """One _permute_copy launch for one or two copies (_copy_args tuples)."""
+    two = len(copies) > 1
+    second = copies[1] if two else copies[0]
+    (BR1, BC1), (BR2, BC2) = _copy_tile(copies[0]), _copy_tile(second)
+    np1 = _cdiv(copies[0][-1], BR1) * _cdiv(copies[0][4], BC1)
+    np2 = _cdiv(second[-1], BR2) * _cdiv(second[4], BC2) if two else 0
+    args = copies[0] + (np1,) + second
+    return _Run(_permute_copy, (np1 + np2,), args,
+                dict(BR1=BR1, BC1=BC1, BR2=BR2, BC2=BC2, TWO=two, BIG=big, num_warps=4))
+
+
+class _Plan:
+    """A planned call: output (shape, dtype), zero fill when the sum is empty, the copies made with
+    torch (name, function of the operands; a dtype change), the buffers (name, shape, dtype: one
+    workspace allocation per call, cut at 256 byte offsets) and the launches in order (the layout
+    copies are a _permute_copy launch). The output is allocated first, or right before its first
+    launch when a product kernel runs ahead of that (_layout)."""
+
+    __slots__ = ("oshape", "odtype", "zero", "preps", "bufs", "runs", "marks", "layout")
+
+    def __init__(self, oshape, odtype):
+        self.oshape, self.odtype = tuple(oshape), odtype
+        self.zero = False
+        self.preps, self.bufs, self.runs = [], [], []
+        self.marks = ()          # run indices after which ``events`` gets a mark
+        self.layout = None
+
+    def _layout(self):
+        offs, n = [], 0
+        for nm, shape, dt in self.bufs:
+            shape = tuple(int(d) for d in shape)
+            size = 1
+            for d in shape:
+                size *= d
+            offs.append((nm, n, shape, dt))
+            n += -(-size * dt.itemsize // 256) * 256
+        # where the output is allocated: first of all, unless a product kernel (not a layout copy) runs
+        # before the first launch that takes it (a weight gradient's partials, then its ordered sum):
+        # then right before that launch, so the allocation overlaps the product kernel. Measured per
+        # call (L40S, CUDA event per call): 5 to 10 us faster for a 3 x 3 weight gradient, and 1.5 to 2 us
+        # slower where only a copy would hide it (an input gradient), which keeps the output first.
+        first = next((i for i, r in enumerate(self.runs) if "out" in r.args), 0)
+        late = first if any(r.fn is not _permute_copy for r in self.runs[:first]) else -1
+        self.layout = (tuple(offs), n, late)
+        return self.layout
+
+    def __call__(self, a, b, events=None):
+        offs, n, late = self.layout or self._layout()
+        out = None
+        if late < 0:
+            out = torch.empty(self.oshape, dtype=self.odtype, device=a.device)
+            if self.zero:
+                return out.zero_()
+        bufs = {"a": a, "b": b, "out": out}
+        _mark(events)
+        for nm, f in self.preps:
+            bufs[nm] = f(a, b)
+        if n:
+            ws = torch.empty(n, dtype=torch.uint8, device=a.device)
+            for nm, off, shape, dt in offs:
+                bufs[nm] = _Ptr(ws, off, shape, dt)
+        _mark(events)
+        rt, driver = _RT or _rt()
+        drv = driver.active
+        dev = drv.get_current_device()
+        ctx = (dev, drv.get_current_stream(dev), _hooks_off(rt))
+        for i, r in enumerate(self.runs):
+            if i == late:
+                out = bufs["out"] = torch.empty(self.oshape, dtype=self.odtype, device=a.device)
+            r(bufs, ctx)
+        _mark(events)
+        return out
+
+
+def _planned(key, build):
+    plan = _PLANS.get(key)
+    if plan is None:
+        plan = build()
+        if len(_PLANS) >= _PLAN_MAX:
+            _PLANS.clear()
+        _PLANS[key] = plan
+    return plan
+
+
+def _sig(t: torch.Tensor):
+    return (t.shape, t.stride(), t.dtype, t.device)
+
+
+def _contig_big(shape) -> bool:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n - 1 >= INT32_MAX
+
+
 def _big(*ts) -> bool:
     """True when an operand's offsets can pass int32 (index in int64 then)."""
     return any(sum((d - 1) * abs(st) for d, st in zip(t.shape, t.stride())) >= INT32_MAX for t in ts)
@@ -642,40 +1256,176 @@ def native_reason(op: str, x_shape, g_shape, attrs) -> Optional[str]:
     return None
 
 
+def _wg_switches():
+    """The module values a weight gradient plan reads (tests patch them): part of its key."""
+    # the kernels by id: a JITFunction's own hash recomputes its cache key, on every call
+    return (wgrad_cl_on(), WGRAD_CL_MIN_C, WG_PART_BYTES, wgrad_split, wgrad_tiles, wgrad_cl_config, wgrad_gather_g_in_place, wgrad_image_blocks, wgrad_gather_t_config,
+            id(_wgrad_cl_kernel), id(_wgrad_kernel), id(_wgrad_gt_kernel), id(_ordered_sum), id(_ordered_sum_taps), id(_permute_copy))
+
+
 def conv_weight_grad(x: torch.Tensor, g: torch.Tensor, kernel_size, stride=1, padding=0, dilation=1,
-                     tf32: bool = False, tiles=None, events=None, chunk_images: Optional[int] = None) -> torch.Tensor:
+                     tf32: bool = False, tiles=None, events=None, chunk_images: Optional[int] = None,
+                     cl_tiles=None) -> torch.Tensor:
     """w_bar [O, C, KH, KW] (x's dtype) for x [N, C, H, W] and the cotangent g [N, O, OH, OW].
-    ``tiles`` overrides the table and ``events`` collects CUDA events: scripts/bench_conv_bwd.py only."""
+    ``tiles`` runs the gather kernel on these tiles (a 6th entry: g in place; a 7th True: the turned
+    kernel _wgrad_gt_kernel on (BO, BM, BK, warps, stages)), ``cl_tiles`` the per tap kernel on this
+    config (wgrad_cl_config's 7 tuple; an 8th entry sets the per image blocks), ``chunk_images`` fixes
+    the chunk and ``events`` collects CUDA events: scripts/bench_conv_bwd.py and the tests only."""
+    ks, st, pd, dl = _pair(kernel_size), _pair(stride), _pair(padding), _pair(dilation)
+    args = (ks, st, pd, dl, bool(tf32), tuple(tiles) if tiles else None, chunk_images or None,
+            tuple(cl_tiles) if cl_tiles else None)
+    key = ("wgrad", _sig(x), _sig(g)) + args + _wg_switches()
+    return _planned(key, lambda: _wgrad_build(x, g, *args))(x, g, events)
+
+
+def _wgrad_build(x, g, ks, st, pd, dl, tf32, tiles, chunk_images, cl_tiles) -> _Plan:
     N, C, H, W = x.shape
     _, O, OH, OW = g.shape
-    KH, KW = _pair(kernel_size)
-    (sh, sw), (ph, pw), (dh, dw) = _pair(stride), _pair(padding), _pair(dilation)
+    KH, KW = ks
+    (sh, sw), (ph, pw), (dh, dw) = st, pd, dl
     CKK, P = C * KH * KW, OH * OW
-    out = torch.empty((O, C, KH, KW), dtype=x.dtype, device=x.device)
-    if N * P == 0 or out.numel() == 0:
-        return out.zero_()
-    BM, BN, BK, nw, ns = tiles or wgrad_tiles(x.dtype, tf32, (C, O, KH, KW, sh, OH, OW))
+    plan = _Plan((O, C, KH, KW), x.dtype)
+    if N * P == 0 or O * CKK == 0:
+        plan.zero = True
+        return plan
+    lkey = (C, O, KH, KW, sh, OH, OW)
+    BM, BN, BK, nw, ns = (tiles or wgrad_tiles(x.dtype, tf32, lkey))[:5]
+    # the gather kernel's cotangent: in place (tiles' 6th entry, else the table) or channels last
+    g_in = bool(tiles[5]) if tiles is not None and len(tiles) > 5 else wgrad_gather_g_in_place(x.dtype, tf32, lkey)
     if chunk_images:      # scripts/bench_conv_bwd.py sweeps only: fixed chunks of this many images
         chunk = chunk_images * P
         S = max(1, _cdiv(N * P, chunk))
     else:
         S, chunk = wgrad_split(x.dtype, tf32, CKK, O, N * P, (C, O, KH, KW, sh, OH, OW))
-    _mark(events)
-    gt = g.to(x.dtype).permute(0, 2, 3, 1).contiguous()      # [N, OH, OW, O]: B contiguous along o
-    part = torch.empty((S, O, CKK), dtype=torch.float32, device=x.device) \
-        if (S > 1 or x.dtype != torch.float32) else out
-    grid = (_cdiv(CKK, BM) * _cdiv(O, BN), S)
-    _mark(events)
-    _wgrad_kernel[grid](x, gt, part, C, H, W, O, OW, P, N * P, chunk, KW, KH * KW, CKK,
-                        *x.stride(), sh, sw, ph, pw, dh, dw,
-                        BM=BM, BN=BN, BK=BK, PREC=_prec(x.dtype, tf32), BIG=_big(x, gt),
-                        num_warps=nw, num_stages=ns, enable_fp_fusion=False)
-    _mark(events)
-    if part is not out:
-        E = O * CKK
-        _ordered_sum[(triton.cdiv(E, 1024),)](part, out, E, S, BE=1024, num_warps=4, enable_fp_fusion=False)
-    _mark(events)
-    return out
+    E = O * CKK
+    cl = tiles is None and (bool(cl_tiles) or (wgrad_cl_on() and C >= WGRAD_CL_MIN_C))
+    # the per tap kernel's partials are tap major [KH KW, O, C]: _ordered_sum_taps's last pass turns
+    # them to [O, C, KH, KW] (one tap: the same order, the plain path)
+    taps = cl and KH * KW > 1
+    # one chunk: its float32 sum, rounded once to x's dtype in the store, is the result (the bits of
+    # the ordered sum of one partial, which loads it and rounds it the same way), one launch less;
+    # tap major, the one partial is stored rounded to x's dtype and _ordered_sum_taps only reorders it
+    direct = S == 1 and not taps
+    G = 1 if S == 1 else wgrad_pass_chunks(S, E)
+    part = "out"
+    if not direct:
+        part = "part"
+        plan.bufs.append(("part", (G, O, CKK), x.dtype if S == 1 else torch.float32))
+    # the running sum between passes: out itself for a float32 result in [O, C, KH, KW] order, else
+    # a float32 buffer (tap major for the per tap kernel)
+    acc = "out"
+    if S > G and (taps or x.dtype != torch.float32):
+        acc = "acc"
+        plan.bufs.append(("acc", (O, CKK), torch.float32))
+    prec = _prec(x.dtype, tf32)
+    # the gather kernel turned around (_wgrad_gt_kernel, g in place): tiles' 7th entry (bench sweeps:
+    # tiles = (BO, BM, BK, warps, stages, _, True)) or the table; only where its per image blocks are
+    # the gather kernel's blocks, so it moves no bit
+    tcfg = None
+    if not cl:
+        if tiles is not None and len(tiles) > 6 and tiles[6]:
+            tcfg = tuple(tiles[:5])
+        elif tiles is None:
+            tcfg = wgrad_gather_t_config(x.dtype, tf32, lkey)
+        if tcfg is not None and not (chunk == P or P % tcfg[2] == 0):
+            tcfg = None
+    if cl:
+        # per tap products (_wgrad_cl_kernel), operands in place or as the channels last copies the
+        # layer's config asks for; same chunks and order of k either way
+        BO, BC, BKC, nwc, nsc, gcl, xcl = (cl_tiles or wgrad_cl_config(x.dtype, tf32, (C, O, KH, KW, sh, OH, OW)))[:7]
+        # k blocks from each image's first pixel (a bits rule per layer key, like the chunk's m)
+        img = bool(cl_tiles[7]) if cl_tiles is not None and len(cl_tiles) > 7 else wgrad_image_blocks(x.dtype, tf32, lkey)
+        # an operand already channels last is read in place either way (the same addresses)
+        copies = []
+        gsrc, gs = "b", tuple(g.stride())
+        if g.dtype != x.dtype:
+            gsrc = "gt"
+            if gcl:
+                plan.preps.append(("gt", lambda a, b: b.to(a.dtype).permute(0, 2, 3, 1).contiguous()))
+                gs = (OH * OW * O, 1, OW * O, O)
+            else:
+                plan.preps.append(("gt", lambda a, b: b.to(a.dtype).contiguous()))
+                gs = (O * OH * OW, OH * OW, OW, 1)
+        elif gcl and not g.permute(0, 2, 3, 1).is_contiguous():     # [N, OH, OW, O]: A contiguous along o
+            gsrc, gs = "gt", (OH * OW * O, 1, OW * O, O)
+            plan.bufs.append(("gt", (N, OH, OW, O), x.dtype))
+            copies.append(_copy_args("b", "gt", (N, OH, OW, O), (g.stride(0), g.stride(2), g.stride(3), g.stride(1))))
+        xsrc, xs = "a", tuple(x.stride())
+        if xcl and not x.permute(0, 2, 3, 1).is_contiguous():       # [N, H, W, C]: B contiguous along c
+            xsrc, xs = "xc", (H * W * C, 1, W * C, C)
+            plan.bufs.append(("xc", (N, H, W, C), x.dtype))
+            copies.append(_copy_args("a", "xc", (N, H, W, C), (x.stride(0), x.stride(2), x.stride(3), x.stride(1))))
+        big = any(sum((d - 1) * abs(v) for d, v in zip(shape, strides)) >= INT32_MAX
+                  for shape, strides in ((x.shape, xs), (g.shape, gs), (x.shape, x.stride()), (g.shape, g.stride())))
+        if copies:
+            plan.runs.append(_copy_run(copies, big))
+    elif g_in or tcfg is not None:
+        # g read in place (the gather kernel's B contiguous along k, the turned kernel's A): no copy
+        if g.dtype != x.dtype:
+            plan.preps.append(("gt", lambda a, b: b.to(a.dtype).contiguous()))
+            gs = (O * OH * OW, OH * OW, OW, 1)
+        else:
+            plan.preps.append(("gt", lambda a, b: b))
+            gs = tuple(g.stride())
+        big = _big(x) or sum((d - 1) * abs(v) for d, v in zip(g.shape, gs)) >= INT32_MAX
+    else:
+        # [N, OH, OW, O]: B contiguous along o
+        gs = (OH * OW * O, 1, OW * O, O)
+        big = _big(x) or _big(g) or _contig_big((N, OH, OW, O))
+        if g.dtype != x.dtype:
+            plan.preps.append(("gt", lambda a, b: b.to(a.dtype).permute(0, 2, 3, 1).contiguous()))
+        elif g.permute(0, 2, 3, 1).is_contiguous():
+            gs = tuple(g.stride())
+            plan.preps.append(("gt", lambda a, b: b))
+        else:
+            plan.bufs.append(("gt", (N, OH, OW, O), x.dtype))
+            plan.runs.append(_copy_run([_copy_args("b", "gt", (N, OH, OW, O),
+                                                   (g.stride(0), g.stride(2), g.stride(3), g.stride(1)))], big))
+    for s0 in range(0, S, G):
+        n = min(G, S - s0)
+        if cl:
+            plan.runs.append(_Run(_wgrad_cl_kernel, (_cdiv(O, BO) * _cdiv(C, BC), KH * KW, n),
+                                  (xsrc, gsrc, part, C, H, W, O, OW, P, N if img else N * P, chunk // P if img else chunk,
+                                   s0, KW, KH * KW, CKK, sh, sw, ph, pw, dh, dw, *xs, *gs),
+                                  dict(BO=BO, BC=BC, BK=BKC, PREC=prec, BIG=big, IMG=img,
+                                       FLAT_G=img and gs[3] == 1 and gs[2] == OW, num_warps=nwc, num_stages=nsc,
+                                       enable_fp_fusion=False)))
+        elif tcfg is not None:
+            BOt, BMt, BKt, nwt, nst = tcfg
+            plan.runs.append(_Run(_wgrad_gt_kernel, (_cdiv(O, BOt) * _cdiv(CKK, BMt), n),
+                                  ("a", "gt", part, C, H, W, O, OW, P, N, chunk // P, s0, KW, KH * KW, CKK,
+                                   *x.stride(), sh, sw, ph, pw, dh, dw, *gs),
+                                  dict(BO=BOt, BM=BMt, BK=BKt, PREC=prec, BIG=big, FLAT_G=gs[3] == 1 and gs[2] == OW,
+                                       num_warps=nwt, num_stages=nst, enable_fp_fusion=False)))
+        else:
+            plan.runs.append(_Run(_wgrad_kernel, (_cdiv(CKK, BM) * _cdiv(O, BN), n),
+                                  ("a", "gt", part, C, H, W, O, OW, P, N * P, chunk, s0, KW, KH * KW, CKK,
+                                   *x.stride(), sh, sw, ph, pw, dh, dw, *gs),
+                                  dict(BM=BM, BN=BN, BK=BK, PREC=prec, BIG=big, num_warps=nw, num_stages=ns,
+                                       enable_fp_fusion=False)))
+        if direct:
+            continue
+        last = s0 + n == S
+        if taps and last:
+            KKP = triton.next_power_of_2(KH * KW)
+            BCs = 32
+            BOs = max(1, 4096 // (BCs * KKP))
+            while BOs > 1 and _cdiv(O, BOs) * _cdiv(C, BCs) < 512:     # enough programs for a small layer
+                BOs //= 2
+            plan.runs.append(_Run(_ordered_sum_taps, (_cdiv(O, BOs) * _cdiv(C, BCs),),
+                                  ("part", acc, "out", O, C, KH * KW, n),
+                                  dict(BO=BOs, BC=BCs, KKP=KKP, FIRST=s0 == 0, num_warps=4, enable_fp_fusion=False)))
+        else:
+            plan.runs.append(_Run(_ordered_sum, (triton.cdiv(E, 1024),), ("part", acc, "out", E, n),
+                                  dict(BE=1024, FIRST=s0 == 0, LAST=last, num_warps=4,
+                                       enable_fp_fusion=False)))
+    return plan
+
+
+def _dg_switches():
+    """The module values an input gradient plan reads (tests patch them): part of its key."""
+    return (DG_ACROSS_BELOW, id(_dgrad_kernel), id(_dgrad_pair_kernel), id(_dgrad_fwd_kernel), id(_dgrad_fwd_pair_kernel),
+            id(_permute_copy))
 
 
 def conv_input_grad(g: torch.Tensor, w: torch.Tensor, input_size, stride=1, padding=0, dilation=1,
@@ -686,100 +1436,98 @@ def conv_input_grad(g: torch.Tensor, w: torch.Tensor, input_size, stride=1, padd
     loop and its own tile table (fwd_dgrad_config); ``impl="residue"`` keeps the earlier nested loop
     kernels (scripts/bench_conv_bwd.py and the tests compare the two: same bits). ``tiles`` may be a
     5 tuple or an 8 tuple (..., pair, across, cl)."""
+    if _pair(dilation) != (1, 1):
+        raise ValueError("[TS1828] the native input gradient takes dilation 1 only")
+    hw = (int(input_size[-2]), int(input_size[-1]))
+    args = (hw, _pair(stride), _pair(padding), bool(tf32), tuple(tiles) if tiles is not None else None,
+            across, pair, impl)
+    key = ("dgrad", _sig(g), _sig(w)) + args + _dg_switches()
+    return _planned(key, lambda: _dgrad_build(g, w, *args))(g, w, events)
+
+
+def _dgrad_build(g, w, hw, st, pd, tf32, tiles, across, pair, impl) -> _Plan:
+    N, O, OH, OW = g.shape
+    _, C, KH, KW = w.shape
+    H, W = hw
+    (sh, sw), (ph, pw) = st, pd
     if impl == "fwd" and tiles is None and across is None and pair is None:
-        C, KH, KW = w.shape[1:]
-        key = (C, g.shape[1], KH, KW, _pair(stride)[0], int(input_size[-2]), int(input_size[-1]))
-        if (_kind(g.dtype, tf32), key) in FWD_DGRAD_RESIDUE:
+        if (_kind(g.dtype, tf32), (C, O, KH, KW, sh, H, W)) in FWD_DGRAD_RESIDUE:
             impl = "residue"
+    plan = _Plan((N, C, H, W), g.dtype)
+    if N * C * H * W == 0:
+        return plan
+    # [KH, KW, O, C]: B contiguous along c (a 1 x 1 weight already is: read in place)
+    copies = []
+    wsrc = "b"
+    if w.dtype != g.dtype:
+        wsrc = "wt"
+        plan.preps.append(("wt", lambda a, b: b.to(a.dtype).permute(2, 3, 0, 1).contiguous()))
+    elif not w.permute(2, 3, 0, 1).is_contiguous():
+        wsrc = "wt"
+        plan.bufs.append(("wt", (KH, KW, O, C), w.dtype))
+        if w.is_contiguous():     # [O C, KH KW] to [KH KW, O C]: rows are taps, columns (o, c)
+            copies.append(_copy_args("b", "wt", (1, 1, KH * KW, O * C), (0, 0, 1, KH * KW)))
+        else:
+            copies.append(_copy_args("b", "wt", (KH, KW, O, C), (w.stride(2), w.stride(3), w.stride(0), w.stride(1))))
+    H2, W2 = _cdiv(H, sh), _cdiv(W, sw)
+    gs = g.stride()
+    ds = (C * H * W, H * W, W, 1)          # out: contiguous NCHW
+    gsrc = "a"
     if impl == "fwd":
-        return _conv_input_grad_fwd(g, w, input_size, stride, padding, dilation, tf32, tiles, events, across, pair)
-    N, O, OH, OW = g.shape
-    _, C, KH, KW = w.shape
-    H, W = (int(input_size[-2]), int(input_size[-1]))
-    (sh, sw), (ph, pw) = _pair(stride), _pair(padding)
-    if _pair(dilation) != (1, 1):
-        raise ValueError("the native input gradient takes dilation 1 only")
-    out = torch.empty((N, C, H, W), dtype=g.dtype, device=g.device)
-    if out.numel() == 0:
-        return out
-    _mark(events)
-    wt = w.to(g.dtype).permute(2, 3, 0, 1).contiguous()      # [KH, KW, O, C]: B contiguous along c
-    H2, W2 = _cdiv(H, sh), _cdiv(W, sw)
-    BM, BN, BK, nw, ns = tiles or dgrad_tiles(g.dtype, tf32, (C, O, KH, KW, sh, H, W))
-    flat_g = W2 == OW and g.stride(3) == 1 and g.stride(2) == OW
+        cfg = tuple(tiles) if tiles is not None else fwd_dgrad_config(g.dtype, tf32, (C, O, KH, KW, sh, H, W), KW, sw)
+        if len(cfg) == 5:
+            cfg = cfg + (_default_pair(g.element_size(), KW, sw), False, False)
+        BM, BN, BK, nw, ns, t_pair, t_across, t_cl = cfg
+        if t_cl and not g.is_contiguous(memory_format=torch.channels_last):
+            # channels last cotangent: the A tile is contiguous along K (channels) at an offset that is a
+            # multiple of O, so its loads vectorize; the NCHW tile shifts by a tap dependent amount
+            plan.bufs.append(("gc", (N, OH, OW, O), g.dtype))
+            copies.append(_copy_args("a", "gc", (N, OH, OW, O), (g.stride(0), g.stride(2), g.stride(3), g.stride(1))))
+            gsrc = "gc"
+            gs = (O * OH * OW, 1, OW * O, O)
+        across = t_across if across is None else across
+        pair = (t_pair if pair is None else pair) and sw == 2 and not across
+    else:
+        BM, BN, BK, nw, ns = tiles or dgrad_tiles(g.dtype, tf32, (C, O, KH, KW, sh, H, W))
+        if across is None:      # tiles over all images for grids too small to fill one tile per image well
+            across = H2 * W2 < DG_ACROSS_BELOW
+        if pair is None:
+            # column stride 2: both column residues per program, stored interleaved. Measured at batch 32
+            # (RTX 5070 Ti, 2026-11-29): 16 bit outputs and 1 x 1 kernels gain (bf16 1 x 1: 0.30 to
+            # 0.076 ms, float32 1 x 1: 0.18 to 0.089 ms); float32 3 x 3 loses (0.30 to 0.40 ms: twice the
+            # work per program, half the programs), so it keeps one residue per program. Same bits.
+            pair = sw == 2 and not across and (g.element_size() == 2 or KW == 1)
+        pair = pair and sw == 2 and not across
+    flat_g = W2 == OW and gs[3] == 1 and gs[2] == OW
     flat_x = (sh, sw) == (1, 1)            # out is contiguous NCHW and W2 == W
-    if across is None:      # tiles over all images for grids too small to fill one tile per image well
-        across = H2 * W2 < DG_ACROSS_BELOW
-    if pair is None:
-        # column stride 2: both column residues per program, stored interleaved. Measured at batch 32
-        # (RTX 5070 Ti, 2026-11-29): 16 bit outputs and 1 x 1 kernels gain (bf16 1 x 1: 0.30 to
-        # 0.076 ms, float32 1 x 1: 0.18 to 0.089 ms); float32 3 x 3 loses (0.30 to 0.40 ms: twice the
-        # work per program, half the programs), so it keeps one residue per program. Same bits.
-        pair = sw == 2 and not across and (g.element_size() == 2 or KW == 1)
-    if pair and sw == 2 and not across:
-        grid = (N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh)
-        _mark(events)
-        _dgrad_pair_kernel[grid](g, wt, out, C, H, W, O, OH, OW, KH, KW, *g.stride(), *out.stride(),
-                                 sh, ph, pw, H2, W2, BM=BM, BN=BN, BK=BK, PREC=_prec(g.dtype, tf32),
-                                 BIG=_big(g, out), num_warps=nw, num_stages=ns, enable_fp_fusion=False)
-        _mark(events)
-        return out
-    grid = (_cdiv(N * H2 * W2, BM) if across else N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh * sw)
-    _mark(events)
-    _dgrad_kernel[grid](g, wt, out, N, C, H, W, O, OH, OW, KH, KW, *g.stride(), *out.stride(),
-                        sh, sw, ph, pw, H2, W2, BM=BM, BN=BN, BK=BK, PREC=_prec(g.dtype, tf32),
-                        BIG=_big(g, out), FLAT_G=flat_g, FLAT_X=flat_x,
-                        ACROSS=across, num_warps=nw, num_stages=ns, enable_fp_fusion=False)
-    _mark(events)
-    return out
-
-
-def _conv_input_grad_fwd(g, w, input_size, stride, padding, dilation, tf32, tiles, events, across, pair):
-    """impl "fwd" of conv_input_grad: _dgrad_fwd_kernel or _dgrad_fwd_pair_kernel on the
-    fwd_dgrad_config tiles (or ``tiles``); ``across`` and ``pair`` override the table's flags."""
-    N, O, OH, OW = g.shape
-    _, C, KH, KW = w.shape
-    H, W = (int(input_size[-2]), int(input_size[-1]))
-    (sh, sw), (ph, pw) = _pair(stride), _pair(padding)
-    if _pair(dilation) != (1, 1):
-        raise ValueError("the native input gradient takes dilation 1 only")
-    out = torch.empty((N, C, H, W), dtype=g.dtype, device=g.device)
-    if out.numel() == 0:
-        return out
-    _mark(events)
-    wt = w.to(g.dtype).permute(2, 3, 0, 1).contiguous()      # [KH, KW, O, C]: B contiguous along c
-    H2, W2 = _cdiv(H, sh), _cdiv(W, sw)
-    cfg = tuple(tiles) if tiles is not None else fwd_dgrad_config(g.dtype, tf32, (C, O, KH, KW, sh, H, W), KW, sw)
-    if len(cfg) == 5:
-        cfg = cfg + (_default_pair(g.element_size(), KW, sw), False, False)
-    BM, BN, BK, nw, ns, t_pair, t_across, t_cl = cfg
-    if t_cl and not g.is_contiguous(memory_format=torch.channels_last):
-        # channels last cotangent: the A tile is contiguous along K (channels) at an offset that is a
-        # multiple of O, so its loads vectorize; the NCHW tile shifts by a tap dependent amount
-        g = g.contiguous(memory_format=torch.channels_last)
-    across = t_across if across is None else across
-    pair = (t_pair if pair is None else pair) and sw == 2 and not across
-    flat_g = W2 == OW and g.stride(3) == 1 and g.stride(2) == OW
-    flat_x = (sh, sw) == (1, 1)
-    even_o = O % BK == 0
     prec = _prec(g.dtype, tf32)
+    big = _contig_big((N, C, H, W)) or sum((d - 1) * abs(s) for d, s in zip(g.shape, gs)) >= INT32_MAX
+    common = dict(BM=BM, BN=BN, BK=BK, PREC=prec, BIG=big)
+    tail = dict(num_warps=nw, num_stages=ns, enable_fp_fusion=False)
+    if copies:
+        plan.runs.append(_copy_run(copies, big or _big(g) or _big(w)))
+    if impl == "fwd":
+        even = dict(EVEN_O=O % BK == 0)
+        if pair:
+            plan.runs.append(_Run(_dgrad_fwd_pair_kernel, (N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh),
+                                  (gsrc, wsrc, "out", C, H, W, O, OH, OW, KH, KW, *gs, *ds, sh, ph, pw, H2, W2),
+                                  dict(common, FLAT_G=flat_g, **even, **tail)))
+        else:
+            grid = (_cdiv(N * H2 * W2, BM) if across else N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh * sw)
+            plan.runs.append(_Run(_dgrad_fwd_kernel, grid,
+                                  (gsrc, wsrc, "out", N, C, H, W, O, OH, OW, KH, KW, *gs, *ds, sh, sw, ph, pw, H2, W2),
+                                  dict(common, FLAT_G=flat_g, FLAT_X=flat_x, ACROSS=across, **even, **tail)))
+        return plan
     if pair:
-        grid = (N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh)
-        _mark(events)
-        _dgrad_fwd_pair_kernel[grid](g, wt, out, C, H, W, O, OH, OW, KH, KW, *g.stride(), *out.stride(),
-                                     sh, ph, pw, H2, W2, BM=BM, BN=BN, BK=BK, PREC=prec, BIG=_big(g, out),
-                                     FLAT_G=flat_g, EVEN_O=even_o, num_warps=nw, num_stages=ns,
-                                     enable_fp_fusion=False)
-        _mark(events)
-        return out
+        plan.runs.append(_Run(_dgrad_pair_kernel, (N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh),
+                              (gsrc, wsrc, "out", C, H, W, O, OH, OW, KH, KW, *gs, *ds, sh, ph, pw, H2, W2),
+                              dict(common, **tail)))
+        return plan
     grid = (_cdiv(N * H2 * W2, BM) if across else N * _cdiv(H2 * W2, BM), _cdiv(C, BN), sh * sw)
-    _mark(events)
-    _dgrad_fwd_kernel[grid](g, wt, out, N, C, H, W, O, OH, OW, KH, KW, *g.stride(), *out.stride(),
-                            sh, sw, ph, pw, H2, W2, BM=BM, BN=BN, BK=BK, PREC=prec, BIG=_big(g, out),
-                            FLAT_G=flat_g, FLAT_X=flat_x, ACROSS=across, EVEN_O=even_o,
-                            num_warps=nw, num_stages=ns, enable_fp_fusion=False)
-    _mark(events)
-    return out
+    plan.runs.append(_Run(_dgrad_kernel, grid,
+                          (gsrc, wsrc, "out", N, C, H, W, O, OH, OW, KH, KW, *gs, *ds, sh, sw, ph, pw, H2, W2),
+                          dict(common, FLAT_G=flat_g, FLAT_X=flat_x, ACROSS=across, **tail)))
+    return plan
 
 
 def output_and_workspace(op: str, a, b, size, stride=1, padding=0, dilation=1, tf32: bool = False):
@@ -791,14 +1539,37 @@ def output_and_workspace(op: str, a, b, size, stride=1, padding=0, dilation=1, t
         KH, KW = _pair(size)
         CKK = C * KH * KW
         S, _ = wgrad_split(a.dtype, tf32, CKK, O, N * OH * OW, (C, O, KH, KW, _pair(stride)[0], OH, OW))
-        ws = [N * OH * OW * O * a.element_size()]                   # the channels last cotangent
-        if S > 1 or a.dtype != torch.float32:
-            ws.append(S * O * CKK * 4)
+        H, W = a.shape[2:]
+        ws = []
+        if wgrad_cl_on() and C >= WGRAD_CL_MIN_C:      # the per tap kernel: the copies its config asks for
+            gcl, xcl = wgrad_cl_config(a.dtype, tf32, (C, O, KH, KW, _pair(stride)[0], OH, OW))[5:]
+            if gcl or b.dtype != a.dtype:
+                ws.append(N * OH * OW * O * a.element_size())       # the cotangent copy
+            if xcl:
+                ws.append(N * C * H * W * a.element_size())          # the channels last input
+        else:
+            lk = (C, O, KH, KW, _pair(stride)[0], OH, OW)
+            t = wgrad_gather_t_config(a.dtype, tf32, lk)
+            m = wgrad_images(a.dtype, tf32, lk)
+            g_in = wgrad_gather_g_in_place(a.dtype, tf32, lk) or (t is not None and (m == 1 or (OH * OW) % t[2] == 0))
+            if b.dtype != a.dtype or not g_in:
+                ws.append(N * OH * OW * O * a.element_size())       # the channels last (or converted) cotangent
+        taps = wgrad_cl_on() and C >= WGRAD_CL_MIN_C and KH * KW > 1
+        if S > 1 or taps:
+            G = 1 if S == 1 else wgrad_pass_chunks(S, O * CKK)
+            ws.append(G * O * CKK * (4 if S > 1 else a.element_size()))   # the partials of one pass
+            if S > G and (taps or a.dtype != torch.float32):
+                ws.append(O * CKK * 4)                                # the running float32 sum
         return (O, C, KH, KW), a.dtype, ws
-    N, O, _, _ = a.shape
+    N, O, OH, OW = a.shape
     _, C, KH, KW = b.shape
     H, W = (int(size[-2]), int(size[-1]))
-    return (N, C, H, W), a.dtype, [KH * KW * O * C * a.element_size()]
+    ws = [KH * KW * O * C * a.element_size()]                          # the [KH, KW, O, C] weight
+    sh = _pair(stride)[0]
+    if (_kind(a.dtype, tf32), (C, O, KH, KW, sh, H, W)) not in FWD_DGRAD_RESIDUE and \
+            fwd_dgrad_config(a.dtype, tf32, (C, O, KH, KW, sh, H, W), KW, _pair(stride)[1])[7]:
+        ws.append(N * O * OH * OW * a.element_size())                  # the channels last cotangent
+    return (N, C, H, W), a.dtype, ws
 
 
 def _mark(events) -> None:

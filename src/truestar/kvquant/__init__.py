@@ -43,6 +43,7 @@ import torch
 FORMATS = ("int8", "fp8")      # 8 bit formats (the compiled decode also takes LOW_FORMATS, with block scales)
 LOW_FORMATS = ("int4", "nvfp4")  # below 8 bits, kvquant/low.py: decode_attention and kvq_attention
 QMAX = {"int8": 127.0, "fp8": 448.0}
+FP8_MIN_CC = (8, 9)    # float8 E4M3 loads (quant.kernels.FP8_MIN_CC)
 # worst rounding error of one stored value: int8 rounds to the nearest of 255 levels, half a step
 # (0.5 / 127 of the group's amax) plus float32 rounding of x / s (below 2^-16 of a step); e4m3
 # keeps 3 mantissa bits, so a value in its normal range is within 2^-4 of itself (relative), and
@@ -60,15 +61,35 @@ MAX_ROWS = 16            # query rows per call (decode)
 
 class KVQuantError(ValueError):
     """TS701: a quantized KV cache was asked for in a format, layout or shape that the kernel
-    cannot run; nothing falls back to another path."""
+    cannot run; nothing falls back to another path.
+
+    Args:
+        *args: the message, as for ValueError.
+    """
     code = "TS701"
+
+
+class _KVQuantGPUError(KVQuantError):
+    """TS1890: a KV format whose kernel reads float8 values, on an NVIDIA GPU below sm_89."""
+    code = "TS1890"
 
 
 @dataclass
 class QuantKV:
     """A quantized K or V cache: ``data`` [B, Hkv, N, D] int8 or float8_e4m3fn, float32 ``scale``
     [B, Hkv, ceil(N / group)] (one per head and group of tokens) or, with ``channel``,
-    [B, Hkv, ceil(N / group), D] (one per head, channel and block of ``group`` tokens)."""
+    [B, Hkv, ceil(N / group), D] (one per head, channel and block of ``group`` tokens).
+
+    Args:
+        data: the codes: [B, Hkv, N, D] int8 or float8_e4m3fn; 4 bit formats pack two channels a
+            byte, [B, Hkv, N, D / 2] uint8.
+        scale: float32 scales, shaped as above.
+        fmt: the format, one of ``FORMATS`` or ``LOW_FORMATS``.
+        group: tokens per scale group (per channel: tokens per block).
+        channel: the scales are per channel (keys of int8 and fp8 only).
+        bscale: 4 bit formats: the E4M3 scale per token and 16 channels; None otherwise.
+        rot: 4 bit formats: the cache is stored Hadamard rotated along D.
+    """
     data: torch.Tensor
     scale: torch.Tensor
     fmt: str
@@ -79,6 +100,7 @@ class QuantKV:
 
     @property
     def low(self) -> bool:
+        """True for the formats below 8 bits (``LOW_FORMATS``)."""
         return self.fmt in LOW_FORMATS
 
     @property
@@ -89,7 +111,14 @@ class QuantKV:
 
     def dequantize(self, dtype=torch.float64) -> torch.Tensor:
         """The values the kernel reads, exactly: data times its scale (in ``dtype``); for a
-        rotated cache, in the rotated basis."""
+        rotated cache, in the rotated basis.
+
+        Args:
+            dtype: dtype of the result.
+
+        Returns:
+            The values [B, Hkv, N, D].
+        """
         if self.low:
             from . import low
             return low.dequantize(self.data, self.bscale, self.scale, self.fmt, self.group, dtype)
@@ -111,7 +140,19 @@ def quantize_pages(pool: torch.Tensor, fmt: str = "int8", group: int = 32,
                    channel: bool = False, rot: bool = False) -> QuantKV:
     """Quantize a paged cache pool [P, Hkv, page, D] (P pages of ``page`` tokens); ``page`` must be
     a multiple of ``group`` so no scale group spans two pages. The result's data is
-    [P, Hkv, page, D] and its scale [P, Hkv, page / group]."""
+    [P, Hkv, page, D] and its scale [P, Hkv, page / group].
+
+    Args:
+        pool: the CUDA page pool [P, Hkv, page, D].
+        fmt: the format (as ``quantize``).
+        group: tokens per scale group; must divide ``page``.
+        channel: per channel scales (as ``quantize``).
+        rot: Hadamard rotated storage (as ``quantize``).
+
+    Raises:
+        KVQuantError: TS701 for a pool that is not on CUDA, not 4 dimensional or whose page is not a
+            multiple of ``group``, and every refusal of ``quantize``.
+    """
     _need(pool, "the page pool")
     if pool.dim() != 4 or pool.shape[2] % group:
         raise KVQuantError(f"[TS701] a page pool must be [P, Hkv, page, D] with page a multiple of "
@@ -122,7 +163,16 @@ def quantize_pages(pool: torch.Tensor, fmt: str = "int8", group: int = 32,
 def gather_pages(pool: QuantKV, table: torch.Tensor, length: int) -> QuantKV:
     """The dense cache [B, Hkv, length, D] of the sequences whose pages ``table`` [B, pages] lists,
     gathered from a quantized pool with its scales: the same values and scales a dense cache
-    quantized with the same group would hold, so paged and dense decode give the same bits."""
+    quantized with the same group would hold, so paged and dense decode give the same bits.
+
+    Args:
+        pool: a quantized page pool from ``quantize_pages``.
+        table: int page indices [B, pages] into the pool, in sequence order.
+        length: tokens per sequence to keep.
+
+    Raises:
+        KVQuantError: TS701 when the listed pages hold fewer than ``length`` tokens.
+    """
     P, H, page, X = pool.data.shape
     B, npg = table.shape
     if npg * page < length:
@@ -147,7 +197,18 @@ def gather_pages(pool: QuantKV, table: torch.Tensor, length: int) -> QuantKV:
 def bytes_per_token(fmt: str, D: int, group: int, heads: int = 1, k_channel_block: int = 0) -> float:
     """KV memory per token for ``heads`` KV heads of head dim D: K and V values plus their share of
     the scales: V (and K unless ``k_channel_block``) one float32 per ``group`` tokens, per channel K
-    D float32 per ``k_channel_block`` tokens. float16 caches store 2 bytes per value, no scales."""
+    D float32 per ``k_channel_block`` tokens. float16 caches store 2 bytes per value, no scales.
+
+    Args:
+        fmt: ``"float16"``, ``"bfloat16"``, or a format of ``FORMATS`` or ``LOW_FORMATS``.
+        D: head dim.
+        group: tokens per scale group.
+        heads: KV heads.
+        k_channel_block: tokens per block of K's per channel scales; 0 means K is scaled per group.
+
+    Returns:
+        Bytes per token, K and V together.
+    """
     if fmt in ("float16", "bfloat16"):
         return 2 * heads * D * 2.0
     if fmt in LOW_FORMATS:
@@ -170,7 +231,24 @@ def quantize(x: torch.Tensor, fmt: str = "int8", group: int = 32, channel: bool 
     memory as one scale per group of g tokens.
 
     ``int4`` and ``nvfp4`` (kvquant/low.py) add an E4M3 scale per token and 16 channels;
-    ``rot=True`` (4 bit formats only) stores the cache Hadamard rotated along the head dim."""
+    ``rot=True`` (4 bit formats only) stores the cache Hadamard rotated along the head dim.
+
+    Args:
+        x: the CUDA cache [B, Hkv, N, D]; it is read as float32.
+        fmt: one of ``FORMATS`` or ``LOW_FORMATS``.
+        group: tokens per scale group: 16, 32, 64 or 128 (with ``channel``, a power of two from 16 to 65536).
+        channel: per channel scales (int8 and fp8 only).
+        rot: Hadamard rotated storage (4 bit formats only).
+
+    Returns:
+        A ``QuantKV``. A group whose largest magnitude is 0 gets scale 1.
+
+    Raises:
+        KVQuantError: TS701 for a tensor not on CUDA, an unknown format, a bad group or shape, or an
+            option the format does not take.
+    """
+    if isinstance(x, torch.Tensor) and not x.dtype.is_floating_point:   # x.float() would drop parts
+        raise KVQuantError(f"[TS2192] the cache must be a real floating point tensor, got {x.dtype}")
     _need(x, "the cache")
     if fmt not in FORMATS + LOW_FORMATS:
         raise KVQuantError(f"[TS701] unknown KV format {fmt!r}; use one of "
@@ -227,7 +305,19 @@ def chunk_for(B: int, Hq: int, N: int, T: int = 1, deterministic: Optional[bool]
     decides, nothing else). Otherwise the smallest power of two chunk (at least BLOCK_N keys) that
     gives about TARGET_PROGRAMS programs: one per KV head with grouped query heads (``Hkv``, the
     grouped kernel), else one per query head and row. ``sms`` is accepted and ignored (before
-    2026-11-25 the chunk followed the SM count, and short contexts below 2048 keys never split)."""
+    2026-11-25 the chunk followed the SM count, and short contexts below 2048 keys never split).
+
+    Args:
+        B: batch.
+        Hq: query heads.
+        N: keys in the cache.
+        T: query rows per head.
+        deterministic: deterministic mode; None follows ``torch.are_deterministic_algorithms_enabled()``.
+        sms: ignored.
+        Hkv: KV heads when the grouped kernel runs (programs are then counted per KV head); None otherwise.
+        target: programs to aim for; None is ``TARGET_PROGRAMS``.
+        block: the smallest chunk, keys per inner step.
+    """
     if deterministic is None:
         deterministic = torch.are_deterministic_algorithms_enabled()
     if deterministic:
@@ -255,7 +345,16 @@ def error_bound(q: torch.Tensor, kc: QuantKV, vc: QuantKV, k: torch.Tensor, v: t
     since both weight vectors sum to one; a score change of at most E moves each weight by a factor
     within [exp(-2 E), exp(2 E)], so |w'_j - w_j| <= (exp(2 E) - 1) w_j; and the w' sum to one.
     Computed in float64 from this cache's actual rounding errors: an upper bound, not an estimate.
-    Returns a tensor [B, Hq, T, D]."""
+    Returns a tensor [B, Hq, T, D].
+
+    Args:
+        q: queries [B, Hq, T, D].
+        kc: the quantized K cache.
+        vc: the quantized V cache.
+        k: the unquantized keys [B, Hkv, N, D].
+        v: the unquantized values [B, Hkv, N, D].
+        scale: softmax scale; None is ``D ** -0.5``.
+    """
     return error_bound_values(q, kc.original(), vc.original(), k, v, scale)
 
 
@@ -263,7 +362,19 @@ def error_bound_values(q: torch.Tensor, kd: torch.Tensor, vd: torch.Tensor, k: t
                        v: torch.Tensor, scale: Optional[float] = None) -> torch.Tensor:
     """``error_bound`` from the values a kernel reads (kd, vd [B, Hkv, N, D]) and the unquantized
     ones (k, v): for caches whose newest tokens stay unquantized (a float tail), pass both with the
-    tail appended; its exact tokens add nothing to the bound."""
+    tail appended; its exact tokens add nothing to the bound.
+
+    Args:
+        q: queries [B, Hq, T, D].
+        kd: the keys the kernel reads [B, Hkv, N, D].
+        vd: the values the kernel reads [B, Hkv, N, D].
+        k: the unquantized keys [B, Hkv, N, D].
+        v: the unquantized values [B, Hkv, N, D].
+        scale: softmax scale; None is ``D ** -0.5``.
+
+    Returns:
+        The float64 bound [B, Hq, T, D].
+    """
     B, Hq, T, D = q.shape
     G = Hq // kd.shape[1]
     sc = D ** -0.5 if scale is None else scale
@@ -421,7 +532,7 @@ def _kernels():
                     rn = n0 + tl.arange(0, BN)
                     mn = rn < tlen
                     kk = tl.load(tkb + rn[:, None] * stn + rd[None, :], mask=mn[:, None], other=0.0)
-                    s = tl.dot(q, tl.trans(kk.to(dt))) * qk_scale
+                    s = tl.dot(q, tl.trans(kk.to(dt))) * qk_scale  # tf32-guard: operands in dt (float16/bfloat16)
                     s = tl.where(mn[None, :], s, float("-inf"))
                     mnew = tl.maximum(m, tl.max(s, axis=1))
                     msafe = tl.where(mnew == float("-inf"), 0.0, mnew)
@@ -429,7 +540,7 @@ def _kernels():
                     p = tl.exp2(s - msafe[:, None])
                     vv = tl.load(tvb + rn[:, None] * stn + rd[None, :], mask=mn[:, None], other=0.0)
                     l = l * alpha + tl.sum(p, axis=1)
-                    acc = acc * alpha[:, None] + tl.dot(p.to(dt), vv.to(dt))
+                    acc = acc * alpha[:, None] + tl.dot(p.to(dt), vv.to(dt))  # tf32-guard: operands in dt (float16/bfloat16)
                     m = mnew
         kb = k_ptr + b * skb + hk * skh
         vb = v_ptr + b * skb + hk * skh
@@ -443,7 +554,7 @@ def _kernels():
             # VGROUP, so a block lies in one V group)
             kk = tl.load(kb + rn[:, None] * skn + rd[None, :], mask=mn[:, None], other=0.0)
             ksc = tl.load(ks_ptr + sb + rn // GROUP, mask=mn, other=0.0)
-            s = tl.dot(q, tl.trans(kk.to(tl.float32).to(dt))) * (ksc * qk_scale)[None, :]
+            s = tl.dot(q, tl.trans(kk.to(tl.float32).to(dt))) * (ksc * qk_scale)[None, :]  # tf32-guard: operands in dt (float16/bfloat16)
             s = tl.where(mn[None, :], s, float("-inf"))
             mnew = tl.maximum(m, tl.max(s, axis=1))
             msafe = tl.where(mnew == float("-inf"), 0.0, mnew)
@@ -452,7 +563,7 @@ def _kernels():
             vv = tl.load(vb + rn[:, None] * skn + rd[None, :], mask=mn[:, None], other=0.0)
             vsc = tl.load(vs_ptr + vsb + n0 // VGROUP)
             l = l * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(dt), vv.to(tl.float32).to(dt)) * vsc
+            acc = acc * alpha[:, None] + tl.dot(p.to(dt), vv.to(tl.float32).to(dt)) * vsc  # tf32-guard: operands in dt (float16/bfloat16)
             m = mnew
         nch = tl.num_programs(1)
         h = hk * G + g
@@ -470,7 +581,19 @@ GRP_MAX_ROWS = 64   # the grouped kernel takes up to this many query rows (heads
 def row_launch(B: int, Hq: int, N: int, T: int = 1, deterministic: bool = False, D: int = 128) -> dict:
     """Programs target, keys per inner step, warps and stages of the one row kernel. Deterministic
     mode keeps TARGET_PROGRAMS, BLOCK_N, 4 warps and the default stages (its bits depend on the
-    context length only)."""
+    context length only).
+
+    Args:
+        B: batch (the current rule does not read it).
+        Hq: query heads (not read).
+        N: keys in the cache; up to BLOCK_N keeps the defaults.
+        T: query rows per head (not read).
+        deterministic: deterministic mode, which keeps the defaults.
+        D: head dim; above 128 keeps the defaults.
+
+    Returns:
+        ``{"target", "bn", "warps", "stages"}``; ``stages`` None means the Triton default.
+    """
     base = dict(target=TARGET_PROGRAMS, bn=BLOCK_N, warps=4, stages=None)
     if deterministic:
         return base
@@ -491,7 +614,14 @@ def grouped_block(G: int, T: int, vgroup: int, channel: bool) -> int:
     The grouped kernel runs the G query heads of a KV head times the T query rows as the rows of
     one tile (tl.dot on the int8 or e4m3 codes in the query's dtype, float32 accumulation), so a
     KV block is read once for all of them. It needs a block that lies in one V group (the V scale
-    is applied after the dot) and keys scaled per token, not per channel."""
+    is applied after the dot) and keys scaled per token, not per channel.
+
+    Args:
+        G: query heads per KV head.
+        T: query rows per head.
+        vgroup: tokens per V scale group; the block must divide it.
+        channel: K has per channel scales (then 0).
+    """
     if channel or G * T < 2 or G * T > GRP_MAX_ROWS:
         return 0
     for bn in ((64, 32, 16) if G * T <= 32 else (32, 16)):   # 64 rows x 64 keys: over 99 KB of shared memory
@@ -523,7 +653,28 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
     cache allocated to a fixed capacity N (read on the device, so the call's shapes do not change as
     the cache fills). Chunks are laid over the capacity; a chunk past the live keys stores max -inf
     and sum 0, and the merge adds exactly nothing for it, so with the same chunk size the result is
-    bitwise that of a cache of exactly the live keys."""
+    bitwise that of a cache of exactly the live keys.
+
+    Args:
+        q: CUDA queries [B, Hq, T, D], float16 or bfloat16, T at most MAX_ROWS, D a power of two from 16 to 256.
+        kc: the quantized K cache.
+        vc: the quantized V cache (same shape and format as ``kc``, no per channel scales).
+        scale: softmax scale; None is ``D ** -0.5``.
+        deterministic: chunks of DET_CHUNK from MIN_SERIAL_KEYS keys; None follows
+            ``torch.are_deterministic_algorithms_enabled()``.
+        chunk: keys per chunk; None lets ``chunk_for`` choose.
+        verify: compare the first call per signature with ``reference`` (raises
+            ``truestar.kernel.KernelMismatchError`` on a mismatch).
+        tail: ``(tk, tv, tlen)``, the unquantized newest tokens (see above), or None.
+        prefix_len: live quantized keys of a fixed capacity cache (see above), or None.
+
+    Returns:
+        The output [B, Hq, T, D] in q's dtype.
+
+    Raises:
+        KVQuantError: TS701 for mismatched shapes, formats, dtypes, devices or chunk; TS1890 for an fp8
+            or 4 bit cache on an NVIDIA GPU below sm_89.
+    """
     global _KERNELS
     for t, what in ((q, "q"), (kc.data, "the K cache"), (vc.data, "the V cache")):
         _need(t, what)
@@ -534,6 +685,14 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
         low.check_pair(kc, vc, KVQuantError)
     if vc.channel:
         raise KVQuantError("[TS701] per channel scales are for keys; V takes one per token group")
+    if kc.fmt == "fp8" or kc.low:
+        # the fp8 cache and the E4M3 block scales of int4 and nvfp4 are float8 loads: Triton has no
+        # E4M3 type below sm_89 (A10G 12-03: a CompilationError escaped); refused before it compiles
+        cc = tuple(torch.cuda.get_device_capability(q.device))
+        if cc < FP8_MIN_CC:
+            raise _KVQuantGPUError(f"[TS1890] the {kc.fmt} KV cache decode reads float8 E4M3 values: it needs "
+                                   f"an NVIDIA GPU of sm_{FP8_MIN_CC[0]}{FP8_MIN_CC[1]} or newer; this GPU is "
+                                   f"sm_{cc[0]}{cc[1]} (int8 runs here; no other format is run in its place)")
     B, Hq, T, D = q.shape
     Bk, Hk, N, Dk = kc.shape
     if Bk != B or Dk != D or Hq % Hk:
@@ -636,7 +795,19 @@ def decode_attention(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[
 def reference(q: torch.Tensor, kc: QuantKV, vc: QuantKV, scale: Optional[float] = None,
               tail: Optional[tuple] = None, prefix_len: Optional[torch.Tensor] = None) -> torch.Tensor:
     """float64 attention over the dequantized cache (and the live tail after it): what the kernel
-    computes, exactly rounded."""
+    computes, exactly rounded.
+
+    Args:
+        q: queries [B, Hq, T, D].
+        kc: the quantized K cache (read through ``original()``, so in the unrotated basis).
+        vc: the quantized V cache.
+        scale: softmax scale; None is ``D ** -0.5``.
+        tail: ``(tk, tv, tlen)``: the first ``tlen`` tokens of tk and tv are appended; None for no tail.
+        prefix_len: one element tensor; only that many cached keys are attended; None for all.
+
+    Returns:
+        The float64 output [B, Hq, T, D].
+    """
     D = q.shape[-1]
     G = q.shape[1] // kc.shape[1]
     sc = D ** -0.5 if scale is None else scale

@@ -5,10 +5,10 @@ Two independent checks for every forward mode rule:
 1. against finite differences of the float64 reference interpreter along a random direction
    (fourth order stencil, h = 1e-3, the same bar and reasoning as tests/test_autodiff.py);
 2. for every op that also has a reverse mode rule, the dot product identity
-   <J t, c> == <t, J^T c>, with J t from ``jvp`` and J^T c from ``grad``. The two rules are written
+   <J t, c> == <t, J^T c>, with J t from ``pushforward`` and J^T c from ``grad``. The two rules are written
    independently, so a wrong rule in either breaks the identity.
 
-Then jacfwd, jacrev and hessian against torch.func in float64, linearize against jvp, and broken
+Then jacobian (both modes) and hessian against torch.func in float64, linearize against pushforward, and broken
 rules that must fail.
 """
 
@@ -23,7 +23,7 @@ import test_autodiff as ad
 from truestar import ir
 from truestar.ir import forward as fwd_mod
 from truestar.ir.autodiff import GRAD_RULES, LOWERINGS, grad
-from truestar.ir.forward import hessian, jacfwd, jacrev, jvp, jvp_rule_table, linearize
+from truestar.ir.forward import hessian, jacobian, pushforward, pushforward_rule_table, linearize
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -39,14 +39,14 @@ DOT_TOL = 1e-12
 FD_RESULTS, DOT_RESULTS = {}, {}
 
 
-def fd_jvp_error(prog, inputs, wrt=None, seed=1):
-    """Worst relative error between jvp's tangents and a fourth order central difference along a
+def fd_pushforward_error(prog, inputs, wrt=None, seed=1):
+    """Worst relative error between pushforward's tangents and a fourth order central difference along a
     random direction in every float input."""
     names = [v.name for v in prog.inputs]
     wrt = wrt or ad.float_inputs(prog)
     gen = torch.Generator().manual_seed(seed)
     ts = [torch.randn(inputs[names.index(w)].shape, generator=gen, dtype=F64) for w in wrt]
-    jp = jvp(prog, wrt)
+    jp = pushforward(prog, wrt)
     res = ir.run(jp, *inputs, *ts)
     nout = len(prog.outputs)
     prim = ir.run(prog, *inputs)
@@ -84,9 +84,9 @@ def dot_error(prog, inputs, ts, jt, fouts, seed=2):
 
 
 @pytest.mark.parametrize("name", sorted(ad.CASES))
-def test_jvp_matches_finite_differences_and_the_transposed_vjp(name):
+def test_pushforward_matches_finite_differences_and_the_transposed_vjp(name):
     prog, inputs = ad.make(name, 0)
-    fd, ts, jt, fouts = fd_jvp_error(prog, inputs)
+    fd, ts, jt, fouts = fd_pushforward_error(prog, inputs)
     dot = dot_error(prog, inputs, ts, jt, fouts)
     FD_RESULTS[name], DOT_RESULTS[name] = fd, dot
     assert fd < FD_TOL, f"{name}: finite differences {fd:.2e}"
@@ -95,7 +95,7 @@ def test_jvp_matches_finite_differences_and_the_transposed_vjp(name):
 
 def test_every_op_with_a_reverse_rule_has_a_forward_rule_and_a_case():
     reverse = set(GRAD_RULES) | set(LOWERINGS)
-    forward = set(jvp_rule_table())
+    forward = set(pushforward_rule_table())
     assert reverse - forward == set()
     covered = set()
     for name in ad.CASES:
@@ -190,7 +190,7 @@ def _while(b, x):
 
 
 fcase("while_loop", [(3,)], _while, lambda xs, g: [xs[0] * 0 + torch.tensor([1.3, -1.1, 0.9], dtype=F64)])
-fcase("custom_vjp", [(3, 4), (4,)], ad.custom_vjp_case)
+fcase("custom_grad", [(3, 4), (4,)], ad.custom_grad_case)
 
 
 def make_fwd(name, seed=0):
@@ -209,14 +209,14 @@ def make_fwd(name, seed=0):
 @pytest.mark.parametrize("name", sorted(FWD_ONLY))
 def test_forward_only_rules_match_finite_differences(name):
     prog, inputs = make_fwd(name)
-    fd, *_ = fd_jvp_error(prog, inputs)
+    fd, *_ = fd_pushforward_error(prog, inputs)
     FD_RESULTS[f"fwd/{name}"] = fd
     assert fd < FD_TOL, f"{name}: {fd:.2e}"
 
 
-def test_loop_jvp_carries_tangents_and_serves_every_length():
+def test_loop_pushforward_carries_tangents_and_serves_every_length():
     prog, _ = make_fwd("loop_rnn")
-    jp = jvp(prog, ["x0", "x1"])
+    jp = pushforward(prog, ["x0", "x1"])
     (loop,) = [n for n in jp.nodes if n.op == "loop"]
     assert loop.attrs["n_carried"] == 2          # the value and its tangent, nothing stored per step
     # Reference: torch.func.jvp of the same recurrence (exact). Finite differences lose accuracy
@@ -235,11 +235,11 @@ def test_loop_jvp_carries_tangents_and_serves_every_length():
         assert ad.rel_err(ir.run(jp, x, w, tx, tw)[1], want) < 1e-12
 
 
-def test_custom_vjp_dot_product_with_its_own_rule():
-    """The jvp of a custom_vjp node differentiates the primal; with a correct rule the dot product
+def test_custom_grad_dot_product_with_its_own_rule():
+    """The pushforward of a custom_grad node differentiates the primal; with a correct rule the dot product
     test against the user's backward holds."""
-    prog, inputs = ad.make("custom_vjp", 0)
-    _, ts, jt, fouts = fd_jvp_error(prog, inputs)
+    prog, inputs = ad.make("custom_grad", 0)
+    _, ts, jt, fouts = fd_pushforward_error(prog, inputs)
     assert dot_error(prog, inputs, ts, jt, fouts) < DOT_TOL
 
 
@@ -251,14 +251,14 @@ def _mlp():
     return torch.nn.Sequential(torch.nn.Linear(5, 7), torch.nn.Tanh(), torch.nn.Linear(7, 3), torch.nn.GELU()).double()
 
 
-def test_jacfwd_and_jacrev_match_torch_func():
+def test_jacobian_both_modes_match_torch_func():
     from torch.func import jacfwd as tjacfwd, jacrev as tjacrev
     m = _mlp()
     x = torch.randn(4, 5, dtype=F64)
     prog = ir.import_module(m, (x,))
     names = [v.name for v in prog.inputs] + ["0.weight"]
-    jf = jacfwd(prog, names)
-    jr = jacrev(prog, names)
+    jf = jacobian(prog, names, mode="forward")
+    jr = jacobian(prog, names, mode="reverse")
     y, jx, jw = ir.run(jf, x)
     y2, jx2, jw2 = ir.run(jr, x)
     params = {k: v.detach() for k, v in m.named_parameters()}
@@ -277,12 +277,12 @@ def test_jacfwd_and_jacrev_match_torch_func():
         assert ad.rel_err(got, want) < 1e-12
 
 
-def test_jacfwd_with_a_symbolic_size():
-    """The identity is built in the program from arange, so one jacfwd program serves every batch."""
+def test_forward_jacobian_with_a_symbolic_size():
+    """The identity is built in the program from arange, so one Jacobian program serves every batch."""
     from torch.export import Dim
     m = _mlp()
     prog = ir.import_module(m, (torch.randn(2, 5, dtype=F64),), dynamic_shapes=({0: Dim("B", min=1, max=64)},))
-    jf = jacfwd(prog, [prog.inputs[0].name])
+    jf = jacobian(prog, [prog.inputs[0].name], mode="forward")
     for B in (1, 3):
         x = torch.randn(B, 5, dtype=F64)
         got = ir.run(jf, x)[1]
@@ -355,7 +355,7 @@ def test_linearize_splits_primal_and_tangent_work():
     outs = ir.run(primal, x)
     y, res = outs[0], outs[1:]
     assert ad.rel_err(y, m(x).detach()) < 1e-14
-    jp = jvp(prog, [prog.inputs[0].name])
+    jp = pushforward(prog, [prog.inputs[0].name])
     t1, t2 = torch.randn(4, 5, dtype=F64), torch.randn(4, 5, dtype=F64)
     l1 = ir.run(linear, *res, t1)[0]
     l2 = ir.run(linear, *res, t2)[0]
@@ -372,18 +372,18 @@ def test_linearize_splits_primal_and_tangent_work():
 def test_op_without_a_forward_rule_is_refused_by_name(monkeypatch):
     # every float op has a forward rule since the op coverage work (2026-11-24), so one is removed
     from truestar.ir import forward
-    monkeypatch.delitem(forward.JVP_RULES, "fmod")
+    monkeypatch.delitem(forward.PUSHFORWARD_RULES, "fmod")
     b = ir.Builder("f")
     x = b.input("x", F64, (3,))
     prog = b.build([b.op("fmod", x, b.op("full", shape=[], value=0.7, dtype=F64))])
     with pytest.raises(ir.UnsupportedOpError, match="no forward mode rule for IR op 'fmod'"):
-        jvp(prog, ["x"])
+        pushforward(prog, ["x"])
 
 
 def test_bad_requests_fail_clearly():
     prog, _ = ad.make("tanh", 0)
     with pytest.raises(ir.IRError, match="not an input or param"):
-        jvp(prog, ["nope"])
+        pushforward(prog, ["nope"])
     with pytest.raises(ir.IRError, match="not a scalar"):
         hessian(prog, ["x0"])
 
@@ -394,9 +394,9 @@ def _broken_tanh(e, n, ts):
 
 
 def test_a_broken_rule_fails_both_checks(monkeypatch):
-    monkeypatch.setitem(fwd_mod.JVP_RULES, "tanh", _broken_tanh)
+    monkeypatch.setitem(fwd_mod.PUSHFORWARD_RULES, "tanh", _broken_tanh)
     prog, inputs = ad.make("tanh", 0)
-    fd, ts, jt, fouts = fd_jvp_error(prog, inputs)
+    fd, ts, jt, fouts = fd_pushforward_error(prog, inputs)
     assert fd > 1e-2
     assert dot_error(prog, inputs, ts, jt, fouts) > 1e-2
 
@@ -405,9 +405,9 @@ def test_a_subtle_break_is_caught_by_the_dot_product_test(monkeypatch):
     """softmax without the sum(t y) term: wrong only off the diagonal of the Jacobian."""
     def broken(e, n, ts):
         return [e.op("mul", n.output, ts[0])]
-    monkeypatch.setitem(fwd_mod.JVP_RULES, "softmax", broken)
+    monkeypatch.setitem(fwd_mod.PUSHFORWARD_RULES, "softmax", broken)
     prog, inputs = ad.make("softmax_last", 0)
-    fd, ts, jt, fouts = fd_jvp_error(prog, inputs)
+    fd, ts, jt, fouts = fd_pushforward_error(prog, inputs)
     assert fd > 1e-2 and dot_error(prog, inputs, ts, jt, fouts) > 1e-2
 
 

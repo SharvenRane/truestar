@@ -24,12 +24,26 @@ import torch.nn.functional as Fn
 from torch import nn
 
 from . import formats as F
+from . import affine as A
 from . import kernels as Q
 from . import verify as V
 
 
 class QuantLinear(nn.Module):
-    """nn.Linear on a quantized kernel. Activations run in the model's float16 or bfloat16."""
+    """nn.Linear on a quantized kernel. Activations run in the model's float16 or bfloat16.
+
+    The first call per (rows, dtype) is checked against the float64 dequantized reference; each
+    ``KernelCheck`` is appended to ``.checks``, and a failure raises ``QuantKernelMismatchError``
+    while ``raise_on_error`` is True (the default).
+
+    Args:
+        lin: the Linear to quantize; ignored when ``qw`` is given.
+        spec: the format, a spec string for ``formats.parse`` or a ``Format``.
+        name: the layer name used in checks and errors.
+        verify: check the kernel on the first call per input shape and dtype.
+        qw: an already quantized weight; then ``bias`` is used instead of ``lin.bias``.
+        bias: the bias with ``qw``, or None.
+    """
 
     def __init__(self, lin: Optional[nn.Linear], spec, name: str = "", verify: bool = True,
                  qw: Optional[F.QuantWeight] = None, bias: Optional[torch.Tensor] = None):
@@ -49,15 +63,19 @@ class QuantLinear(nn.Module):
 
     @property
     def in_features(self) -> int:
+        """K, the input width of the quantized weight [N, K]."""
         return self.qw.shape[1]
 
     @property
     def out_features(self) -> int:
+        """N, the output width of the quantized weight [N, K]."""
         return self.qw.shape[0]
 
     def _apply(self, fn, *args, **kwargs):  # keep the packed weight on the module's device
         super()._apply(fn, *args, **kwargs)
-        probe = fn(torch.zeros(1))
+        # probe on the weight's own device: a dtype change (half, bfloat16) keeps the device, a move
+        # (cuda, cpu, to(device)) changes it; a CPU probe read every dtype change as a move to the CPU
+        probe = fn(torch.zeros(1, device=self.qw.data.device))
         if probe.device != self.qw.data.device:
             for k in ("data", "scale", "tensor_scale", "zero", "perm"):
                 t = getattr(self.qw, k)
@@ -67,12 +85,20 @@ class QuantLinear(nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``x W^T + b`` on the quantized kernel; x [..., K] gives [..., N].
+
+        Args:
+            x: activations [..., K] on CUDA, float16 or bfloat16.
+
+        Raises:
+            QuantKernelMismatchError: TS460 or TS461, when a checked call fails and ``raise_on_error`` is set.
+        """
         N, K = self.qw.shape
         shp = x.shape
         x2 = x.reshape(-1, K)
         if not x2.is_contiguous():
             x2 = x2.contiguous()
-        y, act = Q.quantized_matmul(x2, self.qw, inject=self.inject, return_act=True)
+        y, act = A.quantized_matmul(x2, self.qw, inject=self.inject, return_act=True)
         key = (x2.shape[0], x2.dtype)
         if self.verify and key not in self._seen:
             self._seen.add(key)
@@ -80,7 +106,7 @@ class QuantLinear(nn.Module):
             if not chk.matmul_ok:
                 inj = self.inject
                 chk.diagnosis = V.diagnose(
-                    self.qw, lambda e: Q.quantized_matmul(e.to(x2.dtype), self.qw, inject=inj),
+                    self.qw, lambda e: A.quantized_matmul(e.to(x2.dtype), self.qw, inject=inj),
                     x2.dtype)
             self.checks.append(chk)
             if not chk.ok and self.raise_on_error:
@@ -91,7 +117,12 @@ class QuantLinear(nn.Module):
 
 
 class RefQuantLinear(nn.Module):
-    """The format's promise in float64: dequantized weight, activations rounded exactly."""
+    """The format's promise in float64: dequantized weight, activations rounded exactly.
+
+    Args:
+        qw: the quantized weight; its dequantized float64 values are stored as buffer ``w``.
+        bias: the bias, stored in float64 as buffer ``b``, or None.
+    """
 
     def __init__(self, qw: F.QuantWeight, bias: Optional[torch.Tensor]):
         super().__init__()
@@ -100,6 +131,11 @@ class RefQuantLinear(nn.Module):
         self.register_buffer("b", None if bias is None else bias.detach().to(F.F64).clone())
 
     def forward(self, x):
+        """``x W^T + b`` in float64, x first rounded by the format's activation rule when it has one.
+
+        Args:
+            x: activations [..., K]; converted to float64.
+        """
         x = x.to(F.F64)
         if self.fmt.activations:
             x = V.quantize_act_ref(x, self.fmt)
@@ -120,14 +156,28 @@ def _set(model: nn.Module, name: str, mod: nn.Module):
 
 def from_quant_weight(qw: F.QuantWeight, bias: Optional[torch.Tensor] = None, name: str = "",
                       verify: bool = True) -> QuantLinear:
-    """A QuantLinear on an already quantized weight (an imported checkpoint, `quant/ckpt.py`)."""
+    """A QuantLinear on an already quantized weight (an imported checkpoint, `quant/ckpt.py`).
+
+    Args:
+        qw: the quantized weight.
+        bias: the bias, or None.
+        name: the layer name used in checks and errors.
+        verify: check the kernel on the first call per input shape and dtype.
+    """
     return QuantLinear(None, qw.fmt, name, verify, qw=qw, bias=bias)
 
 
 def quantize_model(model: nn.Module, spec, skip: Sequence[str] = ("lm_head",),
                    verify: bool = True) -> nn.Module:
     """A copy of model with every nn.Linear (except `skip`) on the quantized kernel for spec.
-    The model must already be on CUDA in float16 or bfloat16."""
+    The model must already be on CUDA in float16 or bfloat16.
+
+    Args:
+        model: the model; it is deep copied, not changed.
+        spec: the format, a spec string or a ``Format``.
+        skip: module names left unquantized, with everything under them.
+        verify: check each layer's kernel on its first call per input shape and dtype.
+    """
     q = copy.deepcopy(model)
     for n in _linears(model, skip):
         _set(q, n, QuantLinear(model.get_submodule(n), spec, n, verify))
@@ -136,7 +186,12 @@ def quantize_model(model: nn.Module, spec, skip: Sequence[str] = ("lm_head",),
 
 def format_reference(model: nn.Module, qmodel: nn.Module) -> nn.Module:
     """float64 copy of model in which each layer quantized in qmodel computes the format's exact
-    answer (same QuantWeight objects, so the same codes and scales the kernels read)."""
+    answer (same QuantWeight objects, so the same codes and scales the kernels read).
+
+    Args:
+        model: the unquantized model; it is deep copied to float64.
+        qmodel: the result of ``quantize_model(model, ...)``.
+    """
     r = copy.deepcopy(model).to(F.F64)
     for n, m in qmodel.named_modules():
         if isinstance(m, QuantLinear):
@@ -145,6 +200,11 @@ def format_reference(model: nn.Module, qmodel: nn.Module) -> nn.Module:
 
 
 def quant_layers(qmodel: nn.Module) -> List[QuantLinear]:
+    """Every ``QuantLinear`` in ``qmodel``, in ``modules()`` order.
+
+    Args:
+        qmodel: a model from ``quantize_model`` (any module works).
+    """
     return [m for m in qmodel.modules() if isinstance(m, QuantLinear)]
 
 
@@ -158,18 +218,33 @@ def _ce(logits: torch.Tensor, targets: torch.Tensor) -> float:
 
 @dataclass
 class Decisions:
+    """Top 1 changes between two sets of logits, from ``decisions``.
+
+    Args:
+        total: positions compared.
+        flips: positions whose top 1 changed.
+        near_ties: flips at positions where the reference's top 1 margin is within the tie bound.
+    """
+
     total: int
     flips: int
     near_ties: int
 
     @property
     def real(self) -> int:
+        """Flips that are not near ties."""
         return self.flips - self.near_ties
 
 
 def decisions(ref: torch.Tensor, other: torch.Tensor, tie: torch.Tensor) -> Decisions:
     """Top 1 changes of other against ref per position; a flip is a near tie when ref's top 1
-    margin is within `tie` (per position)."""
+    margin is within `tie` (per position).
+
+    Args:
+        ref: reference logits [..., V].
+        other: logits [..., V] of the same shape.
+        tie: per position tie bound, with one value per position of ``ref``.
+    """
     r = ref.reshape(-1, ref.shape[-1]).to(F.F64)
     o = other.reshape(-1, other.shape[-1]).to(F.F64)
     top2 = r.topk(2, dim=-1).values
@@ -181,6 +256,25 @@ def decisions(ref: torch.Tensor, other: torch.Tensor, tie: torch.Tensor) -> Deci
 
 @dataclass
 class FormatResult:
+    """Both verdicts of one format from ``compare``; ``as_dict`` is the reported form.
+
+    Args:
+        spec: the format spec.
+        weight_bytes: bytes of every quantized weight.
+        ce_float: cross entropy of the float64 float model.
+        ce_format: cross entropy of the float64 format reference.
+        kl_format: mean KL(float64 float model || format reference) per position.
+        format_flips: top 1 changes of the format reference against the float64 float model.
+        kernel_checks: every layer's ``KernelCheck``.
+        kernel_vs_format_flips: top 1 changes of the kernel model against the format reference.
+        kernel_vs_format_rel: largest logit difference of the kernel model against the format
+            reference, relative to the reference's largest magnitude.
+        ce_kernel: cross entropy of the kernel model.
+        baseline_rel: relative logit difference of the kernel model against the float16 model.
+        baseline_flips: top 1 changes of the kernel model against the float16 model.
+        layer_format_loss: per layer relative L2 change of its output from the format alone.
+    """
+
     spec: str
     weight_bytes: int
     # verdict (b): float64 format reference against the float64 float model, no kernel involved
@@ -200,15 +294,19 @@ class FormatResult:
 
     @property
     def kernel_ok(self) -> bool:
+        """True when every layer's kernel check passed (verdict a)."""
         return all(c.ok for c in self.kernel_checks)
 
     @property
     def codes(self) -> List[str]:
+        """The kernel checks' codes, sorted, then TS462 when the format flips real decisions, else TS463."""
         out = sorted({c.code for c in self.kernel_checks if c.code})
         out.append("TS462" if self.format_flips.real else "TS463")
         return out
 
     def as_dict(self) -> Dict:
+        """``{"format", "weight_bytes", "codes", "format_verdict", "kernel_verdict", "baseline_vs_fp16"}``,
+        JSON ready; ``baseline_vs_fp16.delta_ce_vs_fp16`` is None here (``compare`` fills it)."""
         d = lambda x: {"total": x.total, "flips": x.flips, "near_ties": x.near_ties}
         return {
             "format": self.spec, "weight_bytes": self.weight_bytes, "codes": self.codes,
@@ -241,7 +339,21 @@ def compare(model16: nn.Module, ids: torch.Tensor, specs: Sequence[str],
     """Both verdicts for each format on a causal LM `model16` (CUDA, float16 or bfloat16) and
     token ids [B, T]: logits at positions 0..T-2 score tokens 1..T-1.
 
-    `inject` maps a layer name to a kernel bug (tests and the study only)."""
+    `inject` maps a layer name to a kernel bug (tests and the study only).
+
+    Args:
+        model16: the causal LM on CUDA in float16 or bfloat16; called as ``model16(ids)`` returning logits.
+        ids: int64 token ids [B, T].
+        specs: the format specs to compare.
+        skip: module names left unquantized.
+        inject: ``{layer name: kernel bug}``, or None.
+        layer_inputs: also measure each layer's format loss on float64 inputs (``layer_format_loss``).
+
+    Returns:
+        ``{"ce_float64", "ce_fp16", "fp16_vs_float64_rel", "positions", "formats"}``; ``formats`` holds
+        one ``FormatResult.as_dict()`` per spec, with ``"_result"`` the ``FormatResult`` itself. Near ties
+        are flips where the reference margin is within 4 times the float16 noise at that position.
+    """
     targets = ids[:, 1:]
     f64 = copy.deepcopy(model16).to(F.F64)
     L64 = f64(ids)[:, :-1]

@@ -173,6 +173,23 @@ def _bytes(step, env) -> int:
     return total
 
 
+def error_ranking(p: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The profiled steps with a measured error, closest to their bar first: where precision is spent,
+    next to where time is spent."""
+    rows = [r for r in p["steps"] if r.get("error") and math.isfinite(r["error"]["ratio"])]
+    return sorted(rows, key=lambda r: -r["error"]["ratio"])
+
+
+def _error(step) -> Optional[Dict[str, Any]]:
+    """The step's error against float64 from the first (checked) call: {"error", "tolerance", "value",
+    "ratio"} of its output farthest from float64 relative to its bar (the region check, else the
+    kernel's own first call check), or None (not checked:
+    a library or fallback step, or a step only the end to end verdict judges). A first call answered by
+    a compile cache record carries the errors that record stored (runtime.step_error)."""
+    from .runtime import step_error
+    return step_error(step)
+
+
 def _lines(step) -> List[Dict[str, Any]]:
     out, seen = [], set()
     for n in step.nodes:
@@ -192,7 +209,7 @@ def profile_program(cp, inputs: Sequence[torch.Tensor], iters: int = 30, warmup:
     if cp.opts.device == "cpu":
         return _profile_cpu(cp, inputs, iters, warmup)
     if cp.opts.device != "cuda":
-        raise ValueError(f"truestar profile times CUDA and CPU steps; this program is compiled for "
+        raise ValueError(f"[TS1824] truestar profile times CUDA and CPU steps; this program is compiled for "
                          f"{cp.opts.device!r}")
     # the profile times each step of an ordinary call; an automatic graph replay has no steps to time
     auto, cp.auto_graphs = getattr(cp, "auto_graphs", False), False
@@ -332,6 +349,7 @@ def _profile_cpu(cp, inputs, iters: int, warmup: int) -> Dict[str, Any]:
                 "fused": step.kind == "kernel" and len(step.nodes) > 1,
                 "impl": getattr(step, "impl", None) or (getattr(step, "reason", None) and "fallback"),
                 "lines": _lines(step), "runs": 0, "by_call": {}, "bytes": timer.bytes.get(id(step), 0),
+                "error": _error(step),
                 "flops": _flops(plan, step, timer.rt) if timer.rt is not None else None}
         r["runs"] += 1
         r["by_call"][c] = r["by_call"].get(c, 0.0) + sec * 1000.0
@@ -459,6 +477,7 @@ def _summarize(cp, timer, spans, per_iter, plain_ms, busy_ms, host_ms, first, it
                 "fused": step.kind == "kernel" and len(step.nodes) > 1,
                 "impl": getattr(step, "impl", None) or (getattr(step, "reason", None) and "fallback"),
                 "lines": _lines(step), "calls": 0, "ms": [], "bytes": timer.bytes.get(id(step), 0),
+                "error": _error(step),
                 "flops": _flops(plan, step, rt) if rt is not None else None, "first": k}
         r["calls"] += 1
         r["ms"].append(ms)
@@ -540,7 +559,8 @@ def to_text(p: Dict[str, Any], top: int = 15) -> str:
              ""]
     if p.get("device") == "cpu":
         lines = head + lines[3:]
-    lines += [f"  {'share':>6} {'ms/call':>8} {'calls':>5}  {'kind':<8} {'shape':<11} {'GB/s':>6} {'TFLOP/s':>7}  ops  [line]"]
+    lines += [f"  {'share':>6} {'ms/call':>8} {'calls':>5}  {'kind':<8} {'shape':<11} {'GB/s':>6} {'TFLOP/s':>7} "
+              f"{'err':>8} {'of bar':>6}  ops  [line]"]
     for r in p["steps"][:top]:
         where = ", ".join(f"{_short(ln['file'])}:{ln['line']}" for ln in r["lines"][:3]) or "-"
         ops = " + ".join(r["ops"])
@@ -549,11 +569,22 @@ def to_text(p: Dict[str, Any], top: int = 15) -> str:
         gb = f"{r['gb_per_s']:.0f}" if r["gb_per_s"] is not None else "-"
         tf = f"{r['tflop_per_s']:.1f}" if r["tflop_per_s"] is not None else "-"
         share = f"{100 * r['share']:.1f}%" if r["share"] is not None else "-"
+        e = r.get("error")
+        err = f"{e['error']:.2e}" if e else "-"
+        bar = f"{100 * e['ratio']:.0f}%" if e and math.isfinite(e["ratio"]) else ("-" if not e else "inf")
         lines.append(f"  {share:>6} {r['gpu_ms']:8.4f} {r['calls']:>5}  {r['kind']:<8} {str(r['shape'] or r['impl'] or '-')[:11]:<11} "
-                     f"{gb:>6} {tf:>7}  {ops}  [{where}]")
+                     f"{gb:>6} {tf:>7} {err:>8} {bar:>6}  {ops}  [{where}]")
     if len(p["steps"]) > top:
         rest = sum(r["gpu_ms"] for r in p["steps"][top:])
         lines.append(f"  ... {len(p['steps']) - top} more steps, {rest:.4f} ms")
+    worst = error_ranking(p)
+    if worst:
+        lines += ["", "  error against float64 (first call; relative error, and its share of the step's bar):"]
+        for r in worst[:min(top, 5)]:
+            e = r["error"]
+            where = ", ".join(f"{_short(ln['file'])}:{ln['line']}" for ln in r["lines"][:2]) or "-"
+            lines.append(f"    {e['error']:.2e} ({100 * e['ratio']:.0f}% of bar {e['tolerance']:.1e})  %{e['value']}  "
+                         f"{' + '.join(r['ops'])[:48]}  [{where}]")
     lines += ["", "  by source line (ms per call; shared = in a kernel fused with other lines):"]
     for d in p["lines"][:top]:
         lines.append(f"    {_short(d['file'])}:{d['line']:<5} own {d['gpu_ms']:.4f}  shared {d['gpu_ms_shared']:.4f}  {d['text'][:60]}")

@@ -5,8 +5,10 @@
 settings and versions differ between two such files and which results are bitwise equal. This page
 states what has been measured on three GPUs, under exactly which conditions, and what has not.
 
-## What can be claimed (2026-11-24)
+## What could be claimed on the 0.2 code (2026-11-24)
 
+> These rows were measured on the 0.2 code (commits a73d121 and 9a9ad96); 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows.
+>
 > On an NVIDIA RTX 5070 Ti (Blackwell, compute capability 12.0, 70 SMs, Windows, driver 610.47,
 > CUDA 12.8) and a Tesla T4 (Turing, compute capability 7.5, 40 SMs, Linux, driver 580.178.04,
 > CUDA 13.0), both with PyTorch 2.11.0 and Triton 3.7.1, Truestar's compiled float32 outputs with
@@ -20,11 +22,50 @@ states what has been measured on three GPUs, under exactly which conditions, and
 > The same claim does not hold for: float16, bfloat16 and TF32 (the two architectures compute them
 > with different instructions, and the T4 has no TF32); resnet18 (its convolutions are cuDNN calls
 > inside the compiled program); a different Triton version (Triton 3.6.0 on the same T4 changed the
-> transformer and decode step bits); AMD, Apple and Intel GPUs, Ampere, Ada and Hopper, which have
-> not been run. Truestar does not claim bitwise equality with PyTorch or with float64; its compiled
+> transformer and decode step bits); AMD, Apple and Intel GPUs in this mode (the cross vendor mode is
+> docs/CROSS_VENDOR.md). Ampere (A10G), Ada (L4, L40S) and Hopper (H100) ran later for the float32
+> MLP and transformer rows (Not run, below). Truestar does not claim bitwise equality with PyTorch or with float64; its compiled
 > results are checked against float64 within a stated bound.
 
-The tagline "the same answer on every chip" is a goal. This table is the claim. Across vendors (an RTX
+**The rows above predate CODEGEN 22 (2026-12-01).** Since CODEGEN 22 every float32 exp of a kernel
+expression is `_ts_exp` (x log2 e from a two part constant, one IEEE fma and one add around the same
+`ex2.approx` that `tl.exp` used), so the bits of float32 kernel expressions with exp
+(row softmax, exp divided or scaled) changed once; the fused attention kernels did not change with
+CODEGEN 22. The fingerprint files above are of the old code. One T4 and PC fingerprint rerun in the end pass (a hash run, no timing) replaces them.
+Until then the cross NVIDIA claim for default mode exp kernels rests on the pin below.
+
+**Pin:** `tests/test_xnvidia_default.py` checks committed output hashes
+(`docs/cross_chip/xnvidia_default.json`) of six deterministic float32 kernels on any NVIDIA GPU:
+x sigmoid(x), a row softmax, exp(4x), exp(x) / (y y + 1), float32 attention and a float32 linear,
+inputs from the portable draw. Measured 2026-12-01 with Triton 3.7.1 on the RTX 5070 Ti (sm_120) and a Tesla
+T4 (sm_75, Kaggle, torch 2.11.0+cu130): the five cases that build on both (x sigmoid(x), softmax, exp(4x),
+exp(x) / (y y + 1), the linear) gave the same hashes on both GPUs and the same bits run to run. The cross
+GPU exp evidence is the three of them that run `_ts_exp`: the softmax, exp(4x) and exp(x) / (y y + 1)
+(x sigmoid(x) runs tl.sigmoid and the linear no exp): `_ts_exp`'s fma and add kept their default mode bits
+equal across the two architectures. Float32 attention did not build on
+the T4 with the untuned default config (120 KiB of shared memory against sm_75's 64 KiB; Triton's
+OutOfResources escaped the build). Since 0.3 that error is never raw: a default or
+pinned config over the GPU's shared memory takes the largest smaller config with the same bits
+(`triton_backend.same_bits_shrinks`: fewer pipeline stages, and for attention fewer query rows per
+program while BM stays at least 16 x num_warps, the key block and warps unchanged; below that the warps
+split the key axis and the row sums take another tree: 215882 elements differed at BM 32
+for float32 d64), else TS700 names the need and the device limit. `tests/test_shared_fit.py` compares
+every candidate's output bits with the default config's on the GPU it runs on. On the T4 (Kaggle, CODEGEN 24, commit d27fa943) the attention row then ran the fitted config BM 64 with 3
+stages and gave other bits than sm_120 (468cd075 against eb60507a), although that config gives the default
+config's bits on sm_120: float32 attention (three float16 tensor core products) is measured NOT equal between
+sm_75 and sm_120, and the cross NVIDIA statement covers the five other cases only (the cause, likely the
+tensor core instruction shape of sm_75, is not isolated). The attention backward on sm_75 only (owner call 12-01) takes its own
+smaller tile table (compiler/attention_bwd.py TILES_SM75), in every dtype, because the shared tables need
+66 to 115 KiB of shared memory there against the T4's 64 KiB: the T4's backward bits therefore differ from
+other GPUs' (as its float32 forward already does), are fixed by shapes and dtype, and are checked by the
+first call. Only the sm_75 rule selects it (the tensors' own device, and in the torch free runtime the
+planned target's compute capability): sm_80 and newer never take that table, and a newer GPU whose own
+table is over its shared memory at one stage keeps its tiles and is refused with TS700. The sm_75 forward
+blocks (at most 64 x 32, 4 warps, 1 stage) are planned the same way by the torch path and the torch free
+runtime. The 0.3 tiles have not been rerun on Ampere, Ada or Hopper.
+
+"The same answer on every chip" is the goal, not the claim (the README no longer uses it as
+the tagline). This table is the claim. Across vendors (an RTX
 5060 and a Radeon 780M), the cross vendor mode gives the same bits for all 19 kernel cases, half
 precision and attention included: docs/CROSS_VENDOR.md.
 
@@ -125,8 +166,12 @@ run on it.
 
 ```
 truestar fingerprint --json mine.json --fresh-cache
-truestar fingerprint compare docs/cross_chip/fp2_rtx5070ti.json mine.json
+truestar fingerprint compare theirs.json mine.json
 ```
+
+Compare two fingerprints of the same Truestar version from two GPUs. The files in docs/cross_chip are
+of the 0.2 code: a 0.3 fingerprint differs from them in every row (other code, not another GPU), and
+`compare` then reports the claim as not tested.
 
 Filters: `--cases mlp,transformer,resnet18,llama_step` (plus the three `legacy_*`), `--dtypes
 float32,tf32,float16,bfloat16`, `--batches 1,7,64,256`, `--arms
@@ -141,8 +186,10 @@ for Truestar arms every launch config with its source (`default`, `tuned`, `cach
 `pinned`), the library ops and the compile time. Per row: sha256 of every output, of a second call,
 of row 0, and the error against float64.
 
-`compare` exits 1 only when a deterministic row differs (TS743); every other difference is listed
-with its key: environment (TS747), settings (TS745), arms without a claim (TS746), rows in one file
+`compare` exits 1 only when a deterministic float32 row (TF32 off) differs between two files of the
+same Truestar version and commit (TS743), the claim this page states; every other difference is listed
+with its key: environment (TS747), settings (TS745), rows without a claim (TS746: other arms,
+deterministic float16, bfloat16 and TF32, files of different Truestar code), rows in one file
 only (TS748), different inputs (TS744). Python: `truestar.fingerprint.run(...)`,
 `truestar.fingerprint.compare_files(a, b)`.
 
@@ -158,6 +205,11 @@ only (TS748), different inputs (TS744). Python: `truestar.fingerprint.run(...)`,
 
 ## Not run
 
-Ampere (sm_80, sm_86), Ada (sm_89), Hopper (sm_90), datacenter Blackwell (sm_100), AMD ROCm, Apple MPS,
-Intel XPU, CPU rows, other drivers on the same GPU, Triton other than 3.6.0 and 3.7.1, PyTorch other
-than 2.11.0, the new cases on the 5060 Laptop, models with control flow, training steps.
+Run later (2026-11-24, commit 9a9ad96, research run `xchip`): A10G (sm_86), L4 and L40S (sm_89) and
+H100 (sm_90) against the RTX 5060 Laptop, PyTorch 2.11.0 and Triton 3.7.1: every float32 MLP and
+transformer row bitwise equal on all five; float16, bfloat16 and TF32 rows split sm_86 and sm_89
+from sm_90 and sm_120 (docs/PORTABLE_TC.md explains and closes it). Across vendors: docs/CROSS_VENDOR.md.
+
+Still not run: A100 (sm_80) and datacenter Blackwell (sm_100) hardware, AMD datacenter GPUs, Apple
+MPS, Intel XPU, CPU rows, other drivers on the same GPU, Triton other than 3.6.0 and 3.7.1, PyTorch
+other than 2.11.0, models with control flow, training steps.

@@ -1,4 +1,4 @@
-# Derived tolerances (`truestar.assert_close`)
+# Derived tolerances (`truestar.assert_derived_close`)
 
 Pain R6 (research round 3): every test suite picks `atol` and `rtol` by hand. Too tight and it fails
 correct code that sums in another order or uses TF32; too loose and it passes broken kernels.
@@ -8,7 +8,7 @@ reduction and an elementwise add get the same tolerance) or about the device pol
 ```python
 import truestar
 
-truestar.assert_close(lambda x: torch.softmax(x, -1), (x,), my_softmax(x))   # no rtol, no atol
+truestar.assert_derived_close(lambda x: torch.softmax(x, -1), (x,), my_softmax(x))   # no rtol, no atol
 rep = truestar.close_report(my_ref, (a, b), out)    # the same check, returning the report
 print(rep.ok, rep.message())
 ```
@@ -57,7 +57,7 @@ these inputs in this precision. Truestar answers it per element, from `fn` itsel
    * layer, group, instance (batch) and RMS norm: a stable algorithm (two pass or Welford) whose
      mean and sum of squared deviations carry that two tier sum error, propagated to first order
      through the subtraction, the variance and rsqrt; a one pass variance with a large mean
-     (E[x^2] - E[x]^2) is outside it and fails, as it must (`kernelbench.ln_one_pass`);
+     (E[x^2] - E[x]^2) is outside it and fails, as it must (`kernelcases.ln_one_pass`);
    * softmax and norms in half types: float32 inside, one rounding to the output dtype;
    * convolutions, variance: their own rules;
    * data movement, selection, max and ReLU: exact.
@@ -88,6 +88,11 @@ ref|`. So the rounded run itself always passes, a near tie the rounded run flips
 broad accuracy loss (float16 accumulation, TF32 where IEEE float32 was required) fails even when each
 element alone is small. NaN and infinity must sit exactly where float64 has them, except where the
 working dtype itself overflows in the rounded run (then a finite and an infinite answer both pass).
+The compiler's first call kernel check (`compare_numpy`, `compare_torch` and `compare_chunked` in
+`kernel/verify.py`) applies it too: an infinity passes where the float64 value has its sign and,
+within the tolerance, is at least half an ulp past the largest value of the dtype the output is
+stored in (3.4028235677973366e38 for float32, 65520 for float16); any other infinity where float64 is
+finite is refused.
 
 **Policy** (`truestar.tolerance.policy_for`): float16 and bfloat16 accumulate in float32; TF32
 follows torch's flags on CUDA and is off on the CPU; `tf32=` and `accumulate=` override.
@@ -110,7 +115,7 @@ while cached; an in place write bumps the version and misses. `truestar kernel` 
 
 ## Measured (2026-11-24, `scripts/bench_tolerance.py --draws 5 --cuda`)
 
-`truestar.kernelbench`: 36 CPU kernels whose bug shows on the example input (matmul, attention,
+`truestar.kernelcases`: 36 CPU kernels whose bug shows on the example input (matmul, attention,
 softmax, layer norm, row sums, elementwise; correct ones in other orders or policies, wrong ones with
 tails, mask edges, float16 accumulation, racy lost updates, wrong epsilon, one pass variance, wrong
 constants) plus 2 correct CUDA GEMMs (cuBLAS float16, float32 under TF32 flags), 5 input draws each:
@@ -118,7 +123,7 @@ constants) plus 2 correct CUDA GEMMs (cuBLAS float16, float32 under TF32 flags),
 
 | checker | false fail | false pass |
 |---|---|---|
-| `truestar.assert_close` | 0.0% (0) | 5.9% (5) |
+| `truestar.assert_derived_close` | 0.0% (0) | 5.9% (5) |
 | `torch.testing.assert_close`, reference in the same dtype | 32.4% (34) | 0.0% (0) |
 | `torch.testing.assert_close`, float64 reference cast to the dtype | 23.8% (25) | 0.0% (0) |
 | `allclose(rtol=1e-2, atol=1e-2)` (KernelBench) | 0.0% (0) | 28.2% (24) |
@@ -134,9 +139,10 @@ reference computed by the same kernel order; the same setting false fails 32% of
 
 ## `truestar check` scoring (whole tensor, element and slice)
 
-`truestar check` does not run the derived tolerance above on every module: it would cost one float64
-error model derivation per module and backend. It scores each module output against the float64
-reference with two measures (`src/truestar/compare.py`):
+`truestar check` scores each module output against the float64 reference with two fixed measures
+(`src/truestar/compare.py`), and since 2026-11-30 judges every replayed leaf module that passes
+them by the derived tolerance above as well (section "Derived bound on leaf modules" below). The
+fixed measures:
 
 * **Aggregate:** `||a - b|| / ||b||` over the tensor, against the module's threshold. The threshold
   is a fixed floor per precision (float32 1e-4, TF32 5e-3 for modules that run a matmul or a
@@ -183,6 +189,90 @@ on the tensor's scale; values below `rms / 32` are judged on that floor, so a bf
 1/1000 of the tensor's scale can still be wrong unseen. Gradients (`truestar check --backward`) keep
 the aggregate measure only (docs/GRAD_CHECK.md).
 
+### Derived bound on leaf modules (TS017, 2026-11-30)
+
+The fixed floors are far above what a correct kernel errs by: a bfloat16 Linear rounds each output
+by at most 2^-8 of its value and the bfloat16 local limit is 0.32, so a row that is ten roundings
+off passes them, and in float32 so does a row 500 roundings off. `src/truestar/checkbound.py` adds
+the derived bound to every replayed module whose fixed verdict is OK, on eager torch backends that
+are not simulated, in eval mode: every leaf, and every parent with ops of its own (a residual add, a
+reshape and scale) whose children all passed; a parent's derivation covers its whole subtree from
+its own inputs, so a bug in its own code is judged against everything a correct run of it can do.
+A parent with a flagged child is not judged by the bound (the child is named), but it is still
+replayed and judged by the fixed floors, so a divergence of its own is still named (TS010).
+
+* the reference is the module in float64 on the very inputs the backend got (rounded to the model
+  dtype, widened exactly), so an ill conditioned module (TS015) is not blamed;
+* element: `|out - ref| <= lambda sigma + |rounded - ref| + 1 ulp`, the bound of `assert_derived_close`;
+* slice: for every index of every dim, for every window of 32 contiguous elements of a 1-D output
+  (aligned and shifted by 16, so a tail tile at any offset fills one), and for the whole output, the
+  rms error over the rms of `max(sigma, ulp / 2)` is at most `max(2, lambda / sqrt(n))` for a slice
+  of n elements;
+* a module with an op that has no error model (`Tolerance.unknown_ops`) is not judged, and neither
+  is a convolution on a GPU backend, or a parent with one inside: cuDNN picks transform algorithms
+  (Winograd, FFT) whose error is
+  spread over the output (a clean float16 conv on an RTX 5060 had 41 of 57600 elements up to 5x over
+  the per element bound, 701 ulps), so the fixed floors alone judge it;
+* over the bound is SUSPECT with TS017 (exit 1), never DIVERGENT; `TRUESTAR_CHECK_BOUND=off` skips it.
+
+The error model of a CUDA backend is CUDA's: TF32 for matmuls and for convolutions each as
+torch's own flag says (cuDNN's is on by default, the matmul one is not), and the reduced precision
+split K of cuBLAS when torch allows it (on by default for float16 and bfloat16); the derivation
+itself runs on the CPU.
+
+**Measured (2026-11-30, CPU, torch 2.11, `tests/test_check_bound.py` and the probe it came from).**
+A planted row (output row 5 of a 64 x 64 by 256 Linear) scaled by 1 + m x the measured rms rounding
+of that Linear (float32 1.4e-7, float16 2.1e-4, bfloat16 1.7e-3):
+
+| plant | float32 | float16 | bfloat16 |
+|---|---|---|---|
+| none (clean) | 0.06 | 0.23 | 0.23 |
+| row 3x | 0.14 | 0.67 | 0.70 |
+| row 10x | 0.40, not caught | 1.93, caught | 1.97, caught |
+| row 30x | 1.20, caught | 5.8, caught | 5.8, caught |
+| one element 30x | 0.06 | 0.74 | 0.81 |
+| one element 100x | 0.21, not caught | 2.61, caught | 2.63, caught |
+
+Numbers are the worst element or slice error over its limit (caught above 1). The fixed floors
+alone miss every one of these plants. Also caught at 10 roundings in bfloat16 (tests in
+tests/test_check_bound.py): a tail tile of 64 of 512 elements of a 1-D output, with alternating
+signs so the lean test (TS961) stays quiet; a row of a parent's own residual add.
+
+On CUDA (RTX 5060 laptop, torch 2.11, the same plant, 2026-11-30): with torch's default flags a
+float16 or bfloat16 row is caught at 30x (10x: 0.69 and 0.71; 30x: 2.1), because those flags allow
+cuBLAS to round every partial sum; with `allow_fp16_reduced_precision_reduction` and the bfloat16 one
+off it is caught at 10x (1.9 and 1.96), as on the CPU. A float32 row is caught at 100x (30x: 0.94).
+The clean models above stay inside their bound with either setting. Clean models (an MLP, a TransformerEncoderLayer, a conv net
+with batch norm, LayerNorm, SiLU, Tanh and Softmax, resnet18) in float32, float16 and bfloat16:
+every module inside its bound, the largest at 0.29 of it. Cost on resnet18 (2 x 3 x 64 x 64, CPU):
+0.2 to 0.6 s check without the bound; 1.5 to 1.9 s with it on 69 modules (60 leaves, 8 blocks and
+the model), 0.8 to 1.4 s when it judged the 60 leaves only.
+
+Gap: in float32 the accumulation term of the error model (the chunked running sum bound of
+`_partial_sum_sigma`) is about 25x the measured error of a K = 64 product, so a float32 row needs 30
+roundings and a float32 element more than 100 to be caught; `test_row_ten_roundings_off_in_float32`
+is a strict xfail that turns red when the model is tightened. That is the same bound the compiled
+executor's kernel check reads.
+
+### The reference stays float64 through the model's own casts (TS018, 2026-11-30)
+
+A Hugging Face RMSNorm computes in `hidden_states.to(torch.float32)`; softmax takes
+`dtype=torch.float32`; heads call `.float()`. In the float64 reference run those were downcasts, so
+from there the reference was float32 math and shared a float32 backend's rounding (a float32 CPU
+replay of such a norm measured an error of exactly 0). The reference run now goes through
+`truestar.keep64.KeepFloat64`: an op that narrows a float64 input through a `dtype=` argument to a
+dtype at least as precise as the model's (epsilon, largest finite value and smallest normal all covering it) gets float64 instead, and the report carries TS018 (info)
+with the ops it kept. A cast less precise than the model's dtype (fake quantization, or float16 in a bfloat16 model, whose range is smaller) is kept as
+written; an op that meets a float64 tensor and a narrower one gets both in float64 (exact; the HF
+rotary `inv_freq.float() @ position_ids.float()`). Where the model's code needs a narrower dtype the
+mode cannot widen it, and TS018 names each place: in place copies and in place ops into a narrower
+tensor, `out=` buffers of a narrower dtype, and `view(dtype)` bit tricks, whose float64 input is
+first rounded to the model's dtype (or the float of the view's size) so the bits mean what the
+model meant. If the kept run raises, the float64 reference is rerun without keeping and TS018 says
+so; only a reference that cannot run in float64 at all falls back to the model's dtype (TS003). `TRUESTAR_CHECK_KEEP64=off` restores the old behaviour.
+PyTorch's own CPU float64 kernels are still the reference's arithmetic, so their bugs (a float64
+`sqrt` that is not correctly rounded, docs/RANDOM.md) are inherited.
+
 ## Cross check against FPTaylor (2026-11-25)
 
 `scripts/bound_crosscheck.py` checks the derived bounds above against FPTaylor (MIT,
@@ -196,7 +286,7 @@ float64 evaluation the pointwise check uses. The op model is the one Truestar st
 roundoff for arithmetic and square root, `TRANSCENDENTAL_ULPS` (4) unit roundoffs for exp, log,
 tanh, rsqrt, expm1 and log1p, float32 inside reductions for half types.
 
-Per formula and output it reports Truestar's largest `assert_close` bound over a grid of the box
+Per formula and output it reports Truestar's largest `assert_derived_close` bound over a grid of the box
 (about 4000 to 8000 points, corners included), FPTaylor's bound and their ratio, and two pointwise
 checks against the first order worst case of the same op model (every op's error chosen against
 the result, by autograd): the default 8 run bound, and a 64 run bound that removes the sampling
@@ -221,7 +311,7 @@ softmax in float32 alone 44 min over 13 box pieces).** 92 rows (formula, dtype, 
 
 | result | rows |
 |---|---|
-| Truestar `assert_close` bound under FPTaylor's sound bound (`BELOW`, `REL_BELOW`) | 0 (the planted 1 - exp(x) against -expm1(x) rows are, as they must be) |
+| Truestar `assert_derived_close` bound under FPTaylor's sound bound (`BELOW`, `REL_BELOW`) | 0 (the planted 1 - exp(x) against -expm1(x) rows are, as they must be) |
 | ratio Truestar / FPTaylor | 3.8 to 104; elementwise 16 to 76, layer norm and softmax 9 to 18 in float32 and 48 to 104 in half types, dot products 11 to 24, AdamW 8 to 12 |
 | over 100x (`LOOSE`) | 4: softmax outputs 0 and 3 in float16 and bfloat16 (101x to 104x) |
 | 64 run bound under the pointwise first order worst case (`MODEL_BELOW`) | 0; lowest ratio 1.79 (AdamW parameter, float16) |
@@ -257,7 +347,7 @@ Findings:
 
 ## Operator local bounds for comparing two stacks (2026-11-24)
 
-`truestar.opbounds` answers a narrower question than `assert_close`: two stacks that are not bitwise
+`truestar.opbounds` answers a narrower question than `assert_derived_close`: two stacks that are not bitwise
 reproducible (two engines, two GPUs, two batch sizes) ran the same operator on the same inputs and
 got different bits; is that rounding? Each operator is bounded on its own inputs, with no
 propagation from earlier ones (research item 1.6; per operator bounds as in arXiv 2510.16028):
@@ -303,7 +393,9 @@ bound this page derives (Method above), from the computation the check covers:
   error model runs give every op result the error a correct kernel can make there, propagated
   through the rest of the program (through the backward and the optimizer of a training step).
   The output passes within `lambda sigma + |rounded - ref| + 1 ulp + 1e-3 u rms(ref)` per element and
-  its RMS limit. Accepted outputs are listed in `cp.derived_accepts`.
+  its RMS limit. Accepted outputs are listed in `cp.derived_accepts` and named by a TS784
+  warning (a call that writes the caller's state logs them to `truestar.verify` instead), in every
+  rule that reaches the bound ("bar" and "derived"), never silently.
 * **Region** (`GroupCheck._within_derived`): the same, with `fn` the region's own IR ops from the
   region's inputs.
 * **Kernel** (`kernel/verify.py check_outputs`, `kernel/compiler.py _derived_runs`): the kernel IR
@@ -315,6 +407,28 @@ bound this page derives (Method above), from the computation the check covers:
   from float64 by both roundings; 2026-11-28). Only for
   kernels that compute in float32 (float32, float16 and bfloat16 kernels: their math is float32); a
   float64 kernel keeps its fixed tolerance.
+* **Kernel sums of computed terms** (`kernel/verify.py computed_sum_outputs`, `term_error_expr`,
+  2026-12-01). A float32 sum whose terms are loads or one product of loads is judged by the sum
+  bound of its additions alone. A sum whose terms are computed (an LSTM projection fused with its
+  cell, `sigmoid(o) * tanh(c) * w`) also carries each term's own rounding, so it is held to the sum
+  bound PLUS the sum over its terms of a worst case bound on each term's error, on top of the fixed
+  tolerance and its rescues (which never lift it). The term bound is built as an IR expression and
+  evaluated by the float64 reference: each node carries its operands' bounds through it (exactly for
+  monotone functions, `|a| e_b + |b| e_a + e_a e_b` for a product, a guarded quotient rule) and adds
+  its own rounding: `u` for IEEE add, sub, mul, div and sqrt, `2 TRANSCENDENTAL_ULPS u` for exp,
+  sigmoid, tanh, log, erf, expm1, rsqrt, cos and sin, plus the `|x| u` that the `ex2(x log2 e)`
+  argument rounding adds to exp (times `1 - sigmoid(x)` for sigmoid) and an absolute `8 u` for log.
+  Exp and sigmoid also carry `|x|` times the relative error of log2 e
+  rounded to float32 (0.22 u, one way), and sigmoid is bounded from its parts, `(1 - sigmoid(x))`
+  times exp's bound plus the add's `u` plus Triton's approximate division (2 ulps, `4 u`); a probe at
+  `x log2 e` just above 64 had tl.exp and tl.sigmoid 1.05x over the bound without them. Since
+  CODEGEN 22 a float32 kernel's own exp forms `x log2 e` from a two part constant
+  (`triton_backend.EXP_SOURCE`), so its argument is rounded once to nearest and no longer leans
+  (the TS960 lean test refused a correct exp over x in [44.36, 44.6]); the bound keeps the
+  constant's term for tl.sigmoid and backends that multiply by the float32 constant.
+  No independence is assumed, so transcendental errors that lean one way are covered. Terms with a
+  nested reduction or a selection on a rounded value keep the fixed tolerance; an element whose term
+  bound is not finite (a divisor within its error) is judged by the fixed tolerance alone.
 
 * **Cut at verified outputs** (`CompiledProgram._cut_verdict`). An output over its derived bound
   that is computed from other outputs which passed theirs is judged again from them: the part of

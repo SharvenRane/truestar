@@ -132,6 +132,8 @@ Codes never change meaning once released. They appear in the agent JSON, in the 
 | TS014 | error | module_replay_failed | a module raised when replayed alone on the backend |
 | TS015 | warning | ill_conditioned | truestar check: a module's own error is over threshold but within 10x what the exact float64 math shows when its inputs and weights, rounded to the model dtype, move by one rounding of the arithmetic a correct kernel uses; SUSPECT, not DIVERGENT |
 | TS016 | warning | threshold_lifted_by_noise | A module's own error is over the 0.1 divergent cap and over twice its noise floor, and is not divergent only because that measured noise floor (a correct run of the module in this precision) lifted its threshold: the backend is within 10x of a correct run, which is all the check can say |
+| TS017 | warning | over_derived_bound | truestar check: a leaf module within its fixed threshold is over the derived per element or per slice bound of a correct kernel (float64 math on the same rounded inputs); SUSPECT, the layer's `bound` field has the verdict |
+| TS018 | info | reference_cast_kept_float64 | truestar check: the model's own narrowing casts were kept in float64 in the reference run; in place copies into narrower tensors are named |
 | TS020 | error | model_file_invalid | model file missing, failing to import, or lacking get_model() / get_inputs() (exit 2) |
 | TS021 | error | usage_error | invalid command line or tool arguments (exit 2), or a `truestar.options` setting that names no user switch or a value outside its choices |
 | TS023 | error | bad_call | a parameter tree without a layer's entry, a layer input of the wrong width, a step called without its TrainState, a layer built with a size below 1 or an unknown dtype, export of something that is neither a torch module nor a native function |
@@ -149,6 +151,8 @@ Codes never change meaning once released. They appear in the agent JSON, in the 
 | TS566 | error | dawn_probe_divergent | `truestar.webgpu.dawn`: a single op compute shader on Dawn is off beyond the bar for its precision; reserved, not emitted yet (the `webgpu/dawn.py` docstring promises it) |
 | TS420 | error | memory_budget_exceeded | compiler: a program's planned peak memory exceeds `memory_budget`; raised as `truestar.compiler.memory.MemoryBudgetError` before any launch, naming the line at the peak and the largest batch that fits (docs/MEMORY.md) |
 | TS421 | error | recompute_not_bitwise | compiler: a recomputed value is not bitwise equal to the stored one; raised as `truestar.compiler.runtime.RecomputeMismatchError`, result not returned (docs/MEMORY.md) |
+| TS422 | error | batch_split_refused | compiler: `split_batch` cannot run the program in blocks of rows along its batch symbol (not compiled with deterministic=True, an output without the batch axis, or the symbol inside a shape expression) (docs/MEMORY.md) |
+| TS423 | error | batch_split_not_bitwise | compiler: a call split into blocks of rows did not give the bits of the unsplit call; the result is not returned (docs/MEMORY.md) |
 | TS160 | error | port_divergence | `truestar port`: a candidate module computes differently from its mapped reference module on the same inputs |
 | TS161 | warning | port_suspect | `truestar port`: a candidate module's own difference is above float32 noise but below the divergent cutoff |
 | TS162 | error | weights_unmatched | `truestar port`: a weight one forward reads has no counterpart in the other model (a dropped adapter) |
@@ -238,8 +242,9 @@ wrong only on CUDA (shortened: the cpu backend entry and `skipped` are cut):
 
 `truestar mcp` speaks the Model Context Protocol over stdio (newline delimited `JSON-RPC 2.0`). It uses
 the official `mcp` Python package when that is installed and otherwise a builtin server with no
-dependencies; `--impl sdk` or `--impl builtin` forces one. The sdk transport needs mcp 1.x; with mcp 2.x
-installed, auto picks builtin and `--impl sdk` exits 2 naming the installed version. Both expose the same
+dependencies; `--impl sdk` or `--impl builtin` forces one. The sdk transport takes mcp 1.10 and later, through the
+1.x Server decorators or the 2.x `on_list_tools`/`on_call_tool` handlers; when the installed mcp has
+neither, auto picks builtin and `--impl sdk` exits 2 naming the installed version. Both expose the same
 tools:
 
 | tool | arguments | returns |
@@ -254,6 +259,11 @@ tools:
 | `diff` | `recorded_path` (required), `current_path` (omit to replay here), `model_path`, `backend`, `repro_dir`, `write_repro`, `strict`, `timeout_s` | the `diff` agent JSON (docs/RECORD_DIFF.md) |
 | `verify_kernel` | `reference_path`, `candidate_path` (both required), `device`, `dtypes` (list), `shapes` (default true), `timeout_s` | the `kernel` agent JSON (docs/KERNEL_CHECK.md) |
 | `export_model` | `model_path`, `output_path` (both required), `static_batch`, `max_batch`, `second_batch`, `tolerance`, `decompose`, `timeout_s` | `status` `written` or `refused`, `artifact` (`path`, `bytes`, `format_version`, `program_hash`, `evidence`), `stdout`, `stderr`, `next_actions` |
+| `verify_foreign_kernel` | `reference_path` (required), `candidate_path` (optional with `compile_mode`), `compile_mode`, `device`, `protocols` (list), `timeout_s` | the `verify` agent JSON (docs/VERIFY.md) |
+| `first_divergence` | `a_path`, `b_path` (both required), `reference_path`, `order`, `timeout_s` | the `firstdiff` agent JSON (docs/BISECT.md) |
+| `bits_check` | `bits_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `bits check` agent JSON (docs/BISECT.md) |
+| `migrate_check` | `recorded_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `migrate-check compare` agent JSON (docs/MIGRATE_CHECK.md) |
+| `evalcert_check` | `certificate_path`, `harness_path` (both required), `device`, `timeout_s` | the `evalcert check` agent JSON (docs/EVAL_CERT.md) |
 
 Results carry the document both as `structuredContent` and as JSON text in `content`. `isError` is
 true only when the tool could not do its job (exit 2, bad arguments, a crashed repro), never because a
@@ -296,6 +306,7 @@ Each entry of a backend's `layers` in the full `--json` report also carries:
 | field | type | meaning |
 |---|---|---|
 | ill_conditioned | object or null | TS015 evidence: unit_roundoff, arithmetic, perturbed_rel_err, perturbed_local_err, amplification, own_rel_err, factor, seeds |
+| bound | object or null | TS017 verdict of the derived per element and per slice bound (leaf modules within the fixed floors, eager torch backends): ok, worst (element or slice), ratio, at, bad_elements, elements, max_ulps, slice_ratio, slice_limit, seconds |
 
 ## Invariance (added 2026-11-24)
 
@@ -413,6 +424,7 @@ Fields and method: [PROFILE.md](PROFILE.md). Exit code 0, or 1 when a step run h
 | TS800 | error | graph_capture_refused | a compiled program could not be recorded into a CUDA graph; nothing ran in its place |
 | TS801 | error | graph_replay_mismatch | the recorded graph gave other bits than the verified call; refused |
 | TS802 | error | graph_bound_input_swapped | an input bound by address was not the tensor the graph was recorded with |
+| TS803 | warning | l2_persist_graph_without_window | inside truestar.l2_persist a graph recorded before the block replayed without the L2 window; same bits |
 
 ## `truestar range` documents (added 2026-11-24)
 
@@ -454,7 +466,8 @@ stays 1.
 `truestar kernel ref.py cand.py --format agent` emits the same envelope with `"command": "kernel"`:
 `reference`, `candidate` (with `source`), `device`, `variants` (one entry per input variant: `name`,
 `kind` among base, shape, family, stride, dtype, repeat; `status`, `code`, `message`, `worst_ulps`,
-`worst_ratio`, `location`), `variant_counts`, `first_failure`, `blamed_op` (`op`, `index`, `total`,
+`worst_ratio`, `location`), `variant_counts`, `numerics` (the verdict on the numbers alone: `ok`, `overflow`
+(TS210: a right calculation left its dtype's range, so an output is not the answer) or `divergent`), `first_failure`, `blamed_op` (`op`, `index`, `total`,
 `message`) or `op_note`, `seconds`. `next_actions` kinds: `inspect_candidate` (file and line of the
 candidate, the code and variant), `inspect_op`, `make_deterministic`, `rerun`. Method and limits:
 docs/KERNEL_CHECK.md; the tolerance: docs/TOLERANCE.md. Additive, so `schema_version` stays 1.
@@ -465,6 +478,7 @@ docs/KERNEL_CHECK.md; the tolerance: docs/TOLERANCE.md. Additive, so `schema_ver
 | TS201 | error | kernel_shape_failure | the candidate raises on a shape the reference accepts |
 | TS202 | warning | kernel_nonfinite_mismatch | NaN or infinity in the inputs is handled differently from the float64 reference while every finite element is right; a verdict of its own, not a wrong number |
 | TS203 | warning | kernel_nondeterministic | the same inputs give different bits from run to run |
+| TS210 | warning | kernel_range_overflow | a right float32 calculation leaves the float32 range partway where float64 does not (the candidate in float64 matches the reference); the first op past the range is named; `numerics` is `overflow` |
 | TS204 | error | kernel_stride_dependent | wrong on non contiguous inputs while contiguous inputs are right |
 | TS205 | error | kernel_unwritten_output | output elements never written (NaN from the allocator shows through) |
 | TS206 | error | kernel_mutates_inputs | the candidate writes into its inputs |
@@ -500,6 +514,10 @@ element and backend (`float64`, `ieee`, `got`, `verdict`). Additive, so `schema_
 | TS1095 | warning | tensor_core_format_unmodelled | a matmul format the profile's matrix unit model has no path for; accumulated exactly instead and named |
 | TS1096 | info | tensor_core_op_unmodelled | ops that run on matrix units on the device (convolution, fused attention) computed exactly on a tensor core profile; named |
 | TS1097 | info | tensor_core_schedule_assumed | the tensor core profile chains unit groups in K order from zero; a library may split K or change instruction shape |
+| TS1104 | error | arith_profile_invalid | a checkpoint's reference arithmetic profile is malformed, of an unknown version, names an unknown unit, differs from the encoded unit or names a layer that is not a plain Linear (docs/ARITH_PROFILE.md) |
+| TS1105 | error | arith_profile_unvalidated | the declared matrix unit model is published only (without the opt in), a hypothesis or contradicted by a Truestar measurement; refused |
+| TS1106 | error | arith_profile_cannot_honour | the declared arithmetic cannot be emulated on this backend or path (not the CPU, traced or compiled, backward, not a torch module); refused |
+| TS1107 | info | arith_profile_emulated | the named layers run with the CPU emulation of their declared matrix unit model |
 | TS460 | error | quant_kernel_error | a quantized matmul kernel differs from the exact float64 product of its dequantized operands beyond its rounding bound (a kernel bug, docs/QUANT.md) |
 | TS461 | error | quant_quantizer_error | a run time activation quantizer wrote codes or scales off the format's rounding rule (a kernel bug) |
 | TS462 | warning | quant_format_flips | the format alone, in float64 with no kernel involved, changes decisions beyond near ties (expected format loss) |
@@ -615,15 +633,34 @@ conversion or runtime, `conversion_error`, `ops`, `nodes`, `user_source`, `path`
 | TS781 | error | train_graph_input_mismatch | a batch given to a captured training step differs in shape, dtype or device from the captured one; not replayed |
 | TS782 | warning | ill_conditioned_output_accepted | `accept_ill_conditioned=True`: a float32 output over its end to end bar was accepted because an independent float32 evaluation is as far off float64 (within 4x); each output named with its numbers (docs/COMPILER.md) |
 | TS783 | warning | near_tie_decisions_replayed | a verified float32 call took decisions (comparisons, argmax, max pool winners) the other way than float64 on operands within float32 noise; judged against the float64 reference taking those decisions, each named in `cp.near_ties` (docs/COMPILER.md) |
+| TS784 | warning | output_within_derived_bound_accepted | a compiled output over its end to end float64 bar was accepted because it is within the bound derived from the program (a correct execution in this precision is as far off); each output named with its numbers, listed in `cp.derived_accepts` (docs/TOLERANCE.md) |
 | TS860 | error | import_setting_unsupported | an ATen op the importer lowers was called with a setting its lowering cannot express exactly; the op, setting and user line are named (docs/IR.md) |
 | TS861 | error | import_size_not_fixed | a lowering needs a fixed size that is symbolic (a recurrent layer's sequence length, an interpolated, padded or shuffled dim, a 3D depth) |
+| TS2162 | error | import_op_unsupported | the import met ATen ops it has no lowering for (torch.export path, or the traced import after torch.export failed); nothing is imported, the message lists every op with its node |
+| TS2163 | error | compile_fallback_refused | compiled with allow_fallback=False, the program has steps that would run on the float64 reference path; each op, node and reason is named, `err.ops` lists the ops, nothing compiled |
+| TS2165 | error | export_refused | the model cannot be exported as a .tstar artifact (fails to import, draws random numbers, carries state, no tensor inputs, a dynamic dim that did not stay symbolic, something the format cannot store); nothing written |
+| TS2167 | error | artifact_call_mismatch | a loaded .tstar artifact was called with inputs that do not match its signature (number, keywords, structure, dtype, shape) |
+| TS2168 | error | artifact_refused | a .tstar artifact is refused on load or on this device (not a valid artifact, no device probe, a probe that disagrees, an uncompiled executor without tolerance) |
+| TS2169 | error | import_mutation_unsupported | the imported model changes a tensor in place in a way value semantics cannot express (an input, a weight, a view of one, a stale view, shared storage read later) |
+| TS2170 | error | import_symbolic_size_unsupported | a size is symbolic arithmetic the importer cannot write exactly (float arithmetic on a symbolic dim, a size that depends on data, a tensor used as a size) |
+| TS2171 | error | import_operand_unsupported | an ATen op has an operand or argument its lowering does not take; the graph node is named |
+| TS2172 | error | ir_shape_mismatch | an op's operands do not fit its shape rule (shape, dtype or attribute), found before anything runs; `ShapeError` names the op, the reason and every operand type |
+| TS2173 | error | native_function_refused | a @truestar.native function cannot be translated; the error's `code` field keeps the slug of the kind, `ts_code` and `to_dict()["ts_code"]` carry TS2173 |
+| TS2174 | error | capture_arguments_invalid | truestar.runtime.graphs capture got options it cannot take, or a call that does not fit what was captured |
+| TS2175 | error | capture_refused | a function could not be recorded into a CUDA graph (a host sync, a write to an input, a recording that does not fit); nothing ran in its place |
+| TS2176 | error | dlpack_exchange_refused | a DLPack exchange through truestar.interop.dlpack would be wrong, unsafe or a hidden copy; `code` keeps the slug, `ts_code` carries TS2176 |
+| TS2177 | error | safetensors_refused | a safetensors file or a load into a model is refused; every problem is listed, `code` keeps the slug, `ts_code` carries TS2177 |
+| TS2178 | error | compiled_program_mismatch | a compiled program disagrees with the float64 reference interpreter; `ProgramMismatchError` names the program, region, op and value, nothing returned |
+| TS2179 | error | compiled_step_unavailable | a compiled program cannot run a step: an op with neither a kernel nor a reference implementation, or a loop past max_iterations or one that cannot terminate in its dtype |
 | TS862 | error | count_sized_op_in_graph_capture | a program chain split at nonzero, masked_select or argwhere reads the count on the host between programs, which a CUDA graph capture cannot hold |
 | TS940 | error | moe_routing_unsupported | the model has a mixture of experts layer Truestar does not lower; the message names the class, path and why (transposed or biased experts, clamped gate, per expert modules, expert capacity dropping). Mixtral, Qwen3 MoE, OLMoE and DeepSeek V3 style routed top k experts are lowered (`truestar.moe`, docs/MOE.md); refused by name before any op is imported |
 | TS941 | error | linear_attention_unsupported | the model has a chunked linear attention or delta rule layer Truestar does not lower (the older KimiDeltaAttention class, lightning attention, mLSTM, a Gated DeltaNet without the transformers 5 module function); refused by name with the reason. Qwen3.5's Gated DeltaNet is lowered (TS1150) |
 | TS942 | error | chunked_ssm_unsupported | the model has a chunked selective state space layer Truestar does not lower (Mamba 2 SSD on a transformers without `mamba2_chunk_scan`); refused by name with the reason. Mamba 2, Falcon H1, Bamba and Zamba 2 are lowered on transformers 5 |
+| TS943 | error | moe_experts_forward_unknown | an experts module runs a forward the MoE lowering does not read (a subclass with its own forward over its parent's, or a forward patched on the class or the instance); lowering it would drop those steps, so nothing is imported and the message names the class (docs/MOE.md) |
+| TS944 | error | moe_lowering_float64_mismatch | the static form the MoE lowering would import for an experts module does not match the module's own forward in float64 on a small generated case (or the check could not run); nothing is imported and the message names the class and the error against the bound (docs/MOE.md) |
 | TS1180 | error | moe_expert_index_invalid | the grouped experts got an expert index outside 0..E-1 (docs/MOE.md) |
 | TS1181 | error | moe_experts_mismatch | grouped experts differ from float64 beyond the kernel tolerance (first call per signature) |
-| TS1182 | warning | moe_router_near_tie | a token's k-th and (k+1)-th router scores are within the float64 derived rounding bound; layer, token, experts, gap, bound named (`truestar.moe.router_ties`) |
+| TS1182 | warning | moe_router_near_tie | a token's k-th and (k+1)-th router scores are within the float64 derived rounding bound; layer, token, experts, gap, bound named (`truestar.moe.ties.router_ties`) |
 | TS1183 | error | moe_router_flip | the working run picked another expert set at a token that is not a near tie |
 | TS1184 | info | moe_router_unmeasured | a covered layer's router rule is not one the report bounds; listed, not skipped |
 | TS1200 | error | mla_variant_unsupported | an MLA model has a feature the latent cache lowering was not written for (attention code that differs from DeepseekV3Attention, a kv_b_proj bias, fewer KV heads than query heads, a sequence length dependent RoPE, an activation other than SiLU, an unknown mode); the layer and reason are named and nothing is built (`MLAUnsupported`) |
@@ -724,10 +761,10 @@ verification step), `verification_runs`, `seconds`, `fingerprint`. `next_actions
 | TS740 | error | fingerprint_data_mismatch | `truestar fingerprint`: a saved weights or inputs file does not match its manifest (exit 2, docs/CROSS_CHIP.md) |
 | TS741 | error | fingerprint_not_run_to_run | deterministic mode gave different bits on two calls on this GPU (exit 1) |
 | TS742 | warning | fingerprint_arm_failed | an arm or row raised (for example a dtype this GPU lacks); recorded, no hash |
-| TS743 | error | fingerprint_claim_differs | `fingerprint compare`: a deterministic row differs between the two files (exit 1) |
+| TS743 | error | fingerprint_claim_differs | `fingerprint compare`: a claimed row (deterministic float32, TF32 off, or the portable arm) differs between two files of the same Truestar version and commit (exit 1) |
 | TS744 | error | fingerprint_inputs_differ | the two files started from different weights or inputs; not comparable |
 | TS745 | info | fingerprint_settings_differ | the two files ran with different settings, each named |
-| TS746 | info | fingerprint_unclaimed_differs | rows of arms without a claim (eager, torch.compile, compiled default) differ |
+| TS746 | info | fingerprint_unclaimed_differs | rows without a claim differ (eager, torch.compile, compiled default, deterministic half precision or TF32, files of different Truestar code; exit 0) |
 | TS747 | info | fingerprint_env_differs | different GPU, driver or software versions, each named |
 | TS748 | info | fingerprint_row_missing | some rows are in one file only |
 | TS749 | error | fingerprint_bad_file | a file given to compare is not a fingerprint (exit 2) |
@@ -747,8 +784,8 @@ verification step), `verification_runs`, `seconds`, `fingerprint`. `next_actions
 | TS1101 | error | tp_tree_differs | parallel tree: a value of the tp step differs bitwise from the one device step; the first ones are named |
 | TS1102 | error | tp_tree_unsplittable | parallel tree: tp is not a power of two dividing a split axis' group count; nothing was approximated |
 | TS1103 | info | tp_plain_differs | parallel tree: for contrast, the plain tp step (F.linear, rank order sums) differs from its one device step |
-| TS1110 | info | remat_mincut_plan | compiler: a value recomputed by the min cut plan, in `recompute_report` with its work (docs/MEMORY.md) |
-| TS1111 | info | remat_offload_plan | compiler: a value offloaded to pinned host memory and reloaded at positions fixed at compile time |
+| TS1110 | info | recompute_mincut_plan | compiler: a value recomputed by the min cut plan, in `recompute_report` with its work (docs/MEMORY.md) |
+| TS1111 | info | recompute_offload_plan | compiler: a value offloaded to pinned host memory and reloaded at positions fixed at compile time |
 | TS1112 | error | offload_reload_mismatch | compiler: a reloaded value is not bitwise equal to the offloaded one; raised as `RecomputeMismatchError` (stage offload), result not returned |
 | TS1113 | error | offload_unavailable | compiler: host offload asked for a program not compiled for CUDA |
 | TS1210 | error | data_parallel_unequal_replica_batches | the replicas of a data parallel step hold batches with different row counts; the mean over replicas would not be the batch mean, refused on every replica with the counts and the rows to pad or drop (docs/TRAINING.md) |
@@ -765,6 +802,8 @@ verification step), `verification_runs`, `seconds`, `fingerprint`. `next_actions
 | TS1009 | error | mx_element_differs | an MX quantizer's element codes are not round to nearest even of the input over its block scale |
 | TS1080 | error | order_free_sum_refused | an order free sum on terms it cannot take (not float32, or more than 2**24 - 1 per row), raised as `truestar.kernel.ordersum.OrderFreeSumError` (docs/ORDER_FREE_SUM.md) |
 | TS1081 | error | order_free_sum_backend_unsupported | a kernel with an order free sum compiled for a backend that does not generate them; no current backend raises it (Metal generates them since 2026-11-25) |
+| TS2150 | error | scatter_owner_refused | `truestar.compiler.scatter_owner` called on a layout, device or dtype it does not take (it runs a 2D CPU dim 0 scatter_add whose index repeats one id per row), raised as `ScatterOwnerError` (docs/SCATTER.md) |
+| TS2151 | error | scatter_order_unknown | `TRUESTAR_SCATTER_ORDER` or an `order` argument names no order of the row scatter (position, order_free), raised as `ScatterOrderError` (docs/SCATTER.md) |
 | TS1085 | error | sliced_f64_mismatch | the sliced float64 matmul (verification only) disagreed with a CPU float64 matmul beyond both proven bounds, raised as `truestar.kernel.f64emu.SlicedF64Mismatch` (docs/SLICED_F64.md) |
 | TS1086 | error | sliced_f64_unavailable | the sliced float64 matmul cannot run (no CUDA, non finite operands), `SlicedF64Error`; verification keeps the native float64 reference |
 | TS1098 | warning | local_bound_look_closer | two stacks differ on an operator above the probable but within the worst case rounding bound (`truestar.opbounds.compare`, docs/TOLERANCE.md) |
@@ -905,6 +944,7 @@ A call outside its range is refused, never recompiled.
 | TS1426 | error | dynamic_static_bits_differ | At a shape the dynamic program's result is not bitwise the static compile's (found by prove); the elements are counted |
 | TS1427 | error | dynamic_prove_needs_module | prove compiles the static program per shape from the torch module; an IR program has no static source |
 | TS1428 | error | dynamic_bitwise_fused_multiply_add | Bitwise equality with the static compile was asked for while an attention kernel leaves its multiply adds to the compiler (a _sched measurement hook): which a*b+c become one rounding follows constant folding, so a literal length and a symbolic one round differently |
+| TS1429 | error | dynamic_reduction_merge_range | Bitwise equality with the static compile was asked for while a reduction over neighbouring dims with a symbolic size is one merged axis in a static compile at some sizes of the declared range (its product within the merge cap) and two axes at others, so no one plan sums in the static order at every size. |
 
 ## CRT exact matmul (added 2026-11-27)
 
@@ -960,7 +1000,7 @@ codes.CODES.
 | TS1388 | error | checkpoint_mismatch | the checkpoint was written by another training step (program, param or state names, dtypes or shapes differ) |
 | TS1389 | error | resume_not_exact | the resume cannot be exact: the checkpoint lacks the RNG seed or loader position the resumed run needs, or holds a different seed |
 
-Replica checkpoints of the native step and the stream loader (added 2026-11-29, docs/DATA.md) take TS1700 to TS1709; truestar.data.DATA_CODES holds them too.
+Replica checkpoints of the native step and the stream loader (added 2026-11-29, docs/DATA.md) take TS1700 to TS1704; truestar.data.DATA_CODES holds them too.
 
 | code | severity | name | meaning |
 |---|---|---|---|
@@ -969,6 +1009,67 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1702 | error | replica_checkpoint_other_step | a replica checkpoint was written by a step with another model, loss or optimizer settings (its layout free math hash differs); the number of replicas, micro batches and the sharding may differ, these may not |
 | TS1703 | error | stream_bad_config | a stream loader setting is invalid: batch size or window below 1, a rank outside the world, fewer shard files than ranks, or a shard file that does not exist |
 | TS1704 | error | stream_state_mismatch | a saved stream position was written with other settings (seed, batch size, shuffle, window, rank, world, drop_last) or another shard list than the stream loader it is restored into |
+| TS1790 | warning | folded_tile_refused | a folded contraction's tuned or cached tile gave other bits than FOLDED_TILE on this GPU, driver and Truestar (checked before first use in every process); the launch keeps FOLDED_TILE |
+| TS1980 | error | pickle_refused | a file holds pickle data (torch.save, pytorch_model.bin); Truestar never unpickles a file unless asked; nothing was loaded |
+| TS1981 | warning | pickle_loader_old_torch | an opted in pickle was read on torch older than 2.10 (CVE-2026-24747), in a separate process |
+| TS1982 | error | loaded_nonfinite | a floating point tensor read from a file holds NaN or infinity; the load is refused |
+| TS1983 | error | loaded_values_changed | a loaded tensor differs from the same bytes of the file read again independently in float64 |
+| TS1984 | error | load_format_unknown | a file to load is not safetensors, .npy or .npz, or an opted in pickle holds something other than tensors |
+| TS1800 | error | init_bad_argument | a truestar.nn initializer got an argument it cannot use: an unknown kind, mode or nonlinearity, bounds with lo >= hi or std <= 0, a tensor without dims, or init rules that are not Init values |
+| TS1801 | error | dtype_name_unknown | a dtype given by name is not one Truestar knows (f64, f32, bf16, f16), or a tensor's dtype has no native annotation |
+| TS1802 | error | layer_bad_config | a truestar.nn layer was built with settings that do not fit together: channels or heads not divisible by groups or kv heads, an odd head or embedding dim where an even one is needed, a probability outside [0, 1), or an unknown activation, norm or mode |
+| TS1803 | error | not_a_layer | a function that takes a truestar.nn layer (Sequential, hook, summary) got another object, or a hook that is not a native function, inline function or layer |
+| TS1804 | error | layer_child_missing | a layer path names a child layer that does not exist; the message lists the children there are |
+| TS1805 | error | tensor_tree_invalid | a tree of tensors to save or load is not one: a single tensor where a dict is expected, a key that is not a non empty string, a value that is neither a tensor nor a container of tensors, or two entries with the same flattened name |
+| TS1806 | error | optimizer_bad_hyperparameter | a truestar.optim optimizer got a hyperparameter out of its range (momentum or decay outside [0, 1), a negative learning rate, Nesterov without momentum, Muon coefficients or steps outside their bounds) or a learning rate that is neither a number nor a schedule |
+| TS1807 | error | schedule_bad_argument | a learning rate schedule got arguments it cannot use: a total or step count below 1, a warmup or pct_start outside the run, or an unknown anneal mode |
+| TS1808 | error | grads_params_mismatch | the gradients handed to an optimizer do not have the structure or shape of its parameters |
+| TS1809 | error | optimizer_wrapper_misuse | a wrapper (param_groups, EMA) was given something other than one plain truestar.optim optimizer, a group that sets fields it may not, or an inner optimizer that already has the wrapper's slot |
+| TS1810 | error | data_bad_argument | a truestar.data helper got an argument outside its range (an unknown data code, a random range bound outside [1, 2**31]) |
+| TS1811 | error | batch_arguments_mismatch | a compiled training step or fit call got another number of batch values than it has batch parameters, or one given twice |
+| TS1812 | error | executor_unknown | an executor name is not one Truestar knows, or an executor object has neither prepare(program) nor a call form fn(program, inputs) |
+| TS1813 | error | function_misuse | a @truestar.native feature was used outside its rules: a structured parameter leaf without a Tensor annotation, grad of a plain Python function, an inline call of an object without __truestar_inline__, a window without is_causal, or a random op in eager code without key= |
+| TS1814 | error | struct_fields_mismatch | a structured value was built with the wrong fields: too many values, an unknown field, a field given twice or a missing field |
+| TS1815 | error | tensor_annotation_invalid | a Tensor[...] annotation cannot be read: a dim that is a bool, negative or not an int, symbol or expression, the dtype not last, or the annotation used as a constructor |
+| TS1816 | error | logits_shape_invalid | a serving logprobs helper got logits that are not [rows, vocab] |
+| TS1817 | error | coreml_unreadable | a Core ML model could not be read or checked: a truncated or unknown protobuf field, a tensor dtype with no encoding, or a MIL op without a float64 rule |
+| TS1818 | error | load_weights_target_invalid | load_weights was given a target it cannot load into, or a rename that is neither a callable nor a dict of name prefixes |
+| TS1819 | error | parallel_bad_config | a parallel setting does not fit: ranks that do not split into the stages or pieces asked for, a rank outside its group, an unknown order, schedule or optimizer name, a multi node launch without --master, or thread ranks on CUDA |
+| TS1820 | error | parallel_send_unsupported | a tensor of a dtype or rank the transport does not carry was sent between ranks |
+| TS1821 | error | parallel_rank_timeout | other ranks did not reach the same point within the timeout: a rank crashed, hung or took another code path |
+| TS1822 | error | pipeline_schedule_stuck | a pipeline schedule for the given stages and micro batches cannot advance (a bug in the schedule builder for that size) |
+| TS1823 | error | compile_bad_option | a compile or call option has a value Truestar does not take: an unknown device, precision, recompute, graphs, end_to_end, outputs or reduction mode, unknown option names, mixed=True on a non 16 bit program, or library= naming ops without a library kernel |
+| TS1824 | error | device_unavailable | the operation needs a device that the program or machine does not have: CUDA asked for but not available, CUDA graphs or a profile of a program compiled for another device |
+| TS1825 | error | memory_size_unreadable | a memory size could not be read (a bool, or a string that is not bytes or a size like '6 GiB') |
+| TS1826 | error | memory_dims_missing | planning memory needs a value or an upper bound for every symbolic dim and one is missing |
+| TS1827 | error | update_donate_invalid | update= or donate=True does not fit the call: shapes or dtypes of an updated input and its output differ, two inputs take one output, an input is not a contiguous tensor on the program's device, the indices are out of range, both are given, or donate gets a tuple |
+| TS1828 | error | kernel_argument_invalid | a Truestar kernel entry point got an argument it does not take (a log sum exp of the wrong shape, a dilation other than 1 for the native convolution input gradient) |
+| TS1829 | error | internal_invariant | an internal step met a value its code does not handle (an unknown check, pipeline op or in place form): a bug in Truestar, not in the caller's code |
+| TS1830 | error | onpolicy_stale_sample | a sample lags the trainer's policy by more than max_lag optimizer steps, or carries no version (truestar.onpolicy) |
+| TS1831 | error | onpolicy_foreign_sample | a sample's parameter digest is not the trainer's at the step it names: the sampler ran other weights |
+| TS1832 | error | onpolicy_delta_mismatch | after a delta weight sync the sampler's weights do not hash to the trainer's digest |
+| TS1835 | info | cpu_launches_serialized | numba's workqueue threading layer is in use, so compiled CPU kernels called from several threads run one at a time (warning `CpuThreadingNote`); same bits |
+| TS1875 | error | cached_decoder_not_trainer_decode | a policy invariant compile of a cached decoder whose recurrent layers were imported in decode mode 'fast' (they sum from the running state); import with decode='trainer' |
+| TS1890 | error | quant_format_needs_newer_gpu | an FP8 quantized kernel or quantizer on an NVIDIA GPU below sm_89 (Triton has no E4M3 type or FP8 dot there), raised by `quant.kernels` and `quant.fp8train` as `QuantKernelError`, and by `kvquant.decode_attention` for the fp8, int4 and nvfp4 caches as a `KVQuantError`, before any compile; never run in another format |
+| TS1895 | info | quant_layout_cost | an imported quantized layout is kept exactly but in a costlier form than its file (e.g. one scale and zero per weight for strided HQQ groups); values exact (truestar.quant) |
+| TS1896 | error | qat_unsupported | quantization aware training cannot fake quantize this: a format outside the QAT formats, an input width not a multiple of the group, or no Linear matched |
+| TS1897 | error | qat_convert_mismatch | a converted QAT weight differs from the fake quantized weight the forward used: a Truestar bug |
+| TS1940 | error | exact_allreduce_nonfinite | A summand of the integer all reduce holds inf or nan; every rank sees it after the exponent MAX reduce and refuses the step together. |
+| TS1941 | error | exact_allreduce_headroom | The integer all reduce has more summands than its int64 headroom allows (2**24): the grid would keep too few bits below each scale block maximum. |
+| TS1942 | error | exact_allreduce_plan_mismatch | The ranks of an integer all reduce disagree on the scale plan, the summand count or a buffer length, so their integers are not on one grid. |
+| TS1943 | error | transport_not_bit_transparent | A transport changed bytes on an identity path (all gather, all to all, broadcast or point to point); it cannot carry the integer all reduce. |
+| TS1944 | error | exact_allreduce_bad_option | An option of the integer all reduce or the exact data parallel trainer is not one of its values (mode, op, dtype, bucket sizes, scale block). |
+| TS1945 | error | exact_dp_bad_partition | The global batch does not cut into the declared units, or the units do not split evenly over the world size. |
+| TS1946 | error | exact_dp_checkpoint_mismatch | An exact data parallel checkpoint does not match the run that loads it (units, global batch, scale block, model or optimizer layout). |
+| TS1947 | error | exact_dp_replicas_differ | The replicas of an exact data parallel run hold different parameter bits after a step; the run stops instead of training diverged copies. |
+| TS1950 | error | recompute_hash_mismatch | compiler: under `TRUESTAR_RECOMPUTE_HASH=1`, a value recomputed on a later call does not hash to the stored value's bits; raised as `truestar.compiler.runtime.RecomputeHashMismatchError`, result not returned (docs/VERIFY_COST.md) |
+| TS1951 | error | canary_mismatch | train: the canary step saved with a checkpoint, rerun at load with `check_canary=True`, gave other bits; the differing outputs are named and nothing was loaded (docs/VERIFY_COST.md) |
+| TS1952 | error | canary_unavailable | train: `check_canary=True` but the checkpoint has no canary or it was recorded by another executor, device or version; nothing was loaded |
+| TS1960 | error | rounding_model_unsupported | `truestar roundmodel` or `truestar.roundmodel`: an op, dtype, mode or target with no published rounding model or enclosure rule; nothing exported |
+| TS1961 | error | rounding_model_mismatch | the independent evaluation of an exported rounding model differs from the compiled CPU program's bits: a Truestar bug; nothing written |
+| TS1962 | warning | bound_growth_exceeds_claim | `truestar.slopecheck`: a stated error bound exceeded at some K, or the observed error growing faster in K than the bound claims |
+| TS1990 | error | certify_runs_differ | the runs of a bit equality certificate gave different output bits on the same machine and inputs |
+| TS1991 | error | certificate_mismatch | a rerun's output bits differ from a bit equality certificate; environment and kernel version changes are listed |
 
 ## LoRA and QLoRA (added 2026-11-24)
 
@@ -1036,6 +1137,13 @@ native tensor cores.
 | TS1331 | error | portable_tc_device_unproven | Portable tensor cores were asked for on a GPU the exactness proof does not cover (NVIDIA below sm_80) |
 | TS1332 | error | portable_tc_block_unsupported | a dot product's K block is outside 16 to 128 columns (32 to 128 for int8), where an exact tensor core block's integer sums could exceed 2**24 |
 | TS1333 | error | portable_tc_library_ops | library= ops run through vendor kernels whose tensor core rounding differs by GPU, so they cannot be combined with portable tensor cores |
+| TS1340 | error | accumulator_range_violated | an operand of an exact integer contraction is above the bound its accumulator width was certified for; `truestar.kernel.accwidth.AccumulatorRangeError`, refused, never wrapped or clipped (docs/ACC_WIDTH.md) |
+| TS1341 | error | accumulator_width_refused | no exact integer accumulator holds the certified bound, or the int8 W8A8 kernel's int32 accumulator could wrap; `truestar.kernel.accwidth.AccumulatorWidthError` (docs/ACC_WIDTH.md) |
+| TS1334 | error | portable_tc_window_unmodelled | the matrix instruction has no published bit level model encoded in Truestar (AMD RDNA3 such as the 780M, CDNA4, an unknown arch); refused, the blocks stay on the int8 engine, the missing probe record is named |
+| TS1335 | error | portable_tc_probe_record_missing | the published model satisfies the window lemma but no probe record from the device confirms it; refused, the blocks stay on the int8 engine, the record is named |
+| TS1336 | error | portable_tc_window_not_exact | the published model breaks a named condition of the window lemma for the route's operand constraints; refused, the blocks stay on the int8 engine |
+| TS1337 | error | portable_tc_rule_unknown | the window lemma needs a property the publication does not state (recorded as unknown); refused rather than guessed |
+| TS1338 | error | portable_tc_probe_contradicts | a probe record contradicts the published model, or is malformed, simulated or for another rule; refused |
 
 ## Kernel check lean and precision verdicts (TS1300, TS1301)
 
@@ -1150,6 +1258,7 @@ not loaded, and image tokens in the input are refused.
 | TS1436 | error | serve_request_failed | an accepted request failed while it ran (HTTP 500); every running and waiting request is failed and released, the message carries the cause |
 | TS1437 | error | serve_logits_nonfinite | the logits of a sampled token were NaN or infinite, so the request fails instead of returning a made up token |
 | TS1438 | error | serve_check_failed | `truestar serve --check` could not complete for a reason other than an unavailable executor (that is TS1407) |
+| TS1439 | error | serve_decode_buckets_invalid | decode buckets refused: no size, a size that is not a positive int or is repeated, an unknown pad or layout, or a largest size other than `max_rows` |
 | TS1530 | error | serve_checkpoint_unsupported | truestar serve --model: the checkpoint needs a setting the serve step model does not implement (rope scaling, sliding windows, q/k norms, soft caps, experts, another activation or norm); every such setting named, nothing approximated |
 | TS1531 | error | serve_tokenizer_missing | truestar serve --model: text in and out needs the folder tokenizer.json and the tokenizers library |
 
@@ -1169,3 +1278,115 @@ equivalence.
 ## CPU executor tiles (added 2026-11-29)
 
 The CPU backend runs contractions and convolutions through shared tiled kernels with the same bits as the plain loop nests. Environment: `TRUESTAR_CPU_TILE` (default 1); `TRUESTAR_CPU_TILE=0` restores the plain loop nests (docs/SWITCHES.md).
+
+## Traced import (added 2026-12-01, import03)
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS1771 | error | traced_branch_not_recorded | A traced import checked the values the model reads into Python (its decisions) after the run: this input reads another value at the named line than every traced example did, so it would take a branch that was never recorded. Nothing is returned. |
+| TS1772 | error | traced_float_read | While a model was traced for import, it read floating point tensor values into Python (item, float, tolist). A traced import checks every such read against the traced value, which a float differs from for nearly every input, so it is refused at import. |
+| TS1773 | error | traced_tensor_unknown | While a model was traced for import, a tensor reached a call that is not an input, weight, buffer, module attribute or the result of a recorded call (a tensor held in a list or a cache, or returned inside an object the trace cannot follow), so the trace cannot tell whether it depends on the inputs. |
+| TS1774 | error | traced_decisions_in_graph_capture | A traced import with decisions checks them on the host after every run, which a CUDA graph capture cannot hold. |
+| TS1775 | error | traced_import_fixed_shapes | A traced import records every size as a number, so it has fixed input shapes: dynamic_shapes, or an example of other shapes, is refused. |
+
+## Codes added 2026-12-01 (shapes03, export03, cp03 and others)
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS1760 | error | dynamic_bitwise_fallback_step | Bitwise equality with the static compile was asked for on a program with a step that runs the float64 reference fallback because of a symbolic dim; the static compile at a fixed size may run a kernel there, so the bits could differ. The step and its reason are named. |
+| TS1780 | warning | deploy_onnx_decomposed | Structure the program has (attention, RMS norm, rotary embedding, linear attention, causal convolution) was written as its exact decomposition instead of ONNX's own op: the installed onnx or onnxruntime cannot write or run the opset that has it, or the runtime's kernel for it failed the check (versions and numbers are named). |
+| TS1781 | error | deploy_onnx_opset_unavailable | The ONNX file's opset cannot be checked here: the installed onnx cannot write it or onnxruntime cannot load or run it; nothing was written. |
+| TS1782 | warning | deploy_symbol_unchecked | A symbolic dim of the deployable file was not checked at a second size (it appears only inside a dim expression of an input, or no second size was asked or fits its range). |
+| TS1783 | error | deploy_device_mismatch | The deployable file run on a real device (Qualcomm AI Hub) gave outputs outside the compute unit's bar against Truestar's float64 reference, or no outputs. |
+| TS1784 | warning | deploy_device_fallback | Layers of the deployable file ran on another compute unit than the one asked for on the device (the runtime's CPU fallback); they are named with their op type. |
+| TS1785 | info | deploy_device_verified | The deployable file ran on the device's requested compute unit with every output within that unit's bar against Truestar's float64 reference. |
+| TS1791 | error | context_parallel_bad_layout | A context parallel layout cannot cut the sequence: seq must be a multiple of 2 * cp * block (two chunks per rank, whole tiles per chunk). |
+| TS1792 | error | context_parallel_tree_not_aligned | The canonical weight gradient tree over tiles needs seq / block to be a power of two, so that every chunk is an aligned subtree; another count would make the sum depend on cp. |
+| TS1793 | error | context_parallel_bad_option | A context parallel option is not one of its values: the fold order (canonical or arrival) or a Links call the group cannot make (cp = 1 sends no message). |
+| TS1794 | error | context_parallel_rank_failed | A context parallel rank failed or did not finish in time; the message names the rank, the group size and the rank's error. The other ranks' results were not used. |
+
+## Codes added 2026-12-01 (export03b 755d979f)
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS1786 | warning | deploy_runtime_only | The deployable file's own math could not be evaluated in float64 (the installed evaluator has no rule for one of its ops, named); it passed its runtime run only, so its status is runtime_only, not verified. |
+
+## Device check codes (added 2026-12-01)
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS1787 | error | deploy_device_unknown | A device check named a compute unit Truestar does not run (the message lists the choices) or a device the AI Hub account does not have. |
+| TS1788 | error | deploy_device_no_output | A device job finished without output data, so the deployable file could not be compared with the float64 reference on that device; the job's own message is shown. |
+
+## `truestar roundmodel` documents (added 2026-12-05)
+
+`truestar roundmodel model.py -o mlp.rounding.json --format agent` emits the same envelope with
+`"command": "roundmodel"`. `status` is `ok` (exit 0: the rounding model, weights and inputs were
+written and the independent evaluation equals the compiled CPU bits), `finding` (exit 1, TS1961: it
+does not, nothing written) or `error` (exit 2: TS020, TS021, or TS1960 for an op without a published
+rounding model, nothing written). Fields: `model` (name, file, dtype), `files` (rounding_model,
+weights, inputs, absolute paths), `rounding_model` (schema, version, ops, target, verified_outputs,
+verified_elements). `next_actions` kind: `evaluate_independently`, whose `command` runs the standard
+library evaluator on the three files. The rounding model itself is its own versioned document
+(`truestar.rounding_model` version 1, docs/ROUNDING_MODEL.md). Additive, so `schema_version` stays 1.
+
+## Splice bisection and NaN provenance (added 2026-12-05)
+
+`truestar splice A.tsrec [B.tsrec] --format agent` uses the same envelope with `command` set to
+`splice`. Fields: `status` (`match`, `divergent`, `divergent_outside_layers`), `model`,
+`recorded_a`, `recorded_b`, `comparison` (`noise_band` or `bitwise`), `band`, `layers` (`count`,
+`names`), `replays`, `model_replays`, `layer_replays`, `expected_replays_one_culprit`,
+`first_culprit` and `culprits` (`segment`, `layer`, `key`, `type`, `after`, `kind` = `layer`,
+`glue`, `prefix`, `head` or `segment`, `observed`, `own_rel_err`, `own_differs`, `bracket`),
+`blamed_op`, `op_repro` (`path`, `command`), `final_output`, `steps` (one per replay), `nonfinite`
+(`reference`, `replayed`), `blame_source`, `codes`, `issues`, `notes`, `next_actions` (kinds
+`confirm_op_repro`, `run_control`, `inspect_parent_code`, `drill_layer`, `inspect_source`).
+`record` and `diff` documents gain a `nonfinite` field (the provenance record) and the next action
+kind `inspect_nonfinite_origin`. Details: [DEBUGGER.md](DEBUGGER.md).
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2110 | error | splice_layer_divergence | splice bisection found a layer whose own computation diverges |
+| TS2111 | error | splice_glue_divergence | the divergence begins between two splice points but not inside the layer there (parent code, before the first or after the last layer) |
+| TS2112 | warning | splice_run_not_reproduced | the unspliced run here does not give run B's recorded output, or run B fed other inputs |
+| TS2113 | error | splice_layers_invalid | no layer chain to splice: missing names, a layer that ran more than once, or a recording that lacks what splicing needs (exit 2) |
+| TS2114 | warning | nonfinite_origin | the output holds NaN or Inf; the op that first made it from finite inputs is named |
+
+## How refusals carry codes (added 2026-12-06)
+
+Every refusal of the public API names a TS code in one of three ways, and `truestar.codes.ts_code_of(err)`
+reads any of them:
+
+* the exception's `code` attribute is the TS code (`FallbackNotAllowed.code == "TS2163"`,
+  `ShapeError.code == "TS2172"`, `ExportError.code == "TS2180"` to `"TS2184"`); a raise can pass `code=` to name a
+  more precise one (`UnsupportedOpError(msg, code="TS2169")`);
+* the message names the code (`[TS021] --dynamic ...`);
+* errors whose `code` is a slug (the native front end, DLPack, safetensors) carry the TS code in
+  `ts_code` and in their `to_dict()`.
+
+`str(err)` of a Truestar error ends with the fix of its code (`fix (TS2163): ...`, the row of
+docs/ERRORS.md). `scripts/refusal_audit.py` reads the source and lists the raise sites of
+ValueError, TypeError, RuntimeError, NotImplementedError and Truestar's own exception classes that
+name no code (re raises, internal asserts and control flow classes caught inside Truestar are not
+counted). On 2026-12-06 the user facing modules (compiler, ir, export, frontend, cli.py, runtime, nn,
+interop) went from 670 uncoded sites to 56, and the whole package from 1484 to 837.
+tests/test_refusal_codes.py keeps the count for those modules at or under a ceiling that only goes down.
+
+`truestar export -o model.tstar` refusals carry a code on stderr (`error: TS2181: ...`, exit 1) and
+as `ExportError.code` in Python ([EXPORT_TARGETS.md](EXPORT_TARGETS.md)).
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2180 | error | export_arguments_refused | the arguments to export do not fit the model (example call, dynamic dims, batch options); nothing written |
+| TS2181 | error | export_capture_refused | torch.export or the importer could not capture the program (a tensor value branch, an op without a rule, random draws, training state) |
+| TS2182 | error | export_verification_failed | the imported program disagrees with PyTorch in float64; nothing written |
+| TS2183 | error | export_dim_specialized | a dim meant to stay symbolic was specialized; nothing written |
+| TS2184 | error | export_write_mismatch | what was written is not what was verified (hash or bytes on disk) |
+Dtype refusals of native functions and of quantization ([DTYPES.md](DTYPES.md)):
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2190 | error | native_dtype_unsupported | a Tensor[...] annotation or a cast, arange or random draw names a dtype native functions do not compute with (complex, uint16, uint32, uint64, quantized torch dtypes), or an imported model has a uint16, uint32 or uint64 input or weight |
+| TS2191 | error | native_dtype_name_unknown | a dtype name Truestar does not know (f8, c64), refused instead of read as a symbolic dim |
+| TS2192 | error | quant_weight_dtype_unsupported | quantize_weight was given a complex, integer or bool weight, or kvquant.quantize such a cache |
+| TS2193 | error | multinomial_input_invalid | eager ops.multinomial was given weights, a seed or a sample count the compiled op refuses |

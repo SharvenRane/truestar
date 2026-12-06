@@ -11,13 +11,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from truestar import kernelbench
+from truestar import kernelcases
 from truestar import kernelcheck as K
 from truestar.kernelcheck import check_kernel, task_degeneracy, tf32_in_source
 from truestar.tolerance import Exceedance, _guarded, derive
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-CASES = {c.name: c for c in kernelbench.cases()}
+CASES = {c.name: c for c in kernelcases.cases()}
 FAST = dict(shapes=False, strides=False, families=False, symbolic=False, drill_ops=False)
 
 
@@ -73,9 +73,9 @@ _TWO_KERNELS = ("import torch\n\n\n"
                 "def softmax(x):\n    return _launch(x)\n")
 
 
-def test_the_tl_dot_rule_reads_only_the_kernels_the_candidate_launches(tmp_path, monkeypatch):
+def test_the_tl_dot_rule_reads_only_the_kernels_the_candidate_launches(tmp_path):
     """A float32 softmax in the file of a matmul whose tl.dot keeps Triton's TF32 default was TS1301
-    (kernelbench_triton: triton_softmax_fp32 DIVERGENT on every GPU). The tl.dot rule now reads the
+    (kernelcases_triton: triton_softmax_fp32 DIVERGENT on every GPU). The tl.dot rule now reads the
     code the candidate reaches; the matmul in the same file is still TF32, and a process wide flag
     anywhere in the file still counts for both."""
     sm = _from_source(tmp_path, "two_kernels", _TWO_KERNELS, "softmax")
@@ -84,15 +84,20 @@ def test_the_tl_dot_rule_reads_only_the_kernels_the_candidate_launches(tmp_path,
     assert tf32_in_source(K._file_text(sm), K._candidate_code(sm)) == ""
     assert "tl.dot" in tf32_in_source(K._file_text(mm), K._candidate_code(mm))
     flag = _TWO_KERNELS.replace("import torch\n", "import torch\n\ntorch.backends.cuda.matmul.allow_tf32 = True\n", 1)
-    # importing it sets the flag: put it back after this test (a later CUDA test reads it)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", torch.backends.cuda.matmul.allow_tf32)
-    sm2 = _from_source(tmp_path, "two_kernels_flag", flag, "softmax")
-    assert "allow_tf32" in tf32_in_source(K._file_text(sm2), K._candidate_code(sm2))
+    # importing it sets the flag: put it back after this test (a later CUDA test reads it). Saved and
+    # restored by hand: on torch 2.14 the flag is a computed attribute of cuBLASModule, which
+    # monkeypatch's undo tries to delete ("'cuBLASModule' object has no attribute 'allow_tf32'").
+    old = torch.backends.cuda.matmul.allow_tf32
+    try:
+        sm2 = _from_source(tmp_path, "two_kernels_flag", flag, "softmax")
+        assert "allow_tf32" in tf32_in_source(K._file_text(sm2), K._candidate_code(sm2))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old
 
 
 def test_the_triton_float32_softmax_case_has_no_tf32_evidence():
     pytest.importorskip("triton")
-    from truestar import kernelbench_triton as KT
+    from truestar import kernelcases_triton as KT
 
     c = next(c for c in KT.cases() if c.name == "triton_softmax_fp32")
     assert K._Precision(c.candidate, torch.device("cpu"), False).evidence == []
@@ -133,7 +138,7 @@ def test_a_correct_float32_kernel_still_passes_and_float16_tasks_are_untouched(t
 
 def test_tf32_emulated_without_any_flag_is_still_caught():
     """TF32 silently on: operands rounded to TF32 inside the kernel, no flag, no source hint
-    (kernelbench mm_tf32_fp32). Caught by the bound before and after the policy change."""
+    (kernelcases mm_tf32_fp32). Caught by the bound before and after the policy change."""
     c = CASES["mm_tf32_fp32"]
     rep = check_kernel(c.reference, c.candidate, _inputs(c), **FAST)
     assert rep.numerics == "divergent", rep.to_text()
@@ -217,7 +222,10 @@ def test_bounded_exceedance_excuses_one_interior_element_and_names_it():
     assert rep.ok, rep.message()
     assert rep.outputs[0].excused[0][0] == INTERIOR
     note = rep.excused_note()
-    assert "1 of 19200" in note and "[21, 37]" in note and "1.3" in note
+    assert "1 of 19200" in note and "[21, 37]" in note
+    import re
+    # the plant is 1.3x; the float32 store moves it by a few thousandths of the (tight) float32 bound
+    assert abs(float(re.search(r"\[21, 37\] at ([0-9.]+)x", note).group(1)) - 1.3) < 0.01, note
     assert "excused" in rep.message()
 
 

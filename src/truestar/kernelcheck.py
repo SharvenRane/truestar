@@ -98,7 +98,11 @@ DRIVEN_BUDGET_S = 20.0
 
 
 class KernelFileError(Exception):
-    """ref.py or cand.py is missing, fails to import, or lacks the functions (TS020)."""
+    """ref.py or cand.py is missing, fails to import, or lacks the functions (TS020).
+
+    Args:
+        message: which file and what is wrong with it.
+    """
 
 
 # ----------------------------------------------------------------------------- variants
@@ -106,6 +110,17 @@ class KernelFileError(Exception):
 
 @dataclass
 class Variant:
+    """One input set the candidate is checked on.
+
+    Args:
+        name: a human readable label, for example ``"d0=17 (was 16)"``.
+        kind: base, extra, shape, family, stride or dtype.
+        inputs: the positional inputs for both the reference and the candidate.
+        dims: for a shape variant, size symbol to its new size.
+        dtype: for a dtype variant, the dtype the floating inputs were cast to.
+        note: a remark shown with the variant.
+    """
+
     name: str
     kind: str  # base, shape, family, stride, dtype
     inputs: tuple
@@ -158,6 +173,14 @@ def _reshape_inputs(inputs, mapping: Dict[int, int], g) -> tuple:
 
 
 def shape_variants(inputs, seed: int = 0) -> List[Variant]:
+    """Variants with other sizes: every distinct size above 1 is a symbol (equal sizes tied), moved by
+    one up and down, then all sizes made odd, then all sizes above 7 cut to 7. New tensors are drawn
+    with the example's mean and std (integers: uniform in its range).
+
+    Args:
+        inputs: the example positional inputs.
+        seed: the seed of the generator that draws the new tensors.
+    """
     syms = _symbols(inputs)
     vs: List[Variant] = []
     g = torch.Generator().manual_seed(seed)
@@ -182,6 +205,13 @@ def shape_variants(inputs, seed: int = 0) -> List[Variant]:
 
 
 def family_variants(inputs) -> List[Variant]:
+    """Value family variants of the first floating input: max magnitude 100, an offset of 64 RMS, values
+    divided by 128, a constant tensor, and NaN in one element (with two or more elements). Empty when
+    no input is floating.
+
+    Args:
+        inputs: the example positional inputs.
+    """
     fl = _floating(inputs)
     if not fl:
         return []
@@ -227,7 +257,17 @@ def driven_variants(reference, inputs, device=None, down: Sequence[float] = DRIV
     crosses each target (the example's mean minus `down` and plus `up` fractions of its output
     RMS) is found by bisection on the last step. The reference in float64 is the truth on any
     input it accepts, so the search only chooses where to look. No variant for a reference that
-    is not differentiable in that input, has no floating output, or does not reach a target."""
+    is not differentiable in that input, has no floating output, or does not reach a target.
+
+    Args:
+        reference: the reference callable.
+        inputs: the example positional inputs.
+        device: where the float64 search runs (default: the first floating input's device).
+        down: fractions of the output RMS to move the mean output down by.
+        up: fractions of the output RMS to move the mean output up by.
+        steps: the maximum number of gradient steps per direction.
+        budget_s: the wall clock budget of the search in seconds; variants found by then are returned.
+    """
     fl = _floating(inputs)
     if not fl or not (down or up):
         return []
@@ -319,14 +359,26 @@ _RANDOM_IN_TRAIN = (nn.modules.dropout._DropoutNd, nn.RReLU)
 
 def is_train_task(model) -> bool:
     """A module whose train mode differs from its eval mode in a way a check can follow: it has
-    a BatchNorm layer (batch statistics against running statistics)."""
+    a BatchNorm layer (batch statistics against running statistics).
+
+    Args:
+        model: the reference; anything other than an nn.Module gives False.
+    """
     return isinstance(model, nn.Module) and any(isinstance(m, _BatchNorm) for m in model.modules())
 
 
 def set_task_mode(model, train: bool):
     """Put a task's module in the mode the check runs it in. train: train mode, as a new
     nn.Module is, except the layers that draw random numbers there (dropout, RReLU), which stay
-    in eval mode because no reference with random outputs can be checked. Else eval mode."""
+    in eval mode because no reference with random outputs can be checked. Else eval mode.
+
+    Args:
+        model: the module; anything else is returned unchanged.
+        train: True for train mode, False for eval mode.
+
+    Returns:
+        ``model``.
+    """
     if not isinstance(model, nn.Module):
         return model
     model.eval()
@@ -344,7 +396,16 @@ def task_modes(reference, candidate, inputs, mode: Optional[str] = None) -> str:
     mode None: train when the reference has a BatchNorm layer (is_train_task) and two runs of it
     in that mode on `inputs` give the same bits (a functional dropout or an RNN dropout that
     follows `self.training` would make it random; then both run in eval mode, with a warning).
-    "eval" and "train" force the mode."""
+    "eval" and "train" force the mode.
+
+    Args:
+        reference: the reference module (or callable).
+        candidate: the candidate module (or callable), set to the same mode.
+        inputs: the example positional inputs, for the randomness test.
+        mode: None, "train" or "eval".
+
+    Raises KernelFileError for any other ``mode``.
+    """
     if mode not in (None, "train", "eval"):
         raise KernelFileError(f"MODE must be 'train' or 'eval', not {mode!r}")
     train = is_train_task(reference) if mode is None else mode == "train"
@@ -509,6 +570,12 @@ def _sliced(t: torch.Tensor) -> torch.Tensor:
 
 
 def stride_variants(inputs) -> List[Variant]:
+    """Two variants with the same values in non contiguous storage: every input with two or more dims
+    (last two sizes above 1) as a transposed view, and as a step 2 slice of a larger buffer.
+
+    Args:
+        inputs: the example positional inputs.
+    """
     idx = [i for i, t in enumerate(inputs) if isinstance(t, torch.Tensor) and t.dim() >= 2
            and t.shape[-1] > 1 and t.shape[-2] > 1]
     if not idx:
@@ -523,6 +590,13 @@ def stride_variants(inputs) -> List[Variant]:
 
 
 def dtype_variants(inputs, dtypes: Sequence[torch.dtype]) -> List[Variant]:
+    """One variant per dtype with every floating input cast to it; a dtype all floating inputs already
+    have is skipped.
+
+    Args:
+        inputs: the example positional inputs.
+        dtypes: the dtypes to cast to.
+    """
     fl = _floating(inputs)
     have = {inputs[i].dtype for i in fl}
     out = []
@@ -538,19 +612,49 @@ def dtype_variants(inputs, dtypes: Sequence[torch.dtype]) -> List[Variant]:
 
 
 def _poison(device: torch.device, nbytes: int) -> None:
-    """Fill the CUDA caching allocator's free blocks with NaN so unwritten output shows. Blocks of
-    1 KB to 1 MB land in the small pool's segments and one larger block in the large pool, the two
-    places a kernel's output can be carved from."""
+    """Fill the CUDA caching allocator's free blocks with NaN so unwritten output shows.
+
+    Every free block the cache holds on this device and stream is taken at its own size (a best fit
+    request of a free block's exact size is served by a block of that size) and filled, then blocks
+    of 1 KB to 1 MB and one of max(1 MB, ``nbytes``) are added, which grow the small and the large
+    pool when the cache has no room, and all are released. Every byte is 0xFF: NaN in every float
+    dtype. Before 12-01 only the added blocks were filled: a block an earlier call freed (in a test
+    suite, any earlier test in the process) fits the output better, and its stale finite values
+    showed through, so a kernel that leaves a tile unwritten came out TS200, TS202 or TS203 under
+    the shared GPU suite and TS205 alone. Releasing the cache instead (empty_cache) does not help:
+    blocks in a segment that also holds a live tensor stay cached (measured: the planted stale
+    blocks still showed through)."""
     if device.type != "cuda":
         return
+    torch.cuda.synchronize(device)
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = torch.cuda.current_stream(device).cuda_stream
+    sizes = []
     try:
-        held = [torch.empty(2 ** k // 4, dtype=torch.float32, device=device) for k in range(10, 21)]
-        held.append(torch.empty(max(2 ** 20, nbytes) // 4, dtype=torch.float32, device=device))
-        for t in held:
-            t.fill_(float("nan"))
-        del held
-    except Exception:
+        for seg in torch.cuda.memory_snapshot():
+            if seg.get("device") != idx or seg.get("stream", stream) != stream:
+                continue
+            small = seg.get("segment_type") == "small"
+            for b in seg.get("blocks", ()):
+                s = int(b.get("size", 0))
+                # a request goes to the small pool up to 1 MB; a large pool block of that size or
+                # less serves no request, so no output is carved from it
+                if b.get("state") == "inactive" and s > 0 and (small or s > 2 ** 20):
+                    sizes.append(s)
+    except Exception:  # noqa: BLE001  no snapshot: the added blocks below still go in
+        sizes = []
+    held = []
+    try:
+        for s in sorted(sizes):
+            held.append(torch.empty(s, dtype=torch.uint8, device=device))
+        for k in range(10, 21):
+            held.append(torch.empty(2 ** k, dtype=torch.uint8, device=device))
+        held.append(torch.empty(max(2 ** 20, nbytes), dtype=torch.uint8, device=device))
+    except Exception:  # noqa: BLE001  out of memory: poison what was taken
         pass
+    for t in held:
+        t.fill_(255)
+    del held
 
 
 def _clone(inputs):
@@ -575,6 +679,20 @@ def _outputs(o) -> List[torch.Tensor]:
 
 @dataclass
 class VariantResult:
+    """The verdict on one variant.
+
+    Args:
+        name: the variant's label.
+        kind: the variant's kind (see :class:`Variant`), or ``repeat`` for the determinism runs.
+        status: ok, suspect, divergent, skipped or error.
+        code: the TS code of the finding, empty when ok.
+        message: what was found.
+        worst_ulps: the largest error in ulps of the output dtype.
+        worst_ratio: the largest error over its derived bound.
+        location: where the worst elements are.
+        seconds: the time the variant took.
+    """
+
     name: str
     kind: str
     status: str  # ok, divergent, skipped, error
@@ -586,6 +704,7 @@ class VariantResult:
     seconds: float = 0.0
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a JSON ready dict; a NaN or infinite number becomes None."""
         def num(x):
             return x if isinstance(x, (int, float)) and x == x and abs(x) != float("inf") else None
         return {"name": self.name, "kind": self.kind, "status": self.status, "code": self.code,
@@ -596,17 +715,48 @@ class VariantResult:
 
 @dataclass
 class BlamedOp:
+    """The first ATen op of the candidate that is wrong on its own inputs (see :func:`blame_op`).
+
+    Args:
+        op: the op name.
+        index: its 0 based position among the floating ops the candidate runs.
+        total: the number of floating ops.
+        message: the tolerance check's message for the op.
+    """
+
     op: str
     index: int
     total: int
     message: str
 
     def as_dict(self) -> Dict[str, Any]:
+        """The op as a JSON ready dict."""
         return {"op": self.op, "index": self.index, "total": self.total, "message": self.message}
 
 
 @dataclass
 class KernelReport:
+    """The result of :func:`check_kernel`.
+
+    Args:
+        reference_name: the label of the reference.
+        candidate_name: the label of the candidate.
+        device: the device the check ran on.
+        status: ok, suspect or divergent.
+        variants: one :class:`VariantResult` per variant run.
+        issues: the TS codes raised, the first of each code only.
+        blamed_op: the first candidate op wrong on its own inputs, or None.
+        op_note: why no op was blamed.
+        first_failure: the first variant that failed.
+        seconds: the time the check took.
+        notes: remarks that are not findings.
+        candidate_source: where the candidate is defined (file and line).
+        symbolic: the exact arithmetic verdict of truestar.symeq (TS1570 to TS1572), or None.
+        policy: the numerics policy this check used (TF32, exceedance, degeneracy).
+        degeneracy: the result of :func:`task_degeneracy` (TS1302), or None.
+        base_dtypes: the floating dtypes of the example inputs and outputs.
+    """
+
     reference_name: str
     candidate_name: str
     device: str
@@ -632,12 +782,19 @@ class KernelReport:
 
     @property
     def numerics(self) -> str:
-        """ok or divergent: the verdict on the numbers alone, without the TS202 and TS203
-        verdicts (NaN handling, determinism)."""
-        return DIVERGENT if any(v.status == DIVERGENT for v in self.variants) else OK
+        """ok, overflow or divergent: the verdict on the numbers alone, without the TS202 and TS203
+        verdicts (NaN handling, determinism). overflow: no number is wrong, but an output is
+        infinite where float64 is finite because a right calculation left its dtype's range
+        (TS210); not ok, since that output is not the answer."""
+        if any(v.status == DIVERGENT for v in self.variants):
+            return DIVERGENT
+        if any(v.code == "TS210" for v in self.variants):
+            return "overflow"
+        return OK
 
     @property
     def codes(self) -> List[str]:
+        """The distinct issue codes, in the order they were raised."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -645,16 +802,25 @@ class KernelReport:
         return out
 
     def add(self, code: str, message: str) -> None:
+        """Record an issue on this report's device; a code already recorded is not added again.
+
+        Args:
+            code: the TS code.
+            message: what was found.
+        """
         if not any(i.code == code for i in self.issues):  # first of each code only
             self.issues.append(Issue(code, message, self.device))
 
     def counts(self) -> Dict[str, int]:
+        """The number of variants per status."""
         c: Dict[str, int] = {}
         for v in self.variants:
             c[v.status] = c.get(v.status, 0) + 1
         return c
 
     def to_text(self) -> str:
+        """A human readable report: status, variant counts, issues, the blamed op, failed variants,
+        the exact arithmetic verdict, notes and the policy."""
         head = self.status.upper()
         if self.task == "cannot_distinguish":
             head += " (THE TASK CANNOT DISTINGUISH A CORRECT KERNEL FROM A CONSTANT)"
@@ -690,6 +856,7 @@ class KernelReport:
         return "\n".join(lines)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict."""
         return {"status": self.status, "numerics": self.numerics, "codes": self.codes,
                 "issues": [i.as_dict() for i in self.issues],
                 "variants": [v.as_dict() for v in self.variants],
@@ -841,7 +1008,12 @@ def tf32_in_source(text: str, dot_text: Optional[str] = None) -> str:
     or allow_tf32=False, TRITON_F32_DEFAULT not "ieee"); anywhere, including embedded CUDA source,
     a TF32 type or instruction. ``dot_text``, when given, is the code the tl.dot rule reads instead
     of ``text`` (the kernels the candidate launches, _candidate_code); a flag anywhere in ``text``
-    still counts: it is process wide."""
+    still counts: it is process wide.
+
+    Args:
+        text: the candidate's source.
+        dot_text: the code the tl.dot rule reads instead of ``text``, or None.
+    """
     import re
 
     code, strs = _code_view(text)
@@ -946,7 +1118,15 @@ def task_degeneracy(reference, inputs, device: torch.device, seed: int = 0,
     each floating parameter of an nn.Module reference moved by half its mean magnitude). It is
     degenerate when no output element moves by more than DEGENERACY_ULPS float32 ulps of its value
     plus DEGENERACY_ULPS times the output's RMS times float32 unit roundoff (integer outputs: any
-    change), NaN staying NaN. None when the reference rejects every perturbation."""
+    change), NaN staying NaN. None when the reference rejects every perturbation.
+
+    Args:
+        reference: the reference callable or module.
+        inputs: the example positional inputs.
+        device: where the float64 reference runs.
+        seed: the key of the perturbations.
+        draws: the number of perturbations.
+    """
     def run(fn, xs):
         xs = tuple(t.to(device=device, dtype=torch.float64) if isinstance(t, torch.Tensor)
                    and t.is_floating_point() else t for t in xs)
@@ -1028,6 +1208,195 @@ def _nan_semantics(reference, inputs, out, device) -> str:
         except Exception:
             continue
     return ""
+
+
+def _range_overflow(candidate, inputs, out, tol, device) -> str:
+    """The TS210 explanation, or "" when it does not hold. A float32 (or 16 bit) result is infinite
+    where the float64 reference is finite, and that is the working range, not a wrong calculation:
+
+    * every element the candidate gets non finite is infinite where the reference is finite (no NaN
+      from finite reference values, no infinity of the wrong sign compared with the reference);
+    * the candidate run on float64 copies of the inputs matches the reference within the bound:
+      the calculation is right, only its dtype ran out of range;
+    * a trace of the candidate names the first op whose inputs are finite and whose output is not,
+      and that op computed in float64 on the same inputs is past the dtype's largest finite value;
+    * the float64 run is the same calculation up to that op: op for op the same aten op with the same
+      shapes and the same non tensor arguments, and every floating input equal to its float64 twin
+      within the rounding the ops before it can add (_same_calculation). A kernel that branches on
+      the dtype (a float32 only scale) is not shown right by its float64 run.
+
+    A kernel that overflows because it is wrong fails the second or the last test and stays TS200."""
+    outs = [o for o in _outputs(out) if o.is_floating_point()]
+    refs = [r for r in _outputs(tol.reference) if isinstance(r, torch.Tensor) and r.is_floating_point()]
+    if not outs or len(outs) != len(refs):
+        return ""
+    seen = False
+    for o, r in zip(outs, refs):
+        r = r.to(o.device, torch.float64)
+        bad = ~torch.isfinite(o) & torch.isfinite(r)
+        if bool(bad.any()):
+            seen = True
+            if bool(torch.isnan(o[bad]).any()) or bool((torch.sign(o[bad]) != torch.sign(r[bad])).any()):
+                return ""
+    if not seen:
+        return ""
+    try:   # the same calculation in float64
+        with torch.no_grad():
+            wide = _call(candidate, tuple(t.double() if isinstance(t, torch.Tensor) and t.is_floating_point()
+                                          else t for t in _clone(inputs)), device)
+        if not tol.check(wide, explain=False).ok:
+            return ""
+    except Exception:  # noqa: BLE001 (a candidate that takes float32 only: no claim)
+        return ""
+    from torch.utils._python_dispatch import TorchDispatchMode
+    first: List[Any] = []
+    trace64: List[Any] = []
+
+    class Record(TorchDispatchMode):
+        """The float64 run's ops, in order, with their arguments (ops that hand back uninitialized
+        memory are left out, as Spot leaves them out)."""
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if "empty" not in func.__name__:
+                trace64.append((func, [t.detach().clone() if isinstance(t, torch.Tensor) else t
+                                       for t in _arg_leaves((args, kwargs))]))   # before an in place op
+            return func(*args, **kwargs)
+
+    wide_in = tuple(t.double() if isinstance(t, torch.Tensor) and t.is_floating_point() else t
+                    for t in _clone(inputs))        # widened outside the trace: not an op of the candidate
+    try:
+        with torch.no_grad(), Record():
+            candidate(*wide_in)
+    except Exception:  # noqa: BLE001
+        return ""
+    state = {"i": 0, "terms": 0, "same": True}
+
+    def widen(tree):
+        return torch.utils._pytree.tree_map(
+            lambda t: t.double() if isinstance(t, torch.Tensor) and t.is_floating_point() else t, tree)
+
+    def past_range(func, wide_args, got):
+        """(element, float64 value) where func in float64 is finite and past got's dtype range at an
+        element got holds as non finite, else None."""
+        try:
+            w = _outputs(func(*wide_args[0], **wide_args[1]))[0]
+        except Exception:  # noqa: BLE001
+            return None
+        at = ~torch.isfinite(got)
+        if tuple(w.shape) != tuple(got.shape) or not bool(at.any()):
+            return None
+        hit = at & torch.isfinite(w) & (w.abs() > torch.finfo(got.dtype).max)
+        if not bool(hit.any()):
+            return None
+        k = int(hit.reshape(-1).nonzero()[0])
+        return k, float(w.reshape(-1)[k])
+
+    class Spot(TorchDispatchMode):
+        """Names the first op whose inputs are finite, whose output is not, and whose float64 run
+        is finite past the range there. An op that hands back uninitialized memory (empty,
+        new_empty, empty_like, ...) is never it: its bytes are whatever the allocator held, NaN or
+        infinity included, and differ between machines and runs. The float64 inputs are taken
+        before the op runs, so an in place op is checked on the values it read."""
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            wide_args = None
+            if not first and "empty" not in func.__name__ and state["same"]:
+                i = state["i"]
+                leaves = _arg_leaves((args, kwargs))
+                if i >= len(trace64) or not _same_op(func, leaves, *trace64[i], state["terms"]):
+                    state["same"] = False
+                state["i"] = i + 1
+                state["terms"] += max([t.numel() for t in leaves if isinstance(t, torch.Tensor)] or [1])
+                ins = [t for t in torch.utils._pytree.tree_leaves((args, kwargs))
+                       if isinstance(t, torch.Tensor) and t.is_floating_point()]
+                if ins and all(bool(torch.isfinite(t).all()) for t in ins):
+                    wide_args = widen((args, kwargs))
+            res = func(*args, **kwargs)
+            if wide_args is not None:
+                got = [t for t in _outputs(res) if t.is_floating_point()]
+                if got and not bool(torch.isfinite(got[0]).all()):
+                    hit = past_range(func, wide_args, got[0])
+                    if hit is not None:
+                        first.append((func, got[0], hit))
+            return res
+
+    own_in = _clone(inputs)                          # copied outside the trace, as the float64 run's
+    try:
+        with torch.no_grad(), Spot():
+            candidate(*own_in)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not first or not state["same"]:
+        return ""
+    func, got, (k, value) = first[0]
+    big = torch.finfo(got.dtype).max
+    name = str(got.dtype).replace("torch.", "")
+    return (f"{name} range overflow: the calculation is right (in float64 it matches the reference) but "
+            f"{func} at element {list(_unflat(k, got.shape))} gives {value:.4g} in float64, past the "
+            f"{name} range ({big:.4g}), and stays infinite where the float64 reference comes back into "
+            f"range. fix: if those inputs are real, keep the running value in float64, rescale it (or "
+            f"work in log space) so it stays in range, or bound the inputs; nothing is wrong with the "
+            f"kernel's arithmetic")
+
+
+_WRITE_ONLY = {"fill_", "zero_", "copy_", "normal_", "uniform_", "random_", "bernoulli_", "exponential_",
+               "geometric_", "cauchy_", "log_normal_"}
+
+
+def _arg_leaves(tree) -> list:
+    """An op's arguments, flat: tensors as they are, everything else as its value."""
+    return list(torch.utils._pytree.tree_leaves(tree))
+
+
+def _same_op(func, leaves, func64, leaves64, terms: int) -> bool:
+    """True when an op of the float32 (or 16 bit) trace is the float64 trace's op at the same place:
+    the same aten op, the same non tensor arguments, tensors of the same shapes, integer and bool
+    tensors equal, and floating tensors equal to their float64 twins wherever both are finite to
+    within ``terms`` roundings of the dtype at the tensor's largest magnitude (``terms``: the terms the
+    ops before it combined, each adding at most one rounding per term to first order), and identical
+    where either is not finite. A dtype only constant, op or branch breaks it."""
+    if func is not func64 or len(leaves) != len(leaves64):
+        return False
+    # the first argument of an op that overwrites it without reading it (fill_, zero_, copy_ ...) may
+    # be uninitialized memory (empty_like under zeros_like, new_empty): its shape counts, not its bytes
+    # a view (select, slice, view ...) reads no value either: shapes and arguments only; its values are
+    # compared where an op reads them
+    blind = 0 if func.__name__.split(".")[0] in _WRITE_ONLY or getattr(func, "is_view", False) else -1
+    for j, (a, b) in enumerate(zip(leaves, leaves64)):
+        if isinstance(a, torch.Tensor) != isinstance(b, torch.Tensor):
+            return False
+        if not isinstance(a, torch.Tensor):
+            if isinstance(a, torch.dtype) and a.is_floating_point and isinstance(b, torch.dtype):
+                continue      # the dtype argument of a widened op (to, new_ones ...)
+            if a != b and not (isinstance(a, float) and isinstance(b, float) and a != a and b != b):
+                return False
+            continue
+        if tuple(a.shape) != tuple(b.shape) or a.is_floating_point() != b.is_floating_point():
+            return False
+        if j == blind:
+            continue
+        if not a.is_floating_point():
+            if not torch.equal(a.cpu(), b.cpu()):
+                return False
+            continue
+        x, y = a.detach().double(), b.detach().double().to(a.device)
+        fin = torch.isfinite(x) & torch.isfinite(y)
+        if not torch.equal(fin, torch.isfinite(x)) or not torch.equal(x[~fin], y[~fin]):
+            return False
+        if bool(fin.any()):
+            scale = float(y[fin].abs().max())
+            bound = max(terms, 1) * torch.finfo(a.dtype).eps * scale
+            if float((x[fin] - y[fin]).abs().max()) > bound:
+                return False
+    return True
+
+
+def _unflat(i: int, shape) -> tuple:
+    idx = []
+    for size in reversed(tuple(shape)):
+        idx.append(i % size if size else 0)
+        i = i // size if size else 0
+    return tuple(reversed(idx))
 
 
 def _out_of_memory(exc: BaseException) -> bool:
@@ -1216,6 +1585,16 @@ def _judge(reference, candidate, v: Variant, device: torch.device, report: Kerne
     if code == "TS200" and v.kind == "stride" and base_ok.get("base", False):
         code = "TS204"
         msg = "wrong on non contiguous inputs while contiguous inputs are right: " + msg
+    if code == "TS200" and nan_where_finite and not (v.kind == "family" and "NaN" in v.name):
+        finite_ok = all(not o.shape_mismatch and not o.bad and o.rms_ratio <= LAMBDA_RMS
+                        for o in rep.outputs)
+        ovf = _range_overflow(candidate, before, out, tol, device) if finite_ok else ""
+        if ovf:
+            return VariantResult(v.name, v.kind, SUSPECT, "TS210", ovf + "; " + msg,
+                                 worst_ulps=None if w is None else w.max_ulps,
+                                 worst_ratio=None if w is None else w.worst_ratio,
+                                 location=w.location if w is not None else "",
+                                 seconds=time.perf_counter() - t0), rep
     return VariantResult(v.name, v.kind, DIVERGENT, code, msg,
                          worst_ulps=None if w is None else w.max_ulps,
                          worst_ratio=None if w is None else w.worst_ratio,
@@ -1227,6 +1606,7 @@ _CODE_TEXT = {
     "TS200": "wrong result beyond the derived tolerance",
     "TS201": "raises at a shape the reference accepts",
     "TS202": "NaN or infinity handled differently from the reference",
+    "TS210": "a right calculation leaves the float32 range partway where float64 does not",
     "TS204": "wrong only on non contiguous inputs",
     "TS205": "leaves output elements unwritten",
     "TS206": "writes into its inputs",
@@ -1242,7 +1622,17 @@ _CODE_TEXT = {
 
 def blame_op(candidate, reference, inputs, device: torch.device) -> Tuple[Optional[BlamedOp], str]:
     """Trace the candidate's ATen ops; rerun each floating op alone in float64 on its own inputs
-    and judge it with a derived tolerance. The first op that is wrong on its own is named."""
+    and judge it with a derived tolerance. The first op that is wrong on its own is named.
+
+    Args:
+        candidate: the candidate callable.
+        reference: not read; each op is judged against its own float64 rerun.
+        inputs: the positional inputs to trace on.
+        device: where the tolerances are derived.
+
+    Returns:
+        (the blamed op or None, a note on why none was blamed; empty when one was).
+    """
     from torch.utils._python_dispatch import TorchDispatchMode
 
     from .capture import map_tensors
@@ -1322,7 +1712,32 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
     module whose BatchNorm layers are in train mode is checked in that mode, and on the example
     inputs the running statistics the candidate's tensors of the same names hold after the call
     are checked too (TS209); `task_modes` sets the mode of a pair of modules. `driven` (on with
-    `families`) adds the driven output variants (driven_variants)."""
+    `families`) adds the driven output variants (driven_variants).
+
+    Args:
+        reference: the reference callable or module.
+        candidate: the candidate callable or module, called with the same positional inputs.
+        example_inputs: a tensor or a tuple of positional inputs.
+        device: where both run (default: the first input tensor's device, else the CPU).
+        dtypes: extra dtypes to cast the floating inputs to (:func:`dtype_variants`).
+        shapes: add the shape variants.
+        families: add the value family variants.
+        strides: add the non contiguous variants.
+        repeats: the number of runs per variant in the determinism check of the first two variants
+            (below 2: no determinism check).
+        extra_variants: more input tuples to check, each its own variant.
+        drill_ops: on a failure, name the first ATen op wrong on its own inputs (:func:`blame_op`).
+        lean: add the lean test on the example input (TS1300).
+        symbolic: add the exact arithmetic check of truestar.symeq.
+        symbolic_budget_s: the time budget of the exact arithmetic check in seconds.
+        reference_name: the reference's label in the report.
+        candidate_name: the candidate's label in the report.
+        seed: the seed for shape variants and degeneracy perturbations.
+        allow_tf32: accept TF32 on a float32 task.
+        exceedance: the bounded exceedance policy, or None for the strict bound.
+        degeneracy: run the degeneracy check.
+        driven: add the driven output variants when ``families`` is on.
+    """
     t0 = time.perf_counter()
     base = tuple(example_inputs) if not isinstance(example_inputs, torch.Tensor) \
         else (example_inputs,)
@@ -1524,7 +1939,20 @@ def _dtype_list(v) -> List[torch.dtype]:
 def load_pair(ref_path: str, cand_path: str, device=None, mode: Optional[str] = None):
     """(reference, candidate, example inputs, dtypes from ref.py, device) from the two files.
     mode: "train" or "eval" for a `Model` and `ModelNew` pair (default: `MODE` in ref.py, else
-    what task_modes chooses: train when the Model has BatchNorm layers)."""
+    what task_modes chooses: train when the Model has BatchNorm layers).
+
+    ref.py defines get_inputs() and either reference(*inputs) or a class Model (get_init_inputs()
+    optional); cand.py defines kernel(*inputs), candidate(*inputs) or a class ModelNew, which gets
+    the Model's weights loaded with strict=False.
+
+    Args:
+        ref_path: the reference file.
+        cand_path: the candidate file.
+        device: the device for the modules (default: CUDA when available, else the CPU).
+        mode: "train", "eval" or None.
+
+    Raises KernelFileError when a file is missing, fails to import, or lacks the functions.
+    """
     ref = _load(ref_path, "ref")
     cand = _load(cand_path, "cand")
     if not hasattr(ref, "get_inputs"):
@@ -1568,6 +1996,13 @@ def load_pair(ref_path: str, cand_path: str, device=None, mode: Optional[str] = 
 
 def report_to_agent(report: KernelReport, ref_path: Optional[str],
                     cand_path: Optional[str]) -> Dict[str, Any]:
+    """The ``--format agent`` JSON document for a kernel report, with ``next_actions``.
+
+    Args:
+        report: the kernel report.
+        ref_path: the reference file, shown as an absolute path; None when not from a file.
+        cand_path: the candidate file, the same way.
+    """
     from .agent import _envelope, exit_code_for
 
     doc = _envelope(report.status, exit_code_for(report.status))
@@ -1587,6 +2022,17 @@ def report_to_agent(report: KernelReport, ref_path: Optional[str],
 
 
 def next_actions(report: KernelReport, ref_path=None, cand_path=None) -> List[Dict[str, Any]]:
+    """The suggested next steps for a kernel report: the candidate and op to inspect, a determinism
+    fix, and a rerun command when both paths are given.
+
+    Args:
+        report: the kernel report.
+        ref_path: the reference file.
+        cand_path: the candidate file.
+
+    Returns:
+        A list of dicts with ``kind``, ``description`` and ``command`` (None when there is none).
+    """
     acts: List[Dict[str, Any]] = []
     f = report.first_failure
     src = report.candidate_source or {}
@@ -1623,7 +2069,14 @@ def next_actions(report: KernelReport, ref_path=None, cand_path=None) -> List[Di
 
 
 def cli(a) -> int:
-    """`truestar kernel ref.py cand.py` (called from truestar.cli)."""
+    """`truestar kernel ref.py cand.py` (called from truestar.cli).
+
+    Args:
+        a: the parsed command line arguments.
+
+    Returns:
+        The exit code: 0 every variant within tolerance, 1 a finding, 2 a file or run error.
+    """
     import contextlib
 
     from .agent import dumps, error_to_agent

@@ -326,16 +326,61 @@ HEADER = """#include <metal_stdlib>
 using namespace metal;
 """ + FP_PRAGMAS + """
 static inline bool ts_isnan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }
-static inline float ts_max(float a, float b) { return ts_isnan(a) ? a : (ts_isnan(b) ? b : (a >= b ? a : b)); }
-static inline float ts_min(float a, float b) { return ts_isnan(a) ? a : (ts_isnan(b) ? b : (a <= b ? a : b)); }
+// Apple GPUs read a float32 subnormal as 0 in float compares, so compares, max and min order the
+// bits: ts_key is the magnitude with the sign (+-0 both 0), monotone in the value for every non NaN
+// float, so on normal values each helper gives what the float compare gives
+static inline int ts_key(float x) {
+    const int m = as_type<int>(x) & 0x7fffffff;
+    return as_type<int>(x) < 0 ? -m : m;
+}
+static inline bool ts_lt(float a, float b) { return !ts_isnan(a) && !ts_isnan(b) && ts_key(a) < ts_key(b); }
+static inline bool ts_le(float a, float b) { return !ts_isnan(a) && !ts_isnan(b) && ts_key(a) <= ts_key(b); }
+static inline bool ts_gt(float a, float b) { return ts_lt(b, a); }
+static inline bool ts_ge(float a, float b) { return ts_le(b, a); }
+static inline bool ts_eq(float a, float b) { return !ts_isnan(a) && !ts_isnan(b) && ts_key(a) == ts_key(b); }
+static inline bool ts_ne(float a, float b) { return !ts_eq(a, b); }
+// NaN wins; -0 < +0 (IEEE 754-2019): of two zeros max takes +0 unless both are -0, min -0 unless
+// both are +0
+static inline float ts_max(float a, float b) {
+    if (ts_isnan(a)) return a;
+    if (ts_isnan(b)) return b;
+    const int ka = ts_key(a), kb = ts_key(b);
+    return ka > kb ? a : (kb > ka ? b : (signbit(a) ? b : a));
+}
+static inline float ts_min(float a, float b) {
+    if (ts_isnan(a)) return a;
+    if (ts_isnan(b)) return b;
+    const int ka = ts_key(a), kb = ts_key(b);
+    return ka < kb ? a : (kb < ka ? b : (signbit(a) ? a : b));
+}
 static inline float ts_div(float a, float b) {
     if (b != 0.0f) return a / b;
     if (ts_isnan(a) || ts_isnan(b) || a == 0.0f) return NAN;
     return ((a > 0.0f) == !signbit(b)) ? INFINITY : -INFINITY;
 }
-static inline float ts_log(float x) { return x > 0.0f ? precise::log(x) : (x == 0.0f ? -INFINITY : NAN); }
-static inline float ts_sqrt(float x) { return x >= 0.0f ? precise::sqrt(x) : NAN; }
+// Apple GPUs read a float32 subnormal as 0 in compares and arithmetic (safe math too; only loads,
+// stores and bit casts keep it), so log, sqrt and rsqrt classify subnormals on the bits: x = m 2^-149
+// with the integer m = bits (exact as a float), log x = log m - 149 ln 2 (the constant in two float32
+// parts), sqrt x = sqrt(2 m) 2^-75 and rsqrt x = rsqrt(2 m) 2^75 (exact powers of two, normal results);
+// a negative subnormal gives NaN as in float64
+static inline bool ts_possub(uint b) { return b != 0u && b < 0x00800000u; }
+static inline bool ts_negsub(uint b) { return b > 0x80000000u && b < 0x80800000u; }
+static inline float ts_log(float x) {
+    const uint b = as_type<uint>(x);
+    if (ts_possub(b)) return (precise::log(float(b)) - 0x1.9d1dap+6f) - (-0x1.985c48p-21f);
+    if (ts_negsub(b)) return NAN;
+    return x > 0.0f ? precise::log(x) : (x == 0.0f ? -INFINITY : NAN);
+}
+static inline float ts_sqrt(float x) {
+    const uint b = as_type<uint>(x);
+    if (ts_possub(b)) return precise::sqrt(float(b << 1)) * 0x1p-75f;
+    if (ts_negsub(b)) return NAN;
+    return x >= 0.0f ? precise::sqrt(x) : NAN;
+}
 static inline float ts_rsqrt(float x) {   // 1 / sqrt(x) as the reference: -0 gives -inf
+    const uint b = as_type<uint>(x);
+    if (ts_possub(b)) return precise::rsqrt(float(b << 1)) * 0x1p75f;
+    if (ts_negsub(b)) return NAN;
     return x > 0.0f ? precise::rsqrt(x) : (x == 0.0f ? (signbit(x) ? -INFINITY : INFINITY) : NAN);
 }
 static inline float ts_sigmoid(float x) {
@@ -453,6 +498,8 @@ _UNARY = {
 }
 _BINARY_SYM = {"add": "+", "sub": "-", "mul": "*", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
                "eq": "==", "ne": "!=", "and": "&&", "or": "||"}
+# float compares on the bits (ts_key in HEADER: the GPU reads subnormals as 0 in a float compare)
+_COMPARE = ("lt", "le", "gt", "ge", "eq", "ne")
 _INIT = {"sum": "0.0f", "max": "(-INFINITY)", "min": "INFINITY"}
 
 
@@ -587,6 +634,8 @@ class _Em:
             a, b = self.ex(e.a), self.ex(e.b)
             if e.op in self.brk:
                 code = self.brk[e.op](a, b)
+            elif e.op in _COMPARE:
+                code = f"ts_{e.op}({a}, {b})"
             elif e.op in _BINARY_SYM:
                 code = f"({a} {_BINARY_SYM[e.op]} {b})"
             elif e.op == "div":
@@ -808,6 +857,31 @@ def _signature(k: Kernel, extra: Sequence[str]) -> str:
     return "kernel void kern(\n    " + ",\n    ".join(args) + ")"
 
 
+def _conv_chain(em: _Em, p: MetalPlan):
+    """The summed chain of a convolution (the loops shape of a conv structure) as Triton's implicit
+    GEMM walks it (triton_conv.gen_conv): one accumulator from zero, a fused multiply add per term,
+    in tap mode (triton_conv.tap_mode) the kernel taps outer in chain order and the channels inner,
+    else the chain row major. Nested sums each with their own accumulator rounded every inner sum
+    once more, so a float32 conv had other bits than on CUDA and ROCm."""
+    from . import triton_conv as tc
+    cp = p.base
+    chain = list(cp.chain)
+    order = chain[1:] + chain[:1] if tc.tap_mode(cp) else chain
+    acc = em.fresh("acc")
+    em.line(f"float {acc} = 0.0f;")
+    for a in order:
+        lv = em.fresh("r")
+        em.var[a] = lv
+        em.open(f"for (int {lv} = 0; {lv} < {em.size(a.size)}; ++{lv}) {{")
+    saved = dict(em.values)
+    x, y = em.ex(cp.a), em.ex(cp.b)
+    em.line(f"{acc} = fma(float({x}), float({y}), {acc});")
+    em.values = saved
+    for _ in order:
+        em.close()
+    em.values[cp.red] = acc
+
+
 def _gen_elementwise(k: Kernel, p: MetalPlan, em: _Em):
     """pointwise and loops: one thread per output element."""
     axes = k.outputs[0].axes
@@ -816,6 +890,8 @@ def _gen_elementwise(k: Kernel, p: MetalPlan, em: _Em):
     em.decompose(axes, "(int)ts_gid.x")
     bound = set(axes)
     exprs = [o.expr for o in k.outputs]
+    if p.via == "conv":
+        _conv_chain(em, p)
     for r in _pending(exprs, bound, em.values):
         em.serial_reduce(r, bound)
     for o in k.outputs:
@@ -883,7 +959,7 @@ def _fold_uniform(em, info, expr, fold):
     return f"({em.in_stride(b.name, fd)} == ts_Mm * {em.in_stride(b.name, rd)})"
 
 
-def _mm_direct(k, p, em, BM, BN, FR):
+def _mm_direct(k, p, em, BM, BN, FR, flush=None):
     """Open the direct path of a SIMD group contraction: on a tile inside the output whose float32
     operands are plain loads and whose K is a multiple of 8, every SIMD group loads its 8 x 8 blocks
     straight from device memory (no threadgroup staging, no barrier in the K loop). The blocks and
@@ -911,6 +987,8 @@ def _mm_direct(k, p, em, BM, BN, FR):
     em.open(f"if (ts_m0 + {BM} <= ts_M && ts_n0 + {BN} <= ts_N && ts_K % 8 == 0 && {_fold_uniform(em, ia, cp.a, fold)}) {{")
     pa, pb = _cname(ia[0].name), _cname(ib[0].name)
     em.open("for (int ts_k0 = 0; ts_k0 < ts_K; ts_k0 += 8) {")
+    if flush is not None:
+        flush()
     for u in range(FR):
         em.line(f"simdgroup_float8x8 ts_a{u};")
         em.line(f"simdgroup_load(ts_a{u}, {pa} + {ab} + (ts_m0 + ts_sr + {8 * u}) * {sa} + ts_k0, (ulong){sa});")
@@ -929,6 +1007,29 @@ def _mm_direct(k, p, em, BM, BN, FR):
     em.close()
     em.open("else {")
     return True
+
+
+# The Metal source version in the kernel cache key (kernel.compiler._key_text): 2 = float32
+# contractions follow the Triton K walk (K chunks of triton_backend.det_k_chunk, fused multiply adds
+# in the plain path), 3 = a convolution's summed chain is one fused multiply add chain in Triton's
+# implicit GEMM order (_conv_chain), 4 = log, sqrt and rsqrt of float32 subnormals on the bits
+# (ts_possub), 5 = float compares, max and min on the bits (ts_key); so a Metal kernel compiled
+# before is not reused.
+SOURCE_VERSION = 5
+
+
+def k_chunk(cp) -> int:
+    """Elements per K chunk of a float32 contraction (0: one chain over K): Triton's rule
+    (triton_backend.det_k_chunk, which every CUDA and ROCm contraction follows in every mode). A
+    constant K above DET_K_MIN sums chunks of DET_K_CHUNK elements, each a fused multiply add chain in
+    K order from zero, and adds the chunk sums left to right, ((0 + s0) + s1) + ... . Metal has no
+    TF32 and its half precision products accumulate in float32 off tensor cores, so only operands
+    that are float32 take the rule (the strict float32 class, the one with the same bits as CUDA)."""
+    from . import triton_backend as tb
+    K = cp.k.size
+    if not isinstance(K, int) or K <= tb.DET_K_MIN or tb._dot_dtype(cp.a, cp.b) != "float32":
+        return 0
+    return tb.DET_K_CHUNK
 
 
 def _gen_contraction(k: Kernel, p: MetalPlan, em: _Em):
@@ -972,8 +1073,37 @@ def _gen_contraction(k: Kernel, p: MetalPlan, em: _Em):
         em.line("float ts_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};")
         em.line("const int ts_tr = ts_lid / 4;")
         em.line("const int ts_tc = (ts_lid % 4) * 8;")
-    direct = _mm_direct(k, p, em, BM, BN, FR)
+    kch = k_chunk(cp)
+    if kch and kch % BK:
+        raise MetalUnsupported(f"kernel {k.name}: K chunk {kch} is not a multiple of the K step {BK}")
+    if kch:      # the chunk sums so far, ((0 + s0) + s1) + ...
+        if p.simdgroup:
+            for u in range(FR * FR):
+                em.line(f"simdgroup_float8x8 ts_t{u} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
+        else:
+            em.line("float ts_tot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};")
+
+    def add_chunk():
+        """Add the chunk sum to the total (each element, left to right) and restart it from zero."""
+        if p.simdgroup:
+            for u in range(FR * FR):
+                em.line(f"ts_t{u}.thread_elements()[0] = ts_t{u}.thread_elements()[0] + ts_c{u}.thread_elements()[0];")
+                em.line(f"ts_t{u}.thread_elements()[1] = ts_t{u}.thread_elements()[1] + ts_c{u}.thread_elements()[1];")
+                em.line(f"ts_c{u} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);")
+        else:
+            em.open("for (int ts_c = 0; ts_c < 8; ++ts_c) {")
+            em.line("ts_tot[ts_c] = ts_tot[ts_c] + ts_acc[ts_c];")
+            em.line("ts_acc[ts_c] = 0.0f;")
+            em.close()
+
+    def flush():
+        em.open(f"if (ts_k0 > 0 && ts_k0 % {kch} == 0) {{")
+        add_chunk()
+        em.close()
+    direct = _mm_direct(k, p, em, BM, BN, FR, flush if kch else None)
     em.open(f"for (int ts_k0 = 0; ts_k0 < ts_K; ts_k0 += {BK}) {{")
+    if kch:
+        flush()
 
     def stage(dst, n_elems, cols, row_base, col_base, row_lim, col_lim, expr, row_axis, col_axis):
         em.open(f"for (int ts_e = ts_lid; ts_e < {n_elems}; ts_e += {T}) {{")
@@ -1077,13 +1207,23 @@ def _gen_contraction(k: Kernel, p: MetalPlan, em: _Em):
         em.open(f"for (int ts_kk = 0; ts_kk < {BK}; ++ts_kk) {{")
         em.line(f"const float ts_av = ts_A[ts_tr * {BK} + ts_kk];")
         em.open("for (int ts_c = 0; ts_c < 8; ++ts_c) {")
-        em.line(f"ts_acc[ts_c] = ts_acc[ts_c] + ts_av * ts_B[ts_kk * {BN} + ts_tc + ts_c];")
+        # one fused multiply add per term, as the SIMD group matrices and Triton's float32 dot do
+        em.line(f"ts_acc[ts_c] = fma(ts_av, ts_B[ts_kk * {BN} + ts_tc + ts_c], ts_acc[ts_c]);")
         em.close()
         em.close()
     em.line("threadgroup_barrier(mem_flags::mem_threadgroup);")
     em.close()
     if direct:
         em.close()
+    if kch:
+        add_chunk()
+        if p.simdgroup:
+            for u in range(FR * FR):
+                em.line(f"ts_c{u} = ts_t{u};")
+        else:
+            em.open("for (int ts_c = 0; ts_c < 8; ++ts_c) {")
+            em.line("ts_acc[ts_c] = ts_tot[ts_c];")
+            em.close()
     if p.simdgroup:
         for u in range(FR):
             for v in range(FR):

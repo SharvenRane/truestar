@@ -49,12 +49,28 @@ RANK = {UNCHECKED: -1, WEIGHTS: -1, IDENTICAL: 0, NOISE: 1, PRECISION_CHANGE: 2,
 
 
 class ReplayError(Exception):
-    """Replay cannot start (missing backend, wrong model)."""
+    """Replay cannot start (missing backend, wrong model).
+
+    Args:
+        *args: the message, as for Exception.
+    """
 
 
 def classify(d: Optional[Diff], identical: bool, t_noise: float, t_prec: Optional[float],
              leaf: bool) -> str:
-    """One change class for an output difference `d` (current vs recorded)."""
+    """One change class for an output difference `d` (current vs recorded).
+
+    Args:
+        d: the difference, or None when the outputs could not be compared (counts as divergent).
+        identical: the outputs are bitwise equal.
+        t_noise: the dtype noise threshold.
+        t_prec: the threshold of a precision mode the fingerprints show was switched, or None.
+        leaf: the module has no submodules; a parent may also be suspect against a threshold and
+            still count as within it.
+
+    Returns:
+        ``"identical"``, ``"noise"``, ``"precision"`` or ``"divergent"``.
+    """
     if identical:
         return IDENTICAL
     if d is None or d.shape_mismatch or d.nonfinite_mismatch:
@@ -71,6 +87,26 @@ def classify(d: Optional[Diff], identical: bool, t_noise: float, t_prec: Optiona
 
 @dataclass
 class ModuleChange:
+    """One module call's change between the recorded and the current run.
+
+    Args:
+        key: the call key in the recording.
+        name: the module's qualified name.
+        type_name: the module's class name.
+        leaf: no submodule ran inside this call.
+        start: the call's position in execution order.
+        cls: ``identical``, ``noise``, ``precision``, ``divergent``, ``unchecked`` or ``weights_differ``.
+        isolated: this module's own behaviour was measured (replay, or equal input hashes).
+        method: ``"replay"``, ``"hash"`` or ``"none"``.
+        diff: the output difference, current against recorded.
+        noise_band: the noise threshold used.
+        precision_band: the precision mode threshold used, or None.
+        exact_recorded: relative error against float64 of the recorded output.
+        exact_current: relative error against float64 of the current output.
+        error: the error raised while replaying it, empty if none.
+        own: the module owns its change (no module inside it owns an equal or worse one).
+    """
+
     key: str
     name: str
     type_name: str
@@ -88,6 +124,7 @@ class ModuleChange:
     own: bool = False  # set by _assign_ownership
 
     def as_dict(self) -> Dict[str, Any]:
+        """The change as a JSON ready dict (non finite numbers become None)."""
         d = self.diff
         return {
             "key": self.key, "name": self.name, "type": self.type_name, "leaf": self.leaf,
@@ -105,6 +142,25 @@ class ModuleChange:
 
 @dataclass
 class OpChange:
+    """An ATen op inside the blamed module whose own result changed.
+
+    Args:
+        op: the ATen op name.
+        module: the key of the module it ran in.
+        index: its position among the module's compared ops.
+        total: number of the module's compared ops.
+        cls: the change class, as for modules.
+        diff: the output difference.
+        band: the threshold used.
+        source: ``"recorded_trace"`` (fed the old environment's op inputs) or ``"float64_reference"``.
+        isolated: the op's own behaviour was measured.
+        input_shapes: shapes of its tensor inputs.
+        input_dtypes: dtypes of its tensor inputs.
+        args: its positional arguments, kept for the repro script.
+        kwargs: its keyword arguments, kept for the repro script.
+        reference: its reference outputs, kept for the repro script.
+    """
+
     op: str
     module: str
     index: int
@@ -121,6 +177,7 @@ class OpChange:
     reference: List[torch.Tensor] = field(default_factory=list, repr=False)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The change as a JSON ready dict, without the arguments and reference tensors."""
         return {
             "op": self.op, "module": self.module, "index": self.index, "total": self.total,
             "class": self.cls, "rel_err": _num(self.diff.rel_err),
@@ -133,6 +190,31 @@ class OpChange:
 
 @dataclass
 class DiffReport:
+    """The result of `diff_recordings` or `diff_replay`.
+
+    Args:
+        mode: ``"recordings"``, ``"replay"`` or ``"replay_outputs_only"``.
+        recorded: path or label of the recorded run.
+        current: path of the second recording, or ``"current environment"``.
+        model: the model name.
+        dtype: the model dtype.
+        device: the device of the current run.
+        env_recorded: environment fingerprint of the recorded run.
+        env_current: environment fingerprint of the current run.
+        env_changes: ``(key, recorded, current, kind)`` for every fingerprint key that differs.
+        precision_explained: a precision flag changed and a run is on CUDA, so a precision class applies.
+        modules: one `ModuleChange` per module call.
+        blamed: the module blamed, or None.
+        blamed_op: the op blamed inside it, or None.
+        issues: coded issues.
+        notes: notes for the reader.
+        baseline: what torch.allclose with default tolerances says about the final outputs.
+        final: the difference of the final outputs.
+        op_repro_path: path of the one op repro script written, or None.
+        blame_source: where the blamed module's class is defined.
+        nonfinite: NaN and Inf provenance per side (``"recorded"``, ``"current"``).
+    """
+
     mode: str  # "recordings", "replay" or "replay_outputs_only"
     recorded: str  # path or label of recording a
     current: str  # path of recording b, or "current environment"
@@ -152,13 +234,18 @@ class DiffReport:
     final: Optional[Diff] = None
     op_repro_path: Optional[str] = None
     blame_source: Optional[Dict[str, Any]] = None
+    # NaN and Inf provenance per side ("recorded", "current"): provenance.summarize records
+    nonfinite: Dict[str, Optional[Dict[str, Any]]] = field(default_factory=dict)
 
     # -- summary
     def dtype_name(self) -> str:
+        """The dtype's short name, for example ``float32``."""
         return S.dtype_name(self.dtype)
 
     @property
     def status(self) -> str:
+        """``not_comparable`` when weights differ (or TS069), else the worst class of the modules that own
+        their change or could not be isolated (``identical`` when none)."""
         if any(m.cls == WEIGHTS for m in self.modules) or any(i.code == "TS069"
                                                                for i in self.issues):
             return "not_comparable"
@@ -170,6 +257,7 @@ class DiffReport:
 
     @property
     def codes(self) -> List[str]:
+        """Distinct codes of the issues, in the order raised."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -177,6 +265,7 @@ class DiffReport:
         return out
 
     def counts(self) -> Dict[str, int]:
+        """Modules per class, counting only own changes; other changed modules count as ``inherited``."""
         c = {k: 0 for k in CLASSES + (UNCHECKED, WEIGHTS)}
         inherited = 0
         for m in self.modules:
@@ -188,6 +277,11 @@ class DiffReport:
         return c
 
     def exit_code(self, strict: bool = False) -> int:
+        """1 for a divergent or not comparable status, else 0.
+
+        Args:
+            strict: also return 1 for a precision change.
+        """
         s = self.status
         if s in (DIVERGED, "not_comparable"):
             return 1
@@ -196,9 +290,16 @@ class DiffReport:
         return 0
 
     def add(self, code: str, message: str) -> None:
+        """Append an issue.
+
+        Args:
+            code: the TS code.
+            message: the message.
+        """
         self.issues.append(Issue(code, message))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict."""
         return {
             "mode": self.mode, "recorded": self.recorded, "current": self.current,
             "model": self.model, "dtype": S.dtype_name(self.dtype), "device": self.device,
@@ -216,21 +317,35 @@ class DiffReport:
             "op_repro_path": self.op_repro_path,
             "blame_source": self.blame_source,
             "notes": list(self.notes),
+            "nonfinite": self.nonfinite,
             "env_recorded": self.env_recorded,
             "env_current": self.env_current,
             "modules": [m.as_dict() for m in self.modules],
         }
 
     def to_json(self) -> str:
+        """`as_dict` as indented JSON text."""
         return json.dumps(self.as_dict(), indent=2, allow_nan=False, default=str)
 
     def to_text(self, top: int = 8) -> str:
+        """The report as human readable text, as printed by ``truestar diff``.
+
+        Args:
+            top: the most modules to list.
+        """
         from .report import render_text
 
         return render_text(self, top)
 
     def to_agent(self, recorded_path: Optional[str] = None, model_file: Optional[str] = None,
                  strict: bool = False) -> Dict[str, Any]:
+        """The ``--format agent`` JSON document.
+
+        Args:
+            recorded_path: the recording file, used in next actions.
+            model_file: the model file, used in next actions.
+            strict: count a precision change as a finding.
+        """
         from .report import to_agent
 
         return to_agent(self, recorded_path, model_file, strict)
@@ -370,7 +485,17 @@ def _hashes_of(rec: Recording, idx: List[int]) -> List[str]:
 
 def diff_recordings(a: Recording, b: Recording, mode: str = "recordings",
                     current_label: Optional[str] = None) -> DiffReport:
-    """Compare recording b (new environment) against recording a (old environment)."""
+    """Compare recording b (new environment) against recording a (old environment).
+
+    Args:
+        a: the recording of the old environment.
+        b: the recording of the new environment.
+        mode: the report's mode label.
+        current_label: label for b in the report (default its path).
+
+    Returns:
+        A `DiffReport`.
+    """
     dtype = a.dtype
     changes = differences(a.env, b.env)
     explained = _precision_explained(changes, a.device, b.device)
@@ -421,7 +546,20 @@ def diff_recordings(a: Recording, b: Recording, mode: str = "recordings",
     rep.baseline = _baseline([b.tensor(i) for i in b.header["plain_out"]],
                              [a.tensor(i) for i in a.header["plain_out"]])
     _path_note(rep, a, b)
+    _nonfinite_note(rep, a.nonfinite, b.nonfinite)
     return rep
+
+
+def _nonfinite_note(rep: DiffReport, recorded: Optional[Dict[str, Any]],
+                    current: Optional[Dict[str, Any]]) -> None:
+    """Name the op where a non finite output began, per side (TS2114)."""
+    from .provenance import describe
+
+    rep.nonfinite = {"recorded": recorded, "current": current}
+    for side, summary in (("current", current), ("recorded", recorded)):
+        line = describe(summary)
+        if line is not None:
+            rep.add("TS2114", f"{side} run: {line}")
 
 
 def _path_note(rep: DiffReport, *recs: Recording, live_differs: bool = False) -> None:
@@ -495,7 +633,21 @@ def _module(model: nn.Module, name: str) -> nn.Module:
 
 def diff_replay(a: Recording, model: nn.Module, device: Optional[str] = None,
                 exact: bool = True, repro_dir: Optional[str] = None) -> DiffReport:
-    """Replay recording `a` in the current environment, every module alone with its inputs."""
+    """Replay recording `a` in the current environment, every module alone with its inputs.
+
+    Args:
+        a: the recording.
+        model: the model recorded; its dtype must match the recording's.
+        device: where to replay (default the recorded device).
+        exact: also run each module in float64 to measure its error against exact math.
+        repro_dir: write a one op repro script for the blamed op here (None: no repro).
+
+    Returns:
+        A `DiffReport`.
+
+    Raises:
+        ReplayError: the device is not available here or the model's dtype differs from the recording's.
+    """
     from ..backends import available_backends
     from ..check import _model_dtype
 
@@ -586,11 +738,16 @@ def diff_replay(a: Recording, model: nn.Module, device: Optional[str] = None,
         args, kwargs = rec_inputs[root["key"]]
         cur = _run_module(plain_live, *_clone((args, kwargs)), device, dtype)
         rep.baseline = _baseline(cur, [a.tensor(i) for i in a.header["plain_out"]])
-        hooked = _run_module(live, *_clone((args, kwargs)), device, dtype)
+        from .provenance import NonfiniteWatch
+
+        with NonfiniteWatch(live) as watch:
+            hooked = _run_module(live, *_clone((args, kwargs)), device, dtype)
         live_differs = S.hashes(hooked) != S.hashes(cur)
         _path_note(rep, a, live_differs=live_differs)
+        _nonfinite_note(rep, a.nonfinite, watch.summary())
     else:
         _path_note(rep, a)
+        _nonfinite_note(rep, a.nonfinite, None)
     b = rep.blamed
     if b is not None and b.cls in (PRECISION_CHANGE, DIVERGED) and b.key in rec_inputs:
         args, kwargs = rec_inputs[b.key]

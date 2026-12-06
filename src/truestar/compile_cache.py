@@ -240,12 +240,15 @@ def tensor_digest(ts: Iterable[Any]) -> str:
 def _flags() -> Dict[str, Any]:
     import torch
     from .kernel import verify
+    # TRUESTAR_VERIFY_HEADROOM_MB is not here (2026-12-01): it only decides whether a check's float64
+    # run fits beside the program on its GPU (runtime.gpu_room), the same math on either side, and the
+    # unset default already moves checks with the free memory of the moment; keyed, every other
+    # headroom value was a needless miss (tests/test_compile_cache.py)
     return {"verify_device": verify.verify_device(), "gpu_mb": os.environ.get("TRUESTAR_VERIFY_GPU_MB"),
-            "headroom_mb": os.environ.get("TRUESTAR_VERIFY_HEADROOM_MB"),
             "cudnn": [torch.backends.cudnn.enabled, torch.backends.cudnn.benchmark,
                       torch.backends.cudnn.deterministic, torch.backends.cudnn.allow_tf32],
             "matmul": str(torch.get_float32_matmul_precision()),
-            # the library slot is Lumen's float32 GEMM since wt/gemm32 (cuBLAS before 2026-11-28, Triton
+            # the library slot is Lumen's float32 GEMM since Lumen's float32 GEMM became the default (cuBLAS before 2026-11-28, Triton
             # only until gemm32): a record from an older slot is never reused
             "library": "lumen",
             # Lumen tile kernels on or off
@@ -254,7 +257,11 @@ def _flags() -> Dict[str, Any]:
             "lumen_decode": "on" if os.environ.get("TRUESTAR_LUMEN_DECODE", "0") == "1" else "off",
             # kernels with several outputs on, off or forced: another set of kernels (compiler/lower.py)
             "multi_output": os.environ.get("TRUESTAR_MULTI_OUTPUT"),
+            # the CPU loop nests on or off: on, a CPU program groups an optimizer update into one kernel
+            "cpu_tile": os.environ.get("TRUESTAR_CPU_TILE"),
             "attention_lse": os.environ.get("TRUESTAR_ATTENTION_LSE"),
+            # float32 attention products: split float16 (x3, default) or IEEE FMA, other kernels and bits
+            "attention_f32": os.environ.get("TRUESTAR_ATTENTION_F32"),
             # view fusion and row outputs on or off: another set of kernels (compiler/lower.py)
             "view_fusion": os.environ.get("TRUESTAR_VIEW_FUSION"),
             "row_outputs": os.environ.get("TRUESTAR_ROW_OUTPUTS"),
@@ -262,13 +269,31 @@ def _flags() -> Dict[str, Any]:
             "row_fusion": os.environ.get("TRUESTAR_ROW_FUSION"),
             # default on (2026-11-29): unset reads as "1", so programs cached when unset meant off miss
             "native_conv_grad": os.environ.get("TRUESTAR_NATIVE_CONV_GRAD", "1"),
+            # opt in Winograd input gradient: another kernel and another order of the sums
+            "conv_winograd": os.environ.get("TRUESTAR_CONV_WINOGRAD", "0"),
+            # 2026-11-30 defaults on, unset read as "1": reductions over merged dims, the channels last
+            # weight gradient and the pool winners kernel give other plans than with each off
+            "reduce_merge": os.environ.get("TRUESTAR_REDUCE_MERGE", "1"),
+            "wgrad_cl": os.environ.get("TRUESTAR_WGRAD_CL", "1"),
+            "pool_winners": os.environ.get("TRUESTAR_POOL_WINNERS", "1"),
+            # layout chains over a stored result composed into one strided view: other layout steps
+            "layout_compose": os.environ.get("TRUESTAR_LAYOUT_COMPOSE", "1"),
+            # a stored result in the dim order its layout readers view, a view chain stored at its
+            # copying reshape: other layout steps and kernels
+            "source_order": os.environ.get("TRUESTAR_SOURCE_ORDER", "1"),
+            "cast_order": os.environ.get("TRUESTAR_CAST_ORDER", "1"),
+            "view_store": os.environ.get("TRUESTAR_VIEW_STORE", "1"),
+            "scatter_order": os.environ.get("TRUESTAR_SCATTER_ORDER", "position"),
             # decode step fusions (twin contractions, row statistic prologues): another set of kernels
             "decode_fusion": os.environ.get("TRUESTAR_DECODE_FUSION"),
+            # linear attention decode: the one step kernel (fast) or the chunk kernels (trainer), other bits
+            "linattn_decode": os.environ.get("TRUESTAR_LINATTN_DECODE") or "fast",
             # IR lowering choices (ir/attention_grad.py, ir/fused_ce.py): another set of ops, other bits
             "fused_attention_grad": "off" if os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD", "1") == "0" else "on",
             "linear_ce": "off" if os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower()
             in ("0", "off", "false", "no") else "on",
-            # which tuning candidates finish decides the launch config, which can sum in another order
+            # which tuning candidates finish decides the launch config (the order free parameters only
+            # since 2026-12-03, R21-H4, so not the bits; kept in the key so records stay comparable)
             "tune_budget": os.environ.get("TRUESTAR_TUNE_BUDGET"), "tune_workers": os.environ.get("TRUESTAR_TUNE_WORKERS"),
             # contraction tiles of the frozen K walk or of before 2026-11-28 (kernel/triton_backend.py)
             "frozen_walk": "off" if os.environ.get("TRUESTAR_FROZEN_WALK", "1") == "0" else "on",
@@ -322,6 +347,11 @@ def verify_key(cp, inputs, update: Dict[int, int], mode: str, keyed: str = "inpu
 _SAMPLING_OPS = frozenset({"multinomial", "bernoulli", "searchsorted", "bucketize", "histc", "nonzero",
                            "unique"})
 _INDEX_FROM_FLOAT_OK = frozenset({"argmax", "argmin", "topk", "sort", "argsort"})
+# ops with float leaves that are not values but parameters of a packed format (a quantized weight's
+# scales, a quantized KV cache's scales): the canary's made up floats in [-1, 1) make negative scales
+# and overflowing outputs there, which hide a changed implementation, so such a program is keyed on
+# its input values
+_PACKED_LEAF_OPS = frozenset({"quant_linear", "kvq_attention"})
 # ops whose result is an order of float values (which element is first, largest, or where a value
 # falls): a record made on one input's order says nothing about another's, so a program with one
 # on float inputs is keyed on its input values (torch's argsort, msort, kthvalue and median import
@@ -345,7 +375,7 @@ def canary_ok(prog, inputs, kinds) -> bool:
     if ints > CANARY_INT_BYTES:
         return False
     for n in prog.nodes:
-        if n.op in _SAMPLING_OPS:
+        if n.op in _SAMPLING_OPS or n.op in _PACKED_LEAF_OPS:
             return False
         if n.op in decisions and any(x is not None and kind_of(x.type.dtype) == "f" for x in n.inputs):
             return False          # the verdict depends on the values: judged again for every new input
