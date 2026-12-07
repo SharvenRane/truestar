@@ -14,6 +14,8 @@ KNOWN = ("cpu", "cuda", "mps", "xpu")
 class BackendUnavailable(RuntimeError):
     """A requested backend is not available on this machine (code TS001)."""
 
+    code = "TS001"
+
     def __init__(self, message: str, missing: List[str]):
         super().__init__(message)
         self.missing = missing
@@ -34,6 +36,14 @@ class Backend:
         info: backend specific facts such as the adapter and versions (default empty dict).
         options: backend specific settings such as execution provider options (default empty dict).
         sim: the name of the simulated device profile, or None (default) for a real device.
+    Example:
+        import truestar
+
+        backends, skipped = truestar.resolve_backends(["cpu"])
+        cpu = backends[0]
+        assert isinstance(cpu, truestar.Backend)
+        assert cpu.name == "cpu" and cpu.device == "cpu" and not cpu.tf32
+        print(cpu.as_dict()["name"], cpu.description)
     """
 
     name: str  # "cpu", "cuda", "rocm", "mps", "xpu"
@@ -239,6 +249,15 @@ def resolve_backends(requested: Optional[List[str]], allow_sim: bool = False,
 
     Raises:
         TS001: a backend that was requested explicitly is not available (BackendUnavailable).
+    Example:
+        import truestar
+
+        backends, skipped = truestar.resolve_backends(["cpu"])
+        assert [b.name for b in backends] == ["cpu"] and skipped == []
+        every, skipped = truestar.resolve_backends(None)                  # every backend this machine has
+        assert "cpu" in [b.name for b in every]
+        assert all(isinstance(reason, str) for _, reason in skipped)
+        print([b.name for b in every])
     """
     avail = {b.name: b for b in available_backends()}
     # On a ROCm build the device is still torch "cuda"; accept either spelling.

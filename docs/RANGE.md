@@ -35,14 +35,20 @@ Targets:
 | `ane` | float16 | fused | NaN becomes +infinity (arXiv 2606.22283) |
 | `webgpu-f16` | float16 | decomposed, every intermediate float16 | unfused ONNX graphs below opset 17 |
 | `bf16` | bfloat16 | fused | |
-| `fp8-e4m3`, `fp8-e5m2` | float8, unscaled | fused | no per tensor scale; scaled FP8 is not modelled |
+| `fp8-e4m3` (also `fp8`), `fp8-e5m2` | float8, unscaled | fused | no per tensor scale; scaled FP8 is not modelled; `--target fp8` is e4m3 (max 448), the report names it |
 
 Every preset accumulates matmul, conv and reductions in float32 (each op is computed exactly and its
 output rounded once). Constants (weights, filled tensors) beyond the range saturate to the largest
 finite value, as float16 converters do; computed values overflow to infinity.
 
 ```python
+import torch
 from truestar.rangecheck import range_check
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+with torch.no_grad():
+    model[2].weight.mul_(1e6)                       # an output past float16's 65504
+inputs = torch.randn(8, 16)
 rep = range_check(model, inputs, target="fp16")
 print(rep.to_text())
 rep.sites        # where values leave the range, with op, module, file, line, peak, margin, static bound

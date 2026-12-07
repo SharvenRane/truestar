@@ -268,7 +268,7 @@ def _index(e, n, g):
     def fn():
         if where != list(range(where[0], where[-1] + 1)):
             raise UnsupportedOpError("the gradient of advanced indexing with index tensors on non adjacent dims "
-                                     "is not supported yet")
+                                     "is not supported yet", code="TS2216")
         d0, k = where[0], len(where)
         shape = list(x.type.shape)
         sizes = shape[d0:d0 + k]
@@ -405,7 +405,8 @@ def _lower_vector_norm(e, n):
     keep = n.attrs.get("keepdim", False)
     p = float(n.attrs.get("ord", 2.0))
     if p == 0:
-        raise UnsupportedOpError("the gradient of the 0 norm (a count) is zero almost everywhere and not supported")
+        raise UnsupportedOpError("the gradient of the 0 norm (a count) is zero almost everywhere and not supported",
+                                 code="TS2216")
     if p == 2:
         s = e.op("sum", e.op("mul", x, x), dims=dims, keepdim=keep)
         e.op("sqrt", s, out=n.output)

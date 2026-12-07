@@ -38,6 +38,16 @@ def mix_array(z: np.ndarray) -> np.ndarray:
         z: array convertible to uint64.
     Returns:
         A uint64 numpy array of the same shape.
+    Example:
+        import numpy as np
+        from truestar import rng
+        from truestar.data import mix_array
+
+        z = np.array([0, 1, 2], dtype=np.uint64)
+        out = mix_array(z)
+        assert out.dtype == np.uint64
+        assert [int(v) for v in out] == [rng.mix(i) for i in range(3)]
+        print(out)
     """
     z = np.asarray(z, dtype=np.uint64)
     with np.errstate(over="ignore"):
@@ -59,6 +69,14 @@ def epoch_order(n: int, seed: int, epoch: int, shuffle: bool = True) -> np.ndarr
         An int64 numpy array of length ``n``.
     Raises:
         TS1381: when ``n`` is negative.
+    Example:
+        from truestar.data import epoch_order
+
+        a = epoch_order(6, seed=0, epoch=0)
+        assert sorted(a.tolist()) == list(range(6))
+        assert a.tolist() == epoch_order(6, 0, 0).tolist()           # the same seed and epoch, the same order
+        assert epoch_order(6, 0, 0, shuffle=False).tolist() == list(range(6))
+        print(a, epoch_order(6, 0, 1))
     """
     if n < 0:
         raise_("TS1381", f"a dataset has a length of at least 0, got {n}")
@@ -88,6 +106,14 @@ def shard(order: np.ndarray, rank: int, world: int, start: int = 0, stop: int = 
         stop: end position, exclusive (int, default None, the end of ``order``).
     Returns:
         The positions of ``order[start:stop]`` that belong to this rank, as an array.
+    Example:
+        import numpy as np
+        from truestar.data import shard
+
+        order = np.array([7, 3, 5, 1, 0, 6])
+        assert shard(order, rank=0, world=2).tolist() == [7, 5, 0]
+        assert shard(order, rank=1, world=2).tolist() == [3, 1, 6]
+        print(shard(order, 1, 3, start=1))
     """
     stop = len(order) if stop is None else stop
     return order[start:stop][rank::world]
@@ -102,6 +128,14 @@ def sample_key(seed: int, epoch: int, index: int) -> int:
         index: dataset index of the sample (int).
     Returns:
         The signed int64 key.
+    Example:
+        import numpy as np
+        from truestar.data import sample_key, sample_keys
+
+        k = sample_key(seed=0, epoch=0, index=3)
+        assert k == sample_key(0, 0, 3) and k != sample_key(0, 1, 3)
+        assert sample_keys(0, 0, np.array([3]))[0] == k
+        print(k)
     """
     return rng.as_i64(rng.stream_key(int(seed), SAMPLE_SITE, [int(epoch), int(index)]))
 
@@ -116,6 +150,14 @@ def sample_keys(seed: int, epoch: int, indices: np.ndarray) -> np.ndarray:
         indices: dataset indices (numpy int array).
     Returns:
         An int64 numpy array of keys, one per index.
+    Example:
+        import numpy as np
+        from truestar.data import sample_key, sample_keys
+
+        keys = sample_keys(seed=0, epoch=2, indices=np.arange(4))
+        assert keys.dtype == np.int64
+        assert keys.tolist() == [sample_key(0, 2, i) for i in range(4)]
+        print(keys)
     """
     pre = np.uint64(rng.mix(rng.stream_key(int(seed), SAMPLE_SITE, [int(epoch)])))
     return mix_array(np.asarray(indices, dtype=np.int64).astype(np.uint64) ^ pre).view(np.int64)

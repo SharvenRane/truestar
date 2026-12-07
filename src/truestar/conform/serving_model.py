@@ -51,15 +51,33 @@ class ServeSpec:
     logit_scale: float = 3.0   # spread of the random head, so greedy choices are mostly not near ties
 
     def config(self) -> R.LlamaConfig:
+        """The ``LlamaConfig`` of the battery model this spec describes.
+
+        Returns:
+            The config.
+        """
         return R.LlamaConfig(vocab=self.vocab, dim=self.dim, n_layers=self.n_layers, n_heads=self.n_heads,
                              n_kv_heads=self.n_kv_heads, ffn=self.ffn, eps=self.eps, theta=self.theta,
                              head_dim=self.head_dim, context=self.context)
 
     def as_dict(self) -> Dict:
+        """The spec as a dict of its fields.
+
+        Returns:
+            The dict.
+        """
         return asdict(self)
 
     @staticmethod
     def from_dict(d: Dict) -> "ServeSpec":
+        """A spec from a dict; keys that are not fields are ignored, missing fields take their defaults.
+
+        Args:
+            d: the dict.
+
+        Returns:
+            The ``ServeSpec``.
+        """
         known = {k: v for k, v in d.items() if k in ServeSpec.__dataclass_fields__}
         return ServeSpec(**known)
 
@@ -104,6 +122,14 @@ def weights(spec: ServeSpec) -> Dict[str, torch.Tensor]:
 
 
 def weights_sha256(W: Dict[str, torch.Tensor]) -> str:
+    """SHA-256 over every weight name (sorted), its dtype and its raw bytes.
+
+    Args:
+        W: the weights by name (CPU tensors).
+
+    Returns:
+        The hex digest.
+    """
     h = hashlib.sha256()
     for k in sorted(W):
         t = W[k].contiguous()

@@ -21,7 +21,11 @@ truestar run model.tsx --info             # signature, program hash, verificatio
 ```
 
 ```python
+import torch
 from truestar.export import export, load
+
+model = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, stride=4), torch.nn.ReLU(),
+                            torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten())   # or a torchvision model
 res = export(model.eval(), torch.randn(2, 3, 224, 224), "model.tsx")   # raises if anything disagrees
 outs = load("model.tsx")(torch.randn(7, 3, 224, 224))                    # no model class needed
 ```

@@ -37,11 +37,18 @@ stride and padding; keys as in `truestar/intref/ops.py`). Layout is NCHW with OI
 transpose TFLite's NHWC tensors first.
 
 ```python
+import numpy as np
 from truestar.intref.ops import run_op
 from truestar.intref.match import match_op, distinguishing_case
+
+rng = np.random.default_rng(0)
+a, b = rng.integers(-128, 128, 64, dtype=np.int8), rng.integers(-128, 128, 64, dtype=np.int8)
+params = {"a_zp": 3, "b_zp": -2, "sa": 0.02, "sb": 0.03, "sy": 0.05, "y_zp": 1}
+device_output = run_op("mul", {"a": a, "b": b}, params, "cmsis_nn")     # stands in for the device's output
 y = run_op("mul", {"a": a, "b": b}, params, "tflite_ref")          # exact int8 output
 v = match_op("mul", {"a": a, "b": b}, params, device_output)      # v.matched, v.groups, v.code
-case = distinguishing_case("fully_connected", params)             # inputs that separate conventions
+fc_params = {"sx": 0.02, "sw": 0.01, "sy": 0.05, "x_zp": 0}
+case = distinguishing_case("fully_connected", fc_params)          # inputs that separate conventions
 ```
 
 ## Rules and conventions

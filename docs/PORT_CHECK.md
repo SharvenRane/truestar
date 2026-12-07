@@ -28,7 +28,15 @@ Both models run on the reference's inputs. Exit codes: 0 same model, 1 different
 incomplete weight map, 2 usage error.
 
 ```python
+import copy
+
+import torch
 from truestar.portcheck import port_check
+
+reference_model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+candidate_model = copy.deepcopy(reference_model)
+candidate_model[1].approximate = "tanh"                # the port's bug: another GELU
+inputs = torch.randn(8, 16)
 report = port_check(reference_model, candidate_model, inputs)
 print(report.to_text())
 report.blamed            # PairResult: reference and candidate module, own error, threshold

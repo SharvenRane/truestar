@@ -87,7 +87,7 @@ class DeviceFault(nn.Module):
             g = torch.Generator(device=x.device).manual_seed(0)
             return x + self.amount * x.abs() * torch.randn(x.shape, generator=g, device=x.device,
                                                            dtype=x.dtype)
-        raise ValueError(f"unknown fault kind {self.kind}")
+        raise ValueError(f"[TS023] unknown fault kind {self.kind}")
 
 
 def _on_device(obj, device_type: str) -> bool:
@@ -131,7 +131,7 @@ class OpFault(TorchDispatchMode):
                  skip_float64: bool = False):
         super().__init__()
         if target not in ("output", "state"):
-            raise ValueError(f"target must be 'output' or 'state', got {target!r}")
+            raise ValueError(f"[TS023] target must be 'output' or 'state', got {target!r}")
         self.op = str(op)
         self.device_type = device_type
         self.amount = amount

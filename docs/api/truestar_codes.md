@@ -10,13 +10,14 @@ Codes never change meaning once released. New findings get new codes. They appea
 report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 ```
 
-8 public names, 8 with a docstring.
+9 public names, 9 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
 | [`severity`](#severity) | function | The severity of a code: "error", "warning" or "info". |
 | [`slug`](#slug) | function | The stable snake case name of a code, for example "divergence" for TS010. |
 | [`fix`](#fix) | function | What to do about a code: the next command, flag or code change (src/truestar/code_fixes.py). |
+| [`normalize`](#normalize) | function | The registered spelling of a code as people type it: ``ts10``, ``10``, ``[TS010]:`` and the slug |
 | [`explain`](#explain) | function | Everything known about one code: code, severity, slug, meaning and fix (``truestar explain``). |
 | [`fix_line`](#fix_line) | function | For an error message that names a TS code (or for ``code``, when the error carries it apart from |
 | [`CodedError`](#codederror) | class | Mixin for exceptions: ``str(err)`` ends with the fix of the TS code the message names, or of the |
@@ -95,6 +96,26 @@ Returns:
     the fix text of the code.
 Raises:
     KeyError: code is not in CODES.
+Example:
+    from truestar import codes
+
+    text = codes.fix("TS010")
+    assert "repro" in text
+    print(text.splitlines()[0])
+```
+
+## normalize
+
+function: `normalize(code)`
+
+```text
+The registered spelling of a code as people type it: ``ts10``, ``10``, ``[TS010]:`` and the slug
+``divergence`` all give ``TS010``. Anything else comes back upper cased, so a lookup fails cleanly.
+
+Args:
+    code: a TS code, a number, or a code's slug, a str.
+Returns:
+    the code, a str.
 ```
 
 ## explain
@@ -110,6 +131,12 @@ Returns:
     a dict with the keys "code", "severity", "slug", "meaning" and "fix".
 Raises:
     KeyError: code is not in CODES.
+Example:
+    from truestar import codes
+
+    info = codes.explain("[ts010]:")            # case, brackets and the colon are ignored
+    assert info["code"] == "TS010" and info["slug"] == "divergence" and info["severity"] == "error"
+    print(sorted(info))
 ```
 
 ## fix_line
@@ -128,6 +155,13 @@ Args:
     code: the code the error carries apart from its message, a str, default None.
 Returns:
     the fix line (starting with a newline) or an empty string.
+Example:
+    from truestar import codes
+
+    line = codes.fix_line("[TS010] the cuda backend diverged")
+    assert line.startswith("\n  fix (TS010): ")
+    assert codes.fix_line("no code here") == ""
+    print(line.strip()[:40])
 ```
 
 ## CodedError
@@ -142,6 +176,15 @@ first in the bases: ``class E(CodedError, ValueError)``.
 
 Args:
     The arguments are those of the exception class it is mixed into; the mixin adds none.
+Example:
+    from truestar import codes
+
+    class MyError(codes.CodedError, ValueError):
+        pass
+
+    text = str(MyError("[TS010] the output diverged"))
+    assert text.startswith("[TS010] the output diverged") and "fix (TS010)" in text
+    print(text.splitlines()[1][:40])
 ```
 
 ## ts_code_of
@@ -157,6 +200,12 @@ Args:
     err: an exception.
 Returns:
     a TS code in CODES, a str, or None.
+Example:
+    from truestar import codes
+
+    assert codes.ts_code_of(ValueError("[TS010] the output diverged")) == "TS010"
+    assert codes.ts_code_of(ValueError("plain")) is None
+    print(codes.ts_code_of(RuntimeError("TS002: failed")))
 ```
 
 ## Issue
@@ -174,6 +223,16 @@ Args:
     backend: the backend the finding is about, a str, default empty (a report level issue).
 Raises:
     ValueError: code is not in CODES.
+Example:
+    from truestar import codes
+
+    issue = codes.Issue("TS010", "output 0 diverged", backend="cuda")
+    assert issue.as_dict() == {"code": "TS010", "slug": "divergence", "severity": "error", "backend": "cuda",
+                               "message": "output 0 diverged"}
+    try:
+        codes.Issue("TS99999", "not a code")
+    except ValueError:
+        print("an unknown code is refused")
 ```
 
 ### Issue.as_dict

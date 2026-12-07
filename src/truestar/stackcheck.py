@@ -86,6 +86,24 @@ def check_stack(res: BackendResult, base: nn.Module, args, kwargs, dtype: torch.
                 ref_flat, noise: NoiseFloor, op_counting: bool, repro_dir: Optional[str],
                 model_name: str, ref_dtype: Optional[torch.dtype],
                 options: Optional[Dict[str, Any]] = None) -> None:
+    """Check a compiler or runtime stack backend: run the whole model as users compile it and, when it
+    diverges, localize the module and op, filling in ``res``.
+
+    Args:
+        res: the backend result, filled in.
+        base: the model.
+        args: the inputs.
+        kwargs: the keyword inputs.
+        dtype: the dtype.
+        ref_calls: the reference's recorded calls.
+        ref_flat: the reference's flat outputs.
+        noise: the noise floor.
+        op_counting: count ops.
+        repro_dir: where repros go; None for none.
+        model_name: the model name.
+        ref_dtype: the reference dtype.
+        options: stack options; a note says the repro does not carry them.
+    """
     b: StackBackend = res.backend  # type: ignore[assignment]
     if options:
         b.options = dict(options)
@@ -270,6 +288,12 @@ def _run(res, b, runner, info, engines, base, args, kwargs, dtype, eff, ref_call
 
 
 def out_flat_ok(out, ref_flat) -> bool:
+    """True when both the output and the reference outputs are non empty.
+
+    Args:
+        out: the flat outputs.
+        ref_flat: the reference's flat outputs.
+    """
     return bool(out) and bool(ref_flat)
 
 

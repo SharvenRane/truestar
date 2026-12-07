@@ -272,6 +272,31 @@ def test_update_copies_when_the_output_is_not_writable_in_place():
     assert outs[0] is x and torch.equal(x, ref[0])
 
 
+class _TwoOutputs(nn.Module):
+    def forward(self, x, y):
+        return x * 2.0, y + 1.0
+
+
+def test_update_never_leaves_another_output_in_the_target():
+    """update={0: 1}: output 0 is elementwise in input 0, so its step could write over input 0, but
+    input 0 is then given output 1, which would overwrite output 0 (both outputs came back as y + 1)."""
+    prog = ir.import_module(_TwoOutputs().eval(), (torch.randn(4, 8), torch.randn(4, 8)), name="two_outputs")
+    cp = compile_program(prog, "cuda", "float32")
+    g = torch.Generator().manual_seed(3)
+    x, y = _cuda([torch.randn(4, 8, generator=g), torch.randn(4, 8, generator=g)])
+    for _ in range(3):        # the verified first call and the plain calls after it
+        t = x.clone()
+        outs = cp([t, y.clone()], update={0: 1})
+        assert outs[1] is t and torch.equal(t, y + 1.0)
+        assert torch.equal(outs[0], x * 2.0) and outs[0].data_ptr() != t.data_ptr()
+    t = x.clone()
+    gp = cp.graphed(update={0: 1})
+    for _ in range(3):
+        outs = gp([t, y])
+        assert torch.equal(t, y + 1.0) and torch.equal(outs[0], x * 2.0)
+        t.copy_(x)
+
+
 def test_update_rejects_bad_targets():
     _, prog = _block_program()
     cp = compile_program(prog, "cuda", "float32")

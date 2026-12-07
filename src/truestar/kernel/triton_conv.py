@@ -69,8 +69,8 @@ def check_accumulator(em, acc: str, mask: str):
         em.line(f"tl.store(p_chk + {S['inf']} + {zero}, 1, mask=(tl.abs({acc}) == float('inf')) & ({mask}))")
 
 
-def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
-    """Triton code for a load with strided index entries (Emitter.load calls this)."""
+def _load_offsets(em, n: Load, ctx, skip: Optional[int] = None):
+    """(offset terms, mask codes) of load n's address in ctx, without index dim ``skip``."""
     b = n.buffer
     off, masks = [], []
 
@@ -79,6 +79,8 @@ def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
             masks.append(mk)
 
     for d, a in enumerate(n.index):
+        if d == skip:
+            continue
         if isinstance(a, Axis):
             idx, mk = ctx.m[a]
             off.append(f"({idx}) * st_{b.name}_{d}")
@@ -109,6 +111,13 @@ def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
         elif d not in n.inside and not a.always_valid(b.shape[d]):
             mask(em.var(f"({num} >= 0) & ({num} < {size})", "sv"))
         off.append(f"({num}) * st_{b.name}_{d}")
+    return off, masks
+
+
+def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
+    """Triton code for a load with strided index entries (Emitter.load calls this)."""
+    b = n.buffer
+    off, masks = _load_offsets(em, n, ctx)
     offs = " + ".join(off) if off else "0"
     other = _pad_code(n.pad)
     mask = " & ".join(masks)
@@ -135,6 +144,10 @@ def emit_strided_load(em, n: Load, ctx, raw: bool = False) -> str:
 
 @dataclass
 class ConvPlan:
+    """Plan of a convolution as an implicit GEMM: the nested sums of the chain flattened into K, output
+    axes flattened into rows (``ms``) and columns (``ns``), batch axes, and whether float32 operands
+    may use TF32.
+    """
     kind = "conv"
     red: Reduce                   # outermost sum of the chain
     chain: Tuple[Axis, ...]       # summed axes, outermost first (flattened into K, last fastest)
@@ -148,6 +161,9 @@ class ConvPlan:
 
 @dataclass
 class WindowPlan:
+    """Plan of a window kernel (pooling, small convolutions): one program element per output element,
+    the reductions over static window sizes unrolled.
+    """
     kind = "window"
     axes: Tuple[Axis, ...]
     reduces: List[Reduce]
@@ -165,6 +181,18 @@ def _sum_chain(red: Reduce):
 
 
 def plan_conv(k: Kernel) -> ConvPlan:
+    """Plan a kernel as an implicit GEMM convolution.
+
+    Args:
+        k: the canonical kernel.
+
+    Returns:
+        The ``ConvPlan``.
+
+    Raises:
+        Unschedulable: when the kernel is not one output summed over a chain of two or more nested
+            sums of a product with a strided load.
+    """
     U = _unsched()
     if len(k.outputs) != 1:
         raise U("conv kernels have one output")
@@ -223,6 +251,18 @@ def _has_strided(k: Kernel) -> bool:
 
 
 def plan_window(k: Kernel) -> WindowPlan:
+    """Plan a kernel as a window kernel.
+
+    Args:
+        k: the canonical kernel.
+
+    Returns:
+        The ``WindowPlan``.
+
+    Raises:
+        Unschedulable: when there is no strided load, an order free sum, a GEMM shaped sum, a
+            reduction of symbolic size, or more than ``WINDOW_MAX_TAPS`` steps per output element.
+    """
     U = _unsched()
     axes0 = k.outputs[0].axes
     if not _has_strided(k):
@@ -290,6 +330,16 @@ def _prod_code(em, axes) -> str:
 
 
 def gen_conv(k: Kernel, p: ConvPlan, opts) -> str:
+    """The Triton source of an implicit GEMM convolution kernel, programs grouped along M.
+
+    Args:
+        k: the canonical kernel.
+        p: its conv plan.
+        opts: the compile options.
+
+    Returns:
+        The source text.
+    """
     tb = _helpers()
     em = tb.Emitter(k, opts)
     o = k.outputs[0]
@@ -321,6 +371,9 @@ def gen_conv(k: Kernel, p: ConvPlan, opts) -> str:
                                        else ", input_precision=\"ieee\"")
     # an opaque zero: Triton would fold a bias into the dot's accumulator when the K loop is one
     # trip, and the bits would then follow BK (triton_backend._acc_zero)
+    rowd = _row_operand_dim(em, p, dt) if ROW_OPERAND and tap_mode(p) else None
+    if rowd is not None:
+        em.line(f"mr = rm < {M}")
     em.line(f"acc = {tb._acc_zero(opts)}")
     if tap_mode(p):
         # one loop over (kernel tap, channel block): the tap's spatial offsets and padding masks are
@@ -349,7 +402,20 @@ def gen_conv(k: Kernel, p: ConvPlan, opts) -> str:
         kb = {a: (f"{ki[a]}[:, None]", "mkb") for a in p.chain}
     ca = tb.Ctx({**base, **{a: (f"{mi[a]}[:, None]", "mm") for a in p.ms}, **ka}, {})
     cb = tb.Ctx({**base, **kb, **{a: (f"{ni[a]}[None, :]", "mn") for a in p.ns}}, {})
-    av = em.operand(p.a, ca, dt, "mka")
+    if rowd is not None:
+        # the A tile's address and padding masks per row (one value per tile row), then the
+        # contiguous channel block added along K: the same elements are read and the same ones are
+        # zero as em.operand's load, with BM, not BM x BK, index and mask computations per step
+        ca1 = tb.Ctx({**base, **{a: (mi[a], "mr") for a in p.ms}, **{a: (ti[a], None) for a in taps}}, {})
+        off, masks = _load_offsets(em, p.a, ca1, skip=rowd)
+        bn_ = p.a.buffer.name
+        ro = em.var(" + ".join(off), "ro")
+        rv = em.var(" & ".join(masks), "rv")
+        other = _pad_code(p.a.pad) if p.a.is_strided else "0.0"
+        av = em.var(f"tl.load(p_{bn_} + ({ro})[:, None] + (rk[None, :]) * st_{bn_}_{rowd}, "
+                    f"mask=({rv})[:, None] & mka, other={other})", "ld")
+    else:
+        av = em.operand(p.a, ca, dt, "mka")
     av = em.full(av, p.a, tuple(p.ms) + tuple(p.chain), "(BM, BK)", tb._TL[dt])
     bv = em.operand(p.b, cb, dt, "mkb")
     bv = em.full(bv, p.b, tuple(p.chain) + tuple(p.ns), "(BK, BN)", tb._TL[dt])
@@ -366,6 +432,36 @@ def gen_conv(k: Kernel, p: ConvPlan, opts) -> str:
     full = any(a in free_axes(o.expr) for a in p.ms) and any(a in free_axes(o.expr) for a in p.ns)
     tb._store(em, o, ce, val, "(BM, BN)", "mm & mn", full=full)
     return "\n".join(head + em.lines)
+
+
+# The A tile of a tap mode conv is addressed per tile row (_row_operand_dim). Measured on the L40S,
+# resnet18's layer 4 3 x 3 conv at batch 32 (bfloat16, channels last input), 64 x 64 x 32 tiles:
+# 97.8 us with the BM x BK address and mask per K step, 83.7 us per row (79.9 with 4 stages). The
+# values loaded, the zeros and the dot order are the same, so the bits are. Tests turn it off to
+# compare.
+ROW_OPERAND = True
+
+
+def _row_operand_dim(em, p: ConvPlan, dt: str) -> Optional[int]:
+    """The index dim of the conv's A operand that the channel axis indexes, when A can be loaded
+    row by row (gen_conv): A is a plain load of the dot dtype (em.operand would load it raw), with
+    no load checks, the channel axis alone in exactly one index dim and absent from the others,
+    and every GEMM row axis in its index. Else None (em.operand's load)."""
+    a = p.a
+    ch = p.chain[0]
+    if not isinstance(a, Load) or a.buffer.dtype != dt:
+        return None
+    if getattr(em, "load_checks", {}).get(a.buffer.name):
+        return None
+    dims = [d for d, e in enumerate(a.index) if isinstance(e, Axis) and e == ch]
+    if len(dims) != 1:
+        return None
+    for d, e in enumerate(a.index):
+        if d != dims[0] and isinstance(e, Strided) and any(t.axis == ch for t in e.terms):
+            return None
+    if not set(p.ms) <= set(a.axes()):
+        return None
+    return dims[0]
 
 
 TAP_MAX = 64      # kernel taps (product of the inner summed axes) unrolled as one loop
@@ -435,6 +531,16 @@ def _emit_window_reduce(em, r: Reduce, ctx, bound: Set[Axis]):
 
 
 def gen_window(k: Kernel, p: WindowPlan, opts) -> str:
+    """The Triton source of a window kernel: one lane per output element, each reduction unrolled.
+
+    Args:
+        k: the canonical kernel.
+        p: its window plan.
+        opts: the compile options.
+
+    Returns:
+        The source text.
+    """
     tb = _helpers()
     em = tb.Emitter(k, opts)
     sig = tb._signature(k, bool(em.checks)) + ["ROWS", "BLOCK: tl.constexpr"]
@@ -467,6 +573,14 @@ def _prod(axes, env) -> int:
 
 
 def conv_class(p: ConvPlan) -> str:
+    """The precision class of a conv: ``half`` for 16 bit operands, ``tf32`` when allowed, else ``ieee``.
+
+    Args:
+        p: the conv plan.
+
+    Returns:
+        The class name.
+    """
     if _dot_dtype(p.a, p.b) != "float32":
         return "half"
     return "tf32" if p.tf32 else "ieee"
@@ -477,6 +591,15 @@ def _cc(bm, bn, bk, w, st):
 
 
 def default_config(p, env) -> Dict:
+    """The untuned launch config: blocks and warps chosen from the GEMM shape and the precision class.
+
+    Args:
+        p: the conv or window plan.
+        env: the symbolic sizes.
+
+    Returns:
+        The config dict (the keys of ``KEYS[p.kind]``).
+    """
     if p.kind == "window":
         return dict(BLOCK=512, num_warps=4)
     M, N = _prod(p.ms, env), _prod(p.ns, env)
@@ -561,6 +684,17 @@ KEYS = {"conv": ("BM", "BN", "BK", "GROUP", "num_warps", "num_stages"),
 
 
 def check_config(p, env, cfg) -> Optional[str]:
+    """Validate a launch config for a plan.
+
+    Args:
+        p: the conv or window plan.
+        env: the symbolic sizes.
+        cfg: the config.
+
+    Returns:
+        None when valid, else the reason (wrong keys, a block that is not a positive power of two,
+        blocks or stages out of range).
+    """
     keys = KEYS[p.kind]
     if set(cfg) != set(keys):
         return f"config keys {sorted(cfg)} do not match {sorted(keys)} for a {p.kind} kernel"
@@ -582,6 +716,15 @@ def check_config(p, env, cfg) -> Optional[str]:
 
 
 def work(p, env) -> int:
+    """Rough element operations of one launch, used to decide whether tuning pays.
+
+    Args:
+        p: the conv or window plan.
+        env: the symbolic sizes.
+
+    Returns:
+        The count: outputs times taps for a window, batch times M, N and K for a conv.
+    """
     if p.kind == "window":
         return _prod(p.axes, env) * max(1, max([_taps(r) for r in p.reduces] or [1]))
     return _prod(p.batch, env) * _prod(p.ms, env) * _prod(p.ns, env) * _prod(p.chain, env)
@@ -598,6 +741,18 @@ def batch_symbols(p) -> List[str]:
 
 
 def prepare(module, k: Kernel, p, env, cfg):
+    """The launch of a compiled conv or window kernel.
+
+    Args:
+        module: the compiled module holding ``kern``.
+        k: the canonical kernel.
+        p: its plan.
+        env: the symbolic sizes.
+        cfg: the launch config.
+
+    Returns:
+        The tuple (kernel, grid, extra scalar arguments, launch keyword arguments).
+    """
     import triton
     if p.kind == "window":
         rows = _prod(p.axes, env)

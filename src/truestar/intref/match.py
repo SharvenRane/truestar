@@ -223,7 +223,7 @@ def distinguishing_case(op: str, params: dict, conventions: Optional[Sequence[st
         return {"x": x.T.reshape(1, 2, 1, n).astype(np.int8),
                 "w": np.array([[1, 127]], dtype=np.int8).reshape(1, 2, 1, 1),
                 "b": np.zeros(1, dtype=np.int32)}
-    raise ValueError(f"no distinguishing construction for {op!r}")
+    raise ValueError(f"[TS023] no distinguishing construction for {op!r}")
 
 
 def pairs_distinguished(op: str, inputs: Dict[str, np.ndarray], params: dict,

@@ -33,6 +33,13 @@ WRITE = ("self_attn.o_proj", "mlp.down_proj")
 
 
 def cayley(a: torch.Tensor) -> torch.Tensor:
+    """The Cayley transform (I - S)(I + S)^-1 of the skew symmetric part S = (A - A^T) / 2.
+
+    Args:
+        a: a square matrix, a tensor [d, d]; only its skew symmetric part is used.
+    Returns:
+        An orthogonal tensor [d, d] in ``a``'s dtype and device.
+    """
     s = (a - a.T) / 2
     i = torch.eye(a.shape[0], dtype=a.dtype, device=a.device)
     return torch.linalg.solve(i + s, i - s)
@@ -43,7 +50,14 @@ def fq(x: torch.Tensor, bits: int) -> torch.Tensor:
     gradient; the scale (row amax / qmax) keeps its true gradient. That is the only signal a
     rotation gets: an orthogonal Q leaves x Q (W Q)^T unchanged, so with a detached scale the
     gradient along the rotation manifold would be exactly zero, and the error moves only through
-    how the rotation changes each row's largest magnitude."""
+    how the rotation changes each row's largest magnitude.
+
+    Args:
+        x: the values, a tensor; each row along the last dim gets one scale.
+        bits: the integer width, an int (qmax = 2^(bits - 1) - 1).
+    Returns:
+        The rounded values, a tensor of ``x``'s shape and dtype.
+    """
     qmax = 2 ** (bits - 1) - 1
     s = x.abs().amax(-1, keepdim=True).clamp_min(1e-12) / qmax
     z = x / s
@@ -80,7 +94,22 @@ def learn_r1(model, calib: torch.Tensor, steps: int = 60, lr: float = 3e-3, bits
              device: str = "cpu", r2="hadamard", r4="hadamard",
              log: Optional[List[Dict]] = None) -> torch.Tensor:
     """Train R1 for ``model`` (a Llama or Qwen2 causal LM) on token ids ``calib`` [B, T]; returns
-    the orthogonal float64 matrix (d x d)."""
+    the orthogonal float64 matrix (d x d).
+
+    Args:
+        model: the original Hugging Face Llama or Qwen2 causal LM, an nn.Module.
+        calib: calibration token ids, a long tensor [B, T].
+        steps: Adam steps, an int, default 60.
+        lr: Adam learning rate, a float, default 3e-3.
+        bits: integer width of the weights and activations in the objective, an int, default 4.
+        device: where the capture and training run, a str, default "cpu".
+        r2: the R2 applied before capturing inputs, as in `fold.Plan`, default "hadamard".
+        r4: the R4 applied before capturing inputs, as in `fold.Plan`, default "hadamard".
+        log: a list or None, default None; when given, one dict per step with "step", "loss"
+            (the summed objective) and "s" (seconds since training began) is appended.
+    Returns:
+        The orthogonal float64 matrix H C(A), a CPU tensor [d, d].
+    """
     a = fold.arch_of(model)
     base = fold.apply(model, fold.Plan(r1=None, r2=r2, r4=r4), device=device)   # float64, norms folded
     work = base.model.to(dtype=torch.float32)

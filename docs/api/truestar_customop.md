@@ -18,7 +18,7 @@ See docs/CUSTOM_OPS.md.
 |---|---|---|
 | [`torch_op`](#torch_op) | function | Register a native function as a PyTorch custom op. Works as ``torch_op(f)``, ``@torch_op`` or |
 | [`TorchOp`](#torchop) | class | A native function registered as ``torch.ops.truestar.<name>``. Call it like the function. |
-| [`CustomOpError`](#customoperror) | exception | A native function cannot be registered as a torch op, with the reason. |
+| [`CustomOpError`](#customoperror) | exception | A native function cannot be registered as a torch op, with the reason (code TS2241). |
 | [`execute`](#execute) | function | Run ``program`` on ``inputs`` (all on one device) through the fastest available path. |
 | [`plan`](#plan) | function | The execution plan for ``program`` on a device type ("cpu" or "cuda"), cached per program. |
 | [`Plan`](#plan) | class | The cached way one program runs on one device type: ``path`` (kernel, reference or an executor name), |
@@ -140,7 +140,7 @@ Returns:
 exception: `CustomOpError()`
 
 ```text
-A native function cannot be registered as a torch op, with the reason.
+A native function cannot be registered as a torch op, with the reason (code TS2241).
 
 Args:
     message: the reason, as text.
@@ -296,6 +296,8 @@ A fast path disagreed with the float64 reference interpreter. Never silently ign
 
 Args:
     message: what differed between the fast path and the reference.
+Attributes:
+    code: TS2240.
 ```
 
 ## NotLowerable

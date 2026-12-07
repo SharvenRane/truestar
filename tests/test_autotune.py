@@ -31,9 +31,16 @@ def _tuned(configs=None):
 
 
 def _inputs(K):
+    """a and b, each followed in memory by 64 rows of 1000s. The kernel has no K mask, so a K block past
+    K reads past the end of b: with fresh (zeroed) memory there the products it adds are 0 and a
+    wrong config gave the right answer whenever the test ran early in a process. The padding makes a
+    read past K a visible error wherever the test runs."""
     g = torch.Generator().manual_seed(0)
-    return (torch.randn(256, K, generator=g).cuda().half(),
-            torch.randn(K, 192, generator=g).cuda().half())
+    a = torch.full((256 + 64, K), 1000.0).half().cuda()
+    b = torch.full((K + 64, 192), 1000.0).half().cuda()
+    a[:256] = torch.randn(256, K, generator=g).half()
+    b[:K] = torch.randn(K, 192, generator=g).half()
+    return a[:256], b[:K]
 
 
 def test_wrong_configs_are_removed_with_a_reason_and_never_picked():

@@ -38,6 +38,8 @@ class LayoutError(ValueError):
         message: what cannot run and what to change.
     """
 
+    code = "TS680"
+
 
 @dataclasses.dataclass(frozen=True)
 class Layout:
@@ -163,6 +165,16 @@ def parse_layout(text: str) -> Layout:
     Raises:
         LayoutError: an unknown or repeated key, a value that is not an integer or is below 1, or a combination that
             cannot run (TS680).
+    Example:
+        from truestar.parallel import LayoutError, parse_layout
+
+        layout = parse_layout("tp=2,dp=2")
+        assert (layout.tp, layout.dp, layout.pp, layout.ga) == (2, 2, 1, 1)
+        assert parse_layout("tp:2") == parse_layout("tp=2")
+        try:
+            parse_layout("tp=0")
+        except LayoutError:
+            print("tp=0 is refused")
     """
     vals: Dict[str, int] = {}
     for part in (p.strip() for p in str(text).split(",")):
@@ -310,6 +322,21 @@ def auto_plan(model: nn.Module, inputs, tp: int) -> Plan:
 
 
 def validate_plan(model: nn.Module, plan: Plan, layout: Layout) -> Plan:
+    """Check a parallel plan against the model and layout.
+
+    Args:
+        model: the model.
+        plan: module name to style.
+        layout: the layout.
+
+    Returns:
+        The plan with every style parsed.
+
+    Raises:
+        LayoutError: when a module is missing, a column or row module is not an ``nn.Linear`` or its
+            features do not divide by tp, scatter or gather is used without sp, tp is above 1 with no
+            split Linear, or sp is on with no scatter module.
+    """
     mods = dict(model.named_modules())
     out: Plan = {}
     for name, st in plan.items():
@@ -357,6 +384,13 @@ def shard(t: torch.Tensor, style: Style, pname: str, tp: int, rank: int) -> torc
 
 
 def is_sharded(style: Optional[Style], pname: str) -> bool:
+    """True when a parameter is split across tp ranks: every parameter of a column module, the weight
+    of a row module.
+
+    Args:
+        style: the module's style, or None.
+        pname: the parameter name.
+    """
     return style is not None and (style.kind == "column" or (style.kind == "row" and pname == "weight"))
 
 

@@ -400,3 +400,85 @@ def test_the_planned_peak_covers_the_lumen_weight_gradient_split():
     over = torch.cuda.max_memory_allocated() - b0 - planned
     assert over <= 64 * 1024, f"the call peaks {over} bytes over its plan"
     assert all(torch.equal(a, c) for a, c in zip(got, ref))
+
+
+# ----------------------------------------------------------------------------- 16 bit gradients stored by the op
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("blocks", [1, 3])
+def test_grad_dtype_is_the_cast_of_the_float32_gradients_bit_for_bit(device, dtype, blocks, monkeypatch):
+    """grad_dtype (ir/fused_ce.py): dx, dw and db rounded to the 16 bit dtype by the op are the float32
+    gradients cast to it, bit for bit, over one block of rows (dw stored 16 bit by its product) and
+    over several (dw summed in float32, then rounded); the loss stays float32."""
+    if blocks > 1:
+        monkeypatch.setattr(CE, "WORK_ELEMENTS", 1003 * 70)
+    x, w, b, t = _data(n=197, c=1003, d=80, seed=4)
+    xs, ws, bs = (v.to(dtype).to(device) for v in (x, w, b))
+    t = t.to(device)
+    f32 = CE.linear_cross_entropy(xs, ws, bs, t, "mean", -100, grads=True, out_dtype=torch.float32,
+                                  logits_dtype=dtype)
+    low = CE.linear_cross_entropy(xs, ws, bs, t, "mean", -100, grads=True, out_dtype=torch.float32,
+                                  logits_dtype=dtype, grad_dtype=dtype)
+    assert low[0].dtype == torch.float32 and torch.equal(low[0], f32[0])
+    for a, e in zip(low[1:], f32[1:]):
+        assert a.dtype == dtype and torch.equal(a.view(torch.int16), e.to(dtype).view(torch.int16))
+    types = IRCE._linear_shape([ir.TensorType(dtype, (197, 80)), ir.TensorType(dtype, (1003, 80)),
+                                ir.TensorType(dtype, (1003,)), ir.TensorType(torch.int64, (197,))],
+                               {"reduction": "mean", "grads": True, "out_dtype": torch.float32, "grad_dtype": dtype})
+    assert [tt.dtype for tt in types] == [torch.float32, dtype, dtype, dtype]
+
+
+def test_the_head_gradients_casts_move_into_the_op():
+    """merge_grad_casts (compiler/layout_chain.py): in an autocast step the casts of the op's float32
+    dx and dw to 16 bits are the op's grad_dtype, the casts' values its results; nothing else changes.
+    TRUESTAR_CE_GRAD_CAST=0 keeps the program."""
+    from truestar.compiler.layout_chain import merge_grad_casts
+    torch.manual_seed(0)
+    m = _Head(bias=True, tied=False)
+    idx = torch.randint(0, 40, (4, 24))
+    prog = _step(m, idx, T.SGD(0.05), amp=T.AutocastPolicy(torch.bfloat16)).program
+    old = next(n for n in prog.nodes if n.op == "linear_cross_entropy")
+    casts = [n for n in prog.nodes if n.op == "cast" and n.inputs[0] in old.extra_outputs]
+    assert len(casts) == 3
+    new_prog = merge_grad_casts(prog)
+    new = next(n for n in new_prog.nodes if n.op == "linear_cross_entropy")
+    assert new.attrs["grad_dtype"] == torch.bfloat16 and new.output is old.output
+    assert list(new.extra_outputs) == [c.output for c in casts]
+    assert len(new_prog.nodes) == len(prog.nodes) - 3
+    # float16: the loss scale multiplies each gradient before its cast, so nothing moves
+    fp16 = _step(m, idx, T.SGD(0.05), amp=T.AutocastPolicy(torch.float16)).program
+    assert merge_grad_casts(fp16) is fp16
+    import os
+    os.environ["TRUESTAR_CE_GRAD_CAST"] = "0"
+    try:
+        assert merge_grad_casts(prog) is prog
+    finally:
+        del os.environ["TRUESTAR_CE_GRAD_CAST"]
+
+
+@gpu
+def test_mixed_precision_step_stores_the_head_gradients_in_16_bits_same_bits(monkeypatch):
+    """Fails before: TRUESTAR_CE_GRAD_CAST=0 changes nothing. After: the bfloat16 step's head dx, dw
+    and db are stored in 16 bits by the op, three cast kernels fewer, and 3 SGD steps (every step
+    checked against float64 on every call) give the same losses and carried values bit for bit."""
+    dtype = torch.bfloat16
+    from truestar.train.compiled import CompiledTrainStep
+    torch.manual_seed(0)
+    m = _Head(bias=True, tied=False)
+    idx = torch.randint(0, 40, (4, 24))
+    res = {}
+    for on in ("0", "1"):
+        monkeypatch.setenv("TRUESTAR_CE_GRAD_CAST", on)
+        step = _step(m, idx, T.SGD(0.05, momentum=0.9), amp=T.AutocastPolicy(dtype))
+        cs = CompiledTrainStep(step, "cuda", verify="all")
+        x = idx.cuda()
+        losses = [cs(x, x, lr=0.05)[0].item() for _ in range(3)]
+        res[on] = (cs.cp.num_kernels, losses, {n: v.clone() for n, v in cs.carried_state().items()})
+    (k0, l0, s0), (k1, l1, s1) = res["0"], res["1"]
+    assert k1 == k0 - 3, (k0, k1)
+    assert l0 == l1 and s0.keys() == s1.keys()
+    for n in s0:
+        a, b = s0[n], s1[n]
+        assert a.dtype == b.dtype and torch.equal(a.view(torch.uint8) if a.dim() else a,
+                                                  b.view(torch.uint8) if b.dim() else b), n

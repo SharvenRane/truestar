@@ -159,13 +159,16 @@ def test_wide_form_takes_attention_rows_with_a_weight_per_row():
                     _same(C[h * G + g:h * G + g + 1], _plain(q[h, g][None, :], kc[h]), (G, D, P, h, g))
 
 
-def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypatch):
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypatch, acc):
     """A scores kernel with four row axes ([batch, kv head, group, query] x positions, the masked
-    softmax input of GQA decode) calls contract once per batch index; the values (positions along
-    k, head_dim the contiguous columns) keep the tiled loop nest. Bits of TRUESTAR_CPU_TILE=0."""
+    softmax input of GQA decode) calls contract (under the float32 contract kernel/cpu_mm32.mm32)
+    once per batch index; the values (positions along k, head_dim the contiguous columns) keep the
+    tiled loop nest. Bits of TRUESTAR_CPU_TILE=0 under the same contract."""
     import math
     import torch
     from truestar import kernel as K
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     B_, T, Sq = K.sym("B"), K.sym("T"), K.sym("S")
     q = K.buffer("q", (B_, 2, 4, T, 32))
     kc = K.buffer("kc", (B_, 2, 1, Sq, 32))
@@ -179,7 +182,8 @@ def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypa
         fs.append(K.compile(k, "cpu"))
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
     old, new = fs
-    assert "_sh.contract(" in new.art.source and "_sh.contract(" not in old.art.source
+    form = "_sh.contract(" if acc == "float64" else "_mm.mm32("
+    assert form in new.art.source and form not in old.art.source
     gen = torch.Generator().manual_seed(3)
     for bb, tt, ss in ((1, 1, 256), (2, 3, 37)):
         qq = torch.randn(bb, 2, 4, tt, 32, generator=gen)
@@ -190,3 +194,49 @@ def test_attention_scores_kernel_calls_contract_with_the_loop_nest_bits(monkeypa
         nan = torch.isnan(a)
         assert torch.equal(torch.isnan(c), nan)
         assert torch.equal(a[~nan].view(torch.int32), c[~nan].view(torch.int32)), (bb, tt, ss)
+
+
+def _gqa(R0, G, T, K, N, seed, special=False):
+    """Rows [R0 key heads, G query heads, T queries] against one weight per key head ([R0, N, K],
+    stride 0 over the query heads and queries), as the attention scores of GQA decode."""
+    rng = np.random.default_rng(seed)
+    x = (rng.standard_normal((R0, G, T, K)) * np.exp2(rng.integers(-20, 20, (R0, G, T, K)))).astype(np.float32)
+    kc = (rng.standard_normal((R0, N, K)) * np.exp2(rng.integers(-20, 20, (R0, N, K)))).astype(np.float32)
+    if special:
+        x.reshape(-1)[rng.integers(0, x.size, 4)] = rng.choice(SPECIAL, 4)
+        kc.reshape(-1)[rng.integers(0, kc.size, 12)] = rng.choice(SPECIAL, 12)
+    B = as_strided(kc, shape=(R0, G, T, K, N), strides=(kc.strides[0], 0, 0, kc.strides[2], kc.strides[1]))
+    want = np.concatenate([_plain(x[h].reshape(G * T, K), kc[h]) for h in range(R0)])
+    return x, B, want
+
+
+def test_rows_on_the_same_weight_rows_form_groups_of_four():
+    """The query heads of one key head read the same weight rows: groups of MVW_R rows (one
+    transpose of each weight block for the group); rows on separate weights stay groups of one."""
+    assert S.MVW_R == 4
+    _, B, _ = _gqa(2, 4, 1, 32, 64, 0)
+    gs, ng = S.mvw_groups(B, 0, 8)
+    assert list(gs[:ng]) == [0, 4]
+    gs, ng = S.mvw_groups(B, 2, 6)           # rows 2 .. 7: 2 and 3 alone, then 4 .. 7
+    assert list(gs[:ng]) == [0, 1, 2]
+    _, B, _ = _gqa(2, 3, 2, 32, 64, 0)       # 6 rows per key head: one group of 4, two alone
+    gs, ng = S.mvw_groups(B, 0, 12)
+    assert list(gs[:ng]) == [0, 4, 5, 6, 10, 11]
+    rng = np.random.default_rng(1)
+    W = rng.standard_normal((3, 64, 32)).astype(np.float32)
+    Bs = as_strided(W, shape=(1, 1, 3, 32, 64), strides=(0, 0, W.strides[0], W.strides[2], W.strides[1]))
+    gs, ng = S.mvw_groups(Bs, 0, 3)          # a weight per row
+    assert list(gs[:ng]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("R0,G,T,K,N,q0", [(2, 4, 1, 32, 256, 0), (2, 4, 1, 32, 37, 0), (3, 4, 2, 45, 70, 0),
+                                           (2, 3, 2, 16, 24, 0), (2, 4, 1, 33, 256, 2), (1, 4, 1, 64, 1000, 0)])
+def test_grouped_rows_are_the_plain_sum_bit_for_bit(R0, G, T, K, N, q0):
+    """Groups of four, rows alone, an offset row range that splits a group, K and column tails, the
+    serial and parallel sizes: every column is each row's plain sum."""
+    for special in (False, True):
+        x, B, want = _gqa(R0, G, T, K, N, R0 * 1000 + K + N, special)
+        nr = R0 * G * T - q0
+        C = np.full((nr, N), 7.0)
+        S.contract(x, B, C, q0, nr)
+        _same(C, want[q0:], (R0, G, T, K, N, q0, special))

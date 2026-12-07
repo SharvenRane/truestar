@@ -73,13 +73,15 @@ A constant: tuple.
 
 ## PlanError
 
-exception: `PlanError()`
+exception: `PlanError(message='')`
 
 ```text
 The planner cannot build or run a plan for this model (the message says why).
 
 Args:
     message: the error text, with its TS code when it has one.
+Attributes:
+    code: the TS code the message starts with (TS666, TS669), else TS021.
 ```
 
 ## PlannedModel

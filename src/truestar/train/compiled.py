@@ -74,6 +74,11 @@ class GraphCaptureError(IRError):
     code = "TS780"
 
 
+class BranchedReplayFallback(UserWarning):
+    """The branched recording of a captured step failed its check (TS780) when branched replay was
+    on by default: the step was recorded again as one chain (CompiledTrainStep._capture)."""
+
+
 class GraphInputError(IRError):
     """TS781: a batch given to a captured step differs in shape, dtype or device from the captured one."""
 
@@ -184,12 +189,42 @@ class CompiledTrainStep:
         return {n: t for n, t in self.step_def.unflatten(own).items() if n in self.step_def.layout}
 
     def carried_state(self) -> Dict[str, torch.Tensor]:
+        """The carried values by name, from the captured graph's static buffers when there is one."""
         src = self._static if self._g is not None else self.state
         return {n: src[n] for n in self.carried}
 
     # -- the graph
 
     def _capture(self, batch, lr) -> None:
+        """Record the step in one CUDA graph. Branched replay (compiler/branched.py) is on unless
+        ``branched=False`` or TRUESTAR_BRANCHED_REPLAY=0. When it was not asked for by name (the
+        default: ``branched=None`` and the variable unset) and the branched recording fails its
+        checks (TS780: the dependency graph cannot be read back, or a replay differs from the plain
+        call), the state is restored, a BranchedReplayFallback warning names the reason and the step
+        is recorded again as the plain chain, which is then checked as always. Asked for by name,
+        the failure raises as before."""
+        import os
+        import warnings
+        from ..compiler import branched as _br
+        want = self.branched if self.branched is not None else _br.enabled()
+        if not want:
+            return self._capture_once(batch, lr, False)
+        named = self.branched is not None or "TRUESTAR_BRANCHED_REPLAY" in os.environ
+        try:
+            return self._capture_once(batch, lr, True, restore=not named)
+        except (GraphCaptureError, _br.BranchError) as e:
+            if named:
+                raise
+            warnings.warn(f"[TS780] branched replay of the captured training step failed its check ({e}); "
+                          f"the state was restored and the step is recorded again as one chain "
+                          f"(TRUESTAR_BRANCHED_REPLAY=0 skips the branched recording)",
+                          BranchedReplayFallback, stacklevel=3)
+            self.branch_summary = {"fallback": str(e)[:300]}
+            return self._capture_once(batch, lr, False)
+
+    def _capture_once(self, batch, lr, branched: bool, restore: bool = False) -> None:
+        """One recording of the step (branched or a chain). ``restore``: on a failure after the
+        state copy, put the state back so the caller can record again."""
         reads = self.cp.host_reads()
         if reads:        # a host read would break the capture (compiler.runtime.host_reads): say so first
             from ..compiler.runtime import _host_read_refusal
@@ -213,8 +248,19 @@ class CompiledTrainStep:
         ref_head = [t.cpu() for t in ref_head]
         torch.cuda.empty_cache()       # the plain calls' cached blocks: the graph allocates from its own pool
         backup = {n: t.clone() for n, t in self.state.items()}
+        if not restore:
+            return self._record(batch, static_b, static_lr, bound, before, ref_state, ref_head, backup, branched)
+        keep = {n: t.cpu() for n, t in backup.items()}     # host copy: no third copy on the GPU
+        try:
+            return self._record(batch, static_b, static_lr, bound, before, ref_state, ref_head, backup, branched)
+        except Exception:
+            self._g = None
+            self._pending = []
+            self.state = {n: t.to(self.device) for n, t in keep.items()}
+            raise
+
+    def _record(self, batch, static_b, static_lr, bound, before, ref_state, ref_head, backup, branched) -> None:
         from ..compiler import branched as _br
-        branched = self.branched if self.branched is not None else _br.enabled()
         g = torch.cuda.CUDAGraph(keep_graph=True) if branched else torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())

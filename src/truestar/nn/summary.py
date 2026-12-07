@@ -18,6 +18,7 @@ from .core import Layer, _dtype
 
 @dataclasses.dataclass(frozen=True)
 class Row:
+    """One row of a model summary: path, shape, dtype, element count, bytes and whether it is trained."""
     path: str
     shape: Tuple[int, ...]
     dtype: str
@@ -34,6 +35,13 @@ class Summary:
     Args:
         name: label of the table, usually the layer's class name (str).
         rows: one Row per parameter or state tensor (tuple of Row).
+    Example:
+        from truestar import nn
+
+        s = nn.summary(nn.Linear(4, 3), "head")
+        assert isinstance(s, nn.Summary)
+        assert s.name == "head" and s.params == 4 * 3 + 3 and s.state == 0
+        print(s)
     """
 
     name: str
@@ -145,6 +153,14 @@ def count(tree: Any) -> Tuple[int, int]:
         tree: nested containers of tensors, such as a parameter tree, an optimizer state or a checkpoint.
     Returns:
         The pair ``(elements, bytes)`` of ints summed over every tensor leaf.
+    Example:
+        import torch
+        from truestar import nn
+
+        p = nn.Linear(4, 3, dtype="f64").init(seed=0)
+        assert nn.count(p) == (15, 15 * 8)
+        assert nn.count({"a": torch.zeros(2, dtype=torch.float16), "b": [torch.zeros(3)]}) == (5, 2 * 2 + 3 * 4)
+        print(nn.count(p))
     """
     leaves, _ = pytree.flatten(tree, lambda x: isinstance(x, torch.Tensor))
     return sum(t.numel() for t in leaves), sum(t.numel() * t.element_size() for t in leaves)

@@ -23,6 +23,14 @@ _PRECISION_RANK = {"bfloat16": 0, "float16": 1, "float32": 2, "float64": 3}
 
 
 def lowest_precision(dtypes: Iterable[str]) -> str:
+    """The least precise dtype among ``dtypes``.
+
+    Args:
+        dtypes: dtype names.
+
+    Returns:
+        The name, or ``"float32"`` when there are none.
+    """
     ds = list(dtypes)
     return min(ds, key=lambda d: _PRECISION_RANK[d]) if ds else "float32"
 
@@ -33,6 +41,8 @@ class IRError(ValueError):
     Args:
         message: what is wrong, a str.
     """
+
+    code = "TS2210"
 
 
 # --------------------------------------------------------------------------- sizes and axes
@@ -586,6 +596,15 @@ class Load(Expr):
 
 
 class Unary(Expr):
+    """A unary op applied to one expression.
+
+    Args:
+        op: the op name, one of ``UNARY_OPS``.
+        x: the operand (an expression, an axis or a Python number).
+
+    Raises:
+        IRError: for an unknown op.
+    """
     __slots__ = ("op", "x")
 
     def __init__(self, op: str, x):
@@ -597,6 +616,16 @@ class Unary(Expr):
 
 
 class Binary(Expr):
+    """A binary op applied to two expressions.
+
+    Args:
+        op: the op name, one of ``BINARY_OPS``.
+        a: the left operand (an expression, an axis or a Python number).
+        b: the right operand.
+
+    Raises:
+        IRError: for an unknown op.
+    """
     __slots__ = ("op", "a", "b")
 
     def __init__(self, op: str, a, b):
@@ -609,6 +638,13 @@ class Binary(Expr):
 
 
 class Where(Expr):
+    """Elementwise selection: ``a`` where ``cond`` holds, else ``b``.
+
+    Args:
+        cond: the condition.
+        a: the value where it holds.
+        b: the value elsewhere.
+    """
     __slots__ = ("cond", "a", "b")
 
     def __init__(self, cond, a, b):
@@ -651,6 +687,17 @@ class Placeholder(Expr):
 
 
 def as_expr(x) -> Expr:
+    """Turn an axis or a Python number into an expression; expressions pass through.
+
+    Args:
+        x: an ``Expr``, an ``Axis`` (its index) or an int, float or bool (a constant).
+
+    Returns:
+        The expression.
+
+    Raises:
+        IRError: for any other type.
+    """
     if isinstance(x, Expr):
         return x
     if isinstance(x, Axis):
@@ -776,8 +823,20 @@ def rnd(x, dtype: str):
     if dtype not in ("bfloat16", "float16"):
         raise IRError(f"rnd rounds to bfloat16 or float16, not {dtype!r}")
     return Unary("rnd_" + dtype, x)
-def erf(x): return Unary("erf", x)
-def round32(x): return Unary("round32", x)
+def erf(x):
+    """Elementwise error function of x.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("erf", x)
+def round32(x):
+    """Elementwise rounding of x to float32 (round to nearest even).
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("round32", x)
 def maximum(a, b):
     """Elementwise larger of a and b.
 
@@ -928,11 +987,15 @@ class Output:
         axes: a sequence of distinct Axis objects, the output dims in order.
         expr: the expression, an Expr or a number.
         dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+        vec: when not 0, the Triton backend stores along the last dim in vectors of at most ``vec``
+            elements (a 16 bit output of a row program that reduces float32 values: the block keeps
+            the float32 layout, as ``Buffer.vec`` does for a load).
     """
 
-    __slots__ = ("name", "axes", "expr", "dtype")
+    __slots__ = ("name", "axes", "expr", "dtype", "vec")
 
-    def __init__(self, name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None):
+    def __init__(self, name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None, vec: int = 0):
+        self.vec = int(vec)
         self.name = name
         self.axes = tuple(axes)
         self.expr = as_expr(expr)
@@ -958,7 +1021,8 @@ class Output:
         return tuple(a.size for a in self.axes)
 
     def __repr__(self):
-        return f"{self.name}[{', '.join(a.name for a in self.axes)}] = {to_text(self.expr)}"
+        return f"{self.name}[{', '.join(a.name for a in self.axes)}]" + (f"/vec{self.vec}" if self.vec else "") \
+            + f" = {to_text(self.expr)}"
 
 
 class Kernel:
@@ -1079,6 +1143,14 @@ class Derived:
         self.src, self.add, self.div, self.plus, self.mul = str(src), int(add), int(div), int(plus), int(mul)
 
     def value(self, src_value: int) -> int:
+        """The derived size for a source size: ``(src * mul + add) // div + plus``.
+
+        Args:
+            src_value: the source size.
+
+        Returns:
+            The size.
+        """
         return (int(src_value) * self.mul + self.add) // self.div + self.plus
 
     def __eq__(self, other):
@@ -1116,16 +1188,17 @@ def bind_derived(k: "Kernel", env: Dict[str, int]) -> Dict[str, int]:
     return env
 
 
-def output(name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None) -> Output:
-    """A kernel output, ``Output(name, axes, expr, dtype)``.
+def output(name: str, axes: Sequence[Axis], expr, dtype: Optional[str] = None, vec: int = 0) -> Output:
+    """A kernel output, ``Output(name, axes, expr, dtype, vec)``.
 
     Args:
         name: the output name, a str.
         axes: a sequence of distinct Axis objects, the output dims in order.
         expr: the expression, an Expr or a number.
         dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+        vec: the most elements per stored vector along the last dim, 0 for no limit (``Output``).
     """
-    return Output(name, axes, expr, dtype)
+    return Output(name, axes, expr, dtype, vec)
 
 
 # --------------------------------------------------------------------------- analysis
@@ -1181,6 +1254,11 @@ def free_axes(e: Expr) -> frozenset:
 
 
 def contains_reduce(e: Expr) -> bool:
+    """True when the expression holds a reduction anywhere.
+
+    Args:
+        e: the expression.
+    """
     return any(isinstance(n, Reduce) for n in walk(e))
 
 
@@ -1264,13 +1342,47 @@ _SYMBOL = {"add": "+", "sub": "-", "mul": "*", "div": "/", "lt": "<", "le": "<="
 
 
 def to_text(e: Expr, names: Optional[Dict] = None) -> str:
-    """Readable, deterministic text. `names` renames axes and buffers (used for canonical forms)."""
+    """Readable, deterministic text. `names` renames axes and buffers (used for canonical forms).
+
+    An operation node read from two or more places is printed once, as ``#k=text`` where it is read
+    first (depth first, left to right), and as ``#k`` after that, so the text grows with the number
+    of distinct nodes, not with the tree (a 30 step chain whose steps each read the last one twice
+    would be 2^30 copies). A tree with no shared operation node prints as before; leaves (constants,
+    loads, indices, sizes) are always printed in full. The text is the kernel cache key
+    (kernel/compiler.py), so it stays a function of the structure alone.
+
+    Args:
+        e: the expression to print.
+        names: optional map from axes and buffers to the names printed for them.
+    """
     names = names or {}
+    leaves = (Const, Dim, Index, Load, Placeholder)
+    reads: Dict[Expr, int] = {}
+    seen = set()
+    stack = [e]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        for c in n.children():
+            if not isinstance(c, leaves):
+                reads[c] = reads.get(c, 0) + 1
+                stack.append(c)
+    ids: Dict[Expr, int] = {}
 
     def nm(x):
         return names.get(x, x.name)
 
     def go(n):
+        if reads.get(n, 0) < 2:
+            return text(n)
+        if n in ids:
+            return f"#{ids[n]}"
+        ids[n] = k = len(ids)
+        return f"#{k}={text(n)}"
+
+    def text(n):
         if isinstance(n, Const):
             return n._key[0]
         if isinstance(n, Dim):
@@ -1364,7 +1476,7 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
     outs = []
     for i, o in enumerate(k.outputs):
         oa = [a_(a) for a in o.axes]
-        outs.append(Output(f"o{i}", oa, go(o.expr), o.dtype))
+        outs.append(Output(f"o{i}", oa, go(o.expr), o.dtype, getattr(o, "vec", 0)))
     ck = Kernel("canonical", outs)
     for nm, r in (getattr(k, "derived", None) or {}).items():
         if nm in syms:
@@ -1376,4 +1488,9 @@ def canonicalize(k: Kernel) -> Tuple[Kernel, Dict[str, str], Dict[str, str]]:
 
 
 def is_neg_inf(e: Expr) -> bool:
+    """True when the expression is the float constant -inf.
+
+    Args:
+        e: the expression.
+    """
     return isinstance(e, Const) and isinstance(e.value, float) and e.value == -math.inf

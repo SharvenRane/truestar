@@ -7,9 +7,12 @@ One compile serves every batch size and sequence length inside declared ranges, 
 every shape is bitwise the result of compiling that exact shape statically.
 
 ```python
+import torch
 from truestar.compiler.dynamic import compile_dynamic
 
-dp = compile_dynamic(layer, (x,), axes=[{1: "T"}], dims={"T": (2, 512)}, device="cuda")
+layer = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 16)).eval()
+x, x_any_length, x37, x200 = (torch.randn(2, t, 16) for t in (8, 99, 37, 200))
+dp = compile_dynamic(layer, (x,), axes=[{1: "T"}], dims={"T": (2, 512)}, device="cpu")   # or "cuda"
 # or: compile_dynamic(layer, (x,), dynamic_shapes=({1: torch.export.Dim("T", min=2, max=512)},))
 # or: compile_dynamic(program)            # an IR program's own symbols and ranges
 y = dp([x_any_length])[0]                 # no recompile anywhere in [2, 512]
@@ -119,8 +122,29 @@ A CNN over a symbolic height and width runs on one compile with Truestar kernels
 imported LSTM, GRU or RNN runs on one compile for every sequence length:
 
 ```python
-dp = compile_dynamic(resnet, (x,), axes=[{2: "H", 3: "W"}], dims={"H": (32, 256), "W": (32, 256)})
-dp = compile_dynamic(Seq(nn.LSTM(8, 16, batch_first=True)), (x,), axes=[{1: "T"}], dims={"T": (2, 64)})
+import torch
+from torch import nn
+from truestar.compiler.dynamic import compile_dynamic
+
+class Seq(nn.Module):                              # a recurrent layer's output sequence
+    def __init__(self, rnn):
+        super().__init__()
+        self.rnn = rnn
+
+    def forward(self, x):
+        return self.rnn(x)[0]
+
+dev = "cpu"                                        # or "cuda"
+resnet = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                       nn.Conv2d(8, 8, 3, stride=2)).eval().to(dev)
+x = torch.randn(1, 3, 64, 48, device=dev)
+dp = compile_dynamic(resnet, (x,), axes=[{2: "H", 3: "W"}], dims={"H": (32, 256), "W": (32, 256)},
+                     device=dev)
+y = dp([torch.randn(1, 3, 100, 37, device=dev)])[0]   # another height and width, the same compile
+x = torch.randn(2, 10, 8, device=dev)
+dp = compile_dynamic(Seq(nn.LSTM(8, 16, batch_first=True)).eval().to(dev), (x,), axes=[{1: "T"}], dims={"T": (2, 64)},
+                     device=dev)
+y = dp([torch.randn(2, 33, 8, device=dev)])[0]        # another length, the same compile
 ```
 
 What was missing, and what each part does:

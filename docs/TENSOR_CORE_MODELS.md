@@ -32,12 +32,17 @@ truestar backends --sims          # every profile, every rule with source and st
 From Python:
 
 ```python
+import numpy as np
+import torch
 from truestar.devsim import simulate
 from truestar.devsim.tensorcore import unit_for, unit_matmul
 
+model, x = torch.nn.Linear(64, 32).to(torch.bfloat16), torch.randn(8, 64, dtype=torch.bfloat16)
 with simulate("sim:h100-bf16"):
     y = model(x)                    # mm, addmm, bmm, baddbmm, mv, dot go through the H100 unit
 
+a, b = np.random.randint(-8, 9, (16, 32)) / 4.0, np.random.randint(-8, 9, (32, 8)) / 4.0   # values e4m3 holds
+c = np.zeros((16, 8))
 d = unit_matmul(a, b, c, unit_for("h100", "e4m3"), "e4m3")   # D = A B + C, float64 numpy
 ```
 

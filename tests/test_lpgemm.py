@@ -8,6 +8,12 @@ import torch
 from truestar import lpgemm as G
 
 CUDA = torch.cuda.is_available()
+
+
+def _runs(recipe):
+    """Skip an NVFP4 recipe below sm_90, where the nvfp4 matmul is refused with TS1890."""
+    if recipe.startswith("nvfp4") and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("NVFP4 kernels need sm_90 or newer; older GPUs refuse them with TS1890")
 cuda = pytest.mark.skipif(not CUDA, reason="needs CUDA")
 F64 = torch.float64
 
@@ -31,6 +37,7 @@ DW_LIMIT = {"bf16": 0.02, "fp8": 0.12, "fp8_channel": 0.12, "fp8_hybrid": 0.18, 
 @cuda
 @pytest.mark.parametrize("recipe", list(G.RECIPES))
 def test_every_gemm_passes_its_kernel_verdict_and_gradients_are_measured(recipe):
+    _runs(recipe)
     x, y = _batch()
     rep = G.grad_report(_make().double(), G.convert(_make().cuda(), recipe), LOSS, x, y)
     assert len(rep.layers) == 3
@@ -54,6 +61,7 @@ def test_every_gemm_passes_its_kernel_verdict_and_gradients_are_measured(recipe)
                                               ("fp8_channel", "dgrad", "tensor_scale_for_channel"),
                                               ("nvfp4_fwd", "fwd", "block_scale_shift")])
 def test_injected_kernel_bugs_are_ts1042_and_not_format_loss(recipe, which, bug):
+    _runs(recipe)
     x, y = _batch()
     clean = G.grad_report(_make().double(), G.convert(_make().cuda(), recipe), LOSS, x, y)
     m = G.convert(_make().cuda(), recipe)
@@ -96,6 +104,7 @@ def test_transposed_weight_quantization_invariant():
 def test_nvfp4_forward_and_its_backward_use_one_weight():
     """The NVFP4 recipe's input gradient multiplies by exactly the forward's dequantized weight
     (block values exact in bf16, the tensor scale applied once), checked bitwise."""
+    _runs("nvfp4_fwd")
     x, y = _batch()
     rep = G.grad_report(_make().double(), G.convert(_make().cuda(), "nvfp4_fwd"), LOSS, x, y)
     assert all(l.consistent for l in rep.layers)

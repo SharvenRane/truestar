@@ -63,6 +63,8 @@ class KernelMismatchError(AssertionError):
         message: the report of the outputs that disagree, a str.
     """
 
+    code = "TS200"
+
 
 class KernelBiasError(KernelMismatchError):
     """A compiled kernel's errors are within the size tolerance but lean one way (TS960).
@@ -73,6 +75,8 @@ class KernelBiasError(KernelMismatchError):
 
     code = "TS960"
 
+    code = "TS960"
+
 
 class KernelBiasWarning(UserWarning):
     """TRUESTAR_VERIFY_BIAS=warn: the TS960 finding as a warning instead of an error."""
@@ -80,6 +84,9 @@ class KernelBiasWarning(UserWarning):
 
 @dataclass
 class OutputCheck:
+    """The check of one kernel output against its reference: the error, the tolerance, a detail when
+    the check could not compare (shape, non finite) and the worst element's index.
+    """
     name: str
     error: float
     tol: float
@@ -88,6 +95,7 @@ class OutputCheck:
 
     @property
     def ok(self) -> bool:
+        """True when there is no detail and the error is within the tolerance."""
         return not self.detail and self.error <= self.tol
 
 
@@ -438,6 +446,23 @@ def _f64_array(x) -> np.ndarray:
 
 def compare_numpy(name: str, out: np.ndarray, ref: np.ndarray, tol: float,
                   floor: float = FLOOR_DEFAULT, mag=None, _keep=None, stored=None) -> OutputCheck:
+    """Compare a kernel output with its float64 reference.
+
+    Rounded overflows (an output that is inf where the reference passes the format's largest value
+    by less than the tolerance) count as matching. Torch runs the comparison when it is installed.
+
+    Args:
+        name: the output name.
+        out: the kernel output.
+        ref: the reference.
+        tol: the tolerance.
+        floor: the magnitude floor of the relative error.
+        mag: the per element magnitudes the error is relative to; None uses the reference.
+        stored: the output as stored, for its format's overflow bar; None uses ``out``.
+
+    Returns:
+        The ``OutputCheck``; a shape mismatch gives an infinite error with a detail.
+    """
     bar = _overflow_bar(out if stored is None else stored)
     out = _f64_array(out)
     ref = _f64_array(ref)
@@ -1337,6 +1362,12 @@ def set_gpu_room(fn):
 
 
 def fits_gpu(nbytes: int, device) -> bool:
+    """Whether a check of ``nbytes`` fits on the GPU, by the rule ``set_gpu_room`` installed (True with none).
+
+    Args:
+        nbytes: the bytes the check needs.
+        device: the device.
+    """
     fn = getattr(_ROOM, "fn", None)
     return True if fn is None else bool(fn(nbytes, device))
 

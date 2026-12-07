@@ -75,6 +75,17 @@ def newton_schulz(x, a, b, c, steps, eps, dtype):
 
 
 def lr_ratio(rows: int, cols: int, adjust: str) -> float:
+    """The learning rate scale of a ``rows x cols`` update.
+
+    Args:
+        rows: the rows.
+        cols: the columns.
+        adjust: ``original`` (``sqrt(max(1, rows / cols))``), ``match_rms_adamw`` (``0.2 sqrt(max(rows, cols))``)
+            or ``none`` (1).
+
+    Raises:
+        ValueError: TS1806 for another value.
+    """
     if adjust == "original":
         return math.sqrt(max(1.0, rows / cols))
     if adjust == "match_rms_adamw":
@@ -361,6 +372,16 @@ class MuonOrthogonalityError(RuntimeError):
 
     Args:
         reports: the OrthoReport list; only the ones that are not ok are kept in ``.reports``.
+    Example:
+        import torch
+        from truestar import optim
+
+        u = torch.randn(6, 6, generator=torch.Generator().manual_seed(0))
+        wrong = optim.orthogonality_report(u, u)              # u itself is not the Newton Schulz result
+        assert not wrong.ok
+        err = optim.MuonOrthogonalityError([wrong])
+        assert "TS1040" in str(err) and err.reports == [wrong]
+        print(type(err).__name__)
     """
 
     def __init__(self, reports: List["OrthoReport"]):
@@ -390,6 +411,15 @@ class OrthoReport:
         estimate: typical rounding for this dtype and spectrum.
         bound: first order worst case of ``rounding``.
         amplification: product over the steps of the worst case gain.
+    Example:
+        import torch
+        from truestar import optim
+
+        u = torch.randn(6, 6, generator=torch.Generator().manual_seed(0))
+        report = optim.orthogonality_report(u, optim.Muon(lr=0.02).orthogonalize(u))
+        assert report.shape == (6, 6) and report.rank == 6
+        assert report.ok and report.as_dict()["rank"] == 6
+        print(report.sv_range)
     """
 
     name: str
@@ -602,6 +632,15 @@ def orthogonality_report(u: torch.Tensor, o: torch.Tensor, coefficients=DEFAULT_
         An OrthoReport measured against float64; every norm is infinite when ``o`` has non finite entries.
     Raises:
         ValueError: when ``u`` is not 2D or ``o`` has another shape.
+    Example:
+        import torch
+        from truestar import optim
+
+        u = torch.randn(8, 4, generator=torch.Generator().manual_seed(0))
+        o = optim.Muon(lr=0.02).orthogonalize(u)
+        report = optim.orthogonality_report(u, o, name="w")
+        assert isinstance(report, optim.OrthoReport) and report.ok
+        print(report.line())
     """
     if u.dim() != 2 or tuple(o.shape) != tuple(u.shape):
         raise ValueError(f"[TS1808] u and o must be 2D and of one shape, got {tuple(u.shape)} and {tuple(o.shape)}")

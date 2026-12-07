@@ -5,9 +5,9 @@
 settings and versions differ between two such files and which results are bitwise equal. This page
 states what has been measured on three GPUs, under exactly which conditions, and what has not.
 
-## What could be claimed on the 0.2 code (2026-11-24)
+## What could be claimed on the development code of 2026-11-24 (before 0.1.0)
 
-> These rows were measured on the 0.2 code (commits a73d121 and 9a9ad96); 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows.
+> These rows were measured on development code of 2026-11-24 that became 0.1.0 (development commits a73d121 and 9a9ad96, which are not in the public history); 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows.
 >
 > On an NVIDIA RTX 5070 Ti (Blackwell, compute capability 12.0, 70 SMs, Windows, driver 610.47,
 > CUDA 12.8) and a Tesla T4 (Turing, compute capability 7.5, 40 SMs, Linux, driver 580.178.04,
@@ -170,7 +170,7 @@ truestar fingerprint compare theirs.json mine.json
 ```
 
 Compare two fingerprints of the same Truestar version from two GPUs. The files in docs/cross_chip are
-of the 0.2 code: a 0.3 fingerprint differs from them in every row (other code, not another GPU), and
+of that development code: a 0.3 fingerprint differs from them in every row (other code, not another GPU), and
 `compare` then reports the claim as not tested.
 
 Filters: `--cases mlp,transformer,resnet18,llama_step` (plus the three `legacy_*`), `--dtypes
@@ -205,7 +205,7 @@ only (TS748), different inputs (TS744). Python: `truestar.fingerprint.run(...)`,
 
 ## Not run
 
-Run later (2026-11-24, commit 9a9ad96, research run `xchip`): A10G (sm_86), L4 and L40S (sm_89) and
+Run later (2026-11-24, development commit 9a9ad96, not in the public history; research run `xchip`, raw files in [results/fingerprint_2026_11_24](../results/fingerprint_2026_11_24/README.md)): A10 (sm_86), L4 and L40S (sm_89) and
 H100 (sm_90) against the RTX 5060 Laptop, PyTorch 2.11.0 and Triton 3.7.1: every float32 MLP and
 transformer row bitwise equal on all five; float16, bfloat16 and TF32 rows split sm_86 and sm_89
 from sm_90 and sm_120 (docs/PORTABLE_TC.md explains and closes it). Across vendors: docs/CROSS_VENDOR.md.

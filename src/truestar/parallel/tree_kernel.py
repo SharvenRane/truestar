@@ -89,6 +89,7 @@ def _build():
 
 
 def available() -> bool:
+    """True when the Triton tree kernel builds here; built once, False when ``TRUESTAR_TREE_KERNEL`` is 0."""
     global _KERNEL, _FAILED
     if os.environ.get("TRUESTAR_TREE_KERNEL", "1") == "0":
         return False
@@ -105,6 +106,14 @@ def available() -> bool:
 
 
 def usable(a: torch.Tensor, b: torch.Tensor, gs: int) -> bool:
+    """True when the chunked tree kernel can run on these operands: float32 CUDA tensors, a chunk width
+    of at least 2 and the kernel available.
+
+    Args:
+        a: the left operand.
+        b: the right operand.
+        gs: the group size.
+    """
     return (a.is_cuda and b.is_cuda and a.dtype == torch.float32 and b.dtype == torch.float32
             and chunk_width(gs) >= 2 and available())
 
@@ -248,6 +257,14 @@ def _fused_kernel(c: int, d1: int, d2: int):
 
 
 def fused_usable(a: torch.Tensor, b: torch.Tensor, gs: int) -> bool:
+    """True when the fused tree kernel can run: float32 CUDA tensors, the kernel available and
+    ``TRUESTAR_TREE_KERNEL`` not 0 or chunk.
+
+    Args:
+        a: the left operand.
+        b: the right operand.
+        gs: the group size.
+    """
     return (os.environ.get("TRUESTAR_TREE_KERNEL", "1") not in ("0", "chunk") and gs >= 1
             and a.is_cuda and b.is_cuda and a.dtype == torch.float32 and b.dtype == torch.float32
             and available())

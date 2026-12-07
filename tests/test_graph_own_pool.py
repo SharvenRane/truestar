@@ -124,8 +124,10 @@ def test_an_input_returned_as_it_is_is_still_copied():
         assert torch.equal(got, want)
 
 
-def test_a_working_set_much_larger_than_the_outputs_keeps_copying_slots():
-    """y.sum alone is returned: the outputs are tiny, so slots stay copying (no pool per slot)."""
+def test_a_working_set_much_larger_than_the_outputs_keeps_copying_slots(monkeypatch):
+    """y.sum alone is returned: the outputs are tiny, so slots stay copying (no pool per slot),
+    once the working set is past OWN_POOL_SMALL (set to 0 here: this one's fits under it)."""
+    monkeypatch.setattr(G, "OWN_POOL_SMALL", 0)
     class Sum(nn.Module):
         def forward(self, x):
             return (torch.tanh(x) * 3.0).sum(dim=-1)
@@ -136,3 +138,36 @@ def test_a_working_set_much_larger_than_the_outputs_keeps_copying_slots():
     for _ in range(5):
         a = g([x])
     assert g.ring_slots >= 1 and g.own_pool_slots == 0 and a is not None
+
+
+def test_a_small_working_set_takes_slots_of_their_own_pool_and_no_copy():
+    """A decode sized program (a working set far under OWN_POOL_SMALL, outputs of a few KiB) records
+    its slots in pools of their own too: no copy launch per call, the bits of the ordinary call, and
+    the outputs the caller holds are never written by a later call."""
+    class Step(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(256, 256)
+
+        def forward(self, x):
+            return torch.tanh(self.lin(x)) * 2.0
+
+    torch.manual_seed(0)
+    prog = ir.import_module(Step(), (torch.randn(8, 256, dtype=torch.float64),))
+    cp = compile_program(prog, "cuda", "float32")
+    off = compile_program(prog, "cuda", "float32", graphs="off")
+    g = cp.graphed()
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    xs = [torch.randn(8, 256, device="cuda", generator=gen) for _ in range(6)]
+    kept = []
+    for x in xs:
+        o = g([x])
+        kept.append((o[0], off([x])[0].clone()))
+    assert g.ring_slots >= 1 and g.own_pool_slots == g.ring_slots and g.slot_copied == 0
+    for got, want in kept:
+        assert torch.equal(got, want)
+    e = next(iter(g._entries.values()))
+    base = _kernels(lambda: g._launch(e, [xs[0]]))
+    del kept, o
+    slot = _kernels(lambda: g([xs[0]]))
+    assert len(slot) == len(base), (base, slot)

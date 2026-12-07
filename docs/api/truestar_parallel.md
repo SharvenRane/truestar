@@ -195,6 +195,15 @@ Raises:
     LayoutError: the layout, plan, fault or ranks mode cannot run (TS680).
     DevicesUnavailable: the real ranks cannot start (TS821).
     RendezvousError: the ranks cannot meet (TS822).
+Example:
+    import torch
+    from truestar.parallel import parallel_check, parse_layout
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    report = parallel_check(model, torch.randn(4, 4), parse_layout("dp=2"))
+    assert report.status == "ok"                  # two simulated data parallel ranks, the single device step
+    print(report.status)
 ```
 
 ## Layout
@@ -391,6 +400,16 @@ Returns:
 Raises:
     LayoutError: an unknown or repeated key, a value that is not an integer or is below 1, or a combination that
         cannot run (TS680).
+Example:
+    from truestar.parallel import LayoutError, parse_layout
+
+    layout = parse_layout("tp=2,dp=2")
+    assert (layout.tp, layout.dp, layout.pp, layout.ga) == (2, 2, 1, 1)
+    assert parse_layout("tp:2") == parse_layout("tp=2")
+    try:
+        parse_layout("tp=0")
+    except LayoutError:
+        print("tp=0 is refused")
 ```
 
 ## parse_style

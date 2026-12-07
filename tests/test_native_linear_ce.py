@@ -358,3 +358,35 @@ def test_a_bad_target_in_an_early_loop_iteration_is_refused(device, bad):
     with pytest.raises(Exception, match="out of range"):
         call(bad)                                   # a later compiled call
     assert float(call(1)) == good[0]                # the flag was cleared for the next call
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("classes", [4096, 1000])
+def test_a_one_chunk_row_is_read_once_same_bits(dtype, classes, monkeypatch):
+    """Fails before: the row kernel had no one pass form (TRUESTAR_CE_ONE_PASS changed nothing).
+    After: a row whose classes fit one chunk (the Llama head's 4096) is loaded once for its loss and
+    its gradient, and the loss, dx and dw equal the two pass kernel's bit for bit (1000 classes: the
+    masked lanes of a 1024 chunk)."""
+    from truestar.compiler import fused_ce as FC
+    seen = []
+    real = FC._launch
+
+    def spy(fn, grid, args, meta):
+        if fn is FC._fused_ce_fwd:
+            seen.append(meta.get("ONE"))
+        return real(fn, grid, args, meta)
+    monkeypatch.setattr(FC, "_launch", spy)
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(300, 64, device="cuda", generator=g).to(dtype)
+    w = (torch.randn(classes, 64, device="cuda", generator=g) * 0.1).to(dtype)
+    t = torch.randint(0, classes, (300,), device="cuda", generator=g)
+    t[7] = -100
+    out = {}
+    for one in ("1", "0"):
+        monkeypatch.setenv("TRUESTAR_CE_ONE_PASS", one)
+        out[one] = FC.linear_cross_entropy(x, w, None, t, "mean", -100, grads=True, out_dtype=torch.float32,
+                                           grad_dtype=dtype)
+    assert seen == [True, False]
+    for a, b in zip(out["1"], out["0"]):
+        assert a.dtype == b.dtype and torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8))

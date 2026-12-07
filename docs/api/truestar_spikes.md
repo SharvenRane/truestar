@@ -30,6 +30,8 @@ The run directory cannot replay this step (TS697).
 
 Args:
     *args: the message, as for ValueError.
+Attributes:
+    code: TS697.
 ```
 
 ## ReplayReport
@@ -104,7 +106,7 @@ Returns:
     A `ReplayReport`.
 
 Raises:
-    ReplayError: the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
+    ReplayError: the directory is not a run, the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
         loss was logged before it.
 ```
 

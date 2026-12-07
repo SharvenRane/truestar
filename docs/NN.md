@@ -10,7 +10,7 @@ training step: docs/OPTIM.md.
 ```python
 import torch
 import truestar
-from truestar import Tensor, nn
+from truestar import Tensor, nn, optim
 
 net = nn.Sequential(nn.Linear(16, 64), nn.GELU(), nn.Dropout(0.1), nn.Linear(64, 3))
 p = net.init(seed=0)                     # {"0": {"w", "b"}, "3": {"w", "b"}}: a plain tree of tensors
@@ -19,7 +19,8 @@ p = net.init(seed=0)                     # {"0": {"w", "b"}, "3": {"w", "b"}}: a
 def loss(p: net.spec, x: Tensor["B", 16], y: Tensor["B", "i64"], training: bool = False) -> Tensor[()]:
     return nn.cross_entropy(net(p, x, training=training), y)
 
-loss(p, torch.randn(8, 16), torch.randint(0, 3, (8,)))        # compiled once, any batch size
+x, y = torch.randn(8, 16), torch.randint(0, 3, (8,))
+loss(p, x, y)                                                 # compiled once, any batch size
 value, g = truestar.grad(loss, wrt="p")(p, x, y)              # g has the structure of p
 net(p, x)                                                     # the same layer, eagerly, through PyTorch
 ```
@@ -323,9 +324,8 @@ old variance failed 2 (here and in test_fit.py); restored.
 * No attention dropout (the IR attention op has none). Rotary and ALiBi are standalone layers
   (`Rotary`, `ALiBi`), not yet options of `MultiHeadAttention`. LSTM and GRU are one layer and one
   direction (stack them for more), and collect their outputs with a one hot sum (O(T^2) work).
-* A query row with every key masked gives NaN inside a native function; eager PyTorch
-  `F.scaled_dot_product_attention` (and so eager `ops.attention`) gives 0 there (open: BUG-CON-5,
-  docs/SEMANTICS.md, Deviations).
+* A query row with every key masked gives NaN inside a native function and in eager `ops.attention`;
+  eager PyTorch `F.scaled_dot_product_attention` gives 0 there.
 * Layer forwards are the native subset: no data dependent Python inside a layer except through IR
   control flow, no comprehensions.
 * Mixed precision cannot rewrite a loss with loops or branches yet (TS766).

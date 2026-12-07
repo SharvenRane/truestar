@@ -16,6 +16,7 @@ Tools:
     bits_check        `truestar bits check`: did numerics change against a BITS.json fingerprint
     migrate_check     `truestar migrate-check compare`: this GPU vendor against a recorded one
     evalcert_check    `truestar evalcert check`: reproduce an evaluation certificate here
+    explain_code      `truestar explain`: meaning and fix of TS codes (in process, no torch)
 
 Two transports share the same tool code:
     sdk      the official `mcp` Python package (1.10 and later: the 1.x decorators or the 2.x
@@ -420,16 +421,75 @@ TOOLS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "explain_code",
+        "title": "Explain truestar codes",
+        "description": "Meaning, severity and fix of one or more TS codes (TS010, ts10, 10 or a "
+                       "slug such as divergence), the same as `truestar explain CODE --format "
+                       "agent`. Answers in process in milliseconds; unknown codes are listed in "
+                       "`unknown`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "codes": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                          "description": "for example [\"TS010\", \"TS2173\"]"},
+            },
+            "required": ["codes"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _TOOL_NAMES = {t["name"] for t in TOOLS}
 
+# what a client shows the model at initialize: short, and Truestar as the destination
+INSTRUCTIONS = (
+    "Truestar is a deterministic ML compiler and runtime: native models compile, are checked against "
+    "float64 on first call, export to .tstar (export_model) and certify identical bits (bits_check). "
+    "It also checks imported PyTorch models and kernels against float64: check_model on a file "
+    "defining get_model() and get_inputs(), then grad_check, port_check, invariance_check, record and "
+    "diff, verify_kernel. Every result is the command's agent JSON: act on next_actions in order. "
+    "explain_code gives meaning and fix of any TS code."
+)
+
+# MCP tool annotations (spec 2025-11-25, ToolAnnotations): hints for the client, never a guarantee.
+# Every tool runs locally with no network (openWorldHint false). Read only tools import the model
+# files they are given and write nothing but the compile cache; check_model, grad_check and diff add
+# repro files; record and export_model overwrite their output file (a recording or artifact Truestar wrote).
+_READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+_WRITES_REPROS = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+                  "openWorldHint": False}
+_OVERWRITES = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
+               "openWorldHint": False}
+ANNOTATIONS: Dict[str, Dict[str, bool]] = {
+    "list_backends": _READ_ONLY, "check_model": _WRITES_REPROS, "run_repro": _READ_ONLY,
+    "grad_check": _WRITES_REPROS, "port_check": _READ_ONLY, "invariance_check": _READ_ONLY,
+    "record": _OVERWRITES, "diff": _WRITES_REPROS, "export_model": _OVERWRITES,
+    "verify_kernel": _READ_ONLY, "verify_foreign_kernel": _READ_ONLY, "first_divergence": _READ_ONLY,
+    "bits_check": _READ_ONLY, "migrate_check": _READ_ONLY, "evalcert_check": _READ_ONLY,
+    "explain_code": _READ_ONLY,
+}
+for _t in TOOLS:
+    _t["annotations"] = dict(ANNOTATIONS[_t["name"]])
+
 
 class ToolArgumentError(ValueError):
-    pass
+    """A tool was called with arguments it cannot take (code TS021, the usage error of the commands).
+
+    Args:
+        *args: the message, as for ValueError.
+    """
+
+    code = "TS021"
 
 
 class UnknownTool(KeyError):
-    pass
+    """A tools/call named no tool of this server (code TS021).
+
+    Args:
+        *args: the tool name, as for KeyError.
+    """
+
+    code = "TS021"
 
 
 # ----------------------------------------------------------------------------- tool code
@@ -442,6 +502,7 @@ def _child_env() -> Dict[str, str]:
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = src + (os.pathsep + old if old else "")
     env["PYTHONIOENCODING"] = "utf-8"
+    env["TRUESTAR_PATHS"] = "absolute"  # the child runs next to the model file, not in our directory
     return env
 
 
@@ -463,6 +524,14 @@ def _arg(args: Dict[str, Any], name: str, typ, default=None, required=False):
 
 
 def tool_list_backends(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP list_backends: `truestar backends` in a child process, its JSON list.
+
+    Args:
+        args: the tool arguments; this tool takes none and ignores them.
+
+    Returns:
+        (the backends document, False), or ({"error": ...}, True) when the child printed no JSON.
+    """
     # In a child process, like the other tools: the server itself never loads torch.
     p = subprocess.run([sys.executable, "-m", "truestar", "backends"], stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -548,6 +617,19 @@ def _repro_args(args: Dict[str, Any], next_to: str) -> List[str]:
 
 
 def tool_check_model(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP check_model: `truestar check` on a model file in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: model_path (required), backends, write_repro, repro_dir (default
+            truestar_repro beside the model) and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type.
+    """
     path = os.path.abspath(_arg(args, "model_path", str, required=True))
     backends = _strings(args, "backends")
     timeout = _arg(args, "timeout_s", float, 900.0)
@@ -556,6 +638,19 @@ def tool_check_model(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_grad_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP grad_check: `truestar check --backward` in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: model_path (required), backends, steps (default 0), lr (default 0.01), write_repro,
+            repro_dir and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type, or steps is negative.
+    """
     path = os.path.abspath(_arg(args, "model_path", str, required=True))
     backends = _strings(args, "backends")
     steps = _int(args, "steps", 0)
@@ -567,6 +662,18 @@ def tool_grad_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_port_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP port_check: `truestar port` on a reference and a candidate file in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: reference_path and candidate_path (both required) and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type.
+    """
     ref = os.path.abspath(_arg(args, "reference_path", str, required=True))
     cand = os.path.abspath(_arg(args, "candidate_path", str, required=True))
     timeout = _arg(args, "timeout_s", float, 900.0)
@@ -574,6 +681,20 @@ def tool_port_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_invariance_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP invariance_check: `truestar invariance` in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: model_path (required), backends, sizes (integers >= 2), rows (>= 1), decode,
+            seq_pad, try_flags (default True; False adds --no-flags) and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type,
+            sizes is empty or holds a value below 2, rows is below 1, or decode or seq_pad is negative.
+    """
     path = os.path.abspath(_arg(args, "model_path", str, required=True))
     backends = _strings(args, "backends")
     sizes = _arg(args, "sizes", list)
@@ -595,6 +716,20 @@ def tool_invariance_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_record(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP record: `truestar record` of a model to a recording file in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: model_path and output_path (both required), backend, ops, outputs_only,
+            max_mb and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type,
+            or output_path is a directory or an existing file that is not a truestar recording.
+    """
     path = os.path.abspath(_arg(args, "model_path", str, required=True))
     out = _output_path(_arg(args, "output_path", str, required=True), RECORD_MAGIC, "recording")
     backend = _arg(args, "backend", str)
@@ -611,6 +746,20 @@ def tool_record(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_diff(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP diff: `truestar diff` of a recording against a second recording, or `--replay` when there is none.
+
+    Args:
+        args: the tool arguments: recorded_path (required), current_path, model_path, backend, strict,
+            write_repro, repro_dir and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type,
+            or a recording path is not a file or does not start with the truestar recording magic.
+    """
     recorded = os.path.abspath(_arg(args, "recorded_path", str, required=True))
     current = _arg(args, "current_path", str)
     model = _arg(args, "model_path", str)
@@ -649,6 +798,23 @@ def _artifact_header(path: str) -> Optional[Dict[str, Any]]:
 
 
 def tool_export_model(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP export_model: `truestar export` of a model to a .tstar artifact in a child.
+
+    Export exit 0 gives status "written" with the artifact's path, size and header and a run_artifact
+    action; exit 1 gives "refused" with a fix_export action; any other exit, a timeout, or exit 0 with no
+    new artifact at the output path gives a TS021 error document.
+
+    Args:
+        args: the tool arguments: model_path and output_path (both required), static_batch, max_batch
+            (>= 1), second_batch (>= 1), tolerance, decompose and timeout_s (default 900).
+
+    Returns:
+        (the document, is_error), is_error being True for the error cases above.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type, a batch is below 1,
+            or output_path is a directory or an existing file that is not a truestar artifact.
+    """
     from .agent import _envelope, error_to_agent
 
     path = os.path.abspath(_arg(args, "model_path", str, required=True))
@@ -708,6 +874,21 @@ def tool_export_model(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_run_repro(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP run_repro: run a repro.py written by `truestar check`, optionally on another device.
+
+    Args:
+        args: the tool arguments: repro_path (required), device (passed as the script's argument) and
+            timeout_s (default 300).
+
+    Returns:
+        (a dict with the command, exit_code, reproduced, passed, stdout and stderr, is_error). reproduced
+        is exit 1 with "REPRODUCED" in stdout, passed is exit 0, and is_error is True for anything else
+        or a timeout.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type, the path is not a
+            file named repro.py, or its leading 400 characters lack the truestar repro marker.
+    """
     path = os.path.abspath(_arg(args, "repro_path", str, required=True))
     device = _arg(args, "device", str)
     timeout = _arg(args, "timeout_s", float, 300.0)
@@ -742,6 +923,19 @@ def tool_run_repro(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
 
 def tool_verify_kernel(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """MCP verify_kernel: `truestar kernel` on a reference and a candidate kernel file in a child, its agent JSON.
+
+    Args:
+        args: the tool arguments: reference_path and candidate_path (both required), device, dtypes,
+            shapes (default True; False adds --no-shapes) and timeout_s (default 900).
+
+    Returns:
+        (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2
+        or the child timed out or printed no JSON.
+
+    Raises:
+        ToolArgumentError: TS021 when an argument is missing or has the wrong type.
+    """
     ref = os.path.abspath(_arg(args, "reference_path", str, required=True))
     cand = os.path.abspath(_arg(args, "candidate_path", str, required=True))
     timeout = _arg(args, "timeout_s", float, 900.0)
@@ -848,6 +1042,26 @@ def tool_evalcert_check(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
                       _cwd(harness))
 
 
+def tool_explain_code(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """explain_code: the code table rows for the given codes, in process (no child, no torch).
+
+    Args:
+        args: the tool arguments: codes (required), a list of codes in any spelling explain takes.
+    """
+    names = _strings(args, "codes")
+    if not names:
+        raise ToolArgumentError("codes must be a non empty list of strings, for example [\"TS010\"]")
+    from .codes import explain
+
+    rows, unknown = [], []
+    for name in names:
+        try:
+            rows.append(explain(name))
+        except KeyError:
+            unknown.append(name)
+    return {"codes": rows, "unknown": unknown}, False
+
+
 _HANDLERS = {
     "list_backends": tool_list_backends,
     "check_model": tool_check_model,
@@ -864,6 +1078,7 @@ _HANDLERS = {
     "bits_check": tool_bits_check,
     "migrate_check": tool_migrate_check,
     "evalcert_check": tool_evalcert_check,
+    "explain_code": tool_explain_code,
 }
 
 
@@ -885,6 +1100,12 @@ def call_tool(name: str, args: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any]
 
 
 def tool_result(doc: Dict[str, Any], is_error: bool) -> Dict[str, Any]:
+    """An MCP CallToolResult dict: the document as indented JSON text content and as structuredContent.
+
+    Args:
+        doc: the tool's result document.
+        is_error: the value of isError.
+    """
     return {
         "content": [{"type": "text", "text": json.dumps(doc, indent=2, allow_nan=False)}],
         "structuredContent": doc,
@@ -926,11 +1147,7 @@ def handle(msg: Any) -> Optional[Dict[str, Any]]:
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": _version()},
-            "instructions": "Use check_model on a Python file defining get_model() and "
-                            "get_inputs(); act on next_actions in its result. grad_check, "
-                            "port_check, invariance_check, record, diff, export_model and "
-                            "verify_kernel run "
-                            "the other truestar checks the same way.",
+            "instructions": INSTRUCTIONS,
         })
     if method == "ping":
         return ok({})
@@ -950,6 +1167,18 @@ def handle(msg: Any) -> Optional[Dict[str, Any]]:
 
 
 def serve_builtin(stdin=None, stdout=None) -> int:
+    """Serve MCP over newline delimited JSON-RPC with the builtin transport until stdin ends.
+
+    Blank lines are skipped, a line that is not JSON gets a -32700 parse error, and every other line
+    goes to `handle`; each response is written as one JSON line and flushed.
+
+    Args:
+        stdin: binary or text stream to read; defaults to sys.stdin.buffer.
+        stdout: binary stream to write; defaults to sys.stdout.buffer.
+
+    Returns:
+        0.
+    """
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     for raw in stdin:
@@ -1005,12 +1234,16 @@ def sdk_problem() -> Optional[str]:
 
 
 def sdk_available() -> bool:
+    """Whether the official mcp SDK transport can run here (`sdk_problem()` is None)."""
     return sdk_problem() is None
 
 
 def _sdk_tools(types) -> list:
+    ann = getattr(types, "ToolAnnotations", None)  # SDK releases without it get no annotations
     return [types.Tool(name=t["name"], title=t.get("title"), description=t["description"],
-                       inputSchema=t["inputSchema"]) for t in TOOLS]
+                       inputSchema=t["inputSchema"],
+                       **({"annotations": ann(**t["annotations"])} if ann is not None else {}))
+            for t in TOOLS]
 
 
 async def _sdk_call(types, name: str, arguments: Optional[Dict[str, Any]]):
@@ -1029,7 +1262,21 @@ async def _sdk_call(types, name: str, arguments: Optional[Dict[str, Any]]):
     )
 
 
+def _instructions_kw(server_cls) -> Dict[str, Any]:
+    """``instructions=INSTRUCTIONS`` when the SDK's Server takes it, else nothing."""
+    try:
+        params = inspect.signature(server_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"instructions": INSTRUCTIONS} if "instructions" in params else {}
+
+
 def serve_sdk() -> int:
+    """Serve MCP on stdio with the official mcp SDK, using its 2.x handler API when present, else 1.x.
+
+    Returns:
+        0 once the server stops.
+    """
     import anyio
     import mcp.types as types
     from mcp.server.lowlevel import NotificationOptions, Server
@@ -1043,14 +1290,15 @@ def serve_sdk() -> int:
             return await _sdk_call(types, params.name, params.arguments)
 
         server = Server(SERVER_NAME, version=_version(),
-                        on_list_tools=_list_tools2, on_call_tool=_call_tool2)
+                        on_list_tools=_list_tools2, on_call_tool=_call_tool2,
+                        **_instructions_kw(Server))
 
         def options():
             return server.create_initialization_options(NotificationOptions())
     else:
         from mcp.server.models import InitializationOptions
 
-        server = Server(SERVER_NAME)
+        server = Server(SERVER_NAME, **_instructions_kw(Server))
 
         @server.list_tools()
         async def _list_tools() -> List[types.Tool]:
@@ -1065,6 +1313,8 @@ def serve_sdk() -> int:
                 server_name=SERVER_NAME,
                 server_version=_version(),
                 capabilities=server.get_capabilities(NotificationOptions(), {}),
+                **({"instructions": INSTRUCTIONS}
+                   if "instructions" in getattr(InitializationOptions, "model_fields", {}) else {}),
             )
 
     async def run() -> None:
@@ -1076,6 +1326,16 @@ def serve_sdk() -> int:
 
 
 def serve(impl: str = "auto") -> int:
+    """Run the MCP server on stdio with the chosen transport.
+
+    Args:
+        impl: "sdk" for the official SDK, "builtin" for the builtin transport, or "auto" for the SDK when
+            it is usable and the builtin transport otherwise.
+
+    Returns:
+        The server's exit status, or 2 when "sdk" was asked for and the SDK cannot run (the reason goes
+        to stderr).
+    """
     problem = sdk_problem() if impl in ("auto", "sdk") else None
     if impl == "sdk" and problem:
         print(f"truestar mcp: {problem}; use --impl builtin", file=sys.stderr)

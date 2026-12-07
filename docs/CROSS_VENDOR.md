@@ -76,7 +76,7 @@ The day one MLP and two layer causal transformer (src/truestar/dayone.py) with p
 | transformer_float16 | no | yes | 0.1175 / 3.2476 / 0.6074 | 27.6x | 0.9208 / 9.7758 / 2.8347 | 10.6x |
 | transformer_bfloat16 | no | yes | 0.1236 / 3.2294 / 0.5753 | 26.1x | 0.9817 / 9.3192 / 2.7991 | 9.5x |
 
-The MLP costs 2.8x to 3.6x on the 5060 and 1.5x (float32) to 11x (half precision: the int8 exact blocks against WMMA) on the 780M. The window held the TruestarAMD slot, which the G14 test runner yields to; the numbers are one run of 20 calls, not a gated bench. The transformer costs 2.6x to 27x: its attention evaluates exp in float64 per score, and both GPUs run float64 at a small fraction of their float32 rate. Since 0.3.1 exp and log are certified float32 pairs with the same bits (docs/ROUND_ONCE.md, "Certified float32 pairs"): round once attention 2.6x to 3.3x faster on an RTX 5070 Ti, but this transformer only 1.04x to 1.16x, and 1.12x to 1.16x with erf and tanh as pairs too (RTX 5060 Laptop): its same bits cost is mostly not in the transcendental functions; where it is has not been profiled yet. The bfloat16 MLP gives the same bits in both arms here, since its outputs keep 8 bits and the vendors differ below them. Files: [xvendor_programs_rtx5060.json](cross_chip/xvendor_programs_rtx5060.json), [xvendor_programs_radeon780m.json](cross_chip/xvendor_programs_radeon780m.json).
+The MLP costs 2.8x to 3.6x on the 5060 and 1.5x (float32) to 11x (half precision: the int8 exact blocks against WMMA) on the 780M. The window held the TruestarAMD slot, which the G14 test runner yields to; the numbers are one run of 20 calls, not a gated bench. The transformer costs 2.6x to 27.6x: its attention evaluates exp in float64 per score, and both GPUs run float64 at a small fraction of their float32 rate. Since 0.3.1 exp and log are certified float32 pairs with the same bits (docs/ROUND_ONCE.md, "Certified float32 pairs"): round once attention 2.6x to 3.3x faster on an RTX 5070 Ti, but this transformer only 1.04x to 1.16x, and 1.12x to 1.16x with erf and tanh as pairs too (RTX 5060 Laptop): its same bits cost is mostly not in the transcendental functions; where it is has not been profiled yet. The bfloat16 MLP gives the same bits in both arms here, since its outputs keep 8 bits and the vendors differ below them. Files: [xvendor_programs_rtx5060.json](cross_chip/xvendor_programs_rtx5060.json), [xvendor_programs_radeon780m.json](cross_chip/xvendor_programs_radeon780m.json).
 
 ## Cost
 
@@ -90,7 +90,7 @@ the fastest run.
 * Proven on one NVIDIA and one AMD GPU (consumer Blackwell and RDNA3). MI300X (CDNA3, wave64, MFMA)
   compiles in this mode (tests/test_xvendor.py) and has not run. On CDNA a float32 `tl.dot` may use
   MFMA float32 instructions whose internal order is not the FMA chain: the float32 contraction rows
-  must be checked on the first MI300X run (reports/xvendor.md runbook).
+  must be checked on the first MI300X run (the runbook is not in this repository).
 * Every AMD block runs on the int8 engine, which costs up to 11x on the 780M. The CDNA3 FP16 and BF16
   MFMA rule is now encoded and satisfies the window lemma for the fp16 engine, but the route leaves
   the int8 engine only with a confirming MI300X probe record and an owner switch, neither of which

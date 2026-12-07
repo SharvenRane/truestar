@@ -16,6 +16,11 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def exit_code(status: str) -> int:
+    """The exit code for a range status: 0 for ``ok``, else 1.
+
+    Args:
+        status: the report status.
+    """
     return EXIT_OK if status == "ok" else EXIT_FINDING
 
 
@@ -80,6 +85,16 @@ def _cmp(c) -> str:
 
 
 def report_text(rep: "RangeReport", top: int = 12) -> str:
+    """The range report for a terminal: target, counts, the twin and target runs, the sites and the
+    remedies tried.
+
+    Args:
+        rep: the ``RangeReport``.
+        top: sites listed.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     t = rep.target
     fmt = t.fmt
     lines = [f"truestar range: {rep.model_name}, target {t.name} ({t.description}), "
@@ -174,6 +189,15 @@ def _next_actions(rep: "RangeReport", model_file: Optional[str]) -> List[Dict[st
 
 
 def report_agent(rep: "RangeReport", model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The range report as the agent JSON document.
+
+    Args:
+        rep: the ``RangeReport``.
+        model_file: the model file.
+
+    Returns:
+        The document.
+    """
     from .. import __version__
 
     fmt = rep.target.fmt

@@ -77,6 +77,14 @@ class Snapshot:
 
     @classmethod
     def of(cls, r: BackendResult) -> "Snapshot":
+        """Reduce a check result for one backend to a ``Snapshot``.
+
+        Args:
+            r: the backend result of a check.
+
+        Returns:
+            The snapshot, with the module and op fields taken from the first divergent module and op.
+        """
         fd, op = r.first_divergent, r.first_divergent_op
         return cls(
             status=r.status,
@@ -93,9 +101,15 @@ class Snapshot:
 
     @property
     def real_flips(self) -> int:
+        """Prediction flips that are not near ties (``flips`` minus ``tie_flips``)."""
         return self.flips - self.tie_flips
 
     def as_dict(self) -> Dict[str, Any]:
+        """The snapshot as a dict, ``real_flips`` included.
+
+        Returns:
+            The dict.
+        """
         d = dict(self.__dict__)
         d["real_flips"] = self.real_flips
         return d
@@ -103,6 +117,12 @@ class Snapshot:
 
 @dataclass
 class Attempt:
+    """One remedy tried on one backend: the op alone against float64, then the rerun check.
+
+    ``op_ok`` says the op alone came under its threshold, ``hits`` counts the calls the remedy replaced
+    during the rerun check, ``skipped`` says why the candidate was not run and ``won`` marks the remedy
+    that was kept.
+    """
     remedy: Remedy
     op_rel_err: Optional[float] = None  # the op alone, with the remedy, vs float64
     op_threshold: Optional[float] = None
@@ -116,6 +136,11 @@ class Attempt:
     won: bool = False
 
     def as_dict(self) -> Dict[str, Any]:
+        """The attempt as a JSON ready dict, the remedy included.
+
+        Returns:
+            The dict.
+        """
         return {"remedy": self.remedy.as_dict(), "op_rel_err": self.op_rel_err,
                 "op_threshold": self.op_threshold, "op_ok": self.op_ok,
                 "skipped": self.skipped or None, "module_status": self.module_status,
@@ -125,21 +150,31 @@ class Attempt:
 
 @dataclass
 class Cost:
+    """The forward time without and with the remedies applied, as medians of ``reps`` runs."""
     baseline_ms: float
     remedied_ms: float
     reps: int
 
     @property
     def overhead(self) -> float:
+        """The remedied time over the baseline minus 1 (NaN when the baseline is 0)."""
         return self.remedied_ms / self.baseline_ms - 1.0 if self.baseline_ms > 0 else float("nan")
 
     def as_dict(self) -> Dict[str, Any]:
+        """The cost as a dict with the overhead in percent.
+
+        Returns:
+            The dict.
+        """
         return {"baseline_ms": self.baseline_ms, "remedied_ms": self.remedied_ms,
                 "overhead_pct": 100.0 * self.overhead, "reps": self.reps}
 
 
 @dataclass
 class BackendFix:
+    """What ``fix`` did for one backend: the check before and after, the remedies applied, every
+    attempt, the cost, the outcome and the issues (codes) raised.
+    """
     backend: str
     device: str
     device_type: str
@@ -155,9 +190,20 @@ class BackendFix:
     issues: List[Issue] = field(default_factory=list)
 
     def add(self, code: str, message: str) -> None:
+        """Record an issue for this backend.
+
+        Args:
+            code: the TS code.
+            message: the message.
+        """
         self.issues.append(Issue(code, message, self.backend))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a JSON ready dict, with the codes of its issues listed.
+
+        Returns:
+            The dict.
+        """
         return {
             "backend": self.backend, "device": self.device, "device_type": self.device_type,
             "outcome": self.outcome, "reason": self.reason or None,
@@ -298,6 +344,18 @@ def verify_op(remedy: Remedy, op_result, device: str, mechanism: str = "mode"
 
 
 def resolve_op(name: str):
+    """The ``torch.ops`` overload for a dotted name.
+
+    Args:
+        name: ``"namespace.packet.overload"``, for example ``"aten.mm.default"``.
+
+    Returns:
+        The op overload.
+
+    Raises:
+        ValueError: when the name does not have three parts.
+        AttributeError: when no such op is registered.
+    """
     ns, packet, overload = name.split(".")
     return getattr(getattr(getattr(torch.ops, ns), packet), overload)
 
@@ -364,7 +422,7 @@ def fix(model: nn.Module, inputs: Union[torch.Tensor, Sequence[Any]],
         table: op -> ordered decompositions, replacing the built in table (truestar.fix.table).
     """
     if mechanism not in MECHANISMS:
-        raise ValueError(f"mechanism must be one of {MECHANISMS}")
+        raise ValueError(f"[TS023] mechanism must be one of {MECHANISMS}")
     sims = [b for b in (backends or []) if b.strip().lower().startswith("sim:")] + [
         r.backend.name for r in (report.results if report is not None else []) if r.backend.sim]
     if sims:

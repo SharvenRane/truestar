@@ -102,6 +102,14 @@ class BucketSum:
         self.arrival: List[int] = []    # piece order of the last micro batch's adds, kept for one step
 
     def setup(self, loss: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+        """Lay out the buckets for this step's loss and gradient shapes, dtypes and devices.
+
+        Gradients go in reverse parameter order, one dtype and device per bucket, the loss last.
+
+        Args:
+            loss: the loss tensor.
+            grads: the gradient tensors, in parameter order.
+        """
         n = max(1, self.comm.world)
         pieces = [(i, grads[i]) for i in reversed(range(len(grads)))] + [(-1, loss)]
         self.sig = [(tuple(t.shape), t.dtype, t.device) for t in [loss] + list(grads)]
@@ -133,15 +141,31 @@ class BucketSum:
         self.ready = True
 
     def matches(self, loss, grads) -> bool:
+        """True when the buckets is laid out for exactly these shapes, dtypes and devices.
+
+        Args:
+            loss: the loss tensor.
+            grads: the gradient tensors.
+        """
         return self.ready and self.sig == [(tuple(t.shape), t.dtype, t.device) for t in [loss] + list(grads)]
 
     def begin(self) -> None:
+        """Start a step. The bucket counters and arrival order are reset."""
         self.arrival = []
         self.left = [len(m) for m in self.buckets]
         self.pend: List[Optional[object]] = [None] * len(self.buckets)
         self.next = 0
 
     def add(self, mb: int, i: int, t: torch.Tensor) -> None:
+        """Accumulate one micro batch's tensor into its place in the bucket (copied for micro batch 0,
+        added after).
+
+        Args:
+            mb: the micro batch index.
+            i: the gradient index, or -1 for the loss.
+            t: the tensor.
+            A bucket whose every tensor has arrived for the last micro batch starts its all reduce.
+        """
         b, o, k = self.where[i]
         view = self.bufs[b][o:o + k]
         src = t.reshape(-1)
@@ -179,6 +203,16 @@ class BucketSum:
             self.pend[b] = start(buf, self.group, what, donate=True)
 
     def finish(self, count: float, loss_shape, n_grads: int) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Start the buckets left, wait in order, divide once by ``count`` and return the results.
+
+        Args:
+            count: the divisor of every sum (the step's count of samples or tokens).
+            loss_shape: the loss's shape.
+            n_grads: the number of gradients.
+
+        Returns:
+            The pair (loss, gradients).
+        """
         while self.next < len(self.buckets):
             self._start(self.next)
             self.next += 1

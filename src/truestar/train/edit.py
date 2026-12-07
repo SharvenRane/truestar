@@ -68,7 +68,7 @@ class Editor:
             IRError: the program already defines a value called name.
         """
         if name in self.names:
-            raise IRError(f"cannot add input %{name}: the program already defines a value of that name")
+            raise IRError(f"cannot add input %{name}: the program already defines a value of that name", code="TS023")
         dims = []
         for d in shape:
             if isinstance(d, str):
@@ -156,15 +156,15 @@ def params_to_inputs(prog: Program, names: Sequence[str]) -> Program:
     by_name = {p.name: p for p in prog.params}
     missing = [n for n in names if n not in by_name]
     if missing:
-        raise IRError(f"{prog.name} has no param(s) {missing}. Params: {sorted(by_name)}")
+        raise IRError(f"{prog.name} has no param(s) {missing}. Params: {sorted(by_name)}", code="TS023")
     if len(set(names)) != len(names):
-        raise IRError(f"a param is listed twice in {list(names)}")
+        raise IRError(f"a param is listed twice in {list(names)}", code="TS023")
     repl: Dict[int, Value] = {}
     new_inputs = list(prog.inputs)
     for n in names:
         p = by_name[n]
         if not p.type.dtype.is_floating_point:
-            raise IRError(f"param @{n}: {p.type} is not floating point and cannot be trained")
+            raise IRError(f"param @{n}: {p.type} is not floating point and cannot be trained", code="TS023")
         v = Value(p.name, p.type, "input")
         repl[id(p)] = v
         new_inputs.append(v)
@@ -194,19 +194,19 @@ def inputs_to_group(prog: Program, names: Sequence[str], group: str,
     vals = [by_name[n] for n in names]
     dtypes = {v.type.dtype for v in vals}
     if len(dtypes) != 1:
-        raise IRError(f"a param group needs one dtype, got {sorted(map(str, dtypes))} for {list(names)}")
+        raise IRError(f"a param group needs one dtype, got {sorted(map(str, dtypes))} for {list(names)}", code="TS023")
     layout: Dict[str, Tuple[int, tuple]] = {}
     off = 0
     for v in vals:
         if not all(isinstance(d, int) for d in v.type.shape):
-            raise IRError(f"param %{v.name}: {v.type} has a symbolic size and cannot join a param group")
+            raise IRError(f"param %{v.name}: {v.type} has a symbolic size and cannot join a param group", code="TS023")
         layout[v.name] = (off, tuple(v.type.shape))
         off += _numel(v.type.shape)
     off = -(-off // multiple) * multiple
     e = Editor(prog)
     e.nodes = []
     if group in e.names:
-        raise IRError(f"cannot add the param group %{group}: the program already defines a value of that name")
+        raise IRError(f"cannot add the param group %{group}: the program already defines a value of that name", code="TS023")
     flat = Value(group, TensorType(next(iter(dtypes)), (off,)), "input")
     e.names.add(group)
     e.source = "truestar.train param group views"
@@ -246,7 +246,7 @@ def retype(prog: Program, per_node, name: Optional[str] = None, extra_inputs=())
     for node in prog.nodes:
         if node.extra_outputs:
             raise IRError(f"cannot transform {node.op} (%{node.output.name}): nodes with several outputs "
-                          "(control flow) are not supported by this transformation yet")
+                          "(control flow) are not supported by this transformation yet", code="TS2216")
         ins = [None if x is None else mapping.get(id(x), x) for x in node.inputs]
         mapping[id(node.output)] = per_node(e, node, ins)
     outs = [mapping.get(id(v), v) for v in prog.outputs]

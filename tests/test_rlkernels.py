@@ -72,7 +72,7 @@ def test_rlpair_refuses_kernels_rl_with_the_native_path():
     toks = torch.randint(0, L.Config().vocab, (1, 8), generator=torch.Generator().manual_seed(0))
     with pytest.raises(ValueError) as e:
         pair_check(m, toks, 4, lambda mm, x, p: mm(x)[:, p - 1:-1], kernels="rl")
-    assert str(e.value) == RL_KERNELS_REMOVED and "policy_invariant=True" in RL_KERNELS_REMOVED
+    assert str(e.value) == "[TS021] " + RL_KERNELS_REMOVED and "policy_invariant=True" in RL_KERNELS_REMOVED
 
 
 def test_the_reference_model_still_runs_its_three_paths():

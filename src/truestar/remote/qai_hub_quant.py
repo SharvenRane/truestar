@@ -66,6 +66,14 @@ def model_fingerprint(model: nn.Module, specs: Dict[str, Tuple[Tuple[int, ...], 
 
 
 def data_fingerprint(entries: Dict[str, List[np.ndarray]]) -> str:
+    """A stable hash of a dataset's content: names, entry counts, and every array's dtype, shape and bytes.
+
+    Args:
+        entries: the arrays per input name.
+
+    Returns:
+        The first 24 hex digits of the hash.
+    """
     h = _h()
     for name in sorted(entries):
         h.update(f"|{name}|{len(entries[name])}|".encode())
@@ -77,6 +85,14 @@ def data_fingerprint(entries: Dict[str, List[np.ndarray]]) -> str:
 
 
 def cache_key(*parts: Any) -> str:
+    """The cache key for a job: a hash of the parts joined by ``|``.
+
+    Args:
+        *parts: what identifies the job (kind, source key, device, options, ...), as strings.
+
+    Returns:
+        The first 24 hex digits of the hash.
+    """
     h = _h()
     h.update("|".join(str(p) for p in parts).encode())
     return h.hexdigest()[:24]
@@ -104,9 +120,23 @@ class HubCache:
                 self.data = json.load(f)
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
+        """The cached record for ``key``.
+
+        Args:
+            key: the cache key.
+
+        Returns:
+            The record, or None when there is none.
+        """
         return self.data.get(key)
 
     def put(self, key: str, value: Dict[str, Any]) -> None:
+        """Store a record and rewrite ``hub_cache.json`` atomically (temporary file, then replace).
+
+        Args:
+            key: the cache key.
+            value: the record (JSON serializable).
+        """
         self.data[key] = value
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -114,11 +144,24 @@ class HubCache:
         os.replace(tmp, self.path)
 
     def drop(self, key: str) -> None:
+        """Forget the record for ``key`` (for example an expired job) and persist the change.
+
+        Args:
+            key: the cache key.
+        """
         if key in self.data:
             del self.data[key]
             self.put("__last_drop__", {"key": key})
 
     def output_path(self, key: str) -> str:
+        """Where the downloaded outputs of the job under ``key`` are kept.
+
+        Args:
+            key: the cache key.
+
+        Returns:
+            The path ``<dir>/outputs/<key>.npz``.
+        """
         return os.path.join(self.dir, "outputs", f"{key}.npz")
 
 
@@ -137,17 +180,28 @@ class TapWrapper(nn.Module):
         super().__init__()
         names = list(names)
         if len(names) > MAX_TAPS:
-            raise ValueError(f"{len(names)} taps requested; at most {MAX_TAPS} (MAX_TAPS)")
+            raise ValueError(f"[TS023] {len(names)} taps requested; at most {MAX_TAPS} (MAX_TAPS)")
         mods = dict(model.named_modules())
         missing = [n for n in names if n not in mods]
         if missing:
-            raise ValueError(f"no module named {missing}")
+            raise ValueError(f"[TS023] no module named {missing}")
         self.model = model
         self.names = names
         for n in set(names):
             mods[n].register_forward_hook(_tap_hook)
 
     def forward(self, *args):
+        """Run the model and return its output followed by every tapped activation.
+
+        Args:
+            *args: the model's inputs.
+
+        Returns:
+            The tuple (output, tap_0, ..., tap_n-1) in the order of ``names``.
+
+        Raises:
+            RuntimeError: TS929 when a tapped module did not run.
+        """
         mods = dict(self.model.named_modules())
         for n in self.names:
             mods[n]._truestar_tap = None
@@ -155,13 +209,13 @@ class TapWrapper(nn.Module):
         taps = [mods[n]._truestar_tap for n in self.names]
         missing = [n for n, t in zip(self.names, taps) if t is None]
         if missing:
-            raise RuntimeError(f"taps never ran: {missing}")
+            raise RuntimeError(f"[TS929] taps never ran: {missing}")
         return (out, *taps)
 
 
 def _tap_hook(mod: nn.Module, _inp, out) -> None:
     if not isinstance(out, torch.Tensor):
-        raise TypeError(f"tap {type(mod).__name__} returns {type(out).__name__}, not a tensor")
+        raise TypeError(f"[TS023] tap {type(mod).__name__} returns {type(out).__name__}, not a tensor")
     mod._truestar_tap = out.clone()
 
 
@@ -226,14 +280,14 @@ def align(arr: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
         return np.transpose(arr, (0, 3, 1, 2))
     if arr.size == int(np.prod(shape)):
         return arr.reshape(shape)
-    raise ValueError(f"output shape {arr.shape} does not match reference {tuple(shape)}")
+    raise ValueError(f"[TS929] output shape {arr.shape} does not match reference {tuple(shape)}")
 
 
 def match_outputs(got: List[np.ndarray], ref_shapes: List[Tuple[int, ...]]) -> List[np.ndarray]:
     """Pair runtime outputs with reference outputs: in order when every shape fits, else greedily
     by shape in order (runtimes sometimes reorder outputs)."""
     if len(got) != len(ref_shapes):
-        raise ValueError(f"{len(got)} outputs, expected {len(ref_shapes)}")
+        raise ValueError(f"[TS929] {len(got)} outputs, expected {len(ref_shapes)}")
     try:
         return [align(g, s) for g, s in zip(got, ref_shapes)]
     except ValueError:
@@ -249,7 +303,7 @@ def match_outputs(got: List[np.ndarray], ref_shapes: List[Tuple[int, ...]]) -> L
             except ValueError:
                 continue
         else:
-            raise ValueError(f"no output fits shape {s}; got {[g.shape for g in got]}")
+            raise ValueError(f"[TS929] no output fits shape {s}; got {[g.shape for g in got]}")
     return res
 
 
@@ -266,6 +320,7 @@ def _id(obj: Any, *names: str) -> str:
 
 @dataclass
 class JobLog:
+    """The AI Hub jobs of a session: those submitted and those reused from the cache, as (kind, job id)."""
     submitted: List[Tuple[str, str]] = field(default_factory=list)  # (kind, job id)
     reused: List[Tuple[str, str]] = field(default_factory=list)
 
@@ -301,6 +356,22 @@ class HubSession:
     # compile --------------------------------------------------------------
     def compile(self, source: Any, source_key: str, device: str, options: str,
                 input_specs: Optional[Dict] = None, name: Optional[str] = None) -> Any:
+        """Compile a model for a device on AI Hub, or reuse the compiled model from the cache.
+
+        Args:
+            source: the model to upload (traced module, ONNX model or a Hub model).
+            source_key: the fingerprint of the source, part of the cache key.
+            device: the AI Hub device name.
+            options: the compile options string.
+            input_specs: the input names, shapes and dtypes, when the source needs them.
+            name: the job name shown on AI Hub.
+
+        Returns:
+            The compiled target model.
+
+        Raises:
+            RuntimeError: TS922 when the compile job failed.
+        """
         key = cache_key("compile", source_key, device, options)
         hit = self.cache.get(key)
         if hit:
@@ -315,11 +386,25 @@ class HubSession:
         self.log.submitted.append(("compile", job.job_id))
         target = job.get_target_model()
         if target is None:
-            raise RuntimeError(f"compile job {job.job_id} failed: {_status(job)}")
+            raise RuntimeError(f"[TS922] compile job {job.job_id} failed: {_status(job)}")
         self.cache.put(key, {"job_id": job.job_id, "model_id": _id(target, "model_id", "id")})
         return target
 
     def quantize(self, onnx_model: Any, calib: Any, calib_fp: str, name: Optional[str] = None) -> Any:
+        """Quantize an ONNX model to INT8 weights and activations on AI Hub, or reuse the cached result.
+
+        Args:
+            onnx_model: the Hub ONNX model.
+            calib: the calibration dataset.
+            calib_fp: the fingerprint of the calibration data, part of the cache key.
+            name: the job name shown on AI Hub.
+
+        Returns:
+            The quantized model.
+
+        Raises:
+            RuntimeError: TS922 when the quantize job failed.
+        """
         mid = _id(onnx_model, "model_id", "id")
         key = cache_key("quantize", mid, calib_fp, "w8a8")
         hit = self.cache.get(key)
@@ -332,7 +417,7 @@ class HubSession:
         self.log.submitted.append(("quantize", job.job_id))
         target = job.get_target_model()
         if target is None:
-            raise RuntimeError(f"quantize job {job.job_id} failed: {_status(job)}")
+            raise RuntimeError(f"[TS922] quantize job {job.job_id} failed: {_status(job)}")
         self.cache.put(key, {"job_id": job.job_id, "model_id": _id(target, "model_id", "id")})
         return target
 
@@ -340,6 +425,15 @@ class HubSession:
         return self.hub.get_model(hit["model_id"])
 
     def job_id_for(self, kind: str, *parts: Any) -> Optional[str]:
+        """The id of the cached job for a kind and key parts.
+
+        Args:
+            kind: the job kind (``"compile"``, ``"quantize"``, ...).
+            *parts: the key parts used when the job was submitted.
+
+        Returns:
+            The job id, or None when nothing is cached.
+        """
         hit = self.cache.get(cache_key(kind, *parts))
         return hit["job_id"] if hit else None
 
@@ -367,7 +461,7 @@ class HubSession:
         out = job.download_output_data()
         if out is None:
             self.cache.drop(key)
-            raise RuntimeError(f"inference job {job.job_id} failed: {_status(job)}")
+            raise RuntimeError(f"[TS922] inference job {job.job_id} failed: {_status(job)}")
         _save_outputs(path, out)
         return {k: [np.asarray(a) for a in v] for k, v in out.items()}, job.job_id
 
@@ -445,6 +539,9 @@ def onnx_and_quantized(sess: HubSession, model: nn.Module, calib_x: torch.Tensor
 
 @dataclass
 class AgreementStudy:
+    """Result of the agreement study: the logits of every run, the pairwise agreement, the labels, the
+    jobs used and notes.
+    """
     runs: List[RunLogits]
     pairs: List[PairAgreement]
     labels: np.ndarray
@@ -453,6 +550,11 @@ class AgreementStudy:
     log: Optional[JobLog] = None
 
     def to_text(self) -> str:
+        """The study for a terminal: the agreement table, notes and job ids.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         lines = [agreement_text(self.runs, self.pairs, self.labels)]
         for n in self.notes:
             lines.append(f"note: {n}")
@@ -460,6 +562,11 @@ class AgreementStudy:
         return "\n".join(lines)
 
     def as_dict(self) -> dict:
+        """The study as a dict: sample count, accuracy and output step per run, pairs, jobs and notes.
+
+        Returns:
+            The dict.
+        """
         return {
             "n": int(len(self.labels)),
             "accuracy": {r.name: r.accuracy(self.labels) for r in self.runs},
@@ -565,6 +672,9 @@ def _short(device: str) -> str:
 
 @dataclass
 class LayerStudy:
+    """Result of the per layer study: the tapped layers, the blame of NPU against the CPU control on the
+    same phone, the final output errors and the jobs used.
+    """
     taps: List[str]
     blame: LayerBlame
     final: Dict[str, float]
@@ -579,6 +689,11 @@ class LayerStudy:
     source_model: Any = field(default=None, repr=False)
 
     def to_text(self) -> str:
+        """The study for a terminal: the blame table and job ids.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         kind = "INT8 w8a8" if self.quantized else "float"
         lines = [f"per layer blame, {kind} model on {self.device}: NPU vs CPU control on the same phone"]
         lines.append(self.blame.to_text())
@@ -586,6 +701,11 @@ class LayerStudy:
         return "\n".join(lines)
 
     def as_dict(self) -> dict:
+        """The study as a dict, with the first layer over threshold and the blame rows.
+
+        Returns:
+            The dict.
+        """
         f = self.blame.first
         return {"device": self.device, "quantized": self.quantized, "taps": self.taps,
                 "first_over_threshold": f.name if f else None,
@@ -609,7 +729,7 @@ def layer_blame_study(model: nn.Module, x: torch.Tensor, taps: Optional[Sequence
     tag = "|taps:" + ",".join(taps)
     if quantized:
         if calib_x is None:
-            raise ValueError("quantized=True needs calib_x")
+            raise ValueError("[TS023] quantized=True needs calib_x")
         _onnx, q, j = onnx_and_quantized(sess, wrapped, calib_x, device, tag=tag)
         jobs.update(j)
         src, src_key, specs = q, "qmodel:" + _id(q, "model_id", "id"), None

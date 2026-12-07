@@ -56,19 +56,19 @@ def parse_spec(name: str) -> Tuple[str, int, Dict[str, str]]:
     opts: Dict[str, str] = {}
     for p in parts[1:]:
         if "=" not in p:
-            raise ValueError(f"EP option {p!r} in {name!r} must be key=value")
+            raise ValueError(f"[TS021] EP option {p!r} in {name!r} must be key=value")
         k, v = p.split("=", 1)
         opts[k.strip()] = v.strip()
     spec = parts[0].strip().lower().split(":")
     if spec[0] != PREFIX or len(spec) < 2 or len(spec) > 3:
-        raise ValueError(f"not a Windows ML backend name: {name!r} (use winml:<ep>[:<index>], "
+        raise ValueError(f"[TS021] not a Windows ML backend name: {name!r} (use winml:<ep>[:<index>], "
                          f"<ep> one of {', '.join(SHORT)})")
     if spec[1] not in SHORT:
-        raise ValueError(f"unknown Windows ML EP {spec[1]!r} in {name!r}; use one of {', '.join(SHORT)}")
+        raise ValueError(f"[TS021] unknown Windows ML EP {spec[1]!r} in {name!r}; use one of {', '.join(SHORT)}")
     index = 0
     if len(spec) == 3:
         if not spec[2].isdigit():
-            raise ValueError(f"device index must be a number in {name!r}")
+            raise ValueError(f"[TS021] device index must be a number in {name!r}")
         index = int(spec[2])
     return spec[1], index, opts
 
@@ -233,7 +233,7 @@ def ensure_ready(short: str) -> Dict:
         ValueError: short is not one of SHORT.
     """
     if short not in SHORT:
-        raise ValueError(f"unknown Windows ML EP {short!r}")
+        raise ValueError(f"[TS021] unknown Windows ML EP {short!r}")
     w = WinmlWorkerClient(short, 0, {})
     try:
         w.call("hello")

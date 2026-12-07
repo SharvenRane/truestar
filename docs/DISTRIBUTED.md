@@ -169,6 +169,8 @@ thread each, calls `fn(transport, *args)` on every rank and returns the results 
 | `mode` | `"bytes"` | `"bytes"`: Truestar adds, the library moves bytes; `"native"`: the library's int64 SUM and MAX |
 | `bucket_entries` | none (one bucket) | int64 entries per communication bucket; any split gives the same bits |
 | `seed` | 0 | the seed of every unit's random stream |
+| `overlap` | False | with `mode="native"` on torch.distributed: each bucket's exponent MAX and int64 reduce scatter start during the last unit's backward and the decoded float32 shards are all gathered; the same bits as the flat sum. The float kernels must be deterministic (`torch.use_deterministic_algorithms(True)`): NCCL shares the SMs with the backward, and a kernel with atomics changes its bits under that, so such a step stops with TS1948 before any work. At W = 2 with two units per rank the ranks exchange the float32 unit gradients (the earlier unit's all to all during the later unit's pass). At W = 1 it runs the flat path |
+| `nccl_max_ctas` | None | with `overlap=True` on NCCL: the thread block (CTA) cap of the two communicators of the overlapped sum, so NCCL takes fewer SMs from the backward. On 4 A10G behind a host bridge (no P2P) 1 took the W = 4 step from 108.6 to 91.2 ms; with NVLink a low cap can cut the bandwidth, so it is off by default. The bits do not depend on it. Anything but a positive int, or a value without overlap, stops with TS1944 |
 | `check_every` | 1 | steps between replica hash checks; 0 turns the check off. The step's `params_sha256` and `grads_sha256` are taken on checking steps only (None on the others): each costs a copy to the host and a CPU sha256 |
 
 Checkpoints: `dp.save(path)` (rank 0 writes, every rank waits) and
@@ -178,7 +180,23 @@ Checkpoints: `dp.save(path)` (rank 0 writes, every rank waits) and
 Codes: TS1940 non finite summand, TS1941 too many summands, TS1942 the ranks disagree on the plan or a
 length, TS1943 a transport changed bytes, TS1944 a bad option, TS1945 the batch does not cut into
 units or the units do not split over W, TS1946 a checkpoint does not match the run, TS1947 the
-replicas differ (`truestar explain TS1945` prints the fix).
+replicas differ, TS1948 an overlapped step on CUDA ranks without deterministic algorithms
+(`truestar explain TS1945` prints the fix).
+
+On CUDA under `torch.use_deterministic_algorithms(True)`, with `CUBLAS_WORKSPACE_CONFIG=:4096:8` (or
+`:16:8`) set before the process's first CUDA matmul, a rank's units run side by side on their own
+streams: the same bits as units in turn (`test_units_side_by_side_on_streams_have_the_bits_of_units_in_turn`),
+4 units of 8 rows of the 33.7M bench GPT in 143.3 ms instead of 163.7 ms on A10G (they alternate between
+one side stream per device and the current one). Otherwise they run in turn. The variable must be set
+before the first CUDA matmul of the process, on every rank (in the environment that starts it, or at the
+top of the script): a cuBLAS handle created earlier does not see it. In a process whose first matmul ran
+before it was set, units side by side gave other gradient bits run to run, and units in turn gave other
+bits than a process that set it first, so such a run cannot be compared with fresh rank processes.
+The first use of a side stream checks for this: weight gradients of a few backward passes on the side
+stream beside the current one must equal the same passes in turn (on A10G 10 of 15 differed in such a
+process, none in a process that set the variable first); if they differ the units of the process run
+in turn and a RuntimeWarning names the variable
+(`test_units_run_in_turn_with_a_warning_when_cublas_started_before_its_config`).
 
 ## Limits
 
@@ -200,5 +218,6 @@ replicas differ (`truestar explain TS1945` prints the fix).
   [PARALLEL.md](PARALLEL.md). Sharded optimizer state, sparse gradients (refused, TS1944) and more
   than one machine are not tested with the integer sum. Every rank receives the whole global batch,
   and checkpoints assume a file system every rank can read.
-* **GPUs.** No GPU has run any of this. NCCL, RCCL and the mixed vendor byte path are owed tests, listed
+* **GPUs.** No GPU has run the integer all reduce path on this page (the float data parallel
+  path of [PARALLEL.md](PARALLEL.md) ran on 2 x T4 and 4 x A10G). NCCL, RCCL and the mixed vendor byte path are owed tests, listed
   with commands in [OWED_GPU.md](../OWED_GPU.md).

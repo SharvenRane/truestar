@@ -40,6 +40,7 @@ Written from the definitions above; no code from another data parallel library i
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import os
@@ -56,9 +57,49 @@ import torch
 
 from . import fixedpoint as fp
 from .fixedpoint import FixedPointError
-from .transport import LoopbackTransport, Transport, exact_all_reduce
+from .transport import LoopbackTransport, TorchDistTransport, Transport, exact_all_reduce
 
 FORMAT = "truestar.exact_dp/1"
+
+
+_UNIT_STREAMS: dict = {}   # (device, W > 1) -> the side CUDA stream units run on beside the current one
+
+
+def _streams_agree(dev: torch.device, side: Any, tries: int = 3) -> bool:
+    """True when backward passes run on ``side`` beside the current stream give the weight gradient bits
+    of the same passes in turn. Its own tensors and generator: the global random state and the user's
+    model are not touched. On A10G with cuBLAS started before CUBLAS_WORKSPACE_CONFIG, 10 of 15 such
+    gradients differed over 5 tries; with the variable set first, none over 5 tries in 4 processes."""
+    import torch.nn.functional as F
+
+    g = torch.Generator(device=dev).manual_seed(0)
+    dims = ((512, 1536), (2048, 512), (512, 2048))
+    ws = [torch.randn(o, i, device=dev, generator=g).div_(i ** 0.5).requires_grad_() for i, o in dims]
+    xs = [torch.randn(2048, i, device=dev, generator=g) for i, _ in dims]
+
+    def run(order):
+        cur = torch.cuda.current_stream(dev)
+        side.wait_stream(cur)
+        out = []
+        for u, st in enumerate(order):
+            with torch.cuda.stream(st):
+                for w in ws:
+                    w.grad = None
+                loss = sum(F.linear(x, w).mul(u + 1).square().mean() for w, x in zip(ws, xs))
+                loss.backward()
+                del loss
+                out.append([w.grad.clone() for w in ws])
+        cur.wait_stream(side)
+        torch.cuda.synchronize(dev)
+        return out
+
+    cur = torch.cuda.current_stream(dev)
+    ref = run([cur, cur])
+    for _ in range(tries):
+        got = run([side, cur])
+        if any(not torch.equal(a, b) for ra, ga in zip(ref, got) for a, b in zip(ra, ga)):
+            return False
+    return True
 
 
 def derive_seed(seed: int, step: int, unit: int) -> int:
@@ -81,7 +122,13 @@ def _bytes_of(tensors: List[torch.Tensor]) -> List[memoryview]:
         by_dev.setdefault(t.device, []).append(i)
     for dev, idx in by_dev.items():
         flat = [tensors[i].detach().contiguous().reshape(-1).view(torch.uint8) for i in idx]
-        host = (torch.cat(flat) if len(flat) > 1 else flat[0]).to("cpu")
+        whole = torch.cat(flat) if len(flat) > 1 else flat[0]
+        if dev.type == "cuda":
+            # through page locked memory: a copy to pageable memory runs at a ninth of the speed
+            host = torch.empty(whole.numel(), dtype=torch.uint8, pin_memory=True)
+            host.copy_(whole)
+        else:
+            host = whole.to("cpu")
         mv, off = memoryview(host.numpy()), 0
         for i, f in zip(idx, flat):
             out[i] = mv[off:off + f.numel()]
@@ -89,13 +136,73 @@ def _bytes_of(tensors: List[torch.Tensor]) -> List[memoryview]:
     return out
 
 
+_COPY_STREAMS: dict = {}   # (device, purpose) -> the stream the digests copy to the host on
+_HASH_CHUNK = 1 << 24      # bytes per copy of a streamed digest
+
+
+def _hash_streamed(h: Any, tensors: List[torch.Tensor], prefixes: Optional[List[bytes]] = None,
+                   ready: Any = None, purpose: str = "params") -> None:
+    """``h.update`` with each prefix and then the bytes of each tensor, in order: the bytes of
+    ``_bytes_of``, so the same digest. Tensors all on one CUDA device copy to page locked memory in chunks
+    of ``_HASH_CHUNK`` on a stream of their own, and each chunk hashes as soon as its copy is done, so the
+    copy runs during the hash (169 MB of parameters on A10G: 130 ms copy then hash, about 110 ms
+    streamed). ``ready``, an event the copies wait for (default: recorded on the current stream now).
+    Other placements go through ``_bytes_of``."""
+    devs = {t.device for t in tensors}
+    if len(devs) != 1 or next(iter(devs)).type != "cuda":
+        for i, b in enumerate(_bytes_of(tensors)):
+            if prefixes is not None:
+                h.update(prefixes[i])
+            h.update(b)
+        return
+    dev = next(iter(devs))
+    st = _COPY_STREAMS.get((dev, purpose))
+    if st is None:
+        st = _COPY_STREAMS[(dev, purpose)] = torch.cuda.Stream(dev)
+    if ready is None:
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(dev))
+    st.wait_event(ready)
+    done = []                                   # (end offset, event) per chunk, in order
+    with torch.cuda.stream(st):                 # a layout copy, if any, also after ``ready``
+        flat = [t.detach().contiguous().reshape(-1).view(torch.uint8) for t in tensors]
+        total = sum(f.numel() for f in flat)
+        host = torch.empty(max(total, 1), dtype=torch.uint8, pin_memory=True)
+        off = 0
+        for f in flat:
+            n, a = f.numel(), 0
+            while a < n:
+                c = min(_HASH_CHUNK, n - a)
+                host[off + a:off + a + c].copy_(f[a:a + c], non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(st)
+                done.append((off + a + c, ev))
+                a += c
+            off += n
+    mv = memoryview(host.numpy())
+    k, synced_to, off = 0, 0, 0
+    for i, f in enumerate(flat):
+        if prefixes is not None:
+            h.update(prefixes[i])
+        end = off + f.numel()
+        pos = off
+        while pos < end:
+            while synced_to <= pos:             # the chunks cover the bytes in order
+                done[k][1].synchronize()
+                synced_to = done[k][0]
+                k += 1
+            upto = min(end, synced_to)
+            h.update(mv[pos:upto])
+            pos = upto
+        off = end
+    st.synchronize()                            # every copy done before host and flat are let go
+
+
 def state_sha256(model: torch.nn.Module) -> str:
     """sha256 over the names, dtypes, shapes and bytes of every parameter and buffer of ``model``."""
     h = hashlib.sha256()
     items = list(model.state_dict().items())
-    for (name, t), b in zip(items, _bytes_of([t for _, t in items])):
-        h.update(f"{name}|{t.dtype}|{tuple(t.shape)}|".encode())
-        h.update(b)
+    _hash_streamed(h, [t for _, t in items], [f"{name}|{t.dtype}|{tuple(t.shape)}|".encode() for name, t in items])
     return h.hexdigest()
 
 
@@ -148,7 +255,8 @@ class ExactDataParallel:
     def __init__(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
                  loss_fn: Callable[[torch.nn.Module, Any], torch.Tensor], *, units: int,
                  transport: Optional[Transport] = None, block: int = fp.DEFAULT_BLOCK, mode: str = "bytes",
-                 bucket_entries: Optional[int] = None, seed: int = 0, check_every: int = 1) -> None:
+                 bucket_entries: Optional[int] = None, seed: int = 0, check_every: int = 1,
+                 overlap: bool = False, nccl_max_ctas: Optional[int] = None) -> None:
         self.model = model
         self.optimizer = optimizer
         self.loss_fn = loss_fn
@@ -166,8 +274,21 @@ class ExactDataParallel:
             raise FixedPointError("TS1944", f"bucket_entries={bucket_entries!r}: None or a positive int")
         if not isinstance(check_every, int) or check_every < 0:
             raise FixedPointError("TS1944", f"check_every={check_every!r}: an int, 0 for never")
+        if overlap and mode != "native":
+            raise FixedPointError("TS1944", "overlap=True runs on the library's native int64 collectives; use "
+                                            "mode='native'")
+        if overlap and self.world > 1 and not isinstance(self.transport, TorchDistTransport):
+            raise FixedPointError("TS1944", f"overlap=True needs a torch.distributed transport, got "
+                                            f"{type(self.transport).__name__}")
+        if nccl_max_ctas is not None and (not isinstance(nccl_max_ctas, int) or isinstance(nccl_max_ctas, bool)
+                                          or nccl_max_ctas < 1 or not overlap):
+            raise FixedPointError("TS1944", f"nccl_max_ctas={nccl_max_ctas!r}: None, or a positive int with "
+                                            "overlap=True (it caps the CTAs of the overlapped sum's two "
+                                            "communicators)")
+        self.nccl_max_ctas = nccl_max_ctas
         self.units = units
         self.mode = mode
+        self.overlap = bool(overlap)
         self.bucket_entries = bucket_entries
         self.seed = int(seed)
         self.check_every = check_every
@@ -184,6 +305,25 @@ class ExactDataParallel:
         self.debug_after_update: Optional[Callable[["ExactDataParallel"], None]] = None
         lo = self.rank * (units // self.world)
         self.owned = range(lo, lo + units // self.world)
+        self._ov = None
+        if self.overlap and self.world > 1:
+            import torch.distributed as dist
+
+            ranks = dist.get_process_group_ranks(self.transport.group) if self.transport.group is not None \
+                else list(range(dist.get_world_size()))
+            # two communicators: the small exponent MAX of a bucket never queues behind a large SUM.
+            # nccl_max_ctas caps the thread blocks NCCL runs them with (NCCL's max_ctas): on 4 A10G behind a
+            # host bridge (no P2P) one CTA took the W = 4 step from 108.6 to 91.2 ms (fewer SMs taken
+            # from the backward, the link the limit either way); torch DDP on a 1 CTA group went from 98.2
+            # to 77.0 ms. Not a default: with NVLink one CTA would cap the bandwidth. The collectives move
+            # bytes, MAX or add int64, so the bits do not depend on it
+            opts = None
+            if nccl_max_ctas is not None and dist.get_backend() == "nccl":
+                from torch.distributed import ProcessGroupNCCL
+
+                opts = ProcessGroupNCCL.Options()
+                opts.config.max_ctas = int(nccl_max_ctas)
+            self._ov_groups = (dist.new_group(ranks, pg_options=opts), dist.new_group(ranks, pg_options=opts))
 
     # identity of the run --------------------------------------------------------------------------
 
@@ -213,10 +353,71 @@ class ExactDataParallel:
             g = self._padded = fp.PaddedGrid(self._sum_plan, dev)
         return g
 
-    def _unit_grads(self, unit_batch: Any, unit: int) -> torch.Tensor:
-        """The unit's gradients and its loss, packed into one float64 buffer of the padded grid layout
+    def _slab(self, grid: fp.PaddedGrid, rows: int) -> torch.Tensor:
+        """``rows`` unit buffers of the padded layout as the rows of one tensor, kept across steps: the
+        padding entries are zeroed once here and never written, so a unit fills only its tensors' runs,
+        and the encode reads every row in one pass (``PaddedGrid.encode_rows_of``)."""
+        dt = grid.buffer_dtype([p.dtype for p in self.params])
+        got = getattr(self, "_slab_buf", None)
+        if got is None or got.shape[0] < rows or got.dtype != dt or got.device != grid.device \
+                or got.shape[1] != grid.numel:
+            self._slab_buf = None                      # the old slab freed before the new one
+            got = self._slab_buf = torch.zeros(rows, grid.numel, dtype=dt, device=grid.device)
+        return got
+
+    def _unit_streams(self, n: int, least: int = 2) -> Optional[List[Any]]:
+        """``n`` CUDA streams for the units of a step to run side by side, or None to run them one after
+        the other. A unit's gradients are the same bits on any stream and beside any other kernel only
+        when every kernel is deterministic, so the streams are used under
+        ``torch.use_deterministic_algorithms(True)`` alone (without it the units run in turn, as they did).
+        The dropout seed of each unit is set before its kernels are issued, so it does not depend on the
+        schedule. cuBLAS also needs ``CUBLAS_WORKSPACE_CONFIG`` (``:4096:8`` or ``:16:8``) set before the
+        process's first CUDA matmul (a cuBLAS handle created before it does not see it; with the
+        variable set after a first matmul, units side by side gave other gradient bits run to run on
+        A10G, and units in turn other bits than a fresh process, see docs/DISTRIBUTED.md); without the
+        variable the units run in turn. The first use of a side stream checks it (``_streams_agree``):
+        weight gradients computed on the side stream beside the current one must equal those computed
+        in turn, else the units of this process run in turn and a warning says why. Units of 8 rows on
+        A10G: 4 units 163.7 ms in turn, 138.5 ms side by side, the same bits."""
+        if n < least or not self.params or not self.params[0].is_cuda or not torch.are_deterministic_algorithms_enabled() \
+                or os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in (":4096:8", ":16:8"):
+            return None
+        # the units alternate between one side stream and the current stream. One side stream per device
+        # for every trainer of the process: the caching allocator keeps a pool per stream, and a stream
+        # per unit and per trainer kept as many pools (the 12 trainers of the scaling bench on one A10G
+        # ran short of memory and slowed every model of the process, torch DDP and FSDP included); two
+        # streams keep most of the gain (4 units: 143.3 ms, 138.7 with four streams)
+        # with W > 1 the side stream has the highest priority: the earlier units finish first and their
+        # exchange starts during the last unit's pass (W = 2, 4 units: 145.7 to 140.3 ms per step); at
+        # W = 1 nothing waits on the earlier units and the priority cost 2 ms (159.5 against 161.8)
+        dev = self.params[0].device
+        high = self.world > 1
+        side = _UNIT_STREAMS.get((dev, high))
+        if side is None:
+            side = torch.cuda.Stream(dev, priority=-1 if high else 0)
+            if not _streams_agree(dev, side):
+                import warnings
+                warnings.warn("ExactDataParallel: weight gradients on two CUDA streams side by side differ from "
+                              "the same gradients in turn, so this process's units run in turn. cuBLAS most "
+                              "likely started before CUBLAS_WORKSPACE_CONFIG was set; set it before the "
+                              "process's first CUDA matmul (docs/DISTRIBUTED.md), or the bits of this process "
+                              "need not equal those of a fresh one", RuntimeWarning, stacklevel=3)
+                side = False
+            _UNIT_STREAMS[(dev, high)] = side
+        if side is False:
+            return None
+        cur = torch.cuda.current_stream(dev)
+        self._streams = [side if k % 2 == 0 else cur for k in range(n)]
+        return self._streams
+
+    def _unit_grads(self, unit_batch: Any, unit: int, out: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """The unit's gradients and its loss, packed into one buffer of the padded grid layout
         (``fp.PaddedGrid``) where the grid arithmetic runs: the parameters' device, or the CPU for a
-        device without float64. A parameter with no gradient contributes zeros."""
+        device without float64. The buffer is float32 when no gradient and not the loss is float64
+        (``PaddedGrid.buffer_dtype``: every grid step widens to float64 first, so the integers are those
+        of a float64 buffer), else float64. A parameter with no gradient contributes zeros. ``out``, a
+        buffer of the layout whose padding holds zeros (a row of ``_slab``), is filled and returned
+        when its dtype is the one needed."""
         for p in self.params:
             p.grad = None
         torch.manual_seed(derive_seed(self.seed, self.step_count, unit))
@@ -225,10 +426,14 @@ class ExactDataParallel:
             raise FixedPointError("TS1944", "loss_fn must return a tensor of one element")
         loss.reshape(()).backward()
         grid = self._grid()
-        buf = grid.new()
+        dt = grid.buffer_dtype([p.dtype for p in self.params] + [loss.dtype])
+        reuse = out is not None and out.dtype == dt and out.device == grid.device
+        buf = out if reuse else grid.new(dt)
         for p, st in zip(self.params, grid.starts):
             g = p.grad
             if g is None:
+                if reuse and p.numel():
+                    buf[st:st + p.numel()].zero_()
                 continue
             if g.is_sparse:
                 raise FixedPointError("TS1944", "a sparse gradient: the integer all reduce sums dense gradients")
@@ -236,7 +441,7 @@ class ExactDataParallel:
                 raise FixedPointError("TS1944", f"dtype {g.dtype}: the integer all reduce sums float64, float32, "
                                                 "float16 or bfloat16 values")
             if g.numel():
-                buf[st:st + g.numel()].copy_(g.detach().reshape(-1))     # widening to float64 is exact
+                buf[st:st + g.numel()].copy_(g.detach().reshape(-1))     # widening is exact
         st = grid.starts[-1]
         buf[st:st + 1].copy_(loss.detach().to(grid.device).reshape(1))  # the copy before the widening (MPS)
         return buf
@@ -262,14 +467,37 @@ class ExactDataParallel:
         per = b // self.units
         sp = self._sum_plan
 
+        # at W = 1 there is no collective to overlap: the flat path, the same bits (its units side by side)
+        if self.overlap and self.world > 1:
+            if self.params and self.params[0].is_cuda \
+                    and not torch.are_deterministic_algorithms_enabled():
+                raise FixedPointError("TS1948", "overlap=True on CUDA ranks needs torch.use_deterministic_algorithms("
+                                                "True): with default kernels the backward's bits can depend on the "
+                                                "collectives running beside it")
+            with torch.random.fork_rng(devices=[]):
+                dec = self._reduce_overlapped(global_batch, per)
+            return self._finish(dec, b)
+
         with torch.random.fork_rng(devices=[]):
             kept, exps = [], None
             grid = self._grid()
-            for u in self.owned:
-                g = self._unit_grads(_slice(global_batch, u * per, (u + 1) * per), u)
-                e = grid.exponents(g)
-                exps = e if exps is None else torch.maximum(exps, e)
+            slab = self._slab(grid, len(self.owned))
+            streams = self._unit_streams(len(self.owned))
+            cur = torch.cuda.current_stream(grid.device) if streams else None
+            es = []
+            if streams:
+                streams[0].wait_stream(cur)           # once: the side stream starts after this step's inputs
+            for k, u in enumerate(self.owned):
+                with torch.cuda.stream(streams[k]) if streams else contextlib.nullcontext():
+                    g = self._unit_grads(_slice(global_batch, u * per, (u + 1) * per), u, slab[k])
+                    es.append(grid.exponents(g))
                 kept.append(g)
+            if streams:
+                cur.wait_stream(streams[0])
+                for t in es + kept:
+                    t.record_stream(cur)
+            for e in es:
+                exps = e if exps is None else torch.maximum(exps, e)
         for p in self.params:
             p.grad = None
         exps = exact_all_reduce(exps, self.transport, op="max", mode=self.mode)
@@ -278,37 +506,395 @@ class ExactDataParallel:
         except FixedPointError as exc:
             raise FixedPointError("TS1940", f"step {self.step_count}: {str(exc).split('] ', 1)[1]}") from None
         s = fp.shifts(exps, self.units)
-        total = None
-        for g in kept:
-            q = grid.encode(g, s)
-            total = q if total is None else total.add_(q)
+        if all(g.data_ptr() == slab[k].data_ptr() and g.dtype == slab.dtype for k, g in enumerate(kept)):
+            total = grid.encode_rows_of(slab[:len(kept)], s)      # every unit in one pass
+        else:
+            total = None
+            for g in kept:
+                total = grid.encode(g, s, total)
         del kept
         total = exact_all_reduce(total, self.transport, op="sum", mode=self.mode, buckets=self._buckets(grid.numel))
         dtypes = [p.dtype for p in self.params] + [torch.float64]
         shapes = [p.shape for p in self.params] + [torch.Size([1])]
         dec = grid.decode(total, s, divisor=self.units, dtypes=dtypes, shapes=shapes)
+        return self._finish(dec, b)
+
+    def _finish(self, dec: List[torch.Tensor], b: int) -> StepResult:
+        """The decoded mean gradients (and the mean loss, last) into ``p.grad``, the digests, the update."""
         for p, g in zip(self.params, dec[:-1]):
             p.grad = g.to(p.device)
         # the digests cost a copy of the parameters and the gradients to the host and a CPU sha256 of
         # each; they are taken on the steps that check the replicas (every step at the default 1)
         checks = bool(self.check_every) and (self.step_count + 1) % self.check_every == 0
-        grads_digest = None
+        gh, hasher = None, None
         if checks:
+            # the gradient digest hashes on a thread (hashlib lets go of the GIL for large buffers) while
+            # the update runs and the parameter digest hashes here: the same digests, at the same time
+            import threading
+
             gh = hashlib.sha256()
-            for chunk in _bytes_of(dec):
-                gh.update(chunk)
-            grads_digest = gh.hexdigest()
+            ready = None
+            if dec and dec[0].is_cuda:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(dec[0].device))
+            hasher = threading.Thread(target=_hash_streamed, args=(gh, list(dec), None, ready, "grads"), daemon=True)
+            hasher.start()
         loss = float(dec[-1].item())
-        self.optimizer.step()
-        done = self.step_count
-        self.step_count += 1
-        self.batch_size = b
-        if self.debug_after_update is not None:
-            self.debug_after_update(self)
-        digest = None
-        if checks:
-            digest = self.check_replicas(state_sha256(self.model))
+        params_digest = None
+        try:
+            self.optimizer.step()
+            done = self.step_count
+            self.step_count += 1
+            self.batch_size = b
+            if self.debug_after_update is not None:
+                self.debug_after_update(self)
+            if checks:
+                params_digest = state_sha256(self.model)
+        finally:
+            if hasher is not None:
+                hasher.join()
+        grads_digest = gh.hexdigest() if gh is not None else None
+        digest = self.check_replicas(params_digest) if checks else None
         return StepResult(loss, done, digest, grads_digest)
+
+    # the overlapped sum (overlap=True) -----------------------------------------------------------
+
+    OVERLAP_BUCKET = 1 << 22   # int64 entries per bucket of the overlapped sum when bucket_entries is None
+    # with one unit per rank (the exchange) smaller buckets start earlier in the backward: 4 A10G, 33.7M
+    # GPT, 108.5 against 110.7 ms per step; with two units per rank at W = 2 they were slower (148.6
+    # against 145.0 ms), so there OVERLAP_BUCKET stays
+    OVERLAP_BUCKET_ONE_UNIT = 1 << 21
+    EXCHANGE_MAX_BYTES = 8     # the overlapped sum exchanges unit gradients while units per rank x dtype bytes <= this
+
+    def _overlap_plan(self, grid: fp.PaddedGrid) -> dict:
+        """Buckets of whole tensors in reverse parameter order (the order a backward produces them), each
+        a contiguous run of scale blocks, of about ``bucket_entries`` entries."""
+        if self._ov is not None and self._ov["grid"] is grid:
+            return self._ov
+        cap = self.bucket_entries or (self.OVERLAP_BUCKET_ONE_UNIT if len(self.owned) == 1 else self.OVERLAP_BUCKET)
+        counts = grid.plan.counts
+        buckets, cur, size = [], [], 0
+        for i in reversed(range(len(self.params))):
+            cur.append(i)
+            size += counts[i] * grid.block
+            if size >= cap:
+                buckets.append(cur)
+                cur, size = [], 0
+        if cur:
+            buckets.append(cur)
+        spans = []
+        for bk in buckets:
+            lo, hi = min(bk), max(bk)
+            spans.append((grid.starts[lo] // grid.block, grid.starts[hi] // grid.block + counts[hi]))
+        of = {}
+        for j, bk in enumerate(buckets):
+            for i in bk:
+                of[i] = j
+        dtypes = {p.dtype for p in self.params}
+        # a single float32, bfloat16 or float16 dtype rounds on the shard's owner and travels as float32
+        # (exact for all three); float64 or mixed dtypes travel as the float64 decode
+        wire = torch.float32 if len(dtypes) == 1 and dtypes <= {torch.float32, torch.bfloat16, torch.float16} \
+            else torch.float64
+        self._ov = {"grid": grid, "buckets": buckets, "spans": spans, "of": of, "wire": wire,
+                    "dtype": next(iter(dtypes)) if len(dtypes) == 1 else None}
+        return self._ov
+
+    def _reduce_overlapped(self, global_batch: Any, per: int) -> List[torch.Tensor]:
+        """The same decoded mean gradients as the flat path, with the sum started during the backward of
+        this rank's last unit: as soon as a bucket's gradients exist, its block exponents (the MAX over
+        the earlier units here and over the ranks) and then its encoded int64 sum go out, the sum as a
+        reduce scatter; each rank decodes its shard of blocks and the decoded values are all gathered (on
+        a GPU the decode and the gather of a bucket run on a side stream during the backward too).
+        A decoded entry is a function of its integer sum and its block's shift alone, which every rank
+        holds the same, so the bits equal the flat path's (tests/test_exact_dp.py).
+
+        The collectives run on the GPU while the backward does, so the unit gradients must come from
+        kernels whose bits do not depend on the SM schedule: run with
+        ``torch.use_deterministic_algorithms(True)``. With torch's default dispatch a 34M parameter GPT
+        on A10G gave other gradient bits whenever NCCL shared the SMs with its backward
+        (tests/test_exact_dp_gpu.py::test_overlapped_sum_with_large_buckets_equals_the_flat_sum)."""
+        import torch.distributed as dist
+
+        grid = self._grid()
+        ov = self._overlap_plan(grid)
+        W, B, units = self.world, grid.block, self.units
+        gmax, gsum = self._ov_groups if W > 1 else (None, None)
+        owned = list(self.owned)
+        kept, prev, kept_es = [], None, []
+        slab = self._slab(grid, len(owned) - 1) if len(owned) > 1 else None
+        # the earlier units side by side, on a side stream and this one in turn (``_unit_streams``); the last unit runs on
+        # this stream, which waits for the side stream at its first bucket (``join``)
+        streams = self._unit_streams(len(owned) - 1, least=1)
+        cur = torch.cuda.current_stream(grid.device) if streams else None
+        if streams:
+            streams[0].wait_stream(cur)
+        for k, u in enumerate(owned[:-1]):
+            with torch.cuda.stream(streams[k]) if streams else contextlib.nullcontext():
+                g = self._unit_grads(_slice(global_batch, u * per, (u + 1) * per), u, slab[k])
+                kept_es.append(grid.exponents(g))
+            kept.append(g)
+        joined = {"done": streams is None}
+
+        def join():
+            """This stream waits for the earlier units; then their exponents' MAX (``prev``)."""
+            nonlocal prev
+            if not joined["done"]:
+                cur.wait_stream(streams[0])
+                for t in kept_es + kept:
+                    t.record_stream(cur)
+                joined["done"] = True
+            if prev is None and kept_es:
+                for e in kept_es:
+                    prev = e if prev is None else torch.maximum(prev, e)
+
+        if streams is None:
+            join()
+        # the loss has a float64 block of its own below, so the parameters' dtypes pick the buffer
+        buf = grid.new(grid.buffer_dtype([p.dtype for p in self.params]))
+        in_slab = bool(kept) and all(g.data_ptr() == slab[k].data_ptr() and g.dtype == buf.dtype
+                                     for k, g in enumerate(kept))
+        left = [len(bk) for bk in ov["buckets"]]
+        state = {"next": 0}
+        launched = []
+        wire, dt = ov["wire"], ov["dtype"]
+        gathered = {}
+        # on a GPU each bucket's decode and all gather follow its reduce scatter on a side stream, so they
+        # run during the rest of the backward; on the CPU they wait until after it
+        side = torch.cuda.Stream(grid.device) if grid.device.type == "cuda" and W > 1 else None
+
+        def mine_of(s, j):
+            """This rank's shard of bucket ``j``'s block shifts (zeros past the bucket's last block)."""
+            blo, bhi = ov["spans"][j]
+            nb = bhi - blo
+            nbs = -(-nb // W)
+            sp = torch.cat([s, s.new_zeros(nbs * W - nb)]) if nbs * W != nb else s
+            return sp[self.rank * nbs:(self.rank + 1) * nbs] if W > 1 else sp
+
+        def finish(j, mine, shard, work):
+            if work is not None:
+                work.wait()                     # the current stream waits for the reduce scatter
+            blo, bhi = ov["spans"][j]
+            nbs = -(-(bhi - blo) // W)
+            if wire == torch.float32 and dt == torch.float32:
+                x = grid.decode_of(shard, mine, units, torch.float32)   # one rounding, as below
+            else:
+                x = grid.decode_of(shard, mine, units)
+                x = x.to(dt).to(wire) if wire == torch.float32 else x
+            if W > 1:
+                out = x.new_empty(nbs * W * B)
+                gw = dist.all_gather_into_tensor(out, x, group=gsum, async_op=True)
+            else:
+                out, gw = x, None
+            gathered[j] = (out, gw, x)          # x referenced until the wait, as q
+
+        # one unit per rank and one float32, bfloat16 or float16 dtype: the ranks exchange the unit
+        # gradients themselves (an all to all of each rank's shard of blocks, in the parameters' dtype),
+        # and every rank encodes and sums the W values of its shard in int64. The integers are the
+        # flat path's (the same values, the same shifts, an exact sum in any order), and a rank sends
+        # (W - 1) / W of the dtype's bytes per entry where the int64 reduce scatter sends 8 (W - 1) / W
+        # with k units per rank at W = 2 the ranks exchange the k unit gradients the same way, the earlier
+        # units' all to alls started right after their backward so they run during the later units'
+        # passes, while k bytes of the dtype per entry stay within the int64 sum's 8 (EXCHANGE_MAX_BYTES).
+        # At W = 2 an all to all is one pairwise exchange; at W = 4 on 4 A10G without P2P NCCL's all to
+        # all of the same bytes was slower than its reduce scatter ring (2 units per rank: 158 against
+        # 151 ms per step), so there the int64 sum stays
+        k = len(kept) + 1
+        exchange = W > 1 and wire == torch.float32 and dt is not None and (k == 1 or W == 2) \
+            and k * torch.empty((), dtype=dt).element_size() <= self.EXCHANGE_MAX_BYTES
+        early = {}                                # bucket -> the received shards of the earlier units
+        owned_exps = {}                           # bucket -> this rank's shard of its block exponents
+
+        def send_of(src, j):
+            blo, bhi = ov["spans"][j]
+            nb = bhi - blo
+            nbs = -(-nb // W)
+            send = src[blo * B:bhi * B].to(dt)    # exact: the buffer holds the widened values of dtype dt
+            if nbs * W != nb:
+                send = torch.cat([send, send.new_zeros((nbs * W - nb) * B)])
+            return send
+
+        if exchange:
+            for k, g in enumerate(kept):
+                # on the unit's own stream: the all to all waits for that unit alone
+                with torch.cuda.stream(streams[k]) if streams else contextlib.nullcontext():
+                    for j in range(len(ov["buckets"])):
+                        send = send_of(g, j)
+                        recv = torch.empty_like(send)
+                        work = dist.all_to_all_single(recv, send, group=gsum, async_op=True)
+                        early.setdefault(j, []).append((recv, work, send))
+
+        def launch_exchange(j):
+            blo, bhi = ov["spans"][j]
+            lo, hi = blo * B, bhi * B
+            send = send_of(buf, j)
+            recv = torch.empty_like(send)
+            work = dist.all_to_all_single(recv, send, group=gsum, async_op=True)
+            # no exponent collective here: the shard's owner takes its blocks' exponents from the rows it
+            # receives (the max over every unit of a block is the MAX reduce's value), so the backward's
+            # stream never waits on the link during the backward
+            launched.append((j, None, None, recv, work, send))
+            if side is not None:
+                side.wait_stream(torch.cuda.current_stream(grid.device))
+                with torch.cuda.stream(side):
+                    finish_exchange(j, None, recv, work)
+
+        def finish_exchange(j, _s, recv, work):
+            work.wait()
+            blo, bhi = ov["spans"][j]
+            nb = bhi - blo
+            nbs = -(-nb // W)
+            n = nbs * B
+            runs = [recv]
+            for r, w, _send in early.get(j, ()):
+                w.wait()
+                runs.append(r)
+            got = runs[0] if len(runs) == 1 else torch.cat(runs)
+            wide = got if got.dtype in (torch.float32, torch.float64) else got.to(torch.float32)   # exact
+            k = len(runs) * W
+            rows = wide[:k * n]
+            e = grid.exponents_of(rows).view(k, nbs).amax(0)    # frexp is monotone in |x|: the max of maxima
+            owned_exps[j] = e
+            mine = fp.shifts(e, units)
+            shard = grid.encode_rows_of(rows.view(k, n), mine)    # every unit of the shard in one pass
+            finish(j, mine, shard, None)
+
+        def launch(j):
+            if exchange:
+                return launch_exchange(j)
+            join()
+            blo, bhi = ov["spans"][j]
+            lo, hi = blo * B, bhi * B
+            e = grid.exponents_of(buf[lo:hi])
+            if prev is not None:
+                e = torch.maximum(e, prev[blo:bhi])
+            if W > 1:
+                dist.all_reduce(e, op=dist.ReduceOp.MAX, group=gmax)
+            s = fp.shifts(e, units)
+            if in_slab:
+                q = grid.encode_rows_of(slab[:len(kept), lo:hi], s, first=buf[lo:hi])   # one pass
+            else:
+                q = grid.encode_of(buf[lo:hi], s)
+                for g in kept:
+                    grid.encode_of(g[lo:hi], s, q)
+            nb = bhi - blo
+            nbs = -(-nb // W)
+            if nbs * W != nb:
+                q = torch.cat([q, q.new_zeros((nbs * W - nb) * B)])
+            if W > 1:
+                shard = q.new_empty(nbs * B)
+                work = dist.reduce_scatter_tensor(shard, q, group=gsum, async_op=True)
+            else:
+                shard, work = q, None
+            # q stays referenced until the wait (the collective reads it on the library's stream)
+            launched.append((j, e, s, shard, work, q))
+            if side is not None:
+                side.wait_stream(torch.cuda.current_stream(grid.device))   # s and the shard's allocation
+                with torch.cuda.stream(side):
+                    finish(j, mine_of(s, j), shard, work)
+
+        def ready(i):
+            left[ov["of"][i]] -= 1
+            while state["next"] < len(left) and left[state["next"]] == 0:
+                launch(state["next"])
+                state["next"] += 1
+
+        def hook(p, i):
+            g = p.grad
+            if g is not None and g.numel():
+                if g.is_sparse:
+                    raise FixedPointError("TS1944", "a sparse gradient: the integer all reduce sums dense gradients")
+                st = grid.starts[i]
+                buf[st:st + g.numel()].copy_(g.detach().reshape(-1))
+            ready(i)
+
+        u = owned[-1]
+        for p in self.params:
+            p.grad = None
+        handles = [p.register_post_accumulate_grad_hook(lambda p, i=i: hook(p, i)) for i, p in enumerate(self.params)]
+        try:
+            torch.manual_seed(derive_seed(self.seed, self.step_count, u))
+            loss = self.loss_fn(self.model, _slice(global_batch, u * per, (u + 1) * per))
+            if not isinstance(loss, torch.Tensor) or loss.numel() != 1:
+                raise FixedPointError("TS1944", "loss_fn must return a tensor of one element")
+            loss.reshape(()).backward()
+        finally:
+            for h in handles:
+                h.remove()
+        fired = set()
+        for j in range(len(left)):            # buckets whose parameters got no gradient this unit
+            if j >= state["next"]:
+                fired.add(j)
+        for j in sorted(fired):
+            launch(j)
+        for p in self.params:
+            p.grad = None
+        # the loss entry: its own block, through the flat path
+        join()
+        st = grid.starts[-1]
+        lbuf = torch.zeros(B, dtype=torch.float64, device=grid.device)
+        lbuf[:1].copy_(loss.detach().to(grid.device).reshape(1))
+        lb = st // B
+        le = grid.exponents_of(lbuf)
+        for g in kept:
+            le = torch.maximum(le, grid.exponents_of(g[st:st + B]))
+        le = exact_all_reduce(le, self.transport, op="max", mode="native")
+        ls = fp.shifts(le, units)
+        lq = grid.encode_of(lbuf, ls)
+        for g in kept:
+            grid.encode_of(g[st:st + B], ls, lq)
+        lq = exact_all_reduce(lq, self.transport, op="sum", mode="native")
+        # decode the shards not decoded yet (CPU), then wait for every gather on this stream
+        exps = torch.empty(grid.nblocks, dtype=torch.int64, device=grid.device)
+        exps[lb:lb + 1] = le
+        for j, e, s, shard, work, _q in launched:
+            blo, bhi = ov["spans"][j]
+            if e is not None:
+                exps[blo:bhi] = e
+            if j not in gathered:
+                if exchange:
+                    finish_exchange(j, s, shard, work)
+                else:
+                    finish(j, mine_of(s, j), shard, work)
+        if side is not None:
+            torch.cuda.current_stream(grid.device).wait_stream(side)
+            for out, _, x in gathered.values():
+                out.record_stream(torch.cuda.current_stream(grid.device))
+                x.record_stream(torch.cuda.current_stream(grid.device))
+            for e in owned_exps.values():
+                e.record_stream(torch.cuda.current_stream(grid.device))
+        if exchange:
+            # every rank's shards of exponents into one vector, ZERO elsewhere, then one MAX: every rank
+            # holds every block's exponent and refuses a non finite step together
+            mask = torch.full_like(exps, fp.ZERO)
+            mask[lb:lb + 1] = le
+            for j, e in owned_exps.items():
+                blo, bhi = ov["spans"][j]
+                nbs = e.numel()
+                a = blo + self.rank * nbs
+                b_ = min(a + nbs, bhi)
+                if b_ > a:
+                    mask[a:b_] = e[:b_ - a]
+            dist.all_reduce(mask, op=dist.ReduceOp.MAX, group=gmax)
+            exps = mask
+        try:
+            fp.check_finite(exps, self._sum_plan, what="gradient or loss")
+        except FixedPointError as exc:
+            for _, gw, _x in gathered.values():
+                if gw is not None:
+                    gw.wait()
+            raise FixedPointError("TS1940", f"step {self.step_count}: {str(exc).split('] ', 1)[1]}") from None
+        dec: List[Any] = [None] * len(self.params)
+        for j in sorted(gathered):
+            out, gw, _x = gathered[j]
+            if gw is not None:
+                gw.wait()
+            lo = ov["spans"][j][0] * B
+            for i in ov["buckets"][j]:
+                p = self.params[i]
+                o = grid.starts[i] - lo
+                dec[i] = out[o:o + p.numel()].to(p.dtype).reshape(p.shape)
+        lossv = grid.decode_of(lq, ls, units)[:1].reshape(1)
+        return dec + [lossv]
 
     def check_replicas(self, digest: Optional[str] = None) -> str:
         """Every rank compares its sha256 of the parameters and buffers with rank 0's (a collective); TS1947
@@ -396,7 +982,8 @@ class ExactDataParallel:
     def load(cls, path: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer,
              loss_fn: Callable[[torch.nn.Module, Any], torch.Tensor], *, transport: Optional[Transport] = None,
              units: Optional[int] = None, block: Optional[int] = None, mode: str = "bytes",
-             bucket_entries: Optional[int] = None, check_every: int = 1) -> "ExactDataParallel":
+             bucket_entries: Optional[int] = None, check_every: int = 1,
+             overlap: bool = False, nccl_max_ctas: Optional[int] = None) -> "ExactDataParallel":
         """A trainer resumed from ``path`` at this transport's world size. ``units`` and ``block`` default
         to the checkpoint's; passing different ones raises TS1946. The seed is the checkpoint's."""
         sd = torch.load(path, map_location="cpu", weights_only=True)
@@ -411,7 +998,8 @@ class ExactDataParallel:
         if u % tr.world:
             raise FixedPointError("TS1945", f"the checkpoint's {u} units do not split evenly over {tr.world} ranks")
         dp = cls(model, optimizer, loss_fn, units=u, transport=tr, block=b, mode=mode,
-                 bucket_entries=bucket_entries, seed=sd["seed"], check_every=check_every)
+                 bucket_entries=bucket_entries, seed=sd["seed"], check_every=check_every, overlap=overlap,
+                 nccl_max_ctas=nccl_max_ctas)
         dp.load_state_dict(sd)
         return dp
 

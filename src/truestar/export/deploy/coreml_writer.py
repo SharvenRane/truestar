@@ -58,18 +58,54 @@ def _key(field: int, wt: int) -> bytes:
 
 
 def f_int(field: int, n: int) -> bytes:
+    """A protobuf varint field.
+
+    Args:
+        field: the field number.
+        n: the value.
+
+    Returns:
+        The encoded bytes.
+    """
     return _key(field, 0) + _varint(int(n))
 
 
 def f_len(field: int, data: bytes) -> bytes:
+    """A protobuf length delimited field.
+
+    Args:
+        field: the field number.
+        data: the bytes.
+
+    Returns:
+        The encoded bytes.
+    """
     return _key(field, 2) + _varint(len(data)) + data
 
 
 def f_str(field: int, s: str) -> bytes:
+    """A protobuf string field (UTF-8).
+
+    Args:
+        field: the field number.
+        s: the string.
+
+    Returns:
+        The encoded bytes.
+    """
     return f_len(field, s.encode("utf-8"))
 
 
 def f_map(field: int, items: List[Tuple[str, bytes]]) -> bytes:
+    """A protobuf map field of string keys to message values.
+
+    Args:
+        field: the field number.
+        items: the (key, encoded value) pairs.
+
+    Returns:
+        The encoded bytes.
+    """
     return b"".join(f_len(field, f_str(1, k) + f_len(2, v)) for k, v in items)
 
 

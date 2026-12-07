@@ -65,6 +65,8 @@ WEBGPU = EpTarget("webgpu", "WebGpuExecutionProvider", "WebGPU")
 class ExportFailed(RuntimeError):
     """torch.onnx.export refused the model or module (TS562)."""
 
+    code = "TS562"
+
 
 # ----------------------------------------------------------------------------- export
 
@@ -131,6 +133,15 @@ def _first_line(text: str, limit: int = 300) -> str:
 
 
 def to_numpy(t: torch.Tensor, dtype: torch.dtype) -> np.ndarray:
+    """A tensor as a NumPy array, floats converted to ``dtype`` first.
+
+    Args:
+        t: the tensor.
+        dtype: the float dtype.
+
+    Returns:
+        The contiguous array.
+    """
     t = t.detach().cpu()
     if t.is_floating_point():
         t = t.to(dtype)
@@ -486,6 +497,23 @@ if __name__ == "__main__":
 def write_repro(folder: str, stem: str, backend, data: bytes, feeds: Dict[str, np.ndarray],
                 expected: Sequence[np.ndarray], threshold: float, what: str,
                 expected_from: str) -> str:
+    """Write a standalone repro of an ONNX model on a WebGPU backend: the model, inputs, expected
+    outputs and a script that runs them in ONNX Runtime.
+
+    Args:
+        folder: where the files go.
+        stem: the file name stem.
+        backend: the backend (name and options).
+        data: the ONNX model bytes.
+        feeds: the inputs by name.
+        expected: the expected outputs.
+        threshold: the error the script allows.
+        what: what is checked, for the script's message.
+        expected_from: where the expected outputs come from, for the message.
+
+    Returns:
+        The script's path.
+    """
     os.makedirs(folder, exist_ok=True)
     onnx_name, in_name, exp_name, script = (f"{stem}.onnx", f"{stem}_inputs.npz",
                                            f"{stem}_expected.npz", f"{stem}.py")

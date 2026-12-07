@@ -82,6 +82,14 @@ Args:
 
 Returns:
     An `InvarianceReport`.
+Example:
+    import torch
+    from truestar.invariance import invariance
+
+    torch.manual_seed(0)
+    report = invariance(torch.nn.Tanh(), torch.randn(3, 4), backends=["cpu"])
+    assert report.status == "invariant"          # an elementwise model: no row reads another row
+    print(report.status)
 ```
 
 ## InvarianceReport

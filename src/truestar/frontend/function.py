@@ -91,6 +91,19 @@ class ReferenceExecutor(Executor):
 
     Args:
         No constructor arguments.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor, ops
+        from truestar.frontend import ReferenceExecutor
+
+        @truestar.native(executor=ReferenceExecutor())
+        def f(x: Tensor["N"]):
+            return ops.exp(x)
+
+        y = f(torch.zeros(3))
+        assert y.dtype == torch.float64 and torch.equal(y, torch.ones(3, dtype=torch.float64))
+        print(y)
     """
 
     name = "reference"
@@ -119,6 +132,24 @@ def set_default_executor(executor: Executor) -> Executor:
 
     Returns:
         The Executor that was the default before.
+    Example:
+        import torch
+        import truestar
+        from truestar import Tensor
+        from truestar.compiler import CompiledExecutor
+        from truestar.frontend import set_default_executor
+
+        old = set_default_executor(CompiledExecutor("cpu", "float32"))
+        try:
+            @truestar.native
+            def f(x: Tensor["N"]):
+                return x * 3.0
+
+            y = f(torch.ones(4))
+            assert y.dtype == torch.float32 and torch.equal(y, torch.full((4,), 3.0))
+        finally:
+            set_default_executor(old)
+        print(type(old).__name__)
     """
     old = _DEFAULT[0]
     _DEFAULT[0] = executor

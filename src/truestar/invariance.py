@@ -1114,7 +1114,7 @@ def _parse_inputs(inputs, kwargs, batch_dim: int) -> Inputs:
     kwargs = dict(kwargs or {})
     leaves = [t for t in _leaves((args, kwargs)) if t.ndim > batch_dim]
     if not leaves:
-        raise ValueError("invariance needs at least one tensor input with a batch dimension "
+        raise ValueError("[TS023] invariance needs at least one tensor input with a batch dimension "
                          f"(dim {batch_dim})")
     batch = leaves[0].shape[batch_dim]
     inp = Inputs(args, kwargs, batch_dim, batch)
@@ -1164,6 +1164,14 @@ def invariance(
 
     Returns:
         An `InvarianceReport`.
+    Example:
+        import torch
+        from truestar.invariance import invariance
+
+        torch.manual_seed(0)
+        report = invariance(torch.nn.Tanh(), torch.randn(3, 4), backends=["cpu"])
+        assert report.status == "invariant"          # an elementwise model: no row reads another row
+        print(report.status)
     """
     inp = _parse_inputs(inputs, kwargs, batch_dim)
     if decode_steps is None:

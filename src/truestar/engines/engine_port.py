@@ -85,20 +85,46 @@ def _fmt(x: Optional[float]) -> str:
 
 def permute_rows(w: torch.Tensor, n_heads: int) -> torch.Tensor:
     """Rows of each head from the half convention to the adjacent pair convention (what the llama
-    architecture in the engine rotates)."""
+    architecture in the engine rotates).
+
+    Args:
+        w: weight tensor whose dim 0 is `n_heads * head_dim` rows, head_dim even; any trailing dims.
+        n_heads: number of heads the rows split into, an int.
+
+    Returns:
+        A tensor of the same shape with the rows of each head reordered.
+    """
     out = w.shape[0]
     d = out // n_heads
     return w.reshape(n_heads, 2, d // 2, *w.shape[1:]).transpose(1, 2).reshape(w.shape)
 
 
 def unpermute_rows(w: torch.Tensor, n_heads: int) -> torch.Tensor:
+    """Rows of each head from the adjacent pair convention back to the half convention; the inverse
+    of `permute_rows`.
+
+    Args:
+        w: weight tensor whose dim 0 is `n_heads * head_dim` rows, head_dim even; any trailing dims.
+        n_heads: number of heads the rows split into, an int.
+
+    Returns:
+        A tensor of the same shape with the rows of each head reordered.
+    """
     out = w.shape[0]
     d = out // n_heads
     return w.reshape(n_heads, d // 2, 2, *w.shape[1:]).transpose(1, 2).reshape(w.shape)
 
 
 def unpermute_cols(x: torch.Tensor, n_heads: int) -> torch.Tensor:
-    """Activations [T, n_heads * d] from the adjacent pair order to the half order."""
+    """Activations [T, n_heads * d] from the adjacent pair order to the half order.
+
+    Args:
+        x: 2 D activation tensor of shape [T, n_heads * d], d even.
+        n_heads: number of heads the columns split into, an int.
+
+    Returns:
+        A tensor of the same shape with the columns of each head reordered.
+    """
     return unpermute_rows(x.T, n_heads).T
 
 
@@ -111,6 +137,17 @@ def _g(v: Any) -> str:
 
 @dataclass
 class SettingFinding:
+    """A model setting whose value differs between the reference, the GGUF or the engine.
+
+    Args:
+        name: the setting, a str such as "rope theta" or "norm eps".
+        reference: the reference model's value.
+        gguf: the value stored in the GGUF metadata.
+        engine: the value the engine graph shows it used, None (default) when not observed.
+        where: a str, "conversion" (default) when the file differs from the reference, "engine" when the
+            engine used another value than the file holds.
+    """
+
     name: str
     reference: Any
     gguf: Any
@@ -118,10 +155,12 @@ class SettingFinding:
     where: str = "conversion"  # "conversion": the file differs; "engine": the engine ignored the file
 
     def as_dict(self) -> Dict[str, Any]:
+        """The finding as a JSON ready dict with the keys name, reference, gguf, engine and where."""
         return {"name": self.name, "reference": self.reference, "gguf": self.gguf, "engine": self.engine,
                 "where": self.where}
 
     def sentence(self) -> str:
+        """One sentence for the report: what the engine used, or how the GGUF and the reference differ."""
         if self.where == "engine":
             return f"the engine used {self.name} {_g(self.engine)} although the GGUF says {_g(self.gguf)}"
         return f"{self.name} is {_g(self.gguf)} in the GGUF, {_g(self.reference)} in the reference"
@@ -129,6 +168,22 @@ class SettingFinding:
 
 @dataclass
 class WeightEdge:
+    """One GGUF tensor matched by content to a reference parameter, with its layout and verdict.
+
+    Args:
+        gguf_name: the GGUF tensor name, a str.
+        role: the tensor's role, a str such as "embed" or "0.q" (layer, then role).
+        type_name: the GGUF tensor type, a str such as "F16" or "Q8_0".
+        reference: name of the closest reference parameter, a str, or None when none has the size.
+        kind: layout of the match, "identity", "transpose", "rope_permuted" or
+            "rope_permuted_transposed", or None.
+        expected: the layout the architecture expects, a str.
+        rel: relative difference of the decoded tensor from the matched reference, a float or None.
+        bound: the relative difference the tensor type's rounding allows, a float.
+        verdict: a str, "ok", "layout", "values" or "unmatched".
+        ratio: norm ratio of the GGUF tensor to the reference when the values differ, else None (default).
+    """
+
     gguf_name: str
     role: str
     type_name: str
@@ -141,11 +196,13 @@ class WeightEdge:
     ratio: Optional[float] = None  # norm ratio when values differ
 
     def as_dict(self) -> Dict[str, Any]:
+        """The edge as a JSON ready dict; non finite errors and ratios become None."""
         return {"gguf": self.gguf_name, "role": self.role, "type": self.type_name, "reference": self.reference,
                 "kind": self.kind, "expected": self.expected, "rel_err": _num(self.rel), "bound": self.bound,
                 "verdict": self.verdict, "norm_ratio": _num(self.ratio)}
 
     def sentence(self) -> str:
+        """One sentence for the report describing the match and its verdict."""
         if self.verdict == "layout":
             if self.expected == "rope_permuted" and self.kind == "identity":
                 return (f"{self.gguf_name} holds {self.reference} in the reference row order; the llama "
@@ -168,6 +225,20 @@ def _num(x):
 
 @dataclass
 class StepResult:
+    """The error of one replayed step against its threshold.
+
+    Args:
+        key: the step key, a str.
+        layer: layer index, an int (negative for steps outside the layers).
+        step: the step name, a str (a key of `STEP_WORDS`).
+        op: the engine graph op of the node, a str, default "".
+        node: the engine graph node name, a str, default "".
+        rel_err: relative error of the step, a float, default 0.0.
+        threshold: the error above which the step is over threshold, a float, default 0.0.
+        weight_type: GGUF type of the step's weight, a str, default "".
+        path: the allowed rounding path that fits the engine best, a str, default "".
+    """
+
     key: str
     layer: int
     step: str
@@ -180,9 +251,11 @@ class StepResult:
 
     @property
     def over(self) -> bool:
+        """True when `rel_err` is above `threshold`."""
         return self.rel_err > self.threshold
 
     def as_dict(self) -> Dict[str, Any]:
+        """The step as a JSON ready dict, with a plain words description of the step and `over`."""
         return {"step": self.key, "layer": self.layer, "what": STEP_WORDS.get(self.step, self.step),
                 "engine_node": self.node, "engine_op": self.op, "rel_err": _num(self.rel_err),
                 "threshold": _num(self.threshold), "weight_type": self.weight_type or None,
@@ -191,17 +264,28 @@ class StepResult:
 
 @dataclass
 class Decisions:
+    """Top 1 agreement and KL between two sets of logits, as computed by `decisions`.
+
+    Args:
+        positions: number of token positions compared, an int.
+        top1_agree: positions whose argmax agrees, an int.
+        flips_beyond_ties: positions whose argmax differs and is not a near tie, an int.
+        kl_mean: mean KL divergence of the candidate from the reference, a float.
+    """
+
     positions: int
     top1_agree: int
     flips_beyond_ties: int
     kl_mean: float
 
     def as_dict(self) -> Dict[str, Any]:
+        """The counts as a JSON ready dict, with top 1 agreement as a fraction and the number of flips."""
         return {"positions": self.positions, "top1_agreement": self.top1_agree / max(self.positions, 1),
                 "flips": self.positions - self.top1_agree, "flips_beyond_near_ties": self.flips_beyond_ties,
                 "kl_mean": _num(self.kl_mean)}
 
     def short(self) -> str:
+        """A one line summary: top 1 agreement in percent, flips, flips beyond near ties and KL."""
         return (f"top 1 agreement {100.0 * self.top1_agree / max(self.positions, 1):.1f}% "
                 f"({self.positions - self.top1_agree} of {self.positions} flipped, "
                 f"{self.flips_beyond_ties} beyond near ties), KL {self.kl_mean:.2e}")
@@ -209,7 +293,17 @@ class Decisions:
 
 def decisions(cand: torch.Tensor, ref: torch.Tensor, tie: float = 0.01) -> Decisions:
     """Top 1 agreement per position; a flip is a near tie when the reference's top two logits are
-    closer than `tie` times that position's logit standard deviation."""
+    closer than `tie` times that position's logit standard deviation.
+
+    Args:
+        cand: candidate logits, a tensor of shape [positions, vocab].
+        ref: reference logits, a tensor of the same shape.
+        tie: fraction of the logit standard deviation below which a top two gap is a near tie, a float,
+            default 0.01.
+
+    Returns:
+        A `Decisions` with the counts and the mean KL, clamped at 0.
+    """
     cand = cand.to(F64)
     ref = ref.to(F64)
     top = ref.topk(2, dim=-1).values
@@ -224,6 +318,35 @@ def decisions(cand: torch.Tensor, ref: torch.Tensor, tie: float = 0.01) -> Decis
 
 @dataclass
 class EnginePortReport:
+    """Result of `engine_port_check`: the engine, conversion and quantization verdicts.
+
+    Args:
+        reference_name: display name of the reference, a str.
+        candidate_name: display name of the GGUF candidate, a str.
+        arch: GGUF architecture, a str, default "".
+        status: OK, SUSPECT or DIVERGENT, default OK.
+        issues: the coded issues found, a list of `Issue`, default empty.
+        settings: settings that differ, a list of `SettingFinding`, default empty.
+        observed: settings read from the engine graph, a dict of name to sorted values, default empty.
+        weights: one `WeightEdge` per GGUF tensor, default empty.
+        reference_unmatched: reference parameter names no GGUF tensor matched, default empty.
+        engine_steps: verdict (a) per step, a list of `StepResult`, default empty.
+        conversion_steps: verdict (b) per step, a list of `StepResult`, default empty.
+        decomposition: relative errors of the final logits ("total", "engine", "conversion",
+            "quantization" and others), a dict, default empty.
+        decisions_total: engine logits against the reference, a `Decisions` or None (default).
+        decisions_engine: engine logits against the GGUF replay, a `Decisions` or None (default).
+        decisions_quant: the fixed GGUF replay against the reference, a `Decisions` or None (default).
+        quant_types: number of GGUF tensors per type, a dict, default empty.
+        tokenizer: tokenizer comparison when a prompt was given, a dict or None (default).
+        observer: tapped against untapped engine logits, a dict or None (default).
+        engine: engine facts (version, device, kv type, threads, rounding paths), a dict, default empty.
+        seconds: wall time per phase, a dict of str to float, default empty.
+        blame: what is blamed, a str such as "engine", "settings", "weights", "tokenizer" or
+            "quantization", or None (default).
+        explanation: a plain text summary, a str, default "".
+    """
+
     reference_name: str
     candidate_name: str
     arch: str = ""
@@ -249,6 +372,7 @@ class EnginePortReport:
 
     @property
     def codes(self) -> List[str]:
+        """The distinct issue codes, in the order the issues were added."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -256,12 +380,15 @@ class EnginePortReport:
         return out
 
     def first_engine(self) -> Optional[StepResult]:
+        """The earliest engine step over threshold, or None."""
         return next((s for s in self.engine_steps if s.over), None)
 
     def first_conversion(self) -> Optional[StepResult]:
+        """The earliest conversion step over threshold, or None."""
         return next((s for s in self.conversion_steps if s.over), None)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict, grouped by verdict; at most 5 steps over threshold per verdict."""
         fe = self.first_engine()
         fc = self.first_conversion()
         return {
@@ -286,6 +413,7 @@ class EnginePortReport:
         }
 
     def to_text(self) -> str:
+        """The report as plain text lines for a terminal."""
         L = [f"truestar port: reference {self.reference_name} vs engine {self.candidate_name} ({self.arch})"]
         types = ", ".join(f"{n} {k}" for k, n in sorted(self.quant_types.items()))
         L.append(f"engine: {self.engine.get('version', '?')} on {self.engine.get('device', 'cpu')}, "
@@ -325,12 +453,31 @@ class EnginePortReport:
 
 
 class EnginePortError(Exception):
+    """A GGUF port check that cannot run, with a Truestar code.
+
+    Args:
+        code: the Truestar code, a str such as "TS650".
+        message: the reason, a str.
+    """
+
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
 
 
 def gguf_config(g: gguf.GGUFFile) -> LlamaConfig:
+    """The model configuration the GGUF metadata describes.
+
+    Args:
+        g: the parsed GGUF file, a `gguf.GGUFFile`.
+
+    Returns:
+        A `LlamaConfig`; the output head is tied when the file has no output.weight tensor.
+
+    Raises:
+        EnginePortError: TS650 when a required metadata key is missing or the rope scaling type is
+            neither linear nor none.
+    """
     a = g.arch()
     md = g.metadata
 
@@ -399,15 +546,23 @@ def _undo(g: torch.Tensor, kind: str, role: str, cfg: LlamaConfig) -> torch.Tens
         return unpermute_rows(g, nh)
     if kind == "rope_permuted_transposed":
         return unpermute_rows(g.T.contiguous(), nh)
-    raise ValueError(kind)
+    raise ValueError(f"internal error: unknown weight layout {kind}")
 
 
 def match_weights(G: Dict[str, Tuple[torch.Tensor, str]], ref: Dict[str, torch.Tensor], cfg_ref: LlamaConfig,
                   arch: str) -> Tuple[List[WeightEdge], List[str], Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
     """Match every GGUF tensor (role -> decoded tensor, type) to a reference parameter by content.
 
-    Returns the edges, the unmatched reference names, the reference weights by role, and the GGUF
-    weights with every found layout fault undone (by role)."""
+    Args:
+        G: GGUF weights by role, a dict of role to (decoded tensor, type name).
+        ref: reference parameters by name, a dict of str to float64 tensor.
+        cfg_ref: the reference configuration, a `LlamaConfig` (head counts for the rope permutation).
+        arch: GGUF architecture, a str; "llama" expects q and k rows rope permuted.
+
+    Returns:
+        The edges, the unmatched reference names, the reference weights by role, and the GGUF
+        weights with every found layout fault undone (by role).
+    """
     order = list(ref)
     used: set = set()
     edges: List[WeightEdge] = []
@@ -569,6 +724,27 @@ def engine_port_check(reference: torch.nn.Module, gguf_path: str, ids: Sequence[
                       kv_type: str = "f32", threads: int = 4, gpu_layers: int = 0,
                       mutate: Optional[Callable] = None, reference_name: str = "reference",
                       candidate_name: Optional[str] = None) -> EnginePortReport:
+    """Compare a PyTorch reference with llama.cpp running a GGUF: engine, conversion and quantization.
+
+    Args:
+        reference: the PyTorch reference model, an `nn.Module`.
+        gguf_path: path to the GGUF file, a str.
+        ids: token ids, a sequence of ints or a tensor (flattened).
+        config: the reference configuration, a `LlamaConfig`, default None (read from `reference.config`).
+        prompt: text whose engine tokenization is compared with `ids`, a str, default None (no check).
+        kv_type: the engine's KV cache type, a str, default "f32".
+        threads: engine threads, an int, default 4.
+        gpu_layers: layers the engine offloads to a GPU, an int, default 0.
+        mutate: callable passed to the tapped engine run to change it, default None.
+        reference_name: display name of the reference, a str, default "reference".
+        candidate_name: display name of the candidate, a str, default None (the GGUF path).
+
+    Returns:
+        An `EnginePortReport`.
+
+    Raises:
+        EnginePortError: when the architecture, the reference or the engine graph cannot be replayed.
+    """
     from . import llamacpp
 
     t_all = time.perf_counter()
@@ -840,6 +1016,17 @@ def _explain(rep: EnginePortReport, fe: Optional[StepResult], fc: Optional[StepR
 
 
 def report_to_agent(rep: EnginePortReport, reference_file: Optional[str], gguf_file: str) -> Dict[str, Any]:
+    """The agent JSON document for a GGUF port report.
+
+    Args:
+        rep: the report, an `EnginePortReport`.
+        reference_file: path of the reference model file, a str or None.
+        gguf_file: path of the GGUF file, a str.
+
+    Returns:
+        A dict with the envelope, the report fields and `next_actions` (a rerun command is added when
+        there is an action and `reference_file` is set).
+    """
     import os
 
     from ..agent import _envelope, exit_code_for

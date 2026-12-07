@@ -7,8 +7,12 @@ which rank or which line caused it. `truestar.diag` does.
 ## Out of memory: `truestar.diag.memory`
 
 ```python
+import torch
 from truestar.diag import track_memory
 
+model = torch.nn.Sequential(torch.nn.Linear(64, 256), torch.nn.GELU(), torch.nn.Linear(256, 64))
+opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+loader = [torch.randn(32, 64) for _ in range(3)]
 tracker = track_memory(model)          # hooks every module; history persists across steps
 for batch in loader:
     with tracker:                      # or decorate the step function: @tracker

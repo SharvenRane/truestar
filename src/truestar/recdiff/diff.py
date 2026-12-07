@@ -53,7 +53,11 @@ class ReplayError(Exception):
 
     Args:
         *args: the message, as for Exception.
+    Attributes:
+        code: TS021, the code ``truestar diff --replay`` reports for it.
     """
+
+    code = "TS021"
 
 
 def classify(d: Optional[Diff], identical: bool, t_noise: float, t_prec: Optional[float],
@@ -70,6 +74,12 @@ def classify(d: Optional[Diff], identical: bool, t_noise: float, t_prec: Optiona
 
     Returns:
         ``"identical"``, ``"noise"``, ``"precision"`` or ``"divergent"``.
+    Example:
+        from truestar import recdiff
+
+        assert recdiff.classify(None, True, 1e-6, None, True) == "identical"
+        assert recdiff.classify(None, False, 1e-6, None, True) == "divergent"   # outputs that cannot be compared
+        print("ok")
     """
     if identical:
         return IDENTICAL
@@ -213,6 +223,19 @@ class DiffReport:
         op_repro_path: path of the one op repro script written, or None.
         blame_source: where the blamed module's class is defined.
         nonfinite: NaN and Inf provenance per side (``"recorded"``, ``"current"``).
+    Example:
+        import json
+
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2)
+        x = torch.randn(3, 4)
+        report = recdiff.diff_recordings(recdiff.record(model, x), recdiff.record(model, x))
+        assert report.blamed is None and report.env_changes == []
+        assert json.loads(report.to_json())["status"] == "identical"
+        print(report.to_text().splitlines()[0])
     """
 
     mode: str  # "recordings", "replay" or "replay_outputs_only"
@@ -495,6 +518,17 @@ def diff_recordings(a: Recording, b: Recording, mode: str = "recordings",
 
     Returns:
         A `DiffReport`.
+    Example:
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        x = torch.randn(3, 4)
+        report = recdiff.diff_recordings(recdiff.record(model, x), recdiff.record(model, x))
+        assert isinstance(report, recdiff.DiffReport)
+        assert report.status == "identical" and report.exit_code() == 0
+        print(report.counts())
     """
     dtype = a.dtype
     changes = differences(a.env, b.env)
@@ -647,6 +681,16 @@ def diff_replay(a: Recording, model: nn.Module, device: Optional[str] = None,
 
     Raises:
         ReplayError: the device is not available here or the model's dtype differs from the recording's.
+    Example:
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        rec = recdiff.record(model, torch.randn(3, 4))
+        report = recdiff.diff_replay(rec, model)
+        assert report.mode == "replay" and report.status == "identical"
+        print(report.status)
     """
     from ..backends import available_backends
     from ..check import _model_dtype

@@ -42,6 +42,7 @@ import torch
 
 
 class PagedAttentionError(ValueError):
+    """Paged attention refused its arguments: a shape, block table or position that does not fit."""
     pass
 
 

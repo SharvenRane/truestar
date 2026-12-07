@@ -16,7 +16,9 @@ _SRC = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 class WorkerDied(RuntimeError):
-    """The worker process exited (a Dawn device loss or a driver crash ends it)."""
+    """The worker process exited (a Dawn device loss or a driver crash ends it); code TS002."""
+
+    code = "TS002"
 
 
 def worker_python() -> str:
@@ -25,6 +27,18 @@ def worker_python() -> str:
 
 
 class WorkerClient:
+    """Runs a worker in its own process and talks to it over pickled messages on stdin and stdout, so a
+    device loss or driver crash ends that process, not this one.
+
+    Args:
+        backend_type: the Dawn backend.
+        adapter_index: the adapter index.
+        ep_options: options of the execution provider.
+        timeout: seconds a call may take.
+        module: the worker module run with ``-m``.
+        python: the interpreter; None picks the worker's.
+        label: the worker's name in messages.
+    """
     def __init__(self, backend_type: str, adapter_index: int,
                  ep_options: Optional[Dict[str, str]] = None, timeout: float = 600.0,
                  module: str = "truestar.webgpu.worker", python: Optional[str] = None,
@@ -50,6 +64,19 @@ class WorkerClient:
         atexit.register(self.close)
 
     def call(self, op: str, payload: Any = None) -> Any:
+        """Send one request and wait for its answer.
+
+        Args:
+            op: the request name.
+            payload: its argument.
+
+        Returns:
+            The worker's result.
+
+        Raises:
+            WorkerDied: when the worker process has exited.
+            RuntimeError: TS002 when the worker reports an error.
+        """
         if self.proc.poll() is not None:
             raise WorkerDied(self._died_message())
         data = pickle.dumps((op, payload), protocol=pickle.HIGHEST_PROTOCOL)
@@ -65,7 +92,7 @@ class WorkerClient:
         except (BrokenPipeError, OSError) as exc:
             raise WorkerDied(self._died_message() + f" ({exc})") from exc
         if status != "ok":
-            raise RuntimeError(f"{self.label} worker: {result}")
+            raise RuntimeError(f"[TS002] {self.label} worker: {result}")
         return result
 
     def _died_message(self) -> str:
@@ -78,6 +105,14 @@ class WorkerClient:
                 f"(a device loss or driver crash ends it). Log tail: {tail}")
 
     def log_tail(self, n: int = 1500) -> str:
+        """The end of the worker's log, without loader noise.
+
+        Args:
+            n: characters kept.
+
+        Returns:
+            The text, empty when the log cannot be read.
+        """
         try:
             self._log.flush()
             with open(self.log_path, "rb") as f:
@@ -89,6 +124,7 @@ class WorkerClient:
         return "\n".join(lines)[-n:]
 
     def close(self) -> None:
+        """Ask the worker to exit, kill it when it does not, and close the log."""
         if getattr(self, "proc", None) is None:
             return
         try:

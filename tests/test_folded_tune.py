@@ -35,6 +35,10 @@ def test_folded_candidates_keep_the_walk_and_need_the_switch(monkeypatch):
     cands = tb.order_candidates(p, env)
     assert cands[0] == d and len(cands) > 1
     for c in cands:
+        # order free keys, or another K block of the same tensor core chain (KBLOCK_GRID)
+        if c["BK"] != d["BK"]:
+            assert tb.same_k_chain(p, env, d, c)
+            c = dict(c, BK=d["BK"])
         assert {k for k in c if c[k] != d.get(k)} <= set(tb.ORDER_FREE["contraction"])
         assert tb.order_key(p, env, c) == tb.order_key(p, env, d)
 
@@ -65,7 +69,7 @@ def test_folded_tuned_tile_gives_the_folded_tile_bits_cuda(monkeypatch, tmp_path
     p, env = ck.art.plan, next(iter(ck._fast.values())).env
     d = tb.default_config(p, env)
     assert src in ("order tuned", "cache", "shape cache"), src
-    assert tb.order_key(p, env, cfg) == tb.order_key(p, env, d)
+    assert tb.same_order(p, env, d, cfg)      # the order class, or another K block of the same chain
     recs = [r for r in tune.stats.log[n:] if r.get("order_check")]
     if cfg != d:
         assert recs and recs[-1]["order_check"] == "bitwise equal to the default"

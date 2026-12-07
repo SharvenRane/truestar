@@ -271,6 +271,14 @@ def tie_requires(c, outputs):
 
 
 def runtime_check_problem(item: torch.fx.Node) -> str:
+    """The refusal text for a runtime check on a value read from a tensor (``torch._check`` of ``.item()``).
+
+    Args:
+        item: the graph node of the check.
+
+    Returns:
+        The message, naming the source line and the switch that removes a transformers check.
+    """
     return (f"  runtime check on a value read from a tensor at {_describe(item)}: the model asserts a "
             "condition on a count computed from its inputs (torch._check of .item(); transformers checks "
             "this way that the image placeholder tokens match the image features). The IR has no runtime "
@@ -313,7 +321,7 @@ def explain_export_failure(err: BaseException, name: str) -> None:
         f"a tensor ({type(err).__name__}: {first}){origin}. torch.export traces with symbolic values, so that size "
         "is unknown; Truestar imports what torch.export traces, so nothing was imported. In the model: "
         "take the size as a Python int (fixed per program, for example an image grid), or keep the shape "
-        "static (torch.where(mask, x, fill) instead of x[mask])") from err
+        "static (torch.where(mask, x, fill) instead of x[mask])", code="TS2170") from err
 
 
 __all__ = ["has_vmap", "runtime_checks", "runtime_check_problem", "explain_export_failure", "DISABLE_CHECK_ENV",

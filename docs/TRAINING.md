@@ -154,9 +154,15 @@ simulated ranks ([PARALLEL.md](PARALLEL.md)).
 ```python
 import copy
 
+import torch
 from torch.export import Dim
 
 from truestar import ir, train as T
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+x = torch.randn(8, 16)
+loader = [(torch.randn(8, 16), torch.randint(0, 4, (8,))) for _ in range(5)]   # your DataLoader
 
 prog = ir.import_module(copy.deepcopy(model), (x,), dynamic_shapes=({0: Dim("B", max=64)},))
 step = T.build_train_step(prog, T.CrossEntropy(label_smoothing=0.1), T.AdamW(3e-4, weight_decay=0.1),

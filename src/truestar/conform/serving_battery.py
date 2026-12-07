@@ -73,6 +73,13 @@ def _entry(tok: int, d: Any) -> Dict[str, Any]:
 
 
 class VllmDriver:
+    """Runs the battery's prompts through a vLLM ``LLM`` engine with greedy sampling.
+
+    Args:
+        model_dir: the checkpoint folder.
+        spec: the serving spec (dtype, chunk size, tokens to generate, top logprobs).
+        setting: the battery setting (``prefix_cache`` and ``chunked`` flags).
+    """
     name = "vllm"
 
     def __init__(self, model_dir: str, spec: ServeSpec, setting: Dict[str, Any]):
@@ -89,6 +96,17 @@ class VllmDriver:
         self.spec = spec
 
     def run(self, batch: List[List[int]], prompt_lp: bool) -> List[Dict[str, Any]]:
+        """Generate greedily for a batch of prompts with vLLM.
+
+        Args:
+            batch: the prompts as token id lists, submitted together.
+            prompt_lp: also return the logprob of every prompt token after the first.
+
+        Returns:
+            One record per prompt: ``prompt`` (None, or per position the token, its logprob and the top
+            logprobs, None for position 0), ``tokens``, ``gen`` (the same per generated position) and
+            ``cached_tokens``.
+        """
         from vllm import SamplingParams
 
         sp = SamplingParams(temperature=0.0, max_tokens=self.spec.max_tokens, logprobs=self.spec.top,
@@ -108,6 +126,7 @@ class VllmDriver:
         return recs
 
     def close(self) -> None:
+        """Nothing to release; the engine goes away with the process."""
         pass
 
 
@@ -117,6 +136,13 @@ def _sg_triple(x) -> tuple:
 
 
 class SglangDriver:
+    """Runs the battery's prompts through an SGLang ``Engine`` with greedy sampling.
+
+    Args:
+        model_dir: the checkpoint folder.
+        spec: the serving spec (dtype, chunk size, tokens to generate, top logprobs).
+        setting: the battery setting (``prefix_cache`` and ``chunked`` flags).
+    """
     name = "sglang"
 
     def __init__(self, model_dir: str, spec: ServeSpec, setting: Dict[str, Any]):
@@ -132,6 +158,20 @@ class SglangDriver:
         self.spec = spec
 
     def run(self, batch: List[List[int]], prompt_lp: bool) -> List[Dict[str, Any]]:
+        """Generate greedily for a batch of prompts with SGLang.
+
+        Args:
+            batch: the prompts as token id lists, submitted together.
+            prompt_lp: also return the logprob of every prompt token after the first.
+
+        Returns:
+            One record per prompt: ``prompt`` (None, or per position the token, its logprob and the top
+            logprobs, None for position 0), ``tokens``, ``gen`` (the same per generated position) and
+            ``cached_tokens``.
+
+        Raises:
+            RuntimeError: TS1322 when SGLang returns a prompt logprob count other than the prompt length.
+        """
         outs = self.engine.generate(input_ids=[list(p) for p in batch],
                                     sampling_params={"temperature": 0.0, "max_new_tokens": self.spec.max_tokens,
                                                      "ignore_eos": True},
@@ -148,7 +188,7 @@ class SglangDriver:
                 lps = m["input_token_logprobs"]
                 tops = m.get("input_top_logprobs") or [None] * len(lps)
                 if len(lps) != len(p):
-                    raise RuntimeError(f"sglang returned {len(lps)} prompt logprobs for {len(p)} tokens")
+                    raise RuntimeError(f"[TS1322] sglang returned {len(lps)} prompt logprobs for {len(p)} tokens")
                 prompt = [None]
                 for j in range(1, len(p)):
                     lp, t = _sg_triple(lps[j])
@@ -164,6 +204,7 @@ class SglangDriver:
         return recs
 
     def close(self) -> None:
+        """Shut the SGLang engine down."""
         self.engine.shutdown()
 
 
@@ -181,11 +222,31 @@ class CpuEmulatedDriver:
         self.dt = DTYPES[spec.dtype]
 
     def logprobs(self, ids: List[int], batch_size: int):
+        """Log softmax of the model at every position of ``ids``, computed on the CPU in the serving dtype.
+
+        Args:
+            ids: the token ids.
+            batch_size: ignored; the result does not depend on the batch.
+
+        Returns:
+            The ``[len(ids), vocab]`` logprobs.
+        """
         from .serving_model import logprobs
 
         return logprobs(self.spec, self.W, ids, self.dt)
 
     def run(self, batch: List[List[int]], prompt_lp: bool) -> List[Dict[str, Any]]:
+        """Generate greedily for each prompt, recomputing the whole sequence at every step.
+
+        Args:
+            batch: the prompts as token id lists, submitted together.
+            prompt_lp: also return the logprob of every prompt token after the first.
+
+        Returns:
+            One record per prompt: ``prompt`` (None, or per position the token, its logprob and the top
+            logprobs, None for position 0), ``tokens``, ``gen`` (the same per generated position) and
+            ``cached_tokens``.
+        """
         recs = []
         top = self.spec.top
         for p in batch:
@@ -209,6 +270,7 @@ class CpuEmulatedDriver:
         return recs
 
     def close(self) -> None:
+        """Nothing to release."""
         pass
 
 
@@ -267,7 +329,7 @@ def run_all(engine: str, out_dir: str, spec: ServeSpec, settings: Optional[List[
         with open(cp, encoding="utf-8") as f:
             conf = json.load(f)
         if key not in conf:
-            raise ValueError(f"--plant {plant}: config.json has no key {key!r}")
+            raise ValueError(f"[TS1322] --plant {plant}: config.json has no key {key!r}")
         conf[key] = json.loads(val)
         with open(cp, "w", encoding="utf-8") as f:
             json.dump(conf, f, indent=1)
@@ -310,6 +372,15 @@ def run_all(engine: str, out_dir: str, spec: ServeSpec, settings: Optional[List[
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Command line entry: ``run`` the battery for an engine into a directory, or run one ``setting``
+    in this process and write its JSON.
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        0; argparse exits 2 on bad arguments.
+    """
     ap = argparse.ArgumentParser(prog="python -m truestar.conform.serving_battery")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")

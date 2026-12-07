@@ -1014,6 +1014,8 @@ A NaN or Inf in the loss or the gradients, with the first op that produced it.
 Args:
     message: the text of the error, a str.
     report: where the first non finite value appeared (see first_nonfinite), a dict, default empty; kept as the report attribute.
+Attributes:
+    code: TS763.
 ```
 
 ## StepResult

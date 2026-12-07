@@ -51,7 +51,15 @@ FLOAT_TYPES = ("F32", "F16", "BF16")
 
 
 class GGUFError(ValueError):
-    """A GGUF file is malformed or holds a tensor type Truestar cannot decode."""
+    """A GGUF file is malformed or holds a tensor type Truestar cannot decode.
+
+    Args:
+        *args: the error message and any further arguments, passed to `ValueError`.
+    Attributes:
+        code: TS1319.
+    """
+
+    code = "TS1319"
 
 
 # ----------------------------------------------------------------------------- writing
@@ -95,7 +103,14 @@ def _pack_value(vtype: int, v: Any, elem_type: Optional[int] = None) -> bytes:
 
 @dataclass
 class Meta:
-    """A metadata value with an explicit GGUF type (plain Python values get an inferred type)."""
+    """A metadata value with an explicit GGUF type (plain Python values get an inferred type).
+
+    Args:
+        value: the value to store, any Python value the type can pack.
+        vtype: the GGUF metadata value type id, an int such as `U32` or `STRING`.
+        elem_type: the element type id for an `ARRAY` value, an int or None, default None (inferred
+            from the first item, `U32` for an empty array).
+    """
     value: Any
     vtype: int
     elem_type: Optional[int] = None
@@ -103,6 +118,14 @@ class Meta:
 
 @dataclass
 class TensorData:
+    """One tensor to write: its name, type, dims and encoded bytes.
+
+    Args:
+        name: the tensor name, a str; names in one file must differ.
+        type_name: the GGUF tensor type name, a str such as "F32" or "Q8_0".
+        ne: the dims in ggml order (innermost first), a tuple of ints.
+        data: the encoded tensor bytes, which `write` checks against the type and `ne`.
+    """
     name: str
     type_name: str
     ne: Tuple[int, ...]  # ggml order, innermost first
@@ -110,7 +133,17 @@ class TensorData:
 
 
 def float_tensor(name: str, t: Any, type_name: str = "F32") -> TensorData:
-    """A float tensor in torch layout (`[out, in]` for a weight) stored as F32, F16 or BF16."""
+    """A float tensor in torch layout (`[out, in]` for a weight) stored as F32, F16 or BF16.
+
+    BF16 rounds to nearest even from float32. A 0 dimensional value is stored with `ne = (1,)`.
+
+    Args:
+        name: the tensor name, a str.
+        t: the values, anything `np.asarray` accepts (a numpy array or a CPU torch tensor).
+        type_name: the storage type, "F32", "F16" or "BF16", default "F32".
+    Returns:
+        A `TensorData` with `ne` reversed from the torch shape. Raises `GGUFError` for other types.
+    """
     a = np.ascontiguousarray(np.asarray(t, dtype=np.float64))
     ne = tuple(reversed(a.shape)) if a.ndim else (1,)
     if type_name == "F32":
@@ -129,7 +162,18 @@ def float_tensor(name: str, t: Any, type_name: str = "F32") -> TensorData:
 
 def write(path: str, metadata: Dict[str, Any], tensors: Sequence[TensorData],
           alignment: int = DEFAULT_ALIGNMENT) -> None:
-    """Write a GGUF v3 file atomically. Metadata values are Python values or `Meta`."""
+    """Write a GGUF v3 file atomically. Metadata values are Python values or `Meta`.
+
+    The file is written to `path + ".tmp"` and then renamed over `path`.
+
+    Args:
+        path: the output file path, a str.
+        metadata: key value pairs, a dict of str to plain Python values (type inferred) or `Meta`.
+        tensors: the tensors in file order, a sequence of `TensorData`; names must differ and each
+            data length must match its type and `ne`, otherwise `GGUFError` is raised.
+        alignment: the data alignment in bytes, an int, default 32; any other value is also written
+            as `general.alignment`.
+    """
     names = [t.name for t in tensors]
     if len(set(names)) != len(names):
         raise GGUFError("duplicate tensor names")
@@ -168,6 +212,14 @@ def write(path: str, metadata: Dict[str, Any], tensors: Sequence[TensorData],
 
 @dataclass
 class TensorInfo:
+    """The header record of one tensor in a read file.
+
+    Args:
+        name: the tensor name, a str.
+        type_id: the GGUF tensor type id, an int (may be one Truestar does not know).
+        ne: the dims in ggml order (innermost first), a tuple of ints.
+        offset: the absolute file offset of the tensor data, an int.
+    """
     name: str
     type_id: int
     ne: Tuple[int, ...]
@@ -175,6 +227,7 @@ class TensorInfo:
 
     @property
     def type_name(self) -> str:
+        """The GGUF type name such as "Q4_K", or "type<id>" for an id Truestar does not know."""
         return TYPES.get(self.type_id, (f"type{self.type_id}", 0, 0))[0]
 
     @property
@@ -184,6 +237,7 @@ class TensorInfo:
 
     @property
     def nbytes(self) -> int:
+        """The size of the tensor data in bytes; raises `GGUFError` for an unknown type id."""
         if self.type_id not in TYPES:
             raise GGUFError(f"{self.name}: unknown tensor type id {self.type_id}")
         _, bs, ts = TYPES[self.type_id]
@@ -192,12 +246,28 @@ class TensorInfo:
 
 @dataclass
 class GGUFFile:
+    """A read GGUF header: version, metadata and tensor infos; tensor data is read on demand.
+
+    Args:
+        path: the file path, a str, reopened to read tensor data.
+        version: the GGUF version from the header, an int (2 or 3).
+        metadata: the decoded metadata, a dict of str to Python values.
+        tensors: the tensor infos by name, a dict of str to `TensorInfo`, default empty.
+    """
     path: str
     version: int
     metadata: Dict[str, Any]
     tensors: Dict[str, TensorInfo] = field(default_factory=dict)
 
     def raw(self, name: str) -> bytes:
+        """Read the encoded bytes of one tensor from the file.
+
+        Args:
+            name: the tensor name, a str; a missing name raises `KeyError`.
+        Returns:
+            The `TensorInfo.nbytes` bytes at the tensor's offset. Raises `GGUFError` when the file
+            ends before them.
+        """
         ti = self.tensors[name]
         with open(self.path, "rb") as f:
             f.seek(ti.offset)
@@ -207,11 +277,18 @@ class GGUFFile:
         return b
 
     def tensor(self, name: str) -> np.ndarray:
-        """The tensor decoded exactly to float64, in torch layout."""
+        """The tensor decoded exactly to float64, in torch layout.
+
+        Args:
+            name: the tensor name, a str; a missing name raises `KeyError`.
+        Returns:
+            A float64 numpy array shaped like `TensorInfo.shape`.
+        """
         ti = self.tensors[name]
         return dequantize(self.raw(name), ti.type_name, int(np.prod(ti.ne))).reshape(ti.shape)
 
     def arch(self) -> str:
+        """The `general.architecture` metadata value as a str, or "" when it is missing."""
         return str(self.metadata.get("general.architecture", ""))
 
 
@@ -253,7 +330,14 @@ class _Reader:
 
 
 def read(path: str) -> GGUFFile:
-    """Read the header and tensor infos (no tensor data)."""
+    """Read the header and tensor infos (no tensor data).
+
+    Args:
+        path: the GGUF file path, a str.
+    Returns:
+        A `GGUFFile`. Raises `GGUFError` for a bad magic, a version other than 2 or 3, a repeated
+        metadata key or tensor name, or a known type tensor whose data runs past the end of the file.
+    """
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         if f.read(4) != MAGIC:
@@ -321,7 +405,16 @@ def _scale_min_k4(sc: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def dequantize(raw: bytes, type_name: str, n: int) -> np.ndarray:
-    """Decode n elements of a GGUF tensor to float64, exactly."""
+    """Decode n elements of a GGUF tensor to float64, exactly.
+
+    Args:
+        raw: the encoded tensor bytes, bytes.
+        type_name: the tensor type name, a str; F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K are
+            decoded, any other raises `GGUFError`.
+        n: the number of elements, an int; for block types it must fill whole blocks of `raw`.
+    Returns:
+        A flat float64 numpy array of n values.
+    """
     if type_name == "F32":
         return np.frombuffer(raw, dtype="<f4", count=n).astype(np.float64)
     if type_name == "F16":
@@ -390,6 +483,13 @@ def dequantize(raw: bytes, type_name: str, n: int) -> np.ndarray:
 
 
 def decodable(type_name: str) -> bool:
+    """Whether `dequantize` decodes this tensor type.
+
+    Args:
+        type_name: the tensor type name, a str such as "Q4_K".
+    Returns:
+        True for F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q5_K and Q6_K, False otherwise.
+    """
     return type_name in ("F32", "F16", "BF16", "Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K")
 
 
@@ -400,7 +500,18 @@ def round_like_dot_type(x: np.ndarray, weight_type: str) -> np.ndarray:
     """What the ggml CPU backend does to the f32 activations before a dot product with weights of
     this type: F16 weights take F16 activations, Q8_0 and Q4_0 weights take Q8_0 blocks of 32, K
     quant weights take Q8_K blocks of 256. Rows are along the last axis. Used to model the rounding
-    the engine is allowed to do, not to run anything."""
+    the engine is allowed to do, not to run anything.
+
+    F32 weights leave the activations as float32 and BF16 weights round them to BF16.
+
+    Args:
+        x: the activations, array like, converted to float32; rows along the last axis.
+        weight_type: the weight tensor type name, a str: F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K or
+            Q6_K; any other raises `GGUFError`.
+    Returns:
+        A float64 numpy array of the same shape holding the rounded values. For block types the last
+        axis must be a multiple of the block size (32 or 256), otherwise `GGUFError` is raised.
+    """
     x = np.asarray(x, dtype=np.float32)
     if weight_type in ("F32",):
         return x.astype(np.float64)
@@ -437,5 +548,12 @@ def round_like_dot_type(x: np.ndarray, weight_type: str) -> np.ndarray:
 
 
 def iter_types(g: GGUFFile) -> Iterable[Tuple[str, str]]:
+    """Yield the name and type name of every tensor in the file, in header order.
+
+    Args:
+        g: the read file, a `GGUFFile`.
+    Returns:
+        An iterator of `(tensor name, type name)` pairs.
+    """
     for name, ti in g.tensors.items():
         yield name, ti.type_name

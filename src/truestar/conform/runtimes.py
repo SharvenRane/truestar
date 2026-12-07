@@ -63,15 +63,19 @@ DEFAULTS = {ONNX: ["ort:cpu", "ort:cuda", "ort:webgpu"],
 
 
 class RuntimeUnavailable(RuntimeError):
-    pass
+    """A runtime cannot run on this machine (code TS621); nothing else runs in its place."""
+    code = "TS621"
 
 
 class RuntimeFailed(RuntimeError):
-    pass
+    """A runtime could not load or run the artifact (code TS636)."""
+    code = "TS636"
 
 
 @dataclass
 class Placement:
+    """One node that ran away from the requested device: its node name, operator, source module
+    and where it ran instead (a provider name, "builtin kernel", "cpu fallback", ...)."""
     node: str
     op: str
     module: str
@@ -80,6 +84,9 @@ class Placement:
 
 @dataclass
 class Residency:
+    """Where a runtime placed the nodes of one artifact: the requested device, whether placement
+    was read (`known`) and by which `method`, the node count, the nodes that ran elsewhere
+    (`off_target`), notes, and (code, message) findings for the report."""
     requested: str  # the device the user asked for: cpu, gpu, ...
     known: bool  # placement was read, not assumed
     method: str
@@ -91,9 +98,12 @@ class Residency:
 
     @property
     def resident(self) -> bool:
+        """True when placement was read and no node ran off the requested device."""
         return self.known and not self.off_target
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict of the residency (requested, known, method, nodes, resident,
+        instrumented, off_target, notes); `findings` is not included."""
         return {"requested": self.requested, "known": self.known, "method": self.method,
                 "nodes": self.nodes, "resident": self.resident, "instrumented": self.instrumented,
                 "off_target": [vars(p) for p in self.off_target], "notes": list(self.notes)}
@@ -130,14 +140,27 @@ class Session:
         self._close = close
 
     def run(self, feeds: List[np.ndarray]) -> List[np.ndarray]:
+        """Run the artifact once.
+
+        Args:
+            feeds: one numpy array per artifact input, in the artifact's input order.
+
+        Returns:
+            One numpy array per output, in the artifact's output order, each copied out of the
+            runtime's buffers.
+        """
         return [np.array(o, copy=True) for o in self._run(feeds)]
 
     def close(self) -> None:
+        """Release what the session holds by calling the close callback, when one was given."""
         if self._close:
             self._close()
 
 
 class Runtime:
+    """Base class of a runtime named `<format>:<target>` (a key of RUNTIMES). Subclasses load an
+    artifact into a Session, read its residency and report the versions that go into its
+    fingerprint."""
     name = ""
     format = ""
     target = ""
@@ -149,15 +172,31 @@ class Runtime:
         self.options = dict(options or {})
 
     def unavailable(self) -> Optional[str]:
+        """Why this runtime cannot run here, or None when it can. The base class returns None."""
         return None
 
     def open(self, data: bytes, artifact: Artifact, *, profile: bool = False) -> Session:
+        """Load the artifact bytes into a Session. The base class raises NotImplementedError.
+
+        Args:
+            data: the serialized artifact (or one cut of it).
+            artifact: the parsed artifact the bytes belong to.
+            profile: when True, run instrumented so residency can be read from the run.
+        """
         raise NotImplementedError
 
     def residency(self, artifact: Artifact, session: Session) -> Residency:
+        """Where the session placed the artifact's nodes. The base class returns an unknown
+        residency ("not exposed by this runtime").
+
+        Args:
+            artifact: the parsed artifact.
+            session: a session opened on it by this runtime.
+        """
         return Residency(self.requested, False, "not exposed by this runtime")
 
     def fingerprint(self) -> Dict[str, Any]:
+        """The runtime fingerprint (host keys plus this runtime's versions) from runtime_fingerprint()."""
         from ..recdiff.fingerprint import runtime_fingerprint
 
         return runtime_fingerprint(self.name, self._versions())
@@ -172,11 +211,16 @@ _FLOAT_TYPES = ("float", "double", "float16", "bfloat16")
 
 
 class OrtRuntime(Runtime):
+    """ONNX Runtime: ort:cpu (CPU provider), ort:cuda (providers CUDA then CPU) and ort:webgpu (the
+    WebGPU plugin provider on the first matching adapter)."""
+
     def __init__(self, name, options=None):
         super().__init__(name, options)
         self.requested = {"cpu": "cpu", "cuda": "cuda", "webgpu": "gpu"}[self.target]
 
     def unavailable(self):
+        """Why ONNX Runtime cannot run this target here (not installed, CUDA provider unusable, no
+        WebGPU plugin or adapter), or None."""
         try:
             import onnxruntime as ort
         except Exception as exc:
@@ -224,6 +268,22 @@ class OrtRuntime(Runtime):
         return devs[0]
 
     def open(self, data, artifact, *, profile=False):
+        """Create an InferenceSession on the model bytes with this target's providers.
+
+        Args:
+            data: the serialized ONNX model.
+            artifact: the parsed artifact (not read here).
+            profile: when True, enable ONNX Runtime profiling into a temporary directory; the
+                profile path is kept after the first run for residency().
+
+        Returns:
+            A Session whose info holds the loaded providers, the adapter for webgpu and `tf32`
+            for cuda.
+
+        Raises:
+            RuntimeUnavailable: TS621 when the WebGPU provider or adapter is missing.
+            RuntimeFailed: TS636 when ONNX Runtime cannot load the model.
+        """
         import onnxruntime as ort
 
         so = ort.SessionOptions()
@@ -274,6 +334,14 @@ class OrtRuntime(Runtime):
         return s
 
     def residency(self, artifact, session):
+        """Provider per node: all on the CPU for ort:cpu; for cuda and webgpu, every node off target
+        when the provider did not load, else the floating point nodes the profiled run shows on
+        another provider (Memcpy nodes excluded).
+
+        Args:
+            artifact: the parsed ONNX artifact.
+            session: a session from open(), opened with profile=True to read placement.
+        """
         provs = session.info.get("providers", [])
         n = artifact.node_count()
         if self.target == "cpu":
@@ -529,12 +597,17 @@ def _release(*objs) -> None:
 
 
 class TfliteRuntime(Runtime):
+    """LiteRT: the Interpreter (tflite:interp with default delegates, tflite:ref without) and the
+    CompiledModel on the CPU, GPU (default precision or enforce_f32) or NPU with CPU fallback."""
+
     def __init__(self, name, options=None):
         super().__init__(name, options)
         self.requested = ("gpu" if self.target.startswith("gpu") else
                           "npu" if self.target == "npu" else "cpu")
 
     def unavailable(self):
+        """Why LiteRT cannot run this target here (not installed, no NPU option, no GPU adapter
+        seen earlier, no dxcompiler.dll on Windows), or None."""
         try:
             import ai_edge_litert  # noqa: F401
         except Exception as exc:
@@ -568,6 +641,24 @@ class TfliteRuntime(Runtime):
         return it
 
     def open(self, data, artifact, *, profile=False, preserve=False):
+        """Load the model in an Interpreter (interp, ref) or a CompiledModel (cpu, gpu, gpu-f32, npu).
+
+        Args:
+            data: the serialized TFLite model.
+            artifact: the parsed artifact; its graph gives the output shapes and dtypes when
+                `data` is the artifact's own bytes.
+            profile: accepted for the common signature; not read.
+            preserve: Interpreter targets only: keep every intermediate tensor readable.
+
+        Returns:
+            A Session whose info names the engine, and for a CompiledModel holds
+            `fully_accelerated` (and `npu`, the facts from LiteRT's log, for the npu target).
+
+        Raises:
+            RuntimeUnavailable: TS621 when the GPU accelerator finds no GPU adapter.
+            RuntimeFailed: TS636 when the Interpreter cannot load or the CompiledModel cannot
+                compile the model.
+        """
         if self.target in ("interp", "ref"):
             try:
                 it = self._interp(data, preserve)
@@ -666,6 +757,12 @@ class TfliteRuntime(Runtime):
         return sum(p[1] for p in parts), sum(p[2] for p in parts)
 
     def fully_accelerated(self, data: bytes) -> Optional[bool]:
+        """Compile the model as a CompiledModel on the CPU (cpu target) or GPU (other targets) and
+        return is_fully_accelerated(); None when it does not compile.
+
+        Args:
+            data: the serialized TFLite model, often one operator cut by single_op().
+        """
         from ai_edge_litert.compiled_model import CompiledModel
         from ai_edge_litert.gpu_options import GpuOptions
         from ai_edge_litert.hardware_accelerator import HardwareAccelerator as HA
@@ -689,6 +786,14 @@ class TfliteRuntime(Runtime):
                 _note_gpu_log(text)
 
     def residency(self, artifact, session):
+        """Operators off the requested device: none for ref; for interp, operators outside the
+        XNNPACK delegate partitions; for npu, see _npu_residency(); for cpu and gpu, when the model
+        is not fully accelerated, each operator compiled alone that is not fully accelerated.
+
+        Args:
+            artifact: the parsed TFLite artifact.
+            session: a session from open() on it.
+        """
         g = artifact.graph
         n = len(g.ops)
         if self.target == "ref":
@@ -812,7 +917,10 @@ class TfliteRuntime(Runtime):
 # ----------------------------------------------------------------------------- ExecuTorch
 
 class PteRuntime(Runtime):
+    """ExecuTorch runtime (pte:cpu): the program's forward method through executorch.runtime."""
+
     def unavailable(self):
+        """Why executorch.runtime cannot be imported here, or None."""
         try:
             import executorch.runtime  # noqa: F401
         except Exception as exc:
@@ -820,6 +928,19 @@ class PteRuntime(Runtime):
         return None
 
     def open(self, data, artifact, *, profile=False):
+        """Load the program and its forward method.
+
+        Args:
+            data: the serialized .pte program.
+            artifact: the parsed artifact (not read here).
+            profile: accepted for the common signature; not read.
+
+        Returns:
+            A Session whose info lists the delegate backends registered in this runtime build.
+
+        Raises:
+            RuntimeFailed: TS636 when ExecuTorch cannot load the program or its forward method.
+        """
         from executorch.runtime import Runtime as ETRuntime
 
         try:
@@ -840,6 +961,13 @@ class PteRuntime(Runtime):
         return Session(run, info)
 
     def residency(self, artifact, session):
+        """Kernel and delegate calls in the program: with delegates, every portable kernel call is
+        off target; without, every op runs on portable kernels and the requested device is cpu.
+
+        Args:
+            artifact: the parsed .pte artifact.
+            session: a session from open(); its registered backends are compared to the program's.
+        """
         ins = artifact.instructions()
         backends = sorted({i["backend"] for i in ins if i["kind"] == "delegate"})
         r = Residency("delegate " + ", ".join(backends) if backends else "cpu", True,
@@ -865,11 +993,15 @@ class PteRuntime(Runtime):
 # ----------------------------------------------------------------------------- Truestar export
 
 class TstarRuntime(Runtime):
+    """Truestar's own export runner: tstar:reference (IR reference interpreter), tstar:cpu and
+    tstar:cuda (compiled executor)."""
+
     def __init__(self, name, options=None):
         super().__init__(name, options)
         self.requested = "cuda" if self.target == "cuda" else "cpu"
 
     def unavailable(self):
+        """For tstar:cuda without CUDA in torch, a sentence saying so; otherwise None."""
         if self.target == "cuda":
             import torch
 
@@ -878,6 +1010,16 @@ class TstarRuntime(Runtime):
         return None
 
     def open(self, data, artifact, *, profile=False):
+        """Build a Runner on the artifact's export with this target as executor.
+
+        Args:
+            data: accepted for the common signature; the runner is built from `artifact`.
+            artifact: the parsed .tstar artifact.
+            profile: accepted for the common signature; not read.
+
+        Raises:
+            RuntimeFailed: TS636 when the Runner cannot be built for this executor.
+        """
         import torch
 
         from ..export import runner as R
@@ -896,6 +1038,12 @@ class TstarRuntime(Runtime):
         return Session(run, {"executor": self.target})
 
     def residency(self, artifact, session):
+        """Always resident: one executor runs every node, with no partitioning.
+
+        Args:
+            artifact: the parsed .tstar artifact.
+            session: a session from open() (not read).
+        """
         return Residency(self.requested, True, "single executor, no partitioning", artifact.node_count())
 
     def _versions(self):
@@ -905,6 +1053,15 @@ class TstarRuntime(Runtime):
 
 
 def make(name: str, options: Optional[Dict[str, Any]] = None) -> Runtime:
+    """Construct the runtime class for a runtime name's format.
+
+    Args:
+        name: a key of RUNTIMES, for example "ort:cuda".
+        options: runtime options (for example "adapter" or "session_config" for ONNX Runtime).
+
+    Raises:
+        KeyError: when `name` is not a key of RUNTIMES.
+    """
     if name not in RUNTIMES:
         raise KeyError(name)
     fmt = RUNTIMES[name][0]

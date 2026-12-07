@@ -36,6 +36,15 @@ from truestar.kernel import compiler as kcompiler  # noqa: E402
 from truestar.kernel import ir as kir  # noqa: E402
 from truestar.kernel import triton_backend as tb  # noqa: E402
 from truestar.kernel import verify as kverify  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _one_update_kernel_per_param(monkeypatch):
+    """These tests count one update kernel per param: updates of params of one shape, which
+    Lowering._update_bundles joins into one kernel, stay apart here (tests/test_update_bundles.py
+    covers the bundles and their bits)."""
+    if "TRUESTAR_FUSE_SKIP" not in os.environ:
+        monkeypatch.setenv("TRUESTAR_FUSE_SKIP", "updbundles")
 from truestar.train.compiled import CompiledTrainStep  # noqa: E402
 
 

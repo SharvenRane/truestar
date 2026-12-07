@@ -46,6 +46,12 @@ def symbol(name: str) -> sympy.Symbol:
 
     Args:
         name: the symbol name.
+    Example:
+        from truestar import ir
+
+        B = ir.symbol("B")
+        assert str(B) == "B" and (2 * B).subs(B, 3) == 6
+        print(B.is_positive)
     """
     return sympy.Symbol(name, integer=True, positive=True)
 
@@ -217,6 +223,11 @@ def _quasi_affine_equal(a, b) -> bool:
 
 
 def is_const(d: Dim) -> bool:
+    """True when the dim is a plain int (not symbolic).
+
+    Args:
+        d: the dim.
+    """
     return isinstance(d, int)
 
 
@@ -231,6 +242,11 @@ def eval_dim(d: Dim, bindings: Dict[sympy.Symbol, int]) -> int:
 
 
 def dim_str(d: Dim) -> str:
+    """The dim as text.
+
+    Args:
+        d: the dim.
+    """
     return str(d)
 
 
@@ -251,6 +267,13 @@ class TensorType:
     Args:
         dtype: the element type.
         shape: the dims, each an int or a sympy expression.
+    Example:
+        import torch
+        from truestar import ir
+
+        t = ir.TensorType(torch.float32, (ir.symbol("B"), 128))
+        assert t.rank == 2 and str(t) == "f32[B, 128]"
+        print(t)
     """
 
     dtype: torch.dtype
@@ -349,6 +372,20 @@ class IRError(CodedError, Exception):
     Args:
         The arguments are those of ``Exception``: the message.
         code: the TS code of this refusal, keyword only, default None (then the class's ``code``, if any).
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("mul", x, x)])
+        try:
+            ir.grad(prog, ["z"])
+        except ir.IRError as e:
+            assert "not an input or param" in str(e)
+        else:
+            raise AssertionError("an unknown name must be refused")
+        print("ok")
     """
 
     def __init__(self, *args, code: Optional[str] = None):
@@ -367,6 +404,19 @@ class ShapeError(IRError):
         source: where the op came from, printed after ``at:``.
     Attributes:
         code: TS2172, or the TS code the reason names (a shape rule with a code of its own).
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("bad")
+        x = b.input("x", torch.float32, (3,))
+        y = b.input("y", torch.float32, (4,))
+        try:
+            b.op("add", x, y)
+        except ir.ShapeError as e:
+            print("refused:", str(e).splitlines()[0])
+        else:
+            raise AssertionError("adding [3] and [4] must be refused")
     """
 
     code = "TS2172"
@@ -451,33 +501,34 @@ class Program:
         names = set()
         for v in self.inputs + self.params:
             if v.name in names:
-                raise IRError(f"value name defined twice: {v.name}")
+                raise IRError(f"value name defined twice: {v.name}", code="TS2215")
             names.add(v.name)
         for v in self.params:
             data = self.param_data.get(v.name)
             if data is None:
-                raise IRError(f"param @{v.name} has no data")
+                raise IRError(f"param @{v.name} has no data", code="TS2215")
             if tuple(data.shape) != tuple(v.type.shape):
                 raise ShapeError("param", "stored data does not match the declared type",
                                  [(f"@{v.name}", v.type), ("data", tuple(data.shape))])
         for node in self.nodes:
             for x in node.inputs:
                 if x is not None and id(x) not in defined:
-                    raise IRError(f"{node.op} uses {x.ref} before it is defined")
+                    raise IRError(f"{node.op} uses {x.ref} before it is defined", code="TS2215")
             ts = infer_outputs(node.op, [None if x is None else x.type for x in node.inputs], node.attrs)
             if len(ts) != len(node.outputs):
-                raise IRError(f"{node.op} defines {len(node.outputs)} values but its rule gives {len(ts)}")
+                raise IRError(f"{node.op} defines {len(node.outputs)} values but its rule gives {len(ts)}",
+                              code="TS2215")
             for out, t in zip(node.outputs, ts):
                 if not t.same_as(out.type):
                     raise ShapeError(node.op, "stored output type does not match the shape rule",
                                      [("stored", out.type), ("rule", t)], node.source)
                 if id(out) in defined or out.name in names:
-                    raise IRError(f"value defined twice: {out.ref}")
+                    raise IRError(f"value defined twice: {out.ref}", code="TS2215")
                 defined.add(id(out))
                 names.add(out.name)
         for v in self.outputs:
             if id(v) not in defined:
-                raise IRError(f"output {v.ref} is never defined")
+                raise IRError(f"output {v.ref} is never defined", code="TS2215")
 
     def to_text(self, show_params: bool = True, _region: str = "") -> str:
         """The program as text: its signature, symbols, params, one line per node and the return.
@@ -553,6 +604,17 @@ class Builder:
     >>> w = b.param("w", torch.randn(8, 16))
     >>> y = b.op("linear", x, w, None)
     >>> prog = b.build([y])
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("affine")
+        x = b.input("x", torch.float32, ("B", 4))
+        w = b.param("w", torch.ones(2, 4))
+        prog = b.build([b.op("linear", x, w, None)])
+        (y,) = ir.run(prog, torch.ones(3, 4))
+        assert torch.equal(y, torch.full((3, 2), 4.0, dtype=torch.float64))
+        print(prog)
     """
 
     def __init__(self, name: str = "program"):

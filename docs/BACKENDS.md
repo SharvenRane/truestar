@@ -204,7 +204,13 @@ paused and no reboot pending, so the bring your own packages are what ran.
 
 ## The CPU executor's own speed
 
-`CompiledExecutor("cpu")` runs Truestar's numba kernels (kernel/cpu_backend.py). Contractions
+`CompiledExecutor("cpu")` runs Truestar's numba kernels (kernel/cpu_backend.py). From 0.3.1 every
+contraction accumulates in float32 by default: one float32 accumulator per output element from
++0.0, one fused multiply add per product in the flattened reduction order (docs/SEMANTICS.md,
+SEM-MATMUL-4, SEM-CONV2D-5), the same bits at any thread count. Matmuls run in the float32 register
+tiles below, forward convolutions in the float32 conv tiles below, other contractions in the plain
+loop nests. The other tiles keep the 0.3.0 float64 contract and run under `TRUESTAR_CPU_ACC=float64`,
+which reproduces the 0.3.0 bits (CHANGELOG.md, 0.3.1, lists the goldens that changed). Under that switch, contractions
 that are a plain product of two loads (matmul, linear, attention scores, standard convolutions)
 run in the shared kernels of kernel/cpu_shared.py; other bodies get generated tiled loop nests.
 Every element keeps its float64 accumulator and summation order, so the bits are those of the
@@ -212,6 +218,21 @@ plain loop nests from before; NaN results are the one canonical quiet NaN (0x7FC
 as one integer store per element without a branch (kernel/cpu_bits.py). An optimizer update's new
 param and moments are one loop nest, one pass over the param (docs/COMPILER.md, On the CPU).
 `TRUESTAR_CPU_TILE=0` brings back the plain loop nests and their cache keys.
+
+**Float32 matmul tiles (kernel/cpu_mm32.py).** Under the float32 contract a matmul whose
+product is two float32 loads (linear, matmul, bmm, attention scores and values, the training step's
+dX = dY W and dW = dY^T X, a hoisted inner product) runs in register tiles of 16 lanes, one output per
+lane: each lane takes the contract's fused multiply adds for k in order from +0.0, so every element
+has the plain loop nest's bits (tests/test_cpu_mm32.py compares every form with the exact reference
+of tests/cpu_acc_ref.py). A tile is up to 6 rows by 2 panels of 32 columns (24 accumulator
+vectors). A constant linear weight is stored at compile time in column panels (compiler/lower.py
+`_cpu_weight_panels`, at every row count under this contract) and read in place, k in blocks of 128
+whose float32 accumulators are stored and resumed (the same operations per lane); one or few rows
+(decode) take 4 panels per tile. Other weights are copied per task into panels, or, when read along
+k at 16 rows or more, swap roles (the rows of A become the lanes). Measured on the Xeon 8488C, 2
+threads: 64 x 1024 x 1024 on panels 0.53 ms (torch 0.68 ms); S7 mlp_fwd 50.7 to 1.05 ms, decode 5.4
+to 1.09 ms, output shas unchanged (75c33a5f25, 5a0474de02). `TRUESTAR_CPU_TILE=0` keeps the plain
+loop nests.
 
 **Transcendental functions of Truestar's own (kernel/cpu_math.py).** The generated kernels never
 call the C library: exp, expm1, log, tanh, erf, sin and cos are Truestar's float64 functions, made
@@ -227,10 +248,46 @@ vectorized form of cpu_math.exp: in float64 every lane in range is the scalar fu
 scalar function's (about 0.02 percent of the lanes fall back to it). torch's erf GELU of a float32
 value, rounded to float32, runs the same way (gelu32: an erfc fit of Truestar's own, a lane kept
 only when its float32 rounding is certain; 0.15 percent of N(0, 1) inputs fall back to cpu_math.erf).
+The GELU backward's float32(1 + erf(x)) of a float32 x, when that is erf's only use, runs for the row
+in erf1p32: an erf approximation of Truestar's own gives an interval of 1 float32 ulp around erf(x),
+which holds cpu_math.erf's float32 value (within 0.5 + 2^-28 ulp), and a lane is kept when 1 + G
+rounds to one float32 over all of it (on a linear layer's outputs 40 to 75 percent of the lanes); the
+others call cpu_math.erf.
 erf, tanh, expm1, cos and sin are called in a loop of their own, and such a loop stores branch
 free, so LLVM vectorizes the loop itself. Same bits: tests/test_cpu_vexp.py compares the vector exp
-with the scalar function on 12.6 million float64 inputs, and the float32 exp and the GELU on every
-float32 input. `TRUESTAR_CPU_VEXP=0` keeps the scalar loops and their cache keys.
+with the scalar function on 12.6 million float64 inputs, and the float32 exp, the GELU and erf1p32 on
+every float32 input. `TRUESTAR_CPU_VEXP=0` keeps the scalar loops and their cache keys.
+
+**Padded feeds (compiler/lower.py `_pad_feeds`).** A float32 program's 3 x 3 convs on weight blocks
+(resnet's convs at batch 1) used to copy their float32 input into a padded float64 buffer on every
+call, and the tiles on each core then read the half of that copy the other core wrote. The kernel
+that computes the input (the batch norm, add and relu after the conv before, or the max pool) now
+also stores each float32 value it writes, widened, into that padded layout with its zero border
+(kernel/cpu_backend.py `padded_feed`, a second output of the kernel, alive until the conv), and the
+conv reads it in place. Under the float32 contract the copy is float32 (the values as they are),
+read by `conv_f32_KxK` below at any number of output pixels; under `TRUESTAR_CPU_ACC=float64` it is
+the float64 copy of the float64 contract's tiles. The float32 value is still stored for the
+residual add and the downsample.
+The copy holds the values the conv's own copy held, so the bits are the same
+(tests/test_cpu_conv_pad_feed.py). `TRUESTAR_CPU_PAD_FEED=0` keeps the conv's own copy. Measured
+on the Xeon 8488C, 2 threads, resnet18 at batch 1, 3 x 64 x 64, the two programs in one process
+in 31 alternating rounds: median 4.18 ms without, 4.05 ms with (16 feeds; output sha 3cff571d92 both,
+the 0.3.0 float64 contract, still the bits under `TRUESTAR_CPU_ACC=float64`);
+scripts/bench_cpu.py, 4 alternating runs against the commit before: median 5.00 to 4.91 ms.
+
+**Float32 contract convolutions (kernel/cpu_shared.py `conv_f32_KxK`).** A forward 1 x 1, 3 x 3 or
+7 x 7 convolution of a float32 program with a constant weight keeps that weight in float32 blocks
+of 16 output channels (compiler/conv_rules.py `_cpu_acc32_blocks`), and its kernel calls
+`conv_f32_KxK` (kernel/cpu_backend.py `acc32_tiles`, the one predicate that turns a float32
+contraction over to a tile). Each tile holds 8 output pixels of a row (4 x 2 or 2 x 2 for the
+few pixel convs of resnet's deep layers, whose weight lines are prefetched) by 32 output channels
+in registers, one output per lane of a 16 lane float32 vector: per tap two weight vector loads and
+one broadcast per pixel from a float32 padded copy (or the padded feed), then one fused multiply
+add per lane, the channel, kernel row and kernel column in the contract's order. Each lane is the
+loop nest's accumulator, so the bits are those of `TRUESTAR_CPU_TILE=0` at any thread count
+(tests/test_cpu_conv_f32.py compares them with the exact reference of tests/cpu_acc_ref.py).
+Measured on the Xeon 8488C, 2 threads, resnet18 at batch 1, 3 x 64 x 64 (scripts/bench_cpu.py,
+output sha 7883896f1f both): 92 ms in the loop nests, 4.1 ms with these tiles (eager 5.9 ms there).
 
 **Calls from several threads (kernel/cpu_threads.py).** numba runs the parallel loops on one of three
 threading layers. TBB and OpenMP take launches from several Python threads at once; numba's own

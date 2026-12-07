@@ -191,19 +191,19 @@ def compare(mig_dir: str, model_file: Optional[str] = None,
     with open(os.path.join(mig_dir, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     if meta.get("format") != FORMAT:
-        raise ValueError(f"{mig_dir} was not written by truestar migrate-check record")
+        raise ValueError(f"[TS065] {mig_dir} was not written by truestar migrate-check record")
     explicit = model_file is not None
     if not explicit:
         from .bits import UnsafePath, recorded_model_path
 
         if not meta.get("model_file"):
-            raise UnsafePath("the recording names no model file inside its folder; pass --model")
+            raise UnsafePath("[TS021] the recording names no model file inside its folder; pass --model")
         model_file = recorded_model_path(meta["model_file"],
                                          os.path.dirname(os.path.abspath(mig_dir)))
     sha = hashlib.sha256(open(model_file, "rb").read()).hexdigest()
     if sha != meta.get("model_sha256"):
         if not explicit:
-            raise ValueError(f"{model_file} is not the model file the recording was made with "
+            raise ValueError(f"[TS021] {model_file} is not the model file the recording was made with "
                              f"(sha256 differs); pass --model to run another file on purpose")
     rec = rd_load(os.path.join(mig_dir, "eager.tsrec"))
     device = device or rec.device
@@ -377,7 +377,7 @@ def to_text(doc: Dict[str, Any]) -> str:
 
 def run(a) -> int:
     """`truestar migrate-check` (called from truestar.cli)."""
-    from .agent import _envelope, dumps, error_to_agent
+    from .agent import _envelope, dumps, error_to_agent, exception_code
 
     agent = a.format == "agent"
     quiet = contextlib.redirect_stdout(sys.stderr) if agent else contextlib.nullcontext()
@@ -393,12 +393,12 @@ def run(a) -> int:
                 status = doc["status"]
     except Exception as exc:
         if agent:
-            d = error_to_agent("TS021", f"{type(exc).__name__}: {exc}",
+            d = error_to_agent(*exception_code(exc),
                                getattr(a, "model", None))
             d["command"] = "migrate-check"
             print(dumps(d))
         else:
-            print(f"error [TS021]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print("error [{}]: {}".format(*exception_code(exc)), file=sys.stderr)
         return 2
     env = _envelope(status, code)
     env["command"] = "migrate-check " + a.mig_cmd

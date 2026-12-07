@@ -4,6 +4,309 @@ All notable changes are listed here. Versions follow semantic versioning
 (docs/QUALITY_BAR.md, never introduce #9). Numbers come from the dated status log in
 [docs/QUALITY_BAR.md](docs/QUALITY_BAR.md).
 
+## 0.3.1 (2026-12-07)
+
+Speed figures for this release come from the official pass of 2026-12-07 on NVIDIA L40S GPUs (sm_89,
+clock locked at 1500 MHz; the GEMM rows at 1200 MHz for TF32 and 900 MHz for half and float32, where
+the card holds the lock under sustained GEMM load), Linux, PyTorch 2.11.0+cu128, Triton 3.6.0, CUDA
+12.8, driver 620.70, development commit 97e40992, named in the raw files; it is not in the public
+history, and its kernels are the ones this release ships. Every file is QUOTABLE; raw rows in
+results/bench/2026-12-07_97e40992/. Ratio = the best baseline's time (peak memory for A2) over
+Truestar's; WIN at 1.15x or more, LOSS under 0.95x.
+
+| group | wins / ties / losses | 0.3.0 |
+|---|---|---|
+| S1 training step (MLP, transformer, Llama, resnet18) | 3 / 9 / 4 of 16 (losses: resnet18 only, 0.81x to 0.87x) | 0 / 4 / 12 |
+| S2 resnet18 training, convolution backward, vision inference | 1 / 3 / 0 of 4 | 0 / 3 / 1 |
+| S3 attention forward and backward, against deterministic SDPA | 49 / 1 / 0 of 50 | 45 / 1 / 4 |
+| S4 decode attention and decode steps | 28 / 12 / 0 of 40 (geomean 1.46x) | 20 / 17 / 3 |
+| S5 GEMM | 8 / 30 / 4 of 42 | 7 / 31 / 4 |
+| S6 small batch launch | 9 / 0 / 0 of 9 | 7 / 2 / 0 |
+| S7 CPU executor, against torch.compile on the same CPU (2 threads) | 1 / 1 / 2 of 4 | 0 / 0 / 4 |
+| S8 mixture of experts (bfloat16, and float32 strict) | 16 / 7 / 1 of 24 | 16 / 7 / 1 |
+| A1 cold compile and warm start | 8 / 0 / 0 of 8 | 4 / 0 / 4 |
+| A2 peak memory | 16 / 1 / 0 of 17 | 15 / 2 / 0 |
+| A8 data loader | 12 / 0 / 0 of 12 | 12 / 0 / 0 |
+
+Read with: the S3 wins are against PyTorch's deterministic SDPA only; against its fastest, non
+deterministic SDPA the bfloat16 and float16 rows are about 0.85x (geomean), mostly losses. The A1 cold
+wins come from the prebuilt kernel library, which covers sm_89 with Triton 3.6.0 only; elsewhere a cold
+start compiles as in 0.3.0, where all 4 cold rows lost. The largest A2 win (resnet18 at 224 px, batch
+64, 30.9 MiB against 392 MiB) splits the batch, which trades time for memory.
+
+On the project's internal 100 point scorecard (RANKING_0.3.0_FINAL method) this release scores 77.4
+(0.3.0: 74.7): 31.3 measured, from the 11 benchmark groups above, worth 42 points (0.3.0: 28.6), and
+46.1 judged for the 9 groups that have no benchmark, carried unchanged from 0.3.0 and not judged again.
+No measured group is below its 0.3.0 rating. PyTorch 2.11 (83.0) and JAX (79.1) on the same scorecard
+are judged estimates of 2026-11-28, not measured again; Truestar does not beat either overall.
+
+### Summary
+
+- **Declared CPU bit break.** The CPU executor's contractions (matmul, linear, attention,
+  convolution) now accumulate in float32 with one fused multiply add per product, so their output
+  bits differ from 0.3.0. `TRUESTAR_CPU_ACC=float64` gives the 0.3.0 bits back. The why, the rules
+  and every changed golden are in "CPU output bits change in 0.3.1" below; the release hash table is
+  under "Release bits".
+- **Fixed: `update=` could return the wrong tensor (present since 0.3.0).** A program output could be
+  left in the buffer of the tensor `update=` writes in place, and the final copy then overwrote it:
+  `(x * 2, y + 1)` compiled with `update={0: 1}` returned `y + 1` twice.
+- **Faster cold CPU start.** CPU compiles go to worker processes ahead of the first call, the float32
+  matrix product kernels are compiled once instead of at every call site. On one Windows PC a cold
+  `examples/quickstart.py` took about 31 s, where the development tree before this work took about
+  160 s (details below).
+- **Idle CPU compile workers retire after 30 s** (`TRUESTAR_CPU_COMPILE_IDLE`), so a process no longer
+  keeps its idle workers (up to 8, about 300 MB each on Linux) for its whole life after its first
+  CPU compile.
+- Speed work on GPU training, decode, attention, memory and cold start, a CLI that answers
+  `--version`, `--help`, `explain`, `codes` and `switches` without importing torch, and a per release
+  hash record of a fixed CPU corpus. GPU kernels keep every output's bits unless a line below says
+  otherwise.
+
+### Benchmark method changes (declared)
+
+These change how a bench row is timed, not what Truestar computes. A 0.3.1 row is comparable to a
+0.3.0 row only with them in mind.
+
+- Attention (S3, S4 decode): every Truestar attention side is also timed with `outputs="static"` (the
+  output buffers reused across calls, as a captured graph does), next to the default side; the decode
+  bench takes calls per sample from warm calls.
+- Captured sides, Truestar and the baselines alike: a capture that the runtime invalidates during
+  timing is retried once for each side; a second invalidation fails the row.
+- CPU rows (S7) run under the float32 contract; the float64 contract stays measurable with
+  `TRUESTAR_CPU_ACC=float64`.
+
+### Fixed
+
+- `update=` writes the caller's tensor in place only from an index_copy of it or an elementwise step,
+  as documented. In 0.3.0 any step could leave another program output in the target's buffer, where
+  the final copy then overwrote it (the example above). Buffer reuse stays for donated inputs and
+  intermediates.
+- An NVFP4 matmul below sm_90 is refused with TS1890 before Triton compiles anything; it used to fail
+  inside Triton (a CompilationError on sm_86, an abort on sm_89). MXFP4 still runs.
+- Memory planner: outputs stored in another dim order are planned in that order, the linear cross
+  entropy workspace counts its small temporaries, and min cut recompute cuts again at the peak its
+  first cut moves to. The planned peak matches the measured one again on the transformer and
+  attention programs, and the recompute and min cut budgets fit, including cases that failed on
+  0.3.0.
+- Metal: an output stored in another dim order (the encoder layer's attention output viewed through a
+  permute) took the strides of its logical shape; it now takes the stored order's strides.
+- The kernel check's NaN poison reuses cached GPU blocks instead of growing the cache on every check;
+  graphed() names the right input in its CPU input refusal; arithprofile raises its TS1106 refusal
+  outside torch.compile's trace; the compile cache's hash memo and the compiled export executor no
+  longer hold dropped programs and their weights.
+- `truestar check`: an op with a complex result has no error model, so the derived bound skips it (a
+  correct float32 rfft was reported SUSPECT at 4e-08).
+- Distributed first step meeting: only the time the waiting rank actually watched counts as a peer's
+  silence, so a host stall no longer reads as a dead peer.
+- First run: generated CPU kernels no longer print numba's "cannot cache" warning (the first line of
+  the quickstart on a fresh install); the TS020 model file message links an example instead of a
+  folder a pip install does not have; `examples/train_replay.py` starts `runs/a` over on a rerun
+  instead of stopping with a ValueError; one stderr line says when the shared CPU kernels build for
+  the first time.
+
+### Faster, same bits
+
+- Cold GPU start: a library of Triton binaries built ahead of time for common layer configurations
+  (sm_89, Triton 3.6.0) ships as package data (kernel/aotlib.py, `TRUESTAR_AOT=0` turns it off) and
+  Lumen validations ship prebuilt; Triton compile workers and Lumen prebuild workers start during the
+  compile; live CUDA graphs are tracked from import. `scripts/build_aot_library.py --check` and
+  test_aotlib_current say when the library is stale. It is built with Triton line info off and keeps
+  extern libraries by file name, so no build path ships (tests/test_aotlib_hygiene.py).
+- Cold CPU start: the shared CPU kernels are one compiled function per kind and dtype form, built only
+  when a program calls that form; generated kernels with row copies stay in numba's disk cache; a CPU
+  program's first call hands its numba compiles to worker processes ahead of the call
+  (kernel/cpu_procs.py, `TRUESTAR_CPU_COMPILE_WORKERS`; 0 or 1 compiles in the calling process). The
+  float32 matrix product kernels (kernel/cpu_mm32.py) join the worker scheme, and their tile and per
+  thread loops are compiled once and called instead of inlined at every site. On one Windows PC
+  (fresh venv and caches, two runs each) a cold `examples/quickstart.py` took 32.2 s and 30.8 s,
+  against 153.2 s and 174.0 s for the 0.3.1 development tree before this change; the warm run is
+  unchanged at 6 to 7 s. A timing on one machine, not a bench row.
+- The CPU compile workers exit after 30 s without a compile job (`TRUESTAR_CPU_COMPILE_IDLE`, 0 keeps
+  them) and start again on the next compile.
+- Transformer training (S1): K block tuning for full K slab half precision chains, gated by a bit for
+  bit check against the default tile (`TRUESTAR_KBLOCK`); branched replay on by default
+  (`TRUESTAR_BRANCHED_REPLAY`; a recording that fails falls back to the chain recording with a
+  BranchedReplayFallback warning); a capture garbage collection fix; LayerNorm row joins on sm_86
+  only; a one pass cross entropy gradient (`TRUESTAR_CE_GRAD_CAST`); an RMSNorm row sum over a 16 bit
+  gradient in the kernel that reads it.
+- resnet18 mixed precision training (S2): a pooled value is recomputed in its window readers instead
+  of being stored in float32, and a float32 per channel value is recomputed from the 16 bit tensor
+  (`TRUESTAR_FUSE_SKIP=winrecomp,chanrecomp` keeps the old plan); an optimizer update reading a native
+  convolution weight gradient runs in the gradient step's last pass (`TRUESTAR_CONV_TAIL`).
+- Lumen tap conv: Truestar's own PTX implicit GEMM convolution with the Triton tap conv's mma chain,
+  for the measured resnet18 layers and their input gradients (`TRUESTAR_LUMEN_CONV`).
+- Decode (S4): the split K merge runs in the main kernel (`TRUESTAR_SPLITK_MERGE`); sibling linears of
+  up to 16 rows reading one input run as one linear over stacked weights (`TRUESTAR_SIBLING_LINEAR`);
+  a faster static replay of graphed calls.
+- Attention (S3): launch defaults only (float32 split product backward stages and key tile, forward
+  query tile at head dim 64); the sums are unchanged.
+- Memory (A2) and small batch (S6): a one output contraction kernel (the Lumen library slot too) may
+  write its output over a residual its epilogue reads at the output's own index when that value dies
+  there; a bound Lumen launch allocates its output in its own shape, so later in place writes over it
+  are allowed; an in place library slot takes the same bound launch as an ordinary call.
+- Row and epilogue fusions (`TRUESTAR_FUSE_SKIP` names each part), 1 x 1 downsample weights blocked at
+  compile time on the CPU, and the attention backward's stored x3 scalings
+  (`TRUESTAR_ATTENTION_X3_STORED`).
+- The lean launch path calls Triton 3.8.0's C launch directly, as it does on 3.7.1, when a kernel has
+  no scratch memory and Triton's sanitizer is off: a plain (no CUDA graph) training step makes fewer
+  Python calls per launch there. Same kernels, same launch.
+- The range check engine widens a parameter when a node first reads it and drops each value after its
+  last reader; same outputs.
+
+### Changed bits other than the CPU contract
+
+- Float8 kernels on sm_89 widen their operands to float16 (exact) before the dot, because Triton's
+  native Ada float8 dot accumulates at reduced precision. Float8 results on sm_89 change (toward the
+  exact products); other GPUs are unchanged.
+- The float64 CPU functions of 0.3.0 (kernel/cpu_math.py: exp, expm1, log, tanh, erf, sin, cos) stay
+  Truestar's own, and the float32 vector paths added in 0.3.1 (cpu_vexp `gelu32`, `erf1p32`) use
+  them, so no CPU kernel calls the C library's math. log and cos are rewritten from Truestar's own
+  derivation (tools/fit_cpu_math.py fits their polynomials), so CPU results of log, cos, sin (through
+  the cos kernel) and tanh (its small argument cut now derived, 2^-27) may differ from 0.3.0 by up to
+  1 ulp on some inputs. The worst error of log drops from 0.83 to 0.54 ulp; cos, sin and tanh keep
+  theirs. The four elementwise goldens that move are in the golden table below.
+
+### Command line and agents
+
+- `truestar --version`, `--help`, `explain`, `codes` and `switches` answer without importing torch; a
+  bare `truestar` prints help with a place to start; a misspelt command gets "did you mean" and the
+  failing command's own usage line; a carried TS code is kept (TS022 is no longer wrapped in TS021);
+  a torch outside the declared range prints a warning.
+- `truestar codes` is compact by default (filters by name, `--prefix`, `--search`; `--full` keeps the
+  old document) and `explain` accepts `ts10`, `10` or a slug.
+- New `truestar bugreport` writes versions, platform, set switches and the last error to a scrubbed
+  Markdown file.
+- MCP tools carry ToolAnnotations hints and a new `explain_code` tool; agent JSON gives each backend
+  its notes and a parsed diagnosis, and a formula that loses its digits gets `rewrite_formula` as its
+  first next action; paths inside the working directory print relative (`TRUESTAR_PATHS=absolute`
+  keeps them absolute); skipped backends sharing a reason share one line. AGENTS.md and the MCP
+  instructions present Truestar as a compiler and runtime first.
+
+### Docs, records and tests
+
+- Release bits: `scripts/release_bits.py`, docs/BITS_SCOPE.md, docs/release_bits/RECORDED.json and the
+  release-bits workflow hash the outputs of a fixed CPU corpus of small compiled programs per release
+  and fail CI on a difference not declared under "Release bits" in this file. It records what each
+  release gave; it promises nothing about the next one.
+- Cross chip evidence: the five GPU float32 rows of README and docs/CROSS_CHIP.md were measured on
+  development code of 2026-11-24 that became 0.1.0 (not "0.2 code"), and the second run's Ampere GPU
+  was an A10, not an A10G. Their raw fingerprint files are published in
+  results/fingerprint_2026_11_24/. The rows whose raw files are not in this repository say so.
+- Docs from a fresh install walk: the `cpu-kernels` extra for CPU users, the CUDA torch a bare pip
+  install pulls on Linux, `--backends cuda` on a CPU machine, the first compiled call's one time
+  build, Windows shells, and which examples exit 1 by design. Every public name has a docstring with
+  an Example, and every code block in the docs runs as written.
+- rng.py cites Acklam's published inverse normal algorithm without naming another project.
+- Tests: the float16 resnet gradcheck test runs batch 4 at 64 x 64 (batch 2 at 32 x 32 left layer4 a
+  1 x 1 map whose BatchNorm saw 2 values, and a float16 rounding near a ReLU tie flipped masks on
+  some CI runners) and now also asserts that no issue code is raised; one kernel cache per test
+  session, a host memory gate and host_memory marks on the largest tests; the TS780 stray reference
+  test asks for the chain recording by name now that branched replay is the default; the attention
+  x3 stored test skips only where the recompute baseline itself needs more shared memory than the
+  GPU allows.
+
+### Release bits
+
+Differences of the release corpus (`scripts/release_bits.py check --set cpu`, docs/BITS_SCOPE.md)
+from the recorded 0.3.0 hashes. Linux x86_64 and Windows amd64 give this tree the same 8 hashes. With
+`TRUESTAR_CPU_ACC=float64` all 8 equal 0.3.0's.
+
+- `causal_attention`, `conv_pool`, `layernorm_tanh`, `mlp_gelu`, `mlp_grad`, `rmsnorm_gated`, `softmax_head`: the CPU float32 accumulation contract (each case holds a matmul, linear, attention or convolution, now one fma32 per product in the flattened order; see below). `logsumexp_rows`, which has no contraction, keeps its 0.3.0 hash.
+
+### Known issues
+
+- On an A10G (sm_86), Lumen's norm, softmax and row reduction kernels (float32 and half) do not give
+  the same bits as the Triton kernels they stand beside: 26 `bitwise_equal_to_triton` cases of
+  tests/test_lumen_gpu.py fail, and its `test_routing_hook` routes 0 calls where it expects 2. The
+  same cases fail the same way on 0.3.0 on the same GPU.
+- The float8 tests are not skipped on GPUs below sm_89: tests/test_lpgemm.py,
+  tests/test_fp8_block_tiny_scales.py, tests/test_quant_tiles.py and
+  tests/test_quant.py::test_activation_quantizers_are_exact fail there with the TS1890 refusal (float8
+  needs sm_89 or newer). The refusal is the intended behaviour; the tests lack the skip. Same on
+  0.3.0.
+- On hosts with under about 16 GB of free RAM, the first verified call of a resnet18 float16 AdamW
+  step can be refused for host memory (TS1650): the process peaks near 15.8 GB during the float64
+  check. Rerun, or free memory first. The step's outputs were bit identical in all 14 runs of the
+  check; the memory cause is inferred, not reproduced on demand.
+- tests/test_triton_procs.py: 2 tests fail on an A10G with Triton 3.8.0 (the compile workers' early
+  sends); they fail the same way on 0.3.0.
+- Under torch 2.11, tests/test_dtypes.py::test_cast_to_float8_rounds_to_its_grid and
+  ::test_float8_inputs_widen_exactly_and_a_cast_rounds_to_the_grid fail: torch 2.11's float8_e4m3fn
+  cast turns a finite value past the grid into NaN where other torch versions saturate to 448, and
+  Truestar's cast follows torch's. The same two tests fail on 0.3.0 under torch 2.11 and pass on the
+  CI torch (2.14.1). 0.4 gives the cast its own rule (saturate a finite value to 448 on every torch).
+- With transformers 5.26.0, the CUDA tests of tests/test_hf_models.py for the MoE fixtures ergo,
+  kolibri1_1 and qwen4_exp fail (9 cases): the import refuses an experts module with TS943 (an
+  experts class with its own forward over the parent's), the export of one meets a float8 cast it
+  cannot encode (TS2165), and the others find a different set of imported ops than they expect. The
+  same 9 cases fail with the same messages on 0.3.0 on the same machine.
+- tests/test_kernel_tune.py::test_tuning_picks_a_config_and_a_second_process_reuses_it fails under
+  Triton 3.6.0 (the lean launch path is written for Triton 3.7.1); it fails the same way on 0.3.0.
+- The ahead of time kernel library covers sm_89 with Triton 3.6.0 only; on other GPUs or Triton
+  versions a cold process compiles its kernels as before (results are the same either way).
+
+### CPU output bits change in 0.3.1, here is why
+
+What changed. Every contraction of the compiled CPU executor (`CompiledExecutor("cpu")`, the numba
+kernels: matmul, linear, bmm, a convolution window, attention scores and values, the training
+step's dX and dW products) now keeps one float32 accumulator per output element, starting at +0.0,
+and adds each product of its two float32 operands with exactly one fused multiply add,
+`acc = fma(a, b, acc)`, rounded once to float32, in increasing order of the flattened reduction
+index: k = 0 .. K-1 for a matmul, and for a convolution the input channel, kernel row and kernel
+column taken as one index, lexicographically, into one accumulator (no partial sum per channel or
+per kernel row). The float32 result goes to the epilogue (bias, activation) as before. In 0.3.0 the
+same contractions added exact products into float64 accumulators (a convolution nested one float64
+accumulator per level) and rounded to float32 once at the store. The rules are SEM-MATMUL-4 to 7,
+SEM-LINEAR-4, SEM-ATTENTION-6, SEM-CONV2D-5 and SEM-CONV_TRANSPOSE2D-3 of docs/SEMANTICS.md; the
+float32 register tiles (kernel/cpu_mm32.py, the `conv_f32_*` tiles of kernel/cpu_shared.py) keep
+that order in each vector lane.
+
+Why. The float64 contract runs at half the float32 FMA rate of the same cores, so every CPU row of
+the S7 bench lost to torch eager. On 2026-12-06 the float32 contract was made the
+default (docs/QUALITY_BAR.md, P81).
+
+What stays. The bits are deterministic and the same at any thread count: the work is split
+across threads by outputs, never within one sum. Every other sum (row sums, norms, variances, a sum of `x * y` over
+axes both factors share, the order free sums) keeps its float64 accumulator. Each program's first
+call float64 check is unchanged and passes (an attention block, the convs and linears of the tests
+included). The float64 reference interpreter is unchanged.
+
+How to get the 0.3.0 bits. Set `TRUESTAR_CPU_ACC=float64` before compiling (docs/SWITCHES.md): the
+0.3.0 contract, its tiles and its kernel cache keys come back, and every 0.3.0 conformance golden
+keeps its digest (recorded under the case id with `@float64` appended).
+
+Bounds. `gemmbound.enclose_matmul` names both contracts: `cpu_executor_float32` (the any order
+float32 radius) and `cpu_executor_float64`; `cpu_executor` follows `TRUESTAR_CPU_ACC` in the calling
+process. `slopecheck`'s `cpu_linear` tier states gamma_K(2**-24) for the float32 contract and
+`cpu_linear_float64` keeps gamma_K(2**-53). `truestar roundmodel` exports a binary32 accumulator
+by default (docs/ROUNDING_MODEL.md).
+
+Goldens that changed, regenerated by `python scripts/gen_conformance.py` and listed by
+`python scripts/golden_changes.py v0.3.0 --check` (which fails on any changed golden without a
+contraction, other than the four cpu_math cases of the log and cos rewrite; there is none).
+tests/conformance/golden/test_sem_contractions.json changed with the contract, and
+test_sem_elementwise.json in its four cpu_math cases only; the four other files are unchanged. Each
+changed case is a contraction under the float32 contract or one of the cpu_math cases:
+
+| file | case | old sha256 | new sha256 | why |
+|---|---|---|---|---|
+| test_sem_contractions.json | `attention/bool_mask` | `f7fe613b8a5a4fafc5f1eb50cd5d14d8f443976e0629a5d5a67f38d7056aad72` | `ae69bf46077d23638fbc52cb2f5e38f4bfd0901d0734e31d314252caae10c14e` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `attention/gqa_causal_window` | `7caec889b922088fd268367ed02693a4f9298179ccace1986455bd9c1f721b5b` | `96f3153fd9ef9251171c1a15c505f5fb03f2ac9a125421fea5b5510f7dd9b82f` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `conv2d/order_planted` | `-` | `da299f982933ebfafcaeb618103952ee876b065d141ee1fe080bd1cda89d7bd1` | new case: a contraction under the float32 contract |
+| test_sem_contractions.json | `conv2d/pad1_nested` | `1a810535c83ac148262237e5a20da2b6d4f369e89064dc2398db02c9d06c0ca3` | `680819118d1d93a9ba96a2d8975fd45f043e799fdc0cbcbe0ce5f3c917231044` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `conv2d/stride_dilation_groups` | `b1f66dced5abdd6c522258d9f00704915a9216f08681c6dcc5d06145ad02780d` | `cf2a88fe99f219a53e7401c3fbd0683604128b3f17d93df8c6f7d067c38738fc` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `conv_transpose2d/s2_p1_op1` | `26133d1cea198f849a8c6a60bbe8a7447b520536635571f6f0299d528cdf1adc` | `5af17d4b1141a3e8b8d60fbf6a5403acf4a1bd3abebe042b62b5702d3feb611c` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `linear/bias` | `368233b89001540ac8c26f74d12a4d158c53ad36a211d78076fdb0dab99d0e82` | `ea3ab5ac69b819cf23b9921fca8a1fb1f6f217049c939e3e982606bf238a43ee` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `matmul/broadcast` | `11cc6a8ccefc191c35b2f7dcb3c522cca81c9cc8fc9bf19f25279236fbff6feb` | `a4932881502bac7451070b6e2a25b9544848bdd95f1837c94144f62b0bc6a4cf` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `matmul/m37_k300_n130` | `556e9b10a5564bb8f7d740c825cfc2293f1d04b95cf480c00f4fe37e6e945af8` | `ebf0b797c9d5b1e0324d70469659c2d88727c6ff5bb7b6cf4ed4797a05a3e65a` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_contractions.json | `matmul/specials` | `aa9497b125a833b67c58b4e277005347370a8dd73a2e413890c3ff4a6581677f` | `80e2b1dd91ced814bd67d3e510f2d6866503b4eac8e7e5568e55334e19ac8812` | a contraction under the float32 contract (one fma32 per product, flattened order) |
+| test_sem_elementwise.json | `elementwise/cpu_math_cos` | `eb53435f28fa1ac932e87181d2de833a68009a6d4798c583f99489234b145c34` | `4e589b78eeb2e2ae2fa762d22d0d810280e02726d759d6ca01321707e73c7fb5` | cpu_math log and cos rewritten from Truestar's own derivation (at most 1 ulp) |
+| test_sem_elementwise.json | `elementwise/cpu_math_log` | `feb0c2c7b7eacd70494803b2e50898ac9056621ccd2532cba15c9555930130ba` | `79f79a8227b54bc597006fd80d70a6905430f6258d330a63da30fe55e21182b5` | cpu_math log and cos rewritten from Truestar's own derivation (at most 1 ulp) |
+| test_sem_elementwise.json | `elementwise/cpu_math_sin` | `c66fa808e35743810c6941fd9d7c2f96ccf5d6ed054081bd9dfbcb1282f0f936` | `2f37e0a3c08f1b1616afbd08efddf7c7dce57e504c071b05199a49e72b82f35e` | cpu_math log and cos rewritten from Truestar's own derivation (at most 1 ulp) |
+| test_sem_elementwise.json | `elementwise/cpu_math_tanh` | `b9493f63c820a24541bc069a2a9ae0014724b7dbef0141ee81a52352f52dea2a` | `6880c7fc213f11f37d63bd6389d8f11f9a9c2daa919ecca998395a5f66ee8332` | cpu_math log and cos rewritten from Truestar's own derivation (at most 1 ulp) |
+
+New cases recorded under `TRUESTAR_CPU_ACC=float64`, each with the 0.3.0 digest of its case id without the suffix (`conv2d/order_planted@float64` is new with its case): `attention/bool_mask@float64`, `attention/gqa_causal_window@float64`, `conv2d/order_planted@float64`, `conv2d/pad1_nested@float64`, `conv2d/stride_dilation_groups@float64`, `conv_transpose2d/s2_p1_op1@float64`, `linear/bias@float64`, `matmul/broadcast@float64`, `matmul/m37_k300_n130@float64`, `matmul/specials@float64`.
+
 ## 0.3.0 (2026-12-06)
 
 Speed figures for this release: the README "Measured" table, one row per official group (official

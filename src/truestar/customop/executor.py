@@ -74,7 +74,11 @@ class ProgramMismatchError(AssertionError):
 
     Args:
         message: what differed between the fast path and the reference.
+    Attributes:
+        code: TS2240.
     """
+
+    code = "TS2240"
 
 
 # float tolerance of the whole program check, by the lowest precision among the outputs

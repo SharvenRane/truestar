@@ -100,6 +100,19 @@ class Weights:
 
 
 def load_hf_dir(path: str) -> Weights:
+    """Load a Hugging Face llama or qwen2 directory (config.json and .safetensors) as float64 Weights.
+
+    Args:
+        path: the model directory.
+
+    Returns:
+        Weights with every type "source" and the checkpoint tensors kept in `raw`; `cfg.tied` is
+        True when there is no lm_head.weight.
+
+    Raises:
+        LlamaCppError: TS1319 when config.json or the .safetensors files are missing, model_type is
+            not llama or qwen2, the config cannot be read, or a tensor name is not known to the replay.
+    """
     from ..interop.safetensors import load_file
 
     cfg_path = os.path.join(path, "config.json")
@@ -145,6 +158,18 @@ def load_hf_dir(path: str) -> Weights:
 
 
 def load_gguf(path: str) -> Weights:
+    """Load a GGUF's decoded weights as float64 Weights, with the GGUF tensor type of each. For
+    llama, the q and k rows the converter permuted per head are put back in the reference order;
+    q, k and v biases are read too.
+
+    Args:
+        path: the GGUF file.
+
+    Raises:
+        LlamaCppError: TS1319 when the file cannot be read, its architecture is not llama or qwen2,
+            its config or weights cannot be mapped, a bias other than q, k, v is present, or the
+            embed or norm tensor is missing.
+    """
     from ..engines.engine_port import EnginePortError, _gguf_weights, gguf_config, unpermute_rows
 
     try:
@@ -228,6 +253,15 @@ class Replay:
 
 
 def replay(wt: Weights, ids: Sequence[int], kv: str) -> Replay:
+    """Float64 replay of one sequence with its derived bounds: tau per position is FACTOR times the
+    larger relative error of the float32 pass and of the rounded activation pass (floor FLOOR);
+    bound is FACTOR times the larger max absolute error of the two.
+
+    Args:
+        wt: the weights to replay.
+        ids: token ids, teacher forced.
+        kv: the engine's KV cache type ("f16" adds f16 rounding of q, k, v and probabilities).
+    """
     l64 = forward(wt, ids)
     l32 = forward(wt, ids, dt=torch.float32)
     lr = forward(wt, ids, round_acts=True, kv=kv)
@@ -242,6 +276,9 @@ def replay(wt: Weights, ids: Sequence[int], kv: str) -> Replay:
 
 @dataclass
 class Build:
+    """One llama.cpp build: its root, the directory holding libllama, the include directories with
+    llama.h and ggml.h, the llama-quantize and convert_hf_to_gguf.py paths (None when absent) and
+    its version facts."""
     root: str
     lib_dir: str
     include_dirs: List[str]
@@ -254,6 +291,17 @@ _LIB = {"linux": "libllama.so", "darwin": "libllama.dylib", "win32": "llama.dll"
 
 
 def find_build(path: Optional[str] = None) -> Build:
+    """Locate a llama.cpp build: libllama under build/bin, build/src, lib, build/lib or the root,
+    headers under include and ggml/include, then record its version (libllama sha256, git describe,
+    source note).
+
+    Args:
+        path: the source tree or install prefix; TRUESTAR_LLAMA_CPP when None.
+
+    Raises:
+        LlamaCppError: TS1310 when no directory is given, it does not exist, libllama is not found,
+            or llama.h and ggml.h are not found.
+    """
     root = path or os.environ.get("TRUESTAR_LLAMA_CPP")
     if not root:
         raise LlamaCppError("TS1310", "no llama.cpp build given: pass --llama-cpp DIR (a llama.cpp source tree "
@@ -344,6 +392,8 @@ def build_driver(b: Build) -> str:
 
 @dataclass
 class Setting:
+    """One engine setting: threads, batch (also used as ubatch), flash attention, KV cache type and
+    an optional rope base override (0 keeps the file's)."""
     threads: int
     batch: int
     flash: bool
@@ -352,16 +402,20 @@ class Setting:
 
     @property
     def label(self) -> str:
+        """Readable description, for example "threads 4, batch 512, flash attention on, kv f16"."""
         return (f"threads {self.threads}, batch {self.batch}, flash attention {'on' if self.flash else 'off'}, "
                 f"kv {self.kv}" + (f", rope base override {self.rope_base:g}" if self.rope_base else ""))
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict of the setting; rope_freq_base_override is None when not overridden."""
         return {"threads": self.threads, "batch": self.batch, "ubatch": self.batch, "flash_attention": self.flash,
                 "kv_cache": self.kv, "rope_freq_base_override": self.rope_base or None}
 
 
 @dataclass
 class EngineOutput:
+    """What the driver returned for one setting: teacher forced logits per prompt, greedy tokens and
+    their logits per prompt, and the engine's info lines (info, ggml_*, system)."""
     prompt_logits: List[np.ndarray]      # per prompt [T, V] float32
     greedy_tokens: List[List[int]]
     greedy_logits: List[np.ndarray]      # per prompt [NEW, V]
@@ -369,6 +423,18 @@ class EngineOutput:
 
 
 def parse_output(blob: bytes) -> Tuple[int, List[Tuple[int, List[int], np.ndarray]]]:
+    """Parse the driver's logits file: magic TSLC, then version, vocab and item count (little endian
+    uint32), then per item kind, rows, rows int32 tokens and rows x vocab float32 logits.
+
+    Args:
+        blob: the file's bytes.
+
+    Returns:
+        (vocab, items), each item (kind, tokens, logits [rows, vocab]).
+
+    Raises:
+        LlamaCppError: TS1310 when the blob does not start with TSLC.
+    """
     if blob[:4] != b"TSLC":
         raise LlamaCppError("TS1310", "the driver wrote no logits file")
     ver, vocab, n = struct.unpack_from("<III", blob, 4)
@@ -387,6 +453,22 @@ def parse_output(blob: bytes) -> Tuple[int, List[Tuple[int, List[int], np.ndarra
 
 def run_driver(driver: str, gguf_path: str, s: Setting, prompts: Sequence[Sequence[int]], n_new: int,
                timeout: float = 600) -> EngineOutput:
+    """Run the compiled driver on one GGUF under one setting: teacher forced logits for every prompt,
+    then `n_new` greedy steps from each. The context is a multiple of 256, at least 256, that holds
+    the longest prompt plus n_new plus 8.
+
+    Args:
+        driver: path of the driver from build_driver().
+        gguf_path: the GGUF file.
+        s: the engine setting.
+        prompts: token id sequences.
+        n_new: greedy steps per prompt.
+        timeout: seconds before the driver process is stopped.
+
+    Raises:
+        LlamaCppError: TS1310 when the driver exits nonzero, writes no output file, or the output
+            has no TSLC header.
+    """
     ctx = max(256, ((max(len(p) for p in prompts) + n_new + 8 + 255) // 256) * 256)
     lines = [f"threads {s.threads}", f"batch {s.batch}", f"ubatch {s.batch}", f"flash {int(s.flash)}",
              f"ctx {ctx}", f"kv {s.kv}", f"rope_base {s.rope_base!r}"]
@@ -464,6 +546,10 @@ def _num(x) -> Optional[float]:
 
 @dataclass
 class GreedyResult:
+    """Greedy decoding of one prompt under one setting against the float64 replay: the engine's
+    tokens, the first step where the replay picks another token (with the top two gap, the bound
+    and the replay's token there), the worst error over tolerance ratio, and the first step the
+    source weights' replay picks another token."""
     prompt: int
     tokens: List[int]
     first_divergent: Optional[int] = None   # step where the engine's token differs from the float64 replay
@@ -475,6 +561,7 @@ class GreedyResult:
     quant_first: Optional[int] = None      # step where the source weights' replay picks another token
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict; near_tie is None when no step diverged, non finite numbers become None."""
         return {"prompt": self.prompt, "tokens": self.tokens, "first_divergent_step": self.first_divergent,
                 "near_tie": self.near_tie if self.first_divergent is not None else None, "gap": _num(self.gap),
                 "bound": _num(self.bound), "replay_token": self.ref_token, "worst_ratio": _num(self.worst_ratio),
@@ -483,6 +570,9 @@ class GreedyResult:
 
 @dataclass
 class RunResult:
+    """One format under one setting: positions over the derived tolerance, worst ratio, max relative
+    error, teacher forced flips (and near ties), greedy results, error against the source replay
+    and the sha256 of the engine's logits and tokens."""
     format: str
     setting: Setting
     positions: int = 0
@@ -498,6 +588,7 @@ class RunResult:
     info: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict; positions_over_tolerance holds at most 20 entries, n_over the full count."""
         return {"format": self.format, "setting": self.setting.as_dict(), "positions": self.positions,
                 "positions_over_tolerance": self.over[:20], "n_over": len(self.over),
                 "worst_ratio": _num(self.worst_ratio), "max_rel_err": _num(self.max_rel), "flips": self.flips,
@@ -508,6 +599,8 @@ class RunResult:
 
 @dataclass
 class FormatResult:
+    """Every verdict for one GGUF file: its tensor type counts, the runs per setting, conversion
+    findings, the quantization summary, the settings summary and the (code, message) issues."""
     format: str
     path: str
     tensor_types: Dict[str, int]
@@ -518,6 +611,7 @@ class FormatResult:
     issues: List[Tuple[str, str]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict, with every issue as an Issue dict."""
         return {"format": self.format, "path": self.path, "tensor_types": self.tensor_types,
                 "conversion_findings": self.conversion, "quantization": self.quantization,
                 "settings": self.settings, "runs": [r.as_dict() for r in self.runs],
@@ -526,6 +620,8 @@ class FormatResult:
 
 @dataclass
 class LlamaCppReport:
+    """The whole `truestar conform llamacpp` result: target, source checkpoint, build facts, prompts,
+    greedy steps, one FormatResult per file and the wall time in seconds."""
     target: str
     source: Optional[str]
     build: Dict[str, Any]
@@ -536,22 +632,28 @@ class LlamaCppReport:
 
     @property
     def issues(self) -> List[Tuple[str, str]]:
+        """Every (code, message) issue of every format, in format order."""
         return [i for f in self.formats for i in f.issues]
 
     @property
     def codes(self) -> List[str]:
+        """The sorted distinct codes of the issues."""
         return sorted({c for c, _ in self.issues})
 
     @property
     def finding(self) -> bool:
+        """True when a code in FINDINGS (TS1311, TS1312, TS1316) is among the issues."""
         return any(c in FINDINGS for c in self.codes)
 
     def as_dict(self) -> Dict[str, Any]:
+        """JSON ready dict of the report, seconds rounded to 3 decimals."""
         return {"target": self.target, "source": self.source, "llama_cpp": self.build, "prompts": self.prompts,
                 "new_tokens": self.n_new, "formats": [f.as_dict() for f in self.formats],
                 "seconds": round(self.seconds, 3)}
 
     def to_text(self) -> str:
+        """Human readable report: build line, prompts, then per format the quantization, conversion,
+        one OK or DIVERGENT line per setting, the settings summary and the issues, then the status."""
         v = self.build
         out = [f"truestar conform llamacpp: {self.target}" + (f" (source {self.source})" if self.source else ""),
                f"llama.cpp: {v.get('git_describe') or v.get('source_note') or v.get('root')}; ggml "
@@ -602,6 +704,14 @@ def _types(wt: Weights) -> Dict[str, int]:
 
 
 def default_prompts(vocab: int, n: int = 3, length: int = 24, bos: Optional[int] = None) -> List[List[int]]:
+    """Random token prompts from a fixed seed (1310), ids from 3 (0 when vocab is 16 or less) up to vocab.
+
+    Args:
+        vocab: vocabulary size.
+        n: number of prompts.
+        length: tokens per prompt.
+        bos: when given, the first token of the first prompt.
+    """
     rng = np.random.default_rng(1310)
     low = 3 if vocab > 16 else 0
     ps = [[int(x) for x in rng.integers(low, vocab, size=length)] for _ in range(n)]
@@ -611,6 +721,14 @@ def default_prompts(vocab: int, n: int = 3, length: int = 24, bos: Optional[int]
 
 
 def default_settings(threads=DEFAULT_THREADS, batch=DEFAULT_BATCH, flash=DEFAULT_FLASH, kv="f16") -> List[Setting]:
+    """Every combination of threads, batch and flash attention, all with one KV cache type.
+
+    Args:
+        threads: thread counts.
+        batch: batch sizes.
+        flash: flash attention values.
+        kv: the KV cache type of every setting.
+    """
     return [Setting(t, b, fl, kv) for t, b, fl in itertools.product(threads, batch, flash)]
 
 
@@ -619,6 +737,20 @@ Runner = Callable[[str, Setting, List[List[int]], int], EngineOutput]
 
 def check_format(fmt: str, path: str, file_w: Weights, src_w: Optional[Weights], settings: Sequence[Setting],
                  prompts: List[List[int]], n_new: int, runner: Runner) -> FormatResult:
+    """Judge one GGUF file: conversion and quantization against the source (when given), then per
+    setting the engine's teacher forced and greedy logits against the float64 replay, then whether
+    results change with settings. Issues use TS1311 to TS1318.
+
+    Args:
+        fmt: the format label for messages.
+        path: the GGUF file.
+        file_w: the file's decoded weights.
+        src_w: the source checkpoint's weights, or None.
+        settings: the engine settings to run.
+        prompts: token id prompts.
+        n_new: greedy steps per prompt.
+        runner: runs the engine for (path, setting, prompts, n_new).
+    """
     fr = FormatResult(fmt, path, _types(file_w))
     cache: Dict[Tuple[Tuple[int, ...], str], Replay] = {}
     src_cache: Dict[Tuple[int, ...], torch.Tensor] = {}

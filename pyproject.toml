@@ -81,9 +81,10 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "truestar.intref" = ["data/*.json"]
-"truestar.kernel" = ["tcprobe_records.json"]
+"truestar.kernel" = ["tcprobe_records.json", "aotlib/*/*"]
 "truestar.webnn" = ["page.js"]
 "truestar.conform" = ["llamacpp_driver.cpp"]
+"truestar.lumen" = ["shipped/*"]
 
 [tool.ruff]
 target-version = "py310"

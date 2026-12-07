@@ -25,7 +25,7 @@ mpmath = pytest.importorskip("mpmath")
 
 from truestar.kernel import cpu_math as CM  # noqa: E402
 
-BOUND = {"exp": 0.51, "expm1": 1.0, "log": 1.0, "tanh": 2.0, "erf": 2.0, "sin": 1.0, "cos": 1.0}
+BOUND = {"exp": 0.51, "expm1": 1.0, "log": 0.6, "tanh": 2.0, "erf": 2.0, "sin": 1.0, "cos": 1.0}
 REF = {"exp": mpmath.exp, "expm1": mpmath.expm1, "log": mpmath.log, "tanh": mpmath.tanh,
        "erf": mpmath.erf, "sin": mpmath.sin, "cos": mpmath.cos}
 
@@ -175,3 +175,30 @@ def test_tables_come_from_exact_arithmetic():
         t = mpmath.mpf(2) ** (mpmath.mpf(j) / 128)
         assert abs(mpmath.mpf(CM.T_HI[j]) + CM.T_LO[j] - t) < mpmath.mpf(2) ** -104
     assert float(mpmath.log(2)) == CM.LN2_HI + CM.LN2_LO
+
+
+def test_fitted_polynomials_regenerate():
+    """LOG_FIT and COS_FIT are Truestar's own minimax fits: tools/fit_cpu_math.py (a Remez exchange
+    at 60 digits) gives exactly the literals in kernel/cpu_math.py, and their share of the error of
+    log and cos stays far below an ulp."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "tools" / "fit_cpu_math.py"
+    spec = importlib.util.spec_from_file_location("fit_cpu_math", path)
+    fit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fit)
+    out = fit.fits()
+    for name, (coefs, e_exact, e_round) in out.items():
+        assert coefs == tuple(getattr(CM, name)), name
+        assert e_exact <= fit.TARGET and e_round < mpmath.mpf(2) ** -58, name
+
+
+def test_cuts_round_like_the_function():
+    """The cuts of tanh and sin (derived in kernel/cpu_math.py) sit where the main path gives the
+    same value: just past them both agree."""
+    for x in (CM.TANH_ONE, np.nextafter(CM.TANH_ONE, 0.0), 21.0, 19.5):
+        assert CM.tanh64(float(x)) == 1.0 and CM.tanh64(-float(x)) == -1.0
+    for x in (CM.SIN_TINY, np.nextafter(CM.SIN_TINY, 1.0)):
+        assert CM.sin64(float(x)) == float(x)
+    for x in (2.0 ** -27, np.nextafter(2.0 ** -27, 0.0), 1e-300, 5e-324, 0.0, -0.0):
+        assert CM.cos64(float(x)) == 1.0

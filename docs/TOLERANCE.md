@@ -6,8 +6,18 @@ correct code that sums in another order or uses TF32; too loose and it passes br
 reduction and an elementwise add get the same tolerance) or about the device policy.
 
 ```python
+import torch
 import truestar
 
+def my_softmax(x):
+    e = torch.exp(x - x.amax(-1, keepdim=True))
+    return e / e.sum(-1, keepdim=True)
+
+def my_ref(a, b):
+    return a @ b
+
+x, a, b = torch.randn(4, 32), torch.randn(8, 16), torch.randn(16, 4)
+out = a @ b
 truestar.assert_derived_close(lambda x: torch.softmax(x, -1), (x,), my_softmax(x))   # no rtol, no atol
 rep = truestar.close_report(my_ref, (a, b), out)    # the same check, returning the report
 print(rep.ok, rep.message())

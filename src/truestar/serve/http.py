@@ -88,6 +88,12 @@ def _trim(seq, stops: Tuple[bytes, ...], text_of) -> bytes:
 
 
 class Server:
+    """Turns OpenAI style request bodies into engine requests and finished sequences into response bodies.
+
+    Args:
+        engine: the running ``Engine``; its tokenizer encodes prompts and decodes outputs.
+        model_name: the model id reported in responses and by ``/v1/models``.
+    """
     def __init__(self, engine: Engine, model_name: str = "truestar-tiny"):
         self.engine = engine
         self.model_name = model_name
@@ -98,6 +104,19 @@ class Server:
 
     # -- request parsing
     def completion_request(self, body) -> Tuple[Request, Dict]:
+        """Parse a ``/v1/completions`` body into a ``Request``.
+
+        Args:
+            body: the decoded JSON body.
+
+        Returns:
+            The request and an info dict (``seed_assigned``, ``logprobs``, ``stream``).
+
+        Raises:
+            ServeError: TS1404 when the prompt is not one string or one list of token ids, logprobs is
+                not an integer 0..20, or an unsupported parameter is set to a value other than
+                its default.
+        """
         _check_inert(body, ("model", "prompt", "max_tokens", "temperature", "top_p", "seed", "stop", "logprobs",
                             "stream"))
         p = body.get("prompt")
@@ -118,6 +137,18 @@ class Server:
         return r, {"seed_assigned": assigned, "logprobs": lp is not None, "stream": bool(body.get("stream"))}
 
     def chat_request(self, body) -> Tuple[Request, Dict]:
+        """Parse a ``/v1/chat/completions`` body into a ``Request`` with the chat prompt template.
+
+        Args:
+            body: the decoded JSON body.
+
+        Returns:
+            The request and an info dict (``seed_assigned``, ``logprobs``, ``stream``).
+
+        Raises:
+            ServeError: TS1404 when top_logprobs is not an integer 0..20, the messages are malformed, or an unsupported
+                parameter is set to a value other than its default.
+        """
         _check_inert(body, ("model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p",
                             "seed", "stop", "logprobs", "top_logprobs", "stream"))
         t, tp, seed, assigned = _sampling(body)
@@ -138,6 +169,16 @@ class Server:
         return m
 
     def completion_body(self, seq, info) -> Dict:
+        """The ``text_completion`` response for a finished sequence, trimmed at its stop bytes.
+
+        Args:
+            seq: the finished ``Seq``.
+            info: the info dict ``completion_request`` returned.
+
+        Returns:
+            The response dict, with logprobs when asked, usage and a ``truestar`` block (seed, and TS1405
+            when the server assigned the seed).
+        """
         r = seq.req
         text = _trim(seq, r.stop_bytes, self.text_of)
         lp = None
@@ -159,6 +200,15 @@ class Server:
                 "usage": self._usage(seq), "truestar": self._meta(r, info)}
 
     def chat_body(self, seq, info) -> Dict:
+        """The ``chat.completion`` response for a finished sequence, trimmed at its stop bytes.
+
+        Args:
+            seq: the finished ``Seq``.
+            info: the info dict ``chat_request`` returned.
+
+        Returns:
+            The response dict, with per token logprobs when asked, usage and a ``truestar`` block.
+        """
         r = seq.req
         text = _trim(seq, r.stop_bytes, self.text_of)
         lp = None
@@ -183,6 +233,17 @@ class Server:
 
 
 def make_handler(server: Server):
+    """An HTTP request handler class bound to ``server``.
+
+    It answers GET ``/v1/models`` and ``/health`` and POST ``/v1/completions`` and
+    ``/v1/chat/completions`` (streamed as server sent events when the body asks); other paths get 404.
+
+    Args:
+        server: the ``Server`` that parses bodies and builds responses.
+
+    Returns:
+        The ``BaseHTTPRequestHandler`` subclass.
+    """
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 

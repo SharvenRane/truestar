@@ -48,16 +48,19 @@ class TorchModule:
         self.param_names = [n for n, _ in module.named_parameters()]
         keys = [_key(n) for n in self.param_names]
         if len(set(keys)) != len(keys):
-            raise UnsupportedOpError(f"TorchModule {self.name}: two parameter names give the same key {keys}")
+            raise UnsupportedOpError(f"TorchModule {self.name}: two parameter names give the same key {keys}",
+                                     code="TS023")
         self.keys = dict(zip(self.param_names, keys))
         self._cache: Dict[Tuple, Tuple[Program, List[str]]] = {}
 
     @property
     def spec(self) -> Dict[str, Any]:
+        """The parameter specs by key (shape and dtype)."""
         from ..frontend.types import TensorSpec
         return {self.keys[n]: TensorSpec(tuple(p.shape), p.dtype) for n, p in self.module.named_parameters()}
 
     def init(self) -> Dict[str, torch.Tensor]:
+        """Copies of the module's parameters by key."""
         return {self.keys[n]: p.detach().clone() for n, p in self.module.named_parameters()}
 
     def program(self, types, symbols: Dict[str, Tuple[int, Any]]) -> Tuple[Program, List[str]]:
@@ -93,12 +96,13 @@ class TorchModule:
         prog = ir.import_module(self.module, tuple(args), dynamic_shapes=tuple(dyn) if dims else None, name=self.name)
         if prog.key is not None:
             raise UnsupportedOpError(f"TorchModule {self.name} draws random numbers; draw them in the native function "
-                                     "(ops.random) and pass them in")
+                                     "(ops.random) and pass them in", code="TS023")
         by_name = {v.name: v for v in prog.params}
         missing = [n for n in self.param_names if n not in by_name]
         if missing:
             raise UnsupportedOpError(f"TorchModule {self.name}: the imported program has no weight {missing[0]} "
-                                     "(a parameter the forward never reads, or one folded into a constant)")
+                                     "(a parameter the forward never reads, or one folded into a constant)",
+                                     code="TS023")
         weights = [by_name[n] for n in self.param_names]
         rest = [v for v in prog.params if v.name not in self.keys]
         lifted = Program(prog.name, list(prog.inputs) + weights, rest, {v.name: prog.param_data[v.name] for v in rest},

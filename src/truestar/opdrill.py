@@ -103,6 +103,9 @@ def _cpu_copy(t: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class OpRecord:
+    """One ATen op recorded inside a module: its name, overload, CPU copies of its arguments taken
+    before it ran, and CPU copies of its outputs.
+    """
     name: str  # e.g. "aten.addmm.default"
     func: Any  # the OpOverload
     args: Any  # CPU copies taken before the op ran (safe with in place ops)
@@ -158,6 +161,9 @@ def _comparable(r: OpRecord) -> bool:
 
 @dataclass
 class OpResult:
+    """One op of a blamed module compared alone: its error run on the backend with reference inputs, its
+    error inside the module run, where it sits among the module's ops and whether the reference ran it.
+    """
     op: str  # e.g. "aten.addmm.default"
     module: str  # key of the blamed module, e.g. "fc1#0"
     index: int  # 1 based position among the backend's compared ops in that module
@@ -177,6 +183,11 @@ class OpResult:
     kernel: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a dict, without the tensors.
+
+        Returns:
+            The dict.
+        """
         def d(x: Optional[Diff]):
             return None if x is None else {
                 "rel_err": x.rel_err, "max_abs": x.max_abs,

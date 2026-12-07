@@ -300,6 +300,17 @@ Raises:
         an unsupported block).
     ProgramMismatchError: at a verified call, when an output is over its float64 bar and beyond the bound derived
         from the program (an output within that bound is returned with a TS784 warning).
+Example:
+    import torch
+    from truestar import compiler, ir
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Tanh()).eval()
+    x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+    cp = compiler.compile_program(ir.import_module(model, (x,)), "cpu", "float32")
+    (y,) = cp([x])
+    assert y.dtype == torch.float32 and torch.allclose(y, model(x), atol=1e-5)
+    assert cp.report.counts()["fallback"] == 0
+    print(cp.report.counts()["kernel"], "kernel(s)")
 ```
 
 ## CompiledProgram
@@ -327,6 +338,19 @@ Args:
         "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
     memory_dims: symbol values the memory is planned at, a dict, or None (default).
     recompute: False (default), True, "mincut", "offload" or "mincut+offload".
+Example:
+    import torch
+    from truestar import compiler, ir
+
+    b = ir.Builder("affine")
+    x = b.input("x", torch.float32, ("B", 4))
+    w = b.param("w", torch.ones(3, 4))
+    cp = compiler.compile_program(b.build([b.op("relu", b.op("linear", x, w, None))]), "cpu", "float32")
+    assert isinstance(cp, compiler.CompiledProgram)
+    for batch in (1, 5):
+        (y,) = cp([torch.ones(batch, 4)])
+        assert torch.equal(y, torch.full((batch, 3), 4.0))
+    print(y.shape)
 ```
 
 ### CompiledProgram.memory_plan
@@ -502,6 +526,19 @@ Args:
     fp32_precision: the float32 dot product precision, "ieee" by default.
     fp32_precision_source: where that precision comes from, "pinned" by default.
     islands: the float32 islands of a 16 bit program (default empty).
+Example:
+    import torch
+    from truestar import compiler, ir
+
+    b = ir.Builder("affine")
+    x = b.input("x", torch.float32, ("B", 4))
+    w = b.param("w", torch.ones(3, 4))
+    cp = compiler.compile_program(b.build([b.op("tanh", b.op("linear", x, w, None))]), "cpu", "float32")
+    report = cp.report
+    assert isinstance(report, compiler.CompileReport)
+    assert report.program == "affine" and report.device == "cpu" and report.dtype == "float32"
+    assert [k["ops"] for k in report.kernels] == [["linear", "tanh"]]
+    print(report.to_text().splitlines()[0])
 ```
 
 ### CompileReport.from_program
@@ -688,6 +725,12 @@ Args:
     attention_lse: True (default) lets the attention forward also store its rows' log sum exp when the backward
         reads it.
     row_outputs: True (default) stores a row statistic in the kernel that reads the same rows.
+Example:
+    from truestar import compiler
+
+    opts = compiler.Options(device="cpu", deterministic=True)
+    assert opts.dtype == "float32" and opts.memory_reuse and not opts.allow_tf32
+    print(opts.device, opts.deterministic)
 ```
 
 ### Options.kernel_mode
@@ -770,9 +813,22 @@ Args:
     symbol: the batch symbol; None takes the program's one symbol.
     rows: rows per block, or "auto" for the batch in 8 blocks.
 
-Usage (``prog`` an imported program, ``x`` its batch input; not a runnable Example, it needs CUDA):
+Usage on CUDA (``prog`` an imported program, ``x`` its batch input; the Example below runs on the CPU):
     run = split_batch(compile_program(prog, "cuda", "float32", deterministic=True))
     out = run([x])
+Example:
+    import torch
+    from truestar import compiler, ir
+
+    b = ir.Builder("affine")
+    x = b.input("x", torch.float32, ("B", 4))
+    w = b.param("w", torch.randn(3, 4, generator=torch.Generator().manual_seed(0)))
+    cp = compiler.compile_program(b.build([b.op("tanh", b.op("linear", x, w, None))]), "cpu", "float32",
+                                  deterministic=True)
+    run = compiler.split_batch(cp, rows=2)
+    xs = torch.randn(8, 4, generator=torch.Generator().manual_seed(1))
+    assert torch.equal(run([xs])[0], cp([xs])[0])       # four blocks of 2 rows, the bits of one call
+    print("same bits")
 ```
 
 ## BatchSplitError
@@ -784,6 +840,20 @@ TS422: the program cannot be split along the symbol (its structure, or not deter
 
 Args:
     message: the refusal, starting with [TS422] and naming the input, output or option at fault.
+Example:
+    import torch
+    from truestar import compiler, ir
+
+    b = ir.Builder("fixed")
+    x = b.input("x", torch.float32, (2, 4))
+    cp = compiler.compile_program(b.build([b.op("relu", x)]), "cpu", "float32", deterministic=True)
+    try:
+        compiler.split_batch(cp)
+    except compiler.BatchSplitError as e:
+        assert "TS422" in str(e)
+    else:
+        raise AssertionError("a program with no batch symbol must be refused")
+    print("refused")
 ```
 
 ## BatchSplitMismatchError

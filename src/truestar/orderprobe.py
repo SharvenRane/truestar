@@ -56,13 +56,28 @@ OPS = ("sum", "linear", "matmul", "softmax")
 
 
 class OrderProbeError(RuntimeError):
-    """The probe cannot run (unknown op or backend, backend unavailable)."""
+    """The probe cannot run (unknown op or backend, backend unavailable).
+
+    Args:
+        message: the error text.
+        code: TS021 for an unknown op, backend, case or dtype (the default), TS001 for a backend that is
+            not available here; kept as ``.code``.
+    """
+
+    def __init__(self, message: str, code: str = "TS021"):
+        super().__init__(message)
+        self.code = code
 
 
 # ----------------------------------------------------------------------------- trees
 
 
 def leaves(t: Tree) -> List[int]:
+    """The leaf indices of a summation tree, left to right.
+
+    Args:
+        t: the tree (an int leaf or a tuple of subtrees).
+    """
     if isinstance(t, int):
         return [t]
     out: List[int] = []
@@ -81,6 +96,11 @@ def canonical(t: Tree) -> Tree:
 
 
 def depth(t: Tree) -> int:
+    """The depth of a summation tree (0 for a leaf).
+
+    Args:
+        t: the tree.
+    """
     return 0 if isinstance(t, int) else 1 + max([depth(c) for c in t])
 
 
@@ -405,9 +425,9 @@ def make_target(op: str, backend: str, n: int, rows: int = 64, cols: int = 64, d
 def _need(dev):
     import torch
     if dev.startswith("cuda") and not torch.cuda.is_available():
-        raise OrderProbeError("no CUDA device")
+        raise OrderProbeError("no CUDA device", code="TS001")
     if dev.startswith("mps") and not torch.backends.mps.is_available():
-        raise OrderProbeError("no MPS device")
+        raise OrderProbeError("no MPS device", code="TS001")
 
 
 def _sync(dev):
@@ -486,7 +506,7 @@ def _ort_runner(op, dev, n, rows, cols, dtype, col):
         from onnx import TensorProto, helper
         import onnxruntime as ort
     except Exception as exc:
-        raise OrderProbeError(f"ONNX Runtime backend needs onnx and onnxruntime ({exc})")
+        raise OrderProbeError(f"ONNX Runtime backend needs onnx and onnxruntime ({exc})", code="TS001")
     if dtype != "float32":
         raise OrderProbeError("the ONNX Runtime probe runs float32 only")
     X = helper.make_tensor_value_info("x", TensorProto.FLOAT, [rows, n])
@@ -508,7 +528,7 @@ def _ort_runner(op, dev, n, rows, cols, dtype, col):
     prov = ["CUDAExecutionProvider"] if dev.startswith("cuda") else ["CPUExecutionProvider"]
     s = ort.InferenceSession(m.SerializeToString(), providers=prov)
     if prov[0] not in s.get_providers():
-        raise OrderProbeError(f"ONNX Runtime has no {prov[0]} here")
+        raise OrderProbeError(f"ONNX Runtime has no {prov[0]} here", code="TS001")
 
     def run(x):
         out = s.run(None, {"x": x.astype(np.float32)})[0].astype(np.float64)
@@ -711,6 +731,9 @@ def _reconstruct(o: _Oracle) -> Optional[Tree]:
 
 @dataclass
 class OrderResult:
+    """The recovered summation order of one reduction on one backend: the tree, accumulator bits, a
+    description, whether replaying it matched bit for bit, the product model of a matmul and codes.
+    """
     op: str
     backend: str
     n: int
@@ -729,6 +752,11 @@ class OrderResult:
     label: str = ""
 
     def as_dict(self):
+        """The result as a dict, the tree and its depth included.
+
+        Returns:
+            The dict.
+        """
         return {"label": self.label, "op": self.op, "backend": self.backend, "n": self.n, "rows": self.rows, "cols": self.cols,
                 "dtype": self.dtype, "accumulator_bits": self.accumulator_bits,
                 "description": self.description, "verified": self.verified,
@@ -738,6 +766,11 @@ class OrderResult:
                 "codes": self.codes, "notes": self.notes}
 
     def to_text(self) -> str:
+        """The result for a terminal: the order found, or TS963 or TS964 when none was.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         head = (f"[{self.label}] " if self.label else "") + f"{self.backend} {self.op} n={self.n} rows={self.rows}" + (
             f" cols={self.cols}" if self.op in ("linear", "matmul") else "") + f" {self.dtype}"
         lines = [head]
@@ -940,6 +973,14 @@ def explain(a: OrderResult, b: OrderResult, x: Optional[np.ndarray] = None, seed
 
 
 def report_text(results: List[OrderResult]) -> str:
+    """Every result, then for each pair of backends probed on the same reduction why they differ.
+
+    Args:
+        results: the results.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = [r.to_text() for r in results]
     ok = [r for r in results if r.tree is not None]
     for i in range(len(ok)):
@@ -1030,6 +1071,11 @@ def _env() -> Dict:
 
 
 def add_parser(sub) -> None:
+    """Register the ``orderprobe`` subcommand on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("orderprobe", help="recover the summation order (tree) a backend uses for a sum, a "
                                           "matmul's K reduction or a softmax denominator")
     p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
@@ -1080,7 +1126,7 @@ def _run(a) -> int:
             try:
                 r = probe(op, b, n, rows, cols, a.dtype)
             except OrderProbeError as exc:
-                issues.append({"code": "TS001", "message": f"{b}: {exc}"})
+                issues.append({"code": exc.code, "message": f"{b}: {exc}"})
                 if a.format == "text":
                     print(f"{b}: unavailable ({exc})")
                 break

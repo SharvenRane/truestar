@@ -49,7 +49,12 @@ class _Tensor(ctypes.Structure):
 
 
 class EngineError(RuntimeError):
-    """llama.cpp is missing, failed to load the model, or its tensors could not be read."""
+    """llama.cpp is missing, failed to load the model, or its tensors could not be read.
+
+    Args:
+        code: the Truestar code for the failure, a str such as "TS647", kept as `self.code`.
+        message: the error message, a str.
+    """
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -112,6 +117,7 @@ def available() -> Optional[str]:
 
 
 def engine_version() -> str:
+    """The installed engine version as "llama-cpp-python X.Y.Z", or "unknown" when it cannot be read."""
     try:
         from importlib.metadata import version
 
@@ -140,7 +146,18 @@ def devices() -> List[str]:
 
 @dataclass
 class Tap:
-    """One computed graph node."""
+    """One computed graph node.
+
+    Args:
+        index: the position of the node among the recorded taps, an int.
+        name: the ggml tensor name, a str.
+        op: the ggml op description, a str.
+        type_name: the ggml type name of the node, a str such as "f32".
+        ne: the dims in ggml order (innermost first), a tuple of ints.
+        op_params: the raw op parameters as int32 values, a tuple of ints.
+        data: the values as float64 in torch layout (reversed `ne`), a numpy array or None, default
+            None; set for contiguous f32 nodes.
+    """
     index: int
     name: str
     op: str
@@ -151,14 +168,32 @@ class Tap:
 
     @property
     def shape(self) -> Tuple[int, ...]:
+        """The dims in torch layout (outermost first), `ne` reversed."""
         return tuple(int(x) for x in reversed(self.ne))
 
     def op_float(self, i: int) -> float:
+        """Read one op parameter as a float32 value, reinterpreting its int32 bits.
+
+        Args:
+            i: the index into `op_params`, an int.
+        Returns:
+            The value as a Python float.
+        """
         return float(np.array([self.op_params[i]], dtype=np.int32).view(np.float32)[0])
 
 
 @dataclass
 class EngineRun:
+    """The result of one `run`: logits, recorded taps, timing and settings.
+
+    Args:
+        logits: the logits for every position, a float64 numpy array `[T, vocab]` read from float32.
+        taps: the recorded graph nodes in evaluation order, a list of `Tap`, default empty.
+        seconds: the wall time of `llama_decode`, a float, default 0.0.
+        settings: the engine settings used (threads, kv_type, gpu_layers, flash_attention, n_ctx,
+            batch), a dict, default empty.
+        log: the engine log lines collected during the run, a list of str, default empty.
+    """
     logits: np.ndarray  # [T, vocab] float64 (from float32)
     taps: List[Tap] = field(default_factory=list)
     seconds: float = 0.0
@@ -166,6 +201,13 @@ class EngineRun:
     log: List[str] = field(default_factory=list)
 
     def named(self, name: str) -> List[Tap]:
+        """The taps with this ggml tensor name, in evaluation order.
+
+        Args:
+            name: the tensor name, a str.
+        Returns:
+            A list of `Tap`, empty when no node has the name.
+        """
         return [t for t in self.taps if t.name == name]
 
 
@@ -179,7 +221,22 @@ def run(path: str, ids: Sequence[int], *, threads: int = 4, kv_type: str = "f32"
 
     `mutate(tap, array)` is a test hook: it may return a changed array, which is written back into
     the engine's node so every later node computes from it (an injected engine fault). It works
-    only for host memory (the CPU backend)."""
+    only for host memory (the CPU backend).
+
+    Args:
+        path: the GGUF model path, a str.
+        ids: the token ids, a sequence of ints, all decoded in one batch.
+        threads: the CPU thread count for the engine, an int, default 4.
+        kv_type: the KV cache type, "f32" or "f16", default "f32".
+        gpu_layers: the number of layers offloaded to a GPU, an int, default 0.
+        tap: whether to record every computed node through the evaluation callback, a bool, default
+            True; False runs the untouched engine.
+        mutate: the test hook described above, a callable `(Tap, array) -> array or None`, or None,
+            default None; called for contiguous f32 nodes when `tap` is True.
+    Returns:
+        An `EngineRun`. Raises `EngineError` (TS647) when the model, context or decode fails and
+        (TS648) when reading a node fails. Flash attention is always disabled.
+    """
     import time
 
     L, g = _libs()
@@ -289,7 +346,15 @@ def _record(g, t, taps: List[Tap], checked: List[bool], mutate) -> None:
 
 
 def quantize(src: str, dst: str, ftype: str, threads: int = 4) -> None:
-    """The engine's own quantizer (`llama_model_quantize`), for example ftype "Q8_0" or "Q4_K_M"."""
+    """The engine's own quantizer (`llama_model_quantize`), for example ftype "Q8_0" or "Q4_K_M".
+
+    Args:
+        src: the input GGUF path, a str.
+        dst: the output GGUF path, a str.
+        ftype: the quantization type, a str naming a `LLAMA_FTYPE_MOSTLY_*` constant; an unknown one
+            raises `EngineError` (TS651).
+        threads: the thread count for the quantizer, an int, default 4.
+    """
     L, _ = _libs()
     code = getattr(L, f"LLAMA_FTYPE_MOSTLY_{ftype}", None)
     if code is None:
@@ -304,7 +369,16 @@ def quantize(src: str, dst: str, ftype: str, threads: int = 4) -> None:
 
 
 def tokenize(path: str, text: str, add_special: bool = True) -> List[int]:
-    """The engine's own tokenization of `text` with the vocabulary in the GGUF."""
+    """The engine's own tokenization of `text` with the vocabulary in the GGUF.
+
+    Args:
+        path: the GGUF model path, a str; only the vocabulary is loaded.
+        text: the text to tokenize, a str, encoded as UTF-8.
+        add_special: whether the engine adds its special tokens (such as BOS), a bool, default True.
+            Special token text inside `text` is not parsed as special.
+    Returns:
+        The token ids, a list of ints.
+    """
     L, _ = _libs()
     with _LOCK:
         mp = L.llama_model_default_params()

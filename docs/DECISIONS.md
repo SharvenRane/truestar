@@ -14,6 +14,12 @@ silently, and nothing in the output says which ones.
 ## How to use it in 0.3: opt in sampled audit
 
 ```python
+import torch
+from truestar import decisions
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Embedding(100, 32), torch.nn.Linear(32, 100)).to(torch.bfloat16).eval()
+ids = torch.randint(0, 100, (4, 8))                           # a toy bfloat16 next token scorer
 a = decisions.audit(model, (ids,), rate=0.05, samples=16)   # certify a random 5% of the batch entries
 a.rows, a.flips, a.result.certificate                         # which rows, how many flips caught, the certificate
 ```

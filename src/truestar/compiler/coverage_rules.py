@@ -597,5 +597,10 @@ def _cat_rule(L, node):
 
 
 def kind_of_value(v):
+    """The dtype kind of a value, as the lowering classifies it.
+
+    Args:
+        v: the IR value.
+    """
     from .lower import kind_of
     return kind_of(v.type.dtype)

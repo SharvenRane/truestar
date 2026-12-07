@@ -116,7 +116,9 @@ _PRECISION_ORDER = [torch.float64, torch.float32, torch.bfloat16, torch.float16]
 
 class ToleranceError(AssertionError):
     """`truestar.assert_derived_close` failed: the output is further off than a correct implementation of
-    fn can be on these inputs. `report` holds the full CloseReport."""
+    fn can be on these inputs. `report` holds the full CloseReport. Code TS2264."""
+
+    code = "TS2264"
 
     def __init__(self, message: str, report: "CloseReport"):
         super().__init__(message)
@@ -139,13 +141,17 @@ class Policy:
 
     @property
     def u(self) -> float:
+        """Unit roundoff of the working dtype, from UNIT_ROUNDOFF."""
         return UNIT_ROUNDOFF[self.dtype]
 
     @property
     def u_acc(self) -> float:
+        """Unit roundoff of the accumulation dtype, from UNIT_ROUNDOFF."""
         return UNIT_ROUNDOFF[self.accumulate]
 
     def describe(self) -> str:
+        """A comma separated sentence fragment naming the result dtype, the accumulation dtype and,
+        when set, TF32 matmuls or convolutions and reduced precision split K."""
         d = _name(self.dtype)
         parts = [f"{d} results", f"{_name(self.accumulate)} accumulation"]
         if self.tf32_mm or self.tf32_conv:
@@ -157,6 +163,7 @@ class Policy:
         return ", ".join(parts)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The policy as a JSON ready dict: dtype names as strings and the three boolean flags."""
         return {"dtype": _name(self.dtype), "accumulate": _name(self.accumulate),
                 "tf32_matmul": self.tf32_mm, "tf32_conv": self.tf32_conv,
                 "reduced_precision_reduction": self.reduced_precision_reduction}
@@ -233,14 +240,24 @@ class Exceedance:
     tile: int = 16
 
     def allowed(self, n: int) -> int:
+        """How many elements of an output may be excused.
+
+        Args:
+            n: number of elements in the output.
+
+        Returns:
+            0 when n is 0 or less, else the larger of `minimum` and floor(n * per_million / 1e6).
+        """
         return max(int(self.minimum), int(math.floor(n * self.per_million / 1e6))) if n > 0 else 0
 
     def describe(self) -> str:
+        """One line naming the per million rate, the minimum, the cap and the tile of this policy."""
         return (f"bounded exceedance: at most {self.per_million:g} per million elements (at least "
                 f"{self.minimum}) up to {self.cap:g}x their bound, never on tile edges (every "
                 f"{self.tile}), heads, tails or the diagonal")
 
     def as_dict(self) -> Dict[str, Any]:
+        """The four fields as a dict: per_million, minimum, cap and tile."""
         return {"per_million": self.per_million, "minimum": self.minimum, "cap": self.cap,
                 "tile": self.tile}
 
@@ -275,6 +292,14 @@ def _guarded(flat: torch.Tensor, shape: Tuple[int, ...], tile: int) -> torch.Ten
 
 
 def lowest_precision(dtypes) -> torch.dtype:
+    """The dtype with the largest unit roundoff among those in UNIT_ROUNDOFF.
+
+    Args:
+        dtypes: iterable of torch dtypes; ones missing from UNIT_ROUNDOFF are ignored.
+
+    Returns:
+        The dtype with the largest unit roundoff, or torch.float32 when none is in UNIT_ROUNDOFF.
+    """
     fl = [d for d in dtypes if d in UNIT_ROUNDOFF]
     if not fl:
         return torch.float32
@@ -1426,6 +1451,8 @@ class _FastNoise:
 
 
 def prefetch_budget_bytes() -> int:
+    """Bytes of CPU noise the error model may draw ahead: TRUESTAR_VERIFY_PREFETCH_MB (default
+    PREFETCH_MB, negatives clamp to 0) times 2**20; an unparsable value falls back to PREFETCH_MB."""
     import os
     try:
         return int(max(0.0, float(os.environ.get("TRUESTAR_VERIFY_PREFETCH_MB", PREFETCH_MB))) * 2 ** 20)
@@ -1521,6 +1548,12 @@ def _error_mode(pol: Policy, gen: Dict[str, torch.Generator], seed: int,
             schema = func._schema
             leaves = _leaves(out)
             if not any(t.dtype == torch.float64 for t in leaves):
+                if any(t.is_complex() for t in leaves) and not clean:
+                    # a complex result (torch.fft) has no error model: count the op as unknown, so
+                    # the derived bound is not applied, rather than taking it as exact (sigma 0
+                    # made a correct float32 rfft SUSPECT at 4e-08, TS017)
+                    packet = str(func.overloadpacket)
+                    unknown[packet] = unknown.get(packet, 0) + 1
                 return out
             if any(t.numel() * t.element_size() >= GUARD_MIN_BYTES for t in leaves):
                 _guard_memory()
@@ -2201,7 +2234,9 @@ def _derive_runs(fn, args, kwargs, device, pol: Policy, samples: int, seed: int,
 class NondeterministicReferenceError(ValueError):
     """derive: two float64 runs of fn on the same inputs differ by more than rounding can explain
     (random numbers, dropout in training mode, state that fn updates): a tolerance derived from
-    such runs would absorb that difference and pass almost anything (audit H2)."""
+    such runs would absorb that difference and pass almost anything (audit H2). Code TS2263."""
+
+    code = "TS2263"
 
 
 # Two float64 runs of a deterministic fn may still differ by float64 rounding (atomics on a GPU),
@@ -2258,6 +2293,7 @@ def _check_deterministic(ref, again, sigma) -> None:
 
 
 def clear_cache() -> None:
+    """Drop every cached Tolerance from the process wide derive cache."""
     _CACHE.clear()
 
 
@@ -2266,6 +2302,10 @@ def clear_cache() -> None:
 
 @dataclass
 class OutputReport:
+    """The check verdict for one output tensor: whether it passed, the worst element with its error,
+    ratio to its bound and ulps, the RMS ratio, counts of bad, non finite mismatched and unresolved
+    elements, and the elements excused under bounded exceedance."""
+
     index: int
     shape: Tuple[int, ...]
     ok: bool
@@ -2286,6 +2326,7 @@ class OutputReport:
     excused: List[Tuple[Tuple[int, ...], float]] = field(default_factory=list)  # (index, ratio)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict; non finite floats become None and tuples become lists."""
         def num(x):
             return x if isinstance(x, (int, float)) and math.isfinite(x) else None
         return {"index": self.index, "shape": list(self.shape), "ok": self.ok,
@@ -2302,6 +2343,9 @@ class OutputReport:
 
 @dataclass
 class CloseReport:
+    """The result of checking every output against a Tolerance: the overall verdict, the policy, one
+    OutputReport per output, timings, notes and the exceedance policy applied, if any."""
+
     ok: bool
     policy: Policy
     outputs: List[OutputReport]
@@ -2329,12 +2373,17 @@ class CloseReport:
 
     @property
     def worst(self) -> Optional[OutputReport]:
+        """The failing output ranked by shape mismatch, then non finite mismatches, then worst ratio;
+        among all outputs when none fails; None when there are no outputs."""
         bad = [o for o in self.outputs if not o.ok]
         pool = bad or self.outputs
         return max(pool, key=lambda o: (o.shape_mismatch, o.nonfinite_mismatch, o.worst_ratio)) \
             if pool else None
 
     def message(self) -> str:
+        """A human readable verdict: on a pass, the worst element's ratio, ulps and RMS ratio; on a
+        failure, each failing output's mismatch, bad element counts, RMS excess and location, then the
+        hint and the policy."""
         if self.ok:
             w = self.worst
             extra = "" if w is None else (f" (worst element {w.worst_ratio:.2f} of its bound, "
@@ -2377,6 +2426,7 @@ class CloseReport:
         return msg
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict, including every output's dict and `message()`."""
         return {"ok": self.ok, "policy": self.policy.as_dict(),
                 "outputs": [o.as_dict() for o in self.outputs], "hint": self.hint,
                 "consistent_with_noise": self.consistent_with_noise,
@@ -2571,6 +2621,16 @@ def close_report(fn: Callable, inputs, out, *, dtype=None, tf32: Optional[bool] 
 
     Returns:
         A CloseReport with ``ok``, the derived policy and a report per output.
+    Example:
+        import torch
+        import truestar
+
+        x = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
+        good = truestar.close_report(torch.tanh, x, torch.tanh(x))
+        assert good.ok
+        bad = truestar.close_report(torch.tanh, x, torch.tanh(x) * 1.01)
+        assert not bad.ok                          # never raises; the report says why
+        print(good.ok, bad.ok)
     """
     outs = [t for t in flatten_tensors(out)]
     groups = _output_groups(fn, _as_tuple(inputs), dict(kwargs or {}), outs)

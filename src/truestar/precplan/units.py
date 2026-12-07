@@ -54,10 +54,25 @@ class PlanError(RuntimeError):
 
     Args:
         message: the error text, with its TS code when it has one.
+    Attributes:
+        code: the TS code the message starts with (TS666, TS669), else TS021.
     """
+
+    def __init__(self, message: str = ""):
+        super().__init__(message)
+        lead = message[:6].rstrip(":") if isinstance(message, str) else ""
+        self.code = lead if lead.startswith("TS6") else "TS021"
 
 
 def kind_of(mod: nn.Module) -> str:
+    """The unit kind of a module: ``linear``, ``conv``, ``matmul`` (holds matmuls, such as attention) or ``other``.
+
+    Args:
+        mod: the module.
+
+    Returns:
+        The kind.
+    """
     if type(mod) is nn.Linear or (isinstance(mod, nn.Linear) and not mod._modules):
         return "linear"
     if isinstance(mod, _CONV):
@@ -68,6 +83,15 @@ def kind_of(mod: nn.Module) -> str:
 
 
 def candidates_for(kind: str) -> Tuple[str, ...]:
+    """The precisions a unit of ``kind`` may take.
+
+    Args:
+        kind: the unit kind from ``kind_of``.
+
+    Returns:
+        Every precision for ``linear``; fp32, tf32, bf16 and fp16 for ``conv`` and ``matmul``; fp32,
+        bf16 and fp16 otherwise.
+    """
     if kind == "linear":
         return PRECISIONS
     if kind in ("conv", "matmul"):
@@ -76,6 +100,14 @@ def candidates_for(kind: str) -> Tuple[str, ...]:
 
 
 def int4_spec(in_features: int) -> Optional[str]:
+    """The int4 quantization spec with the largest group (128, 64 or 32) that divides ``in_features``.
+
+    Args:
+        in_features: the input width of the Linear layer.
+
+    Returns:
+        The spec such as ``"int4:g128"``, or None when no group size divides it.
+    """
     for g in (128, 64, 32):
         if in_features % g == 0:
             return f"int4:g{g}"
@@ -83,13 +115,25 @@ def int4_spec(in_features: int) -> Optional[str]:
 
 
 def quant_spec(p: str, in_features: int) -> Optional[str]:
+    """The quantization spec for a quantized precision of a Linear layer.
+
+    Args:
+        p: ``"int8w"``, ``"fp8"`` or ``"int4w"``.
+        in_features: the input width of the Linear layer.
+
+    Returns:
+        The spec, or None for int4 when no group size divides ``in_features``.
+
+    Raises:
+        ValueError: for any other precision (an internal error).
+    """
     if p == "int8w":
         return "int8"
     if p == "fp8":
         return "fp8_e4m3:channel"
     if p == "int4w":
         return int4_spec(in_features)
-    raise ValueError(p)
+    raise ValueError(f"internal error: {p} is not a quantized precision")
 
 
 def make_quant(base: nn.Linear, p: str, name: str) -> nn.Module:
@@ -154,6 +198,21 @@ def _numel(obj: Any) -> int:
 
 
 def materialize(obj: Any, dt: torch.dtype, device, gen: torch.Generator) -> Any:
+    """Build real inputs from a recorded argument spec.
+
+    A ``("__float__", shape, std)`` placeholder becomes normal random values times ``std`` (1 when
+    ``std`` is NaN or not positive) in ``dt``; recorded tensors are moved to ``device``; tuples, lists
+    and dicts are rebuilt; anything else is returned as is.
+
+    Args:
+        obj: the spec.
+        dt: the dtype of the random tensors.
+        device: where tensors are put.
+        gen: the random generator.
+
+    Returns:
+        The inputs.
+    """
     if isinstance(obj, tuple) and len(obj) == 3 and obj[0] == "__float__":
         std = obj[2] if obj[2] == obj[2] and obj[2] > 0 else 1.0
         return (torch.randn(obj[1], generator=gen, device=device) * std).to(dt)
@@ -210,6 +269,20 @@ class Unit(nn.Module):
             return getattr(base, name)
 
     def variant(self, p: str) -> nn.Module:
+        """The module that runs this unit in precision ``p``, built on first use and kept.
+
+        fp32 and tf32 use the base module, bf16 and fp16 a converted copy, and the quantized precisions
+        a quantized Linear layer.
+
+        Args:
+            p: the precision.
+
+        Returns:
+            The module.
+
+        Raises:
+            PlanError: when a quantized precision is asked of a unit that is not a Linear layer.
+        """
         v = self.variants.get(p)
         if v is None:
             if p in ("fp32", "tf32"):
@@ -224,6 +297,18 @@ class Unit(nn.Module):
         return v
 
     def forward(self, *args, **kwargs):
+        """Run the unit in its active precision, casting the inputs to that precision's storage dtype.
+
+        The first call records the unit's execution order and argument spec. tf32 turns TF32 matmuls on
+        for the call and off after.
+
+        Args:
+            *args: the module's positional arguments.
+            **kwargs: the module's keyword arguments.
+
+        Returns:
+            What the variant module returns.
+        """
         self.calls += 1
         if self.record is not None and self.order is None:
             self.order = self.record(self)
@@ -243,6 +328,14 @@ class Unit(nn.Module):
         return mod(*args, **kwargs)
 
     def kernel_checks(self, p: str) -> List[Any]:
+        """The exact kernel checks recorded by the quantized variant for ``p``.
+
+        Args:
+            p: the precision.
+
+        Returns:
+            The checks; empty when the variant is not built or records none.
+        """
         v = self.variants.get(p)
         return list(getattr(v, "checks", []) or [])
 
@@ -265,10 +358,20 @@ class Wrapped:
     tie_reasons: Dict[int, str] = field(default_factory=dict)
 
     def set(self, assign: Dict[str, str]) -> None:
+        """Set the active precision of every unit; units not in ``assign`` run in fp32.
+
+        Args:
+            assign: the precision per unit name.
+        """
         for n, u in self.units.items():
             u.active = assign.get(n, "fp32")
 
     def ordered(self) -> List[str]:
+        """The unit names in execution order; units never called come last.
+
+        Returns:
+            The names.
+        """
         return sorted(self.units, key=lambda n: (self.units[n].order is None, self.units[n].order or 0))
 
 

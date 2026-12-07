@@ -297,10 +297,19 @@ def lifted_paths() -> Optional[set]:
 
 
 def lifted_classes() -> Optional[set]:
+    """Module classes whose MoE refusal an active ``lowered`` context lifts (None outside one)."""
     return getattr(_state, "classes", None)
 
 
 def reason_for(path: str) -> Optional[str]:
+    """Why the MoE lowering did not cover a module, when it recorded a reason.
+
+    Args:
+        path: the module path.
+
+    Returns:
+        The reason, or None.
+    """
     reasons = getattr(_state, "reasons", None) or {}
     return reasons.get(path)
 

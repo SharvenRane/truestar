@@ -104,7 +104,7 @@ def _kernels():
     try:
         import numba
     except ImportError as exc:     # pragma: no cover - numba is in the test extra
-        raise RuntimeError("certified_order_free_sum needs numba (pip install truestar[cpu-kernels]); "
+        raise RuntimeError("[TS022] certified_order_free_sum needs numba (pip install truestar[cpu-kernels]); "
                            "ordersum.order_free_sum computes the same bits without it") from exc
 
     @numba.njit(fastmath={"reassoc"}, cache=False)

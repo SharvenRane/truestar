@@ -55,7 +55,7 @@ class BackwardOpFault(TorchDispatchMode):
                  node: Optional[str] = None, ramp: float = 0.0):
         super().__init__()
         if kind not in ("scale", "row_leak"):
-            raise ValueError(f"unknown backward fault kind {kind}")
+            raise ValueError(f"[TS023] unknown backward fault kind {kind}")
         self.op = str(op)
         self.device_type = device_type
         self.amount = amount

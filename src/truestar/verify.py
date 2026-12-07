@@ -371,7 +371,7 @@ def verify(reference: Callable, candidate: Callable, example_inputs,
     results = []
     for p in protocols:
         if p not in PROTOCOLS:
-            raise ValueError(f"unknown protocol {p!r}; known: {', '.join(PROTOCOLS)}")
+            raise ValueError(f"[TS021] unknown protocol {p!r}; known: {', '.join(PROTOCOLS)}")
         with compile_guard():
             results.append(run_protocol(p, reference, candidate, mk, dev))
     return VerifyReport(rep, results, candidate_kind)
@@ -383,7 +383,7 @@ def load(ref_path: str, cand_path: Optional[str], device=None, compile_mode: Opt
     files. Without `cand_path` the candidate is torch.compile(reference) (`compile_mode` required)."""
     if cand_path is None and compile_mode is None:
         raise KC.KernelFileError("give a candidate file, or --compile MODE to judge "
-                                 "torch.compile's output for the reference")
+                                 "torch.compile's output for the reference", code="TS021")
     mod = KC._load(ref_path, "vref")
     if not hasattr(mod, "get_inputs"):
         raise KC.KernelFileError(f"{ref_path} must define get_inputs()")
@@ -439,7 +439,7 @@ def run(a) -> int:
                          candidate_name=os.path.basename(a.candidate or a.reference) + (
                              "" if a.candidate else " (compiled)"))
         except KC.KernelFileError as exc:
-            failure = ("TS020", str(exc))
+            failure = (exc.code, str(exc))
         except Exception as exc:
             failure = ("TS021", f"{type(exc).__name__}: {exc}")
     if failure is not None:

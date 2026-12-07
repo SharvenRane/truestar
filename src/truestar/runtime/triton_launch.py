@@ -221,9 +221,18 @@ class PreparedKernel:
 
     @property
     def binary_hash(self) -> str:
+        """The compiled kernel's hash."""
         return self.compiled.hash
 
     def pack(self, *args) -> list:
+        """The launch arguments in parameter order: data pointers for tensors, defaults for constants.
+
+        Args:
+            *args: the kernel's arguments.
+
+        Returns:
+            The list.
+        """
         out = []
         for sl in self._slots:
             if isinstance(sl, int):

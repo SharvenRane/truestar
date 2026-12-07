@@ -36,6 +36,21 @@ from .translate import T, Translator, _region, is_tensor
 
 
 def emit_checkpoint(tr: Translator, args: List[Any], kwargs: Dict[str, Any], e, scope):
+    """Translate ``ops.checkpoint(fn, *args)``: a ``custom_grad`` node whose backward recomputes ``fn``.
+
+    Args:
+        tr: the translator.
+        args: the call's arguments, the function first.
+        kwargs: the keyword arguments.
+        e: the call's syntax node, for errors.
+        scope: the enclosing scope.
+
+    Returns:
+        The output value (inlined when nothing is captured).
+
+    Raises:
+        FrontendError: when no function is given, or it does not return one floating point tensor.
+    """
     from .function import NativeFunction
 
     if not args:

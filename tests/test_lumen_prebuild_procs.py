@@ -22,10 +22,13 @@ def _cache(tmp_path, monkeypatch):
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("TRUESTAR_LUMEN_DISK_CACHE", raising=False)
     monkeypatch.delenv("TRUESTAR_LUMEN_PREBUILD", raising=False)
+    monkeypatch.setenv("TRUESTAR_AOT", "0")     # build every schedule (the shipped ones: test_aotlib.py)
     monkeypatch.setattr(driver, "arch", lambda device=0: "sm_89")
     g32._cache.clear()          # kernels an earlier test compiled in this process
+    g32.close_prebuild_pool()   # workers an earlier test started carry its environment (TRUESTAR_AOT)
     yield tmp_path
     g32._cache.clear()
+    g32.close_prebuild_pool()
 
 
 def _count_checks(monkeypatch):

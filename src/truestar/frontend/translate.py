@@ -57,6 +57,7 @@ class T:
 
     @property
     def type(self) -> TensorType:
+        """The TensorType (dtype and shape) of the wrapped IR value."""
         return self.v.type
 
     def __repr__(self):
@@ -64,11 +65,17 @@ class T:
 
 
 class Undefined:
+    """A name whose value is not defined at this point, for example one assigned in only one branch of a
+    data dependent if or only inside a loop. ``reason`` is the message raised when it is read.
+    """
     def __init__(self, reason: str):
         self.reason = reason
 
 
 class BoundMethod:
+    """A tensor method looked up but not yet called, such as ``x.sum``: ``obj`` is the tensor and ``name``
+    the method name, resolved when the call is translated.
+    """
     def __init__(self, obj: T, name: str):
         self.obj = obj
         self.name = name
@@ -84,14 +91,29 @@ MISSING = object()
 
 
 def is_tensor(v) -> bool:
+    """Whether v is a translation tensor (a T).
+
+    Args:
+        v: any translation value.
+    """
     return isinstance(v, T)
 
 
 def is_dim(v) -> bool:
+    """Whether v is a sympy expression, the form a symbolic dim takes during translation.
+
+    Args:
+        v: any translation value.
+    """
     return is_a(v, "Basic")
 
 
 def is_number(v) -> bool:
+    """Whether v is a bool, int, float or symbolic dim.
+
+    Args:
+        v: any translation value.
+    """
     return isinstance(v, (bool, int, float)) or is_dim(v)
 
 
@@ -111,6 +133,14 @@ class Scope:
         self.loop_depth = loop_depth
 
     def lookup(self, name: str):
+        """The value bound to name in this scope or the nearest enclosing one.
+
+        Args:
+            name: the variable name.
+
+        Returns:
+            The value, or MISSING when no scope in the parent chain binds it.
+        """
         s = self
         while s is not None:
             if name in s.vars:
@@ -187,6 +217,12 @@ def assigned_names(stmts: Sequence[ast.stmt]) -> List[str]:
 
 
 def always_returns(stmts: Sequence[ast.stmt]) -> bool:
+    """Whether the statements end in a return on every path: the last one is a return, or an if whose
+    body and else both always return.
+
+    Args:
+        stmts: the statements of one block.
+    """
     if not stmts:
         return False
     last = stmts[-1]
@@ -228,13 +264,28 @@ class FunctionSource:
         self.cells = dict(zip(fn.__code__.co_freevars, fn.__closure__ or ()))
 
     def line_of(self, node: ast.AST) -> int:
+        """The line number of node in the file.
+
+        Args:
+            node: an AST node of the parsed function (line 1 when it has no lineno).
+        """
         return self.start + getattr(node, "lineno", 1) - 1
 
     def source_line(self, node: ast.AST) -> str:
+        """The source line of node without its newline, or "" when the line is out of range.
+
+        Args:
+            node: an AST node of the parsed function.
+        """
         i = getattr(node, "lineno", 1) - 1
         return self.lines[i].rstrip("\n") if 0 <= i < len(self.lines) else ""
 
     def segment(self, node: ast.AST) -> str:
+        """The source text of node, or ``ast.unparse(node)`` when the segment cannot be recovered.
+
+        Args:
+            node: an AST node of the parsed function.
+        """
         try:
             s = ast.get_source_segment(self.text, node)
         except Exception:
@@ -242,13 +293,37 @@ class FunctionSource:
         return s if s else ast.unparse(node)
 
     def where(self, node: ast.AST) -> str:
+        """``file:line in name: source line`` for node, the source location stored on emitted ops.
+
+        Args:
+            node: an AST node of the parsed function.
+        """
         return f"{self.file}:{self.line_of(node)} in {self.name}: {self.source_line(node).strip()}"
 
     def error(self, node: ast.AST, message: str, cls=FrontendError, **kw) -> FrontendError:
+        """An error (not raised) carrying the function name, file, line, column and source line of node.
+
+        Args:
+            node: the AST node to locate the error at.
+            message: the error message.
+            cls: the FrontendError subclass to build.
+            **kw: extra keyword fields for the error, such as code, op, operands or suggestion.
+
+        Returns:
+            The error instance.
+        """
         return cls(message, function=self.name, file=self.file, line=self.line_of(node),
                    col=getattr(node, "col_offset", 0) + self.indent, source_line=self.source_line(node), **kw)
 
     def resolve_global(self, name: str):
+        """Resolve a free name: closure cells, then the function's globals, then builtins.
+
+        Args:
+            name: the identifier.
+
+        Returns:
+            The value, or MISSING when it is not found or its closure cell is empty.
+        """
         if name in self.cells:
             try:
                 return self.cells[name].cell_contents
@@ -399,6 +474,13 @@ class RandomSites:
         return self.key
 
     def ordinal(self, node: ast.AST, kind: str) -> int:
+        """The index of node among the ops of this kind in the current function path, assigned when node is
+        seen in that path and reused for it afterwards.
+
+        Args:
+            node: the AST node of the call.
+            kind: the op name the counter is kept for.
+        """
         path = "/".join(self.path)
         k = self.ordinals.get((path, id(node)))
         if k is None:
@@ -408,6 +490,21 @@ class RandomSites:
         return k
 
     def site(self, tr: "Translator", node: ast.AST, kind: str, name: Optional[str]) -> str:
+        """The site name of a random op, recorded so that a second op on the same site is refused.
+
+        Args:
+            tr: the translator, used to build errors and locate the line.
+            node: the AST node of the call.
+            kind: the op name.
+            name: the ``name=`` argument of the call, or None to number the op by its ordinal.
+
+        Returns:
+            ``<path>/<name or kind#k>`` followed by ``[i]`` for each enclosing unrolled loop.
+
+        Raises:
+            FrontendError: TS2173 (code ``type_error``) when name is not a non empty string without '/', or
+                (code ``duplicate_site``) when a different op already used the site.
+        """
         if name is not None and (not isinstance(name, str) or not name or "/" in name):
             raise tr.err(node, f"name= must be a non empty string without '/', got {name!r}", code="type_error")
         base = name if name is not None else f"{kind}#{self.ordinal(node, kind)}"
@@ -422,6 +519,9 @@ class RandomSites:
 
 
 class Translator:
+    """Translates the statements and expressions of one user function into IR ops on a Builder.
+    ``depth`` counts the inlined call nesting and ``rng`` holds the random op sites of the program.
+    """
     def __init__(self, src: FunctionSource, depth: int = 0, rng: Optional[RandomSites] = None):
         self.src = src
         self.depth = depth
@@ -430,6 +530,14 @@ class Translator:
     # -------------------------------------------------------------- errors and emission
 
     def err(self, node, message, cls=FrontendError, **kw):
+        """An error located at node, built by FunctionSource.error (returned, not raised).
+
+        Args:
+            node: the AST node to locate the error at.
+            message: the error message.
+            cls: the FrontendError subclass to build.
+            **kw: extra keyword fields for the error.
+        """
         return self.src.error(node, message, cls, **kw)
 
     def same_dtypes(self, op, operands, labels, node):
@@ -451,11 +559,36 @@ class Translator:
             raise self.err(node, str(ex), code="type_error") from None
 
     def unsupported(self, node, what, suggestion=None):
+        """An UnsupportedConstructError (returned, not raised) saying ``what`` is not supported in a
+        native function.
+
+        Args:
+            node: the AST node to locate the error at.
+            what: the construct, used with "is" or, when it ends in "s", "are".
+            suggestion: an optional fix to show.
+        """
         return self.err(node, f"{what} {'is' if not what.endswith('s') else 'are'} not supported in a "
                               "native function", UnsupportedConstructError, suggestion=suggestion)
 
     def emit(self, scope: Scope, op: str, inputs: Sequence[Optional[T]], node: ast.AST,
              labels: Sequence[str] = (), **attrs) -> T:
+        """Emit one IR op into the builder of scope, after capturing its tensor inputs into the scope.
+
+        Args:
+            scope: the scope whose builder receives the op.
+            op: the IR op name.
+            inputs: the tensor operands; None for an absent optional operand.
+            node: the AST node whose location is recorded on the op.
+            labels: source labels of the operands, used in error messages.
+            **attrs: the op attributes.
+
+        Returns:
+            The op result as a T.
+
+        Raises:
+            FrontendShapeError: TS2173 when the op's shape check fails.
+            UnsupportedConstructError: TS2173 when the builder refuses the op.
+        """
         ins = [None if x is None else scope.adopt(x) for x in inputs]
         try:
             v = scope.b.op(op, *[None if x is None else x.v for x in ins], source=self.src.where(node), **attrs)
@@ -541,7 +674,34 @@ class Translator:
             cache[key] = T(v, b)
         return cache[key]
 
+    def check_int_fits(self, value, dtype, node, what):
+        """Refuse a Python int that does not fit an integer dtype, at translation.
+
+        Args:
+            value: the static value of the op.
+            dtype: the torch dtype the value is stored in.
+            node: the AST node to name in the error.
+            what: the op name for the message, for example ``ops.full``.
+        """
+        if isinstance(value, bool) or not isinstance(value, int) or dtype.is_floating_point or dtype == torch.bool:
+            return
+        info = torch.iinfo(dtype)
+        if not info.min <= value <= info.max:
+            raise self.err(node, f"{what}: value {value} is outside the range of {dtype} "
+                                 f"[{info.min}, {info.max}]", code="type_error")
+
     def tensor_pair(self, scope, a, b, node):
+        """Both operands as tensors: a number becomes a constant typed against the other operand.
+
+        Args:
+            scope: the scope to emit constants into.
+            a: a tensor or a number.
+            b: a tensor or a number.
+            node: the AST node for errors.
+
+        Returns:
+            The pair (a, b) as tensors.
+        """
         like_a = a.type if is_tensor(a) else None
         like_b = b.type if is_tensor(b) else None
         return self.const(scope, a, like_b, node), self.const(scope, b, like_a, node)
@@ -549,6 +709,15 @@ class Translator:
     # -------------------------------------------------------------- statements
 
     def block(self, stmts: Sequence[ast.stmt], scope: Scope) -> Optional[_Return]:
+        """Translate statements in order. An if may consume the statements after it (see stmt_if).
+
+        Args:
+            stmts: the statements.
+            scope: the scope they run in.
+
+        Returns:
+            The _Return of the first return reached, or None.
+        """
         stmts = list(stmts)
         i = 0
         while i < len(stmts):
@@ -568,6 +737,21 @@ class Translator:
         return None
 
     def stmt(self, s: ast.stmt, scope: Scope) -> Optional[_Return]:
+        """Translate one statement other than an if: return, assignments, expressions, pass, assert, for
+        and while.
+
+        Args:
+            s: the statement.
+            scope: the scope it runs in.
+
+        Returns:
+            A _Return for a return statement, the loop's result for a loop that returns, else None.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for an unsupported statement, break, continue, a return inside a
+                symbolic or tensor loop, or augmented assignment to an attribute or subscript.
+            FrontendError: TS2173 (code ``assertion_failed``) when a compile time assert is false.
+        """
         if type(s) in _UNSUPPORTED_STMT:
             raise self.unsupported(s, _UNSUPPORTED_STMT[type(s)])
         if isinstance(s, ast.Return):
@@ -626,6 +810,18 @@ class Translator:
         raise self.unsupported(s, f"{type(s).__name__} statements")
 
     def assign(self, tgt: ast.expr, value, scope: Scope, node):
+        """Bind value to a name target, or unpack it into a tuple or list target recursively.
+
+        Args:
+            tgt: the assignment target.
+            value: the value to bind.
+            scope: the scope receiving the names.
+            node: the statement, for errors.
+
+        Raises:
+            UnsupportedConstructError: TS2173 when unpacking a tensor or assigning to a subscript or attribute.
+            FrontendError: TS2173 (code ``type_error``) when value cannot be unpacked or has the wrong length.
+        """
         if isinstance(tgt, ast.Name):
             scope.vars[tgt.id] = value
             return
@@ -650,6 +846,17 @@ class Translator:
         raise self.unsupported(node, f"assignment to {type(tgt).__name__}")
 
     def check_spec(self, value, spec: TensorSpec, node, label: str):
+        """Check that value is a tensor whose type equals the annotation spec.
+
+        Args:
+            value: the translated value.
+            spec: the TensorSpec annotation.
+            node: the AST node for errors.
+            label: the name of the value in the message.
+
+        Raises:
+            FrontendShapeError: TS2173 (code ``annotation_mismatch``) when value is not a tensor or its type differs.
+        """
         if not is_tensor(value):
             raise self.err(node, f"{label} is annotated {spec} but is {value!r}", FrontendShapeError,
                            code="annotation_mismatch")
@@ -679,6 +886,17 @@ class Translator:
         return self.if_tensor(s, pred, scope, body, orelse), consumed
 
     def predicate(self, t: T, node, scope: Scope) -> T:
+        """A rank 0 bool tensor for an if or while condition: compared ``!= 0`` when not bool, reshaped
+        to rank 0 when every dim is 1.
+
+        Args:
+            t: the condition tensor.
+            node: the condition's AST node.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendShapeError: TS2173 (code ``ambiguous_condition``) when some dim is not 1.
+        """
         if t.type.dtype != torch.bool:
             t = self.emit(scope, "ne", [t, self.const(scope, 0, t.type, node)], node)
         if not all(dims_equal(d, 1) for d in t.type.shape):
@@ -692,6 +910,24 @@ class Translator:
         return t
 
     def if_tensor(self, s: ast.If, pred: T, scope: Scope, body, orelse) -> Optional[_Return]:
+        """Translate a data dependent if as an IR ``cond`` with a then and an else region. Names assigned
+        in either branch become cond results; a name defined in only one branch becomes Undefined.
+
+        Args:
+            s: the if statement.
+            pred: the rank 0 bool predicate.
+            scope: the enclosing scope.
+            body: the then statements.
+            orelse: the else statements.
+
+        Returns:
+            A _Return when both branches return, else None.
+
+        Raises:
+            UnsupportedConstructError: TS2173 when only one branch returns.
+            FrontendShapeError: TS2173 (code ``branch_type_mismatch``) when the branches return different counts
+                or types.
+        """
         A, B = _region(scope, "then"), _region(scope, "else")
         ra, rb = self.block(body, A), self.block(orelse, B)
         line = self.src.line_of(s)
@@ -774,6 +1010,20 @@ class Translator:
     # -------------------------------------------------------------- loops
 
     def stmt_for(self, s: ast.For, scope: Scope) -> Optional[_Return]:
+        """Translate a for loop. A range with a symbolic bound becomes an IR loop (loop_symbolic); any other
+        iterable is unrolled, up to MAX_UNROLL iterations.
+
+        Args:
+            s: the for statement.
+            scope: the enclosing scope.
+
+        Returns:
+            The _Return reached in an unrolled iteration, or None.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for for else, range keywords, a tensor range or iterable, a non
+                positive or symbolic step, or more than MAX_UNROLL iterations.
+        """
         if s.orelse:
             raise self.unsupported(s, "for else")
         it = s.iter
@@ -867,6 +1117,22 @@ class Translator:
                                           "before the loop to keep its last value")
 
     def loop_symbolic(self, s: ast.For, scope: Scope, trip, start, step) -> None:
+        """Translate a for loop over a symbolic range as one IR ``loop`` op with trip count ``trip``.
+        Names defined before the loop and assigned in it are carried; names defined only in it become Undefined.
+
+        Args:
+            s: the for statement.
+            scope: the enclosing scope.
+            trip: the trip count (a sympy expression).
+            start: the first value of the loop variable.
+            step: the positive int step.
+
+        Returns:
+            None.
+
+        Raises:
+            UnsupportedConstructError: TS2173 when the target is not a single name.
+        """
         target = s.target.id if isinstance(s.target, ast.Name) else None
         if target is None:
             raise self.unsupported(s, "unpacking in a loop over a symbolic range")
@@ -914,6 +1180,21 @@ class Translator:
         return [T(v, scope.b) for v in vals]
 
     def stmt_while(self, s: ast.While, scope: Scope) -> Optional[_Return]:
+        """Translate a while loop. A compile time condition is unrolled up to MAX_UNROLL iterations; a
+        tensor condition becomes an IR ``loop`` with a cond region and the assigned names as carried values.
+
+        Args:
+            s: the while statement.
+            scope: the enclosing scope.
+
+        Returns:
+            The _Return reached in an unrolled iteration, or None.
+
+        Raises:
+            StaticValueError: TS2173 when a compile time condition turns into tensor data.
+            UnsupportedConstructError: TS2173 for while else, more than MAX_UNROLL iterations, or a tensor loop that
+                carries no variable.
+        """
         if s.orelse:
             raise self.unsupported(s, "while else")
         probe = _region(scope, "probe")
@@ -969,6 +1250,15 @@ class Translator:
     # -------------------------------------------------------------- static helpers
 
     def truth(self, v, node) -> bool:
+        """The Python truth of a compile time value.
+
+        Args:
+            v: a non tensor value.
+            node: the AST node for errors.
+
+        Raises:
+            StaticValueError: TS2173 when v is a sympy relation that depends on a symbolic dim.
+        """
         if is_tensor(v):
             raise IRError("internal: truth of a tensor")
         if isinstance(v, sympy.logic.boolalg.Boolean) and v not in (sympy.true, sympy.false):
@@ -976,6 +1266,18 @@ class Translator:
         return bool(v)
 
     def static_compare(self, op, a, b, node):
+        """Compare two compile time values. With a symbolic dim, sympy must decide the relation.
+
+        Args:
+            op: the ast comparison operator.
+            a: the left value.
+            b: the right value.
+            node: the AST node for errors.
+
+        Raises:
+            StaticValueError: TS2173 when the result depends on a symbolic dim.
+            FrontendError: TS2173 (code ``type_error``) when Python cannot compare the values.
+        """
         if is_dim(a) or is_dim(b):
             try:
                 r = getattr(sympy, _SYMCMP[type(op)])(sympy.sympify(a), sympy.sympify(b))
@@ -999,6 +1301,16 @@ class Translator:
     # -------------------------------------------------------------- expressions
 
     def name(self, ident: str, scope: Scope, node):
+        """The value of an identifier: the scope chain, then FunctionSource.resolve_global.
+
+        Args:
+            ident: the identifier.
+            scope: the scope to look in.
+            node: the AST node for errors.
+
+        Raises:
+            FrontendNameError: TS2173 when the name is not defined or is Undefined here.
+        """
         v = scope.lookup(ident)
         if v is MISSING:
             v = self.src.resolve_global(ident)
@@ -1009,6 +1321,16 @@ class Translator:
         return v
 
     def expr(self, e: ast.expr, scope: Scope):
+        """Translate an expression to a compile time value or a tensor. An inline if on tensor data becomes
+        an elementwise ``where``.
+
+        Args:
+            e: the expression.
+            scope: the scope it is evaluated in.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for expressions in _UNSUPPORTED_EXPR and other unhandled kinds.
+        """
         if type(e) in _UNSUPPORTED_EXPR:
             raise self.unsupported(e, _UNSUPPORTED_EXPR[type(e)])
         if isinstance(e, ast.Constant):
@@ -1059,6 +1381,22 @@ class Translator:
         raise self.unsupported(e, f"{type(e).__name__} expressions")
 
     def binop(self, op, a, b, node, la, lb, scope):
+        """A binary operator. Two compile time values compute in Python; with a tensor, the IR op from _BIN,
+        power for ``**``, and logical_and or logical_or for ``&`` and ``|`` of two bool tensors.
+
+        Args:
+            op: the ast operator.
+            a: the left value.
+            b: the right value.
+            node: the AST node for errors.
+            la: the source label of a.
+            lb: the source label of b.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for an operator with no tensor form.
+            FrontendError: TS2173 (code ``type_error``) when the Python computation fails.
+        """
         if not is_tensor(a) and not is_tensor(b):
             fn = _PYBIN.get(type(op))
             if fn is None:
@@ -1084,6 +1422,20 @@ class Translator:
         return self.emit(scope, name, [ta, tb], node, [la, lb])
 
     def matmul(self, scope, a, b, node, la, lb):
+        """Emit a matmul of two tensors of rank 2 or more and the same dtype.
+
+        Args:
+            scope: the scope to emit into.
+            a: the left operand.
+            b: the right operand.
+            node: the AST node for errors.
+            la: the source label of a.
+            lb: the source label of b.
+
+        Raises:
+            FrontendError: TS2173 (code ``type_error``) when an operand is not a tensor.
+            FrontendShapeError: TS2173 when an operand has rank below 2 or (code ``dtype_mismatch``) the dtypes differ.
+        """
         if not (is_tensor(a) and is_tensor(b)):
             raise self.err(node, "@ needs two tensors", code="type_error")
         for t, l in ((a, la), (b, lb)):
@@ -1098,6 +1450,18 @@ class Translator:
         return self.emit(scope, "matmul", [a, b], node, [la, lb])
 
     def power(self, a, b, node, scope):
+        """``a ** b`` for a static exponent: 0.5 gives sqrt, -0.5 rsqrt, an int with 1 <= |b| <= 16 repeated
+        multiplies (a reciprocal for negative b).
+
+        Args:
+            a: the base tensor.
+            b: the exponent.
+            node: the AST node for errors.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for a tensor exponent or any other exponent.
+        """
         if is_tensor(b):
             raise self.unsupported(node, "a tensor exponent")
         if b == 0.5:
@@ -1114,6 +1478,16 @@ class Translator:
         raise self.unsupported(node, f"the exponent {b!r} (supported: integers up to 16, 0.5, -0.5)")
 
     def unary(self, e: ast.UnaryOp, scope):
+        """A unary operator. Compile time values compute in Python. On a tensor: ``-`` is neg, ``+`` the tensor
+        itself, ``~`` of an integer xor with all ones, ``~`` of a bool and ``not`` logical_not.
+
+        Args:
+            e: the unary expression.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for ``~`` of a floating point tensor.
+        """
         v = self.expr(e.operand, scope)
         if not is_tensor(v):
             fn = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Not: operator.not_,
@@ -1135,11 +1509,28 @@ class Translator:
         return self.emit(scope, "logical_not", [self.as_bool(v, e, scope)], e)
 
     def as_bool(self, t: T, node, scope) -> T:
+        """t itself when bool, else ``t != 0``.
+
+        Args:
+            t: the tensor.
+            node: the AST node for the op location.
+            scope: the scope to emit into.
+        """
         if t.type.dtype == torch.bool:
             return t
         return self.emit(scope, "ne", [t, self.const(scope, 0, t.type, node)], node)
 
     def compare(self, e: ast.Compare, scope):
+        """A comparison chain, each link combined with a logical and. ``is`` and ``is not`` against None
+        work with tensors; other links with a tensor emit eq, ne, lt, le, gt or ge.
+
+        Args:
+            e: the compare expression.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for ``is``, ``in`` or ``not in`` on tensors (except ``is`` against None).
+        """
         left = self.expr(e.left, scope)
         lnode = e.left
         result = None
@@ -1173,6 +1564,13 @@ class Translator:
         return self.emit(scope, "logical_and", [self.as_bool(a, node, scope), self.as_bool(b, node, scope)], node)
 
     def boolop(self, e: ast.BoolOp, scope):
+        """``and`` or ``or`` with Python short circuit on compile time operands; two tensor operands emit
+        logical_and or logical_or of their bool forms.
+
+        Args:
+            e: the bool expression.
+            scope: the scope to emit into.
+        """
         is_and = isinstance(e.op, ast.And)
         cur = self.expr(e.values[0], scope)
         for vnode in e.values[1:]:
@@ -1197,6 +1595,18 @@ class Translator:
     # -------------------------------------------------------------- attributes, indexing
 
     def attribute(self, e: ast.Attribute, scope):
+        """An attribute access. On a tensor: shape, ndim, dtype, T, mT and the methods of _TENSOR_METHODS
+        (returned as a BoundMethod); on other values, getattr.
+
+        Args:
+            e: the attribute expression.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendShapeError: TS2173 for ``.mT`` of a tensor with rank below 2.
+            UnsupportedConstructError: TS2173 for other tensor attributes or attributes of a method.
+            FrontendNameError: TS2173 when the value has no such attribute.
+        """
         base = self.expr(e.value, scope)
         if is_tensor(base):
             a = e.attr
@@ -1226,6 +1636,17 @@ class Translator:
                            FrontendNameError) from None
 
     def subscript(self, e: ast.Subscript, scope):
+        """Indexing: a Python value is indexed in Python; a tensor goes to index_tensor.
+
+        Args:
+            e: the subscript expression.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 when a Python value is indexed with a tensor.
+            StaticValueError: TS2173 when a Python sequence is indexed with a symbolic dim.
+            FrontendError: TS2173 (code ``type_error``) when Python indexing fails.
+        """
         base = self.expr(e.value, scope)
         idx = self.expr(e.slice, scope)
         if not is_tensor(base):
@@ -1240,8 +1661,25 @@ class Translator:
         return self.index_tensor(base, idx if isinstance(idx, tuple) else (idx,), e, scope)
 
     def index_tensor(self, x: T, items, node, scope) -> T:
+        """Index a tensor item by item: None inserts a dim, a slice emits ``slice``, an int ``select``,
+        a symbolic dim or an int32 or int64 rank 0 tensor ``select_dynamic``; one Ellipsis is allowed.
+
+        Args:
+            x: the tensor.
+            items: the index items, one per indexed position.
+            node: the subscript node.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendShapeError: TS2173 for two Ellipsis, more indices than the rank, or a tensor index that is not an
+                integer scalar.
+            UnsupportedConstructError: TS2173 for tensor slice bounds, boolean indexing and other index kinds.
+        """
         rank = x.type.rank
         n_real = sum(1 for i in items if i is not None and i is not Ellipsis)
+        if sum(1 for i in items if i is Ellipsis) > 1:
+            raise self.err(node, "an index can hold one ... (Ellipsis) at most", FrontendShapeError, op="index",
+                           operands=[(self.src.segment(node.value), x.type)])
         if n_real > rank:
             raise self.err(node, f"too many indices ({n_real}) for a tensor of type {x.type}",
                            FrontendShapeError, op="index", operands=[(self.src.segment(node.value), x.type)])
@@ -1286,6 +1724,19 @@ class Translator:
     # -------------------------------------------------------------- calls
 
     def call(self, e: ast.Call, scope):
+        """Translate a call. In order: tensor methods, truestar ops and their torch aliases, checkpoint,
+        native functions (inlined), imported programs, structure functions, layer objects, len and abs of a tensor,
+        dataclass or NamedTuple construction, container methods and static builtins or math functions.
+
+        Args:
+            e: the call expression.
+            scope: the scope to emit into.
+
+        Raises:
+            UnsupportedConstructError: TS2173 for starred or ``**`` arguments, PyTorch random functions, attention
+                dropout, a tensor passed to a static function, and any other callee.
+            FrontendError: TS2173 (code ``type_error``) when a compile time call fails.
+        """
         func = self.expr(e.func, scope)
         args, labels = [], []
         for a in e.args:
@@ -1401,6 +1852,25 @@ class Translator:
         raise self.err(e, "len() of a rank 0 tensor", FrontendShapeError)
 
     def inline(self, fn, args, kwargs, e, scope):
+        """Translate a call to a native function in place: its arguments are bound to its signature and its
+        body is translated in a fresh root scope that captures tensors through the caller's scope.
+
+        Args:
+            fn: the NativeFunction.
+            args: the positional argument values.
+            kwargs: the keyword argument values.
+            e: the call node.
+            scope: the caller's scope.
+
+        Returns:
+            The callee's return value.
+
+        Raises:
+            UnsupportedConstructError: TS2173 at a nesting depth of MAX_INLINE_DEPTH.
+            FrontendError: TS2173 (code ``type_error``) for arguments that do not bind or a non tensor for a tensor
+                parameter, (code ``no_return``) when the callee returns nothing.
+            FrontendShapeError: TS2173 (code ``annotation_mismatch``) when an argument does not match its annotation.
+        """
         if self.depth >= MAX_INLINE_DEPTH:
             raise self.unsupported(e, f"call nesting deeper than {MAX_INLINE_DEPTH} (recursion)")
         try:
@@ -1436,6 +1906,20 @@ class Translator:
         return r.value
 
     def method(self, m: BoundMethod, args, kwargs, e, labels, scope):
+        """Translate a call of a tensor method. size and dim read the type; unsqueeze and squeeze emit a
+        reshape; reshape, view, permute, float, double, long and the others go through lower with the tensor first.
+
+        Args:
+            m: the bound method.
+            args: the positional argument values.
+            kwargs: the keyword argument values.
+            e: the call node.
+            labels: the source labels of the arguments.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendShapeError: TS2173 when squeeze names a dim whose size is not 1.
+        """
         x, name = m.obj, m.name
         lbl = [self.src.segment(e.func.value)] + labels
         if name in ("reshape", "view"):
@@ -1466,6 +1950,24 @@ class Translator:
         return self.lower(_TENSOR_METHODS[name], [x] + list(args), kwargs, e, lbl, scope)
 
     def lower(self, name, args, kwargs, e, labels, scope):
+        """Translate a call of ``ops.<name>``: bind the arguments to its signature, then emit the IR ops.
+        Random, batch_norm, layer library and decoder LLM ops go to their own lower methods.
+
+        Args:
+            name: the op name in truestar.frontend.ops.
+            args: the positional argument values.
+            kwargs: the keyword argument values.
+            e: the call node.
+            labels: the source labels of the arguments.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendError: TS2173 (code ``type_error``) for arguments that do not bind, a non tensor where a tensor is
+                needed, or a bad value.
+            StaticValueError: TS2173 when a compile time argument is a tensor.
+            FrontendShapeError: TS2173 for bad dims or dtypes.
+            UnsupportedConstructError: TS2173 for an op with no lowering.
+        """
         fn = getattr(user_ops, name)
         try:
             bound = inspect.signature(fn).bind(*args, **kwargs)
@@ -1584,7 +2086,13 @@ class Translator:
             dims = list(range(x.type.rank))
             if x.type.rank == 0:
                 raise self.err(e, "transpose of a rank 0 tensor", FrontendShapeError)
-            d0, d1 = static("dim0") % x.type.rank, static("dim1") % x.type.rank
+            r = x.type.rank
+            for which in ("dim0", "dim1"):
+                d = static(which)
+                if not isinstance(d, int) or isinstance(d, bool) or not -r <= d < r:
+                    raise self.err(e, f"transpose {which} {d!r} is out of range for {x.type} (expected a dim in "
+                                      f"[{-r}, {r}))", FrontendShapeError, op="transpose", operands=[(L[0], x.type)])
+            d0, d1 = static("dim0") % r, static("dim1") % r
             dims[d0], dims[d1] = dims[d1], dims[d0]
             return self.emit(scope, "permute", [x], e, L[:1], dims=dims)
         if name == "cat":
@@ -1602,12 +2110,14 @@ class Translator:
                 value = static("value")
             if not dt.is_floating_point and isinstance(value, float):
                 raise self.err(e, f"value {value} does not fit dtype {dt}", code="type_error")
+            self.check_int_fits(value, dt, e, f"ops.{name}")
             return self.emit(scope, "full", [], e, shape=shape, value=value, dtype=dt)
         if name in ("zeros_like", "ones_like", "full_like"):
             x = need_t("x")
             value = {"zeros_like": 0, "ones_like": 1}.get(name)
             if value is None:
                 value = static("value")
+            self.check_int_fits(value, x.type.dtype, e, f"ops.{name}")
             return self.emit(scope, "full_like", [x], e, L[:1], value=value, dtype=x.type.dtype)
         if name in _RANDOM_OPS:
             return self.lower_random(name, a, need_t, static, e, L, scope)
@@ -1623,6 +2133,23 @@ class Translator:
     # -------------------------------------------------------------- random and training ops (docs/RANDOM.md)
 
     def lower_random(self, name, a, need_t, static, e, L, scope):
+        """Lower a keyed random op (rand, randn, normal, bernoulli, randint, rand_like, randn_like,
+        dropout) to IR ``random`` ops on its site, keyed by ``key=`` or the program key, with the enclosing loop
+        indices as streams. Dropout in eval or with p 0 returns x.
+
+        Args:
+            name: the op name.
+            a: the bound arguments.
+            need_t: returns the named argument as a tensor.
+            static: returns the named argument as a compile time value.
+            e: the call node.
+            L: the source labels of the arguments.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendError: TS2173 (code ``type_error``) outside a compiled function context, for a bad key, a dropout p
+                outside [0, 1) or a refused dtype.
+        """
         from .. import rng
         from ..ir.train_ops import dropout as dropout_ops
 
@@ -1712,10 +2239,30 @@ class Translator:
     # -------------------------------------------------------------- layer library ops (docs/NN.md)
 
     def lower_layer_op(self, name, a, need_t, static, e, L, scope):
-        def ints2(v, what):
+        """Lower a layer library op: expm1, log_softmax, _cross_entropy_rows, conv2d,
+        conv_transpose2d, group_norm, max_pool2d, adaptive_max_pool2d, adaptive_avg_pool2d, and avg_pool2d (as an
+        adaptive pool to H / k by W / k).
+
+        Args:
+            name: the op name.
+            a: the bound arguments.
+            need_t: returns the named argument as a tensor.
+            static: returns the named argument as a compile time value.
+            e: the call node.
+            L: the source labels of the arguments.
+            scope: the scope to emit into.
+
+        Raises:
+            FrontendError: TS2173 (code ``type_error``) for bad int or pair arguments.
+            FrontendShapeError: TS2173 for out of range dims, negative sizes or shapes the op cannot take.
+        """
+        def ints2(v, what, least=None):
             v = [v, v] if isinstance(v, int) else list(v)
             if len(v) != 2 or not all(isinstance(i, int) and not isinstance(i, bool) for i in v):
                 raise self.err(e, f"ops.{name} {what} must be an int or a pair of ints, got {v!r}", code="type_error")
+            if least is not None and any(i < least for i in v):
+                bound = "positive" if least == 1 else "non negative"
+                raise self.err(e, f"ops.{name} {what} must be {bound}, got {v!r}", FrontendShapeError, op=name)
             return v
 
         if name == "expm1":
@@ -1738,12 +2285,12 @@ class Translator:
         if name == "conv2d":
             b = None if a["bias"] is None else need_t("bias")
             return self.emit(scope, "conv2d", [need_t("x"), need_t("weight"), b], e, L[:3],
-                             stride=ints2(static("stride"), "stride"), padding=ints2(static("padding"), "padding"),
-                             dilation=ints2(static("dilation"), "dilation"), groups=int(static("groups")))
+                             stride=ints2(static("stride"), "stride", 1), padding=ints2(static("padding"), "padding", 0),
+                             dilation=ints2(static("dilation"), "dilation", 1), groups=int(static("groups")))
         if name == "conv_transpose2d":
             x, w = need_t("x"), need_t("weight")
-            s, p = ints2(static("stride"), "stride"), ints2(static("padding"), "padding")
-            op_, d = ints2(static("output_padding"), "output_padding"), ints2(static("dilation"), "dilation")
+            s, p = ints2(static("stride"), "stride", 1), ints2(static("padding"), "padding", 0)
+            op_, d = ints2(static("output_padding"), "output_padding", 0), ints2(static("dilation"), "dilation", 1)
             hw, k = x.type.shape[2:], w.type.shape[2:]
             if x.type.rank != 4 or w.type.rank != 4 or not all(isinstance(v, int) for v in tuple(hw) + tuple(k)):
                 raise self.err(e, f"ops.conv_transpose2d needs [N, C, H, W] with fixed H, W and kernel, got {x.type}",
@@ -1752,6 +2299,10 @@ class Translator:
                 raise self.err(e, f"ops.conv_transpose2d output_padding {op_} must be smaller than the stride {s}",
                                code="type_error")
             size = [(hw[i] - 1) * s[i] - 2 * p[i] + d[i] * (k[i] - 1) + op_[i] + 1 for i in range(2)]
+            if any(v < 1 for v in size):
+                raise self.err(e, f"ops.conv_transpose2d output size {size} is below 1: the padding {p} is too "
+                                  "large for this input and kernel", FrontendShapeError, op=name,
+                               operands=[(L[0], x.type), (L[1], w.type)])
             y = self.emit(scope, "conv2d_input_grad", [x, w], e, L[:2], stride=s, padding=p, dilation=d,
                           groups=int(static("groups")), input_size=size)
             if a["bias"] is None:
@@ -1766,17 +2317,18 @@ class Translator:
                 raise self.err(e, f"ops.group_norm num_groups must be a positive int, got {g!r}", code="type_error")
             return self.emit(scope, "group_norm", [need_t("x"), w, b], e, L[:1], num_groups=g, eps=float(static("eps")))
         if name == "max_pool2d":
-            k = ints2(static("kernel_size"), "kernel_size")
+            k = ints2(static("kernel_size"), "kernel_size", 1)
             s = static("stride")
             return self.emit(scope, "max_pool2d", [need_t("x")], e, L[:1], kernel_size=k,
-                             stride=k if s is None else ints2(s, "stride"), padding=ints2(static("padding"), "padding"),
+                             stride=k if s is None else ints2(s, "stride", 1),
+                             padding=ints2(static("padding"), "padding", 0),
                              dilation=[1, 1], ceil_mode=False)
         if name == "adaptive_max_pool2d":
             return self.emit(scope, "adaptive_max_pool2d", [need_t("x")], e, L[:1],
-                             output_size=ints2(static("output_size"), "output_size"))
+                             output_size=ints2(static("output_size"), "output_size", 0))
         if name == "adaptive_avg_pool2d":
             return self.emit(scope, "adaptive_avg_pool2d", [need_t("x")], e, L[:1],
-                             output_size=ints2(static("output_size"), "output_size"))
+                             output_size=ints2(static("output_size"), "output_size", 0))
         # avg_pool2d: non overlapping windows are exactly an adaptive pool to H / k by W / k
         x = need_t("x")
         k = static("kernel_size")
@@ -1857,6 +2409,25 @@ class Translator:
         return tuple(self.emit(scope, "select", [grid], e, dim=d, index=i) for i in range(len(sizes)))
 
     def lower_llm(self, name, a, need_t, static, e, L, scope):
+        """Lower a decoder LLM op: cast, arange, rms_norm, cumsum, flip, argmax, argmin, amax, amin, sort,
+        topk, gather, index_select, embedding, index_copy, masked_fill, repeat_interleave, chunk, split, multinomial and
+        top_p_filter.
+
+        Args:
+            name: the op name.
+            a: the bound arguments.
+            need_t: returns the named argument as a tensor.
+            static: returns the named argument as a compile time value.
+            e: the call node.
+            L: the source labels of the arguments.
+            scope: the scope to emit into.
+
+        Returns:
+            The result, or None when name is none of these ops.
+
+        Raises:
+            FrontendShapeError: TS2173 for out of range dims, bad chunk or split sizes.
+        """
         def axis(x, d):
             r = max(x.type.rank, 1)
             if not isinstance(d, int) or not -r <= d < r:
@@ -1919,17 +2490,25 @@ class Translator:
         if name == "masked_fill":
             x = need_t("x")
             m = self.as_bool(need_t("mask"), e, scope)
-            return self.emit(scope, "where", [m, need_t("value", like=x.type), x], e, [L[1], L[2], L[0]])
+            v = need_t("value", like=x.type)
+            if v.type.dtype != x.type.dtype:
+                # Tensor.masked_fill keeps the dtype of x: the value is cast to it (truncated toward zero
+                # into an integer, nonzero into bool), never x promoted to the value's dtype.
+                v = self.emit(scope, "cast", [v], e, L[2:3], dtype=x.type.dtype)
+            return self.emit(scope, "where", [m, v, x], e, [L[1], L[2], L[0]])
         if name == "repeat_interleave":
             x = need_t("x")
             return repeat_heads(self._emitter(scope, e), x, static("repeats"), axis(x, static("dim")))
         if name == "chunk":
             x = need_t("x")
             d, n = axis(x, static("dim")), static("chunks")
+            if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+                raise self.err(e, f"ops.chunk needs a positive int chunks, got {n!r}", FrontendShapeError,
+                               op="chunk", operands=[(L[0], x.type)])
             size = x.type.shape[d]
             if isinstance(size, int):
                 each = -(-size // n)
-                sizes = [min(each, size - i) for i in range(0, size, each)] if size else [0]
+                sizes = [min(each, size - i) for i in range(0, size, each)] if size else [0] * n
             else:
                 sizes = [norm_dim(sympy.sympify(size) / n)] * n
             return self.pieces(scope, x, d, sizes, e, "chunk")
@@ -1939,6 +2518,9 @@ class Translator:
             size = x.type.shape[d]
             if isinstance(step, (list, tuple)):
                 sizes = list(step)
+            elif isinstance(step, int) and not isinstance(step, bool) and step <= 0 and size != 0:
+                raise self.err(e, f"ops.split needs a positive int split_size, got {step!r}", FrontendShapeError,
+                               op="split", operands=[(L[0], x.type)])
             elif isinstance(size, int) and isinstance(step, int):
                 sizes = [min(step, size - i) for i in range(0, size, step)] if size else [0]
             else:

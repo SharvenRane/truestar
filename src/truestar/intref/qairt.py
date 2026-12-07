@@ -60,7 +60,7 @@ def _round(x, ties: str) -> np.ndarray:
         return t + np.sign(v) * (np.abs(v - t) >= 0.5)
     if ties == "half_even":
         return fp.round_half_even(v)
-    raise ValueError(f"unknown tie rule {ties!r}; use one of {', '.join(TIES)}")
+    raise ValueError(f"[TS023] unknown tie rule {ties!r}; use one of {', '.join(TIES)}")
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,7 @@ class Encoding:
 
     @property
     def levels(self) -> int:
+        """The highest level of the encoding, ``2^bw - 1``."""
         return (1 << self.bw) - 1
 
     @property
@@ -92,6 +93,14 @@ class Encoding:
         return q - (1 << (self.bw - 1)) if self.signed else q
 
     def dequantize(self, q) -> np.ndarray:
+        """Values of quantized levels: ``(q + offset) * scale``, signed levels shifted first.
+
+        Args:
+            q: the levels.
+
+        Returns:
+            The float64 values.
+        """
         q = np.asarray(q, dtype=np.int64)
         if self.signed:
             q = q + (1 << (self.bw - 1))
@@ -102,6 +111,11 @@ class Encoding:
         return self.dequantize(self.quantize(x))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The encoding as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"bitwidth": self.bw, "min": self.min, "max": self.max, "scale": self.scale,
                 "offset": self.offset, "mode": self.mode, "ties": self.ties, "signed": self.signed,
                 "zero_point": self.zero_point}
@@ -112,10 +126,10 @@ def from_range(lo: float, hi: float, bw: int = 8, *, ties: str = "half_away",
     """Steps 2 and 3 of the doc for a chosen float range: include zero, minimum range, then move
     the range so float zero is a code."""
     if bw < 2 or bw > 32:
-        raise ValueError(f"bitwidth {bw} out of range")
+        raise ValueError(f"[TS023] bitwidth {bw} out of range")
     lo, hi = float(lo), float(hi)
     if not (np.isfinite(lo) and np.isfinite(hi)):
-        raise ValueError("the range must be finite (the calibration data has NaN or inf)")
+        raise ValueError("[TS023] the range must be finite (the calibration data has NaN or inf)")
     lo, hi = min(lo, 0.0), max(hi, 0.0)
     hi = max(hi, lo + MIN_RANGE)
     n = (1 << bw) - 1
@@ -168,15 +182,15 @@ def encoding(x, bw: int = 8, mode: str = "tf", *, ties: str = "half_away", signe
     encoding per channel along that axis (offset -2^(bw-1), the doc's per channel rule); `mode`
     must then be `symmetric`."""
     if mode not in MODES:
-        raise ValueError(f"unknown QAIRT range mode {mode!r}; use one of {', '.join(MODES)}")
+        raise ValueError(f"[TS023] unknown QAIRT range mode {mode!r}; use one of {', '.join(MODES)}")
     x = np.asarray(x, dtype=np.float64)
     if x.size == 0:
-        raise ValueError("no calibration data")
+        raise ValueError("[TS023] no calibration data")
     if not np.all(np.isfinite(x)):
-        raise ValueError("calibration data has NaN or inf")
+        raise ValueError("[TS023] calibration data has NaN or inf")
     if axis is not None:
         if mode != "symmetric":
-            raise ValueError("per channel encodings are symmetric in QNN (offset -2^(bw-1))")
+            raise ValueError("[TS023] per channel encodings are symmetric in QNN (offset -2^(bw-1))")
         moved = np.moveaxis(x, axis, 0).reshape(x.shape[axis], -1)
         return [encoding(row, bw, "symmetric", ties=ties, signed=signed) for row in moved]
     lo, hi = float(x.min()), float(x.max())
@@ -207,6 +221,9 @@ def candidates(calibration, bw: int = 8, signed: bool = False,
 
 @dataclass
 class ModeScore:
+    """How well one QAIRT encoding mode matches the device: whether its grid fits, equal elements of
+    the total and the worst gap in LSB.
+    """
     name: str  # "tf/half_away"
     documented: bool
     encoding: Dict[str, Any]
@@ -217,9 +234,15 @@ class ModeScore:
 
     @property
     def rate(self) -> float:
+        """The share of equal elements (0 with none)."""
         return self.equal / self.total if self.total else 0.0
 
     def as_dict(self) -> Dict[str, Any]:
+        """The score as a dict, the rate included.
+
+        Returns:
+            The dict.
+        """
         return {"name": self.name, "documented": self.documented, "encoding": self.encoding,
                 "grid_match": self.grid_match, "equal": self.equal, "total": self.total,
                 "rate": self.rate, "max_lsb": self.max_lsb}
@@ -227,6 +250,9 @@ class ModeScore:
 
 @dataclass
 class Attribution:
+    """Which QAIRT mode explains a device output: the code (TS1130 to TS1133), the verdict, the best
+    mode, every score and the device's step.
+    """
     code: str  # TS1130, TS1131, TS1132 or TS1133
     verdict: str
     best: Optional[str]
@@ -234,6 +260,11 @@ class Attribution:
     device_step: Optional[float] = None
 
     def as_dict(self) -> Dict[str, Any]:
+        """The attribution as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"code": self.code, "verdict": self.verdict, "best": self.best,
                 "device_step": self.device_step, "scores": [s.as_dict() for s in self.scores]}
 
@@ -271,7 +302,7 @@ def attribute(reference, device, *, calibration=None, bw: int = 8, signed: bool 
     dev = np.asarray(device)
     cal = ref if calibration is None else np.asarray(calibration, dtype=np.float64)
     if dev.shape != ref.shape:
-        raise ValueError(f"device shape {dev.shape} differs from reference shape {ref.shape}")
+        raise ValueError(f"[TS544] device shape {dev.shape} differs from reference shape {ref.shape}")
     step = None
     if not device_codes:
         step = device_step(dev)
@@ -324,6 +355,9 @@ def attribute(reference, device, *, calibration=None, bw: int = 8, signed: bool 
 
 @dataclass
 class SimConfig:
+    """A QAIRT quantization to simulate: activation and parameter modes and bit widths, per channel
+    weights, the tie rule and the modules left in float16.
+    """
     act_mode: str = "tf"
     param_mode: str = "tf"
     act_bw: int = 8
@@ -333,6 +367,11 @@ class SimConfig:
     float16_modules: Tuple[str, ...] = ()  # QAIRT float fallback: these modules compute in float16
 
     def as_dict(self) -> Dict[str, Any]:
+        """The config as a dict.
+
+        Returns:
+            The dict.
+        """
         return dict(vars(self), float16_modules=list(self.float16_modules))
 
 

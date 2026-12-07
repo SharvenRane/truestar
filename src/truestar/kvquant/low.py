@@ -48,6 +48,19 @@ def bytes_per_token(fmt: str, D: int, group: int, heads: int = 1) -> float:
 
 
 def check_shape(x: torch.Tensor, fmt: str, group: int, rot: bool, err) -> None:
+    """Refuse a cache the 4 bit format cannot hold.
+
+    Args:
+        x: the ``[B, Hkv, N, D]`` cache.
+        fmt: the format name.
+        group: the scale group.
+        rot: the cache is rotated.
+        err: the error class to raise.
+
+    Raises:
+        err: TS701 for a shape other than 4 dims, a head dim not a multiple of 32, a rotated cache
+            whose head dim is not a power of two up to 256, or a group other than 16, 32, 64 or 128.
+    """
     if x.dim() != 4:
         raise err(f"[TS701] the cache must be [B, Hkv, N, D], got {tuple(x.shape)}")
     D = x.shape[3]
@@ -295,6 +308,16 @@ def decode(q, kc, vc, sc, ch, nch, tail=None, prefix_len=None):
 
 
 def check_pair(kc, vc, err) -> None:
+    """Refuse a K and V cache pair that do not match.
+
+    Args:
+        kc: the K cache.
+        vc: the V cache.
+        err: the error class to raise.
+
+    Raises:
+        err: TS701 when format, group or rotation differ, or a block scale is missing.
+    """
     if vc.fmt != kc.fmt or vc.rot != kc.rot or vc.group != kc.group:
         raise err("[TS701] a 4 bit K and V cache must share format, group and rotation")
     if kc.bscale is None or vc.bscale is None:

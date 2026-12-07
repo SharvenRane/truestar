@@ -37,9 +37,17 @@ class ArtifactError(RuntimeError):
         *args: the message, as for RuntimeError.
     """
 
+    code = "TS620"
+
 
 @dataclass
 class Unit:
+    """The part of an artifact exported from one PyTorch module.
+
+    Fields: `module` is the module path ("" for the top module), `nodes` the node or operator indices
+    in graph order, `inputs` the non constant tensor ids entering the unit, `outputs` the tensor ids
+    leaving it and `ops` the op type of each node.
+    """
     module: str  # module path in the PyTorch model ("" is the top module)
     nodes: List[int]  # node or operator indices, in graph order
     inputs: List[str]  # tensor ids entering the unit (no constants)
@@ -52,6 +60,22 @@ def _sha256(data: bytes) -> str:
 
 
 def detect(path: str) -> str:
+    """Name the format of an artifact from its magic bytes, then its extension.
+
+    A directory ending in .mlpackage or holding Manifest.json is Core ML; a file starting with
+    TRUESTAR is .tstar, bytes 4 to 8 equal to TFL3 is TFLite, bytes 4 to 6 equal to ET or a .pte
+    extension is ExecuTorch, .mlmodel is Core ML and .onnx is ONNX.
+
+    Args:
+        path: the artifact file or Core ML package directory.
+
+    Returns:
+        One of "onnx", "tflite", "pte", "tstar" or "coreml".
+
+    Raises:
+        ArtifactError: TS620 when the path does not exist, is a directory that is not a Core ML package,
+            or matches none of the formats.
+    """
     if not os.path.exists(path):
         raise ArtifactError(f"{path} not found")
     if os.path.isdir(path):
@@ -95,42 +119,111 @@ class Artifact:
 
     # signature: (name, shape, numpy dtype) per input and output
     def input_specs(self) -> List[Tuple[str, Tuple[int, ...], Any]]:
+        """The (name, shape, numpy dtype) of each graph input, -1 for a dimension with no fixed size."""
         raise NotImplementedError
 
     def output_names(self) -> List[str]:
+        """The names of the graph outputs, in order."""
         raise NotImplementedError
 
     def node_count(self) -> int:
+        """The number of nodes or operators in the artifact; 0 in this base class."""
         return 0
 
     def node_info(self, i: int) -> Dict[str, str]:
+        """Describe one node of the graph.
+
+        Args:
+            i: the node index.
+
+        Returns:
+            A dict with the keys "node", "op" and "module"; empty in this base class.
+        """
         return {}
 
     def units(self) -> List[Unit]:
+        """The units mapped to PyTorch modules; an empty list in this base class."""
         return []
 
     def cut(self, unit: Unit) -> bytes:
+        """Serialize one unit as a model of its own.
+
+        Args:
+            unit: the unit to cut out.
+
+        Returns:
+            The bytes of the cut model in this artifact's format.
+
+        Raises:
+            ArtifactError: TS620 always in this base class, whose format cannot be cut.
+        """
         raise ArtifactError(f"{self.format} artifacts cannot be cut")
 
     def meaning64(self, feeds: Dict[str, np.ndarray], wanted: Sequence[str],
                   unit: Optional[Unit] = None) -> Optional[List[np.ndarray]]:
+        """Evaluate the file's math in float64.
+
+        Args:
+            feeds: input arrays by tensor name or id.
+            wanted: the tensor names or ids to return.
+            unit: when given, evaluate only this unit; None for the whole graph.
+
+        Returns:
+            One float64 array per wanted tensor, or None when no float64 meaning exists (always None here).
+        """
         return None
 
     # values cross into and out of the file as real numbers; a format with quantized tensors maps
     # them to and from its integer codes
     def encode(self, tid: str, a: np.ndarray, dtype) -> np.ndarray:
+        """Convert a real valued array to what the file stores for tensor `tid`.
+
+        Args:
+            tid: the tensor id (unused in this base class).
+            a: the array to convert.
+            dtype: the numpy dtype a floating point array is cast to.
+
+        Returns:
+            `a` cast to `dtype` when it is floating point, else `a` unchanged.
+        """
         return a.astype(dtype) if a.dtype.kind == "f" else a
 
     def decode(self, tid: str, a: np.ndarray) -> np.ndarray:
+        """Convert what the file stored for tensor `tid` to real numbers.
+
+        Args:
+            tid: the tensor id (unused in this base class).
+            a: the stored array.
+
+        Returns:
+            `a` unchanged in this base class.
+        """
         return a
 
     def encode_inputs(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
+        """Convert the graph input arrays to what the file stores.
+
+        Args:
+            arrays: one array per graph input, in order.
+
+        Returns:
+            `arrays` unchanged in this base class.
+        """
         return arrays
 
     def decode_outputs(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
+        """Convert the graph output arrays to real numbers.
+
+        Args:
+            arrays: one array per graph output, in order.
+
+        Returns:
+            `arrays` unchanged in this base class.
+        """
         return arrays
 
     def describe(self) -> Dict[str, Any]:
+        """A dict with the artifact's path, format, sha256, size in bytes and node count."""
         return {"path": self.path, "format": self.format, "sha256": self.sha256,
                 "bytes": len(self.data), "nodes": self.node_count()}
 
@@ -158,6 +251,16 @@ _ONNX_NP = {1: np.float32, 2: np.uint8, 3: np.int8, 5: np.int16, 6: np.int32, 7:
 
 
 class OnnxArtifact(Artifact):
+    """An ONNX model, with units mapped from name scope metadata or `/a/b/Op` node names.
+
+    Args:
+        path: the .onnx file.
+        data: its bytes.
+
+    Raises:
+        MissingDependencyError: when the onnx package is not installed.
+        ArtifactError: TS620 when the bytes are not a readable ONNX model.
+    """
     format = ONNX
     can_cut = True
     can_mean = True
@@ -179,6 +282,9 @@ class OnnxArtifact(Artifact):
         self.const_out = {o for n in g.node if n.op_type == "Constant" for o in n.output}
 
     def input_specs(self):
+        """The (name, shape, numpy dtype) of each graph input that is not an initializer; -1 for a
+        dimension without a fixed value and float32 for an element type not in the table.
+        """
         out = []
         for i in self.model.graph.input:
             if i.name in self.inits:
@@ -189,16 +295,35 @@ class OnnxArtifact(Artifact):
         return out
 
     def output_names(self):
+        """The names of the graph outputs, in order."""
         return [o.name for o in self.model.graph.output]
 
     def node_count(self):
+        """The number of nodes in the top level graph."""
         return len(self.model.graph.node)
 
     def node_info(self, i):
+        """Describe one node of the graph.
+
+        Args:
+            i: the node index.
+
+        Returns:
+            A dict with the node name, its op type and its module path ("" when none is known).
+        """
         n = self.model.graph.node[i]
         return {"node": n.name, "op": n.op_type, "module": _scope_module(n) or ""}
 
     def units(self) -> List[Unit]:
+        """The units of the graph, one per module path and per each of its parent paths.
+
+        A unit holds every node whose module is the path or lies under it. Its inputs leave out
+        initializers and Constant node outputs; its outputs are the tensors that are graph outputs or are
+        read by a node outside the unit. Units are sorted by the index of their earliest node, then by path.
+
+        Returns:
+            The units, or an empty list when no node carries a module.
+        """
         nodes = list(self.model.graph.node)
         mod = [_scope_module(n) for n in nodes]
         if all(m is None for m in mod):
@@ -237,6 +362,17 @@ class OnnxArtifact(Artifact):
         return units
 
     def cut(self, unit: Unit) -> bytes:
+        """Extract one unit as an ONNX model with onnx.utils.Extractor.
+
+        Args:
+            unit: the unit whose inputs and outputs bound the extracted graph.
+
+        Returns:
+            The serialized ONNX model.
+
+        Raises:
+            ArtifactError: TS620 when the extractor fails.
+        """
         import onnx
         from onnx.utils import Extractor
 
@@ -308,6 +444,20 @@ class OnnxArtifact(Artifact):
         return m
 
     def meaning64(self, feeds, wanted, unit=None):
+        """Run the model, or one cut unit, in float64 with the onnx reference evaluator.
+
+        The model is widened by `_double_model`; floating point feeds are cast to float64. On a failure
+        the reason is kept in `self.meaning_error`.
+
+        Args:
+            feeds: input arrays by tensor name.
+            wanted: the tensor names to return.
+            unit: when given, evaluate the cut of this unit; None for the whole model.
+
+        Returns:
+            One float64 array per wanted tensor, or None when onnx.reference cannot be imported or the
+            evaluation raised.
+        """
         try:
             from onnx.reference import ReferenceEvaluator
         except Exception:
@@ -330,6 +480,18 @@ class OnnxArtifact(Artifact):
 # ----------------------------------------------------------------------------- TFLite
 
 class TfliteArtifact(Artifact):
+    """A TFLite flatbuffer, with units mapped from tensor names of the form `<module path>/<name>`.
+
+    Tensor ids are "<index>:<tensor name>".
+
+    Args:
+        path: the .tflite file.
+        data: its bytes.
+
+    Raises:
+        MissingDependencyError: when ai-edge-litert is not installed.
+        ArtifactError: TS620 when the bytes are not a readable TFLite model.
+    """
     format = TFLITE
     can_cut = True
     can_mean = True
@@ -349,20 +511,39 @@ class TfliteArtifact(Artifact):
             raise ArtifactError(f"{path}: not a readable TFLite model ({type(exc).__name__}: {exc})") from exc
 
     def tid(self, i: int) -> str:
+        """The tensor id of a tensor index.
+
+        Args:
+            i: the tensor index.
+
+        Returns:
+            "<i>:<tensor name>".
+        """
         return f"{i}:{self.graph.tensor_name(i)}"
 
     @staticmethod
     def index(tid: str) -> int:
+        """The tensor index of a tensor id.
+
+        Args:
+            tid: a tensor id of the form "<index>:<name>".
+
+        Returns:
+            The integer before the colon.
+        """
         return int(tid.split(":", 1)[0])
 
     def input_specs(self):
+        """The (name, shape, numpy dtype) of each graph input."""
         g = self.graph
         return [(g.tensor_name(i), g.shape(i), g.dtype(i)) for i in g.inputs]
 
     def output_names(self):
+        """The tensor names of the graph outputs, in order."""
         return [self.graph.tensor_name(i) for i in self.graph.outputs]
 
     def node_count(self):
+        """The number of operators in the graph."""
         return len(self.graph.ops)
 
     def _op_module(self, op) -> Optional[str]:
@@ -374,11 +555,30 @@ class TfliteArtifact(Artifact):
         return None
 
     def node_info(self, i):
+        """Describe one operator of the graph.
+
+        Args:
+            i: the operator index.
+
+        Returns:
+            A dict with the name of its output tensor (the index when it has no output), its op name and
+            its module path ("" when none is known).
+        """
         op = self.graph.ops[i]
         return {"node": self.graph.tensor_name(op.outputs[0]) if op.outputs else str(i), "op": op.name,
                 "module": self._op_module(op) or ""}
 
     def units(self) -> List[Unit]:
+        """The units of the graph, one per module path and per each of its parent paths.
+
+        A unit holds every operator whose module is the path or lies under it. Its inputs leave out
+        constant tensors and tensors produced inside the unit; its outputs are tensors that are graph
+        outputs or are read by an operator outside the unit. Units are sorted by the index of their
+        earliest operator, then by path.
+
+        Returns:
+            The units, or an empty list when no operator output names a module.
+        """
         g = self.graph
         mod = [self._op_module(op) for op in g.ops]
         if all(m is None for m in mod):
@@ -426,28 +626,93 @@ class TfliteArtifact(Artifact):
         return g.dequantize(i, a) if g.quant(i) is not None and a.dtype.kind in "iu" else a
 
     def encode(self, tid, a, dtype):
+        """Convert a real valued array to what the file stores for tensor `tid`.
+
+        Args:
+            tid: the tensor id.
+            a: the array to convert.
+            dtype: the numpy dtype used when the tensor is not quantized.
+
+        Returns:
+            The integer codes for a quantized tensor and a floating point array, else the array cast as in
+            `Artifact.encode`.
+        """
         return self._encode_index(self.index(tid), a, dtype)
 
     def decode(self, tid, a):
+        """Convert what the file stored for tensor `tid` to real numbers.
+
+        Args:
+            tid: the tensor id.
+            a: the stored array.
+
+        Returns:
+            The dequantized float64 values for a quantized tensor holding integers, else `a`.
+        """
         return self._decode_index(self.index(tid), a)
 
     def encode_inputs(self, arrays):
+        """Convert the graph input arrays to what the file stores, per input tensor.
+
+        Args:
+            arrays: one array per graph input; arrays past the graph inputs pass through unchanged.
+
+        Returns:
+            The converted arrays.
+        """
         return [self._encode_index(i, a) for i, a in zip(self.graph.inputs, arrays)] + list(arrays[len(self.graph.inputs):])
 
     def decode_outputs(self, arrays):
+        """Convert the graph output arrays to real numbers, per output tensor.
+
+        Args:
+            arrays: one array per graph output; arrays past the graph outputs pass through unchanged.
+
+        Returns:
+            The converted arrays.
+        """
         return [self._decode_index(i, a) for i, a in zip(self.graph.outputs, arrays)] + list(arrays[len(self.graph.outputs):])
 
     def cut(self, unit: Unit) -> bytes:
+        """Cut one unit as a TFLite model of its own with `TfliteGraph.cut`.
+
+        Args:
+            unit: the unit to cut out.
+
+        Returns:
+            The bytes of the cut model.
+        """
         return self.graph.cut(unit.nodes, [self.index(t) for t in unit.inputs],
                               [self.index(t) for t in unit.outputs])
 
     def single_op(self, i: int) -> bytes:
+        """Cut one operator as a TFLite model of its own, its non constant inputs as graph inputs.
+
+        Args:
+            i: the operator index.
+
+        Returns:
+            The bytes of the cut model.
+        """
         g = self.graph
         op = g.ops[i]
         ins = [t for t in op.inputs if t >= 0 and g.constant(t) is None]
         return g.cut([i], ins, op.outputs)
 
     def meaning64(self, feeds, wanted, unit=None):
+        """Evaluate the graph, or one unit, in float64 with `TfliteGraph.evaluate64`.
+
+        For the whole graph, feeds keyed by tensor id are mapped by index and other feeds are taken in
+        order as the graph inputs; a wanted entry is a tensor id or a graph output name.
+
+        Args:
+            feeds: input arrays by tensor id or input name.
+            wanted: the tensors to return.
+            unit: when given, evaluate only its operators, with feeds and wanted keyed by tensor id.
+
+        Returns:
+            One float64 array per wanted tensor, or None when an operator has no float64 rule.
+        """
         g = self.graph
         if unit is None:
             f = {g.inputs[k]: v for k, v in enumerate(feeds.values())} if not all(
@@ -461,6 +726,16 @@ class TfliteArtifact(Artifact):
 # ----------------------------------------------------------------------------- ExecuTorch
 
 class PteArtifact(Artifact):
+    """An ExecuTorch program. It keeps no module names, so it has no units, no cut and no float64 meaning.
+
+    Args:
+        path: the .pte file.
+        data: its bytes.
+
+    Raises:
+        MissingDependencyError: when executorch is not installed.
+        ArtifactError: TS620 when the bytes are not a readable ExecuTorch program.
+    """
     format = PTE
 
     def __init__(self, path: str, data: bytes):
@@ -479,12 +754,15 @@ class PteArtifact(Artifact):
             raise ArtifactError(f"{path}: not a readable ExecuTorch program ({type(exc).__name__}: {exc})") from exc
 
     def plan(self):
+        """The program's execution plan at index 0."""
         return self.program.execution_plan[0]
 
     def input_specs(self):
+        """An empty list: the input signature is read from the loaded method at run time."""
         return []  # taken from the loaded method at run time
 
     def output_names(self):
+        """Names "output0", "output1" and on, one per output of the execution plan."""
         return [f"output{i}" for i in range(len(self.plan().outputs))]
 
     def instructions(self) -> List[Dict[str, Any]]:
@@ -504,12 +782,22 @@ class PteArtifact(Artifact):
         return out
 
     def node_count(self):
+        """The number of kernel and delegate instructions in the execution plan."""
         return len(self.instructions())
 
 
 # ----------------------------------------------------------------------------- Truestar export
 
 class TstarArtifact(Artifact):
+    """A Truestar .tstar export, whose float64 meaning is the IR reference interpreter. It has no units.
+
+    Args:
+        path: the .tstar file.
+        data: its bytes.
+
+    Raises:
+        ArtifactError: TS620 when the file cannot be loaded as a Truestar artifact.
+    """
     format = TSTAR
     can_mean = True
 
@@ -523,6 +811,7 @@ class TstarArtifact(Artifact):
             raise ArtifactError(f"{path}: not a readable Truestar artifact ({type(exc).__name__}: {exc})") from exc
 
     def input_specs(self):
+        """The (name, shape, numpy dtype) of each program input; -1 for a dimension that is not an int."""
         import torch
 
         out = []
@@ -532,12 +821,24 @@ class TstarArtifact(Artifact):
         return out
 
     def output_names(self):
+        """The names of the program outputs, in order."""
         return [v.name for v in self.runner.program.outputs]
 
     def node_count(self):
+        """The number of nodes in the program."""
         return len(self.runner.program.nodes)
 
     def meaning64(self, feeds, wanted, unit=None):
+        """Run the program with the reference executor and return its outputs as float64.
+
+        Args:
+            feeds: the input arrays, taken in order; their keys are not read.
+            wanted: not read: every program output is returned.
+            unit: not read.
+
+        Returns:
+            One float64 array per program output.
+        """
         import torch
 
         from ..export import runner as R

@@ -48,10 +48,13 @@ _ACTIVE: List["TrainMode"] = []
 
 
 class TrainModeError(RuntimeError):
-    """A random op Truestar cannot key ran during a training mode check."""
+    """A random op Truestar cannot key ran during a training mode check (code TS2262)."""
+
+    code = "TS2262"
 
 
 def active() -> Optional["TrainMode"]:
+    """The innermost active ``TrainMode``, or None."""
     return _ACTIVE[-1] if _ACTIVE else None
 
 
@@ -213,10 +216,25 @@ class TrainMode:
         return self.dropout(w, dropout_p) @ value
 
     def dropout(self, input: torch.Tensor, p: float = 0.5, training: bool = True, inplace: bool = False):
+        """Dropout with a mask drawn from a key of the seed, the module's name and the call's count.
+
+        Args:
+            input: the input.
+            p: the drop probability.
+            training: apply dropout; the input is returned when false.
+            inplace: write the result into the input.
+
+        Returns:
+            The output.
+
+        Raises:
+            ValueError: TS023 for ``p`` outside [0, 1].
+            TrainModeError: when dropout runs outside any module of the checked model.
+        """
         if not training or p == 0.0:
             return input
         if p < 0.0 or p > 1.0:
-            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+            raise ValueError(f"[TS023] dropout probability has to be between 0 and 1, but got {p}")
         frame = next((f for f in reversed(self._stack) if f is not None), None)
         if frame is None:
             raise TrainModeError("dropout ran outside any module of the checked model; wrap it in a module so "
@@ -254,9 +272,18 @@ def state_tensors(module: nn.Module) -> List[torch.Tensor]:
 
 
 def load_state(module: nn.Module, saved: List[torch.Tensor]) -> None:
+    """Copy recorded buffers back into a module.
+
+    Args:
+        module: the module.
+        saved: the buffers, in ``named_buffers`` order.
+
+    Raises:
+        RuntimeError: TS023 when the buffer counts differ.
+    """
     bufs = [b for _, b in module.named_buffers()]
     if len(bufs) != len(saved):
-        raise RuntimeError(f"state of {len(saved)} buffers recorded, the module has {len(bufs)}")
+        raise RuntimeError(f"[TS023] state of {len(saved)} buffers recorded, the module has {len(bufs)}")
     with torch.no_grad(), _disable_current_modes():
         for b, s in zip(bufs, saved):
             b.copy_(s.to(device=b.device, dtype=b.dtype))

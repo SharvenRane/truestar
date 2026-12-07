@@ -300,7 +300,7 @@ class _StepRecorder:
             if label == self.step_module:
                 leaves = flatten_tensors((args, kwargs))
                 if not leaves or leaves[0].dim() <= self.seq_dim:
-                    raise ValueError(f"step module {label} takes no [batch, seq] tensor input")
+                    raise ValueError(f"[TS199] step module {label} takes no [batch, seq] tensor input")
                 x = leaves[0]
                 self.steps.append((int(x.shape[0]), int(x.shape[self.seq_dim])))
             step = len(self.steps) - 1
@@ -726,7 +726,7 @@ def _logprobs_from(out: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     if out.dim() == 2 and tuple(out.shape) == tuple(targets.shape):
         return out.detach().float()
     if out.dim() != 3 or tuple(out.shape[:2]) != tuple(targets.shape):
-        raise ValueError(f"expected logits [B, N, V] or logprobs [B, N] with [B, N] = "
+        raise ValueError(f"[TS199] expected logits [B, N, V] or logprobs [B, N] with [B, N] = "
                          f"{tuple(targets.shape)}, got shape {tuple(out.shape)}")
     z = out.detach()
     z = z.to(torch.promote_types(z.dtype, torch.float32))
@@ -751,7 +751,7 @@ def logprob_stats(train_lp: torch.Tensor, sample_lp: torch.Tensor, tokens: Optio
     Raises ValueError when the two shapes differ.
     """
     if train_lp.shape != sample_lp.shape:
-        raise ValueError(f"trainer logprobs {tuple(train_lp.shape)} and sampler logprobs "
+        raise ValueError(f"[TS199] trainer logprobs {tuple(train_lp.shape)} and sampler logprobs "
                          f"{tuple(sample_lp.shape)} differ in shape")
     a, b = train_lp.detach().cpu().double(), sample_lp.detach().cpu().double()
     d = a - b
@@ -1288,9 +1288,9 @@ def _layout(layout, Bt: int, Bs: int) -> Geometry:
         else:
             rows, pads = list(layout.rows), list(layout.left_pad)
     if len(rows) != Bt or len(pads) != Bt:
-        raise ValueError("layout rows and left_pad need one entry per trainer row")
+        raise ValueError("[TS199] layout rows and left_pad need one entry per trainer row")
     if any(r < 0 or r >= Bs for r in rows):
-        raise ValueError(f"layout row index out of range for a sampler batch of {Bs}")
+        raise ValueError(f"[TS199] layout row index out of range for a sampler batch of {Bs}")
     return Geometry(Bt, Bs, 0, rows, pads)
 
 
@@ -1430,20 +1430,20 @@ def pair_check(
     Raises ValueError for bad shapes, a prompt_len out of range, or an unknown ``kernels``.
     """
     if kernels not in (None, "default", "rl"):
-        raise ValueError(f"kernels must be 'default', got {kernels!r}")
+        raise ValueError(f"[TS021] kernels must be 'default', got {kernels!r}")
     if kernels == "rl":
-        raise ValueError(RL_KERNELS_REMOVED)
+        raise ValueError("[TS021] " + RL_KERNELS_REMOVED)
     t0 = time.perf_counter()
     sample_model = model if sample_model is None else sample_model
     train_fn = train_fn or (lambda m, x: m(x))
     device = _device_of(model)
     t_dtype, s_dtype = _dtype_of(model), _dtype_of(sample_model)
     if tokens.dim() != 2:
-        raise ValueError(f"tokens must be [batch, seq], got shape {tuple(tokens.shape)}")
+        raise ValueError(f"[TS199] tokens must be [batch, seq], got shape {tuple(tokens.shape)}")
     tokens = tokens.to(device)
     B, T = tokens.shape
     if not 0 < prompt_len < T:
-        raise ValueError(f"prompt_len must be between 1 and {T - 1}")
+        raise ValueError(f"[TS199] prompt_len must be between 1 and {T - 1}")
     rep = PairReport(model_name, device, t_dtype, s_dtype, B, T, prompt_len)
     rep.strict = strict
     targets = tokens[:, prompt_len:]
@@ -1451,7 +1451,7 @@ def pair_check(
     with torch.no_grad(), Recorder(model, keep_inputs=True) as trec:
         t_logits = train_fn(model, tokens)
     if t_logits.dim() != 3 or tuple(t_logits.shape[:2]) != (B, T):
-        raise ValueError(f"train_fn must return logits [B, T, V] = [{B}, {T}, V], got "
+        raise ValueError(f"[TS199] train_fn must return logits [B, T, V] = [{B}, {T}, V], got "
                          f"{tuple(t_logits.shape)}")
     train_lp = _logprobs_from(t_logits[:, prompt_len - 1:T - 1], targets)
 
@@ -1460,7 +1460,7 @@ def pair_check(
         s_out = sample_fn(sample_model, tokens, prompt_len)
     sample_lp = _logprobs_from(s_out, targets)
     if sample_lp.shape != train_lp.shape:
-        raise ValueError(f"sample_fn must return logits or logprobs for tokens[:, prompt_len:] "
+        raise ValueError(f"[TS199] sample_fn must return logits or logprobs for tokens[:, prompt_len:] "
                          f"= {tuple(train_lp.shape)}, got {tuple(s_out.shape)}")
     rep.stats = logprob_stats(train_lp, sample_lp, tokens, prompt_len, threshold, clip, top)
     rep.lp_noise = min(LP_NOISE.get(t_dtype, 1e-4), LP_NOISE.get(s_dtype, 1e-4))

@@ -40,9 +40,13 @@ def file_init_method(path: str) -> str:
 class CollectiveAborted(RuntimeError):
     """Another rank failed, so this rank's collective can never complete."""
 
+    code = "TS689"
+
 
 class UnevenSplit(ValueError):
     """TS1211: a reduce scatter over n ranks of a dim whose length n does not divide."""
+
+    code = "TS1211"
 
 
 def check_even_split(t: torch.Tensor, group: Sequence[int], dim: int, purpose: str) -> None:
@@ -56,6 +60,10 @@ def check_even_split(t: torch.Tensor, group: Sequence[int], dim: int, purpose: s
 
 
 class Comm:
+    """Interface of a communicator for one rank: collectives over a group of ranks, each logged.
+
+    ``log`` holds one (op, purpose, group, shape) tuple per call.
+    """
     rank: int
     world: int
 
@@ -66,12 +74,50 @@ class Comm:
         self.log.append((op, purpose, tuple(group), tuple(t.shape)))
 
     def all_reduce(self, t: torch.Tensor, group: Sequence[int], purpose: str) -> torch.Tensor:
+        """Sum ``t`` over the ranks of ``group``. Subclasses implement it.
+
+        Args:
+            t: this rank's tensor.
+            group: the ranks taking part, in order.
+            purpose: what the collective is for, kept in the log.
+
+        Raises:
+            NotImplementedError: always, in this base class.
+        """
         raise NotImplementedError
 
     def all_gather(self, t: torch.Tensor, group: Sequence[int], dim: int, purpose: str) -> torch.Tensor:
+        """Concatenate the ``t`` of every rank of ``group`` along ``dim``. Subclasses implement it.
+
+        Args:
+            t: this rank's tensor.
+            group: the ranks taking part, in order.
+            dim: the dim to concatenate along.
+            purpose: what the collective is for, kept in the log.
+
+        Raises:
+            NotImplementedError: always, in this base class.
+        """
         raise NotImplementedError
 
     def reduce_scatter(self, t: torch.Tensor, group: Sequence[int], dim: int, purpose: str) -> torch.Tensor:
+        """Sum ``t`` over ``group`` with all_reduce, then keep this rank's piece of ``dim``.
+
+        The sum is split into len(group) equal chunks along ``dim``; this rank gets the chunk at its
+        position in ``group``, made contiguous.
+
+        Args:
+            t: this rank's tensor.
+            group: the ranks taking part, in order.
+            dim: the dim to split.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            This rank's chunk of the sum.
+
+        Raises:
+            UnevenSplit: TS1211 when the length of ``dim`` is not a multiple of len(group).
+        """
         check_even_split(t, group, dim, purpose)
         full = self.all_reduce(t, group, purpose)
         idx = list(group).index(self.rank)
@@ -109,6 +155,7 @@ class _Hub:
 
 
 class ThreadComm(Comm):
+    """A rank that is a thread of this process, exchanging tensors through a shared ``_Hub``."""
     def __init__(self, hub: _Hub, rank: int, world: int) -> None:
         super().__init__()
         self.hub, self.rank, self.world = hub, rank, world
@@ -129,6 +176,19 @@ class ThreadComm(Comm):
         return got
 
     def all_reduce(self, t, group, purpose):
+        """Sum the ``t`` of every rank of ``group`` in group order, so every rank gets the same bits.
+
+        Args:
+            t: this rank's tensor (detached before the exchange).
+            group: the ranks taking part, in order.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The sum, a new tensor.
+
+        Raises:
+            CollectiveAborted: TS689 when the group's barrier breaks (another rank failed or timed out).
+        """
         self._note("all_reduce", purpose, group, t)
         got = self._exchange(t.detach(), group)
         acc = got[0].clone()
@@ -137,6 +197,20 @@ class ThreadComm(Comm):
         return acc
 
     def all_gather(self, t, group, dim, purpose):
+        """Concatenate the ``t`` of every rank of ``group`` along ``dim``, in group order.
+
+        Args:
+            t: this rank's tensor (detached and made contiguous before the exchange).
+            group: the ranks taking part, in order.
+            dim: the dim to concatenate along.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The concatenated tensor.
+
+        Raises:
+            CollectiveAborted: TS689 when the group's barrier breaks (another rank failed or timed out).
+        """
         self._note("all_gather", purpose, group, t)
         return torch.cat(self._exchange(t.detach().contiguous(), group), dim=dim)
 
@@ -146,6 +220,19 @@ class ThreadComm(Comm):
         self.hub.box(self.rank, dst).put(t.detach().clone())
 
     def recv(self, src: int, purpose: str) -> torch.Tensor:
+        """The next tensor rank ``src`` sent to this rank, polling its mailbox every 0.05 seconds.
+
+        Args:
+            src: the sending rank.
+            purpose: what the transfer is for, kept in the log.
+
+        Returns:
+            The received tensor.
+
+        Raises:
+            CollectiveAborted: TS689 when the hub is aborted, or when nothing arrives within the hub's
+                timeout.
+        """
         box = self.hub.box(src, self.rank)
         waited = 0.0
         while True:
@@ -166,11 +253,27 @@ _WIRE = [torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int6
 
 
 class GlooComm(Comm):
+    """A rank that is a separate CPU process, using torch.distributed with the gloo backend.
+
+    ``groups`` maps a tuple of ranks to its torch.distributed process group.
+    """
     def __init__(self, rank: int, world: int, groups: Dict[Tuple[int, ...], object]) -> None:
         super().__init__()
         self.rank, self.world, self.groups = rank, world, groups
 
     def all_reduce(self, t, group, purpose):
+        """Sum ``t`` over ``group`` with dist.all_reduce on a detached contiguous copy.
+
+        A group of one rank returns the copy without a call.
+
+        Args:
+            t: this rank's tensor.
+            group: the ranks taking part; ``tuple(group)`` must be a key of ``groups``.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The sum, a new tensor.
+        """
         import torch.distributed as dist
 
         self._note("all_reduce", purpose, group, t)
@@ -180,6 +283,19 @@ class GlooComm(Comm):
         return out
 
     def all_gather(self, t, group, dim, purpose):
+        """Concatenate the ``t`` of every rank of ``group`` along ``dim`` with dist.all_gather.
+
+        A group of one rank returns a copy of ``t``.
+
+        Args:
+            t: this rank's tensor (detached and made contiguous).
+            group: the ranks taking part; ``tuple(group)`` must be a key of ``groups``.
+            dim: the dim to concatenate along.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The concatenated tensor.
+        """
         import torch.distributed as dist
 
         self._note("all_gather", purpose, group, t)
@@ -204,6 +320,17 @@ class GlooComm(Comm):
         dist.send(x, dst)
 
     def recv(self, src: int, purpose: str) -> torch.Tensor:
+        """Receive a tensor that ``send`` on rank ``src`` sent: a 10 entry int64 header, then the values.
+
+        The header holds the dtype index in the wire list, the number of dims and up to 8 sizes.
+
+        Args:
+            src: the sending rank.
+            purpose: what the transfer is for, kept in the log.
+
+        Returns:
+            The received tensor.
+        """
         import torch.distributed as dist
 
         head = torch.zeros(10, dtype=torch.int64)
@@ -225,11 +352,30 @@ class ToColumn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, purpose, reduce_grad):
+        """Return ``x`` as a view and keep the arguments for the backward.
+
+        Args:
+            ctx: the autograd context.
+            x: the input of the column layer.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            purpose: what the collective is for, kept in the log.
+            reduce_grad: whether the backward sums the gradient over ``group``.
+        """
         ctx.comm, ctx.group, ctx.purpose, ctx.reduce_grad = comm, group, purpose, reduce_grad
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, g):
+        """All reduce the gradient over the group when ``reduce_grad`` is set, else pass it through.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of the output.
+
+        Returns:
+            The gradient of ``x`` and None for each other forward argument.
+        """
         if ctx.reduce_grad:
             g = ctx.comm.all_reduce(g, ctx.group, ctx.purpose + " (backward)")
         return g, None, None, None, None
@@ -240,10 +386,31 @@ class FromRow(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, purpose):
+        """All reduce ``x`` over ``group``.
+
+        Args:
+            ctx: the autograd context.
+            x: this rank's partial output of the row layer.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The sum over ``group``.
+        """
         return comm.all_reduce(x, group, purpose)
 
     @staticmethod
     def backward(ctx, g):
+        """Pass the gradient through unchanged.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of the output.
+
+        Returns:
+            ``g`` and None for each other forward argument.
+        """
         return g, None, None, None
 
 
@@ -253,11 +420,34 @@ class GatherSeq(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, dim, purpose, reduce_grad=True):
+        """All gather ``x`` along ``dim`` over ``group`` and keep the arguments for the backward.
+
+        Args:
+            ctx: the autograd context.
+            x: this rank's sequence piece.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            dim: the sequence dim.
+            purpose: what the collective is for, kept in the log.
+            reduce_grad: whether the backward reduce scatters the gradient (True) or slices this rank's piece.
+
+        Returns:
+            The full sequence.
+        """
         ctx.comm, ctx.group, ctx.dim, ctx.purpose, ctx.reduce_grad = comm, group, dim, purpose, reduce_grad
         return comm.all_gather(x, group, dim, purpose)
 
     @staticmethod
     def backward(ctx, g):
+        """Reduce scatter the gradient along ``dim``, or slice this rank's chunk when ``reduce_grad`` is off.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of the full sequence.
+
+        Returns:
+            The gradient of this rank's piece and None for each other forward argument.
+        """
         if ctx.reduce_grad:
             g = ctx.comm.reduce_scatter(g, ctx.group, ctx.dim, ctx.purpose + " (backward)")
         else:
@@ -270,11 +460,33 @@ class ScatterSeqReduce(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, dim, purpose):
+        """Reduce scatter ``x`` along ``dim`` over ``group`` and keep the arguments for the backward.
+
+        Args:
+            ctx: the autograd context.
+            x: this rank's partial output of the row layer.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            dim: the sequence dim.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            This rank's piece of the sum.
+        """
         ctx.comm, ctx.group, ctx.dim, ctx.purpose = comm, group, dim, purpose
         return comm.reduce_scatter(x, group, dim, purpose)
 
     @staticmethod
     def backward(ctx, g):
+        """All gather the gradient along ``dim`` over the group.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of this rank's piece.
+
+        Returns:
+            The gathered gradient and None for each other forward argument.
+        """
         return ctx.comm.all_gather(g, ctx.group, ctx.dim, ctx.purpose + " (backward)"), None, None, None, None
 
 
@@ -283,12 +495,34 @@ class SplitSeq(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, dim, purpose):
+        """Keep this rank's chunk of ``x`` along ``dim`` (len(group) equal chunks, made contiguous).
+
+        Args:
+            ctx: the autograd context.
+            x: the full tensor, the same on every rank.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            dim: the sequence dim.
+            purpose: what the backward collective is for, kept in the log.
+
+        Returns:
+            This rank's chunk.
+        """
         ctx.comm, ctx.group, ctx.dim, ctx.purpose = comm, group, dim, purpose
         idx = list(group).index(comm.rank)
         return x.chunk(len(group), dim=dim)[idx].contiguous()
 
     @staticmethod
     def backward(ctx, g):
+        """All gather the gradient along ``dim`` over the group.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of this rank's chunk.
+
+        Returns:
+            The gathered gradient and None for each other forward argument.
+        """
         return ctx.comm.all_gather(g, ctx.group, ctx.dim, ctx.purpose + " (backward)"), None, None, None, None
 
 
@@ -298,10 +532,32 @@ class GatherOut(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, comm, group, dim, purpose):
+        """All gather ``x`` along ``dim`` over ``group`` and keep the group and dim for the backward.
+
+        Args:
+            ctx: the autograd context.
+            x: this rank's sequence piece.
+            comm: this rank's communicator.
+            group: the tensor parallel ranks.
+            dim: the sequence dim.
+            purpose: what the collective is for, kept in the log.
+
+        Returns:
+            The full sequence.
+        """
         ctx.comm, ctx.group, ctx.dim = comm, group, dim
         return comm.all_gather(x, group, dim, purpose)
 
     @staticmethod
     def backward(ctx, g):
+        """Keep this rank's chunk of the gradient along ``dim``, with no collective.
+
+        Args:
+            ctx: the autograd context.
+            g: the gradient of the full sequence, computed in full on every rank.
+
+        Returns:
+            This rank's chunk of ``g`` and None for each other forward argument.
+        """
         idx = list(ctx.group).index(ctx.comm.rank)
         return g.chunk(len(ctx.group), dim=ctx.dim)[idx].contiguous(), None, None, None, None

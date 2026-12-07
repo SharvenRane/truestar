@@ -41,7 +41,7 @@ from numba.extending import intrinsic, overload
 from numba.np.ufunc.parallel import _iget_num_threads
 
 from .cpu_bits import f32bits as _f32bits, f64bits as _f64bits
-from .cpu_wide import wide as _wide
+from .cpu_wide import fma32 as _fma32, wide as _wide
 
 TILE_ROWS = 4
 TILE_COLS = 128
@@ -825,7 +825,7 @@ MVW_ROWS = 64    # most rows of the wide float32 form when each row has its own 
 MVW_AHEAD = 16   # weight rows ahead of the current block of 8 that _mvw_ir prefetches (two blocks)
 
 
-def _mvw_ir(builder, pa, pb, sbn, pc, K):
+def _mvw_ir(builder, pa, pb, sbn, pc, K, R=1, scr=None):
     """Eight output columns of one row of a float32 product whose weight is read along k (decode's
     linear layers, attention scores), from a row of A already widened to float64 (pa: element k at
     pa + 8 k) and the float32 weight rows of columns j0 .. j0 + 7 (pb: column j0's row, element k at
@@ -837,7 +837,12 @@ def _mvw_ir(builder, pa, pb, sbn, pc, K):
     ``acc + a[k] * float64(w[n, k])`` for k in order, one fused multiply add of the widened values
     (the product is exact), from 0.0: the bits of the scalar loop and of _mv_ir. The tail k are
     gathered one by one. The rows MVW_AHEAD ahead are prefetched at the same k: the next blocks a
-    thread runs read them, and a block of 8 rows is 8 streams the hardware prefetcher follows late."""
+    thread runs read them, and a block of 8 rows is 8 streams the hardware prefetcher follows late.
+
+    R: rows of A against the same weight rows (the query heads of one key head in attention
+    scores), row i widened at pa + 8 K i, its results at pc + scr i (scr in bytes). Each weight block
+    is loaded and transposed once for all of them; each row keeps its own accumulator and takes the
+    one row sequence of operations: the same bits."""
     i32 = _lir.IntType(32)
     i64 = _lir.IntType(64)
     f32 = _lir.FloatType()
@@ -854,21 +859,26 @@ def _mvw_ir(builder, pa, pb, sbn, pc, K):
     fn = builder.function
     pre = builder.block
     kb = builder.mul(builder.sdiv(K, c0(MVW_K)), c0(MVW_K))
+    pas = [pa] + [builder.add(pa, builder.mul(K, c0(8 * i))) for i in range(1, R)]
+    pcs = [pc] + [builder.add(pc, builder.mul(scr, c0(i))) for i in range(1, R)]
     blk = fn.append_basic_block("mvw_blk")
     mid = fn.append_basic_block("mvw_mid")
     tail = fn.append_basic_block("mvw_tail")
     done = fn.append_basic_block("mvw_done")
 
-    def bcast(k):
-        x = builder.load(builder.inttoptr(builder.add(pa, builder.mul(k, c0(8))), f64.as_pointer()), align=8)
+    def bcast(i, k):
+        x = builder.load(builder.inttoptr(builder.add(pas[i], builder.mul(k, c0(8))), f64.as_pointer()), align=8)
         return builder.shuffle_vector(builder.insert_element(und8d, x, _lir.Constant(i32, 0)), und8d, splat)
 
     builder.cbranch(builder.icmp_signed(">", kb, c0(0)), blk, mid)
     builder.position_at_end(blk)
     k = builder.phi(i64)
     k.add_incoming(c0(0), pre)
-    acc = builder.phi(v8d)
-    acc.add_incoming(zero, pre)
+    acc = []
+    for i in range(R):
+        a = builder.phi(v8d)
+        a.add_incoming(zero, pre)
+        acc.append(a)
     addrs = [builder.add(pb, builder.mul(builder.add(builder.mul(c0(u), sbn), k), c0(4))) for u in range(8)]
     rows = [builder.load(builder.inttoptr(a, v16f.as_pointer()), align=4) for a in addrs]
     ahead = builder.mul(sbn, c0(4 * MVW_AHEAD))
@@ -890,38 +900,55 @@ def _mvw_ir(builder, pa, pb, sbn, pc, K):
     lo = _lir.Constant(_lir.VectorType(i32, 8), list(range(8)))
     hi = _lir.Constant(_lir.VectorType(i32, 8), list(range(8, 16)))
     cols = [builder.shuffle_vector(r, r, lo) for r in rows] + [builder.shuffle_vector(r, r, hi) for r in rows]
-    a_ = acc
+    a_ = list(acc)
     for kk in range(MVW_K):     # column kk holds k + kk
-        a_ = builder.call(fma, [bcast(builder.add(k, c0(kk))), builder.fpext(cols[kk], v8d), a_])
+        col = builder.fpext(cols[kk], v8d)
+        a_ = [builder.call(fma, [bcast(i, builder.add(k, c0(kk))), col, a_[i]]) for i in range(R)]
     k16 = builder.add(k, c0(MVW_K))
     k.add_incoming(k16, blk)
-    acc.add_incoming(a_, blk)
+    for i in range(R):
+        acc[i].add_incoming(a_[i], blk)
     builder.cbranch(builder.icmp_signed("<", k16, kb), blk, mid)
     builder.position_at_end(mid)
-    am = builder.phi(v8d)
-    am.add_incoming(zero, pre)
-    am.add_incoming(a_, blk)
+    am = []
+    for i in range(R):
+        m = builder.phi(v8d)
+        m.add_incoming(zero, pre)
+        m.add_incoming(a_[i], blk)
+        am.append(m)
     builder.cbranch(builder.icmp_signed("<", kb, K), tail, done)
     builder.position_at_end(tail)
     kt = builder.phi(i64)
     kt.add_incoming(kb, mid)
-    at = builder.phi(v8d)
-    at.add_incoming(am, mid)
+    at = []
+    for i in range(R):
+        t = builder.phi(v8d)
+        t.add_incoming(am[i], mid)
+        at.append(t)
     col = und8f
     for u in range(8):
         ad = builder.add(pb, builder.mul(builder.add(builder.mul(c0(u), sbn), kt), c0(4)))
         col = builder.insert_element(col, builder.load(builder.inttoptr(ad, f32.as_pointer()), align=4),
                                      _lir.Constant(i32, u))
-    at2 = builder.call(fma, [bcast(kt), builder.fpext(col, v8d), at])
+    colw = builder.fpext(col, v8d)
+    at2 = [builder.call(fma, [bcast(i, kt), colw, at[i]]) for i in range(R)]
     kt1 = builder.add(kt, c0(1))
     kt.add_incoming(kt1, tail)
-    at.add_incoming(at2, tail)
+    for i in range(R):
+        at[i].add_incoming(at2[i], tail)
     builder.cbranch(builder.icmp_signed("<", kt1, K), tail, done)
     builder.position_at_end(done)
-    fin = builder.phi(v8d)
-    fin.add_incoming(am, mid)
-    fin.add_incoming(at2, tail)
-    builder.store(fin, builder.inttoptr(pc, v8d.as_pointer()), align=8)
+    fins = []
+    for i in range(R):      # every phi first: LLVM keeps a block's phi nodes at its top
+        fin = builder.phi(v8d)
+        fin.add_incoming(am[i], mid)
+        fin.add_incoming(at2[i], tail)
+        fins.append(fin)
+    for i in range(R):
+        builder.store(fins[i], builder.inttoptr(pcs[i], v8d.as_pointer()), align=8)
+
+
+MVW_R = 4        # rows of A that _mvw4 runs against one block of weight rows
 
 
 @intrinsic
@@ -934,6 +961,16 @@ def _mvw(typingctx, pa, pb, sbn, pc, K):
     return sig, codegen
 
 
+@intrinsic
+def _mvw4(typingctx, pa, pb, sbn, pc, K, scr):
+    sig = _nt.void(_nt.intp, _nt.intp, _nt.intp, _nt.intp, _nt.intp, _nt.intp)
+
+    def codegen(context, builder, signature, args):
+        _mvw_ir(builder, args[0], args[1], args[2], args[3], args[4], R=MVW_R, scr=args[5])
+        return context.get_dummy_value()
+    return sig, codegen
+
+
 @numba.njit(cache=True)
 def mv_wide(A, B, C, nr):
     """Whether contract's scalar form (few rows, the weight read along k) runs the wide float32 form
@@ -942,6 +979,85 @@ def mv_wide(A, B, C, nr):
     K = A.shape[3]
     return (_vec_ok(A, B, C) and B.strides[3] == 4 and B.strides[4] % 4 == 0 and C.strides[1] == 8
             and K >= MVW_K and nr * K <= AW_MAX)
+
+
+PNL_W = 32       # columns per panel of a weight stored in column panels (contract_pnl)
+PNL_AHEAD = 4096  # bytes past the current k row of a panel that _mvp_ir prefetches (32 k rows)
+
+
+def _mvp_ir(builder, pa, pw, pc, K):
+    """PNL_W output columns of one row of a float32 product whose weight the lowering stored in
+    column panels (compiler/lower.py, _linear): pw is one panel, float32 [K, PNL_W], so the
+    weights of the panel's columns at one k are PNL_W contiguous values; pa is the row of A widened
+    to float64 (element k at pa + 8 k), pc PNL_W float64 results.
+
+    For each k in order, each group of 8 columns loads its 8 weights as one vector, widens them
+    and takes ``acc + a[k] * float64(w[n, k])`` in one fused multiply add of the widened values
+    (the product is exact), every accumulator from 0.0: the bits of the scalar loop, of _mv_ir and
+    of _mvw_ir. The panel is read once, in address order, with no shuffle (_mvw_ir transposes each
+    block of 8 weight rows in registers). The groups' accumulator chains are independent. K >= 1."""
+    i32 = _lir.IntType(32)
+    i64 = _lir.IntType(64)
+    f64 = _lir.DoubleType()
+    v8d = _lir.VectorType(f64, 8)
+    v8f = _lir.VectorType(_lir.FloatType(), 8)
+    G = PNL_W // 8
+    c0 = lambda v: _lir.Constant(i64, v)     # noqa: E731
+    zero = _lir.Constant(v8d, [0.0] * 8)
+    und8d = _lir.Constant(v8d, _lir.Undefined)
+    splat = _lir.Constant(_lir.VectorType(i32, 8), [0] * 8)
+    fma = _fma_fn(builder, v8d, 8)
+    fn = builder.function
+    pre = builder.block
+    blk = fn.append_basic_block("mvp_blk")
+    done = fn.append_basic_block("mvp_done")
+    builder.branch(blk)
+    builder.position_at_end(blk)
+    k = builder.phi(i64)
+    k.add_incoming(c0(0), pre)
+    acc = []
+    for g in range(G):
+        a = builder.phi(v8d)
+        a.add_incoming(zero, pre)
+        acc.append(a)
+    x = builder.load(builder.inttoptr(builder.add(pa, builder.mul(k, c0(8))), f64.as_pointer()), align=8)
+    xs = builder.shuffle_vector(builder.insert_element(und8d, x, _lir.Constant(i32, 0)), und8d, splat)
+    row = builder.add(pw, builder.mul(k, c0(4 * PNL_W)))
+    for ln in range(0, 4 * PNL_W, 64):
+        _prefetch(builder, builder.add(row, c0(PNL_AHEAD + ln)))
+    new = []
+    for g in range(G):
+        col = builder.load(builder.inttoptr(builder.add(row, c0(32 * g)), v8f.as_pointer()), align=4)
+        new.append(builder.call(fma, [xs, builder.fpext(col, v8d), acc[g]]))
+    k1 = builder.add(k, c0(1))
+    k.add_incoming(k1, blk)
+    for g in range(G):
+        acc[g].add_incoming(new[g], blk)
+    builder.cbranch(builder.icmp_signed("<", k1, K), blk, done)
+    builder.position_at_end(done)
+    for g in range(G):
+        builder.store(new[g], builder.inttoptr(builder.add(pc, c0(64 * g)), v8d.as_pointer()), align=8)
+
+
+@intrinsic
+def _mvp(typingctx, pa, pw, pc, K):
+    sig = _nt.void(_nt.intp, _nt.intp, _nt.intp, _nt.intp)
+
+    def codegen(context, builder, signature, args):
+        _mvp_ir(builder, args[0], args[1], args[2], args[3])
+        return context.get_dummy_value()
+    return sig, codegen
+
+
+@numba.njit(cache=True)
+def pnl_ok(A, P, C, nr):
+    """Whether contract_pnl reads its panels in place (_mvp_ir): float32 A and panels, float64 C
+    with contiguous columns, fewer than TILE_ROWS rows of at most AW_MAX values, and contiguous
+    [nb, K, PNL_W] panels covering C's columns."""
+    K = A.shape[3]
+    return (_vec_ok(A, P, C) and 0 < nr < TILE_ROWS and K >= 1 and nr * K <= AW_MAX
+            and P.shape[1] == K and P.shape[2] == PNL_W and P.strides[2] == 4 and P.strides[1] == 4 * PNL_W
+            and P.strides[0] == 4 * PNL_W * K and C.strides[1] == 8 and C.shape[1] <= P.shape[0] * PNL_W)
 
 
 def _vec_ok(A, B, C):
@@ -1861,7 +1977,10 @@ def _convp_intrinsic(KH, KW, P, NQ, wf32=False, offs=False, rowloop=False, direc
     return intrinsic(ns[name])
 
 
-for _kh, _kw in CONVP_TAPS:
+# 1 x 1 sizes with _convp_ir tiles for conv_blk_KxK and conv_blkd_KxK alone (a downsample's weight
+# in blocks, compiler/conv_rules._cpu_weight_blocks); conv_pad_1x1 keeps its own tiles
+CONVP_BLK1 = ((1, 1),)
+for _kh, _kw in CONVP_TAPS + CONVP_BLK1:
     _px, _rl = _convp_shape(_kh, _kw)
     globals()[f"_convp_{_kh}x{_kw}"] = _convp_intrinsic(_kh, _kw, _px, CONVP_NQ, rowloop=_rl)
     globals()[f"_convpf_{_kh}x{_kw}"] = _convp_intrinsic(_kh, _kw, _px, CONVP_NQ, True, rowloop=_rl)
@@ -1877,6 +1996,13 @@ def convp_ok(nr, KH, KW):
     tiles (_convp_ir): more than 32 pixels (fewer take the window copy tiles) and a kernel size of
     CONVP_TAPS. Callers also check _vec_ok and _fits_f32(padval)."""
     return nr > 32 and ((KH == 3 and KW == 3) or (KH == 7 and KW == 7))
+
+
+@numba.njit(inline="always")
+def convb_ok(nr, KH, KW):
+    """Whether conv_blk_KxK and conv_blkd_KxK take the many pixel tiles (_convp_ir): more than 32
+    output pixels and a 3 x 3 or 1 x 1 kernel (CONVB_TAPS)."""
+    return nr > 32 and ((KH == 3 and KW == 3) or (KH == 1 and KW == 1))
 
 
 WALIGN = 64   # bytes: the boundary of the float64 weight block copies the tiles load as 64 byte vectors
@@ -1909,6 +2035,24 @@ def _padcopy(x, xp, ph, pw, padval):
             inh = 0 <= h < H
             for j in range(Wp):
                 w = j - pw
+                xp[nn, c, i, j] = x[nn, c, h, w] if (inh and 0 <= w < W) else padval
+
+
+@numba.njit(inline="always")
+def _padcopy1(x, xp, sh, sw, ph, pw, padval):
+    """The padded copy of a 1 x 1 convolution: xp[n, c, i, j] = x[n, c, i sh - ph, j sw - pw] as a
+    float64, padval outside the input, the values its output pixels read and no others (a stride 2
+    downsample reads a quarter of its input); the tiles then step 1 row and 1 column per pixel."""
+    NB, Ci, H, W = x.shape
+    Hp, Wp = xp.shape[2], xp.shape[3]
+    for t in numba.prange(NB * Ci):
+        nn = t // Ci
+        c = t % Ci
+        for i in range(Hp):
+            h = i * sh - ph
+            inh = 0 <= h < H
+            for j in range(Wp):
+                w = j * sw - pw
                 xp[nn, c, i, j] = x[nn, c, h, w] if (inh and 0 <= w < W) else padval
 
 
@@ -1987,6 +2131,8 @@ _CONVP_DIRECT = """            full = npx == LP and no == MB and C.strides[3] ==
             _convpd_{K}(Ci, xb, sxc, sxh * dh, 8 * dw, 8 * sw, npx, np.int64(T.ctypes.data), pwb + b * sb, sc, pcd,
                         C.strides[1])
         for m in range(0 if full else no):"""
+for _kh, _kw in CONVP_BLK1:
+    exec(_CONVP_TILES_SRC.replace("{LP}", str(_convp_shape(_kh, _kw)[0])).replace("{K}", f"{_kh}x{_kw}"), globals())
 for _kh, _kw in CONVP_TAPS:
     _src = _CONVP_TILES_SRC.replace("{LP}", str(_convp_shape(_kh, _kw)[0]))
     if _convp_shape(_kh, _kw)[0] == 8:
@@ -2474,6 +2620,56 @@ def _wide_task(A, B, C, nr, At, W, T, f, nmg):
                 C[m0 + u, n0 + v] = T[v, u]
 
 
+@numba.njit(inline="always")
+def _brow(B, r, R1, R2):
+    """Byte offset of the [K, N] block of B that flattened row r reads."""
+    t = r // R2
+    return (t // R1) * B.strides[0] + (t % R1) * B.strides[1] + (r % R2) * B.strides[2]
+
+
+@numba.njit(cache=True)
+def mvw_groups(B, q0, nr):
+    """(gs, ng): the row groups of contract's wide float32 form, local rows gs[g] .. gs[g + 1]
+    (nr after the last). MVW_R consecutive rows that read the same weight rows (B's stride is 0 on
+    the row axes they differ in: the query heads of one key head in attention scores) form one
+    group, which _mvw4 runs with each weight block loaded and transposed once; other rows are
+    groups of one."""
+    R1, R2 = B.shape[1], B.shape[2]
+    gs = np.empty(max(nr, 1), np.int64)
+    ng = 0
+    rl = 0
+    while rl < nr:
+        gs[ng] = rl
+        ng += 1
+        n1 = 1
+        if rl + MVW_R <= nr:
+            n1 = MVW_R
+            o0 = _brow(B, q0 + rl, R1, R2)
+            for v in range(1, MVW_R):
+                if _brow(B, q0 + rl + v, R1, R2) != o0:
+                    n1 = 1
+                    break
+        rl += n1
+    return gs, ng
+
+
+@numba.njit(inline="always")
+def _mvw_task(B, C, paw, gs, ng, nr, nb8, sbn, q0, K, f):
+    """Task f of contract's wide float32 form: row group f // nb8 (rows gs[g] .. gs[g + 1], one
+    row or MVW_R), column block f % nb8."""
+    R1, R2 = B.shape[1], B.shape[2]
+    g = f // nb8
+    rl = gs[g]
+    n1 = (gs[g + 1] if g + 1 < ng else nr) - rl
+    j0 = (f % nb8) * 8
+    pb_ = np.int64(B.ctypes.data) + _brow(B, q0 + rl, R1, R2) + j0 * B.strides[4]
+    pc_ = np.int64(C.ctypes.data) + rl * C.strides[0] + 8 * j0
+    if n1 == MVW_R:
+        _mvw4(paw + 8 * K * rl, pb_, sbn, pc_, K, C.strides[0])
+    else:
+        _mvw(paw + 8 * K * rl, pb_, sbn, pc_, K)
+
+
 @numba.njit(parallel=True, cache=True, fastmath=False)
 def _impl_contract(A, B, C, q0, nr):
     """Rows q0 .. q0 + nr of the flattened rows of A (row r is [r0, r1, r2], r2 fastest) into
@@ -2499,28 +2695,18 @@ def _impl_contract(A, B, C, q0, nr):
                 Aw[rl, k] = _wide(Ar[k])
         paw = np.int64(Aw.ctypes.data)
         nb8 = N // 8
-        ntask = nr * nb8
+        # groups of MVW_R rows on the same weight rows run as one task per column block (_mvw4)
+        gs, ng = mvw_groups(B, q0, nr)
+        ntask = ng * nb8
         nth = max(1, min(_iget_num_threads(), ntask))
         sbn = B.strides[4] // 4
-        if ntask * 8 * K <= MVW_SERIAL:
+        if nr * nb8 * 8 * K <= MVW_SERIAL:
             for f in range(ntask):
-                rl = f // nb8
-                j0 = (f % nb8) * 8
-                r = q0 + rl
-                t = r // R2
-                pb_ = np.int64(B.ctypes.data) + (t // R1) * B.strides[0] + (t % R1) * B.strides[1] \
-                    + (r % R2) * B.strides[2] + j0 * B.strides[4]
-                _mvw(paw + 8 * K * rl, pb_, sbn, np.int64(C.ctypes.data) + rl * C.strides[0] + 8 * j0, K)
+                _mvw_task(B, C, paw, gs, ng, nr, nb8, sbn, q0, K, f)
         else:
             for th in numba.prange(nth):
                 for f in range(th * ntask // nth, (th + 1) * ntask // nth):
-                    rl = f // nb8
-                    j0 = (f % nb8) * 8
-                    r = q0 + rl
-                    t = r // R2
-                    pb_ = np.int64(B.ctypes.data) + (t // R1) * B.strides[0] + (t % R1) * B.strides[1] \
-                        + (r % R2) * B.strides[2] + j0 * B.strides[4]
-                    _mvw(paw + 8 * K * rl, pb_, sbn, np.int64(C.ctypes.data) + rl * C.strides[0] + 8 * j0, K)
+                    _mvw_task(B, C, paw, gs, ng, nr, nb8, sbn, q0, K, f)
         for rl in range(nr):
             r = q0 + rl
             t = r // R2
@@ -3339,22 +3525,87 @@ def _widen_blocks(wb, wd):
                 wd[b, c, t, m] = wb[b, c, t, m]
 
 
+_CONV_BLK_OFFS = r'''
+@numba.njit(inline="always")
+def _blk_offs_{K}(xp, wb, C, sh, sw, dh, dw):
+    """conv_blk_KxK's few pixel tiles (_convp_ir offs) over the padded float64 input xp: per pixel
+    offsets, no window copy. Its caller keeps xp alive."""
+    NB, Ci = xp.shape[0], xp.shape[1]
+    nbk, _, NT, MB = wb.shape
+    O, OH, OW = C.shape[1], C.shape[2], C.shape[3]
+    nr = NB * OH * OW
+    LP = CONVP_PIX
+    npc = (nr + LP - 1) // LP
+    po = np.empty((npc, LP), np.int64)
+    sxn, sxc, sxh = xp.strides[0], xp.strides[1], xp.strides[2]
+    for k in range(npc):
+        for z in range(LP):
+            px = min(k * LP + z, nr - 1)
+            ow = px % OW
+            t2 = px // OW
+            po[k, z] = (t2 // OH) * sxn + (t2 % OH) * sh * sxh + ow * sw * 8
+    pxb = np.int64(xp.ctypes.data)   # read through these addresses only: _keep below
+    ppo = np.int64(po.ctypes.data)
+    pwb = np.int64(wb.ctypes.data)
+    sb, sc = wb.strides[0], wb.strides[1]
+    for f in numba.prange(nbk * npc):
+        k = f % npc              # pixels fastest: one thread's range reads the same weights
+        b = f // npc
+        o0 = b * MB
+        no = min(MB, O - o0)
+        T = np.empty((LP, MB))
+        _convpfo_{K}(Ci, pxb, sxc, sxh * dh, 8 * dw, ppo + 8 * LP * k, 0, np.int64(T.ctypes.data), pwb + b * sb,
+                     sc)
+        for z in range(min(LP, nr - k * LP)):
+            px = k * LP + z
+            ow = px % OW
+            t2 = px // OW
+            oh = t2 % OH
+            nn = t2 // OH
+            for m in range(no):
+                C[nn, o0 + m, oh, ow] = T[z, m]
+    _keep(po)
+'''
+_CONV_BLK_OFFS_LINE = sys._getframe().f_lineno - _CONV_BLK_OFFS.count("\n") - 1
+_define(_CONV_BLK_OFFS, _CONV_BLK_OFFS_LINE, K="3x3")
+_define(_CONV_BLK_OFFS, _CONV_BLK_OFFS_LINE, K="1x1")
+
+
 _CONV_BODY_BLK = r'''
 @numba.njit(parallel=True, cache=True, fastmath=False)
 def _impl_conv_blk_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
+    if ph < 0 or pw < 0:
+        # a padded feed of a wider conv read by this one (compiler/lower.py _pad_feeds): the window
+        # starts -ph rows and -pw columns into it, so the view from there with no padding
+        x = x[:, :, max(-ph, 0):, max(-pw, 0):]
+        ph = max(ph, 0)
+        pw = max(pw, 0)
     NB, Ci, H, W = x.shape
     nbk, _, NT, MB = wb.shape
     KH = {N}
     KW = {N}
     O, OH, OW = C.shape[1], C.shape[2], C.shape[3]
     nr = NB * OH * OW
+    if (_vec_okp32(x, wb, C) and ph == 0 and pw == 0 and nr <= 32 and x.strides[3] == 8 and MB == CONVB_MB
+            and MB == 8 * CONVP_NQ and CONVP_PIX == CONVO_PIX and NT == KH * KW and nbk == (O + MB - 1) // MB
+            and wb.strides[3] == 4 and wb.strides[2] == 4 * MB and wb.strides[1] % 4 == 0 and wb.strides[0] % 4 == 0
+            and H >= (OH - 1) * sh + (KH - 1) * dh + 1 and W >= (OW - 1) * sw + (KW - 1) * dw + 1):
+        # a padded feed (compiler/lower.py _pad_feeds): the tiles read the producer's padded copy
+        _blk_offs_{K}(x, wb, C, sh, sw, dh, dw)
+        return
     okb = (_vec_ok(x, wb, C) and _fits_f32(padval) and MB == CONVB_MB and NT == KH * KW
            and nbk == (O + MB - 1) // MB and wb.strides[3] == 4 and wb.strides[2] % 4 == 0
            and wb.strides[1] % 4 == 0 and wb.strides[0] % 4 == 0)
-    if okb and convp_ok(nr, KH, KW) and wb.strides[2] == 4 * MB and MB == 8 * CONVP_NQ:
+    if okb and convb_ok(nr, KH, KW) and wb.strides[2] == 4 * MB and MB == 8 * CONVP_NQ:
         # many pixels: the many pixel tiles on a float64 copy of the blocks (_widen_blocks)
-        xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
-        _padcopy(x, xp, ph, pw, padval)
+        if KH == 1 and KW == 1:
+            xp = np.empty((NB, Ci, OH, OW))
+            _padcopy1(x, xp, sh, sw, ph, pw, padval)
+            sh = 1
+            sw = 1
+        else:
+            xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
+            _padcopy(x, xp, ph, pw, padval)
         wd = _empty64(nbk * Ci * NT * MB).reshape((nbk, Ci, NT, MB))
         _widen_blocks(wb, wd)
         _convp_tiles_{K}(xp, C, sh, sw, dh, dw, np.int64(wd.ctypes.data), wd.strides[0], wd.strides[1], nbk, False)
@@ -3372,40 +3623,16 @@ def _impl_conv_blk_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
         return
     if wb.strides[2] == 4 * MB and MB == 8 * CONVP_NQ and CONVP_PIX == CONVO_PIX:
         # the padded copy and per pixel offsets (_convp_ir offs): no window copy
-        xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
-        _padcopy(x, xp, ph, pw, padval)
-        LP = CONVP_PIX
-        npc = (nr + LP - 1) // LP
-        po = np.empty((npc, LP), np.int64)
-        sxn, sxc, sxh = xp.strides[0], xp.strides[1], xp.strides[2]
-        for k in range(npc):
-            for z in range(LP):
-                px = min(k * LP + z, nr - 1)
-                ow = px % OW
-                t2 = px // OW
-                po[k, z] = (t2 // OH) * sxn + (t2 % OH) * sh * sxh + ow * sw * 8
-        pxb = np.int64(xp.ctypes.data)   # read through these addresses only: _keep below
-        ppo = np.int64(po.ctypes.data)
-        pwb = np.int64(wb.ctypes.data)
-        sb, sc = wb.strides[0], wb.strides[1]
-        for f in numba.prange(nbk * npc):
-            k = f % npc              # pixels fastest: one thread's range reads the same weights
-            b = f // npc
-            o0 = b * MB
-            no = min(MB, O - o0)
-            T = np.empty((LP, MB))
-            _convpfo_{K}(Ci, pxb, sxc, sxh * dh, 8 * dw, ppo + 8 * LP * k, 0, np.int64(T.ctypes.data), pwb + b * sb,
-                         sc)
-            for z in range(min(LP, nr - k * LP)):
-                px = k * LP + z
-                ow = px % OW
-                t2 = px // OW
-                oh = t2 % OH
-                nn = t2 // OH
-                for m in range(no):
-                    C[nn, o0 + m, oh, ow] = T[z, m]
+        if KH == 1 and KW == 1:
+            xp = np.empty((NB, Ci, OH, OW))
+            _padcopy1(x, xp, sh, sw, ph, pw, padval)
+            sh = 1
+            sw = 1
+        else:
+            xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
+            _padcopy(x, xp, ph, pw, padval)
+        _blk_offs_{K}(xp, wb, C, sh, sw, dh, dw)
         _keep(xp)
-        _keep(po)
         return
     LP = CONVO_PIX
     npad = ((nr + LP - 1) // LP) * LP
@@ -3434,8 +3661,9 @@ def _impl_conv_blk_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
     _keep(xc)
 '''
 _CONV_BODY_BLK_LINE = sys._getframe().f_lineno - _CONV_BODY_BLK.count("\n") - 1
-CONVB_TAPS = ((3, 3),)    # kernel sizes with a conv_blk entry
+CONVB_TAPS = ((3, 3), (1, 1))    # kernel sizes with a conv_blk entry (1 x 1: a downsample)
 _define(_CONV_BODY_BLK, _CONV_BODY_BLK_LINE, K="3x3", N="3")
+_define(_CONV_BODY_BLK, _CONV_BODY_BLK_LINE, K="1x1", N="1")
 
 
 def _vec_okd(x, wd, C):
@@ -3450,26 +3678,70 @@ def _vec_okd_impl(x, wd, C):
     return (lambda x, wd, C: True) if ok else (lambda x, wd, C: False)
 
 
+def _vec_okp(x, wd, C):
+    """Whether conv_blkd_KxK's x is a padded float64 copy made by its producer (compiler/lower.py
+    _pad_feeds): float64 x, weight blocks and C; decided at typing."""
+    return False
+
+
+@overload(_vec_okp)
+def _vec_okp_impl(x, wd, C):
+    ok = x.dtype == _nt.float64 and wd.dtype == _nt.float64 and C.dtype == _nt.float64
+    return (lambda x, wd, C: True) if ok else (lambda x, wd, C: False)
+
+
+def _vec_okp32(x, wb, C):
+    """Whether conv_blk_KxK's x is a padded float64 copy made by its producer (compiler/lower.py
+    _pad_feeds): float64 x and C, float32 weight blocks; decided at typing."""
+    return False
+
+
+@overload(_vec_okp32)
+def _vec_okp32_impl(x, wb, C):
+    ok = x.dtype == _nt.float64 and wb.dtype == _nt.float32 and C.dtype == _nt.float64
+    return (lambda x, wb, C: True) if ok else (lambda x, wb, C: False)
+
+
 # conv_blkd_KxK: conv_blk_KxK on blocks the lowering stored as float64 (a wide derived constant,
 # compiler/conv_rules._cpu_weight_blocks): wd[o // MB, c, u KW + v, o % MB] is wt[o, c, u, v]
 # widened, made once at compile time, so the many pixel tiles (_convp_ir) read it in place where
 # conv_blk_KxK widens its float32 blocks on every call (_widen_blocks): the same values in the same
 # layout, so the same bits. Outside the tiles' conditions the weight is copied back to
 # [O, C, KH, KW] for conv_pad_KxK, as conv_blk_KxK does.
+# A float64 x without padding is the padded copy its producer stored (compiler/lower.py _pad_feeds:
+# the float32 values widened, the zero border): the tiles read it in place, the values _padcopy
+# would have written, so the same bits without the copy.
 _CONV_BODY_BLKD = r'''
 @numba.njit(parallel=True, cache=True, fastmath=False)
 def _impl_conv_blkd_{K}(x, wd, C, sh, sw, ph, pw, dh, dw, padval):
+    if ph < 0 or pw < 0:
+        # a padded feed of a wider conv read by this one (compiler/lower.py _pad_feeds): the window
+        # starts -ph rows and -pw columns into it, so the view from there with no padding
+        x = x[:, :, max(-ph, 0):, max(-pw, 0):]
+        ph = max(ph, 0)
+        pw = max(pw, 0)
     NB, Ci, H, W = x.shape
     nbk, _, NT, MB = wd.shape
     KH = {N}
     KW = {N}
     O, OH, OW = C.shape[1], C.shape[2], C.shape[3]
     nr = NB * OH * OW
-    if (_vec_okd(x, wd, C) and _fits_f32(padval) and MB == CONVB_MB and MB == 8 * CONVP_NQ and NT == KH * KW
-            and nbk == (O + MB - 1) // MB and wd.strides[3] == 8 and wd.strides[2] == 8 * MB
-            and wd.strides[1] % 8 == 0 and wd.strides[0] % 8 == 0 and convp_ok(nr, KH, KW)):
-        xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
-        _padcopy(x, xp, ph, pw, padval)
+    blocks = (MB == CONVB_MB and MB == 8 * CONVP_NQ and NT == KH * KW
+              and nbk == (O + MB - 1) // MB and wd.strides[3] == 8 and wd.strides[2] == 8 * MB
+              and wd.strides[1] % 8 == 0 and wd.strides[0] % 8 == 0 and convb_ok(nr, KH, KW))
+    if (_vec_okp(x, wd, C) and blocks and ph == 0 and pw == 0 and x.strides[3] == 8
+            and H >= (OH - 1) * sh + (KH - 1) * dh + 1 and W >= (OW - 1) * sw + (KW - 1) * dw + 1):
+        _convp_tiles_{K}(x, C, sh, sw, dh, dw, np.int64(wd.ctypes.data), wd.strides[0], wd.strides[1], nbk, False)
+        return
+    if _vec_okd(x, wd, C) and _fits_f32(padval) and blocks:
+        if KH == 1 and KW == 1:
+            xp = np.empty((NB, Ci, OH, OW))
+            _padcopy1(x, xp, sh, sw, ph, pw, padval)
+            sh = 1
+            sw = 1
+        else:
+            xp = np.empty((NB, Ci, (OH - 1) * sh + (KH - 1) * dh + 1, (OW - 1) * sw + (KW - 1) * dw + 1))
+            _padcopy(x, xp, ph, pw, padval)
         _convp_tiles_{K}(xp, C, sh, sw, dh, dw, np.int64(wd.ctypes.data), wd.strides[0], wd.strides[1], nbk, False)
         _keep(xp)
         return
@@ -3483,6 +3755,633 @@ def _impl_conv_blkd_{K}(x, wd, C, sh, sw, ph, pw, dh, dw, padval):
 '''
 _CONV_BODY_BLKD_LINE = sys._getframe().f_lineno - _CONV_BODY_BLKD.count("\n") - 1
 _define(_CONV_BODY_BLKD, _CONV_BODY_BLKD_LINE, K="3x3", N="3")
+_define(_CONV_BODY_BLKD, _CONV_BODY_BLKD_LINE, K="1x1", N="1")
+
+
+# ----------------------------------------------------------------------------- float32 contract convs
+# conv_f32_KxK: a convolution under the float32 contract (cpu_backend.acc_mode() "float32"): each
+# output element one float32 accumulator from +0.0, one fused multiply add fma32(x, w, acc) per
+# product in increasing order of the flattened (input channel, kernel row, kernel column) index,
+# no partial sums (the plain loop nest's emit_contraction). The weight is the lowering's float32
+# blocks (compiler/conv_rules._cpu_weight_blocks): wb[o // 16, c, u KW + v, o % 16] holds
+# wt[o, c, u, v], the channels after O zero. A tile (_conv32_ir) holds P pixels by NQ blocks of
+# 16 output channels in registers, one output per lane of a 16 float32 vector: per tap one vector
+# load of each block's 16 weights and one broadcast load per pixel from a float32 padded copy of
+# the input (padval in the border, so no bound check), then P NQ vector fused multiply adds. Each
+# lane takes its own output's products in the contract's order, so the bits are those of the loop
+# nest at any thread count (the parallel loop splits the outputs, never a sum). A 1 x 1 conv reads its
+# sampled pixels (stride) from a copy of them; a conv without padding on a float32 input with
+# contiguous rows (a 1 x 1 stride 1 conv, a padded feed) reads the input in place.
+
+CONV32_MB = 16                              # output channels per weight block (compiler/conv_rules.CPU_WEIGHT_BLOCK)
+CONV32_TAPS = ((1, 1), (3, 3), (7, 7))      # kernel sizes with a conv_f32 entry (cpu_backend.CONV32_TAPS)
+CONV32_NQ = 2                               # weight blocks per tile
+CONV32_PIX = (8, 4)                         # pixels per tile: 8, or 4 for a conv of fewer than 8 pixels
+CONV32_PREFETCH = 4096                      # bytes ahead of each tap's weights the few pixel tiles prefetch
+
+
+def _fma32v_fn(builder, vt):
+    """The llvm.fma intrinsic for vectors of 16 float32 (declared once per module)."""
+    name = "llvm.fma.v16f32"
+    m = builder.module
+    f = m.globals.get(name)
+    if f is None:
+        f = _lir.Function(m, _lir.FunctionType(vt, [vt, vt, vt]), name)
+    return f
+
+
+def _conv32_ir(builder, args, KH, KW, P, NQ, pf=False, grid=None, direct=False):
+    """The tile of conv_f32_KxK: P output pixels by NQ blocks of 16 output channels, each lane one
+    output's float32 accumulator from +0.0, acc = fma(x, w, acc) for c in order, then u, then v.
+    args (addresses and strides in bytes): (Ci, xb, sxc, rowb, colb, po, pt, pw, sb, swc): xb the
+    float32 input (a padded copy) at element [0, 0, 0, 0], sxc its channel stride, rowb and colb the
+    steps of a kernel row and column (dilation included), po the address of P int64 offsets of the
+    pixels' window origins from xb (a missing pixel repeats one present: the caller does not store
+    it), pt the [P, 16 NQ] float32 result, pw the tile's weight block 0 at channel 0, sb the block
+    stride (0 reads one block twice: the caller stores its channels 0 to 15 alone), swc the
+    channel stride of a block ([C, KH KW, 16] float32). pf: each tap's weight lines are prefetched
+    CONV32_PREFETCH bytes ahead (a few pixel conv streams its weights from L3 or memory).
+
+    grid (L, R, cs): the P = L R pixels are R output rows of L columns, cs bytes apart in a row
+    (4 times the stride) and a kernel column 4 bytes apart (no dilation), so every broadcast
+    address is one of KH R row bases plus a constant: no pixel offsets to keep in registers (the
+    offset form held 8 of them and reloaded one from the stack per broadcast, measured 59 GMAC/s on
+    resnet18's layer1 conv). args[4] (colb) is then the step of an output row in bytes, po unused.
+    The values loaded are the same, so the bits are those of the offset form.
+
+    direct (the grid of 8 columns of one row): two arguments more, (pc, sco): pc != 0 is the address
+    of the tile's pixel 0 and channel 0 in the float64 result C (8 pixels 8 bytes apart, all 16 NQ
+    channels present, sco bytes apart): each block's 8 pixel vectors are widened and transposed in
+    registers, then stored as one vector of 8 pixels per channel; pc == 0 stores the tile in pt.
+    The values stored are the float32 results widened, as the caller's copy of pt stores them
+    (the copy took a third of resnet18's stem conv: 64 output channels of 3 input channels)."""
+    i32 = _lir.IntType(32)
+    i64 = _lir.IntType(64)
+    f32 = _lir.FloatType()
+    v16 = _lir.VectorType(f32, 16)
+    fma = _fma32v_fn(builder, v16)
+    Ci, xb, sxc, rowb, colb, po, pt, pw, sb, swc = args[:10]
+    c0 = lambda v: _lir.Constant(i64, v)     # noqa: E731
+    zero = _lir.Constant(v16, [0.0] * 16)
+    und = _lir.Constant(v16, _lir.Undefined)
+    splat = _lir.Constant(_lir.VectorType(i32, 16), [0] * 16)
+    if grid is None:
+        poff = [builder.load(builder.inttoptr(builder.add(po, c0(8 * p)), i64.as_pointer()), align=8)
+                for p in range(P)]
+    else:
+        L, R, cs = grid
+        assert L * R == P
+        rs = colb
+    boff = [c0(0)] + [builder.mul(sb, c0(q)) for q in range(1, NQ)]
+    fn = builder.function
+    pre = builder.block
+    loop = fn.append_basic_block("conv32_loop")
+    done = fn.append_basic_block("conv32_done")
+    builder.cbranch(builder.icmp_signed(">", Ci, c0(0)), loop, done)
+    builder.position_at_end(loop)
+    c = builder.phi(i64)
+    c.add_incoming(c0(0), pre)
+    phis = [[builder.phi(v16) for _ in range(NQ)] for _ in range(P)]
+    for row in phis:
+        for ph in row:
+            ph.add_incoming(zero, pre)
+    acc = [list(row) for row in phis]
+    wc = builder.add(pw, builder.mul(c, swc))
+    xc = builder.add(xb, builder.mul(c, sxc))
+    for u in range(KH):
+        xr = builder.add(xc, builder.mul(c0(u), rowb))
+        if grid is not None:
+            xrr = [xr] + [builder.add(xr, builder.mul(rs, c0(r))) for r in range(1, R)]
+        for v in range(KW):
+            wa = builder.add(wc, c0(64 * (u * KW + v)))
+            wq = [builder.add(wa, boff[q]) for q in range(NQ)]
+            if pf:
+                for q in range(NQ):
+                    _prefetch(builder, builder.add(wq[q], c0(CONV32_PREFETCH)))
+            wv = [builder.load(builder.inttoptr(wq[q], v16.as_pointer()), align=4) for q in range(NQ)]
+            if grid is None:
+                xa = builder.add(xr, builder.mul(c0(v), colb))
+            for p in range(P):
+                if grid is None:
+                    ad = builder.add(xa, poff[p])
+                else:
+                    ad = builder.add(xrr[p // L], c0(4 * v + cs * (p % L)))
+                xv = builder.load(builder.inttoptr(ad, f32.as_pointer()), align=4)
+                xs = builder.shuffle_vector(builder.insert_element(und, xv, _lir.Constant(i32, 0)), und, splat)
+                for q in range(NQ):
+                    acc[p][q] = builder.call(fma, [xs, wv[q], acc[p][q]])
+    cend = builder.block
+    c1 = builder.add(c, c0(1))
+    c.add_incoming(c1, cend)
+    for p in range(P):
+        for q in range(NQ):
+            phis[p][q].add_incoming(acc[p][q], cend)
+    builder.cbranch(builder.icmp_signed("<", c1, Ci), loop, done)
+    builder.position_at_end(done)
+    fins = []
+    for p in range(P):
+        for q in range(NQ):
+            fin = builder.phi(v16)
+            fin.add_incoming(zero, pre)
+            fin.add_incoming(acc[p][q], cend)
+            fins.append((p, q, fin))
+    _conv32_store(builder, fins, pt, P, NQ, args[10:12] if direct else None)
+
+
+def _conv32_intrinsic(KH, KW, P, NQ, pf, grid=None, direct=False):
+    tag = f"{P}{'p' if pf else ''}" if grid is None else f"g{grid[0]}x{grid[1]}s{grid[2] // 4}{'p' if pf else ''}"
+    tag += "d" if direct else ""
+    fname = f"truestar_conv32_{KH}x{KW}_{tag}_{NQ}"
+    na = 12 if direct else 10
+
+    def body(typingctx):
+        return _nt.void(*([_nt.intp] * na)), lambda context, builder, signature, args: (
+            _outlined(builder, fname, na, lambda b, a: _conv32_ir(b, a, KH, KW, P, NQ, pf, grid, direct), args),
+            context.get_dummy_value())[1]
+    name = f"_conv32_{KH}x{KW}_{tag}"
+    ns = {"body": body}
+    exec(f"def {name}(typingctx, {', '.join(f'a{i}' for i in range(na))}):\n    return body(typingctx)\n", ns)
+    return intrinsic(ns[name])
+
+
+# the grid tiles (_conv32_ir grid): (L, R, prefetch) per kernel size, each for strides 1 and 2;
+# 8 columns of a row for wide outputs (resnet18's stem, layer1 and layer2), 4 x 2 and 2 x 2 pixels
+# for the few pixel convs (layer3, layer4), whose weights stream and are prefetched
+CONV32_GRIDS = ((8, 1, False), (4, 2, True), (2, 2, True))
+for _kh, _kw in CONV32_TAPS:
+    for _p in CONV32_PIX:
+        globals()[f"_conv32_{_kh}x{_kw}_{_p}"] = _conv32_intrinsic(_kh, _kw, _p, CONV32_NQ, False)
+        globals()[f"_conv32_{_kh}x{_kw}_{_p}p"] = _conv32_intrinsic(_kh, _kw, _p, CONV32_NQ, True)
+    for _l, _r, _pf in CONV32_GRIDS:
+        for _s in (1, 2):
+            _g = _conv32_intrinsic(_kh, _kw, _l * _r, CONV32_NQ, _pf, (_l, _r, 4 * _s), _r == 1)
+            globals()[f"_conv32_{_kh}x{_kw}_g{_l}x{_r}s{_s}"] = _g
+del _kh, _kw, _p, _l, _r, _pf, _s, _g
+
+
+def _vec_ok32(x, wb, C):
+    """Whether conv_f32_KxK's tiles apply: float32 x and weight blocks, float64 C; decided at typing."""
+    return False
+
+
+@overload(_vec_ok32)
+def _vec_ok32_impl(x, wb, C):
+    ok = x.dtype == _nt.float32 and wb.dtype == _nt.float32 and C.dtype == _nt.float64
+    return (lambda x, wb, C: True) if ok else (lambda x, wb, C: False)
+
+
+@numba.njit(inline="always")
+def _conv32_loops(x, wb, C, KH, KW, sh, sw, ph, pw, dh, dw, padval):
+    """The float32 contract's loop nest on weight blocks (the layouts and values the tiles do not
+    take): per output one float32 accumulator from +0.0, fma32 per product in (c, u, v) order, the
+    pad value outside the input."""
+    NB, Ci, H, W = x.shape
+    MB = wb.shape[3]
+    O, OH, OW = C.shape[1], C.shape[2], C.shape[3]
+    pv = np.float32(padval)
+    for f in numba.prange(NB * O):
+        nn = f // O
+        o = f % O
+        for i in range(OH):
+            for j in range(OW):
+                acc = np.float32(0.0)
+                for c in range(Ci):
+                    for u in range(KH):
+                        h = i * sh - ph + u * dh
+                        for v in range(KW):
+                            w = j * sw - pw + v * dw
+                            xv = np.float32(x[nn, c, h, w]) if (0 <= h < H and 0 <= w < W) else pv
+                            acc = _fma32(xv, np.float32(wb[o // MB, c, u * KW + v, o % MB]), acc)
+                C[nn, o, i, j] = acc
+
+
+def _conv32t_ir(builder, args, P, NQ, grid, pf=False, direct=False):
+    """The tile of conv_f32_w (any kernel size, dilation and weight layout): _conv32_ir's grid tile
+    with the reduction as one loop over the flattened index t = (c KH + u) KW + v, the window offset
+    of each t read from a table (c sxc + u dh sxh + v dw 4 bytes) and its weights at t 64 bytes in
+    each block: per t one offset load, NQ weight vector loads, one broadcast per pixel and P NQ
+    fused multiply adds, in increasing t, the contract's order.
+    args (addresses and strides in bytes): (Rt, xb, offs, rs, pt, pw, sb, 0, 0, 0): Rt = C KH KW,
+    xb the input at the tile's pixel 0 window origin, offs the Rt int64 offsets, rs the step of an
+    output row; pt, pw and sb as in _conv32_ir (blocks [C KH KW, 16] float32 each). grid (L, R, cs)
+    and direct (two arguments more, pc and sco) as there."""
+    i32 = _lir.IntType(32)
+    i64 = _lir.IntType(64)
+    f32 = _lir.FloatType()
+    v16 = _lir.VectorType(f32, 16)
+    fma = _fma32v_fn(builder, v16)
+    Rt, xb, offs, rs, pt, pw, sb = args[:7]
+    L, R, cs = grid
+    assert L * R == P
+    c0 = lambda v: _lir.Constant(i64, v)     # noqa: E731
+    zero = _lir.Constant(v16, [0.0] * 16)
+    und = _lir.Constant(v16, _lir.Undefined)
+    splat = _lir.Constant(_lir.VectorType(i32, 16), [0] * 16)
+    boff = [c0(0)] + [builder.mul(sb, c0(q)) for q in range(1, NQ)]
+    rows = [c0(0)] + [builder.mul(rs, c0(r)) for r in range(1, R)]
+    fn = builder.function
+    pre = builder.block
+    loop = fn.append_basic_block("conv32t_loop")
+    done = fn.append_basic_block("conv32t_done")
+    builder.cbranch(builder.icmp_signed(">", Rt, c0(0)), loop, done)
+    builder.position_at_end(loop)
+    t = builder.phi(i64)
+    t.add_incoming(c0(0), pre)
+    phis = [[builder.phi(v16) for _ in range(NQ)] for _ in range(P)]
+    for row in phis:
+        for ph in row:
+            ph.add_incoming(zero, pre)
+    acc = [list(row) for row in phis]
+    off = builder.load(builder.inttoptr(builder.add(offs, builder.mul(t, c0(8))), i64.as_pointer()), align=8)
+    wa = builder.add(pw, builder.mul(t, c0(64)))
+    wq = [builder.add(wa, boff[q]) for q in range(NQ)]
+    if pf:
+        for q in range(NQ):
+            _prefetch(builder, builder.add(wq[q], c0(CONV32_PREFETCH)))
+    wv = [builder.load(builder.inttoptr(wq[q], v16.as_pointer()), align=4) for q in range(NQ)]
+    xt = builder.add(xb, off)
+    xr = [builder.add(xt, rows[r]) for r in range(R)]
+    for p in range(P):
+        ad = builder.add(xr[p // L], c0(cs * (p % L)))
+        xv = builder.load(builder.inttoptr(ad, f32.as_pointer()), align=4)
+        xs = builder.shuffle_vector(builder.insert_element(und, xv, _lir.Constant(i32, 0)), und, splat)
+        for q in range(NQ):
+            acc[p][q] = builder.call(fma, [xs, wv[q], acc[p][q]])
+    tend = builder.block
+    t1 = builder.add(t, c0(1))
+    t.add_incoming(t1, tend)
+    for p in range(P):
+        for q in range(NQ):
+            phis[p][q].add_incoming(acc[p][q], tend)
+    builder.cbranch(builder.icmp_signed("<", t1, Rt), loop, done)
+    builder.position_at_end(done)
+    fins = []
+    for p in range(P):
+        for q in range(NQ):
+            fin = builder.phi(v16)
+            fin.add_incoming(zero, pre)
+            fin.add_incoming(acc[p][q], tend)
+            fins.append((p, q, fin))
+    _conv32_store(builder, fins, pt, P, NQ, args[10:12] if direct else None)
+
+
+def _conv32_store(builder, fins, pt, P, NQ, direct):
+    """The end of a conv_f32 tile: the [P, 16 NQ] float32 results in pt, or (direct: (pc, sco), 8
+    pixels of one row) when pc != 0 each block's 8 pixel vectors widened, transposed in registers
+    and stored as one vector of 8 pixels per channel at pc + channel sco (_conv32_ir direct)."""
+    i32 = _lir.IntType(32)
+    i64 = _lir.IntType(64)
+    f32 = _lir.FloatType()
+    v16 = _lir.VectorType(f32, 16)
+    c0 = lambda v: _lir.Constant(i64, v)     # noqa: E731
+
+    def tstore():
+        for p, q, fin in fins:
+            builder.store(fin, builder.inttoptr(builder.add(pt, c0(4 * (16 * NQ * p + 16 * q))), v16.as_pointer()),
+                          align=4)
+    if direct is None:
+        tstore()
+        return
+    assert P == 8
+    pc, sco = direct
+    fn = builder.function
+    v8d = _lir.VectorType(_lir.DoubleType(), 8)
+    grid_v = {(p, q): fin for p, q, fin in fins}
+    dblk = fn.append_basic_block("conv32_direct")
+    tblk = fn.append_basic_block("conv32_tstore")
+    end = fn.append_basic_block("conv32_end")
+    builder.cbranch(builder.icmp_signed("!=", pc, c0(0)), dblk, tblk)
+    builder.position_at_end(dblk)
+    for q in range(NQ):
+        for h in range(2):
+            sel = _lir.Constant(_lir.VectorType(i32, 8), [8 * h + k for k in range(8)])
+            rows = [builder.fpext(builder.shuffle_vector(grid_v[(p, q)], grid_v[(p, q)], sel), v8d) for p in range(P)]
+            cols = _transpose8(builder, rows)
+            for m in range(8):
+                ad = builder.add(pc, builder.mul(c0(16 * q + 8 * h + m), sco))
+                builder.store(cols[m], builder.inttoptr(ad, v8d.as_pointer()), align=8)
+    builder.branch(end)
+    builder.position_at_end(tblk)
+    tstore()
+    builder.branch(end)
+    builder.position_at_end(end)
+
+
+def _conv32t_intrinsic(P, NQ, grid, pf, direct):
+    tag = f"g{grid[0]}x{grid[1]}s{grid[2] // 4}{'p' if pf else ''}{'d' if direct else ''}"
+    fname = f"truestar_conv32t_{tag}_{NQ}"
+    na = 12 if direct else 10
+
+    def body(typingctx):
+        return _nt.void(*([_nt.intp] * na)), lambda context, builder, signature, args: (
+            _outlined(builder, fname, na, lambda b, a: _conv32t_ir(b, a, P, NQ, grid, pf, direct), args),
+            context.get_dummy_value())[1]
+    name = f"_conv32t_{tag}"
+    ns = {"body": body}
+    exec(f"def {name}(typingctx, {', '.join(f'a{i}' for i in range(na))}):\n    return body(typingctx)\n", ns)
+    return intrinsic(ns[name])
+
+
+for _l, _r, _pf in CONV32_GRIDS:
+    for _s in (1, 2):
+        globals()[f"_conv32t_g{_l}x{_r}s{_s}"] = _conv32t_intrinsic(_l * _r, CONV32_NQ, (_l, _r, 4 * _s), _pf, _r == 1)
+del _l, _r, _pf, _s
+
+
+@numba.njit(inline="always")
+def _empty32(n):
+    """n float32 values (uninitialized) from a WALIGN byte boundary (_empty64 for float32 blocks)."""
+    raw = np.empty(n + WALIGN // 4 - 1, np.float32)
+    k = ((WALIGN - np.int64(raw.ctypes.data) % WALIGN) % WALIGN) // 4
+    return raw[k:k + n]
+
+
+@numba.njit(parallel=True, cache=True, fastmath=False)
+def _impl_conv_f32_w(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+    """conv_f32_w: the float32 contract's convolution of any kernel size with a float32 weight
+    [O, C, KH, KW] of any strides (a weight of the step, a kernel size without a conv_f32_KxK
+    entry): the weight copied into blocks of 16 output channels per call, the input into its
+    padded float32 copy (or read in place), then the tiles of _conv32t_ir; strides other than 1
+    and 2, other dtypes and pad values no float32 holds take _conv32_loops. The bits of the loop
+    nest, as conv_f32_KxK's."""
+    if ph < 0 or pw < 0:
+        x = x[:, :, max(-ph, 0):, max(-pw, 0):]
+        ph = max(ph, 0)
+        pw = max(pw, 0)
+    NB, Ci, H, W = x.shape
+    O, _, KH, KW = wt.shape
+    OH, OW = C.shape[2], C.shape[3]
+    MB = CONV32_MB
+    nbk = (O + MB - 1) // MB
+    KK = KH * KW
+    wb = _empty32(nbk * Ci * KK * MB).reshape((nbk, Ci, KK, MB))
+    for f in numba.prange(nbk * Ci):
+        b = f // Ci
+        c = f % Ci
+        o0 = b * MB
+        no = min(MB, O - o0)
+        for u in range(KH):
+            for v in range(KW):
+                for m in range(no):
+                    wb[b, c, u * KW + v, m] = wt[o0 + m, c, u, v]
+                for m in range(no, MB):
+                    wb[b, c, u * KW + v, m] = 0.0
+    nr = NB * OH * OW
+    if not (_vec_ok32(x, wb, C) and sw >= 1 and sw <= 2 and sh > 0 and dh > 0 and dw > 0 and nr > 0 and O > 0
+            and Ci > 0 and np.float64(np.float32(padval)) == padval):
+        _conv32_loops(x, wb, C, KH, KW, sh, sw, ph, pw, dh, dw, padval)
+        _keep(wb)
+        return
+    if OW >= 8:
+        L, R = 8, 1
+    elif OW >= 4:
+        L, R = 4, 2
+    else:
+        L, R = 2, 2
+    ntw = (OW + L - 1) // L
+    nth = (OH + R - 1) // R
+    HG = (nth * R - 1) * sh + (KH - 1) * dh + 1
+    WG = (ntw * L - 1) * sw + (KW - 1) * dw + 1
+    xg = np.empty((1, 1, 1, 1), np.float32)
+    if ph == 0 and pw == 0 and H >= HG and W >= WG and x.strides[3] == 4:
+        gxb = np.int64(x.ctypes.data)
+        gsn, gsc, gsh = x.strides[0], x.strides[1], x.strides[2]
+    else:
+        xg = np.empty((NB, Ci, HG, WG), np.float32)
+        _padcopy(x, xg, ph, pw, padval)
+        gxb = np.int64(xg.ctypes.data)
+        gsn, gsc, gsh = xg.strides[0], xg.strides[1], xg.strides[2]
+    Rt = Ci * KK
+    offs = np.empty(Rt, np.int64)
+    for t in range(Rt):
+        v = t % KW
+        u = (t // KW) % KH
+        c = t // KK
+        offs[t] = c * gsc + u * dh * gsh + v * dw * 4
+    NQ = CONV32_NQ
+    ng = (nbk + NQ - 1) // NQ
+    pwb = np.int64(wb.ctypes.data)
+    poffs = np.int64(offs.ctypes.data)
+    sb = wb.strides[0]
+    nt = NB * nth * ntw
+    pc0 = np.int64(C.ctypes.data)
+    rs = sh * gsh
+    pf = nr <= 32
+    for f in numba.prange(ng * nt):
+        k = f % nt                   # pixels fastest: one thread's range reads the same weights
+        g = f // nt
+        tw = k % ntw
+        t2 = k // ntw
+        th = t2 % nth
+        nn = t2 // nth
+        b0 = g * NQ
+        sbq = sb if b0 + 1 < nbk else 0
+        T = np.empty((L * R, MB * NQ), np.float32)
+        pt = np.int64(T.ctypes.data)
+        xb = gxb + nn * gsn + th * R * rs + tw * L * sw * 4
+        pwg = pwb + b0 * sb
+        o0 = b0 * MB
+        no = min(MB * NQ, O - o0)
+        full = False
+        if L == 8:
+            full = tw * L + L <= OW and no == MB * NQ and sbq != 0 and C.strides[3] == 8
+            pcd = pc0 + nn * C.strides[0] + o0 * C.strides[1] + th * C.strides[2] + tw * L * 8 if full else 0
+            if sw == 1:
+                _conv32t_g8x1s1(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0, pcd, C.strides[1])
+            else:
+                _conv32t_g8x1s2(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0, pcd, C.strides[1])
+        elif L == 4:
+            if sw == 1:
+                _conv32t_g4x2s1(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0)
+            else:
+                _conv32t_g4x2s2(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0)
+        else:
+            if sw == 1:
+                _conv32t_g2x2s1(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0)
+            else:
+                _conv32t_g2x2s2(Rt, xb, poffs, rs, pt, pwg, sbq, 0, 0, 0)
+        for r in range(0 if full else R):
+            oh = th * R + r
+            if oh < OH:
+                for m in range(no):
+                    for z in range(min(L, OW - tw * L)):
+                        C[nn, o0 + m, oh, tw * L + z] = T[r * L + z, m]
+    _keep(offs)
+    _keep(xg)
+    _keep(x)
+    _keep(wb)
+    _keep(C)
+
+
+_CONV_BODY_F32 = r'''
+@numba.njit(parallel=True, cache=True, fastmath=False)
+def _impl_conv_f32_{K}(x, wb, C, sh, sw, ph, pw, dh, dw, padval):
+    if ph < 0 or pw < 0:
+        # a padded feed of a wider conv read by this one (compiler/lower.py _pad_feeds): the window
+        # starts -ph rows and -pw columns into it, so the view from there with no padding
+        x = x[:, :, max(-ph, 0):, max(-pw, 0):]
+        ph = max(ph, 0)
+        pw = max(pw, 0)
+    NB, Ci, H, W = x.shape
+    nbk, _, NT, MB = wb.shape
+    KH = {N}
+    KW = {N}
+    O, OH, OW = C.shape[1], C.shape[2], C.shape[3]
+    nr = NB * OH * OW
+    if not (_vec_ok32(x, wb, C) and MB == CONV32_MB and NT == KH * KW and nbk == (O + MB - 1) // MB
+            and wb.strides[3] == 4 and wb.strides[2] == 4 * MB and wb.strides[1] % 4 == 0
+            and wb.strides[0] % 4 == 0 and np.float64(np.float32(padval)) == padval and nr > 0 and O > 0
+            and Ci > 0 and sh > 0 and sw > 0 and dh > 0 and dw > 0):
+        _conv32_loops(x, wb, C, KH, KW, sh, sw, ph, pw, dh, dw, padval)
+        return
+    NQ = CONV32_NQ
+    ng = (nbk + NQ - 1) // NQ
+    pwb = np.int64(wb.ctypes.data)
+    sb, sc = wb.strides[0], wb.strides[1]
+    if dw == 1 and (sw <= 2 or (KH == 1 and KW == 1)):
+        # the grid tiles: L columns by R rows of output pixels per tile, the input copy (or the
+        # input in place) spanning whole tiles, so a tile past the last row or column reads
+        # allocated values it does not store
+        if OW >= 8:
+            L, R = 8, 1
+        elif OW >= 4:
+            L, R = 4, 2
+        else:
+            L, R = 2, 2
+        ntw = (OW + L - 1) // L
+        nth = (OH + R - 1) // R
+        HG = (nth * R - 1) * sh + (KH - 1) * dh + 1
+        WG = (ntw * L - 1) * sw + KW
+        xg = np.empty((1, 1, 1, 1), np.float32)
+        if ph == 0 and pw == 0 and H >= HG and W >= WG and x.strides[3] == 4 and sw <= 2:
+            gxb = np.int64(x.ctypes.data)
+            gsn, gsc, gsh = x.strides[0], x.strides[1], x.strides[2]
+            ysh, ysw = sh, sw
+        else:
+            if KH == 1 and KW == 1:
+                xg = np.empty((NB, Ci, nth * R, ntw * L), np.float32)
+                _padcopy1(x, xg, sh, sw, ph, pw, padval)
+                ysh, ysw = 1, 1
+            else:
+                xg = np.empty((NB, Ci, HG, WG), np.float32)
+                _padcopy(x, xg, ph, pw, padval)
+                ysh, ysw = sh, sw
+            gxb = np.int64(xg.ctypes.data)
+            gsn, gsc, gsh = xg.strides[0], xg.strides[1], xg.strides[2]
+        nt = NB * nth * ntw
+        pc0 = np.int64(C.ctypes.data)
+        rs = ysh * gsh
+        grb = gsh * dh
+        for f in numba.prange(ng * nt):
+            k = f % nt                   # pixels fastest: one thread's range reads the same weights
+            g = f // nt
+            tw = k % ntw
+            t2 = k // ntw
+            th = t2 % nth
+            nn = t2 // nth
+            b0 = g * NQ
+            sbq = sb if b0 + 1 < nbk else 0
+            T = np.empty((L * R, MB * NQ), np.float32)
+            pt = np.int64(T.ctypes.data)
+            xb = gxb + nn * gsn + th * R * rs + tw * L * ysw * 4
+            pwg = pwb + b0 * sb
+            o0 = b0 * MB
+            no = min(MB * NQ, O - o0)
+            full = False
+            if L == 8:
+                # a full tile stores in C from registers (_conv32_ir direct)
+                full = tw * L + L <= OW and no == MB * NQ and sbq != 0 and C.strides[3] == 8
+                pcd = pc0 + nn * C.strides[0] + o0 * C.strides[1] + th * C.strides[2] + tw * L * 8 if full else 0
+                if ysw == 1:
+                    _conv32_{K}_g8x1s1(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc, pcd, C.strides[1])
+                else:
+                    _conv32_{K}_g8x1s2(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc, pcd, C.strides[1])
+            elif L == 4:
+                if ysw == 1:
+                    _conv32_{K}_g4x2s1(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc)
+                else:
+                    _conv32_{K}_g4x2s2(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc)
+            else:
+                if ysw == 1:
+                    _conv32_{K}_g2x2s1(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc)
+                else:
+                    _conv32_{K}_g2x2s2(Ci, xb, gsc, grb, rs, 0, pt, pwg, sbq, sc)
+            for r in range(0 if full else R):
+                oh = th * R + r
+                if oh < OH:
+                    for m in range(no):
+                        for z in range(min(L, OW - tw * L)):
+                            C[nn, o0 + m, oh, tw * L + z] = T[r * L + z, m]
+        _keep(xg)
+        _keep(x)
+        _keep(wb)
+        _keep(C)
+        return
+    HR = (OH - 1) * sh + (KH - 1) * dh + 1
+    WR = (OW - 1) * sw + (KW - 1) * dw + 1
+    xp = np.empty((1, 1, 1, 1), np.float32)
+    if ph == 0 and pw == 0 and H >= HR and W >= WR and x.strides[3] == 4:
+        # the input in place: no padding to add (a 1 x 1 conv, a padded feed)
+        pxb = np.int64(x.ctypes.data)
+        sxn, sxc, sxh = x.strides[0], x.strides[1], x.strides[2]
+    else:
+        if KH == 1 and KW == 1:
+            xp = np.empty((NB, Ci, OH, OW), np.float32)
+            _padcopy1(x, xp, sh, sw, ph, pw, padval)
+            sh = 1
+            sw = 1
+        else:
+            xp = np.empty((NB, Ci, HR, WR), np.float32)
+            _padcopy(x, xp, ph, pw, padval)
+        pxb = np.int64(xp.ctypes.data)
+        sxn, sxc, sxh = xp.strides[0], xp.strides[1], xp.strides[2]
+    P = 8 if nr >= 8 else 4
+    npt = (nr + P - 1) // P
+    po = np.empty(npt * P, np.int64)
+    for k in range(npt * P):
+        px = min(k, nr - 1)
+        ow = px % OW
+        t2 = px // OW
+        po[k] = (t2 // OH) * sxn + (t2 % OH) * sh * sxh + ow * sw * 4
+    pf = nr <= 32                    # few pixels: the weights stream, prefetched
+    ppo = np.int64(po.ctypes.data)   # read through these addresses only: _keep below
+    rowb = sxh * dh
+    colb = 4 * dw
+    for f in numba.prange(ng * npt):
+        k = f % npt                  # pixels fastest: one thread's range reads the same weights
+        g = f // npt
+        b0 = g * NQ
+        sbq = sb if b0 + 1 < nbk else 0
+        T = np.empty((P, MB * NQ), np.float32)
+        pt = np.int64(T.ctypes.data)
+        pk = ppo + 8 * P * k
+        pwg = pwb + b0 * sb
+        if P == 8:
+            if pf:
+                _conv32_{K}_8p(Ci, pxb, sxc, rowb, colb, pk, pt, pwg, sbq, sc)
+            else:
+                _conv32_{K}_8(Ci, pxb, sxc, rowb, colb, pk, pt, pwg, sbq, sc)
+        else:
+            _conv32_{K}_4p(Ci, pxb, sxc, rowb, colb, pk, pt, pwg, sbq, sc)
+        o0 = b0 * MB
+        no = min(MB * NQ, O - o0)
+        for z in range(min(P, nr - k * P)):
+            px = k * P + z
+            ow = px % OW
+            t2 = px // OW
+            oh = t2 % OH
+            nn = t2 // OH
+            for m in range(no):
+                C[nn, o0 + m, oh, ow] = T[z, m]
+    _keep(po)
+    _keep(xp)
+    _keep(x)
+    _keep(wb)
+'''
+_CONV_BODY_F32_LINE = sys._getframe().f_lineno - _CONV_BODY_F32.count("\n") - 1
+for _k in CONV32_TAPS:
+    _define(_CONV_BODY_F32, _CONV_BODY_F32_LINE, K=f"{_k[0]}x{_k[1]}", N=str(_k[0]))
+del _k
 
 
 # ----------------------------------------------------------------------------- external entry points
@@ -3538,58 +4437,168 @@ def _code(*arrs):
 
 def need(name):
     """Compile (or load from numba's cache) the cfunc of shared kernel ``name`` and register its
-    address under its symbol; generated kernels call this at import, before numba loads them."""
+    address under its symbol; generated kernels call this (bind, their overloads) before numba
+    loads or links them. A compile of it a worker process started (cpu_procs.submit_shared) is
+    waited for first: the cfunc then loads from numba's cache. In a worker compiling generated
+    kernels (stub_symbols) the symbol gets a placeholder address and None is returned."""
     f = _REG.get(name)
     if f is None:
+        if _STUB[0]:
+            if name not in _STUBBED:
+                _llb.add_symbol(f"truestar_shared_{name}", _placeholder())
+                _STUBBED.add(name)
+            return None
+        for dep in _NEEDS.get(name, ()):     # symbols the cfunc itself calls, registered before it
+            need(dep)
+        from . import cpu_procs
+        job = cpu_procs.shared_job(name)
+        if job is not None:
+            try:
+                job.result()
+            except Exception:  # noqa: BLE001 (the worker failed: compiled here, as before)
+                pass
         # the cfuncs run parallel loops: the threading layer's symbols (allocate_sched, ...) must
         # be loaded before a cached cfunc is (a new process loading one failed: LLVM symbol not found)
         from numba.np.ufunc.parallel import _launch_threads
         _launch_threads()
-        f = _REG[name] = numba.cfunc(_SIGS[name], cache=True)(globals()[f"_c_{name}"])
+        mark = _first_build(name)
+        f = _REG[name] = numba.cfunc(_SIGS[name], cache=True, parallel=True)(globals()[f"_c_{name}"])
         _llb.add_symbol(f"truestar_shared_{name}", f.address)
+        _STUBBED.discard(name)
+        if mark is not None:
+            try:
+                mark.parent.mkdir(parents=True, exist_ok=True)
+                mark.touch()
+            except OSError:
+                pass
     return f
 
 
+_STUB = [False]      # placeholder symbols instead of compiles (a compile worker's generated kernels)
+_STUBBED = set()     # names registered with the placeholder
+_PLACEHOLDER = []
+
+
+def stub_symbols(on: bool) -> None:
+    """In a compile worker (kernel/cpu_procs.py): while on, need registers a placeholder address
+    for a shared kernel not compiled in this process instead of compiling it. The worker compiles
+    generated kernels only to write numba's disk cache, which holds the object code before its
+    symbols are resolved; it never runs them."""
+    _STUB[0] = bool(on)
+
+
+def _placeholder() -> int:
+    if not _PLACEHOLDER:
+        import ctypes
+        _PLACEHOLDER.append(ctypes.CFUNCTYPE(None)(lambda: None))
+    import ctypes
+    return ctypes.cast(_PLACEHOLDER[0], ctypes.c_void_p).value
+
+
+def built(name) -> bool:
+    """Whether this machine built shared kernel ``name`` before (its marker file, _first_build)."""
+    try:
+        return _mark(name).exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mark(name, src=None):
+    import os
+
+    from .compiler import cache_dir
+
+    st = os.stat(src or __file__)
+    return cache_dir() / "shared_built" / f"{name}-numba{numba.__version__}-{st.st_size}-{st.st_mtime_ns}"
+
+
+def note_first_build() -> None:
+    """The one line a process prints when it starts building shared kernels (_first_build)."""
+    if not _NOTED:
+        _NOTED.append(True)
+        print("truestar: building Truestar's shared CPU kernels once on this machine (it can take a "
+              "minute or two; later runs load them from numba's cache)", file=sys.stderr, flush=True)
+
+
+def _first_build(name):
+    """The marker file of shared kernel ``name`` when this machine has not built it yet (for this
+    source file and numba version), else None; the first such kernel of a process prints a note on
+    stderr.
+
+    numba keeps a built cfunc in its own cache, so the build happens once per machine, but the
+    larger kernels (contract) take one to two minutes there with nothing else printed: on a fresh
+    install the first compiled call looked hung (119 s on a 64 vCPU Linux server, 96 s on a
+    Windows desktop, 2026-12-06)."""
+    try:
+        mark = _mark(name)
+        if mark.exists():
+            return None
+    except Exception:  # noqa: BLE001  (the note is a courtesy: never fail a build over it)
+        return None
+    note_first_build()
+    return mark
+
+
+_NOTED = []  # the first kernel this process noted (one note per process)
+
+
 _I = _nt.int64
+_NEEDS = {"contract_pnl": ("contract_c0", "contract_c1")}    # contract_pnl's copy back form calls contract's symbol
 
-def _c_contract(pa, a0, a1, a2, a3, s0, s1, s2, s3, pb, b0, b1, b2, b3, b4, t0, t1, t2, t3, t4,
+
+def _inline(impl_name):
+    """``_inl_*``: the body of njit function ``impl_name`` for the cfuncs, inlined into each of them
+    (numba inline="always") instead of compiled on its own and then linked: numba compiled a
+    separately compiled callee twice, once alone and once again inside the cfunc that links it, and
+    the shared bodies take tens of seconds each. The cfunc is compiled with parallel=True, so the
+    inlined parallel loops are the same parallel loops; the operations and their order are the
+    body's, so are the bits. Python calls (contract, conv_*) still run the _impl_* dispatchers."""
+    f = globals()[impl_name]
+    globals()["_inl_" + impl_name[len("_impl_"):]] = numba.njit(inline="always", fastmath=False)(f.py_func)
+
+
+_inline("_impl_contract")
+
+# One cfunc per dtype code (_code: bit 0 A float64, bit 1 B float64), so a program builds only the
+# forms it calls: a float32 program needs code 0 alone. One cfunc holding all four forms compiled
+# four specializations of _impl_contract, then compiled them again linked into the cfunc, on the
+# first compiled call of every new install (most of its 96 to 119 s, 2026-12-06).
+_CONTRACT_ENTRY = r"""
+def _c_contract_c{CODE}(pa, a0, a1, a2, a3, s0, s1, s2, s3, pb, b0, b1, b2, b3, b4, t0, t1, t2, t3, t4,
                 pc, c0, c1, u0, u1, code, q0, nr):
-    C = _v2(_pf64(pc), c0, c1, u0, u1)
-    if code == 0:
-        _impl_contract(_v4(_pf32(pa), a0, a1, a2, a3, s0, s1, s2, s3),
-                       _v5(_pf32(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4), C, q0, nr)
-    elif code == 1:
-        _impl_contract(_v4(_pf64(pa), a0, a1, a2, a3, s0, s1, s2, s3),
-                       _v5(_pf32(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4), C, q0, nr)
-    elif code == 2:
-        _impl_contract(_v4(_pf32(pa), a0, a1, a2, a3, s0, s1, s2, s3),
-                       _v5(_pf64(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4), C, q0, nr)
-    else:
-        _impl_contract(_v4(_pf64(pa), a0, a1, a2, a3, s0, s1, s2, s3),
-                       _v5(_pf64(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4), C, q0, nr)
+    _inl_contract(_v4(_p{A}(pa), a0, a1, a2, a3, s0, s1, s2, s3),
+                  _v5(_p{B}(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4),
+                  _v2(_pf64(pc), c0, c1, u0, u1), q0, nr)
+"""
+_CONTRACT_ENTRY_LINE = sys._getframe().f_lineno - _CONTRACT_ENTRY.count("\n") - 1
+_CODE_PTRS = (("f32", "f32"), ("f64", "f32"), ("f32", "f64"), ("f64", "f64"))
+for _c, (_a, _b) in enumerate(_CODE_PTRS):
+    _define(_CONTRACT_ENTRY, _CONTRACT_ENTRY_LINE, CODE=str(_c), A=_a, B=_b)
+del _c, _a, _b
 
-
-_X_contract = _nt.ExternalFunction("truestar_shared_contract", _nt.void(*([_I] * 28)))
+_CONTRACT_SIG = _nt.void(*([_I] * 28))
+_X_contract = tuple(_nt.ExternalFunction(f"truestar_shared_contract_c{c}", _CONTRACT_SIG) for c in range(4))
 
 
 def contract(A, B, C, q0, nr):
     """Rows q0 .. q0 + nr of the flattened rows of A into C (_impl_contract); from numba code a
-    call of the external symbol (need)."""
+    call of the external symbol of its dtype code (need)."""
     return _impl_contract(A, B, C, q0, nr)
 
 
 @overload(contract)
 def _contract_ext(A, B, C, q0, nr):
-    need("contract")
     code = _code(A, B)
+    need(f"contract_c{code}")
+    X = _X_contract[code]
 
     def impl(A, B, C, q0, nr):
-        _X_contract(np.int64(A.ctypes.data), A.shape[0], A.shape[1], A.shape[2], A.shape[3],
-                    A.strides[0], A.strides[1], A.strides[2], A.strides[3],
-                    np.int64(B.ctypes.data), B.shape[0], B.shape[1], B.shape[2], B.shape[3], B.shape[4],
-                    B.strides[0], B.strides[1], B.strides[2], B.strides[3], B.strides[4],
-                    np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.strides[0], C.strides[1],
-                    code, q0, nr)
+        X(np.int64(A.ctypes.data), A.shape[0], A.shape[1], A.shape[2], A.shape[3],
+          A.strides[0], A.strides[1], A.strides[2], A.strides[3],
+          np.int64(B.ctypes.data), B.shape[0], B.shape[1], B.shape[2], B.shape[3], B.shape[4],
+          B.strides[0], B.strides[1], B.strides[2], B.strides[3], B.strides[4],
+          np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.strides[0], C.strides[1],
+          code, q0, nr)
     return impl
 
 @numba.njit(cache=True)
@@ -3702,11 +4711,14 @@ def _impl_contract32(A, B, C, q0, nr):
     _keep(Aa)
 
 
+_inline("_impl_contract32")
+
+
 def _c_contract32(pa, a0, a1, a2, a3, s0, s1, s2, s3, pb, b0, b1, b2, b3, b4, t0, t1, t2, t3, t4,
                   pc, c0, c1, u0, u1, code, q0, nr):
-    _impl_contract32(_v4(_pf32(pa), a0, a1, a2, a3, s0, s1, s2, s3),
-                     _v5(_pf32(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4),
-                     _v2(_pf32(pc), c0, c1, u0, u1), q0, nr)
+    _inl_contract32(_v4(_pf32(pa), a0, a1, a2, a3, s0, s1, s2, s3),
+                    _v5(_pf32(pb), b0, b1, b2, b3, b4, t0, t1, t2, t3, t4),
+                    _v2(_pf32(pc), c0, c1, u0, u1), q0, nr)
 
 
 _X_contract32 = _nt.ExternalFunction("truestar_shared_contract32", _nt.void(*([_I] * 28)))
@@ -3732,126 +4744,167 @@ def _contract32_ext(A, B, C, q0, nr):
     return impl
 
 
-def _c_conv_pad(px, x0, x1, x2, x3, s0, s1, s2, s3, pw, w0, w1, w2, w3, t0, t1, t2, t3,
-           pc, c0, c1, c2, c3, u0, u1, u2, u3, sh, sw, ph, pw_, dh, dw, padval, code):
-    C = _v4(_pf64(pc), c0, c1, c2, c3, u0, u1, u2, u3)
+@numba.njit(inline="always")
+def _pnl_tasks(C, paw, pp, pc0, scr, K, nr, f0, f1):
+    """Tasks f0 .. f1 of contract_pnl's in place form: task f is row f % nr of A (rows fastest:
+    the rows of a panel run while it is in cache) against panel f // nr."""
+    N = C.shape[1]
+    T = np.empty(PNL_W)
+    for f in range(f0, f1):
+        b = f // nr
+        rl = f % nr
+        if (b + 1) * PNL_W <= N:
+            _mvp(paw + 8 * K * rl, pp + 4 * PNL_W * K * b, pc0 + rl * scr + 8 * PNL_W * b, K)
+        else:
+            _mvp(paw + 8 * K * rl, pp + 4 * PNL_W * K * b, np.int64(T.ctypes.data), K)
+            for u in range(N - b * PNL_W):
+                C[rl, b * PNL_W + u] = T[u]
+    _keep(T)
+
+
+@numba.njit(parallel=True, cache=True, fastmath=False)
+def _impl_contract_pnl(A, P, C, q0, nr):
+    """contract of rows q0 .. q0 + nr of A against a constant weight W [N, K] stored in column
+    panels P [ceil(N / PNL_W), K, PNL_W] (P[n // PNL_W, k, n % PNL_W] is W[n, k], the columns after
+    N zero): C[r - q0, n] for n < N = C.shape[1].
+
+    Few rows (pnl_ok): each row of A widened once (exact) into Aw, then each panel by _mvp_ir, one
+    contiguous range of panels per thread (each thread streams its part of the weight in address
+    order); a last panel past N computes into T and stores its columns before N. Products of at
+    most MVW_SERIAL run on the calling thread. Other cases copy the panels back to W and run
+    contract on it. Every column is the same sum: from 0.0, k in order, one fma of the widened
+    values per k, as contract's forms."""
+    R0, R1, R2, K = A.shape
+    nb = P.shape[0]
+    PW = P.shape[2]
+    N = C.shape[1]
+    if pnl_ok(A, P, C, nr):
+        Aw = np.empty((nr, K))
+        for rl in range(nr):
+            r = q0 + rl
+            t = r // R2
+            Ar = A[t // R1, t % R1, r % R2]
+            for k in range(K):
+                Aw[rl, k] = _wide(Ar[k])
+        paw = np.int64(Aw.ctypes.data)
+        pp = np.int64(P.ctypes.data)
+        pc0 = np.int64(C.ctypes.data)
+        scr = C.strides[0]
+        nbu = (N + PNL_W - 1) // PNL_W       # panels holding columns before N
+        ntask = nbu * nr
+        if ntask * PNL_W * K <= MVW_SERIAL:
+            _pnl_tasks(C, paw, pp, pc0, scr, K, nr, 0, ntask)
+        else:
+            nth = max(1, min(_iget_num_threads(), ntask))
+            for th in numba.prange(nth):
+                _pnl_tasks(C, paw, pp, pc0, scr, K, nr, th * ntask // nth, (th + 1) * ntask // nth)
+        _keep(Aw)
+        return
+    W = np.empty((N, K), P.dtype)
+    for n in numba.prange(N):
+        for k in range(K):
+            W[n, k] = P[n // PW, k, n % PW]
+    contract(A, _as_strided(W, shape=(1, 1, 1, K, N), strides=(0, 0, 0, W.strides[1], W.strides[0])), C, q0, nr)
+
+
+def _c_contract_pnl(pa, a0, a1, a2, a3, s0, s1, s2, s3, pp, p0, p1, p2, w0, w1, w2,
+                    pc, c0, c1, u0, u1, code, q0, nr):
+    C = _v2(_pf64(pc), c0, c1, u0, u1)
+    P = _as_strided(numba.carray(_pf32(pp), (1,)), shape=(p0, p1, p2), strides=(w0, w1, w2))
     if code == 0:
-        _impl_conv_pad(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 1:
-        _impl_conv_pad(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 2:
-        _impl_conv_pad(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
+        _impl_contract_pnl(_v4(_pf32(pa), a0, a1, a2, a3, s0, s1, s2, s3), P, C, q0, nr)
     else:
-        _impl_conv_pad(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
+        _impl_contract_pnl(_v4(_pf64(pa), a0, a1, a2, a3, s0, s1, s2, s3), P, C, q0, nr)
 
 
-_X_conv_pad = _nt.ExternalFunction("truestar_shared_conv_pad", _nt.void(*([_I] * 33 + [_nt.float64, _I])))
+_X_contract_pnl = _nt.ExternalFunction("truestar_shared_contract_pnl", _nt.void(*([_I] * 24)))
+
+
+def contract_pnl(A, P, C, q0, nr):
+    """Rows q0 .. q0 + nr of the flattened rows of A against a float32 weight in column panels P
+    into C (_impl_contract_pnl); from numba code a call of the external symbol (need)."""
+    need(shared_name("contract", A.dtype, P.dtype))   # the copy back form calls contract's symbol
+    return _impl_contract_pnl(A, P, C, q0, nr)
+
+
+@overload(contract_pnl)
+def _contract_pnl_ext(A, P, C, q0, nr):
+    need("contract_pnl")
+    code = 0 if A.dtype == _nt.float32 else 1
+
+    def impl(A, P, C, q0, nr):
+        _X_contract_pnl(np.int64(A.ctypes.data), A.shape[0], A.shape[1], A.shape[2], A.shape[3],
+                        A.strides[0], A.strides[1], A.strides[2], A.strides[3],
+                        np.int64(P.ctypes.data), P.shape[0], P.shape[1], P.shape[2],
+                        P.strides[0], P.strides[1], P.strides[2],
+                        np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.strides[0], C.strides[1],
+                        code, q0, nr)
+    return impl
+
+
+# The convolution entries, one cfunc per shared kernel and dtype code (_code(x, wt)), as contract's.
+_CONV_CODE_ENTRY = r"""
+def _c_{NAME}_c{CODE}(px, x0, x1, x2, x3, s0, s1, s2, s3, pw, w0, w1, w2, w3, t0, t1, t2, t3,
+           pc, c0, c1, c2, c3, u0, u1, u2, u3, sh, sw, ph, pw_, dh, dw, padval, code):
+    _inl_{NAME}(_v4(_p{A}(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_p{B}(pw), w0, w1, w2, w3, t0, t1, t2, t3),
+                _v4(_pf64(pc), c0, c1, c2, c3, u0, u1, u2, u3), sh, sw, ph, pw_, dh, dw, padval)
+"""
+_CONV_CODE_ENTRY_LINE = sys._getframe().f_lineno - _CONV_CODE_ENTRY.count("\n") - 1
+_CONV_SIG = _nt.void(*([_I] * 33 + [_nt.float64, _I]))
+CONV_SHARED = (("conv_pad", "conv_plain")
+               + tuple(f"conv_{m}_{k}" for k in ("1x1", "3x3", "5x5", "7x7") for m in ("pad", "plain"))
+               + ("conv_blk_3x3", "conv_blkd_3x3", "conv_blk_1x1", "conv_blkd_1x1"))
 
 
 def conv_pad(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+    """Direct 2d convolution, reading ``padval`` outside the input bounds.
+
+    Each output element sums, per input channel, per kernel row, per kernel column, in that fixed
+    order, with the output channel as the vector loop.
+
+    Args:
+        x: the ``[N, C, H, W]`` input.
+        wt: the ``[O, C, KH, KW]`` weights.
+        C: the ``[N, O, OH, OW]`` output, written in place.
+        sh: stride along H.
+        sw: stride along W.
+        ph: padding along H.
+        pw: padding along W.
+        dh: dilation along H.
+        dw: dilation along W.
+        padval: the value read outside the input.
+    """
     return _impl_conv_pad(x, wt, C, sh, sw, ph, pw, dh, dw, padval)
 
 
-@overload(conv_pad)
-def _conv_pad_ext(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-    need("conv_pad")
-    code = _code(x, wt)
-
-    def impl(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-        _X_conv_pad(np.int64(x.ctypes.data), x.shape[0], x.shape[1], x.shape[2], x.shape[3],
-               x.strides[0], x.strides[1], x.strides[2], x.strides[3],
-               np.int64(wt.ctypes.data), wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3],
-               wt.strides[0], wt.strides[1], wt.strides[2], wt.strides[3],
-               np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.shape[2], C.shape[3],
-               C.strides[0], C.strides[1], C.strides[2], C.strides[3],
-               sh, sw, ph, pw, dh, dw, float(padval), code)
-    return impl
-
-def _c_conv_plain(px, x0, x1, x2, x3, s0, s1, s2, s3, pw, w0, w1, w2, w3, t0, t1, t2, t3,
-           pc, c0, c1, c2, c3, u0, u1, u2, u3, sh, sw, ph, pw_, dh, dw, padval, code):
-    C = _v4(_pf64(pc), c0, c1, c2, c3, u0, u1, u2, u3)
-    if code == 0:
-        _impl_conv_plain(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 1:
-        _impl_conv_plain(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 2:
-        _impl_conv_plain(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    else:
-        _impl_conv_plain(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-
-
-_X_conv_plain = _nt.ExternalFunction("truestar_shared_conv_plain", _nt.void(*([_I] * 33 + [_nt.float64, _I])))
-
-
 def conv_plain(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+    """Direct 2d convolution for windows that stay inside the input (no bounds test), each input
+    widened so every product is exact.
+
+    Each output element sums, per input channel, per kernel row, per kernel column, in that fixed
+    order, with the output channel as the vector loop.
+
+    Args:
+        x: the ``[N, C, H, W]`` input.
+        wt: the ``[O, C, KH, KW]`` weights.
+        C: the ``[N, O, OH, OW]`` output, written in place.
+        sh: stride along H.
+        sw: stride along W.
+        ph: padding along H.
+        pw: padding along W.
+        dh: dilation along H.
+        dw: dilation along W.
+        padval: unused (no tap falls outside the input).
+    """
     return _impl_conv_plain(x, wt, C, sh, sw, ph, pw, dh, dw, padval)
 
 
-@overload(conv_plain)
-def _conv_plain_ext(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-    need("conv_plain")
-    code = _code(x, wt)
-
-    def impl(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-        _X_conv_plain(np.int64(x.ctypes.data), x.shape[0], x.shape[1], x.shape[2], x.shape[3],
-               x.strides[0], x.strides[1], x.strides[2], x.strides[3],
-               np.int64(wt.ctypes.data), wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3],
-               wt.strides[0], wt.strides[1], wt.strides[2], wt.strides[3],
-               np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.shape[2], C.shape[3],
-               C.strides[0], C.strides[1], C.strides[2], C.strides[3],
-               sh, sw, ph, pw, dh, dw, float(padval), code)
-    return impl
-
-# the external entry points of the KxK bodies, one text for both modes and every size (_define)
-_CONV_ENTRY = r'''
-def _c_conv_{M}_{K}(px, x0, x1, x2, x3, s0, s1, s2, s3, pw, w0, w1, w2, w3, t0, t1, t2, t3,
-           pc, c0, c1, c2, c3, u0, u1, u2, u3, sh, sw, ph, pw_, dh, dw, padval, code):
-    C = _v4(_pf64(pc), c0, c1, c2, c3, u0, u1, u2, u3)
-    if code == 0:
-        _impl_conv_{M}_{K}(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 1:
-        _impl_conv_{M}_{K}(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    elif code == 2:
-        _impl_conv_{M}_{K}(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-    else:
-        _impl_conv_{M}_{K}(_v4(_pf64(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf64(pw), w0, w1, w2, w3, t0, t1, t2, t3),
-                  C, sh, sw, ph, pw_, dh, dw, padval)
-
-
-_X_conv_{M}_{K} = _nt.ExternalFunction("truestar_shared_conv_{M}_{K}", _nt.void(*([_I] * 33 + [_nt.float64, _I])))
-
-
+# the Python entries of the KxK bodies, one text for both modes and every size (_define)
+_CONV_ENTRY = r"""
 def conv_{M}_{K}(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-    """{DOC} {K} convolution entry of the shared CPU kernels (one compiled body per window size; padval fills the border)."""
+    "{DOC} {K} convolution entry of the shared CPU kernels (one compiled body per window size; padval fills the border)."
     return _impl_conv_{M}_{K}(x, wt, C, sh, sw, ph, pw, dh, dw, padval)
-
-
-@overload(conv_{M}_{K})
-def _conv_{M}_{K}_ext(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-    need("conv_{M}_{K}")
-    code = _code(x, wt)
-
-    def impl(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
-        _X_conv_{M}_{K}(np.int64(x.ctypes.data), x.shape[0], x.shape[1], x.shape[2], x.shape[3],
-               x.strides[0], x.strides[1], x.strides[2], x.strides[3],
-               np.int64(wt.ctypes.data), wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3],
-               wt.strides[0], wt.strides[1], wt.strides[2], wt.strides[3],
-               np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.shape[2], C.shape[3],
-               C.strides[0], C.strides[1], C.strides[2], C.strides[3],
-               sh, sw, ph, pw, dh, dw, float(padval), code)
-    return impl
-'''
+"""
 _CONV_ENTRY_LINE = sys._getframe().f_lineno - _CONV_ENTRY.count("\n") - 1
 for _k in ("1x1", "3x3", "5x5", "7x7"):
     _define(_CONV_ENTRY, _CONV_ENTRY_LINE, M="pad", K=_k, DOC="Padded")
@@ -3859,10 +4912,181 @@ for _k in ("1x1", "3x3", "5x5", "7x7"):
 del _k
 _define(_CONV_ENTRY, _CONV_ENTRY_LINE, M="blk", K="3x3", DOC="Weight blocked (_CONV_BODY_BLK)")
 _define(_CONV_ENTRY, _CONV_ENTRY_LINE, M="blkd", K="3x3", DOC="Float64 weight blocked (_CONV_BODY_BLKD)")
+_define(_CONV_ENTRY, _CONV_ENTRY_LINE, M="blk", K="1x1", DOC="Weight blocked (_CONV_BODY_BLK)")
+_define(_CONV_ENTRY, _CONV_ENTRY_LINE, M="blkd", K="1x1", DOC="Float64 weight blocked (_CONV_BODY_BLKD)")
 
 
-_SIGS = {"contract": _nt.void(*([_I] * 28)), "contract32": _nt.void(*([_I] * 28))}
-_SIGS.update({n: _nt.void(*([_I] * 33 + [_nt.float64, _I])) for n in ('conv_pad', 'conv_plain', 'conv_pad_1x1', 'conv_plain_1x1', 'conv_pad_3x3', 'conv_plain_3x3', 'conv_pad_5x5', 'conv_plain_5x5', 'conv_pad_7x7', 'conv_plain_7x7', 'conv_blk_3x3', 'conv_blkd_3x3')})
+# the float32 contract's entries (_CONV_BODY_F32): float32 x and weight blocks alone, so one body
+_CONV_ENTRY_F32 = r'''
+def _c_conv_f32_{K}(px, x0, x1, x2, x3, s0, s1, s2, s3, pw, w0, w1, w2, w3, t0, t1, t2, t3,
+           pc, c0, c1, c2, c3, u0, u1, u2, u3, sh, sw, ph, pw_, dh, dw, padval, code):
+    C = _v4(_pf64(pc), c0, c1, c2, c3, u0, u1, u2, u3)
+    _impl_conv_f32_{K}(_v4(_pf32(px), x0, x1, x2, x3, s0, s1, s2, s3), _v4(_pf32(pw), w0, w1, w2, w3, t0, t1, t2, t3),
+                       C, sh, sw, ph, pw_, dh, dw, padval)
+
+
+_X_conv_f32_{K} = _nt.ExternalFunction("truestar_shared_conv_f32_{K}", _nt.void(*([_I] * 33 + [_nt.float64, _I])))
+
+
+def conv_f32_{K}(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+    """The float32 contract's convolution conv_f32_{K}: a kernel size on the lowering's float32 weight
+    blocks (_CONV_BODY_F32), or w, any kernel size on a float32 weight [O, C, KH, KW] (_impl_conv_f32_w)."""
+    return _impl_conv_f32_{K}(x, wt, C, sh, sw, ph, pw, dh, dw, padval)
+
+
+@overload(conv_f32_{K})
+def _conv_f32_{K}_ext(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+    if x.dtype != _nt.float32 or wt.dtype != _nt.float32 or C.dtype != _nt.float64:
+        raise numba.core.errors.TypingError("conv_f32_{K}: float32 x and weight blocks, float64 C")
+    need("conv_f32_{K}")
+
+    def impl(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+        _X_conv_f32_{K}(np.int64(x.ctypes.data), x.shape[0], x.shape[1], x.shape[2], x.shape[3],
+               x.strides[0], x.strides[1], x.strides[2], x.strides[3],
+               np.int64(wt.ctypes.data), wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3],
+               wt.strides[0], wt.strides[1], wt.strides[2], wt.strides[3],
+               np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.shape[2], C.shape[3],
+               C.strides[0], C.strides[1], C.strides[2], C.strides[3],
+               sh, sw, ph, pw, dh, dw, float(padval), 0)
+    return impl
+'''
+_CONV_ENTRY_F32_LINE = sys._getframe().f_lineno - _CONV_ENTRY_F32.count("\n") - 1
+for _k in CONV32_TAPS:
+    _define(_CONV_ENTRY_F32, _CONV_ENTRY_F32_LINE, K=f"{_k[0]}x{_k[1]}")
+_define(_CONV_ENTRY_F32, _CONV_ENTRY_F32_LINE, K="w")
+del _k
+
+
+
+def _conv_ext(name):
+    """The numba overload of convolution entry ``name``: a call of the external symbol of the
+    operands' dtype code, registered (need) when a kernel is typed."""
+    exts = tuple(_nt.ExternalFunction(f"truestar_shared_{name}_c{c}", _CONV_SIG) for c in range(4))
+
+    def ext(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+        code = _code(x, wt)
+        need(f"{name}_c{code}")
+        X = exts[code]
+
+        def impl(x, wt, C, sh, sw, ph, pw, dh, dw, padval):
+            X(np.int64(x.ctypes.data), x.shape[0], x.shape[1], x.shape[2], x.shape[3],
+              x.strides[0], x.strides[1], x.strides[2], x.strides[3],
+              np.int64(wt.ctypes.data), wt.shape[0], wt.shape[1], wt.shape[2], wt.shape[3],
+              wt.strides[0], wt.strides[1], wt.strides[2], wt.strides[3],
+              np.int64(C.ctypes.data), C.shape[0], C.shape[1], C.shape[2], C.shape[3],
+              C.strides[0], C.strides[1], C.strides[2], C.strides[3],
+              sh, sw, ph, pw, dh, dw, float(padval), code)
+        return impl
+    return ext
+
+
+for _n in CONV_SHARED:
+    _inline(f"_impl_{_n}")
+    for _c, (_a, _b) in enumerate(_CODE_PTRS):
+        _define(_CONV_CODE_ENTRY, _CONV_CODE_ENTRY_LINE, NAME=_n, CODE=str(_c), A=_a, B=_b)
+    overload(globals()[_n])(_conv_ext(_n))
+del _n, _c, _a, _b
+
+
+_SIGS = {"contract32": _CONTRACT_SIG, "contract_pnl": _nt.void(*([_I] * 24))}
+_SIGS.update({f"conv_f32_{_k[0]}x{_k[1]}": _CONV_SIG for _k in CONV32_TAPS})
+_SIGS["conv_f32_w"] = _CONV_SIG
+_SIGS.update({f"contract_c{c}": _CONTRACT_SIG for c in range(4)})
+_SIGS.update({f"{n}_c{c}": _CONV_SIG for n in CONV_SHARED for c in range(4)})
+_PER_CODE = frozenset(("contract",) + CONV_SHARED)   # one cfunc per dtype code
+
+
+def bind(kern, calls):
+    """Make the numba dispatcher ``kern`` (a generated kernel) register the shared kernels it calls
+    before numba loads a compiled signature of it from its disk cache: their symbols must exist
+    when the cached code is linked. ``calls`` holds (kind, buffer a, dtype a, buffer b, dtype b)
+    per call (cpu_backend._Gen._shared_need); a buffer that is an argument of kern takes the dtype
+    of the signature being loaded (an input may arrive in another dtype than its declared one),
+    any other the declared one. A compile registers them itself (the overloads call need)."""
+    kern.truestar_shared_calls = calls
+    cache = getattr(kern, "_cache", None)
+    load = getattr(cache, "load_overload", None)
+    if load is None:
+        return
+
+    def load_overload(sig, target_context):
+        for n in names_for(kern, sig):
+            need(n)
+        return load(sig, target_context)
+
+    cache.load_overload = load_overload
+
+
+def warm_start() -> None:
+    """Start the worker compiles (cpu_procs) of the matmul kernels most float32 CPU programs call
+    first, when this machine never built them, so they compile while the program is still being
+    traced and lowered: under the float32 contract cpu_mm32's mm32 and mm32_pnl into float32
+    accumulators (a training step's products, a served linear layer's), under
+    TRUESTAR_CPU_ACC=float64 the float32 contract kernels of this module. Called when a CPU
+    executor or program is made; nothing once they are built (their marker files) or without
+    workers. A program that never calls them costs only the workers' time, once per machine."""
+    try:
+        from . import cpu_backend, cpu_procs
+        if not cpu_procs.enabled():
+            return
+        if cpu_backend.acc_mode() == "float32":
+            from . import cpu_mm32
+            todo = [cpu_mm32.JOB + n for n in ("mm32_c1", "mm32_pnl_c1")
+                    if n not in cpu_mm32._REG and not cpu_mm32.built(n)]
+        else:
+            todo = [n for n in ("contract_c0", "contract32") if n not in _REG and not built(n)]
+        if todo:
+            note_first_build()
+        for n in todo:
+            cpu_procs.submit_shared(n)
+    except Exception:  # noqa: BLE001 (a head start only: the first call compiles them as before)
+        pass
+
+
+def submit_for(kern, sig) -> None:
+    """Start the worker compiles (cpu_procs) of what signature ``sig`` of generated kernel ``kern``
+    calls and this machine never built: its shared kernels (names_for) and its cpu_mm32 entries
+    (cpu_mm32.bind)."""
+    from . import cpu_procs
+    for n in names_for(kern, sig):
+        if n not in _REG and not built(n):
+            note_first_build()
+            cpu_procs.submit_shared(n)
+    if getattr(kern, "truestar_mm32_calls", ()):
+        from . import cpu_mm32
+        for n in cpu_mm32.names_for(kern, sig):
+            if n not in cpu_mm32._REG and not cpu_mm32.built(n):
+                note_first_build()
+                cpu_procs.submit_shared(cpu_mm32.JOB + n)
+
+
+def names_for(kern, sig):
+    """The need names a signature of generated kernel ``kern`` (bound by bind) calls."""
+    from numba.core import sigutils
+
+    calls = getattr(kern, "truestar_shared_calls", ())
+    code = kern.py_func.__code__
+    params = code.co_varnames[:code.co_argcount]
+    args, _ = sigutils.normalize_signature(sig)
+    dt = {p: str(getattr(t, "dtype", "")) for p, t in zip(params, args)}
+    return sorted({shared_name(kind, dt.get(a, da), dt.get(b, db)) for kind, a, da, b, db in calls})
+
+
+def shared_name(kind, *dtypes):
+    """The name ``need`` takes for a call of shared kernel ``kind`` (contract, contract32,
+    contract_pnl, a conv_f32 entry or one of CONV_SHARED) on operands of these dtypes ("float32" / "float64"): what a generated kernel
+    registers before numba loads it from its cache. Mirrors _code."""
+    if kind not in _PER_CODE:      # one cfunc for every dtype (contract32, contract_pnl, conv_f32_*)
+        return kind
+    return f"{kind}_c{sum(1 << i for i, d in enumerate(dtypes) if str(d) == 'float64')}"
+
+
+
+def need_names(kind):
+    """Every name ``need`` registers shared kernel ``kind`` under: one per dtype code for contract
+    and the CONV_SHARED entries, the kind itself for the others (contract32, contract_pnl, the
+    conv_f32 entries)."""
+    return tuple(f"{kind}_c{c}" for c in range(4)) if kind in _PER_CODE else (kind,)
 
 
 # ---------------------------------------------------------------- row copies of the flat form
@@ -3950,6 +5174,15 @@ def rowcopy64(sa, ss, da, ds, n):
         i0 = _rowvec64(sa, da, n)
     for i in range(i0, n):
         _pi64(da + i * ds)[0] = _f64bits(_pf64(sa + i * ss)[0])
+
+
+@numba.njit(inline="always")
+def nthreads():
+    """numba's thread count (numba.get_num_threads) through the threading layer's own symbol, so a
+    generated kernel that asks for it stays in numba's disk cache: numba.get_num_threads calls a
+    ctypes function, whose address numba bakes into the kernel as a dynamic global, and numba
+    never caches such a kernel (every process compiled it again)."""
+    return _iget_num_threads()
 
 
 @numba.njit(inline="always")

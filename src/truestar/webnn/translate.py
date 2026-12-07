@@ -20,6 +20,8 @@ import numpy as np
 class Unsupported(ValueError):
     """An ONNX node or dtype with no WebNN translation (TS1127)."""
 
+    code = "TS1127"
+
 
 _DTYPES = {np.dtype(np.float32): "float32", np.dtype(np.int32): "int32", np.dtype(np.int64): "int64",
            np.dtype(np.uint8): "uint8", np.dtype(np.int8): "int8"}
@@ -38,6 +40,11 @@ SUPPORTED = sorted(set(UNARY) | set(BINARY) | set(RESHAPES) | {
 
 
 def b64(a: np.ndarray) -> str:
+    """An array's bytes in base64.
+
+    Args:
+        a: the array.
+    """
     return base64.b64encode(np.ascontiguousarray(a).tobytes()).decode("ascii")
 
 

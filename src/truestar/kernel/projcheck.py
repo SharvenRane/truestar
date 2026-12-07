@@ -114,7 +114,7 @@ def first_call_mode() -> str:
     if v in ("", "0", "off", "no", "false"):
         return "off"
     if v not in MODES:
-        raise ValueError(f"TRUESTAR_VERIFY_PROJECT={v!r}: use off, shadow or accept")
+        raise ValueError(f"[TS2235] TRUESTAR_VERIFY_PROJECT={v!r}: use off, shadow or accept")
     return v
 
 
@@ -136,7 +136,7 @@ def sample_rate() -> float:
         return 0.0
     r = float(v)
     if not 0.0 <= r <= 1.0:
-        raise ValueError(f"TRUESTAR_VERIFY_SAMPLE={v!r}: a rate in [0, 1]")
+        raise ValueError(f"[TS2235] TRUESTAR_VERIFY_SAMPLE={v!r}: a rate in [0, 1]")
     return r
 
 
@@ -151,7 +151,7 @@ def sample_seed() -> int:
 def _q_of(p: int) -> int:
     q = p.bit_length()
     if p != (1 << q) - 1:
-        raise ValueError(f"{p} is not a Mersenne number")
+        raise ValueError(f"internal error: {p} is not a Mersenne number")
     return q
 
 
@@ -324,7 +324,10 @@ def exact_limit(out_dtype: str) -> int:
 @dataclass
 class GemmForm:
     """A kernel output that is one plain contraction: out[batch, m, n] = sum_k a[...] b[...], every
-    index a plain axis. ``a_axes``, ``b_axes``: the buffer's own axis order."""
+    index a plain axis. ``a_axes``, ``b_axes``: the buffer's own axis order. ``b_panel`` w > 0: b is a
+    linear weight W [n, k] stored in column panels P [ceil(N / w), k, w] (P[n // w, k, n % w] is
+    W[n, k], compiler/lower._cpu_weight_panels, the CPU float32 contract's linear layers); ``b_axes``
+    is then W's order (n, k), and ``matrices`` reads W back out of the panels."""
     out: str
     a: str
     b: str
@@ -337,6 +340,7 @@ class GemmForm:
     out_axes: Tuple[ir.Axis, ...]
     out_dtype: str
     in_dtypes: Tuple[str, str]
+    b_panel: int = 0
 
 
 _UNSET = object()
@@ -363,17 +367,43 @@ def _gemm_form(k: ir.Kernel) -> Optional[GemmForm]:
         return None
     if la.pad is not None or lb.pad is not None:
         return None
-    if not all(isinstance(x, ir.Axis) for x in la.index + lb.index):
-        return None
     r = e.axis
-    sa, sb, so = set(la.index), set(lb.index), set(o.axes)
+    ia, ib, w = tuple(la.index), tuple(lb.index), 0
+    if not all(isinstance(x, ir.Axis) for x in ia):
+        if all(isinstance(x, ir.Axis) for x in ib) and _panels(ia, r) is not None:
+            la, lb, ia, ib = lb, la, ib, ia      # the panels as b: the product commutes
+    pn = None if all(isinstance(x, ir.Axis) for x in ib) else _panels(ib, r)
+    if pn is not None:
+        ib, w = (pn[0], r), pn[1]
+    if not all(isinstance(x, ir.Axis) for x in ia + ib):
+        return None
+    sa, sb, so = set(ia), set(ib), set(o.axes)
     if r not in sa or r not in sb or r in so or (sa | sb) != so | {r}:
         return None
     batch = tuple(x for x in o.axes if x in sa and x in sb)
     m = tuple(x for x in o.axes if x in sa and x not in sb)
     n = tuple(x for x in o.axes if x in sb and x not in sa)
-    return GemmForm(o.name, la.buffer.name, lb.buffer.name, batch, m, n, r, tuple(la.index), tuple(lb.index),
-                    tuple(o.axes), o.dtype, (la.buffer.dtype, lb.buffer.dtype))
+    return GemmForm(o.name, la.buffer.name, lb.buffer.name, batch, m, n, r, ia, ib,
+                    tuple(o.axes), o.dtype, (la.buffer.dtype, lb.buffer.dtype), w)
+
+
+def _panels(ix, r):
+    """(n, w) when the load index ix is (n // w, r, n % w): a weight in column panels of width w > 1
+    read at column n and reduction index r; else None."""
+    if len(ix) != 3 or not isinstance(ix[1], ir.Axis) or ix[1] != r:
+        return None
+    p, q = ix[0], ix[2]
+    if not (isinstance(p, ir.Strided) and isinstance(q, ir.Strided)):
+        return None
+    if len(p.terms) != 1 or len(q.terms) != 1 or p.offset or q.offset or p.exact != 1 or q.exact != 1:
+        return None
+    tp, tq = p.terms[0], q.terms[0]
+    w = tp.div
+    if tp.axis != tq.axis or tp.axis == r or w < 2:
+        return None
+    if (tp.coeff, tp.mul, tp.mod) != (1, 1, 0) or (tq.coeff, tq.mul, tq.div, tq.mod) != (1, 1, 1, w):
+        return None
+    return tp.axis, w
 
 
 def _host64(v) -> np.ndarray:
@@ -385,6 +415,9 @@ def _host64(v) -> np.ndarray:
 def matrices(f: GemmForm, inputs: Dict, outs: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(A (nb, M, K), B (nb, K, N), C (nb, M, N)) float64 on the host for a GemmForm."""
     a, b, c = _host64(inputs[f.a]), _host64(inputs[f.b]), _host64(outs[f.out])
+    if f.b_panel:       # W [n, k] out of its column panels P [ceil(N / w), k, w]
+        nn = c.shape[list(f.out_axes).index(f.b_axes[0])]
+        b = np.transpose(b, (0, 2, 1)).reshape(b.shape[0] * f.b_panel, b.shape[1])[:nn]
 
     def arrange(x, axes, want_rows, want_cols):
         order = [axes.index(t) for t in f.batch + want_rows + want_cols]

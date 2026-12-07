@@ -45,6 +45,13 @@ def fans(shape: Tuple[int, ...]) -> Tuple[int, int]:
         The pair ``(fan_in, fan_out)`` of ints.
     Raises:
         ValueError: when ``shape`` has no dims.
+    Example:
+        from truestar import nn
+
+        assert nn.fans((3, 4)) == (4, 3)
+        assert nn.fans((8, 3, 5, 5)) == (75, 200)
+        assert nn.fans((7,)) == (7, 7)
+        print(nn.fans((8, 3, 5, 5)))
     """
     if len(shape) == 0:
         raise ValueError("[TS1800] fan in and fan out need a tensor of at least one dim")
@@ -66,6 +73,14 @@ def gain(nonlinearity: str = "linear", param: Optional[float] = None) -> float:
         The gain as a float.
     Raises:
         ValueError: when there is no gain for ``nonlinearity``.
+    Example:
+        import math
+        from truestar import nn
+
+        assert nn.gain("linear") == 1.0
+        assert nn.gain("tanh") == 5.0 / 3
+        assert math.isclose(nn.gain("relu"), math.sqrt(2.0))
+        print(nn.gain("leaky_relu", 0.2))
     """
     if nonlinearity in ("linear", "conv1d", "conv2d", "conv3d", "conv_transpose1d", "conv_transpose2d",
                         "conv_transpose3d", "sigmoid"):
@@ -98,6 +113,15 @@ class Init:
         lo: lower cut of "trunc_normal" (float, default -2.0).
         hi: upper cut of "trunc_normal" (float, default 2.0).
         mode: "fan_in" or "fan_out", read by the kaiming schemes (default "fan_in").
+    Example:
+        import torch
+        from truestar import nn
+
+        init = nn.Init("uniform", 0.5)
+        lin = nn.Linear(8, 8, dtype="f64")
+        p = lin.init(seed=0, rules={"w": init})
+        assert p["w"].abs().max() < 0.5
+        print(init.kind, init.scale)
     """
 
     kind: str
@@ -175,6 +199,13 @@ def normal(std: float) -> Init:
         std: standard deviation (float).
     Returns:
         An Init of kind "normal" with that standard deviation and mean 0.
+    Example:
+        from truestar import nn
+
+        lin = nn.Linear(64, 64, dtype="f64")
+        w = lin.init(seed=0, rules={"w": nn.normal(0.02)})["w"]
+        assert abs(w.std().item() - 0.02) < 0.002
+        print(round(w.std().item(), 3))
     """
     return Init("normal", float(std))
 
@@ -186,6 +217,13 @@ def uniform(bound: float) -> Init:
         bound: half width of the interval (float).
     Returns:
         An Init of kind "uniform" on [-bound, bound).
+    Example:
+        from truestar import nn
+
+        lin = nn.Linear(8, 8, dtype="f64")
+        w = lin.init(seed=0, rules={"w": nn.uniform(0.1)})["w"]
+        assert w.min() >= -0.1 and w.max() < 0.1
+        print(nn.uniform(0.1).kind)
     """
     return Init("uniform", float(bound))
 
@@ -197,6 +235,14 @@ def constant(value: float) -> Init:
         value: the number every element equals (float).
     Returns:
         An Init of kind "constant".
+    Example:
+        import torch
+        from truestar import nn
+
+        lin = nn.Linear(3, 2, dtype="f64")
+        p = lin.init(seed=0, rules={"b": nn.constant(0.5)})
+        assert torch.equal(p["b"], torch.full((2,), 0.5, dtype=torch.float64))
+        print(p["b"])
     """
     return Init("constant", float(value))
 
@@ -278,6 +324,14 @@ def xavier_normal(gain: float = 1.0) -> Init:
         gain: multiplier of the standard deviation (float, default 1.0).
     Returns:
         An Init of kind "xavier_normal"; the standard deviation is taken from the parameter's fans when it is drawn.
+    Example:
+        import math
+        from truestar import nn
+
+        lin = nn.Linear(200, 100, dtype="f64")
+        w = lin.init(seed=0, rules={"w": nn.xavier_normal()})["w"]
+        assert abs(w.std().item() - math.sqrt(2.0 / 300)) < 0.005
+        print(nn.xavier_normal(2.0).scale)
     """
     return Init("xavier_normal", float(gain))
 
@@ -300,6 +354,14 @@ def kaiming_uniform(a: float = 0.0, mode: str = "fan_in", nonlinearity: str = "l
         An Init of kind "kaiming_uniform".
     Raises:
         ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+    Example:
+        import math
+        from truestar import nn
+
+        lin = nn.Linear(16, 4, dtype="f64")
+        w = lin.init(seed=0, rules={"w": nn.kaiming_uniform(a=math.sqrt(5))})["w"]
+        assert w.abs().max() <= 1 / math.sqrt(16)
+        print(nn.kaiming_uniform().kind)
     """
     return _kaiming("kaiming_uniform", a, mode, nonlinearity)
 
@@ -315,6 +377,14 @@ def kaiming_normal(a: float = 0.0, mode: str = "fan_in", nonlinearity: str = "le
         An Init of kind "kaiming_normal".
     Raises:
         ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+    Example:
+        import math
+        from truestar import nn
+
+        lin = nn.Linear(256, 128, dtype="f64")
+        w = lin.init(seed=0, rules={"w": nn.kaiming_normal(nonlinearity="relu")})["w"]
+        assert abs(w.std().item() - math.sqrt(2.0 / 256)) < 0.005
+        print(nn.kaiming_normal().kind)
     """
     return _kaiming("kaiming_normal", a, mode, nonlinearity)
 
@@ -327,6 +397,14 @@ def fan_in_uniform(fan_in: int) -> Init:
         fan_in: number of inputs each output reads (int; values below 1 count as 1).
     Returns:
         An Init drawing uniformly on [-1/sqrt(fan_in), 1/sqrt(fan_in)).
+    Example:
+        import math
+        from truestar import nn
+
+        lin = nn.Linear(16, 4, dtype="f64")
+        p = lin.init(seed=0, rules={"w": nn.fan_in_uniform(16)})
+        assert p["w"].abs().max() < 1 / math.sqrt(16)
+        print(nn.fan_in_uniform(16).scale)
     """
     return uniform(1.0 / math.sqrt(max(int(fan_in), 1)))
 
@@ -342,6 +420,12 @@ class Param:
         init: the Init the tensor is drawn from.
         dtype: the parameter's own torch dtype or dtype name when it differs from the layer's (default None, the
             layer's dtype).
+    Example:
+        from truestar import nn
+
+        param = nn.Param((3, 4), nn.normal(0.02))
+        assert param.shape == (3, 4) and param.init.kind == "normal"
+        print(param.shape, param.init.scale)
     """
 
     shape: Tuple[int, ...]
@@ -366,6 +450,13 @@ def param_key(seed: int, path: str) -> int:
         path: dotted path of the parameter in the tree, such as "blocks.0.attn.q.w" (str).
     Returns:
         The int key of that parameter, ``rng.fold(seed, path)``; it depends on the seed and the path only.
+    Example:
+        from truestar import nn
+
+        k = nn.param_key(0, "blocks.0.attn.q.w")
+        assert k == nn.param_key(0, "blocks.0.attn.q.w")
+        assert k != nn.param_key(1, "blocks.0.attn.q.w") and k != nn.param_key(0, "blocks.1.attn.q.w")
+        print(isinstance(k, int))
     """
     return rng.fold(rng.as_u64(int(seed)), path)
 
@@ -382,6 +473,17 @@ class Inline:
         fn: the plain Python function written in the native subset.
         name: name used for the wrapper and for the random sites inside it (str, default None, the function's own
             name).
+    Example:
+        import torch
+        from truestar import nn, ops
+
+        def square_relu(x):
+            return ops.relu(x) * ops.relu(x)
+
+        f = nn.Inline(square_relu)
+        y = f(torch.tensor([-2.0, 3.0], dtype=torch.float64))
+        assert torch.equal(y, torch.tensor([0.0, 9.0], dtype=torch.float64))
+        print(y)
     """
 
     def __init__(self, fn, name: Optional[str] = None):
@@ -393,6 +495,7 @@ class Inline:
 
     @functools.cached_property
     def native(self):
+        """The wrapped function as a ``NativeFunction`` named after this layer."""
         from ..frontend.function import NativeFunction
 
         nf = NativeFunction(self.fn, eager=False)
@@ -603,7 +706,15 @@ class Layer:
 
     @property
     def spec(self) -> Dict[str, Any]:
-        """The parameter tree as an annotation: a nested dict of ``Tensor[...]`` specs."""
+        """The parameter tree as an annotation: a nested dict of ``Tensor[...]`` specs.
+
+        Example:
+            from truestar import nn
+
+            spec = nn.Linear(4, 3, dtype="f64").spec
+            assert sorted(spec) == ["b", "w"]
+            print(spec["w"])
+        """
         return self._tree("params", lambda path, prm, dt: TensorSpec(tuple(parse_dim(d) for d in prm.shape), dt))
 
     @property
@@ -626,6 +737,18 @@ class Layer:
         Returns:
             The parameter tree: a nested dict with a torch tensor of the layer's dtype at every parameter path, the
             same bits on every machine for one seed.
+        Example:
+            import torch
+            from truestar import nn
+
+            net = nn.Sequential(nn.Linear(4, 8, dtype="f64"), nn.ReLU(), nn.Linear(8, 2, dtype="f64"))
+            p = net.init(seed=0)
+            assert list(p) == ["0", "2"] and p["0"]["w"].shape == (8, 4)
+            assert torch.equal(p["2"]["w"], net.init(seed=0)["2"]["w"])          # one seed, the same bits
+            q = net.init(seed=0, rules={"0.w": nn.zeros})
+            assert torch.equal(q["0"]["w"], torch.zeros(8, 4, dtype=torch.float64))
+            assert torch.equal(q["2"]["w"], p["2"]["w"])                          # another parameter keeps its bits
+            print(sorted(p["0"]))
         """
         rule = _rule_fn(rules)
 
@@ -641,6 +764,14 @@ class Layer:
         Returns:
             Nested dict of tensors shaped like ``state_spec`` (running means as zeros and variances as ones for batch
             norm); an entry exists only for layers that have state.
+        Example:
+            import torch
+            from truestar import nn
+
+            net = nn.Sequential(nn.Linear(4, 3), nn.BatchNorm(3))
+            state = net.init_state()
+            assert list(state) == ["1"]                     # only the batch norm carries state
+            print({k: v.tolist() for k, v in state["1"].items()})
         """
         return self._tree("state", lambda path, prm, dt: prm.init.draw(tuple(prm.shape), dt, 0, path))
 
@@ -671,6 +802,12 @@ class Layer:
 
         Returns:
             Int; state such as running statistics is not counted.
+        Example:
+            from truestar import nn
+
+            net = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+            assert net.num_params() == (4 * 8 + 8) + (8 * 2 + 2)
+            print(net.num_params())
         """
         n = 0
         for _, prm in self.named_params():
@@ -684,6 +821,13 @@ class Layer:
             prefix: text put before every path (default "").
         Returns:
             Iterator of ``(path, Param)``: this layer's own entries first, then each child's under ``name.``.
+        Example:
+            from truestar import nn
+
+            net = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+            names = [(path, p.shape) for path, p in net.named_params()]
+            assert names == [("0.w", (8, 4)), ("0.b", (8,)), ("2.w", (2, 8)), ("2.b", (2,))]
+            print(names)
         """
         for name, prm in self.params().items():
             yield prefix + name, prm

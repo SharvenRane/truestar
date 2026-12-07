@@ -50,10 +50,18 @@ with torch.no_grad():
 Truestar ([examples/switching/train_native.py](https://github.com/SharvenRane/truestar/blob/main/examples/switching/train_native.py)):
 
 ```python
+import torch
 import truestar
 from truestar import Tensor, nn, optim
 from truestar.compiler import CompiledExecutor
 
+D, H, C, B, STEPS = 20, 64, 5, 64, 60
+
+def data(n, seed):                        # a toy task: the class is a function of x
+    x = torch.randn(n, D, generator=torch.Generator().manual_seed(seed))
+    return x, (x[:, :C] + 0.5 * x[:, C:2 * C]).argmax(-1)
+
+batches, (xv, yv) = [data(B, i) for i in range(STEPS)], data(2048, seed=7)
 net = nn.Sequential(nn.Linear(D, H), nn.GELU(), nn.Dropout(0.1), nn.Linear(H, H), nn.GELU(), nn.Linear(H, C))
 
 @truestar.native

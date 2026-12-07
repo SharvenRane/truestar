@@ -484,6 +484,14 @@ def apply(module: nn.Module, profile: ArithProfile, *, device="cpu",
 # ----------------------------------------------------------------------------- the emulated layer
 
 
+@torch.compiler.disable
+def _refuse_traced(message: str) -> None:
+    """Raise TS1106 for a traced forward. Kept out of torch.compile's trace: Dynamo (torch 2.11) cannot trace
+    the raise of an exception class with its own __init__ and replaced the TS1106 refusal with a bare
+    AssertionError naming only the source line; a graph break here raises the refusal itself."""
+    raise ArithProfileError(CODE_CANNOT_HONOUR, message)
+
+
 def _tracing(x: torch.Tensor) -> Optional[str]:
     if torch.compiler.is_compiling():
         return "torch.compile or torch.export"
@@ -525,9 +533,9 @@ def emulate_linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.T
 
     why = _tracing(x)
     if why is not None:
-        raise ArithProfileError(CODE_CANNOT_HONOUR, f"{model.unit} layer under {why}: the emulation runs on "
-                                "concrete CPU tensors only; a trace would record its result as a constant or "
-                                "the compiler would run the layer in other arithmetic")
+        _refuse_traced(f"{model.unit} layer under {why}: the emulation runs on concrete CPU tensors only; a trace "
+                       "would record its result as a constant or the compiler would run the layer in other "
+                       "arithmetic")
     for t, n in ((x, "input"), (weight, "weight"), (bias, "bias")):
         if t is None:
             continue

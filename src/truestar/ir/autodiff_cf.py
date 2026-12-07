@@ -446,6 +446,14 @@ class _EmitterBuilder:
 
 
 def e_builder(e) -> _EmitterBuilder:
+    """A builder over the autodiff emitter, so the control flow region helpers emit into the outer program.
+
+    Args:
+        e: the autodiff emitter.
+
+    Returns:
+        The builder.
+    """
     return _EmitterBuilder(e)
 
 

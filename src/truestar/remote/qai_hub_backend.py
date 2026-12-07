@@ -31,6 +31,22 @@ FP16_RESOLUTION = 2.0 ** -10
 
 @dataclass
 class RemoteRun:
+    """The result of compiling and running the model on one compute unit of the hosted device.
+
+    Args:
+        compute_unit: the AI Hub compute unit, a str such as "cpu" or "npu".
+        status: the verdict, a status str from `truestar.compare` (OK, SUSPECT or DIVERGENT),
+            default OK.
+        output: the comparison of the device output with the reference output, a `Diff` or None,
+            default None.
+        decisions: the number of predictions compared, an int, default 0.
+        flips: the number of predictions that differ from the reference, an int, default 0.
+        tie_flips: how many of `flips` are near ties, an int, default 0.
+        compile_job: the AI Hub compile job id, a str, default "".
+        inference_job: the AI Hub inference job id, a str, default "".
+        error: the exception text when the run failed, a str, default "".
+        inconclusive: why the run cannot show a bug either way, a str, default "".
+    """
     compute_unit: str
     status: str = OK
     output: Optional[Diff] = None
@@ -45,6 +61,14 @@ class RemoteRun:
 
 @dataclass
 class QaiHubReport:
+    """All runs of one model on one hosted device, with notes that compare the CPU control and the NPU.
+
+    Args:
+        device: the AI Hub device name, a str.
+        runtime: the target runtime, a str such as "tflite".
+        runs: one result per compute unit, a list of `RemoteRun`, default empty.
+        notes: explanatory notes for the report, a list of str, default empty.
+    """
     device: str
     runtime: str
     runs: List[RemoteRun] = field(default_factory=list)
@@ -52,9 +76,11 @@ class QaiHubReport:
 
     @property
     def status(self) -> str:
+        """The worst status over all runs, OK when there are no runs."""
         return worst(*[r.status for r in self.runs]) if self.runs else OK
 
     def to_text(self) -> str:
+        """The report as plain text: notes, one block per run, then the overall status."""
         lines = [f"truestar check on {self.device} via Qualcomm AI Hub ({self.runtime}), reference CPU float64"]
         for n in self.notes:
             lines.append(f"  note: {n}")
@@ -84,6 +110,23 @@ def check_qai_hub(
     compute_units: Sequence[str] = ("cpu", "npu"),
     timeout_s: int = 1800,
 ) -> QaiHubReport:
+    """Compile the model for a hosted device per compute unit, run it there, and compare with float64.
+
+    The model is traced on the CPU in float32; the reference is the model in float64 on the CPU.
+    Reference output 0 is compared against the device output with the same number of elements. NPU runs are judged at the float16 threshold, other units at float32. A
+    failure on a unit marks that run DIVERGENT with the error text.
+
+    Args:
+        model: the model to check, an `nn.Module`; a deep copy is used.
+        inputs: the forward arguments, a tensor or a sequence of tensors (float inputs are sent as
+            float32, others as int32).
+        device: the AI Hub device name, a str, default "Samsung Galaxy S24 (Family)".
+        runtime: the target runtime passed as `--target_runtime`, a str, default "tflite".
+        compute_units: the compute units to run, a sequence of str, default ("cpu", "npu").
+        timeout_s: a timeout in seconds, an int, default 1800; the current code does not use it.
+    Returns:
+        A `QaiHubReport` with one `RemoteRun` per compute unit.
+    """
     import qai_hub as hub
 
     args = (inputs,) if isinstance(inputs, torch.Tensor) else tuple(inputs)

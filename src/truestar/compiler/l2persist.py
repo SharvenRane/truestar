@@ -53,6 +53,7 @@ status = "not loaded"
 
 
 def enabled() -> bool:
+    """True when ``TRUESTAR_L2_PERSIST`` is 1 (off by default)."""
     return os.environ.get("TRUESTAR_L2_PERSIST", "0") == "1"
 
 
@@ -113,6 +114,14 @@ def _attr(rt, which: int, device: int) -> int:
 
 
 def get_limit(rt) -> Optional[int]:
+    """The persisting L2 cache limit of the current device.
+
+    Args:
+        rt: the CUDA runtime library.
+
+    Returns:
+        The bytes, or None when the query fails.
+    """
     v = ctypes.c_size_t()
     if rt.cudaDeviceGetLimit(ctypes.byref(v), LIMIT_PERSISTING_L2) != 0:
         return None
@@ -157,6 +166,7 @@ class Window:
         return rt.cudaStreamSetAttribute(ctypes.c_void_p(stream.cuda_stream), STREAM_ATTR_WINDOW, ctypes.byref(v)) == 0
 
     def around(self):
+        """A context around one replay: the persisting limit set, the previous one restored after."""
         return _Around(self)
 
 

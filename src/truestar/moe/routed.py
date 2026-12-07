@@ -79,6 +79,7 @@ _ACT_ID = {a: i for i, a in enumerate(ACTS)}
 
 
 def available() -> bool:
+    """True when Triton is installed and a CUDA GPU is visible."""
     return triton is not None and torch.cuda.is_available()
 
 
@@ -92,7 +93,7 @@ def act_fn(name: str) -> Callable[[torch.Tensor], torch.Tensor]:
         return lambda t: F.gelu(t, approximate="tanh")
     if name == "relu":
         return F.relu
-    raise ValueError(f"unknown expert activation {name!r}; known: {ACTS}")
+    raise ValueError(f"[TS023] unknown expert activation {name!r}; known: {ACTS}")
 
 
 def act_name(fn) -> Optional[str]:
@@ -554,7 +555,7 @@ def _sub(BM: int, kc: dict) -> Tuple[int, int]:
     divisor of the plan's tile) cuts each plan tile into that many programs, in row order."""
     bm = int(kc.get("BM", BM))
     if bm <= 0 or BM % bm:
-        raise ValueError(f"row kernel tile {bm} does not divide the plan tile {BM}")
+        raise ValueError(f"[TS023] row kernel tile {bm} does not divide the plan tile {BM}")
     return BM // bm, bm
 
 
@@ -930,7 +931,7 @@ def routed_experts(x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, gate_up:
     TS1180 (one host read, of a pinned copy of the flag taken right after the plan, so the host does not
     wait for the expert kernels: ``_early_flag``) unless ``check_index`` is False."""
     if x.dim() != 2 or idx.shape[0] != x.shape[0] or w.shape != idx.shape:
-        raise ValueError(f"routed_experts wants x [T, H], idx and w [T, k]; got {tuple(x.shape)}, "
+        raise ValueError(f"[TS023] routed_experts wants x [T, H], idx and w [T, k]; got {tuple(x.shape)}, "
                          f"{tuple(idx.shape)}, {tuple(w.shape)}")
     if not kernels_take(x, act):
         return _torch_forward(x, idx, w, gate_up, down, act)

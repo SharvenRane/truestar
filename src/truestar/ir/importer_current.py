@@ -277,10 +277,12 @@ def _assert_async(c, a):
         _unsupported(c, "a run time assertion on a value that depends on an input (only an assertion on "
                         "constants is supported: it is checked at import)")
     if data.numel() != 1:
-        raise IRError(f"{_describe(c.node)}: asserts a tensor of {data.numel()} elements; it takes one")
+        raise IRError(f"{_describe(c.node)}: asserts a tensor of {data.numel()} elements; it takes one",
+                      code="TS2171")
     if not bool(data.reshape(()) != 0):
         msg = a.get("assert_msg") or "assertion failed"
-        raise IRError(f"{_describe(c.node)}: the model's assertion fails on its constants: {msg}")
+        raise IRError(f"{_describe(c.node)}: the model's assertion fails on its constants: {msg}",
+                      code="TS2250")
     return None
 
 
@@ -409,6 +411,15 @@ def _atan_pos(c, ax: Value) -> Value:
 
 
 def atan_value(c, x: Value) -> Value:
+    """atan of a value in IR ops: the odd extension of atan on the non negative half.
+
+    Args:
+        c: the import context.
+        x: the value (converted to float first).
+
+    Returns:
+        The value.
+    """
     x = _floatv(c, x)
     return _signed(c, x, _atan_pos(c, _op(c, "abs", x)))
 
@@ -576,6 +587,15 @@ def _round(c, a):
 
 
 def trunc_value(c, x: Value) -> Value:
+    """Rounding toward zero in IR ops; integer values are returned as is.
+
+    Args:
+        c: the import context.
+        x: the value.
+
+    Returns:
+        ``-floor(-x)`` below 0 (so -0.0 is kept), ``floor(x)`` elsewhere.
+    """
     if not x.type.dtype.is_floating_point:
         return x
     below = _op(c, "neg", floor_value(c, _op(c, "neg", x)))      # -floor(-x): toward zero, -0.0 kept

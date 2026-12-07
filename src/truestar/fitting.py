@@ -512,6 +512,12 @@ class Step:
                                         .encode("utf-8")).hexdigest()
         self.executor = _resolve_executor(executor)
         self._run = self.executor.prepare(self.program)
+        plan = getattr(self._run, "plan", None)
+        if monitored and plan is not None and hasattr(plan, "finite_flag"):
+            # the monitor's flag (output 2) is False when the loss and the norm (outputs 0 and 1) are
+            # finite: the norm adds the squares of every gradient entry the flag reads
+            # (compiler/cpu_tape.py _flag_cone)
+            plan.finite_flag = (2, (0, 1))
         if getattr(self._run, "end_to_end", None) == "auto":
             # a training step: its float32 first call is judged by the noise verdict, as a step called
             # with update= is (docs/history/TRAINING_LOG.md, Verified by default)
@@ -1001,7 +1007,7 @@ class Step:
         loss, norm, bad = outs[0], outs[1], bool(outs[2])
         k = 3
         new_carried = list(outs[k:]) if self.shard else \
-            [o.to(v.type.dtype) for o, v in zip(outs[k:], self.program.outputs[k:])]
+            [o if o.dtype is v.type.dtype else o.to(v.type.dtype) for o, v in zip(outs[k:], self.program.outputs[k:])]
         npar = self._n_params
         lr = self.optimizer.lr_at(ts.step)
         if bad and self.scaler is None:

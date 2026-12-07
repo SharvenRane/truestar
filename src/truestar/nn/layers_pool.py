@@ -211,6 +211,16 @@ class MaxPool1d(Layer):
         kernel: window length (int).
         stride: step between windows (int, default None, which means ``kernel``).
         padding: padding on each side (int, default 0).
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        pool = nn.MaxPool1d(3, stride=1, padding=1)
+        x = torch.randn(1, 2, 6, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        y = pool(x)
+        assert torch.equal(y, F.max_pool1d(x, 3, stride=1, padding=1))
+        print(y.shape)
     """
 
     kernel: int
@@ -237,6 +247,16 @@ class AvgPool1d(Layer):
 
     Args:
         kernel: window length and stride (int).
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        pool = nn.AvgPool1d(2)
+        x = torch.arange(8, dtype=torch.float64).reshape(1, 2, 4)
+        y = pool(x)
+        assert torch.allclose(y, F.avg_pool1d(x, 2))
+        print(y)
     """
 
     kernel: int
@@ -296,6 +316,16 @@ class AdaptiveMaxPool2d(Layer):
 
     Args:
         output_size: side of the square output (int).
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        pool = nn.AdaptiveMaxPool2d(2)
+        x = torch.randn(1, 3, 5, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        y = pool(x)
+        assert torch.equal(y, F.adaptive_max_pool2d(x, 2))
+        print(y.shape)
     """
 
     output_size: int

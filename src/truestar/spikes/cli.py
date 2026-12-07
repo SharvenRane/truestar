@@ -12,6 +12,11 @@ import sys
 
 
 def add_parser(sub) -> None:
+    """Add the ``replay`` subcommand to the parser.
+
+    Args:
+        sub: the subparsers.
+    """
     r = sub.add_parser("replay", help="replay a training step from a spike watch run directory and say whether a "
                                       "spike is numerics, data or the optimizer (docs/SPIKES.md)")
     r.add_argument("run", help="run directory written by truestar.spikes.SpikeWatch")
@@ -23,6 +28,14 @@ def add_parser(sub) -> None:
 
 
 def run(a) -> int:
+    """Run ``truestar replay``: replay one step of a spike watch run and print the verdict.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when the verdict is none, 1 for a verdict, 2 (TS697) when the run cannot be replayed.
+    """
     from ..agent import dumps, error_to_agent
 
     agent = a.format == "agent"

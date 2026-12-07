@@ -45,6 +45,15 @@ class GemvConfig:
     body: str = "gemv"
 
     def check(self, b_layout: str = "nk"):
+        """Refuse a GEMV config the kernel cannot run.
+
+        Args:
+            b_layout: the layout of B, ``"kn"`` or ``"nk"``.
+
+        Raises:
+            Unsupported: TS1600 when MR is outside 1 to ``MAX_ROWS``, the thread count is not whole warps
+                up to 1024, or the layout is unknown.
+        """
         if not 1 <= self.MR <= MAX_ROWS:
             raise Unsupported("TS1600", f"{self}: the GEMV takes 1 to {MAX_ROWS} rows")
         if self.threads % 32 or not 32 <= self.threads <= 1024:
@@ -53,6 +62,15 @@ class GemvConfig:
             raise Unsupported("TS1600", f"b_layout {b_layout!r} (kn or nk)")
 
     def grid(self, M: int, N: int) -> int:
+        """The number of blocks: one thread per output column.
+
+        Args:
+            M: rows (not used).
+            N: columns.
+
+        Returns:
+            The block count.
+        """
         return -(-N // self.threads)
 
     def __str__(self):

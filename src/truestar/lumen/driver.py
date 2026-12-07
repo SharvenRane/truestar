@@ -79,6 +79,7 @@ def _check(rc: int, what: str):
 
 
 def available() -> bool:
+    """True when the CUDA driver library loads."""
     try:
         _load()
         return True
@@ -107,6 +108,18 @@ def ensure_context(device: int = 0) -> ctypes.c_void_p:
 
 
 def device_attr(attr: int, device: int = 0) -> int:
+    """A CUDA device attribute.
+
+    Args:
+        attr: the ``CU_DEVICE_ATTRIBUTE_*`` number.
+        device: the device ordinal.
+
+    Returns:
+        The value.
+
+    Raises:
+        DriverError: TS1604 when the driver call fails.
+    """
     L = _load()
     v = ctypes.c_int()
     _check(L.cuDeviceGetAttribute(ctypes.byref(v), attr, device), "cuDeviceGetAttribute")
@@ -120,6 +133,14 @@ _sms: Dict[int, int] = {}
 
 
 def arch(device: int = 0) -> str:
+    """The device's arch, such as ``"sm_89"``, read once per device.
+
+    Args:
+        device: the device ordinal.
+
+    Returns:
+        The arch.
+    """
     a = _arch.get(device)
     if a is None:
         a = f"sm_{device_attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)}" \
@@ -129,6 +150,14 @@ def arch(device: int = 0) -> str:
 
 
 def sm_count(device: int = 0) -> int:
+    """The device's multiprocessor count, read once per device.
+
+    Args:
+        device: the device ordinal.
+
+    Returns:
+        The count.
+    """
     n = _sms.get(device)
     if n is None:
         n = _sms[device] = device_attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device)
@@ -160,6 +189,17 @@ class Module:
         self._fns: Dict[str, ctypes.c_void_p] = {}
 
     def function(self, name: str) -> "Function":
+        """A kernel function of this module, looked up once per name.
+
+        Args:
+            name: the kernel's entry name.
+
+        Returns:
+            The ``Function``.
+
+        Raises:
+            DriverError: TS1604 when there is no such function.
+        """
         fn = self._fns.get(name)
         if fn is None:
             fn = ctypes.c_void_p()
@@ -170,24 +210,51 @@ class Module:
 
 
 class Function:
+    """A CUDA kernel function handle with its name.
+
+    Args:
+        handle: the ``CUfunction``.
+        name: the entry name.
+    """
     def __init__(self, handle: ctypes.c_void_p, name: str):
         self.handle = handle
         self.name = name
 
     def attr(self, a: int) -> int:
+        """A function attribute.
+
+        Args:
+            a: the ``CU_FUNC_ATTRIBUTE_*`` number.
+
+        Returns:
+            The value.
+
+        Raises:
+            DriverError: TS1604 when the driver call fails.
+        """
         v = ctypes.c_int()
         _check(_lib.cuFuncGetAttribute(ctypes.byref(v), a, self.handle), "cuFuncGetAttribute")
         return v.value
 
     @property
     def num_regs(self) -> int:
+        """Registers per thread the kernel uses."""
         return self.attr(CU_FUNC_ATTRIBUTE_NUM_REGS)
 
     @property
     def local_bytes(self) -> int:
+        """Local (spill) memory per thread, in bytes."""
         return self.attr(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)
 
     def set_max_dynamic_smem(self, nbytes: int):
+        """Allow the kernel up to ``nbytes`` of dynamic shared memory.
+
+        Args:
+            nbytes: the bytes.
+
+        Raises:
+            DriverError: TS1604 when the driver refuses.
+        """
         _check(_lib.cuFuncSetAttribute(self.handle, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                        nbytes), "cuFuncSetAttribute")
 

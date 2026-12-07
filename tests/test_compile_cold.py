@@ -112,12 +112,14 @@ def test_prefetch_is_bitwise_and_compiles_each_binary_once(monkeypatch, tmp_path
 @gpu
 def test_conv_layers_share_one_search(monkeypatch, tmp_path):
     """Two convolutions with the same operands and sizes, one with a residual add in its epilogue:
-    one search, the other reads its config (shape cache)."""
+    one search, the other reads its config (shape cache). 64 channels at 16 x 16: since only order free
+    parameters are tuned (12-03), the 32 channel 12 x 12 block had a single candidate tile left, so
+    nothing was searched and the test failed on every GPU; the search's pick is labelled "order tuned"."""
     _fresh(monkeypatch, tmp_path, "c")
     monkeypatch.setenv("TRUESTAR_TUNE", "on")
     torch.manual_seed(0)
-    m = Block().eval()
-    x = torch.randn(1, 32, 12, 12, generator=torch.Generator().manual_seed(2))
+    m = Block(64).eval()
+    x = torch.randn(1, 64, 16, 16, generator=torch.Generator().manual_seed(2))
     cp = compile_program(ir.import_module(m, (x,), name="block"), "cuda", "float32")
     with torch.no_grad():
         ref = m.double()(x.double())
@@ -127,7 +129,7 @@ def test_conv_layers_share_one_search(monkeypatch, tmp_path):
     assert len(convs) == 1
     srcs = [s for _, st in cp.plan.all_steps() if hasattr(st, "ck") and st.ck.plan_kind == "conv"
             for _, _, s in st.ck.launch_configs()]
-    assert sorted(srcs) == ["shape cache", "tuned"]
+    assert sorted(srcs) == ["order tuned", "shape cache"]
 
 
 def test_peek_has_no_side_effects(monkeypatch, tmp_path):

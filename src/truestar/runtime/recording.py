@@ -25,6 +25,9 @@ _WAS_ENABLED = False
 
 @contextlib.contextmanager
 def collector_paused():
+    """Pause the automatic cyclic garbage collector for the block (module docstring); nests and
+    is shared across threads.
+    """
     global _DEPTH, _WAS_ENABLED
     with _LOCK:
         if _DEPTH == 0:

@@ -42,6 +42,11 @@ def _of(t: torch.Tensor) -> Interval:
 
 
 def mag(iv: Interval) -> float:
+    """The largest magnitude in an interval.
+
+    Args:
+        iv: the (low, high) interval.
+    """
     return max(abs(iv[0]), abs(iv[1]))
 
 
@@ -105,6 +110,14 @@ class Bounds:
         self.hidden = hidden
 
     def of(self, v) -> Interval:
+        """The static bound of a value; unbounded when none was derived.
+
+        Args:
+            v: the IR value.
+
+        Returns:
+            The interval.
+        """
         return self.values.get(id(v), UNBOUNDED)
 
 
@@ -337,6 +350,15 @@ def input_box(calibration: Sequence[Sequence[torch.Tensor]]) -> List[Interval]:
 
 
 def concrete_shapes(prog: Program, bindings) -> Dict[int, Tuple[int, ...]]:
+    """The shape of every value of a program with its symbols bound.
+
+    Args:
+        prog: the program.
+        bindings: the symbol values.
+
+    Returns:
+        The shapes, keyed by the value's id.
+    """
     out: Dict[int, Tuple[int, ...]] = {}
     for v in list(prog.inputs) + list(prog.params):
         out[id(v)] = tuple(eval_dim(d, bindings) for d in v.type.shape)

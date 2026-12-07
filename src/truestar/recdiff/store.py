@@ -33,18 +33,40 @@ class RecordError(Exception):
 
     Args:
         *args: the message, as for Exception.
+    Attributes:
+        code: TS065.
     """
+
+    code = "TS065"
 
 
 class Unreplayable(Exception):
-    """A recorded argument could not be stored, so the call cannot be fed back in."""
+    """A recorded argument could not be stored, so the call cannot be fed back in (code TS067)."""
+
+    code = "TS067"
 
 
 def dtype_name(dtype: torch.dtype) -> str:
+    """The dtype's name without ``torch.``.
+
+    Args:
+        dtype: the dtype.
+    """
     return str(dtype).replace("torch.", "")
 
 
 def dtype_from(name: str) -> torch.dtype:
+    """The dtype for a recorded name.
+
+    Args:
+        name: the name.
+
+    Returns:
+        The dtype.
+
+    Raises:
+        RecordError: for a name that is no torch dtype.
+    """
     dt = getattr(torch, name, None)
     if not isinstance(dt, torch.dtype):
         raise RecordError(f"unknown dtype {name!r} in recording")
@@ -52,6 +74,17 @@ def dtype_from(name: str) -> torch.dtype:
 
 
 def tensor_bytes(t: torch.Tensor) -> bytes:
+    """The raw bytes of a tensor (CPU, contiguous).
+
+    Args:
+        t: a strided, unquantized tensor.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        Unreplayable: for a sparse or quantized tensor.
+    """
     if t.layout != torch.strided or t.is_quantized:
         raise Unreplayable(f"cannot store a {t.layout} / quantized tensor")
     t = t.detach().cpu().contiguous()
@@ -61,6 +94,11 @@ def tensor_bytes(t: torch.Tensor) -> bytes:
 
 
 def tensor_hash(t: torch.Tensor) -> str:
+    """32 hex digits of SHA-256 over a tensor's dtype, shape and bytes.
+
+    Args:
+        t: the tensor.
+    """
     h = hashlib.sha256()
     h.update(f"{dtype_name(t.dtype)}|{tuple(t.shape)}|".encode())
     h.update(tensor_bytes(t))
@@ -68,6 +106,11 @@ def tensor_hash(t: torch.Tensor) -> str:
 
 
 def hashes(ts: List[torch.Tensor]) -> List[str]:
+    """The ``tensor_hash`` of each tensor.
+
+    Args:
+        ts: the tensors.
+    """
     return [tensor_hash(t) for t in ts]
 
 
@@ -81,6 +124,14 @@ class BlobStore:
         self.nbytes = 0
 
     def add(self, t: torch.Tensor) -> int:
+        """Store a tensor once per distinct content.
+
+        Args:
+            t: the tensor.
+
+        Returns:
+            The blob index.
+        """
         raw = tensor_bytes(t)
         h = tensor_hash(t)
         if h in self._index:
@@ -164,6 +215,16 @@ def encode_call(args: Any, kwargs: Any, store: Optional[BlobStore]) -> Tuple[Any
 
 
 def decode_call(args_tree: Any, kwargs_tree: Any, tensor) -> Tuple[Any, Any]:
+    """Decode a recorded call's arguments, keeping tensors shared across args and kwargs shared.
+
+    Args:
+        args_tree: the encoded positional arguments.
+        kwargs_tree: the encoded keyword arguments.
+        tensor: returns blob i.
+
+    Returns:
+        The pair (args, kwargs).
+    """
     objs: Dict[int, torch.Tensor] = {}
     return decode(args_tree, tensor, objs), decode(kwargs_tree, tensor, objs)
 
@@ -186,6 +247,14 @@ def tree_hash(tree: Any, entries: List[Dict[str, Any]]) -> str:
 
 
 def opaque_parts(tree: Any) -> List[str]:
+    """What in an encoded tree cannot be replayed: opaque objects and tensors stored as hashes only.
+
+    Args:
+        tree: the encoded tree.
+
+    Returns:
+        One description per part.
+    """
     out: List[str] = []
 
     def walk(t: Any) -> None:
@@ -209,6 +278,16 @@ def opaque_parts(tree: Any) -> List[str]:
 
 
 def dumps(header: Dict[str, Any], store: BlobStore) -> bytes:
+    """The bytes of a recording: magic, header length, JSON header with the blob table, the blobs,
+    then SHA-256 of all of it.
+
+    Args:
+        header: the header.
+        store: the blobs.
+
+    Returns:
+        The bytes.
+    """
     header = dict(header, blobs=store.entries)
     hj = json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     body = MAGIC + struct.pack("<Q", len(hj)) + hj + b"".join(store.data)
@@ -245,6 +324,15 @@ def loads(raw: bytes, path: str = "<bytes>") -> Tuple[Dict[str, Any], memoryview
 
 
 def blob_tensor(entry: Dict[str, Any], blobs: memoryview) -> torch.Tensor:
+    """The tensor of a blob entry, copied out of the blob bytes.
+
+    Args:
+        entry: the blob table entry.
+        blobs: the blob bytes.
+
+    Returns:
+        The tensor.
+    """
     dt = dtype_from(entry["dtype"])
     shape = tuple(entry["shape"])
     if entry["nbytes"] == 0:

@@ -113,7 +113,9 @@ def test_encoder_layer_step_copies_less_with_the_same_bits(dtype, monkeypatch):
     """Fails before: TRUESTAR_SOURCE_ORDER and TRUESTAR_VIEW_STORE are not read, so the step makes the
     same copies either way. After: the three dq, dk, dv copies, the in_proj gradient's copy and the
     attention output's copy are gone, and 3 AdamW steps (every kernel checked against float64 on every call) give the same
-    losses and carried values bit for bit."""
+    losses and carried values bit for bit. The zero padded sum of dq, dk and dv stays a sum here
+    (TRUESTAR_ZERO_CAT_VIEW=0): as a view it would take those copies away in both builds."""
+    monkeypatch.setenv("TRUESTAR_ZERO_CAT_VIEW", "0")
     model = _tel()
     g = torch.Generator().manual_seed(1)
     data = [(torch.randn(4, 16, 64, generator=g), torch.randn(4, 16, 64, generator=g)) for _ in range(3)]

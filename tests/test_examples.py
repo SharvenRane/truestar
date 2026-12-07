@@ -10,10 +10,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
 import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from library_caches import library_caches  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
@@ -88,18 +93,34 @@ class _CpuShare:
 
 def run(tmp_path, *argv, env=None, module=True):
     """Run `python -m truestar argv` (or `python argv` with module=False) in tmp_path, within BUDGET_S
-    wall seconds stretched by the CPU share measured during the run (_CpuShare)."""
-    e = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
-    e.update(env or {})
+    wall seconds stretched by the CPU share measured during the run (_CpuShare).
+
+    The child starts with an empty kernel cache of its own (unless ``env`` names one), the first run
+    of the example on an installed Truestar, whatever ran before it in this process. A run that also
+    compiled the library's own numba functions (it wrote numba cache files of the library:
+    tests/library_caches.py) paid a one time cost of the checkout, not of the example, so it runs
+    again with a new empty kernel cache and the second run is the one judged."""
     cmd = [sys.executable] + (["-m", "truestar"] if module else []) + list(argv)
-    with _CpuShare() as share:
-        t0 = time.perf_counter()
-        p = subprocess.run(cmd, cwd=tmp_path, env=e, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300)
-        took = time.perf_counter() - t0
-    budget = BUDGET_S * share.slowdown
+    for attempt in (1, 2):
+        kernels = tempfile.mkdtemp(prefix="truestar_example_kernels_")
+        e = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8", TRUESTAR_CACHE_DIR=kernels)
+        e.update(env or {})
+        before = library_caches(SRC)
+        try:
+            with _CpuShare() as share:
+                t0 = time.perf_counter()
+                p = subprocess.run(cmd, cwd=tmp_path, env=e, capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace", timeout=300)
+                took = time.perf_counter() - t0
+        finally:
+            shutil.rmtree(kernels, ignore_errors=True)
+        budget = BUDGET_S * share.slowdown
+        filled = len(library_caches(SRC) - before)
+        if took < budget or not filled:
+            break
     assert took < budget, (f"{argv} took {took:.1f} s, budget {budget:.1f} s ({BUDGET_S:g} s times the "
-                           f"measured slowdown {share.slowdown:.2f} of this machine during the run)")
+                           f"measured slowdown {share.slowdown:.2f} of this machine during the run; run "
+                           f"{attempt}, {filled} library numba cache files written during it)")
     return p
 
 

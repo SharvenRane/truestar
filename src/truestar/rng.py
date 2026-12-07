@@ -41,6 +41,9 @@ on the CPU), ``numba`` (compiled CPU kernel) and ``triton`` (compiled CUDA kerne
 
 from __future__ import annotations
 
+__all__ = ["generate", "generate_batch", "dropout", "stream_key", "call_key", "site_id", "fold", "mix",
+           "element", "available_backends", "DISTS", "BACKENDS"]
+
 import hashlib
 import math
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union
@@ -59,7 +62,7 @@ INT_DTYPES = (torch.int64, torch.int32)
 BACKENDS = ("python", "torch", "numba", "triton")
 
 # Acklam's rational approximation of the inverse normal CDF (P. J. Acklam, 2003; the coefficients
-# as published on his page and copied unchanged by QuantLib).
+# as he published them).
 _A = (-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
       1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00)
 _B = (-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
@@ -98,7 +101,20 @@ _LOG32 = (23, 24, 25, NLOG32)
 
 
 def mix(z: int) -> int:
-    """SplitMix64 (Steele, Lea and Flood 2014): a bijection on 64 bit unsigned integers."""
+    """SplitMix64 (Steele, Lea and Flood 2014): a bijection on 64 bit unsigned integers.
+
+    Args:
+        z: an int; its value modulo 2**64 is mixed (it is not range checked).
+    Returns:
+        The mixed value as an int in [0, 2**64).
+    Example:
+        from truestar import rng
+
+        a, b = rng.mix(0), rng.mix(1)
+        assert a != b and 0 <= a < 2 ** 64
+        assert rng.mix(0) == a
+        print(hex(a))
+    """
     z = (z + _GOLDEN) & MASK64
     z = ((z ^ (z >> 30)) * _M1) & MASK64
     z = ((z ^ (z >> 27)) * _M2) & MASK64
@@ -108,9 +124,9 @@ def mix(z: int) -> int:
 def as_u64(v: int) -> int:
     """An int (signed or unsigned, as an int64 tensor holds it) as its unsigned 64 bit pattern."""
     if not isinstance(v, int) or isinstance(v, bool):
-        raise TypeError(f"a key is an int, got {type(v).__name__}")
+        raise TypeError(f"[TS2233] a key is an int, got {type(v).__name__}")
     if not -(1 << 63) <= v <= MASK64:
-        raise ValueError(f"a key must fit in 64 bits, got {v}")
+        raise ValueError(f"[TS2233] a key must fit in 64 bits, got {v}")
     return v & MASK64
 
 
@@ -121,22 +137,76 @@ def as_i64(v: int) -> int:
 
 
 def site_id(name: Union[str, int]) -> int:
-    """A 64 bit id for a site name (the first 8 bytes of BLAKE2b, little endian). Ints pass through."""
+    """A 64 bit id for a site name (the first 8 bytes of BLAKE2b, little endian). Ints pass through.
+
+    Args:
+        name: a site name (str), hashed, or an int, returned as its unsigned 64 bit pattern.
+    Returns:
+        The site id as an int in [0, 2**64).
+    Raises:
+        TypeError: TS2233 when ``name`` is neither a str nor an int (a bool counts as neither).
+        ValueError: TS2233 when an int ``name`` does not fit in 64 bits.
+    Example:
+        from truestar import rng
+
+        assert rng.site_id("block.dropout") == rng.site_id("block.dropout")
+        assert rng.site_id("block.dropout") != rng.site_id("block.attn")
+        assert rng.site_id(-1) == 2 ** 64 - 1
+        print(rng.site_id("block.dropout"))
+    """
     if isinstance(name, int) and not isinstance(name, bool):
         return as_u64(name)
     if not isinstance(name, str):
-        raise TypeError(f"a site is a name (str) or an int, got {type(name).__name__}")
+        raise TypeError(f"[TS2233] a site is a name (str) or an int, got {type(name).__name__}")
     return int.from_bytes(hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest(), "little")
 
 
 def fold(key: int, data: Union[str, int]) -> int:
-    """A new key from a key and a name or an int: ``mix(mix(key) ^ site_id(data))``."""
+    """A new key from a key and a name or an int: ``mix(mix(key) ^ site_id(data))``.
+
+    Args:
+        key: the key, an int that fits in 64 bits (signed or unsigned).
+        data: a name (str) or an int, turned into 64 bits by ``site_id``.
+    Returns:
+        The new key as an int in [0, 2**64).
+    Raises:
+        TypeError: TS2233 when ``key`` is not an int or ``data`` is neither a str nor an int.
+        ValueError: TS2233 when ``key`` or an int ``data`` does not fit in 64 bits.
+    Example:
+        from truestar import rng
+
+        k = rng.fold(7, "layer0")
+        assert k == rng.mix(rng.mix(7) ^ rng.site_id("layer0"))
+        assert k != rng.fold(7, "layer1")
+        print(k)
+    """
     return mix(mix(as_u64(key)) ^ site_id(data))
 
 
 def stream_key(key: int, site: Union[str, int], streams: Iterable[int] = ()) -> int:
     """The key one random op draws from: the key folded with its site, then with each stream value
-    (for example the index of every enclosing loop)."""
+    (for example the index of every enclosing loop).
+
+    Args:
+        key: the key, an int that fits in 64 bits (signed or unsigned).
+        site: the site, a name (str) or an int (see ``site_id``).
+        streams: ints folded in after the site, in order; empty by default.
+    Returns:
+        The stream key as an int in [0, 2**64).
+    Raises:
+        TypeError: TS2233 when ``key`` is not an int or ``site`` is neither a str nor an int.
+        ValueError: TS2233 when ``key``, an int ``site`` or a stream value does not fit in 64 bits.
+    Example:
+        import torch
+        from truestar import rng
+
+        k = rng.stream_key(7, "drop", [3])
+        assert k == rng.fold(rng.fold(7, "drop"), 3)
+        assert k != rng.stream_key(7, "drop", [4])
+        x = rng.generate("uniform", (1,), torch.float64, 7, "drop", [3])
+        assert rng.element("uniform", k, 0, torch.float64) == x.item()
+        print(k)
+    """
     k = fold(key, site)
     for s in streams:
         k = fold(k, as_u64(int(s)))
@@ -144,7 +214,23 @@ def stream_key(key: int, site: Union[str, int], streams: Iterable[int] = ()) -> 
 
 
 def call_key(seed: int, call: int) -> int:
-    """The key of call number ``call`` of a compiled function whose program seed is ``seed``."""
+    """The key of call number ``call`` of a compiled function whose program seed is ``seed``.
+
+    Args:
+        seed: the program seed, an int that fits in 64 bits (signed or unsigned).
+        call: the call number, an int that fits in 64 bits.
+    Returns:
+        ``fold(seed, call)``, an int in [0, 2**64).
+    Raises:
+        TypeError: TS2233 when ``seed`` or ``call`` is not an int.
+        ValueError: TS2233 when ``seed`` or ``call`` does not fit in 64 bits.
+    Example:
+        from truestar import rng
+
+        assert rng.call_key(42, 0) == rng.fold(42, 0)
+        assert rng.call_key(42, 0) != rng.call_key(42, 1)
+        print(rng.call_key(42, 1))
+    """
     return fold(seed, as_u64(call))
 
 
@@ -155,23 +241,23 @@ def check_params(dist: str, dtype: torch.dtype, p: Optional[float] = None, low: 
                  high: Optional[int] = None) -> None:
     """Raise ValueError when a distribution, dtype or parameter is not supported."""
     if dist not in DISTS:
-        raise ValueError(f"unknown distribution {dist!r}; supported: {', '.join(DISTS)}")
+        raise ValueError(f"[TS2233] unknown distribution {dist!r}; supported: {', '.join(DISTS)}")
     if dist in ("uniform", "normal") and dtype not in FLOAT_BITS:
-        raise ValueError(f"{dist} needs a float dtype (float16, bfloat16, float32, float64), got {dtype}")
+        raise ValueError(f"[TS2233] {dist} needs a float dtype (float16, bfloat16, float32, float64), got {dtype}")
     if dist == "bernoulli":
         if dtype != torch.bool and dtype not in FLOAT_BITS:
-            raise ValueError(f"bernoulli returns bool or a float dtype, got {dtype}")
+            raise ValueError(f"[TS2233] bernoulli returns bool or a float dtype, got {dtype}")
         if not isinstance(p, (int, float)) or isinstance(p, bool) or not 0.0 <= float(p) <= 1.0:
-            raise ValueError(f"bernoulli needs a probability p in [0, 1], got {p!r}")
+            raise ValueError(f"[TS2233] bernoulli needs a probability p in [0, 1], got {p!r}")
     if dist == "randint":
         if dtype not in INT_DTYPES:
-            raise ValueError(f"randint returns int64 or int32, got {dtype}")
+            raise ValueError(f"[TS2233] randint returns int64 or int32, got {dtype}")
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (low, high)):
-            raise ValueError(f"randint needs int low and high, got {low!r}, {high!r}")
+            raise ValueError(f"[TS2233] randint needs int low and high, got {low!r}, {high!r}")
         if not 0 < high - low <= 1 << 31:
-            raise ValueError(f"randint needs 0 < high - low <= 2**31, got low={low}, high={high}")
+            raise ValueError(f"[TS2233] randint needs 0 < high - low <= 2**31, got low={low}, high={high}")
         if dtype == torch.int32 and not (-(1 << 31) <= low and high <= 1 << 31):
-            raise ValueError(f"randint range [{low}, {high}) does not fit int32")
+            raise ValueError(f"[TS2233] randint range [{low}, {high}) does not fit int32")
 
 
 def bernoulli_threshold(p: float) -> int:
@@ -242,7 +328,34 @@ def _ndtri_low(qq, f32: bool):
 def element(dist: str, K: int, i: int, dtype: torch.dtype, p: Optional[float] = None, low: int = 0,
             high: Optional[int] = None):
     """The value at flat index ``i`` of a draw with stream key ``K``: the definition every
-    implementation must match bit for bit."""
+    implementation must match bit for bit.
+
+    The arguments are not checked (``generate`` checks them): a ``dist`` other than ``uniform``,
+    ``bernoulli`` or ``randint`` gives a ``normal`` value.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        K: the stream key, an int in [0, 2**64) (see ``stream_key``).
+        i: the flat (row major) index of the element, an int at least 0.
+        dtype: the torch dtype of the draw: a float dtype for ``uniform`` and ``normal``, bool or a
+            float dtype for ``bernoulli``, int64 or int32 for ``randint``.
+        p: the bernoulli probability, in [0, 1].
+        low: the randint low bound (inclusive).
+        high: the randint high bound (exclusive).
+    Returns:
+        A Python float for ``uniform``, ``normal`` and a float ``bernoulli`` (0.0 or 1.0), a bool for a
+        bool ``bernoulli`` and an int for ``randint``.
+    Example:
+        import torch
+        from truestar import rng
+
+        K = rng.stream_key(7, "noise")
+        x = rng.generate("normal", (4,), torch.float32, 7, "noise", backend="torch")
+        assert [rng.element("normal", K, i, torch.float32) for i in range(4)] == x.tolist()
+        u = rng.element("uniform", K, 0, torch.float64)
+        assert 0.0 <= u < 1.0
+        print(u)
+    """
     h = mix((K ^ i) & MASK64)
     if dist == "uniform":
         bits = FLOAT_BITS[dtype]
@@ -265,6 +378,18 @@ def element(dist: str, K: int, i: int, dtype: torch.dtype, p: Optional[float] = 
 
 
 def generate_python(dist, shape, dtype, K, p=None, low=0, high=None, start: int = 0) -> torch.Tensor:
+    """A draw computed element by element with ``element``, the definition the other backends match.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        shape: the shape.
+        dtype: the dtype.
+        K: the stream key.
+        p: the bernoulli probability.
+        low: the randint low bound.
+        high: the randint high bound.
+        start: the flat index of the first element.
+    """
     n = math.prod(shape)
     vals = [element(dist, K, start + i, dtype, p, low, high) for i in range(n)]
     return torch.tensor(vals, dtype=dtype).reshape(shape)
@@ -396,7 +521,37 @@ def generate_batch(dist, shape, dtype, key, site, streams=(), p=None, low=0, hig
     ``key`` may be an int64 tensor of ``shape[0]`` keys, one per row: row k is then
     ``generate(dist, shape[1:], dtype, key[k], site, list(streams) + [0])``, what row 0 of a batch
     drawn with that key alone holds.
-    On MPS, which has no float64, the draw runs on the host and is copied: the same bits."""
+    On MPS, which has no float64, the draw runs on the host and is copied: the same bits.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        shape: the shape of the result; ``shape[0]`` is the number of rows.
+        dtype: the torch dtype: a float dtype for ``uniform`` and ``normal``, bool or a float dtype for
+            ``bernoulli``, int64 or int32 for ``randint``.
+        key: an int that fits in 64 bits, or a 1 dim int64 tensor of ``shape[0]`` keys, one per row.
+        site: the site, a name (str) or an int (see ``site_id``).
+        streams: ints folded into the key after the site, before the row index.
+        p: the bernoulli probability, in [0, 1].
+        low: the randint low bound (inclusive).
+        high: the randint high bound (exclusive); ``high - low`` is in (0, 2**31].
+        device: the device the result is on.
+    Returns:
+        A tensor of ``shape`` and ``dtype`` on ``device``.
+    Raises:
+        ValueError: TS2233 when ``dist``, ``dtype``, ``p``, ``low`` or ``high`` is not supported,
+            ``shape`` has no dims, a key per row does not have ``shape[0]`` keys, or a key, an int site or
+            a stream value does not fit in 64 bits.
+        TypeError: TS2233 when ``site`` is neither a str nor an int.
+    Example:
+        import torch
+        from truestar import rng
+
+        b = rng.generate_batch("uniform", (3, 5), torch.float32, 7, "noise", streams=[2])
+        for k in range(3):
+            row = rng.generate("uniform", (5,), torch.float32, 7, "noise", [2, k], backend="python")
+            assert torch.equal(b[k], row)
+        print(b.shape)
+    """
     if torch.device(device).type == "mps":
         if isinstance(key, torch.Tensor):
             key = key.cpu()
@@ -404,13 +559,13 @@ def generate_batch(dist, shape, dtype, key, site, streams=(), p=None, low=0, hig
     shape = tuple(int(d) for d in shape)
     check_params(dist, dtype, p, low, high)
     if not shape:
-        raise ValueError("generate_batch needs a leading batch dim")
+        raise ValueError("[TS2233] generate_batch needs a leading batch dim")
     n, inner = shape[0], shape[1:]
     m = math.prod(inner)
     dev = torch.device(device)
     if isinstance(key, torch.Tensor) and key.dim() == 1:
         if key.numel() != n:
-            raise ValueError(f"a key per row needs {n} keys, got {key.numel()}")
+            raise ValueError(f"[TS2233] a key per row needs {n} keys, got {key.numel()}")
         rows = key.to(dev, torch.int64)
         for d in [site_id(site)] + [as_u64(int(s)) for s in streams] + [0]:
             rows = _mix_t(_mix_t(rows) ^ as_i64(d))                                  # fold(key[k], d)
@@ -543,6 +698,18 @@ def _numba_kernel():
 
 
 def generate_numba(dist, shape, dtype, K, p=None, low=0, high=None, start: int = 0) -> torch.Tensor:
+    """The same draw as ``generate_python``, computed by a numba kernel on the CPU.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        shape: the shape.
+        dtype: the dtype.
+        K: the stream key.
+        p: the bernoulli probability.
+        low: the randint low bound.
+        high: the randint high bound.
+        start: the flat index of the first element.
+    """
     run = _numba_kernel()
     n = math.prod(shape)
     mode = {"uniform": 0, "bernoulli": 1, "randint": 2, "normal": 3}[dist]
@@ -783,6 +950,19 @@ NORMAL_LAUNCH = {False: (1024, 8), True: (2048, 256, 4)}
 
 def generate_triton(dist, shape, dtype, K, p=None, low=0, high=None, device="cuda",
                     start: int = 0) -> torch.Tensor:
+    """The same draw as ``generate_python``, computed by a Triton kernel on a GPU.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        shape: the shape.
+        dtype: the dtype.
+        K: the stream key.
+        p: the bernoulli probability.
+        low: the randint low bound.
+        high: the randint high bound.
+        device: the device.
+        start: the flat index of the first element.
+    """
     kernel = _triton_kernel()
     tl = _TRITON["tl"]
     n = math.prod(shape)
@@ -846,6 +1026,19 @@ def device_key_ok(dist: str, dtype: torch.dtype) -> bool:
 
 
 def available_backends(device: str = "cpu") -> Tuple[str, ...]:
+    """The generator backends usable on a device: python and torch, numba on a CPU, triton on CUDA.
+
+    Args:
+        device: the device, a string such as ``"cpu"`` or ``"cuda:0"``.
+    Returns:
+        A tuple of backend names, always starting with ``"python"`` and ``"torch"``.
+    Example:
+        from truestar import rng
+
+        have = rng.available_backends("cpu")
+        assert have[:2] == ("python", "torch") and "triton" not in have
+        print(have)
+    """
     dev = torch.device(device).type
     out = ["python", "torch"]
     if dev == "cpu":
@@ -871,7 +1064,41 @@ def generate(dist: str, shape: Sequence[int], dtype: torch.dtype, key: int, site
 
     ``backend`` "auto" uses the compiled kernel of the device when it is installed (Triton on CUDA,
     numba on the CPU) and torch ops otherwise; every backend returns the same bits. ``start`` offsets
-    the element counter, so a draw can be produced in pieces."""
+    the element counter, so a draw can be produced in pieces.
+
+    Args:
+        dist: ``uniform``, ``bernoulli``, ``randint`` or ``normal``.
+        shape: the shape of the result.
+        dtype: the torch dtype: a float dtype for ``uniform`` and ``normal``, bool or a float dtype for
+            ``bernoulli``, int64 or int32 for ``randint``.
+        key: the key, an int that fits in 64 bits (signed or unsigned).
+        site: the site, a name (str) or an int (see ``site_id``); 0 by default.
+        streams: ints folded into the key after the site (see ``stream_key``).
+        p: the bernoulli probability, in [0, 1].
+        low: the randint low bound (inclusive).
+        high: the randint high bound (exclusive); ``high - low`` is in (0, 2**31].
+        device: the device the result is on.
+        backend: ``"auto"``, ``"python"``, ``"torch"``, ``"numba"`` (CPU) or ``"triton"`` (CUDA).
+        start: the flat index of the first element.
+    Returns:
+        A tensor of ``shape`` and ``dtype`` on ``device``.
+    Raises:
+        ValueError: TS2233 when ``dist``, ``dtype``, ``p``, ``low``, ``high`` or ``backend`` is not
+            supported, ``backend`` does not run on ``device``, or ``key``, an int ``site`` or a stream
+            value does not fit in 64 bits.
+        TypeError: TS2233 when ``site`` is neither a str nor an int.
+        MissingDependencyError: TS022 when ``backend`` is ``"numba"`` and numba is not installed.
+    Example:
+        import torch
+        from truestar import rng
+
+        a = rng.generate("normal", (2, 3), torch.float32, 7, "noise", backend="torch")
+        b = rng.generate("normal", (2, 3), torch.float32, 7, "noise", backend="python")
+        assert torch.equal(a, b)
+        tail = rng.generate("normal", (3,), torch.float32, 7, "noise", backend="torch", start=3)
+        assert torch.equal(a.reshape(-1)[3:], tail)
+        print(a)
+    """
     shape = tuple(int(d) for d in shape)
     check_params(dist, dtype, p, low, high)
     K = stream_key(as_u64(int(key)), site, streams)
@@ -885,21 +1112,47 @@ def generate(dist: str, shape: Sequence[int], dtype: torch.dtype, key: int, site
         return generate_torch(dist, shape, dtype, K, p, low, high, dev, start)
     if backend == "numba":
         if dev.type != "cpu":
-            raise ValueError("the numba backend runs on the CPU only")
+            raise ValueError("[TS2233] the numba backend runs on the CPU only")
         return generate_numba(dist, shape, dtype, K, p, low, high, start)
     if backend == "triton":
         if dev.type != "cuda":
-            raise ValueError("the triton backend runs on CUDA only")
+            raise ValueError("[TS2233] the triton backend runs on CUDA only")
         return generate_triton(dist, shape, dtype, K, p, low, high, dev, start)
-    raise ValueError(f"unknown backend {backend!r}; one of {', '.join(BACKENDS)} or 'auto'")
+    raise ValueError(f"[TS2233] unknown backend {backend!r}; one of {', '.join(BACKENDS)} or 'auto'")
 
 
 def dropout(x: torch.Tensor, p: float, key: int, site: Union[str, int] = "dropout",
             streams: Iterable[int] = (), backend: str = "auto") -> torch.Tensor:
     """Inverted dropout with a keyed mask: elements are kept with probability 1 - p and scaled by
-    1 / (1 - p). The mask is the same on every device for the same key, site and shape."""
+    1 / (1 - p). The mask is the same on every device for the same key, site and shape.
+
+    Args:
+        x: the input tensor.
+        p: the probability that an element is dropped, in [0, 1); 0 returns ``x`` itself.
+        key: the key, an int that fits in 64 bits (signed or unsigned).
+        site: the site, a name (str) or an int (see ``site_id``); ``"dropout"`` by default.
+        streams: ints folded into the key after the site (see ``stream_key``).
+        backend: the generator backend for the mask, as in ``generate``.
+    Returns:
+        A tensor of the shape, dtype and device of ``x``: each element is 0 or ``x / (1 - p)``.
+    Raises:
+        ValueError: TS2233 when ``p`` is not in [0, 1), or a key, site or backend argument is refused by
+            ``generate``.
+        TypeError: TS2233 when ``site`` is neither a str nor an int.
+    Example:
+        import torch
+        from truestar import rng
+
+        x = torch.ones(4, 8)
+        a = rng.dropout(x, 0.5, key=7, site="block.drop")
+        b = rng.dropout(x, 0.5, key=7, site="block.drop", backend="python")
+        assert torch.equal(a, b)
+        assert set(a.unique().tolist()) <= {0.0, 2.0}
+        assert not torch.equal(a, rng.dropout(x, 0.5, key=8, site="block.drop"))
+        print(a)
+    """
     if not 0.0 <= p < 1.0:
-        raise ValueError(f"dropout probability must be in [0, 1), got {p}")
+        raise ValueError(f"[TS2233] dropout probability must be in [0, 1), got {p}")
     if p == 0.0:
         return x
     keep = generate("bernoulli", tuple(x.shape), torch.bool, key, site, streams, p=1.0 - p,

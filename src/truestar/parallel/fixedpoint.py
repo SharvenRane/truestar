@@ -48,6 +48,8 @@ from typing import List, Sequence
 
 import torch
 
+from . import gridkernels as _gk
+
 DEFAULT_BLOCK = 1024
 NONFINITE = 1 << 30   # the exponent of a block that holds an inf or a nan
 ZERO = -(1 << 30)     # the exponent of a zero entry and of a block of zeros: below every finite exponent
@@ -257,7 +259,13 @@ class PaddedGrid:
     boundary are zeros. A zero has the exponent ``ZERO``, below every other, so a block's maximum, its
     shift and every entry's integer equal what ``block_exponents``, ``encode`` and ``decode`` give on
     the flat tensors (tests/test_exact_dp.py checks it); the padding entries encode and sum to 0. Each
-    step is then a few kernels over one buffer instead of a few per tensor."""
+    step is then a few kernels over one buffer instead of a few per tensor.
+
+    The buffer is float32 when no value is float64 (``buffer_dtype``): every step widens an entry to
+    float64 before its product by ``2**s``, so the integers are those of a float64 buffer at half the
+    bytes. On CUDA the block maximum, the encode (with the int64 accumulation of several units) and
+    the decode run as one pass Triton kernels (``gridkernels``), elsewhere as torch passes; both give
+    the reference functions' bits (tests/test_exact_dp.py, tests/test_exact_dp_gpu.py)."""
 
     def __init__(self, plan: ScalePlan, device: "torch.device | str") -> None:
         self.plan = plan
@@ -270,42 +278,115 @@ class PaddedGrid:
         self.nblocks = base
         self.numel = base * plan.block
 
-    def new(self) -> torch.Tensor:
-        """A zeroed flat float64 buffer of the padded layout."""
-        return torch.zeros(self.numel, dtype=torch.float64, device=self.device)
+    def new(self, dtype: torch.dtype = torch.float64) -> torch.Tensor:
+        """A zeroed flat buffer of the padded layout: float64, or float32 when every value it will hold
+        is float32, float16 or bfloat16 (``buffer_dtype``)."""
+        return torch.zeros(self.numel, dtype=dtype, device=self.device)
 
-    def pack(self, values: Sequence[torch.Tensor], out: "torch.Tensor | None" = None) -> torch.Tensor:
-        """The values (float64, float32, float16 or bfloat16; widening to float64 is exact) in a buffer."""
+    @staticmethod
+    def buffer_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
+        """The narrowest buffer that holds values of these dtypes exactly: float32 when none is float64
+        (float16 and bfloat16 widen to float32 exactly), else float64. Every grid step widens a buffer
+        entry to float64 before it multiplies, so a float32 buffer gives the same integers."""
+        return torch.float64 if any(d == torch.float64 for d in dtypes) else torch.float32
+
+    def pack(self, values: Sequence[torch.Tensor], out: "torch.Tensor | None" = None,
+             dtype: torch.dtype = torch.float64) -> torch.Tensor:
+        """The values (float64, float32, float16 or bfloat16; widening is exact) in a buffer of ``dtype``
+        (float64, or float32 when no value is float64)."""
         if len(values) != len(self.plan.sizes):
             raise FixedPointError("TS1942", f"{len(values)} tensors against a scale plan of {len(self.plan.sizes)}")
-        buf = self.new() if out is None else out
+        buf = self.new(dtype) if out is None else out
         for v, st, n in zip(values, self.starts, self.plan.sizes):
             if v.dtype not in _SUPPORTED:
                 raise FixedPointError("TS1944", f"dtype {v.dtype}: the integer all reduce sums float64, float32, "
                                                 "float16 or bfloat16 values")
+            if v.dtype == torch.float64 and buf.dtype != torch.float64:
+                raise FixedPointError("TS1944", "a float64 value in a float32 grid buffer would round")
             if v.numel() != n:
                 raise FixedPointError("TS1942", f"a tensor of {v.numel()} entries where the plan has {n}")
             if n:
                 buf[st:st + n].copy_(v.detach().reshape(-1))
         return buf
 
+    def _fast(self, t: torch.Tensor) -> bool:
+        return t.device.type == "cuda" and t.dtype in (torch.float32, torch.float64) and t.is_contiguous() \
+            and _gk.available(t.device)
+
     def exponents(self, buf: torch.Tensor) -> torch.Tensor:
         """``block_exponents`` of the packed summand. The frexp exponent never falls as ``|x|`` grows, so
         a block's largest exponent is the exponent of its largest ``|x|``: one max per block, then
         frexp of ``nblocks`` values. A nan anywhere in a block makes its max nan (amax propagates it),
-        an inf makes it inf, so both give ``NONFINITE``; a block of zeros has max 0 and gets ``ZERO``."""
+        an inf makes it inf, so both give ``NONFINITE``; a block of zeros has max 0 and gets ``ZERO``.
+        A float32 buffer's maxima widen to float64 before frexp (the max of the widened values is the
+        widened max), so float32 subnormals get their float64 exponents."""
         if not self.nblocks:
             return torch.zeros(0, dtype=torch.int64, device=buf.device)
-        m = buf.view(self.nblocks, self.block).abs().amax(1)
+        return self.exponents_of(buf)
+
+    def exponents_of(self, part: torch.Tensor) -> torch.Tensor:
+        """``exponents`` of a run of whole blocks of a buffer (a slice starting on a block boundary)."""
+        if not part.numel():
+            return torch.zeros(0, dtype=torch.int64, device=part.device)
+        if self._fast(part):
+            m, bad = _gk.block_absmax(part, self.block)
+            m = m.to(torch.float64)
+        else:
+            m = part.view(-1, self.block).abs().amax(1).to(torch.float64)
+            bad = ~torch.isfinite(m)
         _, e = torch.frexp(m)
         e = e.to(torch.int64)
         e = torch.where(m == 0, torch.full_like(e, ZERO), e)
-        return torch.where(torch.isfinite(m), e, torch.full_like(e, NONFINITE))
+        return torch.where(bad, torch.full_like(e, NONFINITE), e)
 
-    def encode(self, buf: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        """``encode`` of the packed summand, flat over the padded layout."""
-        scale = _pow2(s.to(buf.device)).view(-1, 1)
-        return torch.round(buf.view(self.nblocks, self.block) * scale).to(torch.int64).view(-1)
+    def encode_of(self, part: torch.Tensor, s: torch.Tensor, acc: "torch.Tensor | None" = None) -> torch.Tensor:
+        """``encode`` of a run of whole blocks, with the shifts of those blocks; with ``acc`` (an int64
+        run of the same length) the integers are added into it in place and ``acc`` is returned."""
+        s = s.to(part.device)
+        if self._fast(part):
+            out = torch.empty(part.numel(), dtype=torch.int64, device=part.device) if acc is None else acc
+            _gk.encode_into(part, s.contiguous(), out, acc is not None, self.block)
+            return out
+        q = torch.round(part.view(-1, self.block) * _pow2(s).view(-1, 1)).to(torch.int64).view(-1)
+        return q if acc is None else acc.add_(q)
+
+    def encode_rows_of(self, rows: torch.Tensor, s: torch.Tensor, acc: "torch.Tensor | None" = None,
+                       first: "torch.Tensor | None" = None) -> torch.Tensor:
+        """The int64 sum of ``encode_of`` over ``first`` (optional) and every row of ``rows`` (``(k, n)``,
+        each row a run of whole blocks), added into ``acc`` if given; on CUDA one pass over the values.
+        Integer addition is exact in any order, so this equals encoding each run and adding."""
+        s = s.to(rows.device)
+        runs = ([] if first is None else [first]) + list(rows.unbind(0))
+        n = rows.shape[1]
+        if runs and all(self._fast(r) for r in runs) and rows.stride(1) == 1 and \
+                (first is None or first.dtype == rows.dtype):
+            out = torch.empty(n, dtype=torch.int64, device=rows.device) if acc is None else acc
+            _gk.encode_rows(first, rows, s.contiguous(), out, acc is not None, self.block)
+            return out
+        out = acc
+        for r in runs:
+            out = self.encode_of(r, s, out)
+        return torch.zeros(n, dtype=torch.int64, device=rows.device) if out is None else out
+
+    def decode_of(self, total: torch.Tensor, s: torch.Tensor, divisor: int = 1,
+                  dtype: torch.dtype = torch.float64) -> torch.Tensor:
+        """The decode of an integer sum over a run of whole blocks, with those blocks' shifts, rounded
+        once from float64 to ``dtype`` (float64 or float32)."""
+        total = total.to(self.device)
+        s = s.to(self.device)
+        if total.device.type == "cuda" and total.is_contiguous() and dtype in (torch.float32, torch.float64) \
+                and _gk.available(total.device):
+            out = torch.empty(total.numel(), dtype=dtype, device=total.device)
+            _gk.decode_into(total, s.contiguous(), out, divisor, self.block)
+            return out
+        x = total.view(-1, self.block).to(torch.float64) * _pow2(-s).view(-1, 1)
+        if divisor != 1:
+            x = torch.div(x, torch.full_like(x, float(divisor)))   # correctly rounded (see decode)
+        return x.view(-1).to(dtype)
+
+    def encode(self, buf: torch.Tensor, s: torch.Tensor, acc: "torch.Tensor | None" = None) -> torch.Tensor:
+        """``encode`` of the packed summand, flat over the padded layout (added into ``acc`` if given)."""
+        return self.encode_of(buf, s, acc)
 
     def decode(self, total: torch.Tensor, s: torch.Tensor, *, divisor: int = 1,
                dtypes: Sequence[torch.dtype] = (), shapes: Sequence[torch.Size] = ()) -> List[torch.Tensor]:
@@ -314,14 +395,19 @@ class PaddedGrid:
             raise FixedPointError("TS1942", f"an integer sum of {total.numel()} {total.dtype} entries against a "
                                             f"padded grid of {self.numel} int64")
         total = total.to(self.device)
-        x = total.view(self.nblocks, self.block).to(torch.float64) * _pow2(-s.to(self.device)).view(-1, 1)
-        if divisor != 1:
-            x = torch.div(x, torch.full_like(x, float(divisor)))   # correctly rounded (see decode)
-        x = x.view(-1)
+        s = s.to(self.device)
+        # one rounding from float64 to each tensor's dtype: the buffer is decoded in float32 when float32
+        # tensors hold most entries, and every other tensor is decoded again in float64 from its blocks
+        narrow = sum(n for d, n in zip(dtypes, self.plan.sizes) if d == torch.float32) * 2 > self.plan.numel \
+            if dtypes else False
+        x = self.decode_of(total, s, divisor, torch.float32 if narrow else torch.float64)
         outs = []
         for i, (st, n) in enumerate(zip(self.starts, self.plan.sizes)):
             part = x[st:st + n]
-            if dtypes:
+            if dtypes and part.dtype != dtypes[i]:
+                if part.dtype != torch.float64:
+                    b0, nb = st // self.block, -(-n // self.block)
+                    part = self.decode_of(total[st:st + nb * self.block], s[b0:b0 + nb], divisor)[:n]
                 part = part.to(dtypes[i])
             if shapes:
                 part = part.reshape(shapes[i])

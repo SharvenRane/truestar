@@ -98,6 +98,19 @@ class Kind:
     params: Tuple = ()
 
     def build(self, B: _Builder, hs: Sequence[int]) -> int:
+        """Build this kind's tree over the handles and return the root.
+
+        Args:
+            B: the builder that joins handles into nodes.
+            hs: the leaf handles, in slot order.
+
+        Returns:
+            The root handle.
+
+        Raises:
+            LumenError: TS1609 when the handle count does not fit the kind (a butterfly needs a power of
+                two, a gpu_row its exact count) or the kind is unknown.
+        """
         n = self.name
         if n == "seq":
             return _seq(B, hs)
@@ -137,24 +150,55 @@ class Kind:
 
 
 def seq() -> Kind:
+    """The sequential order: a left to right running sum."""
     return Kind("seq")
 
 
 def pairwise() -> Kind:
+    """The pairwise order: neighbours joined level by level."""
     return Kind("pairwise")
 
 
 def butterfly() -> Kind:
+    """The butterfly order: element i joined with element i + n/2 at each level (n a power of two)."""
     return Kind("butterfly")
 
 
 def blocked(b: int, inner: Kind, outer: Kind) -> Kind:
+    """Blocks of ``b`` summed by ``inner``, then the block sums by ``outer``.
+
+    Args:
+        b: the block size.
+        inner: the order within a block.
+        outer: the order over the block sums.
+
+    Returns:
+        The kind.
+
+    Raises:
+        LumenError: TS1609 when ``b`` is below 1.
+    """
     if b < 1:
         raise LumenError("TS1609", "blocked needs b >= 1")
     return Kind("blocked", (int(b), inner, outer))
 
 
 def gpu_row(v: int, lanes: int, warps: int, reps: int) -> Kind:
+    """The order of a GPU row reduction: ``v`` elements per lane summed in sequence over ``reps``
+    repetitions, then a butterfly over the lanes and another over the warps.
+
+    Args:
+        v: elements per lane per repetition.
+        lanes: lanes per warp.
+        warps: warps.
+        reps: repetitions along the row.
+
+    Returns:
+        The kind.
+
+    Raises:
+        LumenError: TS1609 when a parameter is not a power of two.
+    """
     for x in (v, lanes, warps, reps):
         if not _pow2(x):
             raise LumenError("TS1609", f"gpu_row parameters must be powers of two, got {(v, lanes, warps, reps)}")
@@ -162,6 +206,15 @@ def gpu_row(v: int, lanes: int, warps: int, reps: int) -> Kind:
 
 
 def chain(block: int, inner: Kind) -> Kind:
+    """Blocks summed by ``inner``, then added in sequence to a running sum that starts at zero.
+
+    Args:
+        block: the block size.
+        inner: the order within a block.
+
+    Returns:
+        The kind.
+    """
     return Kind("chain", (int(block), inner))
 
 
@@ -179,12 +232,34 @@ class Tree:
 
     @staticmethod
     def of(kind: Kind, slots: int, extent: Optional[int] = None) -> "Tree":
+        """The tree of a kind over ``slots`` leaves.
+
+        Args:
+            kind: the tree kind.
+            slots: the leaf count.
+            extent: the logical length the slots stand for; None means ``slots``.
+
+        Returns:
+            The ``Tree``.
+        """
         B = _Builder(slots)
         root = kind.build(B, list(range(slots)))
         return Tree(kind, slots, slots if extent is None else extent, B.nodes, root)
 
     @staticmethod
     def from_nodes(slots: int, extent: int, nodes, root, kind: Optional[Kind] = None) -> "Tree":
+        """A tree from nodes recorded elsewhere (an observed order).
+
+        Args:
+            slots: the leaf count.
+            extent: the logical length.
+            nodes: the internal nodes.
+            root: the root handle.
+            kind: the kind; None names it ``observed``.
+
+        Returns:
+            The ``Tree``.
+        """
         return Tree(kind or Kind("observed"), slots, extent, list(nodes), root)
 
     # ---- structure
@@ -217,6 +292,7 @@ class Tree:
         return np.array([depth.get(i, 0) for i in range(self.extent)], dtype=np.int64)
 
     def depth(self) -> int:
+        """The most rounded operations on any leaf's path to the root (0 for no leaves)."""
         d = self.leaf_depths()
         return int(d.max()) if d.size else 0
 
@@ -253,6 +329,12 @@ class Tree:
 
 
 def same_order(a: Tree, b: Tree) -> bool:
+    """True when two trees have the same leaf count and the same fingerprint (children swaps allowed).
+
+    Args:
+        a: the first tree.
+        b: the second tree.
+    """
     return a.slots == b.slots and a.fingerprint() == b.fingerprint()
 
 

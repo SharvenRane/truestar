@@ -63,7 +63,7 @@ def recomputable(st, facts) -> bool:
     output's life ends at its last read before the recompute and later readers read the new copy;
     check runs compare every one of them with the stored value (TS421)."""
     from . import runtime as R
-    if type(st) in (R.KernelStep, R.MultiKernelStep):
+    if type(st) in (R.KernelStep, R.MultiKernelStep, R.ConvTailStep):
         return True
     if type(st) is R.AdapterStep:
         return True
@@ -188,7 +188,7 @@ def apply_recompute(cp, budget: int, dims: Dict[str, int], max_rounds: int = 200
         """Every slot the step writes: one, or each output of a kernel with several."""
         if type(st) is R.AdapterStep:
             return [st.dst]
-        return list(st.outs) if type(st) is R.MultiKernelStep else [st.out]
+        return list(st.outs) if type(st) in (R.MultiKernelStep, R.ConvTailStep) else [st.out]
 
     def out_bytes(st):
         return sum(b for _, b, _ in facts_of[id(st)].writes)

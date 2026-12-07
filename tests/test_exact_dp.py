@@ -59,15 +59,17 @@ def snapshot(net):
 
 
 def train(tr, opt="sgd", steps=STEPS, mode="bytes", buckets=None, jitter=None, load=None, save=None,
-          save_at=None, units=UNITS):
+          save_at=None, units=UNITS, overlap=False):
     """One scenario: returns losses, step results and the final parameters."""
     if jitter is not None:
         tr = JitterTransport(tr, seed=jitter, max_ms=20)
     net, o = build(opt)
     if load is not None:
-        dp = ExactDataParallel.load(load, net, o, loss_fn, transport=tr, mode=mode, bucket_entries=buckets)
+        dp = ExactDataParallel.load(load, net, o, loss_fn, transport=tr, mode=mode, bucket_entries=buckets,
+                                    overlap=overlap)
     else:
-        dp = ExactDataParallel(net, o, loss_fn, units=units, transport=tr, mode=mode, bucket_entries=buckets)
+        dp = ExactDataParallel(net, o, loss_fn, units=units, transport=tr, mode=mode, bucket_entries=buckets,
+                               overlap=overlap)
     losses, grads, shas = [], [], []
     while dp.step_count < steps:
         r = dp.step(batch(dp.step_count))
@@ -378,6 +380,87 @@ def test_padded_grid_equals_the_flat_grid():
             assert a.view(torch.uint8).equal(b.contiguous().view(torch.uint8))
 
 
+def _adversarial(dtype, g):
+    """Values that stress the grid: zeros of both signs, subnormals of ``dtype``, values next to its
+    largest and smallest normal, and blocks that mix magnitudes 2**100 apart."""
+    fi = torch.finfo(dtype)
+    x = torch.randn(3000, generator=g, dtype=torch.float64) * torch.exp2(
+        torch.randint(-80, 80, (3000,), generator=g).to(torch.float64))
+    special = torch.tensor([0.0, -0.0, fi.tiny, -fi.tiny, fi.tiny / 2, fi.tiny / 8, -fi.tiny / 1024, fi.max, -fi.max,
+                            fi.max / 3, 1.0, -1.0, 0.5, 2.5, -2.5, 3.5, 2.0 ** -100, -(2.0 ** 100)], dtype=torch.float64)
+    if dtype == torch.float64:
+        special = torch.cat([special, torch.tensor([2.0 ** -1060, -(2.0 ** -1074), 2.0 ** -950, 2.0 ** 1023])])
+    else:
+        special = torch.cat([special, torch.tensor([2.0 ** -149, -(2.0 ** -149), 2.0 ** -126 * 3, 2.0 ** 127])])
+    x = torch.cat([special.clamp(-fi.max, fi.max), x.clamp(-fi.max, fi.max), special.flip(0).clamp(-fi.max, fi.max)])
+    return x.to(dtype)   # finite: TS1940 refuses an inf or a nan before any encode
+
+
+def check_grid_fast_path(device):
+    """PaddedGrid on a float32 or float64 buffer (the fast path: one pass kernels on CUDA) against the
+    reference functions block_exponents, encode and decode on the flat tensors, bit for bit."""
+    from truestar.parallel import fixedpoint as fp
+
+    g = torch.Generator().manual_seed(11)
+    narrow = [_adversarial(torch.float32, g), torch.zeros(0), _adversarial(torch.float32, g)[:1029].flip(0),
+              _adversarial(torch.bfloat16, g)[:333], torch.zeros(7), -torch.zeros(5), _adversarial(torch.float16, g)[:70],
+              torch.full((3,), 2.0 ** -149)]
+    wide = narrow[:2] + [_adversarial(torch.float64, g), torch.full((9,), 2.0 ** -1070, dtype=torch.float64)] + narrow[2:]
+    for vals in (narrow, wide):
+        dts = [v.dtype for v in vals]
+        for block in (1, 7, 1024):
+            plan = fp.ScalePlan.of(vals, block=block)
+            grid = fp.PaddedGrid(plan, device)
+            bdt = grid.buffer_dtype(dts)
+            assert bdt == (torch.float64 if vals is wide else torch.float32)
+            dev = [v.to(device) for v in vals]
+            buf = grid.pack(dev, dtype=bdt)
+            e = fp.block_exponents(vals, plan)
+            assert grid.exponents(buf).cpu().equal(e)
+            for i, bad in ((0, float("nan")), (2, float("inf")), (2, -float("inf")), (3, float("nan"))):
+                v2 = [v.clone() for v in vals]
+                v2[i].view(-1)[min(5, v2[i].numel() - 1)] = bad
+                assert grid.exponents(grid.pack([v.to(device) for v in v2], dtype=bdt)).cpu().equal(
+                    fp.block_exponents(v2, plan))
+            other = [(v * 0.75).to(v.dtype) if v.dtype != torch.float64 else v / 7 for v in vals]   # a second summand
+            e2 = torch.maximum(e, fp.block_exponents(other, plan))
+            for units in (1, 6, 1 << 24):
+                s = fp.shifts(e2, units)
+                q = fp.encode(vals, plan, s)
+                qp = grid.encode(buf, s.to(device))
+                assert torch.cat([qp[st:st + n] for st, n in zip(grid.starts, plan.sizes)]).cpu().equal(q)
+                pad = torch.ones(grid.numel, dtype=torch.bool)
+                for st, n in zip(grid.starts, plan.sizes):
+                    pad[st:st + n] = False
+                assert not qp.cpu()[pad].any()
+                q2 = fp.encode(other, plan, s)
+                acc = grid.encode(grid.pack([v.to(device) for v in other], dtype=bdt), s.to(device), qp.clone())
+                total = q + q2
+                assert torch.cat([acc[st:st + n] for st, n in zip(grid.starts, plan.sizes)]).cpu().equal(total)
+                for divisor in (1, 3, 4, 6, 8):
+                    for dt in (dts, [torch.float32] * len(vals), [torch.float64] * len(vals)):
+                        want = fp.decode(total, plan, s, divisor=divisor, dtypes=dt)
+                        got = grid.decode(acc, s.to(device), divisor=divisor, dtypes=dt)
+                        for a, b in zip(want, got):
+                            assert a.dtype == b.dtype
+                            assert a.view(torch.uint8).equal(b.cpu().contiguous().view(torch.uint8))
+                    one = grid.decode_of(acc, s.to(device), divisor, torch.float32)
+                    ref = grid.decode(acc, s.to(device), divisor=divisor)
+                    for (st, n), r in zip(zip(grid.starts, plan.sizes), ref):
+                        assert one[st:st + n].cpu().view(torch.int32).equal(r.to(torch.float32).cpu().view(torch.int32))
+    empty = fp.PaddedGrid(fp.ScalePlan((0, 0), 7), device)
+    b0 = empty.new(torch.float32)
+    e0 = empty.exponents(b0)
+    assert e0.numel() == 0 and empty.encode(b0, e0).numel() == 0
+    assert [t.numel() for t in empty.decode(empty.encode(b0, e0), e0, divisor=3, dtypes=[torch.float32] * 2)] == [0, 0]
+
+
+def test_padded_grid_fast_path_equals_the_flat_grid():
+    """A float32 unit buffer (every gradient float32, float16 or bfloat16) and the out of place and
+    accumulating encode give the reference functions' exponents, integers and decoded bits."""
+    check_grid_fast_path("cpu")
+
+
 def test_check_every_takes_the_digests_on_checking_steps_only():
     """The two sha256 digests (a host copy and a CPU hash each) are the cost of the replica check, so
     they are taken every check_every steps and skipped otherwise; the parameter bits do not change."""
@@ -400,3 +483,147 @@ def test_check_every_takes_the_digests_on_checking_steps_only():
     assert third[2].params_sha256 == every[2].params_sha256 and third[5].grads_sha256 == every[5].grads_sha256
     assert all(r.params_sha256 is None and r.grads_sha256 is None for r in never)
     assert [r.loss for r in never] == [r.loss for r in every]
+
+
+def _overlap_case(tr, buckets):
+    return train(tr, opt="adamw", mode="native", buckets=buckets, overlap=True)
+
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+@pytest.mark.parametrize("buckets", [None, 64, 300])
+def test_overlapped_sum_has_the_flat_paths_bits(world, buckets):
+    """overlap=True (exponent MAX and int64 reduce scatter per bucket during the last unit's backward,
+    the decoded shards all gathered) gives the losses, gradient digests and parameters of the flat
+    path at W = 1, at every world size and bucket size."""
+    with _OneThread():   # the ranks of run_world run with one intra op thread
+        ref = train(LoopbackTransport(), opt="adamw", mode="native")
+        got = [_overlap_case(LoopbackTransport(), buckets)] if world == 1 else run_world(_overlap_case, world,
+                                                                                         buckets, timeout=240.0)
+    for r, g in enumerate(got):
+        assert not isinstance(g, RankError), g
+        assert g["losses"] == ref["losses"] and g["grads"] == ref["grads"] and g["shas"] == ref["shas"], r
+
+
+def _overlap_nan(tr, units, unit):
+    net, o = build("sgd")
+    dp = ExactDataParallel(net, o, loss_fn, units=units, transport=tr, mode="native", overlap=True,
+                           bucket_entries=64)
+    dp.step(batch(0))
+    before = state_sha256(net)
+    b = batch(1)
+    b["x"][unit * (B // units), 0] = float("nan")
+    out = refused(dp.step, b)
+    return out[:2], before == state_sha256(net), dp.step_count
+
+
+# (world, units, the unit holding the nan): the int64 sum (W = 4, two units per rank), the exchange of
+# one unit per rank with the nan on the last rank and on the first, and the exchange of two units per
+# rank at W = 2 with the nan in an earlier unit
+@pytest.mark.parametrize("world,units,unit", [(4, UNITS, 5), (4, 4, 3), (4, 4, 0), (2, 4, 2)])
+def test_overlapped_sum_refuses_a_nan_on_every_rank(world, units, unit):
+    for res in run_world(_overlap_nan, world, units, unit, timeout=240.0):
+        assert not isinstance(res, RankError), res
+        assert res == (("err", "TS1940"), True, 1)
+
+
+def test_overlap_needs_native_mode():
+    net, o = build("sgd")
+    with pytest.raises(FixedPointError, match="TS1944"):
+        ExactDataParallel(net, o, loss_fn, units=UNITS, mode="bytes", overlap=True)
+
+
+def _exchange_case(tr, units):
+    return train(tr, opt="adamw", mode="native", buckets=64, overlap=True, units=units)
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_overlapped_exchange_of_unit_gradients_has_the_flat_paths_bits(world):
+    """With one unit per rank the overlapped sum exchanges the float unit gradients (an all to all of
+    each rank's shard) and every rank sums its shard in int64: the bits of the flat path at W = 1."""
+    with _OneThread():
+        ref = train(LoopbackTransport(), opt="adamw", mode="native", units=world)
+        got = run_world(_exchange_case, world, world, timeout=240.0)
+    for r, g in enumerate(got):
+        assert not isinstance(g, RankError), g
+        assert g["losses"] == ref["losses"] and g["grads"] == ref["grads"] and g["shas"] == ref["shas"], r
+
+
+def _multi_exchange_case(tr, units, max_bytes):
+    import torch.distributed as dist
+
+    calls = []
+    real = dist.all_to_all_single
+
+    def counted(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    dist.all_to_all_single = counted
+    old = ExactDataParallel.EXCHANGE_MAX_BYTES
+    ExactDataParallel.EXCHANGE_MAX_BYTES = max_bytes
+    try:
+        out = train(tr, opt="adamw", mode="native", buckets=64, overlap=True, units=units)
+    finally:
+        dist.all_to_all_single = real
+        ExactDataParallel.EXCHANGE_MAX_BYTES = old
+    out["all_to_alls"] = len(calls)
+    return out
+
+
+@pytest.mark.parametrize("world,units,max_bytes", [(2, 4, 8), (2, 8, 16)])
+def test_overlapped_exchange_with_several_units_per_rank_has_the_flat_paths_bits(world, units, max_bytes):
+    """At W = 2 with two or more units per rank the overlapped sum still exchanges the float unit gradients (the
+    earlier units' all to alls start right after their backward) and every rank sums its shard of all
+    units in int64: the bits of the flat path at W = 1, and all to alls were sent."""
+    with _OneThread():
+        ref = train(LoopbackTransport(), opt="adamw", mode="native", units=units)
+        got = run_world(_multi_exchange_case, world, units, max_bytes, timeout=240.0)
+    for r, g in enumerate(got):
+        assert not isinstance(g, RankError), g
+        assert g["all_to_alls"] > 0, r
+        assert g["losses"] == ref["losses"] and g["grads"] == ref["grads"] and g["shas"] == ref["shas"], r
+
+
+def test_overlap_buckets_are_smaller_with_one_unit_per_rank():
+    """With one unit per rank the overlapped sum cuts its buckets at OVERLAP_BUCKET_ONE_UNIT entries, with
+    more units per rank at OVERLAP_BUCKET (the plan only: the bits do not depend on the bucket size)."""
+    net = nn.Sequential(nn.Linear(64, 64), nn.Linear(64, 64), nn.Linear(64, 64), nn.Linear(64, 64))
+    o = torch.optim.SGD(net.parameters(), lr=0.1)
+    old = ExactDataParallel.OVERLAP_BUCKET, ExactDataParallel.OVERLAP_BUCKET_ONE_UNIT
+    ExactDataParallel.OVERLAP_BUCKET, ExactDataParallel.OVERLAP_BUCKET_ONE_UNIT = 1 << 14, 1 << 12
+    try:
+        sizes = {}
+        for units in (1, 2):
+            dp = ExactDataParallel(net, o, lambda m, b: m(b).sum(), units=units, mode="native", overlap=True,
+                                   block=64)
+            sizes[units] = len(dp._overlap_plan(dp._grid())["buckets"])
+    finally:
+        ExactDataParallel.OVERLAP_BUCKET, ExactDataParallel.OVERLAP_BUCKET_ONE_UNIT = old
+    assert sizes[1] > sizes[2] >= 1, sizes
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1"])
+def test_nccl_max_ctas_takes_a_positive_int_with_overlap(bad):
+    """nccl_max_ctas caps the CTAs of the overlapped sum's communicators: a positive int with overlap=True
+    is taken (and kept through load), anything else and any value without overlap is refused with TS1944."""
+    net = nn.Sequential(nn.Linear(8, 8))
+    o = torch.optim.SGD(net.parameters(), lr=0.1)
+    loss = lambda m, b: m(b).sum()  # noqa: E731
+    dp = ExactDataParallel(net, o, loss, units=2, mode="native", overlap=True, nccl_max_ctas=1)
+    assert dp.nccl_max_ctas == 1
+    with pytest.raises(FixedPointError, match="TS1944"):
+        ExactDataParallel(net, o, loss, units=2, mode="native", overlap=True, nccl_max_ctas=bad)
+    with pytest.raises(FixedPointError, match="TS1944"):
+        ExactDataParallel(net, o, loss, units=2, mode="native", nccl_max_ctas=1)
+
+
+def test_bench_side_names_carry_a_cta_cap():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "bench_dist_scaling", os.path.join(os.path.dirname(__file__), "..", "scripts", "bench_dist_scaling.py"))
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    assert b.parse_side("ddp_cta1") == ("ddp", None, None, None) and b.side_ctas("ddp_cta1") == 1
+    assert b.parse_side("truestar_u4_ovl_c50_cta2") == ("truestar", 4, "ovl", 50)
+    assert b.side_ctas("truestar_u4_ovl_c50_cta2") == 2 and b.side_ctas("ddp") is None

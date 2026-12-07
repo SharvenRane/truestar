@@ -57,6 +57,8 @@ LEAVES = ("exact", "tiled", "block")
 class TreeLayoutError(ValueError):
     """TS1102: a layout or a layer the canonical tree cannot split."""
 
+    code = "TS1102"
+
 
 # ----------------------------------------------------------------------------- the tree
 
@@ -188,6 +190,15 @@ class TreeSpec:
     name: str = ""
 
     def gather(self, t: torch.Tensor, what: str) -> torch.Tensor:
+        """All gather a tensor over the tensor parallel group, stacked along a new dim 0.
+
+        Args:
+            t: the local tensor.
+            what: what is gathered, for the collective log.
+
+        Returns:
+            The gathered tensor.
+        """
         return self.comm.all_gather(t.unsqueeze(0).contiguous(), self.group, 0, f"{self.name} {what} (tree)")
 
 
@@ -233,6 +244,18 @@ class _TreeLinear(torch.autograd.Function):
 
 
 def tree_linear(x, w, b, spec: TreeSpec):
+    """A linear layer whose sums over the split features follow the canonical tree, so every tp gives
+    the bits of tp=1.
+
+    Args:
+        x: the input.
+        w: the local weight.
+        b: the bias, or None.
+        spec: the tree spec of this layer.
+
+    Returns:
+        The output.
+    """
     return _TreeLinear.apply(x, w, b, spec)
 
 
@@ -269,7 +292,7 @@ def install(model: nn.Module, plan: Plan, *, tp: int = 1, rank: int = 0, comm: O
     part count, which is part of the canonical tree). `ways` is the odd block count W of the split
     axes, by default tp's odd factor; the one device run compared with tp=3 passes ways=3."""
     if leaf not in LEAVES:
-        raise ValueError(f"leaf {leaf!r}: one of {LEAVES}")
+        raise ValueError(f"[TS1102] leaf {leaf!r}: one of {LEAVES}")
     ways = odd_part(tp) if ways is None else int(ways)
     if tp < 1 or ways < 1 or odd_part(ways) != ways or (tp > 1 and odd_part(tp) != ways):
         raise TreeLayoutError(f"[TS1102] tp={tp} with ways={ways}: a tp = W * 2^a layout needs W = "
@@ -338,6 +361,9 @@ def tree_sq_norm(named_grads: Sequence[Tuple[str, torch.Tensor]], plan: Plan, *,
 
 @dataclasses.dataclass
 class StepRecord:
+    """What one rank's step produced: loss, output, gradients, updated parameters, the gradient norm,
+    an error, the time and the device.
+    """
     loss: Optional[torch.Tensor] = None
     out: Optional[torch.Tensor] = None
     grads: Dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
@@ -439,6 +465,17 @@ class HostGlooComm(Comm):
         self.rank, self.world = rank, world
 
     def all_gather(self, t, group, dim, purpose):
+        """All gather through host memory with gloo, logging the collective.
+
+        Args:
+            t: the local tensor.
+            group: the ranks of the group.
+            dim: the dim to concatenate along.
+            purpose: what the collective is for, for the log.
+
+        Returns:
+            The concatenated tensor, on ``t``'s device.
+        """
         import torch.distributed as dist
 
         self._note("all_gather", purpose, group, t)
@@ -448,6 +485,16 @@ class HostGlooComm(Comm):
         return torch.cat(bufs, dim=dim).to(t.device)
 
     def all_reduce(self, t, group, purpose):   # the plain step's rank order sum, for contrast only
+        """The plain rank order sum over the group (for contrast with the tree step).
+
+        Args:
+            t: the local tensor.
+            group: the ranks of the group.
+            purpose: what the collective is for, for the log.
+
+        Returns:
+            The sum.
+        """
         g = self.all_gather(t.unsqueeze(0), group, 0, purpose)
         acc = g[0].clone()
         for x in g[1:]:
@@ -509,6 +556,21 @@ def _spawned_rank(rank, world, payload_path, init_method, directory, device=None
 
 
 def write_payload(path: str, model_file: str, model: nn.Module, inputs, targets, loss, plan, kw, device, dtype):
+    """Save what the rank processes need: the model file, state, inputs, targets, loss, plan, options,
+    device and dtype.
+
+    Args:
+        path: where the payload goes.
+        model_file: the model file.
+        model: the model (its state is saved on the CPU).
+        inputs: the inputs.
+        targets: the targets.
+        loss: the loss name.
+        plan: the parallel plan.
+        kw: the step options.
+        device: the device name.
+        dtype: the dtype name.
+    """
     torch.save({"model_file": model_file, "state": {k: v.cpu() for k, v in model.state_dict().items()},
                 "inputs": [x.cpu() if torch.is_tensor(x) else x for x in inputs], "targets": targets.cpu(),
                 "loss": loss, "plan": plan, "kw": kw, "device": device, "dtype": dtype}, path)
@@ -573,6 +635,9 @@ def max_rel(a: torch.Tensor, b: torch.Tensor) -> float:
 
 @dataclasses.dataclass
 class TreeReport:
+    """Result of ``truestar tree tp``: values compared bit for bit against tp=1, how many differ, the
+    findings, and the plain step's differences for contrast.
+    """
     tp: int
     leaf: str
     dtype: str
@@ -589,15 +654,26 @@ class TreeReport:
 
     @property
     def codes(self) -> List[str]:
+        """The codes of the findings."""
         return [c for c, _ in self.findings]
 
     def to_text(self) -> str:
+        """The report for a terminal: the comparison, then one line per finding.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         head = (f"truestar tree tp: tp={self.tp}, leaf {self.leaf}, {self.dtype} on {self.device}: "
                 f"{self.compared} values compared bit for bit, {self.differing} differ")
         lines = [head] + [f"  [{c}] {m}" for c, m in self.findings]
         return "\n".join(lines)
 
     def as_dict(self) -> dict:
+        """The report as a dict, codes included.
+
+        Returns:
+            The dict.
+        """
         return dataclasses.asdict(self) | {"codes": self.codes}
 
 
@@ -673,7 +749,7 @@ def tree_check(model: nn.Module, inputs, *, tp: int = 2, plan: Optional[Dict] = 
     def ranks_run(tree):
         if ranks == "gloo":
             if model_file is None:
-                raise ValueError("ranks='gloo' needs model_file (each process builds the model from it)")
+                raise ValueError("[TS680] ranks='gloo' needs model_file (each process builds the model from it)")
             return _run_gloo(model_file, model, inputs, targets, loss, plan, tp, dict(tree=tree, **kw), device, dtype)
         return _run_threads(model, inputs, targets, loss, plan, tp, dict(tree=tree, **kw))
     recs = ranks_run(True)

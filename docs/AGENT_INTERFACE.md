@@ -44,7 +44,7 @@ Top level:
 | `truestar_version`, `torch_version` | str | versions that produced the document |
 | `status` | str | `ok`, `suspect`, `divergent`, or `error` (exit 2) |
 | `exit_code` | int | the process exit code, 0, 1 or 2 |
-| `model` | object | `name`, `file` (absolute path), `dtype` |
+| `model` | object | `name`, `file` (relative to the working directory when inside it, else absolute; `TRUESTAR_PATHS=absolute` keeps it absolute, as do MCP tools; the same holds for `source`, `user_source`, `repro` and `next_actions[].file`), `dtype` |
 | `reference` | str or null | `"CPU float64"`, or the degraded reference (see TS003) |
 | `codes` | list of str | every distinct code in the document, in order of appearance |
 | `issues` | list | `{code, slug, severity, backend, message}` for each finding |
@@ -69,6 +69,8 @@ Each entry of `backends`:
 | `modules_over_threshold` | list | first 5: `key`, `type`, `status`, `rel_err` (own), `accumulated_rel_err`, `threshold` |
 | `repro` | object or null | `path`, `command`, `control_command`, `device` |
 | `error` | str or null | the exception when the model failed on this backend (TS002) |
+| `notes` | list of str | the notes the text report prints for this backend (op drilldown, precision, failures) |
+| `diagnosis` | list | the op drilldown's conclusions as data: `kind` `ill_conditioned_formula` (no op is wrong; the module's math loses its digits at `op`, op `op_index` of `op_total`, `amplification` = how much the exact float64 op magnifies one rounding) or `different_ops` (the module runs other ops here than in the reference), each with `module` and the `note` it came from |
 | `stack` | object or null | compiler and runtime backends only (docs/BACKENDS.md): `kind` (`inductor`, `ort`, `trt`), `option`, `compute_dtype`, `engine_seconds`, `localization` (how the mismatch was localized, or why it was not needed), `localize_seconds`, `compiles`, `op_compiles`, and when present `providers`, `graph_breaks`, `blamed_kernels` (Inductor: each kernel of the blamed module with its ATen ops) or `blamed_engine_layers` (TensorRT layer names) |
 
 For a stack backend, `modules_checked` counts the whole model engine plus each module compiled alone
@@ -101,6 +103,7 @@ carry `backend`, `file`, `line`, `current` or `repro_dir`. Kinds:
 |---|---|
 | `confirm_repro` | a repro was written: run it, exit 1 confirms the divergence on its own |
 | `control_repro` | run the same repro on CPU, exit 0 shows the kernel on the backend is at fault |
+| `rewrite_formula` | `diagnosis` holds `ill_conditioned_formula` for a user class: no kernel is wrong, rewrite the step at `op` in a stable form; `file`, `line`, `op`, and `command` reruns the check. It comes before `inspect_source` would |
 | `inspect_source` | `file` and `line` of the user class to read |
 | `pin_torch` | the blamed module is a library class: test other torch releases, `current` is the installed one |
 | `report_upstream` | library class with a repro: report with the `repro_dir` folder |
@@ -111,7 +114,10 @@ carry `backend`, `file`, `line`, `current` or `repro_dir`. Kinds:
 | `check_flips` | predictions changed (TS013) |
 | `note_reference_degraded` | the float64 reference could not run (TS003) |
 | `use_available_backends` | a requested backend is missing (TS001) |
-| `fix_model_file` | the model file is invalid (TS020) |
+| `fix_path` | TS020: the model file does not exist |
+| `fix_import` | TS020: importing the model file raised; `command` runs it with python for the traceback |
+| `fix_model_build` | TS020: `get_model()` or `get_inputs()` raised |
+| `fix_model_file` | TS020: the file lacks `get_model()` or `get_inputs()` |
 
 ## Codes
 
@@ -264,6 +270,12 @@ tools:
 | `bits_check` | `bits_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `bits check` agent JSON (docs/BISECT.md) |
 | `migrate_check` | `recorded_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `migrate-check compare` agent JSON (docs/MIGRATE_CHECK.md) |
 | `evalcert_check` | `certificate_path`, `harness_path` (both required), `device`, `timeout_s` | the `evalcert check` agent JSON (docs/EVAL_CERT.md) |
+| `explain_code` | `codes` (required, list: `TS010`, `ts10`, `10` or a slug) | `{codes: [{code, severity, slug, meaning, fix}], unknown: [...]}`, answered in process |
+
+Every tool carries MCP `annotations` (spec 2025-11-25 `ToolAnnotations`; hints, not guarantees):
+`openWorldHint` false on all (no network); `readOnlyHint` true except `check_model`, `grad_check`
+and `diff` (they add repro files: `destructiveHint` false) and `record` and `export_model` (they
+overwrite their output file: `destructiveHint` true); the writing tools are `idempotentHint` true.
 
 Results carry the document both as `structuredContent` and as JSON text in `content`. `isError` is
 true only when the tool could not do its job (exit 2, bad arguments, a crashed repro), never because a
@@ -1062,6 +1074,7 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1945 | error | exact_dp_bad_partition | The global batch does not cut into the declared units, or the units do not split evenly over the world size. |
 | TS1946 | error | exact_dp_checkpoint_mismatch | An exact data parallel checkpoint does not match the run that loads it (units, global batch, scale block, model or optimizer layout). |
 | TS1947 | error | exact_dp_replicas_differ | The replicas of an exact data parallel run hold different parameter bits after a step; the run stops instead of training diverged copies. |
+| TS1948 | error | exact_dp_overlap_nondeterministic | An overlapped exact data parallel step on CUDA with more than one rank runs without torch.use_deterministic_algorithms(True): kernels sharing the GPU with the collectives could change the gradient bits, so the step is refused before any work. |
 | TS1950 | error | recompute_hash_mismatch | compiler: under `TRUESTAR_RECOMPUTE_HASH=1`, a value recomputed on a later call does not hash to the stored value's bits; raised as `truestar.compiler.runtime.RecomputeHashMismatchError`, result not returned (docs/VERIFY_COST.md) |
 | TS1951 | error | canary_mismatch | train: the canary step saved with a checkpoint, rerun at load with `check_canary=True`, gave other bits; the differing outputs are named and nothing was loaded (docs/VERIFY_COST.md) |
 | TS1952 | error | canary_unavailable | train: `check_canary=True` but the checkpoint has no canary or it was recorded by another executor, device or version; nothing was loaded |
@@ -1277,7 +1290,7 @@ equivalence.
 
 ## CPU executor tiles (added 2026-11-29)
 
-The CPU backend runs contractions and convolutions through shared tiled kernels with the same bits as the plain loop nests. Environment: `TRUESTAR_CPU_TILE` (default 1); `TRUESTAR_CPU_TILE=0` restores the plain loop nests (docs/SWITCHES.md).
+The CPU backend runs contractions and convolutions through shared tiled kernels with the same bits as the plain loop nests. Environment: `TRUESTAR_CPU_TILE` (default 1); `TRUESTAR_CPU_TILE=0` restores the plain loop nests (docs/SWITCHES.md). From 0.3.1 a contraction keeps one float32 accumulator per output with one fused multiply add per product (docs/SEMANTICS.md); `TRUESTAR_CPU_ACC=float64` gives the 0.3.0 bits (CHANGELOG.md).
 
 ## Traced import (added 2026-12-01, import03)
 
@@ -1368,9 +1381,12 @@ reads any of them:
 docs/ERRORS.md). `scripts/refusal_audit.py` reads the source and lists the raise sites of
 ValueError, TypeError, RuntimeError, NotImplementedError and Truestar's own exception classes that
 name no code (re raises, internal asserts and control flow classes caught inside Truestar are not
-counted). On 2026-12-06 the user facing modules (compiler, ir, export, frontend, cli.py, runtime, nn,
-interop) went from 670 uncoded sites to 56, and the whole package from 1484 to 837.
-tests/test_refusal_codes.py keeps the count for those modules at or under a ceiling that only goes down.
+counted, nor raises caught in their own function). It reads a class in the file that defines it, so
+two classes of one name (the IR's `IRError` and the kernel language's) are told apart. On 2026-12-06
+the user facing modules (compiler, ir, export, frontend, cli.py, runtime, nn, interop) went from 670
+uncoded sites to 56; quant (86), kernel (78), conform (63) and parallel (53) then joined them at 0,
+with TS2210 to TS2214 and their families' codes, and the 56 went to 16 (TS2215, TS2216 and reused codes). Later that day recdiff (20), train (39), engines (27), portcheck.py (2), mcp_server.py (19) and intref (20) joined at 0 (TS2230, TS2231 and reused codes). tests/test_refusal_codes.py keeps the count for those
+modules at or under a ceiling that only goes down.
 
 `truestar export -o model.tstar` refusals carry a code on stderr (`error: TS2181: ...`, exit 1) and
 as `ExportError.code` in Python ([EXPORT_TARGETS.md](EXPORT_TARGETS.md)).
@@ -1390,3 +1406,39 @@ Dtype refusals of native functions and of quantization ([DTYPES.md](DTYPES.md)):
 | TS2191 | error | native_dtype_name_unknown | a dtype name Truestar does not know (f8, c64), refused instead of read as a symbolic dim |
 | TS2192 | error | quant_weight_dtype_unsupported | quantize_weight was given a complex, integer or bool weight, or kvquant.quantize such a cache |
 | TS2193 | error | multinomial_input_invalid | eager ops.multinomial was given weights, a seed or a sample count the compiled op refuses |
+
+Refusals of the kernel language, quantized kernels, the conform writers and IR programs ([KERNEL_IR.md](KERNEL_IR.md), [QUANT.md](QUANT.md), [CONFORM.md](CONFORM.md), [IR.md](IR.md)):
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2210 | error | kernel_ir_invalid | a truestar.kernel kernel or graph is malformed (unknown op, operands that do not fit, an axis bound twice); refused when built |
+| TS2211 | error | kernel_call_invalid | a compiled kernel was called with other inputs than it was compiled for (count, names, dtypes, shapes, devices, the checks flag buffer) |
+| TS2212 | error | kernel_options_invalid | an unknown backend, compile option or check class, a launch config that does not fit, or an unreadable TRUESTAR_DECODE_FUSION or TRUESTAR_BUCKET_TILES value |
+| TS2213 | error | quant_kernel_cannot_run | a quantized kernel cannot run as asked (no Triton or CUDA, another activation shape or dtype, an option it does not define); nothing runs in its place |
+| TS2214 | error | tflite_build_failed | the .tflite writer cannot run (ai-edge-litert missing), a planted fault name is unknown, or a graph node has no writer |
+| TS2215 | error | ir_program_invalid | an IR program is not well formed (a value defined twice or used before it is defined, an output never defined, a param without data) |
+| TS2216 | error | ir_transform_unsupported | grad, pushforward, batched or a lowering has no rule for the named op or setting |
+| TS2230 | error | train_options_unsupported | build_train_step got options it does not combine yet (bfloat16_sr weights with param_group, data_parallel or clip_grad_norm; weight_copies without float32 master weights) |
+| TS2231 | error | train_distributed_not_initialized | a data parallel training step ran all_reduce without a torch.distributed process group |
+| TS2232 | error | pytree_structure_mismatch | a structured input or output holds a type that cannot be a leaf or differs from the declared structure, naming the leaf path |
+| TS2233 | error | rng_argument_invalid | a truestar.rng call got a key, distribution, dtype, parameter, shape or backend it does not take |
+| TS2234 | error | decision_certificate_modified | a saved decision certificate was changed after it was written (digest mismatch); it is not loaded |
+| TS2235 | error | verify_switch_invalid | `TRUESTAR_VERIFY_PROJECT` or `TRUESTAR_VERIFY_SAMPLE` holds a value the projection checks do not take |
+| TS2236 | error | sim_peer_aborted | a simulated rank left its collective because another rank raised; the first error is raised with it |
+| TS2240 | error | customop_path_mismatch | a custom op's fast path differs from the float64 reference interpreter of its program |
+| TS2241 | error | customop_unregistrable | a native function cannot be registered or run as a torch op (the message says why) |
+| TS2242 | error | certificate_invalid | the file given as a bit equality certificate is not one or holds no runs |
+| TS2243 | error | changepack_seal_invalid | a change pack manifest's digest or signature does not verify (edited, wrong key or another scheme) |
+| TS2270 | error | logit_bound_no_attention | truestar.logitbound found no attention layer it can read in the model |
+| TS2271 | error | error_budget_unmet | truestar.errbudget found no format plan within the error budget on every batch set |
+| TS2272 | error | tensor_dump_invalid | a tensor dump for firstdiff or prefixcheck has an unknown extension or lacks its logits or logprobs entry |
+| TS2250 | error | import_model_assertion_failed | the model's own assertion is false on the constants it reads at import; torch raises it too |
+| TS2251 | error | split_empty_selection_undefined | a selection of a program chain picked no rows and the rest of the model is not defined on none |
+| TS2252 | error | import_random_unmatched | a random op cannot be given its keyed draw (decomposed draws differ, or no keyed form) |
+| TS2253 | error | import_torch_version_unsupported | torch.export of this torch version fails on a construct of the model (vmap in forward on torch 2.8) |
+| TS2260 | error | train_replay_mismatch | a replayed training step, snapshot or stored blob does not reproduce its recorded bits |
+| TS2261 | error | record_path_unsafe | a record names a model file outside its own folder, or none; it is not run |
+| TS2262 | error | train_check_random_unkeyed | a random op in a training mode check has no keyed draw, so backends would draw different masks |
+| TS2263 | error | tolerance_reference_nondeterministic | two float64 runs of the function differ beyond rounding, so no tolerance is derived |
+| TS2264 | error | derived_close_failed | assert_derived_close: the output is further off than a correct implementation can be |
+| TS2265 | error | expert_parallel_rank_failed | an expert parallel step failed on a rank; every member raises with each rank's error |

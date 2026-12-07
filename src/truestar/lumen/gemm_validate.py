@@ -642,7 +642,7 @@ def check32(ptx: str, cfg, kind: str, b_layout: str, epi,
     klen, koff = K, 0
     if split:      # chunk `chunk` of a fixed size split: k in [chunk split, ...), slab `chunk` of C
         if not 0 <= chunk * split < K:
-            raise ValueError(f"chunk {chunk} of {split} is outside K = {K}")
+            raise ValueError(f"[TS023] chunk {chunk} of {split} is outside K = {K}")
         params.update(ctaid_y=chunk, c_slab=chunk * M * params["ldc"])
         koff, klen = chunk * split, min(split, K - chunk * split)
     m = run(ptx, cfg.threads, params, smem_bytes(cfg), b_layout, "f32", ctaid, kind=kind, epi=epi,

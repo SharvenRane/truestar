@@ -37,6 +37,19 @@ class CompileReport:
         fp32_precision: the float32 dot product precision, "ieee" by default.
         fp32_precision_source: where that precision comes from, "pinned" by default.
         islands: the float32 islands of a 16 bit program (default empty).
+    Example:
+        import torch
+        from truestar import compiler, ir
+
+        b = ir.Builder("affine")
+        x = b.input("x", torch.float32, ("B", 4))
+        w = b.param("w", torch.ones(3, 4))
+        cp = compiler.compile_program(b.build([b.op("tanh", b.op("linear", x, w, None))]), "cpu", "float32")
+        report = cp.report
+        assert isinstance(report, compiler.CompileReport)
+        assert report.program == "affine" and report.device == "cpu" and report.dtype == "float32"
+        assert [k["ops"] for k in report.kernels] == [["linear", "tanh"]]
+        print(report.to_text().splitlines()[0])
     """
 
     program: str

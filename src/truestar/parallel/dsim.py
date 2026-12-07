@@ -65,7 +65,9 @@ def maximum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 class SimAborted(RuntimeError):
-    """A peer rank raised; this rank leaves its collective instead of waiting for it."""
+    """TS2236: a peer rank raised; this rank leaves its collective instead of waiting for it."""
+
+    code = "TS2236"
 
 
 class SimTimeout(RuntimeError):

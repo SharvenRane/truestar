@@ -1,0 +1,12 @@
+{
+"files": [
+"kern.cubin",
+"kern.json"
+],
+"hash": "b9ff4bf10669cbcaab30747e9a2a8adf47813f65ad118666dff9a7d7c7650da0",
+"name": "kern",
+"sha256": {
+"kern.json": "18e5adcb8f7723e358ae6fc6a673853b25abb432e85b228760423b54c6913736",
+"kern.cubin": "bda81216b37bbe0e4eca3f6a4e92f35d9bbf3769e058cd74710f5e2741862a5d"
+}
+}

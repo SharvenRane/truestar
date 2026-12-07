@@ -163,7 +163,7 @@ def channels_last_input(shape, stride, taps: int) -> bool:
     channels no gain, and on the 3 channel stem a loss, 0.41 to 0.45 ms)."""
     if small_image(shape):
         return True
-    return (len(shape) == 4 and all(isinstance(d, int) for d in shape) and max(stride) > 1 and taps > 1
+    return (len(shape) == 4 and _fixed_image(shape) and max(stride) > 1 and taps > 1
             and shape[1] >= 128)
 
 
@@ -173,9 +173,18 @@ def small_image(shape) -> bool:
     7 x 7 images a 64 row tile spans nine short runs and its loads coalesce badly. A copy as
     [N, H, W, C] (cheap at that size: 3.2 MB for resnet18's last layer at batch 32) makes the tile
     contiguous along channels. Measured on the RTX 5070 Ti, batch 32: resnet18's 512 channel 7 x 7
-    forward conv 0.46 ms read in place."""
-    return (len(shape) == 4 and all(isinstance(d, int) for d in shape)
-            and shape[2] * shape[3] <= SMALL_IMAGE)
+    forward conv 0.46 ms read in place.
+
+    The batch may be symbolic (a training step compiled for any batch size): the copy is the same
+    per image, and before 2026-12-06 a symbolic batch left every such conv reading NCHW in place
+    (resnet18's training steps: layer4's 3 x 3 forward conv 131 us at batch 32 on the L40S, 92 us
+    from the copy)."""
+    return len(shape) == 4 and _fixed_image(shape) and shape[2] * shape[3] <= SMALL_IMAGE
+
+
+def _fixed_image(shape) -> bool:
+    """Channels and image sizes fixed (the batch may be symbolic)."""
+    return all(isinstance(d, int) for d in shape[1:])
 
 
 def _cpu_channel_lanes(L, node, wshape) -> bool:
@@ -200,6 +209,13 @@ def _cpu_channel_lanes(L, node, wshape) -> bool:
 CPU_BLOCK_PIXELS = 256     # most output pixels of a many pixel 3 x 3 conv with its weight in blocks
 
 
+def _cpu_ds_blocks() -> bool:
+    """Whether a float32 CPU program's 1 x 1 convs keep their weight in blocks (_cpu_weight_blocks):
+    TRUESTAR_CPU_DS_BLOCKS, default on; 0 keeps the earlier layouts (the weight rows contiguous
+    for at most 32 output pixels, the output channel contiguous for more) for timing."""
+    return os.environ.get("TRUESTAR_CPU_DS_BLOCKS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
 def _cpu_many_pixel_blocks(L, node, wshape) -> bool:
     """True for a CPU forward 3 x 3 conv of more than 32 and at most CPU_BLOCK_PIXELS output pixels
     in all (resnet18's layer1 and layer2 at batch 1), whose shared kernel takes the many pixel tiles
@@ -212,20 +228,44 @@ def _cpu_many_pixel_blocks(L, node, wshape) -> bool:
     wide derived constant, widened once at compile time (conv_blkd_3x3: no widening pass per call;
     scripts/bench_cpu.py resnet18 on the Xeon 8488C, 2 threads, the two programs in one process in
     alternating rounds, 5 runs of 41 rounds: 2 to 7 percent faster). Speed only: every CPU kernel
-    reads the weight in the same order."""
+    reads the weight in the same order.
+
+    A 1 x 1 conv of that many pixels (resnet18's layer2 downsample) is stored so too
+    (_cpu_ds_blocks): conv_blkd_1x1 reads the blocks in place where conv_plain_1x1 widened and
+    transposed its weight on every call."""
     if L.opts.device != "cpu" or len(wshape) != 4 or int(node.attrs.get("groups", 1)) != 1:
         return False
     out = L.shape_of(node.output)
     if len(out) != 4 or not all(isinstance(d, int) for d in out):
         return False
-    return tuple(wshape[2:]) == (3, 3) and 32 < out[0] * out[2] * out[3] <= CPU_BLOCK_PIXELS
+    taps = tuple(wshape[2:])
+    if not (taps == (3, 3) or (taps == (1, 1) and _cpu_ds_blocks())):
+        return False
+    return 32 < out[0] * out[2] * out[3] <= CPU_BLOCK_PIXELS
 
 
 CPU_WEIGHT_BLOCK = 16      # output channels per weight block of kernel/cpu_shared.conv_blk_3x3
 
 
+def _cpu_acc32_blocks(L, node, wshape) -> bool:
+    """True for a forward conv of a float32 CPU program under the float32 contraction contract
+    (kernel/cpu_backend.acc_mode) with a kernel size of cpu_backend.CONV32_TAPS (1 x 1 ones while
+    _cpu_ds_blocks): its constant weight is stored in float32 blocks of output channels
+    (_cpu_weight_blocks), the layout of kernel/cpu_shared.conv_f32_KxK's tiles, at any number of
+    output pixels. The layout changes no value: every CPU kernel reads the weight in the contract's
+    order."""
+    if L.opts.device != "cpu" or L.opts.dtype != "float32" or len(wshape) != 4 \
+            or int(node.attrs.get("groups", 1)) != 1:
+        return False
+    from ..kernel import cpu_backend
+    taps = tuple(wshape[2:])
+    if cpu_backend.acc_mode() != "float32" or taps not in cpu_backend.CONV32_TAPS:
+        return False
+    return taps != (1, 1) or _cpu_ds_blocks()
+
+
 def _cpu_weight_blocks(L, node, w64, wide: bool = False):
-    """The constant weight of a CPU 3 x 3 conv with the channel lane tiles, stored as
+    """The constant weight of a CPU 3 x 3 (or 1 x 1) conv with the channel lane tiles, stored as
     [ceil(O / 16), C, kH * kW, 16]: wt[o, c, u, v] at [o // 16, c, u kW + v, o % 16], the channels
     after O zero (a tile computes those lanes and never stores them). A tile of 16 output channels
     then loads each tap's 16 weights as two contiguous vectors, with no transposes in registers
@@ -236,7 +276,12 @@ def _cpu_weight_blocks(L, node, w64, wide: bool = False):
     wide: the blocks are a wide derived constant (Lowering.derived), float64 values that are exactly
     the float32 weights widened, made once at compile time: the many pixel tiles read them as they
     are (kernel/cpu_shared.conv_blkd_3x3) where conv_blk_3x3 widened its float32 blocks on every
-    call (_widen_blocks)."""
+    call (_widen_blocks).
+
+    A 1 x 1 conv (a downsample, _cpu_ds_blocks) is stored the same way, [ceil(O / 16), C, 1, 16]:
+    conv_blk_1x1 reads its blocks with no transposes in registers where the channel lane tiles
+    transposed 8 weight rows per 8 input channels, and both 1 x 1 entries read the padded feed of
+    the 3 x 3 conv on the same input (compiler/lower.py _pad_feeds)."""
     O, C, KH, KW = w64.shape
     B = CPU_WEIGHT_BLOCK
     nb = (O + B - 1) // B
@@ -269,13 +314,18 @@ def _gemm_weight(L, wv, node, n_axis: int = 0):
     k_axis = 1 - n_axis
     if data is not None and L.is_param(wv) and data.dim() == 4:
         w64 = data.double()
+        if n_axis == 0 and _cpu_acc32_blocks(L, node, w.shape):
+            return _cpu_weight_blocks(L, node, w64)
         if n_axis == 0 and _cpu_channel_lanes(L, node, w.shape):
-            if w.shape[2:] == (3, 3) and L.opts.dtype == "float32":
+            if L.opts.dtype == "float32" and (w.shape[2:] == (3, 3) or (w.shape[2:] == (1, 1) and _cpu_ds_blocks())):
                 return _cpu_weight_blocks(L, node, w64)
             # the CPU's few pixel tiles read each output channel's weights along (c, u, v)
             return L.derived(f"{node.output.name}.weight{n_axis}", w64.contiguous()), same
         if n_axis == 0 and L.opts.dtype == "float32" and _cpu_many_pixel_blocks(L, node, w.shape):
-            return _cpu_weight_blocks(L, node, w64, wide=True)
+            # float64 blocks feed the float64 contract's tiles (conv_blkd_KxK); the float32 contract
+            # (kernel/cpu_backend.acc_mode) reads float32 blocks, whose products it takes as they are
+            from ..kernel import cpu_backend
+            return _cpu_weight_blocks(L, node, w64, wide=cpu_backend.acc_mode() == "float64")
         perm = (2, 3, k_axis, n_axis)
         inv = [perm.index(d) for d in range(4)]
         stored = w64.permute(*perm).contiguous().permute(*inv)
@@ -629,7 +679,15 @@ def _max_pool2d(L, node):
         wi = aff([(j, sw), (v, dw)], -pw)
         return kir.Reduce("max", u, kir.Reduce("max", v, lo(x, tuple(lead) + (hi, wi), -math.inf)))
 
-    return L.new(out, "f", fn, (x,), heavy=True, node=node)
+    lv = L.new(out, "f", fn, (x,), heavy=True, node=node)
+    # the gradient's winners kernel of the same pooling can be written by this kernel (Lowering.
+    # _pool_winner_pairs): it reads the same input at the same windows
+    L.__dict__.setdefault("_pool_fwd", {})[(x.id, _pool_key(node))] = lv
+    return lv
+
+
+def _pool_key(node):
+    return _pool_attrs(node) + (bool(node.attrs.get("ceil_mode")),)
 
 
 def _cell_value(e) -> "kir.Expr":
@@ -777,12 +835,14 @@ def _max_pool2d_grad(L, node):
     BIG = float(kh * kw)
     winners_on = os.environ.get("TRUESTAR_POOL_WINNERS", "1").strip().lower() not in ("0", "off", "false", "no")
 
-    def first_max(lead, hbase, wbase, tag):
+    def first_max(lead, hbase, wbase, tag, mx=None):
         """(row major index of the first maximum, -1 for a NaN window) of the window whose top left
-        tap reads x at (hbase, wbase) plus (a d, b d)."""
-        a, b = K.axis(f"{tag}a", kh), K.axis(f"{tag}b", kw)
-        xt = lo_x(lead + (aff(hbase + [(a, dh)], hoff_of(hbase)), aff(wbase + [(b, dw)], woff_of(wbase))))
-        mx = kir.Reduce("max", a, kir.Reduce("max", b, xt))
+        tap reads x at (hbase, wbase) plus (a d, b d). mx: the window's maximum when it is already
+        known (the forward pool's value), else its own max over the taps."""
+        if mx is None:
+            a, b = K.axis(f"{tag}a", kh), K.axis(f"{tag}b", kw)
+            xt = lo_x(lead + (aff(hbase + [(a, dh)], hoff_of(hbase)), aff(wbase + [(b, dw)], woff_of(wbase))))
+            mx = kir.Reduce("max", a, kir.Reduce("max", b, xt))
         a2, b2 = K.axis(f"{tag}c", kh), K.axis(f"{tag}d", kw)
         xt2 = lo_x(lead + (aff(hbase + [(a2, dh)], hoff_of(hbase)), aff(wbase + [(b2, dw)], woff_of(wbase))))
         # a window holding a NaN has no winner (reference.max_pool2d_taps). The max reduction of the
@@ -804,16 +864,30 @@ def _max_pool2d_grad(L, node):
 
     if winners_on:
         lid = len(L.lvs)
+        # the forward max pool of this input and window, stored in the input's dtype: its value is
+        # each window's maximum, an element of x as it is (Lowering._pool_winner_pairs then has its
+        # kernel write the winners too, the maximum computed once)
+        fwd = L.__dict__.get("_pool_fwd", {}).get((x.id, _pool_key(node)))
+        if not (fwd is not None and fwd.id < len(L.lvs) and L.lvs[fwd.id] is fwd
+                and tuple(fwd.shape) == tuple(g.shape) and fwd.fdtype == x.fdtype):
+            fwd = None
 
         def win_fn(idx, lo):
             *lead, i, j = idx
             lo_holder["lo"] = lo
             hb, wb = [(i, sh)], [(j, sw)]
             offs[id(hb)], offs[id(wb)] = -ph, -pw
-            return first_max(tuple(lead), hb, wb, f"r{lid}w")
+            mx = None if fwd is None else lo(fwd, tuple(lead) + (i, j))
+            return first_max(tuple(lead), hb, wb, f"r{lid}w", mx)
 
-        win = L.new(tuple(g.shape), "f", win_fn, (x,), heavy=True, node=node)
+        win = L.new(tuple(g.shape), "f", win_fn, (x,) if fwd is None else (x, fwd), heavy=True, node=node)
         win.force_mat = True
+        if L.opts.device == "cuda":
+            # the winners are small integers (-1 to kh * kw - 1), exact in 16 bits: half the bytes of
+            # a float32 store and of the gradient's reads
+            win.fdtype = "bfloat16"
+        if fwd is not None:
+            L.__dict__.setdefault("_pool_pairs", {})[win.id] = (win, fwd)
         lid = len(L.lvs)
 
         def fn(idx, lo):

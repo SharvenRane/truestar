@@ -92,6 +92,7 @@ def last_call() -> Dict[str, object]:
 
 
 def reset() -> None:
+    """Forget which launches were verified and the last call's record."""
     _verified.clear()
     _last.clear()
 

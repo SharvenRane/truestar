@@ -52,6 +52,10 @@ def _detach_cpu(t: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class Call:
+    """One module call recorded by the capture: its key, class, order and depth, parent and children,
+    CPU copies of its arguments (taken before the forward) and outputs, and the tensor ops of its own
+    code.
+    """
     key: str  # "name#index"
     name: str
     type_name: str

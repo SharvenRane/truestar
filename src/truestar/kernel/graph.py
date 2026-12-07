@@ -36,7 +36,7 @@ def _broadcast(*shapes: Sequence[Size]) -> Tuple[Size, ...]:
         dims = [s[len(s) - n + k] for s in shapes if len(s) - n + k >= 0]
         non1 = [d for d in dims if d != 1]
         if any(not _same(d, non1[0]) for d in non1):
-            raise ShapeError(f"shapes {', '.join(str(list(s)) for s in shapes)} do not broadcast "
+            raise ShapeError(f"[TS2210] shapes {', '.join(str(list(s)) for s in shapes)} do not broadcast "
                              f"(dim {k - n})")
         out.append(non1[0] if non1 else 1)
     return tuple(out)
@@ -267,7 +267,7 @@ class Graph:
     def _axis(self, x: Tensor, axis: int) -> int:
         a = axis + x.ndim if axis < 0 else axis
         if not 0 <= a < x.ndim:
-            raise ShapeError(f"axis {axis} out of range for shape {list(x.shape)}")
+            raise ShapeError(f"[TS2210] axis {axis} out of range for shape {list(x.shape)}")
         return a
 
     def sum(self, x, axis: int = -1, keepdims: bool = False) -> Tensor:
@@ -351,7 +351,7 @@ class Graph:
             if p is not None:
                 p = self._wrap(p)
                 if p.shape != (n,):
-                    raise ShapeError(f"layer_norm {nm} must have shape [{n}], got {list(p.shape)}")
+                    raise ShapeError(f"[TS2210] layer_norm {nm} must have shape [{n}], got {list(p.shape)}")
                 args.append(p)
         return Tensor(self, "layer_norm", tuple(args), x.shape, x.dtype,
                       {"eps": float(eps), "w": weight is not None, "b": bias is not None})
@@ -366,9 +366,9 @@ class Graph:
         """
         a, b = self._wrap(a), self._wrap(b)
         if a.ndim < 2 or b.ndim < 2:
-            raise ShapeError(f"matmul needs at least 2 dims, got {list(a.shape)} @ {list(b.shape)}")
+            raise ShapeError(f"[TS2210] matmul needs at least 2 dims, got {list(a.shape)} @ {list(b.shape)}")
         if not _same(a.shape[-1], b.shape[-2]):
-            raise ShapeError(f"matmul inner dims differ: {list(a.shape)} @ {list(b.shape)} "
+            raise ShapeError(f"[TS2210] matmul inner dims differ: {list(a.shape)} @ {list(b.shape)} "
                              f"({a.shape[-1]} vs {b.shape[-2]})")
         batch = _broadcast(a.shape[:-2], b.shape[:-2])
         shape = batch + (a.shape[-2], b.shape[-1])

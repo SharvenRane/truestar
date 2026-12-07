@@ -161,7 +161,7 @@ def test_folded_rows_take_one_tile_at_every_row_count(dtype, tf32, tmp_path, mon
                     dm = tb.default_config(p, {"s0": M})
                     cands = tb.order_candidates(p, {"s0": M})
                     assert cands[0] == dm
-                    assert all(walk(c) == walk(dm) for c in cands)
+                    assert all(walk(c) == walk(dm) or tb.same_k_chain(p, {"s0": M}, dm, c) for c in cands)
                     monkeypatch.setenv("TRUESTAR_FOLDED_TUNE", "0")
                     assert tb.order_candidates(p, {"s0": M}) == [dm]
                     monkeypatch.delenv("TRUESTAR_FOLDED_TUNE")
@@ -197,7 +197,9 @@ def test_constant_row_count_above_the_buckets_keeps_its_measured_tile():
 @pytest.mark.parametrize("fold", [False, True])
 def test_deterministic_tuning_cannot_change_the_k_walk(dtype, fold):
     """The bits of a deterministic contraction follow its config (so tuning is restricted), and
-    every config deterministic tuning may time has the default's BK and KTAIL."""
+    every config deterministic tuning may time has the default's BK and KTAIL, or is another K block
+    of the same half precision tensor core chain (same_k_chain: every K slab full; such a pick runs
+    only after its seeded bitwise check, kernel/compiler.py)."""
     for N, Kd in ((4096, 4096), (960, 2560)):
         p = det_plan(linear(N, Kd, dtype, fold))
         for M in (1, 32, 512, 4096):
@@ -207,9 +209,12 @@ def test_deterministic_tuning_cannot_change_the_k_walk(dtype, fold):
             cands = tb.order_candidates(p, env)
             assert cands[0] == d
             for c in cands:
-                assert walk(c) == walk(d), (N, Kd, M, c)
-                assert tb.order_key(p, env, c) == tb.order_key(p, env, d)
                 assert tb.check_config(p, env, c) is None
+                if walk(c) != walk(d):
+                    assert dtype == "bfloat16" and tb.same_k_chain(p, env, d, c), (N, Kd, M, c)
+                    assert Kd % c["BK"] == 0 and Kd % d["BK"] == 0
+                    continue
+                assert tb.order_key(p, env, c) == tb.order_key(p, env, d)
             # a config with another K block is not in the order class of the default
             assert tb.order_key(p, env, dict(d, BK=d["BK"] // 2)) != tb.order_key(p, env, d)
             assert tb.order_key(p, env, dict(d, KTAIL=False)) != tb.order_key(p, env, d)

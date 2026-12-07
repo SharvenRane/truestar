@@ -119,6 +119,14 @@ class IRModule(nn.Module):
             self.cnames[k] = bn
 
     def forward(self, *xs):
+        """Run the lowered program node by node.
+
+        Args:
+            *xs: the program's inputs.
+
+        Returns:
+            The outputs, as a tuple.
+        """
         env = {v.name: x for v, x in zip(self.low.inputs, xs)}
         dims = {} if self.low.static() else reference.bind_symbols(self.low, list(xs))
         for k, bn in self.cnames.items():
@@ -129,6 +137,19 @@ class IRModule(nn.Module):
 
 
 def write(low: Lowered, example: List[torch.Tensor]) -> bytes:
+    """The ExecuTorch ``.pte`` bytes of a lowered program.
+
+    Args:
+        low: the lowered program (static shapes).
+        example: example inputs for tracing.
+
+    Returns:
+        The bytes.
+
+    Raises:
+        LoweringError: for symbolic shapes or an op with no ExecuTorch lowering.
+        MissingDependencyError: TS022 when ExecuTorch is not installed.
+    """
     if not low.static():
         raise LoweringError(T, None, "ExecuTorch files are written with static shapes (export with --static-batch)")
     try:

@@ -15,6 +15,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.optim`](truestar_optim.md) | optimizers, learning rate schedules and gradient clipping | 39 | 39 |
 | [`truestar.ops`](truestar_ops.md) | tensor operations inside a native function | 78 | 78 |
 | [`truestar.data`](truestar_data.md) | deterministic data loading, sharding and resume | 23 | 23 |
+| [`truestar.rng`](truestar_rng.md) | keyed random numbers with the same bits on every backend | 12 | 12 |
 | [`truestar.compiler`](truestar_compiler.md) | the compiled executor and its verification | 16 | 16 |
 | [`truestar.models`](truestar_models.md) | Hugging Face decoder checkpoints built natively | 32 | 32 |
 | [`truestar.lora`](truestar_lora.md) | LoRA and QLoRA fine tuning | 17 | 17 |
@@ -32,7 +33,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.track`](truestar_track.md) | experiment tracking: fit callbacks, rank 0 logging, MLflow and W&B | 9 | 9 |
 | [`truestar.testing`](truestar_testing.md) | fault injection layers and ops to validate a check setup | 2 | 2 |
 | [`truestar.manifest`](truestar_manifest.md) | run manifests and bit equality certificates | 8 | 8 |
-| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 8 | 8 |
+| [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 9 | 9 |
 | [`truestar.recdiff`](truestar_recdiff.md) | record a run, diff it after an upgrade, splice bisection | 26 | 26 |
 | [`truestar.invariance`](truestar_invariance.md) | does a row's result depend on the rest of its batch | 18 | 18 |
 | [`truestar.portcheck`](truestar_portcheck.md) | does a second implementation compute the same model | 16 | 16 |
@@ -73,3 +74,16 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.webgpu`](truestar_webgpu.md) | WebGPU as a truestar check backend | 8 | 8 |
 | [`truestar.webnn`](truestar_webnn.md) | WebNN as a truestar check backend, in a headless browser | 8 | 8 |
 | [`truestar.winml`](truestar_winml.md) | Windows ML execution providers as truestar check backends | 12 | 12 |
+| [`truestar.engines.engine_port`](truestar_engines_engine_port.md) | llama.cpp runs compared with the float64 replay | 14 | 14 |
+| [`truestar.engines.xport`](truestar_engines_xport.md) | Flax and Keras ports compared with the PyTorch model | 7 | 7 |
+| [`truestar.engines.gguf`](truestar_engines_gguf.md) | a GGUF file read and dequantized without llama.cpp | 12 | 12 |
+| [`truestar.engines.llamacpp`](truestar_engines_llamacpp.md) | llama.cpp runs as a subprocess, its logits read back | 9 | 9 |
+| [`truestar.remote.agreement`](truestar_remote_agreement.md) | how far two remote runs of one model agree | 10 | 10 |
+| [`truestar.remote.qai_hub_backend`](truestar_remote_qai_hub_backend.md) | Qualcomm AI Hub runs as a check backend | 3 | 3 |
+| [`truestar.rlkernels.llama`](truestar_rlkernels_llama.md) | the small Llama the RL kernel pairs run on | 12 | 12 |
+| [`truestar.rotate.hadamard`](truestar_rotate_hadamard.md) | Hadamard rotations of weights and activations | 6 | 6 |
+| [`truestar.rotate.fold`](truestar_rotate_fold.md) | rotations folded into a model, with an equivalence proof | 16 | 16 |
+| [`truestar.rotate.learned`](truestar_rotate_learned.md) | learned rotations (Cayley parametrization) | 3 | 3 |
+| [`truestar.rotate.qerror`](truestar_rotate_qerror.md) | the quantization error a rotation removes, per layer | 10 | 10 |
+| [`truestar.tpu.ieeeint`](truestar_tpu_ieeeint.md) | IEEE float32 arithmetic on integer arrays, in JAX | 33 | 33 |
+| [`truestar.tpu.same_bits`](truestar_tpu_same_bits.md) | the cross vendor kernel cases written on truestar.tpu.ieeeint | 28 | 28 |

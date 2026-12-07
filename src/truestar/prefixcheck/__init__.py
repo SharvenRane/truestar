@@ -117,7 +117,7 @@ def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict
         :class:`PrefixReport` with TS704 when bitwise, else TS702 and possibly TS703.
     """
     if tuple(full.shape) != tuple(cached.shape):
-        raise ValueError(f"the two runs' logits have different shapes {tuple(full.shape)} and {tuple(cached.shape)}")
+        raise ValueError(f"[TS023] the two runs' logits have different shapes {tuple(full.shape)} and {tuple(cached.shape)}")
     f, c = full.detach().cpu(), cached.detach().cpu()
     bitwise = f.dtype == c.dtype and torch.equal(f, c)
     diff = (f.double() - c.double()).abs()
@@ -168,7 +168,7 @@ def _load(path: str, allow_pickle: bool = False) -> Dict[str, Any]:
             if isinstance(d, torch.Tensor):
                 return {"logits": d}
             if not isinstance(d, dict) or "logits" not in d:
-                raise ValueError(f"{path}: no 'logits' entry")
+                raise ValueError(f"[TS2272] {path}: no 'logits' entry")
             return d
     if set(t) == {"tensor"}:
         return {"logits": t["tensor"]}
@@ -178,7 +178,7 @@ def _load(path: str, allow_pickle: bool = False) -> Dict[str, Any]:
     if layers:
         d["layers"] = layers
     if "logits" not in d:
-        raise ValueError(f"{path}: no 'logits' entry")
+        raise ValueError(f"[TS2272] {path}: no 'logits' entry")
     return d
 
 

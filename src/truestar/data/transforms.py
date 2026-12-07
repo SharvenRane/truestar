@@ -35,6 +35,16 @@ def key_ints(key: int, count: int, high: int, site: str = "truestar.data/aug") -
         site: name of the random site (str, default "truestar.data/aug").
     Returns:
         An int64 numpy array of ``count`` integers in [0, high).
+    Example:
+        import torch
+        from truestar import rng
+        from truestar.data import key_ints
+
+        ints = key_ints(42, 5, high=10)
+        assert ints.min() >= 0 and ints.max() < 10
+        same = rng.generate("randint", (5,), torch.int64, 42, "truestar.data/aug", low=0, high=10)
+        assert ints.tolist() == same.tolist()
+        print(ints)
     """
     return key_ints_batch(np.asarray([rng.as_i64(int(key))], dtype=np.int64), count, high, site)[0]
 
@@ -55,6 +65,16 @@ class RandomCropFlip:
 
     Args:
         pad: number of zero pixels added on each side before the crop (int, default 4).
+    Example:
+        import numpy as np
+        from truestar.data import RandomCropFlip
+
+        aug = RandomCropFlip(pad=2)
+        image = np.arange(3 * 8 * 8, dtype=np.float32).reshape(3, 8, 8)
+        a = aug(image, 123)
+        assert a.shape == (3, 8, 8)
+        assert np.array_equal(a, aug(image, 123))           # the same key gives the same crop and flip
+        print(a.shape)
     """
 
     def __init__(self, pad: int = 4):

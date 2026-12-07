@@ -12,8 +12,13 @@ truestar check model.py --backward --backends cpu,cuda --steps 20 --format agent
 ```
 
 ```python
+import torch
 import truestar
-report = truestar.grad_check(model, inputs, backends=["cpu", "cuda"], steps=20)
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.Tanh(), torch.nn.Linear(32, 4))
+inputs = torch.randn(8, 16)
+backends = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+report = truestar.grad_check(model, inputs, backends=backends, steps=20)
 print(report.to_text())
 doc = report.to_agent()        # the agent JSON below
 ```

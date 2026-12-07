@@ -25,7 +25,7 @@ def as_program(f: Any) -> Program:
     prog = getattr(f, "program", None)
     if isinstance(prog, Program):
         return prog
-    raise IRError(f"expected an IR Program or a @truestar.native, got {type(f).__name__}")
+    raise IRError(f"expected an IR Program or a @truestar.native, got {type(f).__name__}", code="TS023")
 
 
 class Emitter:
@@ -48,11 +48,27 @@ class Emitter:
 
     @staticmethod
     def names_of(prog: Program) -> Set[str]:
+        """Every value name a program uses: inputs, params and node outputs.
+
+        Args:
+            prog: the program.
+
+        Returns:
+            The set of names.
+        """
         names = {v.name for v in prog.inputs + prog.params}
         names |= {o.name for n in prog.nodes for o in n.outputs}
         return names
 
     def fresh(self, base: str) -> str:
+        """A name not used yet, ``base`` or ``base_<n>``, reserved on return.
+
+        Args:
+            base: the wanted name.
+
+        Returns:
+            The name.
+        """
         name = base
         while name in self.names:
             self._counters[base] = self._counters.get(base, 0) + 1
@@ -61,11 +77,34 @@ class Emitter:
         return name
 
     def new_input(self, name: str, t: TensorType) -> Value:
+        """Add a program input with a fresh name.
+
+        Args:
+            name: the wanted name.
+            t: its tensor type.
+
+        Returns:
+            The new value.
+        """
         v = Value(self.fresh(name), t, "input")
         self.inputs.append(v)
         return v
 
     def op(self, op: str, *inputs: Optional[Value], out: Optional[Value] = None, **attrs: Any) -> Value:
+        """Append a node of ``op`` and return its output, its type inferred from the inputs.
+
+        Args:
+            op: the op name.
+            *inputs: the input values (None for an absent optional input).
+            out: an existing value to write instead of a fresh one; its type must match.
+            **attrs: the op's attributes.
+
+        Returns:
+            The output value.
+
+        Raises:
+            IRError: when ``out`` is declared with another type (an internal error).
+        """
         t = infer(op, [None if x is None else x.type for x in inputs], attrs)
         if out is None:
             out = Value(self.fresh(f"{self.prefix}{op}"), t, "op")
@@ -76,6 +115,20 @@ class Emitter:
 
     def op_multi(self, op: str, *inputs: Optional[Value], outs: Optional[Sequence[Value]] = None,
                  **attrs: Any) -> List[Value]:
+        """Append a node of an op with several outputs and return them.
+
+        Args:
+            op: the op name.
+            *inputs: the input values (None for an absent optional input).
+            outs: existing values to write instead of fresh ones; their types must match.
+            **attrs: the op's attributes.
+
+        Returns:
+            The output values.
+
+        Raises:
+            IRError: when ``outs`` do not match the inferred outputs (an internal error).
+        """
         ts = infer_outputs(op, [None if x is None else x.type for x in inputs], attrs)
         if outs is None:
             outs = [Value(self.fresh(f"{self.prefix}{op}"), t, "op") for t in ts]
@@ -88,6 +141,11 @@ class Emitter:
         return outs
 
     def append(self, node: Node) -> None:
+        """Append an existing node as is.
+
+        Args:
+            node: the node.
+        """
         self.nodes.append(node)
 
     def const(self, value: float, like: Value) -> Value:
@@ -102,6 +160,14 @@ class Emitter:
         return self._consts[key]
 
     def int_const(self, value: int) -> Value:
+        """An int64 scalar param holding ``value``, one per distinct value.
+
+        Args:
+            value: the integer.
+
+        Returns:
+            The param value.
+        """
         key = ("i", int(value))
         if key not in self._consts:
             v = Value(self.fresh(f"{self.prefix}int"), TensorType(torch.int64, ()), "param")
@@ -111,6 +177,16 @@ class Emitter:
         return self._consts[key]
 
     def tensor_const(self, base: str, data: torch.Tensor, dtype: torch.dtype) -> Value:
+        """A new param holding ``data`` in the declared dtype (kept exact when it fits).
+
+        Args:
+            base: the wanted name.
+            data: the tensor.
+            dtype: the declared dtype.
+
+        Returns:
+            The param value.
+        """
         from .core import declared_data
         v = Value(self.fresh(f"{self.prefix}{base}"), TensorType(dtype, tuple(data.shape)), "param")
         self.params.append(v)
@@ -118,12 +194,38 @@ class Emitter:
         return v
 
     def scale(self, v: Value, factor: float) -> Value:
+        """``v * factor``, the factor a scalar constant of ``v``'s dtype.
+
+        Args:
+            v: the value.
+            factor: the scale.
+
+        Returns:
+            The product.
+        """
         return self.op("mul", v, self.const(factor, v))
 
     def zeros(self, shape: Sequence[Dim], dtype: torch.dtype) -> Value:
+        """A tensor of zeros.
+
+        Args:
+            shape: the shape.
+            dtype: the dtype.
+
+        Returns:
+            The value.
+        """
         return self.op("full", shape=list(shape), value=0.0, dtype=dtype)
 
     def zeros_like(self, v: Value) -> Value:
+        """Zeros of ``v``'s type.
+
+        Args:
+            v: the value.
+
+        Returns:
+            The value.
+        """
         return self.op("full_like", v, value=0.0, dtype=None)
 
     def inline(self, region: Program, args: Sequence[Value], label: str = "") -> List[Value]:
@@ -151,6 +253,14 @@ class Emitter:
 
 
 def numel(shape: Sequence[Dim]) -> Dim:
+    """The element count of a shape, symbolic sizes multiplied out.
+
+    Args:
+        shape: the dims (ints or sympy expressions).
+
+    Returns:
+        The normalized dim.
+    """
     out = sympy.Integer(1)
     for d in shape:
         out = out * sympy.sympify(d)
@@ -192,13 +302,25 @@ def specialize(prog: Program, **sizes: int) -> Program:
     Args:
         prog: the program.
         **sizes: symbol name to its fixed size.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("square")
+        x = b.input("x", torch.float64, ("N",))
+        prog = b.build([b.op("mul", x, x)])
+        fixed = ir.specialize(prog, N=4)
+        assert tuple(fixed.inputs[0].type.shape) == (4,)
+        print(fixed.inputs)
     """
     for name, v in sizes.items():
         if name not in prog.symbols:
-            raise IRError(f"specialize: {prog.name} has no symbolic dim {name!r} (it has {sorted(prog.symbols)})")
+            raise IRError(f"specialize: {prog.name} has no symbolic dim {name!r} (it has {sorted(prog.symbols)})",
+                          code="TS023")
         lo, hi = prog.symbols[name]
         if not isinstance(v, int) or isinstance(v, bool) or v < lo or (hi is not None and v > hi):
-            raise IRError(f"specialize: {name}={v!r} is outside its range [{lo}, {'inf' if hi is None else hi}]")
+            raise IRError(f"specialize: {name}={v!r} is outside its range [{lo}, {'inf' if hi is None else hi}]",
+                          code="TS023")
     sub = {symbol(k): v for k, v in sizes.items()}
 
     def fix(a: Any) -> Any:

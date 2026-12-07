@@ -164,6 +164,16 @@ class Convention:
     source: str = ""
 
     def rule_for(self, op: str, int16: bool = False) -> Rule:
+        """The rounding rule this convention applies to an op.
+
+        Args:
+            op: the op name.
+            int16: int16 activations, which take the convention's int16 rule for conv, fully connected and
+                matmul when it has one.
+
+        Returns:
+            The ``Rule``.
+        """
         if int16 and self.int16_rule and op in ("conv", "fully_connected", "matmul"):
             return RULES[self.int16_rule]
         return RULES[self.rules.get(op, self.default_rule)]
@@ -203,6 +213,7 @@ CONVENTIONS: Dict[str, Convention] = {c.name: c for c in [
 
 
 def documented_conventions() -> List[str]:
+    """The names of the conventions that a runtime documents."""
     return [n for n, c in CONVENTIONS.items() if c.documented]
 
 

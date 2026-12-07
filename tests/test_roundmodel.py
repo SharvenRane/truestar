@@ -179,14 +179,23 @@ def test_refusals_name_the_op():
         E.evaluate({"schema": "other", "version": 1}, {})
 
 
-def test_a_wrong_model_is_caught_as_ts1961(monkeypatch):
-    """The exporter's self check: an exporter that described a float32 accumulator would be caught."""
+@pytest.mark.parametrize("acc,wrong", [("float32", "binary64"), ("float64", "binary32")])
+def test_a_wrong_model_is_caught_as_ts1961(monkeypatch, acc, wrong):
+    """The exporter's self check: an exporter that described the other contract's accumulator would
+    be caught (a binary64 one for the float32 default, a binary32 one under TRUESTAR_CPU_ACC=float64),
+    and the exporter's own description passes."""
     from truestar.roundmodel import export as X
+    if acc == "float64":
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    else:
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     m = mlp((16, 32, 4))
     x = torch.randn(8, 16, generator=torch.Generator().manual_seed(4))
     prog, cp = compiled(m, x)
+    assert X.cpu_dot_sum()["accumulator"]["format"] == ("binary32" if acc == "float32" else "binary64")
+    R.verify_export(R.export_compiled(cp), R.weights_doc(prog), R.inputs_doc(prog, [x]), cp([x]))
     monkeypatch.setattr(X, "cpu_dot_sum", lambda: {"kind": "sequential", "order": "ascending", "init": "+0",
-                                                   "product": "exact", "accumulator": X._r("binary32")})
+                                                   "product": "exact", "accumulator": X._r(wrong)})
     doc = R.export_compiled(cp)
     with pytest.raises(R.RoundingModelMismatch, match="TS1961"):
         R.verify_export(doc, R.weights_doc(prog), R.inputs_doc(prog, [x]), cp([x]))

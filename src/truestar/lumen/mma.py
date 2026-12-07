@@ -29,6 +29,9 @@ from .errors import LumenError
 
 @dataclass(frozen=True)
 class Fdpa:
+    """A fused dot product accumulate data path: ``width`` products summed per step, aligned to
+    ``align`` bits, cut by ``round`` (rz by default), with an optional exponent floor.
+    """
     width: int
     align: int
     round: str = "rz"
@@ -40,18 +43,21 @@ class Fdpa:
 
 @dataclass(frozen=True)
 class IeeeFmaChain:
+    """A chain of IEEE fused multiply adds, each rounded once."""
     def __str__(self):
         return "ieee_fma_chain"
 
 
 @dataclass(frozen=True)
 class ExactRoundOnce:
+    """The exact sum rounded once."""
     def __str__(self):
         return "exact_round_once"
 
 
 @dataclass(frozen=True)
 class Native:
+    """Whatever the native instruction does, named by arch and instruction."""
     arch: str = ""
     instr: str = ""
 

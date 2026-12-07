@@ -24,12 +24,23 @@ P_hat = fl(P) computed in float32):
 
       r = gamma_n (P_hat + K eta / 2) / (1 - n u) + (1 + gamma_n) K eta / 2,   gamma_n = n u / (1 - n u).
 
-* ``cpu_executor``: Truestar's CPU executor (docs/ROUNDING_MODEL.md): exact products of the float32
-  operands, a binary64 accumulator (at most n roundings with unit 2**-53, no underflow possible:
-  float32 products are far above binary64's range limit), one rounding to float32 at the store,
-  |c_hat - S| <= u |c_hat| + eta / 2. So
+* ``cpu_executor_float32``: Truestar's CPU executor under its default contract (0.3.1,
+  TRUESTAR_CPU_ACC=float32; docs/ROUNDING_MODEL.md): one float32 accumulator from +0, one fused
+  multiply add per product in k order (one rounding per product, an fma result that is subnormal
+  rounds with an absolute error of at most eta / 2), a bias added to the float32 sum with one more
+  rounding. That is an ``any_order_float32`` sum with n = K (+ 1 with a bias) roundings, so its
+  radius is the one above.
+
+* ``cpu_executor_float64``: Truestar's CPU executor under TRUESTAR_CPU_ACC=float64, the 0.3.0
+  contract: exact products of the float32 operands, a binary64 accumulator (at most n roundings
+  with unit 2**-53, no underflow possible: float32 products are far above binary64's range limit),
+  one rounding to float32 at the store, |c_hat - S| <= u |c_hat| + eta / 2. So
 
       r = gamma_n(2**-53) (P_hat + K eta / 2) / (1 - n u) + u |c_hat| + eta / 2.
+
+* ``cpu_executor``: the contract in force in this process (kernel/cpu_backend.acc_mode, read at
+  the call): ``cpu_executor_float32`` by default, ``cpu_executor_float64`` under
+  TRUESTAR_CPU_ACC=float64. Name the contract when c_hat came from another process.
 
 The radius is evaluated in float64 from float32 data: four roundings to nearest of positive values,
 each relative at most 2**-53, are covered by one final factor (1 + 2**-49). Infinite or NaN P_hat or
@@ -51,7 +62,7 @@ from typing import Optional
 
 import torch
 
-MODELS = ("any_order_float32", "cpu_executor")
+MODELS = ("any_order_float32", "cpu_executor", "cpu_executor_float32", "cpu_executor_float64")
 U32 = Fraction(1, 2 ** 24)
 U64 = Fraction(1, 2 ** 53)
 ETA = Fraction(1, 2 ** 149)
@@ -105,11 +116,21 @@ def _highest_precision():
             m.fp32_precision = s
 
 
+def resolve(model: str) -> str:
+    """The model whose radius ``model`` takes: ``cpu_executor`` is the CPU contract in force
+    (kernel/cpu_backend.acc_mode), ``cpu_executor_float32`` the any order float32 radius."""
+    if model not in MODELS:
+        raise ValueError(f"TS023: model {model!r}: one of {', '.join(MODELS)}")
+    if model == "cpu_executor":
+        from .kernel import cpu_backend
+        model = "cpu_executor_" + cpu_backend.acc_mode()
+    return "any_order_float32" if model == "cpu_executor_float32" else model
+
+
 def constants(K: int, model: str = "any_order_float32", bias: bool = False):
     """(n, c1, c0): the radius is (c1 (P_hat + K eta / 2) + c0 [+ u |c_hat|]) (1 + 2**-49), with c1
     and c0 rounded up to float64. None for c1 when n u >= 1/2 (no bound claimed)."""
-    if model not in MODELS:
-        raise ValueError(f"TS023: model {model!r}: one of {', '.join(MODELS)}")
+    model = resolve(model)
     n = int(K) + (1 if bias else 0)
     if n * U32 >= Fraction(1, 2):
         return n, None, None
@@ -133,6 +154,10 @@ def enclose_matmul(a: torch.Tensor, b: torch.Tensor, c_hat: torch.Tensor, bias: 
             raise ValueError(f"TS023: enclose_matmul takes float32, float16 or bfloat16 operands, not {t.dtype}")
     K = a.shape[-1]
     n, c1, c0 = constants(K, model, bias is not None)
+    form = resolve(model)
+    if model == "cpu_executor":           # the enclosure names the contract it was taken under
+        from .kernel import cpu_backend
+        model = "cpu_executor_" + cpu_backend.acc_mode()
     with torch.no_grad(), _highest_precision():
         p = a.float().abs() @ b.float().abs()
         if bias is not None:
@@ -143,7 +168,7 @@ def enclose_matmul(a: torch.Tensor, b: torch.Tensor, c_hat: torch.Tensor, bias: 
         r = torch.full_like(p64, math.inf)
     else:
         r = c1 * (p64 + float(K * ETA / 2)) + c0
-        if model == "cpu_executor":
+        if form == "cpu_executor_float64":
             r = r + float(U32) * c64.abs()
         r = r * SAFETY
     r = torch.where(torch.isinf(c64), math.inf, r)          # an overflowed entry: no bound claimed

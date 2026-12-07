@@ -90,4 +90,9 @@ def device_time(fn: Callable, k: int = 20, repeats: int = 7, spin: float = 0.1) 
 
 
 def median(xs) -> float:
+    """The median of a sequence of numbers.
+
+    Args:
+        xs: the numbers.
+    """
     return statistics.median(list(xs))

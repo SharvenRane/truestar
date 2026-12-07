@@ -137,6 +137,12 @@ class TextWrap(nn.Module):
         return (nxt.logits, out.logits)
 
     def forward(self, x, y=None):
+        """Run the wrapped model for its kind and return its outputs as a tuple.
+
+        Args:
+            x: the first input.
+            y: the second input, for kinds that take two.
+        """
         xs = (x,) if y is None else (x, y)
         if self.kind == "seq2seq":
             return self._decode({"input_ids": xs[0]})
@@ -164,7 +170,7 @@ class TextWrap(nn.Module):
                     os.environ.pop(DISABLE_CHECK_ENV, None)
                 else:
                     os.environ[DISABLE_CHECK_ENV] = old
-        raise ValueError(self.kind)
+        raise ValueError(f"internal error: unknown model kind {self.kind!r}")
 
 
 # ----------------------------------------------------------------------------- configs
@@ -407,6 +413,16 @@ def available(table=None) -> Dict[str, Callable]:
 
 
 def example_inputs(kind: str, batch: int, seed: int = 0) -> Tuple[torch.Tensor, ...]:
+    """Seeded inputs for a text test model kind.
+
+    Args:
+        kind: the model kind.
+        batch: the batch.
+        seed: the seed.
+
+    Raises:
+        ValueError: for an unknown kind.
+    """
     g = torch.Generator().manual_seed(seed)
     if kind == "seq2seq":
         return (torch.randint(3, VOCAB - 6, (batch, SEQ), generator=g),)
@@ -424,7 +440,7 @@ def example_inputs(kind: str, batch: int, seed: int = 0) -> Tuple[torch.Tensor, 
     if kind == "vlm":
         return (torch.randint(3, VOCAB - 6, (batch, TEXT), generator=g),
                 torch.randn(batch, 3, IMAGE, IMAGE, generator=g))
-    raise ValueError(kind)
+    raise ValueError(f"internal error: unknown model kind {kind!r}")
 
 
 def dynamic_shapes(kind: str, args):

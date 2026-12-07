@@ -44,6 +44,15 @@ class ArraySource:
         arrays: one or more numpy arrays or torch tensors of the same length.
     Raises:
         TS1381: when no array is given or the lengths differ.
+    Example:
+        import numpy as np
+        from truestar.data import ArraySource
+
+        src = ArraySource(np.arange(6).reshape(3, 2), np.array([10, 11, 12]))
+        assert len(src) == 3
+        x, y = src[1]
+        assert x.tolist() == [2, 3] and y == 11
+        print(src[2])
     """
 
     def __init__(self, *arrays: Any):
@@ -96,6 +105,21 @@ class MemmapSource(ArraySource):
         offset: byte offset where the data starts in a raw file (int, default 0).
     Raises:
         TS1381: when a file does not exist.
+    Example:
+        import os
+        import tempfile
+
+        import numpy as np
+        from truestar.data import MemmapSource
+
+        with tempfile.TemporaryDirectory() as d:
+            np.save(os.path.join(d, "x.npy"), np.arange(8, dtype=np.float32).reshape(4, 2))
+            np.save(os.path.join(d, "y.npy"), np.array([0, 1, 0, 1]))
+            src = MemmapSource(os.path.join(d, "x.npy"), os.path.join(d, "y.npy"))
+            x, y = src[3]
+            assert len(src) == 4 and x.tolist() == [6.0, 7.0] and y == 1
+            del src, x, y
+        print("4 rows")
     """
 
     def __init__(self, *files: Any, offset: int = 0):
@@ -159,6 +183,21 @@ class FolderSource:
     Raises:
         TS1381: when the folder does not exist, has no matching files, or ``labels`` is True and there are no sub
             folders.
+    Example:
+        import os
+        import tempfile
+
+        from truestar.data import FolderSource
+
+        with tempfile.TemporaryDirectory() as d:
+            for folder, name in [("cat", "a.txt"), ("cat", "b.txt"), ("dog", "c.txt")]:
+                os.makedirs(os.path.join(d, folder), exist_ok=True)
+                with open(os.path.join(d, folder, name), "w") as f:
+                    f.write(name)
+            src = FolderSource(d, suffixes=[".txt"], labels=True)
+            samples = [src[i] for i in range(len(src))]
+        assert samples == [(b"a.txt", 0), (b"b.txt", 0), (b"c.txt", 1)]
+        print(samples)
     """
 
     def __init__(self, root: str, suffixes: Sequence[str] = (), reader: Callable[[str], Any] = _read_bytes,
@@ -227,9 +266,23 @@ class LinesSource:
     Args:
         path: text file (str, UTF-8).
         parse: function from a line without its ending to a sample (default None, the line as text).
-        skip_empty: whether lines of zero bytes are skipped (default True).
+        skip_empty: whether empty lines are skipped, a line holding only "\\r" counting as empty
+            (default True).
     Raises:
         TS1381: when the file does not exist.
+    Example:
+        import os
+        import tempfile
+
+        from truestar.data import LinesSource
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "words.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("one\\ntwo\\n\\nthree\\n")
+            with LinesSource(path, parse=str.upper) as src:
+                assert len(src) == 3 and src[2] == "THREE"
+                print([src[i] for i in range(len(src))])
     """
 
     CHUNK = 1 << 22
@@ -239,21 +292,25 @@ class LinesSource:
         if not os.path.isfile(path):
             raise_("TS1381", f"text file {path} does not exist")
         self.path, self.parse, self.skip_empty = path, parse, skip_empty
-        newlines, pos = [], 0
+        newlines, crs, pos = [], [], 0
         with open(path, "rb") as f:
             while True:
                 buf = f.read(self.CHUNK)
                 if not buf:
                     break
-                newlines.append(np.flatnonzero(np.frombuffer(buf, dtype=np.uint8) == 10).astype(np.int64) + pos)
+                b = np.frombuffer(buf, dtype=np.uint8)
+                newlines.append(np.flatnonzero(b == 10).astype(np.int64) + pos)
+                crs.append(np.flatnonzero(b == 13).astype(np.int64) + pos)
                 pos += len(buf)
         nl = np.concatenate(newlines) if newlines else np.zeros(0, dtype=np.int64)
         s = np.concatenate([np.zeros(1, dtype=np.int64), nl + 1])
         e = np.concatenate([nl, np.asarray([pos], dtype=np.int64)])
         if s[-1] >= pos:            # no text after the last newline
             s, e = s[:-1], e[:-1]
-        if skip_empty:              # lines of zero bytes (a line holding only "\r" is kept as "")
-            keep = (e - s) > 0
+        if skip_empty:              # empty lines, including a CRLF file's blank line (only "\r")
+            cr = np.concatenate(crs) if crs else np.zeros(0, dtype=np.int64)
+            only_cr = ((e - s) == 1) & np.isin(s, cr)
+            keep = ((e - s) > 0) & ~only_cr
             s, e = s[keep], e[keep]
         self._starts, self._ends = s, e
         self._size = pos
@@ -289,13 +346,24 @@ class LinesSource:
         """
         return hashlib.sha256(f"{self._size}:{len(self)}".encode()).hexdigest()[:16]
 
-    def __del__(self):
-        fh = getattr(self, "_fh", None)
+    def close(self) -> None:
+        """Close the open file handle; a later read opens it again. Windows cannot delete a file
+        that is still open, so close (or use ``with``) before removing the file."""
+        fh, self._fh = getattr(self, "_fh", None), None
         if fh is not None:
             try:
                 fh.close()
             except Exception:
                 pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 class JsonLinesSource(LinesSource):
@@ -306,6 +374,19 @@ class JsonLinesSource(LinesSource):
         skip_empty: whether empty lines are skipped (default True).
     Raises:
         TS1381: when the file does not exist.
+    Example:
+        import os
+        import tempfile
+
+        from truestar.data import JsonLinesSource
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "rows.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"id": 0}\\n{"id": 1}\\n')
+            with JsonLinesSource(path) as src:
+                assert len(src) == 2 and src[1] == {"id": 1}
+                print(src[0])
     """
 
     def __init__(self, path: str, skip_empty: bool = True):
@@ -313,6 +394,11 @@ class JsonLinesSource(LinesSource):
 
 
 def fingerprint_of(source: Any) -> str:
+    """A source's fingerprint when it has a ``fingerprint()`` method, else an empty string.
+
+    Args:
+        source: the data source.
+    """
     fp = getattr(source, "fingerprint", None)
     return fp() if callable(fp) else ""
 

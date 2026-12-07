@@ -331,6 +331,14 @@ class StageProgram:
         return run(inputs)
 
     def forward(self, named) -> torch.Tensor:
+        """Run the stage's forward on its inputs.
+
+        Args:
+            named: the input tensors by value name.
+
+        Returns:
+            The stage's output.
+        """
         return self._call(self.fwd_run, [named[v.name] for v in self.program.inputs])[0]
 
     def backward(self, named, cot=None):

@@ -14,6 +14,13 @@ result changes. Anything unexpected (no worker, a worker that fails or dies, a j
 pickled) leaves the compile to the calling thread, as before.
 
 ``TRUESTAR_TRITON_PROCS=0`` compiles in the calling process (threads), as before this module.
+
+The pool starts with ``FIRST`` workers and grows to tune._workers() once ``GROW_AT`` kernels whose
+first call compiles a Triton binary were compiled (``need``). Each worker's start imports Triton,
+about 0.4 s of CPU: on the 8 vCPU L40S box (4 cores) seven of them at once cost the decode cold
+first result 0.26 s (4.53 s with two, 4.79 s with seven) and the encoder 0.19 s, while resnet18's 74
+compiles want the full pool (13.65 s with two workers only, 8.66 s grown). Which process compiles a
+binary changes no bit of it.
 """
 
 from __future__ import annotations
@@ -42,25 +49,32 @@ class _Pool:
     at once, the size of the prefetch thread pool."""
 
     def __init__(self, n: int):
-        import subprocess
-        import sys
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                    TRUESTAR_TRITON_PROCS="0")
         env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+        self.env = env
         self.free = []
         self.all = []
         self.cv = threading.Condition()
+        self.add(n)
+
+    def add(self, n: int) -> None:
+        """Start ``n`` more workers."""
+        import subprocess
+        import sys
         for _ in range(n):
             try:
                 p = subprocess.Popen([sys.executable, "-c", "from truestar.kernel.triton_procs import _child; _child()"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     env=env, bufsize=0)
+                                     env=self.env, bufsize=0)
             except OSError:
                 break
             w = _Worker(p)
-            self.free.append(w)
-            self.all.append(w)
+            with self.cv:
+                self.free.append(w)
+                self.all.append(w)
+                self.cv.notify()
             stats["started"] += 1
 
     def take(self) -> Optional[_Worker]:
@@ -106,8 +120,14 @@ _pool: Optional[_Pool] = None
 _pool_lock = threading.Lock()
 
 
+FIRST = 2       # workers started with Triton's driver
+GROW_AT = 16    # Triton binaries the process's programs will compile before the pool grows to full size
+
+
 def start(n: Optional[int] = None) -> None:
-    """Start the workers (once per process; they import Triton while the program lowers)."""
+    """Start the first workers (once per process; they import Triton while the program lowers):
+    ``FIRST`` of them, or ``n``. ``need`` grows the pool to its full size when enough binaries are
+    coming to pay for the workers' start (each imports Triton: about 0.4 s of CPU)."""
     global _pool
     if not enabled():
         return
@@ -116,13 +136,34 @@ def start(n: Optional[int] = None) -> None:
             return
         import atexit
         from . import tune
-        _pool = _Pool(n or tune._workers())
+        _pool = _Pool(min(n or FIRST, tune._workers()))
         atexit.register(close)
+
+
+_needed = 0
+
+
+def need() -> None:
+    """One more kernel whose first call compiles a Triton binary. At ``GROW_AT`` of them the pool
+    grows to tune._workers() (once): a program with a few compiles keeps ``FIRST`` workers."""
+    global _needed
+    _needed += 1
+    if _needed != GROW_AT or not enabled():
+        return
+    with _pool_lock:
+        pool = _pool
+    if pool is None:
+        return
+    from . import tune
+    more = tune._workers() - len(pool.all)
+    if more > 0:
+        threading.Thread(target=pool.add, args=(more,), daemon=True, name="truestar-triton-procs").start()
 
 
 def close() -> None:
     """Stop the workers (at exit; tests)."""
-    global _pool
+    global _pool, _needed
+    _needed = 0
     with _pool_lock:
         if _pool is not None:
             _pool.close()
@@ -140,6 +181,8 @@ def compile_in_worker(src, target, options, env_vars, triton_dir: str) -> bool:
     try:
         fn = src.fn
         mod = fn.fn.__module__
+        if not mod.startswith("truestar_kernel_triton_"):    # a fixed module (wrap_static): here
+            return False
         import sys
         path = getattr(sys.modules.get(mod), "__file__", None)
         if not path:
@@ -232,7 +275,8 @@ def compile_early(fn, args, meta, capability) -> None:
         src = ASTSource(fn, signature, constexprs, attrs)
         env_vars = get_cache_invalidating_env_vars()
         tdir = os.environ.get("TRITON_CACHE_DIR")
-        if not tdir:
+        from . import aotlib
+        if not tdir or aotlib.contains(src, target, options.__dict__, env_vars):   # nothing to compile
             early_stats["skipped"] += 1
             return
     except Exception:  # noqa: BLE001 (another Triton layout: the warmup compiles as before)

@@ -22,6 +22,11 @@ EXIT_USAGE = 2
 
 
 def add_parser(sub) -> None:
+    """Register the ``fix`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     f = sub.add_parser("fix", help="find, apply and verify remedies for what check finds")
     f.add_argument("model", nargs="?", help="python file defining get_model() and get_inputs()")
     f.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
@@ -51,6 +56,16 @@ def _load_extra(path: str):
 
 
 def run(a) -> int:
+    """Run ``truestar fix``: search, apply and verify remedies, or with ``--int8`` plan which layers stay in float.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        The exit code: 0 when every backend is clean or resolved (or the precision target is met), 1
+        when something is left unfixed, 2 for a missing or invalid model file (TS020) or a simulated
+        backend outside ``--int8`` (TS001).
+    """
     from ..cli import ModelFileError, _load
 
     if a.list:

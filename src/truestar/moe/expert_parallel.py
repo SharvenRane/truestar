@@ -172,7 +172,7 @@ class ExpertGroup:
             return
         else:
             msgs = [problem]
-        raise RuntimeError(f"expert parallel {what} failed on " + "; ".join(
+        raise RuntimeError(f"[TS2265] expert parallel {what} failed on " + "; ".join(
             f"rank {m}: {t}" for m, t in zip(self.members, msgs) if t) + " (raised on every member)")
 
     def _a2a(self, t: torch.Tensor, send: List[int], recv: List[int], purpose: str) -> torch.Tensor:

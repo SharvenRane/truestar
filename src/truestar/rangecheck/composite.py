@@ -41,6 +41,17 @@ def _const(r: R, v: float, like: torch.Tensor) -> torch.Tensor:
 
 
 def layer_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """Layer norm as the ONNX decomposition, recording ``x - mean``, its square and the variance.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     x, w, b = args
     dims = _trailing(x, len(attrs["normalized_shape"]))
     mu = r(_mean(x, dims))
@@ -60,6 +71,17 @@ def layer_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
 
 
 def group_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """Group norm in the same decomposition per group, recording the same intermediates.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     x, w, b = args
     n, c = x.shape[0], x.shape[1]
     xg = x.reshape(n, attrs["num_groups"], -1)
@@ -80,6 +102,17 @@ def group_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
 
 
 def rms_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """RMS norm, recording ``x^2`` and ``mean(x^2)``; the eps defaults to float32's epsilon.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     x, w = args
     dims = _trailing(x, len(attrs["normalized_shape"]))
     sq = r(x * x)
@@ -94,6 +127,17 @@ def rms_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
 
 
 def softmax_(x: torch.Tensor, dim: int, r: R, rec: Rec) -> torch.Tensor:
+    """Softmax along ``dim``, max shifted, recording ``sum(exp)``.
+
+    Args:
+        x: the input.
+        dim: the dim.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     m = x.amax(dim=dim, keepdim=True)
     m = torch.where(torch.isinf(m) & (m < 0), torch.zeros_like(m), m)
     e = r(torch.exp(r(x - m)))
@@ -103,10 +147,32 @@ def softmax_(x: torch.Tensor, dim: int, r: R, rec: Rec) -> torch.Tensor:
 
 
 def softmax(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """Softmax along the op's ``dim`` (``softmax_``).
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     return softmax_(args[0], attrs["dim"], r, rec)
 
 
 def gelu(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """GELU; the tanh form is decomposed, recording ``x^3``, the exact form runs as one op.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     x = args[0]
     if attrs.get("approximate", "none") != "tanh":
         return r(IMPLS["gelu"](attrs, args, tuple(x.shape)))
@@ -118,6 +184,17 @@ def gelu(attrs, args, r: R, rec: Rec) -> torch.Tensor:
 
 
 def vector_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """The 2 norm, recording ``x^2`` and ``sum(x^2)``; any other order runs as one op.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     x = args[0]
     p = float(attrs.get("ord", 2.0))
     if p != 2:
@@ -131,6 +208,17 @@ def vector_norm(attrs, args, r: R, rec: Rec) -> torch.Tensor:
 
 
 def attention(attrs, args, r: R, rec: Rec) -> torch.Tensor:
+    """Attention written out, recording the scaled scores and the softmax's ``sum(exp)``.
+
+    Args:
+        attrs: the op's attributes.
+        args: the op's tensor arguments.
+        r: the rounding applied after every step.
+        rec: called with the name and value of every hidden intermediate.
+
+    Returns:
+        The output.
+    """
     q, k, v, mask = args
     scale = attrs.get("scale")
     if scale is None:
@@ -170,8 +258,19 @@ HARMFUL_HIDDEN = {
 
 
 def identity(x: torch.Tensor) -> torch.Tensor:
+    """The rounding of the float64 observation: ``x`` unchanged.
+
+    Args:
+        x: the tensor.
+    """
     return x
 
 
 def no_record(name: str, x: torch.Tensor) -> None:
+    """A recorder that records nothing.
+
+    Args:
+        name: ignored.
+        x: ignored.
+    """
     return None

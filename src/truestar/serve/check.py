@@ -152,6 +152,18 @@ def check_reference(model: TinyLM, runner: StepRunner, reference: StepRunner, re
 
 
 def run_check(preset: str = "tiny", device: str = "cpu", with_reference: bool = True, buckets=None) -> Dict:
+    """Build the preset model, run the guarantee scenarios on ``device`` and return the report.
+
+    Args:
+        preset: the model config name (``"tiny"`` or ``"bench"``).
+        device: the executor, ``"cpu"``, ``"cuda"`` or ``"reference"``.
+        with_reference: also run the float64 reference server for the float64 agreement check.
+        buckets: decode bucket sizes (or a ``DecodeBuckets``) whose scenarios are added; None skips them.
+
+    Returns:
+        The ``check_invariance`` report with ``fallbacks`` (compiled step fallbacks) and ``preset``
+        added.
+    """
     c = config(preset)
     model = TinyLM(c)
     runner = StepRunner(model, device)

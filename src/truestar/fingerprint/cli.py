@@ -18,6 +18,11 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def add_parser(sub) -> None:
+    """Register the ``fingerprint`` subcommand on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("fingerprint", help="bit level hashes of compiled and eager results on this GPU, or "
                                            "'compare A B' to diff two")
     p.add_argument("action", nargs="?", default="run", choices=("run", "compare"),
@@ -58,6 +63,15 @@ def _split(v):
 
 
 def run(a) -> int:
+    """Run ``truestar fingerprint``: hash compiled and eager results on this GPU, or compare two files.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0, 1 when a fingerprint finding (TS741) is raised, 2 for a usage error (TS021, or TS740 when
+        the shared data does not match).
+    """
     if a.action == "compare":
         return _compare(a)
     if a.files:
@@ -76,7 +90,9 @@ def run(a) -> int:
     except DataMismatch as exc:
         return _usage(a, "TS740", str(exc))
     except (ValueError, RuntimeError) as exc:
-        return _usage(a, "TS021", str(exc))
+        from ..codes import ts_code_of
+
+        return _usage(a, ts_code_of(exc) or "TS021", str(exc))
     if a.json_path:
         with open(a.json_path, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=1, default=str)

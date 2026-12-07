@@ -22,6 +22,16 @@ import bench_memory as BM  # noqa: E402
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
+@pytest.fixture(autouse=True)
+def _x3_recompute_schedule(monkeypatch):
+    """The float32 attention backward under x3 products stores its score gradients by default
+    (compiler/attention_bwd.py, x3_stores): a workspace of heads x T x T floats inside the library
+    step that no recompute lowers, 192 KiB at B=8 here, which puts the floor of this small LM over
+    half its peak. These tests are about recomputing the projection under its views, so they keep
+    the x3 recompute schedule; the planner counts the stored workspace either way."""
+    monkeypatch.setenv("TRUESTAR_ATTENTION_X3_STORED", "0")
+
+
 def _lm_step():
     torch.manual_seed(0)
     model = BM.LM(d=64, layers=2, vocab=128).eval()

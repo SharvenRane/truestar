@@ -23,6 +23,15 @@ F64 = torch.float64
 
 
 def linear_names(model: nn.Module, skip: Iterable[str] = ("lm_head",)) -> List[str]:
+    """Names of the nn.Linear submodules of model, without those at or under a skipped name.
+
+    Args:
+        model: the model, an nn.Module.
+        skip: module names to leave out with their submodules, an iterable of str,
+            default ("lm_head",).
+    Returns:
+        A list of module names, in ``named_modules`` order.
+    """
     skip = tuple(skip)
     return [n for n, m in model.named_modules() if isinstance(m, nn.Linear)
             and not any(n == s or n.startswith(s + ".") for s in skip)]
@@ -35,7 +44,15 @@ def _set(model: nn.Module, name: str, mod: nn.Module):
 
 @torch.no_grad()
 def format_model(model64: nn.Module, spec: str, skip: Sequence[str] = ("lm_head",)) -> nn.Module:
-    """A copy of a float64 model whose linear layers compute the format's exact answer."""
+    """A copy of a float64 model whose linear layers compute the format's exact answer.
+
+    Args:
+        model64: the float64 model, an nn.Module (not modified).
+        spec: a truestar.quant format name or a key of ``RTN``, a str.
+        skip: linear layers to leave in float64, a sequence of module names, default ("lm_head",).
+    Returns:
+        The format model, an nn.Module.
+    """
     q = copy.deepcopy(model64)
     swap_in(q, spec, skip)
     return q
@@ -55,7 +72,12 @@ ROTATION_FORMATS = ("w4a4_int_rtn", "w8a8_int_rtn")
 
 def check_rotation_allowed(model64: nn.Module, spec: str) -> None:
     """Raise TS1024 when model64 came from ``fold.apply`` and spec is a format the rotation makes
-    worse; an unrotated model takes every format."""
+    worse; an unrotated model takes every format.
+
+    Args:
+        model64: the model, an nn.Module; it counts as rotated when ``_truestar_rotated`` is set.
+        spec: the format name, a str.
+    """
     from .hadamard import RotationRefusedError
     if getattr(model64, "_truestar_rotated", False) and spec not in ROTATION_FORMATS:
         raise RotationRefusedError(
@@ -74,6 +96,15 @@ def _rtn(x: torch.Tensor, bits: int) -> torch.Tensor:
 
 
 class RefRTNLinear(nn.Module):
+    """A float64 linear layer with symmetric round to nearest weights (one scale per output
+    channel) and, when ``abits`` is not 0, rounded activations (one scale per row).
+
+    Args:
+        lin: the layer to replace, an nn.Linear; its weight and bias are copied to float64.
+        wbits: integer width of the weights, an int.
+        abits: integer width of the activations, an int; 0 leaves activations unrounded.
+    """
+
     def __init__(self, lin: nn.Linear, wbits: int, abits: int):
         super().__init__()
         self.register_buffer("w", _rtn(lin.weight.detach().to(F64), wbits))
@@ -81,6 +112,13 @@ class RefRTNLinear(nn.Module):
         self.abits = abits
 
     def forward(self, x):
+        """x in float64 (rounded per row when ``abits`` is not 0) times the rounded weight, plus the bias.
+
+        Args:
+            x: the input, a tensor [..., in_features].
+        Returns:
+            A float64 tensor [..., out_features].
+        """
         x = x.to(F64)
         if self.abits:
             x = _rtn(x, self.abits)
@@ -92,7 +130,15 @@ class RefRTNLinear(nn.Module):
 def swap_in(model64: nn.Module, spec: str, skip: Sequence[str] = ("lm_head",)) -> list:
     """In place: replace the linear layers of model64 by the format's float64 reference; returns
     what ``swap_out`` needs to put the float layers back (no copy of the model is made). A rotated
-    model takes only ``ROTATION_FORMATS`` (TS1024)."""
+    model takes only ``ROTATION_FORMATS`` (TS1024).
+
+    Args:
+        model64: the float64 model, an nn.Module, modified in place.
+        spec: a truestar.quant format name or a key of ``RTN``, a str.
+        skip: linear layers to leave in float64, a sequence of module names, default ("lm_head",).
+    Returns:
+        A list of (module name, original nn.Linear) pairs for ``swap_out``.
+    """
     check_rotation_allowed(model64, spec)
     undo = []
     for n in linear_names(model64, skip):
@@ -109,22 +155,53 @@ def swap_in(model64: nn.Module, spec: str, skip: Sequence[str] = ("lm_head",)) -
 
 
 def swap_out(model64: nn.Module, undo: list) -> None:
+    """Put back the float linear layers that ``swap_in`` replaced, in place.
+
+    Args:
+        model64: the model ``swap_in`` changed, an nn.Module.
+        undo: the list ``swap_in`` returned, of (module name, original nn.Linear) pairs.
+    """
     for n, lin in undo:
         _set(model64, n, lin)
 
 
 @torch.no_grad()
 def logits(model: nn.Module, ids: torch.Tensor) -> torch.Tensor:
+    """The logits of a Hugging Face causal LM without a KV cache, cast to float64.
+
+    Args:
+        model: the causal LM, an nn.Module.
+        ids: token ids, a long tensor [B, T].
+    Returns:
+        A float64 tensor [B, T, vocab].
+    """
     return model(input_ids=ids, use_cache=False).logits.to(F64)
 
 
 def ce(lg: torch.Tensor, ids: torch.Tensor) -> float:
+    """Mean next token cross entropy: logits at positions 0..T-2 against tokens 1..T-1.
+
+    Args:
+        lg: logits, a tensor [B, T, vocab].
+        ids: token ids, a long tensor [B, T].
+    Returns:
+        The mean cross entropy in nats, a float.
+    """
     lp = torch.log_softmax(lg[:, :-1], -1)
     return float(-lp.gather(-1, ids[:, 1:, None]).mean())
 
 
 @torch.no_grad()
 def layer_inputs(model: nn.Module, ids: torch.Tensor, names: Sequence[str]) -> Dict[str, tuple]:
+    """Run model on ids once (no KV cache) and capture the input and output of each named module.
+
+    Args:
+        model: the causal LM, an nn.Module.
+        ids: token ids, a long tensor [B, T].
+        names: module names to capture, a sequence of str.
+    Returns:
+        A dict from module name to (first positional input, output).
+    """
     caps = {}
     hooks = [model.get_submodule(n).register_forward_hook(
         lambda mod, inp, out, n=n: caps.__setitem__(n, (inp[0], out))) for n in names]
@@ -145,7 +222,21 @@ def evaluate(model64: nn.Module, ids: torch.Tensor, specs: Sequence[str],
     agreement, and the per layer output change on each layer's own float64 inputs (on
     ``layer_ids``, default ``ids``: the captured inputs are large); plus the activation outlier
     ratio (max |x| / rms) of every quantized layer's input. A rotated model takes only
-    ``ROTATION_FORMATS`` (TS1024, checked for every spec before anything runs)."""
+    ``ROTATION_FORMATS`` (TS1024, checked for every spec before anything runs).
+
+    Args:
+        model64: the float64 model, an nn.Module; its linear layers are swapped in place for each
+            format and put back after.
+        ids: token ids, a long tensor [B, T].
+        specs: format names, a sequence of truestar.quant format names or ``RTN`` keys.
+        skip: linear layers to leave in float64, a sequence of module names, default ("lm_head",).
+        ref_logits: the float64 reference logits, a tensor or None, default None (model64's own).
+        layer_ids: token ids for the per layer inputs, a long tensor or None, default None (``ids``).
+    Returns:
+        A dict with "ce_float", "positions", "act_max_over_rms" and "formats" (per spec: "ce",
+        "delta_ce", "ppl_ratio", "kl", "top1_agree", "layer_change_median", "layer_change_max",
+        "layers").
+    """
     for spec in specs:
         check_rotation_allowed(model64, spec)
     names = linear_names(model64, skip)

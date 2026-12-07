@@ -121,7 +121,11 @@ class NonFiniteError(IRError):
     Args:
         message: the text of the error, a str.
         report: where the first non finite value appeared (see first_nonfinite), a dict, default empty; kept as the report attribute.
+    Attributes:
+        code: TS763.
     """
+
+    code = "TS763"
 
     def __init__(self, message: str, report: Optional[Dict[str, Any]] = None):
         super().__init__(message)
@@ -290,7 +294,7 @@ class Trainer:
             batch = list(batch[:at]) + [torch.tensor(self.key_at(self.step_count), dtype=torch.int64)] + list(batch[at:])
         if len(batch) != len(s.batch_inputs):
             raise IRError(f"the training step takes {len(s.batch_inputs)} batch tensors ({s.batch_inputs}), "
-                          f"got {len(batch)}")
+                          f"got {len(batch)}", code="TS023")
         return list(batch) + [torch.tensor(lr, dtype=torch.float64)] + [self.state[n] for n in s.carried]
 
     # -- one step

@@ -606,13 +606,25 @@ Matrix products, linear layers, quantized linear layers, attention, convolutions
 `_Gen.summand`, the tiled forms), `src/truestar/kernel/ordersum.py`, `src/truestar/quant/native.py`
 and `src/truestar/quant/formats.py`.
 
-Common to the contractions on the compiled CPU executor: a sum of products runs in a float64
-accumulator that starts at +0.0; each product of two float32 operands is taken in float64, where it
-is exact (48 significant bits), so each step of the sum rounds once, in the float64 add, to nearest
-even. There is no float32 multiply add, fused or not. The result is rounded to float32 once, when it
-is stored. The tiled forms of the CPU backend (4 x 128 vector tiles, 8 column scalar tiles, hoisted
-products) change only which elements are computed together, never the terms or the order of one
-element's sum.
+Common to the contractions on the compiled CPU executor (from 0.3.1, `TRUESTAR_CPU_ACC=float32`,
+the default): a sum of products runs in one float32 accumulator per output element that starts at
++0.0; each product of the two float32 operands is added by one fused multiply add,
+`acc = fma(a, b, acc)`, rounded once to float32, to nearest even, in increasing order of the
+flattened reduction index. The result is that float32 value; the epilogue (a bias, an activation)
+starts from it. The work is split over output elements, never within one sum, so the bits are the same at
+every thread count. The float32 register tiles of the matmul family (kernel/cpu_mm32.py) and of
+the convolutions (kernel/cpu_shared.py `conv_f32_*`) keep one output per vector lane and run that
+sequence in each lane; a sum split in blocks of k resumes the stored float32 accumulator, the same
+operations. The conformance goldens of these rules are recorded under both settings: a case id
+alone is the float32 contract, the same id with `@float64` appended is `TRUESTAR_CPU_ACC=float64`,
+whose digest is the one the case had in 0.3.0. With `TRUESTAR_CPU_ACC=float64` the 0.3.0 contract holds: a float64 accumulator from
++0.0, each product of two float32 operands taken in float64, where it is exact (48 significant
+bits), each step rounding once in the float64 add, the result rounded to float32 once when it is
+stored; there the tiled forms of the CPU backend (4 x 128 vector tiles, 8 column scalar tiles,
+hoisted products) change only which elements are computed together, never the terms or the order of
+one element's sum. A sum of squares of one value (a variance, a norm) and a sum of `x * y` over the
+axes both operands share are not contractions: they keep their float64 accumulators under either
+setting.
 
 ### matmul and the @ operator
 
@@ -629,25 +641,27 @@ element's sum.
 - **[SEM-MATMUL-3]** The reference computes the float64 product of the float64 operands
   (`torch.matmul` in float64); the order of its float64 sum is the library's.
 - **[SEM-MATMUL-4]** Compiled CPU, float32: entry `(i, j)` is
-  `round_f32(((0.0 + a[i,0] b[0,j]) + a[i,1] b[1,j]) + ... + a[i,K-1] b[K-1,j])`, the float64
-  sequential sum over k in increasing order with exact products. So `[2^60, -2^60, 1]` sums to 1,
-  `[1, 2^60, -2^60]` sums to 0 (the reference gives 1), and `1 + 2^-24 + 2^-24` gives `1 + 2^-23`
-  (a float32 accumulator would give 1).
+  `fma(a[i,K-1], b[K-1,j], ... fma(a[i,1], b[1,j], fma(a[i,0], b[0,j], +0.0)))`, the float32
+  sequential sum over k in increasing order, one rounding per product. So `[2^60, -2^60, 1]` sums
+  to 1, `[1, 2^60, -2^60]` sums to 0 (the reference gives 1), and `1 + 2^-24 + 2^-24` gives 1 (each
+  add is a tie, rounded to even; the float64 contract of `TRUESTAR_CPU_ACC=float64` gives
+  `1 + 2^-23`).
 - **[SEM-MATMUL-5]** Compiled CPU: the bits of an output row depend only on that row of `a` and on
   `b`. They are the same for any number of rows M (1, 5, 37 tested), any position of the row, any
   tile form, any batch broadcast, and on every call.
 - **[SEM-MATMUL-6]** Compiled CPU in float16 or bfloat16 (`cpu16`, `cpubf16`): the operands are
-  widened to float32 (exact), the sum is the float64 sum of SEM-MATMUL-4, and the result is rounded
-  to float32 and then to the 16 bit dtype. These are two roundings, so a sum just above a 16 bit tie
+  widened to float32 (exact), the sum is the float32 sum of SEM-MATMUL-4 (the float64 one under
+  `TRUESTAR_CPU_ACC=float64`, then rounded to float32), and the result is rounded to the 16 bit
+  dtype. These are two roundings, so a sum just above a 16 bit tie
   by less than a float32 ulp rounds as the tie (to even): `1 + 2^-11 + 2^-30` gives 1 in float16,
   where the correctly rounded value is `1 + 2^-10`.
 - **[SEM-MATMUL-7]** Compiled CPU special values: a NaN product, `inf * 0`, or `+inf` and `-inf`
-  in one sum give NaN, stored as the canonical quiet NaN 0x7FC00000 (the payload and sign of an input
-  NaN are not kept). A sum whose products are all ±0 is +0, never -0. Partial sums beyond the
-  float32 range stay finite in float64 (`max + max - max` gives `max`). A final sum beyond the
-  float32 range rounds to ±inf, its correctly rounded value, which the first call check passes
-  (SEM-ELEM-11).
-  Subnormal results are exact when the float64 sum is.
+  in one sum give NaN (stored as the canonical quiet NaN 0x7FC00000 by the row forms; the plain loop
+  nests of `TRUESTAR_CPU_TILE=0` keep the hardware's NaN). A sum whose products are all ±0 is +0,
+  never -0. A partial sum beyond the float32 range is ±inf and stays so (`max + max - max` gives
+  `+inf`; under `TRUESTAR_CPU_ACC=float64` partial sums stay finite in float64 and it gives `max`).
+  A final sum beyond the float32 range rounds to ±inf, which the first call check passes
+  (SEM-ELEM-11). Each step rounds to the float32 grid, subnormals included.
 - **[SEM-MATMUL-8]** An inner dim of size 0 is accepted: every entry of the result is +0, on the
   reference and on the compiled executor.
 
@@ -663,8 +677,9 @@ element's sum.
 - **[SEM-LINEAR-3]** The reference computes float64 `x @ weight^T`, then adds `bias` (after the
   product).
 - **[SEM-LINEAR-4]** Compiled CPU, `x` of rank 2 or more: entry `[..., o]` is
-  `round_f32(S + bias[o])` with `S` the float64 sequential sum of SEM-MATMUL-4 over the in features;
-  the bias is added in float64 before the one rounding (`1 + 2^-30 - 1` gives `2^-30`). Rows are
+  `round_f32(S + bias[o])` with `S` the float32 sequential sum of SEM-MATMUL-4 over the in features;
+  the bias is added to that float32 value with one rounding (under `TRUESTAR_CPU_ACC=float64`, `S` is
+  the float64 sum and `1 + 2^-30 - 1` gives `2^-30`). Rows are
   independent of the batch as in SEM-MATMUL-5.
 - **[SEM-LINEAR-5]** Compiled CPU, `x` of rank 1: there is no kernel rule; the op runs on the
   float64 reference path (the compile report lists it under `fallbacks`) and its result is the
@@ -728,10 +743,11 @@ element's sum.
   eagerly a window without `is_causal` raises `ValueError` naming TS1813.
 - **[SEM-ATTENTION-5]** A query row whose every key is masked (by a bool mask, an additive -inf
   mask, or both) gives NaN in every entry of its output row, on the reference, on the compiled
-  executor and eagerly. Deviation: BUG-CON-5 (see reports-fixall/BUGS.md)
-- **[SEM-ATTENTION-6]** Compiled CPU: each score is a float64 sequential sum over D of exact
-  products times the scale, the weights a float64 max, exp and sum per row, the result a product
-  with v (`_attention`, `_softmax_lv`, `_matmul_lv`). Results are within 2e-6 of the reference for
+  executor and eagerly.
+- **[SEM-ATTENTION-6]** Compiled CPU: each score is the float32 sequential sum over D of
+  SEM-MATMUL-4 (under `TRUESTAR_CPU_ACC=float64` a float64 sequential sum of exact products) times
+  the scale, the weights a float64 max, exp and sum per row rounded to float32, the result their
+  contraction with v by the same rule (`_attention`, `_softmax_lv`, `_matmul_lv`). Results are within 2e-6 of the reference for
   entries of order 1 (tested with masks, causal, window, GQA and a given scale), and an output row's
   bits depend only on its own query row, k, v and its mask row: the same for L = 1 and L = 6 and for
   a batch of 1 or 2.
@@ -750,15 +766,16 @@ element's sum.
 - **[SEM-CONV2D-2]** The result is `[N, O, H_out, W_out]` with
   `H_out = (H + 2 padding - dilation (kH - 1) - 1) // stride + 1`, and W_out likewise.
 - **[SEM-CONV2D-3]** Stride and dilation must be at least 1 and padding at least 0, else a
-  `FrontendError` at translation. Deviation: BUG-CON-1 (see reports-fixall/BUGS.md)
+  `FrontendShapeError` (a `FrontendError`) at translation.
 - **[SEM-CONV2D-4]** The reference computes in float64 the cross correlation over the input padded
   with zeros on each side, `out[n, o, i, j] = sum over c, u, v of xpad[n, g Cg + c, i s + u d,
   j s + v d] w[o, c, u, v]`, then adds `bias[o]` after the sum.
-- **[SEM-CONV2D-5]** Compiled CPU, float32: `out = round_f32(sum_c (sum_u (sum_v x w)) + bias[o])`,
-  three nested float64 sums, input channel outermost, then kernel row, then kernel column, each
-  level its own accumulator from +0.0, with exact products; the bias is added in float64 before the
-  one rounding. So the planted taps `(1 + 2^60) + (-2^60 + 1)` give 0, where one sequential sum over
-  (c, u, v) would give 1. A padded tap reads +0, so it contributes `0 * w`: an infinite or NaN weight
+- **[SEM-CONV2D-5]** Compiled CPU, float32: `out = round_f32(S + bias[o])` with `S` one float32
+  accumulator from +0.0 over the flattened index (c, u, v), input channel outermost, then kernel row,
+  then kernel column, one fused multiply add per tap (SEM-MATMUL-4). So the planted taps
+  `(1 + 2^60) + (-2^60 + 1)` give 1. Under `TRUESTAR_CPU_ACC=float64` (0.3.0): three nested float64
+  sums, each level its own accumulator from +0.0, with exact products, the bias added in float64
+  before the one rounding; there the planted taps give 0. A padded tap reads +0, so it contributes `0 * w`: an infinite or NaN weight
   makes every output with a padded tap NaN (the reference does the same).
 - **[SEM-CONV2D-6]** With groups, output channel o reads input channels `g Cg` to `g Cg + Cg - 1`
   with `g = o // (O / groups)` and `Cg = C / groups`, on both executors.
@@ -771,16 +788,18 @@ element's sum.
   `[N, C_out, (H - 1) s - 2 p + d (k - 1) + output_padding + 1, ...]`. A rank other than 4 or a
   symbolic size, and a weight whose dim 0 is not C_in, raise `FrontendShapeError`
   (`shape_mismatch`); an output padding not smaller than the stride raises `FrontendError`
-  (`type_error`). An output size below 1 must raise `FrontendShapeError` at translation.
-  Deviation: BUG-CON-1 (see reports-fixall/BUGS.md)
+  (`type_error`). An output size below 1, a stride or dilation below 1 and a negative padding or
+  output padding raise `FrontendShapeError` at translation.
 - **[SEM-CONV_TRANSPOSE2D-2]** The reference is the adjoint of conv2d in x
   (`_conv2d_input_grad`): each tap sends `x[n, o, i, j] w[o, c, u, v]` to padded position
   `(i s + u d, j s + v d)`, the padding is cut off, then the bias is added, all in float64.
 - **[SEM-CONV_TRANSPOSE2D-3]** Compiled CPU, float32: the op is the IR `conv2d_input_grad` followed by
-  a separate `add` of the bias. Entry `(n, c, h, w)` is `round_f32(round_f32(S) + bias[c])`, two
-  roundings, with `S` the nested float64 sum over input channel (outer), u and v of
-  `x[n, o, (h + p - u d) / s, (w + p - v d) / s] w[o, c, u, v]`, a term only where both divisions are
-  exact and in range. Unlike conv2d, the bias is added after the sum is rounded.
+  a separate `add` of the bias. Entry `(n, c, h, w)` is `round_f32(S + bias[c])` with `S` one float32
+  accumulator from +0.0 over input channel (outer), u and v, one fused multiply add of
+  `x[n, o, (h + p - u d) / s, (w + p - v d) / s]` and `w[o, c, u, v]` per term, a term only where both
+  divisions are exact and in range. Under `TRUESTAR_CPU_ACC=float64` (0.3.0) `S` is the nested float64
+  sum over the same terms and the entry `round_f32(round_f32(S) + bias[c])`, two roundings: unlike
+  that contract's conv2d, the bias is added after the sum is rounded.
 
 ### max_pool2d
 
@@ -789,16 +808,15 @@ element's sum.
   of ints; dilation is 1 and ceil mode off. The result is `[N, C, (H + 2 p - k) // s + 1, ...]`. A
   rank other than 4 and a padding above half the kernel (`p > k // 2`) raise `FrontendShapeError`
   (`shape_mismatch`); a value that is not an int or a pair raises `FrontendError` (`type_error`). A
-  kernel of 0, a stride of 0, a negative padding, or a window larger than the padded input must
-  raise a `FrontendError` at translation. Deviation: BUG-CON-1, BUG-CON-2 (see reports-fixall/BUGS.md)
+  kernel of 0, a stride of 0, a negative padding, or a window larger than the padded input
+  raise a `FrontendError` (`FrontendShapeError`) at translation.
 - **[SEM-MAX_POOL2D-2]** The padding value is -inf. Since `p <= k // 2`, every window holds at least
   one input element; a window of -inf inputs gives -inf.
 - **[SEM-MAX_POOL2D-3]** A NaN anywhere in a window gives NaN. The compiled CPU executor stores it as
   the canonical quiet NaN 0x7FC00000.
 - **[SEM-MAX_POOL2D-4]** The window maximum follows IEEE 754-2019 `maximum` (docs/IR.md, "Signed zero
   in min and max"): -0 counts as less than +0, so a window whose largest values are +0 and -0 gives
-  +0 whatever their order. The compiled CPU executor follows it. Deviation: BUG-CON-3 (see
-  reports-fixall/BUGS.md)
+  +0 whatever their order. The reference and the compiled CPU executor follow it.
 - **[SEM-MAX_POOL2D-5]** Compiled CPU: the maximum is exact; apart from the NaN payload and the zero
   tie above, the result has the bits of the reference rounded to float32.
 
@@ -820,8 +838,8 @@ element's sum.
   and an output size that is an int or a pair of ints. Other ranks raise `FrontendShapeError`
   (`shape_mismatch`), other sizes `FrontendError` (`type_error`). Output cell i covers input rows
   `floor(i H / out_h)` to `ceil((i + 1) H / out_h)` (exclusive), and columns likewise; an output
-  larger than the input is accepted (windows repeat). An output size of 0 gives an empty result.
-  Deviation: BUG-CON-4 (see reports-fixall/BUGS.md)
+  larger than the input is accepted (windows repeat). An output size of 0 gives an empty result,
+  a negative one raises `FrontendShapeError` at translation.
 - **[SEM-ADAPTIVE_AVG_POOL2D-2]** The reference gives the float64 sum of the cell's window divided
   by its element count.
 - **[SEM-ADAPTIVE_AVG_POOL2D-3]** Compiled CPU, float32: two passes, columns first. Pass one:
@@ -840,13 +858,14 @@ element's sum.
 
 - **[SEM-ADAPTIVE_MAX_POOL2D-1]** `ops.adaptive_max_pool2d(x, output_size)` takes the input and the
   output size of SEM-ADAPTIVE_AVG_POOL2D-1 and the same windows; H and W must be fixed. An output
-  size of 0 gives an empty result. Deviation: BUG-CON-4 (see reports-fixall/BUGS.md)
+  size of 0 gives an empty result.
 - **[SEM-ADAPTIVE_MAX_POOL2D-2]** The result is the window maximum; a NaN in the window gives NaN.
   The compiled CPU executor reads all windows as taps and returns, bit for bit, the first maximal
   element in row major order with NaN counting as the largest (`argmax` then `gather`), so the
   payload and sign of the first NaN are kept.
 - **[SEM-ADAPTIVE_MAX_POOL2D-3]** A window whose largest values are +0 and -0 gives +0 (IEEE 754-2019
-  `maximum`, as SEM-MAX_POOL2D-4). Deviation: BUG-CON-3 (see reports-fixall/BUGS.md)
+  `maximum`, as SEM-MAX_POOL2D-4). The reference follows it. Deviation (compiled CPU): BUG-CON-3
+  (see reports-fixall/BUGS.md)
 
 ## Indexing, ordering, shape and creation ops
 
@@ -889,7 +908,6 @@ compiled CPU executor `src/truestar/compiler/runtime.py` (`IndexStep`, `_checked
 - **[SEM-INDEXING-4]** The first call of a compiled program raises `SentinelError` TS504 for a bad
   index too, like every later call (docs/ERRORS.md: the check is always on in every compiled
   program).
-  Deviation: BUG-IDX-3 (see reports-fixall/BUGS.md)
 
 ### argmax, argmin
 
@@ -973,7 +991,6 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
 - **[SEM-TRANSPOSE-2]** A rank 0 input is refused with `FrontendShapeError` when translated.
 - **[SEM-TRANSPOSE-3]** A dim outside [-r, r) is refused with `FrontendShapeError` when translated,
   as `torch.transpose` refuses it.
-  Deviation: BUG-IDX-4 (see reports-fixall/BUGS.md)
 
 ### flip
 
@@ -1001,7 +1018,6 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
   the window is [-n, n), a negative value counting from the end; outside it SEM-INDEXING-3 applies.
 - **[SEM-SUBSCRIPT-6]** An index with more than one `...` is refused when translated, as Python
   indexing of a torch tensor refuses it.
-  Deviation: BUG-IDX-8 (see reports-fixall/BUGS.md)
 
 ### cat
 
@@ -1072,7 +1088,6 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
 - **[SEM-MASKED_FILL-4]** The result has the dtype of x, as `Tensor.masked_fill`: a float value
   written into an integer tensor is truncated toward zero, a nonzero value into a bool tensor is
   True.
-  Deviation: BUG-IDX-7 (see reports-fixall/BUGS.md)
 
 ### repeat_interleave
 
@@ -1089,9 +1104,7 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
   rest, as `torch.chunk`: there may be fewer than `chunks` pieces (6 in 4 chunks gives 3 pieces
   of 2).
 - **[SEM-CHUNK-3]** `chunks` 0 or below is refused with an `IRError` subclass when translated.
-  Deviation: BUG-IDX-5 (see reports-fixall/BUGS.md)
 - **[SEM-CHUNK-4]** A dim of size 0 gives `chunks` empty pieces, as `torch.chunk`.
-  Deviation: BUG-IDX-6 (see reports-fixall/BUGS.md)
 
 ### split
 
@@ -1101,7 +1114,6 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
   `FrontendShapeError` when translated.
 - **[SEM-SPLIT-3]** A `split_size` of 0 on a dim of nonzero size is refused with an `IRError`
   subclass when translated.
-  Deviation: BUG-IDX-5 (see reports-fixall/BUGS.md)
 
 ### full, zeros, ones
 
@@ -1120,11 +1132,9 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
   nonzero.
 - **[SEM-FULL-5]** An int value outside the range of an integer dtype (2**63 for "i64", 2**31 for
   "i32") is refused with an `IRError` subclass when translated.
-  Deviation: BUG-IDX-5 (see reports-fixall/BUGS.md)
 - **[SEM-FULL-6]** On a compiled executor a finite constant beyond the executor dtype's range (the
   `value` of `full`, the `value` of `masked_fill`) becomes the largest finite value of the same sign
   (`runtime.saturate_scalar`), and the program returns it.
-  Deviation: BUG-IDX-1 (see reports-fixall/BUGS.md)
 
 ### zeros_like, ones_like, full_like
 
@@ -1149,10 +1159,8 @@ break a tie. The verifier records these decisions (`runtime._INDEX_DECISION_OPS`
 - **[SEM-ARANGE-4]** A step of 0 is refused with `FrontendShapeError` when translated.
 - **[SEM-ARANGE-5]** A range whose sign disagrees with the step (`arange(5, 0)`) and a bool dtype are
   refused with an `IRError` subclass when translated, as eager `torch.arange` refuses them.
-  Deviation: BUG-IDX-5 (see reports-fixall/BUGS.md)
 - **[SEM-ARANGE-6]** Called outside a compiled function (`f.python()`), `ops.arange` gives the same
   values as the native function for float arguments.
-  Deviation: BUG-IDX-9 (see reports-fixall/BUGS.md)
 
 Not tested on CPU: the in place `index_copy` of a CUDA KV cache (`IndexStep.run_into`, a Triton
 kernel), the GPU gather kernels, and `arange` with a symbolic end, whose length is the dim table's.
@@ -1381,16 +1389,4 @@ Rules the code does not follow yet. Each has a strict expected failure test that
 | bug | summary |
 |---|---|
 | BUG-RED-5 | the CPU mean rounds the sum to float32 before the division |
-| BUG-CON-1 | convolution and pooling geometry is not range checked |
-| BUG-CON-2 | max_pool2d with a window larger than the padded input gives an empty tensor |
-| BUG-CON-3 | max pools do not follow the signed zero rule of docs/IR.md |
-| BUG-CON-4 | adaptive pools with output_size 0 raise a raw RuntimeError |
-| BUG-CON-5 | eager ops.attention gives 0 for a fully masked row, the native function NaN |
-| BUG-IDX-1 | a constant beyond the executor range is saturated in the program but not in the check's reference |
-| BUG-IDX-3 | the first call of a compiled program raises a plain IRError, not TS504, for some bad indices |
-| BUG-IDX-4 | ops.transpose wraps an out of range dim |
-| BUG-IDX-5 | bad static arguments raise raw Python or torch errors instead of a named refusal |
-| BUG-IDX-6 | ops.chunk of an empty dim gives one piece |
-| BUG-IDX-7 | masked_fill changes the dtype of an integer or bool tensor |
-| BUG-IDX-8 | an index with two Ellipsis is accepted |
-| BUG-IDX-9 | eager ops.arange truncates its arguments |
+| BUG-CON-3 | the compiled adaptive_max_pool2d does not follow the signed zero rule of docs/IR.md |

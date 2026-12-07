@@ -18,6 +18,11 @@ EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
 
 def add_parsers(sub) -> None:
+    """Register the ``record`` and ``diff`` subcommands on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     r = sub.add_parser("record", help="run a model and record every module call to a .tsrec file")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
     r.add_argument("-o", "--output", required=True, help="recording path, e.g. run.tsrec")
@@ -90,6 +95,15 @@ def _emit_error(a, command: str, code: str, message: str, **extra) -> int:
 
 
 def run_record(a) -> int:
+    """Run ``truestar record``: run the model and write every module call to a recording.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when written, 2 for a usage error (TS020 model file, TS001 backend, TS070 a recording over
+        its size limit, TS021 a bad argument).
+    """
     from ..backends import BackendUnavailable, available_backends
     from ..cli import ModelFileError, _load
     from .record import RecordTooLarge, record
@@ -153,6 +167,15 @@ def run_record(a) -> int:
 
 
 def run_diff(a) -> int:
+    """Run ``truestar diff``: compare a recording with another one or with a replay here.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        The report's exit code (0 identical, noise or explained; 1 a divergent change), or 2 for a
+        usage error (TS065 unreadable recording, TS020 model file, TS001 backend, TS021 replay).
+    """
     from ..backends import BackendUnavailable, available_backends
     from ..cli import ModelFileError, _load
     from .diff import ReplayError, diff_recordings, diff_replay

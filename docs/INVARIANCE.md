@@ -19,8 +19,13 @@ truestar invariance model.py --sizes 2,7,64 --rows 2 --decode 4 --seq-pad 5 --no
 ```
 
 ```python
+import torch
 from truestar.invariance import invariance
-rep = invariance(model, inputs, backends=["cpu", "cuda"])
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+inputs = torch.randn(8, 16)
+backends = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+rep = invariance(model, inputs, backends=backends)
 print(rep.to_text())
 ```
 

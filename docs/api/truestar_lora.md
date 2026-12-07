@@ -117,6 +117,17 @@ Args:
         float weight).
     train: whether the adapter dropout is on (default False).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    from truestar import lora
+
+    layer = lora.LoRALinear(4, 3, rank=2, alpha=4.0, dtype="f64")
+    p = layer.init(seed=0)
+    assert sorted(p) == ["b", "lora_a", "lora_b", "w"] and layer.scale == 2.0
+    x = torch.randn(5, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = layer(p, x)
+    assert torch.allclose(y, x @ p["w"].T + p["b"])     # lora_b starts at zero
+    print(y.shape)
 ```
 
 ### LoRALinear.scale
@@ -326,6 +337,19 @@ Args:
     adapters: the adapter tree to check.
 Raises:
     TS1372: when a leaf is missing, unexpected, or has another shape or dtype than the model expects.
+Example:
+    from truestar import lora, nn
+
+    net = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 4))
+    lm = lora.wrap(net, targets=("0", "2"), rank=2)
+    adapters = lm.init(seed=0)
+    lora.check_adapters(lm, adapters)                   # fits: nothing raised
+    del adapters["2"]
+    try:
+        lora.check_adapters(lm, adapters)
+    except lora.LoRAError as e:
+        assert "TS1372" in str(e)
+        print("refused")
 ```
 
 ## dequantize_leaf
@@ -414,6 +438,15 @@ Returns:
     A new nested dict holding the entries of both.
 Raises:
     TS1372: when ``adapters`` is not a dict or an adapter key collides with a base tensor.
+Example:
+    import torch
+    from truestar import lora
+
+    base = {"0": {"w": torch.ones(2, 2)}, "1": {"w": torch.ones(2, 2)}}
+    adapters = {"0": {"lora_a": torch.zeros(1, 2), "lora_b": torch.zeros(2, 1)}}
+    tree = lora.merge_trees(base, adapters)
+    assert sorted(tree["0"]) == ["lora_a", "lora_b", "w"] and sorted(tree["1"]) == ["w"]
+    print(sorted(tree["0"]))
 ```
 
 ## quantize_leaf
@@ -448,6 +481,21 @@ Returns:
     The path that was written.
 Raises:
     TS1372: when ``adapters`` does not fit ``lm``.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import lora, nn
+
+    net = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 4))
+    lm = lora.wrap(net, targets=("0", "2"), rank=2)
+    adapters = lm.init(seed=0)
+    with tempfile.TemporaryDirectory() as d:
+        path = lora.save_adapters(os.path.join(d, "adapters.safetensors"), lm, adapters)
+        back = lora.load_adapters(path, lm)
+    assert torch.equal(back["0"]["lora_a"], adapters["0"]["lora_a"])
+    print(sorted(back))
 ```
 
 ## tree_bytes
@@ -461,6 +509,13 @@ Args:
     tree: nested dict of tensors.
 Returns:
     The total storage of every tensor, in bytes (int).
+Example:
+    import torch
+    from truestar import lora
+
+    tree = {"a": torch.zeros(4, dtype=torch.float32), "b": {"c": torch.zeros(2, 2, dtype=torch.float16)}}
+    assert lora.tree_bytes(tree) == 4 * 4 + 4 * 2
+    print(lora.tree_bytes(tree))
 ```
 
 ## wrap

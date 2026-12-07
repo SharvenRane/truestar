@@ -34,6 +34,20 @@ class BatchSplitError(IRError):
 
     Args:
         message: the refusal, starting with [TS422] and naming the input, output or option at fault.
+    Example:
+        import torch
+        from truestar import compiler, ir
+
+        b = ir.Builder("fixed")
+        x = b.input("x", torch.float32, (2, 4))
+        cp = compiler.compile_program(b.build([b.op("relu", x)]), "cpu", "float32", deterministic=True)
+        try:
+            compiler.split_batch(cp)
+        except compiler.BatchSplitError as e:
+            assert "TS422" in str(e)
+        else:
+            raise AssertionError("a program with no batch symbol must be refused")
+        print("refused")
     """
 
     code = "TS422"
@@ -169,8 +183,21 @@ def split_batch(cp, symbol: Optional[str] = None, rows="auto") -> SplitProgram:
         symbol: the batch symbol; None takes the program's one symbol.
         rows: rows per block, or "auto" for the batch in 8 blocks.
 
-    Usage (``prog`` an imported program, ``x`` its batch input; not a runnable Example, it needs CUDA):
+    Usage on CUDA (``prog`` an imported program, ``x`` its batch input; the Example below runs on the CPU):
         run = split_batch(compile_program(prog, "cuda", "float32", deterministic=True))
         out = run([x])
+    Example:
+        import torch
+        from truestar import compiler, ir
+
+        b = ir.Builder("affine")
+        x = b.input("x", torch.float32, ("B", 4))
+        w = b.param("w", torch.randn(3, 4, generator=torch.Generator().manual_seed(0)))
+        cp = compiler.compile_program(b.build([b.op("tanh", b.op("linear", x, w, None))]), "cpu", "float32",
+                                      deterministic=True)
+        run = compiler.split_batch(cp, rows=2)
+        xs = torch.randn(8, 4, generator=torch.Generator().manual_seed(1))
+        assert torch.equal(run([xs])[0], cp([xs])[0])       # four blocks of 2 rows, the bits of one call
+        print("same bits")
     """
     return SplitProgram(cp, symbol=symbol, rows=rows)

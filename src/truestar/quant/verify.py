@@ -68,6 +68,7 @@ class QuantKernelMismatchError(AssertionError):
 
     def __init__(self, check: "KernelCheck"):
         self.check = check
+        self.code = check.code or "TS460"
         super().__init__(check.message())
 
 

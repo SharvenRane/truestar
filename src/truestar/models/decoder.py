@@ -46,6 +46,7 @@ class QuantizedLinear(Layer):
     dtype: str = "f32"
 
     def params(self):
+        """The parameter specs of the quantized layer (packed weight, scales, zero points, permutation, bias)."""
         from ..quant import native as QN
         spec, perm = QN.split_spec(self.quant)
         out = {k: Param(shp, zeros, dt) for k, (shp, dt) in
@@ -56,18 +57,30 @@ class QuantizedLinear(Layer):
 
     @property
     def spec_name(self) -> str:
+        """The quantization spec without the ``+perm`` suffix."""
         return self.quant.partition("+")[0]
 
     @property
     def zp(self) -> bool:
+        """True when the spec stores zero points."""
         spec = self.quant.partition("+")[0]
         return spec.endswith(":zp") or spec.startswith("affine")
 
     @property
     def perm(self) -> bool:
+        """True when the weight carries an input permutation (act order)."""
         return self.quant.endswith("+perm")
 
     def forward(self, p, x):
+        """The layer on its quantized parameters.
+
+        Args:
+            p: the parameters.
+            x: the input.
+
+        Returns:
+            The output.
+        """
         z = None
         q = None
         b = None

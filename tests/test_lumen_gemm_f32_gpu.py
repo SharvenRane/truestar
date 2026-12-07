@@ -625,19 +625,20 @@ def test_mid_m_deep_blocks_give_the_bits_of_the_default_schedule(bl):
         w = w if bl == "nk" else w.t().contiguous()
         b = torch.randn(1000, device="cuda", generator=g)
         ref = g32.matmul(a, w, b_layout=bl, bias=b, relu=True, config=g32.default_v2(M, 1000, driver.sm_count(0)))
-        ran = 0
+        ran = readable = 0
         for c in g32.AUTO_MID:
             try:
                 c.check(bl)
             except Exception:  # noqa: BLE001 (a layout the block's body does not read)
                 continue
+            readable += 1
             if c.smem_bytes(bl) > torch.cuda.get_device_properties(0).shared_memory_per_block_optin:
                 continue          # over this GPU's shared memory: the launch refuses it, autotune skips it
             got = g32.matmul(a, w, b_layout=bl, bias=b, relu=True, config=c)
             torch.cuda.synchronize()
             assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), (M, str(c))
             ran += 1
-        assert ran >= len(g32.AUTO_MID) - 2, ran
+        assert ran >= readable - 2 and ran >= 4, (ran, readable)   # the 2 column blocks read [N, K] only
 
 
 def test_autotune_times_the_gpu_not_the_host_launch_path(monkeypatch, tmp_path):

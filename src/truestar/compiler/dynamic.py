@@ -60,6 +60,19 @@ class Buckets:
 
     @classmethod
     def make(cls, spec: Union[BucketSpec, Dict[str, BucketSpec]], ranges) -> "Buckets":
+        """The bucket rules of a program's symbolic dims.
+
+        Args:
+            spec: ``"pow2"`` or a list of increasing upper bounds, for every dim or per dim name.
+            ranges: the declared (low, high) of every symbolic dim.
+
+        Returns:
+            The ``Buckets``; dims not named take ``pow2``.
+
+        Raises:
+            DynamicShapeError: TS1424 for a name that is not a symbolic dim, TS1422 for an unknown rule
+                or bounds that are not increasing, start below the minimum or do not cover the range.
+        """
         if isinstance(spec, str) or not isinstance(spec, dict):
             spec = {s: spec for s in ranges}
         unknown = sorted(set(spec) - set(ranges))
@@ -88,6 +101,15 @@ class Buckets:
         return cls(rule, dict(ranges))
 
     def of(self, name: str, n: int) -> int:
+        """The bucket of a size: the next power of two, or the first upper bound at or above it.
+
+        Args:
+            name: the dim name.
+            n: the size.
+
+        Returns:
+            The bucket size.
+        """
         r = self.rule[name]
         if r == "pow2":
             return _pow2(n)
@@ -99,6 +121,9 @@ class Buckets:
 
 @dataclass
 class DynamicStats:
+    """Counters of a dynamic program: calls, compiles and their time, the first call time per bucket,
+    the bucket of every shape seen and kernel checks skipped.
+    """
     calls: int = 0
     compiles: int = 0                # Truestar compiles (one per DynamicProgram)
     compile_seconds: float = 0.0     # Truestar's own compile (lowering, fusion, code generation)
@@ -108,6 +133,7 @@ class DynamicStats:
 
     @property
     def buckets(self) -> List[Tuple]:
+        """The distinct buckets seen, sorted."""
         return sorted(set(self.shapes.values()))
 
 
@@ -294,6 +320,7 @@ class DynamicProgram:
 
     @property
     def report(self):
+        """The compile report of the underlying compiled program."""
         return self.cp.report
 
     def bind(self, inputs: Sequence[torch.Tensor]) -> Dict[str, int]:
@@ -313,6 +340,14 @@ class DynamicProgram:
         return vals
 
     def bucket_of(self, vals: Dict[str, int]) -> Tuple:
+        """The bucket key of a set of symbol values.
+
+        Args:
+            vals: the size of every symbolic dim.
+
+        Returns:
+            The (name, bucket size) pairs, in the program's symbol order.
+        """
         return tuple((s, self.buckets.of(s, vals[s])) for s in self._sym)
 
     def __call__(self, inputs: Sequence[torch.Tensor], **kw) -> List[torch.Tensor]:

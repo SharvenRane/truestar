@@ -20,6 +20,14 @@ RULES: Dict[str, Callable[[Types, Dict[str, Any]], TensorType]] = {}
 
 
 def rule(*names: str):
+    """A decorator that registers a shape rule under one or more op names.
+
+    Args:
+        *names: the op names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+    """
     def deco(fn):
         for n in names:
             RULES[n] = fn
@@ -89,6 +97,19 @@ def _numel(shape) -> Dim:
 
 
 def broadcast(op: str, types: Sequence[TensorType], names: Sequence[str]) -> tuple:
+    """The broadcast shape of several operands, torch's rules, symbolic dims compared provably.
+
+    Args:
+        op: the op name, for the error.
+        types: the operand types.
+        names: the operand names, for the error.
+
+    Returns:
+        The shape.
+
+    Raises:
+        ShapeError: when two dims differ and neither is 1.
+    """
     rank = max(t.rank for t in types)
     out = []
     for i in range(rank):
@@ -224,6 +245,10 @@ def _arange(types, attrs):
     start, end, step = attrs["start"], attrs["end"], attrs["step"]
     if step == 0:
         raise ShapeError("arange", "step must not be 0")
+    if attrs["dtype"] == torch.bool:
+        raise ShapeError("arange", "a bool dtype is not supported (as torch.arange refuses it)")
+    if not any(is_a(v, "Basic") for v in (start, end, step)) and (end - start) * step < 0:
+        raise ShapeError("arange", f"the range {start} to {end} disagrees with the sign of step {step}")
     if any(is_a(v, "Basic") for v in (start, end, step)):
         # arange(T) or arange(start, T, step) with a symbolic end: n = ceil((end - start) / step)
         if not (isinstance(start, int) and isinstance(step, int) and step > 0):
@@ -401,6 +426,24 @@ def _attention(types, attrs):
 
 
 def pool_out(op, size: Dim, k: int, s: int, p: int, d: int, ceil_mode: bool) -> Dim:
+    """The output length of a pooling or convolution window along one dim, torch's formula.
+
+    Args:
+        op: the op name, for the error.
+        size: the input length (int or symbolic).
+        k: the kernel size.
+        s: the stride.
+        p: the padding.
+        d: the dilation.
+        ceil_mode: round the window count up.
+
+    Returns:
+        The length.
+
+    Raises:
+        UnsupportedOpError: TS861 for ``ceil_mode`` on a symbolic size where torch drops the last
+            window at some sizes and not others.
+    """
     num = norm_dim(_sym(size) + 2 * p - d * (k - 1) - 1)
     out = norm_dim(_sym(_ceil_div(num, s) if ceil_mode else _floor_div(num, s)) + 1)
     if ceil_mode and isinstance(out, int) and isinstance(size, int) and (out - 1) * s >= size + p:
@@ -429,6 +472,8 @@ def _max_pool2d(types, attrs):
         raise ShapeError("max_pool2d", f"padding {p} must be at most half the kernel {k}", [("x", x)])
     hw = [pool_out("max_pool2d", x.shape[2 + i], k[i], s[i], p[i], d[i], attrs.get("ceil_mode", False))
           for i in range(2)]
+    if any(isinstance(v, int) and v < 1 for v in hw):
+        raise ShapeError("max_pool2d", f"kernel {k} is larger than the padded input", [("x", x)])
     return TensorType(x.dtype, (x.shape[0], x.shape[1], *hw))
 
 

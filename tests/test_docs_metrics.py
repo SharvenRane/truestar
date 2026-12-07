@@ -35,6 +35,9 @@ def api_metrics():
     g = _load("gen_api_reference")
     rows = []                                              # (qualified name, doc or None, takes args)
     for modname, _title, _about in g.MODULES:
+        if modname in g.SOURCE_ONLY:                       # needs JAX to import: read from its source
+            rows += g.source_describe(modname)[2]
+            continue
         mod = g._import(modname)
         for n in g.public_names(mod):
             obj = getattr(mod, n, None)
@@ -89,9 +92,10 @@ def raise_metrics():
 
 # Floors, measured 2026-11-29 on a development branch Before the docs5 work (a78e6d46): 829 names and public methods,
 # 512 documented, 49 of 609 that take arguments with an Args section, 47 with an Example, 2197 of 4534 AST symbols
-# without a docstring.
-FLOOR_EXAMPLES = 166
-CEILING_AST_UNDOCUMENTED = 1491
+# without a docstring. FLOOR_EXAMPLES raised 2026-12-06 from 166 (186 measured) to 364, then to 374
+# (truestar.rng Examples).
+FLOOR_EXAMPLES = 374
+CEILING_AST_UNDOCUMENTED = 0
 
 
 def test_documentation_measures(capsys):

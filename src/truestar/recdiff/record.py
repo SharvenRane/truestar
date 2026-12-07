@@ -40,6 +40,8 @@ class RecordTooLarge(Exception):
         *args: the message, as for Exception.
     """
 
+    code = "TS070"
+
 
 def _model_dtype(model: nn.Module) -> torch.dtype:
     from ..check import _model_dtype as md
@@ -144,6 +146,22 @@ class Recording:
         blob_of: callable that returns blob i as a tensor.
         raw: the whole file's bytes.
         path: the file it was read from or saved to, or None.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU())
+        rec = recdiff.record(model, torch.randn(3, 4))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.tsrec")
+            rec.save(path)
+            again = recdiff.load(path)
+        assert again.dtype == rec.dtype and again.nbytes == rec.nbytes
+        print(again.device)
     """
 
     def __init__(self, header: Dict[str, Any], entries: List[Dict[str, Any]], blob_of,
@@ -247,6 +265,24 @@ def load(path: str) -> Recording:
 
     Raises:
         RecordError: the file is missing or not a valid recording.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.tsrec")
+            recdiff.record(model, torch.randn(3, 4)).save(path)
+            rec = recdiff.load(path)
+            assert rec.path == path
+        try:
+            recdiff.load("missing.tsrec")
+        except recdiff.RecordError:
+            print("a missing file is refused")
     """
     if not os.path.isfile(path):
         raise S.RecordError(f"{path} not found")
@@ -293,6 +329,16 @@ def record(
 
     Raises:
         RecordTooLarge: the recording would exceed `max_bytes`.
+    Example:
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        rec = recdiff.record(model, torch.randn(3, 4))
+        assert isinstance(rec, recdiff.Recording)
+        assert rec.dtype == torch.float32 and rec.device == "cpu"
+        print(rec.nbytes > 0)
     """
     from ..check import _cast_inputs, _sync
 
@@ -312,7 +358,7 @@ def record(
         known = {n or ROOT for n, _ in base.named_modules()}
         missing = [n for n in names if n not in known]
         if missing:
-            raise ValueError(f"--ops names modules that do not exist: {', '.join(missing)}")
+            raise ValueError(f"[TS023] --ops names modules that do not exist: {', '.join(missing)}")
         select, ops_label = set(names), sorted(names)
 
     dev_args = _cast_inputs(args, device, dtype)

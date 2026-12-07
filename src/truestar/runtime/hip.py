@@ -30,6 +30,7 @@ _h = c_void_p
 
 
 class HipUnverifiedWarning(UserWarning):
+    """Warned when the HIP binding is used: it is written but not verified on AMD hardware."""
     pass
 
 
@@ -78,7 +79,13 @@ _HIP_LIBS = {"win32": ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"],
 
 
 class HipDriver(_cu.Driver):
+    """The driver binding over the HIP runtime, with the CUDA driver's call names mapped to HIP."""
     def error_name(self, status: int) -> str:
+        """The HIP name of a status code, or ``status <n>`` when the runtime has no name for it.
+
+        Args:
+            status: the status code.
+        """
         f = getattr(self.lib, "hipGetErrorName", None)
         if f is not None:
             f.restype, f.argtypes = c_char_p, [c_int]
@@ -94,6 +101,14 @@ _devices: Dict[int, "HipDevice"] = {}
 
 
 def driver() -> HipDriver:
+    """The HIP driver, loaded and initialized once (``TRUESTAR_HIP_LIBRARY`` names the library).
+
+    Returns:
+        The ``HipDriver``.
+
+    Raises:
+        DriverUnavailable: TS1590 when the library is missing or lacks a needed symbol.
+    """
     global _driver
     if _driver is not None:
         return _driver
@@ -123,6 +138,12 @@ def driver() -> HipDriver:
 
 
 class HipDevice(_cu.CudaDevice):
+    """A HIP device: its name and total memory, read once.
+
+    Args:
+        index: the device ordinal.
+        drv: the driver.
+    """
     kind = "hip"
 
     def __init__(self, index: int, drv: HipDriver):    # noqa: D401 (no attribute queries: unverified)
@@ -151,10 +172,30 @@ class HipDevice(_cu.CudaDevice):
         self._stream_lock = threading.Lock()
 
     def attribute(self, attr: int) -> int:
+        """Refused: HIP device attributes are not mapped.
+
+        Args:
+            attr: the attribute number.
+
+        Raises:
+            DriverError: TS1591 always.
+        """
         raise DriverError("TS1591", "HIP device attributes are not mapped (unverified binding)")
 
 
 def device(index: int = 0) -> HipDevice:
+    """The HIP device ``index``, created once; warns ``HipUnverifiedWarning``.
+
+    Args:
+        index: the device ordinal.
+
+    Returns:
+        The ``HipDevice``.
+
+    Raises:
+        DriverUnavailable: TS1590 when the HIP runtime is missing.
+        DriverError: TS1591 when there is no such device.
+    """
     warnings.warn("the HIP binding is written but unverified on AMD hardware (docs/RUNTIME_NATIVE.md)",
                   HipUnverifiedWarning, stacklevel=2)
     d = _devices.get(index)
@@ -173,6 +214,7 @@ def device(index: int = 0) -> HipDevice:
 
 
 def is_available() -> bool:
+    """True when the HIP runtime loads and sees at least one device."""
     try:
         drv = driver()
         n = c_int()

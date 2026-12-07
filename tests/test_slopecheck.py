@@ -81,6 +81,53 @@ def test_the_exceeded_check_fires_on_its_own(monkeypatch):
     assert any("bound exceeded at K=16" in f for f in r.failures)
 
 
+def test_cpu_linear_tiers_name_both_contracts():
+    assert S.TIERS["cpu_linear"].implementations == ("cpu_executor",)
+    assert "2**-24" in S.TIERS["cpu_linear"].claim
+    assert S.TIERS["cpu_linear_float64"].implementations == ("cpu_executor_float64",)
+    assert "2**-53" in S.TIERS["cpu_linear_float64"].claim
+    assert {"cpu_executor", "cpu_executor_float64"} <= set(S.TIERS["per_call_enclosure"].implementations)
+
+
+def test_the_float32_tier_measures_the_compiled_cpu_bits(monkeypatch):
+    """slopecheck's fma32 chain (cpu_dot32) is the CPU executor's default contraction: the bits of a
+    compiled matmul, and of tests/cpu_acc_ref.py's exact fma32, special values included."""
+    pytest.importorskip("numba")
+    import cpu_acc_ref as R
+    from truestar import kernel as K
+    monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    monkeypatch.setenv("TRUESTAR_VERIFY", "off")
+    g = np.random.default_rng(5)
+    a = (g.standard_normal((6, 300)) * 2.0 ** g.integers(-20, 20, (6, 300))).astype(np.float32)
+    b = g.standard_normal((300, 5)).astype(np.float32)
+    a[0, :4] = [2.0 ** 60, 1.0, -2.0 ** 60, 1.0]
+    a[1, :3] = [np.inf, 1.0, 1.0]
+    M, N, Kd = K.sym("M"), K.sym("N"), K.sym("Kd")
+    x, w = K.buffer("x", (M, Kd)), K.buffer("w", (Kd, N))
+    i, j, r = K.axis("i", M), K.axis("j", N), K.axis("r", Kd)
+    f = K.compile(K.kernel("sl32", [K.output("y", (i, j), K.reduce_sum(r, x[i, r] * w[r, j]))]), "cpu")
+    y = f(x=torch.from_numpy(a), w=torch.from_numpy(b)).numpy()
+    ours = S.cpu_dot32(a, b)
+    assert R.same_bits(ours, y) and R.same_bits(ours, R.matmul(a, b))
+    c = g.standard_normal(4000).astype(np.float32)
+    p, q = g.standard_normal(4000).astype(np.float32), (g.standard_normal(4000) * 2.0 ** -30).astype(np.float32)
+    assert R.same_bits(S.fma32_array(p, q, c), R.fma32_array(p, q, c))
+
+
+def test_the_float64_bound_does_not_hold_for_the_float32_contract():
+    """Why the default tier changed: the 0.3.0 bound gamma_K(2**-53) sum|x w| + u |y| is exceeded
+    by the float32 contract's error (positive terms, K = 4096), its own gamma_K(2**-24) is not."""
+    K = 4096
+    rng = np.random.default_rng(0)
+    a, w = S._draw("positive", (4, K), rng), S._draw("positive", (4, K), rng)
+    p = a.astype(np.float64)[:, None, :] * w.astype(np.float64)[None, :, :]
+    ref = np.array([[math.fsum(p[i, j]) for j in range(4)] for i in range(4)])
+    y = S.cpu_dot32(a, np.ascontiguousarray(w.T)).astype(np.float64)
+    err, Sx = np.abs(y - ref), np.abs(p).sum(-1)
+    assert (err > S.cpu_linear_bound(Sx, ref, K)).any()
+    assert (err <= S.cpu_linear_bound32(Sx, K) + 2.0 ** -53 * np.abs(ref)).all()
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("tier,family,impl", CASES)
 def test_every_stated_bound_passes_its_long_sweep(tier, family, impl):

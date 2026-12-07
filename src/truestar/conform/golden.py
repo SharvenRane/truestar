@@ -88,6 +88,8 @@ class GoldenError(RuntimeError):
         *args: the message, as for RuntimeError.
     """
 
+    code = "TS632"
+
 
 def _npy(a: np.ndarray) -> bytes:
     buf = io.BytesIO()
@@ -96,14 +98,31 @@ def _npy(a: np.ndarray) -> bytes:
 
 
 class Writer:
+    """Collects the files of a golden bundle in memory, then writes the zip in one step."""
     def __init__(self):
         self.files: Dict[str, bytes] = {}
 
     def array(self, name: str, a: np.ndarray) -> str:
+        """Add an array as a ``.npy`` file (no pickle).
+
+        Args:
+            name: the path inside the bundle.
+            a: the array.
+
+        Returns:
+            ``name``, for the manifest.
+        """
         self.files[name] = _npy(np.asarray(a))
         return name
 
     def write(self, path: str, manifest: Dict[str, Any]) -> None:
+        """Write the bundle: the manifest (format, version, rule and the SHA-256 of every file), the
+        checker script and every added file, with fixed timestamps, replacing ``path`` atomically.
+
+        Args:
+            path: where the bundle goes.
+            manifest: the manifest fields of the run.
+        """
         manifest = dict(manifest)
         manifest["format"] = FORMAT
         manifest["format_version"] = FORMAT_VERSION

@@ -13,7 +13,16 @@ truestar kernel ref.py cand.py --dtypes float16,bfloat16 --format agent
 ```
 
 ```python
+import torch
 from truestar.kernelcheck import check_kernel
+
+def reference(x, w):                                   # RMSNorm, written plainly
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w
+
+def my_kernel(x, w):                                   # the candidate: the same math, another order
+    return x / torch.sqrt((x * x).sum(-1, keepdim=True) / x.shape[-1] + 1e-6) * w
+
+x, w = torch.randn(8, 256), torch.rand(256) + 0.5
 report = check_kernel(reference, my_kernel, (x, w))
 print(report.to_text())
 ```

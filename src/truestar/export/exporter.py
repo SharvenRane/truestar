@@ -54,6 +54,17 @@ class ExportError(CodedError, Exception):
             the program could not be captured or imported, TS2182 it disagrees with PyTorch,
             TS2183 a dim meant to stay symbolic was specialized, TS2184 what was written is not
             what was verified.
+    Example:
+        import torch
+        from truestar.export import ExportError, export
+
+        model = torch.nn.Linear(4, 2).eval()
+        try:
+            export(model, torch.randn(3, 4), dynamic_dims={"y": {0: "B"}})
+        except ExportError as e:
+            print(e.code)
+        else:
+            raise AssertionError("a dynamic dim of a missing argument must be refused")
     """
 
     code = USAGE
@@ -90,6 +101,15 @@ class ExportResult:
         program_hash: the hash of the program.
         evidence: the evidence of the export checks, a dict.
         artifact: the serialized artifact as bytes (default empty).
+    Example:
+        import torch
+        from truestar.export import ExportResult, export
+
+        model = torch.nn.Linear(4, 2).eval()
+        result = export(model, torch.randn(3, 4, generator=torch.Generator().manual_seed(0)))
+        assert isinstance(result, ExportResult)
+        assert result.path is None and len(result.program_hash) == 64 and result.artifact
+        print(result.to_text().splitlines()[0])
     """
 
     path: Optional[str]
@@ -158,6 +178,15 @@ def inputs_sha256(inputs: Sequence[torch.Tensor]) -> str:
 
     Returns:
         The hex sha256 digest as a str.
+    Example:
+        import torch
+        from truestar.export import inputs_sha256
+
+        a = inputs_sha256([torch.ones(2, 3)])
+        assert a == inputs_sha256([torch.ones(2, 3)]) and len(a) == 64
+        assert a != inputs_sha256([torch.ones(3, 2)])                    # the shape is hashed
+        assert a != inputs_sha256([torch.ones(2, 3, dtype=torch.float64)])   # and the dtype
+        print(a[:16])
     """
     h = hashlib.sha256()
     for t in inputs:

@@ -15,6 +15,7 @@ import ast
 import os
 
 import pytest
+import torch
 
 SRC = os.path.join(os.path.dirname(__file__), os.pardir, "src", "truestar")
 
@@ -28,6 +29,7 @@ PINNED = {
     ("autotune.py", "current"): "setdefault('enable_fp_fusion', False) just above",
     ("compiler/fused_ce.py", "meta"): "_launch's callers pass dict(..., enable_fp_fusion=False)",
     ("compiler/conv_bwd.py", "self.meta"): "_Run.__init__ sets enable_fp_fusion=False in it",
+    ("compiler/gather_native.py", "meta"): "_index_copy_launches builds every launch's meta with enable_fp_fusion=False",
 }
 
 # (file, the subscripted callee): subscript calls that are not Triton launches
@@ -42,7 +44,8 @@ NOT_TRITON = {
     ("kernel/roundonce.py", "ALGORITHMS"): "Python algorithm table",
     ("kernel/triton_backend.py", "brk"): "source text hook table (code generation)",
     ("kernel/triton_backend.py", "self.opts['_break']"): "source text hook table (code generation)",
-    ("compile_cache.py", "hit"): "the program hash memo: hit[0]() calls a weak reference",
+    ("runtime/graphs.py", "_SCREEN"): "the host read screen class, a dispatch mode constructor",
+    ("runtime/graphs.py", "spec"): "a pytree spec's sequence constructor",
     ("kvquant/__init__.py", "IMPLS"): "implementation table",
     ("tpu/same_bits.py", "CASES"): "JAX case table of the TPU same_bits path (the module names triton only in comments)",
 }
@@ -143,3 +146,19 @@ def test_fingerprint_records_the_fpstrict_hook_state(monkeypatch):
             monkeypatch.setattr(knobs.runtime, "add_stages_inspection_hook", None)
             assert run._fp_fusion()["fpstrict_hook"] is False
     assert {"fpstrict_hook", "fpstrict_key"} <= set(compare.ENV_KEYS)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (the launches are built for a CUDA tensor)")
+@pytest.mark.parametrize("rows", [2, 40])
+@pytest.mark.parametrize("fused,n", [("1", 1), ("0", 2)])
+def test_the_native_index_copy_launches_carry_the_pin(rows, fused, n, monkeypatch):
+    """The PINNED entry for gather_native's ``**meta``: every launch of a native index_copy passes
+    enable_fp_fusion=False, the fused check and copy kernel (one launch, the default) and the two
+    launch path (TRUESTAR_INDEX_COPY_FUSED=0: the one row check, or the many row one, and the copy)."""
+    pytest.importorskip("triton")
+    from truestar.compiler import gather_native as GN
+    monkeypatch.setenv("TRUESTAR_INDEX_COPY_FUSED", fused)
+    x = torch.zeros(64, 8, device="cuda")
+    i = torch.arange(rows, device="cuda")
+    _, launches = GN._index_copy_launches(x, 0, i, torch.ones(rows, 8, device="cuda"))
+    assert len(launches) == n and all(meta.get("enable_fp_fusion") is False for *_, meta in launches)

@@ -31,7 +31,7 @@ reading ``ds`` back: measured on an RTX 5070 Ti at [8, 16, 512, 64] causal with 
 1.58 ms against 2.46 for the recompute schedule (and 1.93 for the kernel before the recompute
 schedule, which stored every head at once). 16 bit products run on the tensor cores and there the
 stored schedule measured 15% to 20% slower than recompute (512 to 4096 tokens), so they keep
-recompute (``DS_DTYPES``). The workspace is bounded: at most ``DS_WORKSPACE_BYTES`` (64 MiB) of
+recompute (``DS_DTYPES``). The workspace is bounded: at most ``DS_WORKSPACE_BYTES`` (256 MiB) of
 ``[heads, T, T]``, the heads taken in groups that fit (each head is its own set of programs, so
 the grouping changes no sum). Its tiles are 32 x 32 with one stage: a 64 x 32 tile beside the
 stored tile, or a second stage, spills registers (3.0 and 11 ms for the same call). Which schedule
@@ -58,8 +58,9 @@ IEEE kernels' in dq (1.6x measured at head dims 64 and 128; tests/test_attention
 tensor core truncates its partial sums and ds = p (dp - delta) cancels; the head dim long
 products are therefore summed over parts of 16 (_kdot). The scalings come from the
 row's or column's own values, so a sample's bits never depend on its batch. ``ieee`` keeps the FMA
-kernels (``tl.dot`` with ``input_precision="ieee"``) and, up to ``DS_MAX_T`` tokens, the stored
-schedule below.
+kernels (``tl.dot`` with ``input_precision="ieee"``). Both take, up to ``DS_MAX_T`` tokens, the
+stored schedule below (x3 since 12-06: ``x3_stores``; TRUESTAR_ATTENTION_X3_STORED=0 keeps the x3
+recompute schedule and its bits).
 
 CPU: the same passes in float32 torch over query blocks of 64 rows (the same formula).
 """
@@ -112,9 +113,13 @@ TILES = {
 
 
 # float32 with split products (``f32_products() == "x3"``): tensor core tiles, measured on an RTX
-# 5070 Ti at [4, 16, 2048, 64] (scripts/sweep_attention_grad.py; reports/attention_0.3.md).
+# 5070 Ti at [4, 16, 2048, 64] (scripts/sweep_attention_grad.py; reports/attention_0.3.md). Head dim
+# 64, dk and dv: 32 keys per program instead of 64 (2026-12-06, L40S, one stage, S3 rows S 1024 to
+# 16384 causal and full: the kv kernel 3.87 to 3.23 ms at [16, 16, 1024, 64] causal). The keys per
+# program never change a sum: each key's dk and dv walk the queries in steps of BM (32) either way,
+# and the split products scale by maxima over that step only (tests/test_attention_bwd_tiles.py).
 TILES_X3 = {
-    64: {"q": (64, 32, 4), "kv": (32, 64, 4), "rowstats": (64, 64, 4)},
+    64: {"q": (64, 32, 4), "kv": (32, 32, 4), "rowstats": (64, 64, 4)},
     128: {"q": (64, 32, 4), "kv": (32, 64, 4), "rowstats": (64, 64, 4)},
 }
 
@@ -156,6 +161,17 @@ def sm75(device) -> bool:
 
 
 def configs(d: int, dtype: torch.dtype, prec: str = "ieee", device=None):
+    """The tile configs of the attention backward for a head width and dtype.
+
+    Args:
+        d: the head width.
+        dtype: the dtype.
+        prec: the precision class.
+        device: the tensors' device; on an sm_75 GPU the ``TILES_SM75`` tiles are used.
+
+    Returns:
+        The configs.
+    """
     if sm75(device):
         return dict(TILES_SM75[64 if d <= 64 else 128])
     return _configs(d, dtype, prec)
@@ -172,11 +188,17 @@ def _configs(d: int, dtype: torch.dtype, prec: str = "ieee"):
     return dict(TILES[(key, 64 if d <= 64 else 128)])
 
 
-# The stored schedule (float32, the forward's log sum exp given): up to this many bytes of score
-# gradients at a time, and only for sequences one head of which fits.
-DS_WORKSPACE_BYTES = 64 * 2 ** 20
-DS_MAX_T = int(math.isqrt(DS_WORKSPACE_BYTES // 4))        # 4096 tokens
+# The stored schedule (float32): up to this many bytes of score gradients at a time, and only for
+# sequences up to DS_MAX_T. 256 MiB since 12-06 (64 before): more heads per launch fill the GPU
+# (the grouping changes no sum, so no bit); A10G x3 [16, 16, 1024, 64] causal 14.3 -> 11.4 ms, full
+# 23.1 -> 20.7, [8, 16, 2048, 64] causal 28.6 -> 23.5 (64 -> 256 MiB).
+DS_WORKSPACE_BYTES = 256 * 2 ** 20
+DS_MAX_T = 4096
 DS_DTYPES = {torch.float32}       # the dtypes that take the stored schedule (measured, docs/TRAINING.md)
+# x3 products store where the workspace holds 4 heads or more (4096 tokens): with one head a causal
+# launch is 64 programs and ran 1.6x slower than recomputing; with 4, [4, 16, 4096, 64] causal ran
+# 78.5 -> 51.6 ms against the recompute schedule, full 150.3 -> 89.0 (A10G)
+X3_DS_MAX_T = int(math.isqrt(DS_WORKSPACE_BYTES // (4 * 4)))
 
 
 def _ds_size(dtype: torch.dtype) -> int:
@@ -189,7 +211,17 @@ def stores_ds(dtype: torch.dtype, T: int, has_lse: bool = True, prec: Optional[s
     data or the GPU. (``has_lse`` is not used: with or without the forward's log sum exp.)"""
     if prec is None:
         prec = precision(dtype, False)
-    return dtype in DS_DTYPES and prec != "x3" and 0 < T <= DS_MAX_T
+    if prec == "x3" and not (x3_stores() and T <= X3_DS_MAX_T):
+        return False
+    return dtype in DS_DTYPES and 0 < T <= DS_MAX_T
+
+
+def x3_stores() -> bool:
+    """True (the default) when float32 under x3 products takes the stored schedule as well: five
+    products per tile pair instead of seven, up to X3_DS_MAX_T tokens, 1.5x to 3.3x faster on an
+    A10G (reports-fixall/DONE_N2.md), other bits than the x3 recompute schedule, which
+    TRUESTAR_ATTENTION_X3_STORED=0 keeps."""
+    return os.environ.get("TRUESTAR_ATTENTION_X3_STORED", "1") != "0"
 
 
 def ds_heads(T: int, heads: int, dtype: torch.dtype = torch.float32) -> int:
@@ -218,6 +250,12 @@ def stages(d: int, dtype: torch.dtype, smem: int, prec: str = "ieee", device=Non
     """Pipeline stages for the gradient kernels: the most, up to 3, whose streamed tiles fit the
     shared memory with room for the products (3 stages measured 3% to 11% faster than 2 for 16 bit
     operands; float32 keeps at most 2, as measured before). It does not change any sum's order."""
+    if prec == "x3" and dtype == torch.float32:
+        # float32 split products: one stage. The kernels hold the float16 high and low parts of each
+        # streamed tile beside it, and a second stage cost more than it hid: at [16, 16, 1024, 64]
+        # causal on an L40S the backward took 9.53 ms at 2 stages and 7.17 ms at 1 (1.33x to 1.39x at
+        # S 1024 to 16384, causal and full; head dim 128 already planned 1). Bits unchanged.
+        return 1
     cfg = configs(d, dtype, prec, device=device)
     bd = max(16, 1 << (d - 1).bit_length())
     es = 2 if dtype != torch.float32 else 4
@@ -237,6 +275,14 @@ def stages(d: int, dtype: torch.dtype, smem: int, prec: str = "ieee", device=Non
 
 
 if triton is not None:
+
+    @triton.jit
+    def _pz(y, POSZ: tl.constexpr):
+        """POSZ (attention_grad(pos_zero=True)): +0.0 stored where the cast gives -0.0, the value
+        0 + y has; every other value, NaN and infinities included, is stored as it is."""
+        if POSZ:
+            y = tl.where(y == 0, tl.zeros_like(y), y)
+        return y
 
     @triton.jit
     def _p2(m):
@@ -468,7 +514,7 @@ if triton is not None:
     @triton.jit
     def _bwd_kv_one(pn, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale,
                 CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                PREC: tl.constexpr):
+                PREC: tl.constexpr, POSZ: tl.constexpr = False):
         b = bh // H
         h = bh % H
         base = b.to(tl.int64) * sb + h.to(tl.int64) * sh
@@ -498,23 +544,23 @@ if triton is not None:
                               vh, vl, iv, dk, dv, qk_scale, False, BM, PREC)
         gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
         msk = mn[:, None] & md[None, :]
-        tl.store(DK + gbase + rn[:, None] * gt + rd[None, :], (dk * scale).to(DK.dtype.element_ty), mask=msk)
-        tl.store(DV + gbase + rn[:, None] * gt + rd[None, :], dv.to(DV.dtype.element_ty), mask=msk)
+        tl.store(DK + gbase + rn[:, None] * gt + rd[None, :], _pz((dk * scale).to(DK.dtype.element_ty), POSZ), mask=msk)
+        tl.store(DV + gbase + rn[:, None] * gt + rd[None, :], _pz(dv.to(DV.dtype.element_ty), POSZ), mask=msk)
 
     @triton.jit
     def _bwd_kv(Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale,
                 CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                PREC: tl.constexpr, PAIR: tl.constexpr):
+                PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False):
         # PAIR (causal): this program also takes the mirror block, so every program has the same
         # number of tiles; each block is computed exactly as alone (same loops, same sums)
         pid = tl.program_id(0)
         blk = pid
         bh = tl.program_id(1)
-        _bwd_kv_one(blk, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale, CAUSAL, BM, BN, BD, PREC)
+        _bwd_kv_one(blk, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
         if PAIR:
             mirror = tl.cdiv(T, BN) - 1 - pid
             if mirror != pid:
-                _bwd_kv_one(mirror, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale, CAUSAL, BM, BN, BD, PREC)
+                _bwd_kv_one(mirror, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
 
     @triton.jit
     def _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
@@ -540,7 +586,7 @@ if triton is not None:
     def _bwd_q_one(pm, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D,
                qk_scale, scale,
                CAUSAL: tl.constexpr, HAS_LSE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-               BD: tl.constexpr, PREC: tl.constexpr):
+               BD: tl.constexpr, PREC: tl.constexpr, POSZ: tl.constexpr = False):
         nq = tl.cdiv(T, BM)
         b = bh // H
         h = bh % H
@@ -587,7 +633,7 @@ if triton is not None:
                 dq = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
                              False, True, BN, PREC)
         gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
-        tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], (dq * scale).to(DQ.dtype.element_ty),
+        tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], _pz((dq * scale).to(DQ.dtype.element_ty), POSZ),
                  mask=mm[:, None] & md[None, :])
 
 
@@ -597,17 +643,17 @@ if triton is not None:
     def _bwd_q(Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D,
                qk_scale, scale,
                CAUSAL: tl.constexpr, HAS_LSE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-               BD: tl.constexpr, PREC: tl.constexpr, PAIR: tl.constexpr):
+               BD: tl.constexpr, PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False):
         # PAIR (causal): this program also takes the mirror block, so every program has the same
         # number of tiles; each block is computed exactly as alone (same loops, same sums)
         pid = tl.program_id(0)
         blk = tl.cdiv(T, BM) - 1 - pid if CAUSAL and not PAIR else pid   # heaviest query block first
         bh = tl.program_id(1)
-        _bwd_q_one(blk, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC)
+        _bwd_q_one(blk, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ)
         if PAIR:
             mirror = tl.cdiv(T, BM) - 1 - pid
             if mirror != pid:
-                _bwd_q_one(mirror, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC)
+                _bwd_q_one(mirror, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ)
 
     @triton.jit
     def _rowdelta(O, DO, LIN, LSE, DELTA, ob, oh, ot, lb, lh, H, T, D,
@@ -629,23 +675,25 @@ if triton is not None:
         tl.store(DELTA + bh.to(tl.int64) * T + rm, delta, mask=mm)
 
     @triton.jit
-    def _kv_store_tile(Q, DO, LSE, DELTA, DS, base, obase, st, ot, lbase, dsbase, T, m0, rn, mn, rd, md, k, v, dk, dv,
+    def _kv_store_tile(Q, DO, LSE, DELTA, DS, base, obase, st, ot, lbase, dsbase, T, m0, rn, mn, rd, md,
+                       kh, kl, ik, vh, vl, iv, dk, dv,
                        qk_scale, MASK: tl.constexpr, BM: tl.constexpr, PREC: tl.constexpr):
-        # as _kv_tile, and the tile's score gradients are stored
+        # as _kv_tile (the same products: k and v prepared once by _lhs), and the tile's score
+        # gradients are stored
         rm = m0 + tl.arange(0, BM)
         mm = rm < T
         q = tl.load(Q + base + rm[:, None] * st + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
         do = tl.load(DO + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
         lse = tl.load(LSE + lbase + rm, mask=mm, other=0.0)
         delta = tl.load(DELTA + lbase + rm, mask=mm, other=0.0)
-        s = _mm(k, tl.trans(q), PREC) * qk_scale          # [BN, BM]
+        s = _mml(kh, kl, ik, tl.trans(q), PREC) * qk_scale          # [BN, BM]
         p = tl.exp2(s - lse[None, :])
         keep = mn[:, None] & mm[None, :]
         if MASK:   # the causal diagonal
             keep = keep & (rn[:, None] <= rm[None, :])
             p = tl.where(rn[:, None] <= rm[None, :], p, 0.0)
-        dv += _mm(p.to(do.dtype), do, PREC)
-        dp = _mm(v, tl.trans(do), PREC)
+        dv += _mmu(p.to(do.dtype), do, PREC)
+        dp = _mml(vh, vl, iv, tl.trans(do), PREC)
         ds = p * (dp - delta[None, :])
         if MASK:   # masked pairs: exact zeros, not 0 * a NaN dp or delta
             ds = tl.where(rn[:, None] <= rm[None, :], ds, 0.0)
@@ -659,7 +707,7 @@ if triton is not None:
     def _bwd_kv_store_one(pn, local, Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0,
                       qk_scale, scale,
                       CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                      PREC: tl.constexpr):
+                      PREC: tl.constexpr, POSZ: tl.constexpr = False):
         bh = local + BH0
         b = bh // H
         h = bh % H
@@ -673,6 +721,8 @@ if triton is not None:
         md = rd < D
         k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
         v = tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
+        kh, kl, ik = _lhs(k, PREC)
+        vh, vl, iv = _lhs(v, PREC)
         dk = tl.zeros((BN, BD), tl.float32)
         dv = tl.zeros((BN, BD), tl.float32)
         if CAUSAL:
@@ -681,37 +731,37 @@ if triton is not None:
             full = tl.minimum(full, tl.cdiv(T, BM) * BM)
             for m0 in range(lo, full, BM):
                 dk, dv = _kv_store_tile(Q, DO, LSE, DELTA, DS, base, obase, st, ot, lbase, dsbase, T, m0, rn, mn, rd,
-                                        md, k, v, dk, dv, qk_scale, True, BM, PREC)
+                                        md, kh, kl, ik, vh, vl, iv, dk, dv, qk_scale, True, BM, PREC)
         else:
             full = 0
         for m0 in range(full, T, BM):
             dk, dv = _kv_store_tile(Q, DO, LSE, DELTA, DS, base, obase, st, ot, lbase, dsbase, T, m0, rn, mn, rd,
-                                    md, k, v, dk, dv, qk_scale, False, BM, PREC)
+                                    md, kh, kl, ik, vh, vl, iv, dk, dv, qk_scale, False, BM, PREC)
         gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
         msk = mn[:, None] & md[None, :]
-        tl.store(DK + gbase + rn[:, None] * gt + rd[None, :], (dk * scale).to(DK.dtype.element_ty), mask=msk)
-        tl.store(DV + gbase + rn[:, None] * gt + rd[None, :], dv.to(DV.dtype.element_ty), mask=msk)
+        tl.store(DK + gbase + rn[:, None] * gt + rd[None, :], _pz((dk * scale).to(DK.dtype.element_ty), POSZ), mask=msk)
+        tl.store(DV + gbase + rn[:, None] * gt + rd[None, :], _pz(dv.to(DV.dtype.element_ty), POSZ), mask=msk)
 
     @triton.jit
     def _bwd_kv_store(Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0,
                       qk_scale, scale,
                       CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                      PREC: tl.constexpr, PAIR: tl.constexpr):
+                      PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False):
         # PAIR (causal): this program also takes the mirror block, so every program has the same
         # number of tiles; each block is computed exactly as alone (same loops, same sums)
         pid = tl.program_id(0)
         blk = pid
         local = tl.program_id(1)
-        _bwd_kv_store_one(blk, local, Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0, qk_scale, scale, CAUSAL, BM, BN, BD, PREC)
+        _bwd_kv_store_one(blk, local, Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0, qk_scale, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
         if PAIR:
             mirror = tl.cdiv(T, BN) - 1 - pid
             if mirror != pid:
-                _bwd_kv_store_one(mirror, local, Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0, qk_scale, scale, CAUSAL, BM, BN, BD, PREC)
+                _bwd_kv_store_one(mirror, local, Q, K, V, DO, LSE, DELTA, DK, DV, DS, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, BH0, qk_scale, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
 
     @triton.jit
     def _bwd_q_ds_one(pm, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale,
                   CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                  PREC: tl.constexpr):
+                  PREC: tl.constexpr, POSZ: tl.constexpr = False):
         # dq = ds k per query block, the key blocks in increasing order; entries above the diagonal
         # (never written) are masked on the load, so only written entries are read
         nq = tl.cdiv(T, BM)
@@ -737,33 +787,39 @@ if triton is not None:
                 keep = keep & (rn[None, :] <= rm[:, None])
             ds = tl.load(dsb + rn[None, :], mask=keep, other=0.0)
             k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
-            dq = tl.dot(ds.to(k.dtype), k, dq, input_precision=PREC)   # the stored schedule is IEEE only
+            if PREC == "x3":     # as _q_tile: each tile's product from zero, added in IEEE float32
+                dq += _mm(ds.to(k.dtype), k, PREC)
+            else:
+                dq = tl.dot(ds.to(k.dtype), k, dq, input_precision=PREC)
         for n0 in range(full, hi, BN):
             rn = n0 + tl.arange(0, BN)
             mn = rn < T
             keep = mm[:, None] & mn[None, :] & (rn[None, :] <= rm[:, None])
             ds = tl.load(dsb + rn[None, :], mask=keep, other=0.0)
             k = _finite(tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0))
-            dq = tl.dot(ds.to(k.dtype), k, dq, input_precision=PREC)
+            if PREC == "x3":
+                dq += _mm(ds.to(k.dtype), k, PREC)
+            else:
+                dq = tl.dot(ds.to(k.dtype), k, dq, input_precision=PREC)
         gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
-        tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], (dq * scale).to(DQ.dtype.element_ty),
+        tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], _pz((dq * scale).to(DQ.dtype.element_ty), POSZ),
                  mask=mm[:, None] & md[None, :])
 
 
     @triton.jit
     def _bwd_q_ds(DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale,
                   CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                  PREC: tl.constexpr, PAIR: tl.constexpr):
+                  PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False):
         # PAIR (causal): this program also takes the mirror block, so every program has the same
         # number of tiles; each block is computed exactly as alone (same loops, same sums)
         pid = tl.program_id(0)
         blk = tl.cdiv(T, BM) - 1 - pid if CAUSAL and not PAIR else pid   # heaviest query block first
         local = tl.program_id(1)
-        _bwd_q_ds_one(blk, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale, CAUSAL, BM, BN, BD, PREC)
+        _bwd_q_ds_one(blk, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
         if PAIR:
             mirror = tl.cdiv(T, BM) - 1 - pid
             if mirror != pid:
-                _bwd_q_ds_one(mirror, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale, CAUSAL, BM, BN, BD, PREC)
+                _bwd_q_ds_one(mirror, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
 
 def pairs(causal: bool) -> bool:
     """Causal launches pair block i with block n - 1 - i in one program (the kernels' PAIR), so every
@@ -835,7 +891,7 @@ def _lse4(lse: torch.Tensor, B: int, H: int, T: int) -> torch.Tensor:
     return lse
 
 
-def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, tf32, cfg, events, num_stages):
+def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, prec, cfg, events, num_stages, pos_zero=False):
     """The stored schedule (``stores_ds``): dk, dv and the score gradients per key block, then dq
     from them, a group of heads at a time."""
     B, H, T, D = q4.shape
@@ -844,7 +900,6 @@ def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, tf32, cfg, events, 
     # one stage: a second stage of the streamed float32 tiles spills registers beside the stored tile
     # (measured 11 ms against 3 at [8, 16, 512, 64]); the stage count never changes a sum's order
     ns = num_stages or 1
-    prec = "tf32" if tf32 and q4.dtype == torch.float32 else "ieee"
     sb, sh, st, _ = q4.stride()
     ob, oh, ot, _ = o4.stride()
     gb, gh, gt, _ = out[0].stride()
@@ -870,14 +925,14 @@ def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, tf32, cfg, events, 
         _bwd_kv_store[(_grid(triton.cdiv(T, BN), causal), n)](q4, k4, v4, do4, lse2, delta, out[1], out[2], ds, sb, sh, st, ob, oh,
                                               ot, gb, gh, gt, H, T, D, bh0, qk_scale,
                                               float(scale), CAUSAL=causal, BM=BM, BN=BN, BD=BD, PREC=prec,
-                                              PAIR=pairs(causal), num_warps=w, num_stages=ns,
+                                              PAIR=pairs(causal), POSZ=bool(pos_zero), num_warps=w, num_stages=ns,
                                               enable_fp_fusion=False)
         if bh0 == 0:
             _mark(events)
         BM, BN, w = cfg.get("q_ds") or cfg["q"]
         _bwd_q_ds[(_grid(triton.cdiv(T, BM), causal), n)](ds, k4, out[0], sb, sh, st, gb, gh, gt, H, T, D, bh0,
                                           float(scale), CAUSAL=causal, BM=BM, BN=BN, BD=BD, PREC=prec,
-                                          PAIR=pairs(causal), num_warps=w,
+                                          PAIR=pairs(causal), POSZ=bool(pos_zero), num_warps=w,
                                           num_stages=ns, enable_fp_fusion=False)
     _mark(events)
     return out
@@ -885,7 +940,7 @@ def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, tf32, cfg, events, 
 
 def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, events=None,
             lse: Optional[torch.Tensor] = None, num_stages: Optional[int] = None,
-            use_ds: bool = True, portable: bool = False, out_order=None) -> torch.Tensor:
+            use_ds: bool = True, portable: bool = False, out_order=None, pos_zero: bool = False) -> torch.Tensor:
     """``cfg`` overrides the block table, ``num_stages`` the stage count and ``events`` (a list)
     collects one CUDA event before and after each kernel (with ``lse``: before dq, between, after
     dk and dv; without it one more after the row statistics, which run first; in the stored schedule
@@ -902,7 +957,7 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
     prec = precision(q.dtype, tf32, portable)
     if stores_ds(q.dtype, T, prec=prec) and use_ds:
         return _triton_ds(q4, k4, v4, o4, do4, None if lse is None else _lse4(lse, B, H, T), out, scale, causal,
-                          tf32, cfg, events, num_stages).reshape((3,) + tuple(shape))
+                          prec, cfg, events, num_stages, pos_zero).reshape((3,) + tuple(shape))
     lse2 = torch.empty((B * H, T), dtype=torch.float32, device=q.device)
     delta = torch.empty_like(lse2)
     BD = max(16, 1 << (D - 1).bit_length())
@@ -928,13 +983,14 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
     _bwd_q[(_grid(triton.cdiv(T, BM), causal), B * H)](q4, k4, v4, o4, do4, lin, lse2, delta, out[0], sb, sh,
                                        st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, float(scale),
                                        CAUSAL=causal, HAS_LSE=lse is not None, BM=BM, BN=BN, BD=BD, PREC=prec,
-                                       PAIR=pairs(causal), num_warps=w, num_stages=ns, enable_fp_fusion=False)
+                                       PAIR=pairs(causal), POSZ=bool(pos_zero), num_warps=w, num_stages=ns,
+                                       enable_fp_fusion=False)
     _mark(events)
     BM, BN, w = cfg["kv"]
     _bwd_kv[(_grid(triton.cdiv(T, BN), causal), B * H)](q4, k4, v4, do4, lse2, delta, out[1], out[2], sb, sh,
                                         st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, float(scale),
                                         CAUSAL=causal, BM=BM, BN=BN, BD=BD, PREC=prec, PAIR=pairs(causal),
-                                        num_warps=w, num_stages=ns, enable_fp_fusion=False)
+                                        POSZ=bool(pos_zero), num_warps=w, num_stages=ns, enable_fp_fusion=False)
     _mark(events)
     return out.reshape((3,) + tuple(shape))
 
@@ -990,21 +1046,26 @@ def _blocked_torch(q, k, v, o, do, scale: float, causal: bool, block: int = 64,
 
 
 def attention_grad(q, k, v, o, do, scale: float, causal: bool, tf32: bool = False,
-                   lse: Optional[torch.Tensor] = None, portable: bool = False, out_order=None) -> torch.Tensor:
+                   lse: Optional[torch.Tensor] = None, portable: bool = False, out_order=None,
+                   pos_zero: bool = False) -> torch.Tensor:
     """dq, dk and dv stacked. ``lse`` (optional): the forward's natural log sum exp of the scaled,
     masked scores per query row, ``[.., H, T]`` float32 (a padded last dim is fine); with it the row
     statistics pass reads it instead of recomputing it from q and k. ``portable``: the program runs
     in a same bits mode (same_bits or portable tensor cores): float32 products stay IEEE.
     ``out_order``: the dims of the result, outermost first, in which to store it (``_out_buffer``; CUDA
-    with 4 dim operands; elsewhere the result is contiguous, the same entries)."""
+    with 4 dim operands; elsewhere the result is contiguous, the same entries). ``pos_zero``: +0.0 is
+    stored where -0.0 would be, the entries ``0 + x`` has (every other value, NaN included, as it is):
+    a program that sums dq, dk and dv into zero padded pieces of one tensor reads this result as that
+    sum's view instead (layout_chain.merge_zero_cats); off by default."""
     if q.device.type == "meta":
         return torch.empty((3,) + tuple(q.shape), dtype=q.dtype, device="meta")
     if q.device.type == "cuda" and triton is not None and q.shape[-1] <= 128 and q.numel() > 0:
-        return _fitted(q, k, v, o, do, scale, causal, tf32, lse, portable, out_order)
-    return _blocked_torch(q, k, v, o, do, scale, causal, lse=lse)
+        return _fitted(q, k, v, o, do, scale, causal, tf32, lse, portable, out_order, pos_zero)
+    r = _blocked_torch(q, k, v, o, do, scale, causal, lse=lse)
+    return r + 0.0 if pos_zero else r
 
 
-def _fitted(q, k, v, o, do, scale, causal, tf32, lse, portable, out_order=None):
+def _fitted(q, k, v, o, do, scale, causal, tf32, lse, portable, out_order=None, pos_zero=False):
     """``_triton`` with its pipeline stages lowered while a kernel is over this GPU's shared memory (a
     T4's 64 KiB: the stage estimate of ``stages`` can be short of what Triton allocates). Stages never
     change a sum's order, so every count gives the same bits; the tiles, which do, are never changed
@@ -1018,7 +1079,7 @@ def _fitted(q, k, v, o, do, scale, causal, tf32, lse, portable, out_order=None):
     while True:
         try:
             return _triton(q, k, v, o, do, scale, causal, tf32, lse=lse, portable=portable, num_stages=ns,
-                           out_order=out_order)
+                           out_order=out_order, pos_zero=pos_zero)
         except Exception as e:   # noqa: BLE001 (only Triton's OutOfResources is handled here)
             if type(e).__name__ != "OutOfResources":
                 raise

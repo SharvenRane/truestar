@@ -72,8 +72,10 @@ replayed bit for bit (TS962); cuBLAS matched the fused multiply add product mode
 
 Others on this PC: `torch:cpu` sum of 512 is 32 interleaved accumulators (8 wide vectors times 4),
 each sequential, then combined; `torch:cpu` linear with K = 512 at 128 x 128 is 3 chunks of 192 (last
-128); `truestar:cpu` (numba) is sequential with a float64 accumulator (53 bits found by the probe, as
-docs/KERNEL_IR.md states); `torch:cuda` sum of 512 is 128 interleaved accumulators of 4, then chunks
+128); `truestar:cpu` (numba) sums are sequential with a float64 accumulator (53 bits found by the probe, as
+docs/KERNEL_IR.md states), and its linear layers, from 0.3.1, sequential in k order with a float32
+accumulator (24 bits; 53 under `TRUESTAR_CPU_ACC=float64`, the 0.3.0 contract;
+tests/test_orderprobe.py); `torch:cuda` sum of 512 is 128 interleaved accumulators of 4, then chunks
 of 4, then a shuffle tree over 32.
 
 ## Measured on a Mac mini M2 (2026-11-25, 10 core GPU, macOS 26.6.2, torch 2.14.1)

@@ -660,6 +660,17 @@ Args:
     spec: compile time format name, for example ``"int4:g128:zp"`` or ``"fp8_e4m3:b128"``.
 Returns:
     A tensor [..., out] of the dtype of ``x``.
+Example:
+    import torch
+    from truestar import ops
+
+    x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+    data = torch.tensor([[1, -2, 3, 0], [0, 1, 0, 1], [-1, -1, -1, -1]], dtype=torch.int8)   # W [out 3, in 4]
+    scale = torch.full((3,), 0.5)                                                           # one scale per row
+    y = ops.quant_linear(x, data, scale, spec="int8")
+    assert y.shape == (2, 3)
+    assert torch.allclose(y, x @ (data.float() * scale[:, None]).T)
+    print(y)
 ```
 
 ## layer_norm
@@ -717,7 +728,8 @@ Args:
     k: keys [..., H, S, D] (with ``enable_gqa`` fewer heads, a divisor of H).
     v: values [..., H, S, Dv] (the same heads as ``k``).
     mask: default None; a bool tensor (True keeps a score) or an additive float tensor,
-        broadcastable to the scores [..., H, L, S].
+        broadcastable to the scores [..., H, L, S]. A query row with every key masked (all False
+        or all -inf) gives NaN.
     is_causal: default False; True lets query i see keys 0 to i only (aligned top left).
     scale: default None, 1 / sqrt(D); else the number the scores are multiplied by.
     enable_gqa: default False; True repeats each KV head over its group of query heads.
@@ -1449,13 +1461,12 @@ function: `arange(start, end=None, step=1, dtype='i64')`
 ```text
 Values from start (inclusive) to end (exclusive) by step; ``arange(n)`` is 0 to n - 1.
 
-Inside a native function float arguments and float dtypes are accepted. Eagerly the arguments are
-truncated to ints first (open: BUG-IDX-9, docs/SEMANTICS.md, Deviations).
+Float arguments and float dtypes are accepted, eagerly and inside a native function.
 
 Args:
     start: the first value, or the count when ``end`` is None.
     end: default None; the stop value, not included.
-    step: default 1.
+    step: default 1; an int or a float.
     dtype: default "i64"; a dtype name or a torch dtype.
 Returns:
     A 1 dim tensor of the values.
@@ -1860,9 +1871,8 @@ Args:
         dtype is accepted and means ``mask != 0``.
     value: the number written where ``mask`` is True.
 Returns:
-    A tensor of the broadcast shape of ``x`` and ``mask``, with the dtype of ``x``. Inside a native
-    function a float value for an integer ``x``, or an int value for a bool ``x``, promotes the
-    result instead (open: BUG-IDX-7, docs/SEMANTICS.md, Deviations).
+    A tensor of the broadcast shape of ``x`` and ``mask``, with the dtype of ``x``: a float value
+    written into an integer ``x`` is truncated toward zero, a nonzero value into a bool ``x`` is True.
 Example:
     import torch
     import truestar

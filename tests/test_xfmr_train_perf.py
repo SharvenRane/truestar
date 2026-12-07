@@ -195,7 +195,7 @@ def test_attention_backward_allocates_nothing_score_sized_and_is_bitwise_at_ever
     extra = torch.cuda.max_memory_allocated() - base
     out_bytes = 3 * q.numel() * q.element_size()
     rows = 2 * B * H * T * 4
-    # float32 also holds the score gradients of the heads it works on, 64 MiB at most (the stored schedule)
+    # float32 also holds the score gradients of the heads it works on, 256 MiB at most (the stored schedule)
     ds = AB.ds_heads(T, B * H, dtype) * T * T * 4 if AB.stores_ds(dtype, T) else 0
     assert extra <= out_bytes + rows + ds + 4 * 512, (extra, out_bytes, rows, ds)      # allocator rounds to 512 B
     assert torch.equal(a, b)
@@ -238,7 +238,8 @@ def test_attention_backward_is_two_ownership_kernels(causal, T, D, dtype, tol):
         got = _fixed(lambda: AB._triton(q, k, v, o, do, scale, causal, False, events=ev, lse=given))
         # recompute with lse: before, between, after (two kernels), one more for the row statistics
         # without it; the stored schedule (float32) marks before, after the first dk and dv, at the end
-        # (the stored schedule is float32 under the IEEE products only: x3, the float32 default, recomputes)
+        # (float32 takes the stored schedule under IEEE and x3 products; TRUESTAR_ATTENTION_X3_STORED=0
+        # keeps x3 on the recompute schedule)
         stored = AB.stores_ds(dtype, T, prec=AB.precision(dtype, False))
         assert len(ev) == (3 if given is not None or stored else 4)
         err = float((got.double() - want).abs().max() / want.abs().max())
@@ -246,9 +247,8 @@ def test_attention_backward_is_two_ownership_kernels(causal, T, D, dtype, tol):
         assert torch.equal(got, AB._triton(q, k, v, o, do, scale, causal, False, lse=given))
     if stored:
         # float32 under IEEE products takes the stored schedule (five products per tile pair): its
-        # workspace is the row statistics and the score gradients of the heads held at once, 64 MiB at
-        # most, and groups of heads give the bits of one group (each head is its own programs). The
-        # float32 default (x3 products) recomputes, so this block runs with TRUESTAR_ATTENTION_F32=ieee.
+        # workspace is the row statistics and the score gradients of the heads held at once, 256 MiB at
+        # most, and groups of heads give the bits of one group (each head is its own programs).
         assert not AB.stores_ds(torch.bfloat16, T)
         assert not AB.stores_ds(dtype, AB.DS_MAX_T + 1)
         assert AB.workspace_bytes(q, k, v, o, do, has_lse=True) == [B * H * T * 4] * 2 + [B * H * T * T * 4]

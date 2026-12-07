@@ -33,6 +33,7 @@ kernel bug and keeps it apart from the format's own loss. It is never set by Tru
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import torch
@@ -61,11 +62,17 @@ BUGS = {
 
 
 class QuantKernelError(RuntimeError):
-    """A quantized kernel cannot run here (no CUDA, no Triton, a shape it does not support).
-    Raised, never answered by a quiet fallback to another path."""
+    """A quantized kernel cannot run here (no CUDA, no Triton, a shape it does not support), TS2213 or
+    the code the message names. Raised, never answered by a quiet fallback to another path."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        named = re.search(r"\[(TS\d{3,4})\]", str(args[0]) if args else "")
+        self.code = named.group(1) if named else "TS2213"
 
 
 def available() -> bool:
+    """True when Triton is installed and a CUDA GPU is visible."""
     return triton is not None and torch.cuda.is_available()
 
 
@@ -81,6 +88,10 @@ def _need_cuda(t: torch.Tensor, what: str) -> None:
 # Triton 3.7 takes below sm_90, so that route's codes are checked on any GPU
 _CAST_VIA_F16 = False
 FP8_MIN_CC = (8, 9)     # Triton's float8 E4M3 type and float8 dots (Kaggle T4 suite: fp8e4nv refused on sm_75)
+# tl.dot_scaled on e2m1 with NVFP4's float8 e4m3 block scales: on sm_89 Triton 3.6 aborts in its
+# TritonGPUAccelerateMatmul pass (DenseElementsAttr assertion, L40S 12-06), a compiler crash in place
+# of a result; MXFP4 (e8m0 scales) compiles and passes there. Native on sm_120.
+NVFP4_MIN_CC = (9, 0)
 # Every float8 tl.dot here says max_num_imprecise_acc=0. Without it Triton's NVIDIA backend takes
 # 2**30 on sm_90 alone (max_num_imprecise_acc_default), and wgmma then sums the whole K loop in its
 # reduced precision float8 accumulator: the result misses the float32 accumulation error bound by
@@ -90,6 +101,16 @@ FP8_MIN_CC = (8, 9)     # Triton's float8 E4M3 type and float8 dots (Kaggle T4 s
 # wgmma result to a float32 sum, but a 32 term float8 partial would still be reduced precision).
 # Other targets already take 0: their PTX is byte identical with and without it
 # (tests/test_quant_sm90.py checks the argument on every float8 dot).
+# sm_89 is the exception: Triton lowers a float8 dot there to Ada's native mma.sync e4m3, whose
+# float32 accumulator is reduced precision as well (L40S, 12-06: 10x the float32 accumulation bound at
+# K 512, 1.5x at K 4096, so every FP8 first call check refused the kernel, TS664 / TS460). On sm_89 the
+# operands widen to float16 first (exact for e4m3 and e5m2) and the dot is a float16 one with a true
+# float32 accumulator (1e-4 of the bound). _widen8 gives the kernels' WIDEN argument.
+
+
+def _widen8(t: torch.Tensor) -> bool:
+    """True on sm_89, where a float8 dot's accumulation is reduced precision: widen to float16 first."""
+    return tuple(torch.cuda.get_device_capability(t.device)) == (8, 9)
 
 
 def _need_cc(t: torch.Tensor, what: str, cc=FP8_MIN_CC) -> None:
@@ -104,7 +125,7 @@ def _bug(kind: str, inject: Optional[str]) -> int:
     if inject is None:
         return 0
     if inject not in BUGS[kind]:
-        raise ValueError(f"unknown injected bug {inject!r} for {kind}; known: {sorted(BUGS[kind])}")
+        raise ValueError(f"[TS2213] unknown injected bug {inject!r} for {kind}; known: {sorted(BUGS[kind])}")
     return BUGS[kind][inject]
 
 
@@ -266,7 +287,7 @@ if triton is not None:
     @triton.jit
     def _fp8_kernel(x_ptr, sx_ptr, w_ptr, sw_ptr, y_ptr, M, N, K, sxm, sxk, swn, swk, sym, syn,
                     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                    SW_CHANNEL: tl.constexpr, BUG: tl.constexpr):
+                    SW_CHANNEL: tl.constexpr, BUG: tl.constexpr, WIDEN: tl.constexpr):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BM + tl.arange(0, BM)
@@ -282,6 +303,9 @@ if triton is not None:
                         mask=(rm[:, None] < M) & (kk[None, :] < K), other=0.0)
             b = tl.load(w_ptr + rn[None, :] * swn + kk[:, None] * swk,
                         mask=(rn[None, :] < N) & (kk[:, None] < K), other=0.0)
+            if WIDEN:       # sm_89: exact float16 operands, a float32 accumulator (see _widen8)
+                a = a.to(tl.float16)
+                b = b.to(tl.float16)
             if BUG == 4:
                 acc16 = tl.dot(a, b, acc16, out_dtype=tl.float16, max_num_imprecise_acc=0)
             else:
@@ -355,7 +379,7 @@ if triton is not None:
     @triton.jit
     def _fp8b_kernel(x_ptr, sx_ptr, w_ptr, sw_ptr, y_ptr, M, N, K, KB, sxm, sxk, swn, swk,
                      sym, syn, BM: tl.constexpr, BN: tl.constexpr, B: tl.constexpr,
-                     BUG: tl.constexpr, ONE_BLOCK: tl.constexpr):
+                     BUG: tl.constexpr, ONE_BLOCK: tl.constexpr, WIDEN: tl.constexpr):
         # x fp8 [M, K], sx float32 [M, KB]; w fp8 [N, K], sw float32 [ceil(N / B), KB]; KB = K / B
         # Per K step: part = the step's float32 dot, then acc = fma(part * sa, sb, acc): a multiply
         # and a fused multiply add per output instead of two multiplies and an add.
@@ -384,6 +408,9 @@ if triton is not None:
             if BUG == 2:
                 ka = (kb + 1) % KB
             sa = tl.load(sx_ptr + rm * KB + ka, mask=rm < M, other=0.0)
+            if WIDEN:       # sm_89: exact float16 operands, a float32 accumulator (see _widen8)
+                a = a.to(tl.float16)
+                b = b.to(tl.float16)
             part = tl.dot(a, b, max_num_imprecise_acc=0)  # tf32-guard: float8 operands
             pa = part * sa[:, None]
             if ONE_BLOCK:
@@ -610,6 +637,20 @@ def _check_x(x: torch.Tensor, K: int, what: str):
 
 
 def matmul_w8(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = None) -> torch.Tensor:
+    """``x @ w.T`` with an int8 weight dequantized per output channel, accumulated in float32.
+
+    Args:
+        x: the ``[M, K]`` float16 or bfloat16 activations.
+        qw: the quantized ``[N, K]`` weight.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA or for activations of the wrong shape or dtype.
+    """
     N, K = qw.shape
     _check_x(x, K, "int8 matmul")
     M = x.shape[0]
@@ -624,6 +665,21 @@ def matmul_w8(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = None) ->
 
 
 def matmul_w4(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = None) -> torch.Tensor:
+    """``x @ w.T`` with a grouped int4 weight (act order applied first when the weight has one).
+
+    Args:
+        x: the ``[M, K]`` float16 or bfloat16 activations.
+        qw: the quantized ``[N, K]`` weight.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA, for activations of the wrong shape or dtype, or a zero point format
+            whose weight has none.
+    """
     N, K = qw.shape
     _check_x(x, K, "int4 matmul")
     if qw.perm is not None:
@@ -647,6 +703,20 @@ _NF4_TABLES = {}
 
 
 def matmul_nf4(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = None) -> torch.Tensor:
+    """``x @ w.T`` with a grouped NF4 weight.
+
+    Args:
+        x: the ``[M, K]`` float16 or bfloat16 activations.
+        qw: the quantized ``[N, K]`` weight.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA or for activations of the wrong shape or dtype.
+    """
     from .formats import NF4
     N, K = qw.shape
     _check_x(x, K, "nf4 matmul")
@@ -714,6 +784,22 @@ def check_i8_accumulator(xq: QuantAct, qw: QuantWeight):
 
 def matmul_i8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
               inject: Optional[str] = None) -> torch.Tensor:
+    """int8 activations times an int8 weight, accumulated in int32 and scaled.
+
+    Args:
+        xq: the quantized activations.
+        qw: the quantized ``[N, K]`` weight.
+        out_dtype: the output dtype.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA or for operands that are not int8; TS1341 when the int32 accumulator
+            could wrap.
+    """
     N, K = qw.shape
     x = xq.data
     _need_cuda(x, "int8 matmul")
@@ -750,6 +836,22 @@ def quant_act_fp8_groups(x: torch.Tensor, block: int = 128) -> QuantAct:
 
 def matmul_fp8_block(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
                      inject: Optional[str] = None) -> torch.Tensor:
+    """FP8 activations times an FP8 weight with 128 wide block scales.
+
+    Args:
+        xq: the quantized activations.
+        qw: the quantized ``[N, K]`` weight.
+        out_dtype: the output dtype.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA, TS1890 below the GPU generation it needs, or K not a multiple of the
+            block.
+    """
     N, K = qw.shape
     x = xq.data
     _need_cuda(x, "fp8 block matmul")
@@ -764,7 +866,8 @@ def matmul_fp8_block(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     _fp8b_kernel[grid](x, xq.scale, qw.data, qw.scale, y, M, N, K, K // B, x.stride(0),
                        x.stride(1), qw.data.stride(0), qw.data.stride(1), y.stride(0),
                        y.stride(1), BM=BM, BN=BN, B=B, BUG=_bug("fp8b", inject),
-                       ONE_BLOCK=B % BN == 0, num_warps=nw, num_stages=ns, enable_fp_fusion=False)
+                       ONE_BLOCK=B % BN == 0, WIDEN=_widen8(x), num_warps=nw, num_stages=ns,
+                       enable_fp_fusion=False)
     return y
 
 
@@ -811,6 +914,22 @@ def quant_act_fp4(x: torch.Tensor, kind: str) -> QuantAct:
 
 def matmul_fp8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
                inject: Optional[str] = None) -> torch.Tensor:
+    """FP8 activations times an FP8 weight with channel or tensor scales.
+
+    Args:
+        xq: the quantized activations.
+        qw: the quantized ``[N, K]`` weight.
+        out_dtype: the output dtype.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA, TS1890 below the GPU generation it needs, or operands of different FP8
+            dtypes.
+    """
     N, K = qw.shape
     x = xq.data
     _need_cuda(x, "fp8 matmul")
@@ -824,13 +943,29 @@ def matmul_fp8(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     _fp8_kernel[grid](x, xq.scale, qw.data, qw.scale, y, M, N, K, x.stride(0), x.stride(1),
                       qw.data.stride(0), qw.data.stride(1), y.stride(0), y.stride(1),
                       BM=BM, BN=BN, BK=BK, SW_CHANNEL=qw.fmt.scale == "channel",
-                      BUG=_bug("fp8", inject), num_warps=nw, num_stages=ns,
+                      BUG=_bug("fp8", inject), WIDEN=_widen8(x), num_warps=nw, num_stages=ns,
                       enable_fp_fusion=False)
     return y
 
 
 def matmul_fp4(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
                inject: Optional[str] = None) -> torch.Tensor:
+    """NVFP4 or MXFP4 activations times a weight of the same format.
+
+    Args:
+        xq: the quantized activations.
+        qw: the quantized ``[N, K]`` weight.
+        out_dtype: the output dtype.
+        inject: the name of a bug to compile in deliberately (``BUGS``), for the tests; None for the real
+            kernel.
+
+    Returns:
+        The ``[M, N]`` output.
+
+    Raises:
+        QuantKernelError: without Triton or CUDA, TS1890 for NVFP4 below sm_90 (NVFP4_MIN_CC), for formats that
+            differ, or K not a multiple of the block.
+    """
     N, K = qw.shape
     if xq.fmt.kind != qw.fmt.kind:
         raise QuantKernelError(f"fp4 matmul: activations {xq.fmt.kind}, weights {qw.fmt.kind}")
@@ -839,6 +974,8 @@ def matmul_fp4(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
     M = x.shape[0]
     G = qw.fmt.group
     nv = qw.fmt.kind == "nvfp4"
+    if nv:
+        _need_cc(x, "nvfp4 matmul", NVFP4_MIN_CC)
     y = torch.empty((M, N), device=x.device, dtype=out_dtype)
     BM, BN, BK, nw, ns = _tiles(M, "fp4")
     if K % BK:
@@ -854,6 +991,14 @@ def matmul_fp4(xq: QuantAct, qw: QuantWeight, out_dtype=torch.float16,
 
 
 def kernel_kind(spec) -> str:
+    """The kernel family of a format: ``w8``, ``i8``, ``w4``, ``fp8``, ``fp8b``, ``fp4`` or ``nf4``.
+
+    Args:
+        spec: a format spec or ``Format``.
+
+    Returns:
+        The family name.
+    """
     fmt = parse(spec) if isinstance(spec, str) else spec
     if fmt.kind == "fp8" and fmt.scale == "block":
         return "fp8b"
@@ -889,6 +1034,8 @@ def quantized_matmul(x: torch.Tensor, qw: QuantWeight, inject: Optional[str] = N
         y = matmul_fp8(act, qw, x.dtype, inject)
     elif k == "fp4":
         _check_x(x, qw.shape[1], "fp4 matmul")
+        if qw.fmt.kind == "nvfp4":     # before the activation quantizer, whose E4M3 block scales
+            _need_cc(x, "nvfp4 matmul", NVFP4_MIN_CC)      # Triton cannot compile below sm_89
         act = quant_act_fp4(x, qw.fmt.spec)
         y = matmul_fp4(act, qw, x.dtype, inject)
     else:  # pragma: no cover

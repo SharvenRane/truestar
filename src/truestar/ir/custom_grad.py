@@ -116,6 +116,11 @@ def _grad(e, node: Node, g: Value):
 
 
 def has_custom_grad(program: Program) -> bool:
+    """True when the program or any program nested in its attributes holds a custom gradient node.
+
+    Args:
+        program: the program.
+    """
     return any(n.op == OP or any(isinstance(a, Program) and has_custom_grad(a) for a in n.attrs.values())
                for n in program.nodes)
 

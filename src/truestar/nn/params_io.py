@@ -88,6 +88,19 @@ def load_params(path: str, device="cpu") -> Dict[str, Any]:
         ValueError: when a name sits under a tensor of the same name.
         ArithProfileError: TS1106 when the file declares a reference arithmetic profile (docs/ARITH_PROFILE.md):
             ``truestar.nn`` layers compile to Truestar kernels and cannot emulate it.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import nn
+
+        p = nn.Linear(3, 2, dtype="f64").init(seed=0)
+        with tempfile.TemporaryDirectory() as d:
+            path = nn.save_params(os.path.join(d, "lin.safetensors"), p)
+            q = nn.load_params(path)
+        assert sorted(q) == ["b", "w"] and torch.equal(q["w"], p["w"])
+        print(q["w"].shape)
     """
     from ..interop.safetensors import read_header
 

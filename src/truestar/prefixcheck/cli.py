@@ -17,6 +17,11 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def add_parser(sub) -> None:
+    """Add the ``prefixcheck`` subcommand to the parser.
+
+    Args:
+        sub: the subparsers.
+    """
     p = sub.add_parser("prefixcheck", help="does a cached prefix run give the full prefill's bits (files from "
                                            "any engine)")
     p.add_argument("full", help="logits of the full prefill at the new tokens (.pt or .npz)")
@@ -31,6 +36,14 @@ def add_parser(sub) -> None:
 
 
 def run(a) -> int:
+    """Run ``truestar prefixcheck``: compare the cached prefix logits with the full prefill's.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when the bits match, 1 when they do not, 2 (TS021) when the files cannot be read.
+    """
     from truestar import __version__
 
     from . import DEFAULT_TOL, check_files

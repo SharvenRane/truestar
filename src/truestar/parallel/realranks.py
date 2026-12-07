@@ -26,6 +26,14 @@ import torch
 
 
 def to_cpu(x):
+    """Detached CPU copies of every tensor in a nested list, tuple or dict.
+
+    Args:
+        x: the value.
+
+    Returns:
+        The same structure on the CPU.
+    """
     if isinstance(x, torch.Tensor):
         return x.detach().cpu()
     if isinstance(x, list):
@@ -38,6 +46,14 @@ def to_cpu(x):
 
 
 def rec_to_cpu(rec):
+    """Move every tensor of a rank record to the CPU, in place, so it can be sent to rank 0.
+
+    Args:
+        rec: the ``RankRecord``.
+
+    Returns:
+        The record.
+    """
     for calls in rec.calls.values():
         for c in calls:
             c.out = [to_cpu(t) for t in c.out]
@@ -50,6 +66,15 @@ def rec_to_cpu(rec):
 
 
 def to_device(x, device):
+    """Move every tensor in a nested list or tuple to ``device``.
+
+    Args:
+        x: the value.
+        device: the device.
+
+    Returns:
+        The same structure on the device.
+    """
     if isinstance(x, torch.Tensor):
         return x.to(device)
     if isinstance(x, (list, tuple)):

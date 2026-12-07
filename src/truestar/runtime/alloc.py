@@ -38,6 +38,15 @@ ALIGN = 256
 
 
 def round_up(n: int, a: int = ALIGN) -> int:
+    """Round ``n`` up to the next multiple of ``a``.
+
+    Args:
+        n: the byte count, converted with int().
+        a: the multiple to round to, 256 by default.
+
+    Returns:
+        The smallest multiple of ``a`` that is at least ``n``.
+    """
     return -(-int(n) // a) * a
 
 
@@ -51,12 +60,26 @@ class CudaMemory:
         self.device = Device("cuda", dev.index)
 
     def alloc(self, nbytes: int) -> int:
+        """Allocate device memory through ``CudaDevice.alloc``.
+
+        Args:
+            nbytes: bytes to allocate.
+
+        Returns:
+            The device address as an int.
+        """
         return self.dev.alloc(nbytes)
 
     def free(self, addr: int) -> None:
+        """Give memory from ``alloc`` back to the driver through ``CudaDevice.free``.
+
+        Args:
+            addr: the device address returned by ``alloc``.
+        """
         self.dev.free(addr)
 
     def default_stream(self):
+        """The device's compute stream (``CudaDevice.stream``)."""
         return self.dev.stream()
 
 
@@ -66,6 +89,17 @@ def _cpu_memory():
 
 
 def memory_for(device) -> object:
+    """The raw memory provider of a device: a 256 byte aligned CpuMemory or a CudaMemory.
+
+    Args:
+        device: a Device or anything ``as_device`` accepts.
+
+    Returns:
+        A new provider with ``alloc``, ``free`` and ``device``.
+
+    Raises:
+        TensorError: TS1593 when the device type is neither cpu nor cuda (HIP included).
+    """
     device = as_device(device)
     if device.type == "cpu":
         return _cpu_memory()
@@ -96,6 +130,8 @@ class Request(NamedTuple):
 
 @dataclass
 class ArenaPlan:
+    """The result of ``plan_arena``: a byte offset and a reserved size per buffer name, the arena
+    size, the liveness lower bound, the requests, the winning ordering and the alignment."""
     offsets: Dict[str, int]
     sizes: Dict[str, int]                 # reserved bytes (nbytes rounded up to the alignment)
     size: int                             # arena bytes = max(offset + reserved)
@@ -105,9 +141,11 @@ class ArenaPlan:
     align: int = ALIGN
 
     def check(self) -> None:
+        """Run ``check_plan`` on this plan and its own requests; raises PlanError (TS1595)."""
         check_plan(self, self.requests)
 
     def describe(self) -> str:
+        """One line: arena bytes, buffer count, liveness lower bound and the ordering used."""
         return (f"arena {self.size} B for {len(self.offsets)} buffers (liveness lower bound "
                 f"{self.lower_bound} B, ordering '{self.order}')")
 
@@ -253,6 +291,19 @@ class Arena:
         self.released = False
 
     def buffer_of(self, name: str) -> Buffer:
+        """A Buffer over the reserved bytes of ``name``, kept alive by the arena and marked freed
+        when the arena is released.
+
+        Args:
+            name: a buffer name in the plan.
+
+        Returns:
+            A Buffer at the arena base plus the planned offset, ``plan.sizes[name]`` bytes long.
+
+        Raises:
+            UseAfterFree: TS1596 when the arena was released.
+            PlanError: TS1595 when ``name`` is not in the plan.
+        """
         if self.released:
             from .errors import UseAfterFree
             raise UseAfterFree("TS1596", "the arena was released")
@@ -266,6 +317,21 @@ class Arena:
         return b
 
     def tensor(self, name: str, shape, dt="float32") -> Tensor:
+        """A contiguous Tensor at offset 0 of the planned bytes of ``name``.
+
+        Args:
+            name: a buffer name in the plan.
+            shape: the tensor shape.
+            dt: the dtype, anything ``dtype`` accepts; float32 by default.
+
+        Returns:
+            The Tensor over ``buffer_of(name)``.
+
+        Raises:
+            PlanError: TS1595 when ``name`` is not in the plan or the shape needs more bytes than
+                the plan reserved.
+            UseAfterFree: TS1596 when the arena was released.
+        """
         dt = dtype(dt)
         b = self.buffer_of(name)
         n = 1
@@ -277,6 +343,8 @@ class Arena:
 
     @contextlib.contextmanager
     def call(self):
+        """A context manager marking a call; a ``release`` inside it runs when the outermost call
+        ends. Yields the arena."""
         self._depth += 1
         try:
             yield self
@@ -287,6 +355,8 @@ class Arena:
                 self.release()
 
     def release(self) -> None:
+        """Mark every Buffer handed out as freed and free the arena memory; does nothing when
+        already released, and is deferred to the end of the call inside ``call()``."""
         if self.released:
             return
         if self._depth:
@@ -312,6 +382,8 @@ def size_class(nbytes: int) -> int:
 
 @dataclass
 class Block:
+    """A pool block: address, size class bytes, the stream it was allocated for, and the streams
+    and events that reuse waits on."""
     addr: int
     size: int
     stream: object = None          # stream the block was allocated for (CUDA)
@@ -322,6 +394,8 @@ class Block:
 
 @dataclass
 class PoolStats:
+    """Counters of a CachingPool: live, cached, reserved and peak reserved bytes, driver allocs and
+    frees, block reuses and frees deferred to the end of a call."""
     live_bytes: int = 0
     cached_bytes: int = 0
     reserved_bytes: int = 0
@@ -375,6 +449,7 @@ class CachingPool:
 
     @property
     def in_call(self) -> bool:
+        """True inside a ``with pool.call():`` block."""
         return self._depth > 0
 
     # -- allocation
@@ -383,6 +458,22 @@ class CachingPool:
         return f() if f is not None else None
 
     def alloc_block(self, nbytes: int, stream=None) -> Block:
+        """A block of the size class of ``nbytes``, reused from the cache when one is free, else
+        allocated from the driver. A cached block whose stream and every recorded use are
+        ``stream`` is preferred; otherwise ``stream`` waits for each event recorded on another
+        stream.
+
+        Args:
+            nbytes: bytes needed; rounded up by ``size_class``.
+            stream: the stream that uses the block; None means the provider's default stream.
+
+        Returns:
+            The live Block.
+
+        Raises:
+            DeviceOutOfMemory: TS1592 when the driver allocation fails inside a call or with
+                nothing cached to free.
+        """
         sz = size_class(nbytes)
         if stream is None:
             stream = self._default_stream()
@@ -426,6 +517,16 @@ class CachingPool:
         return addr
 
     def free_block(self, blk: Block) -> None:
+        """Return a live block to the cache, recording an event on its stream and on every stream
+        in ``uses``. Inside a call the block is deferred; outside, the cache is trimmed to
+        ``release_threshold`` when it exceeds it.
+
+        Args:
+            blk: a block from ``alloc_block`` of this pool.
+
+        Raises:
+            UseAfterFree: TS1596 when the block was freed already or is not from this pool.
+        """
         with self._lock:
             if self._live.pop(blk.addr, None) is None:
                 from .errors import UseAfterFree
@@ -484,6 +585,7 @@ class CachingPool:
         return freed
 
     def empty_cache(self) -> int:
+        """``trim(0)``: return every cached block to the driver; returns the bytes freed now."""
         return self.trim(0)
 
 

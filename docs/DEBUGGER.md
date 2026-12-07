@@ -186,10 +186,19 @@ the fault names the same op for the current run.
 Python:
 
 ```python
+import torch
 from truestar.recdiff import NonfiniteWatch
+
+class Sqrt(torch.nn.Module):
+    def forward(self, h):
+        return torch.sqrt(h)                       # NaN where h < 0
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 8), Sqrt(), torch.nn.Linear(8, 2))
+x = torch.randn(4, 8)
 with NonfiniteWatch(model) as w:
     model(x)
-print(w.summary()["named_origin"])
+print(w.summary()["named_origin"])                 # aten.sqrt.default under module 1#0
 ```
 
 ### In the backward pass
@@ -202,10 +211,21 @@ is a backward origin; `summary()["backward"]` holds them, and `named_origin` is 
 (the gradients after it descend from it).
 
 ```python
+import torch
 from truestar.recdiff.provenance import NonfiniteWatch, describe_backward
+
+class AbsSqrt(torch.nn.Module):
+    def forward(self, h):
+        return torch.sqrt(torch.abs(h))
+
+fc = torch.nn.Linear(8, 8)
+torch.nn.init.zeros_(fc.weight), torch.nn.init.zeros_(fc.bias)   # sqrt(abs(0)): finite forward
+model = torch.nn.Sequential(fc, AbsSqrt(), torch.nn.Linear(8, 2))
+x, y = torch.randn(4, 8), torch.randn(4, 2)
+loss_fn = torch.nn.functional.mse_loss
 with NonfiniteWatch(model, backward=True) as w:
     loss_fn(model(x), y).backward()
-print(describe_backward(w.summary()))
+print(describe_backward(w.summary()))              # aten.div.Tensor in SqrtBackward0 ... first Inf
 ```
 
 | field of `backward` | meaning |
@@ -238,8 +258,13 @@ still named by its node and op, without the forward module and line.
 ## Python API
 
 ```python
+import torch
 import truestar.recdiff as R
 
+torch.manual_seed(0)
+model = torch.nn.Sequential(*[torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.GELU())
+                              for _ in range(6)]).eval()
+x = torch.randn(4, 16)
 a = R.record(model, x, device="cpu")           # run A, on the trusted side
 rep = R.splice_bisect(a, model, device="cpu")  # run B here
 rep.first            # Culprit: layer, kind, own_rel_err, bracket

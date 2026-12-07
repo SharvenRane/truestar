@@ -383,6 +383,22 @@ def _resolve_prefix(cfg: DecoderConfig, names) -> DecoderConfig:
 
 
 def load_params(cfg: DecoderConfig, model: DecoderLM, ck, info: LoadInfo, check: bool = True) -> Dict[str, Any]:
+    """Read a checkpoint's tensors into the native model's parameter tree.
+
+    Args:
+        cfg: the decoder config.
+        model: the native model.
+        ck: the checkpoint.
+        info: the load info, filled in.
+        check: check every tensor as it is read.
+
+    Returns:
+        The parameters.
+
+    Raises:
+        ModelLoadError: when tensors are missing, unexpected, loaded twice or of the wrong shape;
+            nothing is loaded then.
+    """
     from ..interop import safeload
     lc = safeload.LoadCheck() if check else None
     changed: List[str] = []

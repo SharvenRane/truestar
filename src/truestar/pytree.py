@@ -23,7 +23,15 @@ LEAF: Spec = {"kind": "leaf"}
 
 
 class StructureError(TypeError):
-    """A value does not have the structure the signature declares. ``path`` names the leaf."""
+    """A value does not have the structure the signature declares. ``path`` names the leaf.
+
+    Args:
+        path: the leaf path the mismatch is at ("" for the whole value).
+        message: what differs.
+        code: the TS code of the caller's refusal; TS2232 when not given.
+    """
+
+    code = "TS2232"
 
     def __init__(self, path: str, message: str, code: Optional[str] = None):
         self.path = path
@@ -41,10 +49,22 @@ def _is_dataclass_instance(x) -> bool:
 
 
 def key_path(path: str, key: Any) -> str:
+    """The path of an item: ``path[i]`` for an int key, ``path['k']`` otherwise.
+
+    Args:
+        path: the parent path.
+        key: the key.
+    """
     return f"{path}[{key}]" if isinstance(key, int) else f"{path}[{key!r}]"
 
 
 def attr_path(path: str, name: str) -> str:
+    """The path of an attribute, ``path.name``.
+
+    Args:
+        path: the parent path.
+        name: the attribute.
+    """
     return f"{path}.{name}"
 
 
@@ -132,6 +152,11 @@ def none_leaves(spec: Spec, positions) -> Spec:
 
 
 def num_leaves(spec: Spec) -> int:
+    """The number of leaves of a spec.
+
+    Args:
+        spec: the spec.
+    """
     if spec["kind"] == "leaf":
         return 1
     return sum(num_leaves(c) for c in spec.get("children", []))
@@ -179,6 +204,11 @@ def match(spec: Spec, obj: Any, is_leaf: Callable[[Any], bool], path: str = "",
     """Leaves of ``obj`` in the order of ``spec``, checking the structure as it goes. Raises
     StructureError naming the first leaf path that differs. ``check_leaf(path, leaf, i)`` may
     check each leaf (dtype, shape) and raise itself."""
+    if check_leaf is None and _count is None:
+        out: List[Any] = []
+        if _match_fast(spec, obj, is_leaf, out):
+            return out
+        # a difference: the walk below makes the same checks in the same order and names it
     count = _count if _count is not None else [0]
     k = spec["kind"]
     if k == "leaf":
@@ -236,6 +266,48 @@ def match(spec: Spec, obj: Any, is_leaf: Callable[[Any], bool], path: str = "",
     raise StructureError(path, f"unknown structure kind {k!r}")
 
 
+def _match_fast(spec: Spec, obj: Any, is_leaf: Callable[[Any], bool], out: List[Any]) -> bool:
+    """``match`` without paths: True with the leaves appended to ``out`` when ``obj`` has the
+    structure of ``spec``; False at the first check ``match`` would fail (``match`` then walks again
+    to raise its error). The same checks on the same values, in the same order."""
+    k = spec["kind"]
+    if k == "leaf":
+        if not is_leaf(obj):
+            return False
+        out.append(obj)
+        return True
+    if k == "none":
+        return obj is None
+    if k == "const":
+        return not (obj != spec["value"])
+    if k in ("tuple", "list"):
+        kids = spec["children"]
+        if not isinstance(obj, (tuple, list)) or len(obj) != len(kids):
+            return False
+        for c, x in zip(kids, obj):
+            if not _match_fast(c, x, is_leaf, out):
+                return False
+        return True
+    if k == "dict":
+        want = spec["keys"]
+        # no key of spec missing and as many keys: no extra key either (dict keys are distinct)
+        if not isinstance(obj, dict) or len(obj) != len(want) or any(x not in obj for x in want):
+            return False
+        for key, c in zip(want, spec["children"]):
+            if not _match_fast(c, obj[key], is_leaf, out):
+                return False
+        return True
+    if k in ("namedtuple", "dataclass"):
+        fields = spec["fields"]
+        if isinstance(obj, dict) or not all(hasattr(obj, f) for f in fields):
+            return False
+        for f, c in zip(fields, spec["children"]):
+            if not _match_fast(c, getattr(obj, f), is_leaf, out):
+                return False
+        return True
+    return False
+
+
 def _rebuild_class(spec: Spec):
     """The user's class if its module is already imported (never imported here: loading an
     artifact must not run code), else a stand in with the same name and fields."""
@@ -255,6 +327,18 @@ def _rebuild_class(spec: Spec):
 
 
 def unflatten(spec: Spec, leaves: Sequence[Any]) -> Any:
+    """Rebuild the structure of a spec from its leaves.
+
+    Args:
+        spec: the spec.
+        leaves: the leaves, in flatten order.
+
+    Returns:
+        The structure.
+
+    Raises:
+        StructureError: when the leaves are too few or too many.
+    """
     it = iter(leaves)
     out = _unflatten(spec, it)
     rest = list(it)

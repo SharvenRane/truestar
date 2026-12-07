@@ -13,6 +13,17 @@ import torch
 
 
 def gloo_rank(rank: int, world: int, directory: str, timeout: float) -> None:
+    """Entry of one gloo rank process: load the payload, run the rank's step and save its record.
+
+    The process exits with 0, or 3 when the step failed (a rank whose peer failed may still block in
+    gloo, so it does not return).
+
+    Args:
+        rank: this rank.
+        world: the rank count.
+        directory: the directory holding the payload and the rendezvous file.
+        timeout: the collective timeout in seconds.
+    """
     import torch.distributed as dist
 
     from ..cli import _load

@@ -81,6 +81,17 @@ TARGETS["fp16"] = Target("fp16", 16, 10, -14, 0x7BFF)
 
 
 def target(t: Union[str, Codec, Target]) -> Target:
+    """The stochastic rounding target for a name, codec or target.
+
+    Args:
+        t: ``bf16``, ``fp16`` (or bfloat16, float16, half), a codec or a ``Target``.
+
+    Returns:
+        The ``Target``.
+
+    Raises:
+        FormatError: when there is no stochastic rounding for it.
+    """
     if isinstance(t, Target):
         return t
     if isinstance(t, Codec):
@@ -414,6 +425,15 @@ def bias_test(x: torch.Tensor, t, draws: int = 256, key: int = 1, site="sround.b
 
 
 def bias_issue(bt: BiasTest, t) -> list:
+    """The TS1007 issue when a bias test failed, else nothing.
+
+    Args:
+        bt: the bias test result.
+        t: the rounding target.
+
+    Returns:
+        A list holding the issue, or empty.
+    """
     from ..codes import Issue
     if bt.ok:
         return []

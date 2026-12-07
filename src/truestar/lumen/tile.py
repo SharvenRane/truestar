@@ -56,6 +56,9 @@ def f32(v: float) -> float:
 
 @dataclass
 class Node:
+    """One node of a tile program: op, argument node ids, attributes, type (f32, i32, pred) and the
+    space it varies over (scalar, row, elem).
+    """
     op: str
     args: Tuple[int, ...]
     attr: Tuple
@@ -65,6 +68,7 @@ class Node:
 
 @dataclass
 class LoadInfo:
+    """A load of a tile program: the buffer, its dtype and how each of its dims is indexed."""
     buffer: str      # canonical buffer name
     dtype: str       # kernel IR dtype of the buffer
     index: Tuple     # per buffer dim: ('row', k) | ('lane',) | ('const', c)
@@ -72,6 +76,9 @@ class LoadInfo:
 
 @dataclass
 class ReduceInfo:
+    """A reduction of a tile program: sum, max or min of a masked operand node, its neutral value and
+    the summation tree the schedule sets.
+    """
     op: str          # sum | max | min
     operand: int     # node: where(lmask, body + 0.0, neutral), space elem
     neutral: float
@@ -80,6 +87,9 @@ class ReduceInfo:
 
 @dataclass
 class OutputInfo:
+    """An output of a tile program: the buffer, its dtype, the value node, whether it varies along the
+    lanes, and how each of its dims is indexed.
+    """
     name: str        # canonical output name
     dtype: str
     value: int       # node

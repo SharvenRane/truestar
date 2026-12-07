@@ -17,6 +17,7 @@ import pytest
 
 @pytest.fixture
 def assert_derived_close():
+    """A pytest fixture: ``truestar.tolerance.assert_derived_close``."""
     from .tolerance import assert_derived_close
 
     return assert_derived_close

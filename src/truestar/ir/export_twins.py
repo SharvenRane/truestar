@@ -37,6 +37,16 @@ def _require(ok: torch.Tensor, message: str) -> torch.Tensor:
 
 
 def one_hot_twin(t: torch.Tensor, num_classes: int = -1):
+    """``F.one_hot`` in traceable ops, every class required to be in ``[0, num_classes)``.
+
+    Args:
+        t: the int64 class indices.
+        num_classes: the class count.
+
+    Returns:
+        The int64 one hot tensor, or ``NotImplemented`` (the call is left to torch) for a class count
+        of -1 or a dtype other than int64.
+    """
     if num_classes is None or num_classes < 0 or t.dtype != torch.int64:
         return NotImplemented
     ok = _require((t >= 0) & (t < num_classes), f"one_hot: every class must be in [0, {num_classes})")
@@ -45,6 +55,19 @@ def one_hot_twin(t: torch.Tensor, num_classes: int = -1):
 
 
 def gaussian_nll_twin(input, target, var, full=False, eps=1e-6, reduction="mean"):
+    """``F.gaussian_nll_loss`` in traceable ops, a negative variance stopping the program (TS505).
+
+    Args:
+        input: the predicted means.
+        target: the targets.
+        var: the variances (a tensor or a number).
+        full: add the constant ``0.5 log(2 pi)``.
+        eps: the variance clamp.
+        reduction: ``"none"``, ``"mean"`` or ``"sum"``.
+
+    Returns:
+        The loss, or ``NotImplemented`` (the call is left to torch) for arguments it does not cover.
+    """
     if not all(isinstance(v, torch.Tensor) for v in (input, target)):
         return NotImplemented
     if not isinstance(var, torch.Tensor):

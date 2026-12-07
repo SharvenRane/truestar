@@ -37,6 +37,15 @@ SUMMARY_PATH = os.path.join(os.path.dirname(__file__), "data", "npu_s24_conv1.js
 
 
 def cache_dir(directory: Optional[str] = None) -> str:
+    """The directory of cached AI Hub outputs: ``directory``, else ``TRUESTAR_CACHE``, else
+    ``~/.cache/truestar/qai_hub``.
+
+    Args:
+        directory: an explicit directory.
+
+    Returns:
+        The path.
+    """
     return directory or os.environ.get("TRUESTAR_CACHE") or os.path.join(
         os.path.expanduser("~"), ".cache", "truestar", "qai_hub")
 
@@ -62,14 +71,29 @@ def load_taps(job_id: str, directory: Optional[str] = None) -> List[np.ndarray]:
 
 
 def to_levels(x: np.ndarray, step: float) -> np.ndarray:
+    """Integer quantization levels of a tensor on a grid of ``step``.
+
+    Args:
+        x: the values.
+        step: the quantization step.
+
+    Returns:
+        The int64 levels.
+
+    Raises:
+        ValueError: TS1133 when a value is more than 2% of a step off the grid.
+    """
     q = np.rint(np.asarray(x, np.float64) / step)
     if np.abs(q * step - x).max() > step * 0.02:
-        raise ValueError("tensor is not on the quantization grid")
+        raise ValueError("[TS1133] tensor is not on the quantization grid")
     return q.astype(np.int64)
 
 
 @dataclass
 class Hypothesis:
+    """One rounding hypothesis for the NPU: the rate of differing elements it predicts per input scale
+    and per magnitude, the channel minority, and its distance to what was observed.
+    """
     name: str
     documented: bool
     rate: List[float]  # per input scale
@@ -78,6 +102,11 @@ class Hypothesis:
     distance: float  # mean absolute gap to the observed per bin rates
 
     def as_dict(self) -> dict:
+        """The hypothesis as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"name": self.name, "documented": self.documented, "rate": self.rate,
                 "by_magnitude": self.by_magnitude, "channel_minority": self.minority,
                 "distance": self.distance}
@@ -85,6 +114,9 @@ class Hypothesis:
 
 @dataclass
 class NpuExplanation:
+    """Why the NPU and CPU outputs of one INT8 tap differ: the step, the difference signature, the
+    rounding only test, the max pool control, the hypotheses ranked and the verdict with its code.
+    """
     step: float
     signature: dict
     rounding_test: dict
@@ -97,12 +129,22 @@ class NpuExplanation:
     jobs_submitted: int = 0
 
     def as_dict(self) -> dict:
+        """The explanation as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"step": self.step, "signature": self.signature, "rounding_test": self.rounding_test,
                 "maxpool": self.maxpool, "hypotheses": [h.as_dict() for h in self.hypotheses],
                 "best": self.best, "verdict": self.verdict, "code": self.code,
                 "seconds": self.seconds, "jobs_submitted": self.jobs_submitted}
 
     def to_text(self) -> str:
+        """The explanation for a terminal.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         s = self.signature
         lines = [
             "truestar intref npu: S24 NPU vs S24 CPU, INT8 relu tap (conv1 + bn1 + relu), 16 inputs",
@@ -180,13 +222,25 @@ def simulate(observed: dict, step: float, n: int = 4,
 
 
 def explain(directory: Optional[str] = None, simulate_inputs: int = 4) -> NpuExplanation:
+    """Explain the saved S24 NPU and CPU outputs of the INT8 relu tap.
+
+    Args:
+        directory: the cache directory of the AI Hub outputs.
+        simulate_inputs: inputs simulated per hypothesis.
+
+    Returns:
+        The ``NpuExplanation``.
+
+    Raises:
+        ValueError: TS1133 when a tap is not on a quantization grid.
+    """
     from truestar.remote.agreement import estimate_step
 
     t0 = time.time()
     npu, cpu = load_taps(NPU_JOB, directory), load_taps(CPU_JOB, directory)
     step = estimate_step(cpu[1])
     if step is None:
-        raise ValueError("the CPU relu tap is not on a quantization grid")
+        raise ValueError("[TS1133] the CPU relu tap is not on a quantization grid")
     rn, rc = to_levels(npu[1], step), to_levels(cpu[1], step)
     sig = pair_signature(rn, rc)
     rt = rounding_only_test(sig)
@@ -218,6 +272,12 @@ def _verdict(step, sig, rt, mp, hyps, seconds) -> NpuExplanation:
 
 
 def save_summary(e: NpuExplanation, path: str = SUMMARY_PATH) -> None:
+    """Write the explanation as JSON, creating the directory.
+
+    Args:
+        e: the explanation.
+        path: where it goes.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(e.as_dict(), f, indent=1)

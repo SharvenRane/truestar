@@ -638,4 +638,5 @@ def import_onnx(model: Union[str, bytes, Any], name: Optional[str] = None) -> Pr
 
 
 def supported_onnx_ops() -> List[str]:
+    """The ONNX op types the importer supports."""
     return list(SUPPORTED)

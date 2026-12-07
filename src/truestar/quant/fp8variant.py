@@ -98,6 +98,11 @@ def variant_of_name(name) -> Optional[str]:
 
 
 def is_ambiguous_name(name) -> bool:
+    """True when a dtype name reads as FP8 but does not say OCP or FNUZ.
+
+    Args:
+        name: the name.
+    """
     s = _norm(name)
     return s not in NAMES and bool(AMBIGUOUS.match(s)) and s != ""
 
@@ -126,6 +131,9 @@ class BitEvidence:
 
     @property
     def guess(self) -> Optional[str]:
+        """The variant the codes point to: FNUZ when only FNUZ only codes occur, OCP when only OCP only
+        codes do, else None.
+        """
         if self.fnuz_signs and not self.ocp_signs:
             return FNUZ
         if self.ocp_signs and not self.fnuz_signs:
@@ -134,6 +142,18 @@ class BitEvidence:
 
 
 def bit_evidence(codes: torch.Tensor, kind: str) -> BitEvidence:
+    """Count the codes that only one FP8 variant uses (0x80 for OCP, the FNUZ only patterns).
+
+    Args:
+        codes: the stored codes (any 8 bit dtype).
+        kind: ``"e4m3"`` or ``"e5m2"``.
+
+    Returns:
+        The ``BitEvidence``.
+
+    Raises:
+        ValueError: TS464 for another kind.
+    """
     c = codes.reshape(-1)
     c = c.view(torch.uint8) if c.dtype.is_floating_point or c.dtype == torch.int8 else c
     c = c.long() & 0xFF
@@ -143,7 +163,7 @@ def bit_evidence(codes: torch.Tensor, kind: str) -> BitEvidence:
     elif kind == "e5m2":
         fnuz = int(((c & 0x7C) == 0x7C).sum())
     else:
-        raise ValueError(f"bit evidence for e4m3 or e5m2, got {kind!r}")
+        raise ValueError(f"[TS464] bit evidence for e4m3 or e5m2, got {kind!r}")
     return BitEvidence(kind, c.numel(), ocp, fnuz)
 
 
@@ -168,6 +188,7 @@ def _ratio_note(kind: str, have: str, want: str) -> str:
 
 @dataclass
 class VariantReport:
+    """The FP8 variant of one tensor: from its name, from its bits, the family resolved and the issues."""
     tensor: str
     name: str
     variant: Optional[str]          # from the name
@@ -268,4 +289,12 @@ def check_onnx(path: str, target: Optional[str] = None) -> List[VariantReport]:
 
 
 def issues(reports: Iterable[VariantReport]) -> List[Issue]:
+    """Every issue of the reports.
+
+    Args:
+        reports: the variant reports.
+
+    Returns:
+        The issues, in order.
+    """
     return [i for r in reports for i in r.issues]

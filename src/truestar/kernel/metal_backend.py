@@ -61,6 +61,7 @@ FLT_MAX = 3.4028234663852886e38
 
 
 class MetalError(RuntimeError):
+    """A Metal kernel failed to build or launch (TS843)."""
     code = "TS843"
 
 
@@ -105,10 +106,19 @@ def unavailable_reason() -> Optional[str]:
 
 
 def available() -> bool:
+    """True when the Metal backend can run on this machine."""
     return unavailable_reason() is None
 
 
 def require(what: str = "the Metal backend") -> None:
+    """Refuse unless the Metal backend can run here.
+
+    Args:
+        what: what needs Metal, for the message.
+
+    Raises:
+        MetalUnavailable: TS840 when it cannot; nothing falls back to another device.
+    """
     why = unavailable_reason()
     if why is not None:
         raise MetalUnavailable(f"[TS840] {what} cannot run on this machine: {why}. It never falls "
@@ -182,6 +192,9 @@ def simdgroup_enabled() -> bool:
 
 @dataclass
 class MetalPlan:
+    """How a kernel runs on Metal: the loop shape (pointwise, rows, contraction, loops), the structural
+    plan it came from, threads per threadgroup, SIMD group matrices and the tile.
+    """
     kind: str                 # reported shape: "tile", "contraction" or "loops"
     shape: str                # Metal loop shape: pointwise, rows, contraction, loops
     base: object              # structural plan from triton_backend.plan
@@ -191,6 +204,11 @@ class MetalPlan:
     via: str = ""             # loops: the structural shape the kernel had (attention, conv, window)
 
     def config(self) -> Dict:
+        """The plan's launch config: shape and group, plus the tile of a contraction or attention.
+
+        Returns:
+            The config dict.
+        """
         c = {"shape": self.shape, "group": self.group}
         if self.shape == "contraction":
             t, bk = self.tile if self.tile else (BM, BK)
@@ -1075,7 +1093,7 @@ def _gen_contraction(k: Kernel, p: MetalPlan, em: _Em):
         em.line("const int ts_tc = (ts_lid % 4) * 8;")
     kch = k_chunk(cp)
     if kch and kch % BK:
-        raise MetalUnsupported(f"kernel {k.name}: K chunk {kch} is not a multiple of the K step {BK}")
+        raise MetalUnsupported("TS843", f"internal error: kernel {k.name}: K chunk {kch} is not a multiple of the K step {BK}")
     if kch:      # the chunk sums so far, ((0 + s0) + s1) + ...
         if p.simdgroup:
             for u in range(FR * FR):
@@ -1607,6 +1625,13 @@ def load(src: str, kernel_name: str = "", path: str = ""):
 
 
 def _contiguous(shape) -> List[int]:
+    """Strides of a buffer stored row major; for an output stored in another dim order (an _OShape
+    of kernel/compiler.py with ``order``, which _out_empty allocates permuted) its logical strides,
+    which the kernel writes through."""
+    order = getattr(shape, "order", None)
+    if order is not None:
+        phys = _contiguous(tuple(shape[d] for d in order))
+        return [phys[order.index(k)] for k in range(len(shape))]
     st, acc = [], 1
     for x in reversed(shape):
         st.append(acc)
@@ -1617,7 +1642,8 @@ def _contiguous(shape) -> List[int]:
 def params(k: Kernel, env: Dict[str, int], in_shapes: Dict[str, tuple],
            out_shapes: Dict[str, tuple]) -> List[int]:
     """Values of the parameter buffer (param_layout order) for one launch. Inputs are passed
-    contiguous, so their strides follow from their shapes."""
+    contiguous, so their strides follow from their shapes; an output's from its shape and, for an
+    _OShape, its stored dim order."""
     vals = []
     for p in param_layout(k):
         if p[0] == "sym":

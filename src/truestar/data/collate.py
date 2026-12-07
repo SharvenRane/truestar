@@ -100,6 +100,14 @@ def collate(samples: List[Any], where: str = "batch") -> Any:
         for arrays and numbers, a list for strings and other objects.
     Raises:
         TS1385: when the list is empty or the samples differ in structure or keys.
+    Example:
+        import numpy as np
+        from truestar.data import collate
+
+        batch = collate([(np.array([1, 2]), 0, "a"), (np.array([3, 4]), 1, "b")])
+        x, y, names = batch
+        assert x.tolist() == [[1, 2], [3, 4]] and y.tolist() == [0, 1] and names == ["a", "b"]
+        print(collate([{"v": 1.0}, {"v": 2.0}]))
     """
     if not samples:
         raise_("TS1385", f"{where}: no samples to collate")
@@ -146,6 +154,15 @@ def to_torch(batch: Any, pin: bool = False, device: Any = None) -> Any:
         device: device to move the tensors to without blocking (default None, they stay where they are).
     Returns:
         The same structure with torch tensors for numeric arrays; other entries are returned unchanged.
+    Example:
+        import numpy as np
+        import torch
+        from truestar.data import to_torch
+
+        batch = to_torch((np.ones((2, 3), dtype=np.float32), np.array([0, 1])))
+        assert isinstance(batch[0], torch.Tensor) and batch[0].shape == (2, 3)
+        assert batch[1].dtype == torch.int64
+        print(batch[1])
     """
     import torch
 

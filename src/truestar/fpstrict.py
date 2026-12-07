@@ -97,6 +97,7 @@ def _hook(*args):
 
 
 def installed() -> bool:
+    """True when Truestar's stages inspection hook is the one Triton has installed."""
     try:
         from triton import knobs
     except Exception:  # noqa: BLE001  (no Triton, or a Triton without knobs)

@@ -29,6 +29,8 @@ class DataMismatch(Exception):
         message: which file and which hash did not match.
     """
 
+    code = "TS740"
+
 
 def tensor_sha(t: torch.Tensor) -> str:
     """sha256 over the raw bytes of a tensor (any dtype, 0 dim included).
@@ -44,6 +46,14 @@ def tensor_sha(t: torch.Tensor) -> str:
 
 
 def state_sha(sd: Dict[str, torch.Tensor]) -> str:
+    """SHA-256 over every state entry's name and ``tensor_sha``, in the dict's order.
+
+    Args:
+        sd: the state dict.
+
+    Returns:
+        The hex digest.
+    """
     h = hashlib.sha256()
     for name in sd:
         h.update(name.encode())
@@ -52,6 +62,14 @@ def state_sha(sd: Dict[str, torch.Tensor]) -> str:
 
 
 def inputs_sha(xs: Tuple[torch.Tensor, ...]) -> str:
+    """SHA-256 over every input's dtype, shape and ``tensor_sha``.
+
+    Args:
+        xs: the inputs.
+
+    Returns:
+        The hex digest.
+    """
     h = hashlib.sha256()
     for x in xs:
         h.update(str(x.dtype).encode())

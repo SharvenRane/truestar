@@ -20,8 +20,11 @@ SIZES = ("1x1", "3x3", "5x5", "7x7")
 def test_every_size_and_mode_is_rendered_from_the_template():
     for k in SIZES:
         for m in ("pad", "plain"):
-            for name in (f"_impl_conv_{m}_{k}", f"_c_conv_{m}_{k}", f"conv_{m}_{k}", f"_X_conv_{m}_{k}"):
+            # one cfunc entry per dtype code (cpu_shared.need names conv_{m}_{k}_c0 .. c3)
+            for name in (f"_impl_conv_{m}_{k}", f"conv_{m}_{k}", f"_inl_conv_{m}_{k}",
+                         *(f"_c_conv_{m}_{k}_c{c}" for c in range(4))):
                 assert hasattr(S, name), name
+            assert f"conv_{m}_{k}_c0" in S._SIGS
             body = getattr(S, f"_impl_conv_{m}_{k}").py_func.__code__
             assert body.co_filename == S.__file__
             src = S._CONV_BODY_PAD if m == "pad" else S._CONV_BODY_PLAIN
@@ -45,7 +48,7 @@ _PROBE = textwrap.dedent("""
     w = (np.arange(4 * 3 * 3 * 3, dtype=np.float32).reshape(4, 3, 3, 3) - 50) / 11
     C = np.zeros((2, 4, 6, 6))
     S.conv_pad_3x3(x, w, C, 1, 1, 1, 1, 1, 1, 0.0)
-    f = S.need("conv_plain_3x3")
+    f = S.need("conv_plain_3x3_c0")
     st = S._impl_conv_pad_3x3.stats
     print(json.dumps({"hits": sum(st.cache_hits.values()), "misses": sum(st.cache_misses.values()),
                       "cfunc_hits": f.cache_hits, "sum": float(C.sum()), "first": float(C[0, 0, 0, 0])}))

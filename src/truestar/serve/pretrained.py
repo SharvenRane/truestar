@@ -33,6 +33,12 @@ FILES = ("config.json", "*.safetensors", "model.safetensors.index.json", "tokeni
 
 
 class PretrainedServeError(ValueError):
+    """A checkpoint could not be served; the message starts with its TS code.
+
+    Args:
+        code: the TS code.
+        message: what went wrong.
+    """
     def __init__(self, code: str, message: str):
         super().__init__(f"[{code}] {message}")
         self.code = code
@@ -48,9 +54,25 @@ class ByteTokenizer:
     eos_ids: Tuple[int, ...] = ()
 
     def encode(self, text: str) -> List[int]:
+        """The UTF-8 bytes of ``text`` as token ids.
+
+        Args:
+            text: the text.
+
+        Returns:
+            One id per byte.
+        """
         return list(text.encode("utf-8"))
 
     def decode(self, ids: Sequence[int]) -> bytes:
+        """Bytes for token ids; an id of 256 or more becomes ``<|id|>``.
+
+        Args:
+            ids: the token ids.
+
+        Returns:
+            The bytes.
+        """
         out = bytearray()
         for t in ids:
             out += bytes([t]) if t < 256 else f"<|{t}|>".encode()
@@ -72,9 +94,25 @@ class TextTokenizer:
         self.eos_ids = tuple(int(i) for i in eos_ids)
 
     def encode(self, text: str) -> List[int]:
+        """Token ids of ``text`` from the checkpoint's tokenizer.json, with no special tokens added.
+
+        Args:
+            text: the text.
+
+        Returns:
+            The token ids.
+        """
         return list(self.tok.encode(text, add_special_tokens=False).ids)
 
     def decode(self, ids: Sequence[int]) -> bytes:
+        """The UTF-8 bytes of the text for token ids, special tokens kept.
+
+        Args:
+            ids: the token ids.
+
+        Returns:
+            The bytes.
+        """
         return self.tok.decode(list(ids), skip_special_tokens=False).encode("utf-8")
 
 

@@ -97,15 +97,32 @@ class MLAConfig:
 
 
 def rms_norm(x, w, eps):
+    """RMS norm, ``w * x / sqrt(mean(x^2) + eps)``.
+
+    Args:
+        x: the input.
+        w: the weight.
+        eps: the epsilon.
+    """
     return w * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))
 
 
 def rotate_half(x):
+    """The rope rotation of the two halves of the last dim, ``(-x2, x1)``.
+
+    Args:
+        x: the input.
+    """
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
 
 
 class MLALayer(nn.Module):
+    """One multi head latent attention decoder layer.
+
+    Args:
+        c: the MLA config.
+    """
     def __init__(self, c: MLAConfig):
         super().__init__()
         h = c.heads

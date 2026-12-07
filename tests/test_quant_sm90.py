@@ -81,9 +81,9 @@ def _sm90_compile(fn, consts, nw, ns):
 def test_fp8_dots_compiled_for_sm90_accumulate_in_float32(kind):
     BM, BN, BK, nw, ns = Q._tiles(4096, "fp8")          # the 128 row bucket: wgmma before the fix
     if kind == "fp8":
-        fn, c = Q._fp8_kernel, dict(BM=BM, BN=BN, BK=BK, SW_CHANNEL=True, BUG=0)
+        fn, c = Q._fp8_kernel, dict(BM=BM, BN=BN, BK=BK, SW_CHANNEL=True, BUG=0, WIDEN=False)
     else:
-        fn, c = Q._fp8b_kernel, dict(BM=BM, BN=BN, B=128, BUG=0, ONE_BLOCK=True)
+        fn, c = Q._fp8b_kernel, dict(BM=BM, BN=BN, B=128, BUG=0, ONE_BLOCK=True, WIDEN=False)
     ttir, ptx = _sm90_compile(fn, c, nw, ns)
     dots = [ln for ln in ttir.splitlines() if "tt.dot " in ln]
     assert dots and all("f8E" in ln for ln in dots), dots

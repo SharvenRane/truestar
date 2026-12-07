@@ -112,7 +112,7 @@ def match_draws(plan: Sequence[Tuple[str, str, bool]], graph: torch.fx.Graph, na
     if [d for _, d in used] != [d for d, _ in want]:
         raise UnsupportedOpError(f"truestar.ir cannot import {name}: the decomposed graph draws "
                                  f"{[d for _, d in used]} but the exported graph {[d for d, _ in want]}, so its random "
-                                 "ops cannot be matched to their sites; import with decompose=False")
+                                 "ops cannot be matched to their sites; import with decompose=False", code="TS2252")
     out = {n.name: s for (n, _), (_, s) in zip(used, want)}
     out.update({n.name: f"unused/{n.name}" for n in nodes if n.name not in out})
     return out
@@ -228,7 +228,7 @@ class _KeyedRandom(TorchDispatchMode):
         spec = RANDOM_ATEN.get(str(func))
         if spec is None:
             if torch.Tag.nondeterministic_seeded in func.tags and "dropout" not in str(func):
-                raise NotImplementedError(f"keyed_torch_random: {func} has no keyed form")
+                raise NotImplementedError(f"[TS2252] keyed_torch_random: {func} has no keyed form")
             return func(*args, **kwargs)
         dist, how = spec
         names = [x.name for x in func._schema.arguments if not x.kwarg_only]

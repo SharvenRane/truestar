@@ -32,6 +32,15 @@ class RuntimeRequirementError(RuntimeError):
 
 
 def check(ok: torch.Tensor, message: str) -> None:
+    """Stop the program unless every element of ``ok`` is true.
+
+    Args:
+        ok: the boolean tensor.
+        message: what the requirement is.
+
+    Raises:
+        RuntimeRequirementError: TS505 naming the first failing index.
+    """
     if bool(ok.all()):
         return
     first = (~ok).reshape(-1).nonzero()[0].item()
@@ -61,6 +70,18 @@ def _run(attrs, args, shape):
 
 @torch.library.custom_op("truestar::require", mutates_args=())
 def require(ok: torch.Tensor, message: str) -> torch.Tensor:
+    """The ``truestar::require`` custom op: check ``ok`` and return a copy of it.
+
+    Args:
+        ok: the boolean tensor.
+        message: what the requirement is.
+
+    Returns:
+        A copy of ``ok``.
+
+    Raises:
+        RuntimeRequirementError: TS505 when an element is false.
+    """
     check(ok, message)
     return ok.clone()
 
@@ -71,6 +92,7 @@ def _(ok, message):
 
 
 def register_handler() -> None:
+    """Register the importer of ``torch.ops.truestar.require``."""
     from .importer import aten
 
     @aten("truestar.require.default")

@@ -172,6 +172,16 @@ def test_wrapper_sidecar_and_publish(tmp_path):
                       f"json.dump({{'rows': [{{'samples_ms': [2.0, 2.1]}}]}}, open(r'{out}', 'w'))\n")
     side = tmp_path / "toy.spec.json"
     env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    if os.name == "posix":
+        # The wrapper's plumbing is under test, not the GPU gate: the child sees an nvidia-smi without a
+        # driver (a host with no GPU to gate). On a GPU box under pytest -n the other worker held the GPU
+        # and the gate refused this row (L40S GPU suite, 12-06); the gate's own tests cover refusals.
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "nvidia-smi").write_text("#!/bin/sh\necho 'NVIDIA-SMI has failed because it could not "
+                                         "communicate with the NVIDIA driver.'\nexit 9\n")
+        os.chmod(fake / "nvidia-smi", 0o755)
+        env["PATH"] = str(fake) + os.pathsep + env.get("PATH", "")
     r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "bench_run.py"), "--out", str(side),
                         "--", str(script)], capture_output=True, text=True, env=env, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr

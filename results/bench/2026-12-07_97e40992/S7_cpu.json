@@ -1,0 +1,1517 @@
+{
+ "rows": [
+  {
+   "case": "mlp_fwd",
+   "shape": "batch 64, 256-1024-1024-10",
+   "arm": "torch eager",
+   "ms": 1.4631343333348923,
+   "first_s": null,
+   "vs_eager": 1.0,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "66faa67a50",
+   "err": 9.285621089399898e-08,
+   "raw": [
+    [
+     1.5446013333833737
+    ],
+    [
+     1.5075800000280044
+    ],
+    [
+     1.4675180000267574
+    ],
+    [
+     1.4635076666612197
+    ],
+    [
+     1.4804420000776493
+    ],
+    [
+     1.4725483332161577
+    ],
+    [
+     1.4626479999909254
+    ],
+    [
+     1.44888733332967
+    ],
+    [
+     1.4498536667512478
+    ],
+    [
+     1.4396833333497245
+    ],
+    [
+     1.4676613333601078
+    ],
+    [
+     1.4631343333348923
+    ],
+    [
+     1.4570676665546973
+    ],
+    [
+     1.4602476665762272
+    ],
+    [
+     1.4585573333836994
+    ],
+    [
+     1.4668713333776395
+    ],
+    [
+     1.4645446666084656
+    ],
+    [
+     1.4492406665643405
+    ],
+    [
+     1.4623579998745602
+    ],
+    [
+     1.4701083334027014
+    ],
+    [
+     1.442820333219667
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "mlp_fwd",
+   "shape": "batch 64, 256-1024-1024-10",
+   "arm": "torch.compile",
+   "ms": 1.3993616666994058,
+   "first_s": null,
+   "vs_eager": 1.0455726837122126,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "1f659b4be8",
+   "err": 7.716357530718199e-08,
+   "raw": [
+    [
+     1.4373000000584095
+    ],
+    [
+     1.4207926666737574
+    ],
+    [
+     1.4032053333418542
+    ],
+    [
+     1.4088553333143257
+    ],
+    [
+     1.405981999899571
+    ],
+    [
+     1.410972000030597
+    ],
+    [
+     1.3972916666110298
+    ],
+    [
+     1.3897746666771127
+    ],
+    [
+     1.3903146667265294
+    ],
+    [
+     1.3885413333506829
+    ],
+    [
+     1.3921746666104202
+    ],
+    [
+     1.4108086666055897
+    ],
+    [
+     1.4002383333415007
+    ],
+    [
+     1.3957913333797478
+    ],
+    [
+     1.3955579999371064
+    ],
+    [
+     1.3937413333830289
+    ],
+    [
+     1.4035316665588955
+    ],
+    [
+     1.3993616666994058
+    ],
+    [
+     1.3852743333397182
+    ],
+    [
+     1.4051716666472203
+    ],
+    [
+     1.3949580000674662
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "mlp_fwd",
+   "shape": "batch 64, 256-1024-1024-10",
+   "arm": "truestar",
+   "ms": 2.6818216667076435,
+   "first_s": 23.508394828999826,
+   "vs_eager": 0.5455748051775265,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.53,
+      2.11,
+      2.31
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": true,
+   "sha": "75c33a5f25",
+   "err": 2.9262067247071144e-07,
+   "raw": [
+    [
+     2.7118893332650864
+    ],
+    [
+     2.691068666687594
+    ],
+    [
+     2.678748000107589
+    ],
+    [
+     2.7034123333275297
+    ],
+    [
+     2.6852616667080533
+    ],
+    [
+     2.6789113332294314
+    ],
+    [
+     2.6737346665868245
+    ],
+    [
+     2.680975000051452
+    ],
+    [
+     2.6743680000436143
+    ],
+    [
+     2.682345000115068
+    ],
+    [
+     2.687521666757675
+    ],
+    [
+     2.6838550000623704
+    ],
+    [
+     2.686074999928678
+    ],
+    [
+     2.6794716667003136
+    ],
+    [
+     2.6759613333524612
+    ],
+    [
+     2.6834650000940505
+    ],
+    [
+     2.6763979999486764
+    ],
+    [
+     2.6735076665621214
+    ],
+    [
+     2.68216466671826
+    ],
+    [
+     2.6818216667076435
+    ],
+    [
+     2.6716310000362378
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "mlp_train",
+   "shape": "batch 64, 256-1024-1024-10, AdamW",
+   "arm": "torch eager",
+   "ms": 6.05754633337104,
+   "first_s": null,
+   "vs_eager": 1.0,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "0657418935",
+   "raw": [
+    [
+     6.161283999972511
+    ],
+    [
+     6.090381000073346
+    ],
+    [
+     6.05754633337104
+    ],
+    [
+     6.009923999954481
+    ],
+    [
+     6.262688333360226
+    ],
+    [
+     6.063406666726223
+    ],
+    [
+     6.118202333254885
+    ],
+    [
+     6.062959666602789
+    ],
+    [
+     6.051109333384375
+    ],
+    [
+     6.017957666699658
+    ],
+    [
+     6.025101333307248
+    ],
+    [
+     6.051362666767091
+    ],
+    [
+     6.0320416667612635
+    ],
+    [
+     5.978299333340449
+    ],
+    [
+     5.997773333395647
+    ],
+    [
+     6.156747000053049
+    ],
+    [
+     6.11139833335983
+    ],
+    [
+     6.038061666610399
+    ],
+    [
+     6.077010333228827
+    ],
+    [
+     5.9892266666186815
+    ],
+    [
+     6.107251666586914
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "mlp_train",
+   "shape": "batch 64, 256-1024-1024-10, AdamW",
+   "arm": "torch.compile",
+   "ms": 6.028278333208921,
+   "first_s": null,
+   "vs_eager": 1.0048551175881986,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "0bf4f485df",
+   "raw": [
+    [
+     5.999746999956794
+    ],
+    [
+     6.036185333414323
+    ],
+    [
+     6.02632466658785
+    ],
+    [
+     6.026994666626706
+    ],
+    [
+     6.0268313333532815
+    ],
+    [
+     6.1149053334096
+    ],
+    [
+     6.1061450001034245
+    ],
+    [
+     6.051866000082858
+    ],
+    [
+     6.001853666627237
+    ],
+    [
+     5.985626333313121
+    ],
+    [
+     5.978545999975419
+    ],
+    [
+     6.077713666703251
+    ],
+    [
+     6.058789666743299
+    ],
+    [
+     5.996156666545478
+    ],
+    [
+     6.137816333345351
+    ],
+    [
+     6.192068666678097
+    ],
+    [
+     6.028278333208921
+    ],
+    [
+     6.110478333387921
+    ],
+    [
+     5.966295333413048
+    ],
+    [
+     6.0628229998656025
+    ],
+    [
+     6.006083999939922
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "mlp_train",
+   "shape": "batch 64, 256-1024-1024-10, AdamW",
+   "arm": "truestar",
+   "ms": 11.173991000002085,
+   "first_s": 6.518948155000089,
+   "vs_eager": 0.5421112593852913,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.85,
+      2.2,
+      2.34
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": true,
+   "sha": "e511341337",
+   "raw": [
+    [
+     11.258524666573066
+    ],
+    [
+     11.231699999977232
+    ],
+    [
+     11.146583000027022
+    ],
+    [
+     11.226496666646804
+    ],
+    [
+     11.212065666616885
+    ],
+    [
+     11.181017666634338
+    ],
+    [
+     11.17315066661225
+    ],
+    [
+     11.173991000002085
+    ],
+    [
+     11.154403333269633
+    ],
+    [
+     11.141679666707205
+    ],
+    [
+     11.300899999999578
+    ],
+    [
+     11.177397666566927
+    ],
+    [
+     11.137196000011803
+    ],
+    [
+     11.307306666670533
+    ],
+    [
+     11.249127666663602
+    ],
+    [
+     11.160576666649527
+    ],
+    [
+     11.16620366671365
+    ],
+    [
+     11.15749033336518
+    ],
+    [
+     11.131148999993457
+    ],
+    [
+     11.153550000017276
+    ],
+    [
+     11.410261333367089
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "decode",
+   "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+   "arm": "torch eager",
+   "ms": 2.1894496665784877,
+   "first_s": null,
+   "vs_eager": 1.0,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "54bb48abab",
+   "err": 3.7067572302706964e-06,
+   "raw": [
+    [
+     2.3520829998536406
+    ],
+    [
+     2.2257243334327845
+    ],
+    [
+     2.214196999981747
+    ],
+    [
+     2.1634553333266617
+    ],
+    [
+     2.1855623332764176
+    ],
+    [
+     2.21273366666234
+    ],
+    [
+     2.3487359999307955
+    ],
+    [
+     2.318201333309844
+    ],
+    [
+     2.180429333293432
+    ],
+    [
+     2.1241733332620547
+    ],
+    [
+     2.1894496665784877
+    ],
+    [
+     2.3638799999995777
+    ],
+    [
+     2.385744000093837
+    ],
+    [
+     2.3060540000490923
+    ],
+    [
+     2.249688666779548
+    ],
+    [
+     2.1515146666691485
+    ],
+    [
+     2.152504666658691
+    ],
+    [
+     2.1143896666823516
+    ],
+    [
+     2.1111663333310084
+    ],
+    [
+     2.1571479999996277
+    ],
+    [
+     2.1415276666327068
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "decode",
+   "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+   "arm": "torch.compile",
+   "ms": 0.9202509998734362,
+   "first_s": null,
+   "vs_eager": 2.379187490021317,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "ed5035cfde",
+   "err": 3.871371916486233e-06,
+   "raw": [
+    [
+     0.9202509998734362
+    ],
+    [
+     0.9069703332897916
+    ],
+    [
+     1.0043276667299021
+    ],
+    [
+     0.90795366668317
+    ],
+    [
+     0.9383516667185177
+    ],
+    [
+     0.969789666669385
+    ],
+    [
+     0.9877403334333696
+    ],
+    [
+     0.9173706666842918
+    ],
+    [
+     0.8956130000115081
+    ],
+    [
+     0.9005136666928593
+    ],
+    [
+     1.0010439999253624
+    ],
+    [
+     1.0415026667942584
+    ],
+    [
+     0.9868469999976999
+    ],
+    [
+     1.117665666697576
+    ],
+    [
+     0.9014303333666854
+    ],
+    [
+     0.930601333341959
+    ],
+    [
+     0.9073670000058579
+    ],
+    [
+     0.8986870000929533
+    ],
+    [
+     0.8876396667195271
+    ],
+    [
+     0.9245779998915774
+    ],
+    [
+     0.904186999984328
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "decode",
+   "shape": "batch 1, 1 new token, 64 cached, dim 256, 4 layers",
+   "arm": "truestar",
+   "ms": 0.8760290000585277,
+   "first_s": 9.732654326999636,
+   "vs_eager": 2.4992890263132956,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.56,
+      2.19,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": true,
+   "sha": "5a0474de02",
+   "err": 7.174898409068042e-06,
+   "raw": [
+    [
+     0.9425149999818435
+    ],
+    [
+     0.8942500000254464
+    ],
+    [
+     0.8851126667650533
+    ],
+    [
+     0.8743723333282105
+    ],
+    [
+     0.8733423333069368
+    ],
+    [
+     0.917017666627847
+    ],
+    [
+     0.9073403334696195
+    ],
+    [
+     0.8734490000582203
+    ],
+    [
+     0.8670456666853473
+    ],
+    [
+     0.858788333365131
+    ],
+    [
+     0.9282176667208356
+    ],
+    [
+     0.9319046666860231
+    ],
+    [
+     0.9081303333005053
+    ],
+    [
+     0.8960333334471215
+    ],
+    [
+     0.8647386666780221
+    ],
+    [
+     0.887066333234543
+    ],
+    [
+     0.8720389999628727
+    ],
+    [
+     0.8620816667341084
+    ],
+    [
+     0.862228666695349
+    ],
+    [
+     0.8760290000585277
+    ],
+    [
+     0.8699789999203252
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "resnet18",
+   "shape": "batch 1, 3x64x64",
+   "arm": "torch eager",
+   "ms": 9.142524333431842,
+   "first_s": null,
+   "vs_eager": 1.0,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "df790dee46",
+   "err": 1.1250313201038864e-06,
+   "raw": [
+    [
+     9.168518666683667
+    ],
+    [
+     9.204239999993055
+    ],
+    [
+     9.181502666706365
+    ],
+    [
+     9.167402000002767
+    ],
+    [
+     9.184712666562215
+    ],
+    [
+     9.110249666719028
+    ],
+    [
+     9.109782999985327
+    ],
+    [
+     9.13195033338828
+    ],
+    [
+     9.161841666658196
+    ],
+    [
+     9.21245366665365
+    ],
+    [
+     9.137217333318404
+    ],
+    [
+     9.124176999951791
+    ],
+    [
+     9.18154933333426
+    ],
+    [
+     9.141084000020783
+    ],
+    [
+     9.126963666555335
+    ],
+    [
+     9.202766666779402
+    ],
+    [
+     9.170058666768455
+    ],
+    [
+     9.142524333431842
+    ],
+    [
+     9.13359066665483
+    ],
+    [
+     9.113659666581952
+    ],
+    [
+     9.107429333350106
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "resnet18",
+   "shape": "batch 1, 3x64x64",
+   "arm": "torch.compile",
+   "ms": 8.664657333307938,
+   "first_s": null,
+   "vs_eager": 1.0551512866281427,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": null,
+   "sha": "3d17f0bb9b",
+   "err": 9.538302083722527e-07,
+   "raw": [
+    [
+     8.595244333264418
+    ],
+    [
+     8.636523000101684
+    ],
+    [
+     8.550332333318996
+    ],
+    [
+     8.707078999880954
+    ],
+    [
+     8.670647333322753
+    ],
+    [
+     8.685484999962986
+    ],
+    [
+     8.6478130000008
+    ],
+    [
+     8.588677333288311
+    ],
+    [
+     8.665550999921834
+    ],
+    [
+     8.603517999896818
+    ],
+    [
+     8.697542000087802
+    ],
+    [
+     8.693221666665826
+    ],
+    [
+     8.648562999951537
+    ],
+    [
+     8.6367796666309
+    ],
+    [
+     8.671817666709103
+    ],
+    [
+     8.687577999959709
+    ],
+    [
+     8.696985333396393
+    ],
+    [
+     8.748950666661889
+    ],
+    [
+     8.664657333307938
+    ],
+    [
+     8.638122666676887
+    ],
+    [
+     8.63630600012281
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  },
+  {
+   "case": "resnet18",
+   "shape": "batch 1, 3x64x64",
+   "arm": "truestar",
+   "ms": 5.205747333244896,
+   "first_s": 21.55993059499997,
+   "vs_eager": 1.756236664627562,
+   "load": {
+    "start": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    },
+    "end": {
+     "loadavg": [
+      2.41,
+      2.2,
+      2.33
+     ],
+     "cpus": 8
+    }
+   },
+   "bits": true,
+   "sha": "7883896f1f",
+   "err": 2.672616111754067e-06,
+   "raw": [
+    [
+     5.205747333244896
+    ],
+    [
+     5.25409933334231
+    ],
+    [
+     5.211720999947526
+    ],
+    [
+     5.208631000035287
+    ],
+    [
+     5.197080000016285
+    ],
+    [
+     5.200680333321846
+    ],
+    [
+     5.193043666774126
+    ],
+    [
+     5.188429666759475
+    ],
+    [
+     5.1963066666758095
+    ],
+    [
+     5.194913666703845
+    ],
+    [
+     5.26994333328427
+    ],
+    [
+     5.217171333394314
+    ],
+    [
+     5.19954400003068
+    ],
+    [
+     5.201986999963992
+    ],
+    [
+     5.214124333330498
+    ],
+    [
+     5.211337666726952
+    ],
+    [
+     5.209887666599873
+    ],
+    [
+     5.251739333440734
+    ],
+    [
+     5.200263666665705
+    ],
+    [
+     5.191033333327748
+    ],
+    [
+     5.206793999908162
+    ]
+   ],
+   "raw_unit": "ms",
+   "gate_env": {
+    "clock_lock_mhz": 1500.0,
+    "torch": "2.11.0+cu128",
+    "triton": "3.6.0",
+    "cuda_runtime": "12.8",
+    "driver": "620.70.10",
+    "gpu": "NVIDIA L40S",
+    "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+    "matmul.allow_tf32": false,
+    "cudnn.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "run_nonce": "74d4732621fb4080a00bca8926552943"
+   }
+  }
+ ],
+ "benchspec": {
+  "version": 1,
+  "script": "bench_cpu.py",
+  "argv": [
+   "--threads",
+   "2",
+   "--require-compile",
+   "--json",
+   "<local path>"
+  ],
+  "env": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "24309:24314",
+    "TRUESTAR_BENCH_PINNED_PID": "24314",
+    "TRUESTAR_BENCH_RUN_NONCE": "74d4732621fb4080a00bca8926552943",
+    "TRUESTAR_BENCH_SCRIPT": "bench_cpu.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_cpu.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-07T13:21:03+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 62.84,
+    "temp_c": 28.52,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-07T07:21:03-06:00"
+  },
+  "env_start": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "24309:24314",
+    "TRUESTAR_BENCH_PINNED_PID": "24314",
+    "TRUESTAR_BENCH_RUN_NONCE": "74d4732621fb4080a00bca8926552943",
+    "TRUESTAR_BENCH_SCRIPT": "bench_cpu.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_cpu.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-07T13:21:03+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 62.84,
+    "temp_c": 28.52,
+    "util_pct": 0.0,
+    "python_gpu_procs": [],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-07T07:21:03-06:00"
+  },
+  "env_end": {
+   "spec_version": 1,
+   "python": "3.12.3",
+   "os": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "git_commit": "97e409928b21e74e764de649a3df3e500fcd45f5",
+   "git_dirty": false,
+   "torch": "2.11.0+cu128",
+   "cuda_runtime": "12.8",
+   "cudnn": 91900,
+   "gpu": "NVIDIA L40S",
+   "sm_count": 142,
+   "gpu_mem_gb": 44.4,
+   "compute_capability": "8.9",
+   "triton": "3.6.0",
+   "driver": "620.70.10",
+   "clock_lock_mhz": 1500.0,
+   "truestar_switches": {
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": "1500",
+    "TRUESTAR_BENCH_GATE": "1",
+    "TRUESTAR_BENCH_GATE_PIDS": "24309:24314",
+    "TRUESTAR_BENCH_PINNED_PID": "24314",
+    "TRUESTAR_BENCH_RUN_NONCE": "74d4732621fb4080a00bca8926552943",
+    "TRUESTAR_BENCH_SCRIPT": "bench_cpu.py"
+   },
+   "verify_mode": "first",
+   "script": "bench_cpu.py",
+   "flags": {
+    "matmul.allow_tf32": false,
+    "float32_matmul_precision": "highest",
+    "matmul.fp32_precision": "ieee",
+    "fp32_precision": "none",
+    "cudnn.allow_tf32": false,
+    "cudnn.conv.fp32_precision": "none",
+    "cudnn.rnn.fp32_precision": "none",
+    "cudnn.benchmark": false,
+    "cudnn.deterministic": false,
+    "matmul.allow_fp16_reduced_precision_reduction": true,
+    "matmul.allow_bf16_reduced_precision_reduction": true,
+    "deterministic_algorithms": false
+   },
+   "gpu_sample": {
+    "time_utc": "2026-12-07T13:22:53+00:00",
+    "sm_mhz": 1500.0,
+    "mem_mhz": 9001.0,
+    "power_w": 63.59,
+    "temp_c": 32.94,
+    "util_pct": 0.0,
+    "python_gpu_procs": [
+     "24314, <local path>"
+    ],
+    "other_gpu_procs": 0
+   },
+   "chicago_time": "2026-12-07T07:22:53-06:00"
+  },
+  "preflight": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "desktop_holders": 0,
+   "own_pids": [
+    24309
+   ],
+   "waited_s": 0.1,
+   "time_utc": "2026-12-07T13:21:02+00:00",
+   "gpulock": {
+    "held": false,
+    "token": null,
+    "slot": null,
+    "holder_matches": false,
+    "open_phase": false,
+    "exclusive": false
+   },
+   "pc_free_mode": {
+    "file": null,
+    "enabled": null
+   },
+   "tf32_pinned_off": true
+  },
+  "end_check": {
+   "ok": true,
+   "gpu": true,
+   "util_pct": 0.0,
+   "busy_limit_pct": 5,
+   "other_holders": [],
+   "waited_s": 0.1,
+   "time_utc": "2026-12-07T13:22:53+00:00"
+  },
+  "tf32_pinned_off": true,
+  "gate": {
+   "kind": "cpu",
+   "group": "S7",
+   "covers": {
+    "eager": "eager",
+    "compile_default": "--require-compile"
+   },
+   "gaps": {},
+   "optional": {}
+  },
+  "exit_status": 0,
+  "run_nonce": "74d4732621fb4080a00bca8926552943",
+  "result_written_this_run": true,
+  "wall_s": 113.281,
+  "rows_from": "file"
+ }
+}

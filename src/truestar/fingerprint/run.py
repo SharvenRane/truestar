@@ -87,6 +87,7 @@ def torch_settings(deterministic: bool, tf32: bool):
 
 
 def current_settings() -> dict:
+    """PyTorch's determinism, cuDNN benchmark and TF32 switches as they stand."""
     cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -204,6 +205,9 @@ def environment() -> dict:
 
 
 def global_settings() -> dict:
+    """The environment settings that change compiled results: the cuBLAS workspace, the tuning mode
+    and budget, and the kernel verify mode.
+    """
     from ..kernel import tune
     from ..kernel import verify as kverify
 
@@ -305,6 +309,22 @@ def _reference(model, xs, case: Case) -> List[torch.Tensor]:
 
 def run_group(case: Case, model, xs, ref, prog, dtype: str, arm: str, batches: Sequence[int],
               log=None) -> dict:
+    """Run one case under one dtype and arm at every batch and hash the results.
+
+    Args:
+        case: the case.
+        model: the model.
+        xs: the inputs at the largest batch; each batch takes their first rows.
+        ref: the float64 reference outputs.
+        prog: the imported program, for the Truestar arms (None when the import failed).
+        dtype: the working dtype.
+        arm: the arm name in ``ARMS``.
+        batches: the batch sizes.
+        log: called with progress lines; None for silence.
+
+    Returns:
+        The group: settings, one row per batch, compile info and configs, or an error.
+    """
     spec = ARMS[arm]
     g = {"case": case.name, "dtype": dtype, "arm": arm, "claim": spec["claim"], "label": spec["label"],
          "truestar_deterministic": spec.get("deterministic"), "rows": [], "error": None}
@@ -394,18 +414,18 @@ def run(cases: Optional[Sequence[str]] = None, dtypes: Optional[Sequence[str]] =
     Raises RuntimeError without a CUDA GPU and ValueError for an unknown case, dtype or arm.
     """
     if not torch.cuda.is_available():
-        raise RuntimeError("truestar fingerprint needs a CUDA GPU")
+        raise RuntimeError("[TS001] truestar fingerprint needs a CUDA GPU")
     was_init = torch.cuda.is_initialized()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     unknown = [c for c in (cases or []) if c not in CASES]
     if unknown:
-        raise ValueError(f"unknown case(s) {', '.join(unknown)}; cases: {', '.join(CASES)}")
+        raise ValueError(f"[TS021] unknown case(s) {', '.join(unknown)}; cases: {', '.join(CASES)}")
     bad = [d for d in (dtypes or []) if d not in DTYPES]
     if bad:
-        raise ValueError(f"unknown dtype(s) {', '.join(bad)}; dtypes: {', '.join(DTYPES)}")
+        raise ValueError(f"[TS021] unknown dtype(s) {', '.join(bad)}; dtypes: {', '.join(DTYPES)}")
     bad = [a for a in (arms or []) if a not in ARMS]
     if bad:
-        raise ValueError(f"unknown arm(s) {', '.join(bad)}; arms: {', '.join(ARMS)}")
+        raise ValueError(f"[TS021] unknown arm(s) {', '.join(bad)}; arms: {', '.join(ARMS)}")
     data_dir = data_dir or os.path.join(tempfile.gettempdir(), "truestar_fingerprint")
     old_cache = os.environ.get("TRUESTAR_CACHE_DIR")
     cache_tmp = tempfile.mkdtemp(prefix="truestar_fp_cache_") if fresh_cache else None

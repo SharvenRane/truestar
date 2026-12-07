@@ -29,6 +29,16 @@ class DataError(IRError):
         message: detail text (str).
     Raises:
         ValueError: when ``code`` is not a data code.
+    Example:
+        from truestar.data import ArraySource, DataError
+
+        try:
+            ArraySource([1, 2, 3], [1, 2])
+        except DataError as e:
+            assert e.code == "TS1381"
+            print(e.code)
+        else:
+            raise AssertionError("arrays of different lengths must be refused")
     """
 
     def __init__(self, code: str, message: str):
@@ -44,4 +54,13 @@ class DataError(IRError):
 
 
 def raise_(code: str, message: str):
+    """Raise a ``DataError``.
+
+    Args:
+        code: the data code.
+        message: the detail.
+
+    Raises:
+        DataError: always.
+    """
     raise DataError(code, message)

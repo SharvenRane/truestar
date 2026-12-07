@@ -32,7 +32,7 @@ def scores_of(out: Any) -> torch.Tensor:
         return out["logits"]
     if isinstance(out, (tuple, list)) and out and isinstance(out[0], torch.Tensor):
         return out[0]
-    raise TypeError(f"decisions: cannot find scores in a {type(out).__name__}; pass scores=")
+    raise TypeError(f"decisions: [TS023] cannot find scores in a {type(out).__name__}; pass scores=")
 
 
 Key = Union[int, str]  # a positional index or a keyword name
@@ -59,25 +59,25 @@ def _batch_plan(args: Tuple, kwargs: Dict[str, Any], batch_args: Sequence[Key],
     "exact" decisions, so it is refused and the caller names it."""
     batch_args = list(batch_args)
     if not batch_args:
-        raise ValueError("decisions: batch_args must name at least one batched input")
+        raise ValueError("decisions: [TS023] batch_args must name at least one batched input")
     items = {i: a for i, a in enumerate(args)}
     items.update(kwargs)
     for k in batch_args:
         if k not in items:
-            raise ValueError(f"decisions: batch_args names {k!r}, which is not an argument of this call")
+            raise ValueError(f"decisions: [TS023] batch_args names {k!r}, which is not an argument of this call")
         if not isinstance(items[k], torch.Tensor) or not items[k].dim():
-            raise ValueError(f"decisions: batched argument {k!r} must be a tensor with a batch dim")
+            raise ValueError(f"decisions: [TS023] batched argument {k!r} must be a tensor with a batch dim")
     B = items[batch_args[0]].shape[0]
     for k in batch_args:
         if items[k].shape[0] != B:
-            raise ValueError(f"decisions: batched argument {k!r} has leading dim {items[k].shape[0]}, not {B}")
+            raise ValueError(f"decisions: [TS023] batched argument {k!r} has leading dim {items[k].shape[0]}, not {B}")
     declared = set(batch_args) | set(unbatched_args)
     for k, v in items.items():
         if k in declared:
             continue
         if any(t.dim() and t.shape[0] == B for t in _tensors(v)):
             where = f"args[{k}]" if isinstance(k, int) else f"keyword {k!r}"
-            raise ValueError(f"decisions: {where} holds a tensor with leading dim {B} (the batch size) and is not "
+            raise ValueError(f"decisions: [TS023] {where} holds a tensor with leading dim {B} (the batch size) and is not "
                              f"declared: name it in batch_args (cut with the rows, like a mask) or in "
                              f"unbatched_args (passed whole, like a table)")
     return B
@@ -198,7 +198,7 @@ def run(model: nn.Module, args: Tuple, kwargs: Optional[Dict[str, Any]] = None, 
     kwargs = kwargs or {}
     B_in = _batch_plan(args, kwargs, batch_args, unbatched_args)
     if samples < MIN_SAMPLES:
-        raise ValueError(f"decisions: samples={samples} is below {MIN_SAMPLES}: with fewer shadow runs the spread "
+        raise ValueError(f"decisions: [TS023] samples={samples} is below {MIN_SAMPLES}: with fewer shadow runs the spread "
                          "estimate is unreliable (docs/DECISIONS.md)")
     t = {}
     t0 = time.perf_counter()
@@ -222,7 +222,7 @@ def run(model: nn.Module, args: Tuple, kwargs: Optional[Dict[str, Any]] = None, 
     lead = plain_scores.shape[:-1]
     B = lead[0] if len(lead) else 1
     if B != B_in:
-        raise ValueError(f"decisions: the scores' leading dim {B} is not the batch size {B_in} of the batched inputs")
+        raise ValueError(f"decisions: [TS023] the scores' leading dim {B} is not the batch size {B_in} of the batched inputs")
     per = max(1, test.decision.numel() // max(1, B))
     final = test.decision.clone()
     kinds = ["probable" if bool(c) else "fragile" for c in test.certified]
@@ -240,7 +240,7 @@ def run(model: nn.Module, args: Tuple, kwargs: Optional[Dict[str, Any]] = None, 
         if tuple(z64.shape) != want:
             # a batched input left whole broadcasts against the cut rows: never return decisions
             # from such scores
-            raise ValueError(f"decisions: the float64 recompute of {len(recomputed)} rows returned scores of shape "
+            raise ValueError(f"decisions: [TS023] the float64 recompute of {len(recomputed)} rows returned scores of shape "
                              f"{tuple(z64.shape)}, not {want}: an input is batched but not named in batch_args")
         z64 = z64.reshape(len(recomputed), per, -1)
         d64 = torch.argmax(z64, dim=-1)
@@ -314,7 +314,7 @@ def audit(model: nn.Module, args: Tuple, kwargs: Optional[Dict[str, Any]] = None
     """
     kwargs = kwargs or {}
     if not 0.0 < rate <= 1.0:
-        raise ValueError(f"decisions: audit rate {rate} must be in (0, 1]")
+        raise ValueError(f"decisions: [TS023] audit rate {rate} must be in (0, 1]")
     B = _batch_plan(args, kwargs, batch_args, unbatched_args)
     k = max(1, int(round(rate * B)))
     g = torch.Generator().manual_seed(seed)

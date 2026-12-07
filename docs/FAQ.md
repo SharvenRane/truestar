@@ -90,7 +90,7 @@ the broad one (changed 2026-11-30). Two different things are easy to mix up:
 1. **`truestar check`** does not need bitwise equality. It asks whether each backend is within a
    stated bound of float64, and names where it is not. That works on any backend PyTorch runs on.
 2. **The compiled executor** gives bitwise equal outputs across GPUs only where it was measured:
-   * float32, `deterministic=True`, TF32 off, PyTorch 2.11, Triton 3.7.1, measured on the 0.2 code ( 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows): an RTX 5070 Ti and a Tesla
+   * float32, `deterministic=True`, TF32 off, PyTorch 2.11, Triton 3.7.1, measured on development code of 2026-11-24 that became 0.1.0 (0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows): an RTX 5070 Ti and a Tesla
      T4 agreed on an MLP, a TransformerEncoderLayer and a Llama style decode step at batch 1, 7, 64
      and 256 (12 of 12 rows; eager PyTorch and torch.compile differed in every row), and a second
      run agreed across A10G, L4, L40S, H100 and an RTX 5060 laptop on the MLP and

@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover - exercised only without Triton
 
 
 def available() -> bool:
+    """True when Triton is installed and a CUDA GPU is visible."""
     return triton is not None and torch.cuda.is_available()
 
 
@@ -90,6 +91,19 @@ def config(C: int, T: int) -> Tuple[int, int]:
 
 
 def forward(x, s0, w, b, width: int, activation: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The causal conv state forward in one Triton launch.
+
+    Args:
+        x: the ``[B, C, T]`` input.
+        s0: the initial state, or None.
+        w: the ``[C, K]`` weights.
+        b: the bias, or None.
+        width: the state width.
+        activation: ``"silu"`` or none.
+
+    Returns:
+        The pair (output, final state).
+    """
     B, C, T = x.shape
     K = w.shape[1]
     y = torch.empty((B, C, T), dtype=x.dtype, device=x.device)

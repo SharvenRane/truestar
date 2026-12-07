@@ -8,6 +8,7 @@ is docs/TRAINING.md; this is the native path.
 ## Use
 
 ```python
+import torch
 import truestar
 from truestar import Tensor, nn, optim
 
@@ -17,6 +18,8 @@ net = nn.Sequential(nn.Linear(32, 128), nn.GELU(), nn.Linear(128, 10))
 def loss(p: net.spec, x: Tensor["B", 32], y: Tensor["B", "i64"]) -> Tensor[()]:
     return nn.cross_entropy(net(p, x), y)
 
+x = torch.randn(16, 32)
+batches = [(x, x[:, :10].argmax(-1))] * 20               # any iterable of (x, y)
 opt = optim.AdamW(lr=optim.warmup_cosine(3e-3, warmup=100, total=5000), weight_decay=0.01)
 step = truestar.train_step(loss, opt, clip=1.0)           # executor="cpu" or "cuda" to compile
 ts = step.init(net.init(seed=0))                          # TrainState(params, opt, step, model_state, amp)

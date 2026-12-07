@@ -104,22 +104,52 @@ def test_underflowing_products_need_the_eta_terms():
     assert any(gamma_only)
 
 
-def test_the_cpu_executor_model_bounds_compiled_linear_layers():
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_the_cpu_executor_model_bounds_compiled_linear_layers(monkeypatch, acc):
+    """The compiled linear layer of each CPU contract against its model: the float32 default
+    against cpu_executor_float32 (the any order float32 radius, gamma_n(2**-24)), and
+    TRUESTAR_CPU_ACC=float64 against cpu_executor_float64 (gamma_n(2**-53) + u |c_hat|);
+    ``cpu_executor`` takes the contract in force. The float64 model does not bound the float32
+    contract's bits: some entry of the default's error exceeds that radius."""
     pytest.importorskip("numba")
     from truestar import ir
     from truestar.compiler import compile_program
+    if acc == "float64":
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    else:
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
     torch.manual_seed(4)
     lin = torch.nn.Linear(300, 6).eval()
     x = torch.randn(5, 300) * 4
     cp = compile_program(ir.import_module(lin, (x,)), "cpu", "float32")
     y = cp([x])[0]
     w, bias = lin.weight.detach(), lin.bias.detach()
-    enc = G.enclose_matmul(x, w.t(), y, bias, model="cpu_executor")
-    rs = ratios(y, enc, exact(x, w.t(), bias))
-    anyo = G.enclose_matmul(x, w.t(), y, bias)          # the generic model holds too, much wider
-    assert (anyo.radius >= enc.radius).all()
-    print(f"\ncpu_executor worst ratio {max(rs):.3f}; any order radius over cpu_executor radius "
+    ex = exact(x, w.t(), bias)
+    model = "cpu_executor_" + acc
+    enc = G.enclose_matmul(x, w.t(), y, bias, model=model)
+    rs = ratios(y, enc, ex)
+    auto = G.enclose_matmul(x, w.t(), y, bias, model="cpu_executor")
+    assert auto.model == model and torch.equal(auto.radius, enc.radius)
+    anyo = G.enclose_matmul(x, w.t(), y, bias)          # the generic model holds too
+    if acc == "float32":
+        assert torch.equal(anyo.radius, enc.radius)
+        tight = G.enclose_matmul(x, w.t(), y, bias, model="cpu_executor_float64")
+        assert any(abs(Fraction(float(y[i, j])) - ex[i][j]) > Fraction(float(tight.radius[i, j]))
+                   for i in range(5) for j in range(6))
+    else:
+        assert (anyo.radius >= enc.radius).all()
+    print(f"\n{model} worst ratio {max(rs):.3f}; any order radius over its radius "
           f"median {float((anyo.radius / enc.radius).median()):.1f}")
+
+
+def test_models_name_both_cpu_contracts(monkeypatch):
+    assert {"cpu_executor", "cpu_executor_float32", "cpu_executor_float64"} <= set(G.MODELS)
+    monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    assert G.constants(300, "cpu_executor") == G.constants(300, "cpu_executor_float32") == G.constants(300)
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    assert G.constants(300, "cpu_executor") == G.constants(300, "cpu_executor_float64") != G.constants(300)
+    with pytest.raises(ValueError, match="TS023"):
+        G.constants(8, "cpu")
 
 
 def test_against_the_opbounds_matmul_bounds():

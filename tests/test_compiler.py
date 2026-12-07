@@ -158,19 +158,45 @@ def test_resnet18_matches_float64(device, dtype):
     # since 2026-11-24 convolution and pooling are Truestar kernels: no torch library kernel is left
     # (it was 22: 20 conv2d, max_pool2d, adaptive_avg_pool2d)
     assert rep.library == []
-    kops = rep.kernel_ops()
+    # On CUDA a small image, or a strided spatial conv on 128 or more channels, is read from a channels
+    # last copy (conv_rules.channels_last_input), for a symbolic batch too since 2026-12-06: a pointwise
+    # kernel the report lists under the conv node it feeds. 64 x 64 images make every image after the
+    # stem small: 16 copies. The copies move values only; the arithmetic is in the other kernels.
+    copies = [e for e in rep.kernels if e["shape"] == "tile" and e["ops"] == ["conv2d"]]
+    assert len(copies) == (16 if device == "cuda" else 0)
+    rest = [e for e in rep.kernels if e not in copies]
+    kops = [op for e in rest for op in e["ops"]]
     # pooling to one cell imports as the mean over a [N, C, H * W] view (shapes03: one reduced axis
     # for any image size, docs/DYNAMIC_SHAPES.md)
-    assert (kops.count("conv2d"), kops.count("max_pool2d"), kops.count("mean")) == (20, 1, 1)
+    convs = {v for e in rest for op, v in zip(e["ops"], e["values"]) if op == "conv2d"}
+    assert (len(convs), kops.count("max_pool2d"), kops.count("mean")) == (20, 1, 1)
     assert (kops.count("batch_norm"), kops.count("relu"), kops.count("add"), kops.count("linear")) == (20, 17, 8, 1)
     # every batch norm is the epilogue of its conv: on the GPU 20 conv kernels, 2 pooling kernels and
     # the linear; the CPU loop nest also takes each downsample conv into its block's residual kernel
-    assert len(rep.kernels) == (23 if device == "cuda" else 20)
+    assert len(rest) == (23 if device == "cuda" else 20)
     if device == "cuda":
-        shapes = [e["shape"] for e in rep.kernels]
+        shapes = [e["shape"] for e in rest]
         assert (shapes.count("contraction"), shapes.count("conv"), shapes.count("window")) == (1, 20, 1)
     text = rep.to_text()
     assert "library kernels (torch): 0" in text and "fallbacks (float64 reference implementation on the CPU): 0" in text
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA plan")
+def test_resnet18_symbolic_batch_plans_like_static():
+    """A program compiled for any batch size runs the kernels of the one compiled for a fixed batch:
+    the channels last copies of small and strided conv inputs depend on the channels and image sizes
+    only (conv_rules._fixed_image). Before 2026-12-06 a symbolic batch read those inputs NCHW in place
+    (23 kernels against the static program's 39)."""
+    torchvision = pytest.importorskip("torchvision")
+    torch.manual_seed(2)
+    model = randomize_norms(torchvision.models.resnet18()).eval()
+    plans = []
+    for prog in (import_model(model, torch.randn(2, 3, 64, 64)),
+                 ir.import_module(model, (torch.randn(2, 3, 64, 64),))):
+        cp = compile_program(prog, "cuda", torch.float32)
+        cp([rnd(2, 3, 64, 64)])
+        plans.append([(e["shape"], tuple(e["ops"])) for e in cp.report.kernels])
+    assert plans[0] == plans[1]
 
 
 # ----------------------------------------------------------------------------- every lowering rule

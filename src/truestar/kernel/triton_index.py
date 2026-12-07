@@ -29,10 +29,12 @@ from typing import Any, Dict, Optional
 
 _lock = threading.Lock()
 _install: Optional[str] = None
+_portable: Optional[str] = None
 _memo: Dict[str, Dict[str, Any]] = {}
 
 
 class Stats:
+    """Counters of the Triton index: hits, misses and fallbacks."""
     def __init__(self):
         self.hits = self.misses = self.fallbacks = 0
 
@@ -40,27 +42,45 @@ class Stats:
 stats = Stats()
 
 
+def _install_ids() -> None:
+    """One walk over the files triton_key() hashes: a local id (path, size and mtime, for this
+    install's index) and a portable one (relative path and size, for the shipped library, whose
+    binaries were built from another copy of the same wheel)."""
+    global _install, _portable
+    import sysconfig
+
+    import triton
+    base = Path(triton.__file__).parent
+    h = hashlib.sha256(f"{triton.__version__}|{base}".encode())
+    hp = hashlib.sha256(f"{triton.__version__}".encode())
+    files = [base / "runtime" / "cache.py"]
+    for sub in ("compiler", "backends", "language"):
+        for dirpath, dirnames, filenames in os.walk(base / sub):
+            dirnames.sort()
+            files += [Path(dirpath) / f for f in sorted(filenames) if f.endswith(".py")]
+    ext = sysconfig.get_config_var("EXT_SUFFIX").split(".")[-1]
+    files.append(base / "_C" / f"libtriton.{ext}")
+    for f in files:
+        s = f.stat()
+        rel = f.relative_to(base).as_posix()
+        h.update(f"{rel}|{s.st_size}|{s.st_mtime_ns};".encode())
+        hp.update(f"{rel}|{s.st_size};".encode())
+    _portable = hp.hexdigest()
+    _install = h.hexdigest()
+
+
 def install_fingerprint() -> str:
     """sha256 over (path, size, mtime) of the files triton_key() hashes, and Triton's version."""
-    global _install
     if _install is None:
-        import sysconfig
-
-        import triton
-        base = Path(triton.__file__).parent
-        h = hashlib.sha256(f"{triton.__version__}|{base}".encode())
-        files = [base / "runtime" / "cache.py"]
-        for sub in ("compiler", "backends", "language"):
-            for dirpath, dirnames, filenames in os.walk(base / sub):
-                dirnames.sort()
-                files += [Path(dirpath) / f for f in sorted(filenames) if f.endswith(".py")]
-        ext = sysconfig.get_config_var("EXT_SUFFIX").split(".")[-1]
-        files.append(base / "_C" / f"libtriton.{ext}")
-        for f in files:
-            s = f.stat()
-            h.update(f"{f.relative_to(base).as_posix()}|{s.st_size}|{s.st_mtime_ns};".encode())
-        _install = h.hexdigest()
+        _install_ids()
     return _install
+
+
+def portable_fingerprint() -> str:
+    """sha256 over (relative path, size) of the files triton_key() hashes, and Triton's version."""
+    if _portable is None:
+        _install_ids()
+    return _portable
 
 
 def _index_dir(triton_dir: str) -> Path:
@@ -115,6 +135,10 @@ def _wrapped(orig, module_digest: str, triton_dir: str):
             stats.hits += 1
             return k
         stats.misses += 1
+        from . import aotlib
+        k = aotlib.load(src, target, options, env_vars)     # built ahead of time, shipped with Truestar
+        if k is not None:
+            return k
         # a worker process compiles it into the same cache (triton_procs: off the GIL), then
         # Triton's own compile() below finds it there; else it compiles here, as before
         try:
@@ -124,6 +148,7 @@ def _wrapped(orig, module_digest: str, triton_dir: str):
             pass
         k = orig(src, target=target, options=options, _env_vars=env_vars)
         _record(key, k, triton_dir)
+        aotlib.record(src, target, options, env_vars, k)    # the library builder only
         return k
 
     compile._truestar_index = True
@@ -194,3 +219,28 @@ def wrap_module(mod, source: str) -> None:
     for v in list(vars(mod).values()):
         if isinstance(v, JITFunction) and getattr(getattr(v, "fn", None), "__module__", None) == mod.__name__:
             wrap(v, digest, triton_dir)
+
+
+_static_digests: Dict[str, str] = {}
+
+
+def wrap_static(fns, module_file: str) -> None:
+    """Index the JITFunctions of a fixed Truestar module (not a generated one: compiler/
+    gather_native.py's kernels, defined when first used), keyed on the sha256 of that module's
+    file, so their compiles go through the index and the shipped ahead of time library
+    (kernel/aotlib.py) as a generated kernel's do. Nothing changes when Triton's cache is not the
+    Truestar managed one: Triton compiles them as before."""
+    from .. import compile_cache
+    try:
+        if not compile_cache.enabled():
+            return
+        triton_dir = os.environ.get("TRITON_CACHE_DIR")
+        if not triton_dir or os.path.abspath(triton_dir) != os.path.abspath(str(compile_cache.triton_dir())):
+            return
+        digest = _static_digests.get(module_file)
+        if digest is None:
+            digest = _static_digests[module_file] = hashlib.sha256(Path(module_file).read_bytes()).hexdigest()
+        for fn in fns:
+            wrap(fn, digest, triton_dir)
+    except Exception:  # noqa: BLE001 (another Triton layout: Triton's own compile)
+        pass

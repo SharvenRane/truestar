@@ -106,10 +106,20 @@ MAX_MODULI = 24
 
 
 def bal_lo(m: int) -> int:
+    """The smallest balanced residue for modulus ``m``: ``-(m // 2)``.
+
+    Args:
+        m: the modulus.
+    """
     return -(m // 2)
 
 
 def bal_hi(m: int) -> int:
+    """The largest balanced residue for modulus ``m``: ``(m - 1) // 2``.
+
+    Args:
+        m: the modulus.
+    """
     return (m - 1) // 2
 
 
@@ -202,6 +212,14 @@ def _f64_bits(x):
 
 
 def round_tf32(x: np.ndarray) -> np.ndarray:
+    """Round float32 values to TF32 (10 fraction bits), as ``tcexact.round_tf32`` does.
+
+    Args:
+        x: the array.
+
+    Returns:
+        The rounded array.
+    """
     from .tcexact import round_tf32 as r
     return r(x)
 
@@ -664,6 +682,7 @@ def _check_cuda(*ts):
 
 @dataclass
 class CrtStats:
+    """Time spent in the CRT GEMMs, in milliseconds, and the number of calls."""
     gemm_ms: float = 0.0
     calls: int = 0
 
@@ -785,6 +804,9 @@ def exact_bits_torch(x, axis: int) -> int:
 
 @dataclass
 class CrtInfo:
+    """What one CRT matmul did: moduli and GEMMs used, bits per operand, entries recomputed natively,
+    the worst ratio of the error bound to float64's guarantee, and the CPU cross check when run.
+    """
     moduli: int
     gemms: int
     bits: int
@@ -796,6 +818,11 @@ class CrtInfo:
     notes: Tuple[str, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> Dict:
+        """The info as a dict, notes as a list.
+
+        Returns:
+            The dict.
+        """
         return dict(self.__dict__, notes=list(self.notes))
 
 

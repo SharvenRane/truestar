@@ -47,7 +47,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 TUNE_VERSION = 1
 # Bumped when triton_backend's default configs or candidates change, so configs tuned over an old
 # search space are looked up under a new key (a plain miss, no warning) and searched again.
-SEARCH_SPACE = 15   # 13: pruned convolution candidates (triton_conv.CONV_GRID); 14: pointwise programs of 512 elements, unrolled short reductions; 15: only order free parameters are timed in every mode (R21-H4)
+SEARCH_SPACE = 16   # 16: half precision chains also time other K blocks (triton_backend.KBLOCK_GRID); 13: pruned convolution candidates (triton_conv.CONV_GRID); 14: pointwise programs of 512 elements, unrolled short reductions; 15: only order free parameters are timed in every mode (R21-H4)
 DEFAULT_BUDGET_S = 30.0
 CLEAR_LEAD = 1.15   # a first round winner this much faster than the runner up is not timed again
 
@@ -62,6 +62,9 @@ class TuneCacheWarning(UserWarning):
 
 @dataclass
 class TuneStats:
+    """Counters of the autotuner in this process: searches, cache hits, rejected cache files,
+    candidates timed, failures, seconds spent and one log record per search.
+    """
     searches: int = 0          # searches run (cache misses)
     cache_hits: int = 0        # configs read back from disk
     rejected: int = 0          # cached files found corrupt or invalid
@@ -71,6 +74,7 @@ class TuneStats:
     log: List[Dict] = field(default_factory=list)  # one record per search
 
     def reset(self):
+        """Zero every counter and clear the log."""
         self.searches = self.cache_hits = self.rejected = self.candidates = self.failed = 0
         self.seconds = 0.0
         self.log = []
@@ -80,6 +84,14 @@ stats = TuneStats()
 
 
 def mode(explicit: Optional[bool] = None) -> str:
+    """The tuning mode: ``on``, ``off`` or ``auto``.
+
+    Args:
+        explicit: True or False forces on or off; None reads ``TRUESTAR_TUNE`` (default ``auto``).
+
+    Returns:
+        The mode.
+    """
     if explicit is True:
         return "on"
     if explicit is False:
@@ -93,6 +105,7 @@ def mode(explicit: Optional[bool] = None) -> str:
 
 
 def budget_seconds() -> float:
+    """The tuning time budget from ``TRUESTAR_TUNE_BUDGET``, or ``DEFAULT_BUDGET_S`` when unset or not a number."""
     try:
         return float(os.environ.get("TRUESTAR_TUNE_BUDGET", DEFAULT_BUDGET_S))
     except ValueError:
@@ -120,6 +133,20 @@ def bucket(env: Dict[str, int], ignore=(), coarse=()) -> List[Tuple[str, int]]:
 
 
 def tune_key(kernel_key: str, env: Dict[str, int], dtypes, device: str, ignore=(), coarse=()) -> str:
+    """The cache key of a tuned config: a hash of the tune version, search space, kernel, size bucket,
+    dtypes, device and Triton version.
+
+    Args:
+        kernel_key: the kernel's key.
+        env: the symbolic sizes.
+        dtypes: the buffer dtypes.
+        device: the device name.
+        ignore: size names left out of the bucket (batch like symbols).
+        coarse: size names bucketed to powers of four.
+
+    Returns:
+        32 hex digits.
+    """
     try:  # CPU only installs have no triton: tuning there must not need it
         import triton
         triton_version = triton.__version__
@@ -132,11 +159,20 @@ def tune_key(kernel_key: str, env: Dict[str, int], dtypes, device: str, ignore=(
 
 
 def tune_dir() -> Path:
+    """The directory of tuned configs, ``<cache>/triton/tune``."""
     from .compiler import cache_dir
     return cache_dir() / "triton" / "tune"
 
 
 def path_for(key: str) -> Path:
+    """The file of the tuned config under ``key``.
+
+    Args:
+        key: the tune key.
+
+    Returns:
+        The path.
+    """
     return tune_dir() / f"{key}.json"
 
 
@@ -198,6 +234,15 @@ def peek(key: str, check: Callable[[Dict], Optional[str]]) -> Optional[Dict]:
 
 
 def store(key: str, cfg: Dict, record: Dict):
+    """Write a tuned config record with its digest, through a temporary file replaced atomically.
+
+    When another process holds the file, its record stands and this one is dropped.
+
+    Args:
+        key: the tune key.
+        cfg: the config.
+        record: the search record stored with it.
+    """
     d = tune_dir()
     d.mkdir(parents=True, exist_ok=True)
     rec = dict(record, version=TUNE_VERSION, key=key, config=cfg, digest=_digest(key, cfg))
@@ -216,12 +261,22 @@ def _bench(fn, rep_ms: float, stat: str = "median") -> float:
     return float(triton.testing.do_bench(fn, warmup=2, rep=rep_ms, return_mode=stat))
 
 
+def usable_cpus() -> int:
+    """The CPUs this process may run on (its affinity mask: taskset, a container's cpuset), else
+    os.cpu_count(). Worker pools sized on os.cpu_count() alone ran 8 Lumen prebuild and 8 Triton
+    compile workers on 8 allowed CPUs of a 16 CPU machine (2026-12-06)."""
+    try:
+        return len(os.sched_getaffinity(0)) or (os.cpu_count() or 2)
+    except (AttributeError, OSError):
+        return os.cpu_count() or 2
+
+
 def _workers() -> int:
     try:
         n = int(os.environ.get("TRUESTAR_TUNE_WORKERS", "0"))
     except ValueError:
         n = 0
-    return n if n > 0 else max(1, min(8, (os.cpu_count() or 2) - 1))
+    return n if n > 0 else max(1, min(8, usable_cpus() - 1))
 
 
 def search(make_launch: Callable[[Dict], Tuple[Callable[[], None], Callable[[], None]]],

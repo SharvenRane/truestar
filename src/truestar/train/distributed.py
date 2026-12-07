@@ -25,7 +25,7 @@ def _numel(v: Value) -> int:
     for d in v.type.shape:
         if not isinstance(d, int):
             raise IRError(f"data parallel bucket: {v.ref} has symbolic shape {v.type}; gradients of "
-                          "trainable params always have fixed shapes, so this is an internal error")
+                          "trainable params always have fixed shapes, so this is an internal error", code="TS2215")
         n *= d
     return n
 

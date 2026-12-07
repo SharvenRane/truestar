@@ -171,7 +171,8 @@ class _Batcher:
             ins = [None if x is None else self.env[id(x)] for x in node.inputs]
             batched = any(p is not None and p[1] for p in ins)
             if node.op in UNDEFINED and (batched or node.op in RANDOM_OPS):
-                raise UnsupportedOpError(f"batched cannot batch {node.op} ({_where(node)}): {UNDEFINED[node.op]}")
+                raise UnsupportedOpError(f"batched cannot batch {node.op} ({_where(node)}): {UNDEFINED[node.op]}",
+                                         code="TS2216")
             if not batched and node.op not in RANDOM_OPS:
                 if all(p is None or p[0] is x for p, x in zip(ins, node.inputs)):
                     self.e.append(node)
@@ -197,7 +198,7 @@ class _Batcher:
                     f"batched has no batching rule for IR op {node.op!r} ({_where(node)}). Every IR op must be "
                     "classified in truestar/ir/batching.py: give it a rule, or add it to LOOP_FALLBACK when it is a "
                     "pure deterministic op (an exact per element loop), or to RANDOM_OPS with a per element "
-                    "key rule when it draws random numbers")
+                    "key rule when it draws random numbers", code="TS2216")
             if len(outs) != len(node.outputs):
                 raise IRError(f"internal error: the batching rule of {node.op} returned {len(outs)} values "
                               f"for {len(node.outputs)}")
@@ -348,6 +349,18 @@ def batched(program: Any, in_axes: Union[int, None, Sequence, Dict[str, Optional
 
     The new program verifies, and every node is checked to give the original type with the batch
     dim in front. Raises UnsupportedOpError naming the op where batching is undefined.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sumsq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+        many = ir.batched(prog)
+        xs = torch.tensor([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]])
+        (y,) = ir.run(many, xs)
+        assert torch.equal(y, torch.tensor([14.0, 56.0], dtype=torch.float64))
+        print(y)
     """
     prog = as_program(program)
     in_names = [v.name for v in prog.inputs]
@@ -910,7 +923,8 @@ def _random(bt: _Batcher, n: Node, ins):
     if n.op in ("random", "random_batched"):
         # a per element key or stream, or ``batched`` of ``batched``: the same definition, one element at a time
         return bt.loop_fallback(n, ins, append_index=True)
-    raise UnsupportedOpError(f"batched has no per element key rule for the random op {n.op} ({_where(n)})")
+    raise UnsupportedOpError(f"batched has no per element key rule for the random op {n.op} ({_where(n)})",
+                             code="TS2216")
 
 
 # ----------------------------------------------------------------------------- control flow

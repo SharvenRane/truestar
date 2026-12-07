@@ -104,6 +104,8 @@ A replayed step did not reproduce its recorded bits (raised by :meth:`TrainRepla
 Args:
     message: the error text.
     step: the step that did not reproduce (-1 for a corrupted file or blob on disk), kept as ``.step``.
+Attributes:
+    code: TS2260.
 ```
 
 ## ReplayReport

@@ -27,12 +27,20 @@ F64 = torch.float64
 
 
 class RotationError(ValueError):
-    """TS1022: a rotation was asked for a size or a model layout this pass does not support."""
+    """TS1022: a rotation was asked for a size or a model layout this pass does not support.
+
+    Args:
+        message: the error text, starting with [TS1022] and naming the size or layout refused.
+    """
     code = "TS1022"
 
 
 class RotationRefusedError(RotationError):
-    """TS1024: a rotated model was given to a format the rotation measurably makes worse."""
+    """TS1024: a rotated model was given to a format the rotation measurably makes worse.
+
+    Args:
+        message: the error text, starting with [TS1024] and naming the format refused.
+    """
     code = "TS1024"
 
 
@@ -47,7 +55,13 @@ def _is_prime(q: int) -> bool:
 
 def factor(n: int) -> Tuple[int, int]:
     """(m, p) with n = m p, p a power of two and m 1 or q + 1 for a Paley prime q (q = 3 mod 4),
-    choosing the smallest m. Raises RotationError when no such split exists."""
+    choosing the smallest m. Raises RotationError when no such split exists.
+
+    Args:
+        n: the Hadamard order, a positive int.
+    Returns:
+        The pair (m, p), two ints.
+    """
     if n < 1:
         raise RotationError(f"[TS1022] a Hadamard order must be positive, got {n}")
     p = 1
@@ -106,13 +120,29 @@ def _hadamard_cpu(n: int) -> torch.Tensor:
 
 
 def hadamard(n: int, device=None) -> torch.Tensor:
-    """The +1 / -1 Hadamard matrix of order n (float64), H H^T = n I."""
+    """The +1 / -1 Hadamard matrix of order n (float64), H H^T = n I.
+
+    Built on the CPU and cached (32 orders); raises RotationError for an order ``factor`` refuses.
+
+    Args:
+        n: the order, a positive int.
+        device: where to move the matrix, a torch device, str or None, default None (the CPU).
+    Returns:
+        A float64 tensor [n, n].
+    """
     h = _hadamard_cpu(n)
     return h if device is None else h.to(device)
 
 
 def orthogonal_hadamard(n: int, device=None) -> torch.Tensor:
-    """H / sqrt(n): an orthogonal matrix (float64)."""
+    """H / sqrt(n): an orthogonal matrix (float64).
+
+    Args:
+        n: the order, a positive int.
+        device: where to put the matrix, a torch device, str or None, default None (the CPU).
+    Returns:
+        A float64 tensor [n, n].
+    """
     return hadamard(n, device) / math.sqrt(n)
 
 
@@ -122,7 +152,15 @@ def walsh(x: torch.Tensor, normalize: bool = True, dtype=F64) -> torch.Tensor:
     divided by sqrt(n) when ``normalize``.
 
     For n a power of two the butterflies only add and subtract, so on inputs whose sums fit
-    53 bits (any float16 or bfloat16 row whose exponent spread is below 2^38) the result is exact."""
+    53 bits (any float16 or bfloat16 row whose exponent spread is below 2^38) the result is exact.
+
+    Args:
+        x: the input, a tensor whose last dim n is an order ``factor`` accepts.
+        normalize: divide by sqrt(n), a bool, default True.
+        dtype: the dtype of the computation and of the result, a torch.dtype, default torch.float64.
+    Returns:
+        A tensor of ``x``'s shape in ``dtype``.
+    """
     n = x.shape[-1]
     m, p = factor(n)
     if m == 2:

@@ -295,6 +295,11 @@ def _ref_state_jvp(attrs, args, shape):
 
 
 def register_grad(grad_rule) -> None:
+    """Register the gradient rule of ``linear_attention``: one ``linear_attention_vjp`` per operand needing one.
+
+    Args:
+        grad_rule: the decorator factory of the gradient rule table.
+    """
     @grad_rule("linear_attention")
     def _grad(e, n, g):
         """One ``linear_attention_vjp`` per operand that needs a cotangent."""
@@ -320,6 +325,11 @@ def register_grad_multi(rules: dict) -> None:
 
 
 def register_pushforward(pushforward_rule) -> None:
+    """Register the forward mode rules of ``linear_attention`` and ``linear_attention_state``.
+
+    Args:
+        pushforward_rule: the decorator factory of the forward mode rule table.
+    """
     @pushforward_rule("linear_attention_state")
     def _jvp_state(e, n, ts):
         ts = list(ts) + [None] * (6 - len(ts))
@@ -337,10 +347,20 @@ def register_pushforward(pushforward_rule) -> None:
 
 
 def register_batching(loop_fallback: set) -> None:
+    """Register the linear attention ops as batched by a loop over the batch.
+
+    Args:
+        loop_fallback: the set of ops batched by a loop; the ops are added to it.
+    """
     loop_fallback.update(OPS + STATE_OPS + ANCHORED_OPS)
 
 
 def register_import(aten) -> None:
+    """Register the importers of ``torch.ops.truestar.linear_attention`` and ``linear_attention_state``.
+
+    Args:
+        aten: the decorator factory of the importer table.
+    """
     @aten("truestar.linear_attention.default")
     def _import(c, a):
         """torch.ops.truestar.linear_attention (truestar/linattn/torch_op.py), produced by the

@@ -290,6 +290,21 @@ def test_direct_launch_is_on_for_the_version_it_was_written_for(monkeypatch):
     assert got is not None and len(got) == 5
 
 
+def test_direct_launch_on_triton_3_8_unless_its_sanitizer_is_on(monkeypatch):
+    """Triton 3.8.0's launcher issues the same C launch as 3.7.1's when it has no scratch and its
+    sanitizer is off; with the sanitizer on (gsan_enabled) it adds an argument and a sync, so the
+    lean path keeps Triton's launcher."""
+    from truestar.kernel import compiler as KC
+    assert "3.8.0" in KC.DIRECT_LAUNCH_VERSIONS
+    got = _direct_with(monkeypatch, "3.8.0", _FakeRun())
+    assert got is not None and len(got) == 5
+
+    class Gsan(_FakeRun):
+        gsan_enabled = True
+    Gsan.__name__ = "CudaLauncher"
+    assert _direct_with(monkeypatch, "3.8.0", Gsan()) is None
+
+
 @gpu
 def test_llama_plain_steps_keep_the_bits_of_the_unbound_launches():
     """The bench Llama (fused cross entropy head, attention, in place AdamW): four plain steps on the

@@ -209,3 +209,116 @@ def test_fused_update_replays_on_a_cpu_tape_with_the_same_bits(monkeypatch):
     for k, (a, b) in enumerate(zip(taped, plain)):
         for j, (x, y) in enumerate(zip(a, b)):
             assert x == y, (k, j)
+
+
+def test_nonfinite_flag_kernel_launches_from_the_tape(monkeypatch):
+    """The monitor's non finite flag (a scalar kernel whose bool result is a program output) runs
+    as its own tape op (10) with a new result on every call, not through Step.run; every output,
+    the flag of the edge value states (True) and of the ordinary steps (False) included, has the
+    bits of the ordinary loop."""
+    from truestar.compiler import cpu_tape as CT
+    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    taped, cp, _ = _run(monkeypatch, None, checked=True)
+    tapes = [t for t in cp.plan._tapes.values() if isinstance(t, CT.Tape)]
+    assert len(tapes) == 1
+    ops = tapes[0].ops
+    flags = [op for op in ops if op[0] == 10]
+    assert flags, [op[0] for op in ops]
+    assert not [op[1].name for op in ops if op[0] == 0 and type(op[1]) is R.KernelStep
+                and op[1].true_slot is not None]
+    # the flag kernel replays from the lean ops, or from the deferred flag's ops (_flag_cone)
+    assert any(op[0] == 10 for op in tapes[0].lean + (tapes[0].cone[0] if tapes[0].cone else []))
+    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    plain, _, _ = _run(monkeypatch, None, checked=True)
+    assert len(taped) == len(plain) == 6
+    for k, (a, b) in enumerate(zip(taped, plain)):
+        for j, (x, y) in enumerate(zip(a, b)):
+            assert x == y, (k, j)
+    # the edge value states set the flag (output 2), the ordinary ones do not
+    assert [np.frombuffer(r[2], dtype=np.bool_)[0] for r in taped[3:]] == [True, True, True]
+
+
+def _overflow_state():
+    """A state whose weight gradient is finite with a square that overflows float32: x's column 3
+    is 1e25 and its weight column zero, so the forward is finite, the norm infinite, the flag False."""
+    params = NET.init(seed=0)
+    w = params["0"]["w"].clone()
+    w[:, 3] = 0.0
+    g = torch.Generator().manual_seed(3)
+    x, y = torch.randn(B, IN, generator=g), torch.randn(B, OUT, generator=g)
+    x[:, 3] = 1e25
+    return {"0": {"w": w, "b": params["0"]["b"]}}, (x, y)
+
+
+def test_nonfinite_flag_is_deferred_on_the_tape_with_the_same_bits(monkeypatch):
+    """The monitor's flag and the row flag kernels only it reads are deferred on a CPU tape
+    (compiler/cpu_tape.py _flag_cone): a replay whose loss and norm are finite gives the flag
+    kernel's False without running them; one where either is not runs them. Every output of the
+    chained steps (deferred), of the edge value states (flag True: they run) and of a finite
+    gradient whose square overflows (norm inf, flag False: they run) has the bits of the ordinary
+    loop (TRUESTAR_CPU_TAPE=0)."""
+    from truestar.compiler import cpu_tape as CT
+    ran = []
+    real = CT._run_ops
+
+    def counted(ops, env, rt):
+        ran.append(len(ops))
+        return real(ops, env, rt)
+
+    monkeypatch.setattr(CT, "_run_ops", counted)
+    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "1")
+    taped, cp, _ = _run(monkeypatch, None, checked=True)
+    assert cp.plan.finite_flag == (2, (0, 1))
+    tapes = [t for t in cp.plan._tapes.values() if isinstance(t, CT.Tape)]
+    assert len(tapes) == 1 and tapes[0].cone is not None
+    deferred = tapes[0].cone[0]
+    # the flag kernel (op 10) and the weight's row flags; none of them in the ordinary replay
+    assert len(deferred) >= 2 and any(op[0] == 10 for op in deferred), [op[0] for op in deferred]
+    assert not any(op[0] == 10 for op in tapes[0].lean)
+    n = len(deferred)
+    # calls 2 and 3 of the chain replay the tape with a finite loss and norm: no deferred ops run;
+    # the three edge value states run them
+    assert ran.count(n) == 3, ran
+    monkeypatch.setenv("TRUESTAR_CPU_TAPE", "0")
+    plain, cp0, _ = _run(monkeypatch, None, checked=True)
+    assert cp0.plan._tapes is False
+    assert len(taped) == len(plain) == 6
+    for k, (a, b) in enumerate(zip(taped, plain)):
+        for j, (x, y) in enumerate(zip(a, b)):
+            assert x == y, (k, j)
+    assert [np.frombuffer(r[2], dtype=np.bool_)[0] for r in taped[3:]] == [True] * 3
+
+
+def test_deferred_flag_runs_when_the_norm_overflows(monkeypatch):
+    """A finite gradient whose square overflows: the norm is infinite, the flag False, the step
+    applied; the tape runs the deferred flag kernels and gives the ordinary loop's bits."""
+    from truestar.compiler import cpu_tape as CT
+    params, batch = _overflow_state()
+    outs = {}
+    for tape in ("1", "0"):
+        monkeypatch.setenv("TRUESTAR_CPU_TAPE", tape)
+        monkeypatch.delenv("TRUESTAR_VERIFY", raising=False)
+        step = truestar.train_step(_loss, optim.AdamW(lr=1e-3, weight_decay=0.01),
+                                   executor=CompiledExecutor("cpu", "float32"))
+        g = torch.Generator().manual_seed(5)
+        ts = step.init(NET.init(seed=1))
+        for _ in range(3):     # checked first call, the ordinary loop, the call that makes the tape
+            ts, _ = step(ts, torch.randn(B, IN, generator=g), torch.randn(B, OUT, generator=g))
+        ts0 = step.init(params)
+        res = []
+        for _ in range(2):
+            new, r = step(ts0, *batch)
+            assert r.grad_norm == float("inf") and not r.skipped
+            res.append([_bits(new.params["0"][k]) for k in ("w", "b")]
+                       + [_bits(new.opt[s]["0"][k]) for s in ("m", "v") for k in ("w", "b")])
+        cp = step._run
+        # a finite call through the program itself: every output (the deferred flag's False too)
+        # with the ordinary loop's dtype, shape, strides and bits
+        fin = cp(step._inputs(ts, (torch.randn(B, IN, generator=g), torch.randn(B, OUT, generator=g)), {}))
+        assert not bool(fin[2])
+        res.append([(o.dtype, tuple(o.shape), o.stride(), _bits(o)) for o in fin])
+        if tape == "1":
+            tapes = [t for t in cp.plan._tapes.values() if isinstance(t, CT.Tape)]
+            assert len(tapes) == 1 and tapes[0].cone is not None
+        outs[tape] = res
+    assert outs["1"] == outs["0"]

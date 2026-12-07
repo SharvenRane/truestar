@@ -63,6 +63,7 @@ class Order32:
 
     @property
     def kstep(self) -> int:
+        """K elements per rounded step: 1 for the fma chain, 8 for a TF32 MMA."""
         return 1 if self.kind == "fma" else 8
 
     def __str__(self):
@@ -180,17 +181,30 @@ class SgemmConfig:
 
     @property
     def GY(self) -> int:
+        """Thread rows of the block, ``BM // TM``."""
         return self.BM // self.TM
 
     @property
     def GX(self) -> int:
+        """Thread columns of the block, ``BN // TN``."""
         return self.BN // self.TN
 
     @property
     def threads(self) -> int:
+        """Threads per block, ``GX * GY``."""
         return self.GX * self.GY
 
     def check(self, b_layout: str):
+        """Refuse a config the float32 FMA kernel cannot run.
+
+        Args:
+            b_layout: the layout of B, ``"kn"`` or ``"nk"``.
+
+        Raises:
+            Unsupported: TS1600 when the block is not divisible by the register block, the thread count
+                is not whole warps up to 1024, BK, BN or TN do not fit the body, there are fewer than 2
+                stages, maxreg is outside 32 to 255, or the schedule is one measured to spill registers.
+        """
         if self.TM < 1 or self.TN < 1 or self.BM % self.TM or self.BN % self.TN:
             raise Unsupported("TS1600", f"{self}: block not divisible by the register block")
         if self.threads % 32 or not 32 <= self.threads <= 1024:
@@ -216,6 +230,14 @@ class SgemmConfig:
         _whole_slots(self, self.threads)
 
     def smem_bytes(self, b_layout: Optional[str] = None) -> int:
+        """The shared memory this config needs.
+
+        Args:
+            b_layout: the layout of B; None for the default.
+
+        Returns:
+            The bytes.
+        """
         return smem_bytes(self, b_layout)
 
     def __str__(self):
@@ -231,6 +253,17 @@ class SgemmConfig:
 
 
 def check_tf32(cfg: GemmConfig, b_layout: str):
+    """Refuse a config the TF32 MMA kernel cannot run.
+
+    Args:
+        cfg: the GEMM config.
+        b_layout: the layout of B, ``"kn"`` or ``"nk"``.
+
+    Raises:
+        Unsupported: TS1600 when the block is not divisible by the warp grid, the warp tile is not a
+            multiple of 16 x 8, BK or BN do not fit, there are fewer than 2 stages or more than 16
+            warps, or the schedule is one measured to spill registers.
+    """
     BM, BN, BK, WM, WN = cfg.BM, cfg.BN, cfg.BK, cfg.WM, cfg.WN
     if BM % WM or BN % WN:
         raise Unsupported("TS1600", f"{cfg}: block not divisible by the warp grid")
@@ -783,6 +816,15 @@ def split_workspace_elems(M: int, N: int, K: int, a_layout: str) -> int:
 
 
 def order_of(a_layout: str, K: int) -> str:
+    """The declared accumulation order of a float32 FMA contraction, as text.
+
+    Args:
+        a_layout: the layout of A, ``"mk"`` or ``"km"``.
+        K: the summed length.
+
+    Returns:
+        A split K order for a ``km`` A longer than ``SPLIT_KM``, else the plain ascending fma chain.
+    """
     if a_layout == "km" and K > SPLIT_KM:
         return (f"split_k(chunk={SPLIT_KM}, part=fma_chain(k=ascending, init=+0, pad=none), "
                 f"combine=left_to_right_add)")
@@ -977,6 +1019,9 @@ def generate(cfg, kind: str, b_layout: str = "kn", epi: Epilogue = PLAIN,
 
 @dataclass
 class Gemm32Kernel:
+    """A built float32 Lumen GEMM: its config, kind, layout, epilogue, target arch, PTX, the build
+    record and, once loaded, the CUDA function, launcher and module.
+    """
     cfg: object
     kind: str
     b_layout: str
@@ -990,6 +1035,15 @@ class Gemm32Kernel:
     smem: int = 0
 
     def grid(self, M: int, N: int) -> int:
+        """The number of blocks for an M x N output.
+
+        Args:
+            M: rows.
+            N: columns.
+
+        Returns:
+            The block count.
+        """
         if isinstance(self.cfg, GemvConfig):
             return self.cfg.grid(M, N)
         return -(-M // self.cfg.BM) * -(-N // self.cfg.BN)
@@ -1192,6 +1246,14 @@ AUTO_MID = (
     SgemmConfig(32, 32, 64, 4, 4, 2, body="v2"), SgemmConfig(32, 32, 64, 4, 4, 3, body="v2"),
     SgemmConfig(16, 64, 64, 2, 4, 2, body="v2"), SgemmConfig(16, 64, 128, 2, 4, 2, body="v2"),
     SgemmConfig(16, 32, 256, 2, 4, 2, body="v2"), SgemmConfig(32, 16, 128, 4, 2, 2, body="v2"),
+    # 12-07 (L40S, 1500 MHz, gpu_time, M = 64, the same MLP; a sweep of 606 v2 schedules of 64 to 256
+    # threads, every one bitwise equal to the default): 2 columns per thread put 64 to 128 blocks of
+    # 256 threads on the 142 SMs. K 1024 N 2048 23.1 us (was 25.6 for the best of this list), K 2048
+    # N 2048 42.2 (45.6), K 2048 N 1000 28.7 (33.0). B stored [N, K] only (check() refuses TN 2 for
+    # [K, N] and the timing loop skips them there)
+    SgemmConfig(32, 32, 32, 4, 2, 2, body="v2"), SgemmConfig(32, 32, 128, 4, 2, 2, body="v2"),
+    SgemmConfig(32, 32, 64, 4, 2, 2, body="v2"), SgemmConfig(16, 64, 32, 4, 2, 3, body="v2"),
+    SgemmConfig(16, 32, 128, 2, 2, 2, body="v2"), SgemmConfig(32, 16, 128, 2, 2, 2, body="v2"),
 )
 
 
@@ -1386,6 +1448,11 @@ def prefetch_tune(a, b, b_layout: str = "kn", precision: str = "strict", bias=No
     return started
 
 
+def _cpus() -> int:
+    from ..kernel.tune import usable_cpus
+    return usable_cpus()
+
+
 # GEMMs the dry run started prebuilds for and no call has timed yet: autotune key -> (prebuild key,
 # device, operand shapes and strides, layout, epilogue). tune_ahead times them while the calling
 # thread would only wait.
@@ -1518,7 +1585,7 @@ def _prebuild_loop(q) -> None:
             if left[j] == 0:
                 evs[j].set()
         try:
-            n = max(2, min(len(first[2]), (os.cpu_count() or 2) - 1, 8))
+            n = max(2, min(len(first[2]), _cpus() - 1, 8))
             _pool_run(jobs_of(first, False), n, more=more, done=done)
         except Exception:  # noqa: BLE001 (autotune's own prebuild builds what is missing)
             pass
@@ -1547,7 +1614,7 @@ def _prebuild(cfgs, kind: str, b_layout: str, epi: Epilogue, device: int, a_layo
         ev.wait(600)
         return
 
-    n = max(1, min(len(todo), (os.cpu_count() or 2) - 1, 8))
+    n = max(1, min(len(todo), _cpus() - 1, 8))
     if prebuild_mode() == "procs" and n > 1 and os.name != "nt" and _prebuild_procs(todo, kind, b_layout, epi, arch, a_layout, n):
         return
 
@@ -1734,6 +1801,23 @@ def _payloads(todo, kind, b_layout, epi, arch, a_layout, cache=None) -> list:
     return [(d, pa, c, kind, b_layout, epi, arch, a_layout) for c in order]
 
 
+def start_prebuild_pool() -> None:
+    """Start the prebuild workers now, while the program still compiles (kernel/compiler.py, at
+    the first kernel a library slot can take), so their start (a Python process importing the
+    generator and NumPy each) overlaps the compile instead of the first call's first prebuild: mlp
+    cold first result on the 8 vCPU L40S box, 2026-12-06. The same pool _pool_run starts: the same
+    size, the same workers, the same jobs later; nothing when the prebuild would not use them."""
+    import atexit
+    import os
+    global _pool
+    if prebuild_mode() != "procs" or os.name == "nt" or not gemm.disk_cache_on() or gemm.ptxas() is None:
+        return
+    with _pool_lock:
+        if _pool is None:
+            atexit.register(close_prebuild_pool)
+            _pool = _Pool(min((os.cpu_count() or 2) - 1, 8))
+
+
 def _pool_run(jobs, n, more=None, done=None) -> bool:
     """Run worker jobs in the process's pool (started here the first time). False: no worker
     could start."""
@@ -1744,7 +1828,7 @@ def _pool_run(jobs, n, more=None, done=None) -> bool:
         if _pool is None or not _pool.procs:
             if _pool is None:
                 atexit.register(close_prebuild_pool)
-            _pool = _Pool(max(n, min((os.cpu_count() or 2) - 1, 8)))
+            _pool = _Pool(max(n, min(_cpus() - 1, 8)))
         if not _pool.procs:
             return False
         handed = [len(jobs)]
@@ -1869,6 +1953,21 @@ def buildable(cfg, kind: str, b_layout: str, epi: Epilogue, device: int, a_layou
 
 def pick_config(kind: str, M: int, N: int, K: int, sms: int = 58, b_layout: str = "kn",
                 a_layout: str = "mk"):
+    """The config for a GEMM shape: a tuned one when known, else a default chosen from the block count
+    against the SM count.
+
+    Args:
+        kind: ``"fma"`` or ``"tf32"``.
+        M: rows.
+        N: columns.
+        K: the summed length.
+        sms: the SM count of the GPU.
+        b_layout: the layout of B.
+        a_layout: the layout of A.
+
+    Returns:
+        The config.
+    """
     t = _tuned.get((kind, M, N, K))
     if t is not None and (a_layout == "mk" or getattr(t, "body", "") == "v2" and t.TM % 4 == 0):
         return t
@@ -1906,7 +2005,7 @@ def _operands(a, b, b_layout, precision, bias, residual, out, pointers: bool = T
     so meta tensors are fine (``takes``)."""
     import torch
     if precision not in PRECISIONS:
-        raise ValueError(f"precision {precision!r} (strict or tf32)")
+        raise ValueError(f"[TS023] precision {precision!r} (strict or tf32)")
     kind = PRECISIONS[precision]
     for t, name in ((a, "a"), (b, "b"), (bias, "bias"), (residual, "residual"), (out, "out")):
         if t is not None and t.dtype != torch.float32:
@@ -1931,7 +2030,7 @@ def _operands(a, b, b_layout, precision, bias, residual, out, pointers: bool = T
     else:
         raise Unsupported("TS1600", f"b_layout {b_layout!r} (kn or nk)")
     if K != K2:
-        raise ValueError(f"inner sizes differ: {K} and {K2}")
+        raise ValueError(f"[TS023] inner sizes differ: {K} and {K2}")
     if K % 4 or N % 4:
         raise Unsupported("TS1600", f"K and N must be multiples of 4 (got K={K}, N={N})")
     if M * N > I32_MAX:                    # the combine indexes M x N outputs in 32 bit
@@ -2011,6 +2110,8 @@ def matmul(a, b, b_layout: str = "kn", precision: str = "strict", bias=None, res
     if K == 0:                             # acc = +0.0 everywhere: the epilogue alone, no launch
         if gelu:
             raise Unsupported("TS1600", "K = 0 with the GELU epilogue")
+        if residual is not None and residual.untyped_storage().data_ptr() == out.untyped_storage().data_ptr():
+            residual = residual.clone()    # the output may be the residual (memory planner, in place)
         out.zero_()
         if bias is not None:
             out.add_(bias)

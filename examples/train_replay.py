@@ -6,8 +6,10 @@ A small MLP trains 16 AdamW steps through `truestar.train.Trainer` (float64 refe
 recorded by `TrainReplay` into runs/a with a snapshot every 5 steps. The script rewinds to step 11
 and checks the state hash is the one recorded there, replays every step and compares the bits,
 then branches at step 8 with half the learning rate and lets `diff` name the first divergent step
-and input. Exits 1 if any check fails. CPU only.
+and input. Exits 1 if any check fails. CPU only. A rerun starts runs/a over (a recording that
+already holds steps refuses new ones from step 0).
 """
+import shutil
 import sys
 
 import torch
@@ -32,6 +34,7 @@ def main():
     g = torch.Generator().manual_seed(7)
     data = [(torch.randn(8, 6, generator=g, dtype=F64), torch.randn(8, 3, generator=g, dtype=F64))
             for _ in range(16)]
+    shutil.rmtree("runs/a", ignore_errors=True)
     tm = TrainReplay(trainer(1e-2), "runs/a", snapshot_every=5)
     for x, y in data:
         tm.step(x, y)

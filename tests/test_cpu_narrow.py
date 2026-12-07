@@ -122,13 +122,16 @@ def test_narrow_form_catches_a_planted_order_change():
     _same(c, _ref(a, w), "order")
 
 
-def test_a_classifier_head_kernel_gives_the_loop_nest_bits(monkeypatch):
-    """The generated kernel of y = x w^T + b with 10 columns calls contract (narrow form) and
-    gives the plain loop nests' bits (TRUESTAR_CPU_TILE=0), NaN and float32 overflow included
-    (the first call's check against float64 is off: an overflow to inf is the point here)."""
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_a_classifier_head_kernel_gives_the_loop_nest_bits(monkeypatch, acc):
+    """The generated kernel of y = x w^T + b with 10 columns calls contract (narrow form; under
+    the float32 contract kernel/cpu_mm32.mm32, its swapped roles) and gives the plain loop nests'
+    bits (TRUESTAR_CPU_TILE=0) of its contract, NaN and float32 overflow included (the first call's
+    check against float64 is off: an overflow to inf is the point here)."""
     import torch
     from truestar import kernel as K
     monkeypatch.setenv("TRUESTAR_VERIFY", "0")
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     M, KD, N = K.sym("M"), 1024, 10
     x, w, b = K.buffer("x", (M, KD)), K.buffer("w", (N, KD)), K.buffer("b", (N,))
     i, j, r = K.axis("i", M), K.axis("j", N), K.axis("r", KD)
@@ -139,7 +142,8 @@ def test_a_classifier_head_kernel_gives_the_loop_nest_bits(monkeypatch):
         fs.append(K.compile(k, "cpu"))
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
     old, new = fs
-    assert "_sh.contract(" in new.art.source and "_sh.contract" not in old.art.source
+    form = "_sh.contract(" if acc == "float64" else "_mm.mm32("
+    assert form in new.art.source and form not in old.art.source
     g = torch.Generator().manual_seed(4)
     for m in (64, 33, 100):
         xv, wv, bv = torch.randn(m, KD, generator=g), torch.randn(N, KD, generator=g), torch.randn(N, generator=g)

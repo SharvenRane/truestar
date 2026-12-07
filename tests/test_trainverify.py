@@ -194,8 +194,17 @@ def test_an_injected_bug_is_refused(bug, base, watch):
     s = strict_verdict(cp_good, lst, outs)         # the derived bound alone: refused, every bug
     assert watch in s and not s[watch], s
     v = verdict(cp_good, lst, outs)                # end_to_end="bar": the bar, then the derived bound over it
-    if bug is AdamWWrongDecaySign or (bug == "cast" and base is T.AdamW):
-        assert v[watch]     # within the fixed bar (decay sign 2e-5, bar 5.3e-4): only the strict verdict refuses it
+    if bug is AdamWWrongDecaySign:
+        assert v[watch]     # within the fixed bar (decay sign 2e-5, bar 3.3e-4): only the strict verdict refuses it
+    elif bug == "cast" and base is T.AdamW:
+        # the gradient's float16 rounding moves exp_avg by 3.32e-4 relative, at the bar itself: the bar
+        # grows with the square root of the plan's steps (3.30e-4 at 17, 3.39e-4 at 18 on the RTX 5070
+        # Ti, one fewer since the epilogue reader rule), so the bar verdict follows the plan: within
+        # the bar it passes, over it the derived bound refuses it
+        i = [o.name for o in cp_good.program.outputs].index(watch)
+        ref = R.iref.run(cp_good.program, *[t.detach() for t in lst], device=torch.device("cuda"))[i]
+        within = R._compare(watch, outs[i], ref, cp_good.end_to_end_tolerance()).ok
+        assert v[watch] == within, (within, v)
     else:
         assert not v[watch], v
 

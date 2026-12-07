@@ -53,6 +53,8 @@ F64 = torch.float64
 class FormatError(ValueError):
     """A format spec Truestar does not define, or data that does not fit its format."""
 
+    code = "TS464"
+
 
 # ----------------------------------------------------------------------------- element formats
 
@@ -68,6 +70,14 @@ class Codec:
     max_finite: float
 
     def table(self, device=None) -> torch.Tensor:
+        """Every code's value as a float64 tensor, indexed by code.
+
+        Args:
+            device: where the table goes.
+
+        Returns:
+            The table.
+        """
         return torch.tensor(self.values, dtype=F64, device=device)
 
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
@@ -231,6 +241,7 @@ class Format:
 
     @property
     def bits(self) -> int:
+        """Bits per stored element."""
         if self.kind == "affine":
             return self.nbits
         return {"int8": 8, "int8_dyn": 8, "int4": 4, "fp8": 8, "nvfp4": 4, "mxfp4": 4, "nf4": 4}[self.kind]
@@ -256,6 +267,19 @@ def nf4_table(device=None) -> torch.Tensor:
 
 
 def parse(spec: str) -> Format:
+    """Parse a quantization format spec.
+
+    Args:
+        spec: ``int8``, ``int8_dyn``, ``int4[:gN][:zp]``, ``fp8_e4m3`` or ``fp8_e5m2`` with
+            ``:channel`` or ``:tensor``, ``fp8_e4m3:b128``, or one of the other specs the module
+            defines.
+
+    Returns:
+        The ``Format``.
+
+    Raises:
+        FormatError: for a spec Truestar does not define or a group size other than 32, 64 or 128.
+    """
     s = spec.strip().lower()
     if s == "int8":
         return Format("int8", 0, spec=s)
@@ -440,6 +464,9 @@ class QuantWeight:
         return w / self.fmt.div if self.fmt.div != 1 else w
 
     def nbytes(self) -> int:
+        """Bytes the weight takes as stored: data, scales, zero points (4 bit ones packed two per byte) and
+        a tensor scale.
+        """
         n = self.data.numel() * self.data.element_size() + self.scale.numel() * self.scale.element_size()
         if self.zero is not None and self.fmt.kind == "affine":
             n += self.zero.numel() * self.zero.element_size()
@@ -697,6 +724,11 @@ class QuantAct:
         return self.scale.to(F64)[:, None].expand(M, K)
 
     def dequantize(self) -> torch.Tensor:
+        """The activation values in float64: codes decoded and multiplied by their scales.
+
+        Returns:
+            The ``[M, K]`` tensor.
+        """
         M = self.data.shape[0]
         k = self.fmt.kind
         if k == "int8_dyn":
@@ -713,6 +745,11 @@ class QuantAct:
         return E2M1.decode(c) * s.repeat_interleave(self.fmt.group, dim=1)
 
     def codes(self) -> torch.Tensor:
+        """The element codes as int64, 4 bit codes unpacked (low nibble first).
+
+        Returns:
+            The ``[M, K]`` codes.
+        """
         M = self.data.shape[0]
         if self.fmt.kind == "int8_dyn":
             return self.data.long()

@@ -549,16 +549,28 @@ def test_conv_taps_lists_agree():
     assert tuple(CB.CONV_TAPS) == tuple(S.CONV_TAPS)
 
 
-def test_shared_kernels_are_external_symbols(monkeypatch):
-    """Generated kernels call the shared kernels through registered C symbols (cpu_shared.need), so
-    numba does not link, optimize and compile the shared code again into every kernel (warm
-    compile of resnet18 on OVH: 16.3 s linked, 7.6 s external, 10.0 s before the register tiles)."""
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_shared_kernels_are_external_symbols(monkeypatch, acc):
+    """Generated kernels call the shared kernels through registered C symbols (cpu_shared.need,
+    cpu_mm32.need under the float32 contract), so numba does not link, optimize and compile the
+    shared code again into every kernel (warm compile of resnet18 on OVH: 16.3 s linked, 7.6 s
+    external, 10.0 s before the register tiles)."""
     import llvmlite.binding as llb
+    from truestar.kernel import cpu_mm32 as MM
     from truestar.kernel import cpu_shared as S
-    f = S.need("contract")
-    assert llb.address_of_symbol("truestar_shared_contract") == f.address
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
+    if acc == "float64":
+        f = S.need("contract_c0")
+        assert llb.address_of_symbol("truestar_shared_contract_c0") == f.address
+        src = K.compile(linear(16), "cpu").art.source
+        assert "_sh.bind(kern, [('contract', " in src and "_sh.contract(" in src
+        return
+    f = MM.need("mm32_c1")         # one cfunc per dtype of C (float32 here)
+    assert llb.address_of_symbol("truestar_mm32_mm32_c1") == f.address
     src = K.compile(linear(16), "cpu").art.source
-    assert "_sh.need('contract')" in src and "_sh.contract(" in src
+    # registered when numba loads kern (bind), not at the module's import
+    assert "_mm.bind(kern, [('mm32', " in src and "_mm.mm32(" in src and "_sh." not in src
+    assert "_mm.need(" not in src
 
 
 def test_cached_shared_kernels_load_in_a_new_process(tmp_path):

@@ -304,6 +304,9 @@ that would still print more than `SHARE_CHUNK` (64) nodes, into a local. A local
 the inline expression had, so the bits are the same; the source is linear in the graph (Ergo's
 learned residual gates printed one 14k character line before, and numba used over 8 GB on it).
 tests/test_cpu_share.py checks the size and the bits.
+The kernel text (`to_text`, the cache key) is shared the same way: an operation node read from two
+or more places prints once as `#k=...` and as `#k` after that, so a 30 step chain prints under 10k
+characters; a tree with no shared operation node prints as a plain tree.
 
 ## 6. Cache
 
@@ -826,8 +829,9 @@ tolerance, for the faults a first call check cannot see.
   compile slower than with one loop (see the status log).
 * The CPU backend widens float16 and bfloat16 to float32 and computes in mixed float32 and float64
   inside its loops (float32 values fused into a kernel are rounded to float32, section 4b);
-  a float16 or bfloat16 store rounds through float32, so a sum or contraction result, formed in
-  float64, is rounded twice to the 16 bit dtype (docs/SEMANTICS.md, SEM-SUM-7 and SEM-MATMUL-6);
+  a float16 or bfloat16 store rounds through float32, so a sum result, formed in float64, and a
+  contraction result (a float32 accumulator from 0.3.1, float64 under `TRUESTAR_CPU_ACC=float64`)
+  are rounded twice to the 16 bit dtype (docs/SEMANTICS.md, SEM-SUM-7 and SEM-MATMUL-6);
   its attention is a plain loop nest (quadratic work per output element).
 * NaN propagation through `max` and `min` reductions on the GPU follows the hardware and can differ
   from the reference; verification reports it as a NaN mismatch.

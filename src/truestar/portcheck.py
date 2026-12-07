@@ -1056,6 +1056,21 @@ def port_check(reference: nn.Module, candidate: nn.Module, inputs: Any,
 
     Returns:
         A :class:`PortReport`. If the float64 run fails, both run in their own dtype and TS003 is raised.
+    Example:
+        import torch
+        from truestar.portcheck import port_check
+
+        torch.manual_seed(0)
+        reference = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        candidate = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        candidate.load_state_dict(reference.state_dict())
+        x = torch.randn(3, 4)
+        assert port_check(reference, candidate, x).status == "ok"
+        with torch.no_grad():
+            candidate[2].bias += 1.0                      # a porting bug in the last layer
+        report = port_check(reference, candidate, x)
+        assert report.status == "divergent" and report.blamed.pair.cand == "2"
+        print(report.status, report.blamed.pair.cand)
     """
     args = (inputs,) if isinstance(inputs, torch.Tensor) else tuple(inputs)
     kwargs = dict(kwargs or {})
@@ -1532,7 +1547,11 @@ class PortFileError(Exception):
 
     Args:
         message: which file and what is wrong with it.
+    Attributes:
+        code: TS020.
     """
+
+    code = "TS020"
 
 
 def _import(path: str, alias: str):

@@ -36,7 +36,7 @@ def quantize_multiplier(real) -> Tuple[np.ndarray, np.ndarray]:
         if v == 0.0:
             continue
         if v < 0 or not math.isfinite(v):
-            raise ValueError(f"multiplier must be finite and positive, got {v}")
+            raise ValueError(f"[TS023] multiplier must be finite and positive, got {v}")
         q, e = math.frexp(float(v))
         qf = int(math.floor(q * (1 << 31) + 0.5))  # q > 0, so half up is half away
         if qf == (1 << 31):
@@ -150,7 +150,7 @@ def mbqm_exact(x, m0, shift, tie: str) -> np.ndarray:
     elif tie == "even":
         bump = above | (tie_ & ((fl & 1) == 1))
     else:
-        raise ValueError(f"unknown tie rule {tie!r}")
+        raise ValueError(f"[TS023] unknown tie rule {tie!r}")
     return fl + bump
 
 

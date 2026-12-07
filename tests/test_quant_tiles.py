@@ -108,7 +108,7 @@ def test_block_fp8_scalar_and_vector_weight_scale_give_the_same_bits():
         BM, BN, _, nw, ns = Q._tiles(M, "fp8")
         Q._fp8b_kernel[(triton.cdiv(M, BM), triton.cdiv(N, BN))](
             x, sx, w, sw, y, M, N, K, K // 128, x.stride(0), x.stride(1), w.stride(0), w.stride(1),
-            y.stride(0), y.stride(1), BM=BM, BN=BN, B=128, BUG=0, ONE_BLOCK=one, num_warps=nw,
+            y.stride(0), y.stride(1), BM=BM, BN=BN, B=128, BUG=0, ONE_BLOCK=one, WIDEN=Q._widen8(x), num_warps=nw,
             num_stages=ns, enable_fp_fusion=False)
         outs.append(y)
     assert torch.equal(outs[0], outs[1])

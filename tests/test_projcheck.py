@@ -478,3 +478,40 @@ def test_program_reports_its_projection_checks(fresh):
     fresh.setenv("TRUESTAR_VERIFY_SAMPLE", "1")
     cp2([x])
     assert cp2.projection_checks["samples"] >= 1 and cp2.projection_checks["escalations"] == 0
+
+
+def test_a_linear_weight_in_column_panels_is_a_gemm_form():
+    """The CPU float32 contract stores a linear's constant weight W [N, K] in column panels
+    P [ceil(N / 32), K, 32] (compiler/lower._cpu_weight_panels): the kernel reads P[n // 32, k, n % 32].
+    gemm_form names it a GEMM (it was None, so TRUESTAR_VERIFY_PROJECT never ran on those linears),
+    matrices reads W back exactly (the zero columns past N dropped), a float projection of the true
+    product is consistent and one with a corrupted element is not. An index that is not exactly the
+    panel form stays None."""
+    M, Kd, N = 32, 64, 48
+    x = K.buffer("x", (M, Kd))
+    pb = K.buffer("p", (2, Kd, 32))
+    i, j, r = K.axis("i", M), K.axis("j", N), K.axis("r", Kd)
+
+    def kern(tag, hi, lo):
+        return K.kernel(f"projpnl_{tag}", [K.output("y", (i, j), K.reduce_sum(r, x[i, r] * pb[hi, r, lo]))])
+    pnl = (K.strided([K.Term(j, 1, 1, 32)]), K.strided([K.Term(j, 1, 1, 1, 32)]))
+    for f in (P.gemm_form(kern("ab", *pnl)),
+              P.gemm_form(K.kernel("projpnl_ba", [K.output("y", (i, j), K.reduce_sum(
+                  r, pb[pnl[0], r, pnl[1]] * x[i, r]))]))):
+        assert f is not None and f.a == "x" and f.b == "p" and f.b_panel == 32 and f.b_axes == (j, r)
+    assert P.gemm_form(kern("ij", pnl[0], K.strided([K.Term(i, 1, 1, 1, 32)]))) is None
+    assert P.gemm_form(kern("m16", pnl[0], K.strided([K.Term(j, 1, 1, 1, 16)]))) is None
+    f = P.gemm_form(kern("ab2", *pnl))
+    g = torch.Generator().manual_seed(3)
+    xv = torch.randn(M, Kd, generator=g)
+    W = torch.randn(N, Kd, generator=g)
+    Pv = torch.zeros(64, Kd)
+    Pv[:N] = W
+    Pv = Pv.reshape(2, 32, Kd).permute(0, 2, 1).contiguous()
+    y = (xv.double() @ W.double().T).float()
+    A, B, C = P.matrices(f, {"x": xv, "p": Pv}, {"y": y})
+    assert np.array_equal(B[0], W.double().numpy().T) and np.array_equal(A[0], xv.double().numpy())
+    assert P.float_projection(A, B, C, "float32", 8, np.random.default_rng(0)).consistent
+    bad = C.copy()
+    bad[0, 3, 40] += 1.0
+    assert not P.float_projection(A, B, bad, "float32", 8, np.random.default_rng(0)).consistent

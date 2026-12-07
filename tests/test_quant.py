@@ -100,6 +100,22 @@ def _gpu_runs(spec):
     """Skip a format whose kernels this GPU does not have (FP8 below sm_89: TS1890)."""
     if spec.startswith("fp8") and torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8 kernels need sm_89 or newer; older GPUs refuse them with TS1890")
+    if spec.startswith("nvfp4") and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("NVFP4 kernels need sm_90 or newer; older GPUs refuse them with TS1890")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() >= (9, 0),
+                    reason="needs a CUDA GPU below sm_90")
+def test_nvfp4_below_sm90_is_refused_before_triton_compiles():
+    """Fails before: on an L40S (sm_89) the NVFP4 matmul reached Triton, whose TritonGPUAccelerateMatmul
+    pass aborted on tl.dot_scaled (RuntimeError: PassManager::run failed). Now TS1890, nothing compiled."""
+    from truestar.quant import formats as F
+    from truestar.quant import kernels as K
+    from truestar.quant.kernels import QuantKernelError
+    x, w = _xw(16, 512, 64)
+    qw = F.quantize_weight(w.cuda(), "nvfp4")
+    with pytest.raises(QuantKernelError, match=r"\[TS1890\] nvfp4 matmul"):
+        K.quantized_matmul(x.cuda(), qw)
 
 
 def _xw(M, K, N, dtype=torch.float16, seed=0):
@@ -228,7 +244,8 @@ def test_model_verdicts_and_injected_layer_named():
     cfg = L.Config(vocab=256, dim=128, layers=2, heads=4, kv_heads=2, hidden=256, max_len=64)
     m = L.make_model(seed=0, device="cuda", dtype=torch.float16, config=cfg)
     ids = torch.randint(0, 256, (2, 17), device="cuda", generator=torch.Generator(device="cuda").manual_seed(0))
-    res = QM.compare(m, ids, ["int4:g64", "nvfp4"])
+    fmts = ["int4:g64", "nvfp4"] if torch.cuda.get_device_capability() >= (9, 0) else ["int4:g64"]
+    res = QM.compare(m, ids, fmts)
     for r in res["formats"]:
         assert r["kernel_verdict"]["ok"], r["kernel_verdict"]["failing"]
         assert r["kernel_verdict"]["layers_checked"] == 14

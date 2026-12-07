@@ -42,6 +42,16 @@ Args:
 
 Returns:
     A `RangeReport`.
+Example:
+    import torch
+    from truestar.rangecheck import range_check
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    assert range_check(model, torch.randn(3, 4), target="fp16").status == "ok"
+    report = range_check(model, torch.randn(3, 4) * 1e5, target="fp16")    # past float16's 65504
+    assert report.status == "overflow" and "TS301" in report.codes
+    print(report.status, report.codes)
 ```
 
 ## RangeReport

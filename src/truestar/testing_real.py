@@ -49,6 +49,12 @@ class Embed(nn.Module):
         self.model, self.pooling = model, pooling
 
     def forward(self, ids, mask):
+        """The L2 normalized embedding, CLS or masked mean pooled.
+
+        Args:
+            ids: the token ids.
+            mask: the attention mask.
+        """
         h = self.model(input_ids=ids, attention_mask=mask).last_hidden_state
         if self.pooling == "cls":
             e = h[:, 0]
@@ -66,6 +72,13 @@ class Score(nn.Module):
         self.model = model
 
     def forward(self, ids, types, mask):
+        """The classifier logits.
+
+        Args:
+            ids: the token ids.
+            types: the token type ids.
+            mask: the attention mask.
+        """
         return (self.model(input_ids=ids, token_type_ids=types, attention_mask=mask).logits,)
 
 

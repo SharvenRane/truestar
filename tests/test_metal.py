@@ -590,6 +590,44 @@ def test_transformer_layer_end_to_end(dtype, variant):
         assert op in rep.kernel_ops()
 
 
+def test_output_strides_follow_the_stored_dim_order():
+    from truestar.kernel.compiler import _OShape
+    assert mb._contiguous((3, 4, 5, 8)) == [160, 40, 8, 1]
+    # stored [5, B, 4, 8] (the order the encoder layer's out projection views without a copy)
+    assert mb._contiguous(_OShape((3, 4, 5, 8), (2, 0, 1, 3))) == [32, 8, 96, 1]
+
+
+@needs_metal
+def test_attention_output_in_another_dim_order_end_to_end():
+    # the attention output is stored [S, B, H, D] for the permute and reshape of the out projection
+    # (layout_chain.choose_source_orders); the Metal kernel wrote it through row major [B, H, S, D]
+    # strides, 464 of 480 entries wrong in the torch encoder layer (B=3, 4 heads, 5 keys, D=8)
+    from truestar import ir
+    from truestar.compiler import compile_program
+    import torch.nn.functional as F
+
+    class M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l = nn.Linear(32, 8)
+
+        def forward(self, q, k, v):
+            return self.l(F.scaled_dot_product_attention(q, k, v).permute(2, 0, 1, 3).reshape(-1, 32))
+
+    torch.manual_seed(0)
+    m = M().eval()
+    B = torch.export.Dim("B", min=1, max=64)
+    prog = ir.import_module(m, tuple(torch.randn(2, 4, 5, 8) for _ in range(3)), dynamic_shapes=({0: B},) * 3)
+    cp = compile_program(prog, "metal", "float32")
+    for batch in (3, 1):
+        q, k, v = (torch.randn(batch, 4, 5, 8) for _ in range(3))
+        y = cp([q, k, v])[0]
+        ref = m.double()(q.double(), k.double(), v.double())
+        m.float()
+        assert _rel(y, ref) < TOL["float32"]
+    assert "attention" in cp.report.kernel_ops()
+
+
 @needs_metal
 def test_check_backend_metal():
     from truestar.check import check

@@ -60,7 +60,8 @@ HEXAGON_DEVICES = {
 
 
 class QaiHubBundleError(Exception):
-    pass
+    """An AI Hub results bundle cannot be read or is not this battery's (TS920)."""
+    code = "TS920"
 
 
 def hexagon_version(row: Dict) -> Optional[str]:
@@ -91,6 +92,15 @@ def judged_against_hexagon(row: Dict) -> Optional[str]:
 
 
 def rel_l2(a: np.ndarray, ref: np.ndarray) -> float:
+    """The relative L2 error of ``a`` against ``ref``, in float64; the absolute L2 error when ``ref`` is all zero.
+
+    Args:
+        a: the values, reshaped to ``ref``'s shape.
+        ref: the reference.
+
+    Returns:
+        The error.
+    """
     a = np.asarray(a, dtype=np.float64).reshape(ref.shape)
     n = float(np.linalg.norm(ref))
     return float(np.linalg.norm(a - ref)) / n if n > 0 else float(np.linalg.norm(a - ref))
@@ -98,16 +108,27 @@ def rel_l2(a: np.ndarray, ref: np.ndarray) -> float:
 
 @dataclass
 class TapVerdict:
+    """The verdict on one tap of a run (``float32``, ``float16``, ``beyond_float16``, ``exact``,
+    ``one_step``, ``divergent`` or ``missing``) with the metrics behind it.
+    """
     tap: str
     verdict: str  # float32, float16, beyond_float16, exact, one_step, divergent, missing
     metrics: Dict = field(default_factory=dict)
 
     def as_dict(self):
+        """The verdict as a dict.
+
+        Returns:
+            The dict with tap, verdict and metrics.
+        """
         return {"tap": self.tap, "verdict": self.verdict, "metrics": self.metrics}
 
 
 @dataclass
 class RunVerdict:
+    """The verdict on one AI Hub run: its device, runtime and unit, the worst tap verdict, every tap,
+    the issues raised as (code, message) and the compute unit per layer.
+    """
     run: str
     model: str
     device: str
@@ -119,6 +140,11 @@ class RunVerdict:
     layer_units: Dict = field(default_factory=dict)
 
     def as_dict(self):
+        """The verdict as a dict, issues as code and message dicts.
+
+        Returns:
+            The dict.
+        """
         return {"run": self.run, "model": self.model, "device": self.device, "runtime": self.runtime,
                 "unit": self.unit, "verdict": self.verdict, "layer_units": self.layer_units,
                 "taps": [t.as_dict() for t in self.taps],
@@ -126,6 +152,18 @@ class RunVerdict:
 
 
 def load_summary(path: str) -> Dict:
+    """Read and validate a bundle's ``summary.json``.
+
+    Args:
+        path: the bundle directory or the summary file.
+
+    Returns:
+        The summary.
+
+    Raises:
+        QaiHubBundleError: TS920 when the file cannot be read, is not a battery summary, or comes from
+            another battery version or seed.
+    """
     f = os.path.join(path, "summary.json") if os.path.isdir(path) else path
     try:
         with open(f, encoding="utf-8") as fh:
@@ -209,6 +247,21 @@ class _Refs:
 
 
 def judge_float(name: str, row: Dict, got: Dict[str, np.ndarray], refs: _Refs) -> RunVerdict:
+    """Judge a ``float`` run tap by tap against float64.
+
+    A tap within the float32 band (a factor of float32's own error, or the floor) is ``float32``;
+    within a factor of the ``sim:ieee-f16`` error (or the wider of it and ``sim:hexagon`` on a Hexagon
+    unit) it is ``float16``; else ``beyond_float16``. The run takes its worst tap.
+
+    Args:
+        name: the run name.
+        row: the run's summary row (device, runtime, unit, layer units).
+        got: the outputs the device returned, by output name.
+        refs: the shared lazily computed references.
+
+    Returns:
+        The ``RunVerdict``, with TS929 for a missing tap and TS924 when a tap is beyond float16.
+    """
     arrs = refs.get("float_inputs", lambda: B.inputs("float"))
     f64 = refs.get("f64", lambda: B.float_reference(arrs))
     import torch
@@ -293,6 +346,22 @@ def _levels(x: np.ndarray, step: float, zp: int) -> np.ndarray:
 
 
 def judge_int8(name: str, row: Dict, got: Dict[str, np.ndarray], refs: _Refs) -> RunVerdict:
+    """Judge an ``int8`` run layer by layer against the intended integer arithmetic.
+
+    Each layer is replayed from the device's own input to it, under every requantization convention,
+    and counted in quantization steps from the device's output.
+
+    Args:
+        name: the run name.
+        row: the run's summary row.
+        got: the outputs the device returned, by output name.
+        refs: the shared lazily computed references.
+
+    Returns:
+        The ``RunVerdict``: TS927 when a layer is more than one step off, TS926 for elements one
+        step off, TS928 when a convention other than ``onnx_qlinear`` matches better, TS929 for a
+        missing tap.
+    """
     from ..intref import ops as Q
 
     arrs = refs.get("int8_inputs", lambda: B.inputs("int8"))
@@ -405,10 +474,28 @@ ERROR_CODES = {"TS921", "TS922", "TS924", "TS927", "TS929"}
 
 
 def is_finding(verdicts, top) -> bool:
+    """True when there are top level issues or any run carries an error code.
+
+    Args:
+        verdicts: the run verdicts.
+        top: the top level (code, message) issues.
+
+    Returns:
+        Whether the check found something.
+    """
     return bool(top) or any(c in ERROR_CODES for v in verdicts for c, _ in v.issues)
 
 
 def to_text(verdicts, top) -> str:
+    """The check for a terminal: top level issues, then per run its verdict and per tap its metrics.
+
+    Args:
+        verdicts: the run verdicts.
+        top: the top level (code, message) issues.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = ["truestar conform qaihub: saved AI Hub outputs against float64, float32 and sim:ieee-f16 "
              "(float) or the intended INT8 arithmetic replayed per layer"]
     for c, msg in top:

@@ -62,12 +62,14 @@ cp = compile_program(ir.import_module(m, (x,), name="mlp"), "cuda", "float32")
 from truestar.kernel import compiler as kc
 drv = getattr(kc, "_driver_thread", None)
 drv_started = drv.name if drv is not None else None
+pool = getattr(gemm_f32, "_pool", None)
+pool_at_compile = len(pool.procs) if pool is not None else 0
 out = cp([x.cuda()])[0]
 getattr(gemm_f32, "close_prebuild_pool", lambda: None)()
 from truestar.kernel import tune
 routes = [r.get("chosen") for r in tune.stats.log if r.get("rule") == "library.covers"]
 searches = [r.get("kernel") for r in tune.stats.log if "compile_seconds" in r]
-print(json.dumps({"routes": routes, "searches": searches, "compiles": compiles[0], "builds": builds, "checks": checks, "inflight": len(getattr(gemm_f32, "_inflight", {})), "driver_thread": drv_started,
+print(json.dumps({"routes": routes, "searches": searches, "compiles": compiles[0], "builds": builds, "checks": checks, "inflight": len(getattr(gemm_f32, "_inflight", {})), "driver_thread": drv_started, "pool_at_compile": pool_at_compile,
                   "sha": hashlib.sha256(out.cpu().numpy().tobytes()).hexdigest()}))
 '''
 
@@ -168,3 +170,17 @@ def test_prefetch_tune_starts_the_prebuild_the_first_call_then_waits_for(monkeyp
     assert g32.prefetch_tune(a, b, "kn", "tf32", bias, None, True, False) is False
     monkeypatch.setenv("TRUESTAR_TUNE", "off")
     assert g32.prefetch_tune(a, torch.empty((64, 256), device="meta"), "kn") is False
+
+
+@pytest.mark.skipif(not _has_gpu(), reason="needs CUDA and Triton")
+def test_lumen_prebuild_workers_start_during_the_compile_when_a_gemm_can_take_the_library(tmp_path):
+    """compile_program starts Lumen's prebuild workers at its first kernel a library slot can take
+    (gemm_f32.start_prebuild_pool), so their start overlaps the compile instead of the first
+    call's first prebuild (A1 mlp cold first result 2.81 -> 2.74 s on the 8 vCPU L40S box,
+    2026-12-06); a program without such a kernel starts none. The output is the same."""
+    got = _child(tmp_path, "pool")
+    assert got["pool_at_compile"] >= 1, got
+    tail = _child(tmp_path, "nopool", TS_TEST_TAIL="1")
+    assert tail["pool_at_compile"] == 0, tail
+    off = _child(tmp_path, "pooloff", TRUESTAR_LUMEN_PREBUILD="threads")
+    assert off["pool_at_compile"] == 0 and off["sha"] == got["sha"]

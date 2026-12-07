@@ -129,12 +129,46 @@ def test_gemma_residual_overflow_found_rescaled_and_verified(gemma):
     assert chained_run(model, (ids,))["nonfinite"] > 0
 
 
+@pytest.mark.host_memory(2.5)        # 2.4 GB peak measured on the CPU test box (tests/conftest.py)
 def test_gemma_on_the_neural_engine_and_in_bfloat16(gemma):
     model, ids = gemma
     rep = range_check(model, (ids,), target="ane", remedies=False)
     assert rep.status == "overflow" and "TS301" in rep.codes
     rep = range_check(model, (ids,), target="bf16")
     assert rep.status == "ok" and not rep.sites
+
+
+def test_observe_and_emulate_hold_only_the_weights_in_use(monkeypatch):
+    """Fails before (2.4 GB peak for gemma3_like, a crashed xdist worker): observe and emulate
+    widened every parameter to float64 up front and held it, its rounded copy and every activation
+    to the end. Now a value is dropped after the last node that reads it: running the last of 8
+    chained linear layers, at most a few float64 copies of a weight are alive, and the outputs are
+    those of keeping the environment."""
+    import gc
+    from truestar.rangecheck import engine as E
+    torch.manual_seed(0)
+    model = nn.Sequential(*[nn.Linear(256, 256) for _ in range(8)]).eval()
+    x = torch.randn(1, 256)
+    prog = ir.import_module(model, (x,))
+    tgt = TARGETS["fp16"]
+    keep = emulate(prog, (x,), tgt, "target", keep_env=True).outputs
+    live, call = [], E._call
+
+    def counting(node, args, shape, bindings):
+        if node is prog.nodes[-1]:
+            gc.collect()
+            # type(), not isinstance: isinstance raises on a dead weakref.proxy and warns on torch's
+            # deprecated module aliases; the copies the engine makes are plain tensors
+            ts = [o for o in gc.get_objects() if type(o) is torch.Tensor]
+            live.append(len({t.untyped_storage().data_ptr() for t in ts if not t.is_meta
+                             and t.dtype == torch.float64 and tuple(t.shape) == (256, 256)}))
+        return call(node, args, shape, bindings)
+    monkeypatch.setattr(E, "_call", counting)
+    got = emulate(prog, (x,), tgt, "target").outputs
+    obs, leaf, refs = observe(prog, [(x,)], tgt)
+    assert len(live) >= 2 and max(live) <= 3, live
+    assert all(torch.equal(a, b) for a, b in zip(got, keep))
+    assert len(leaf) == 1 + len(prog.params) and len(refs[0]) == len(prog.outputs)
 
 
 def test_wrong_remedy_fails_verification(gemma):
@@ -261,6 +295,19 @@ def test_cli_agent_json_on_the_example(tmp_path):
     p = subprocess.run([sys.executable, "-m", "truestar", "range", "missing.py", "--format", "agent"],
                        cwd=tmp_path, env=e, capture_output=True, text=True, encoding="utf-8", timeout=300)
     assert p.returncode == 2 and json.loads(p.stdout)["codes"] == ["TS020"]
+
+
+def test_cli_target_fp8_is_fp8_e4m3_and_the_report_says_so(tmp_path):
+    """AGENTS.md asks for ``--target fp8``: it resolves to fp8-e4m3 (docs/RANGE.md), named in the report."""
+    from truestar.rangecheck.cli import TARGET_ALIASES, TARGET_NAMES
+    assert TARGET_ALIASES == {"fp8": "fp8-e4m3"} and "fp8" not in TARGET_NAMES
+    e = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8", OMP_NUM_THREADS="2")
+    p = subprocess.run([sys.executable, "-m", "truestar", "range", os.path.join(ROOT, "examples", "range_model.py"),
+                        "--target", "fp8", "--no-remedy", "--format", "agent"], cwd=tmp_path, env=e,
+                       capture_output=True, text=True, encoding="utf-8", timeout=300)
+    doc = json.loads(p.stdout)
+    assert doc["command"] == "range" and p.returncode in (0, 1), p.stdout + p.stderr
+    assert doc["target"]["name"] == "fp8-e4m3" and doc["target"]["max"] == 448.0
 
 
 def test_rescale_is_exact_in_float64_including_norm_eps():

@@ -18,8 +18,10 @@ examples/, so relative example paths resolve and nothing lands in the checkout):
   as one script, which must exit 0. These pages are tutorials, so a block may not lean on a name the
   reader supplies.
 * the shell commands of the pages in SHELL_PAGES (README.md, docs/GETTING_STARTED.md,
-  docs/DEBUGGER.md, docs/EXPORT.md, docs/TASKS.md): every ``truestar ...`` and ``python ...`` line of their plain,
-  ``sh`` and ``bash`` blocks (in a transcript block, the ``$ `` lines), in page order, in one
+  docs/DEBUGGER.md, docs/EXPORT.md, docs/TASKS.md, docs/RECORD_DIFF.md, docs/RANGE.md, docs/INVARIANCE.md,
+  docs/GRAD_CHECK.md, docs/KERNEL_CHECK.md, docs/PORT_CHECK.md, docs/PROFILE.md, docs/BISECT.md,
+  docs/EVAL_CERT.md, docs/CONFORM.md, docs/CHANGE_PACK.md): every ``truestar ...`` and ``python ...`` line of their plain,
+  ``sh`` and ``bash`` blocks (in a transcript block, the ``$ `` lines; a ``truestar NAME:`` line is output), in page order, in one
   directory, after the page's setup code. A line exits 0, or the N of an ``# exit N`` comment on it,
   or the code SHELL_EXITS gives it, with no traceback. ``PYTHONPATH=dir`` on a line puts that folder
   in front of this checkout's src. Lines that need what a CPU box lacks are in SKIP, or in
@@ -96,6 +98,30 @@ SKIP = [
      "the reader's model taking x and a dict with a mask; the Python form is tested in tests/test_export.py"),
     ("docs/EXPORT.md", "--executor cuda --verify-device", "gpu", "runs the artifact on a CUDA device"),
     ("docs/EXPORT.md", "--runtime ort:cuda", "gpu", "runs the written file in ONNX Runtime on CUDA"),
+    ("docs/RECORD_DIFF.md", "--backend cuda --ops all", "gpu", "records on a CUDA device"),
+    ("docs/INVARIANCE.md", "--backends cpu,cuda", "gpu", "asks for the cuda backend"),
+    ("docs/GRAD_CHECK.md", "--backends cpu,cuda", "gpu", "asks for the cuda backend"),
+    ("docs/PROFILE.md", "truestar profile model.py  ", "gpu", "profiles the program compiled for CUDA"),
+    ("docs/PROFILE.md", "--format agent", "gpu", "profiles the program compiled for CUDA"),
+    ("docs/PROFILE.md", "--crosscheck", "gpu", "profiles the program compiled for CUDA"),
+    ("docs/PROFILE.md", "--tf32", "gpu", "profiles the program compiled for CUDA"),
+    ("docs/BISECT.md", "truestar bisect --good", "schematic",
+     "walks the reader's git history between two tags with the reader's dump script"),
+    ("docs/BISECT.md", "truestar bisect --pythons", "schematic",
+     "runs the reader's dump script in the reader's list of Python environments"),
+    ("docs/CONFORM.md", "truestar conform model.py model.onnx", "extra",
+     "needs a model.onnx and onnxruntime; the export then conform flow is tested in tests/test_conform.py"),
+    ("docs/CONFORM.md", "model.tflite --runtimes", "extra", "needs a model.tflite and ai_edge_litert"),
+    ("docs/CONFORM.md", "model.pte --inputs", "extra", "needs a model.pte, its calibration inputs and executorch"),
+    ("docs/CONFORM.md", "truestar conform replay", "extra", "needs a golden bundle an earlier conform run wrote"),
+    ("docs/CONFORM.md", "python check_outputs.py", "schematic",
+     "the checker inside a golden bundle, run on the reader's device with its outputs"),
+    ("docs/ROUNDING_MODEL.md", "slopecheck_sweep.py --long", "benchmark",
+     "a sweep to K = 262144; the default sweep on the line before runs"),
+    ("docs/INTREF.md", "truestar intref match case.npz", "schematic",
+     "needs a case file holding a device's integer output; matching is tested in tests/test_intref.py"),
+    ("docs/INTREF.md", "(no jobs)", "hardware",
+     "reads the job cache of runs on a phone NPU; the --summary line after it runs from the recorded numbers"),
     ("examples/fix_demo.py", "--backends cuda", "gpu", "the simulated bad kernel is a CUDA addmm"),
     ("examples/rl_kernels_pair.py", "--device cuda", "gpu", "the RL kernel set runs on CUDA (Triton)"),
     ("examples/nn_mlp.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
@@ -103,41 +129,11 @@ SKIP = [
     ("examples/nn_gpt.py", "--bench", "benchmark", "a timing run; not run on a shared machine"),
 ]
 
-_MLP = ("import torch\ntorch.manual_seed(0)\nmodel = torch.nn.Sequential(torch.nn.Linear(8, 16), "
-        "torch.nn.GELU(), torch.nn.Linear(16, 4)).eval()\n")
-
 # Small CPU inputs for the user facing sketches, so they execute and not only resolve:
 # (path, text in the block, code run before the block). A block that then runs is "setup"; one
-# that fails is a real failure with plausible inputs.
-SETUP = [
-    ("README_DRAFT.md", "report = truestar.check(model, inputs)", _MLP + "inputs = torch.randn(3, 8)\n"),
-    ("README.md", "report = truestar.check(model, inputs)", _MLP + "inputs = torch.randn(3, 8)\n"),
-    ("docs/GRAD_CHECK.md", "truestar.grad_check(model, inputs", _MLP + "inputs = torch.randn(3, 8)\n"),
-    ("docs/INVARIANCE.md", "invariance(model, inputs", _MLP + "inputs = torch.randn(6, 8)\n"),
-    ("docs/RANGE.md", "range_check(model, inputs", _MLP + "inputs = torch.randn(3, 8)\n"),
-    ("docs/FIX.md", "truestar.fix.fix(model, x)",     # a wrong float32 CPU addmm, so there is a fix
-     _MLP + "x = torch.randn(3, 8)\nfrom truestar.testing import OpFault\n"
-            "OpFault('aten.addmm.default', 'cpu', amount=0.05, skip_float64=True).__enter__()\n"),
-    ("docs/PORT_CHECK.md", "port_check(reference_model, candidate_model, inputs)",
-     _MLP + "import copy\nreference_model, candidate_model = model, copy.deepcopy(model)\n"
-            "inputs = torch.randn(3, 8)\n"),
-    ("docs/history/EXPORT_LOG.md", "export(model.eval(), torch.randn(2, 3, 224, 224)",
-     "import torch\ntorch.manual_seed(0)\nmodel = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3, stride=4), "
-     "torch.nn.ReLU(), torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten())\n"),
-    ("docs/KERNEL_CHECK.md", "check_kernel(reference, my_kernel, (x, w))",
-     "import torch\ndef reference(x, w):\n    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * w\n"
-     "my_kernel = reference\nx, w = torch.randn(16, 64), torch.rand(64) + 0.5\n"),
-    ("docs/TOLERANCE.md", "truestar.assert_derived_close(lambda x: torch.softmax(x, -1)",
-     "import torch\nx = torch.randn(4, 32)\nmy_softmax = lambda x: torch.softmax(x, -1)\n"
-     "my_ref = lambda a, b: a @ b\na, b = torch.randn(8, 16), torch.randn(16, 4)\nout = a @ b\n"),
-    ("docs/NN.md", "loss(p, torch.randn(8, 16), torch.randint(0, 3, (8,)))",
-     "import torch\nx, y = torch.randn(8, 16), torch.randint(0, 3, (8,))\n"),
-    ("docs/AUTODIFF.md", 'loss, g = truestar.grad(rnn_loss, wrt="params")(params, x, y)',
-     "import torch\nparams = {'wx': torch.randn(4, 5), 'wh': torch.randn(5, 5)}\n"
-     "x, y = torch.randn(2, 3, 4), torch.randn(2, 5)\n"),
-    ("docs/FRONTEND.md", "rnn(torch.randn(4, 9, 16), wx, wh)",
-     "import torch\nwx, wh = torch.randn(16, 32) * 0.1, torch.randn(32, 32) * 0.1\n"),
-]
+# that fails is a real failure with plausible inputs. Empty: every block that once needed one now
+# carries its own small model and inputs, so it runs as written.
+SETUP = []
 
 # Names a reader cannot be expected to supply: a block that stops on one of these without importing
 # it (here or in an earlier block of the same file) is missing an import.
@@ -147,6 +143,7 @@ IMPORT_NAMES = {"torch", "np", "numpy", "F", "nn", "copy", "math", "dataclass", 
 FENCE = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^`\s]*)[^`]*$")
 PY_LANGS = {"python", "py", "python3"}
 CMD = re.compile(r"^(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:truestar|python)\s")
+OUTPUT_HEAD = re.compile(r"^truestar(?: [a-z][a-z-]*)*:")     # "truestar port: ...", an output line
 CUDA_ERRORS = ("CUDA is not available", "Torch not compiled with CUDA", "no CUDA GPUs",
                "Found no NVIDIA driver", "needs CUDA", "requires CUDA", "needs a CUDA GPU",
                "No CUDA GPUs are available", "No module named 'triton'",
@@ -277,12 +274,91 @@ def get_inputs():
     return (net.init(seed=0), torch.randn(2, 3, 20))
 """)
 '''
+# RECORD_DIFF.md compares before.tsrec with an after.tsrec the reader records after an upgrade;
+# here the same environment records it, so the diff is identical.
+_RECORD_DIFF_SETUP = r'''
+import shutil, subprocess, sys
+shutil.copy("examples/record_diff_model.py", "model.py")
+subprocess.run([sys.executable, "-m", "truestar", "record", "model.py", "-o", "after.tsrec"], check=True)
+'''
+# A small model.py for the pages whose commands take the reader's model file.
+_TINY_MODEL = r'''
+open("model.py", "w").write("""import torch
+def get_model():
+    torch.manual_seed(0)
+    return torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.ReLU(), torch.nn.Linear(16, 4)).eval()
+def get_inputs():
+    return torch.randn(3, 8)
+""")
+'''
+# BISECT.md reads dumps two runs wrote: here two that differ in one tensor by 1e-6 (and a float64
+# reference), two logprob files that differ at position 1, and the small model for `truestar bits`.
+_BISECT_SETUP = _TINY_MODEL + r'''
+import json, torch
+from truestar.interop.safetensors import save_file
+a = {"x": torch.ones(4), "y": torch.arange(4.0)}
+b = {"x": torch.ones(4), "y": torch.arange(4.0) + 1e-6}
+save_file(a, "run_a.safetensors"); save_file(b, "run_b.safetensors")
+torch.save(a, "a.pt"); torch.save(b, "b.pt"); torch.save({k: v.double() for k, v in a.items()}, "ref64.pt")
+open("trainer.jsonl", "w").write(json.dumps({"tokens": [1, 2], "logprobs": [-0.5, -1.0]}) + "\n")
+open("sampler.jsonl", "w").write(json.dumps({"tokens": [1, 2], "logprobs": [-0.5, -1.25]}) + "\n")
+'''
+# CHANGE_PACK.md compares a manifest from before an upgrade with one from after it; here both come
+# from this environment (the page's Python block, without the optional saved outputs), so the verdict
+# is IDENTICAL.
+_CHANGE_PACK_SETUP = r'''
+import torch
+from truestar import changepack as cp
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.Tanh(), torch.nn.Linear(16, 4)).eval()
+batches = [torch.randn(4, 8), torch.randn(4, 8)]
+key = b"change-control-key"
+open("key.txt", "wb").write(key + b"\n")
+before = cp.manifest(model, batches, name="stack A", key=key)
+cp.save(before, "before.json")
+after = cp.manifest(model, batches, name="stack B", key=key)
+cp.save(after, "after.json")
+'''
+# RELEASES.md hashes a data file and certifies a model file.
+_RELEASES_SETUP = _TINY_MODEL + r'''
+import torch
+from truestar.interop.safetensors import save_file
+save_file({"x": torch.arange(6.0).reshape(2, 3)}, "data.safetensors")
+'''
+# ROUNDING_MODEL.md runs files of the checkout by their paths (src/..., scripts/...).
+_CHECKOUT_PATHS = r'''
+import os, truestar
+src = os.path.dirname(os.path.dirname(os.path.abspath(truestar.__file__)))
+os.symlink(src, "src")
+os.symlink(os.path.join(os.path.dirname(src), "scripts"), "scripts")
+'''
 SHELL_PAGES = {
     "README.md": "",
     "docs/GETTING_STARTED.md": "",
     "docs/DEBUGGER.md": "",
     "docs/EXPORT.md": _EXPORT_SETUP,
     "docs/TASKS.md": "",
+    "docs/RECORD_DIFF.md": _RECORD_DIFF_SETUP,
+    "docs/RANGE.md": 'import shutil; shutil.copy("examples/range_model.py", "model.py")\n',
+    "docs/INVARIANCE.md": 'import shutil; shutil.copy("examples/invariance_model.py", "model.py")\n',
+    "docs/GRAD_CHECK.md": 'import shutil; shutil.copy("examples/backward_model.py", "model.py")\n',
+    "docs/KERNEL_CHECK.md": ('import shutil; shutil.copy("examples/kernel_reference.py", "ref.py"); '
+                             'shutil.copy("examples/kernel_candidate.py", "cand.py")\n'),
+    "docs/PORT_CHECK.md": ('import shutil; shutil.copy("examples/port_reference.py", "reference_model.py"); '
+                           'shutil.copy("examples/port_candidate.py", "candidate_model.py")\n'),
+    "docs/PROFILE.md": _TINY_MODEL,
+    "docs/BISECT.md": _BISECT_SETUP,
+    "docs/EVAL_CERT.md": 'import shutil; shutil.copy("examples/evalcert_mlp.py", "eval.py")\n',
+    "docs/CONFORM.md": "",
+    "docs/CHANGE_PACK.md": _CHANGE_PACK_SETUP,
+    "docs/ERRORS.md": "",
+    "docs/SWITCHES.md": "",
+    "docs/ROUNDING_MODEL.md": _CHECKOUT_PATHS,
+    "docs/MIGRATE_CHECK.md": _TINY_MODEL,
+    "docs/RELEASES.md": _RELEASES_SETUP,
+    "docs/INTREF.md": "",
+    "docs/TENSOR_CORE_MODELS.md": _TINY_MODEL,
+    "docs/DEVICES.md": "",
 }
 
 # (path, text in the line, exit code the page gives the line in its prose) for lines with no
@@ -291,6 +367,14 @@ SHELL_EXITS = [
     ("docs/GETTING_STARTED.md", "truestar check examples/check_model.py --backends cpu", 1),
     ("docs/GETTING_STARTED.md", "python truestar_repro/cpu_norm_0/repro.py", 1),
     ("docs/DEBUGGER.md", "PYTHONPATH=examples/splice_bad_build truestar splice good.tsrec --backend cpu", 1),
+    ("docs/RANGE.md", "truestar range model.py --target", 1),
+    ("docs/INVARIANCE.md", "truestar invariance model.py", 1),
+    ("docs/GRAD_CHECK.md", "truestar check model.py --backward", 1),
+    ("docs/KERNEL_CHECK.md", "truestar kernel ref.py cand.py", 1),
+    ("docs/PORT_CHECK.md", "truestar port reference_model.py candidate_model.py", 1),
+    ("docs/BISECT.md", "truestar firstdiff", 1),
+    ("docs/INTREF.md", "truestar intref npu --summary", 1),
+    ("docs/DEVICES.md", "truestar check examples/size_cliff.py", 1),
 ]
 
 # (path, text in the line, module): the line runs when the module is installed, else it is skipped.
@@ -319,7 +403,7 @@ def shell_lines(text):
         if lang in ("", "sh", "bash", "shell", "console"):
             prompts = [(n, ln[2:].strip()) for n, ln in body if ln.startswith("$ ")]
             for n, ln in (prompts if prompts else body):
-                if CMD.match(ln):
+                if CMD.match(ln) and not OUTPUT_HEAD.match(ln):
                     out.append((n, ln))
         i = j + 1
     return out

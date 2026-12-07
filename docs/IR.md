@@ -328,7 +328,9 @@ in the compiled executor's lowering and in the kernel float64 references. Where 
 zero the result is computed as `a + b` (maximum) or `-((-a) + (-b))` (minimum), which under round
 to nearest gives exactly that order without reading the sign bit. OPEN on CUDA: Triton kernel outputs on the RTX 5060 come back +0 where
 the rule (and a plain negation of +0) gives -0, even with the zero tie and the negation written on
-the bits; the CUDA legs of tests/test_signed_zero.py are strict xfails until that is found.
+the bits; the CUDA legs of tests/test_signed_zero.py are strict xfails until that is found. `max_pool2d` follows the rule in `ir.run` and on the compiled CPU executor, `adaptive_max_pool2d`
+in `ir.run` only: its compiled lowering returns the first maximal element of each window (keeping NaN
+payloads), so a window holding -0 before +0 gives -0 there (open: BUG-CON-3).
 
 torch keeps one operand on a zero tie (its binary ops on the CPU the first, its vectorized `amax`
 either), so results can differ from torch in the sign of a zero, and only there. `cummax` and

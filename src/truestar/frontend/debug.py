@@ -130,6 +130,13 @@ def _type(t: torch.Tensor) -> str:
 
 
 def emit(label: str, x: torch.Tensor, summary: bool = False) -> None:
+    """Print a debug value, or hold it when prints are held; nothing when silenced or muted.
+
+    Args:
+        label: the label.
+        x: the tensor.
+        summary: print a summary instead of the values.
+    """
     if getattr(_local, "silent", 0):
         return
     if getattr(_local, "muted", 0) and not getattr(_local, "live", 0):

@@ -43,11 +43,17 @@ UNIT_ROUNDOFF = {"float64": 2.0 ** -53, "float32": 2.0 ** -24, "tf32": 2.0 ** -1
 def _u(dt) -> float:
     name = dt if isinstance(dt, str) else str(dt).replace("torch.", "")
     if name not in UNIT_ROUNDOFF:
-        raise ValueError(f"unknown precision {dt!r}; use one of {', '.join(UNIT_ROUNDOFF)}")
+        raise ValueError(f"[TS1801] unknown precision {dt!r}; use one of {', '.join(UNIT_ROUNDOFF)}")
     return UNIT_ROUNDOFF[name]
 
 
 def gamma(n: int, u: float) -> float:
+    """``n u / (1 - n u)``, inf when ``n u`` reaches 1.
+
+    Args:
+        n: the term count.
+        u: the unit roundoff.
+    """
     if n * u >= 1:
         return math.inf
     return n * u / (1 - n * u)
@@ -59,12 +65,20 @@ def lam_for(n: int, confidence: float, u: float) -> float:
 
 
 def gamma_probable(n: int, u: float, confidence: float) -> float:
+    """The probabilistic counterpart of ``gamma`` at a confidence, ``sqrt(n)`` instead of ``n``.
+
+    Args:
+        n: the term count.
+        u: the unit roundoff.
+        confidence: the confidence.
+    """
     lam = lam_for(n, confidence, u)
     return math.expm1(lam * math.sqrt(n) * u + n * u * u / (1 - u))
 
 
 @dataclass
 class LocalBound:
+    """Per element bounds of one operator: the worst case and the probable one at a confidence."""
     worst: torch.Tensor       # per element, for one correct implementation against exact
     probable: torch.Tensor
     confidence: float
@@ -73,6 +87,9 @@ class LocalBound:
 
 @dataclass
 class LocalVerdict:
+    """Whether two stacks' outputs of one op differ by rounding: the verdict and code, the largest
+    difference and its ratios to the bounds, and the elements past them.
+    """
     op: str
     verdict: str              # "rounding", "look_closer" (TS1098), "not_rounding" (TS1099)
     code: Optional[str]
@@ -85,6 +102,11 @@ class LocalVerdict:
     confidence: float
 
     def as_dict(self) -> Dict:
+        """The verdict as a dict.
+
+        Returns:
+            The dict.
+        """
         return dict(self.__dict__)
 
 
@@ -108,6 +130,19 @@ def bound_matmul(a, b, bias=None, acc="float32", out_dtype=None, confidence=0.99
 
 
 def bound_sum(x, dim, acc="float32", out_dtype=None, mean=False, confidence=0.999) -> LocalBound:
+    """The local bound of a sum (or mean) over ``dim``.
+
+    Args:
+        x: the input.
+        dim: the dim.
+        acc: the accumulator format.
+        out_dtype: the output format, whose rounding is added; None for none.
+        mean: bound the mean instead.
+        confidence: the confidence of the probable bound.
+
+    Returns:
+        The ``LocalBound``.
+    """
     x64 = x.to(torch.float64)
     n = x.shape[dim]
     S = x64.abs().sum(dim)

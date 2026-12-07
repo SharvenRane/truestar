@@ -33,7 +33,11 @@ class ReplayMismatch(RuntimeError):
     Args:
         message: the error text.
         step: the step that did not reproduce (-1 for a corrupted file or blob on disk), kept as ``.step``.
+    Attributes:
+        code: TS2260.
     """
+
+    code = "TS2260"
 
     def __init__(self, message: str, step: int):
         super().__init__(message)
@@ -379,8 +383,8 @@ class TrainReplay:
         if any(s >= k for s in self.log) or any(s > k for s in self.snaps):
             if self._rewound_to != k:
                 last = max(self.log) + 1 if self.log else 0
-                raise ValueError(f"trainreplay: branch {self.name!r} already holds steps from {k} on and the trainer "
-                                 f"was not rewound to {k} here; call resume() to continue after step {last - 1}, "
+                raise ValueError(f"[TS023] trainreplay: branch {self.name!r} already holds steps from {k} on and the "
+                                 f"trainer was not rewound to {k} here; call resume() to continue after step {last - 1}, "
                                  f"rewind({k}) to replace the steps from {k} on, or branch() to keep both")
             # recording right after rewind(k) starts a new timeline on this branch: drop the old
             # one past k (branches cut from it keep their own copy)
@@ -578,7 +582,7 @@ class TrainReplay:
         data = self._with_saved(go)
         tr.load(data)
         if os.path.exists(os.path.join(self.root, "branches", name, "meta.json")):
-            raise ValueError(f"trainreplay: branch {name!r} exists: branches are immutable, pick a new name")
+            raise ValueError(f"[TS023] trainreplay: branch {name!r} exists: branches are immutable, pick a new name")
         b = TrainReplay(tr, self.root, name, self.snapshot_every, self.full_every, _parent=(self.name, at_step))
         for k in range(at_step):
             e = self._entry(k)

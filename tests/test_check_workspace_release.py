@@ -99,3 +99,46 @@ def test_without_a_graph_the_workspace_is_given_back(monkeypatch):
     cp = _compiled()
     cp([torch.randn(16, 64, device="cuda")])
     assert calls
+
+
+GRAPHS = r'''
+import gc, json, sys
+import torch
+if sys.argv[1] == "cuda_first":
+    torch.zeros(1, device="cuda")          # CUDA initialized before Truestar: graphs may exist already
+from truestar.compiler import runtime
+scans = [0]
+orig = gc.get_objects
+def counted(*a, **k):
+    scans[0] += 1
+    return orig(*a, **k)
+gc.get_objects = counted
+empty = runtime._no_live_cuda_graph()
+class Mine(torch.cuda.CUDAGraph):
+    pass
+g = torch.cuda.CUDAGraph()
+live = runtime._no_live_cuda_graph()
+del g
+gc.collect()
+freed = runtime._no_live_cuda_graph()
+h = Mine()
+sub = runtime._no_live_cuda_graph()
+print(json.dumps({"empty": empty, "live": live, "freed": freed, "sub": sub, "scans": scans[0]}))
+'''
+
+
+@pytest.mark.parametrize("order", ["truestar_first", "cuda_first"])
+def test_live_graphs_are_seen_without_a_scan_when_tracked_from_the_start(order):
+    """Imported before CUDA starts, runtime tracks every CUDAGraph made (subclasses too) and checks
+    without scanning gc.get_objects(); imported after, it scans as before. Both see the same."""
+    import json
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, "-c", GRAPHS, order], capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, PYTHONPATH=os.path.join(root, "src")))
+    assert r.returncode == 0, r.stderr[-3000:]
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    assert (got["empty"], got["live"], got["freed"], got["sub"]) == (True, False, True, False), got
+    assert got["scans"] == (0 if order == "truestar_first" else 4), got

@@ -470,7 +470,7 @@ def trace_graph(model: torch.nn.Module, args: Tuple[torch.Tensor, ...]):
             m.training = t
     outs = _flat_outputs(out)
     if not outs:
-        raise UnsupportedOpError(f"{type(model).__name__} returned no tensor")
+        raise UnsupportedOpError(f"{type(model).__name__} returned no tensor", code="TS1773")
     out_nodes = []
     for o in outs:
         out_nodes.append(rec.node(o, "the output"))
@@ -568,6 +568,16 @@ def import_traced(model: torch.nn.Module, args: Tuple[Any, ...], examples: Seque
         dynamic_shapes: as for ``torch.export.export``.
         decompose: import the core ATen graph.
         **kw: passed on to the importer.
+    Example:
+        import torch
+        from truestar import ir
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.ReLU()).eval()
+        x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+        prog = ir.import_traced(model, (x,))
+        (y,) = ir.run(prog, x)
+        assert torch.allclose(y, model(x).double(), atol=1e-6)
+        print(type(prog).__name__, y.shape)
     """
     from .importer import _refuse_aliased_args
     from .split_import import ProgramChain

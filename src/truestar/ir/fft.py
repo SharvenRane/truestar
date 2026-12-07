@@ -291,6 +291,17 @@ def real_dtype_of(dtype: torch.dtype) -> torch.dtype:
 
 
 def complex_dtype_of(dtype: torch.dtype) -> torch.dtype:
+    """The complex dtype whose parts have ``dtype``.
+
+    Args:
+        dtype: the real dtype.
+
+    Returns:
+        The complex dtype.
+
+    Raises:
+        UnsupportedOpError: TS860 when no complex dtype has such parts.
+    """
     if dtype not in _COMPLEX_OF:
         raise UnsupportedOpError(f"no complex dtype has {dtype} parts", code="TS860")
     return _COMPLEX_OF[dtype]
@@ -327,6 +338,15 @@ def to_pair(E: Ops, x: Value) -> Value:
 
 
 def conj(E: Ops, z: Value) -> Value:
+    """The complex conjugate of a pair value.
+
+    Args:
+        E: the op emitter.
+        z: the pair value.
+
+    Returns:
+        The pair value with the imaginary part negated.
+    """
     re, im = parts(E, z)
     return join(E, re, E.op("neg", im))
 
@@ -536,14 +556,50 @@ def fftn(E: Ops, z: Value, s=None, dim=None, norm=None, inverse: bool = False) -
 
 
 def ifftn(E: Ops, z: Value, s=None, dim=None, norm=None) -> Value:
+    """torch.fft.ifftn of a pair value.
+
+    Args:
+        E: the op emitter.
+        z: the pair value.
+        s: the lengths of the transformed axes; None keeps them.
+        dim: the axes; None takes the last ``len(s)`` or all.
+        norm: the normalization, as torch.fft.
+
+    Returns:
+        The pair value.
+    """
     return fftn(E, z, s, dim, norm, inverse=True)
 
 
 def fft(E: Ops, z: Value, n=None, dim: int = -1, norm=None) -> Value:
+    """torch.fft.fft of a pair value along one axis.
+
+    Args:
+        E: the op emitter.
+        z: the pair value.
+        n: the length of the transformed axis (cropped or zero padded); None keeps it.
+        dim: the axis.
+        norm: ``"backward"`` (default), ``"forward"`` or ``"ortho"``, as torch.fft.
+
+    Returns:
+        The pair value.
+    """
     return fftn(E, z, None if n is None else [n], [dim], norm)
 
 
 def ifft(E: Ops, z: Value, n=None, dim: int = -1, norm=None) -> Value:
+    """torch.fft.ifft of a pair value along one axis.
+
+    Args:
+        E: the op emitter.
+        z: the pair value.
+        n: the length of the transformed axis (cropped or zero padded); None keeps it.
+        dim: the axis.
+        norm: ``"backward"`` (default), ``"forward"`` or ``"ortho"``, as torch.fft.
+
+    Returns:
+        The pair value.
+    """
     return fftn(E, z, None if n is None else [n], [dim], norm, inverse=True)
 
 
@@ -565,6 +621,18 @@ def rfftn(E: Ops, x: Value, s=None, dim=None, norm=None) -> Value:
 
 
 def rfft(E: Ops, x: Value, n=None, dim: int = -1, norm=None) -> Value:
+    """torch.fft.rfft of a real value along one axis.
+
+    Args:
+        E: the op emitter.
+        x: the real value.
+        n: the length of the transformed axis (cropped or zero padded); None keeps it.
+        dim: the axis.
+        norm: ``"backward"`` (default), ``"forward"`` or ``"ortho"``, as torch.fft.
+
+    Returns:
+        The pair value with ``n // 2 + 1`` bins.
+    """
     return rfftn(E, x, None if n is None else [n], [dim], norm)
 
 
@@ -583,6 +651,18 @@ def irfftn(E: Ops, z: Value, s=None, dim=None, norm=None) -> Value:
 
 
 def irfft(E: Ops, z: Value, n=None, dim: int = -1, norm=None) -> Value:
+    """torch.fft.irfft of a pair value along one axis.
+
+    Args:
+        E: the op emitter.
+        z: the pair value.
+        n: the length of the transformed axis (cropped or zero padded); None keeps it.
+        dim: the axis.
+        norm: ``"backward"`` (default), ``"forward"`` or ``"ortho"``, as torch.fft.
+
+    Returns:
+        The real value; its length is ``n``, by default ``2 * (bins - 1)``.
+    """
     return irfftn(E, z, None if n is None else [n], [dim], norm)
 
 
@@ -1090,7 +1170,7 @@ def lower_rfft(e, node) -> None:
     (x,) = node.inputs
     n = x.type.shape[-1]
     if not isinstance(n, int):
-        raise UnsupportedOpError(f"rfft of a symbolic length ({n}) keeps the fallback")
+        raise UnsupportedOpError(f"rfft of a symbolic length ({n}) keeps the fallback", code="TS2170")
     e.op("reshape", _rfft_stages(e, x, n), shape=list(node.output.type.shape), out=node.output)
 
 
@@ -1104,6 +1184,6 @@ def lower_fft(e, node) -> None:
     (x,) = node.inputs
     n = x.type.shape[-2]
     if not isinstance(n, int):
-        raise UnsupportedOpError(f"fft of a symbolic length ({n}) keeps the fallback")
+        raise UnsupportedOpError(f"fft of a symbolic length ({n}) keeps the fallback", code="TS2170")
     y = _stages(e, x, n, bool(node.attrs["inverse"]))
     e.op("reshape", y, shape=list(node.output.type.shape), out=node.output)

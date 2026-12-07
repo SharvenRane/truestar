@@ -52,6 +52,9 @@ from .ir import Axis, Binary, Const, Load, Reduce
 
 @dataclass(frozen=True)
 class LibForm:
+    """A kernel recognized as a library GEMM: the factors and their axes, the row, column and summed
+    axes, and the epilogue (bias, residual, ReLU or tanh GELU).
+    """
     a: str                      # canonical buffer name of the left factor
     a_axes: Tuple[Axis, ...]    # its index axes, in buffer dim order
     b: str

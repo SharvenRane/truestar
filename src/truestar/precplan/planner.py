@@ -106,12 +106,20 @@ def _logits(out) -> torch.Tensor:
 
 @dataclass
 class Score:
+    """Decision flips against float64 out of ``decisions``, the output relative error, and the rows
+    holding a non finite value.
+    """
     flips: int
     decisions: int
     rel_err: float
     nonfinite_rows: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
+        """The score as a dict; a non finite error becomes None.
+
+        Returns:
+            The dict.
+        """
         return {"flips": self.flips, "decisions": self.decisions,
                 "rel_err": self.rel_err if math.isfinite(self.rel_err) else None,
                 "nonfinite_rows": self.nonfinite_rows}
@@ -177,11 +185,11 @@ class Budget:
             if s.endswith("%"):
                 x = float(s[:-1]) / 100.0
                 if not 0 <= x <= 1:
-                    raise ValueError(f"--max-flips {v}: a share must be between 0% and 100%")
+                    raise ValueError(f"[TS021] --max-flips {v}: a share must be between 0% and 100%")
                 return cls(x, True)
             v = float(s)
         if v < 0 or (float(v) != int(v)):
-            raise ValueError(f"--max-flips {v}: a count must be a whole number >= 0 (or a share like 0.5%)")
+            raise ValueError(f"[TS021] --max-flips {v}: a count must be a whole number >= 0 (or a share like 0.5%)")
         return cls(float(v), False)
 
     def allowed(self, decisions: int, cal_decisions: int) -> int:
@@ -204,6 +212,9 @@ class Budget:
 
 @dataclass
 class Cand:
+    """One candidate precision for one unit: its status (``ok`` or why it was ruled out), its time,
+    error and flips, and the kernel and format loss verdicts.
+    """
     precision: str
     status: str = "ok"        # ok, unavailable, kernel_bug, range, fp32_only_group, not_requested
     reason: str = ""
@@ -214,6 +225,11 @@ class Cand:
     format_loss: Optional[Dict[str, Any]] = None   # verdict (b)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The candidate as a dict; a non finite error becomes None.
+
+        Returns:
+            The dict.
+        """
         d = dict(self.__dict__)
         if d["err"] is not None and not math.isfinite(d["err"]):
             d["err"] = None
@@ -222,6 +238,9 @@ class Cand:
 
 @dataclass
 class UnitRow:
+    """The report row of one unit: its kind, tie group, execution order, call count, every
+    candidate and the precision chosen with the reason.
+    """
     name: str
     module_type: str
     kind: str
@@ -233,6 +252,11 @@ class UnitRow:
     why: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The row as a dict, candidates keyed by precision.
+
+        Returns:
+            The dict.
+        """
         return {"name": self.name, "module_type": self.module_type, "kind": self.kind,
                 "group": self.group, "order": self.order, "calls": self.calls,
                 "chosen": self.chosen, "why": self.why,
@@ -241,6 +265,9 @@ class UnitRow:
 
 @dataclass
 class Measured:
+    """An assignment measured end to end: calibration and held out scores, the median latency and its
+    round range, the predicted latency and the time per call without a CUDA graph.
+    """
     name: str
     assign: Optional[Dict[str, str]]
     cal: Score
@@ -251,6 +278,11 @@ class Measured:
     eager_us: Optional[float] = None       # wall time per call without a CUDA graph
 
     def as_dict(self) -> Dict[str, Any]:
+        """The measurement as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"name": self.name, "calibration": self.cal.as_dict(),
                 "held_out": self.hold.as_dict() if self.hold else None,
                 "latency_us": self.latency_us, "latency_range_us": list(self.latency_range),

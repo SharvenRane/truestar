@@ -29,7 +29,8 @@ What is kept from the ordinary call, and how:
 
 Inputs listed in ``static=`` and every input of ``update=`` are bound by address: the graph reads
 the caller's tensor, every call must pass that same tensor, and an input of ``update=`` is written
-in place (a KV cache). Other inputs are copied into the graph's buffers, one launch for all.
+in place (a KV cache). Other inputs are copied into the graph's buffers (_copy_all: a launch per
+input of 64 KiB or more, one for all the smaller ones).
 
 Adopted inputs (``adopt=True``, the default): inputs that the caller passes as the same memory
 (address, shape, strides, dtype) on three calls in a row, such as a KV cache read by a decode
@@ -65,8 +66,11 @@ with no copy: it returns the graph's own output memory. No other recording uses 
 this slot's own replays write it, and a slot is replayed only while it is free (as above). An
 output that is not memory of that pool (an input buffer or a constant returned as it is), or that
 shares its storage with an earlier output, is still copied, into memory of that pool. The slot is
-checked bitwise against the first recording as before. A program with a larger working set keeps
-the copying slots (a slot of its own holds a whole working set).
+checked bitwise against the first recording as before. A program whose whole working set is at most
+OWN_POOL_SMALL bytes takes slots of their own too, whatever its outputs (a decode step returns a few
+KiB, and the copy into a slot's buffers was a launch of 1.7 to 3.5 us per call on an L40S; each such
+slot holds at most OWN_POOL_SMALL more memory). A program with a larger working set keeps the
+copying slots (a slot of its own holds a whole working set).
 """
 
 from __future__ import annotations
@@ -102,12 +106,61 @@ def _verify_mode():
 
 _VCALL: Dict = {}
 
+# os.environ.get encodes the name and decodes the value on every read (about 0.7 us, twice per
+# replay). On POSIX CPython os.environ keeps its bytes mapping in _data, the same mapping get()
+# reads, so a lookup there with the name encoded once sees every change made through os.environ.
+_ENV_DATA = os.environ._data if (os.name == "posix" and isinstance(getattr(os.environ, "_data", None), dict)) else None
+_ENV_KEYS: Dict[str, bytes] = {}
+
+
+def _getenv(name: str):
+    """os.environ.get(name) as bytes (None when unset); str off POSIX."""
+    if _ENV_DATA is None:
+        return os.environ.get(name)
+    k = _ENV_KEYS.get(name)
+    if k is None:
+        k = _ENV_KEYS[name] = os.environ.encodekey(name)
+    return _ENV_DATA.get(k)
+
+
+_NO_SAMPLE = (None, "", "0", "0.0", b"", b"0", b"0.0")
+
+VERDICT_COPY_MAX = 4        # up to this many one byte index verdicts are copied to the host one by one
+
+
+def _byte_flags(flags) -> bool:
+    return all(f.dtype in (torch.int8, torch.uint8, torch.bool) and f.numel() == 1 for f in flags)
+
+
+def _verdict_host(flags) -> torch.Tensor:
+    """The pinned host words a recording copies its index verdicts into: one byte each when every
+    verdict is a one byte flag, else int32."""
+    dt = torch.int8 if _byte_flags(flags) else torch.int32
+    return torch.zeros(max(1, len(flags)), dtype=dt, pin_memory=True)
+
+
+def _copy_verdicts(flags, host) -> None:
+    """Copy the index verdicts into ``host`` (inside the recording). Up to VERDICT_COPY_MAX one byte
+    flags go one device to host copy each, with no kernel: the stack and int32 cast before one copy
+    were two launches of about 1.8 us each on the L40S (2026-12-06, S4 decode block). Otherwise one
+    stack, cast to the host dtype, and one copy. The host words read nonzero exactly where a flag is
+    nonzero, either way."""
+    n = len(flags)
+    if host.dtype == torch.int8 and n <= VERDICT_COPY_MAX and _byte_flags(flags):
+        for k, f in enumerate(flags):
+            host[k:k + 1].copy_(f.reshape(1).view(torch.int8), non_blocking=True)
+        return
+    st = torch.stack([f.reshape(()) for f in flags])
+    if host.dtype == torch.int8 and not _byte_flags(flags):
+        st = st.ne(0)                  # a wider flag is never narrowed (256 would read 0)
+    host[:n].copy_(st.to(host.dtype), non_blocking=True)
+
 
 def _call_verify_mode(override) -> str:
     """runtime.verify_mode(override) for a replay: the parsed mode kept per (override, the
     TRUESTAR_VERIFY text), so a replay reads the variable but does not parse it again. Changing
     the variable between calls takes effect on the next call, as before."""
-    raw = os.environ.get("TRUESTAR_VERIFY")
+    raw = _getenv("TRUESTAR_VERIFY")
     k = (override, raw)
     m = _VCALL.get(k)
     if m is None:
@@ -118,6 +171,28 @@ def _call_verify_mode(override) -> str:
     return m
 
 
+COPY_OWN_BYTES = 64 << 10   # a tensor of at least this many bytes gets a copy launch of its own (_copy_all)
+
+
+def _copy_all(dsts, srcs) -> None:
+    """dst.copy_(src) for every pair: tensors of at least COPY_OWN_BYTES with a copy launch of their
+    own, the rest in one foreach launch (one plain copy when a single one is left). torch's foreach
+    copy gives a 2 MiB tensor 8 blocks (a block per 65536 elements): 10.4 us on an L40S at 1500 MHz
+    in a CUDA graph, where its own copy takes 2.9 us (a 64 x 1000 float32 output: 9.9 against 2.0).
+    A copy moves the values only: the same bits either way."""
+    rest_d, rest_s = [], []
+    for d, s in zip(dsts, srcs):
+        if s.numel() * s.element_size() >= COPY_OWN_BYTES:
+            d.copy_(s)
+        else:
+            rest_d.append(d)
+            rest_s.append(s)
+    if len(rest_d) == 1:
+        rest_d[0].copy_(rest_s[0])
+    elif rest_d:
+        torch._foreach_copy_(rest_d, rest_s)
+
+
 ADOPT_MIN_BYTES = 0         # every input may be adopted: with all of them bound, no copy launch
 ADOPT_MAX = 3               # bound recordings per signature (a caller whose memory keeps moving)
 RING_MAX = 3                # output slots per recording (outputs="ring"): 2 serve a loop that holds
@@ -125,6 +200,9 @@ RING_MAX = 3                # output slots per recording (outputs="ring"): 2 ser
 OWN_POOL_MIN = 16 << 20     # slots in a pool of their own (module docstring, Outputs): outputs of at
 OWN_POOL_SLACK = 1.0        # least this many bytes, a working set at most the outputs plus this share
                             # of them (each such slot then holds at most twice a copying slot's memory)
+OWN_POOL_SMALL = 64 << 20   # or a whole working set of at most this many bytes, whatever its outputs
+                            # (a decode step: a slot of its own costs at most this much more memory and
+                            # saves the copy launch, 1.7 to 3.5 us of a 230 to 290 us L40S block call)
 
 _USE = torch._C._storage_Use_Count
 
@@ -150,7 +228,12 @@ class GraphedProgram:
     ``outputs="ring"`` (default) returns tensors no later call writes while the caller refers to
     them, without a copy per call; ``"copy"`` clones every output after each replay; ``"static"``
     returns the graph's own output buffers, which the next replay overwrites. Outputs named in
-    ``update`` are always the updated input tensors themselves."""
+    ``update`` are always the updated input tensors themselves.
+
+    A ``"static"`` replay on the same memory as the last one, with every input bound by address
+    and nothing to read after the graph (no index check, no sentinel), takes a short path: the
+    verify and option checks, one comparison of the inputs' addresses, shapes, strides, dtypes
+    and devices, the replay (``_fast_entry``)."""
 
     def __init__(self, cp, static: Sequence[int] = (), update: Optional[Dict[int, int]] = None,
                  outputs: str = "ring", adopt: bool = True):
@@ -180,6 +263,10 @@ class GraphedProgram:
         self._l2_scope: List = []              # windows of open l2_persist blocks (l2persist.l2_persist)
         self._l2_scope_caps: Dict = {}
         self._l2_warned: set = set()            # graph keys warned about (TS803)
+        # The replay fast path (_fast_entry): (input signature, option key, signature entry, its bound
+        # recording, outputs) of the last replay that needed nothing but the graph: every input bound
+        # by address, no copy, no index check or sentinel to read, static outputs, no L2 window.
+        self._fast = None
 
     # ---- calls
     def __call__(self, inputs: Sequence[torch.Tensor]) -> List[torch.Tensor]:
@@ -187,7 +274,7 @@ class GraphedProgram:
         if _call_verify_mode(cp.verify) == "all":
             raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY=all checks every call against float64 on the "
                                 "host; a CUDA graph replays without checks. Use verify='first' or 'off'.", code="TS800")
-        if os.environ.get("TRUESTAR_VERIFY_SAMPLE", "") not in ("", "0", "0.0"):
+        if _getenv("TRUESTAR_VERIFY_SAMPLE") not in _NO_SAMPLE:
             raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY_SAMPLE samples later calls for a projection "
                                 "check on the host; a CUDA graph replays without checks. Unset it to replay.", code="TS800")
         if cp.follows_tf32 or cp.follows_deterministic:
@@ -198,12 +285,20 @@ class GraphedProgram:
                     cp._switch(want)
                     break
         inputs = list(inputs)
-        # (shape, dtype, device index): every replay builds it, so no torch.device objects; one pass
-        # over the inputs checks them and builds it (a synced decode step pays each microsecond)
-        sig = []
-        for t in inputs:
+        fast = self._fast
+        if fast is not None:
+            try:
+                sig = tuple([(t.data_ptr(), t.shape, t.stride(), t.dtype, t.get_device()) for t in inputs])
+            except AttributeError:          # not a tensor: the checks below raise the error
+                sig = None
+            if (sig == fast[0] and fast[1] == (bool(cp.opts.allow_tf32), bool(cp.opts.deterministic))
+                    and fast[2].bound is fast[3] and not self._l2_scope and self._l2 is None):
+                fast[2].tick += 1
+                fast[3].graph.replay()
+                self.replays += 1
+                return list(fast[4])
+        for i, t in enumerate(inputs):     # the refusal names the input's own position
             if not isinstance(t, torch.Tensor) or not t.is_cuda:
-                i = len(sig)
                 raise CaptureError(f"graphed(): input {i} must be a CUDA tensor, got "
                                    f"{getattr(t, 'device', type(t).__name__)}", code="TS800")
         # (shape, dtype, device index): every replay builds it, so no torch.device objects
@@ -313,7 +408,8 @@ class GraphedProgram:
         if flags is not None:
             self._arm(rt, flags)
         rt.pending, rt.checked = [], {}
-        rt.update = frozenset(cp.plan.in_slots[i] for i in self.update)
+        from .runtime import update_targets
+        rt.update = update_targets(cp.plan, self.update)
         try:
             outs = cp.plan.run(list(static_in), rt, own=False)
             # an update the plan could not alias in place ends, in the ordinary call, with a copy into
@@ -326,7 +422,7 @@ class GraphedProgram:
             if rt.chk is not None:
                 rt.chk._fold_triggers()       # torch step triggers into the flag buffer, in the graph
         finally:
-            rt.update = frozenset()
+            rt.update = {}
             rt.chk = None
         pending, rt.pending, rt.checked = rt.pending, [], {}
         return outs, pending
@@ -350,8 +446,7 @@ class GraphedProgram:
         def after(step):
             if "event" in out or id(step) not in top or len(rt.pending) != n:
                 return
-            iflags = torch.stack([f[0].reshape(()) for f in rt.pending]).to(torch.int32)
-            host[:n].copy_(iflags, non_blocking=True)
+            _copy_verdicts([f[0] for f in rt.pending], host)
             ev = torch.cuda.Event(external=True)
             ev.record()
             out["event"] = ev
@@ -404,7 +499,7 @@ class GraphedProgram:
                 _, pending = self._run(rt, static_in, flags)
             torch.cuda.current_stream().wait_stream(side)
             torch.cuda.synchronize()
-            host = torch.zeros(max(1, len(pending)), dtype=torch.int32, pin_memory=True)
+            host = _verdict_host([f[0] for f in pending])
             restore()
             fresh = False
             if own_pool:   # a slot in a pool of its own (module docstring, Outputs): no other recording
@@ -445,12 +540,11 @@ class GraphedProgram:
                             seen.add(sp)
                     elif slot:
                         js = sorted(slot)
-                        torch._foreach_copy_([slot[j] for j in js], [outs_g[j] for j in js])
+                        _copy_all([slot[j] for j in js], [outs_g[j] for j in js])
                         for j in js:
                             outs_g[j] = slot[j]
                     if pending and early.get("event") is None:
-                        iflags = torch.stack([f[0].reshape(()) for f in pending]).to(torch.int32)
-                        host[: len(pending)].copy_(iflags, non_blocking=True)
+                        _copy_verdicts([f[0] for f in pending], host)
             except RuntimeError as err:
                 if "captur" in str(err).lower() or "sync" in str(err).lower():
                     raise HostSyncError(f"[TS800] graphed(): a step of {cp.program.name!r} syncs with the host and "
@@ -531,7 +625,9 @@ class GraphedProgram:
         if ws is None:
             return False
         out = sum(o.untyped_storage().nbytes() for j, o in enumerate(outs1) if j not in upd_outs)
-        return out >= OWN_POOL_MIN and ws - out <= OWN_POOL_SLACK * out
+        if out >= OWN_POOL_MIN and ws - out <= OWN_POOL_SLACK * out:
+            return True
+        return out > 0 and ws <= OWN_POOL_SMALL     # a small working set: a pool per slot costs little
 
     # ---- adopted inputs (module docstring)
     def _adoptable(self, e: _Entry, inputs) -> tuple:
@@ -650,8 +746,25 @@ class GraphedProgram:
     def _replay(self, e: _Entry, inputs):
         b, outs = self._pick(e, inputs)
         if outs is not None:
+            self._fast = None
             return outs
+        self._fast = self._fast_entry(e, b, inputs)
         return self._replay_one(b, inputs)
+
+    def _fast_entry(self, e: _Entry, b: _Entry, inputs):
+        """The fast path record for replaying b again on inputs with this exact signature, or None
+        when a replay of b needs more than the graph: an input copied in or bound with static=, an
+        index check or sentinel to read after it, output slots or copies, updated inputs to hand
+        back, an L2 window. Then __call__ skips the signature dict, the bound recording's address
+        scan and the launch bookkeeping, which replaying b on these inputs makes no use of (each is
+        a no op for them); any other input, option or recording takes the full path again."""
+        if (b is not e.bound or not b.full or b.cin or b.sin or b.fnp is not None or b.done is not None
+                or b.ring is not None or self.outputs != "static" or self.update
+                or self._l2 is not None or self._l2_scope):
+            return None
+        cp = self.cp
+        sig = tuple([(t.data_ptr(), t.shape, t.stride(), t.dtype, t.get_device()) for t in inputs])
+        return (sig, (bool(cp.opts.allow_tf32), bool(cp.opts.deterministic)), e, b, tuple(b.outs))
 
     def _replay_one(self, e: _Entry, inputs):
         ring = e.ring
@@ -719,7 +832,7 @@ class GraphedProgram:
         # adopted inputs (e.bind) are the graph's own input memory (checked by _pick): not copied
         cin = e.cin
         if cin:
-            torch._foreach_copy_([static_in[i] for i in cin], [inputs[i] for i in cin])
+            _copy_all([static_in[i] for i in cin], [inputs[i] for i in cin])
         fnp = e.fnp
         if fnp is not None:
             fnp.fill(0)                    # pinned host memory: a memset, the last replay is done
@@ -767,6 +880,7 @@ class GraphedProgram:
 
     @property
     def num_graphs(self) -> int:
+        """The number of CUDA graphs recorded."""
         return len(self._entries)
 
 

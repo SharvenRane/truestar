@@ -1,0 +1,1 @@
+{"key": "009fc724cfb1a1fe0b3cd79e332aaf3b75c4b66b", "sha256": "159ffb476ceac9e3e73e933d8767d84526d42ad140311b8bd4e045110aace64e", "info": {"ptxas": "12.8.93", "flags": "-O3 --fmad=false", "regs": 80, "spill_stores": 0}}

@@ -41,7 +41,29 @@ def capturing(g, pool=None, stream=None, capture_error_mode: str = "thread_local
     on the RTX 5070 Ti, torch 2.11: a synchronize does not clear it, one read does, and work after that
     read runs). The CUDA generators also stay in capture mode (every later CUDA draw fails). Here a failed
     capture is ended, the stream is left, the generators get their states from before the capture back,
-    and one throwaway read takes the deferred error; then the failure is raised."""
+    and one throwaway read takes the deferred error; then the failure is raised.
+
+    Python's garbage collector is off while the graph records (and back on after, with one
+    collection then): a collection that runs inside the recording calls finalizers on this thread,
+    and a finalizer that calls a CUDA API a capture refuses (torch's statically launched Triton
+    kernels unload their module when collected, cuModuleUnload) invalidates the recording, which
+    thread_local mode does not prevent since it is the capturing thread. Measured on the A10G with
+    torch 2.14.1: compute-sanitizer named that unload ("API call conflicts with a stream capture
+    sequence initiated from the calling thread", static_triton_launcher.py close) as the cause of
+    torch.compile's own capture failing (a float16 encoder layer step, 2 of 100 runs without Truestar
+    in the process, 6 of 800 with it, tel float16 only)."""
+    import gc
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        yield from _capturing(g, pool, stream, capture_error_mode)
+    finally:
+        if was:
+            gc.enable()
+            gc.collect()
+
+
+def _capturing(g, pool, stream, capture_error_mode):
     kw = {} if pool is None else {"pool": pool}
     # thread_local: another thread's host read while this one records neither fails nor breaks the
     # capture (global, torch's default, made it raise "operation not permitted when stream is
@@ -369,6 +391,15 @@ def bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
         b: a tensor to compare with a.
     Returns:
         True when shape, dtype and bytes are the same, a bool.
+    Example:
+        import torch
+        from truestar.runtime import bitwise_equal
+
+        assert bitwise_equal(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0]))
+        assert not bitwise_equal(torch.tensor([0.0]), torch.tensor([-0.0]))              # signed zero differs
+        assert bitwise_equal(torch.tensor([float("nan")]), torch.tensor([float("nan")]))  # the same NaN
+        assert not bitwise_equal(torch.ones(2), torch.ones(2, dtype=torch.float64))
+        print("ok")
     """
     if a.shape != b.shape or a.dtype != b.dtype:
         return False

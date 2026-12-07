@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -45,6 +45,13 @@ class Stat:
     min_nonzero: float = math.inf
 
     def add(self, t: torch.Tensor, fmt) -> None:
+        """Fold a tensor into the statistics: peak magnitude, non finite count, smallest nonzero, and the
+        nonzero values below the format's smallest normal or flushed to zero.
+
+        Args:
+            t: the tensor.
+            fmt: the target format.
+        """
         t = t.detach()
         if t.numel() == 0:
             return
@@ -65,6 +72,9 @@ class Stat:
 
 @dataclass
 class NodeObs:
+    """What was observed at one node: its output statistics, the statistics of its hidden intermediates,
+    and its error replayed alone with rounded inputs.
+    """
     out: Stat = field(default_factory=Stat)
     hidden: Dict[str, Stat] = field(default_factory=dict)
     local_err: float = 0.0     # worst relative L2 error of the node replayed alone with rounded inputs
@@ -123,14 +133,50 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(torch.linalg.vector_norm(a - b)) / nb
 
 
-def _setup(prog: Program, inputs):
+def _wide(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().to("cpu", torch.float64 if t.dtype.is_floating_point else t.dtype)
+
+
+def _last_reads(prog: Program) -> Dict[int, int]:
+    """id of each value to the index of the last node that reads it, without the program outputs:
+    observe and emulate drop a value there, and widen a parameter when a node first reads it
+    (widening every parameter up front and holding every value to the end peaked at about 2.4 GB
+    in range_check for an 82M parameter model, tests/range_models.gemma3_like; 0.8 GB after)."""
+    last: Dict[int, int] = {}
+    for step, node in enumerate(prog.nodes):
+        for x in node.inputs:
+            if x is not None:
+                last[id(x)] = step
+    for v in prog.outputs:
+        last.pop(id(v), None)
+    return last
+
+
+def _read(prog: Program, env: Dict[int, torch.Tensor], pvals: Dict[int, Any], x) -> torch.Tensor:
+    t = env.get(id(x))
+    if t is None and id(x) in pvals:
+        t = env[id(x)] = _wide(prog.param_data[pvals[id(x)].name])
+    return t
+
+
+def _drop(node: Node, step: int, last: Dict[int, int], env: Dict[int, torch.Tensor],
+          cache: Optional[Dict[Tuple[int, str], torch.Tensor]] = None) -> None:
+    for x in node.inputs:
+        if x is not None and last.get(id(x)) == step:
+            env.pop(id(x), None)      # (a node may read a value twice)
+            if cache is not None:
+                cache.pop((id(x), "t"), None)
+                cache.pop((id(x), "w"), None)
+
+
+def _setup(prog: Program, inputs, params: bool = True):
     bindings = bind_symbols(prog, inputs)
     env: Dict[int, torch.Tensor] = {}
     for v, t in zip(prog.inputs, inputs):
-        env[id(v)] = t.detach().to("cpu", torch.float64 if t.dtype.is_floating_point else t.dtype)
-    for p in prog.params:
-        d = prog.param_data[p.name]
-        env[id(p)] = d.detach().to("cpu", torch.float64 if d.dtype.is_floating_point else d.dtype)
+        env[id(v)] = _wide(t)
+    if params:
+        for p in prog.params:
+            env[id(p)] = _wide(prog.param_data[p.name])
     return bindings, env
 
 
@@ -143,14 +189,21 @@ def observe(prog: Program, calibration: Sequence[Sequence[torch.Tensor]], target
     fmt = target.fmt
     r = _round_fn(target, "target")
     outs_all = []
+    last = _last_reads(prog)
+    pvals = {id(p): p for p in prog.params}
     for inputs in calibration:
-        bindings, env = _setup(prog, inputs)
-        for v in list(prog.inputs) + list(prog.params):
+        bindings, env = _setup(prog, inputs, params=False)
+        for v in prog.inputs:
             if _is_float(env[id(v)]):
                 leaf.setdefault(id(v), Stat()).add(env[id(v)], fmt)
-        for node in prog.nodes:
+        for p in prog.params:
+            w = _wide(prog.param_data[p.name])
+            if _is_float(w):
+                leaf.setdefault(id(p), Stat()).add(w, fmt)
+            del w
+        for step, node in enumerate(prog.nodes):
             o = obs[id(node)]
-            args = [None if x is None else env[id(x)] for x in node.inputs]
+            args = [None if x is None else _read(prog, env, pvals, x) for x in node.inputs]
             shape = _shapes(node, bindings)
             comp = COMPOSITES.get(node.op)
             if comp is not None:
@@ -183,12 +236,14 @@ def observe(prog: Program, calibration: Sequence[Sequence[torch.Tensor]], target
                             o.local_err = max(o.local_err, _rel(lr[fin], first[fin]))
                     except Exception:
                         pass
-        outs_all.append([env[id(v)] for v in prog.outputs])
+            _drop(node, step, last, env)
+        outs_all.append([_read(prog, env, pvals, v) for v in prog.outputs])
     return obs, leaf, outs_all
 
 
 @dataclass
 class EmuResult:
+    """The outputs of an emulated run and the nodes whose output turned non finite from finite inputs."""
     outputs: List[torch.Tensor]
     origins: List[Tuple[Node, int]]  # nodes whose output turned non finite from finite inputs, count
 
@@ -204,14 +259,18 @@ def emulate(prog: Program, inputs: Sequence[torch.Tensor], target: Target, mode:
     fp32_nodes = fp32_nodes or set()
     clamps = clamps or {}
     r_t = _round_fn(target, mode)
-    bindings, env = _setup(prog, inputs)
+    # parameters are widened when a node first reads them, and every value and rounded parameter
+    # copy is dropped after the last node that reads it, unless the caller keeps the environment
+    bindings, env = _setup(prog, inputs, params=keep_env)
+    pvals = {id(p): p for p in prog.params}
     cache: Dict[Tuple[int, str], torch.Tensor] = {}
     origins: List[Tuple[Node, int]] = []
     for v in prog.inputs:
         if _is_float(env[id(v)]):
             env[id(v)] = r_t(env[id(v)])
     param_ids = {id(p) for p in prog.params}
-    for node in prog.nodes:
+    last = {} if keep_env else _last_reads(prog)
+    for step, node in enumerate(prog.nodes):
         wide = id(node) in fp32_nodes
         r = _fp32 if wide else r_t
         key = "w" if wide else "t"
@@ -220,7 +279,7 @@ def emulate(prog: Program, inputs: Sequence[torch.Tensor], target: Target, mode:
             if x is None:
                 args.append(None)
                 continue
-            t = env[id(x)]
+            t = _read(prog, env, pvals, x)
             if _is_float(t):
                 if id(x) in param_ids:
                     ck = (id(x), key)
@@ -252,7 +311,8 @@ def emulate(prog: Program, inputs: Sequence[torch.Tensor], target: Target, mode:
                     if bad:
                         origins.append((node, bad))
             env[id(out)] = val
-    res = EmuResult([env[id(v)] for v in prog.outputs], origins)
+        _drop(node, step, last, env, cache)
+    res = EmuResult([_read(prog, env, pvals, v) for v in prog.outputs], origins)
     if keep_env:
         res.env = env
     return res
@@ -263,6 +323,9 @@ def emulate(prog: Program, inputs: Sequence[torch.Tensor], target: Target, mode:
 
 @dataclass
 class Compare:
+    """A run in the target format against float64: relative error, cosine similarity per row, non
+    finite values, prediction flips and the flips beyond the format's own noise.
+    """
     rel_err: float          # relative L2 error of every float output against float64
     cosine_min: float       # worst per row cosine similarity of the first float output
     cosine_mean: float
@@ -272,6 +335,11 @@ class Compare:
     rows: int
 
     def as_dict(self) -> Dict[str, float]:
+        """The comparison as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"rel_err": self.rel_err, "cosine_min": self.cosine_min, "cosine_mean": self.cosine_mean,
                 "nonfinite": self.nonfinite, "flips": self.flips, "real_flips": self.real_flips,
                 "rows": self.rows}

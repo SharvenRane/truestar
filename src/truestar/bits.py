@@ -98,7 +98,7 @@ def _run_model(model_file: str, device: str, engine: str, dump: bool):
         from .compiler import compile_program
 
         if kwargs or not all(isinstance(t, torch.Tensor) for t in inputs):
-            raise ValueError("--engine truestar compiles positional tensor inputs only; use "
+            raise ValueError("[TS021] --engine truestar compiles positional tensor inputs only; use "
                              "--engine eager")
         dtype = str(_model_dtype(model)).replace("torch.", "")
         prog = ir.import_module(copy.deepcopy(model).cpu().eval(), tuple(t.cpu() for t in inputs))
@@ -202,7 +202,9 @@ def rel_inside(path: str, root: str) -> Optional[str]:
 
 
 class UnsafePath(ValueError):
-    """A path read from a data file points outside the directory it is allowed in."""
+    """A path read from a data file points outside the directory it is allowed in (code TS2261)."""
+
+    code = "TS2261"
 
 
 def recorded_model_path(rel: str, root: str) -> str:
@@ -250,7 +252,7 @@ def check_bits(bits_path: str, model_file: Optional[str] = None, ack: Optional[s
     with open(bits_path, encoding="utf-8") as f:
         want = json.load(f)
     if want.get("format") != FORMAT:
-        raise ValueError(f"{bits_path} was not written by truestar bits record")
+        raise ValueError(f"[TS065] {bits_path} was not written by truestar bits record")
     base = os.path.dirname(os.path.abspath(bits_path))
     if model_file is None:
         if not want.get("model_file"):
@@ -373,13 +375,13 @@ def bisect(cmd: Sequence[str], *, repo: Optional[str] = None, good: Optional[str
 
     good_sha, good_info = dump_at(0)
     if good_sha is None:
-        raise RuntimeError(f"the good point failed: {good_info}")
+        raise RuntimeError(f"[TS002] the good point failed: {good_info}")
     last = len(points) - 1
     res: Dict[str, Any] = {"points": len(points), "good": label[0], "bad": label[last],
                            "workdir": work, "skipped": []}
     bad_sha, bad_info = dump_at(last)
     if bad_sha is None:
-        raise RuntimeError(f"the bad point fails to run: {bad_info}")
+        raise RuntimeError(f"[TS002] the bad point fails to run: {bad_info}")
     if bad_sha == good_sha:
         res.update(first_bad=None, runs=len(cache),
                    note="the bad point gives the same bits as the good one")
@@ -428,7 +430,7 @@ def bisect(cmd: Sequence[str], *, repo: Optional[str] = None, good: Optional[str
 
 def run(a) -> int:
     """`truestar bits` and `truestar bisect` (called from truestar.cli)."""
-    from .agent import _envelope, dumps, error_to_agent
+    from .agent import _envelope, dumps, error_to_agent, exception_code
 
     agent = getattr(a, "format", "text") == "agent"
     try:
@@ -457,11 +459,11 @@ def run(a) -> int:
     except Exception as exc:
         name = "bisect" if a.cmd == "bisect" else "bits"
         if agent:
-            d = error_to_agent("TS021", f"{type(exc).__name__}: {exc}", None)
+            d = error_to_agent(*exception_code(exc), None)
             d["command"] = name
             print(dumps(d))
         else:
-            print(f"error [TS021]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print("error [{}]: {}".format(*exception_code(exc)), file=sys.stderr)
         return 2
     env = _envelope(status, code)
     env["command"] = "bisect" if a.cmd == "bisect" else "bits " + a.bits_cmd

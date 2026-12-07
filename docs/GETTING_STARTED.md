@@ -63,7 +63,10 @@ the install and the quickstart from an empty venv: 29.2 s in all on 2026-11-29 (
 
 ## Features and their examples
 
-Each row runs on a CPU; `tests/test_examples.py` runs every example in it.
+Each row runs on a CPU; `tests/test_examples.py` runs every example in it. Exit 1 is the
+expected finding for the examples built to have one: `check_model.py`, `backward_model.py`,
+`invariance_model.py`, the port and kernel candidates, `range_model.py` (it overflows in fp16) and
+the replay of step 45, the spike. Every other row exits 0.
 
 | feature | command | example | doc |
 |---|---|---|---|

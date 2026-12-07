@@ -39,6 +39,14 @@ def _clean(obj: Any) -> Any:
 
 
 def exit_code(status: str) -> int:
+    """The exit code for a fix status.
+
+    Args:
+        status: the report status.
+
+    Returns:
+        0 for ``clean`` or ``resolved``, else 1.
+    """
     return EXIT_OK if status in ("clean", "resolved") else EXIT_NOT_FIXED
 
 
@@ -50,6 +58,15 @@ def _snap_line(s) -> str:
 
 
 def fix_text(rep: "FixReport") -> str:
+    """The fix report for a terminal: per backend the check before and after, the remedies and
+    attempts, the cost and the upstream report to file.
+
+    Args:
+        rep: the ``FixReport``.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = [f"truestar fix: {rep.model_name} (mechanism {rep.mechanism}), status {rep.status}"]
     if not rep.backends:
         lines.append("  every backend already matches the reference: nothing to fix")
@@ -129,6 +146,15 @@ def _issues(issues) -> List[Dict[str, Any]]:
 
 
 def fix_agent(rep: "FixReport", model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The fix report as the agent JSON document (docs/AGENT_INTERFACE.md).
+
+    Args:
+        rep: the ``FixReport``.
+        model_file: the model file, written to the document as an absolute path.
+
+    Returns:
+        The document, with non finite floats as None.
+    """
     from .. import __version__
 
     doc = {
@@ -151,6 +177,14 @@ def fix_agent(rep: "FixReport", model_file: Optional[str] = None) -> Dict[str, A
 
 
 def plan_text(plan: "PrecisionPlan") -> str:
+    """The precision plan for a terminal: flips before and after, the units kept in float and each step.
+
+    Args:
+        plan: the ``PrecisionPlan``.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = [f"truestar fix (precision): {plan.model_name}, {plan.scheme} simulated on CPU vs "
              f"float64, {plan.n_inputs} inputs, target at most {plan.target_flips} flips"]
     lines.append(f"  ranking from {plan.ranking_source}; {plan.simulations} simulations")
@@ -168,6 +202,15 @@ def plan_text(plan: "PrecisionPlan") -> str:
 
 
 def plan_agent(plan: "PrecisionPlan") -> Dict[str, Any]:
+    """The precision plan as the agent JSON document, with one next action.
+
+    Args:
+        plan: the ``PrecisionPlan``.
+
+    Returns:
+        The document: status ``resolved`` and a ``keep_layers_in_float`` action when the target is
+        met, else ``unresolved`` and ``raise_target_or_retrain``.
+    """
     from .. import __version__
 
     i = plan.issue

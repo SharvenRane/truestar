@@ -113,6 +113,21 @@ def _addr(m: _Machine, tok: str) -> np.ndarray:
 
 
 def run(ptx: str, nthreads: int, params: Dict[str, int], max_steps: int = 2_000_000) -> _Machine:
+    """Execute the PTX of one CTA symbolically, all threads in lock step.
+
+    Args:
+        ptx: the PTX text.
+        nthreads: threads in the CTA.
+        params: the kernel parameters by name.
+        max_steps: the step limit.
+
+    Returns:
+        The machine after the run, holding the marked leaves and results.
+
+    Raises:
+        ValidationError: TS1603 for a line that does not parse, a divergent branch, a step limit or
+            any other mismatch.
+    """
     lines = ptx.splitlines()
     labels = {}
     prog = []
@@ -326,6 +341,14 @@ def _rebuild(m: _Machine, red: int, row: int, combine: str, slots: int, neutral:
 
 
 def check_bare_rounding(ptx: str) -> None:
+    """Refuse a float add, sub or mul with no rounding modifier (ptxas may fuse it into an FMA).
+
+    Args:
+        ptx: the PTX text.
+
+    Raises:
+        ValidationError: TS1603 naming the line.
+    """
     for line in ptx.splitlines():
         if _BARE_FP.match(line):
             raise ValidationError("TS1603", f"float op without a rounding modifier (ptxas may fuse it): "

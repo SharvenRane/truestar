@@ -133,6 +133,22 @@ def test_truestar_cpu_kernel_accumulates_in_float64():
     assert r.description.startswith("sequential")
 
 
+@pytest.mark.parametrize("acc,bits", [("float32", 24), ("float64", 53)])
+def test_truestar_cpu_linear_order_and_accumulator(monkeypatch, acc, bits):
+    """The CPU contraction contract seen from outside (docs/SEMANTICS.md SEM-MATMUL-4): the probe
+    finds a compiled linear layer sequential in k order with a float32 accumulator by default, and
+    with the 0.3.0 float64 accumulator under TRUESTAR_CPU_ACC=float64."""
+    pytest.importorskip("numba")
+    if acc == "float64":
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    else:
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    r = OP.probe("linear", "truestar:cpu", n=64, rows=8)
+    assert r.verified and r.repeatable, r.to_text()
+    assert r.accumulator_bits == bits, r.to_text()
+    assert r.description.startswith("sequential, one term at a time in index order"), r.to_text()
+
+
 def test_compare_files_names_a_different_order(tmp_path):
     a = OP.probe(_sum_target(TREES["pairwise: a balanced binary tree"]))
     b = OP.probe(_sum_target(_seq(list(range(N)))))

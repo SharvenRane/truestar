@@ -41,7 +41,15 @@ _ZERO = _c(0)
 # ---------------------------------------------------------------------------- bits in and out
 
 def bits_in(x, dtype: str):
-    """A NumPy array of dtype (bfloat16 given as uint16 bits or a torch tensor) as uint64 bits."""
+    """A NumPy array of dtype (bfloat16 given as uint16 bits or a torch tensor) as uint64 bits.
+
+    Args:
+        x: NumPy array or CPU torch tensor holding values of `dtype`; bfloat16 as a NumPy uint16 array
+            of bit patterns or as a torch bfloat16 tensor.
+        dtype: str, one of "float32", "float16", "bfloat16".
+    Returns:
+        JAX uint64 array of the same shape, each element the zero extended bit pattern of x.
+    """
     if hasattr(x, "numpy"):                       # a torch tensor
         import torch
         if x.dtype == torch.bfloat16:
@@ -53,57 +61,126 @@ def bits_in(x, dtype: str):
 
 
 def to_f32(b, dtype: str):
-    """float32 bits of b given in dtype (exact widening)."""
+    """float32 bits of b given in dtype (exact widening).
+
+    Args:
+        b: uint64 JAX array of bit patterns in the format of `dtype`.
+        dtype: str, "float32" (b is returned unchanged), "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array of float32 bit patterns, same shape as b.
+    """
     return b if dtype == "float32" else S.convert(b, _FMT[dtype], F32)
 
 
 def from_f32(b, dtype: str):
-    """dtype bits of float32 bits b, rounded to nearest even."""
+    """dtype bits of float32 bits b, rounded to nearest even.
+
+    Args:
+        b: uint64 JAX array of float32 bit patterns.
+        dtype: str, "float32" (b is returned unchanged), "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array of bit patterns in the format of `dtype`, same shape as b.
+    """
     return b if dtype == "float32" else S.convert(b, F32, _FMT[dtype])
 
 
 def bits_out(b, dtype: str) -> np.ndarray:
-    """NumPy array of the dtype's bit width holding the bits b."""
+    """NumPy array of the dtype's bit width holding the bits b.
+
+    Args:
+        b: array of bit patterns of `dtype` (a uint64 JAX array here).
+        dtype: str, "float32" (gives uint32) or "float16" / "bfloat16" (gives uint16).
+    Returns:
+        NumPy array of the same shape with dtype uint32 or uint16.
+    """
     return np.asarray(b).astype(_NP_BITS[dtype])
 
 
 # ---------------------------------------------------------------------------- float32 helpers
 
 def add32(a, b):
-    """float32 a + b, one rounding."""
+    """float32 a + b, one rounding.
+
+    Args:
+        a: uint64 JAX array of float32 bit patterns.
+        b: uint64 JAX array of float32 bit patterns, broadcastable with a.
+    Returns:
+        uint64 JAX array of float32 bit patterns of the rounded sum.
+    """
     return S.add(a, b, F32)
 
 
 def sub32(a, b):
-    """float32 a - b, one rounding."""
+    """float32 a - b, one rounding.
+
+    Args:
+        a: uint64 JAX array of float32 bit patterns.
+        b: uint64 JAX array of float32 bit patterns, broadcastable with a.
+    Returns:
+        uint64 JAX array of float32 bit patterns of the rounded difference.
+    """
     return S.sub(a, b, F32)
 
 
 def mul32(a, b):
-    """float32 a * b, one rounding."""
+    """float32 a * b, one rounding.
+
+    Args:
+        a: uint64 JAX array of float32 bit patterns.
+        b: uint64 JAX array of float32 bit patterns, broadcastable with a.
+    Returns:
+        uint64 JAX array of float32 bit patterns of the rounded product.
+    """
     return S.mul(a, b, F32)
 
 
 def div32(a, b):
-    """float32 a / b, one rounding (div_rn)."""
+    """float32 a / b, one rounding (div_rn).
+
+    Args:
+        a: uint64 JAX array of float32 bit patterns, the dividend.
+        b: uint64 JAX array of float32 bit patterns, the divisor, broadcastable with a.
+    Returns:
+        uint64 JAX array of float32 bit patterns of the rounded quotient.
+    """
     return S.div(a, b, F32)
 
 
 def relu32(v):
-    """maximum(v, 0.0) with -0 below +0 and NaN kept."""
+    """maximum(v, 0.0) with -0 below +0 and NaN kept.
+
+    Args:
+        v: uint64 JAX array of float32 bit patterns.
+    Returns:
+        uint64 JAX array of the same shape: v where v is positive or NaN, else the bits of +0.0.
+    """
     pos = S.cmp_key(v, F32) > 0
     keep = pos | S.is_nan(v, F32)
     return jnp.where(keep, v, _ZERO)
 
 
 def pow2_32(e):
-    """float32 bits of 2**e for e in the normal range."""
+    """float32 bits of 2**e for e in the normal range.
+
+    Args:
+        e: integer scalar or integer array of exponents, expected in [-126, 127]; not checked.
+    Returns:
+        uint64 JAX array of float32 bit patterns of 2**e, the shape of e.
+    """
     return ((jnp.asarray(e, S.I64) + 127).astype(U64)) << _c(23)
 
 
 def round_once(name: str, x32):
     """float32 bits of roundonce `name` of float32 bits x32: the float64 sequence of
-    kernel/roundonce.py on ieeeint, rounded once to float32."""
+    kernel/roundonce.py on ieeeint, rounded once to float32.
+
+    Args:
+        name: str, a function name `truestar.kernel.roundonce.evaluate` accepts (this module uses "exp"
+            and "sigmoid").
+        x32: uint64 JAX array of float32 bit patterns.
+    Returns:
+        uint64 JAX array of float32 bit patterns, same shape as x32.
+    """
     from truestar.kernel import roundonce as R
     F = S.F64Ops()
     x = S.SF(S.convert(x32, F32, F64))
@@ -113,7 +190,14 @@ def round_once(name: str, x32):
 
 
 def row_max32(x):
-    """Row maximum of float32 bits along the last axis (exact; NaN propagates)."""
+    """Row maximum of float32 bits along the last axis (exact; NaN propagates).
+
+    Args:
+        x: uint64 JAX array of float32 bit patterns, at least one dimension.
+    Returns:
+        uint64 JAX array of float32 bit patterns, the shape of x with the last axis kept as size 1;
+        the float32 quiet NaN for a row holding a NaN.
+    """
     k = S.cmp_key(x, F32)
     km = jnp.max(k, axis=-1, keepdims=True)
     b = jnp.where(km >= 0, km.astype(U64), _c(1 << 31) | (-km).astype(U64))
@@ -126,7 +210,15 @@ _SHIFT_UP = PRECISION_BITS - 24
 
 
 def order_free_sum(x, axis=-1):
-    """kernel/ordersum.py's order free sum of float32 bits (keepdims), in integers."""
+    """kernel/ordersum.py's order free sum of float32 bits (keepdims), in integers.
+
+    Args:
+        x: array of float32 bit patterns (converted with `ieeeint.u64`).
+        axis: int, the axis summed, default -1.
+    Returns:
+        uint64 JAX array of float32 bit patterns, the shape of x with `axis` kept as size 1. A NaN, or
+        both infinities, in a row gives the quiet NaN; one infinity gives that infinity.
+    """
     x = S.u64(x)
     e = ((x >> _c(23)) & _c(0xFF)).astype(S.I64)
     mant = (x & _c(0x7FFFFF)).astype(S.I64)
@@ -172,7 +264,13 @@ TOP, EXP_LO, EXP_HI, KB = 7, -119, 129, 64
 
 
 def round_tf32(b):
-    """float32 bits rounded to TF32 (10 fraction bits) to nearest even, as the kernels do it."""
+    """float32 bits rounded to TF32 (10 fraction bits) to nearest even, as the kernels do it.
+
+    Args:
+        b: array of float32 bit patterns (converted with `ieeeint.u64`).
+    Returns:
+        uint64 JAX array of float32 bit patterns with the low 13 fraction bits zero, same shape as b.
+    """
     u = S.u64(b)
     u = (u + _c(4095) + ((u >> _c(13)) & _c(1))) & _c(0xFFFFE000)
     return u & _c(0xFFFFFFFF)
@@ -207,7 +305,14 @@ def _idot(x, y):
 
 def exact_block(a, b):
     """One K block (a [M, 64], b [64, N] float32 bits of float16/bfloat16/TF32 values) as float32
-    bits, the result tcexact.emulate_block gives."""
+    bits, the result tcexact.emulate_block gives.
+
+    Args:
+        a: uint64 JAX array [M, 64] of float32 bit patterns, the left operand.
+        b: uint64 JAX array [64, N] of float32 bit patterns, the right operand.
+    Returns:
+        uint64 JAX array [M, N] of float32 bit patterns of the block product.
+    """
     da, ea = _block_digits(a, 1)
     db, eb = _block_digits(b, 0)
     f0 = _idot(da[0], db[0])
@@ -222,7 +327,15 @@ def exact_block(a, b):
 
 def exact_matmul(a, b):
     """a [M, K] @ b [K, N] (float32 bits) in K blocks of 64, added in increasing K order to a
-    float32 accumulator starting at zero (tcexact.emulate_matmul)."""
+    float32 accumulator starting at zero (tcexact.emulate_matmul).
+
+    Args:
+        a: uint64 JAX array [M, K] of float32 bit patterns of float16/bfloat16/TF32 values.
+        b: uint64 JAX array [K, N] of float32 bit patterns of float16/bfloat16/TF32 values. K need not
+            be a multiple of 64; both are padded with zero bits.
+    Returns:
+        uint64 JAX array [M, N] of float32 bit patterns.
+    """
     M, K = a.shape
     N = b.shape[1]
     pad = (-K) % KB
@@ -245,7 +358,14 @@ DET_K_CHUNK, DET_K_MIN = 512, 1024    # kernel/triton_backend.py det_k_chunk
 
 def fma_chain(a, b):
     """a [M, K] @ b [K, N] (float32 bits) as one fused multiply add chain per output in increasing
-    K order from zero: the float32 tl.dot of the deterministic mode."""
+    K order from zero: the float32 tl.dot of the deterministic mode.
+
+    Args:
+        a: uint64 JAX array [M, K] of float32 bit patterns.
+        b: uint64 JAX array [K, N] of float32 bit patterns.
+    Returns:
+        uint64 JAX array [M, N] of float32 bit patterns.
+    """
     M, K = a.shape
     N = b.shape[1]
 
@@ -258,7 +378,14 @@ def fma_chain(a, b):
 def fma_matmul(a, b):
     """The deterministic strict float32 contraction (det_k_chunk): K up to 1024 is one chain; a
     longer K is summed in chunks of 512, each a chain from zero, the chunk sums added left to right
-    to a total starting at zero."""
+    to a total starting at zero.
+
+    Args:
+        a: uint64 JAX array [M, K] of float32 bit patterns.
+        b: uint64 JAX array [K, N] of float32 bit patterns.
+    Returns:
+        uint64 JAX array [M, N] of float32 bit patterns.
+    """
     K = a.shape[1]
     if K <= DET_K_MIN:
         return fma_chain(a, b)
@@ -271,13 +398,27 @@ def fma_matmul(a, b):
 # ---------------------------------------------------------------------------- the cases
 
 def pointwise(x, dtype):
-    """y = x * sigmoid(x)."""
+    """y = x * sigmoid(x).
+
+    Args:
+        x: uint64 JAX array of bit patterns of `dtype`, any shape.
+        dtype: str, "float32", "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array of bit patterns of `dtype`, same shape as x.
+    """
     x32 = to_f32(x, dtype)
     return from_f32(mul32(x32, round_once("sigmoid", x32)), dtype)
 
 
 def softmax(x, dtype):
-    """Row softmax: x - row max, round once exp, order free row sum, one float32 division."""
+    """Row softmax: x - row max, round once exp, order free row sum, one float32 division.
+
+    Args:
+        x: uint64 JAX array of bit patterns of `dtype`; rows along the last axis.
+        dtype: str, "float32", "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array of bit patterns of `dtype`, same shape as x.
+    """
     x32 = to_f32(x, dtype)
     d = sub32(x32, row_max32(x32))
     e = round_once("exp", d)
@@ -285,12 +426,32 @@ def softmax(x, dtype):
 
 
 def row_sum(x, dtype):
-    """Order free sum of each row."""
+    """Order free sum of each row.
+
+    Args:
+        x: uint64 JAX array of bit patterns of `dtype`; rows along the last axis.
+        dtype: str, "float32", "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array of bit patterns of `dtype`, the shape of x without its last axis.
+    """
     return from_f32(order_free_sum(to_f32(x, dtype))[..., 0], dtype)
 
 
 def linear(x, w, b, dtype, tf32=False, rows=256):
-    """relu(x @ w.T + b), in row chunks of `rows` (memory)."""
+    """relu(x @ w.T + b), in row chunks of `rows` (memory).
+
+    Args:
+        x: uint64 JAX array [M, K] of bit patterns of `dtype`, the input rows.
+        w: uint64 JAX array [N, K] of bit patterns of `dtype`, the weight.
+        b: uint64 JAX array [N] of bit patterns of `dtype`, the bias.
+        dtype: str, "float32", "float16" or "bfloat16". Half precision uses `exact_matmul`, float32
+            uses `fma_matmul`.
+        tf32: bool, default False; when True (with float32) x and w are rounded to TF32 and the product
+            uses `exact_matmul`.
+        rows: int, rows of x per chunk, default 256.
+    Returns:
+        uint64 JAX array [M, N] of bit patterns of `dtype`.
+    """
     x32, w32, b32 = (to_f32(v, dtype) for v in (x, w, b))
     exact = dtype != "float32" or tf32
     if tf32:
@@ -307,7 +468,18 @@ def linear(x, w, b, dtype, tf32=False, rows=256):
 def conv3x3(x, w, dtype, stride=1, rows=2048):
     """relu(conv2d(x, w)), 3x3, padding 1, no bias, as the implicit GEMM of kernel/triton_conv.py
     in tap mode: K runs over the 9 kernel taps (row major), each over the channels in order; half
-    precision in exact blocks of 64 (one tap's 64 channels), float32 as one FMA chain over K."""
+    precision in exact blocks of 64 (one tap's 64 channels), float32 as one FMA chain over K.
+
+    Args:
+        x: uint64 JAX array [N, C, H, W] of bit patterns of `dtype`.
+        w: uint64 JAX array [O, C, 3, 3] of bit patterns of `dtype`.
+        dtype: str, "float32", "float16" or "bfloat16".
+        stride: int, the stride in both spatial dimensions, default 1.
+        rows: int, rows of the GEMM (output pixels) per chunk, default 2048.
+    Returns:
+        uint64 JAX array [N, O, OH, OW] of bit patterns of `dtype`, OH = (H - 1) // stride + 1 and
+        OW likewise.
+    """
     x32, w32 = to_f32(x, dtype), to_f32(w, dtype)
     Nb, C, H, W = x.shape
     O = w.shape[0]
@@ -333,7 +505,13 @@ PSUM_SHIFT = 40          # triton_backend PSUM_SCALE = 2**40
 def block_psum(pr):
     """triton_backend._ts_psum of float32 bits pr [rows, BN] (0 <= p <= 1 or NaN): each weight
     cut toward zero to the grid 2**-40, the integers added in int64, the total rounded once to
-    float32 and scaled back by 2**-40."""
+    float32 and scaled back by 2**-40.
+
+    Args:
+        pr: uint64 JAX array [rows, BN] of float32 bit patterns of the softmax weights.
+    Returns:
+        uint64 JAX array [rows] of float32 bit patterns; the quiet NaN for a row holding a NaN.
+    """
     pp = S.unpack(pr, F32)
     sh = pp.e + PSUM_SHIFT
     qi = jnp.where(sh >= 0, S.shl(pp.m, jnp.clip(sh, 0, 63)), S.shr(pp.m, jnp.clip(-sh, 0, 64))).astype(S.I64)
@@ -350,7 +528,20 @@ def _max32(a, b):
 
 def attention_head(q, k, v, dtype, causal, scale32, BN=64):
     """One head of softmax(q k^T * scale [causal]) v (float32 bits [S, D]) as the round once
-    online softmax of triton_backend's attention loop: key blocks of BN in order."""
+    online softmax of triton_backend's attention loop: key blocks of BN in order.
+
+    Args:
+        q: uint64 JAX array [S, D] of float32 bit patterns, the queries.
+        k: uint64 JAX array [S, D] of float32 bit patterns, the keys; S must be a multiple of BN.
+        v: uint64 JAX array [S, D] of float32 bit patterns, the values.
+        dtype: str, the case dtype. Not "float32" means exact blocks for both products, with the
+            softmax weights rounded to `dtype` before the product with v; "float32" means FMA chains.
+        causal: bool, when True key j is masked out for query i < j.
+        scale32: uint64 scalar, float32 bit pattern of the score scale.
+        BN: int, keys per block, default 64.
+    Returns:
+        uint64 JAX array [S, D] of float32 bit patterns.
+    """
     S_, D = q.shape
     exact = dtype != "float32"
     m = jnp.full((S_,), NEG_INF32, U64)
@@ -387,7 +578,18 @@ def attention_head(q, k, v, dtype, causal, scale32, BN=64):
 
 
 def attention(q, k, v, dtype, causal=True):
-    """[B, H, S, D] attention of kernel/rocm_cases._attention in the cross vendor mode."""
+    """[B, H, S, D] attention of kernel/rocm_cases._attention in the cross vendor mode.
+
+    Args:
+        q: uint64 JAX array [B, H, S, D] of bit patterns of `dtype`, the queries.
+        k: uint64 JAX array [B, H, S, D] of bit patterns of `dtype`, the keys.
+        v: uint64 JAX array [B, H, S, D] of bit patterns of `dtype`, the values.
+        dtype: str, "float32", "float16" or "bfloat16". The key block is 64 at half precision and 32
+            for float32; S must be a multiple of it. The scale is D**-0.5 rounded to float32.
+        causal: bool, causal mask, default True.
+    Returns:
+        uint64 JAX array [B, H, S, D] of bit patterns of `dtype`.
+    """
     B, H, S_, D = q.shape
     q32, k32, v32 = (to_f32(t, dtype) for t in (q, k, v))
     scale32 = _c(S.bits_of(float(np.float32(D ** -0.5)), F32))
@@ -400,7 +602,15 @@ def attention(q, k, v, dtype, causal=True):
 
 
 def maxpool3x3_s2(x, dtype):
-    """3x3 window, stride 2, padding 1 (pad = -inf), over [N, C, H, W]."""
+    """3x3 window, stride 2, padding 1 (pad = -inf), over [N, C, H, W].
+
+    Args:
+        x: uint64 JAX array [N, C, H, W] of bit patterns of `dtype`.
+        dtype: str, "float32", "float16" or "bfloat16".
+    Returns:
+        uint64 JAX array [N, C, OH, OW] of bit patterns of `dtype`, OH = (H - 1) // 2 + 1 and OW
+        likewise.
+    """
     x32 = to_f32(x, dtype)
     k = S.cmp_key(x32, F32)
     ninf = jnp.iinfo(jnp.int64).min
@@ -445,5 +655,13 @@ DTYPE = {n: ("bfloat16" if "bfloat16" in n else "float16" if "float16" in n else
 
 
 def run_case(name: str, xs_bits: dict) -> np.ndarray:
-    """Output of case `name` as NumPy bits of its dtype; xs_bits maps input names to uint64 bits."""
+    """Output of case `name` as NumPy bits of its dtype; xs_bits maps input names to uint64 bits.
+
+    Args:
+        name: str, a key of `CASES`.
+        xs_bits: dict from the case's input names ("x", "w", "b", "q", "k", "v") to uint64 arrays of
+            bit patterns of the case dtype, as `bits_in` gives them.
+    Returns:
+        NumPy array of uint32 (float32) or uint16 (float16, bfloat16) bit patterns.
+    """
     return bits_out(CASES[name](xs_bits), DTYPE[name])

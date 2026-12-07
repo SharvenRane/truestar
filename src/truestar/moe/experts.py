@@ -49,10 +49,12 @@ _last: Dict[str, object] = {}
 
 
 def last_call() -> Dict[str, object]:
+    """What the last experts call ran."""
     return dict(_last)
 
 
 def reset() -> None:
+    """Forget which launches were verified and the last call's record."""
     _verified.clear()
     _last.clear()
 

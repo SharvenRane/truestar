@@ -50,6 +50,11 @@ def register_lowering(class_name: str, fn: Callable) -> None:
 
 
 def lowering(class_name: str) -> Optional[Callable]:
+    """The registered lowering of a module class, or None.
+
+    Args:
+        class_name: the class name.
+    """
     return _LOWERINGS.get(class_name)
 
 

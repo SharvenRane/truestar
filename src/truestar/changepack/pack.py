@@ -52,7 +52,22 @@ class SignatureError(ValueError):
 
     Args:
         message: the error text, naming the check that failed.
+    Attributes:
+        code: TS2243.
+    Example:
+        import torch
+        from truestar import changepack
+
+        doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+        try:
+            changepack.verify(doc, key=b"another key")
+        except changepack.SignatureError as e:
+            print(type(e).__name__)
+        else:
+            raise AssertionError("a wrong key must be refused")
     """
+
+    code = "TS2243"
 
 
 def tensor_sha(t: torch.Tensor) -> str:
@@ -63,6 +78,14 @@ def tensor_sha(t: torch.Tensor) -> str:
 
     Returns:
         The hex digest.
+    Example:
+        import torch
+        from truestar import changepack
+
+        a = changepack.tensor_sha(torch.ones(2, 3))
+        assert a == changepack.tensor_sha(torch.ones(2, 3)) and len(a) == 64
+        assert a != changepack.tensor_sha(torch.ones(6))
+        print(a[:16])
     """
     t = t.detach().contiguous().cpu()
     h = hashlib.sha256(f"{t.dtype}{tuple(t.shape)}".encode())
@@ -96,19 +119,36 @@ def weights_sha(model: Any) -> Dict[str, str]:
 
     Returns:
         A dict from weight name to its :func:`tensor_sha`.
+    Example:
+        import torch
+        from truestar import changepack
+
+        model = torch.nn.Linear(4, 2)
+        shas = changepack.weights_sha(model)
+        assert list(shas) == ["weight", "bias"]
+        assert shas["bias"] == changepack.tensor_sha(model.bias)
+        print(len(shas))
     """
     if isinstance(model, nn.Module):
         return {n: tensor_sha(t) for n, t in list(model.named_parameters()) + list(model.named_buffers())}
     if isinstance(model, dict) and model and all(isinstance(v, torch.Tensor) for v in model.values()):
         return {str(k): tensor_sha(v) for k, v in model.items()}
-    raise ValueError("changepack: the model is not an nn.Module; pass weights= (the nn.Module or a dict of every "
+    raise ValueError("[TS023] changepack: the model is not an nn.Module; pass weights= (the nn.Module or a dict of every "
                      "tensor it computes with): weights read from globals, defaults or closures cannot be found "
                      "reliably, and a missed one would let a weight change pass as an environment change")
 
 
 def environment() -> Dict[str, Any]:
     """The software and hardware the run used (truestar.fingerprint.environment plus thread count
-    and determinism flags)."""
+    and determinism flags).
+    Example:
+        import torch
+        from truestar import changepack
+
+        env = changepack.environment()
+        assert "python" in env and "platform" in env
+        print(sorted(env)[:3])
+    """
     from ..fingerprint import environment as fp_env
     env = dict(fp_env())
     env["torch_threads"] = torch.get_num_threads()
@@ -149,6 +189,20 @@ def verify(doc: Dict[str, Any], key: Optional[bytes] = None, public_key: Optiona
         doc: the manifest, as returned by :func:`manifest` or :func:`load`.
         key: the HMAC key bytes, or None.
         public_key: the trusted signer's Ed25519 public key in hex, or None (needs ``cryptography``).
+    Example:
+        import torch
+        from truestar import changepack
+
+        model = torch.nn.Linear(4, 2).eval()
+        doc = changepack.manifest(model, [torch.ones(1, 4)], key=b"k")
+        changepack.verify(doc, key=b"k")                  # intact and sealed with this key
+        edited = dict(doc, name="other")
+        try:
+            changepack.verify(edited, key=b"k")
+        except changepack.SignatureError:
+            print("an edited manifest is refused")
+        else:
+            raise AssertionError("an edit must be caught")
     """
     body = {k: v for k, v in doc.items() if k != "seal"}
     seal = doc.get("seal") or {}
@@ -202,6 +256,16 @@ def manifest(model: Callable, batches: Sequence[Tuple], name: str = "run", refer
 
     Returns:
         The manifest dict, with its ``seal``. Raises ValueError when a batch gives no readable tensor.
+    Example:
+        import torch
+        from truestar import changepack
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2).eval()
+        doc = changepack.manifest(model, [torch.randn(3, 4)], name="head", key=b"k")
+        assert doc["name"] == "head" and list(doc["weights"]) == ["weight", "bias"]
+        changepack.verify(doc, key=b"k")
+        print(sorted(doc))
     """
     ref = reference if reference is not None else (model if isinstance(model, nn.Module) else None)
     rows = []
@@ -211,7 +275,7 @@ def manifest(model: Callable, batches: Sequence[Tuple], name: str = "run", refer
         with torch.no_grad():
             outs = _leaves(model(*batch))
         if not outs:
-            raise ValueError(f"changepack: batch {bi}: the model returned no tensor this pack can read "
+            raise ValueError(f"[TS023] changepack: batch {bi}: the model returned no tensor this pack can read "
                              "(a tensor, a tuple, list or dict of tensors, or an object with .logits)")
         row: Dict[str, Any] = {"batch": bi, "inputs": [tensor_sha(t) if isinstance(t, torch.Tensor) else repr(t)
                                                        for t in batch], "outputs": []}
@@ -253,6 +317,20 @@ def save(doc: Dict[str, Any], path: str) -> str:
 
     Returns:
         ``path``.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import changepack
+
+        doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+        with tempfile.TemporaryDirectory() as d:
+            path = changepack.save(doc, os.path.join(d, "before.json"))
+            back = changepack.load(path)
+        changepack.verify(back, key=b"k")
+        assert back == doc
+        print("round trip")
     """
     with open(path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
@@ -264,6 +342,18 @@ def load(path: str) -> Dict[str, Any]:
 
     Args:
         path: the JSON file.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import changepack
+
+        doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+        with tempfile.TemporaryDirectory() as d:
+            back = changepack.load(changepack.save(doc, os.path.join(d, "m.json")))
+        assert back["weights"] == doc["weights"]
+        print(sorted(back["weights"]))
     """
     with open(path, encoding="utf-8") as f:
         return json.load(f)
@@ -282,6 +372,17 @@ class OutputChange:
         before_ratio: worst error over bound before, or None without bounds.
         after_ratio: worst error over bound after, or None without bounds.
         diff_ulps: largest change in ulps at the output's RMS, or None without both outputs files.
+    Example:
+        import torch
+        from truestar import changepack
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2).eval()
+        a = changepack.manifest(model, [torch.randn(3, 4)], key=b"k")
+        change = changepack.compare(a, a, key=b"k").outputs[0]
+        assert isinstance(change, changepack.OutputChange)
+        assert change.status == "IDENTICAL" and change.before_sha == change.after_sha
+        print(change.batch, change.index, change.status)
     """
 
     batch: int
@@ -307,6 +408,18 @@ class ChangeReport:
         inputs_same: True when every batch's input hashes are equal.
         outputs: one OutputChange per output.
         notes: readable notes (seal failures, missing bounds, missing outputs).
+    Example:
+        import torch
+        from truestar import changepack
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2).eval()
+        batches = [torch.randn(3, 4)]
+        a = changepack.manifest(model, batches, key=b"k")
+        report = changepack.compare(a, changepack.manifest(model, batches, key=b"k"), key=b"k")
+        assert isinstance(report, changepack.ChangeReport)
+        assert report.weights_same and report.inputs_same and report.counts() == {"IDENTICAL": 1}
+        print(report.to_dict()["verdict"])
     """
 
     verdict: str
@@ -382,9 +495,23 @@ def compare(before: Dict[str, Any], after: Dict[str, Any], key: Optional[bytes] 
         after_outputs: the safetensors outputs file of the after run, or None.
         public_key: the trusted Ed25519 signer's public key in hex, or None.
         integrity_only: accept unsigned manifests after checking their digests.
+    Example:
+        import torch
+        from truestar import changepack
+
+        torch.manual_seed(0)
+        model = torch.nn.Linear(4, 2).eval()
+        batches = [torch.randn(3, 4)]
+        before = changepack.manifest(model, batches, key=b"k")
+        assert changepack.compare(before, changepack.manifest(model, batches, key=b"k"), key=b"k").verdict == "IDENTICAL"
+        with torch.no_grad():
+            model.weight[0, 0] += 1.0
+        report = changepack.compare(before, changepack.manifest(model, batches, key=b"k"), key=b"k")
+        assert report.verdict == "MODEL_CHANGED" and report.weights_changed == ["weight"]
+        print(report.verdict)
     """
     if key is not None and public_key is not None:
-        raise ValueError("changepack: give key (HMAC) or public_key (Ed25519), not both: a seal has one scheme")
+        raise ValueError("[TS021] changepack: give key (HMAC) or public_key (Ed25519), not both: a seal has one scheme")
     notes = []
     sealed_ok = True
     for tag, doc in (("before", before), ("after", after)):

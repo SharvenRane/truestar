@@ -39,6 +39,14 @@ def _ops(c: _Ctx) -> F.Ops:
 
 
 def cx(*names: str):
+    """A decorator that registers a function in ``COMPLEX_HANDLERS`` under one or more names.
+
+    Args:
+        *names: the names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+    """
     def deco(fn):
         for n in names:
             COMPLEX_HANDLERS[n] = fn

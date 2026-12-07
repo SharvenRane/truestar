@@ -49,9 +49,9 @@ def parse_spec(name: str) -> str:
     """
     parts = name.strip().lower().split(":")
     if parts[0] != PREFIX or len(parts) > 2:
-        raise ValueError(f"not a WebNN backend name: {name!r} (use webnn, webnn:cpu, webnn:gpu, webnn:npu)")
+        raise ValueError(f"[TS021] not a WebNN backend name: {name!r} (use webnn, webnn:cpu, webnn:gpu, webnn:npu)")
     if len(parts) == 2 and parts[1] not in DEVICES:
-        raise ValueError(f"unknown WebNN device type {parts[1]!r}; use one of {', '.join(DEVICES)}")
+        raise ValueError(f"[TS021] unknown WebNN device type {parts[1]!r}; use one of {', '.join(DEVICES)}")
     return parts[1] if len(parts) == 2 else ""
 
 
@@ -135,7 +135,7 @@ class BrowserWorker:
         if op == "hello":
             return self.info
         if op != "run":
-            raise RuntimeError(f"WebNN worker: unknown call {op}")
+            raise RuntimeError(f"internal error: WebNN worker: unknown call {op}")
         feeds = {k: np.ascontiguousarray(v) for k, v in payload["feeds"].items()}
         names = payload.get("outputs")
         if payload.get("provider") == "cpu":

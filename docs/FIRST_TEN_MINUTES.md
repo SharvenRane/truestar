@@ -11,6 +11,19 @@ Measured once on a 32 vCPU Linux server on 2026-12-06 (Python 3.12, torch 2.15.0
 downloaded, and steps 1 to 4 after it took 56 s, 86 s in all. The wheel download (300 MB, 210 MB
 of it torch) is not counted.
 
+The first compiled call on a machine (`python native.py` in step 2) also builds Truestar's shared
+CPU kernels with numba, once; numba keeps them, and later runs load them in about 2 s. From a fresh
+`pip install` on 2026-12-06 that first call took 119 s on a 64 vCPU Linux server and 96 s on a
+Windows desktop (Python 3.12, torch 2.15.0+cpu, numba 0.68.1); it prints one line saying so while
+it builds.
+
+No clone is needed for steps 2 to 5: every block writes its own files. In an empty folder,
+`pip install "truestar[cpu-kernels]"` (after the CPU torch line) replaces the clone and the last
+install line. On Windows, activate the venv with `.venv\Scripts\activate`; the blocks are bash
+(heredocs, `PYTHONPATH=badbuild cmd`), so run them in Git Bash or WSL, or save each file by hand and
+set `$env:PYTHONPATH = "badbuild"` in PowerShell for the bad build steps (remove it afterwards with
+`Remove-Item Env:PYTHONPATH`). Every block ran on Windows 11 with the outputs shown.
+
 ## 1. Install
 
 ```sh

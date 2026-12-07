@@ -7,8 +7,20 @@ Real FP4 tensor core speed needs sm_100 (Blackwell data center parts); this modu
 correctness and recipe half, and its checks are the reference a native kernel will be held to.
 
 ```python
+import torch
 from truestar.quant import fp4train
+
+class LM(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.up, self.lm_head = torch.nn.Linear(64, 128), torch.nn.Linear(128, 100)
+
+    def forward(self, x):
+        return self.lm_head(torch.relu(self.up(x)))
+
+model = LM()
 fp4train.convert(model, "nvfp4", keep=("lm_head",), seed=0)   # or "mxfp4"; keep = layers left as they are
+model(torch.randn(4, 64)).sum().backward()                     # up runs on FP4 operands, both ways
 ```
 
 ## The recipe
@@ -197,6 +209,85 @@ CPU (OVH, 2 threads, commit 55c0a788): the same 600 step run passes the same con
 
 Wall time (provisional, emulation): 12 to 19 s per FP4 row of 600 steps on either GPU, about 1 s bf16.
 `python scripts/fp4_recipe.py --out r.json` runs the same rows and exits 0 on pass.
+
+## MXFP4 rows as one exact int8 GEMM (opt in)
+
+`fp4train.FP4TrainLinear(lin, "mxfp4", mx_int8=True)` (or `convert(model, "mxfp4", mx_int8=True)`)
+computes each MXFP4 output whose two rows qualify as one int8 integer dot times one power of two,
+and every other output on the float64 block path above. The outputs have the same bits as the
+default path; the default (`mx_int8=False`) is unchanged. `quant/mxint8.py` holds the path
+(`gemm_int8_rows`, `row_form`) and its derivation.
+
+Why it is exact. An E2M1 value v is one of 0, 0.5, 1, 1.5, 2, 3, 4, 6 with a sign, so 2 v is an
+integer c with |c| at most 12. In a row of K elements, block j has the E8M0 scale 2^E_j. Take E_min,
+the smallest exponent over the row's live blocks (a nonzero scale and at least one nonzero element),
+and the span s, the largest E_j minus E_min. Every element is then (c 2^(E_j - E_min)) 2^(E_min - 1),
+one integer per element times one power of two per row. The integers fit int8 when 12 2^s is at most
+127: s up to 3 gives at most 96, s = 4 gives 192. A dot of two such rows is the integer dot of their
+int8 vectors times 2^(Ea_min + Eb_min - 2). Each product is at most 96 times 96 = 9216 in magnitude,
+so an int32 accumulator holds K up to 232,992 (the largest whole number of blocks with 9216 K below
+2^31); a longer K is split into such chunks added in int64.
+
+Why it has today's bits. On two qualifying rows every term of today's block loop is an integer
+multiple of u = 2^(Ea_min + Eb_min - 2), and every partial sum is at most 9216 K u in magnitude, far
+below 2^53 u. So each float64 addition of today's loop is exact and returns the integer dot times u,
+which is what the int8 path forms. Both then cast once to the output dtype. A zero result is +0.0 on
+both paths.
+
+Which rows take today's path: a span over 3, a NaN block scale (E8M0 code 255; today's path returns
+NaN for every output of that row, and so does this one, by running today's path), and a scale that
+is not an E8M0 value (not a power of two, infinite, negative, outside 2^-127 to 2^127). The
+quantizer itself refuses NaN and Inf input, as before. A row of zero blocks qualifies. On the first
+step of every shape the layer also runs today's GEMM and compares bits; a difference raises
+`FP4TrainCheckError` with the bar "int8 row path" (a row form read one binade high is refused that
+way in `tests/test_mxint8.py`). `int8_stats` on the layer counts the outputs each GEMM took on the
+int8 path.
+
+Engines: `torch._int_mm` (int8 times int8 into int32) on the CPU, a Triton `tl.dot` int8 kernel with
+int32 accumulation on CUDA. Both are integer arithmetic. The CUDA tests are owed (OWED_GPU.md).
+
+Tests (`tests/test_mxint8.py`, bit for bit against `fp4train.gemm`): every pair of E2M1 codes in a
+two block row with the second block 0 to 5 binades above the first, at base exponents -127, -7 and
+122 (4608 by 4608 outputs; exactly the rows of span 3 or less take the int8 path); random rows at
+K 4096 with spans 0, 3, 4 and 7 into float32, bfloat16, float16 and float64; a span of exactly 3
+(the int8 value 96) taken and exactly 4 refused; zero blocks and zero rows; the E8M0 extremes
+(overflow to Inf and underflow to zero after the cast agree); NaN scales; K split into chunks; the
+largest reachable int32 sum at K 232,992; operands of the repo's quantizer (nearest, keyed
+stochastic, 32 x 32 weight tiles); three training steps with and without `mx_int8` give the same
+outputs, gradients and weights.
+
+Pass rate on synthetic data, quantized by `fp4train.quantize` (`scripts/mxfp4_int8_rows.py`,
+M = N = 256): the fraction of rows that qualify for activations x (1 x 32 blocks), weights W (32 x 32
+tiles) and gradients dY (keyed stochastic), and the fraction of outputs of x W^T and dY W^T on the
+int8 path.
+
+| data | K | rows x | rows W | rows dY | outputs x W^T | outputs dY W^T |
+|---|---|---|---|---|---|---|
+| Gaussian | 1024, 4096, 8192 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| Laplace | 1024, 4096, 8192 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 1.0000 |
+| Student t, 4 dof | 1024 | 0.9609 | 1.0000 | 0.9609 | 0.9609 | 0.9609 |
+| Student t, 4 dof | 4096 | 0.7344 | 1.0000 | 0.6797 | 0.7344 | 0.6797 |
+| Student t, 4 dof | 8192 | 0.4570 | 1.0000 | 0.5312 | 0.4570 | 0.5312 |
+| Student t, 2 dof | 1024 | 0.3125 | 0.8555 | 0.3203 | 0.2673 | 0.2740 |
+| Student t, 2 dof | 4096 | 0.0117 | 0.3477 | 0.0156 | 0.0041 | 0.0054 |
+| Student t, 2 dof | 8192 | 0.0000 | 0.0625 | 0.0000 | 0.0000 | 0.0000 |
+| Gaussian x with 4 in 1024 channels 30x | 1024 | 0.0312 | 1.0000 | 1.0000 | 0.0312 | 1.0000 |
+| the same | 4096, 8192 | 0.0000 | 1.0000 | 1.0000 | 0.0000 | 1.0000 |
+
+All 30 GEMMs had today's bits. A 1024 by 1024 layer at M 512 took every output of all three
+training GEMMs on the int8 path on Gaussian data, and 0.959 of the forward outputs (all of both
+gradient GEMMs) on Student t (4 dof) activations. The cited preprint reports 97.9% to 99.97% of
+rows qualifying (arXiv 2611.00486, measured on Apple M5); that figure is not reproduced here, and
+these synthetic rows show where it fails: one outlier channel 30 times the rest puts every
+activation row out of span, and heavy tails do so more often as K grows. Real model activations
+were not measured.
+
+CPU timing, a 512 by 4096 times 4096 by 512 forward GEMM, median of 9 (CPU dev box only, not a
+ranking number; Xeon 8488C, 4 threads, shared with other jobs): Gaussian data, every output on the
+int8 path, 14.1 ms against 64.8 ms for the float64 block path (4.6x; over four runs the float64 path
+took 31 to 80 ms and the int8 path 13.7 to 14.2 ms). Student t (2 dof), 0.12% of outputs on the
+int8 path, 91.2 ms against 68.2 ms: the row form costs about a third more when almost no row
+qualifies. No GPU timing exists.
 
 ## Not done here
 

@@ -41,6 +41,14 @@ _HARDWARE_KEYS = ("platform", "machine", "gpu.name", "gpu.capability", "gpu.coun
 
 
 def kind(key: str) -> str:
+    """The class of an environment key: precision, version, hardware or algorithm (the default).
+
+    Args:
+        key: the fingerprint key.
+
+    Returns:
+        The class.
+    """
     if key.startswith("runtime."):  # deployed artifact runtimes (docs/CONFORM.md)
         if key.endswith(".precision"):
             return PRECISION
@@ -104,6 +112,13 @@ def fingerprint() -> Dict[str, Any]:
         A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy and driver versions, the GPU,
         the torch precision and algorithm flags, and a few environment variables (None where not set or
         not available).
+    Example:
+        import torch
+        from truestar import recdiff
+
+        fp = recdiff.fingerprint()
+        assert fp["torch"] == torch.__version__ and "python" in fp
+        print(sorted(fp)[:3])
     """
     cuda = torch.cuda.is_available() and torch.cuda.device_count() > 0
     m = torch.backends.cuda.matmul
@@ -159,6 +174,12 @@ def differences(a: Dict[str, Any], b: Dict[str, Any]) -> List[Tuple[str, Any, An
     Args:
         a: the recorded fingerprint.
         b: the current fingerprint.
+    Example:
+        from truestar import recdiff
+
+        changes = recdiff.differences({"torch": "2.4", "python": "3.12"}, {"torch": "2.5", "python": "3.12"})
+        assert changes == [("torch", "2.4", "2.5", "version")]
+        print(changes)
     """
     order = {PRECISION: 0, VERSION: 1, HARDWARE: 2, ALGORITHM: 3}
     out = [(k, a.get(k), b.get(k), kind(k)) for k in sorted(set(a) | set(b))

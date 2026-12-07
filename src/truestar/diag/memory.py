@@ -43,6 +43,11 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def fmt_bytes(n: Optional[float]) -> str:
+    """A byte count for people (B, KiB, MiB, GiB, TiB); ``-`` for None.
+
+    Args:
+        n: the bytes.
+    """
     if n is None:
         return "-"
     sign = "-" if n < 0 else ""
@@ -66,6 +71,11 @@ def _parse_request(msg: str) -> Tuple[Optional[int], str]:
 
 
 def is_cuda_oom(exc: BaseException) -> bool:
+    """True when the exception is a CUDA out of memory error.
+
+    Args:
+        exc: the exception.
+    """
     oom_type = getattr(torch, "OutOfMemoryError", None) or getattr(torch.cuda, "OutOfMemoryError", None)
     if oom_type is not None and isinstance(exc, oom_type):
         return True
@@ -138,6 +148,9 @@ def _user_frame(tb) -> Optional[Tuple[str, int, str, str]]:
 
 @dataclass
 class Event:
+    """One memory event of a module call: step, phase, module, start or end, allocated and peak bytes,
+    and at the end the change and the output's bytes and shapes.
+    """
     step: int
     phase: str          # "forward" or "backward"
     module: str
@@ -151,6 +164,7 @@ class Event:
 
 @dataclass
 class StepStats:
+    """Memory of one training step: allocated at the start and end, the peak, and whether it failed."""
     step: int
     start_allocated: int
     peak: int = 0

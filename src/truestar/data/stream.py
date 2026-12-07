@@ -48,6 +48,19 @@ def json_lines(path: str) -> Iterator[Any]:
         path: file to read (str, UTF-8).
     Returns:
         An iterator of parsed JSON objects, one per non empty line.
+    Example:
+        import os
+        import tempfile
+
+        from truestar.data import json_lines
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "rows.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"x": 1}\\n\\n{"x": 2}\\n')
+            rows = list(json_lines(path))
+        assert rows == [{"x": 1}, {"x": 2}]                 # the empty line is skipped
+        print(rows)
     """
     with open(path, "r", encoding="utf-8", newline=None) as f:
         for line in f:
@@ -62,6 +75,21 @@ def npy_rows(path: str) -> np.ndarray:
         path: a ``.npy`` file.
     Returns:
         A read only memory mapped numpy array.
+    Example:
+        import os
+        import tempfile
+
+        import numpy as np
+        from truestar.data import npy_rows
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.npy")
+            np.save(path, np.arange(6, dtype=np.int64).reshape(3, 2))
+            rows = npy_rows(path)
+            assert rows.shape == (3, 2) and not rows.flags.writeable
+            assert rows[2].tolist() == [4, 5]
+            del rows
+        print("read only rows")
     """
     return np.load(path, mmap_mode="r")
 
@@ -76,6 +104,13 @@ def record_key(seed: int, epoch: int, rank: int, n: int) -> int:
         n: index of the record within that rank's stream (int).
     Returns:
         The int64 key.
+    Example:
+        from truestar.data import record_key
+
+        k = record_key(seed=0, epoch=0, rank=0, n=5)
+        assert k == record_key(0, 0, 0, 5)
+        assert k != record_key(0, 1, 0, 5) and k != record_key(0, 0, 1, 5)
+        print(-2**63 <= k < 2**63)
     """
     return rng.as_i64(rng.stream_key(int(seed), RECORD_SITE, [int(epoch), int(rank), int(n)]))
 

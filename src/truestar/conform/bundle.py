@@ -25,6 +25,23 @@ MAX_UNIT_BYTES = 64 << 20
 
 
 def write_bundle(path, art, ref, smp, specs, report, loc, model_file, options) -> None:
+    """Write the golden bundle of a conform run.
+
+    It stores every sample's inputs, the float64 expected outputs and bounds, what each runtime that
+    ran produced, and up to ``MAX_UNITS`` module cuts (inputs, expected outputs and runtime outputs)
+    within ``MAX_UNIT_BYTES``, so ``replay`` can name the first module that changed.
+
+    Args:
+        path: where the bundle goes.
+        art: the artifact.
+        ref: the float64 reference run (outputs, bounds, thresholds).
+        smp: the input samples.
+        specs: the (name, shape, dtype) of each artifact input.
+        report: the conform report.
+        loc: the module localization (cuts and their recorded tensors).
+        model_file: the model file, stored by base name.
+        options: the per runtime options.
+    """
     from .core import UNAVAILABLE, FAILED, _feeds
 
     w = Writer()
@@ -306,6 +323,15 @@ def _unit_nodes(art, u) -> List[int]:
 
 
 def replay_text(results: List[ReplayResult], top) -> str:
+    """The replay result for a terminal: per runtime the verdict, conformance, fingerprint changes and issues.
+
+    Args:
+        results: the per runtime ``ReplayResult``.
+        top: the top level (code, message) issues.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = []
     for c, msg in top:
         lines.append(f"[{c}] {msg}")

@@ -35,7 +35,12 @@ Shapes follow the models' code: q, k `[B, T, H, dk]`, v `[B, T, H, dv]`, g `[B, 
 `[B, T, H, dk]`, beta `[B, T, H]`, initial and final state `[B, H, dk, dv]`.
 
 ```python
+import torch
 from truestar.linattn import linear_attention
+
+B, T, H, dk, dv = 2, 16, 2, 8, 8
+q, k = torch.randn(B, T, H, dk), torch.nn.functional.normalize(torch.randn(B, T, H, dk), dim=-1)
+v, g, beta = torch.randn(B, T, H, dv), -torch.rand(B, T, H), torch.rand(B, T, H)
 o = linear_attention(q, k, v, g, beta, rule="delta")                       # Gated DeltaNet
 o, state = linear_attention(q, k, v, g, rule="add", output_final_state=True)  # Mamba 2 SSD
 ```

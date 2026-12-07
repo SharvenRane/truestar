@@ -58,6 +58,17 @@ def _no_compute_dtype_assignment(dtype) -> None:
 
 
 def impl(*names: str):
+    """A decorator that registers a function in ``IMPLS`` under one or more names.
+
+    Args:
+        *names: the names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+
+    Example:
+        The float64 reference of an op is registered with ``@impl("my_op")``.
+    """
     def deco(fn):
         for n in names:
             IMPLS[n] = fn
@@ -214,6 +225,15 @@ def _any(attrs, args, shape):
 
 
 def softmax(x: torch.Tensor, dim: int) -> torch.Tensor:
+    """Softmax along ``dim`` with the max subtracted first.
+
+    Args:
+        x: the tensor.
+        dim: the dim.
+
+    Returns:
+        The tensor.
+    """
     shifted = x - x.amax(dim=dim, keepdim=True)
     e = torch.exp(shifted)
     return e / e.sum(dim=dim, keepdim=True)
@@ -366,7 +386,7 @@ def _max_pool2d(attrs, args, shape):
         for v in range(kw):
             r0, c0 = u * dh, v * dw
             tap = xp[:, :, r0:r0 + sh * (oh - 1) + 1:sh, c0:c0 + sw * (ow - 1) + 1:sw]
-            out = torch.maximum(out, tap)
+            out = zero_tie_max(out, tap, torch.maximum(out, tap))      # -0 < +0 (docs/IR.md), in any order
     return out
 
 
@@ -376,6 +396,8 @@ def _adaptive_avg_pool2d(attrs, args, shape):
     x = args[0]
     h, w = x.shape[-2:]
     oh, ow = shape[-2:]
+    if oh == 0 or ow == 0:            # no cell: an empty result, as torch gives
+        return x.new_empty(tuple(x.shape[:-2]) + (oh, ow))
     rows = []
     for i in range(oh):
         r0, r1 = (i * h) // oh, -(-((i + 1) * h) // oh)
@@ -443,7 +465,7 @@ def _select_dynamic(attrs, args, shape):
     d = attrs["dim"] % x.dim()
     idx = int(i.item())
     if not -x.shape[d] <= idx < x.shape[d]:
-        raise IRError(f"select_dynamic index {idx} is out of range for dim {d} of size {x.shape[d]}")
+        raise IRError(f"select_dynamic index {idx} is out of range for dim {d} of size {x.shape[d]}", code="TS504")
     return x.select(d, idx)
 
 
@@ -583,7 +605,7 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
          keep_patches: bool = False):
     dev = torch.device("cpu") if device is None else torch.device(device)
     if dev.type == "meta" and (overrides or capture):
-        raise ValueError("overrides and capture need a real device")
+        raise ValueError("[TS023] overrides and capture need a real device")
     if dev.type != "cpu":
         return _run_on_device(prog, inputs, known, return_all, dev, overrides=overrides, capture=capture,
                               keep_patches=keep_patches)
@@ -630,11 +652,13 @@ def _run(prog: Program, inputs: Sequence[torch.Tensor], known=None, return_all: 
             result = fn(node.attrs, args, shapes[0] if len(shapes) == 1 else shapes)
         results = list(result) if isinstance(result, (list, tuple)) else [result]
         if len(results) != len(outs_decl):
-            raise IRError(f"reference {node.op} produced {len(results)} values, the node defines {len(outs_decl)}")
+            raise IRError(f"internal error: reference {node.op}"
+                          f" produced {len(results)} values, the node defines {len(outs_decl)}")
         for out, o, shape in zip(results, outs_decl, shapes):
             want_dtype = _compute_dtype(o.type.dtype)
             if tuple(out.shape) != shape or out.dtype != want_dtype:
-                raise IRError(f"reference {node.op} produced {out.dtype} {list(out.shape)} but %{o.name} "
+                raise IRError(f"internal error: reference {node.op}"
+                              f" produced {out.dtype} {list(out.shape)} but %{o.name} "
                               f"is declared {o.type} = {want_dtype} {list(shape)} ({node.source})")
             if capture is not None or overrides is not None:   # what the node computed, then any override
                 out = _decision_hooks(node, args, o, out, overrides, capture, "cpu")
@@ -694,7 +718,19 @@ def run(prog: Program, *inputs: torch.Tensor, return_all: bool = False, device=N
     ``keep_patches``: an output that is a large input with rows written into it (a KV pool after the
     step's index_copy) may come back as an ``ir.rowpatch.RowPatch`` instead of a dense float64 tensor
     (compiler.runtime._compare reads one by chunks). Inside the run such inputs are never copied whole
-    whatever this flag says (ir/rowpatch.py)."""
+    whatever this flag says (ir/rowpatch.py).
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("square")
+        x = b.input("x", torch.float64, ("N",))
+        prog = b.build([b.op("mul", x, x)])
+        (y,) = ir.run(prog, torch.tensor([1.0, 2.0, 3.0]))
+        assert y.dtype == torch.float64
+        assert torch.equal(y, torch.tensor([1.0, 4.0, 9.0], dtype=torch.float64))
+        print(y)
+    """
     if not isinstance(prog, Program) and hasattr(prog, "stages"):    # a ProgramChain (ir/split_import.py)
         return prog.run(*inputs, device=device)
     return _run(prog, inputs, None, return_all, device=device, overrides=overrides, capture=capture,
@@ -865,12 +901,13 @@ def _run_on_device(prog: Program, inputs, known, return_all: bool, dev: torch.de
                                 bindings=bindings)
         results = list(result) if isinstance(result, (list, tuple)) else [result]
         if len(results) != len(outs_decl):
-            raise IRError(f"reference {node.op} produced {len(results)} values, the node defines "
+            raise IRError(f"internal error: reference {node.op} produced {len(results)} values, the node defines "
                           f"{len(outs_decl)}")
         for out, o, shape in zip(results, outs_decl, shapes):
             want_dtype = _compute_dtype(o.type.dtype)
             if tuple(out.shape) != shape or out.dtype != want_dtype:
-                raise IRError(f"reference {node.op} produced {out.dtype} {list(out.shape)} but %{o.name} "
+                raise IRError(f"internal error: reference {node.op}"
+                              f" produced {out.dtype} {list(out.shape)} but %{o.name} "
                               f"is declared {o.type} = {want_dtype} {list(shape)} ({node.source})")
             if capture is not None or overrides is not None:
                 with torch.device(dev):
@@ -1311,13 +1348,20 @@ def _adaptive_max_pool2d(attrs, args, shape):
     x = args[0]
     h, w = x.shape[-2:]
     oh, ow = shape[-2:]
+    if oh == 0 or ow == 0:            # no cell: an empty result, as torch gives
+        return x.new_empty(tuple(x.shape[:-2]) + (oh, ow))
     rows = []
     for i in range(oh):
         r0, r1 = (i * h) // oh, -(-((i + 1) * h) // oh)
         cols = []
         for j in range(ow):
             c0, c1 = (j * w) // ow, -(-((j + 1) * w) // ow)
-            cols.append(x[..., r0:r1, c0:c1].amax(dim=(-2, -1)))
+            cell = x[..., r0:r1, c0:c1]
+            top = cell.amax(dim=(-2, -1))
+            if top.is_floating_point():     # -0 < +0 (docs/IR.md): a +0 in the cell makes a zero maximum +0
+                plus = ((cell == 0) & ~torch.signbit(cell)).flatten(-2).any(dim=-1)
+                top = torch.where((top == 0) & plus, torch.zeros_like(top), top)
+            cols.append(top)
         rows.append(torch.stack(cols, dim=-1))
     return torch.stack(rows, dim=-2)
 
@@ -1346,7 +1390,7 @@ def _check_bounds(op, index, size, low=None):
     low = -size if low is None else low
     if index.numel() and (int(index.min()) < low or int(index.max()) >= size):
         raise IRError(f"{op}: index out of range for a dim of size {size} "
-                      f"(min {int(index.min())}, max {int(index.max())})")
+                      f"(min {int(index.min())}, max {int(index.max())})", code="TS504")
 
 
 @impl("index")
@@ -1500,7 +1544,7 @@ def _arg_extreme(attrs, x, largest: bool):
         y = y.reshape(1)
     n = y.shape[-1]
     if n == 0:
-        raise IRError("argmax/argmin over an empty dim")
+        raise IRError("argmax/argmin over an empty dim", code="TS2172")
     ext = y.amax(dim=-1, keepdim=True) if largest else y.amin(dim=-1, keepdim=True)
     target = y == ext
     if y.dtype.is_floating_point:
@@ -1528,7 +1572,8 @@ def _index_copy(attrs, args, shape):
     _check_bounds("index_copy", i, x.shape[d])
     idx = i.to(torch.int64) % max(x.shape[d], 1)
     if len(set(idx.tolist())) != idx.numel():
-        raise IRError(f"index_copy: repeated indices {idx.tolist()}; the result would depend on write order")
+        raise IRError(f"index_copy: repeated indices {idx.tolist()}; the result would depend on write order",
+                      code="TS504")
     if isinstance(x, RowPatch):
         if d == 0:
             return x.index_copy(idx, src)
@@ -1569,14 +1614,14 @@ def _multinomial(attrs, args, shape):
     for r in range(rows.shape[0]):
         w = rows[r].tolist()
         if any(not math.isfinite(v) or v < 0 for v in w):
-            raise IRError(f"multinomial: row {r} has a negative, infinite or NaN weight")
+            raise IRError(f"multinomial: row {r} has a negative, infinite or NaN weight", code="TS2193")
         cum, run = [], 0.0
         for v in w:
             run += v
             cum.append(run)
         total = run
         if total <= 0:
-            raise IRError(f"multinomial: row {r} has no positive weight")
+            raise IRError(f"multinomial: row {r} has no positive weight", code="TS2193")
         last = max(k for k, v in enumerate(w) if v > 0)
         for s in range(n):
             target = uniform01(attrs["seed"], offset, r * n + s) * total

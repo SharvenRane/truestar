@@ -25,6 +25,7 @@ tolerances, same schedule; only float64 rounding differs (docs/COMPILER.md, Veri
 
 from __future__ import annotations
 
+import copy
 import math
 from ..ir.rowpatch import RowPatch, patchable as _patchable
 from ..ir import rowpatch as _rowpatch
@@ -241,7 +242,7 @@ class Runtime:
 
     __slots__ = ("dims", "values", "bindings", "mode", "opts", "stats", "cache", "pending", "checked", "chk",
                  "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv",
-                 "after_step", "sorts")
+                 "after_step", "sorts", "tails")
 
     def __init__(self, table: DimTable, values: Tuple[int, ...], mode: str, opts: Options):
         self.values = values
@@ -256,7 +257,9 @@ class Runtime:
         self.chk = None      # compiler.checks.ProgramChecks when compiled in checks are on
         self.node = None     # the IR node of the index step running (for bounds messages)
         self.timer = None    # compiler.profile timer when profiling
-        self.update = frozenset()   # env slots of inputs the caller lets be written in place (update=)
+        # update=: env slot of each input the caller lets be written in place -> the program output
+        # slots that must never take its buffer (every output but the one it is updated to hold)
+        self.update = {}
         self.tight = False          # the call writes the caller's state: its checks get the small GPU headroom
         # during a verified run: id of every top level float comparison's value -> the decision this
         # run took (recorded by the region checks, from the values the step really received)
@@ -276,6 +279,7 @@ class Runtime:
         # (a CUDA graph recording copies its index verdicts to the host right after the last step
         # that checks an index, compiler/graphs.py); None: off
         self.after_step = None
+        self.tails = False   # the plain step loop runs: a weight gradient may hand its last pass to its update
         # the id orders (compiler/scatter_owner.SortCache) of this run's CPU row scatters: every
         # scatter_add of the run that reads the same ids sorts them once; None until the first
         self.sorts = None
@@ -400,13 +404,52 @@ def process_cap_left(device) -> Optional[int]:
         return None
 
 
+# torch.cuda.CUDAGraph objects made since this module was imported (_track_graphs): complete when CUDA
+# was not initialized before that import, since no graph can be made without CUDA
+_graphs: "weakref.WeakSet" = None
+_graphs_complete = False
+
+
+def _track_graphs() -> None:
+    """Keep a weak reference to every torch.cuda.CUDAGraph made from now on (its __new__), so the
+    check below needs no scan of every object. A scan of gc.get_objects() took 0.13 s of an encoder
+    cold first result (L40S, 2026-12-06). Only when CUDA is not initialized yet: a graph made
+    before cannot be seen here, so the scan stays the rule then."""
+    global _graphs, _graphs_complete
+    try:
+        import weakref
+        if torch.cuda.is_initialized():
+            return
+        cls = torch.cuda.CUDAGraph
+        if getattr(cls, "_truestar_tracked", False):
+            _graphs, _graphs_complete = cls._truestar_graphs, True
+            return
+        orig = cls.__new__
+        seen = weakref.WeakSet()
+
+        def __new__(c, *a, **k):
+            o = orig(c, *a, **k)
+            seen.add(o)
+            return o
+        cls.__new__ = staticmethod(__new__)
+        cls._truestar_tracked, cls._truestar_graphs = True, seen
+        _graphs, _graphs_complete = seen, True
+    except Exception:  # noqa: BLE001 (another torch layout: the scan)
+        _graphs_complete = False
+
+
+_track_graphs()
+
+
 def _no_live_cuda_graph() -> bool:
-    """True when no stream is capturing and no torch.cuda.CUDAGraph object is alive in the process
-    (found by the garbage collector's object list: once per verified call, never per replay). False
-    whenever that cannot be told."""
+    """True when no stream is capturing and no torch.cuda.CUDAGraph object is alive in the process:
+    by the objects _track_graphs saw made, or else by the garbage collector's object list (once per
+    verified call, never per replay). False whenever that cannot be told."""
     try:
         if torch.cuda.is_current_stream_capturing():
             return False
+        if _graphs_complete:
+            return len(_graphs) == 0
         cls = torch.cuda.CUDAGraph
         import gc
         return not any(isinstance(o, cls) for o in gc.get_objects())
@@ -640,6 +683,7 @@ def step_error(step) -> Optional[Dict[str, Any]]:
 
 
 class Step:
+    """One unit of a plan: reads slots of ``env`` and writes others. Subclasses set ``kind`` and ``run``."""
     kind = "step"
     check = None
     # Why every run of this step reads a device value on the host (None: it never does). Such a step
@@ -661,17 +705,28 @@ class Step:
         self.nodes = list(nodes)
 
     def ops(self) -> List[str]:
+        """The IR op names of the nodes this step covers, in order."""
         return [n.op for n in self.nodes]
 
     def run(self, env: List[Any], rt: Runtime) -> None:
+        """Run the step. The base class raises NotImplementedError.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         raise NotImplementedError
 
     def entry(self) -> Dict[str, Any]:
+        """Compile report entry: kind, name, ops and the names of the values the step's nodes define."""
         return {"kind": self.kind, "name": self.name, "ops": self.ops(),
                 "values": [o.name for n in self.nodes for o in n.outputs]}
 
 
 class KernelStep(Step):
+    """One compiled kernel writing one stored value into slot ``out`` (and, for a bool result, ``out != 0``
+    into ``true_slot``).
+    """
     kind = "kernel"
     outs = None      # MultiKernelStep: the slots of every output
 
@@ -692,6 +747,14 @@ class KernelStep(Step):
         self.chk_view = None         # this kernel's flag words in the program's flag buffer
 
     def run(self, env, rt):
+        """Launch the kernel on the input slots (scalar inputs reshaped to one element) and store its output.
+
+        A scalar output is reshaped to shape (); a bool output also writes ``out != 0`` to ``true_slot``.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         if self.scalar_ins:
             args = [env[s] for s in self.in_slots]
             for i in self.scalar_ins:
@@ -729,6 +792,9 @@ class KernelStep(Step):
             env[self.true_slot] = out != 0
 
     def entry(self):
+        """The base entry plus the loop shape, the kernel key, the Metal config on the Metal backend and the
+        armed check classes.
+        """
         e = super().entry()
         e["shape"] = self.ck.plan_kind
         e["key"] = self.ck.key
@@ -769,6 +835,12 @@ class MultiKernelStep(KernelStep):
         return args
 
     def run(self, env, rt):
+        """Launch the kernel and store each output in its slot (outputs in ``scalar_outs`` reshaped to ()).
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         args = self._args(env)
         fast = getattr(self.ck, "run_args", None)    # kernel layer kernels: the bound launch
         if fast is not None:
@@ -799,9 +871,125 @@ class MultiKernelStep(KernelStep):
             env[s] = res[n].reshape(()) if n in self.scalar_outs else res[n]
 
     def entry(self):
+        """The kernel step entry plus ``outputs``, the number of values the kernel writes."""
         e = super().entry()
         e["outputs"] = len(self.outs)
         return e
+
+
+def momentum_pattern(kernel, gname: str):
+    """(i_m, i_w, mu, eq, positions of flag, g, m, w, lr among the kernel's inputs) when ``kernel``
+    is exactly the momentum update m_new = where(flag[0] (== or !=) 0, g, m * mu + g),
+    w_new = w - m_new * lr[0] over the full shape of g (float32 outputs, float32 m and w), else None.
+    conv_bwd._momentum_tail repeats these operations in this order, so the bits are the kernel's."""
+    from ..kernel import ir as kir
+    outs = kernel.outputs
+    if len(outs) != 2:
+        return None
+    names = [b.name for b in kernel.inputs]
+    bufs = {b.name: b for b in kernel.inputs}
+    if gname not in bufs:
+        return None
+
+    def full(e, axes):
+        return (isinstance(e, kir.Load) and e.pad is None and tuple(e.index) == tuple(axes)
+                and tuple(e.buffer.shape) == tuple(a.size for a in axes))
+
+    def scalar(e):
+        return (isinstance(e, kir.Load) and tuple(e.buffer.shape) == (1,) and tuple(e.index) == (0,)
+                and e.buffer.dtype == "float32")
+
+    for im in (0, 1):
+        om, ow = outs[im], outs[1 - im]
+        if om.axes != ow.axes or om.dtype != "float32" or ow.dtype != "float32":
+            continue
+        ax = om.axes
+        e = om.expr
+        if not isinstance(e, kir.Where):
+            continue
+        c = e.cond
+        if not (isinstance(c, kir.Binary) and c.op in ("eq", "ne") and scalar(c.a) and isinstance(c.b, kir.Const)
+                and c.b.value == 0.0 and repr(c.b.value) == "0.0"):
+            continue
+        g = e.a
+        if not (full(g, ax) and g.buffer.name == gname):
+            continue
+        y = e.b
+        if not (isinstance(y, kir.Binary) and y.op == "add" and y.b == g and isinstance(y.a, kir.Binary)
+                and y.a.op == "mul" and full(y.a.a, ax) and isinstance(y.a.b, kir.Const)
+                and not isinstance(y.a.b.value, bool)):
+            continue
+        mb = y.a.a.buffer
+        w = ow.expr
+        if not (isinstance(w, kir.Binary) and w.op == "sub" and full(w.a, ax) and isinstance(w.b, kir.Binary)
+                and w.b.op == "mul" and w.b.a == e and scalar(w.b.b)):
+            continue
+        wb = w.a.buffer
+        if mb.dtype != "float32" or wb.dtype != "float32" or len({gname, mb.name, wb.name}) != 3:
+            continue
+        pos = tuple(names.index(n) for n in (c.a.buffer.name, gname, mb.name, wb.name, w.b.b.buffer.name))
+        if len(set(pos)) != 5 or len(names) != 5:
+            continue
+        return im, 1 - im, float(y.a.b.value), c.op == "eq", pos
+    return None
+
+
+class ConvTailStep(MultiKernelStep):
+    """A momentum update (MultiKernelStep) that reads the native weight gradient of the step right
+    before it (compiler/lower.py _wgrad_groups places it there). In the plain step loop that
+    gradient step leaves its launches to this one (ConvGradStep.pending), which runs them with the
+    update in the last pass (conv_bwd.conv_weight_grad_tail): the update's reads of the gradient,
+    the moment and the weight and its two writes ride on the gradient's own last pass, and one
+    launch less. Every other run (checks, the profiler, a recompute) runs the two as before."""
+
+    conv = None
+    pattern = None
+
+    def _tail(self, env, rt, js) -> bool:
+        cs = self.conv
+        pend = cs.pending
+        if pend is None:
+            return False
+        cs.pending = None
+        conv_bwd = _mod('.conv_bwd')
+        a, b = pend
+        im, iw, mu, eq, (fi, gi, mi, wi, li) = self.pattern
+        slots = self.in_slots
+        m, w = env[slots[mi]], env[slots[wi]]
+        shape = (b.shape[1], a.shape[1]) + tuple(cs.size)
+        ok = (m.is_contiguous() and w.is_contiguous() and tuple(m.shape) == shape and tuple(w.shape) == shape
+              and m.dtype == torch.float32 and w.dtype == torch.float32)
+        out = None
+        if ok:
+            tg = [None, None]
+            for k in (0, 1):
+                j = js[k] if js.__class__ is tuple else -1
+                tg[k] = env[slots[j]] if j >= 0 else torch.empty(shape, dtype=torch.float32, device=m.device)
+            kw = cs.kw
+            out = conv_bwd.conv_weight_grad_tail(a, b, cs.size, kw["stride"], kw["padding"], kw["dilation"],
+                                                 kw["tf32"], mu, eq, env[slots[fi]], m, w, env[slots[li]],
+                                                 tg[im], tg[iw])
+        if out is None:     # no last pass to carry it: the two apart
+            env[cs.out] = conv_bwd.conv_weight_grad(a, b, cs.size, **cs.kw)
+            return False
+        env[cs.out] = out
+        for s_, t in zip(self.outs, tg):
+            env[s_] = t
+        return True
+
+    def run(self, env, rt):
+        """The gradient's launches with the update in their last pass when the gradient step left
+        them pending, else the update kernel on the stored gradient (MultiKernelStep.run)."""
+        cs = self.conv
+        if cs is not None and cs.pending is not None and self._tail(env, rt, -1):
+            return
+        super().run(env, rt)
+
+    def _run_into_each(self, env, rt, js):
+        cs = self.conv
+        if cs is not None and cs.pending is not None and self._tail(env, rt, js):
+            return
+        super()._run_into_each(env, rt, js)
 
 
 def _stash_before(slots, env, stash) -> None:
@@ -834,6 +1022,12 @@ class RecomputeStep(Step):
         self.producer = producer
 
     def run(self, env, rt):
+        """Run the producer step again, writing the same slots.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         self.producer.run(env, rt)
 
 
@@ -858,6 +1052,13 @@ class OffloadStep(Step):
         self.slot, self.host, self.done = slot, host, None
 
     def run(self, env, rt):
+        """Wait for the main stream on the copy stream, then copy the slot's tensor into a new pinned host
+        tensor without blocking, record ``done`` and put the host tensor in the host slot.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         t = env[self.slot]
         cs = _copy_stream(t.device)
         cs.wait_stream(torch.cuda.current_stream(t.device))
@@ -879,6 +1080,12 @@ class FenceStep(Step):
         self.offload, self.slot = offload, offload.slot
 
     def run(self, env, rt):
+        """Make the current stream of the value's device wait for the offload's ``done`` event.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         torch.cuda.current_stream(env[self.slot].device).wait_event(self.offload.done)
 
 
@@ -892,6 +1099,13 @@ class ReloadStep(Step):
         self.offload, self.slot, self.host, self.device, self.done = offload, offload.slot, offload.host, device, None
 
     def run(self, env, rt):
+        """Allocate a device tensor on the main stream, copy the host value into it on the copy stream
+        without blocking, record ``done`` and put the device tensor in the slot.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         h = env[self.host]
         main = torch.cuda.current_stream(self.device)
         d = torch.empty_strided(h.shape, h.stride(), dtype=h.dtype, device=self.device)   # on the main stream
@@ -904,6 +1118,11 @@ class ReloadStep(Step):
         env[self.slot] = d
 
     def sync(self, env) -> None:
+        """Make the device's current stream wait for this reload's ``done`` event.
+
+        Args:
+            env: the slot list of the running plan (not read).
+        """
         torch.cuda.current_stream(self.device).wait_event(self.done)
 
 
@@ -917,6 +1136,12 @@ class WaitStep(Step):
         self.reload, self.slot = reload, reload.slot
 
     def run(self, env, rt):
+        """Wait for the reload (``ReloadStep.sync``).
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         self.reload.sync(env)
 
 
@@ -930,6 +1155,12 @@ class AdapterStep(Step):
         self.src, self.dst, self.dtype, self.device = src, dst, dtype, device
 
     def run(self, env, rt):
+        """Write the source slot's tensor converted to the step's device and dtype into the destination slot.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         env[self.dst] = env[self.src].to(device=self.device, dtype=self.dtype)
 
 
@@ -949,6 +1180,17 @@ class ImplStep(Step):
         self._shape_memo = None   # (the dim table it was read from, the shape): one per bound runtime
 
     def run(self, env, rt):
+        """Run the layout op's reference implementation on the input slots, with the static shape or the
+        shape read from the dim table (kept per dim table).
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Raises:
+            SentinelError: TS504 when a ``select_dynamic`` index is out of range.
+            IRError: when the reference implementation of another op raises it.
+        """
         shape = self.static_shape
         if shape is None:
             dims = rt.dims
@@ -970,6 +1212,7 @@ class ImplStep(Step):
 
 
 class CreateStep(Step):
+    """Creates a tensor on the device: ``arange``, or ``torch.full`` of the node's value over the step's shape."""
     kind = "create"
 
     def __init__(self, name, node, in_slots, out, shape_idx, dtype, device):
@@ -983,6 +1226,13 @@ class CreateStep(Step):
         self.device = device
 
     def run(self, env, rt):
+        """Write the created tensor to ``out``. A symbolic ``arange`` end is ``start + n * step`` with n read
+        from the dim table; a float fill value is saturated to the dtype's range.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         a = self.attrs
         if self.op == "arange":
             end = a["end"]
@@ -1016,6 +1266,16 @@ class HostStep(Step):
         self.in_kinds = [None if x is None else kind_of(x.type.dtype) for x in node.inputs]
 
     def run(self, env, rt):
+        """Run the reference implementation on the inputs in reference form and write each result, in the
+        working form, to its output slot. ``debug_print`` prints here; binding ops get ``rt.bindings``.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Raises:
+            IRError: when the reference returns a number of values other than the node's outputs.
+        """
         args = [None if s is None else _ref_form(env[s], k) for s, k in zip(self.in_slots, self.in_kinds)]
         dims = rt.dims
         shapes = [tuple(dims[i] for i in idx) for idx in self.shape_idx]
@@ -1029,7 +1289,8 @@ class HostStep(Step):
                 else self.fn(self.node.attrs, args, shape)
         res = list(res) if isinstance(res, (list, tuple)) else [res]
         if len(res) != len(self.outs):
-            raise IRError(f"reference {self.node.op} produced {len(res)} values, the node defines {len(self.outs)}")
+            raise IRError(f"internal error: reference {self.node.op}"
+                          f" produced {len(res)} values, the node defines {len(self.outs)}")
         for s, r in zip(self.outs, res):
             env[s] = _to_working(r, self.opts)
 
@@ -1044,6 +1305,12 @@ class DimScalarStep(Step):
         self.out, self.index, self.dtype, self.device = out, index, dtype, device
 
     def run(self, env, rt):
+        """Write the dim's value as a scalar tensor to ``out``, made once per runtime (``rt.cache``).
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         t = rt.cache.get(self)
         if t is None:
             t = rt.cache[self] = torch.tensor(rt.dims[self.index], dtype=self.dtype, device=self.device)
@@ -1061,6 +1328,7 @@ class FallbackStep(HostStep):
         self.reason = reason
 
     def entry(self):
+        """The host step entry plus the fallback reason, the node's source and the path taken."""
         e = super().entry()
         e["reason"] = self.reason
         e["source"] = self.node.source
@@ -1113,6 +1381,15 @@ class LibraryStep(Step):
             self.impl = "torch.nn.functional.adaptive_avg_pool2d"
 
     def run(self, env, rt):
+        """Run the convolution or pooling op through torch.nn.functional and store the result.
+
+        Inputs are widened to float32 on the CPU for a non float32 program and the result cast back; a
+        float32 CUDA conv2d without allow_tf32 runs with cuDNN TF32 off.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         args = [None if s is None else env[s] for s in self.in_slots]
         if self.widen:
             args = [None if t is None else t.float() for t in args]
@@ -1134,6 +1411,7 @@ class LibraryStep(Step):
         env[self.out] = out.to(self.dtype) if self.widen else out
 
     def entry(self):
+        """The base entry plus ``impl`` and ``reason``."""
         e = super().entry()
         e["impl"] = self.impl
         e["reason"] = self.reason
@@ -1165,7 +1443,7 @@ class ConvGradStep(Step):
         elif all(isinstance(d, int) for d in node.output.type.shape[2:]):
             self.size = tuple(int(d) for d in node.output.type.shape[2:])
         elif shape_idx is None:
-            raise IRError(f"{name}: a symbolic input gradient size needs the step's shape index")
+            raise IRError(f"internal error: {name}: a symbolic input gradient size needs the step's shape index")
         wg = _mod('.conv_winograd')
         # the operands' own dtypes decide too: a mixed precision program keeps declared 16 bit (or float64
         # island) values, and the Winograd kernel and its bound are float32 only
@@ -1178,11 +1456,27 @@ class ConvGradStep(Step):
                      else f"truestar {node.op} (triton implicit GEMM, compiler/conv_bwd.py)")
         self.reason = "Truestar's native convolution gradient kernel"
 
+    tail = None       # the ConvTailStep right after this weight gradient (CompiledPlan.set_schedule)
+    pending = None    # the operands of a gradient left to that step (run in its last pass)
+
     def run(self, env, rt):
+        """Compute the weight or input gradient and store it. The input gradient takes the Winograd kernel
+        when it is enabled and both operands are float32 (``ran_winograd``), else the implicit GEMM kernel.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         conv_bwd = _mod('.conv_bwd')
         rt.node = self.node
         a, b = (env[s] for s in self.in_slots)
         if self.node.op == "conv2d_weight_grad":
+            if self.tail is not None and rt.tails:
+                # the plain step loop: the next step is the update reading this gradient, and it runs
+                # the gradient's launches with the update in their last pass (ConvTailStep)
+                self.pending = (a, b)
+                return
+            self.pending = None
             env[self.out] = conv_bwd.conv_weight_grad(a, b, self.size, **self.kw)
         else:
             size = self.size if self.size is not None else tuple(rt.dims[i] for i in self.shape_idx[2:])
@@ -1195,6 +1489,7 @@ class ConvGradStep(Step):
                 env[self.out] = conv_bwd.conv_input_grad(a, b, size, **self.kw)
 
     def entry(self):
+        """The base entry plus ``impl`` and ``reason``."""
         e = super().entry()
         e["impl"] = self.impl
         e["reason"] = self.reason
@@ -1224,6 +1519,15 @@ class RandomStep(Step):
         self.backend = "triton" if "triton" in have else ("numba" if "numba" in have else "torch")
 
     def run(self, env, rt):
+        """Draw the random tensor and store it in the working dtype.
+
+        On CUDA with Triton and device keys, the key stays on the device (no host read); otherwise the
+        key values are read on the host, and on MPS the draw is made on the CPU and copied.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         rng = _mod('..rng')
 
         a = self.attrs
@@ -1268,6 +1572,7 @@ class RandomStep(Step):
         return w
 
     def entry(self):
+        """The base entry plus ``impl`` (the generator backend) and ``site`` (the site name)."""
         e = super().entry()
         e["impl"] = "truestar.rng (torch, batched)" if self.node.op == "random_batched" else f"truestar.rng ({self.backend})"
         e["site"] = self.attrs.get("site_name")
@@ -1420,6 +1725,14 @@ def _ce_targets(rt, op: str, target: torch.Tensor, classes: int, ignore_index: i
     if first:
         flag.zero_()
     if not target.numel():
+        return
+    if target.device.type == "cpu":
+        # the same verdict from the host's copy of the targets: their range first (one pass), the
+        # element test only when some target is outside [0, classes)
+        t = target.numpy()
+        if int(t.min()) < 0 or int(t.max()) >= classes:
+            if bool((((t < 0) | (t >= classes)) & (t != ignore_index)).any()):
+                flag.fill_(True)
         return
     bad = target < 0
     torch.logical_or(bad, target >= classes, out=bad)
@@ -1807,11 +2120,12 @@ def _index_attention_grad(rt, a, args, lse=None):
     # the same bits modes keep IEEE float32 products in the backward, as the forward does
     portable = bool(getattr(o, "same_bits", False) or getattr(o, "portable_tensor_cores", False))
     order = a.get("out_order")      # the storage order its layout readers want (layout_chain.choose_source_orders)
+    pz = bool(a.get("pos_zero", False))  # +0.0 for -0.0: read as a zero padded sum's view (layout_chain.merge_zero_cats)
     if lse is not None:
         return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, lse=lse,
-                               portable=portable, out_order=order)]
+                               portable=portable, out_order=order, pos_zero=pz)]
     return [attention_grad(*args[:5], float(a["scale"]), bool(a["is_causal"]), tf32=tf32, portable=portable,
-                           out_order=order)]
+                           out_order=order, pos_zero=pz)]
 
 
 def _index_fused_cross_entropy(rt, a, args):
@@ -1829,7 +2143,8 @@ def _index_linear_cross_entropy(rt, a, args):
     tf32 = bool(getattr(opts, "allow_tf32", False))
     return linear_cross_entropy(args[0], args[1], args[2], args[3], a["reduction"], int(a.get("ignore_index", -100)),
                                 grads=bool(a.get("grads", False)), tf32=tf32, out_dtype=a.get("out_dtype"),
-                                logits_dtype=a.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)))
+                                logits_dtype=a.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)),
+                                grad_dtype=a.get("grad_dtype"))
 
 
 INDEX_IMPLS = {"linear_cross_entropy": _index_linear_cross_entropy, "attention_grad": _index_attention_grad, "sort": _index_sort, "topk": _index_topk, "gather": _index_gather,
@@ -1892,6 +2207,15 @@ class IndexStep(Step):
         self.moe_keep = False    # moe_experts: a moe_experts_grad step of the plan reads the same operands
 
     def run(self, env, rt):
+        """Run the index op and store its outputs.
+
+        Cross entropy targets are range checked first. A native kernel is used when it takes the tensors
+        (its index check queued on ``rt.pending``); otherwise the torch implementation runs.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         rt.node = self.node
         args = [None if s is None else env[s] for s in self.in_slots]
         if self.node.op in CE_TARGET_OPS:      # the targets' range, before the loss
@@ -1944,6 +2268,7 @@ class IndexStep(Step):
 
     @property
     def out(self) -> int:
+        """The slot of the first output."""
         return self.outs[0]
 
     def run_into(self, env, rt, j: int):
@@ -1975,6 +2300,7 @@ class IndexStep(Step):
         env[self.outs[0]] = x
 
     def entry(self):
+        """The base entry plus ``impl``, naming the calls that fell back to torch and the scatter forms that ran."""
         e = super().entry()
         if getattr(self, "native_copies", 0):
             e["impl"] = "truestar index_copy (triton), in place"
@@ -2025,6 +2351,13 @@ class IntStep(Step):
         self.torch_runs = 0
 
     def run(self, env, rt):
+        """Run the integer op (a native arg extreme kernel when it takes the input) and store the result.
+        A float to integer cast of an MPS tensor is converted on the CPU in float64 and copied back.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         dims = rt.dims
         if self.native:
             GN = _mod('.gather_native')
@@ -2048,12 +2381,14 @@ class IntStep(Step):
                                 tuple(dims[i] for i in self.shape_idx))
 
     def entry(self):
+        """The base entry plus ``impl``."""
         e = super().entry()
         e["impl"] = self.impl
         return e
 
 
 class CondStep(Step):
+    """An if/else: reads the predicate on the host and runs the then or the else sub plan."""
     kind = "cond"
 
     host_read = "cond reads its predicate on the host to pick a branch"
@@ -2063,21 +2398,30 @@ class CondStep(Step):
         self.pred, self.args, self.outs, self.then, self.other = pred, args, outs, then, other
 
     def sub_plans(self):
+        """The then plan and the else plan."""
         return [self.then, self.other]
 
     def run(self, env, rt):
+        """Run the then plan when the predicate is true, else the other plan, and store its results.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+        """
         plan = self.then if bool(env[self.pred].item()) else self.other
         res = plan.run([env[s] for s in self.args], rt)
         for s, r in zip(self.outs, res):
             env[s] = r
 
     def entry(self):
+        """The base entry plus the report entries of both branches under ``regions``."""
         e = super().entry()
         e["regions"] = {"then_branch": self.then.report_entries(), "else_branch": self.other.report_entries()}
         return e
 
 
 class LoopStep(Step):
+    """A loop over a body plan: a fixed trip count from the dim table, or while a condition plan returns true."""
     kind = "loop"
 
     def __init__(self, name, node, carried, captures, outs, body, cond, trip, limit):
@@ -2088,9 +2432,21 @@ class LoopStep(Step):
             self.host_read = "the loop reads its condition on the host every iteration"
 
     def sub_plans(self):
+        """The body plan, then the condition plan when there is one."""
         return [self.body] + ([self.cond] if self.cond is not None else [])
 
     def run(self, env, rt):
+        """Run the body with the iteration index, the carried values and the captures until the trip count
+        is reached or the condition is false, then store the carried values in the output slots.
+
+        Args:
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Raises:
+            IRError: TS2179 when the loop exceeds ``max_iterations``, or when the carried values repeat
+                exactly (a fixed point or a two cycle) while the condition stays true.
+        """
         carried = [env[s] for s in self.carried]
         caps = [env[s] for s in self.captures]
         body = self.body
@@ -2129,6 +2485,7 @@ class LoopStep(Step):
             env[s] = r
 
     def entry(self):
+        """The base entry plus the body's (and the condition's) report entries under ``regions``."""
         e = super().entry()
         e["regions"] = {"body": self.body.report_entries()}
         if self.cond is not None:
@@ -2394,6 +2751,21 @@ class GroupCheck:
         return bool(rep.ok)
 
     def run(self, plan: "Plan", step: Step, env, rt) -> None:
+        """Compare every output of the step with the float64 reference run on the step's inputs.
+
+        The reference runs on a check device when one is available (the CPU after an out of memory). A
+        miss over the bar may still be accepted by the term magnitude or derived bound checks, or, with
+        mixed=True, as a 16 bit overflow. Records the worst error in ``step.checked_error``.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step whose outputs are checked.
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Raises:
+            ProgramMismatchError: when an output does not match the reference.
+        """
         t0 = time.perf_counter()
         dev = check_device(plan.opts, *self.size(env, rt), env[self.outs[0][2]], tight=rt.tight)
         local = None
@@ -2466,6 +2838,19 @@ class WinogradCheck(GroupCheck):
     in_slots = ()
 
     def run(self, plan: "Plan", step: Step, env, rt) -> None:
+        """Check a Winograd input gradient against the bound derived from the Winograd order; a step that
+        ran the direct kernel is checked by ``GroupCheck.run``.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the convolution gradient step.
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Raises:
+            ProgramMismatchError: when a value is non finite or misshaped, the transform model gap exceeds
+                1.0, or an element is over the bound.
+        """
         if not getattr(step, "ran_winograd", True):     # the operands were not float32: the direct kernel ran
             return super().run(plan, step, env, rt)
         t0 = time.perf_counter()
@@ -2753,7 +3138,7 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
     if ip.__class__ is tuple:
         js, n, seen = [], 0, None
         for a, b, d, root in ip:
-            j = _inplace_one(step, a, b, own, update, env, d, root) if (a >= 0 or b >= 0) else -1
+            j = _inplace_one(step, a, b, own, update, env, d, root, step.outs[len(js)]) if (a >= 0 or b >= 0) else -1
             if j >= 0:
                 p = env[step.in_slots[j]].untyped_storage().data_ptr()
                 if n and p in seen:
@@ -2773,12 +3158,39 @@ def _inplace_input(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool
     # the input itself, or a value whose buffer already is that input's (an earlier in place write of
     # an update= input: the planner proved it dead after this step, the caller asked for the write)
     if s in update or getattr(step, "donated_root", None) in update:
+        tgt = update.get(s)
+        if tgt is None:
+            tgt = update[step.donated_root]
+        if not _update_write_ok(step, step.out, tgt):
+            return -1
         t = env[s]
         return ipd if t.is_contiguous() and t.storage_offset() == 0 else -1
     return ipd if own and sole_owner(env[s]) else -1
 
 
-def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, root) -> int:
+def update_targets(plan, upd) -> Dict[int, frozenset]:
+    """``update={i: j}`` as the runtime reads it: the env slot of input ``i`` -> the program output
+    slots that must never be written into input ``i``'s buffer. Output ``j`` is copied into input
+    ``i`` at the end of the call when its step did not write it there; any other program output
+    stored in that buffer would be overwritten by that copy (2026-12-07: ``(x * 2, y + 1)`` with
+    update={0: 1} returned y + 1 as both outputs)."""
+    outs = list(plan.out_slots)
+    res: Dict[int, frozenset] = {}
+    for i, j in upd.items():
+        keep = outs[j]
+        res[plan.in_slots[i]] = frozenset(o for o in outs if o != keep)
+    return res
+
+
+def _update_write_ok(step, out, forbidden) -> bool:
+    """May ``step`` write its output slot ``out`` over an ``update=`` target? Not when the
+    planner allows that write for a donated call only (memory.Schedule.donate_only: a product's
+    epilogue over its residual), and not when ``out`` is a program output other than the one the
+    target is updated to hold."""
+    return getattr(step, "update_write", True) and out not in forbidden
+
+
+def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, root, out=None) -> int:
     """``_inplace_input``'s rules for one output of a step with several (``root``: that output's
     donated root, where the one output step reads ``step.donated_root``)."""
     sole_owner = _SOLE_OWNER[0] if _SOLE_OWNER else _sole_owner()
@@ -2790,6 +3202,11 @@ def _inplace_one(step, ip: int, ipd: int, own: bool, update, env, dfirst: bool, 
         return -1
     s = step.in_slots[ipd]
     if s in update or root in update:
+        tgt = update.get(s)
+        if tgt is None:
+            tgt = update[root]
+        if not _update_write_ok(step, out, tgt):
+            return -1
         t = env[s]
         return ipd if t.is_contiguous() and t.storage_offset() == 0 else -1
     return ipd if own and sole_owner(env[s]) else -1
@@ -2842,6 +3259,9 @@ class Plan:
     """A compiled program or region: steps over a slot array."""
 
     has_trig = False     # a step of this plan has a torch side check trigger (compiler/checks.py)
+    # (output f, (outputs i, ...)): output f is False when outputs i, ... are finite scalars; a CPU
+    # tape then runs the kernels only f reads when they are not (compiler/cpu_tape.py _flag_cone)
+    finite_flag = None
 
     def __init__(self, prog: Program, path: str, opts: Options, table: DimTable):
         self.prog = prog
@@ -2870,8 +3290,42 @@ class Plan:
         self._ops = [(st, sched.frees[i] if sched.reuse else (), multi.get(i) or sched.inplace.get(i, -1),
                       sched.inplace_donated.get(i, -1), i in sched.donated_first) for i, st in enumerate(self.steps)]
         roots = getattr(sched, "donated_root", {})
+        donate_only = getattr(sched, "donate_only", ())
         for i, st in enumerate(self.steps):
             st.donated_root = roots.get(i)
+            st.update_write = i not in donate_only
+        self._arm_tails(sched)
+
+    def _arm_tails(self, sched) -> None:
+        """Pair each ConvTailStep with the weight gradient step right before it (ConvGradStep.tail)
+        when nothing else could see the gradient between the two: the gradient is not recomputed,
+        and the update does not write over the gradient's buffer."""
+        recomputed = {id(st.producer) for st in self.steps if isinstance(st, RecomputeStep)}
+        for st in self.steps:
+            if isinstance(st, ConvGradStep):
+                st.tail = None
+                st.pending = None
+        for i, st in enumerate(self.steps):
+            if not isinstance(st, ConvTailStep) or i == 0:
+                continue
+            gi = st.pattern[4][1]
+            k = i - 1
+            # kernels between the two that do not read the gradient (the scalar step flag the update
+            # reads): they run before the update as before; the operands the gradient step leaves
+            # pending stay referenced, so none of them is written over in place meanwhile
+            while k > 0 and k >= i - 3 and type(self.steps[k]) in (KernelStep, MultiKernelStep) \
+                    and st.in_slots[gi] not in self.steps[k].in_slots:
+                k -= 1
+            cs = self.steps[k]
+            if not isinstance(cs, ConvGradStep) or cs.node.op != "conv2d_weight_grad" or cs.out != st.in_slots[gi] \
+                    or cs.winograd or id(cs) in recomputed:
+                continue
+            ip = self._ops[i][2]
+            if ip.__class__ is tuple and any(a == gi or b == gi for a, b, *_ in ip) or ip == gi:
+                continue
+            if self._ops[i][3] == gi:
+                continue
+            cs.tail, st.conv = st, cs
 
     def run(self, args: List[torch.Tensor], rt: Runtime, own: bool = False) -> List[torch.Tensor]:
         """Run the steps. ``own``: the caller handed the input tensors over (donation); ``args`` is
@@ -2895,8 +3349,9 @@ class Plan:
         if own:
             args.clear()
         check = rt.mode == "all" or (rt.mode == "first" and not self.checked)
-        if check and not self.checked and not self.prefetched and self.opts.torch_device.type == "cuda" \
-                and K.prefetch_enabled():
+        rt.tails = False
+        if check and not self.checked and not self.prefetched and K.prefetch_enabled() \
+                and (self.opts.torch_device.type == "cuda" or self._cpu_prefetch()):
             self.prefetch(env, rt)
         sched = self.schedule
         cur = None
@@ -2949,6 +3404,7 @@ class Plan:
                 self.checked = True
             else:
                 after = rt.after_step
+                rt.tails = after is None
                 for cur, frees, ip, ipd, dfirst in self._ops:
                     # no in place candidate (ip and ipd both -1): _inplace_input would return -1
                     if ip.__class__ is int and ip < 0 and ipd < 0:
@@ -2963,6 +3419,7 @@ class Plan:
                         env[s] = None
                     if after is not None:
                         after(cur)
+                rt.tails = False
         except KernelMismatchError as e:
             raise self.kernel_mismatch(cur, e, env, rt) from e
         outs = [env[s] for s in self.out_slots]
@@ -3086,6 +3543,15 @@ class Plan:
     # binding, no control flow (the values they see are zeros)
     _DRY = ("AdapterStep", "ImplStep", "CreateStep", "DimScalarStep")
 
+    def _cpu_prefetch(self) -> bool:
+        """A CPU program whose first call can hand its numba compiles to worker processes
+        (kernel/cpu_procs.py): the dry run below starts them, as it starts the Triton compiles of
+        a GPU program."""
+        if self.opts.torch_device.type != "cpu":
+            return False
+        from ..kernel import cpu_procs
+        return cpu_procs.enabled()
+
     def prefetch(self, env, rt) -> int:
         """Dry run before the first call: walk the steps in order, kernels hand back zero outputs of
         their shapes (CompiledKernel.prefetch) after starting the Triton compiles their first launch
@@ -3122,14 +3588,37 @@ class Plan:
                     n += 1
                 elif type(cur).__name__ in self._DRY:
                     cur.run(env, rt)
-                elif not self._dry_zeros(cur, env):
+                elif not self._dry_index_copy(cur, env) or not self._dry_zeros(cur, env):
                     break
                 for s in frees:
                     env[s] = None
         except Exception:  # noqa: BLE001 (a dry run never fails the call; the call raises its own)
             pass
+        if self.opts.torch_device.type == "cpu":
+            # the steps after the one that ended the walk: their numba compiles start too, on the
+            # signature a call most likely passes (CompiledKernel.prefetch_guess)
+            for cur, *_ in self._ops:
+                guess = getattr(getattr(cur, "ck", None), "prefetch_guess", None)
+                if isinstance(cur, KernelStep) and guess is not None:
+                    try:
+                        n += bool(guess())
+                    except Exception:  # noqa: BLE001
+                        pass
         self.prefetched = n or -1
         return n
+
+    @staticmethod
+    def _dry_index_copy(cur, env) -> bool:
+        """A native index_copy step (gather_native.index_copy_rows): start its kernels' compile and
+        launcher build now (gather_native.prefetch_index_copy), then step over it. Always True."""
+        if type(cur).__name__ == "IndexStep" and getattr(cur.node, "op", None) == "index_copy":
+            try:
+                x, i, src = [env[s] for s in cur.in_slots]
+                if isinstance(x, torch.Tensor):
+                    _mod('.gather_native').prefetch_index_copy(x, cur.attrs["dim"] % x.dim(), i, src)
+            except Exception:  # noqa: BLE001 (the step compiles its own kernels)
+                pass
+        return True
 
     # steps the dry run steps over: their outputs become zeros of the IR type. Control flow, memory
     # moves (offload, reload, fence, wait) and recompute still end the walk
@@ -3152,7 +3641,8 @@ class Plan:
         vals = [v for v in node.outputs if v is not None]
         if len(vals) != len(outs) or any(s is None for s in outs):
             return False
-        dev = next((t.device for t in env if isinstance(t, torch.Tensor) and t.device.type == "cuda"), None)
+        kind = "cuda" if self.opts.torch_device.type == "cuda" else "cpu"
+        dev = next((t.device for t in env if isinstance(t, torch.Tensor) and t.device.type == kind), None)
         if dev is None:
             return False
         made = []
@@ -3304,9 +3794,11 @@ class Plan:
 
     # ---- reporting
     def report_entries(self) -> List[Dict[str, Any]]:
+        """The compile report entry of every step of this plan, in order."""
         return [s.entry() for s in self.steps]
 
     def all_steps(self):
+        """Yield (plan, step) for every step, descending into the then, else, body and cond sub plans."""
         for s in self.steps:
             yield self, s
             for sub in (getattr(s, "then", None), getattr(s, "other", None), getattr(s, "body", None),
@@ -3326,6 +3818,20 @@ class Plan:
         return f"region {self.path}, {step.kind} {step.name!r} covering {ops}"
 
     def mismatch(self, step, check, value, c, local, rt, got=None) -> ProgramMismatchError:
+        """Build the region mismatch error for ``value``, naming the op found by compiling each op alone.
+
+        Args:
+            step: the step whose output failed.
+            check: the step's check (its nodes and fault note).
+            value: the IR value that does not match.
+            c: the comparison result (error, tolerance, detail).
+            local: the reference values by value id.
+            rt: the bound runtime of the call.
+            got: the compiled output, attached to the error.
+
+        Returns:
+            The ProgramMismatchError (stage ``region``), not raised.
+        """
         blamed, note = self._drill(step, check, local, rt)
         op = blamed.op if blamed is not None else step.nodes[-1].op
         msg = (f"compiled program {self.program_name!r} on {self.opts.device} ({self.opts.dtype}) does not match "
@@ -3339,6 +3845,17 @@ class Plan:
                                     out=got, ref=local.get(id(value)) if isinstance(local, dict) else None)
 
     def kernel_mismatch(self, step, err, env, rt) -> ProgramMismatchError:
+        """Build the mismatch error for a failed kernel level check, naming the op when it can be isolated.
+
+        Args:
+            step: the step whose kernel failed, or None.
+            err: the kernel check's failure.
+            env: the slot list of the running plan.
+            rt: the bound runtime of the call.
+
+        Returns:
+            The ProgramMismatchError (stage ``kernel``), not raised.
+        """
         blamed, note = None, "The kernel level check failed before the region check ran."
         check = step.check if step is not None else None
         if check is not None:
@@ -3732,6 +4249,9 @@ def build_plan(prog: Program, opts: Options, table: DimTable, path: str, count: 
     prog = lower_composites(prog)   # group, RMS and vector norms as their verified primitive ops
     from .coverage_rules import mean_symbolic_divisors
     prog = mean_symbolic_divisors(prog, opts)   # a mean over a reduced away symbolic dim: dim_scalar divisor
+    from .layout_chain import merge_grad_casts, merge_zero_cats
+    prog = merge_grad_casts(prog)        # the head's 16 bit gradients stored by the op (ir/fused_ce.py grad_dtype)
+    prog = merge_zero_cats(prog)         # zero padded sums of dq, dk and dv as a view of the stacked result
     from .layout_chain import compose_layout_chains
     prog = compose_layout_chains(prog)   # layout chains over a stored result as one strided view
     from .layout_chain import choose_source_orders
@@ -3808,7 +4328,12 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         every = list(spec.roots) + rows
         outs = [L.kernel_slot(r) for r in every]
         out = outs[len(spec.roots) - 1]
-        step = MultiKernelStep(spec.kernel.name, spec.nodes, ck, in_slots, outs, True, head=len(spec.roots) - 1)
+        tail = getattr(spec.kernel, "conv_tail", None)
+        pat = momentum_pattern(spec.kernel, tail) if tail and not armed and not spec.rows else None
+        cls = ConvTailStep if pat is not None else MultiKernelStep
+        step = cls(spec.kernel.name, spec.nodes, ck, in_slots, outs, True, head=len(spec.roots) - 1)
+        if pat is not None:
+            step.pattern = pat
         step.out_dtypes = [(getattr(torch, r.fdtype) if r.fdtype else None) if r.kind == "f" else None for r in every]
         step.out_dtype = step.out_dtypes[len(spec.roots) - 1]
         # each output against its own bound: the tolerance of the kernel that computes it alone, plus
@@ -3826,6 +4351,18 @@ def _kernel_step(plan: Plan, L: Lowering, spec: KernelSpec, carried_tol: Dict[in
         tol = max(tols.values()) if root.value is not None else each[root.id]
         step.outs_sizes = [tuple(r.shape) for r in every]
         step.scalar_outs = frozenset(f"o{r.id}" for r in every if len(r.shape) == 0)
+    elif spec.pad_feed is not None:
+        # a kernel that also stores its output as the padded input of a 3 x 3 conv (float64; float32
+        # under the float32 contract: Lowering._pad_feeds). The output is the step's value and its region check is what it
+        # was; the padded copy is not an IR value (the conv that reads it is region checked).
+        out = L.kernel_slot(root)
+        side = spec.pad_feed
+        step = MultiKernelStep(spec.kernel.name, spec.nodes, ck, in_slots, [out, side.kslot], True, head=0)
+        step.out_dtype = getattr(torch, root.fdtype) if root.fdtype else None
+        step.out_dtypes = [step.out_dtype, getattr(torch, side.fdtype)]
+        step.outs_sizes = [tuple(root.shape), tuple(side.shape)]
+        tol = kverify.tolerance(spec.pad_main, None, allow_tf32=opts.allow_tf32)
+        tol += sum(carried_tol.get(a.id, 0.0) for a in spec.inputs if a is not side)
     elif spec.lse_slot is not None:
         # an attention kernel that also stores its rows' log sum exp (float32, [.., T]) for its
         # backward. The attention output is the step's value and its region check is what it was;
@@ -3922,6 +4459,12 @@ def _graphs_module():
 
 
 def verify_mode(override: Optional[str] = None) -> str:
+    """The verification mode: ``off``, ``all`` or ``first``.
+
+    Args:
+        override: a mode to parse instead of TRUESTAR_VERIFY ("0", "off", "false", "no" give off;
+            "all", "always", "2" give all; anything else first). None reads the environment.
+    """
     if override is not None:
         v = str(override).lower()
         return "off" if v in ("0", "off", "false", "no") else ("all" if v in ("all", "always", "2") else "first")
@@ -3977,6 +4520,19 @@ class CompiledProgram:
             "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
         memory_dims: symbol values the memory is planned at, a dict, or None (default).
         recompute: False (default), True, "mincut", "offload" or "mincut+offload".
+    Example:
+        import torch
+        from truestar import compiler, ir
+
+        b = ir.Builder("affine")
+        x = b.input("x", torch.float32, ("B", 4))
+        w = b.param("w", torch.ones(3, 4))
+        cp = compiler.compile_program(b.build([b.op("relu", b.op("linear", x, w, None))]), "cpu", "float32")
+        assert isinstance(cp, compiler.CompiledProgram)
+        for batch in (1, 5):
+            (y,) = cp([torch.ones(batch, 4)])
+            assert torch.equal(y, torch.full((batch, 3), 4.0))
+        print(y.shape)
     """
 
     def __init__(self, prog: Program, opts: Options, verify: Optional[str] = None,
@@ -4013,6 +4569,11 @@ class CompiledProgram:
         # kernel with several outputs whole instead.
         from ..ir.custom_grad import inline_custom_grad
         prog = inline_custom_grad(prog)  # a user gradient only matters to autodiff; run the primal
+        if (opts.device == "cuda" and opts.dtype in ("bfloat16", "float16") and not opts.platform
+                and not opts.portable_tensor_cores and not opts.same_bits and not opts.policy_invariant):
+            # sibling linears of a decode step as one product and views, the same bits (ir/sibling_linear.py)
+            from ..ir.sibling_linear import fuse_sibling_linears
+            prog = fuse_sibling_linears(prog)
         self.program = prog
         self.verify = verify
         self.allow_fallback = allow_fallback
@@ -4402,7 +4963,7 @@ class CompiledProgram:
         # a verified call may run the plan more than once (a cache candidate, a locate run): its
         # outputs are reported when it returns, never from inside one of those runs
         rt.on_output = None if verifying else hook
-        rt.update = frozenset(self.plan.in_slots[i] for i in upd)
+        rt.update = update_targets(self.plan, upd)
         targets = {i: inputs[i] for i in upd}
         if upd and verifying:      # the end to end check reads the inputs as they were before the writes
             # Kept on the GPU only when they fit beside the program by the rule of the checks
@@ -4459,7 +5020,7 @@ class CompiledProgram:
             rt.chk = None
             rt.kenv = None
             rt.on_output = None
-            rt.update = frozenset()
+            rt.update = {}
         if self._clone:
             outs = [o if (a and j in upd.values()) else (o.clone() if a else o)
                     for j, (o, a) in enumerate(zip(outs, self.plan.alias_out))]
@@ -4807,6 +5368,15 @@ class CompiledProgram:
             # reference: when a check fired, name it (the locate run) instead of a compiler bug
             if rt.chk is not None:
                 self._read_checks(args, rt)
+            raise
+        except IRError:
+            # a float64 check refused an index the program's own index check already flagged (gather
+            # out of range, index_copy repeated): the refusal is the program's TS504, as on every later call
+            from .checks import SentinelError
+            try:
+                rt.raise_pending()
+            except SentinelError as fired:
+                raise fired from None
             raise
         self._read_checks(args, rt)
         rt.raise_pending()
@@ -5327,11 +5897,40 @@ class CompiledProgram:
         range_only): exact arithmetic that overflows where the declared dtype overflows, so a float16
         loss scaler skips the steps the declared precision skips."""
         if not self.opts.mixed:
-            return self.program
+            return self._saturated_program()
         if getattr(self, "_range_ref", None) is None:
             from ..train.amp import LOW_DTYPES, emulate_precision
-            self._range_ref = emulate_precision(self.program, LOW_DTYPES, range_only=True)
+            self._range_ref = emulate_precision(self._saturated_program(), LOW_DTYPES, range_only=True)
         return self._range_ref
+
+    def _saturated_program(self) -> Program:
+        """The program with every finite float constant beyond the working dtype's range saturated as
+        the compiled program holds it (``saturate_scalar``: a ``full`` value, a constant param), so
+        the end to end references read the number the program computes with (SEM-FULL-6), not one
+        no working dtype can hold. The program itself when nothing is out of range."""
+        cached = getattr(self, "_sat_ref", None)
+        if cached is not None:
+            return cached
+        prog, opts = self.program, self.opts
+        if opts.torch_dtype == torch.float64:
+            self._sat_ref = prog
+            return prog
+        data, nodes, changed = dict(prog.param_data), list(prog.nodes), False
+        for p in prog.params:
+            t = data.get(p.name)
+            if isinstance(t, torch.Tensor) and t.is_floating_point() and p.type.dtype.is_floating_point:
+                sat = saturate(t, const_dtype(opts, p.type.dtype))
+                if sat is not t:
+                    data[p.name], changed = sat, True
+        for i, n in enumerate(nodes):
+            if n.op == "full" and n.outputs:
+                a = ref_attrs(n, const_dtype(opts, n.outputs[0].type.dtype))
+                if a is not n.attrs:
+                    n2 = copy.copy(n)
+                    n2.attrs = a
+                    nodes[i], changed = n2, True
+        self._sat_ref = replace(prog, param_data=data, nodes=nodes) if changed else prog
+        return self._sat_ref
 
     def _mixed_floor(self) -> float:
         """The float32 end to end bar of this program (its kernel count), the least a float32 island
@@ -5500,11 +6099,12 @@ class CompiledProgram:
             if self.opts.device == "cuda" and (est is not None and gpu_room(est // 2, self.opts.torch_device,
                                                                        self._writes_state)):
                 try:
-                    return iref.run(self.program, *[t.detach() for t in inputs], device=self.opts.torch_device,
+                    return iref.run(self._saturated_program(), *[t.detach() for t in inputs],
+                                    device=self.opts.torch_device,
                                     overrides=replayed)
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
-            return iref.run(self.program, *[t.detach().cpu() for t in inputs], overrides=replayed)
+            return iref.run(self._saturated_program(), *[t.detach().cpu() for t in inputs], overrides=replayed)
         except Exception as e:  # noqa: BLE001 (an op without a float32 path: no allowance, the check stays strict)
             _verifier_fault(f"the float32 reference of program {self.program.name!r}", e)
             return None

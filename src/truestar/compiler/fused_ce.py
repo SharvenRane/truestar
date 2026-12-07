@@ -71,7 +71,11 @@ if triton is not None:
 
     @triton.jit
     def _fused_ce_fwd(LOGITS, TARGET, LOSS, IGNORE, C, stride_n, stride_c, GRAD, INV, grad_stride_n,
-                      BLOCK_C: tl.constexpr, F64: tl.constexpr, GRADS: tl.constexpr):
+                      BLOCK_C: tl.constexpr, F64: tl.constexpr, GRADS: tl.constexpr, ONE: tl.constexpr = False):
+        # ONE: the row is one chunk (C <= BLOCK_C). Its logits are loaded once and kept for the
+        # gradient pass instead of loaded again: the same numbers in the same block and the same
+        # arithmetic, so the same bits, one read of the row less (the Llama head's float32 logits,
+        # 2040 x 4096: 33 MB less per step)
         row = tl.program_id(0).to(tl.int64)
         tgt = tl.load(TARGET + row).to(tl.int64)
         counted = tgt != IGNORE
@@ -84,17 +88,28 @@ if triton is not None:
             m = tl.full((), float("-inf"), tl.float32)
             s = tl.zeros((), tl.float32)
         nan_seen = tl.zeros((), tl.int32)
-        for start in range(0, C, BLOCK_C):
-            offs = start + tl.arange(0, BLOCK_C).to(tl.int64)
-            mask = offs < C
-            x = tl.load(base + offs * stride_c, mask=mask, other=float("-inf"))
-            x = x.to(tl.float64) if F64 else x.to(tl.float32)
-            nan_seen += tl.sum((x != x).to(tl.int32), axis=0)
-            m_new = tl.maximum(m, tl.max(x, axis=0))
-            # a running max of -inf (every class so far -inf) would make exp(-inf - -inf) = NaN
+        if ONE:
+            offs1 = tl.arange(0, BLOCK_C).to(tl.int64)
+            mask1 = offs1 < C
+            x1 = tl.load(base + offs1 * stride_c, mask=mask1, other=float("-inf"))
+            x1 = x1.to(tl.float64) if F64 else x1.to(tl.float32)
+            nan_seen += tl.sum((x1 != x1).to(tl.int32), axis=0)
+            m_new = tl.maximum(m, tl.max(x1, axis=0))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x - m_safe), axis=0)
+            s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x1 - m_safe), axis=0)
             m = m_new
+        else:
+            for start in range(0, C, BLOCK_C):
+                offs = start + tl.arange(0, BLOCK_C).to(tl.int64)
+                mask = offs < C
+                x = tl.load(base + offs * stride_c, mask=mask, other=float("-inf"))
+                x = x.to(tl.float64) if F64 else x.to(tl.float32)
+                nan_seen += tl.sum((x != x).to(tl.int32), axis=0)
+                m_new = tl.maximum(m, tl.max(x, axis=0))
+                # a running max of -inf (every class so far -inf) would make exp(-inf - -inf) = NaN
+                m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+                s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x - m_safe), axis=0)
+                m = m_new
         m_safe = tl.where(m == float("-inf"), 0.0, m)
         lse = tl.log(s) + m_safe
         x_t = tl.load(base + tl.where(hit, tgt, 0) * stride_c)
@@ -109,15 +124,21 @@ if triton is not None:
             # GRAD (which may be LOGITS itself: a block is read before it is written).
             coef = tl.where(hit, tl.load(INV), 0.0)
             gbase = GRAD + row * grad_stride_n
-            for start in range(0, C, BLOCK_C):
-                offs = start + tl.arange(0, BLOCK_C).to(tl.int64)
-                mask = offs < C
-                x = tl.load(base + offs * stride_c, mask=mask, other=float("-inf"))
-                x = x.to(tl.float64) if F64 else x.to(tl.float32)
-                p = tl.exp(x - lse)
-                p = tl.where(offs == tgt, p - 1.0, p)
-                g = p * coef
-                tl.store(gbase + offs, g.to(GRAD.dtype.element_ty), mask=mask)
+            if ONE:
+                p1 = tl.exp(x1 - lse)
+                p1 = tl.where(offs1 == tgt, p1 - 1.0, p1)
+                g1 = p1 * coef
+                tl.store(gbase + offs1, g1.to(GRAD.dtype.element_ty), mask=mask1)
+            else:
+                for start in range(0, C, BLOCK_C):
+                    offs = start + tl.arange(0, BLOCK_C).to(tl.int64)
+                    mask = offs < C
+                    x = tl.load(base + offs * stride_c, mask=mask, other=float("-inf"))
+                    x = x.to(tl.float64) if F64 else x.to(tl.float32)
+                    p = tl.exp(x - lse)
+                    p = tl.where(offs == tgt, p - 1.0, p)
+                    g = p * coef
+                    tl.store(gbase + offs, g.to(GRAD.dtype.element_ty), mask=mask)
 
 
 def _acc_dtype(dt: torch.dtype) -> torch.dtype:
@@ -441,6 +462,13 @@ def check_targets_into(target: torch.Tensor, classes: int, ignore_index: int, fl
     return True
 
 
+def one_pass() -> bool:
+    """TRUESTAR_CE_ONE_PASS=0 loads a one chunk row of logits again for its gradient pass (the
+    kernel as it was); the same bits either way (tests/test_native_linear_ce.py)."""
+    import os
+    return os.environ.get("TRUESTAR_CE_ONE_PASS", "1") != "0"
+
+
 def fold_scalars() -> bool:
     """TRUESTAR_CE_SCALARS=0 computes a mean loss's count and scales with torch ops (seven small
     launches) instead of one _ce_count launch; the same bits either way."""
@@ -466,8 +494,11 @@ def _dw_split_elems(x, w, grads: bool, lum: bool) -> int:
 
 
 def linear_workspace_bytes(x, w, grads: bool, out_dtype=None, tf32: bool = False, logits_dtype=None,
-                           cublas: bool = False):
-    """Bytes of each temporary the CUDA path allocates for these operands (meta tensors are fine)."""
+                           cublas: bool = False, grad_dtype=None, bias=None, target=None, reduction=None):
+    """Bytes of each temporary the CUDA path allocates for these operands (meta tensors are fine).
+    ``bias``, ``target`` and ``reduction``, when given (the memory plan passes them), add the small
+    temporaries _linear_triton holds next to the block buffers: the row of ones of the bias
+    gradient product, the mean's count and scales, and the loss's sum before its division."""
     n_rows, classes = x.shape[0], w.shape[0]
     if n_rows == 0:
         return []
@@ -475,11 +506,25 @@ def linear_workspace_bytes(x, w, grads: bool, out_dtype=None, tf32: bool = False
     low = x.dtype in LOW_SCALE
     acc = 8 if x.dtype == torch.float64 else 4
     out = [rows * classes * acc, n_rows * acc]
+    if reduction is not None:
+        # the same test _linear_triton makes for its one launch count (_ce_count)
+        if reduction == "mean" and acc == 4 and fold_scalars() and target is not None and target.dim() == 1 \
+                and target.is_contiguous():
+            out += [4 * acc, acc]         # _ce_count's four scalars; nll.sum() before / count
+            if (out_dtype or x.dtype) != torch.float32:
+                out.append(acc)           # the quotient before its cast to the loss's dtype
+        else:
+            out += [n_rows, acc]          # the counted mask and the reciprocal (or the ones) it keeps
+    if grads and bias is not None:
+        out.append(rows * x.element_size())     # the ones the bias gradient product reads
+        if (grad_dtype or out_dtype or x.dtype) != (torch.float64 if acc == 8 else torch.float32):
+            out.append(classes * acc)           # the bias gradient's sums before their cast
     if grads and low:
         out.append(rows * classes * x.element_size())
-        if (out_dtype or x.dtype) in LOW_SCALE:
+        if (out_dtype or x.dtype) in LOW_SCALE or (grad_dtype in LOW_SCALE and n_rows > rows):
             out.append(w.numel() * 4)
-    split = _dw_split_elems(x, w, grads, _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas))
+    split = _dw_split_elems(x, w, grads, _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas)
+                            and (grad_dtype or out_dtype or x.dtype) == (out_dtype or x.dtype))
     if split:
         out.append(split * 4)
     return out
@@ -498,7 +543,8 @@ def _lumen_mm(a, bm, out, b_layout: str, bias=None, residual=None, workspace=Non
     return True
 
 
-def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dtype, logits_dtype, cublas=False):
+def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dtype, logits_dtype, cublas=False,
+                   grad_dtype=None):
     n_rows, d = x.shape
     classes = w.shape[0]
     acc = _acc_dtype(x.dtype)
@@ -536,15 +582,19 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
     work = torch.empty((rows, classes), dtype=acc, device=dev)
     gbuf = torch.empty((rows, classes), dtype=x.dtype, device=dev) if grads and low else work
     dx = dw = db = dw_acc = None
+    gd = grad_dtype or out_dtype
     if grads:
-        dx = torch.empty((n_rows, d), dtype=out_dtype, device=dev)
-        dw = torch.empty((classes, d), dtype=out_dtype, device=dev)
-        dw_acc = torch.empty((classes, d), dtype=torch.float32, device=dev) if out_dtype in LOW_SCALE else dw
+        # a 16 bit dx and, over one block of rows, a 16 bit dw take each product's float32 result
+        # rounded once at its store, as a cast of the float32 gradient rounds it (grad_dtype)
+        dx = torch.empty((n_rows, d), dtype=gd, device=dev)
+        dw = torch.empty((classes, d), dtype=gd, device=dev)
+        dw_acc = torch.empty((classes, d), dtype=torch.float32, device=dev) \
+            if out_dtype in LOW_SCALE or (gd in LOW_SCALE and n_rows > rows) else dw
         if b is not None:
             db = torch.empty((classes, 1), dtype=acc, device=dev)
             ones = torch.ones((1, rows), dtype=x.dtype, device=dev)
     block = min(CHUNK, _next_pow2(classes))
-    lum = _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas) and scale is None
+    lum = _lumen_path(x, grads, tf32, out_dtype, logits_dtype, cublas) and scale is None and gd == out_dtype
     # the split partials of the weight gradient product, one buffer for every block (planned by
     # linear_workspace_bytes; a buffer per block would be a temporary the plan does not see)
     split = _dw_split_elems(x, w, grads, lum)
@@ -560,7 +610,7 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
                   overflow=_ir.overflow_threshold(logits_dtype) if logits_dtype is not None else 0.0)
         _launch(_fused_ce_fwd, (m,), (work, target[lo:hi], nll[lo:hi], int(ignore_index), classes,
                                       work.stride(0), 1, gbuf, coef, gbuf.stride(0)),
-                dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads,
+                dict(BLOCK_C=block, F64=acc == torch.float64, GRADS=grads, ONE=classes <= block and one_pass(),
                      num_warps=max(1, min(8, block // 256)), enable_fp_fusion=False))
         if grads:
             # dx[m, k] = sum_c g[m, c] w[c, k]
@@ -586,33 +636,119 @@ def _linear_triton(x, w, b, target, reduction, ignore_index, grads, tf32, out_dt
         dw.copy_(dw_acc)
     out = [loss, dx, dw]
     if db is not None:
-        out.append(db.reshape(classes).to(out_dtype))
+        out.append(db.reshape(classes).to(out_dtype).to(gd))
     return out
 
 
 def linear_cross_entropy(x, w, b, target, reduction: str, ignore_index: int, grads: bool = False,
-                         tf32: bool = False, out_dtype=None, logits_dtype=None, cublas: bool = False):
+                         tf32: bool = False, out_dtype=None, logits_dtype=None, cublas: bool = False,
+                         grad_dtype=None):
     """[loss] or, with ``grads``, [loss, dx, dw(, db)] (the gradients for a seed of 1), every result
-    in ``out_dtype`` (default: the dtype of x)."""
+    in ``out_dtype`` (default: the dtype of x). ``grad_dtype``: the gradients rounded from
+    ``out_dtype`` to that 16 bit dtype (ir/fused_ce.py; the Triton path stores the products' float32
+    results in it, the rounding a cast of the float32 gradient makes)."""
     if reduction not in ("mean", "sum"):
         raise ValueError(f"[TS1823] linear_cross_entropy: reduction must be 'mean' or 'sum', got {reduction!r}")
     dt = out_dtype or x.dtype
+    gd = grad_dtype or dt
     if x.device.type == "meta":
         out = [torch.empty((), dtype=dt, device="meta")]
         if grads:
-            out += [torch.empty(x.shape, dtype=dt, device="meta"), torch.empty(w.shape, dtype=dt, device="meta")]
+            out += [torch.empty(x.shape, dtype=gd, device="meta"), torch.empty(w.shape, dtype=gd, device="meta")]
             if b is not None:
-                out.append(torch.empty(b.shape, dtype=dt, device="meta"))
+                out.append(torch.empty(b.shape, dtype=gd, device="meta"))
         return out
     if triton is not None and x.device.type == "cuda" and x.shape[0] > 0:
         return _linear_triton(x, w, b, target, reduction, int(ignore_index), grads, tf32, dt, logits_dtype,
-                              cublas)
+                              cublas, gd)
     acc = torch.float64 if torch.float64 in (x.dtype, dt) else torch.float32
+    if grads and logits_dtype is None and len(_ir.linear_blocks(x.shape[0], w.shape[0], WORK_ELEMENTS)) == 1:
+        with torch.no_grad():
+            out = _linear_one_block(x.to(acc), w.to(acc), None if b is None else b.to(acc), target, reduction,
+                                    int(ignore_index))
+        return [o.to(dt) for o in out]
     with torch.no_grad():
         out = _ir.linear_reference(x.to(acc), w.to(acc), None if b is None else b.to(acc), target, reduction,
                                    int(ignore_index), grads, block_elements=WORK_ELEMENTS,
                                    logits_dtype=logits_dtype)
-    return [o.to(dt) for o in out]
+    return [o.to(dt) if i == 0 else o.to(dt).to(gd) for i, o in enumerate(out)]
+
+
+def _linear_one_block(x, w, b, target, reduction: str, ignore_index: int):
+    """[loss, dx, dw(, db)] of ir/fused_ce.linear_reference with grads for a batch of one block of
+    rows and no 16 bit logits: the same torch operations on the same operands, so the same bits,
+    without the zero filled gradient buffers the blocks accumulate into. A block's dx was copied
+    into its zeros (the copy is the value itself); dw, db and the loss were added to zeros, here
+    zero is added to them (an addition of +0.0 is exact in either order: -0.0 becomes +0.0, a NaN
+    stays that NaN)."""
+    c = w.shape[0]
+    t = target.to(torch.int64)
+    if _every_row_counted(t, c, ignore_index):
+        return _linear_one_block_all(x, w, b, t, reduction)
+    counted = t != ignore_index
+    hit = counted & (t >= 0) & (t < c)
+    zero = torch.zeros((), dtype=x.dtype)
+    logits = torch.matmul(x, w.transpose(0, 1))
+    if b is not None:
+        logits = logits + b
+    lsm = torch.log_softmax(logits, dim=1)
+    del logits
+    idx = torch.where(hit, t, 0).unsqueeze(1)
+    total = zero + torch.where(hit, -lsm.gather(1, idx).squeeze(1), zero).sum()
+    g = torch.exp(lsm)
+    del lsm
+    g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
+    g = g * hit.unsqueeze(1).to(x.dtype)
+    dx = torch.matmul(g, w)
+    dw = torch.matmul(g.transpose(0, 1), x).add_(zero)
+    db = g.sum(0).add_(zero) if b is not None else None
+    n = counted.sum().to(x.dtype)
+    loss = total / n if reduction == "mean" else total
+    if reduction == "mean":
+        inv = 1.0 / torch.clamp(n, min=1.0)     # no counted row: every gradient is already 0
+        dx, dw = dx * inv, dw * inv
+        db = db * inv if db is not None else None
+    return [loss, dx, dw] + ([db] if db is not None else [])
+
+
+def _every_row_counted(t, classes: int, ignore_index: int) -> bool:
+    """Whether every target of a CPU int64 batch is a class in [0, classes) while ignore_index is
+    none of them (so no target equals it): every row is counted and hits. From the host's copy, its
+    range in one pass."""
+    if t.device.type != "cpu" or not t.numel() or 0 <= ignore_index < classes:
+        return False
+    a = t.numpy()
+    return int(a.min()) >= 0 and int(a.max()) < classes
+
+
+def _linear_one_block_all(x, w, b, t, reduction: str):
+    """_linear_one_block when every row is counted and hits (_every_row_counted): the same torch
+    operations on the same operands without the masks, each of which is the identity then:
+    where(hit, t, 0) is t, where(hit, v, zero) is v, g * 1.0 is g (a NaN keeps its bits), the count
+    is the number of rows (exact in either float type) and clamp(n, min=1.0) is n. Measured 0.46
+    to 0.33 ms on the S7 training row (64 rows, 10 classes: each torch call there costs about
+    10 us after the step's large kernels)."""
+    zero = torch.zeros((), dtype=x.dtype)
+    logits = torch.matmul(x, w.transpose(0, 1))
+    if b is not None:
+        logits = logits + b
+    lsm = torch.log_softmax(logits, dim=1)
+    del logits
+    idx = t.unsqueeze(1)
+    total = zero + (-lsm.gather(1, idx).squeeze(1)).sum()
+    g = torch.exp(lsm)
+    del lsm
+    g.scatter_add_(1, idx, -torch.ones_like(idx, dtype=x.dtype))
+    dx = torch.matmul(g, w)
+    dw = torch.matmul(g.transpose(0, 1), x).add_(zero)
+    db = g.sum(0).add_(zero) if b is not None else None
+    n = torch.full((), float(t.shape[0]), dtype=x.dtype)
+    loss = total / n if reduction == "mean" else total
+    if reduction == "mean":
+        inv = 1.0 / n
+        dx, dw = dx * inv, dw * inv
+        db = db * inv if db is not None else None
+    return [loss, dx, dw] + ([db] if db is not None else [])
 
 
 def linear_tolerance_length(x_shape, w_shape) -> int:

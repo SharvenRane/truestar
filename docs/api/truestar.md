@@ -170,6 +170,18 @@ Args:
     skipped: (backend name, reason) pairs for backends that did not run.
     notes: report level remarks, a list of strings (default empty).
     issues: report level issues, not tied to one backend (default empty).
+Example:
+    import json
+
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+    assert isinstance(report, truestar.CheckReport)
+    assert report.model_name == "Linear" and report.status == "ok" and report.skipped == []
+    assert json.loads(report.to_json())["model"] == "Linear"
+    print(report.to_text().splitlines()[0])
 ```
 
 ### CheckReport.all_issues
@@ -186,6 +198,15 @@ property
 
 ```text
 The distinct issue codes of the whole report, in the order they were raised.
+
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+    assert report.codes == []                       # nothing diverged, so no TS010
+    print(report.codes)
 ```
 
 ### CheckReport.status
@@ -206,6 +227,14 @@ The report as a JSON compatible dict: model, dtype, reference, status, skipped, 
 Returns:
     A dict with ``dtype`` as a name without the "torch." prefix and ``skipped`` as a list of backend and
     reason pairs.
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    d = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).as_dict()
+    assert d["model"] == "Linear" and d["codes"] == [] and d["skipped"] == []
+    print(d["status"])
 ```
 
 ### CheckReport.to_json
@@ -217,6 +246,16 @@ The report as indented JSON text.
 
 Returns:
     ``json.dumps`` of ``as_dict()`` with indent 2; values JSON cannot encode are written with ``str``.
+Example:
+    import json
+
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    doc = json.loads(truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).to_json())
+    assert doc["status"] == "ok" and doc["results"][0]["backend"]["name"] == "cpu"
+    print(sorted(doc)[:4])
 ```
 
 ### CheckReport.to_text
@@ -230,6 +269,15 @@ Args:
     top: how many of the worst modules to list per backend (default 5).
 Returns:
     The rendered text.
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+    text = report.to_text()
+    assert "Linear" in text and "cpu" in text
+    print(text.splitlines()[0])
 ```
 
 ## BackendResult
@@ -259,6 +307,17 @@ Args:
     stack: a dict describing the compiler or runtime stack of this backend, or None.
     extra: further facts of the backend, a dict (default empty).
     precision: a dict about the precision of the run, or None.
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+    result = report.results[0]
+    assert isinstance(result, truestar.BackendResult)
+    assert result.backend.name == "cpu" and result.status == "ok"
+    assert result.first_divergent is None and result.codes == []
+    print(result.status, len(result.layers), "layer(s)")
 ```
 
 ### BackendResult.codes
@@ -322,6 +381,18 @@ Args:
     error: the error text when the module raised, "" by default.
     bias: a dict with the result of the lean test (errors that lean one way), or None.
     ill_conditioned: a dict describing an ill conditioned module, or None.
+Example:
+    import torch
+    import truestar
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    report = truestar.check(model, torch.randn(3, 4), backends=["cpu"])
+    layers = report.results[0].layers
+    assert all(isinstance(layer, truestar.LayerResult) for layer in layers)
+    assert [layer.type_name for layer in layers if layer.is_leaf] == ["Linear", "ReLU", "Linear"]
+    assert all(layer.status == "ok" for layer in layers)
+    print([(layer.name, layer.status) for layer in layers])
 ```
 
 ### LayerResult.as_dict
@@ -355,6 +426,14 @@ Args:
     info: backend specific facts such as the adapter and versions (default empty dict).
     options: backend specific settings such as execution provider options (default empty dict).
     sim: the name of the simulated device profile, or None (default) for a real device.
+Example:
+    import truestar
+
+    backends, skipped = truestar.resolve_backends(["cpu"])
+    cpu = backends[0]
+    assert isinstance(cpu, truestar.Backend)
+    assert cpu.name == "cpu" and cpu.device == "cpu" and not cpu.tf32
+    print(cpu.as_dict()["name"], cpu.description)
 ```
 
 ### Backend.as_dict
@@ -462,6 +541,15 @@ Returns:
 
 Raises:
     TS001: a backend that was requested explicitly is not available (BackendUnavailable).
+Example:
+    import truestar
+
+    backends, skipped = truestar.resolve_backends(["cpu"])
+    assert [b.name for b in backends] == ["cpu"] and skipped == []
+    every, skipped = truestar.resolve_backends(None)                  # every backend this machine has
+    assert "cpu" in [b.name for b in every]
+    assert all(isinstance(reason, str) for _, reason in skipped)
+    print([b.name for b in every])
 ```
 
 ## native
@@ -1191,6 +1279,16 @@ Args:
 
 Returns:
     A CloseReport with ``ok``, the derived policy and a report per output.
+Example:
+    import torch
+    import truestar
+
+    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
+    good = truestar.close_report(torch.tanh, x, torch.tanh(x))
+    assert good.ok
+    bad = truestar.close_report(torch.tanh, x, torch.tanh(x) * 1.01)
+    assert not bad.ok                          # never raises; the report says why
+    print(good.ok, bad.ok)
 ```
 
 ## verified_autotune

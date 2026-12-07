@@ -279,11 +279,26 @@ def test_conv2d_compiles_to_truestar_kernels(device, dtype, case):
     cp = check(prog, [rnd(*shape)], device, dtype)
     rep = cp.report
     assert rep.library == [] and rep.fallbacks == []
-    assert len(rep.kernels) == 1                     # conv, batch norm and relu: one kernel
-    assert set(rep.kernels[0]["ops"]) == {"conv2d", "batch_norm", "relu"}
+    kernels, copies = _input_copies(rep, device, shape, wshape, attrs)
+    assert len(kernels) == 1                         # conv, batch norm and relu: one kernel
+    assert set(kernels[0]["ops"]) == {"conv2d", "batch_norm", "relu"}
     if device == "cuda":
         want = "window" if attrs.get("groups", 1) > 1 else "conv"
-        assert rep.kernels[0]["shape"] == want
+        assert kernels[0]["shape"] == want
+
+
+def _input_copies(rep, device, shape, wshape, attrs):
+    """(the report's kernels without the conv input's channels last copy, the copies). On CUDA a
+    small image, or a strided spatial conv on 128 or more channels, is read from a copy as
+    [N, H, W, C] (conv_rules.channels_last_input), with a symbolic batch too (since 2026-12-06)."""
+    from truestar.compiler import conv_rules
+    copies = [e for e in rep.kernels if e["ops"] == ["conv2d"] and e["shape"] == "tile"]
+    stride = attrs.get("stride", 1)
+    stride = (stride, stride) if isinstance(stride, int) else tuple(stride)
+    want = int(device == "cuda" and attrs.get("groups", 1) == 1
+               and conv_rules.channels_last_input(("B",) + tuple(shape[1:]), stride, wshape[2] * wshape[3]))
+    assert len(copies) == want, (copies, want)
+    return [e for e in rep.kernels if e not in copies], copies
 
 
 @needs_gpu
@@ -455,7 +470,10 @@ def test_resnet_block_backward_compiles_without_library_kernels(native, monkeypa
     counts = gp.op_counts()
     assert counts["conv2d_input_grad"] == 4 and counts["conv2d_weight_grad"] == 4
     cp = compile_program(gp, "cuda")
-    x, v = rnd(2, 64, 16, 16), rnd(2, 64, 16, 16)
+    # Own seed: the shared generator's state depends on which tests ran before, and some draws put
+    # a ReLU input within float32 rounding of zero, which the compiler rightly refuses as a near tie.
+    g = torch.Generator().manual_seed(7)
+    x, v = torch.randn(2, 64, 16, 16, generator=g), torch.randn(2, 64, 16, 16, generator=g)
     outs = cp([x, v])
     m = model.layer1.double()
     xr = x.double().requires_grad_()
@@ -551,7 +569,9 @@ def test_a_nan_made_inside_a_conv_kernel_is_named(device, groups):
     cp = compile_program(prog, device, sentinels="nan")
     assert cp.report.library == []
     if device == "cuda":
-        assert [e["shape"] for e in cp.report.kernels] == ["conv" if groups == 1 else "window"]
+        kernels, _ = _input_copies(cp.report, device, (2, 4, 8, 8), tuple(w.shape),
+                                   dict(stride=1, padding=1, groups=groups))
+        assert [e["shape"] for e in kernels] == ["conv" if groups == 1 else "window"]
     xs = torch.rand(2, 4, 8, 8)
     cp([xs])                                             # clean: nothing raised
     xs[1, 0, 3, 5] = float("inf")

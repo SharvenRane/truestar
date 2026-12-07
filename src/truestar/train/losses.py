@@ -74,7 +74,7 @@ class Loss:
 
 def _check_reduction(r):
     if r not in ("mean", "sum"):
-        raise IRError(f"reduction must be 'mean' or 'sum', got {r!r}")
+        raise IRError(f"reduction must be 'mean' or 'sum', got {r!r}", code="TS023")
 
 
 @dataclass
@@ -140,16 +140,16 @@ def cross_entropy(e, logits: Value, target: Value, label_smoothing: float = 0.0,
     """
     _check_reduction(reduction)
     if logits.type.rank != 2:
-        raise IRError(f"cross_entropy takes logits [N, C], got {logits.type}; reshape first")
+        raise IRError(f"cross_entropy takes logits [N, C], got {logits.type}; reshape first", code="TS023")
     if target.type.rank != 1 or target.type.dtype not in (torch.int64, torch.int32):
-        raise IRError(f"cross_entropy takes integer class targets [N], got {target.type}")
+        raise IRError(f"cross_entropy takes integer class targets [N], got {target.type}", code="TS023")
     n, c = logits.type.shape
     if not isinstance(c, int):
-        raise IRError(f"cross_entropy needs a fixed class count, got {logits.type}")
+        raise IRError(f"cross_entropy needs a fixed class count, got {logits.type}", code="TS023")
     if not dims_equal(n, target.type.shape[0]):
-        raise IRError(f"cross_entropy: logits {logits.type} and target {target.type} disagree on N")
+        raise IRError(f"cross_entropy: logits {logits.type} and target {target.type} disagree on N", code="TS023")
     if not 0.0 <= label_smoothing <= 1.0:
-        raise IRError(f"label_smoothing must be in [0, 1], got {label_smoothing}")
+        raise IRError(f"label_smoothing must be in [0, 1], got {label_smoothing}", code="TS023")
 
     from ..ir.fused_ce import eligible as _fused_eligible
     logits_from_cast = any(nd.output is logits and nd.op == "cast" for nd in e.nodes)
@@ -242,7 +242,7 @@ class CrossEntropy(Loss):
         """
         t = outputs[self.output].type
         if t.rank != 2:
-            raise IRError(f"CrossEntropy takes model output [N, C], got {t}")
+            raise IRError(f"CrossEntropy takes model output [N, C], got {t}", code="TS023")
         return [("target", torch.int64, (t.shape[0],))]
 
     def emit(self, e, outputs, targets):
@@ -287,7 +287,7 @@ class CausalLM(Loss):
         """
         t = outputs[self.output].type
         if t.rank != 3:
-            raise IRError(f"CausalLM takes logits [B, T, V], got {t}")
+            raise IRError(f"CausalLM takes logits [B, T, V], got {t}", code="TS023")
         return [("tokens", torch.int64, t.shape[:2])]
 
     def emit(self, e, outputs, targets):
@@ -305,7 +305,7 @@ class CausalLM(Loss):
         logits, tokens = outputs[self.output], targets[0]
         b, t, v = logits.type.shape
         if not isinstance(t, int) or t < 2:
-            raise IRError(f"CausalLM needs a fixed sequence length of at least 2, got {logits.type}")
+            raise IRError(f"CausalLM needs a fixed sequence length of at least 2, got {logits.type}", code="TS023")
         # Every position predicts the next token; the last one has none, so its target is
         # ignore_index (no loss, no gradient, not counted by the mean). The logits are then read
         # as [B T, V] in place: slicing off the last position copied the logits (a slice cannot be

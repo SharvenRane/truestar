@@ -57,10 +57,18 @@ STACKS: Dict[str, Tuple[str, str]] = {
 
 
 class StackError(RuntimeError):
-    """A stack could not compile or run a module (export failed, engine build failed, ...)."""
+    """A stack could not compile or run a module (export failed, engine build failed, ...); code TS002,
+    the model failed on that backend."""
+
+    code = "TS002"
 
 
 def is_stack_name(name: str) -> bool:
+    """Whether `name` has the form of a stack backend: it holds "+" or ":" or is a key of `STACKS`.
+
+    Args:
+        name: a backend name as given to `--backends`.
+    """
     return "+" in name or ":" in name or name in STACKS
 
 
@@ -82,6 +90,7 @@ class StackBackend(Backend):
         return dtype
 
     def make_runner(self) -> "Runner":
+        """A new Runner for this stack's kind: Inductor, ONNX Runtime, Truestar or (otherwise) TensorRT."""
         if self.kind == "inductor":
             return InductorRunner(self)
         if self.kind == "ort":
@@ -91,6 +100,7 @@ class StackBackend(Backend):
         return TrtRunner(self)
 
     def as_dict(self) -> Dict:
+        """The Backend dict plus a "stack" entry holding this backend's kind and option."""
         d = super().as_dict()
         d["stack"] = {"kind": self.kind, "option": self.option}
         return d
@@ -236,6 +246,7 @@ def probe(name: str) -> Tuple[Optional[StackBackend], str]:
 
 
 def available_stacks() -> List[StackBackend]:
+    """Every stack in `STACKS` that `probe` finds runnable here, in `STACKS` order."""
     out = []
     for name in STACKS:
         b, _ = probe(name)
@@ -268,6 +279,14 @@ class OpModule(nn.Module):
         self.func = func
 
     def forward(self, *tensors):
+        """Call the op with `tensors` put back in their argument slots around the baked constants.
+
+        Args:
+            tensors: the call's tensors, in the order `op_inputs` returns them.
+
+        Returns:
+            The op's output, or its element 0 when `first_only` is set and the output is a tuple or list.
+        """
         from torch.utils import _pytree as pytree
 
         leaves = list(self._consts)
@@ -281,6 +300,12 @@ class OpModule(nn.Module):
 
 
 def op_inputs(args: Tuple, kwargs: Dict) -> Tuple:
+    """The tensors among the pytree leaves of `(args, kwargs)`, in flatten order.
+
+    Args:
+        args: positional arguments of an op call.
+        kwargs: keyword arguments of an op call.
+    """
     return tuple(_tensor_leaves((args, kwargs)))
 
 
@@ -311,6 +336,7 @@ class Engine:
         return self._run(args, kwargs)
 
     def close(self) -> None:
+        """Run the close callback once to release the compiled artifacts; later calls do nothing."""
         if self._close is not None:
             self._close()
             self._close = None
@@ -327,6 +353,17 @@ class Runner:
 
     def compile(self, module: nn.Module, args: Tuple, kwargs: Dict, *,
                 whole_model: bool = False) -> Engine:
+        """Compile `module` for this stack and return its Engine; subclasses implement it.
+
+        Args:
+            module: the module to compile; it is deep copied, the original is left alone.
+            args: positional example inputs (CPU tensors).
+            kwargs: keyword example inputs.
+            whole_model: True when `module` is the user's whole model rather than one submodule or op.
+
+        Raises:
+            NotImplementedError: always, on the base class.
+        """
         raise NotImplementedError
 
     def compile_op(self, func, args: Tuple, kwargs: Dict) -> Engine:
@@ -345,6 +382,7 @@ class Runner:
         return eng
 
     def close(self) -> None:
+        """Release what the runner holds; the base class holds nothing and does nothing."""
         pass
 
 
@@ -407,6 +445,17 @@ class InductorRunner(Runner):
 
     def compile(self, module: nn.Module, args: Tuple, kwargs: Dict, *,
                 whole_model: bool = False) -> Engine:
+        """torch.compile a deep copy of `module` on this runner's device with the Inductor backend.
+
+        The first call of the engine also records the generated kernels (`info["kernels"]`) and the
+        number of graph breaks (`info["graph_breaks"]`). Outputs come back as CPU tensors.
+
+        Args:
+            module: the module to compile; it is deep copied, the original is left alone.
+            args: positional example inputs (CPU tensors).
+            kwargs: keyword example inputs.
+            whole_model: True when `module` is the user's whole model rather than one submodule or op.
+        """
         from torch._dynamo.utils import counters
         from torch._inductor.utils import run_and_get_code
 
@@ -444,6 +493,13 @@ class InductorRunner(Runner):
         return Engine(run, info, close)
 
     def compile_op(self, func, args: Tuple, kwargs: Dict) -> Engine:
+        """`Runner.compile_op` with every torch.device in the arguments retargeted to this runner's device.
+
+        Args:
+            func: the ATen op to compile.
+            args: positional arguments of the op call.
+            kwargs: keyword arguments of the op call.
+        """
         return super().compile_op(func, _retarget_devices(args, self.device),
                                   _retarget_devices(kwargs, self.device))
 
@@ -463,6 +519,21 @@ class TruestarRunner(Runner):
 
     def compile(self, module: nn.Module, args: Tuple, kwargs: Dict, *,
                 whole_model: bool = False) -> Engine:
+        """Import `module` into the Truestar IR and compile it for this runner's device.
+
+        The compute dtype is the dtype of the first floating point input (float32 when there is none).
+        Ops the compiler ran through the CPU float64 reference become a TS400 finding on the engine.
+
+        Args:
+            module: the module to compile; it is deep copied, the original is left alone.
+            args: positional example inputs (CPU tensors).
+            kwargs: keyword example inputs.
+            whole_model: True when `module` is the user's whole model rather than one submodule or op.
+
+        Raises:
+            StackError: TS002 when kwargs are given, an input is not a tensor, or the import or compile
+                fails; its message carries TS841 when the dtype is not float32, float16 or bfloat16.
+        """
         from . import ir
         from .compiler import compile_program
 
@@ -510,6 +581,9 @@ class TruestarRunner(Runner):
 
 @dataclass
 class Exported:
+    """An ONNX model from `export_onnx`: serialized bytes, non initializer input names, output names,
+    the exported program's output pytree spec (None when unavailable) and per node op type and module."""
+
     data: bytes
     inputs: List[str]
     outputs: List[str]
@@ -601,6 +675,21 @@ class OrtRunner(Runner):
 
     def compile(self, module: nn.Module, args: Tuple, kwargs: Dict, *,
                 whole_model: bool = False) -> Engine:
+        """Export `module` to ONNX and open an ONNX Runtime session with this runner's providers.
+
+        For ort:cuda the engine gets a TS401 finding when the CUDA provider did not load, and when
+        `whole_model` is set the first run is profiled and floating point nodes placed on the CPU
+        become a TS400 finding.
+
+        Args:
+            module: the module to compile; it is deep copied, the original is left alone.
+            args: positional example inputs (CPU tensors).
+            kwargs: keyword example inputs.
+            whole_model: True when `module` is the user's whole model rather than one submodule or op.
+
+        Raises:
+            StackError: TS002 when the export or session load fails, or (at run time) when an input is bfloat16.
+        """
         import onnxruntime as ort
 
         exp = export_onnx(module, args, kwargs, self.options.get("translations"))
@@ -748,6 +837,20 @@ class TrtRunner(Runner):
 
     def compile(self, module: nn.Module, args: Tuple, kwargs: Dict, *,
                 whole_model: bool = False) -> Engine:
+        """Export `module` to ONNX, parse it and build a TensorRT engine with this runner's config.
+
+        The runner's shared builder and timing cache are used; `options["layer_hook"]`, when set, is
+        called with the network and config before the build. Inputs are copied to CUDA at run time.
+
+        Args:
+            module: the module to compile; it is deep copied, the original is left alone.
+            args: positional example inputs (CPU tensors).
+            kwargs: keyword example inputs.
+            whole_model: True when `module` is the user's whole model rather than one submodule or op.
+
+        Raises:
+            StackError: TS002 when the export, ONNX parse, engine build or (at run time) execution fails.
+        """
         trt = self.trt
         exp = export_onnx(module, args, kwargs, self.options.get("translations"))
         self.compiles += 1

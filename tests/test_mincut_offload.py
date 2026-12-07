@@ -111,7 +111,12 @@ def test_mode_fits_the_budget_bitwise(mode, frac):
     assert all(torch.equal(a, b) for a, b in zip(out, ref))
     cp(inputs)
     _, req, out = _measure(lambda: cp(inputs))
-    assert req == cp.memory_plan({"B": 8}, rounding=False).peak_bytes      # planned equals measured
+    # planned equals measured given the tensors (their alignment known); from the dims alone a library
+    # step reading a program input plans the aligned copy of a misaligned one as a bound (memory.py
+    # dry_run ``loose``): since the float32 x3 attention backward stores its score gradients (12-06)
+    # the 0.5 budget leaves such a step (layers.2.linear1, 64 KiB bound) 1 KiB over the true peak
+    assert req == cp.memory_plan(inputs, rounding=False).peak_bytes
+    assert req <= cp.memory_plan({"B": 8}, rounding=False).peak_bytes
     assert all(torch.equal(a, b) for a, b in zip(out, ref))
 
 
@@ -145,6 +150,23 @@ def test_mincut_recomputes_no_more_work_than_needed_to_fit():
     cp = compile_program(gp, "cuda", "float32", memory_budget=budget, memory_dims={"B": 8}, recompute="mincut")
     s = cp.recompute_summary
     assert s["fits"] and s["planned_peak"] <= s["target"] and s["cuts"] >= 2
+
+
+@gpu
+def test_mincut_cuts_again_at_the_peak_its_first_cut_moves_to():
+    """At half the plain peak one cut at the forward's peak leaves the plan over the budget: the peak
+    moves to the last layer's attention backward, where earlier layers' values are still stored.
+    A second cut there fits (2026-12-07: before it, mincut stopped after one cut, TS420 at 0.5)."""
+    from truestar.compiler import compile_program
+    from truestar.compiler import mincut_offload as RM
+    gp, inputs, ref, budget = _budget(0.5)
+    one = compile_program(gp, "cuda", "float32")
+    RM.mincut_recompute(one, budget, {"B": 8}, rounds=1)
+    assert not one.recompute_summary["fits"]
+    cp = compile_program(gp, "cuda", "float32", memory_budget=budget, memory_dims={"B": 8}, recompute="mincut")
+    s = cp.recompute_summary
+    assert s["fits"] and s["rounds"] >= 2 and s["planned_peak"] <= s["target"]
+    assert s["boundary_step"] != one.recompute_summary["boundary_step"]
 
 
 @gpu

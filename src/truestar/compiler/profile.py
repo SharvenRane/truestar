@@ -60,11 +60,18 @@ class StepTimer:
         return e
 
     def reset(self) -> None:
+        """Drop every record and the event pool use count."""
         self.records = []
         self.ran = 0
         self._used = 0
 
     def start(self, plan, step) -> None:
+        """Record a CUDA event before a step when one is needed; control flow steps are skipped.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step.
+        """
         if step.kind in ("cond", "loop"):
             return                         # their regions' steps are timed one by one
         if self.target is not None:        # one step per call: its own pair of events
@@ -112,11 +119,24 @@ class CpuStepTimer:
         self.target = None
 
     def start(self, plan, step) -> None:
+        """Note the host time before a step; control flow steps are skipped.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step.
+        """
         if step.kind in ("cond", "loop"):
             return
         self._open[id(step)] = time.perf_counter()
 
     def stop(self, plan, step, env) -> None:
+        """Record the step's host time, run count and bytes; control flow steps are skipped.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step.
+            env: the slot values after the step.
+        """
         if step.kind in ("cond", "loop"):
             return
         t1 = time.perf_counter()
@@ -542,6 +562,15 @@ def _summarize(cp, timer, spans, per_iter, plain_ms, busy_ms, host_ms, first, it
 
 
 def to_text(p: Dict[str, Any], top: int = 15) -> str:
+    """The profile for a terminal: per call totals, then the steps taking the most time with their source.
+
+    Args:
+        p: the profile dict.
+        top: steps listed.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     t, acc = p["totals"], p["accounting"]
     if p.get("device") == "cpu":
         head = [f"truestar profile: {p['program']} on the CPU ({p['gpu']}), {p['dtype']}, {p['iterations']} calls",
@@ -603,6 +632,16 @@ def _short(f: Optional[str]) -> str:
 
 
 def to_agent(p: Dict[str, Any], model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The profile as the agent JSON document, with TS510 when step runs have no valid GPU time and TS511
+    when torch.profiler missed launches.
+
+    Args:
+        p: the profile dict.
+        model_file: the model file.
+
+    Returns:
+        The document.
+    """
     from ..agent import _envelope
     from ..codes import CODES
     issues = []
@@ -652,6 +691,15 @@ def _clean(x):
 
 
 def run_cli(a) -> int:
+    """Run ``truestar profile``: compile the model, time every step and report.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0, 1 when the document's status is error, 2 for a usage error (TS020 for the model file,
+        TS021 for keyword inputs or a compile failure).
+    """
     import contextlib
     import json
     import os

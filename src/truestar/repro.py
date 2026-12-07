@@ -99,6 +99,21 @@ def _slug(s: str) -> str:
 
 def write_repro(repro_dir: str, model_name: str, backend: Backend, call: Call,
                 module: nn.Module, dtype: torch.dtype, threshold: float) -> str:
+    """Write a standalone repro of one module call: ``payload.pt`` and ``repro.py`` in a folder per
+    backend and call.
+
+    Args:
+        repro_dir: the repro folder.
+        model_name: the model name.
+        backend: the backend.
+        call: the call.
+        module: the module.
+        dtype: the dtype.
+        threshold: the threshold.
+
+    Returns:
+        The path of ``repro.py``.
+    """
     out_dir = os.path.join(repro_dir, _slug(f"{backend.name}_{call.key}"))
     os.makedirs(out_dir, exist_ok=True)
     mod = copy.deepcopy(module).cpu().to(dtype).eval()

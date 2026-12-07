@@ -39,6 +39,12 @@ NAN, INF = math.nan, math.inf
 
 @dataclass(frozen=True)
 class Case:
+    """One special value probe: an op and the inputs it is run on.
+
+    ``fn`` computes the op, ``inputs`` gives the input lists for a probe dtype (subnormals differ per
+    dtype), and ``impl_defined`` marks cases where IEEE leaves the answer to the implementation, so
+    backends are listed against each other instead of against IEEE.
+    """
     name: str
     what: str  # the op, for the table
     fn: Callable[..., torch.Tensor]
@@ -99,6 +105,15 @@ CASES: List[Case] = [
 
 
 def classify(v: float, dt: torch.dtype) -> str:
+    """The IEEE class of a value: ``nan``, ``+inf``, ``-inf``, ``+0``, ``-0``, ``subnormal`` or ``finite``.
+
+    Args:
+        v: the value, as a Python float.
+        dt: the dtype whose smallest normal decides what counts as subnormal.
+
+    Returns:
+        The class name.
+    """
     if math.isnan(v):
         return "nan"
     if math.isinf(v):
@@ -122,6 +137,12 @@ def _fmt(v: float) -> str:
 
 @dataclass
 class Row:
+    """One probe result that differs from IEEE or is left to the implementation.
+
+    ``verdict`` is ``departure`` (the class or value differs from IEEE in the backend's own
+    precision), ``precision`` (differs from float64 but matches IEEE in that precision),
+    ``impl_defined`` or ``impl_disagree`` (left to the implementation, and backends disagree).
+    """
     backend: str
     case: str
     what: str
@@ -133,6 +154,11 @@ class Row:
     verdict: str  # departure, precision, impl_defined, impl_disagree
 
     def as_dict(self) -> Dict[str, Any]:
+        """The row as a JSON ready dict; floats are formatted as strings so NaN and inf survive.
+
+        Returns:
+            A dict with backend, case, op, index, inputs, float64, ieee, got and verdict.
+        """
         return {"backend": self.backend, "case": self.case, "op": self.what, "index": self.index,
                 "inputs": self.inputs, "float64": _fmt(self.float64), "ieee": _fmt(self.ieee),
                 "got": _fmt(self.got), "verdict": self.verdict}
@@ -140,6 +166,7 @@ class Row:
 
 @dataclass
 class ProbeReport:
+    """Result of ``probe_specials``: rows per backend, the case count, time and per backend errors."""
     dtype: torch.dtype
     backends: List[str]
     rows: List[Row]
@@ -154,9 +181,16 @@ class ProbeReport:
 
     @property
     def status(self) -> str:
+        """``divergent`` when any row departs from IEEE, else ``ok``."""
         return "divergent" if self.departures else "ok"
 
     def codes(self) -> List[str]:
+        """The codes the report carries.
+
+        Returns:
+            ``TS523`` when a row departs from IEEE, ``TS524`` when a row differs by precision alone, and
+            ``TS520`` when a simulated backend took part.
+        """
         out = []
         if self.departures:
             out.append("TS523")
@@ -167,12 +201,23 @@ class ProbeReport:
         return out
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict (dtype, backends, cases, seconds, status, codes, errors, rows).
+
+        Returns:
+            The dict.
+        """
         return {"dtype": str(self.dtype).replace("torch.", ""), "backends": self.backends,
                 "cases": self.cases, "seconds": round(self.seconds, 3), "status": self.status,
                 "codes": self.codes(), "errors": dict(self.errors),
                 "rows": [r.as_dict() for r in self.rows]}
 
     def to_text(self) -> str:
+        """The report for a terminal: one line per backend, a table of departures, then the cases
+        left to the implementation with disagreements marked.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         dt = str(self.dtype).replace("torch.", "")
         lines = [f"truestar probe --specials ({dt}, {self.cases} cases, {len(self.backends)} "
                  f"backends, {self.seconds:.1f} s): departures from IEEE in the backend's own "
@@ -219,6 +264,22 @@ def _run(fn, values: List[List[float]], dtype, device, ctx):
 
 def probe_specials(backends: Optional[List[str]] = None,
                    dtype: torch.dtype = torch.float32) -> ProbeReport:
+    """Run every special value case on each backend and compare with IEEE in its own precision.
+
+    Each case runs in float64 on the CPU, under a simulated ideal IEEE profile in the backend's floor
+    precision, and on the backend. A result whose class (NaN, inf, sign of zero, subnormal) differs
+    from IEEE, or a finite result off by more than 1%, is a departure; a result that matches IEEE but
+    not float64 is a precision row. Cases IEEE leaves open are listed and marked when backends
+    disagree.
+
+    Args:
+        backends: backend names; None takes every available backend plus every simulated profile.
+        dtype: the probe dtype.
+
+    Returns:
+        The ``ProbeReport``. A backend whose run raised is recorded in ``errors`` and skipped for
+        that case.
+    """
     from ..backends import available_backends, resolve_backends
     from .mode import simulate
     from .profiles import PROFILES

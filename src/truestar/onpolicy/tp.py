@@ -100,7 +100,7 @@ class TPPolicy:
                 any(m.windows) or m.has_local or m.has_long or m.tie or m.quant:
             bad.append("dense pre norm blocks with full attention, no row biases, an untied head only")
         if bad:
-            raise ValueError("TPPolicy: " + "; ".join(bad))
+            raise ValueError("[TS023] TPPolicy: " + "; ".join(bad))
         self.model, self.tp, self.S, self.device = m, tp, S, device
         self.executor = executor if executor is not None else CompiledExecutor(device, _EXDT[m.dtype],
                                                                                    policy_invariant=True)
@@ -282,7 +282,7 @@ def tp_train_logits(model, params, rows, tp: int, device: str = "cpu", ranks: st
     elif ranks == "process":
         lg = _processes(model, params, ids, tp, device)
     else:
-        raise ValueError("ranks must be 'inline' or 'process'")
+        raise ValueError("[TS023] ranks must be 'inline' or 'process'")
     lg = lg.detach().cpu()
     return [lg[b, :len(r)] for b, r in enumerate(rows)]
 

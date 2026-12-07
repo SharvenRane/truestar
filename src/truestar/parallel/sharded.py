@@ -27,6 +27,14 @@ from .devices import meet_first_step
 
 
 class FlatShard:
+    """The trainable parameters of a module as one flat vector split into equal shards, one per rank of
+    the group (padded to a multiple of the group size).
+
+    Args:
+        params: the named parameters; those that need no gradient are left out.
+        group_rank: this rank's position in the group.
+        group_size: the ranks in the group.
+    """
     def __init__(self, params: Sequence[Tuple[str, torch.nn.Parameter]], group_rank: int, group_size: int):
         self.params = [(n, p) for n, p in params if p.requires_grad]
         self.sizes = [p.numel() for _, p in self.params]
@@ -47,9 +55,11 @@ class FlatShard:
         return torch.cat(parts)
 
     def flat_params(self) -> torch.Tensor:
+        """Every parameter, flattened and concatenated (padded), detached."""
         return self._cat([p.detach() for _, p in self.params])
 
     def flat_grads(self) -> torch.Tensor:
+        """Every parameter's gradient, flattened and concatenated (padded)."""
         return self._cat([p.grad for _, p in self.params])
 
     def flat_mask(self, keep) -> torch.Tensor:
@@ -58,9 +68,25 @@ class FlatShard:
                           for (n, _), k in zip(self.params, self.sizes)])
 
     def mine(self, flat: torch.Tensor) -> torch.Tensor:
+        """This rank's shard of a flat vector.
+
+        Args:
+            flat: the flat vector.
+
+        Returns:
+            The view of entries ``lo`` to ``hi``.
+        """
         return flat[self.lo:self.hi]
 
     def pieces(self, flat: torch.Tensor) -> List[torch.Tensor]:
+        """Views of a flat vector in each parameter's shape, in order.
+
+        Args:
+            flat: the flat vector.
+
+        Returns:
+            The views.
+        """
         out, off = [], 0
         for k, sh in zip(self.sizes, self.shapes):
             out.append(flat[off:off + k].view(sh))
@@ -78,6 +104,14 @@ class FlatShard:
             p.data = torch.empty(0, dtype=p.dtype, device=p.device)
 
     def state_bytes(self, slots: int) -> int:
+        """Bytes of optimizer state for this shard.
+
+        Args:
+            slots: state tensors per parameter entry (2 for Adam).
+
+        Returns:
+            The bytes.
+        """
         return slots * self.per * torch.empty((), dtype=self.dtype).element_size()
 
 
@@ -177,6 +211,15 @@ class ShardSum:
         self.kept_entries = 0
 
     def setup(self, loss: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+        """Lay out the buffer for this step's loss and gradient shapes, dtypes and devices.
+
+        Args:
+            loss: the loss tensor.
+            grads: the gradient tensors, in parameter order.
+
+        Raises:
+            FitError: TS826 when the gradients are not all one dtype on one device.
+        """
         from ..fitting import FitError
 
         n = self.comm.world
@@ -200,12 +243,27 @@ class ShardSum:
         self.ready = True
 
     def matches(self, loss, grads) -> bool:
+        """True when the buffer is laid out for exactly these shapes, dtypes and devices.
+
+        Args:
+            loss: the loss tensor.
+            grads: the gradient tensors.
+        """
         return self.ready and self.sig == [(tuple(t.shape), t.dtype, t.device) for t in [loss] + list(grads)]
 
     def begin(self) -> None:
+        """Start a step. Nothing to reset."""
         pass
 
     def add(self, mb: int, i: int, t: torch.Tensor) -> None:
+        """Accumulate one micro batch's tensor into its place in the buffer (copied for micro batch 0,
+        added after).
+
+        Args:
+            mb: the micro batch index.
+            i: the gradient index, or -1 for the loss.
+            t: the tensor.
+        """
         if i < 0:
             view = self.loss_buf
             src = t.reshape(view.shape)
@@ -219,6 +277,17 @@ class ShardSum:
             view.add_(src)
 
     def finish(self, count: float, loss_shape, n_grads: int) -> Tuple[torch.Tensor, List[Optional[torch.Tensor]]]:
+        """Reduce scatter over replicas, divide once by ``count`` and return the results.
+
+        Args:
+            count: the divisor of every sum (the step's count of samples or tokens).
+            loss_shape: the loss's shape.
+            n_grads: the number of gradients.
+
+        Returns:
+            The pair (loss, gradients).
+            A gradient this replica does not own is None.
+        """
         n, me = self.comm.world, self.comm.rank
         red = self.comm.reduce_scatter(self.buf.view(n, self.c), self.group, 0,
                                        f"native step gradient reduce scatter over replicas ({self.c} of "

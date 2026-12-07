@@ -49,7 +49,7 @@ See docs/KERNEL_IR.md.
 | [`minimum`](#minimum) | function | Elementwise smaller of a and b. |
 | [`ne`](#ne) | function | Elementwise a != b, a boolean expression. |
 | [`order_free_sum`](#order_free_sum) | function | Sum whose float32 result has the same bits for every summation order (docs/ORDER_FREE_SUM.md). |
-| [`output`](#output) | function | A kernel output, ``Output(name, axes, expr, dtype)``. |
+| [`output`](#output) | function | A kernel output, ``Output(name, axes, expr, dtype, vec)``. |
 | [`reduce_max`](#reduce_max) | function | Maximum of body over axis ax. |
 | [`reduce_min`](#reduce_min) | function | Minimum of body over axis ax. |
 | [`reduce_sum`](#reduce_sum) | function | Sum of body over axis ax. |
@@ -71,7 +71,7 @@ See docs/KERNEL_IR.md.
 | [`stats`](#stats) | value | A constant: CacheStats. |
 | [`TuneCacheWarning`](#tunecachewarning) | exception | A cached launch config was unreadable or invalid and was tuned again. |
 | [`tune_stats`](#tune_stats) | value | A constant: TuneStats. |
-| [`ShapeError`](#shapeerror) | exception | Input shapes do not fit the kernel's buffers. |
+| [`ShapeError`](#shapeerror) | exception | Input shapes that do not fit a kernel's buffers (TS2211) or a graph op's shape rule (TS2210). |
 | [`run_reference`](#run_reference) | function | Evaluate every output of k in float64. `inputs` maps buffer name to an array. ``evaluator``: |
 | [`KernelBiasError`](#kernelbiaserror) | exception | A compiled kernel's errors are within the size tolerance but lean one way (TS960). |
 | [`KernelMismatchError`](#kernelmismatcherror) | exception | A compiled kernel disagrees with the float64 reference. Never silently ignored. |
@@ -274,7 +274,7 @@ A constant: float.
 
 ## Output
 
-class: `Output(name, axes, expr, dtype=None)`
+class: `Output(name, axes, expr, dtype=None, vec=0)`
 
 ```text
 One kernel output: ``expr`` evaluated at every point of ``axes``. Raises IRError for a repeated
@@ -286,6 +286,9 @@ Args:
     axes: a sequence of distinct Axis objects, the output dims in order.
     expr: the expression, an Expr or a number.
     dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+    vec: when not 0, the Triton backend stores along the last dim in vectors of at most ``vec``
+        elements (a 16 bit output of a row program that reduces float32 values: the block keeps
+        the float32 layout, as ``Buffer.vec`` does for a load).
 ```
 
 ### Output.shape
@@ -485,16 +488,17 @@ Args:
 
 ## output
 
-function: `output(name, axes, expr, dtype=None)`
+function: `output(name, axes, expr, dtype=None, vec=0)`
 
 ```text
-A kernel output, ``Output(name, axes, expr, dtype)``.
+A kernel output, ``Output(name, axes, expr, dtype, vec)``.
 
 Args:
     name: the output name, a str.
     axes: a sequence of distinct Axis objects, the output dims in order.
     expr: the expression, an Expr or a number.
     dtype: the output dtype, default None (the dtype of the first buffer loaded, else float32).
+    vec: the most elements per stored vector along the last dim, 0 for no limit (``Output``).
 ```
 
 ## reduce_max
@@ -888,6 +892,25 @@ Args:
     args: the positional inputs, as a call would take them.
 ```
 
+### CompiledKernel.prefetch_guess
+
+method: `prefetch_guess(self, env_syms=None)`
+
+```text
+For a numba kernel the dry run did not reach (it stops at a step it cannot run without
+values): hand ``kern``'s compile to a worker for the signature a first call most likely
+passes, every array C contiguous in its buffer's dtype (float16 and bfloat16 arrive as
+float32) and every size an int64. A call that passes another layout compiles its own, as
+without the guess; nothing changes but the wasted worker time. True when a job started.
+
+Args:
+    env_syms: unused; every symbol (a size) is guessed as an int64, whatever the
+        environment holds.
+
+Returns:
+    True when a worker compile job started for the guessed signature, else False.
+```
+
 ### CompiledKernel.planned_workspace_elems
 
 method: `planned_workspace_elems(self, got, unknown_offset=())`
@@ -1182,10 +1205,12 @@ A constant: TuneStats.
 
 ## ShapeError
 
-exception: `ShapeError()`
+exception: `ShapeError(*args)`
 
 ```text
-Input shapes do not fit the kernel's buffers.
+Input shapes that do not fit a kernel's buffers (TS2211) or a graph op's shape rule (TS2210).
+
+The code is the one the message names in brackets, else TS2211.
 
 Args:
     message: what does not fit, a str.

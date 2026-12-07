@@ -74,8 +74,14 @@ reusing a site is a compile error (`duplicate_site`) rather than silent correlat
 Training batch norm, before and after:
 
 ```python
-model.train(); y = bn(x)                            # PyTorch: running_mean changes in place, hidden
+import torch
+from truestar import ops
+
+x, bn = torch.randn(4, 8), torch.nn.BatchNorm1d(8)
+w, b, mean, var = torch.ones(8), torch.zeros(8), torch.zeros(8), torch.ones(8)
+bn.train(); y = bn(x)                               # PyTorch: running_mean changes in place, hidden
 y, mean, var = ops.batch_norm(x, w, b, mean, var, training=True, momentum=0.1)   # Truestar: state in, state out
+assert torch.allclose(mean, bn.running_mean)        # the same update, returned as a value
 ```
 
 Checking a model in training mode: `truestar check model.py --train`, `truestar check model.py
@@ -160,12 +166,24 @@ exports `aten.rand`, `randn`, `rand_like`, `randn_like`, `randint` or `randint_l
 writes each as a draw of the generator above. Nothing new defines the bits.
 
 ```python
+import torch
+from truestar import ir
+from truestar.ir.importer_random import keyed_torch_random
+
+class Excite(torch.nn.Module):                      # noise scaled by the inputs, as in a vocoder
+    def forward(self, x, s, f0):
+        return x * s + f0 * torch.randn_like(x)
+
+model = Excite().eval()
+x, s, f0 = torch.randn(2, 16), torch.rand(2, 16), torch.rand(2, 16)
+args = (x, s, f0)
 prog = ir.import_module(model, (x, s, f0))          # adds the int64 input rng_key after the user inputs
 wave = ir.run(prog, x, s, f0, torch.tensor(7))[0]   # 7 is the program seed
 prog = ir.import_module(model, args, seed=7)        # the seed as a constant, no extra input
 prog = ir.import_module(model, args, row_keys=True) # rng_key has shape [B]: one seed per request
 with keyed_torch_random(model, 7):                  # PyTorch itself on the same draws, to compare with
     want = model(x, s, f0)
+assert torch.allclose(wave, want.double(), atol=1e-6)
 ```
 
 The site of a draw is `<module path>/<distribution>#k`, k counting the draws of that distribution in

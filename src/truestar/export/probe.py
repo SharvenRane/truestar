@@ -76,9 +76,15 @@ class DeviceReport:
 
     @property
     def passed(self) -> bool:
+        """True when every check passed."""
         return all(c["passed"] for c in self.checks)
 
     def to_text(self) -> str:
+        """The report for a terminal: the verdict, then one line per check.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         head = f"device verification of {self.probe!r} on {self.executor} ({self.device}): " + \
             ("PASS" if self.passed else "FAIL")
         return "\n".join([head] + [f"  {c['name']}: {'PASS' if c['passed'] else 'FAIL'} ({c['detail']})"
@@ -89,6 +95,11 @@ class DeviceReport:
 
 
 def device_name(executor: str) -> str:
+    """A device's name for the report: the CUDA device name, ``cpu``, or the executor's prefix.
+
+    Args:
+        executor: the executor name.
+    """
     if executor.startswith("cuda") and torch.cuda.is_available():
         return f"cuda: {torch.cuda.get_device_name(0)}"
     if executor.startswith("cpu") or executor == "reference":

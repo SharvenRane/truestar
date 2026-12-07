@@ -21,6 +21,12 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def add_parser(sub) -> None:
+    """Register the ``intref`` subcommand (conventions, match, cases, npu, golden) on an argparse
+    subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("intref", help="integer INT8 reference: which rounding convention a device uses")
     s = p.add_subparsers(dest="intref_cmd", required=True)
     c = s.add_parser("conventions", help="list rules and conventions as JSON")
@@ -74,7 +80,7 @@ def _load_case(path: str):
     z = np.load(path, allow_pickle=False)
     for key in ("op", "device", "params"):
         if key not in z.files:
-            raise ValueError(f"case file has no '{key}'")
+            raise ValueError(f"[TS544] case file has no '{key}'")
     op = str(z["op"])
     params = json.loads(str(z["params"]))
     inputs = {k: z[k] for k in z.files if k not in ("op", "device", "params")}
@@ -82,6 +88,15 @@ def _load_case(path: str):
 
 
 def run(a) -> int:
+    """Run a ``truestar intref`` subcommand.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 on success, 1 for a finding (such as a golden header failing its parse back check, TS545),
+        2 for a usage error.
+    """
     from .conventions import describe
 
     cmd = a.intref_cmd

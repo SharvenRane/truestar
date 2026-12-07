@@ -40,6 +40,24 @@ def register_executor(name: str, fn: Executor) -> None:
 
     Returns:
         None.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import export, ir
+
+        def float64_executor(program, inputs):
+            return ir.run(program, *inputs)
+
+        export.register_executor("plain_f64", float64_executor)
+        model = torch.nn.Linear(4, 2).eval()
+        x = torch.randn(3, 4, generator=torch.Generator().manual_seed(0))
+        with tempfile.TemporaryDirectory() as d:
+            path = export.export(model, x, os.path.join(d, "m.tstar")).path
+            (y,) = export.load(path, executor="plain_f64")(x)
+        assert torch.allclose(y, model(x), atol=1e-6)
+        print(y.dtype)
     """
     EXECUTORS[name] = fn
 
@@ -73,6 +91,22 @@ class Runner:
 
     Raises:
         ValueError: ``executor`` is not a registered name.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import export
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Tanh()).eval()
+        x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+        with tempfile.TemporaryDirectory() as d:
+            path = export.export(model, x, os.path.join(d, "m.tstar")).path
+            run = export.load(path)
+            assert isinstance(run, export.Runner)
+            (y,) = run(x)
+        assert y.dtype == torch.float32 and torch.allclose(y, model(x), atol=1e-6)
+        print(y.shape)
     """
 
     def __init__(self, artifact: Artifact, executor: str = "reference", cast_outputs: bool = True,
@@ -331,6 +365,14 @@ def load(path: str, **kw: Any) -> Runner:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Command line entry of ``truestar run``: run a ``.tstar`` artifact on inputs, or print its signature.
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        0 when run, 1 when device verification fails, 2 for an unreadable artifact or inputs.
+    """
     p = argparse.ArgumentParser(prog="truestar run", description="run a .tstar artifact")
     p.add_argument("artifact")
     p.add_argument("inputs", nargs="?", help="a .safetensors file with a tensor, a list or a dict of tensors "

@@ -113,6 +113,15 @@ def origin_kind(args: Any, kwargs: Any, outputs: List[torch.Tensor]) -> Optional
         args: the op's positional arguments, copied before the op ran (in place ops change them).
         kwargs: the op's keyword arguments, copied the same way.
         outputs: the op's output tensors.
+    Example:
+        import torch
+        from truestar import recdiff
+
+        nan = torch.tensor([float("nan")])
+        assert recdiff.origin_kind((torch.zeros(1),), {}, [nan]) == "nan"      # a finite input made a NaN
+        assert recdiff.origin_kind((nan,), {}, [nan]) is None                  # the NaN came in
+        assert recdiff.origin_kind((torch.ones(1),), {}, [torch.ones(1)]) is None
+        print("ok")
     """
     kinds = [k for k in (nonfinite_kind(t) for t in outputs) if k]
     if not kinds:

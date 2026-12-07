@@ -66,6 +66,9 @@ class CustomGradientError(FrontendError):
 
 @dataclass
 class InputCheck:
+    """The check of one input's custom gradient: its error against autodiff and against finite
+    differences, the directions tried and whether it is wrong.
+    """
     name: str
     autodiff_error: Optional[float]
     fd_error: Optional[float]
@@ -201,6 +204,17 @@ class CustomGrad:
 
     def verify(self, fwd: Program, bwd: Program, symbols: Dict[str, Tuple[int, Optional[int]]],
                key: Tuple) -> GradReport:
+        """Check the gradient rule against autodiff of the forward and against finite differences.
+
+        Args:
+            fwd: the forward program.
+            bwd: the gradient rule's program.
+            symbols: the symbolic dims with their ranges.
+            key: the cache key of this signature.
+
+        Returns:
+            The ``GradReport``, also kept under ``key``.
+        """
         t0 = time.perf_counter()
         report = GradReport(self.primal.name, self.unverified is None, self.unverified, None, [])
         if self.unverified is not None:

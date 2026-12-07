@@ -48,6 +48,8 @@ class RendezvousError(RuntimeError):
         message: the error text, naming the rank, the address and the underlying failure.
     """
 
+    code = "TS822"
+
 
 class DevicesUnavailable(RuntimeError):
     """Fewer devices than ranks, or the requested backend is missing (TS821).
@@ -55,6 +57,8 @@ class DevicesUnavailable(RuntimeError):
     Args:
         message: the error text, naming what is missing.
     """
+
+    code = "TS821"
 
 
 @dataclasses.dataclass
@@ -215,6 +219,9 @@ _GROUP_TIMEOUT: Optional[datetime.timedelta] = None
 _STARTED_KEY = "truestar/job_started"
 _ATTEMPT_KEY = "truestar/attempt"       # rank 0's TRUESTAR_RESTART, set as it opens the store
 _BEAT_S = 1.0           # a rank's heartbeat period (rendezvous reads it to tell a slow rank from a dead one)
+# A waiting rank looks at the others' heartbeats every _BEAT_S (its loop sleeps 50 ms between looks);
+# a look this much later than the one before means this rank itself did not run in between (_Beats).
+_LOOK_LATE_S = 3 * _BEAT_S
 _heartbeat = None
 # A rank alive by its heartbeat whose progress count (truestar.progress: kernels compiled, programs
 # called, meetings reached) stands still this long while the others wait for it at a meeting is taken
@@ -687,7 +694,17 @@ class _Beats:
     taken as dead: its process ended or stopped as a whole. A member whose heartbeat moves but whose
     progress count (truestar.progress) has stood still for ``hang_timeout()`` and that has not reached
     the meeting is taken as hung: alive, but its main thread does no work. A member that
-    never started a heartbeat (no key) is never judged, so the long timeout alone applies to it."""
+    never started a heartbeat (no key) is never judged, so the long timeout alone applies to it.
+
+    Only time this rank spent watching counts as silence. A rank looks every _BEAT_S; when a look
+    comes more than _LOOK_LATE_S after the one before, this rank itself did not run in between (the
+    host stalled it as a whole: memory reclaim on a box out of memory, a stopped or suspended
+    machine), and the others on that host most likely did not run either. A heartbeat that did not
+    move while nobody ran says nothing about its rank, so the gap past one look period is taken off
+    every member's quiet and still clocks. Before, a host stall longer than the job timeout made the
+    first look after it judge a live rank dead (TS1821 "no heartbeat for 16 s" and "for 57 s" with a
+    10 s job timeout, tests/test_first_step_meeting.py on the shared CPU test box: a rank that kept
+    looking every second would have spoken at 11 s)."""
 
     def __init__(self, store, members: Sequence[int], me: int, base: str) -> None:
         self.store, self.base = store, base
@@ -697,13 +714,24 @@ class _Beats:
         self.seen: Dict[int, Tuple[int, float]] = {}
         self.moved: Dict[int, Tuple[bytes, float]] = {}
         self.next = 0.0
+        self.looked: Optional[float] = None
+
+    def _unwatched(self, now: float) -> None:
+        """Take the part of the gap since the last look that this rank did not watch off every clock."""
+        if self.looked is not None and now - self.looked > _LOOK_LATE_S:
+            lost = now - self.looked - _BEAT_S
+            self.seen = {m: (n, t + lost) for m, (n, t) in self.seen.items()}
+            self.moved = {m: (p, t + lost) for m, (p, t) in self.moved.items()}
+        self.looked = now
 
     def silent(self) -> Optional[Tuple[int, float, str]]:
-        """(rank, seconds, "dead" or "hung") of the first member judged so, else None."""
+        """(rank, seconds, "dead" or "hung") of the first member judged so, else None. The seconds
+        count only time this rank was watching (the class docstring)."""
         now = time.monotonic()
         if now < self.next:
             return None
         self.next = now + _BEAT_S
+        self._unwatched(now)
         for m in self.others:
             key = f"truestar/beat/{m}"
             if not self.store.check([key]):

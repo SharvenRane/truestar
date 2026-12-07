@@ -39,7 +39,12 @@ def test_precision_follows_the_switch_only(monkeypatch):
     assert AB.precision(torch.float32, False) == "x3"
     assert AB.precision(torch.float32, True) == "tf32"
     assert AB.precision(torch.bfloat16, False) == "ieee"
+    monkeypatch.delenv("TRUESTAR_ATTENTION_X3_STORED", raising=False)
+    assert AB.stores_ds(torch.float32, 1024, prec="x3")          # x3 stores the score gradients too
+    assert not AB.stores_ds(torch.float32, AB.X3_DS_MAX_T + 1, prec="x3")
+    monkeypatch.setenv("TRUESTAR_ATTENTION_X3_STORED", "0")       # the x3 recompute schedule
     assert not AB.stores_ds(torch.float32, 1024, prec="x3")
+    monkeypatch.delenv("TRUESTAR_ATTENTION_X3_STORED")
     monkeypatch.setenv("TRUESTAR_ATTENTION_F32", "ieee")
     assert AB.precision(torch.float32, False) == "ieee"
     assert AB.stores_ds(torch.float32, 1024)

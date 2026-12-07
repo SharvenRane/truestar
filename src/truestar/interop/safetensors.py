@@ -65,6 +65,22 @@ class SafetensorsError(CodedError, ValueError):
         summary: one line saying what is wrong, a str.
         problems: every problem found, one str each, default empty; the message shows the first 50.
         suggestion: how to fix it, a str, default empty; added to the message as a "fix:" line.
+    Example:
+        import os
+        import tempfile
+
+        from truestar import interop
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bad.safetensors")
+            with open(path, "wb") as f:
+                f.write(b"not a safetensors file")
+            try:
+                interop.read_header(path)
+            except interop.SafetensorsError as e:
+                print(e.code)
+            else:
+                raise AssertionError("a broken file must be refused")
     """
 
     ts_code = "TS2177"
@@ -134,6 +150,19 @@ def read_header(path: str) -> Tuple[Dict[str, Entry], Dict[str, str], int, int]:
         the tuple (entries, metadata, data start offset, data length): the tensor entries by name, the __metadata__ dict of str, the byte offset where the data buffer starts and its length in bytes.
     Raises:
         SafetensorsError: code "safetensors_truncated", "safetensors_bad_header" or "safetensors_invalid" (listing every problem found).
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import interop
+
+        with tempfile.TemporaryDirectory() as d:
+            path = interop.save_file({"w": torch.zeros(2, 3, dtype=torch.float16)}, os.path.join(d, "h.safetensors"),
+                                     metadata={"format": "pt"})
+            entries, metadata, start, length = interop.read_header(path)
+        assert list(entries) == ["w"] and metadata == {"format": "pt"} and length == 2 * 3 * 2
+        print(entries["w"])
     """
     size = os.path.getsize(path)
     with open(path, "rb") as f:
@@ -244,6 +273,24 @@ def load_file(path: str, *, device="cpu", mmap: bool = True, report: Optional[Lo
         a dict from tensor name to tensor.
     Raises:
         SafetensorsError: code "safetensors_truncated", "safetensors_bad_header" or "safetensors_invalid" when the file is wrong; nothing is loaded.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import interop
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.safetensors")
+            interop.save_file({"x": torch.arange(4, dtype=torch.float64)}, path)
+            t = interop.load_file(path, mmap=False)["x"]
+            with open(path, "r+b") as f:
+                f.truncate(os.path.getsize(path) - 8)         # cut the last tensor short
+            try:
+                interop.load_file(path)
+            except interop.SafetensorsError as e:
+                print("refused:", e.code)
+        assert torch.equal(t, torch.arange(4, dtype=torch.float64))
     """
     t0 = time.perf_counter()
     entries, meta, start, data_len = read_header(path)
@@ -289,6 +336,19 @@ def save_file(tensors: Mapping[str, torch.Tensor], path: str, metadata: Optional
         path.
     Raises:
         SafetensorsError: code "safetensors_cannot_save" listing every bad name, tensor, dtype, layout or metadata entry.
+    Example:
+        import os
+        import tempfile
+
+        import torch
+        from truestar import interop
+
+        with tempfile.TemporaryDirectory() as d:
+            path = interop.save_file({"w": torch.ones(2, 3), "step": torch.tensor(7)}, os.path.join(d, "a.safetensors"),
+                                     metadata={"note": "demo"})
+            back = interop.load_file(path, mmap=False)
+        assert torch.equal(back["w"], torch.ones(2, 3)) and back["step"].item() == 7
+        print(sorted(back))
     """
     problems = []
     for k, t in tensors.items():

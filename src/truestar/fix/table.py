@@ -317,7 +317,7 @@ def _check_unique(entries: Sequence[Decomposition]) -> None:
     for e in entries:
         key = (e.op, e.name)
         if key in seen:
-            raise ValueError(f"duplicate remedy {key}")
+            raise ValueError(f"[TS023] duplicate remedy {key}")
         seen.add(key)
 
 
@@ -354,6 +354,19 @@ def candidates(op: str, device_type: str, mechanism: str = "mode",
 
 def lookup(op: str, name: str, table: Optional[Dict[str, Sequence[Decomposition]]] = None
            ) -> Decomposition:
+    """The remedy ``name`` for ``op`` in the remedy table.
+
+    Args:
+        op: the op name.
+        name: the decomposition name.
+        table: the table to search; None uses ``TABLE``.
+
+    Returns:
+        The ``Decomposition``.
+
+    Raises:
+        KeyError: when the op has no remedy by that name.
+    """
     for e in (TABLE if table is None else table).get(op, ()):
         if e.name == name:
             return e

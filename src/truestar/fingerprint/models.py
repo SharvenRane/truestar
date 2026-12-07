@@ -35,6 +35,9 @@ LEGACY_BATCH = 4
 
 @dataclass(frozen=True)
 class Case:
+    """One fingerprint case: how to build the model and its inputs at a batch size, the batches and
+    dtypes it runs, its seed, and which inputs take the working dtype.
+    """
     name: str
     build: Callable[[], nn.Module]            # after torch.manual_seed(seed), on the CPU
     make_inputs: Callable[[int], Tuple[torch.Tensor, ...]]   # inputs at batch n, CPU generator
@@ -86,6 +89,17 @@ def portable_normal(seed: int, stream: int, shape) -> torch.Tensor:
 
 
 def portable_ints(seed: int, stream: int, shape, high: int) -> torch.Tensor:
+    """Integers in ``[0, high)`` from the portable uniform stream, the same on every platform.
+
+    Args:
+        seed: the seed.
+        stream: the stream number.
+        shape: the shape.
+        high: the exclusive upper bound.
+
+    Returns:
+        The int64 tensor.
+    """
     n = int(np.prod(shape))
     u = portable_uniform(seed, stream, n)
     return torch.from_numpy(np.minimum((u * high).astype(np.int64), high - 1).reshape(shape))
@@ -213,6 +227,18 @@ class LlamaStep(nn.Module):
         self.head = nn.Linear(DIM, VOCAB, bias=False)
 
     def forward(self, ids, k0, v0, k1, v1):
+        """One decode step through both blocks.
+
+        Args:
+            ids: the ``[B, 1]`` token ids.
+            k0: the keys of layer 0.
+            v0: the values of layer 0.
+            k1: the keys of layer 1.
+            v1: the values of layer 1.
+
+        Returns:
+            The logits of the step and the four grown caches.
+        """
         x = self.embed(ids)
         x, k0, v0 = self.blocks[0](x, k0, v0)
         x, k1, v1 = self.blocks[1](x, k1, v1)
@@ -255,6 +281,14 @@ CASES: Dict[str, Case] = {c.name: c for c in [
 
 
 def build(case: Case) -> nn.Module:
+    """Build a case's model in eval mode, its parameters overwritten by portable draws unless it is legacy.
+
+    Args:
+        case: the case.
+
+    Returns:
+        The model.
+    """
     torch.manual_seed(case.seed)
     m = case.build().eval()
     return m if case.legacy else portable_init(m, zlib.crc32(case.name.encode()))
@@ -275,4 +309,5 @@ GOLDEN: Dict[str, Tuple[str, str]] = {
 
 
 def case_names() -> List[str]:
+    """The names of every fingerprint case."""
     return list(CASES)

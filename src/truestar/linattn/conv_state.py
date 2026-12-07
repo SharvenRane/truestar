@@ -48,7 +48,10 @@ _last: Dict[str, object] = {}
 
 
 class ConvStateError(ValueError):
-    """Arguments ``causal_conv_state`` does not take (shapes, dtypes, width, activation)."""
+    """Arguments ``causal_conv_state`` does not take (shapes, dtypes, width, activation); code TS1061,
+    a refused linear attention family call."""
+
+    code = "TS1061"
 
 
 def last_call() -> Dict[str, object]:
@@ -57,6 +60,19 @@ def last_call() -> Dict[str, object]:
 
 
 def check_args(x, s0, w, b, width: int, activation: str) -> None:
+    """Refuse arguments ``causal_conv_state`` does not take.
+
+    Args:
+        x: the ``[B, C, T]`` input.
+        s0: the ``[B, C, width]`` initial state, or None.
+        w: the ``[C, K]`` weights.
+        b: the ``[C]`` bias, or None.
+        width: the state width (at least K - 1).
+        activation: one of ``ACTIVATIONS``.
+
+    Raises:
+        ConvStateError: naming the argument and what it must be.
+    """
     if activation not in ACTIVATIONS:
         raise ConvStateError(f"causal_conv_state: activation must be one of {ACTIVATIONS}, got {activation!r}")
     if x.dim() != 3:
@@ -104,10 +120,20 @@ def magnitude(x, s0, w, b, width: int) -> torch.Tensor:
 
 
 def compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The dtype the op computes in: float64 for float64, else float32.
+
+    Args:
+        dtype: the input dtype.
+    """
     return torch.float64 if dtype == torch.float64 else torch.float32
 
 
 def unit_roundoff(dtype: torch.dtype) -> float:
+    """The unit roundoff of a float dtype.
+
+    Args:
+        dtype: float64, float32, float16 or bfloat16.
+    """
     return {torch.float64: 2.0 ** -53, torch.float32: 2.0 ** -24, torch.float16: 2.0 ** -11,
             torch.bfloat16: 2.0 ** -8}[dtype]
 
@@ -186,6 +212,16 @@ def vjp_magnitude(x, s0, w, b, width, activation, dy, dS, wrt: int) -> torch.Ten
 
 
 def vjp_length(x, wrt: int, K: int) -> int:
+    """The number of terms each entry of the cotangent of operand ``wrt`` sums, for its error bound.
+
+    Args:
+        x: the input.
+        wrt: the operand index (0 x, 1 s0, then the weights and bias).
+        K: the kernel width.
+
+    Returns:
+        ``K + 1`` for x and s0, ``B * T + 1`` for the weights and bias.
+    """
     B, _, T = x.shape
     return K + 1 if wrt in (0, 1) else B * T + 1
 

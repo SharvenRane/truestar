@@ -178,6 +178,27 @@ def test_an_unwritten_tile_is_ts205_whatever_the_cache_holds():
     assert "TS205" in rep.codes and "TS203" not in rep.codes, rep.to_text()
 
 
+@needs_cuda
+def test_the_nan_poison_reuses_its_blocks_instead_of_growing_the_cache():
+    """Fails before: every _poison call took every free block, then cut one more large block from a
+    fresh 20 MB segment, so reserved memory grew by 20 MB per call without bound (460 MB per
+    triton_mm_fp16 check; 43 GB over this file on an L40S, and the GPU suite ran out of memory
+    after it). Now the second and later calls of the same size reserve nothing new."""
+    from truestar import kernelcheck as KC
+    dev = torch.device("cuda")
+    sizes = [300, 5000, 70000, 900000, 1500000, 3000000, 12000000]   # a fragmented cache: free blocks of
+    ts = [torch.empty(sizes[i % 7], dtype=torch.uint8, device=dev) for i in range(84)]  # both pools,
+    keep = ts[::3]                                     # including small blocks over 1 MB
+    del ts
+    KC._poison(dev, 4 * 2 ** 20)
+    KC._poison(dev, 4 * 2 ** 20)
+    r0 = torch.cuda.memory_reserved(dev)
+    for _ in range(8):
+        KC._poison(dev, 4 * 2 ** 20)
+    assert torch.cuda.memory_reserved(dev) == r0, (r0, torch.cuda.memory_reserved(dev))
+    del keep
+
+
 @pytest.mark.slow
 def test_lean_verdict_catches_the_bf16_tail_tile_scale_and_no_correct_kernel():
     """--lean (TS1300, the TS960 statistic): the bfloat16 last row tile scaled by 1 + 2^-7, which

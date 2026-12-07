@@ -482,16 +482,31 @@ def _ops(spec):
     return [n.op for n in spec.nodes]
 
 
+def _rms_forward(spec) -> bool:
+    """An RMSNorm forward's kernel with its mean of squares as the one row output (rowcasts)."""
+    o = _ops(spec)
+    return "rsqrt" in o and "expm1" not in o and o[:2] == ["pow", "mean"] and len(spec.rows) == 1 \
+        and tuple(spec.rows[0].shape)[-1] == 1
+
+
 def test_fused_plan_of_a_llama_step():
     """What each fusion removes, on the plan of a two block Llama step in bfloat16 with AdamW."""
     step = _llama_step()
     old, old_steps = _specs(step, OFF)
     new, new_steps = _specs(step, ROWS)
     # by default the parts that compute a row reduction inside a kernel with other work are left
-    # out (they change the reduction's bits on CUDA, Lowering._skip): no row outputs, every other
-    # fusion as with them
+    # out (they change the reduction's bits on CUDA, Lowering._skip): the only row outputs are the
+    # RMSNorm forwards' means of squares, in the kernel whose 16 bit output is stored 4 wide
+    # (rowcasts, the layout of the mean's own kernel), every other fusion as with them
     exact, _ = _specs(step)
-    assert not any(s.rows for s in exact)
+    assert all(_rms_forward(s) for s in exact if s.rows) and sum(1 for s in exact if s.rows) == 5
+    # rowcasts off alone: the five forwards still join through rowloads (the mean of squares and the
+    # 16 bit output load the same rows, so the block keeps the row value's layout); with both off
+    # no row output is left: the five forwards and the three rowloads joins come apart
+    only_casts, _ = _specs(step, {"TRUESTAR_FUSE_SKIP": "rowcasts"})
+    assert sum(1 for s in only_casts if s.rows) == 5 and all(_rms_forward(s) for s in only_casts if s.rows)
+    no_casts, _ = _specs(step, {"TRUESTAR_FUSE_SKIP": "rowcasts,rowloads"})
+    assert not any(s.rows for s in no_casts) and len(no_casts) == len(exact) + 8
     assert len(new) < len(exact) <= len(old) - 40, (len(old), len(exact), len(new))
     # the row flags and row sums of each matrix gradient (train/optim.py monitor): one kernel per
     # pair, or one per weight shape once the pairs of one shape are bundled (Lowering._row_bundles);
@@ -510,7 +525,9 @@ def test_fused_plan_of_a_llama_step():
     assert count(old, lambda o: o == ["neg"]) == 8 and count(new, lambda o: o == ["neg"]) == 0
     # SwiGLU: silu(gate) was stored for the product and for the backward
     assert count(old, lambda o: o == ["silu"]) == 2 and count(new, lambda o: o == ["silu"]) == 0
-    assert count(new, lambda o: o == ["silu", "mul"]) == 2          # the forward products; the backward ones are pairs (below)
+    # the forward products, in the up projection's epilogue (Lowering._epilogue_readers); the
+    # backward ones are pairs (below), in the epilogue of the down projection's data gradient
+    assert count(new, lambda o: o == ["silu", "mul"]) == 0 and count(new, lambda o: o == ["silu", "linear", "mul"]) == 2
     # the rotary backward: the product with sin stored for two slices, a negated slice stored for a
     # cat, the product with cos stored for its rounding; one kernel per tensor now
     assert count(new, lambda o: "slice" in o and "cat" in o and o.count("cast") >= 2) == 4
@@ -537,9 +554,10 @@ def test_fused_plan_of_a_llama_step():
     assert sum(len(s.roots) // 2 for s in rowpairs) == 15
     assert all([r.kind for r in s.roots] == ["b", "f"] * (len(s.roots) // 2) for s in rowpairs)
     assert all(tb.plan(kir.canonicalize(s.kernel)[0]).lane is None for s in rowpairs)
-    # an AdamW update writes the param and its two moments; inside its weight gradient's kernel
+    # an AdamW update writes the param and its two moments (updates of params of one shape share a
+    # kernel, Lowering._update_bundles: 3 per param); inside its weight gradient's kernel
     # (Lowering._wgrad_groups) that kernel also stores the gradient the monitoring reads
-    assert all(not s.rows and (len(s.roots) == 3 or (len(s.roots) == 4 and getattr(s.kernel, "wgrad_update", False)
+    assert all(not s.rows and (len(s.roots) % 3 == 0 or (len(s.roots) == 4 and getattr(s.kernel, "wgrad_update", False)
                                                      and s.roots[0].contract))
                for s in new if "expm1" in _ops(s))
     # TRUESTAR_ROW_OUTPUTS=update: the row values as outputs of the update kernel instead
@@ -607,7 +625,8 @@ def test_fusion_switches():
     off, _ = _specs(step, OFF)
     views_only, _ = _specs(step, {"TRUESTAR_ROW_OUTPUTS": "0"})
     assert len(off) > len(views_only) > len(exact) > len(full)
-    assert not any(s.rows for s in views_only) and any(s.rows for s in full) and not any(s.rows for s in exact)
+    assert not any(s.rows for s in views_only) and any(s.rows for s in full)
+    assert any(s.rows for s in exact) and all(_rms_forward(s) for s in exact if s.rows)     # rowcasts only
     # compiled in checks sit on the 16 bit stores inline rounding would remove
     # (the fused optimizer update is not view fusion: with it off in both, checks leave the off plan)
     checked, _ = _specs(step, {"TRUESTAR_WGRAD_UPDATE": "0"}, checks=frozenset({"overflow"}))
@@ -856,7 +875,9 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     lce = os.environ.get("TRUESTAR_LINEAR_CROSS_ENTROPY", "1").strip().lower() not in ("0", "off", "false", "no")
     assert fused == ((2 if lce else 3) if fpstrict.installed() else 0)
     assert all(len(s.outs) == 4 for s in multi if getattr(s.ck.kernel, "wgrad_update", False))
-    assert outs.count(3) == 6 - fused and outs.count(2) >= 3 and len(outs) == outs.count(2) + 6   # the weights' row values
+    bundled = outs.count(6)     # the two [64] bias updates in one kernel (Lowering._update_bundles)
+    assert outs.count(3) + 2 * bundled == 6 - fused and outs.count(2) >= 3 \
+        and len(outs) == outs.count(2) + 6 - bundled   # the weights' row values
     assert sum(1 for s in multi if {"any", "sum"} <= {n.op for n in s.nodes} and len(s.outs) == 2
                and all(len(z) > 0 for z in s.outs_sizes)) == 3     # row pairs; the scalar monitor tail pair has shape ()
     g0 = torch.Generator().manual_seed(1)
@@ -886,7 +907,7 @@ def test_memory_plan_is_exact_with_row_outputs_cuda(monkeypatch):
     don = cp.memory_plan({"B": 32}, donate=True, rounding=False)
     assert req == don.peak_bytes
     assert len(calls) == cp.memory_plan({"B": 32}, donate=True).inplace_steps
-    assert sum(1 for c in calls if c.endswith("_new")) == 6          # each fused update, once
+    assert sum(1 for c in calls if c.endswith("_new")) == 6 - bundled    # each fused update (or bundle), once
     assert [_bits(a) for a in out] == [_bits(b) for b in ref]
     # the same values as the step without row outputs
     monkeypatch.setenv("TRUESTAR_ROW_OUTPUTS", "0")

@@ -29,6 +29,9 @@ import torch
 
 from .core import UnsupportedOpError
 
+# an empty selection where the rest of the graph is not defined on one (a max of nothing), at run time
+EMPTY_SELECTION_CODE = "TS2251"
+
 SPLIT_OPS = {"aten.nonzero.default": "nonzero", "aten.argwhere.default": "nonzero",
              "aten.masked_select.default": "masked_select"}
 
@@ -88,7 +91,7 @@ class ProgramChain:
 
     def _go(self, run, args):
         if len(args) != len(self.inputs):
-            raise UnsupportedOpError(f"{self.name} takes {len(self.inputs)} inputs, got {len(args)}")
+            raise UnsupportedOpError(f"{self.name} takes {len(self.inputs)} inputs, got {len(args)}", code="TS023")
         env = dict(zip(self.inputs, args))
         for st in self.stages:
             if st[0] == "guarded":      # ("guarded", options, in names, out names): ir/trace_import.py
@@ -102,7 +105,7 @@ class ProgramChain:
                 sub = st[2] if env[st[1]].shape[0] > 0 else st[3]
                 xs = [env[n] for n in st[4]]
                 if isinstance(sub, _Empty):
-                    raise UnsupportedOpError(sub.why)
+                    raise UnsupportedOpError(sub.why, code=EMPTY_SELECTION_CODE)
                 outs = sub._go(run, xs) if isinstance(sub, ProgramChain) else run(sub, xs)
                 env.update(zip(st[5], outs))
                 continue

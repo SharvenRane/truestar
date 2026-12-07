@@ -69,6 +69,16 @@ def rows(logits: torch.Tensor, target: torch.Tensor, ignore_index: int):
 
 
 def reduce_rows(nll: torch.Tensor, counted: torch.Tensor, reduction: str) -> torch.Tensor:
+    """Reduce per row losses: the sum, or for ``mean`` the sum over the counted rows (NaN with none).
+
+    Args:
+        nll: the per row losses.
+        counted: the rows not ignored.
+        reduction: ``"mean"`` or ``"sum"``.
+
+    Returns:
+        The loss.
+    """
     total = nll.sum()
     if reduction == "mean":
         return total / counted.sum().to(nll.dtype)   # no counted row: 0/0 = NaN, as torch
@@ -175,6 +185,9 @@ def _grad(e, n, g):
 #              x and w and a float32 loss (autocast runs cross entropy in float32); its gradients
 #              come out in float32 too and the reverse pass casts them to the operands' dtype, so
 #              the 16 bit rounding (and a float16 overflow the loss scaler looks for) is an IR cast.
+#   grad_dtype: optional, a 16 bit dtype: dx, dw and db are the gradients in out_dtype rounded to it,
+#              the cast the reverse pass put after them (compiler/layout_chain.py merge_grad_casts
+#              moves a cast that is a gradient's only reader into the op: one launch fewer each).
 #   logits_dtype: optional, a 16 bit dtype: the logits overflow where that dtype overflows (a logit
 #              whose magnitude rounds to infinity there is infinite, so the loss is NaN and a float16
 #              loss scaler skips the step, as with 16 bit logits); they are not rounded to it.
@@ -232,9 +245,12 @@ def _linear_shape(types, attrs):
     loss = TensorType(dt, ())
     if not attrs.get("grads", False):
         return loss
-    out = [loss, TensorType(dt, tuple(x.shape)), TensorType(dt, tuple(w.shape))]
+    gd = attrs.get("grad_dtype") or dt
+    if not isinstance(gd, torch.dtype) or not gd.is_floating_point or torch.finfo(gd).bits > torch.finfo(dt).bits:
+        raise ShapeError(LINEAR_OP, f"grad_dtype must be a floating point dtype no wider than {dt}, got {gd!r}")
+    out = [loss, TensorType(gd, tuple(x.shape)), TensorType(gd, tuple(w.shape))]
     if b is not None:
-        out.append(TensorType(dt, tuple(b.shape)))
+        out.append(TensorType(gd, tuple(b.shape)))
     return out
 
 
@@ -307,6 +323,9 @@ def _linear_ref(attrs, args, shape):
     out = linear_reference(x.to(dt), w.to(dt), None if b is None else b.to(dt), target, attrs["reduction"],
                            int(attrs.get("ignore_index", -100)), bool(attrs.get("grads", False)),
                            logits_dtype=attrs.get("logits_dtype"))
+    gd = attrs.get("grad_dtype")
+    if gd is not None and torch.finfo(gd).bits < 32:      # the gradients rounded as a 16 bit cast rounds
+        out = out[:1] + [o.to(gd).to(dt) for o in out[1:]]
     return out if len(out) > 1 else out[0]
 
 
@@ -347,10 +366,17 @@ def _linear_lower(e, n):
     if reduction == "mean":
         g = e.op("div", g, e.op("maximum", count, one))
     extras = n.extra_outputs
-    e.op("matmul", g, w, out=extras[0])
-    e.op("matmul", e.op("permute", g, dims=[1, 0]), x, out=extras[1])
+    gd = n.attrs.get("grad_dtype")      # the gradients rounded to it: a cast of each
+    if gd is None or gd == dt:
+        e.op("matmul", g, w, out=extras[0])
+        e.op("matmul", e.op("permute", g, dims=[1, 0]), x, out=extras[1])
+        if b is not None:
+            e.op("sum", g, dims=[0], keepdim=False, out=extras[2])
+        return
+    e.op("cast", e.op("matmul", g, w), dtype=gd, out=extras[0])
+    e.op("cast", e.op("matmul", e.op("permute", g, dims=[1, 0]), x), dtype=gd, out=extras[1])
     if b is not None:
-        e.op("sum", g, dims=[0], keepdim=False, out=extras[2])
+        e.op("cast", e.op("sum", g, dims=[0], keepdim=False), dtype=gd, out=extras[2])
 
 
 def _is_one(e, g) -> bool:
@@ -366,7 +392,7 @@ def _linear_grad(e, n, g):
     from .core import IRError, Node, UnsupportedOpError, Value
     _x, _w, b, _target = n.inputs
     if n.attrs.get("grads", False):
-        raise UnsupportedOpError(f"{LINEAR_OP} with grads=True is differentiated through its lowering")
+        raise UnsupportedOpError(f"{LINEAR_OP} with grads=True is differentiated through its lowering", code="TS2216")
     at = next((i for i, m in enumerate(e.nodes) if m is n), None)
     if at is None:
         raise IRError(f"internal error: the forward {LINEAR_OP} node is not in the program being built")

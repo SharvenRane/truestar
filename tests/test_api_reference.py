@@ -51,3 +51,16 @@ def test_every_name_in_all_resolves():
     g = _gen()
     missing = [(m, e["name"]) for m, _, _ in g.MODULES for e in g.describe(m)[1] if e["kind"] == "missing"]
     assert missing == []
+
+
+def test_a_module_that_needs_jax_is_read_from_its_source():
+    """truestar.tpu needs JAX to import; its pages come from the source, the same with or without it."""
+    import sys
+    g = _gen()
+    assert {"truestar.tpu.ieeeint", "truestar.tpu.same_bits"} <= g.SOURCE_ONLY
+    had_jax = "jax" in sys.modules
+    doc, entries = g.describe("truestar.tpu.same_bits")
+    assert doc and entries and all(e["doc"] for e in entries) and all(e["sig"].startswith("(") for e in entries)
+    assert ("jax" in sys.modules) == had_jax                 # nothing was imported
+    rows = g.source_describe("truestar.tpu.ieeeint")[2]
+    assert any(name.endswith(".F64Ops.sqrt") for name, _, _ in rows)

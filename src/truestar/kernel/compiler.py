@@ -36,7 +36,7 @@ from . import checks as checks_mod
 from . import ir, projcheck, reference, tune, verify
 from .. import progress as _progress
 
-CODEGEN_VERSION = "24"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged)
+CODEGEN_VERSION = "27"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged); 25: a tap mode implicit GEMM conv addresses and masks its A tile per tile row (triton_conv.ROW_OPERAND; same bits, a new source under the same kernel text, and the conv tiles are tuned again for it); 26: K chunk contractions take tk_addr and FUSE, the split K merge fused into the main kernel by the last program of each tile (triton_backend.splitk_tickets; FUSE 0 keeps kern_splitk, the same bits); 27: float32 split product attention takes 64 row forward tiles and 32 key, one stage backward tiles (the same bits, new launch defaults) (26 and 27 in merge order after the tap conv's 25)
 
 _BACKENDS = {"cuda": "triton", "gpu": "triton", "triton": "triton", "rocm": "triton", "hip": "triton",
              "cpu": "numba", "numba": "numba", "metal": "metal"}
@@ -53,11 +53,13 @@ def cache_dir() -> Path:
 
 @dataclass
 class CacheStats:
+    """Kernel cache counters of this process: memory hits, disk hits and misses."""
     memory_hits: int = 0
     disk_hits: int = 0
     misses: int = 0
 
     def reset(self):
+        """Zero every counter."""
         self.memory_hits = self.disk_hits = self.misses = 0
 
 
@@ -158,6 +160,7 @@ class collect_checks:
         _tls.collect = self._prev
 
     def accept(self) -> None:
+        """Mark every pending first call check as verified and clear the list."""
         for vkey, L in self.pending:
             _verified.add(vkey)
             L.verified = True
@@ -244,9 +247,12 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
             text += f"\nro_fast={roundonce.fast_key()}"
     if be == "numba":
         from . import cpu_backend   # not cpu_wide: it imports numba (TS022 must come from _build)
-        # exact products in every float64 accumulated sum (kernel/cpu_wide.py): other bits than the
-        # float32 products before it, with tiling on or off
-        text += f"\ncpu_product=v{cpu_backend.PRODUCT_VERSION}"
+        # the contraction contract (cpu_backend.acc_mode): version 2, float32 accumulators with one
+        # fused multiply add per product (the default); TRUESTAR_CPU_ACC=float64 keeps version 1,
+        # exact products in float64 accumulators (kernel/cpu_wide.py), and the key from before
+        text += f"\ncpu_product=v{cpu_backend.product_version()}"
+        if cpu_backend.acc_mode() == "float32":
+            text += f"\ncpu_wide={cpu_backend.WIDE_VERSION}"   # the fma32 the kernels inline
         # the canonical NaN stores of the plain loop nests (cpu_backend.NAN_STORE_VERSION)
         text += f"\ncpu_nan_store=v{cpu_backend.NAN_STORE_VERSION}"
         # Truestar's own transcendental functions (kernel/cpu_math.py) in place of the C library's
@@ -259,6 +265,14 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
             # tiled contractions (cpu_backend.emit_tiled): another program, the same bits; with
             # TRUESTAR_CPU_TILE=0 the key and the loop nests are the ones from before
             text += f"\ncpu_tile=v{cpu_backend.TILE_VERSION}\ncpu_bits={cpu_backend.BITS_VERSION}"
+            if cpu_backend.acc_mode() == "float32":
+                # the float32 contract's matmul tiles (kernel/cpu_mm32.py), linked as symbols: the
+                # key carries their source's hash
+                text += f"\ncpu_mm32={cpu_backend.MM32_VERSION}"
+            if cpu_backend.pool_enabled() and any(cpu_backend.pool_plan(o) is not None for o in ck.outputs):
+                # the max pool form (cpu_backend.emit_pool): another program, the same bits; with
+                # TRUESTAR_CPU_POOL=0 the key from before
+                text += f"\ncpu_pool=v{cpu_backend.POOL_VERSION}"
             if len(ck.outputs) > 1:
                 # several outputs in one loop nest (cpu_backend.emit_fused): another program, the
                 # same bits as the loop nest per output generated before it
@@ -272,6 +286,16 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
 
 
 def kernel_key(k: ir.Kernel, backend: str, opts: Optional[Dict] = None) -> str:
+    """The cache key of a kernel: a hash of its canonical form, the backend and the options.
+
+    Args:
+        k: the kernel.
+        backend: the backend name.
+        opts: the compile options.
+
+    Returns:
+        32 hex digits.
+    """
     ck, _, _ = ir.canonicalize(k)
     text = _key_text(ck, _BACKENDS[backend], opts or {})
     return hashlib.sha256(text.encode()).hexdigest()[:32]
@@ -292,7 +316,17 @@ def _same_text(path: Path, src: str, tries: int = 20) -> bool:
     return False
 
 
+def _quiet_uncacheable_kern() -> None:
+    """Hide numba's "Cannot cache compiled function "kern" as it uses dynamic globals" for
+    Truestar's generated CPU kernels (named ``kern``): a kernel that calls a shared kernel through
+    its address cannot go to numba's disk cache, which is expected and costs only its compile. The
+    warning was the first line `python examples/quickstart.py` printed on a fresh install
+    (2026-12-06), ANSI codes included on Windows. Numba code of the user's own keeps the warning."""
+    warnings.filterwarnings("ignore", message=r'.*Cannot cache compiled function "kern" as it uses dynamic globals')
+
+
 def _load_module(path: Path, name: str, tries: int = 20):
+    _quiet_uncacheable_kern()
     for i in range(tries):
         spec = importlib.util.spec_from_file_location(name, str(path))
         mod = importlib.util.module_from_spec(spec)
@@ -428,6 +462,9 @@ def _build(ck: ir.Kernel, backend: str, opts: Dict, key: str) -> _Artifact:
     if backend == "triton":
         from . import triton_index
         triton_index.wrap_module(mod, src)   # a known compile request loads its binary directly
+    if backend == "numba" and hasattr(mod, "kern"):
+        from . import cpu_procs
+        cpu_procs.attach(mod.kern)           # a call waits for a worker compiling its signature
     return _Artifact(key, backend, mod, plan, path, src, serial_path)
 
 
@@ -516,17 +553,17 @@ class CompiledKernel:
         if not kwargs and len(args) == len(names):
             return dict(zip(names, args))
         if len(args) > len(names):
-            raise TypeError(f"kernel {self.name} takes {len(names)} inputs ({', '.join(names)}), "
+            raise TypeError(f"[TS2211] kernel {self.name} takes {len(names)} inputs ({', '.join(names)}), "
                             f"got {len(args)}")
         got = dict(zip(names, args))
         for kname, v in kwargs.items():
             if kname not in names:
-                raise TypeError(f"kernel {self.name} has no input {kname!r}; inputs: "
+                raise TypeError(f"[TS2211] kernel {self.name} has no input {kname!r}; inputs: "
                                 f"{', '.join(names)}")
             got[kname] = v
         missing = [n for n in names if n not in got]
         if missing:
-            raise TypeError(f"kernel {self.name} is missing inputs: {', '.join(missing)}")
+            raise TypeError(f"[TS2211] kernel {self.name} is missing inputs: {', '.join(missing)}")
         return got
 
     @property
@@ -630,13 +667,13 @@ class CompiledKernel:
             for b in self.kernel.inputs:
                 t = got[b.name]
                 if not isinstance(t, torch.Tensor) or t.device.type != "cuda":
-                    raise TypeError(f"kernel {self.name} on cuda: input {b.name} must be a CUDA "
+                    raise TypeError(f"[TS2211] kernel {self.name} on cuda: input {b.name} must be a CUDA "
                                     f"tensor")
                 if str(t.dtype).replace("torch.", "") != b.dtype:
-                    raise TypeError(f"kernel {self.name}: input {b.name} is {t.dtype}, the kernel "
+                    raise TypeError(f"[TS2211] kernel {self.name}: input {b.name} is {t.dtype}, the kernel "
                                     f"was built for {b.dtype}")
                 if dev is not None and t.device != dev:
-                    raise TypeError(f"kernel {self.name}: inputs are on different devices")
+                    raise TypeError(f"[TS2211] kernel {self.name}: inputs are on different devices")
                 dev = t.device
             # a kernel with no tensor input (its value folds constants: sqrt(1.0)) runs on the
             # current CUDA device; before, its launch had no device and failed at the first call
@@ -652,7 +689,7 @@ class CompiledKernel:
                 cfg, L.config_source = self._choose_config(got, L, strides + sym_vals, sig)
                 if cfg is not None and cfg.get("LIB"):
                     if self._lib_form is None:
-                        raise ValueError(f"kernel {self.name}: launch config {{'LIB': 1}} needs a contraction "
+                        raise ValueError(f"[TS2212] kernel {self.name}: launch config {{'LIB': 1}} needs a contraction "
                                          f"the library slot can compute (library.py)")
                     L.config, L.lib = dict(cfg), self._lib_form
                     L.lib_names = sorted(b.name for b in self.ck.inputs)
@@ -700,6 +737,8 @@ class CompiledKernel:
             args: the positional inputs, as a call would take them.
         """
         import torch
+        if self.art.backend == "numba":
+            return self._prefetch_cpu(args)
         if self.art.backend != "triton" or self.art.plan is None or "amd_arch" in self.opts:
             return None
         from . import triton_backend as tb
@@ -756,6 +795,96 @@ class CompiledKernel:
         self._prefetched[sig] = futs
         return res
 
+    def _prefetch_cpu(self, args):
+        """prefetch for a numba kernel: hand the compile of ``kern`` for the numba types a first
+        call on inputs like these passes (_run_cpu's arrays) to a compile worker
+        (kernel/cpu_procs.py), and the shared kernels it calls that this machine has not built
+        yet. The worker writes numba's disk cache; the first call waits for the job (_prepare)
+        and loads the kernel from there. Nothing is submitted for a signature numba's cache
+        already holds (a warm run starts no worker)."""
+        import torch
+        from . import cpu_procs
+        if not cpu_procs.enabled() or self.checks:
+            return None
+        got = self._gather(args, {})
+        for b in self.kernel.inputs:
+            t = got[b.name]
+            if not isinstance(t, torch.Tensor) or t.device.type != "cpu":
+                return None
+        sig = self._signature(got)
+        L = self._bind(got)
+        outs = [torch.zeros(shape, dtype=getattr(torch, dt)) for (_, _, shape, dt) in L.out_specs]
+        res = outs[0] if len(outs) == 1 else {spec[0]: t for spec, t in zip(L.out_specs, outs)}
+        if sig in self._fast or sig in self._prefetched:
+            return res
+        try:
+            import numba
+
+            from . import cpu_shared
+            tys = {}
+            for b in self.kernel.inputs:
+                v = got[b.name].detach()
+                if v.dtype in (torch.float16, torch.bfloat16):
+                    v = v.float()
+                tys[self.in_map[b.name]] = numba.typeof(v.numpy())
+            nsig = [tys[b.name] for b in sorted(self.ck.inputs, key=lambda b: b.name)]
+            env = L.env
+            for co, o in zip(self.ck.outputs, self.kernel.outputs):
+                shape = tuple(a.size if isinstance(a.size, int) else env[a.size.name] for a in co.axes)
+                dt = np.float64 if o.dtype == "float64" else np.float32
+                nsig.append(numba.typeof(np.empty(shape if shape else (1,), dtype=dt)))
+            nsig += [numba.typeof(env[s.name]) for s in sorted(self.ck.symbols(), key=lambda s: s.name)]
+            nsig = tuple(nsig)
+            kern = self.art.module.kern
+            if nsig in kern.overloads or _numba_cached(kern, nsig):
+                self._prefetched[sig] = []
+                return res
+            cpu_shared.submit_for(kern, nsig)
+            f = cpu_procs.submit_kernel(str(self.art.path), self.art.module.__name__, nsig)
+        except Exception:  # noqa: BLE001 (the first call compiles the kernel itself, as before)
+            return res
+        self._prefetched[sig] = [f] if f is not None else []
+        return res
+
+    def prefetch_guess(self, env_syms=None) -> bool:
+        """For a numba kernel the dry run did not reach (it stops at a step it cannot run without
+        values): hand ``kern``'s compile to a worker for the signature a first call most likely
+        passes, every array C contiguous in its buffer's dtype (float16 and bfloat16 arrive as
+        float32) and every size an int64. A call that passes another layout compiles its own, as
+        without the guess; nothing changes but the wasted worker time. True when a job started.
+
+        Args:
+            env_syms: unused; every symbol (a size) is guessed as an int64, whatever the
+                environment holds.
+
+        Returns:
+            True when a worker compile job started for the guessed signature, else False.
+        """
+        from . import cpu_procs
+        if self.art.backend != "numba" or self.checks or not cpu_procs.enabled():
+            return False
+        try:
+            import numba
+
+            from . import cpu_shared
+
+            def arr(dt, nd):
+                dt = "float32" if dt in ("float16", "bfloat16") else dt
+                return numba.types.Array(numba.from_dtype(np.dtype(dt)), max(1, nd), "C")
+
+            nsig = [arr(b.dtype, len(b.shape)) for b in sorted(self.ck.inputs, key=lambda b: b.name)]
+            for co, o in zip(self.ck.outputs, self.kernel.outputs):
+                nsig.append(arr("float64" if o.dtype == "float64" else "float32", len(co.axes)))
+            nsig += [numba.int64 for _ in self.ck.symbols()]
+            nsig = tuple(nsig)
+            kern = self.art.module.kern
+            if nsig in kern.overloads or _numba_cached(kern, nsig):
+                return False
+            cpu_shared.submit_for(kern, nsig)
+            return cpu_procs.submit_kernel(str(self.art.path), self.art.module.__name__, nsig) is not None
+        except Exception:  # noqa: BLE001 (the first call compiles the kernel itself, as before)
+            return False
+
     def _prefetch_library(self, got, L) -> bool:
         """A launch the route rule (library.covers) gives to Lumen: start building the schedules its
         first call times (library.prefetch_lumen), so the prebuilds of every GEMM of the program
@@ -804,18 +933,17 @@ class CompiledKernel:
         folded = ordered and p.kind == "contraction" and bool(getattr(p, "fold", False))
         fdev = f"{dev_name}|driver {tb.driver_version()}|truestar {_truestar_version()}" if folded else dev_name
         key = tune.tune_key(self.tune_base_key, env, dtypes, fdev, ignore=batch, coarse=coarse)
-        okey = tb.order_key(p, env, tb.default_config(p, env)) if ordered else None
 
         def gate(cfg, src):
             # a folded choice read from the disk cache is checked bitwise against the default on
             # this process's first use (_folded_gate); a choice this process tuned was checked then
-            if not folded:
+            if not folded and not (ordered and tb.moves_kblock(p, env, cfg)):
                 return cfg, src
             return self._folded_gate(got, L, int_prefix, key, cfg, src, dry)
 
         def check(c):
             why = tb.check_config(p, env, c)
-            if why is None and ordered and tb.order_key(p, env, c) != okey:
+            if why is None and ordered and not tb.same_order(p, env, tb.default_config(p, env), c):
                 why = "changes the summation order (only order free parameters are tuned, in every mode)"
             return why
         c = self._tuned.get(key)
@@ -847,9 +975,9 @@ class CompiledKernel:
         for b in self.kernel.inputs:
             t = got[b.name]
             if not isinstance(t, torch.Tensor) or t.device.type != "mps":
-                raise TypeError(f"kernel {self.name} on metal: input {b.name} must be an MPS tensor")
+                raise TypeError(f"[TS2211] kernel {self.name} on metal: input {b.name} must be an MPS tensor")
             if str(t.dtype).replace("torch.", "") != b.dtype:
-                raise TypeError(f"kernel {self.name}: input {b.name} is {t.dtype}, the kernel "
+                raise TypeError(f"[TS2211] kernel {self.name}: input {b.name} is {t.dtype}, the kernel "
                                 f"was built for {b.dtype}")
         L.device = torch.device("mps")
         L.torch_dtypes = [getattr(torch, dt) for *_, dt in L.out_specs]
@@ -1102,18 +1230,17 @@ class CompiledKernel:
         folded = ordered and p.kind == "contraction" and bool(getattr(p, "fold", False))
         fdev = f"{dev_name}|driver {tb.driver_version()}|truestar {_truestar_version()}" if folded else dev_name
         key = tune.tune_key(self.tune_base_key, env, dtypes, fdev, ignore=batch, coarse=coarse)
-        okey = tb.order_key(p, env, tb.default_config(p, env)) if ordered else None
 
         def gate(cfg, src):
             # a folded choice read from the disk cache is checked bitwise against the default on
             # this process's first use (_folded_gate); a choice this process tuned was checked then
-            if not folded:
+            if not folded and not (ordered and tb.moves_kblock(p, env, cfg)):
                 return cfg, src
             return self._folded_gate(got, L, int_prefix, key, cfg, src, dry)
 
         def check(c):
             why = tb.check_config(p, env, c)
-            if why is None and ordered and tb.order_key(p, env, c) != okey:
+            if why is None and ordered and not tb.same_order(p, env, tb.default_config(p, env), c):
                 why = "changes the summation order (only order free parameters are tuned, in every mode)"
             return why
         # A product with the optimizer update in its epilogue never takes the config its product
@@ -1188,7 +1315,7 @@ class CompiledKernel:
                 return None, "default"
             if ordered and best != tb.default_config(p, env):
                 # the order argument checked on these inputs: the choice must give the default's bits
-                if folded:
+                if folded or tb.moves_kblock(p, env, best):
                     # on fixed seeded operands, never the call's: a zero first call (a zero
                     # initialized weight) gives every tile the same zeros
                     same = self._same_output(got, L, int_prefix, tb.default_config(p, env), best)
@@ -1200,7 +1327,7 @@ class CompiledKernel:
                     same = all(torch.equal(a, b) for a, b in zip(*outs_ref))
                 if not same:
                     rec["order_check"] = "failed: kept the default"
-                    if folded:
+                    if folded or tb.moves_kblock(p, env, best):
                         _folded_refused(self.name, best, "tuning")
                     best = tb.default_config(p, env)
                 else:
@@ -1536,7 +1663,7 @@ class CompiledKernel:
         if L is None:
             L = self._prepare(got, sig)
         if self.checks and _chk is None:
-            raise TypeError(f"kernel {self.name} was compiled with checks ({checks_mod.text(self.checks)}); "
+            raise TypeError(f"[TS2211] kernel {self.name} was compiled with checks ({checks_mod.text(self.checks)}); "
                             f"pass the flag buffer as _chk")
         # without a flag buffer the run methods are called as before (tests wrap them)
         if self.art.backend == "triton":
@@ -1694,7 +1821,7 @@ class CompiledKernel:
         multi = isinstance(out, (list, tuple))
         targets = list(out) if multi else [out]
         if self.art.backend != "triton" or len(L.out_specs) != len(targets) or (not multi and len(L.out_specs) != 1):
-            raise TypeError(f"kernel {self.name}: call_into needs a Triton kernel and one target per output "
+            raise TypeError(f"[TS2211] kernel {self.name}: call_into needs a Triton kernel and one target per output "
                             f"({len(L.out_specs)} output(s), {len(targets)} target(s), backend {self.art.backend})")
         bases = set()
         for t, (oname, _, shape, _), dt in zip(targets, L.out_specs, L.torch_dtypes):
@@ -1702,12 +1829,12 @@ class CompiledKernel:
                 continue
             if tuple(t.shape) != tuple(shape) or t.dtype != dt or not t.is_contiguous() \
                     or t.device != L.device:
-                raise TypeError(f"kernel {self.name}: call_into needs a contiguous {dt} tensor of shape "
+                raise TypeError(f"[TS2211] kernel {self.name}: call_into needs a contiguous {dt} tensor of shape "
                                 f"{tuple(shape)} on {L.device}" + (f" for output {oname}" if multi else "")
                                 + f", got {t.dtype} {tuple(t.shape)} on {t.device}")
             b = t.untyped_storage().data_ptr()
             if b in bases:
-                raise TypeError(f"kernel {self.name}: call_into was given one storage for two outputs")
+                raise TypeError(f"[TS2211] kernel {self.name}: call_into was given one storage for two outputs")
             bases.add(b)
         if multi:
             targets = [_out_empty(shape, dt, L.device) if t is None else t
@@ -1741,7 +1868,7 @@ class CompiledKernel:
             for n in over:
                 seen[n] = got[n].detach().to("cpu", copy=True) if host else got[n].clone()
         if self.checks and _chk is None:
-            raise TypeError(f"kernel {self.name} was compiled with checks; pass the flag buffer as _chk")
+            raise TypeError(f"[TS2211] kernel {self.name} was compiled with checks; pass the flag buffer as _chk")
         outs = self._run_triton(got, L, targets) if _chk is None else self._run_triton(got, L, targets, _chk)
         if mode == "all" or (mode == "first" and not L.verified):
             if check:
@@ -1970,8 +2097,8 @@ class CompiledKernel:
             A.fn, A.grid, A.meta = fn, grid, meta
             A.int_args = strides + L.sym_vals + extra
             A.has_ws = True
-            A.post = tb.split_k_epilogue(self._art_for(L).module, self.art.plan, L.env, A.config)
-            if A.post is not None:
+            A.post = tb.split_k_epilogue(self._art_for(L).module, self.art.plan, L.env, A.config, meta)
+            if A.post is not None or meta.get("FUSE"):     # FUSE: merged in the main kernel
                 A.ws_numel = tb.k_slots(self.art.plan, L.env, A.config) * tb.workspace_elems(self.art.plan, L.env)
             if L.reserved:              # the step's reservation covers this launch's workspace: the
                 A.ws_numel = max(A.ws_numel, L.reserve)          # same allocation as the plan holds
@@ -2150,7 +2277,7 @@ class CompiledKernel:
             v = got[b.name]
             if isinstance(v, torch.Tensor):
                 if v.device.type != "cpu":
-                    raise TypeError(f"kernel {self.name} on cpu: input {b.name} is on {v.device}")
+                    raise TypeError(f"[TS2211] kernel {self.name} on cpu: input {b.name} is on {v.device}")
                 v = v.detach()
                 if v.dtype in (torch.float16, torch.bfloat16):
                     v = v.float()
@@ -2296,8 +2423,12 @@ def _no_hook(h) -> bool:
 
 # Triton versions whose CUDA launcher (backends/nvidia/driver.py CudaLauncher) was read for
 # _direct_launch: its __call__ takes exactly the parameters below and passes them, with the fixed
-# values _direct_launch reads, to its C launch function in the order _lean_launch calls it.
-DIRECT_LAUNCH_VERSIONS = ("3.7.1",)
+# values _direct_launch reads, to its C launch function in the order _lean_launch calls it. 3.8.0's
+# call does the same when both scratch sizes are 0 and its sanitizer (gsan_enabled) is off: with no
+# profile allocator set it asks the driver for a default profile scratch, None at size 0 as before.
+# Without the direct launch its call adds Python frames on every launch (an A10G plain
+# f32 AdamW step on Triton 3.8.0 went over the test_plain_step_host bar, 586 calls for 24 plan steps).
+DIRECT_LAUNCH_VERSIONS = ("3.7.1", "3.8.0")
 _LAUNCHER_PARAMS = ("self", "gridX", "gridY", "gridZ", "stream", "function", "kernel_metadata",
                     "launch_metadata", "launch_enter_hook", "launch_exit_hook", "args")
 _DIRECT_OK: list = []     # [bool]: decided once per process (_direct_allowed)
@@ -2342,7 +2473,8 @@ def _direct_launch(k):
     (``_direct_allowed``); anything else is None and keeps ``k.run``."""
     run = getattr(k, "run", None)
     try:
-        if type(run).__name__ != "CudaLauncher" or run.global_scratch_size or run.profile_scratch_size:
+        if type(run).__name__ != "CudaLauncher" or run.global_scratch_size or run.profile_scratch_size \
+                or getattr(run, "gsan_enabled", False):
             return None
         if not _direct_allowed(run):
             return None
@@ -2432,6 +2564,11 @@ def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
     import torch
     names = ck._in_names
     pos = tuple(names.index(n) for n in L.in_order)
+    lb = getattr(ck, "_lumen_bind", None)
+    if lb is not None:          # a Lumen routed kernel's own bound launch (lumen/conv.py), when it has one
+        go = lb(L)
+        if go is not None:
+            return go
     if type(ck)._run_triton is not CompiledKernel._run_triton:
         # a routed kernel (lumen/decode.py route_decode) launches through its own _run_triton: the
         # binary its first call verified. A direct Triton launch here would run another binary.
@@ -2485,12 +2622,12 @@ def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
 def _bind_into(ck: "CompiledKernel", L: "_Launch", js, sig: tuple):
     """The in place launch of one planned and verified signature and one choice of targets (``js``,
     as ``run_into_args`` takes it) as a closure ``go(args, chk)``, or False when ``call_into`` must
-    take it (a library slot launch, a routed kernel, or targets ``call_into`` refuses: it then raises
+    take it (a library slot launch without a bound geometry, a routed kernel, or targets ``call_into`` refuses: it then raises
     its own error). What ``call_into`` checks of a target from its shape, strides, dtype and device
     is fixed by the signature, so it is checked here once; what depends on the tensors themselves
     (two targets on one storage) is checked on every call."""
     import torch
-    if L.lib is not None or type(ck)._run_triton is not CompiledKernel._run_triton:
+    if type(ck)._run_triton is not CompiledKernel._run_triton:
         return False
     names = ck._in_names
     try:
@@ -2498,6 +2635,19 @@ def _bind_into(ck: "CompiledKernel", L: "_Launch", js, sig: tuple):
     except ValueError:
         return False
     multi = js.__class__ is tuple
+    if L.lib is not None:
+        # the library slot's bound launch (the one a call that is not in place takes) writing into the
+        # target: the same Lumen launch, split partials and fallbacks, so the same bits and the same
+        # allocations the memory plan counts for the step (a residual add after a projection)
+        if multi or L.lib_geom is None or not (0 <= js < len(sig)) or len(L.out_specs) != 1:
+            return False
+        tshape, tstride, tdt, tdev = sig[js]
+        if tuple(tshape) != tuple(L.out_specs[0][2]) or tdt != L.torch_dtypes[0] or tdev != L.device                 or not _is_contiguous(tuple(tshape), tuple(tstride)):
+            return False
+        lib = _bind_library(ck, L, pos, sig, into=js)
+        if lib is None:
+            return False
+        return lambda args, chk: lib(args, chk, None)
     jl = list(js) if multi else [js]
     if len(jl) != len(L.out_specs):
         return False
@@ -2555,10 +2705,12 @@ def _bind_into(ck: "CompiledKernel", L: "_Launch", js, sig: tuple):
     return go_multi
 
 
-def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
+def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple, into: Optional[int] = None):
     """The bound launch of a signature that runs in the library slot (Lumen's float32 GEMM,
     library.run), or None when its left factor is copied on each call (no fixed view geometry) or it
-    has several outputs.
+    has several outputs. ``into``: the argument position whose buffer the output is written over (the
+    memory planner's in place write, ``_bind_into``; its shape, dtype and contiguity are the output's,
+    checked there), else a new buffer per call.
 
     Per call it does what ``_run_triton`` then ``library.run`` do: the precision test (PyTorch's
     float32 matmul precision must still be the kernel's, else the unbound path takes the Triton
@@ -2631,10 +2783,17 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
     split = library._pad4(library.lumen_workspace_elems(meta_a, meta_b, tf32)) if L.reserve else 0
     bound = [None]          # gemm_f32.BoundGemm of this signature, False where it cannot bind
 
+    def new_out(args):
+        """(the output in its own shape, its [rows, N] view for the launch). The output owns its
+        storage: a view returned in its place kept the [rows, N] base alive beside it, so the memory
+        planner's runtime guard (memory.sole_owner) never let a later step write over it."""
+        o = empty(shape, dtype=dt, device=dev) if into is None else args[into]
+        return o, (o.view(rows, N) if reshape_out else o)
+
     def gemm(args):
-        o = empty((rows, N), dtype=dt, device=dev)
+        o, o2 = new_out(args)
         ws = empty(split, dtype=torch.float32, device=dev) if split else None   # the split partials
-        ok = lumen(va(args), vb(args), o, None if pbias is None else args[pbias],
+        ok = lumen(va(args), vb(args), o2, None if pbias is None else args[pbias],
                    None if vr is None else vr(args), form.relu, form.gelu, ws)
         return o if ok else None
 
@@ -2649,7 +2808,9 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
             Bm, layout = B.t(), "nk"
         else:
             return False
-        o = empty((rows, N), dtype=dt, device=dev)
+        # geometry only (nothing is launched): an in place step binds on its target, so the first
+        # call holds no [rows, N] buffer beside it
+        o = empty((rows, N), dtype=dt, device=dev) if into is None else new_out(args)[1]
         g = gemm_f32.bind(va(args), Bm, layout, "tf32" if tf32 else "strict",
                           None if pbias is None else args[pbias], None if vr is None else vr(args),
                           form.relu, form.gelu, out=o)
@@ -2661,29 +2822,34 @@ def _bind_library(ck: "CompiledKernel", L: "_Launch", pos: tuple, sig: tuple):
             g = bound[0] = bind(args)
         if g is False:
             return gemm(args)
-        o = empty((rows, N), dtype=dt, device=dev)
+        o, o2 = new_out(args)
         # the split partials alone; a one pass launch writes no workspace, so none is allocated
         # (the plan's reservation is an upper bound)
         ws = empty(g.ws_need, dtype=torch.float32, device=dev) if g.S > 1 else None
         r = vr(args) if vr is not None else None
         A = args[a_ptr] if a_ptr is not None else va(args)     # (held until the launch is issued)
-        if g.run(A.data_ptr(), args[pb].data_ptr(), o,
+        if g.run(A.data_ptr(), args[pb].data_ptr(), o2,
                  args[pbias].data_ptr() if pbias is not None else 0,
                  r.data_ptr() if r is not None else 0, ws):
             return o
         return gemm(args)       # this call's pointers are not the bound alignment: the full path
 
+    def unbound(args, chk):
+        if into is None:
+            return ck._run_args_unbound(args, chk, L)
+        return ck._into_slow(into, args, chk, False)
+
     def go(args, chk, env):
         if not precision_is(tf32):
-            return ck._run_args_unbound(args, chk, L)
+            return unbound(args, chk)
         if dev_index is not None and dev_index != (_GET_DEVICE() if _GET_DEVICE is not None else _cuda_device()):
             with torch.cuda.device(dev):
                 o = fast(args)
         else:
             o = fast(args)
         if o is None:
-            return ck._run_args_unbound(args, chk, L)
-        return o.view(shape) if reshape_out else o
+            return unbound(args, chk)
+        return o
     return go
 
 
@@ -2737,6 +2903,21 @@ _prefetch_inflight: Dict[tuple, object] = {}   # (kernel key, signature, config)
 _driver_thread: Optional[threading.Thread] = None
 
 
+_lumen_pool_started = False
+
+
+def _start_lumen_pool() -> None:
+    """A kernel a library slot can take (a float32 GEMM Lumen may time on its first call): start
+    Lumen's prebuild workers now (gemm_f32.start_prebuild_pool), once per process."""
+    global _lumen_pool_started
+    _lumen_pool_started = True
+    try:
+        from ..lumen import gemm_f32
+        gemm_f32.start_prebuild_pool()
+    except Exception:  # noqa: BLE001 (the first prebuild starts them, as before)
+        pass
+
+
 def warm_triton_driver() -> None:
     """Start building Triton's driver (in a cold cache its C utilities, a host C compile of 0.3 to
     0.4 s) in a background thread, once per process: from the compile of the first kernel whose
@@ -2762,6 +2943,17 @@ def warm_triton_driver() -> None:
                 pass
         _driver_thread = threading.Thread(target=build, daemon=True, name="truestar-triton-driver")
         _driver_thread.start()
+
+
+def _numba_cached(kern, sig) -> bool:
+    """numba's disk cache holds ``kern`` compiled for ``sig`` (its index names that signature for
+    this source and machine); False when that cannot be told."""
+    try:
+        cache = kern._cache
+        key = cache._index_key(sig, kern.targetctx.codegen())
+        return key in cache._cache_file._load_index()
+    except Exception:  # noqa: BLE001 (numba's cache internals: unknown means not cached)
+        return False
 
 
 def prefetch_enabled() -> bool:
@@ -3218,7 +3410,7 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     if order_free:
         k, of_note = _order_free_kernel(k)
     if backend not in _BACKENDS:
-        raise ValueError(f"unknown backend {backend!r}; use 'cuda', 'rocm', 'cpu' or 'metal'")
+        raise ValueError(f"[TS2212] unknown backend {backend!r}; use 'cuda', 'rocm', 'cpu' or 'metal'")
     be = _BACKENDS[backend]
     from . import roundonce
     roundonce.check_mode(math)
@@ -3282,7 +3474,7 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     if be == "triton" and amd is None and pdl_enabled():
         opts["pdl"] = True     # programmatic dependent launch (triton_backend.with_grid_wait)
     if hidden:
-        raise TypeError(f"unknown compile options: {', '.join(hidden)}")
+        raise TypeError(f"[TS2212] unknown compile options: {', '.join(hidden)}")
     ck, in_map, out_map = ir.canonicalize(k)
     if be == "triton" and amd is None and _f32_x3(ck, opts):
         opts["f32_x3"] = True     # float32 attention products as three float16 products (X3_SOURCE)
@@ -3305,13 +3497,22 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
                          tune_mode=tune, force_config=force, library=library)
     _progress.tick()            # one kernel more: a cold compile shows as work, not a hang (truestar.progress)
     out.order_free = of_note
-    if be == "triton" and amd is None and art.plan is not None and _driver_thread is None and prefetch_enabled():
+    if be == "triton" and amd is None and art.plan is not None and prefetch_enabled():
         try:
             lib = out._lib_form
         except Exception:  # noqa: BLE001 (the call computes it again and raises there)
             lib = True
         if lib is None:         # a kernel no library slot can take: its first call compiles Triton
-            warm_triton_driver()
+            if _driver_thread is None:
+                warm_triton_driver()
+            from . import triton_procs
+            triton_procs.need()     # enough of them grow the compile workers (triton_procs.GROW_AT)
+        elif lib is not True and not _lumen_pool_started:
+            _start_lumen_pool()
+    if be == "triton" and amd is None and art.plan is not None and art.plan.kind == "conv":
+        from ..lumen import conv as lumen_conv   # the tap conv: the Triton conv's order, same bits
+        if lumen_conv.enabled():
+            out = lumen_conv.route_conv(out, opts)
     if be == "triton" and amd is None and (os.environ.get("TRUESTAR_LUMEN_DECODE") == "1"
                                            or os.environ.get("TRUESTAR_LUMEN") == "1"):
         from ..lumen import decode as lumen_decode   # opt in: Lumen decode attention (docs/LUMEN.md 12)
@@ -3340,7 +3541,7 @@ def _order_free_kernel(k: ir.Kernel):
     if kind != "tile":
         return k, {"applied": False, "sums": sums,
                    "reason": f"loop shape {kind}: only row reductions take order free sums"}
-    new = ir.Kernel(k.name, [ir.Output(o.name, o.axes, ir.to_order_free(o.expr), o.dtype)
+    new = ir.Kernel(k.name, [ir.Output(o.name, o.axes, ir.to_order_free(o.expr), o.dtype, getattr(o, "vec", 0))
                              for o in k.outputs])
     # the sizes no input dim carries (a reduction over a symbolic batch folded with a static dim,
     # d64xB) are bound from the same rules: before (2026-12-03) the rewrite dropped them and a same

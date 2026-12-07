@@ -25,8 +25,30 @@ hessian(layer_loss)(x)         # TransformerEncoderLayer on the CPU -> NotImplem
 After (Truestar):
 
 ```python
-from truestar import ir
+import torch
+import truestar
+from truestar import Tensor, ir, ops
 
+class LossModule(torch.nn.Module):                                 # one example in, a scalar loss out
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 3)
+
+    def forward(self, x, y):
+        return ((self.lin(x) - y) ** 2).mean()
+
+@truestar.native
+def branchy(x: Tensor[8]) -> Tensor[8]:
+    if x.sum() > 0:
+        x = ops.relu(x)
+    return x * 2.0
+
+@truestar.native(seed=0)
+def sampler(x: Tensor[8]) -> Tensor[8]:
+    return x + ops.randn(x.shape)
+
+loss_module, x, y = LossModule(), torch.randn(16, 8), torch.randn(16, 3)
+param_names = ["lin.weight", "lin.bias"]
 prog = ir.import_module(loss_module, (x[0], y[0]))                 # or a @truestar.native
 per_sample = ir.batched(ir.grad(prog, wrt=param_names), in_axes={"x": 0, "y": 0})
 loss, *grads = ir.run(per_sample, x, y)                            # each grad has a leading batch dim

@@ -143,5 +143,5 @@ def get_target(name: str) -> Target:
         ValueError: the name is not a known target.
     """
     if name not in TARGETS:
-        raise ValueError(f"unknown target {name!r}; choose one of {', '.join(TARGETS)}")
+        raise ValueError(f"[TS021] unknown target {name!r}; choose one of {', '.join(TARGETS)}")
     return TARGETS[name]

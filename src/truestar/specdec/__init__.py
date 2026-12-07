@@ -153,7 +153,7 @@ def speculative(target: Step, draft: Step, prompt: torch.Tensor, steps: int, k: 
         ValueError: a batch other than 1.
     """
     if prompt.shape[0] != 1:
-        raise ValueError("speculative(): batch 1 only")
+        raise ValueError("[TS023] speculative(): batch 1 only")
     verify = verify or target
     dev = tk.device
     t0 = prompt.shape[1]

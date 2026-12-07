@@ -44,7 +44,11 @@ class ReplayError(ValueError):
 
     Args:
         *args: the message, as for ValueError.
+    Attributes:
+        code: TS697.
     """
+
+    code = "TS697"
 
 
 @dataclasses.dataclass
@@ -181,10 +185,12 @@ def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: i
         A `ReplayReport`.
 
     Raises:
-        ReplayError: the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
+        ReplayError: the directory is not a run, the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
             loss was logged before it.
     """
     t0 = time.perf_counter()
+    if not os.path.exists(os.path.join(run_dir, "meta.json")):
+        raise ReplayError(f"{run_dir} has no meta.json: not a spike watch run directory")
     with open(os.path.join(run_dir, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     spec = load_spec(spec_path or meta["spec"])

@@ -85,6 +85,7 @@ class DecodeConfig:
 
     @property
     def threads(self) -> int:
+        """Threads per block, 32 per warp."""
         return 32 * self.warps
 
     def __str__(self):
@@ -108,6 +109,14 @@ def split_parts(N: int) -> int:
 
 
 def order_text(D: int) -> str:
+    """The declared order of the decode attention kernel for head width ``D``, as text.
+
+    Args:
+        D: the head width.
+
+    Returns:
+        The order description.
+    """
     cfg = CONFIGS[D]
     return (f"decode_online_softmax(chunk=kv_chunk(N, {cfg.warps}), group={GROUP}, "
             f"warps={cfg.warps} round robin, warp combine ascending, chunk combine ascending, "
@@ -711,6 +720,9 @@ def generate(D: int, dtype: str, cfg: DecodeConfig, arch: str) -> str:
 
 @dataclass
 class DecodeKernel:
+    """A built Lumen decode attention kernel: head width, dtype, config, target arch, PTX, the build
+    record, its shared memory and, once loaded, the CUDA function, launcher and module.
+    """
     D: int
     dtype: str
     cfg: DecodeConfig
@@ -806,6 +818,20 @@ class Workspaces:
         self._by: Dict[tuple, tuple] = {}
 
     def get(self, key, BH: int, S: int, device):
+        """The (partials, tickets) tensors for a launch signature, allocated on first use and kept.
+
+        Args:
+            key: the launch signature.
+            BH: batch times heads.
+            S: the split chunk count.
+            device: the CUDA device.
+
+        Returns:
+            The pair of tensors.
+
+        Raises:
+            Unsupported: TS1600 when first needed inside a CUDA graph capture (the Triton launch then runs).
+        """
         import torch
         got = self._by.get(key)
         if got is None:

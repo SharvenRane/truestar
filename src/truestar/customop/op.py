@@ -44,11 +44,13 @@ _REGISTERED: Dict[str, "TorchOp"] = {}
 
 
 class CustomOpError(Exception):
-    """A native function cannot be registered as a torch op, with the reason.
+    """A native function cannot be registered as a torch op, with the reason (code TS2241).
 
     Args:
         message: the reason, as text.
     """
+
+    code = "TS2241"
 
 
 # ----------------------------------------------------------------------------- shape rules on SymInts
@@ -93,15 +95,15 @@ def _bind(program: Program, tensors: Sequence[torch.Tensor], who: str) -> Dict[s
     Works on real tensors and on fake tensors whose sizes are SymInts: equalities are stated with
     ``torch._check`` so torch.compile records them as facts instead of guarding on a value."""
     if len(tensors) != len(program.inputs):
-        raise TypeError(f"{who} takes {len(program.inputs)} tensors, got {len(tensors)}")
+        raise TypeError(f"[TS023] {who} takes {len(program.inputs)} tensors, got {len(tensors)}")
     env: Dict[str, Any] = {}
     for v, t in zip(program.inputs, tensors):
         if not isinstance(t, torch.Tensor):
-            raise TypeError(f"{who}: {v.name} must be a tensor {v.type}, got {type(t).__name__}")
+            raise TypeError(f"[TS023] {who}: {v.name} must be a tensor {v.type}, got {type(t).__name__}")
         if t.dim() != v.type.rank:
-            raise ValueError(f"{who}: {v.name} has rank {t.dim()}, the signature declares {v.type}")
+            raise ValueError(f"[TS023] {who}: {v.name} has rank {t.dim()}, the signature declares {v.type}")
         if t.dtype != v.type.dtype:
-            raise ValueError(f"{who}: {v.name} has dtype {t.dtype}, the signature declares {v.type}")
+            raise ValueError(f"[TS023] {who}: {v.name} has dtype {t.dtype}, the signature declares {v.type}")
         for d, n in zip(v.type.shape, t.shape):
             if is_a(d, "Symbol") and str(d) not in env:
                 env[str(d)] = n
@@ -313,7 +315,7 @@ class TorchOp:
                 pass
 
             def backward(ctx, *grads):
-                raise RuntimeError(f"{who} has no backward: {reason}")
+                raise RuntimeError(f"[TS2241] {who} has no backward: {reason}")
 
             self.op.register_autograd(backward, setup_context=setup_context)
 

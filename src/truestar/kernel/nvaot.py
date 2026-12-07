@@ -235,7 +235,7 @@ def _build_launch(k: ir.Kernel, t: NvTarget, ck, art, p, env, cfg) -> List[NvFun
         why = tb.check_config(p, env, cfg)
         if why is not None and why.startswith(tb.SMEM_REFUSAL):
             raise NvSmemError(f"[TS888] kernel {k.name} on {t.arch}: launch config {cfg}: {why}")
-        fn, _grid, _extra, meta = tb.prepare(art.module, ck, p, env, config=cfg)
+        fn, _grid, _extra, meta = tb.prepare(art.module, ck, p, env, config=cfg, tickets=False)
         post = tb.split_k_epilogue(art.module, p, env, cfg)
     launches = [(fn, meta)] + ([(post[0], post[2])] if post is not None else [])
     out = []

@@ -105,6 +105,17 @@ RECIPES: Dict[str, Recipe] = {
 
 
 def recipe(name) -> Recipe:
+    """The FP4 training recipe by name; a ``Recipe`` passes through.
+
+    Args:
+        name: the recipe name or a ``Recipe``.
+
+    Returns:
+        The recipe.
+
+    Raises:
+        FormatError: for an unknown name.
+    """
     if isinstance(name, Recipe):
         return name
     key = str(name).strip().lower()
@@ -118,6 +129,7 @@ class FP4TrainCheckError(AssertionError):
 
     def __init__(self, gemm: str, bar: str, ratio: float, detail: str = ""):
         self.gemm, self.bar, self.ratio = gemm, bar, ratio
+        self.code = {"quantizer": "TS1006", "weight transpose": "TS1043"}.get(bar, "TS1042")
         super().__init__(f"fp4 train {gemm}: the {bar} check failed (ratio {ratio:.3g}, over 1 is a "
                          f"failure){': ' + detail if detail else ''}")
 
@@ -145,6 +157,11 @@ class Operand:
         return self.bscale.repeat_interleave(self.rc.block, dim=1) * self.tscale
 
     def dequantize(self) -> torch.Tensor:
+        """The operand's values: codes decoded and multiplied by their scales.
+
+        Returns:
+            The tensor.
+        """
         return self.rc.codec.decode(self.codes) * self.scales()
 
     def transpose_tiles(self) -> "Operand":
@@ -502,6 +519,28 @@ def _check_gemm(name: str, a: Operand, b: Operand, y: torch.Tensor, ref_a: torch
                                  "of the unquantized operands than the format's steps allow")
 
 
+def _seen_key(mod, M, N, K, x2, w) -> Tuple:
+    key = (M, N, K, x2.device.type, x2.dtype, w.dtype, mod.rc.name, mod.w2d, mod.hadamard)
+    return key + ("mx_int8",) if getattr(mod, "mx_int8", False) else key
+
+
+def _gemm(mod, name: str, a: Operand, b: Operand, out_dtype, check: bool) -> torch.Tensor:
+    """``gemm``, or with ``mod.mx_int8`` the int8 row path (``quant/mxint8.py``), which must give
+    the same bits: on a checked step its result is compared with ``gemm``'s bit for bit."""
+    if not getattr(mod, "mx_int8", False):
+        return gemm(a, b, out_dtype)
+    from . import mxint8
+    st: Dict = {}
+    y = mxint8.gemm_int8_rows(a, b, out_dtype, stats=st)
+    mod.int8_stats[name] = st
+    if check:
+        bad = mxint8.bits_differ(y, gemm(a, b, out_dtype))
+        if bad:
+            raise FP4TrainCheckError(name, "int8 row path", float(bad),
+                                     f"{bad} outputs differ in bits from the float64 block path")
+    return y
+
+
 class _FP4LinearFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, b, mod):
@@ -512,10 +551,10 @@ class _FP4LinearFn(torch.autograd.Function):
         M, K = x2.shape
         N = w.shape[0]
         step = mod.step
-        check = mod.verify and (M, N, K, x2.device.type, x2.dtype, w.dtype, rc.name, mod.w2d, mod.hadamard) not in _SEEN.keys
+        check = mod.verify and _seen_key(mod, M, N, K, x2, w) not in _SEEN.keys
         xq = quantize(x2, rc)
         wq = quantize(w.detach(), rc, tile=mod.w2d)
-        y = gemm(xq, wq, x.dtype)
+        y = _gemm(mod, "forward y = x W^T", xq, wq, x.dtype, check)
         if check:
             stats = {}
             _check_gemm("forward y = x W^T", xq, wq, y, x2.detach().to(F64), w.detach().to(F64), 1.0, stats)
@@ -542,7 +581,7 @@ class _FP4LinearFn(torch.autograd.Function):
             wt = ctx.wq.transpose_tiles()
         else:
             wt = quantize(w.detach().t().contiguous(), rc)
-        dx = gemm(gq, wt, gdt)
+        dx = _gemm(mod, "input gradient dX = dY W", gq, wt, gdt, ctx.check)
         # weight gradient: reduce over tokens, padded with zero tokens to a whole block / chunk
         H = mod.hadamard
         step_m = max(G, H or 1)
@@ -559,7 +598,7 @@ class _FP4LinearFn(torch.autograd.Function):
             div = float(H)
         gtq = quantize(gt, rc, stochastic=True, key=mod.seed, site=base + ".wgrad", step=step)
         xtq = quantize(xt, rc)
-        dw = gemm(gtq, xtq, torch.float64) / div                    # exact division by a power of two
+        dw = _gemm(mod, "weight gradient dW = dY^T X", gtq, xtq, torch.float64, ctx.check) / div  # exact: a power of two
         dw = dw.to(w.dtype)
         if ctx.check:
             stats = mod.last_check
@@ -579,7 +618,7 @@ class _FP4LinearFn(torch.autograd.Function):
                         extra=extra)
             _check_sr(gq, "input gradient dX = dY W")
             _check_sr(gtq, "weight gradient dW = dY^T X")
-            _SEEN.keys[(M, N, K, x2.device.type, x2.dtype, w.dtype, rc.name, mod.w2d, mod.hadamard)] = True
+            _SEEN.keys[_seen_key(mod, M, N, K, x2, w)] = True
         db = g2.to(torch.float32).sum(0).to(w.dtype) if ctx.has_b else None
         return dx.reshape(*gy.shape[:-1], K), dw, db, None
 
@@ -591,9 +630,15 @@ class FP4TrainLinear(nn.Module):
     draws, ``step`` (advanced by every training forward) separates the steps."""
 
     def __init__(self, lin: nn.Linear, fmt="nvfp4", seed: int = 0, layer_id: int = 0, w2d: bool = True,
-                 hadamard: int = 16, hadamard_seed: Optional[int] = None, verify: bool = True):
+                 hadamard: int = 16, hadamard_seed: Optional[int] = None, verify: bool = True,
+                 mx_int8: bool = False):
         super().__init__()
         self.rc = recipe(fmt)
+        if mx_int8 and self.rc.name != "mxfp4":
+            raise FormatError(f"mx_int8 runs MXFP4 rows as int8 GEMMs; the {self.rc.name} recipe has no "
+                              "power of two block scales (use fmt='mxfp4')")
+        self.mx_int8 = bool(mx_int8)
+        self.int8_stats: Dict = {}
         G = self.rc.block
         n, k = lin.weight.shape
         if k % G or n % G:
@@ -617,6 +662,11 @@ class FP4TrainLinear(nn.Module):
 
     @step.setter
     def step(self, v: int) -> None:
+        """Set the stochastic rounding step (for a resumed run).
+
+        Args:
+            v: the step.
+        """
         self.sr_step.fill_(int(v))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -65,8 +65,10 @@ def test_writer_waits_for_every_reader_since_the_last_write():
     assert got == [[], [0], [0], [1, 2]]
 
 
-def test_switch_reads_off_by_default(monkeypatch):
+def test_switch_reads_on_by_default(monkeypatch):
     monkeypatch.delenv("TRUESTAR_BRANCHED_REPLAY", raising=False)
+    assert B.enabled()
+    monkeypatch.setenv("TRUESTAR_BRANCHED_REPLAY", "0")
     assert not B.enabled()
     monkeypatch.setenv("TRUESTAR_BRANCHED_REPLAY", "1")
     assert B.enabled()
@@ -125,6 +127,36 @@ def test_a_missing_order_is_caught_by_the_capture_check_cuda(monkeypatch):
     with pytest.raises(GraphCaptureError, match="first replay"):
         for _ in range(4):
             cs(x, y, lr=1e-3)
+
+
+@cuda
+def test_a_default_branched_recording_that_fails_its_check_falls_back_to_the_chain_cuda(monkeypatch):
+    """Fails before: with branched replay on by default (no branched=, the variable unset) a failed
+    branched recording raised TS780 and the step could not run from a graph. After: the planted
+    missing order is caught by the capture check as before, the state is restored, the step is
+    recorded again as the chain with a BranchedReplayFallback warning, and 12 steps give the bits of
+    a chain step (branched=False) exactly."""
+    from truestar.train.compiled import BranchedReplayFallback
+    g = torch.Generator().manual_seed(1)
+    batches = [(torch.randn(32, 64, generator=g).cuda(), torch.randint(0, 16, (32,), generator=g).cuda())
+               for _ in range(4)]
+    ref = _mlp_step(True, False)
+    la = [ref(*batches[k % 4], lr=1e-3)[0].item() for k in range(12)]
+    orig = B._accesses
+
+    def all_reads(s, nodes):
+        acc = orig(s, nodes)
+        return None if acc is None else [(a, b, False) for a, b, _ in acc]
+    monkeypatch.setattr(B, "_accesses", all_reads)
+    monkeypatch.delenv("TRUESTAR_BRANCHED_REPLAY", raising=False)
+    cs = _mlp_step(True, None)
+    with pytest.warns(BranchedReplayFallback, match="TS780"):
+        lb = [cs(*batches[k % 4], lr=1e-3)[0].item() for k in range(12)]
+    assert cs.branch_summary and "fallback" in cs.branch_summary
+    assert la == lb
+    sa, sb = ref.carried_state(), cs.carried_state()
+    for n in sa:
+        assert torch.equal(sa[n].reshape(-1).view(torch.uint8), sb[n].reshape(-1).view(torch.uint8)), n
 
 
 @cuda

@@ -1,0 +1,167 @@
+{
+ "corpus_version": 1,
+ "entries": [
+  {
+   "kind": "release",
+   "label": "0.3.0",
+   "runs": [
+    {
+     "env": {
+      "cuda": "12.8",
+      "gpu": "NVIDIA GeForce RTX 5070 Ti",
+      "machine": "AMD64",
+      "numba": "0.68.1",
+      "numpy": "2.2.6",
+      "os": "Windows",
+      "python": "3.12.13",
+      "torch": "2.11.0+cu128",
+      "triton": "3.7.1",
+      "truestar": "0.3.0"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "78136bc230ee3e8b",
+      "conv_pool": "c077db5309d2f4a4",
+      "layernorm_tanh": "6160ec5d933d9473",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "3782d5fd2629c43f",
+      "mlp_grad": "5807844f994d8032",
+      "rmsnorm_gated": "fd7d4d94285cd484",
+      "softmax_head": "ac7f7f6749ad5b73"
+     }
+    },
+    {
+     "env": {
+      "machine": "x86_64",
+      "numba": "0.68.1",
+      "numpy": "2.5.4",
+      "os": "Linux",
+      "python": "3.12.3",
+      "torch": "2.15.0+cpu",
+      "triton": null,
+      "truestar": "0.3.0"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "78136bc230ee3e8b",
+      "conv_pool": "c077db5309d2f4a4",
+      "layernorm_tanh": "6160ec5d933d9473",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "3782d5fd2629c43f",
+      "mlp_grad": "5807844f994d8032",
+      "rmsnorm_gated": "fd7d4d94285cd484",
+      "softmax_head": "ac7f7f6749ad5b73"
+     }
+    }
+   ],
+   "source": "public main 67a81ba, PyPI 0.3.0"
+  },
+  {
+   "kind": "release",
+   "label": "0.3.1",
+   "runs": [
+    {
+     "env": {
+      "machine": "AMD64",
+      "numba": "0.68.1",
+      "numpy": "2.4.6",
+      "os": "Windows",
+      "python": "3.13.14",
+      "torch": "2.13.0+cpu",
+      "triton": null,
+      "truestar": "0.3.1"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    },
+    {
+     "env": {
+      "machine": "x86_64",
+      "numba": "0.68.1",
+      "numpy": "2.2.6",
+      "os": "Linux",
+      "python": "3.12.3",
+      "torch": "2.11.0+cpu",
+      "triton": null,
+      "truestar": "0.3.1"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    }
+   ],
+   "source": "tag v0.3.1, PyPI 0.3.1"
+  },
+  {
+   "kind": "tree",
+   "label": "tree",
+   "runs": [
+    {
+     "env": {
+      "machine": "AMD64",
+      "numba": "0.68.1",
+      "numpy": "2.4.6",
+      "os": "Windows",
+      "python": "3.13.14",
+      "torch": "2.13.0+cpu",
+      "triton": null,
+      "truestar": "0.3.1"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    },
+    {
+     "env": {
+      "machine": "x86_64",
+      "numba": "0.68.1",
+      "numpy": "2.2.6",
+      "os": "Linux",
+      "python": "3.12.3",
+      "torch": "2.11.0+cpu",
+      "triton": null,
+      "truestar": "0.3.1"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    }
+   ],
+   "source": "the 0.3.1 release tree (the next development snapshot replaces this entry)"
+  }
+ ],
+ "schema": 1
+}

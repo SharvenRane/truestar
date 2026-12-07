@@ -369,3 +369,56 @@ def test_the_meeting_tells_a_hung_member_from_a_working_one_and_a_dead_one(monke
         got = beats2.silent()
         time.sleep(0.2)
     assert got is not None and got[0] == 1 and got[2] == "dead", got
+
+
+def test_a_stall_of_the_waiting_rank_itself_is_not_silence_of_the_others(monkeypatch, tmp_path):
+    """The dead rank rule counts only time the waiting rank watched. On the shared CPU test box a
+    host out of memory stalled both ranks of tests/test_first_step_meeting.py at once; the first look
+    of rank 0 after the stall saw rank 1's count unchanged and judged it dead ("no heartbeat for 57 s",
+    job timeout 10 s) although rank 1 beat again a moment later. A fake clock replays it: rank 1
+    beats every second, then neither rank runs for 30 s, then rank 1 beats again. Fail before: the
+    first look after the stall returned (1, 30.0, "dead"). A rank that really stops is still judged
+    dead after the job timeout of watching, and silence watched before a stall still counts."""
+    import types
+
+    import torch.distributed as dist
+
+    from truestar.parallel import devices as D
+
+    clock = [100.0]
+    monkeypatch.setattr(D, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time,
+                                                         sleep=time.sleep))
+    monkeypatch.setattr(D, "_GROUP_TIMEOUT", None)
+    store = dist.FileStore(str(tmp_path / "store"), 1)
+    beat = "truestar/beat/1"
+    beats = D._Beats(store, (0, 1), 0, "truestar/rdv/0,1/1")
+    beats.limit = 10.0
+
+    def look(seconds=1.0, beat_too=False):
+        clock[0] += seconds
+        if beat_too:
+            store.add(beat, 1)
+        beats.next = 0.0
+        return beats.silent()
+
+    store.add(beat, 1)
+    for _ in range(5):
+        assert look(beat_too=True) is None          # rank 1 beats while rank 0 watches
+    assert look(30.0) is None                       # the host stalled both: nobody beat, nobody looked
+    assert look(beat_too=True) is None              # rank 1 runs again and beats
+    looks, got = 0, None
+    while got is None and looks < 30:               # now rank 1 stops for good, rank 0 watches every second
+        looks, got = looks + 1, look()
+    assert got == (1, 11.0, "dead") and looks == 11, (got, looks)
+
+    beats2 = D._Beats(store, (0, 1), 0, "truestar/rdv/0,1/2")
+    beats2.limit = 10.0
+    beats = beats2
+    assert look(beat_too=True) is None
+    for _ in range(6):
+        assert look() is None                       # 6 s of watched silence
+    assert look(30.0) is None                       # a stall: 1 s of it counts (one look period), 7 s
+    looks, got = 0, None
+    while got is None and looks < 30:
+        looks, got = looks + 1, look()
+    assert got == (1, 11.0, "dead") and looks == 4, (got, looks)

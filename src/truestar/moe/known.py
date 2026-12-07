@@ -274,6 +274,7 @@ def _desc(v) -> str:
 
 
 def clear_cache() -> None:
+    """Clear the cache of checked forwards and zero its counters."""
     with _lock:
         _cache.clear()
         stats["checks"] = stats["hits"] = 0

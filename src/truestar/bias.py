@@ -152,6 +152,11 @@ class Lean:
     grouping: str         # its dims held fixed, for example "dims (0,)" or "every element"
 
     def as_dict(self):
+        """The lean as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"direction": self.direction, "mean": self.mean, "t": self.t, "p": self.p,
                 "groups": self.groups, "grouping": self.grouping}
 
@@ -169,10 +174,12 @@ class LeanResult:
 
     @property
     def fired(self) -> List[Lean]:
+        """The leans that are significant (p below alpha) and larger than the effect floor."""
         return [l for l in self.leans if l.p < self.alpha and abs(l.mean) > self.floor]
 
     @property
     def biased(self) -> bool:
+        """True when any lean fired."""
         return bool(self.fired)
 
     def margin(self) -> float:
@@ -187,6 +194,11 @@ class LeanResult:
         return best
 
     def describe(self) -> str:
+        """The leans that fired, in words: direction, mean, t, groups and p.
+
+        Returns:
+            The text.
+        """
         parts = []
         for l in self.fired:
             way = {(UP, True): "toward plus infinity", (UP, False): "toward minus infinity",
@@ -198,6 +210,11 @@ class LeanResult:
         return "; ".join(parts)
 
     def as_dict(self):
+        """The result as a dict, the margin included.
+
+        Returns:
+            The dict.
+        """
         return {"name": self.name, "n": self.n, "floor": self.floor, "alpha": self.alpha,
                 "biased": self.biased, "margin": self.margin(), "note": self.note,
                 "leans": [l.as_dict() for l in self.leans]}

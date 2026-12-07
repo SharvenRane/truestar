@@ -323,6 +323,12 @@ is planned exactly by the planner's walk, the one that fits with the least work 
 recomputed step, most work first, is stored again if the plan still fits (the sweep jumps between cuts,
 this removes what the budget does not need). Recomputed values are inserted right before their first
 need, by the same compiled step, so the bitwise argument and the TS421 check above are unchanged.
+When the best cut still leaves the plan over the budget, the peak has moved to a later step (the LM
+step: the last layer's attention backward, with earlier layers' values still stored across it), and
+the cut is made again there on the new step list, up to 8 rounds while each lowers the peak
+(2026-12-07: one cut needed 0.52 of the LM step's plain peak, two fit 0.50). A value a recompute step
+wrote is stored in later rounds. Under "mincut+offload" one cut is made: offload takes the later
+peaks at no recompute work and fits 0.45 from it, 0.49 after more cuts.
 
 **Offload.** For a value stored across b: an offload step copies it to pinned host memory on a side
 stream right after its last reader before b, a fence step one step later makes the main stream wait for
@@ -388,9 +394,15 @@ layer, a CNN, attention over each sequence) can run on blocks of rows, each bloc
 into the full outputs. Its peak is then the outputs plus one block's working set:
 
 ```python
+import torch
+from torch.export import Dim
+from truestar import ir
 from truestar.compiler import compile_program, split_batch
 
-cp = compile_program(prog, "cuda", "float32", deterministic=True)
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+x = torch.randn(64, 16)
+prog = ir.import_module(model, (x,), dynamic_shapes=({0: Dim("B", max=256)},))
+cp = compile_program(prog, "cpu", "float32", deterministic=True)   # "cuda" on a GPU
 run = split_batch(cp)          # rows="auto": the batch in 8 blocks; rows=16 for blocks of 16
 out = run([x])
 ```
@@ -419,6 +431,12 @@ the flag) the flag checks the loss alone and `grad_norm` is NaN (not computed); 
 weight gradient, so none is stored:
 
 ```python
+import torch
+from torch.export import Dim
+from truestar import ir, train as T
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4))
+prog = ir.import_module(model, (torch.randn(4, 16),), dynamic_shapes=({0: Dim("B", max=64)},))
 step = T.build_train_step(prog, T.MSE(), T.SGD(1e-3, momentum=0.9), params=model, monitor=False)
 ```
 

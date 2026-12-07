@@ -27,6 +27,9 @@ BLOCK = 64  # the "tile" size the hand kernels below use
 
 @dataclass
 class Case:
+    """One kernel check case: a reference and a candidate, whether the candidate is correct, its inputs
+    and shape, the dtype, and the bug it carries when it is not.
+    """
     name: str
     reference: Callable
     candidate: Callable
@@ -51,6 +54,12 @@ def _randn(shape, dtype, g, scale=1.0, offset=0.0):
 
 
 def mm_ref(a, b):
+    """The reference matmul ``a @ b``.
+
+    Args:
+        a: the left operand.
+        b: the right operand.
+    """
     return a @ b
 
 
@@ -175,6 +184,11 @@ def _mm_inputs(d, dtype, g, scale=1.0):
 
 
 def softmax_ref(x):
+    """The reference softmax over the last dim.
+
+    Args:
+        x: the input.
+    """
     return torch.softmax(x, dim=-1)
 
 
@@ -208,6 +222,13 @@ def softmax_tail(x):
 
 
 def causal_attn_ref(q, k, v):
+    """The reference causal attention (``scaled_dot_product_attention``).
+
+    Args:
+        q: the queries.
+        k: the keys.
+        v: the values.
+    """
     return F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
 
@@ -246,10 +267,24 @@ def _attn_inputs(d, dtype, g, scale=1.0):
 
 
 def ln_ref(x, w, b):
+    """The reference layer norm over the last dim, eps 1e-5.
+
+    Args:
+        x: the input.
+        w: the weight.
+        b: the bias.
+    """
     return F.layer_norm(x, (x.shape[-1],), w, b, 1e-5)
 
 
 def ln_two_pass(x, w, b):
+    """A two pass layer norm in float32 (mean, then variance of the centred values), cast back.
+
+    Args:
+        x: the input.
+        w: the weight.
+        b: the bias.
+    """
     xf = x.float()
     mu = xf.mean(-1, keepdim=True)
     var = ((xf - mu) ** 2).mean(-1, keepdim=True)
@@ -304,6 +339,11 @@ def _ln_inputs(d, dtype, g, scale=1.0, offset=0.0):
 
 
 def rowsum_ref(x):
+    """The reference sum over the last dim.
+
+    Args:
+        x: the input.
+    """
     return x.sum(-1)
 
 
@@ -354,10 +394,20 @@ def rowsum_tail(x):
 
 
 def gelu_ref(x):
+    """The reference GELU.
+
+    Args:
+        x: the input.
+    """
     return F.gelu(x)
 
 
 def gelu_fp32(x):
+    """GELU computed in float32 and cast back.
+
+    Args:
+        x: the input.
+    """
     return F.gelu(x.float()).to(x.dtype)
 
 
@@ -377,6 +427,11 @@ def gelu_last(x):
 
 
 def silu_ref(x):
+    """The reference SiLU.
+
+    Args:
+        x: the input.
+    """
     return F.silu(x)
 
 

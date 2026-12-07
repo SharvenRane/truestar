@@ -64,7 +64,7 @@ def _control_flow_backward(e, n: Node, total, add_cotangent, active: Set[int]) -
     try:
         grads = (CF_RULES.get(n.op) or MULTI_RULES[n.op])(e, n, gs, active)
     except UnsupportedOpError as err:
-        raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}") from None
+        raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}", code="TS2216") from None
     for x, g in zip(n.inputs, grads):
         if x is not None and g is not None and id(x) in active:
             add_cotangent(x, g, f"the gradient of {n.op}")
@@ -232,6 +232,18 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
 
     A ``wrt`` value that no differentiated output depends on gets a gradient of zeros.
     Raises UnsupportedOpError naming every op on the gradient path that has no gradient rule.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sumsq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+        g = ir.grad(prog, ["x"])
+        value, dx = ir.run(g, torch.tensor([1.0, 2.0, 3.0]))
+        assert value.item() == 14.0
+        assert torch.equal(dx, torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64))
+        print(dx)
     """
     if seed not in ("auto", "input", "ones"):
         raise IRError(f"grad: seed must be 'auto', 'input' or 'ones', got {seed!r}", code="TS023")
@@ -266,7 +278,8 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
             try:
                 LOWERINGS[n.op](e, n)
             except UnsupportedOpError as err:
-                raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}") from None
+                raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}",
+                                         code="TS2216") from None
         else:
             e.nodes.append(n)
     forward = list(e.nodes)
@@ -281,7 +294,7 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
         lines = [f"  no gradient rule for IR op {n.op!r} ({_where(n)})" for n in missing]
         raise UnsupportedOpError(f"grad cannot differentiate program {program.name} ({len(missing)} op(s) on the "
                                  "gradient path have no rule; nothing was skipped):\n" + "\n".join(lines)
-                                 + f"\nOps with gradients: {sorted(set(GRAD_RULES) | set(LOWERINGS))}")
+                                 + f"\nOps with gradients: {sorted(set(GRAD_RULES) | set(LOWERINGS))}", code="TS2216")
 
     # 3. seeds
     pending: Dict[int, List[Value]] = {}
@@ -341,7 +354,7 @@ def grad(program: Program, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
                     continue
                 add_cotangent(x, thunk(), f"the gradient rule of {n.op}")
         except UnsupportedOpError as err:
-            raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}") from None
+            raise UnsupportedOpError(f"grad cannot differentiate {n.op} ({_where(n)}): {err}", code="TS2216") from None
         except ShapeError as err:
             raise IRError(f"internal error in the gradient rule of {n.op} ({_where(n)}): {err}") from None
 

@@ -89,7 +89,7 @@ def _all_reduce_impl(attrs, args, shape):
 
     if not (dist.is_available() and dist.is_initialized()):
         raise IRError("all_reduce needs torch.distributed: call init_process_group on every rank before "
-                      "running a data parallel training step")
+                      "running a data parallel training step", code="TS2231")
     t = args[0].clone()
     dist.all_reduce(t)  # attribute lookup at call time: a CollectiveRecorder sees this call
     if attrs["reduce"] == "mean":

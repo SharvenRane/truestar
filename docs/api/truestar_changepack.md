@@ -68,6 +68,18 @@ Args:
     inputs_same: True when every batch's input hashes are equal.
     outputs: one OutputChange per output.
     notes: readable notes (seal failures, missing bounds, missing outputs).
+Example:
+    import torch
+    from truestar import changepack
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2).eval()
+    batches = [torch.randn(3, 4)]
+    a = changepack.manifest(model, batches, key=b"k")
+    report = changepack.compare(a, changepack.manifest(model, batches, key=b"k"), key=b"k")
+    assert isinstance(report, changepack.ChangeReport)
+    assert report.weights_same and report.inputs_same and report.counts() == {"IDENTICAL": 1}
+    print(report.to_dict()["verdict"])
 ```
 
 ### ChangeReport.counts
@@ -111,6 +123,17 @@ Args:
     before_ratio: worst error over bound before, or None without bounds.
     after_ratio: worst error over bound after, or None without bounds.
     diff_ulps: largest change in ulps at the output's RMS, or None without both outputs files.
+Example:
+    import torch
+    from truestar import changepack
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2).eval()
+    a = changepack.manifest(model, [torch.randn(3, 4)], key=b"k")
+    change = changepack.compare(a, a, key=b"k").outputs[0]
+    assert isinstance(change, changepack.OutputChange)
+    assert change.status == "IDENTICAL" and change.before_sha == change.after_sha
+    print(change.batch, change.index, change.status)
 ```
 
 ## SignatureError
@@ -122,6 +145,19 @@ A manifest's digest or signature does not match its content.
 
 Args:
     message: the error text, naming the check that failed.
+Attributes:
+    code: TS2243.
+Example:
+    import torch
+    from truestar import changepack
+
+    doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+    try:
+        changepack.verify(doc, key=b"another key")
+    except changepack.SignatureError as e:
+        print(type(e).__name__)
+    else:
+        raise AssertionError("a wrong key must be refused")
 ```
 
 ## compare
@@ -145,6 +181,20 @@ Args:
     after_outputs: the safetensors outputs file of the after run, or None.
     public_key: the trusted Ed25519 signer's public key in hex, or None.
     integrity_only: accept unsigned manifests after checking their digests.
+Example:
+    import torch
+    from truestar import changepack
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2).eval()
+    batches = [torch.randn(3, 4)]
+    before = changepack.manifest(model, batches, key=b"k")
+    assert changepack.compare(before, changepack.manifest(model, batches, key=b"k"), key=b"k").verdict == "IDENTICAL"
+    with torch.no_grad():
+        model.weight[0, 0] += 1.0
+    report = changepack.compare(before, changepack.manifest(model, batches, key=b"k"), key=b"k")
+    assert report.verdict == "MODEL_CHANGED" and report.weights_changed == ["weight"]
+    print(report.verdict)
 ```
 
 ## environment
@@ -154,6 +204,13 @@ function: `environment()`
 ```text
 The software and hardware the run used (truestar.fingerprint.environment plus thread count
 and determinism flags).
+Example:
+    import torch
+    from truestar import changepack
+
+    env = changepack.environment()
+    assert "python" in env and "platform" in env
+    print(sorted(env)[:3])
 ```
 
 ## load
@@ -165,6 +222,18 @@ Read a manifest written by :func:`save` (not verified: call :func:`verify` or :f
 
 Args:
     path: the JSON file.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import changepack
+
+    doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+    with tempfile.TemporaryDirectory() as d:
+        back = changepack.load(changepack.save(doc, os.path.join(d, "m.json")))
+    assert back["weights"] == doc["weights"]
+    print(sorted(back["weights"]))
 ```
 
 ## manifest
@@ -194,6 +263,16 @@ Args:
 
 Returns:
     The manifest dict, with its ``seal``. Raises ValueError when a batch gives no readable tensor.
+Example:
+    import torch
+    from truestar import changepack
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2).eval()
+    doc = changepack.manifest(model, [torch.randn(3, 4)], name="head", key=b"k")
+    assert doc["name"] == "head" and list(doc["weights"]) == ["weight", "bias"]
+    changepack.verify(doc, key=b"k")
+    print(sorted(doc))
 ```
 
 ## save
@@ -209,6 +288,20 @@ Args:
 
 Returns:
     ``path``.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import changepack
+
+    doc = changepack.manifest(torch.nn.Linear(2, 2).eval(), [torch.ones(1, 2)], key=b"k")
+    with tempfile.TemporaryDirectory() as d:
+        path = changepack.save(doc, os.path.join(d, "before.json"))
+        back = changepack.load(path)
+    changepack.verify(back, key=b"k")
+    assert back == doc
+    print("round trip")
 ```
 
 ## tensor_sha
@@ -223,6 +316,14 @@ Args:
 
 Returns:
     The hex digest.
+Example:
+    import torch
+    from truestar import changepack
+
+    a = changepack.tensor_sha(torch.ones(2, 3))
+    assert a == changepack.tensor_sha(torch.ones(2, 3)) and len(a) == 64
+    assert a != changepack.tensor_sha(torch.ones(6))
+    print(a[:16])
 ```
 
 ## verify
@@ -241,6 +342,20 @@ Args:
     doc: the manifest, as returned by :func:`manifest` or :func:`load`.
     key: the HMAC key bytes, or None.
     public_key: the trusted signer's Ed25519 public key in hex, or None (needs ``cryptography``).
+Example:
+    import torch
+    from truestar import changepack
+
+    model = torch.nn.Linear(4, 2).eval()
+    doc = changepack.manifest(model, [torch.ones(1, 4)], key=b"k")
+    changepack.verify(doc, key=b"k")                  # intact and sealed with this key
+    edited = dict(doc, name="other")
+    try:
+        changepack.verify(edited, key=b"k")
+    except changepack.SignatureError:
+        print("an edited manifest is refused")
+    else:
+        raise AssertionError("an edit must be caught")
 ```
 
 ## weights_sha
@@ -259,4 +374,13 @@ Args:
 
 Returns:
     A dict from weight name to its :func:`tensor_sha`.
+Example:
+    import torch
+    from truestar import changepack
+
+    model = torch.nn.Linear(4, 2)
+    shas = changepack.weights_sha(model)
+    assert list(shas) == ["weight", "bias"]
+    assert shas["bias"] == changepack.tensor_sha(model.bias)
+    print(len(shas))
 ```

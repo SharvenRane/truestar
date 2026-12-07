@@ -105,7 +105,7 @@ contract docs/BACKENDS.md and kernel/cpu_backend.py state:
 
 | op | rounding model |
 |---|---|
-| linear | `sequential`, exact products of the float32 operands, binary64 accumulator from +0, k ascending; the bias added by R64; the store R32: y = R32(R64(acc + b)) |
+| linear | `sequential`, exact products of the float32 operands, binary32 accumulator from +0 (each add of an exact product rounded once: a fused multiply add), k ascending; under TRUESTAR_CPU_ACC=float64 a binary64 accumulator; the bias added by R64; the store R32: y = R32(R64(acc + b)) |
 | matmul (2 dims) | the same without bias |
 | sum over the last dim | `sequential` in binary64, then R32 |
 | add, sub, mul | one R32 (numba computes some of these in float64 first; R32 of R64 of a binary32 sum, difference or product equals one R32, since 53 >= 2 * 24 + 2) |
@@ -164,7 +164,11 @@ PYTHONPATH=src python scripts/slopecheck_sweep.py --long     # K = 16 .. 262144
 Tiers: `ordersum.error_bound` on the exact grid total and with half an ulp of the float32 result;
 `opbounds.bound_sum` and `opbounds.bound_matmul`, worst case and probable, on a sequential float32
 implementation and on torch's; the derived tolerance (`tolerance.derive(...).bound()`, the bound
-behind `truestar check`'s TS017) on both; and the CPU executor's contraction, whose bound
+behind `truestar check`'s TS017) on both; the CPU executor's contraction under its float32 contract
+(the default from 0.3.1, tier `cpu_linear`), whose bound `gamma_K(2**-24) sum|x w| + (1 + gamma_K) K
+2**-150` is stated in `slopecheck.cpu_linear_bound32` and measured on an exact fused multiply add
+chain (`slopecheck.cpu_dot32`, checked bitwise against the compiled kernel), and under
+`TRUESTAR_CPU_ACC=float64` (tier `cpu_linear_float64`), whose bound
 `gamma_K(2**-53) sum|x w| (1 + 2**-24) + 2**-24 |y| + 2**-150` is stated in
 `slopecheck.cpu_linear_bound`; and the per call GEMM enclosure below (`per_call_enclosure`). Input families: Gaussian, uniform positive, log uniform magnitudes over
 2**-40 to 1 ("wide"), and for the order free sum an adversarial family whose every term sits 3/8 of a
@@ -174,7 +178,8 @@ bound's constant floor (one ulp, the rounded run) dominates and the ratio rises 
 sum's own term takes over; every K still gets the ratio check.
 
 Measured, K = 16 to 262144 (65536 for the derived tolerance), `scripts/slopecheck_sweep.py --long`
-with seed 0, `results/roundmodel/slopes_long.json`: **every tier passes** (the slow test
+with seed 0, `results/roundmodel/slopes_long.json` (the float32 contract's `cpu_linear` rows below:
+`slopecheck.slope_check` with `ks=SLOW_KS`, seed 0, 2026-12-06): **every tier passes** (the slow test
 `test_every_stated_bound_passes_its_long_sweep` repeats it with seed 1, and the fast sweep passed
 with seeds 0 to 3). Selected rows (slopes of the worst error and of the bound at the same element
 over the fitted range):
@@ -189,7 +194,9 @@ over the fitted range):
 | opbounds_matmul_worst, gaussian, torch | 0.138 | -1.359 | +0.595 | +2.020 |
 | derived_tolerance, gaussian, sequential | 0.606 | +0.052 | +0.988 | +0.835 |
 | derived_tolerance, positive, sequential | 0.563 | +0.047 | +1.454 | +1.429 |
-| cpu_linear, positive | 0.999 | +0.010 | +1.000 | +0.998 |
+| cpu_linear_float64, positive (the 0.3.0 contract) | 0.999 | +0.010 | +1.000 | +0.998 |
+| cpu_linear, gaussian (float32 contract) | 0.142 | -1.000 | +1.007 | +2.010 |
+| cpu_linear, positive (float32 contract) | 0.197 | -0.492 | +1.480 | +2.015 |
 
 What the sweep says beyond pass: the adversarial order free rows meet `error_bound`'s linear growth
 exactly (slope 1.004 against 1.000, at 3/4 of it), so the bound is tight in K; the probable bounds of
@@ -222,7 +229,7 @@ exact real product, under a stated accumulation model. It costs one extra GEMM, 
 float32 on the operands' device, run with float32 products forced (TF32 and bfloat16 passes off for
 that call, the caller's setting restored); no float64 product is formed. The idea of bounding a
 product's error with one more product of absolute values is Rump's (JCAM 2012); the bound here is
-derived for Truestar's two models, with underflow, in the module docstring. Opt in: nothing in
+derived for Truestar's models, with underflow, in the module docstring. Opt in: nothing in
 Truestar calls it, and no default path changes.
 
 * `any_order_float32`: c_hat is a float32 sum of float32 products (rounded or fused) in any order
@@ -230,8 +237,14 @@ Truestar calls it, and no default path changes.
   u = 2**-24, eta = 2**-149, n = K (plus one with a bias) and P_hat = fl(|A| |B| (+ |bias|)):
   r = gamma_n (P_hat + K eta / 2) / (1 - n u) + (1 + gamma_n) K eta / 2. The factor 1 / (1 - n u)
   and the K eta / 2 inside cover P_hat underestimating the exact |A| |B|.
-* `cpu_executor`: Truestar's CPU executor (exact products, binary64 accumulation, one rounding at
-  the store): r = gamma_n(2**-53) (P_hat + K eta / 2) / (1 - n u) + u |c_hat| + eta / 2.
+* `cpu_executor_float32`: Truestar's CPU executor under its default contract (one float32
+  accumulator, one fused multiply add per product in k order, a bias added with one more
+  rounding): an `any_order_float32` sum with n = K (+ 1), so the radius above.
+* `cpu_executor_float64`: Truestar's CPU executor under TRUESTAR_CPU_ACC=float64, the 0.3.0
+  contract (exact products, binary64 accumulation, one rounding at the store):
+  r = gamma_n(2**-53) (P_hat + K eta / 2) / (1 - n u) + u |c_hat| + eta / 2.
+* `cpu_executor`: the contract in force in the calling process (`TRUESTAR_CPU_ACC`, read at the
+  call); name the contract when `c_hat` came from another process.
 
 The radius is evaluated in float64 with a final factor 1 + 2**-49 that covers its own roundings, and
 `lo`, `hi` are moved outward by one float64 step. An infinite or NaN `c_hat` entry gets an infinite
@@ -256,9 +269,12 @@ arithmetic:
 * Adversarial rows (every add of the sequential dot rounds up): the error reaches 0.75 to 0.79 of the
   radius at every K from 16 to 262144, so the bound is sharp to that factor.
 * Products near 2**-150: the radius holds, and without its K eta / 2 terms the error exceeds it.
-* Truestar's CPU executor, a compiled (300 to 6) linear layer with bias: worst ratio 0.90 under
-  `cpu_executor`; the `any_order_float32` radius of the same entries is about 6100 times wider
-  (median).
+* Truestar's CPU executor, a compiled (300 to 6) linear layer with bias: under
+  `TRUESTAR_CPU_ACC=float64`, worst ratio 0.90 under `cpu_executor_float64`, whose radius the
+  `any_order_float32` one exceeds about 6100 times (median); under the float32 default, inside
+  `cpu_executor_float32` (the any order radius), and outside the float64 model's radius on some
+  entry, so the float64 model must not be used for the default's bits (both in
+  `test_the_cpu_executor_model_bounds_compiled_linear_layers`).
 
 Against the bounds of the slope sweep (`per_call_enclosure` is a tier of `truestar.slopecheck`, swept
 to K = 262144 with seed 0 in `results/roundmodel/slopes_long.json`, every row passes):
@@ -276,7 +292,9 @@ errors much closer; where a guarantee is wanted, the radius is the one of the th
 every input under its model (the adversarial rows meet it at 0.79, its slope test fits a top ratio
 slope of -0.006 there). Slopes of the sweep: on random operands the error grows like sqrt(K) and the
 radius like K (top ratio slopes -0.94 to -1.36); on adversarial rows both grow like K (-0.006); under
-`cpu_executor` the u |c_hat| term dominates and the ratio stays near 0.99 at every K.
+`cpu_executor_float64` the u |c_hat| term dominates and the ratio stays near 0.99 at every K; under
+the float32 contract (`cpu_executor`) the error grows like sqrt(K) on Gaussian operands (top ratio
+slope -1.007, worst ratio 0.138) and like K on adversarial rows (worst 0.793, slope -0.006).
 
 Not done: a TF32 or float16 accumulation model, a blocked FMA model tighter than any order, and
 the check on a GPU's own GEMM (owed, OWED_GPU.md).

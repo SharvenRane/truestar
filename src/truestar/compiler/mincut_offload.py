@@ -201,10 +201,46 @@ def _out_slots(R, st) -> List[int]:
     return [st.dst] if type(st) is R.AdapterStep else M.step_io(st, with_check=False)[1]
 
 
-def mincut_recompute(cp, budget: int, dims: Dict[str, int], lambdas: Optional[Sequence[float]] = None) -> List[Dict[str, Any]]:
+ROUNDS = 8          # cuts at successive peaks (mincut_recompute)
+
+
+def mincut_recompute(cp, budget: int, dims: Dict[str, int], lambdas: Optional[Sequence[float]] = None,
+                     rounds: int = ROUNDS) -> List[Dict[str, Any]]:
     """Insert recompute steps chosen by the minimum cut until the planned peak at `dims` fits `budget`.
     Returns what is recomputed (the same entries as recompute.apply_recompute), plus one summary
-    entry under cp.recompute_summary."""
+    entry under cp.recompute_summary.
+
+    One cut is made at the step of the planned peak. When the best cut there still leaves the plan
+    over the budget, the peak has moved to a later step (a backward step that reads values the cut
+    recomputes right before it, while values a step further on needs are still stored across it),
+    so the cut is made again at the new peak on the new step list, up to ``rounds`` times, while
+    each round lowers the peak. A value a recompute step writes is stored in a later round (a recompute
+    is not rerun), so later rounds only add recomputes of steps of the original program."""
+    chosen: List[Dict[str, Any]] = []
+    summary: Optional[Dict[str, Any]] = None
+    for k in range(max(1, rounds)):
+        got = _mincut_round(cp, budget, dims, lambdas)
+        s = cp.recompute_summary
+        if summary is None:
+            summary = dict(s)
+        else:
+            summary["cuts"] += s.get("cuts", 0)
+            if got and "work" in s:
+                summary["work"] = summary.get("work", 0) + s["work"]
+            summary.update({x: s[x] for x in ("boundary_step", "planned_peak", "fits",
+                                              "stored_again_after_cut") if x in s})
+        if not got:
+            break
+        chosen += got
+        summary["rounds"] = k + 1
+        if s.get("fits"):
+            break
+    cp.recompute_summary = summary
+    return chosen
+
+
+def _mincut_round(cp, budget: int, dims: Dict[str, int], lambdas: Optional[Sequence[float]] = None) -> List[Dict[str, Any]]:
+    """One min cut at the step of the planned peak (mincut_recompute)."""
     R, plan, values, facts, cov, resident = _setup(cp, dims)
     target = budget - resident
     ev = _Evaluator(cp, plan, facts, cov)
@@ -466,7 +502,10 @@ def apply_recompute_plan(cp, budget: int, dims: Dict[str, int], mode: str) -> Li
     not fit)."""
     chosen: List[Dict[str, Any]] = []
     if "mincut" in mode:
-        chosen += mincut_recompute(cp, budget, dims)
+        # with offload after it, one cut: offload then takes the later peaks by moving stored values
+        # to the host, at no recompute work, and does better from the one cut plan (the LM step of
+        # tests/test_mincut_offload.py fits 0.45 of its plain peak so, 0.49 after cuts at later peaks)
+        chosen += mincut_recompute(cp, budget, dims, rounds=1 if "offload" in mode else ROUNDS)
     if "offload" in mode:
         chosen += offload_values(cp, budget, dims)
     return chosen

@@ -233,6 +233,15 @@ Args:
     b: a tensor to compare with a.
 Returns:
     True when shape, dtype and bytes are the same, a bool.
+Example:
+    import torch
+    from truestar.runtime import bitwise_equal
+
+    assert bitwise_equal(torch.tensor([1.0, 2.0]), torch.tensor([1.0, 2.0]))
+    assert not bitwise_equal(torch.tensor([0.0]), torch.tensor([-0.0]))              # signed zero differs
+    assert bitwise_equal(torch.tensor([float("nan")]), torch.tensor([float("nan")]))  # the same NaN
+    assert not bitwise_equal(torch.ones(2), torch.ones(2, dtype=torch.float64))
+    print("ok")
 ```
 
 ## timing

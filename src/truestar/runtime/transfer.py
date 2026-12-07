@@ -77,6 +77,16 @@ def dtoh_bytes(t: Tensor, host_u8: np.ndarray, stream=None) -> None:
 
 
 def fill_bytes(t: Tensor, value: int, stream=None) -> None:
+    """Set every byte of a contiguous tensor to ``value``.
+
+    Args:
+        t: the tensor.
+        value: the byte (only the low 8 bits are used).
+        stream: the CUDA stream; None uses the device's default.
+
+    Raises:
+        TensorError: TS1593 for a tensor that is not contiguous.
+    """
     if not t.is_contiguous():
         raise TensorError("TS1593", "byte fills need a contiguous tensor")
     if t.device.type == "cpu":
@@ -102,6 +112,17 @@ def copy_to(t: Tensor, device, stream=None) -> Tensor:
 
 
 def copy_into(dst: Tensor, src: Tensor, stream=None) -> None:
+    """Copy ``src`` into ``dst`` between any two of host and device; same shape and dtype, no cast.
+
+    Args:
+        dst: the destination.
+        src: the source.
+        stream: the CUDA stream; None uses the device's default.
+
+    Raises:
+        TensorError: TS1593 when shapes or dtypes differ, or a device to device copy is not between
+            contiguous tensors on one device.
+    """
     if dst.shape != src.shape:
         raise TensorError("TS1593", f"copy_ shapes differ: {dst.shape} and {src.shape}")
     if dst.dtype is not src.dtype:

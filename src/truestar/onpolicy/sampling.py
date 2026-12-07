@@ -40,7 +40,7 @@ def policy_logprobs(logits, tokens, temperature: float = 1.0, masks=None) -> np.
     from ..serve.engine import logprobs_rows
     x = _scaled(_host(logits), temperature)
     if x.ndim != 2:
-        raise ValueError("policy_logprobs takes [rows, vocab] logits")
+        raise ValueError("[TS023] policy_logprobs takes [rows, vocab] logits")
     if masks is not None:
         x = np.where(np.asarray(masks, dtype=bool), x, -np.inf)
     lp = logprobs_rows(x)

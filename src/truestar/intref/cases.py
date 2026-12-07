@@ -158,6 +158,15 @@ def onnxruntime_cases(seed: int = 0) -> Optional[dict]:
 
 
 def run_cases(seed: int = 0, with_onnxruntime: bool = True) -> dict:
+    """Run the documented cases: CMSIS-NN#214, the convention pair table and the onnxruntime cases.
+
+    Args:
+        seed: the seed of the random inputs.
+        with_onnxruntime: also run the onnxruntime cases (None in the result when off).
+
+    Returns:
+        The results, with the time taken.
+    """
     t0 = time.time()
     res = {"cmsis_nn_214": cmsis_214(seed), "pairs": pair_table(seed)}
     res["onnxruntime"] = onnxruntime_cases(seed) if with_onnxruntime else None
@@ -166,6 +175,15 @@ def run_cases(seed: int = 0, with_onnxruntime: bool = True) -> dict:
 
 
 def cases_text(res: dict) -> str:
+    """The cases for a terminal: the CMSIS-NN#214 verdicts, the convention pairs separated, and the
+    onnxruntime matches.
+
+    Args:
+        res: what ``run_cases`` returned.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     c = res["cmsis_nn_214"]
     lines = ["truestar intref cases", "", "CMSIS-NN#214 (device = TFLite 2.21 as reported):"]
     for k in ("fully_connected/random", "fully_connected/distinguishing", "mul/random", "mul/distinguishing"):

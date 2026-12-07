@@ -79,6 +79,8 @@ CDNA3_PRODUCT_INF_EXP = 128  # a product of magnitude 2**128 or more is infinite
 class UnmodelledFormat(ValueError):
     """The unit has no data path for this input or accumulator format (TS1095)."""
 
+    code = "TS1095"
+
 
 def split(x: np.ndarray, fmt: Fmt) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Finite float64 values representable in ``fmt`` -> (negative, significand, exponent) with
@@ -94,7 +96,7 @@ def split(x: np.ndarray, fmt: Fmt) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     bad = (scaled != sig) | (sig >= (1 << (fmt.man + 1))) | (ax > fmt.maxval)
     if bad.any():
         v = float(x[bad].flat[0])
-        raise ValueError(f"{v!r} is not a finite {fmt.name} value")
+        raise ValueError(f"[TS023] {v!r} is not a finite {fmt.name} value")
     return neg, sig, ex
 
 
@@ -115,7 +117,7 @@ def round_to(x: np.ndarray, fmt: Fmt, mode: str) -> np.ndarray:
     elif mode == "rz":
         r = np.trunc(q)
     else:
-        raise ValueError(f"unknown rounding mode {mode!r}")
+        raise ValueError(f"[TS023] unknown rounding mode {mode!r}")
     y = np.ldexp(r, ulp.astype(np.int32))
     over = np.abs(y) > fmt.maxval
     y = np.where(over, np.copysign(np.inf if mode == "rne" else fmt.maxval, x), y)
@@ -148,6 +150,15 @@ class MatrixUnit:
     product_inf_exp: Optional[int] = None  # late_rd: |product| >= 2**this is infinite
 
     def with_acc(self, acc: str, final: str) -> "MatrixUnit":
+        """A copy of this data path with another accumulator format and final rounding.
+
+        Args:
+            acc: the accumulator format, ``"fp32"`` or ``"fp16"``.
+            final: the rounding of the sum to the accumulator (``"rz"``, ``"rne"`` or ``"via32"``).
+
+        Returns:
+            The new ``MatrixUnit``, named ``"<name>/<acc>"``.
+        """
         return replace(self, acc=acc, final=final, name=f"{self.name}/{acc}")
 
 
@@ -277,12 +288,12 @@ def unit_matmul(a: np.ndarray, b: np.ndarray, c: Optional[np.ndarray], unit: Mat
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     if a.shape[:-2] != b.shape[:-2]:
-        raise ValueError(f"batch shapes differ: {a.shape[:-2]} and {b.shape[:-2]}")
+        raise ValueError(f"[TS023] batch shapes differ: {a.shape[:-2]} and {b.shape[:-2]}")
     lead = a.shape[:-2]
     m, k = a.shape[-2:]
     k2, n = b.shape[-2:]
     if k != k2:
-        raise ValueError(f"inner sizes differ: {k} and {k2}")
+        raise ValueError(f"[TS023] inner sizes differ: {k} and {k2}")
     a = a.reshape(-1, m, k)
     b = b.reshape(-1, k, n)
     nb = a.shape[0]

@@ -234,6 +234,18 @@ def _kinds(modules, lifted=()):
 
 
 def check_module(model: torch.nn.Module, name: Optional[str] = None) -> None:
+    """Refuse a module holding a layer kind Truestar does not import (``KINDS``: MoE routing, chunked
+    linear attention or SSD scans without a lowering, token sparse selection, detection post
+    processing, ...) before anything is exported; layers with a verified lowering are allowed.
+
+    Args:
+        model: the module.
+        name: the model name for the message; None uses its class name.
+
+    Raises:
+        UnsupportedOpError: with the kind's code (``KINDS``, such as TS940) naming the first refused
+            layer.
+    """
     from .hf_linattn import lowerable, unlowered_reason
     from ..moe.coverage import scan
     named = dict(model.named_modules())
@@ -276,6 +288,16 @@ def _lowered_in_graph(graph_module: torch.fx.GraphModule):
 
 
 def check_exported(ep, name: str = "program") -> None:
+    """Refuse an exported program whose module stack holds a layer kind Truestar does not import.
+
+    Args:
+        ep: the exported program.
+        name: the program name for the message.
+
+    Raises:
+        UnsupportedOpError: with the kind's code (``KINDS``, such as TS940) naming the first refused
+            layer.
+    """
     mods = list(_stack_classes(ep.graph_module))
     lifted = _lowered_in_graph(ep.graph_module)
     verdict = refusal_for(mods, lifted)

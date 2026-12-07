@@ -123,7 +123,7 @@ class CollectiveRecorder:
                  on_hang: str = "exit", exit_code: int = HANG_EXIT_CODE, settle: float = 1.0,
                  stream=None, max_records: int = 20000):
         if on_hang not in ("exit", "report"):
-            raise ValueError("on_hang must be 'exit' or 'report'")
+            raise ValueError("[TS023] on_hang must be 'exit' or 'report'")
         self.directory = directory or os.environ.get("TRUESTAR_COLLECTIVE_DIR") or os.path.join(
             tempfile.gettempdir(), "truestar_collectives", os.environ.get("MASTER_PORT", "default"))
         self.timeout = timeout
@@ -310,7 +310,7 @@ class CollectiveRecorder:
     # -- context manager
     def __enter__(self) -> "CollectiveRecorder":
         if not (dist.is_available() and dist.is_initialized()):
-            raise RuntimeError("truestar collectives: call torch.distributed.init_process_group first")
+            raise RuntimeError("[TS2231] truestar collectives: call torch.distributed.init_process_group first")
         self.rank = dist.get_rank()
         os.makedirs(self.directory, exist_ok=True)
         if self.rank == 0:
@@ -377,6 +377,9 @@ def record_collectives(**kw) -> CollectiveRecorder:
 
 @dataclass
 class RankState:
+    """What one rank's collective log says: its header, the calls, which finished, a crash or error,
+    whether it stalled or finished, and its stack.
+    """
     rank: int
     header: Optional[Dict[str, Any]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)
@@ -389,16 +392,19 @@ class RankState:
 
     @property
     def last_call(self) -> Optional[Dict[str, Any]]:
+        """The rank's last collective call, or None."""
         return self.calls[-1] if self.calls else None
 
     @property
     def waiting_in(self) -> Optional[Dict[str, Any]]:
+        """The blocking call the rank has not finished, or None."""
         c = self.last_call
         if c is not None and c["seq"] not in self.done and not c.get("async"):
             return c
         return None
 
     def pid_alive(self) -> Optional[bool]:
+        """Whether the rank's process is alive; None when it ran on another host or has no pid."""
         if not self.header or self.header.get("host") != socket.gethostname():
             return None
         pid = self.header.get("pid")
@@ -427,6 +433,15 @@ def _full(c: Dict[str, Any]) -> Tuple:
 
 
 def describe(c: Optional[Dict[str, Any]], site: bool = True) -> str:
+    """A collective call in one line: op, shapes, dtype, extra fields and, with ``site``, file:line.
+
+    Args:
+        c: the call, or None.
+        site: add the call site.
+
+    Returns:
+        The text (``nothing`` for None).
+    """
     if c is None:
         return "nothing"
     shapes = " ".join(str(tuple(s)) for s in c["shapes"]) or "no tensors"
@@ -539,6 +554,14 @@ class Diagnosis:
 
 
 def load_states(directory: str) -> Tuple[Dict[int, RankState], int]:
+    """Read every ``rank<N>.jsonl`` collective log in a directory.
+
+    Args:
+        directory: the log directory.
+
+    Returns:
+        The pair (state per rank, world size).
+    """
     states: Dict[int, RankState] = {}
     world = 0
     for fn in os.listdir(directory):

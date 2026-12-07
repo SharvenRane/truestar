@@ -94,7 +94,8 @@ def _forward(e: Emitter, nodes: Sequence[Node], tan: Dict[int, Value]) -> None:
             continue
         else:
             raise UnsupportedOpError(f"pushforward cannot differentiate {n.op} ({_where_from(n)}): no forward mode rule. "
-                                     f"Ops with rules: {sorted(set(PUSHFORWARD_RULES) | set(LOWERINGS) | set(_CONTROL_FLOW))}")
+                                     f"Ops with rules: {sorted(set(PUSHFORWARD_RULES) | set(LOWERINGS) | set(_CONTROL_FLOW))}",
+                                     code="TS2216")
         if len(outs) != len(n.outputs):
             raise IRError(f"internal error: the pushforward rule of {n.op} returned {len(outs)} tangents for "
                           f"{len(n.outputs)} values")
@@ -174,6 +175,18 @@ def pushforward(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Seq
 
     An output that does not depend on any ``wrt`` value gets a tangent of zeros. Raises
     UnsupportedOpError naming every op on the tangent path without a forward mode rule.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sumsq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+        jvp = ir.pushforward(prog, ["x"])
+        assert [v.name for v in jvp.inputs] == ["x", "t_x"]
+        value, tangent = ir.run(jvp, torch.tensor([1.0, 2.0, 3.0]), torch.ones(3))
+        assert value.item() == 14.0 and tangent.item() == 12.0        # 2 (1 + 2 + 3)
+        print(tangent)
     """
     prog = as_program(program)
     wrt_values = _resolve(prog, wrt, "pushforward")
@@ -183,7 +196,7 @@ def pushforward(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Seq
         lines = [f"  no forward mode rule for IR op {n.op!r} ({_where_from(n)})" for n in missing]
         raise UnsupportedOpError(f"pushforward cannot differentiate program {prog.name} ({len(missing)} op(s) on the tangent "
                                  "path have no rule; nothing was skipped):\n" + "\n".join(lines)
-                                 + f"\nOps with forward mode rules: {sorted(pushforward_rule_table())}")
+                                 + f"\nOps with forward mode rules: {sorted(pushforward_rule_table())}", code="TS2216")
     e = Emitter(Emitter.names_of(prog), "t_", prog.params, prog.param_data)
     e.inputs = list(prog.inputs)
     tan: Dict[int, Value] = {}
@@ -827,6 +840,17 @@ def jacobian(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Sequen
     Raises:
         IRError: when ``mode`` is not "forward" or "reverse", or ``wrt`` / ``of`` name nothing in
             the program.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("square")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("mul", x, x)])
+        jac = ir.jacobian(prog, ["x"], mode="forward")
+        y, j = ir.run(jac, torch.tensor([1.0, 2.0, 3.0]))
+        assert torch.equal(j, torch.diag(torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64)))
+        print(j)
     """
     if mode == "forward":
         return _jacobian_forward(program, wrt, of, name)
@@ -916,6 +940,16 @@ def hessian(program: Any, wrt: Sequence[Union[str, Value]], of: int = 0, name: O
         wrt: the inputs or params to differentiate with respect to (names or values).
         of: the index of the scalar output.
         name: the new program's name; default ``hessian_<program name>``.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sumsq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+        value, h = ir.run(ir.hessian(prog, ["x"]), torch.tensor([1.0, 2.0, 3.0]))
+        assert torch.equal(h, 2 * torch.eye(3, dtype=torch.float64))
+        print(h)
     """
     from .autodiff import grad
 
@@ -957,6 +991,19 @@ def linearize(program: Any, wrt: Sequence[Union[str, Value]], of: Optional[Seque
         wrt: names (or values) of the inputs and params that get a tangent.
         of: indices of the outputs whose tangents are returned. Default: every floating point output.
         name: the base of the two program names; default ``linearize_<program name>``.
+    Example:
+        import torch
+        from truestar import ir
+
+        b = ir.Builder("sumsq")
+        x = b.input("x", torch.float64, (3,))
+        prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+        primal, linear = ir.linearize(prog, ["x"])
+        value, *residuals = ir.run(primal, torch.tensor([1.0, 2.0, 3.0]))
+        (t1,) = ir.run(linear, *residuals, torch.ones(3))
+        (t2,) = ir.run(linear, *residuals, torch.tensor([1.0, 0.0, 0.0]))
+        assert value.item() == 14.0 and t1.item() == 12.0 and t2.item() == 2.0
+        print(t1, t2)
     """
     prog = as_program(program)
     jp = pushforward(prog, wrt, of=of)

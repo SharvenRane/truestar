@@ -50,7 +50,18 @@ class Region:
 
 
 class RegionError(Exception):
-    pass
+    """No exact rescale exists for the out of range values (the message names the op that blocks it).
+
+    The range analysis records it as a rescale attempt that does not apply; when no other remedy
+    passes, the report carries TS308.
+
+    Args:
+        *args: the message, as for Exception.
+    Attributes:
+        code: TS308.
+    """
+
+    code = "TS308"
 
 
 def _float(v: Optional[Value]) -> bool:

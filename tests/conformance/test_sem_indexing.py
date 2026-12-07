@@ -442,14 +442,13 @@ def test_index_refusal_compiled_cpu_ts504():
 
 
 @pytest.mark.semantics("SEM-INDEXING-4")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-3: the first (verified) call raises the reference's plain "
-                                       "IRError, not SentinelError TS504, for gather and repeated index_copy")
 def test_index_refusal_first_call_is_ts504():
     x = torch.arange(12.0).reshape(3, 4)
     def gather_first_call(x, i):
         return ops.gather(x, 1, i) * 1.0
-    with pytest.raises(SentinelError):
+    with pytest.raises(SentinelError) as ei:
         sh.run(gather_first_call, x, torch.tensor([[-1], [0], [1]]), executor="cpu")
+    assert ei.value.code == "TS504" and ei.value.__suppress_context__
     def index_copy_first_call(x, i, s):
         return ops.index_copy(x, 0, i, s) * 1.0
     with pytest.raises(SentinelError):
@@ -554,7 +553,6 @@ def test_transpose_rank0_refused():
 
 
 @pytest.mark.semantics("SEM-TRANSPOSE-3")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-4: ops.transpose wraps an out of range dim modulo the rank")
 def test_transpose_out_of_range_dim_refused():
     def f(x, a, b):
         return ops.transpose(x, a, b)
@@ -635,7 +633,6 @@ def test_chunk_split_piece_sizes():
 
 
 @pytest.mark.semantics("SEM-CHUNK-3", "SEM-SPLIT-3", "SEM-ARANGE-5", "SEM-FULL-5")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-5: bad static arguments raise raw Python or torch errors")
 def test_bad_static_arguments_are_named_refusals():
     x = torch.ones(4)
     def ch(x, n):
@@ -654,7 +651,6 @@ def test_bad_static_arguments_are_named_refusals():
 
 
 @pytest.mark.semantics("SEM-CHUNK-4")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-6: ops.chunk of an empty dim gives 1 piece, torch.chunk gives chunks")
 def test_chunk_of_empty_dim_piece_count():
     def ch(x):
         return ops.chunk(x, 2, 0)
@@ -687,7 +683,6 @@ def test_masked_fill_mask_and_value_forms():
 
 
 @pytest.mark.semantics("SEM-MASKED_FILL-4")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-7: masked_fill of an int or bool tensor promotes to the value's dtype")
 def test_masked_fill_keeps_dtype_of_x():
     m = torch.tensor([True, False, True, False])
     def f(x, m, v):
@@ -766,7 +761,6 @@ def test_subscript_tensor_scalar_index():
 
 
 @pytest.mark.semantics("SEM-SUBSCRIPT-6")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-8: an index with two Ellipsis is accepted")
 def test_subscript_two_ellipsis_refused():
     def f(x):
         return x[0, ..., 0, ...]
@@ -864,8 +858,6 @@ def test_full_refusals():
 
 
 @pytest.mark.semantics("SEM-FULL-6")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-1: a finite constant beyond the executor range is saturated in "
-                                       "the program but not in the check's reference: ProgramMismatchError")
 def test_full_beyond_range_saturates():
     x = torch.ones(4)
     m = torch.tensor([True, False, True, False])
@@ -895,7 +887,6 @@ def test_arange_step_zero_refused():
 
 
 @pytest.mark.semantics("SEM-ARANGE-6")
-@pytest.mark.xfail(strict=True, reason="BUG-IDX-9: eager ops.arange truncates start, end and step with int()")
 def test_arange_eager_matches_native_for_float_steps():
     def f(x):
         return ops.arange(0.5, 2, 0.5, "f32")

@@ -40,7 +40,14 @@ I64 = jnp.int64
 
 
 class Fmt(NamedTuple):
-    """An IEEE binary format: significand bits, smallest normal exponent, exponent and total width."""
+    """An IEEE binary format: significand bits, smallest normal exponent, exponent and total width.
+
+    Args:
+        p: number of significand bits with the hidden bit included, an int (53 for float64).
+        emin: smallest normal exponent, unbiased, an int (-1022 for float64).
+        ebits: width of the exponent field in bits, an int.
+        width: total width of the format in bits, an int.
+    """
     p: int        # significand bits, hidden bit included
     emin: int     # smallest normal exponent (unbiased)
     ebits: int    # exponent field width
@@ -81,12 +88,24 @@ FORMATS = {"float64": F64, "float32": F32, "float16": F16, "bfloat16": BF16}
 
 
 def u64(v):
-    """x as a uint64 array."""
+    """x as a uint64 array.
+
+    Args:
+        v: a scalar or array like value, converted with `jnp.asarray` to dtype uint64.
+    Returns:
+        A uint64 JAX array.
+    """
     return jnp.asarray(v, dtype=U64)
 
 
 def i64(v):
-    """x as an int64 array."""
+    """x as an int64 array.
+
+    Args:
+        v: a scalar or array like value, converted with `jnp.asarray` to dtype int64.
+    Returns:
+        An int64 JAX array.
+    """
     return jnp.asarray(v, dtype=I64)
 
 
@@ -96,43 +115,84 @@ def _c(v):
 
 
 def bits_of(x: float, fmt: Fmt = F64) -> int:
-    """Bit pattern of a Python float in fmt (exact values only for the narrow formats)."""
+    """Bit pattern of a Python float in fmt (exact values only for the narrow formats).
+
+    Args:
+        x: a Python float.
+        fmt: the target format, a `Fmt`, default `F64`; only `F64` and `F32` are accepted.
+    Returns:
+        The bit pattern as a Python int.
+    Raises:
+        ValueError: when fmt is neither `F64` nor `F32`.
+    """
     if fmt == F64:
         return struct.unpack("<Q", struct.pack("<d", x))[0]
     if fmt == F32:
         return struct.unpack("<I", struct.pack("<f", x))[0]
-    raise ValueError("bits_of: float64 or float32")
+    raise ValueError("[TS023] bits_of: float64 or float32")
 
 
 # ---------------------------------------------------------------------------- integer helpers
 
 def clz64(m):
     """Leading zeros of a uint64 (64 for zero), from two 32 bit counts (portable to devices whose
-    64 bit integers are pairs of 32 bit words)."""
+    64 bit integers are pairs of 32 bit words).
+
+    Args:
+        m: a uint64 array.
+    Returns:
+        An int64 array of leading zero counts, 0 to 64.
+    """
     hi = (m >> _c(32)).astype(jnp.uint32)
     lo = (m & _c(0xFFFFFFFF)).astype(jnp.uint32)
     return jnp.where(hi != 0, lax.clz(hi).astype(I64), 32 + lax.clz(lo).astype(I64))
 
 
 def bitlen(m):
-    """Bit length of a uint64 (0 for zero)."""
+    """Bit length of a uint64 (0 for zero).
+
+    Args:
+        m: a uint64 array.
+    Returns:
+        An int64 array of bit lengths, 0 to 64.
+    """
     return 64 - clz64(m)
 
 
 def shl(m, s):
-    """m << s for 0 <= s, 0 when s >= 64 (shift counts are clamped so no device sees s >= 64)."""
+    """m << s for 0 <= s, 0 when s >= 64 (shift counts are clamped so no device sees s >= 64).
+
+    Args:
+        m: a uint64 array.
+        s: shift count, an int or an integer array (converted to int64), expected to be 0 or more.
+    Returns:
+        A uint64 array.
+    """
     s = jnp.asarray(s, I64)
     return jnp.where(s >= 64, _c(0), m << jnp.clip(s, 0, 63).astype(U64))
 
 
 def shr(m, s):
-    """m >> s for 0 <= s, 0 when s >= 64 (clamped shift count)."""
+    """m >> s for 0 <= s, 0 when s >= 64 (clamped shift count).
+
+    Args:
+        m: a uint64 array.
+        s: shift count, an int or an integer array (converted to int64), expected to be 0 or more.
+    Returns:
+        A uint64 array.
+    """
     s = jnp.asarray(s, I64)
     return jnp.where(s >= 64, _c(0), m >> jnp.clip(s, 0, 63).astype(U64))
 
 
 def low_mask(s):
-    """(1 << s) - 1 for 0 <= s <= 64."""
+    """(1 << s) - 1 for 0 <= s <= 64.
+
+    Args:
+        s: number of low bits to set, an int or an integer array (converted to int64).
+    Returns:
+        A uint64 array; all 64 bits set where s >= 64.
+    """
     s = jnp.asarray(s, I64)
     return jnp.where(s >= 64, _c(0xFFFFFFFFFFFFFFFF), (_c(1) << jnp.clip(s, 0, 63).astype(U64)) - _c(1))
 
@@ -140,7 +200,16 @@ def low_mask(s):
 # ---------------------------------------------------------------------------- unpack and pack
 
 class Parts(NamedTuple):
-    """Unpacked IEEE value: sign, integer significand, exponent (value = m * 2**e) and class flags."""
+    """Unpacked IEEE value: sign, integer significand, exponent (value = m * 2**e) and class flags.
+
+    Args:
+        sign: uint64 array, 0 or 1.
+        m: uint64 array, the integer significand (0 for zero, NaN and infinity).
+        e: int64 array, the exponent with value = m * 2**e.
+        nan: bool array, True where the value is a NaN.
+        inf: bool array, True where the value is an infinity.
+        zero: bool array, True where the value is a zero.
+    """
     sign: object    # uint64 0 or 1
     m: object       # uint64 integer significand (0 for zero)
     e: object       # int64: value = m * 2**e
@@ -150,7 +219,14 @@ class Parts(NamedTuple):
 
 
 def unpack(b, fmt: Fmt) -> Parts:
-    """Parts of the fmt bits b (NaN and infinity get significand 0 and a flag)."""
+    """Parts of the fmt bits b (NaN and infinity get significand 0 and a flag).
+
+    Args:
+        b: bit patterns of fmt values in the low bits, converted to a uint64 array.
+        fmt: the format of b, a `Fmt`.
+    Returns:
+        A `Parts` record of arrays with the shape of b.
+    """
     b = u64(b)
     f = fmt.p - 1
     sign = (b >> _c(fmt.width - 1)) & _c(1)
@@ -169,7 +245,18 @@ def pack(sign, m, e, sticky, fmt: Fmt, mode: str = "rne"):
     """Bits of (m + sticky) * 2**e rounded once to fmt; m < 2**63, `sticky` says that nonzero
     bits lie below m's last bit. mode 'rne' (nearest even) or 'rto' (round to odd: truncate, then
     set the last bit when inexact; exact for a later rounding to at most p - 2 bits). A zero m with
-    no sticky gives a zero of the given sign."""
+    no sticky gives a zero of the given sign.
+
+    Args:
+        sign: uint64 array, 0 or 1.
+        m: integer significand, converted to a uint64 array, below 2**63.
+        e: exponent, converted to an int64 array.
+        sticky: bool array or bool, True where nonzero bits lie below m's last bit.
+        fmt: the target format, a `Fmt`.
+        mode: rounding mode, a str, 'rne' (default) or 'rto'; any other value rounds to odd.
+    Returns:
+        A uint64 array of fmt bit patterns; overflow saturates to infinity of the given sign.
+    """
     m = u64(m)
     e = i64(e)
     sticky = jnp.asarray(sticky, bool)
@@ -198,14 +285,33 @@ def pack(sign, m, e, sticky, fmt: Fmt, mode: str = "rne"):
 
 
 def special(fmt: Fmt, sign, nan, inf, zero, value):
-    """value with NaN, signed infinity and signed zero results put in."""
+    """value with NaN, signed infinity and signed zero results put in.
+
+    Args:
+        fmt: the format of value, a `Fmt`.
+        sign: uint64 array, 0 or 1, the sign used for the infinity and zero results.
+        nan: bool array, True where the result is fmt's quiet NaN (takes precedence).
+        inf: bool array, True where the result is an infinity of the given sign.
+        zero: bool array, True where the result is a zero of the given sign.
+        value: uint64 array of fmt bit patterns used elsewhere.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     out = jnp.where(zero, sign << _c(fmt.width - 1), value)
     out = jnp.where(inf, (sign << _c(fmt.width - 1)) | _c(fmt.inf), out)
     return jnp.where(nan, _c(fmt.qnan), out)
 
 
 def convert(b, src: Fmt, dst: Fmt):
-    """Bits of src value b rounded to nearest even in dst (NaN becomes dst's quiet NaN)."""
+    """Bits of src value b rounded to nearest even in dst (NaN becomes dst's quiet NaN).
+
+    Args:
+        b: bit patterns of src values in the low bits, converted to a uint64 array.
+        src: the format of b, a `Fmt`.
+        dst: the target format, a `Fmt`.
+    Returns:
+        A uint64 array of dst bit patterns.
+    """
     a = unpack(b, src)
     return special(dst, a.sign, a.nan, a.inf, a.zero, pack(a.sign, a.m, a.e, False, dst))
 
@@ -223,7 +329,20 @@ def add_parts(sa, ma, ea, sb, mb, eb, fmt: Fmt, mode="rne"):
     53 significant bits each (a float64 significand, or a float32 product of 48 bits; zeros
     allowed): normalized to bit 61, they keep 8 or more zero low bits, which the sticky jam below
     needs. Exact sum with the smaller operand's lost bits jammed into a
-    sticky bit: 8 or more guard bits remain, so the one rounding is correct."""
+    sticky bit: 8 or more guard bits remain, so the one rounding is correct.
+
+    Args:
+        sa: uint64 array, sign of the first operand, 0 or 1.
+        ma: uint64 array, integer significand of the first operand (0 for zero).
+        ea: int64 array, exponent of the first operand.
+        sb: uint64 array, sign of the second operand, 0 or 1.
+        mb: uint64 array, integer significand of the second operand (0 for zero).
+        eb: int64 array, exponent of the second operand.
+        fmt: the target format, a `Fmt`.
+        mode: rounding mode passed to `pack`, a str, 'rne' (default) or 'rto'.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     za, zb = ma == 0, mb == 0
     na, ea2 = _norm(ma, ea)
     nb, eb2 = _norm(mb, eb)
@@ -246,7 +365,17 @@ def add_parts(sa, ma, ea, sb, mb, eb, fmt: Fmt, mode="rne"):
 def mul_parts(ma, ea, mb, eb):
     """(m, e, sticky) of ma*2**ea * mb*2**eb for ma, mb < 2**53: the 106 bit product cut to its
     top bits (m < 2**62) with the rest as a sticky bit. Subnormal significands are normalized
-    first, so the cut never drops a bit the rounding needs."""
+    first, so the cut never drops a bit the rounding needs.
+
+    Args:
+        ma: uint64 array, integer significand of the first operand, below 2**53.
+        ea: int64 array, exponent of the first operand.
+        mb: uint64 array, integer significand of the second operand, below 2**53.
+        eb: int64 array, exponent of the second operand.
+    Returns:
+        A tuple (m, e, sticky): m a uint64 array, e an int64 array, sticky a bool array, in the
+        form `pack` takes.
+    """
     ma, ea = _norm(ma, ea, top=52)
     mb, eb = _norm(mb, eb, top=52)
     M32 = _c(0xFFFFFFFF)
@@ -271,7 +400,15 @@ def _nan_any(*ps):
 
 
 def add(a, b, fmt: Fmt = F64):
-    """Bits of a + b rounded once to nearest even in fmt (IEEE special values included)."""
+    """Bits of a + b rounded once to nearest even in fmt (IEEE special values included).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a, b and the result, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     pa, pb = unpack(a, fmt), unpack(b, fmt)
     v = add_parts(pa.sign, pa.m, pa.e, pb.sign, pb.m, pb.e, fmt)
     nan = _nan_any(pa, pb) | (pa.inf & pb.inf & (pa.sign != pb.sign))
@@ -282,17 +419,40 @@ def add(a, b, fmt: Fmt = F64):
 
 
 def neg(a, fmt: Fmt = F64):
-    """Bits of -a (sign flip, NaN included)."""
+    """Bits of -a (sign flip, NaN included).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     return u64(a) ^ _c(1 << (fmt.width - 1))
 
 
 def sub(a, b, fmt: Fmt = F64):
-    """Bits of a - b rounded once in fmt."""
+    """Bits of a - b rounded once in fmt.
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a, b and the result, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     return add(a, neg(b, fmt), fmt)
 
 
 def mul(a, b, fmt: Fmt = F64):
-    """Bits of a * b rounded once to nearest even in fmt (subnormals kept, no flush)."""
+    """Bits of a * b rounded once to nearest even in fmt (subnormals kept, no flush).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a, b and the result, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     pa, pb = unpack(a, fmt), unpack(b, fmt)
     m, e, st = mul_parts(pa.m, pa.e, pb.m, pb.e)
     sign = pa.sign ^ pb.sign
@@ -302,7 +462,15 @@ def mul(a, b, fmt: Fmt = F64):
 
 
 def div(a, b, fmt: Fmt = F64):
-    """Bits of a / b rounded once to nearest even in fmt (62 quotient bits plus a sticky bit)."""
+    """Bits of a / b rounded once to nearest even in fmt (62 quotient bits plus a sticky bit).
+
+    Args:
+        a: bit patterns of fmt values (the dividend), converted to a uint64 array.
+        b: bit patterns of fmt values (the divisor), converted to a uint64 array.
+        fmt: the format of a, b and the result, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns.
+    """
     pa, pb = unpack(a, fmt), unpack(b, fmt)
     na, ea = _norm(pa.m, pa.e, top=fmt.p - 1)
     nb, eb = _norm(pb.m, pb.e, top=fmt.p - 1)
@@ -326,7 +494,15 @@ def div(a, b, fmt: Fmt = F64):
 
 def fma32(a, b, c):
     """float32 fused multiply add a*b + c with one rounding (the float32 tl.dot of NVIDIA and
-    RDNA is a chain of these). Operands are float32 bits."""
+    RDNA is a chain of these). Operands are float32 bits.
+
+    Args:
+        a: float32 bit patterns of the first factor, converted to a uint64 array.
+        b: float32 bit patterns of the second factor, converted to a uint64 array.
+        c: float32 bit patterns of the addend, converted to a uint64 array.
+    Returns:
+        A uint64 array of float32 bit patterns.
+    """
     pa, pb, pc = unpack(a, F32), unpack(b, F32), unpack(c, F32)
     m = pa.m * pb.m                                   # 48 bits: exact
     sp = pa.sign ^ pb.sign
@@ -338,7 +514,14 @@ def fma32(a, b, c):
 
 
 def cmp_key(b, fmt: Fmt = F64):
-    """int64 key whose order is the order of the finite and infinite values (+0 and -0 equal)."""
+    """int64 key whose order is the order of the finite and infinite values (+0 and -0 equal).
+
+    Args:
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of b, a `Fmt`, default `F64`.
+    Returns:
+        An int64 array; the key of a NaN is not meaningful (see `is_nan`).
+    """
     b = u64(b)
     mag = (b & _c((1 << (fmt.width - 1)) - 1)).astype(I64)
     neg_ = ((b >> _c(fmt.width - 1)) & _c(1)) == 1
@@ -346,35 +529,80 @@ def cmp_key(b, fmt: Fmt = F64):
 
 
 def is_nan(b, fmt: Fmt = F64):
-    """True where the fmt bits are a NaN."""
+    """True where the fmt bits are a NaN.
+
+    Args:
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of b, a `Fmt`, default `F64`.
+    Returns:
+        A bool array.
+    """
     b = u64(b)
     return (b & _c((1 << (fmt.width - 1)) - 1)) > _c(fmt.inf)
 
 
 def lt(a, b, fmt: Fmt = F64):
-    """a < b on fmt bits (False with a NaN)."""
+    """a < b on fmt bits (False with a NaN).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a and b, a `Fmt`, default `F64`.
+    Returns:
+        A bool array.
+    """
     return (cmp_key(a, fmt) < cmp_key(b, fmt)) & ~is_nan(a, fmt) & ~is_nan(b, fmt)
 
 
 def le(a, b, fmt: Fmt = F64):
-    """a <= b on fmt bits (False with a NaN)."""
+    """a <= b on fmt bits (False with a NaN).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a and b, a `Fmt`, default `F64`.
+    Returns:
+        A bool array.
+    """
     return (cmp_key(a, fmt) <= cmp_key(b, fmt)) & ~is_nan(a, fmt) & ~is_nan(b, fmt)
 
 
 def eq(a, b, fmt: Fmt = F64):
-    """a == b on fmt bits (+0 equals -0, NaN equals nothing)."""
+    """a == b on fmt bits (+0 equals -0, NaN equals nothing).
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a and b, a `Fmt`, default `F64`.
+    Returns:
+        A bool array.
+    """
     return (cmp_key(a, fmt) == cmp_key(b, fmt)) & ~is_nan(a, fmt) & ~is_nan(b, fmt)
 
 
 def maximum(a, b, fmt: Fmt = F32):
     """IEEE maximum of float bits with NaN propagation (the Triton and numba max of the cases);
-    between +0 and -0 it keeps a."""
+    between +0 and -0 it keeps a.
+
+    Args:
+        a: bit patterns of fmt values, converted to a uint64 array.
+        b: bit patterns of fmt values, converted to a uint64 array.
+        fmt: the format of a and b, a `Fmt`, default `F32`.
+    Returns:
+        A uint64 array of fmt bit patterns; fmt's quiet NaN where either operand is a NaN.
+    """
     out = jnp.where(lt(a, b, fmt), u64(b), u64(a))
     return jnp.where(is_nan(a, fmt) | is_nan(b, fmt), _c(fmt.qnan), out)
 
 
 def floor64(a):
-    """Bits of floor(a) for float64 bits a (signed zeros, infinities and NaN kept)."""
+    """Bits of floor(a) for float64 bits a (signed zeros, infinities and NaN kept).
+
+    Args:
+        a: float64 bit patterns, converted to a uint64 array.
+    Returns:
+        A uint64 array of float64 bit patterns.
+    """
     a = u64(a)
     ef = ((a >> _c(52)) & _c(0x7FF)).astype(I64)
     e = ef - 1023
@@ -393,7 +621,14 @@ def floor64(a):
 
 
 def from_int(i, fmt: Fmt = F64):
-    """Bits of the int64 i rounded once to fmt."""
+    """Bits of the int64 i rounded once to fmt.
+
+    Args:
+        i: integers, converted to an int64 array.
+        fmt: the target format, a `Fmt`, default `F64`.
+    Returns:
+        A uint64 array of fmt bit patterns, rounded to nearest even.
+    """
     i = i64(i)
     s = (i < 0).astype(U64)
     m = jnp.abs(i).astype(U64)
@@ -401,7 +636,13 @@ def from_int(i, fmt: Fmt = F64):
 
 
 def to_int(a):
-    """int64 of an integer valued float64 below 2**62 in magnitude."""
+    """int64 of an integer valued float64 below 2**62 in magnitude.
+
+    Args:
+        a: float64 bit patterns of integer valued numbers, converted to a uint64 array.
+    Returns:
+        An int64 array.
+    """
     p = unpack(a, F64)
     v = jnp.where(p.e >= 0, shl(p.m, jnp.clip(p.e, 0, 63)), shr(p.m, jnp.clip(-p.e, 0, 64))).astype(I64)
     return jnp.where(p.sign == 1, -v, v)
@@ -410,7 +651,11 @@ def to_int(a):
 # ---------------------------------------------------------------------------- round once ops
 
 class SF:
-    """A float64 value array as bits, with the operators roundonce's algorithms use."""
+    """A float64 value array as bits, with the operators roundonce's algorithms use.
+
+    Args:
+        b: float64 bit patterns, converted to a uint64 array and kept as the attribute `b`.
+    """
 
     __slots__ = ("b",)
 
@@ -419,13 +664,23 @@ class SF:
 
     @staticmethod
     def of(x, like=None):
-        """x as an SF value: SF as is, a Python number as its float64 bits (broadcast like `like`)."""
+        """x as an SF value: SF as is, a Python number as its float64 bits (broadcast like `like`).
+
+        Args:
+            x: an `SF` value, or a Python float or int (converted to float before taking its bits).
+            like: an `SF` value whose shape a Python number is broadcast to, or None (default) for a
+                scalar.
+        Returns:
+            An `SF` value.
+        Raises:
+            TypeError: when x is of any other type.
+        """
         if isinstance(x, SF):
             return x
         if isinstance(x, (float, int)):
             v = _c(bits_of(float(x)))
             return SF(v if like is None else jnp.broadcast_to(v, jnp.shape(like.b)))
-        raise TypeError(f"SF operand {type(x)}")
+        raise TypeError(f"[TS023] SF operand {type(x)}")
 
     def __add__(self, o): return SF(add(self.b, SF.of(o).b))
     def __radd__(self, o): return SF(add(SF.of(o).b, self.b))
@@ -441,50 +696,121 @@ class SF:
 
 
 class F64Ops:
-    """The primitive set `truestar.kernel.roundonce` evaluates its float64 sequences with."""
+    """The primitive set `truestar.kernel.roundonce` evaluates its float64 sequences with.
+
+    Args:
+        None: the constructor takes no arguments; the methods take `SF` values or Python numbers.
+    """
 
     def where(self, c, a, b):
-        """c ? a : b on SF values or Python floats (one of them an SF value)."""
+        """c ? a : b on SF values or Python floats (one of them an SF value).
+
+        Args:
+            c: a bool array, the condition.
+            a: an `SF` value or a Python number, taken where c is True.
+            b: an `SF` value or a Python number, taken where c is False.
+        Returns:
+            An `SF` value.
+        Raises:
+            TypeError: when neither a nor b is an `SF` value.
+        """
         if not isinstance(a, SF) and not isinstance(b, SF):
             raise TypeError("internal: where of two constants")
         like = a if isinstance(a, SF) else b
         return SF(jnp.where(c, SF.of(a, like).b, SF.of(b, like).b))
 
     def eq(self, a, b):
-        """a == b on fmt bits (+0 equals -0, NaN equals nothing)."""
+        """a == b on fmt bits (+0 equals -0, NaN equals nothing).
+
+        Args:
+            a: an `SF` value or a Python number (taken as float64).
+            b: an `SF` value or a Python number (taken as float64).
+        Returns:
+            A bool array.
+        """
         return eq(SF.of(a).b, SF.of(b).b)
 
     def ne(self, a, b):
-        """a != b (True with a NaN)."""
+        """a != b (True with a NaN).
+
+        Args:
+            a: an `SF` value or a Python number (taken as float64).
+            b: an `SF` value or a Python number (taken as float64).
+        Returns:
+            A bool array.
+        """
         return ~self.eq(a, b)
 
     def div(self, a, b):
-        """Bits of a / b rounded once to nearest even in fmt (62 quotient bits plus a sticky bit)."""
+        """Bits of a / b rounded once to nearest even in fmt (62 quotient bits plus a sticky bit).
+
+        Args:
+            a: the dividend, an `SF` value or a Python number.
+            b: the divisor, an `SF` value or a Python number; b must be an `SF` value when a is not.
+        Returns:
+            An `SF` value holding the float64 quotient.
+        """
         like = a if isinstance(a, SF) else b
         return SF(div(SF.of(a, like).b, SF.of(b, like).b))
 
     def sqrt(self, a):
-        """Not implemented: raises NotImplementedError."""
+        """Not implemented: raises NotImplementedError.
+
+        Args:
+            a: the operand, unused.
+        Raises:
+            NotImplementedError: always.
+        """
         raise NotImplementedError("ieeeint: square root is not implemented")
 
     def floor(self, a):
-        """floor(a)."""
+        """floor(a).
+
+        Args:
+            a: an `SF` value.
+        Returns:
+            An `SF` value, computed with `floor64`.
+        """
         return SF(floor64(a.b))
 
     def abs(self, a):
-        """|a| (sign bit cleared)."""
+        """|a| (sign bit cleared).
+
+        Args:
+            a: an `SF` value.
+        Returns:
+            An `SF` value.
+        """
         return SF(a.b & _c((1 << 63) - 1))
 
     def signbit(self, a):
-        """True where the sign bit is set."""
+        """True where the sign bit is set.
+
+        Args:
+            a: an `SF` value.
+        Returns:
+            A bool array.
+        """
         return (a.b >> _c(63)) == 1
 
     def pow2(self, k):
-        """2**k for integer valued k in the normal float64 range, built from the bits."""
+        """2**k for integer valued k in the normal float64 range, built from the bits.
+
+        Args:
+            k: an `SF` value holding integer valued float64 exponents, -1022 to 1023.
+        Returns:
+            An `SF` value.
+        """
         return SF(((to_int(k.b) + 1023).astype(U64)) << _c(52))
 
     def frexp1(self, x):
-        """(m, e) with x = m * 2**e and m in [1, 2), read from the bits (normal x)."""
+        """(m, e) with x = m * 2**e and m in [1, 2), read from the bits (normal x).
+
+        Args:
+            x: an `SF` value holding normal float64 numbers.
+        Returns:
+            A tuple (m, e) of `SF` values: m has the sign bit cleared, e holds the exponent as a float64.
+        """
         b = x.b
         e = ((b >> _c(52)) & _c(0x7FF)).astype(I64) - 1023
         m = (b & _c((1 << 52) - 1)) | _c(0x3FF0000000000000)

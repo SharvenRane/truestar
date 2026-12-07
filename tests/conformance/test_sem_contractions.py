@@ -8,6 +8,8 @@ bit for bit against an emulation of the documented rule, then recorded as a gold
 """
 
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,8 +23,29 @@ from truestar.compiler import CompiledExecutor
 from truestar.frontend.errors import FrontendError, FrontendShapeError, UnsupportedConstructError
 from truestar.kernel.ordersum import order_free_sum_numpy
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import cpu_acc_ref as R  # noqa: E402  (tests/cpu_acc_ref.py: the CPU contraction contracts, exact)
+
 P60 = 2.0 ** 60
 QNAN = 0x7FC00000
+T24 = 2.0 ** -24
+
+
+@pytest.fixture(params=["float32", "float64"])
+def contract(request, monkeypatch):
+    """The CPU contraction contract of the compiled executor (kernel/cpu_backend.acc_mode): the
+    float32 default of 0.3.1, and TRUESTAR_CPU_ACC=float64, the 0.3.0 contract, whose goldens keep
+    their 0.3.0 digests under the case id with "@float64" appended."""
+    if request.param == "float64":
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    else:
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    return request.param
+
+
+def gid(case_id, contract):
+    """The golden case id of ``case_id`` under ``contract``."""
+    return case_id if contract == "float32" else case_id + "@float64"
 
 
 def f32_bits(t):
@@ -45,6 +68,29 @@ def seq_matmul(a, b):
     for k in range(a.shape[-1]):
         acc = acc + a64[..., :, k:k + 1] * b64[..., k:k + 1, :]
     return acc
+
+
+def cpu_matmul(a, b, contract):
+    """The compiled CPU matmul of float32 (or exactly widened 16 bit) operands under ``contract``,
+    float32: tests/cpu_acc_ref.py (float32: one fma per product, k in order, from +0.0)."""
+    if contract == "float64":
+        return seq_matmul(a, b).float()
+    return torch.from_numpy(R.matmul_array(a.float().numpy(), b.float().numpy()))
+
+
+def flat_conv(x, w, b, stride, padding, dilation, groups):
+    """The float32 contract's conv2d: one float32 accumulator over the flattened (c, u, v), one fma
+    per tap (tests/cpu_acc_ref.py), then the bias added to that float32 value with one rounding."""
+    s = R.conv2d(x.numpy(), w.numpy(), stride, padding, dilation, groups)
+    if b is not None:
+        s = R.add32(s, b.numpy()[None, :, None, None])
+    return torch.from_numpy(s)
+
+
+def cpu_conv(x, w, b, stride, padding, dilation, groups, contract):
+    if contract == "float64":
+        return nested_conv(x, w, b, stride, padding, dilation, groups).float()
+    return flat_conv(x, w, b, stride, padding, dilation, groups)
 
 
 def nested_conv(x, w, b, stride, padding, dilation, groups):
@@ -105,6 +151,32 @@ def nested_conv_transpose(x, w, stride, padding, output_padding, dilation):
             acc_u = acc_u + acc_v
         out = out + acc_u
     return out
+
+
+def flat_conv_transpose32(x, w, stride, padding, output_padding, dilation):
+    """conv_transpose2d (groups 1) under the float32 contract: for output (h, w) one float32
+    accumulator from +0.0 over input channel o (outer), u, v, one fma of x[o, (h + p - u d) / s, ...]
+    and w[o, c, u, v] per term where the divisions are exact and in range; float32 result."""
+    (s0, s1), (p0, p1), (d0, d1) = stride, padding, dilation
+    N, Ci, H, W = x.shape
+    _, Co, KH, KW = w.shape
+    OH = (H - 1) * s0 - 2 * p0 + d0 * (KH - 1) + output_padding[0] + 1
+    OW = (W - 1) * s1 - 2 * p1 + d1 * (KW - 1) + output_padding[1] + 1
+    xn, wn = x.numpy(), w.numpy()
+    acc = np.zeros((N, Co, OH, OW), np.float32)
+    hh = np.arange(OH)[:, None]
+    ww = np.arange(OW)[None, :]
+    for o in range(Ci):
+        for u in range(KH):
+            for v in range(KW):
+                nh, nw = hh + p0 - u * d0, ww + p1 - v * d1
+                ok = (nh % s0 == 0) & (nw % s1 == 0) & (nh >= 0) & (nw >= 0) & (nh // s0 < H) & (nw // s1 < W)
+                ih = np.broadcast_to(np.where(ok, nh // s0, 0), (OH, OW))
+                iw = np.broadcast_to(np.where(ok, nw // s1, 0), (OH, OW))
+                g = xn[:, o][:, ih, iw][:, None]                    # [N, 1, OH, OW]
+                step = R.fma32_array(g, wn[o, :, u, v][None, :, None, None], acc)
+                acc = np.where(np.broadcast_to(ok, acc.shape), step, acc)
+    return torch.from_numpy(acc)
 
 
 def adaptive_windows(n, o):
@@ -331,11 +403,11 @@ def _special_matmul_operands():
         [P60, -P60, 1.0, 0.0],               # sequential: 1
         [1.0, P60, -P60, 0.0],               # sequential: 0 (exact sum 1)
         [P60, 1.0, -P60, 1.0],               # sequential: 1 (exact sum 2)
-        [1.0, 2.0 ** -24, 2.0 ** -24, 0.0],  # float64 accumulation: 1 + 2^-23 (float32 sums give 1)
+        [1.0, 2.0 ** -24, 2.0 ** -24, 0.0],  # float32: 1 (two ties to even); float64 contract: 1 + 2^-23
         [-0.0, -0.0, -0.0, -0.0],            # all products -0: +0
         [nan_a, 1.0, 1.0, 1.0],              # NaN: canonical quiet NaN
         [math.inf, 1.0, 0.0, 0.0],           # inf, inf * 0, -inf
-        [sh.SPECIALS_F32["max"], sh.SPECIALS_F32["max"], -sh.SPECIALS_F32["max"], 0.0],  # float64: no overflow
+        [sh.SPECIALS_F32["max"], sh.SPECIALS_F32["max"], -sh.SPECIALS_F32["max"], 0.0],  # float32: inf; float64: max
         [sh.SPECIALS_F32["min_sub"], sh.SPECIALS_F32["min_sub"], 0.0, 0.0],  # subnormal result exact
     ]
     a = torch.tensor(rows, dtype=torch.float32)
@@ -345,55 +417,68 @@ def _special_matmul_operands():
 
 
 @pytest.mark.semantics("SEM-MATMUL-4", "SEM-MATMUL-6", "SEM-MATMUL-7")
-def test_matmul_cpu_sequential_float64_order_and_specials():
+def test_matmul_cpu_sequential_order_accumulator_and_specials(contract):
     a, b = _special_matmul_operands()
     c = sh.run(mm, a, b, executor="cpu")
-    want = seq_matmul(a, b).float()
+    want = cpu_matmul(a, b, contract)
     nan = torch.isnan(want)
     assert torch.equal(torch.isnan(c), nan)
     assert torch.equal(f32_bits(c)[~nan], f32_bits(want)[~nan])
     assert all(v == QNAN for v in f32_bits(c)[nan].tolist())
     col0 = c[:, 0].tolist()
     assert col0[0] == 1.0 and col0[1] == 0.0 and col0[2] == 1.0       # the order is k = 0, 1, 2, ...
-    assert col0[3] == 1.0 + 2.0 ** -23                                    # float64 accumulator
+    # another order of the same float32 terms gives other bits: k reversed (row 1 gives 1) and
+    # pairwise (a0 + a1) + (a2 + a3) (row 2 gives 0)
+    rev = cpu_matmul(a.flip(-1), b.flip(0), contract)[:, 0].tolist()
+    assert rev[1] == 1.0
+    pair = cpu_matmul(a[:, :2], b[:2], contract) + cpu_matmul(a[:, 2:], b[2:], contract)
+    assert pair[2, 0].item() == 0.0
     assert f32_bits(c[4]).tolist() == [0, 0, 0]                           # +0, never -0
     assert c[6].tolist()[0] == math.inf and math.isnan(c[6, 1]) and c[6, 2] == -math.inf
     big = sh.SPECIALS_F32["max"]
-    assert c[7].tolist() == [big, 0.0, -big]          # max + max - max: the float64 partial 2 max is kept
+    if contract == "float32":
+        assert col0[3] == 1.0                         # float32 accumulator: 1 + 2^-24 is a tie, to even, twice
+        assert c[7].tolist() == [math.inf, 0.0, -big]   # max + max overflows the float32 partial sum
+    else:
+        assert col0[3] == 1.0 + 2.0 ** -23            # float64 accumulator
+        assert c[7].tolist() == [big, 0.0, -big]      # max + max - max: the float64 partial 2 max is kept
+    other = cpu_matmul(a, b, "float64" if contract == "float32" else "float32")
+    assert not same_bits(c[3:4], other[3:4]) and not same_bits(c[7:8], other[7:8])
     assert f32_bits(c[8, :1]).tolist() == [2]
-    sh.golden("matmul/specials", c)
+    sh.golden(gid("matmul/specials", contract), c)
 
 
 @pytest.mark.semantics("SEM-MATMUL-7")
-def test_matmul_cpu_overflow_is_the_correctly_rounded_infinity():
+def test_matmul_cpu_overflow_is_the_correctly_rounded_infinity(contract):
     big = sh.SPECIALS_F32["max"]
     a = torch.tensor([[big, big], [1.0, 2.0]])
     assert sh.run(mm, a, torch.ones(2, 1), executor="cpu").tolist() == [[math.inf], [3.0]]
 
 
 @pytest.mark.semantics("SEM-MATMUL-4", "SEM-MATMUL-5")
-def test_matmul_cpu_rows_independent_of_m_and_tiles():
+def test_matmul_cpu_rows_independent_of_m_and_tiles(contract):
     K, N = 300, 130                       # N crosses the 128 column tile of the vector form
     a, b = sh.seeded(37, K, seed=7), sh.seeded(K, N, seed=8)
-    want = seq_matmul(a, b).float()
+    want = cpu_matmul(a, b, contract)
     full = sh.run(mm, a, b, executor="cpu")
     assert same_bits(full, want)
+    assert not same_bits(full, cpu_matmul(a, b, "float64" if contract == "float32" else "float32"))
     for m in (1, 5):
         part = sh.run(mm, a[:m].contiguous(), b, executor="cpu")
         assert same_bits(part, full[:m])
-    sh.golden("matmul/m37_k300_n130", full)
+    sh.golden(gid("matmul/m37_k300_n130", contract), full)
 
 
 @pytest.mark.semantics("SEM-MATMUL-2", "SEM-MATMUL-5")
-def test_matmul_cpu_batch_broadcast():
+def test_matmul_cpu_batch_broadcast(contract):
     a, b = sh.seeded(2, 1, 4, 3, seed=3), sh.seeded(5, 3, 6, seed=4)
     c = sh.run(mm, a, b, executor="cpu")
     assert c.shape == (2, 5, 4, 6)
-    assert same_bits(c, seq_matmul(a, b).float())
+    assert same_bits(c, cpu_matmul(a, b, contract))
     for i in range(2):
         for j in range(5):
-            assert same_bits(c[i, j], seq_matmul(a[i, 0], b[j]).float())
-    sh.golden("matmul/broadcast", c)
+            assert same_bits(c[i, j], cpu_matmul(a[i, 0], b[j], contract))
+    sh.golden(gid("matmul/broadcast", contract), c)
 
 
 @pytest.mark.semantics("SEM-MATMUL-8")
@@ -408,7 +493,7 @@ def test_matmul_empty_inner_dim_is_zero():
 @pytest.mark.semantics("SEM-MATMUL-6")
 @pytest.mark.parametrize("ex,dt,small,up", [("cpu16", torch.float16, 2.0 ** -11, 2.0 ** -10),
                                             ("cpubf16", torch.bfloat16, 2.0 ** -8, 2.0 ** -7)])
-def test_matmul_16bit_rounds_through_float32(ex, dt, small, up):
+def test_matmul_16bit_rounds_through_float32(ex, dt, small, up, contract):
     # exact sum 1 + half an ulp + 2^-30: the correctly rounded 16 bit value is 1 + ulp, but the
     # float32 rounding drops 2^-30 first and the 16 bit rounding of the tie goes to even, 1
     a = torch.tensor([[1.0, small, 2.0 ** -15]]).to(dt)
@@ -419,10 +504,11 @@ def test_matmul_16bit_rounds_through_float32(ex, dt, small, up):
     c = sh.run(mm, a, b, executor=ex)
     assert c.dtype == dt and c.item() == 1.0
     assert torch.equal(c, exact.float().to(dt))
-    # on seeded data: the float32 rounding of the float64 sum, then the 16 bit rounding
+    # on seeded data: the float32 sum of the contract (the float32 rounding of the float64 sum
+    # under TRUESTAR_CPU_ACC=float64), then the 16 bit rounding
     x, y = sh.seeded(6, 40, seed=9).to(dt), sh.seeded(40, 5, seed=10).to(dt)
     got = sh.run(mm, x, y, executor=ex)
-    assert torch.equal(got, seq_matmul(x, y).float().to(dt))
+    assert torch.equal(got, cpu_matmul(x, y, contract).to(dt))
 
 
 # ============================================================================= linear
@@ -458,21 +544,28 @@ def test_linear_reference_formula():
 
 
 @pytest.mark.semantics("SEM-LINEAR-4")
-def test_linear_cpu_bias_inside_the_one_rounding():
+def test_linear_cpu_bias_after_the_sum(contract):
     x, w, b = sh.seeded(2, 3, 5, seed=16), sh.seeded(4, 5, seed=17), sh.seeded(4, seed=18)
     x[0, 0] = torch.tensor([1.0, 2.0 ** -30, 0.0, 0.0, 0.0])
     x[0, 1] = torch.tensor([P60, 1.0, -P60, 0.0, 0.0])
     w[0] = 1.0
     b[0] = -1.0
     c = sh.run(lin, x, w, b, executor="cpu")
-    want = (seq_matmul(x, w.T) + b.double()).float()
-    assert same_bits(c, want)
-    assert c[0, 0, 0].item() == 2.0 ** -30            # 1 + 2^-30 - 1: the bias joins the float64 sum
-    assert c[0, 1, 0].item() == -1.0                  # P + 1 = P in float64, - P, - 1
+    if contract == "float32":
+        want = torch.from_numpy(R.add32(R.matmul_array(x.numpy(), w.T.numpy()), b.numpy()))
+        assert same_bits(c, want)
+        assert c[0, 0, 0].item() == 0.0               # 1 + 2^-30 is 1 in float32, then - 1
+        # not the 0.3.0 contract's one rounding of the float64 sum and the bias
+        assert not same_bits(c, (seq_matmul(x, w.T) + b.double()).float())
+    else:
+        want = (seq_matmul(x, w.T) + b.double()).float()
+        assert same_bits(c, want)
+        assert c[0, 0, 0].item() == 2.0 ** -30        # 1 + 2^-30 - 1: the bias joins the float64 sum
+    assert c[0, 1, 0].item() == -1.0                  # P + 1 = P (float32 and float64), - P, - 1
     for i in range(2):
         part = sh.run(lin, x[i:i + 1].contiguous(), w, b, executor="cpu")
         assert same_bits(part, c[i:i + 1])
-    sh.golden("linear/bias", c)
+    sh.golden(gid("linear/bias", contract), c)
 
 
 @pytest.mark.semantics("SEM-LINEAR-5")
@@ -675,7 +768,7 @@ def test_attention_window():
 
 
 @pytest.mark.semantics("SEM-ATTENTION-5", "SEM-ATTENTION-6")
-def test_attention_cpu_rows_independent_and_fully_masked_rows():
+def test_attention_cpu_rows_independent_and_fully_masked_rows(contract):
     q, k, v = _qkv(seed=10)
     m = torch.rand(6, 9, generator=torch.Generator().manual_seed(2)) > 0.3
     m[:, 0] = True
@@ -691,7 +784,7 @@ def test_attention_cpu_rows_independent_and_fully_masked_rows():
     assert same_bits(row, c[:, :, 4:5])
     one = sh.run(att_mask, q[:1].contiguous(), kk[:1].contiguous(), vv[:1].contiguous(), m, executor="cpu")
     assert same_bits(one, c[:1])
-    sh.golden("attention/bool_mask", c)
+    sh.golden(gid("attention/bool_mask", contract), c)
     # an additive mask of -inf over a whole row, on the reference
     am = torch.zeros(6, 9)
     am[1] = -math.inf
@@ -699,21 +792,25 @@ def test_attention_cpu_rows_independent_and_fully_masked_rows():
 
 
 @pytest.mark.semantics("SEM-ATTENTION-5")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-5: eager ops.attention returns 0 for a fully masked row")
 def test_attention_fully_masked_row_eager_matches_native():
     q, k, v = sh.seeded(1, 1, 3, 4, seed=1), sh.seeded(1, 1, 3, 4, seed=2), sh.seeded(1, 1, 3, 4, seed=3)
     m = torch.ones(3, 3, dtype=torch.bool)
     m[1] = False
     assert torch.isnan(ops.attention(q, k, v, mask=m)[0, 0, 1]).all()
+    out = ops.attention(q, k, v, mask=m)
+    assert not torch.isnan(out[0, 0, 0]).any() and not torch.isnan(out[0, 0, 2]).any()
+    am = torch.zeros(3, 3)
+    am[1] = -math.inf
+    assert torch.isnan(ops.attention(q, k, v, mask=am)[0, 0, 1]).all()
 
 
 @pytest.mark.semantics("SEM-ATTENTION-6")
-def test_attention_cpu_causal_gqa_window_close_to_reference():
+def test_attention_cpu_causal_gqa_window_close_to_reference(contract):
     q, k, v = _qkv()
     c = sh.run(att_gqa_window, q, k, v, executor="cpu")
     r = sh.run(att_gqa_window, q, k, v)
     assert c.dtype == torch.float32 and (c.double() - r).abs().max() <= 2e-6
-    sh.golden("attention/gqa_causal_window", c)
+    sh.golden(gid("attention/gqa_causal_window", contract), c)
 
 
 @pytest.mark.semantics("SEM-ATTENTION-7")
@@ -755,7 +852,6 @@ def test_conv2d_shapes_and_errors():
 
 
 @pytest.mark.semantics("SEM-CONV2D-3")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-1: stride, padding and dilation are not range checked")
 @pytest.mark.parametrize("stride,padding,dilation", [(0, 0, 1), (-1, 0, 1), (1, -1, 1), (1, 0, 0)])
 def test_conv2d_geometry_range_refused(stride, padding, dilation):
     ref_raises(conv_attrs, z(1, 1, 5, 5), z(1, 1, 3, 3), stride, padding, dilation, 1, cls=FrontendError)
@@ -787,26 +883,61 @@ def _conv_pad_operands():
 
 
 @pytest.mark.semantics("SEM-CONV2D-5")
-def test_conv2d_cpu_nested_order_bias_and_padding():
+def test_conv2d_cpu_order_bias_and_padding(contract):
     x, w, b = _conv_pad_operands()
     c = sh.run(conv_pad, x, w, b, executor="cpu")
-    want = nested_conv(x, w, b, (1, 1), (1, 1), (1, 1), 1).float()
+    want = cpu_conv(x, w, b, (1, 1), (1, 1), (1, 1), 1, contract)
     nan = torch.isnan(want)
     assert torch.equal(torch.isnan(c), nan)
     assert torch.equal(f32_bits(c)[~nan], f32_bits(want)[~nan])
-    assert c[0, 0, 1, 1].item() == 0.0
+    # the planted taps: one float32 accumulator over (c, u, v) gives 1, the nested float64 sums 0
+    assert c[0, 0, 1, 1].item() == (1.0 if contract == "float32" else 0.0)
     assert torch.isnan(c[:, 2, 0]).all() and torch.isnan(c[:, 2, :, 0]).all()
     r = sh.run(conv_pad, x, w, b)
     assert torch.isnan(r[:, 2, 0]).all()
-    sh.golden("conv2d/pad1_nested", torch.where(nan, torch.zeros_like(c), c))
+    sh.golden(gid("conv2d/pad1_nested", contract), torch.where(nan, torch.zeros_like(c), c))
 
 
 @pytest.mark.semantics("SEM-CONV2D-5", "SEM-CONV2D-6")
-def test_conv2d_cpu_strided_dilated_grouped():
+def test_conv2d_cpu_strided_dilated_grouped(contract):
     x, w = sh.seeded(1, 4, 7, 8, seed=24), sh.seeded(4, 2, 3, 2, seed=25)
     c = sh.run(conv_geo, x, w, executor="cpu")
-    assert same_bits(c, nested_conv(x, w, None, (2, 1), (1, 0), (1, 2), 2).float())
-    sh.golden("conv2d/stride_dilation_groups", c)
+    assert same_bits(c, cpu_conv(x, w, None, (2, 1), (1, 0), (1, 2), 2, contract))
+    sh.golden(gid("conv2d/stride_dilation_groups", contract), c)
+
+
+def _conv_order_operands():
+    """Planted taps whose sums depend on the order and on the accumulator (w = 1, 2 channels, 1 x 2
+    kernel, so output (n, 0, 0, 0) sums x[n, 0, 0, 0], x[n, 0, 0, 1], x[n, 1, 0, 0], x[n, 1, 0, 1]
+    in the contract's (c, u, v) order):
+    image 0, [P, -P, 1, 0]: (c, u, v) gives 1; channel innermost (u, v, c), as an im2col over
+    channels last orders it, gives P + 1 = P, - P, + 0 = 0.
+    image 1, [1, T, T, 0] (T = 2^-24): a float32 accumulator gives 1 (ties to even), the float64
+    contract 1 + 2^-23.
+    image 2, [1, P, -P, 1]: (c, u, v) and the nested float64 sums: float32 gives 1, nested float64
+    (1 + P) + (-P + 1) gives 0."""
+    x = torch.zeros(3, 2, 1, 2)
+    x[0, :, 0, :] = torch.tensor([[P60, -P60], [1.0, 0.0]])
+    x[1, :, 0, :] = torch.tensor([[1.0, T24], [T24, 0.0]])
+    x[2, :, 0, :] = torch.tensor([[1.0, P60], [-P60, 1.0]])
+    return x, torch.ones(1, 2, 1, 2)
+
+
+@pytest.mark.semantics("SEM-CONV2D-5")
+def test_conv2d_cpu_flat_order_and_accumulator_pinned(contract):
+    x, w = _conv_order_operands()
+    c = sh.run(conv_bias, x, w, torch.zeros(1), executor="cpu")
+    assert same_bits(c, cpu_conv(x, w, torch.zeros(1), (1, 1), (0, 0), (1, 1), 1, contract))
+    got = c[:, 0, 0, 0].tolist()
+    if contract == "float32":
+        assert got == [1.0, 1.0, 1.0]
+    else:
+        assert got == [1.0, 1.0 + 2 * T24, 0.0]
+    # channel innermost (u, v, c) under the float32 contract: a GEMM over a channels last im2col
+    xl = x.permute(0, 2, 3, 1).reshape(3, 4)
+    chlast = R.matmul_array(xl.numpy(), np.ones((4, 1), np.float32))[:, 0].tolist()
+    assert chlast[0] == 0.0 and got[0] == 1.0
+    sh.golden(gid("conv2d/order_planted", contract), c)
 
 
 # ============================================================================= conv_transpose2d
@@ -825,7 +956,6 @@ def test_conv_transpose2d_shapes_and_errors():
 
 
 @pytest.mark.semantics("SEM-CONV_TRANSPOSE2D-1")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-1: a negative output size is not refused at translation")
 def test_conv_transpose2d_negative_output_refused():
     ref_raises(convt_attrs, z(1, 1, 3, 3), z(1, 1, 3, 3), 1, 3, 0, 1, 1, cls=FrontendShapeError)
 
@@ -839,15 +969,21 @@ def test_conv_transpose2d_reference_formula():
 
 
 @pytest.mark.semantics("SEM-CONV_TRANSPOSE2D-3")
-def test_conv_transpose2d_cpu_bias_after_rounding():
+def test_conv_transpose2d_cpu_bias_after_rounding(contract):
     x, w, b = sh.seeded(2, 2, 3, 4, seed=6), sh.seeded(2, 3, 3, 3, seed=7), sh.seeded(3, seed=8)
     c = sh.run(convt, x, w, b, executor="cpu")
     s = nested_conv_transpose(x, w, (2, 2), (1, 1), (1, 1), (1, 1))
-    want = s.float() + b.float()[None, :, None, None]                 # two roundings
-    assert same_bits(c, want)
     once = (s + b.double()[None, :, None, None]).float()
-    assert not same_bits(c, once)                                      # not the one rounding of conv2d
-    sh.golden("conv_transpose2d/s2_p1_op1", c)
+    if contract == "float32":
+        s32 = flat_conv_transpose32(x, w, (2, 2), (1, 1), (1, 1), (1, 1))
+        want = torch.from_numpy(R.add32(s32.numpy(), b.numpy()[None, :, None, None]))
+        assert same_bits(c, want)                                      # the float32 sum, then + bias
+        assert not same_bits(c, s.float() + b.float()[None, :, None, None])   # not the 0.3.0 bits
+    else:
+        want = s.float() + b.float()[None, :, None, None]             # two roundings
+        assert same_bits(c, want)
+    assert not same_bits(c, once)                                      # not the one rounding of conv2d's 0.3.0 form
+    sh.golden(gid("conv_transpose2d/s2_p1_op1", contract), c)
 
 
 # ============================================================================= max_pool2d
@@ -866,13 +1002,11 @@ def test_max_pool2d_shapes_and_errors():
 
 
 @pytest.mark.semantics("SEM-MAX_POOL2D-1")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-2: a window larger than the padded input gives an empty result")
 def test_max_pool2d_window_larger_than_input_refused():
     ref_raises(maxpool_attrs, z(1, 1, 6, 6), 7, None, 0, cls=FrontendShapeError)
 
 
 @pytest.mark.semantics("SEM-MAX_POOL2D-1")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-1: kernel, stride and padding of max_pool2d are not range checked")
 @pytest.mark.parametrize("k,s,p", [(0, None, 0), (2, 0, 0), (2, None, -1)])
 def test_max_pool2d_geometry_range_refused(k, s, p):
     ref_raises(maxpool_attrs, z(1, 1, 6, 6), k, s, p, cls=FrontendError)
@@ -907,7 +1041,6 @@ def test_max_pool2d_cpu_specials():
 
 
 @pytest.mark.semantics("SEM-MAX_POOL2D-4")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-3: the reference max_pool2d returns the first zero of a tie")
 def test_max_pool2d_reference_zero_tie():
     r = sh.run(maxpool, _maxpool_operands())
     assert f32_bits(r[0, 0, 0, 0].float()).item() == 0
@@ -970,10 +1103,13 @@ def test_adaptive_pool_shapes_and_errors():
 
 
 @pytest.mark.semantics("SEM-ADAPTIVE_AVG_POOL2D-1", "SEM-ADAPTIVE_MAX_POOL2D-1")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-4: output_size 0 raises a raw RuntimeError in the reference")
 def test_adaptive_pool_zero_output_size():
     out = sh.run(aavg_size, z(1, 1, 6, 6), 0)
     assert out.shape == (1, 1, 0, 0)
+    for fn in (aavg_size, amax_size):
+        assert sh.run(fn, z(1, 1, 6, 6), (0, 2)).shape == (1, 1, 0, 2)
+        assert sh.run(fn, z(1, 1, 6, 6), 0, executor="cpu").shape == (1, 1, 0, 0)
+        ref_raises(fn, z(1, 1, 6, 6), -1, cls=FrontendShapeError)
 
 
 @pytest.mark.semantics("SEM-ADAPTIVE_AVG_POOL2D-2", "SEM-ADAPTIVE_MAX_POOL2D-2")
@@ -1026,8 +1162,8 @@ def test_adaptive_max_pool2d_cpu_first_maximum_and_payloads():
 
 
 @pytest.mark.semantics("SEM-ADAPTIVE_MAX_POOL2D-3")
-@pytest.mark.xfail(strict=True, reason="BUG-CON-3: adaptive_max_pool2d returns the first zero of a tie")
-@pytest.mark.parametrize("ex", ["ref", "cpu"])
+@pytest.mark.parametrize("ex", ["ref", pytest.param("cpu", marks=pytest.mark.xfail(
+    strict=True, reason="BUG-CON-3: the compiled adaptive_max_pool2d returns the first zero of a tie"))])
 def test_adaptive_max_pool2d_zero_tie(ex):
     c = sh.run(amax_pool, _amax_operands(), executor=ex)
     assert f32_bits(c[0, 0, 0, 0].float()).item() == 0

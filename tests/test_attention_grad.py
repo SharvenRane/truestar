@@ -201,14 +201,16 @@ def test_triton_reads_a_padded_log_sum_exp():
 
 
 @gpu
-@pytest.mark.parametrize("dtype,f32", [(torch.bfloat16, "x3"), (torch.float32, "x3"), (torch.float32, "ieee")])
-def test_triton_backward_workspace_is_bounded(monkeypatch, dtype, f32):
+@pytest.mark.parametrize("dtype,f32,stored", [(torch.bfloat16, "x3", "1"), (torch.float32, "x3", "1"),
+                                              (torch.float32, "x3", "0"), (torch.float32, "ieee", "1")])
+def test_triton_backward_workspace_is_bounded(monkeypatch, dtype, f32, stored):
     """Peak memory of the backward: the gradients and two float32 rows per head. 16 bit operands and
-    float32 with split products (x3, the default) hold nothing [T, T]; IEEE float32 holds the score
-    gradients of the heads it works on, 64 MiB at most whatever the batch (the stored schedule,
-    compiler/attention_bwd.py)."""
+    float32 under the x3 recompute schedule (TRUESTAR_ATTENTION_X3_STORED=0) hold nothing [T, T];
+    float32 otherwise (IEEE or x3 products) holds the score gradients of the heads it works on,
+    64 MiB at most whatever the batch (the stored schedule, compiler/attention_bwd.py)."""
     from truestar.compiler import attention_bwd as AB
     monkeypatch.setenv("TRUESTAR_ATTENTION_F32", f32)
+    monkeypatch.setenv("TRUESTAR_ATTENTION_X3_STORED", stored)
     B, H, T_, D = 2, 4, 512, 64
     q, k, v, do = (t.float().cuda().to(dtype) for t in _qkvd((B, H, T_, D), seed=2))
     # contiguous like do: an output in another layout is copied once (a q sized workspace_bytes entry)
@@ -225,7 +227,7 @@ def test_triton_backward_workspace_is_bounded(monkeypatch, dtype, f32):
     extra = torch.cuda.memory_stats()["requested_bytes.all.peak"] - base
     assert extra >= 3 * q.numel() * q.element_size()       # the statistic saw the gradients
     ds = AB.ds_heads(T_, B * H, dtype) * T_ * T_ * 4 if AB.stores_ds(dtype, T_) else 0
-    assert (ds > 0) == (dtype == torch.float32 and f32 == "ieee") and ds <= AB.DS_WORKSPACE_BYTES
+    assert (ds > 0) == (dtype == torch.float32 and (f32 == "ieee" or stored == "1")) and ds <= AB.DS_WORKSPACE_BYTES
     assert AB.ds_heads(T_, 4096, torch.float32) * T_ * T_ * 4 <= AB.DS_WORKSPACE_BYTES      # any batch
     assert extra <= 3 * q.numel() * q.element_size() + 2 * B * H * T_ * 4 + ds + 2048, extra
 

@@ -169,3 +169,44 @@ def test_grad_needs_a_scalar_and_known_names():
         truestar.grad(rnn_loss, wrt="weights")
     with pytest.raises(InputError, match="return a float scalar first"):
         truestar.grad(layer, wrt="x")(*_args())
+
+
+def test_match_takes_the_path_free_walk_with_the_same_leaves_and_errors(monkeypatch):
+    """pytree.match without a leaf check walks without building paths (pytree._match_fast) and
+    gives the leaves of the full walk; at any difference the full walk runs and raises the same
+    StructureError (path and message) as with the fast walk off."""
+    from truestar import pytree
+    from truestar.pytree import StructureError
+    calls = []
+    real = pytree._match_fast
+
+    def counted(*a):
+        calls.append(1)
+        return real(*a)
+
+    monkeypatch.setattr(pytree, "_match_fast", counted)
+    is_t = lambda x: isinstance(x, torch.Tensor)     # noqa: E731
+    t = [torch.zeros(1) for _ in range(6)]
+    obj = {"a": [t[0], (t[1], None)], "b": Out(t[2], t[3]), "c": Params(t[4], t[5]), "k": 3}
+    spec = pytree.flatten(obj, is_t)[1]
+    got = pytree.match(spec, obj, is_t)
+    assert calls and len(got) == 6 and all(x is y for x, y in zip(got, t))
+    bad = [dict(obj, a=[t[0]]), dict(obj, a=[t[0], (t[1], t[2])]), dict(obj, b=None), dict(obj, k=4),
+           {k: v for k, v in obj.items() if k != "c"}, dict(obj, z=t[0]), dict(obj, c={"w": t[4], "b": t[5]}),
+           dict(obj, b=Out(t[2], 1.0)), [obj]]
+
+    def error(o):
+        try:
+            pytree.match(spec, o, is_t)
+        except StructureError as e:
+            return type(e), str(e), getattr(e, "path", None)
+        return None
+
+    fast = [error(o) for o in bad]
+    monkeypatch.setattr(pytree, "_match_fast", lambda *a: False)
+    slow = [error(o) for o in bad]
+    assert all(e is not None for e in slow) and fast == slow
+    # a leaf check takes the full walk, with its paths
+    seen = []
+    pytree.match(spec, obj, is_t, check_leaf=lambda p, x, i: seen.append(p))
+    assert seen[0] == "['a'][0]" and len(seen) == 6

@@ -52,6 +52,9 @@ MAX_UNIT_CUTS = 48
 
 @dataclass
 class OutputVerdict:
+    """The verdict on one output of the artifact in one runtime: status, relative and absolute error
+    against float64, the threshold, and how many elements fall outside the derived bound.
+    """
     index: int
     name: str
     shape: List[int]
@@ -64,11 +67,20 @@ class OutputVerdict:
     note: str = ""
 
     def as_dict(self):
+        """The verdict as a dict; non finite floats are made JSON safe.
+
+        Returns:
+            The dict.
+        """
         return {k: (_num(v) if isinstance(v, float) else v) for k, v in vars(self).items()}
 
 
 @dataclass
 class Blame:
+    """The module localization of a conform failure: the module whose own error is over threshold, its
+    ops and graph nodes, and whether the file computes something else (``conversion``) or the runtime
+    computes it wrongly (``runtime``).
+    """
     module: str
     own_error: float
     threshold: float
@@ -81,6 +93,11 @@ class Blame:
     path: List[Dict[str, Any]] = field(default_factory=list)  # descent steps
 
     def as_dict(self):
+        """The blame as a dict; non finite errors are made JSON safe.
+
+        Returns:
+            The dict.
+        """
         d = dict(vars(self))
         d["own_error"] = _num(self.own_error)
         d["conversion_error"] = _num(self.conversion_error) if self.conversion_error is not None else None
@@ -718,9 +735,9 @@ def conform(model: nn.Module, example_inputs, artifact_path: str, *, runtimes: O
         names = R.DEFAULTS.get(art.format, [])
     for n in names:
         if n not in R.RUNTIMES:
-            raise ValueError(f"unknown runtime {n!r}; known: {', '.join(R.RUNTIMES)}")
+            raise ValueError(f"[TS621] unknown runtime {n!r}; known: {', '.join(R.RUNTIMES)}")
         if R.RUNTIMES[n][0] != art.format:
-            raise ValueError(f"runtime {n} runs {R.RUNTIMES[n][0]} files, not {art.format}")
+            raise ValueError(f"[TS621] runtime {n} runs {R.RUNTIMES[n][0]} files, not {art.format}")
     specs = art.input_specs()
     nin = len(flatten_tensors(smp[0]))
     if specs and len(specs) != nin:

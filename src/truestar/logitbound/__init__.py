@@ -186,7 +186,7 @@ def norm_bound(kind: str, d: int, weight: Optional[torch.Tensor] = None, bias: O
     if kind == "layernorm" and bias is not None:
         r += float(bias.detach().to(F64).norm())
     elif kind not in ("layernorm", "rmsnorm"):
-        raise ValueError(f"norm kind is 'layernorm' or 'rmsnorm', got {kind!r}")
+        raise ValueError(f"[TS023] norm kind is 'layernorm' or 'rmsnorm', got {kind!r}")
     return r
 
 
@@ -444,7 +444,7 @@ def check_sites(sites: Sequence[AttnSite], target: str = "fp16", input_bound: Op
         entries: also check q and k entries against the format (unscaled storage of q and k).
     """
     if target not in LIMITS:
-        raise ValueError(f"target is one of {', '.join(LIMITS)}, got {target!r}")
+        raise ValueError(f"[TS023] target is one of {', '.join(LIMITS)}, got {target!r}")
     heads = []
     for s in sites:
         d = s.wq.shape[1]
@@ -455,7 +455,7 @@ def check_sites(sites: Sequence[AttnSite], target: str = "fp16", input_bound: Op
         elif input_bound is not None:
             R = float(input_bound)
         else:
-            raise ValueError(f"{s.name}: no norm in front of the attention, so the input bound R is needed "
+            raise ValueError(f"[TS023] {s.name}: no norm in front of the attention, so the input bound R is needed "
                              "(input_bound=..., the largest 2 norm of a token vector it reads)")
         reach = None
         if s.logits is not None and s.norm is not None:
@@ -494,7 +494,7 @@ def check_module(model: torch.nn.Module, target: str = "fp16", input_bound: Opti
     """
     sites = sites_of(model)
     if not sites:
-        raise ValueError("no attention layer Truestar can read in this model (torch Transformer layers and "
+        raise ValueError("[TS2270] no attention layer Truestar can read in this model (torch Transformer layers and "
                          "Hugging Face q_proj / k_proj decoder layers are read)")
     return check_sites(sites, target, input_bound, entries)
 

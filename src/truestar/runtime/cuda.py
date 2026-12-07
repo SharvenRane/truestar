@@ -127,20 +127,53 @@ class Driver:
             self._fn[canon] = f
 
     def has(self, name: str) -> bool:
+        """True when the library exports the entry point of canonical name ``name``.
+
+        Args:
+            name: a canonical (CUDA) entry point name from the table.
+        """
         return name in self._fn
 
     def raw(self, name: str, *args) -> int:
+        """Call an entry point and return its status code without checking it.
+
+        Args:
+            name: a canonical (CUDA) entry point name from the table.
+            *args: the ctypes arguments of the entry point.
+
+        Returns:
+            The driver status code.
+
+        Raises:
+            DriverUnavailable: TS1590 when the library lacks the entry point.
+        """
         f = self._fn.get(name)
         if f is None:
             raise DriverUnavailable("TS1590", f"{self.kind} driver has no entry point for {name}")
         return f(*args)
 
     def call(self, name: str, *args) -> None:
+        """Call an entry point and raise through ``fail`` on a non zero status.
+
+        Args:
+            name: a canonical (CUDA) entry point name from the table.
+            *args: the ctypes arguments of the entry point.
+
+        Raises:
+            DriverUnavailable: TS1590 when the library lacks the entry point.
+            DeviceOutOfMemory: TS1592 when the status is the out of memory status.
+            DriverError: TS1591 for any other non zero status.
+        """
         st = self.raw(name, *args)
         if st != SUCCESS:
             self.fail(name, st)
 
     def error_name(self, status: int) -> str:
+        """The driver's name for a status (cuGetErrorName), or "status N" when unavailable.
+
+        Args:
+            status: a driver status code.
+        """
         if self.has("cuGetErrorName"):
             p = c_char_p()
             if self.raw("cuGetErrorName", status, byref(p)) == SUCCESS and p.value:
@@ -148,6 +181,16 @@ class Driver:
         return f"status {status}"
 
     def fail(self, name: str, status: int):
+        """Raise the exception for a failed call; never returns.
+
+        Args:
+            name: the entry point that failed, used in the message.
+            status: the non zero status it returned.
+
+        Raises:
+            DeviceOutOfMemory: TS1592 when ``status`` is ``oom_status``.
+            DriverError: TS1591 otherwise, carrying the status and its name.
+        """
         nm = self.error_name(status)
         if status == self.oom_status:
             raise DeviceOutOfMemory("TS1592", f"{name}: {nm} (device out of memory)")
@@ -210,6 +253,7 @@ def driver() -> Driver:
 
 
 def is_available() -> bool:
+    """True when the driver loads and reports at least 1 device; False on DriverUnavailable."""
     try:
         return device_count() > 0
     except DriverUnavailable:
@@ -217,6 +261,7 @@ def is_available() -> bool:
 
 
 def device_count() -> int:
+    """The number of CUDA devices the driver reports (raises DriverUnavailable, TS1590)."""
     d = driver()
     n = c_int()
     d.call("cuDeviceGetCount", byref(n))
@@ -224,6 +269,7 @@ def device_count() -> int:
 
 
 def driver_version() -> Tuple[int, int]:
+    """The CUDA version the driver supports as (major, minor), for example (12, 4)."""
     v = driver().version
     return v // 1000, v % 1000 // 10
 
@@ -269,6 +315,14 @@ class CudaDevice:
         return f"CudaDevice({self.index}, {self.name!r}, sm_{self.capability[0]}{self.capability[1]})"
 
     def attribute(self, attr: int) -> int:
+        """A device attribute (cuDeviceGetAttribute).
+
+        Args:
+            attr: the CUdevice_attribute value, one of the ATTR_ constants.
+
+        Returns:
+            The attribute's value.
+        """
         v = c_int()
         self.drv.call("cuDeviceGetAttribute", byref(v), attr, self.handle)
         return v.value
@@ -289,16 +343,42 @@ class CudaDevice:
         return p.value
 
     def free(self, ptr: int) -> None:
+        """Free memory from ``alloc`` (cuMemFree).
+
+        Args:
+            ptr: the device pointer returned by ``alloc``.
+        """
         self.activate()
         self.drv.call("cuMemFree_v2", CUptr(ptr))
 
     def alloc_async(self, nbytes: int, stream: "Stream") -> int:
+        """Stream ordered device memory (cuMemAllocAsync); at least 1 byte is asked for.
+
+        Args:
+            nbytes: bytes to allocate.
+            stream: the stream the allocation is ordered on.
+
+        Returns:
+            The device pointer as an int.
+
+        Raises:
+            DriverUnavailable: TS1590 when the driver lacks cuMemAllocAsync.
+        """
         self.activate()
         p = CUptr()
         self.drv.call("cuMemAllocAsync", byref(p), max(int(nbytes), 1), c_void_p(stream.handle))
         return p.value
 
     def free_async(self, ptr: int, stream: "Stream") -> None:
+        """Stream ordered free (cuMemFreeAsync).
+
+        Args:
+            ptr: the device pointer to free.
+            stream: the stream the free is ordered on.
+
+        Raises:
+            DriverUnavailable: TS1590 when the driver lacks cuMemFreeAsync.
+        """
         self.activate()
         self.drv.call("cuMemFreeAsync", CUptr(ptr), c_void_p(stream.handle))
 
@@ -310,6 +390,7 @@ class CudaDevice:
         return f.value, t.value
 
     def synchronize(self) -> None:
+        """Block the host until all work in this device's primary context has completed."""
         self.activate()
         self.drv.call("cuCtxSynchronize")
 
@@ -323,6 +404,7 @@ class CudaDevice:
         return self._compute
 
     def copy_stream(self) -> "Stream":
+        """Truestar's copy stream for this device (non blocking, created once)."""
         if self._copy is None:
             with self._stream_lock:
                 if self._copy is None:
@@ -330,9 +412,18 @@ class CudaDevice:
         return self._copy
 
     def new_stream(self) -> "Stream":
+        """A new non blocking stream owned by the caller (destroyed when collected)."""
         return Stream(self)
 
     def event(self, timing: bool = False) -> "Event":
+        """A new event on this device.
+
+        Args:
+            timing: True to create the event with timing, so ``elapsed_ms`` works.
+
+        Returns:
+            The Event.
+        """
         return Event(self, timing=timing)
 
     def load_module(self, image: bytes) -> "Module":
@@ -341,6 +432,18 @@ class CudaDevice:
 
 
 def device(index: int = 0) -> CudaDevice:
+    """The CudaDevice of ``index``, created once per process and cached.
+
+    Args:
+        index: the device ordinal, 0 by default.
+
+    Returns:
+        The cached CudaDevice.
+
+    Raises:
+        DriverUnavailable: TS1590 when the driver cannot be loaded.
+        DriverError: TS1591 when ``index`` is outside [0, device_count()).
+    """
     d = _devices.get(index)
     if d is None:
         drv = driver()
@@ -377,6 +480,7 @@ class Stream:
         return f"Stream(cuda:{self.device.index}, 0x{self.handle:x})"
 
     def synchronize(self) -> None:
+        """Block the host until all work on this stream has completed."""
         self.device.activate()
         self.device.drv.call("cuStreamSynchronize", c_void_p(self.handle))
 
@@ -396,6 +500,14 @@ class Stream:
         self.device.drv.call("cuStreamWaitEvent", c_void_p(self.handle), c_void_p(event.handle), 0)
 
     def record(self, event: Optional["Event"] = None) -> "Event":
+        """Record an event at the current end of this stream.
+
+        Args:
+            event: the event to record; None creates a new one without timing.
+
+        Returns:
+            The recorded Event.
+        """
         ev = event or Event(self.device)
         ev.record(self)
         return ev
@@ -422,18 +534,32 @@ class Event:
         self.recorded = False
 
     def record(self, stream: Stream) -> "Event":
+        """Record this event on ``stream`` and set ``recorded``.
+
+        Args:
+            stream: the stream whose current work the event marks.
+
+        Returns:
+            This event.
+        """
         self.device.activate()
         self.device.drv.call("cuEventRecord", c_void_p(self.handle), c_void_p(stream.handle))
         self.recorded = True
         return self
 
     def synchronize(self) -> None:
+        """Block the host until the work this event marks has completed (also named ``wait``)."""
         self.device.activate()
         self.device.drv.call("cuEventSynchronize", c_void_p(self.handle))
 
     wait = synchronize
 
     def query(self) -> bool:
+        """True when the work this event marks has completed, False when it is still running.
+
+        Raises:
+            DriverError: TS1591 when the driver returns any other status.
+        """
         self.device.activate()
         st = self.device.drv.raw("cuEventQuery", c_void_p(self.handle))
         if st == SUCCESS:
@@ -443,6 +569,14 @@ class Event:
         self.device.drv.fail("cuEventQuery", st)
 
     def elapsed_ms(self, end: "Event") -> float:
+        """Milliseconds from this event to ``end`` (cuEventElapsedTime); both need timing.
+
+        Args:
+            end: the later event.
+
+        Returns:
+            The elapsed time in milliseconds.
+        """
         ms = c_float()
         self.device.drv.call("cuEventElapsedTime", byref(ms), c_void_p(self.handle), c_void_p(end.handle))
         return ms.value
@@ -487,11 +621,27 @@ def copy_dtoh(dst, src: int, stream: Stream, nbytes: Optional[int] = None) -> No
 
 
 def copy_dtod(dst: int, src: int, nbytes: int, stream: Stream) -> None:
+    """Device to device copy, enqueued on ``stream``.
+
+    Args:
+        dst: the destination device pointer.
+        src: the source device pointer.
+        nbytes: bytes to copy.
+        stream: the stream the copy is enqueued on.
+    """
     stream.device.activate()
     stream.device.drv.call("cuMemcpyDtoDAsync_v2", CUptr(dst), CUptr(src), int(nbytes), c_void_p(stream.handle))
 
 
 def memset8(dst: int, value: int, nbytes: int, stream: Stream) -> None:
+    """Set ``nbytes`` bytes at ``dst`` to a byte value, enqueued on ``stream``.
+
+    Args:
+        dst: the destination device pointer.
+        value: the byte value; its low 8 bits are used.
+        nbytes: bytes to set.
+        stream: the stream the memset is enqueued on.
+    """
     stream.device.activate()
     stream.device.drv.call("cuMemsetD8Async", CUptr(dst), ctypes.c_ubyte(value & 0xFF), int(nbytes),
                            c_void_p(stream.handle))
@@ -529,6 +679,9 @@ class PinnedBuffer:
 # ------------------------------------------------------------------------------- modules
 
 class Module:
+    """A PTX or cubin image loaded into a device's context (cuModuleLoadData), unloaded when
+    collected. PTX text without a trailing NUL gets one appended."""
+
     def __init__(self, dev: CudaDevice, image: bytes):
         if isinstance(image, str):
             image = image.encode()
@@ -543,6 +696,17 @@ class Module:
         self._funcs: Dict[str, Function] = {}
 
     def function(self, name: str) -> "Function":
+        """The kernel ``name`` in this module (cuModuleGetFunction), cached per name.
+
+        Args:
+            name: the kernel's symbol name.
+
+        Returns:
+            The Function.
+
+        Raises:
+            DriverError: TS1591 when the module has no such kernel.
+        """
         f = self._funcs.get(name)
         if f is None:
             self.device.activate()
@@ -566,6 +730,8 @@ _ARG_TYPES = {"ptr": c_uint64, "u64": c_uint64, "i64": ctypes.c_int64, "i32": c_
 
 
 class Function:
+    """A kernel of a Module: its name and CUfunction handle, launched with ``launch``."""
+
     def __init__(self, module: Module, name: str, handle: int):
         self.module = module
         self.name = name

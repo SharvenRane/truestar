@@ -52,10 +52,29 @@ def emax(codec: Codec) -> int:
 
 
 def mantissa_bits(codec: Codec) -> int:
+    """The stored fraction bits of an MX element codec.
+
+    Args:
+        codec: the codec (e4m3, e5m2 or e2m1).
+
+    Returns:
+        The bits.
+    """
     return {"e4m3": 3, "e5m2": 2, "e2m1": 1}[codec.name]
 
 
 def element_codec(fmt: str) -> Codec:
+    """The element codec of an MX format (``mxfp8`` means ``mxfp8_e4m3``).
+
+    Args:
+        fmt: the format name.
+
+    Returns:
+        The codec.
+
+    Raises:
+        FormatError: for an unknown format.
+    """
     key = fmt.strip().lower()
     if key == "mxfp8":
         key = "mxfp8_e4m3"
@@ -113,9 +132,15 @@ class MXTensor:
 
     @property
     def codec(self) -> Codec:
+        """The element codec of this tensor's format."""
         return element_codec(self.fmt)
 
     def scales_f64(self) -> torch.Tensor:
+        """The block scales decoded to float64 and repeated over each block.
+
+        Returns:
+            One scale per element along the last dim.
+        """
         return e8m0_decode(self.scale_codes).repeat_interleave(BLOCK, dim=-1)
 
     def dequantize(self) -> torch.Tensor:
@@ -132,6 +157,7 @@ class MXTensor:
         return int((q > mid).sum())
 
     def nbytes(self) -> int:
+        """Bytes as stored: element codes plus one 8 bit scale per block, rounded up to whole bytes."""
         bits = self.codec.bits * self.codes.numel() + 8 * self.scale_codes.numel()
         return (bits + 7) // 8
 

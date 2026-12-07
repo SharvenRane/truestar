@@ -131,6 +131,15 @@ def _tree(n: int, ind: str) -> str:
 
 
 def source(bn: int, bc: int) -> str:
+    """The Triton source of the logprob kernel for a vocabulary block and block count.
+
+    Args:
+        bn: the vocabulary block width (a power of two), summed by a pairwise tree.
+        bc: the number of blocks per row (a power of two), whose partial sums are summed the same way.
+
+    Returns:
+        The kernel source text.
+    """
     return _SRC.format(exp=_fn("exp"), log=_fn("log"), tree_bn=_tree(bn, " " * 8), tree_nc=_tree(bc, " " * 4))
 
 

@@ -54,6 +54,14 @@ class Graph:
         self.nodes: List[tuple] = []
 
     def node(self, key: tuple) -> int:
+        """The id of a node, interning it on first use.
+
+        Args:
+            key: the node's structure as a tuple.
+
+        Returns:
+            The node id; equal keys give equal ids.
+        """
         i = self.ids.get(key)
         if i is None:
             i = len(self.nodes)
@@ -63,34 +71,122 @@ class Graph:
 
     # leaves
     def const(self, bits: int) -> int:
+        """The node of a float32 constant, keyed by its 32 bits.
+
+        Args:
+            bits: the bit pattern.
+
+        Returns:
+            The node id.
+        """
         return self.node(("c", bits & 0xFFFFFFFF))
 
     def leaf(self, *key) -> int:
+        """The node of an input element (a leaf), keyed by its name and indices.
+
+        Args:
+            *key: the leaf's name and indices.
+
+        Returns:
+            The node id.
+        """
         return self.node(("leaf",) + key)
 
     # operations, canonical
     def add(self, a, b):
+        """The node of ``a + b`` (commutative: operands sorted).
+
+        Args:
+            a: the first operand's node id.
+            b: the second operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("add",) + tuple(sorted((a, b))))
 
     def mul(self, a, b):
+        """The node of ``a * b`` (commutative: operands sorted).
+
+        Args:
+            a: the first operand's node id.
+            b: the second operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("mul",) + tuple(sorted((a, b))))
 
     def sub(self, a, b):
+        """The node of ``a - b``.
+
+        Args:
+            a: the first operand's node id.
+            b: the second operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("sub", a, b))
 
     def div(self, a, b):
+        """The node of ``a / b``.
+
+        Args:
+            a: the first operand's node id.
+            b: the second operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("div", a, b))
 
     def fma(self, a, b, c):
+        """The node of ``fma(a, b, c)``, with ``a`` and ``b`` sorted.
+
+        Args:
+            a: the first factor's node id.
+            b: the second factor's node id.
+            c: the addend's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("fma",) + tuple(sorted((a, b))) + (c,))
 
     def ex2(self, a):
+        """The node of ``ex2.approx.f32(a)``.
+
+        Args:
+            a: the operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("ex2", a))
 
     def cvt(self, fmt, a):
+        """The node of a conversion of ``a`` to ``fmt``.
+
+        Args:
+            fmt: the target format.
+            a: the operand's node id.
+
+        Returns:
+            The node id.
+        """
         return self.node(("cvt", fmt, a))
 
     def max(self, a, b):
+        """The node of ``max(a, b)`` as an order free set, nested maxima flattened.
+
+        Args:
+            a: the first operand's node id.
+            b: the second operand's node id.
+
+        Returns:
+            The node id.
+        """
         s = set()
         for x in (a, b):
             n = self.nodes[x]
@@ -101,6 +197,15 @@ class Graph:
         return self.node(("max", frozenset(s)))
 
     def mma(self, acc, products):
+        """The node of one MMA step: an accumulator plus a tuple of products.
+
+        Args:
+            acc: the accumulator's node id.
+            products: the product nodes, in order.
+
+        Returns:
+            The node id.
+        """
         return self.node(("mma", acc, tuple(products)))
 
 
@@ -108,6 +213,11 @@ ZERO16 = ("zero16",)
 
 
 def f32_bits(x: float) -> int:
+    """The 32 bits of ``x`` rounded to float32, as an unsigned int.
+
+    Args:
+        x: the value.
+    """
     return struct.unpack("<I", struct.pack("<f", x))[0]
 
 
@@ -128,6 +238,20 @@ _FLOAT_OK = {"mov.f32", "mul.rn.f32", "sub.rn.f32", "add.rn.f32", "fma.rn.f32", 
 
 
 def parse(ptx: str, fmt: str):
+    """Parse the PTX of the decode kernel into a program and refuse ops outside the declared set.
+
+    Args:
+        ptx: the PTX text.
+        fmt: the half format, ``"f16"`` or ``"bf16"``.
+
+    Returns:
+        The tuple (instructions as (predicate, op, operands, line), label positions, the MMA op name,
+        the conversion op name).
+
+    Raises:
+        ValidationError: TS1603 for a line that does not parse, a flush to zero op, or a float op
+            outside the whitelist.
+    """
     prog, labels, body = [], {}, False
     mma = f"mma.sync.aligned.m16n8k16.row.col.f32.{fmt}.{fmt}.f32"
     cvt = f"cvt.rn.{fmt}x2.f32"
@@ -181,6 +305,18 @@ class Run:
 
     # ---------------------------------------------------------------- value access
     def val(self, th, tok):
+        """The value of an operand: a register, a special register, the shared memory base or an immediate.
+
+        Args:
+            th: the thread.
+            tok: the operand text.
+
+        Returns:
+            An int, a node id or a pair of half nodes.
+
+        Raises:
+            ValidationError: TS1603 for an unset register or an operand that is none of these.
+        """
         tok = tok.strip()
         if tok in th.R:
             return th.R[tok]
@@ -200,6 +336,15 @@ class Run:
         return v
 
     def addr(self, th, tok):
+        """The address of a ``[reg]`` or ``[reg+offset]`` operand.
+
+        Args:
+            th: the thread.
+            tok: the operand text.
+
+        Returns:
+            The address.
+        """
         t = tok.strip()[1:-1]
         if "+" in t:
             a, b = t.split("+")
@@ -207,6 +352,18 @@ class Run:
         return self.val(th, t)
 
     def pair(self, th, tok):
+        """The pair of half nodes in a 32 bit register; the integer 0 stands for two half zeros.
+
+        Args:
+            th: the thread.
+            tok: the operand text.
+
+        Returns:
+            The pair of node ids.
+
+        Raises:
+            ValidationError: TS1603 when the register holds no pair.
+        """
         v = self.val(th, tok)
         if isinstance(v, tuple):
             return v
@@ -280,6 +437,19 @@ class Run:
 
     # ---------------------------------------------------------------- one program (CTA)
     def run_cta(self, cta: int, max_steps: int = 20_000_000):
+        """Execute one CTA symbolically until every thread returns.
+
+        Collectives run only when every lane of the warp (or every thread, for bar.sync) stands on the
+        same instruction.
+
+        Args:
+            cta: the CTA index.
+            max_steps: the step limit.
+
+        Raises:
+            ValidationError: TS1603 for a divergent or predicated collective, a deadlock, the step limit,
+                or a cp.async still in flight at exit.
+        """
         G, p = self.G, self.p
         self.cta = cta
         nb1, nb2 = p["nb1"], p["nb2"]

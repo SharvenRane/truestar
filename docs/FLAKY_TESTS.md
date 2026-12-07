@@ -60,7 +60,26 @@ whose venv has no torchvision.
 | `tests/test_compiler.py::test_symbolic_batch_compiles_once[cpu]`, `tests/test_cpu_vexp.py::test_flat_loop_gelu_uses_gelu32_same_bits` | e | a tape regression (166 misses against 164) and a gelu32 structure check | fixed on their branch (312c8840, 2de7b97d) | 72313683-1796506142-5895 |
 | `tests/test_dataio.py::test_checkpoint_file_checksums_versions_and_atomic_write`, `tests/test_launchpath.py::test_call_env_reads_the_switches`, `tests/test_xvspeed.py::test_cache_key_names_the_fast_functions` | e | a code set, a launch environment tuple and a cache key signature changed on the branch without the test | open for wt/v04-verify | 17231433-1796501204-7347, 17231433-1796506055-14659 |
 | GPU tests after a torch 2.15 `monkeypatch` of `torch.backends` flags (about 15 ids) | c | monkeypatch could not undo the flags under torch 2.15 and left TF32 on in the worker; later tests saw 1e-4 errors | fixed on wt/fixK-h100 (24bb602f, a `backend_flags` fixture) | box K report |
+| `tests/test_dtypes.py::test_cast_to_float8_rounds_to_its_grid`, `::test_float8_inputs_widen_exactly_and_a_cast_rounds_to_the_grid` | a | torch 2.11's float8_e4m3fn cast gives NaN for a finite value past the grid (500.0, 576.0) where torch 2.14.1 saturates to 448; the tests compare with torch's cast and with 448, and Truestar's cast follows torch's | open, known issue of 0.3.0 and 0.3.1 under torch 2.11 (not skipped, not xfailed): 0.4 gives the cast Truestar's own rule (finite values saturate to +-448 on every torch, held commit 86e8b780) | fail on the PC (torch 2.11.0) at the 0.3.0 tree 601c7f404 and at the 0.3.1 branch; pass in public CI run 47727656952 at 67a81ba (torch 2.14.1, ubuntu and windows, Python 3.10 and 3.12); the compat-matrix workflow's torch 2.11 row does not run test_dtypes.py and has no run yet |
 | `tests/test_cookbook.py` (2 recipes) | e | a NumbaPerformanceWarning on every cold compile of a kernel with no parallel loop | fixed on its branch (591428dd) | box E report |
+
+## The 2026-12-07 round (wt/flaky)
+
+Every id below passed 20 of 20 runs alone (one pytest process each, 67a81bae and wt/integ033 18658922)
+on the CPU test box. The kernel log of the box holds 133 OOM kills from 2026-12-05 20:24 to 2026-12-06
+23:41 UTC; matching each queue run's window against them, the failures of these ids fell in runs
+with OOM kills: vision_models 18 of 18, verify_groups 42 of 42, cpu_vexp sweeps 7 of 7, velo 3 of 3,
+sharded_step 2 of 2, rendezvous 1 of 1, first_step_meeting 3 of 3, rangecheck 5 of 6. The examples
+and catch_lying_runtime failures did not follow the kills (7 of 16, 13 of 22).
+
+| test id | class | root cause | fix |
+|---|---|---|---|
+| `test_vision_models.py` (retinanet, maskrcnn, fcn_resnet50 and the other slow compiles), `test_velo.py`, `test_serve_paged.py`, `test_rangecheck.py::test_gemma_on_the_neural_engine_and_in_bfloat16`, `test_cpu_vexp.py::test_vexp32_every_float32` and `::test_gelu32_every_float32` ("worker crashed"); `test_sharded_step.py` and `test_first_call_rendezvous.py` (a rank's exit code -9) | b | the OOM killer: four suites of 14 workers on 123 GB without swap. A cold compile of a slow vision model peaks at 3.8 to 4.3 GB (2.0 to 2.6 GB with its kernels cached) | `host_memory(gb)` marks and the gate of `tests/conftest.py`: a marked test waits, outside its timeout, until MemAvailable minus the marked tests already running on the host covers it plus 2 GB |
+| `test_verify_groups.py` (6 ids) | b | TS1650: the float64 derivation refuses below its 1 GB reserve, in the same overloaded runs | the product guard is right; fewer runs reach it with the gate. The queue should start a suite only with room (below) |
+| every test whose child processes or kernels use the kernel cache | c | 66 modules set TRUESTAR_CACHE_DIR at import, so each xdist worker compiled every kernel into a folder of its own, and a module run alone used `~/.cache/truestar/kernels` | `tests/conftest.py` sets one folder per session before collection (kept when the caller sets one) |
+| `test_cookbook.py::test_script_runs_on_cpu_in_under_a_minute[cookbook/catch_lying_runtime.py]`, `test_examples.py::test_quickstart_trains_verified_and_serves`, `::test_custom_op_on_cpu` | b | a fresh checkout compiles the library's own `cache=True` numba functions once; the queue clones every request fresh, so the first process to call them paid. catch_lying_runtime: 93 s in a fresh clone, 10 s in the same clone after, 5 s with its kernels cached too; `kernel/cpu_shared._impl_contract` alone compiled for 80 to 144 s | `test_examples.run` and `test_cookbook._run` give the child an empty kernel cache and time it again (a new empty kernel cache) when the first run wrote library numba cache files (`tests/library_caches.py`); the limits stay 60 s |
+| `test_first_step_meeting.py::test_a_rank_later_than_the_job_timeout_meets_the_others_before_the_first_collective[pipeline]` | real bug (timing assumption in the product) | a host stall stopped both ranks; rank 0's first look after it found rank 1's heartbeat unchanged and judged it dead ("no heartbeat for 57 s", job timeout 10 s: rank 0 itself had not looked for 47 s) | `_Beats` counts only time the waiting rank watched. Replayed with SIGSTOP of both ranks for 20 s: 0 of 10 passed before, 10 of 10 after; fake clock test in `test_multinode.py` |
+| `test_cpu_vexp.py::test_flat_loop_*`, `test_rangecheck.py::test_observe_and_emulate_hold_only_the_weights_in_use` | e | not on 67a81bae or wt/integ033 (structure checks and a test of other branches) | owned by those branches |
 
 ## Rules for tests (from these causes)
 
@@ -74,3 +93,8 @@ whose venv has no torchvision.
 * A `monkeypatch` that forbids a call traps the function under test, not a helper every record uses.
 * A child process gets the thread pool sizes its own flags ask for (`NUMBA_NUM_THREADS`).
 * On the shared CPU test box, 3 or more concurrent full suites run it out of memory: queue them.
+* A test measured at 1.7 GB of host memory or more carries `host_memory(gb)`.
+* A test module never sets an environment variable at import: the first module a worker imports
+  would set it for every test of that worker. Session wide settings go in `tests/conftest.py`.
+* A timed child starts from a stated cache state (an empty kernel cache of its own), and the one
+  time compile of the library is not part of its time.

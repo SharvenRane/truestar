@@ -20,6 +20,11 @@ written at position N - 1 and fully live). Tools:
   second call); ``truestar_graph``: cp.graphed(); ``truestar_det``: deterministic=True, graphed
   (fixed split KV chunk of DET_KV_CHUNK keys). Every Truestar first call is checked against float64
   by Truestar itself (TRUESTAR_VERIFY default).
+* Output semantics (``--tools static``, on by default): sdpa_graph returns its CUDA graph's own
+  output buffer, overwritten by the next replay. The attention rows time each Truestar graphed side
+  that way too (``truestar_graph_static``, ``truestar_det_static``, ``truestar_lumen_graph_static``:
+  ``cp.graphed(outputs="static")``), and sdpa_graph with a fresh output tensor per call
+  (``sdpa_graph_copy``), the semantics of ``truestar_graph`` (``outputs="ring"``).
 
 Timing: per case, every tool is warmed up, then ``--rounds`` rounds; in each round the tools run in
 a shuffled order, each warmed for about 0.5 s right before its samples; a sample is G calls issued
@@ -52,6 +57,18 @@ warnings.filterwarnings("ignore")
 
 PEAK_GBS = {"L4": 300.0, "RTX 5070 Ti": 896.0, "A10G": 600.0, "T4": 320.0, "L40S": 864.0}
 H, KV, HD, DIM, FFN = 16, 4, 128, 2048, 5632
+# Each Truestar attention side also replayed with outputs="static": the graph's own output buffer,
+# what sdpa_graph returns (its pair with a fresh output tensor is sdpa_graph_copy).
+STATIC_SIDE = {"truestar": "truestar_graph_static", "truestar_det": "truestar_det_static",
+               "truestar_lumen": "truestar_lumen_graph_static"}
+
+
+
+def peak_gbs(gpu_name):
+    """The published DRAM bandwidth of the GPU, by the longest table key in its name ("L4" is in
+    "NVIDIA L40S" too: the first match gave the L40S 300 GB/s and rooflines over 200%)."""
+    keys = [k for k in PEAK_GBS if k in gpu_name]
+    return PEAK_GBS[max(keys, key=len)] if keys else None
 
 
 class DecodeAttn(nn.Module):
@@ -145,13 +162,23 @@ def rel(out, ref):
     return float((out - ref).abs().max() / ref.abs().max().clamp_min(1e-300))
 
 
-def timer_g(call):
-    sync()
-    t0 = time.perf_counter()
-    for _ in range(5):
+def timer_g(call, warm_calls=40, looks=3):
+    """Calls per sample, G: about 5 ms of calls. Estimated on warm calls, the fastest of ``looks``
+    batches of 5 after ``warm_calls`` calls, the same for every tool: a tool whose first calls do
+    one time work (a graph recording its output slots, a lazy tune) once got G from those calls
+    (2026-12-06, S4 on the L40S: every Truestar side G 1 to 10 against 8 to 300 for the baselines,
+    so its samples carried a device sync per one to ten calls the baselines spread over hundreds)."""
+    for _ in range(warm_calls):
         call()
     sync()
-    est = max((time.perf_counter() - t0) / 5, 1e-6)
+    est = float("inf")
+    for _ in range(looks):
+        t0 = time.perf_counter()
+        for _ in range(5):
+            call()
+        sync()
+        est = min(est, (time.perf_counter() - t0) / 5)
+    est = max(est, 1e-6)
     return int(min(2000, max(1, math.ceil(0.005 / est))))
 
 
@@ -355,9 +382,10 @@ def attn_case(B, N, dtype, a, log):
         else:
             tools["truestar_det"] = (lambda gp=gp: gp(xs))
         if "static" in a.tools:     # the graph's own output buffer, as sdpa_graph returns it (no copy)
-            gs = cp.graphed(outputs="static")
-            gs(xs)
-            sname = "truestar_graph_static" if name == "truestar" else "truestar_det_static"
+            with lumen_env(name):
+                gs = cp.graphed(outputs="static")
+                gs(xs)
+            sname = STATIC_SIDE[name]
             info[sname] = {"graph_bitwise": bitwise_same(gs(xs)[0], o1)}
             tools[sname] = (lambda gs=gs: gs(xs))
     # the fastest eager SDPA backend, replayed from a CUDA graph (PyTorch's best mode for one op)
@@ -440,8 +468,10 @@ def main():
     ap.add_argument("--batches", default="1,8")
     ap.add_argument("--contexts", default="1024,2048,4096,8192,16384")
     ap.add_argument("--dtypes", default="bfloat16,float16")
-    ap.add_argument("--tools", default="compile,ro",
-                    help="torch.compile sides: compile (max-autotune), ro (reduce-overhead), static")
+    ap.add_argument("--tools", default="compile,ro,static",
+                    help="compile (max-autotune), ro (reduce-overhead): the torch.compile sides; static: the "
+                    "attention rows also time each graphed side with its graph's own output (Truestar "
+                    "outputs=\"static\", sdpa_graph) and with a fresh one (truestar_graph, sdpa_graph_copy)")
     ap.add_argument("--rounds", type=int, default=20)
     ap.add_argument("--samples", type=int, default=3)
     ap.add_argument("--warm", type=float, default=0.5)
@@ -451,7 +481,7 @@ def main():
     a = ap.parse_args()
     props = torch.cuda.get_device_properties(0)
     name = props.name
-    peak = next((v for k, v in PEAK_GBS.items() if k in name), None)
+    peak = peak_gbs(name)
     print(f"gpu {name} sms {props.multi_processor_count} peak {peak} GB/s torch {torch.__version__}", flush=True)
     rows = []
     for what in a.what.split(","):

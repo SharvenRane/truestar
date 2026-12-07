@@ -48,6 +48,8 @@ Raised by :func:`allocate` when no plan it finds meets the budget on every batch
 
 Args:
     args: the message, as for ValueError.
+Attributes:
+    code: TS2271.
 ```
 
 ## FORMATS

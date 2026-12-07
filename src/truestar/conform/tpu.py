@@ -45,7 +45,8 @@ ELEMENT_WRONG = 1.0 / 16  # one element this far off (in output rms) is wrong at
 
 class TpuBundleError(Exception):
     """TS900: a battery output directory that cannot be read."""
-    pass
+
+    code = "TS900"
 
 
 def _inner_n(case: str) -> int:
@@ -71,6 +72,11 @@ class CaseVerdict:
     issues: List[tuple] = field(default_factory=list)
 
     def as_dict(self):
+        """The verdict as a dict, issues as code and message dicts.
+
+        Returns:
+            The dict.
+        """
         return {"backend": self.backend, "case": self.case, "verdict": self.verdict,
                 "budget": self.budget, "metrics": self.metrics,
                 "issues": [{"code": c, "message": m} for c, m in self.issues]}

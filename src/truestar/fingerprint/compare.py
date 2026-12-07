@@ -35,6 +35,8 @@ class FingerprintFileError(Exception):
         message: the path and why it was refused.
     """
 
+    code = "TS749"
+
 
 def _legacy(doc: dict) -> dict:
     env = dict(doc.get("env", {}))

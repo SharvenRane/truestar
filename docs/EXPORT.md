@@ -67,10 +67,33 @@ truestar export rnn_model.py -o rnn.tstar --static-batch --dynamic xs:0=T --dyna
 ```
 
 ```python
+import torch
+from torch._higher_order_ops.scan import scan
+from truestar.export import export, load
+
+class Gain(torch.nn.Module):
+    def forward(self, batch, extras, *, scale):
+        return {"y": batch["x"] * scale + extras[0], "n": batch["x"].sum(-1)}
+
+class ScanRNN(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.wx, self.wh = torch.nn.Parameter(torch.randn(4, 5)), torch.nn.Parameter(torch.randn(5, 5) * 0.4)
+
+    def forward(self, xs, h0):                       # xs: [T, B, 4], a loop over T
+        def step(h, x):
+            h = torch.tanh(x @ self.wx + h @ self.wh)
+            return h, h.clone()
+        return scan(step, h0, xs)
+
+model, rnn = Gain().eval(), ScanRNN().eval()
+batch, extras, s = {"x": torch.randn(2, 3)}, [torch.randn(2, 3)], torch.full((2, 1), 2.0)
+xs, h0 = torch.randn(6, 2, 4), torch.randn(2, 5)
 res = export(model, (batch, extras), "m.tstar", kwargs={"scale": s})     # nested arguments and keywords
 out = load("m.tstar")(batch, extras, scale=s)                             # the model's own output structure
 res = export(rnn, (xs, h0), "rnn.tstar", dynamic_batch=False,
              dynamic_dims={"xs": {0: "T", 1: "B"}, "h0": {0: "B"}})    # each symbol verified at a second size
+assert [c["name"] for c in res.evidence["checks"]] == ["example", "second_B", "second_T"]
 ```
 
 Dims inside a nested argument are addressed by a dotted path (a dict key, a list or tuple index, a
@@ -78,8 +101,18 @@ dataclass or NamedTuple field), and a symbol may carry a range. A symbol used on
 one symbol, so a mask and the sequence it masks keep one length `T`:
 
 ```python
+import torch
+from truestar.export import export, load
+
+class MaskedSum(torch.nn.Module):
+    def forward(self, x, extras):
+        return (x * extras["mask"].unsqueeze(-1)).sum(1)
+
+model, x, mask = MaskedSum().eval(), torch.randn(2, 6, 4), torch.ones(2, 6)
 res = export(model, (x, {"mask": mask}), "m.tstar",
              dynamic_dims={"x": {1: ("T", 2, 512)}, "extras.mask": {1: "T"}})   # T in [2, 512]
+out = load("m.tstar")(torch.randn(3, 9, 4), {"mask": torch.ones(3, 9)})          # B = 3, T = 9
+assert out.shape == (3, 4)
 ```
 
 ```
@@ -181,6 +214,10 @@ outputs and every input's dim 0 is the batch) and the float64 reference outputs.
 check itself with nothing but the file:
 
 ```python
+import torch
+from truestar.export import export, load
+
+export(torch.nn.Sequential(torch.nn.Linear(8, 4), torch.nn.Tanh()).eval(), torch.randn(2, 8), "model.tstar")
 r = load("model.tstar", executor="cpu", verify_device=True)      # raises DeviceVerificationError on a failure
 print(r.device_report.to_text())
 ```
@@ -340,6 +377,9 @@ truestar, then runs the ONNX files in onnxruntime (CPU) on inputs that take the 
 branch or use another batch size.
 
 ```python
+import os
+import tempfile
+
 import torch
 from truestar.export import export, load
 

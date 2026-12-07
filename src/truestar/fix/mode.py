@@ -212,7 +212,7 @@ def _remedies_of(target: Any) -> List[Remedy]:
         for t in target:
             out.extend(_remedies_of(t))
         return out
-    raise TypeError(f"cannot take remedies from {type(target).__name__}")
+    raise TypeError(f"[TS023] cannot take remedies from {type(target).__name__}")
 
 
 @contextlib.contextmanager
@@ -236,7 +236,7 @@ def patched(target: Any, mechanism: str = "mode") -> Iterator[Union[RemedyMode, 
         ValueError: mechanism is not "mode" or "library".
     """
     if mechanism not in MECHANISMS:
-        raise ValueError(f"mechanism must be one of {MECHANISMS}")
+        raise ValueError(f"[TS023] mechanism must be one of {MECHANISMS}")
     remedies = _remedies_of(target)
     if mechanism == "mode":
         mode = RemedyMode(remedies)
@@ -262,11 +262,13 @@ class Applied:
 
     @property
     def hits(self) -> Counter:
+        """How many calls each remedy replaced so far, keyed by op."""
         if self._lib is not None:
             return self._lib.hits
         return self._state["hits"] if self._state else Counter()
 
     def remove(self) -> None:
+        """Undo the remedies: remove the hooks, the library override and the marker on the model."""
         for h in self._handles:
             h.remove()
         self._handles = []
@@ -297,17 +299,17 @@ def apply(target: Any, model: Optional[nn.Module] = None, mechanism: str = "mode
         ValueError: mechanism is not "mode" or "library", the target holds no verified remedy, or mechanism "mode" is used without a model.
     """
     if mechanism not in MECHANISMS:
-        raise ValueError(f"mechanism must be one of {MECHANISMS}")
+        raise ValueError(f"[TS023] mechanism must be one of {MECHANISMS}")
     remedies = _remedies_of(target)
     if not remedies:
-        raise ValueError("nothing to apply: no verified remedy in the target")
+        raise ValueError("[TS023] nothing to apply: no verified remedy in the target")
     if mechanism == "library":
         lib = LibraryOverride(remedies).install()
         if model is not None:
             model._truestar_remedies = list(remedies)
         return Applied(remedies, mechanism, model, [], lib, None)
     if model is None:
-        raise ValueError("mechanism 'mode' applies to one model: pass model=...")
+        raise ValueError("[TS023] mechanism 'mode' applies to one model: pass model=...")
     state = {"stack": [], "hits": Counter()}
 
     def pre(mod, args, kwargs):

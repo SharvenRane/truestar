@@ -183,11 +183,24 @@ def test_contract32_is_contract_then_the_epilogue(m, kd, n, batched):
     assert np.array_equal(o.view(np.int32), want.view(np.int32)), (m, kd, n, batched)
 
 
-def test_a_product_only_kernel_calls_contract32_with_the_loop_nest_bits(monkeypatch):
-    """The generated kernel of y = a^T b (dW) calls contract32 and gives the plain loop nest's bits
-    (TRUESTAR_CPU_TILE=0) up to the canonical NaN; with an epilogue it keeps contract."""
+def _direct32(src: str, acc: str) -> bool:
+    """Whether src stores a product only output from the register tiles: contract32 under the
+    float64 contract, kernel/cpu_mm32.mm32 into the output itself (not into a buffer for an
+    epilogue) under the float32 contract."""
+    import re
+    if acc == "float64":
+        return "contract32" in src
+    return re.search(r"_mm\.mm32\(\w+, \w+, o\d+, 0,", src) is not None
+
+
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_a_product_only_kernel_calls_contract32_with_the_loop_nest_bits(monkeypatch, acc):
+    """The generated kernel of y = a^T b (dW) calls contract32 (under the float32 contract mm32
+    into the output) and gives the plain loop nest's bits (TRUESTAR_CPU_TILE=0) of its contract up
+    to the canonical NaN; with an epilogue it keeps contract (mm32 into a buffer)."""
     import torch
     from truestar import kernel as K
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     M, N, R = K.sym("M"), 64, K.sym("R")
     a, b = K.buffer("a", (R, M)), K.buffer("b", (R, N))
     i, j, r = K.axis("i", M), K.axis("j", N), K.axis("r", R)
@@ -199,15 +212,19 @@ def test_a_product_only_kernel_calls_contract32_with_the_loop_nest_bits(monkeypa
         fs.append(K.compile(k, "cpu"))
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
     old, new = fs
-    assert "contract32" in new.art.source and "contract32" not in old.art.source
-    assert "contract32" not in K.compile(kr, "cpu").art.source
+    assert _direct32(new.art.source, acc) and not _direct32(old.art.source, acc)
+    assert "_mm." not in old.art.source and "_sh." not in old.art.source
+    with_epilogue = K.compile(kr, "cpu").art.source
+    assert not _direct32(with_epilogue, acc)
+    assert ("_sh.contract(" if acc == "float64" else "_mm.mm32(") in with_epilogue
     g = torch.Generator().manual_seed(4)
     for m, rr in ((96, 64), (7, 33), (130, 5)):
         x, y = torch.randn(rr, m, generator=g), torch.randn(rr, N, generator=g)
         assert torch.equal(old(a=x, b=y).view(torch.int32), new(a=x, b=y).view(torch.int32)), (m, rr)
 
 
-def test_a_product_only_kernel_compiles_without_a_numba_warning(monkeypatch, tmp_path):
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_a_product_only_kernel_compiles_without_a_numba_warning(monkeypatch, tmp_path, acc):
     """contract32's kernel has no parallel loop of its own: it is compiled serial, so numba never
     prints a NumbaPerformanceWarning (examples/cookbook scripts must run with a clean stderr)."""
     import warnings
@@ -215,6 +232,7 @@ def test_a_product_only_kernel_compiles_without_a_numba_warning(monkeypatch, tmp
     import torch
     from truestar import kernel as K
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))     # a cold compile, not a cache hit
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     K.clear_memory_cache()
     M, N, R = K.sym("M"), 32, K.sym("R")
     a, b = K.buffer("a", (R, M)), K.buffer("b", (R, N))
@@ -224,17 +242,19 @@ def test_a_product_only_kernel_compiles_without_a_numba_warning(monkeypatch, tmp
         warnings.simplefilter("always")
         f = K.compile(k, "cpu")
         f(a=torch.randn(9, 40), b=torch.randn(9, N))
-    assert "contract32" in f.art.source and "parallel=False" in f.art.source
+    assert _direct32(f.art.source, acc) and "parallel=False" in f.art.source
     assert not [x for x in w if "Numba" in type(x.message).__name__], [str(x.message)[:200] for x in w]
 
 
-def test_contract32_refuses_non_float32_output(monkeypatch):
+@pytest.mark.parametrize("acc", ["float32", "float64"])
+def test_contract32_refuses_non_float32_output(monkeypatch, acc):
     """A product only kernel whose output is float16 or bfloat16 must not use contract32:
     contract32 writes float32 results, so a narrower output would get wrong values and a
     buffer overrun (E-1)."""
     import torch
     from truestar import kernel as K
     monkeypatch.setenv("TRUESTAR_CPU_TILE", "1")
+    monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
     M, N, R = K.sym("M"), 32, K.sym("R")
     a, b = K.buffer("a", (R, M)), K.buffer("b", (R, N))
     i, j, r = K.axis("i", M), K.axis("j", N), K.axis("r", R)
@@ -242,8 +262,8 @@ def test_contract32_refuses_non_float32_output(monkeypatch):
     for dt in ("float16", "bfloat16"):
         k = K.kernel(f"dw_{dt}", [K.output("y", (i, j), prod, dtype=dt)])
         f = K.compile(k, "cpu")
-        assert "contract32" not in f.art.source, f"{dt} output must not use contract32"
+        assert not _direct32(f.art.source, acc), f"{dt} output must not use contract32"
     k32 = K.kernel("dw_f32", [K.output("y", (i, j), prod)])
     f32 = K.compile(k32, "cpu")
-    assert "contract32" in f32.art.source, "float32 output should use contract32"
+    assert _direct32(f32.art.source, acc), "float32 output should use contract32"
     monkeypatch.delenv("TRUESTAR_CPU_TILE")

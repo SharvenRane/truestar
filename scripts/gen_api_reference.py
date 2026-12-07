@@ -34,6 +34,7 @@ MODULES = [
     ("truestar.optim", "truestar.optim", "optimizers, learning rate schedules and gradient clipping"),
     ("truestar.ops", "truestar.ops", "tensor operations inside a native function"),
     ("truestar.data", "truestar.data", "deterministic data loading, sharding and resume"),
+    ("truestar.rng", "truestar.rng", "keyed random numbers with the same bits on every backend"),
     ("truestar.compiler", "truestar.compiler", "the compiled executor and its verification"),
     ("truestar.models", "truestar.models", "Hugging Face decoder checkpoints built natively"),
     ("truestar.lora", "truestar.lora", "LoRA and QLoRA fine tuning"),
@@ -95,7 +96,25 @@ MODULES = [
     ("truestar.webgpu", "truestar.webgpu", "WebGPU as a truestar check backend"),
     ("truestar.webnn", "truestar.webnn", "WebNN as a truestar check backend, in a headless browser"),
     ("truestar.winml", "truestar.winml", "Windows ML execution providers as truestar check backends"),
+    # packages whose public names live in submodules: a page per submodule
+    ("truestar.engines.engine_port", "truestar.engines.engine_port", "llama.cpp runs compared with the float64 replay"),
+    ("truestar.engines.xport", "truestar.engines.xport", "Flax and Keras ports compared with the PyTorch model"),
+    ("truestar.engines.gguf", "truestar.engines.gguf", "a GGUF file read and dequantized without llama.cpp"),
+    ("truestar.engines.llamacpp", "truestar.engines.llamacpp", "llama.cpp runs as a subprocess, its logits read back"),
+    ("truestar.remote.agreement", "truestar.remote.agreement", "how far two remote runs of one model agree"),
+    ("truestar.remote.qai_hub_backend", "truestar.remote.qai_hub_backend", "Qualcomm AI Hub runs as a check backend"),
+    ("truestar.rlkernels.llama", "truestar.rlkernels.llama", "the small Llama the RL kernel pairs run on"),
+    ("truestar.rotate.hadamard", "truestar.rotate.hadamard", "Hadamard rotations of weights and activations"),
+    ("truestar.rotate.fold", "truestar.rotate.fold", "rotations folded into a model, with an equivalence proof"),
+    ("truestar.rotate.learned", "truestar.rotate.learned", "learned rotations (Cayley parametrization)"),
+    ("truestar.rotate.qerror", "truestar.rotate.qerror", "the quantization error a rotation removes, per layer"),
+    ("truestar.tpu.ieeeint", "truestar.tpu.ieeeint", "IEEE float32 arithmetic on integer arrays, in JAX"),
+    ("truestar.tpu.same_bits", "truestar.tpu.same_bits", "the cross vendor kernel cases written on truestar.tpu.ieeeint"),
 ]
+
+# modules that import an optional dependency when they load (JAX): read from their source with ast,
+# so the page is the same whether or not the dependency is installed
+SOURCE_ONLY = {"truestar.tpu.ieeeint", "truestar.tpu.same_bits"}
 
 _ADDR = re.compile(r" at 0x[0-9a-fA-F]+")
 _HOME = re.compile(r"(?:[A-Za-z]:)?[\\/][^'\"\s]*?[\\/]truestar[\\/]")
@@ -206,8 +225,64 @@ def _import(modname):
         return mod
 
 
+def _source_path(modname):
+    return os.path.join(ROOT, "src", *modname.split(".")) + ".py"
+
+
+def _ast_sig(fn, drop_self=False):
+    import ast
+    args = fn.args
+    for a in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]:
+        if a is not None:
+            a.annotation = None
+    if drop_self and args.args and args.args[0].arg in ("self", "cls"):
+        args.args = args.args[1:]
+    return _clean(f"({ast.unparse(args)})")
+
+
+def _ast_takes(fn):
+    a = fn.args
+    names = [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs] + [x.arg for x in (a.vararg, a.kwarg) if x]
+    return any(n not in ("self", "cls") for n in names)
+
+
+def source_describe(modname):
+    """(module docstring, [entry], [(qualified name, doc, takes arguments)]) for a module in SOURCE_ONLY,
+    read with ast: its public top level functions and classes, and the methods with a docstring."""
+    import ast
+    with open(_source_path(modname), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    entries, rows = [], []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.ClassDef)) or node.name.startswith("_"):
+            continue
+        doc = ast.get_docstring(node)
+        if isinstance(node, ast.FunctionDef):
+            entries.append({"name": node.name, "kind": "function", "sig": _ast_sig(node), "doc": doc, "members": []})
+            rows.append((f"{modname}.{node.name}", doc, _ast_takes(node)))
+            continue
+        bases = [ast.unparse(b) for b in node.bases]
+        kind = "exception" if any(b.endswith(("Error", "Exception")) for b in bases) else "class"
+        init = next((m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__init__"), None)
+        fields = [st.target.id for st in node.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)]
+        sig = _ast_sig(init, drop_self=True) if init else f"({', '.join(fields)})"
+        members = []
+        for m in node.body:
+            if isinstance(m, ast.FunctionDef) and not m.name.startswith("_"):
+                mdoc = ast.get_docstring(m)
+                rows.append((f"{modname}.{node.name}.{m.name}", mdoc, _ast_takes(m)))
+                if mdoc:
+                    members.append((m.name, "method", _ast_sig(m, drop_self=True), mdoc))
+        entries.append({"name": node.name, "kind": kind, "sig": sig, "doc": doc, "members": members})
+        rows.append((f"{modname}.{node.name}", doc, True))
+    return inspect.cleandoc(ast.get_docstring(tree) or ""), entries, rows
+
+
 def describe(modname):
     """(module docstring, [entry]) for one module; an entry is a dict with name, kind, sig, doc, members."""
+    if modname in SOURCE_ONLY:
+        doc, entries, _ = source_describe(modname)
+        return doc, entries
     mod = _import(modname)
     entries = []
     for n in public_names(mod):

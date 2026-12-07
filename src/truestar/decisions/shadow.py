@@ -145,6 +145,8 @@ class Float64Error(RuntimeError):
         args: the message, as for RuntimeError.
     """
 
+    code = "TS005"
+
 
 _PAUSED = threading.local()  # per thread: pausing in one thread never turns the guard off in another
 

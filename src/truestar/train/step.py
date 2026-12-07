@@ -116,7 +116,7 @@ def _resolve_params(model: Program, params) -> List[str]:
     else:
         names = list(params)
     if not names:
-        raise IRError("nothing to train: params is empty")
+        raise IRError("nothing to train: params is empty", code="TS023")
     return names
 
 
@@ -196,40 +196,40 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
     """
     names = _resolve_params(model, params)
     if weights not in ("float32", "bfloat16_sr"):
-        raise IRError(f"weights must be 'float32' or 'bfloat16_sr', not {weights!r}")
+        raise IRError(f"weights must be 'float32' or 'bfloat16_sr', not {weights!r}", code="TS023")
     sr = weights == "bfloat16_sr"
     if sr:
         if amp is None or amp.dtype != torch.bfloat16:
-            raise IRError("weights='bfloat16_sr' stores bfloat16 weights: pass amp=AutocastPolicy(torch.bfloat16)")
+            raise IRError("weights='bfloat16_sr' stores bfloat16 weights: pass amp=AutocastPolicy(torch.bfloat16)", code="TS023")
         if param_group or data_parallel or clip_grad_norm is not None:
-            raise IRError("weights='bfloat16_sr' does not support param_group, data_parallel or clip_grad_norm yet")
+            raise IRError("weights='bfloat16_sr' does not support param_group, data_parallel or clip_grad_norm yet", code="TS2230")
     if scaler == "auto":
         scaler = LossScaler() if amp is not None and amp.dtype == torch.float16 else None
     if scaler is not None and not scaler.enabled:
         scaler = None
     if scaler is not None and amp is None:
-        raise IRError("loss scaling needs a mixed precision policy (amp=AutocastPolicy(...))")
+        raise IRError("loss scaling needs a mixed precision policy (amp=AutocastPolicy(...))", code="TS023")
     missing = [n for n in names if n not in model.param_data]
     if missing:
-        raise IRError(f"{model.name} has no param(s) {missing}; params: {sorted(model.param_data)}")
+        raise IRError(f"{model.name} has no param(s) {missing}; params: {sorted(model.param_data)}", code="TS023")
     if sr:
         bad = [n for n in names if model.param_data[n].dtype != torch.float32]
         if bad:
-            raise IRError(f"weights='bfloat16_sr' starts from float32 params; {bad} are not float32")
+            raise IRError(f"weights='bfloat16_sr' starts from float32 params; {bad} are not float32", code="TS023")
         model = _low_params(model, names, torch.bfloat16)
     initial = {n: model.param_data[n].detach().clone() for n in names}
     if amp is not None and not sr:
         low = [n for n in names if initial[n].dtype != torch.float32]
         if low:
             raise IRError(f"mixed precision keeps float32 master weights, but {low} are "
-                          f"{[str(initial[n].dtype) for n in low]}; import a float32 model")
+                          f"{[str(initial[n].dtype) for n in low]}; import a float32 model", code="TS023")
 
     g, target_names, n_fwd = loss_and_grad(model, loss, names, amp, scaled=scaler is not None)
     copies: Dict[str, str] = {}
     if weight_copies:
         if amp is None or sr or param_group or data_parallel:
             raise IRError("weight_copies needs a mixed precision policy with float32 master weights, without "
-                          "param_group or data_parallel")
+                          "param_group or data_parallel", code="TS2230")
         g, copies = _weight_copies(g, names, amp.dtype)
     layout = None
     if param_group:
@@ -288,7 +288,7 @@ def build_train_step(model: Program, loss: Loss, optimizer: Optimizer,
     # same either way; only the order of the nodes differs.
     late = scaler is None and clip_grad_norm is None
     if not monitor and not late:
-        raise IRError("monitor=False needs scaler=None and clip_grad_norm=None: a loss scaler and a clip "
+        raise IRError("[TS2230] monitor=False needs scaler=None and clip_grad_norm=None: a loss scaler and a clip "
                       "read the gradient norm or the non finite flag")
     if not late:
         if scaler is None:

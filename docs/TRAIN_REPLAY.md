@@ -8,7 +8,18 @@ the same bits. The recorder records a run so any step can be rewound to, replaye
 branched, and a step that does not replay is a fault.
 
 ```python
+import torch
+from torch.export import Dim
+from truestar import ir, train as T
 from truestar.trainreplay import TrainReplay, diff
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(6, 16), torch.nn.Tanh(), torch.nn.Linear(16, 3)).double().eval()
+prog = ir.import_module(model, (torch.randn(2, 6, dtype=torch.float64),), dynamic_shapes=({0: Dim("B", max=64)},))
+trainer = T.Trainer(T.build_train_step(prog, T.MSE(), T.AdamW(1e-2), model), lr=1e-2)
+trainer_with_half_lr = T.Trainer(T.build_train_step(prog, T.MSE(), T.AdamW(1e-2), model), lr=5e-3)
+loader = [(torch.randn(8, 6, dtype=torch.float64), torch.randn(8, 3, dtype=torch.float64)) for _ in range(60)]
+
 tm = TrainReplay(trainer, "runs/a", snapshot_every=10)     # a truestar.train.Trainer
 for x, y in loader:
     tm.step(x, y)

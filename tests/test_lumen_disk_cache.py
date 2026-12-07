@@ -18,6 +18,7 @@ EPI = g32.Epilogue(bias=True, relu=True)
 def _cache(tmp_path, monkeypatch):
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv("TRUESTAR_LUMEN_DISK_CACHE", raising=False)
+    monkeypatch.setenv("TRUESTAR_AOT", "0")
     yield tmp_path
 
 
@@ -125,7 +126,8 @@ def test_a_new_process_reuses_the_builds_and_the_winner_with_the_same_bits(tmp_p
     src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
-    env = dict(os.environ, PYTHONPATH=src, TRUESTAR_CACHE_DIR=str(tmp_path / "cache"))
+    env = dict(os.environ, PYTHONPATH=src, TRUESTAR_CACHE_DIR=str(tmp_path / "cache"),
+               TRUESTAR_AOT="0")     # the disk cache, not the shipped entries (test_aotlib.py)
     env.pop("TRUESTAR_LUMEN_DISK_CACHE", None)
     runs = []
     for _ in range(2):

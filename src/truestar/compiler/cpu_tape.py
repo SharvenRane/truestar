@@ -28,6 +28,9 @@ kernel step, the numba kernel, the numpy arrays it reads and its output arrays, 
   call; a scalar input of a kernel (shape ()) is passed as its one element view, as ``Step.run``
   passes it, and a scalar result is given shape () as ``Step.run`` gives it;
 * every other step runs as it does in the ordinary loop (``Step.run``), in the same order;
+* a training step's non finite flag (``Plan.finite_flag``, set by ``truestar.fit`` for the flag of
+  ``train.optim.monitor``) and the kernels only it reads run after the other steps, and only when
+  the loss or the norm is not finite: when both are, the flag is False (:func:`_flag_cone`);
 * a plan constant (a weight) a kernel reads is passed as its numpy view found once, while it is
   the same tensor with the same storage address, shape, strides and dtype (checked at the start
   of every replay; a call where one is not replays the steps as recorded, reading every constant
@@ -48,6 +51,7 @@ tapes off."""
 
 from __future__ import annotations
 
+import math
 import os
 from bisect import bisect_right
 from typing import Any, Dict, List, Optional
@@ -84,7 +88,7 @@ class Tape:
     holds the same ops as replayed while the constants hold, with (8, ...) and (9, ...) for kernel
     launches whose arguments are all arrays found once (:func:`_lean_ops`)."""
 
-    __slots__ = ("ops", "kept", "spans", "starts", "lock", "serial", "lean", "preset", "consts")
+    __slots__ = ("ops", "kept", "spans", "starts", "lock", "serial", "lean", "preset", "consts", "cone")
 
     def __init__(self):
         import threading
@@ -97,6 +101,9 @@ class Tape:
         self.lean: Optional[List[tuple]] = None   # the ops as replayed while the constants hold (_lean_ops)
         self.preset: List[tuple] = []        # (slot, value) of every op (2, ...): put before the others
         self.consts: List[tuple] = []        # (slot, tensor, address, shape, strides, dtype) read as arrays
+        # (lean ops, finite slots, flag result slot, flag bool slot, result dtype) of a deferred flag
+        # (:func:`_flag_cone`); its ops are not in ``lean``
+        self.cone: Optional[tuple] = None
 
 
 def _lean(st, env):
@@ -182,6 +189,22 @@ def _kernel_entry(st, env, rt, out_slots, tape: Tape, kept_ids: Dict[int, np.nda
     return kern, specs, ospec, syms
 
 
+def _flag_entry(st, env, kept_ids: Dict[int, np.ndarray]):
+    """(kernel, argument specs, numpy dtype, symbols) of a numba kernel with one scalar result whose
+    bool (result != 0, ``true_slot``) the step also gives, on its lean path: the monitor's non
+    finite flag of a training step, a program output (``_kernel_entry`` takes such a kernel only
+    when neither value is one). None otherwise."""
+    if type(st).__name__ != "KernelStep" or not st.scalar or st.true_slot is None:
+        return None
+    got = _lean(st, env)
+    if got is None:
+        return None
+    (pos, outs, syms, kern, _), scal = got
+    if len(st.ck.kernel.outputs) != 1 or outs[0][0] != (1,):
+        return None
+    return kern, _in_specs(st, env, pos, scal, kept_ids), outs[0][1], syms
+
+
 def _multi_entry(st, env, out_slots, kept_ids: Dict[int, np.ndarray]):
     """(kernel, argument specs, per output (slot, shape, numpy dtype, has axes, kept), symbols) of
     a numba kernel with several outputs (MultiKernelStep) on its lean path, or None (it then runs
@@ -229,6 +252,17 @@ def build(plan, env: List[Any], rt) -> Tape:
 
     for st in plan.steps:
         e = _kernel_entry(st, env, rt, out_slots, tape, kept_ids)
+        fl = _flag_entry(st, env, kept_ids) if e is None else None
+        if fl is not None:
+            # a new result array on every call (it may be a program output), as KernelStep.run
+            kern, specs, dt, syms = fl
+            arrays = _arrays(specs, env)
+            arr = np.empty((1,), dtype=dt)
+            kern(*arrays, arr, *syms)
+            env[st.out] = t = torch.from_numpy(arr.reshape(()))
+            env[st.true_slot] = t != 0
+            tape.ops.append((10, _entry(kern, [*arrays, arr, *syms]), specs, dt, syms, st.out, st.true_slot))
+            continue
         m = _multi_entry(st, env, out_slots, kept_ids) if e is None else None
         if m is not None:
             kern, specs, oss, syms = m
@@ -354,11 +388,118 @@ def build(plan, env: List[Any], rt) -> Tape:
         tape.ops.append((1, _entry(kern, [*arrays, arr, *syms]), specs, ospec, syms, st.out))
     tape.spans = sorted(set(spans))
     tape.starts = [lo for lo, _ in tape.spans]
-    _lean_ops(tape, plan)
+    _lean_ops(tape, plan, _flag_cone(tape, plan, env))
     return tape
 
 
-def _lean_ops(tape: Tape, plan) -> None:
+def _step_reads(st) -> Optional[List[int]]:
+    """The slots a plan step reads (as :func:`_reads` counts them), or None for a step kind it
+    does not know."""
+    name = type(st).__name__
+    if name == "AdapterStep":
+        return [st.src]
+    if name == "DimScalarStep":
+        return []
+    if name in ("KernelStep", "MultiKernelStep", "ImplStep", "IndexStep", "CreateStep", "IntStep"):
+        got = [s for s in st.in_slots if s is not None]
+        if name == "IndexStep" and st.lse_slot is not None:
+            got.append(st.lse_slot)
+        return got
+    return None
+
+
+def _step_writes(st) -> List[int]:
+    """The slots a plan step writes (as :func:`_written` collects them)."""
+    got = []
+    for name in ("out", "dst", "true_slot", "lse_slot"):
+        s = getattr(st, name, None)
+        if s.__class__ is int:
+            got.append(s)
+    for s in getattr(st, "outs", None) or ():
+        if s.__class__ is int:
+            got.append(s)
+        elif s.__class__ is tuple:
+            got.extend(x for x in s if x.__class__ is int)
+    return list(dict.fromkeys(got))
+
+
+def _flag_cone(tape: Tape, plan, env: List[Any]) -> Optional[tuple]:
+    """(op indices, finite slots, flag op index) of the deferred flag of ``plan.finite_flag``, or None.
+
+    ``plan.finite_flag = (f, (i, ...))`` (set by ``truestar.fit`` for a step whose non finite flag
+    comes from ``train.optim.monitor``) states: when outputs i, ... are finite scalars, output f is
+    False. The monitor's flag is True exactly when the loss or an entry of a gradient is not finite,
+    and the reported norm is the square root of a sum of the squares of every entry of the same
+    gradients (each square rounded, then added; every term is at least 0): a finite norm has finite
+    terms, so every entry is finite (an infinite or NaN entry gives an infinite or NaN square), and
+    with a finite loss the flag is False. A finite entry whose square overflows gives an infinite
+    norm, and then the flag is computed.
+
+    The cone is the kernel steps whose results only the flag reads: the flag's own kernel (one bool
+    result, op 10) and, repeatedly, every kernel step (op 1) whose results are read only by steps of
+    the cone and are no program output (a gradient's row flags). A replay runs the other ops first,
+    in their order, then reads the finite outputs: all finite, the flag is the kernel's result for
+    False (a float 0.0 and its bool), else the cone's ops run, in their order. Their inputs hold the
+    same values then: every op after the cone's earliest one, the cone's excepted, launches a kernel
+    into buffers of its own (ops 1, 2, 5, 7, 10), and a tape frees no slot."""
+    spec = getattr(plan, "finite_flag", None)
+    if spec is None or len(tape.ops) != len(plan.steps):
+        return None
+    fi, fins = spec
+    outs = list(plan.out_slots)
+    if not (0 <= fi < len(outs)) or not fins or any(not (0 <= j < len(outs)) or j == fi for j in fins):
+        return None
+    flag = outs[fi]
+    reads, writes = [], []
+    for st in plan.steps:
+        r = _step_reads(st)
+        if r is None:
+            return None
+        reads.append(r)
+        writes.append(_step_writes(st))
+    writer: Dict[int, int] = {}
+    for i, w in enumerate(writes):
+        for s in w:
+            if writer.get(s, i) != i:
+                return None
+            writer[s] = i
+    readers: Dict[int, set] = {}
+    for i, r in enumerate(reads):
+        for s in r:
+            readers.setdefault(s, set()).add(i)
+    f = writer.get(flag)
+    if f is None or tape.ops[f][0] != 10 or tape.ops[f][6] != flag or outs.count(flag) != 1 \
+            or readers.get(flag) or tape.ops[f][5] in outs or readers.get(tape.ops[f][5]):
+        return None
+    out_set = set(outs)
+    fin_slots = tuple(outs[j] for j in fins)
+    for s in fin_slots:
+        v = env[s]
+        if type(v) is not torch.Tensor or v.dim() != 0 or not v.is_floating_point() or writer.get(s) is None:
+            return None
+    cone = {f}
+    grown = True
+    while grown:
+        grown = False
+        for p in range(len(plan.steps)):
+            if p in cone or tape.ops[p][0] != 1 or not writes[p]:
+                continue
+            if any(w in out_set for w in writes[p]):
+                continue
+            rs = [readers.get(w, set()) for w in writes[p]]
+            if all(r and r <= cone for r in rs):
+                cone.add(p)
+                grown = True
+    first = min(cone)
+    for j in range(first, len(tape.ops)):
+        if j not in cone and tape.ops[j][0] not in (1, 2, 5, 7, 10):
+            return None
+    if any(writer[s] in cone for s in fin_slots):
+        return None
+    return cone, fin_slots, f
+
+
+def _lean_ops(tape: Tape, plan, cone: Optional[tuple] = None) -> None:
     """The ops a replay runs while the plan's constants are the tensors the tape was made with
     (:func:`consts_hold`), each with the same kernel, arguments and order as ``tape.ops``:
 
@@ -372,7 +513,9 @@ def _lean_ops(tape: Tape, plan) -> None:
       axes, symbols, out slot).
 
     A call whose constants do not hold (a constant replaced, or its tensor given other storage,
-    shape, strides or dtype) replays ``tape.ops`` as they were recorded."""
+    shape, strides or dtype) replays ``tape.ops`` as they were recorded.
+
+    ``cone`` (:func:`_flag_cone`): the lean forms of its ops go into ``tape.cone``, not ``lean``."""
     ins = frozenset(plan.in_slots)
     tmpl = plan.template
     T = torch.Tensor
@@ -407,8 +550,11 @@ def _lean_ops(tape: Tape, plan) -> None:
                 res.append(sp)
         return res
 
-    lean: List[tuple] = []
-    for op in tape.ops:
+    main: List[tuple] = []
+    deferred: List[tuple] = []
+    members = cone[0] if cone is not None else ()
+    for i, op in enumerate(tape.ops):
+        lean = deferred if i in members else main
         k = op[0]
         if k == 2:
             tape.preset.append((op[1], op[2]))
@@ -428,11 +574,14 @@ def _lean_ops(tape: Tape, plan) -> None:
         if k == 5:
             lean.append(op[:2] + (lean_specs(op[2]),) + op[3:])
             continue
-        if k == 7:
+        if k in (7, 10):
             lean.append(op[:2] + (lean_specs(op[2]),) + op[3:])
             continue
         lean.append(op)
-    tape.lean = lean
+    tape.lean = main
+    if cone is not None:
+        f = tape.ops[cone[2]]
+        tape.cone = (deferred, cone[1], f[5], f[6], f[3])
 
 
 def _written(plan) -> frozenset:
@@ -837,13 +986,29 @@ def run(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
 
 
 def _replay(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
-    from_numpy = torch.from_numpy
     ops = tape.lean
+    cone = None
     if ops is not None and consts_hold(tape, env):
         for s, v in tape.preset:
             env[s] = v
+        cone = tape.cone
     else:
         ops = tape.ops
+    _run_ops(ops, env, rt)
+    if cone is not None:
+        deferred, fins, out, ts, dt = cone
+        if all(math.isfinite(env[s].item()) for s in fins):
+            # the flag kernel's result for False (_flag_cone): 0.0, and its bool (as ``t != 0``
+            # gives it: shape (), bool), each new on every call as the kernel's
+            env[out] = torch.from_numpy(np.zeros((1,), dtype=dt).reshape(()))
+            env[ts] = torch.from_numpy(np.zeros((1,), dtype=np.bool_).reshape(()))
+        else:
+            _run_ops(deferred, env, rt)
+    return own_outputs(tape, [env[s] for s in plan.out_slots])
+
+
+def _run_ops(ops, env: List[Any], rt) -> None:
+    from_numpy = torch.from_numpy
     for op in ops:
         k = op[0]
         if k == 8:
@@ -875,6 +1040,13 @@ def _replay(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
             env[out] = ospec[1]
             env[ts] = tt
             continue
+        if k == 10:
+            _, kern, specs, dt, syms, out, ts = op
+            arr = np.empty((1,), dtype=dt)
+            kern(*_arrays(specs, env), arr, *syms)
+            env[out] = t = from_numpy(arr.reshape(()))
+            env[ts] = t != 0
+            continue
         if k == 6:
             np.copyto(op[4], op[3], casting="unsafe")
             env[op[2]] = op[5]
@@ -903,7 +1075,6 @@ def _replay(tape: Tape, plan, env: List[Any], rt) -> List[torch.Tensor]:
         else:
             kern(*arrays, arr, *syms)
             env[out] = ospec[1]
-    return own_outputs(tape, [env[s] for s in plan.out_slots])
 
 
 def own_outputs(tape: Tape, outs: List[torch.Tensor]) -> List[torch.Tensor]:

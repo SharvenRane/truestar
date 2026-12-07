@@ -255,7 +255,7 @@ def gemm(a: torch.Tensor, b: torch.Tensor, g: Gemm, layer: str = "", which: str 
             from ..quant.formats import QuantAct, QuantWeight, parse
 
             if g.a != g.b:
-                raise ValueError("the Truestar FP8 kernel needs one element format for both operands")
+                raise ValueError("[TS023] the Truestar FP8 kernel needs one element format for both operands")
             ac, as_ = _fp8_rows(a, g.a) if g.a_scale == "row" else _fp8_tensor(a, g.a)
             if g.a_scale != "row":
                 as_ = as_.reshape(1).expand(M).contiguous()
@@ -306,7 +306,7 @@ def gemm(a: torch.Tensor, b: torch.Tensor, g: Gemm, layer: str = "", which: str 
         fmt = f"{g.a} cublas" + (" (forward weight)" if g.b == "fwd" else "")
         out = dt
     else:
-        raise ValueError(f"unknown element format {g.a!r}")
+        raise ValueError(f"[TS023] unknown element format {g.a!r}")
     rec = None
     if record:
         a64, b64 = a.detach().to(F64), b.detach().to(F64)
@@ -349,7 +349,7 @@ def quantize_dequantize(w: torch.Tensor, scheme: str) -> torch.Tensor:
         w64 = w.detach().to(F64)
         N, K = w64.shape
         if N % 16 or K % 16:
-            raise ValueError("nvfp4_2d needs both dims multiples of 16")
+            raise ValueError("[TS023] nvfp4_2d needs both dims multiples of 16")
         ts = (w64.abs().amax() / (E4M3.max_finite * E2M1.max_finite)).to(torch.float32).to(F64)
         tiles = w64.reshape(N // 16, 16, K // 16, 16).abs().amax(dim=(1, 3))
         bcode = E4M3.encode(torch.where(ts > 0, tiles / E2M1.max_finite / ts, torch.zeros_like(tiles)))
@@ -358,7 +358,7 @@ def quantize_dequantize(w: torch.Tensor, scheme: str) -> torch.Tensor:
         c = E2M1.encode(torch.where(full > 0, w64 / torch.where(full > 0, full, torch.ones_like(full)),
                                     torch.zeros_like(w64)))
         return E2M1.decode(c) * full
-    raise ValueError(f"unknown scheme {scheme!r}")
+    raise ValueError(f"[TS023] unknown scheme {scheme!r}")
 
 
 def transpose_consistency(w: torch.Tensor, scheme: str) -> Tuple[int, float]:

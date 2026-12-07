@@ -74,6 +74,18 @@ class LayerResult:
         error: the error text when the module raised, "" by default.
         bias: a dict with the result of the lean test (errors that lean one way), or None.
         ill_conditioned: a dict describing an ill conditioned module, or None.
+    Example:
+        import torch
+        import truestar
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        report = truestar.check(model, torch.randn(3, 4), backends=["cpu"])
+        layers = report.results[0].layers
+        assert all(isinstance(layer, truestar.LayerResult) for layer in layers)
+        assert [layer.type_name for layer in layers if layer.is_leaf] == ["Linear", "ReLU", "Linear"]
+        assert all(layer.status == "ok" for layer in layers)
+        print([(layer.name, layer.status) for layer in layers])
     """
 
     key: str
@@ -156,6 +168,17 @@ class BackendResult:
         stack: a dict describing the compiler or runtime stack of this backend, or None.
         extra: further facts of the backend, a dict (default empty).
         precision: a dict about the precision of the run, or None.
+    Example:
+        import torch
+        import truestar
+
+        torch.manual_seed(0)
+        report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+        result = report.results[0]
+        assert isinstance(result, truestar.BackendResult)
+        assert result.backend.name == "cpu" and result.status == "ok"
+        assert result.first_divergent is None and result.codes == []
+        print(result.status, len(result.layers), "layer(s)")
     """
 
     backend: Backend
@@ -253,6 +276,18 @@ class CheckReport:
         skipped: (backend name, reason) pairs for backends that did not run.
         notes: report level remarks, a list of strings (default empty).
         issues: report level issues, not tied to one backend (default empty).
+    Example:
+        import json
+
+        import torch
+        import truestar
+
+        torch.manual_seed(0)
+        report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+        assert isinstance(report, truestar.CheckReport)
+        assert report.model_name == "Linear" and report.status == "ok" and report.skipped == []
+        assert json.loads(report.to_json())["model"] == "Linear"
+        print(report.to_text().splitlines()[0])
     """
 
     model_name: str
@@ -270,7 +305,17 @@ class CheckReport:
 
     @property
     def codes(self) -> List[str]:
-        """The distinct issue codes of the whole report, in the order they were raised."""
+        """The distinct issue codes of the whole report, in the order they were raised.
+
+        Example:
+            import torch
+            import truestar
+
+            torch.manual_seed(0)
+            report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+            assert report.codes == []                       # nothing diverged, so no TS010
+            print(report.codes)
+        """
         return _unique(i.code for i in self.all_issues)
 
     @property
@@ -284,6 +329,14 @@ class CheckReport:
         Returns:
             A dict with ``dtype`` as a name without the "torch." prefix and ``skipped`` as a list of backend and
             reason pairs.
+        Example:
+            import torch
+            import truestar
+
+            torch.manual_seed(0)
+            d = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).as_dict()
+            assert d["model"] == "Linear" and d["codes"] == [] and d["skipped"] == []
+            print(d["status"])
         """
         return {
             "model": self.model_name,
@@ -302,6 +355,16 @@ class CheckReport:
 
         Returns:
             ``json.dumps`` of ``as_dict()`` with indent 2; values JSON cannot encode are written with ``str``.
+        Example:
+            import json
+
+            import torch
+            import truestar
+
+            torch.manual_seed(0)
+            doc = json.loads(truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"]).to_json())
+            assert doc["status"] == "ok" and doc["results"][0]["backend"]["name"] == "cpu"
+            print(sorted(doc)[:4])
         """
         return json.dumps(self.as_dict(), indent=2, default=str)
 
@@ -312,6 +375,15 @@ class CheckReport:
             top: how many of the worst modules to list per backend (default 5).
         Returns:
             The rendered text.
+        Example:
+            import torch
+            import truestar
+
+            torch.manual_seed(0)
+            report = truestar.check(torch.nn.Linear(4, 2), torch.randn(3, 4), backends=["cpu"])
+            text = report.to_text()
+            assert "Linear" in text and "cpu" in text
+            print(text.splitlines()[0])
         """
         from .report import render_text
 
@@ -323,6 +395,8 @@ class CheckReport:
 
 class ReferenceFailed(RuntimeError):
     """The model could not run on the CPU reference at all (code TS005)."""
+
+    code = "TS005"
 
 
 def _unique(items) -> List[str]:
@@ -416,6 +490,17 @@ class NoiseFloor:
 
     def get(self, key: str, dtype: Optional[torch.dtype] = None,
             always: bool = False) -> Optional[float]:
+        """The error a correct CPU run shows on one module replayed alone, computed once per module and dtype.
+
+        Args:
+            key: the call key.
+            dtype: the dtype; None uses the check's dtype.
+            always: compute it even where the eager check does not calibrate.
+
+        Returns:
+            The relative error (NaN when the replay fails), or None when disabled, unknown or not
+            calibrated.
+        """
         c = self.calls.get(key)
         dtype = dtype or self.dtype
         if not self.enabled or c is None:

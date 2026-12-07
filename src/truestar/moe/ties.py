@@ -49,6 +49,9 @@ U32 = 2.0 ** -24
 
 @dataclass
 class Tie:
+    """A router near tie: the token, the experts ranked k-th and next, their float64 gap, the rounding
+    bound it is compared with and whether the working precision flipped the choice.
+    """
     layer: str
     token: int            # flattened (batch, position) index, as the router sees it
     position: Tuple[int, ...]
@@ -60,11 +63,19 @@ class Tie:
     group: bool = False   # a tie between groups (group limited routing), not experts
 
     def as_dict(self) -> Dict[str, Any]:
+        """The tie as a dict.
+
+        Returns:
+            The dict.
+        """
         return dict(self.__dict__, position=list(self.position))
 
 
 @dataclass
 class Layer:
+    """The near ties of one router layer: its rule, tokens, k, the ties, the tokens whose expert set
+    changed and the smallest gap over bound.
+    """
     path: str
     rule: str             # softmax, sigmoid_bias, or unmeasured
     tokens: int = 0
@@ -78,16 +89,21 @@ class Layer:
 
 @dataclass
 class TieReport:
+    """Router near ties per layer for one dtype and device."""
     dtype: torch.dtype
     device: str
     layers: List[Layer]
 
     @property
     def ties(self) -> List[Tie]:
+        """Every near tie of every layer."""
         return [t for layer in self.layers for t in layer.ties]
 
     @property
     def codes(self) -> List[str]:
+        """TS1182 for near ties, TS1183 for expert set changes that are not near ties, TS1184 for an
+        unmeasured layer.
+        """
         out = []
         if self.ties:
             out.append("TS1182")
@@ -98,6 +114,11 @@ class TieReport:
         return out
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"dtype": str(self.dtype).replace("torch.", ""), "device": self.device, "codes": self.codes,
                 "layers": [dict(path=layer.path, rule=layer.rule, tokens=layer.tokens, k=layer.k,
                                 near_ties=len(layer.ties), flips=len(layer.flips), real_flips=layer.real_flips,
@@ -105,6 +126,11 @@ class TieReport:
                                 ties=[t.as_dict() for t in layer.ties]) for layer in self.layers]}
 
     def describe(self) -> str:
+        """The report for a terminal: per layer the counts, then each tie and each real change.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         name = str(self.dtype).replace("torch.", "")
         lines = [f"router near ties ({name} on {self.device}, bound from float64)"]
         for layer in self.layers:

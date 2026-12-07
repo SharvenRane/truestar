@@ -143,6 +143,14 @@ def chain_nodes(graph: int) -> List[int]:
 
 
 def node_type(node: int) -> int:
+    """The ``CUgraphNodeType`` of a CUDA graph node.
+
+    Args:
+        node: the node handle.
+
+    Returns:
+        The type.
+    """
     t = ctypes.c_int()
     _ok(_lib().cuGraphNodeGetType(ctypes.c_void_p(node), ctypes.byref(t)), "cuGraphNodeGetType")
     return t.value
@@ -201,6 +209,14 @@ def classify(addr: int) -> Optional[Tuple[int, int]]:
 
 
 def edges(graph: int) -> Tuple[List[int], List[int]]:
+    """Every edge of a CUDA graph.
+
+    Args:
+        graph: the graph handle.
+
+    Returns:
+        The pair (from nodes, to nodes).
+    """
     L = _lib()
     g = ctypes.c_void_p(graph)
     n = ctypes.c_size_t()
@@ -241,6 +257,13 @@ def _storage_range(t: torch.Tensor) -> Optional[Tuple[int, int]]:
 
 
 class StepRecord:
+    """The capture record of one step: its first and last graph node counts and the storage ranges of
+    the values held, produced and allocated while it ran.
+
+    Args:
+        name: the step name.
+        first: the node count when the step started.
+    """
     __slots__ = ("name", "first", "last", "values", "outs", "temps")
 
     def __init__(self, name, first):
@@ -264,12 +287,25 @@ class Recorder:
         self.failed: Optional[str] = None
 
     def start(self, plan, step):
+        """Open the record of a step; a control flow step makes the recording fail.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step.
+        """
         if step.kind in ("cond", "loop"):
             self.failed = self.failed or f"control flow step {step.name}"
             return
         self._cur = StepRecord(step.name, capture_node_count())
 
     def stop(self, plan, step, env):
+        """Close the record of a step: the node count and the storage ranges of the values it produced.
+
+        Args:
+            plan: the plan the step belongs to.
+            step: the step.
+            env: the slot values after the step.
+        """
         cur = self._cur
         if cur is None:
             return
@@ -291,6 +327,11 @@ class Recorder:
         self.steps.append(cur)
 
     def note_alloc(self, t) -> None:
+        """Note a buffer allocated while the current step runs.
+
+        Args:
+            t: the tensor.
+        """
         if self._cur is not None:
             r = _storage_range(t)
             if r is not None:
@@ -322,6 +363,14 @@ class _AllocSpy:
 
 
 def recording(rec: Recorder) -> _AllocSpy:
+    """A context that wraps ``torch.empty`` so a step's own allocations are noted by ``rec``.
+
+    Args:
+        rec: the recorder.
+
+    Returns:
+        The context.
+    """
     return _AllocSpy(rec)
 
 
@@ -446,5 +495,6 @@ def _accesses(s: StepRecord, nodes: Sequence[int]) -> Optional[List[Tuple[int, i
 
 
 def enabled() -> bool:
-    """TRUESTAR_BRANCHED_REPLAY: "1" rebuilds a captured training step as a dependency graph."""
-    return os.environ.get("TRUESTAR_BRANCHED_REPLAY", "0") not in ("0", "", "off")
+    """TRUESTAR_BRANCHED_REPLAY (default "1", on since 2026-12-06): rebuild a captured training step as a
+    dependency graph; "0" records the plain chain."""
+    return os.environ.get("TRUESTAR_BRANCHED_REPLAY", "1") not in ("0", "", "off")

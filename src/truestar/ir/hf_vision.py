@@ -196,6 +196,15 @@ def lowerable(model: torch.nn.Module) -> List[Tuple[str, str]]:
 
 @contextlib.contextmanager
 def lowered(model: torch.nn.Module) -> Iterator[List[Tuple[str, str]]]:
+    """While the context is open, replace the image layout code of the lowerable layers with versions
+    torch.export can trace; everything is restored on exit.
+
+    Args:
+        model: the model.
+
+    Yields:
+        The (path, class name) of every layer changed.
+    """
     layers = lowerable(model)
     mods = dict(model.named_modules())
     saved, patched = {}, []

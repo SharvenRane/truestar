@@ -10,7 +10,8 @@ its gradients on the GPU, ``TorchDistTransport(device="cuda:r")``. The global ba
 Runs:
 
 * ``exact`` at W = 1 (cuda:0 alone), W = 2, W = 4, each twice (a rerun of the same command), in
-  ``native`` mode (NCCL int64 SUM) and at W = 4 also in ``bytes`` mode (NCCL moves bytes only);
+  ``native`` mode (NCCL int64 SUM), at W = 4 also in ``bytes`` mode (NCCL moves bytes only) and at
+  W = 4 and 2 with ``overlap=True`` (the sum during the backward);
 * ``exact`` at W = 1 on the last GPU of the box (another device of the same model);
 * ``exact`` resumed: half the steps at W = 4, a checkpoint, the rest at W = 2;
 * ``ddp``: plain ``torch.nn.parallel.DistributedDataParallel`` at W = 1, 2, 4 with the same model,
@@ -114,7 +115,8 @@ def train_exact(transport, device, mode, start, stop, every, ckpt_in=None, ckpt_
     if ckpt_in:
         dp = ExactDataParallel.load(ckpt_in, model, opt, loss_fn, transport=transport, mode=mode)
     else:
-        dp = ExactDataParallel(model, opt, loss_fn, units=UNITS, transport=transport, mode=mode)
+        kw = {"mode": "native", "overlap": True} if mode == "overlap" else {"mode": mode}
+        dp = ExactDataParallel(model, opt, loss_fn, units=UNITS, transport=transport, **kw)
     hashes, loss = {}, None
     t0 = time.time()
     for k in range(start, stop):
@@ -235,6 +237,8 @@ def main(argv=None):
             add(f"exact native W={w} run {rep}", w, {"kind": "exact"})
     if 4 in worlds:
         add("exact bytes W=4", 4, {"kind": "exact", "mode": "bytes"})
+        add("exact native overlap W=4", 4, {"kind": "exact", "mode": "overlap"})
+        add("exact native overlap W=2", 2, {"kind": "exact", "mode": "overlap"})
     if n_gpu > 1:
         add(f"exact native W=1 on cuda:{n_gpu - 1}", 1, {"kind": "exact", "gpu0": n_gpu - 1})
     if 4 in worlds:

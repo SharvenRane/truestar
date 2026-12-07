@@ -88,13 +88,25 @@ class GemmConfig:
 
     @property
     def warps(self) -> int:
+        """Warps per block, ``WM * WN``."""
         return self.WM * self.WN
 
     @property
     def threads(self) -> int:
+        """Threads per block, 32 per warp."""
         return 32 * self.warps
 
     def check(self, b_layout: str):
+        """Refuse a config the half precision MMA kernel cannot run.
+
+        Args:
+            b_layout: the layout of B, ``"kn"`` or ``"nk"``.
+
+        Raises:
+            Unsupported: TS1600 when the block is not divisible by the warp grid, the warp tile is not a
+                multiple of 16 x 16, BK is not a multiple of 16 of at least 32, a shared row has no
+                swizzle, there are fewer than 2 stages, or there are too many warps.
+        """
         BM, BN, BK, WM, WN = self.BM, self.BN, self.BK, self.WM, self.WN
         if BM % WM or BN % WN:
             raise Unsupported("TS1600", f"{self}: block not divisible by the warp grid")
@@ -113,6 +125,11 @@ class GemmConfig:
             raise Unsupported("TS1600", f"{self}: the fragment pipeline needs an even number of k steps per tile")
 
     def smem_bytes(self) -> int:
+        """Shared memory for every stage of the A and B tiles, 2 bytes per element.
+
+        Returns:
+            The bytes.
+        """
         return self.stages * (self.BM * self.BK + self.BK * self.BN) * 2
 
     def __str__(self):
@@ -733,6 +750,7 @@ _VALIDATOR_ID: Optional[str] = None
 
 
 def disk_cache_on() -> bool:
+    """False when ``TRUESTAR_LUMEN_DISK_CACHE`` is 0, off, no or false; True otherwise (the default)."""
     return os.environ.get("TRUESTAR_LUMEN_DISK_CACHE", "1").strip().lower() not in ("0", "off", "no", "false")
 
 
@@ -788,12 +806,71 @@ def validated(ptx_text: str, tag: str, run) -> Dict:
             return dict(d.get("info") or {}, cached=True)
     except (OSError, ValueError):
         pass
+    got = _shipped_json(f"v_{key}.json")
+    if got is not None and got.get("key") == key and got.get("passed") is True:
+        stats["validations_shipped"] = stats.get("validations_shipped", 0) + 1
+        return dict(got.get("info") or {}, cached=True)
     info = run()
+    body = json.dumps({"key": key, "passed": True, "info": info}, default=str).encode()
     try:
-        _write_atomic(path, json.dumps({"key": key, "passed": True, "info": info}, default=str).encode())
+        _write_atomic(path, body)
     except OSError:
         pass
+    _ship_record(f"v_{key}.json", body)
     return info
+
+
+# Validations and cubins built ahead of time and shipped with the package (package data, read only:
+# not a cache, so a new TRUESTAR_CACHE_DIR still finds them, as every install does). The schedules'
+# PTX does not depend on the GEMM's shape, so the entries serve every model whose GEMMs time the
+# same schedules. A validation entry is the one validated() stores, under the same key (the PTX
+# text, the check and the validator's own sources and NumPy version); a cubin entry is keyed on the
+# arch, the ptxas version, the flags and the PTX text (``p_``: no install path in the key) and
+# carries its sha256. Built by scripts/build_aot_library.py (TRUESTAR_AOT_RECORD);
+# TRUESTAR_AOT=0 turns them off.
+SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shipped")
+_shipped_names = None
+
+
+def _shipped_on() -> bool:
+    return os.environ.get("TRUESTAR_AOT", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _shipped_has(name: str) -> bool:
+    global _shipped_names
+    if not _shipped_on():
+        return False
+    if _shipped_names is None:
+        try:
+            _shipped_names = frozenset(os.listdir(SHIPPED))
+        except OSError:
+            _shipped_names = frozenset()
+    return name in _shipped_names
+
+
+def _shipped_json(name: str):
+    import json
+    if not _shipped_has(name):
+        return None
+    try:
+        with open(os.path.join(SHIPPED, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _ship_record(name: str, data: bytes) -> None:
+    """Builder only: the entry into TRUESTAR_AOT_RECORD/lumen."""
+    out = os.environ.get("TRUESTAR_AOT_RECORD")
+    if not out:
+        return
+    try:
+        from pathlib import Path
+        d = Path(out) / "lumen"
+        d.mkdir(parents=True, exist_ok=True)
+        _write_atomic(d / name, data)
+    except OSError:
+        pass
 
 
 def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
@@ -817,7 +894,22 @@ def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
                 return image, dict(d["info"])
         except (OSError, ValueError, KeyError):
             pass
+    pkey = hashlib.sha256(f"{arch}|{pa[1]}|{' '.join(ASSEMBLE_FLAGS)}|".encode() + ptx_text.encode()).hexdigest()[:40]
+    got = _shipped_json(f"p_{pkey}.json")
+    if got is not None and got.get("key") == pkey and _shipped_has(f"p_{pkey}.cubin"):
+        try:
+            with open(os.path.join(SHIPPED, f"p_{pkey}.cubin"), "rb") as f:
+                image = f.read()
+            if got.get("sha256") == hashlib.sha256(image).hexdigest():
+                stats["assembles_shipped"] = stats.get("assembles_shipped", 0) + 1
+                return image, dict(got["info"])
+        except (OSError, KeyError):
+            pass
     image, info = _assemble(ptx_text, arch, pa)
+    if os.environ.get("TRUESTAR_AOT_RECORD"):
+        _ship_record(f"p_{pkey}.cubin", image)
+        _ship_record(f"p_{pkey}.json", json.dumps(
+            {"key": pkey, "sha256": hashlib.sha256(image).hexdigest(), "info": info}).encode())
     if path is not None:
         try:
             from pathlib import Path
@@ -854,6 +946,9 @@ def _assemble(ptx_text: str, arch: str, pa) -> Tuple[bytes, Dict]:
 
 @dataclass
 class GemmKernel:
+    """A built half precision Lumen GEMM: its config, dtypes, B layout, target arch, PTX, the build
+    record and, once loaded, the CUDA function, launcher and module.
+    """
     cfg: GemmConfig
     dtype: str
     b_layout: str
@@ -866,6 +961,15 @@ class GemmKernel:
     module: "driver.Module" = None
 
     def grid(self, M: int, N: int) -> int:
+        """The number of blocks for an M x N output.
+
+        Args:
+            M: rows.
+            N: columns.
+
+        Returns:
+            The block count.
+        """
         return -(-M // self.cfg.BM) * -(-N // self.cfg.BN)
 
 
@@ -947,6 +1051,18 @@ _tuned: Dict[tuple, GemmConfig] = {}
 
 
 def pick_config(M: int, N: int, K: int, sms: int = 58) -> GemmConfig:
+    """The config for a GEMM shape: a tuned one when known, else a default chosen from M and the block
+    count against the SM count.
+
+    Args:
+        M: rows.
+        N: columns.
+        K: the summed length.
+        sms: the SM count of the GPU.
+
+    Returns:
+        The config.
+    """
     t = _tuned.get((M, N, K))
     if t is not None:
         return t
@@ -1021,7 +1137,7 @@ def matmul(a, b, b_layout: str = "kn", out_dtype: Optional[str] = None,
     else:
         N, K2 = b.shape
     if K != K2:
-        raise ValueError(f"inner sizes differ: {K} and {K2}")
+        raise ValueError(f"[TS023] inner sizes differ: {K} and {K2}")
     if K % 8 or N % 8:
         raise Unsupported("TS1600", f"K and N must be multiples of 8 (got K={K}, N={N})")
     if M * N > I32_MAX:                    # C offsets are 32 bit in the PTX

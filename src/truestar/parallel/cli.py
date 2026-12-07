@@ -19,6 +19,11 @@ EXIT_USAGE = 2
 
 
 def add_parser(sub) -> None:
+    """Register the ``parallel`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     r = sub.add_parser("parallel", help="check one training step under a parallel layout against the single "
                                         "device step, on simulated ranks (docs/PARALLEL.md)")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
@@ -53,6 +58,15 @@ def add_parser(sub) -> None:
 
 
 def run(a) -> int:
+    """Run ``truestar parallel``: check one training step under a layout against the single device step.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when the step matches (or this rank served its record to rank 0), 1 when it diverges, 2 for a
+        usage error.
+    """
     from ..agent import dumps, error_to_agent
 
     agent = a.format == "agent"

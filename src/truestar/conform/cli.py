@@ -26,6 +26,11 @@ EXIT_OK, EXIT_FINDING, EXIT_USAGE = 0, 1, 2
 
 
 def add_parser(sub) -> None:
+    """Register the ``conform`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("conform", help="check a deployed .onnx, .tflite, .pte or .tstar file against "
                                        "the PyTorch model, in its own runtime")
     p.add_argument("model", help="python file with get_model() and get_inputs(), or 'replay', 'runtimes', "
@@ -63,6 +68,7 @@ def add_parser(sub) -> None:
 
 
 def argparse_suppress():
+    """``argparse.SUPPRESS``, imported on call, for the hidden third positional argument."""
     import argparse
 
     return argparse.SUPPRESS
@@ -215,6 +221,15 @@ def _serving(a) -> int:
 
 
 def run(a) -> int:
+    """Run ``truestar conform``: a model file against a deployed artifact, a golden bundle replay, the
+    runtime list, or a saved battery (qaihub, coreml, tpu, vllm, sglang).
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        The exit code: 0 when everything conforms, 1 for a finding, 2 for a usage error.
+    """
     from ..cli import ModelFileError, _load
     from ..deps import MissingDependencyError
     from .artifact import ArtifactError

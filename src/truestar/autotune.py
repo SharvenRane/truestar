@@ -42,7 +42,9 @@ from .tolerance import clear_cache, derive
 
 
 class VerifiedAutotuneError(RuntimeError):
-    """No autotune config computes the right answer for these arguments."""
+    """No autotune config computes the right answer for these arguments (code TS207)."""
+
+    code = "TS207"
 
 
 class VerifiedAutotuneWarning(UserWarning):
@@ -51,6 +53,9 @@ class VerifiedAutotuneWarning(UserWarning):
 
 @dataclass
 class ConfigResult:
+    """One candidate config of a verified autotune: accepted or rejected (with the reason and code),
+    its time, and whether it was nondeterministic.
+    """
     config: str
     accepted: bool
     ms: Optional[float] = None
@@ -59,6 +64,11 @@ class ConfigResult:
     nondeterministic: bool = False
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"config": self.config, "accepted": self.accepted, "ms": self.ms,
                 "reason": self.reason, "code": self.code,
                 "nondeterministic": self.nondeterministic}
@@ -66,6 +76,9 @@ class ConfigResult:
 
 @dataclass
 class TuneReport:
+    """What one autotune key went through: every config's result, the best, and the time spent deriving
+    the bound, checking and benchmarking.
+    """
     key: tuple
     results: List[ConfigResult] = field(default_factory=list)
     best: Optional[str] = None
@@ -75,9 +88,15 @@ class TuneReport:
 
     @property
     def rejected(self) -> List[ConfigResult]:
+        """The configs that were rejected."""
         return [r for r in self.results if not r.accepted]
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"key": [repr(k) for k in self.key], "best": self.best,
                 "results": [r.as_dict() for r in self.results],
                 "derive_seconds": self.derive_seconds, "check_seconds": self.check_seconds,
@@ -95,6 +114,24 @@ def _cfg_name(cfg) -> str:
 
 
 class VerifiedAutotuner:
+    """An autotuner that times only configs whose outputs pass the check against ``reference`` (and
+    repeat bit for bit when ``check_determinism``), once per key.
+
+    Args:
+        fn: the Triton kernel.
+        configs: the candidate configs.
+        key: the argument names whose values select a tuning.
+        reference: computes the expected outputs from the inputs.
+        inputs: the argument names of the inputs.
+        outputs: the argument names of the outputs.
+        reset_to_zero: arguments zeroed before every trial.
+        warmup: warmup runs per timing.
+        rep: timed runs per config.
+        check_determinism: reject configs whose outputs differ between two runs.
+
+    Raises:
+        ValueError: TS023 when a named argument is not one of the kernel's.
+    """
     def __init__(self, fn, configs: Sequence, key: Sequence[str], reference: Callable,
                  inputs: Sequence[str], outputs: Sequence[str],
                  reset_to_zero: Sequence[str] = (), warmup: int = 25, rep: int = 100,
@@ -111,7 +148,7 @@ class VerifiedAutotuner:
         self.arg_names = list(fn.arg_names)
         for n in self.key + self.inputs + self.outputs + self.reset_to_zero:
             if n not in self.arg_names:
-                raise ValueError(f"{n!r} is not an argument of {fn.__name__} "
+                raise ValueError(f"[TS023] {n!r} is not an argument of {fn.__name__} "
                                  f"({', '.join(self.arg_names)})")
         self.cache: Dict[tuple, Any] = {}
         self.reports: Dict[tuple, TuneReport] = {}
@@ -211,6 +248,13 @@ class VerifiedAutotuner:
         return best
 
     def run(self, grid, args, kwargs):
+        """Launch the kernel with the best config for this key, tuning it on first use.
+
+        Args:
+            grid: the launch grid.
+            args: the positional arguments.
+            kwargs: the keyword arguments.
+        """
         named = self._named(args, kwargs)
         key = self._key(named)
         if key not in self.cache:
@@ -220,6 +264,7 @@ class VerifiedAutotuner:
 
     @property
     def best_config(self):
+        """The config chosen for the first key tuned, or None before any."""
         return next(iter(self.cache.values()), None)
 
 

@@ -80,6 +80,12 @@ def _maxpool(dt):
 
 
 def cases() -> List[Tuple[str, object, Dict[str, tuple], Dict]]:
+    """The fixed kernels the ROCm builds are checked on: pointwise, softmax, long row sums, linear
+    layers at several sizes and precisions, convolution and pooling.
+
+    Returns:
+        One (name, kernel, input shapes, compile options) tuple per case.
+    """
     out = []
 
     def add(name, built, **kw):

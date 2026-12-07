@@ -65,6 +65,7 @@ class Slot:
 
     @property
     def name(self) -> str:
+        """The slot's name: kind and layer, with the index appended when it is not 0."""
         return f"{self.kind}{self.layer}" + (f"_{self.index}" if self.index else "")
 
 
@@ -245,6 +246,14 @@ class Prefill(nn.Module):
         self.slots: List[Slot] = []
 
     def forward(self, ids):
+        """Run the prompt with an empty cache.
+
+        Args:
+            ids: the token ids.
+
+        Returns:
+            The tuple (logits, every cache state in the order of ``slots``); ``slots`` is set by the call.
+        """
         with _anchored(self.anchored) as frame:
             logits, cache = _forward(self.model, ids, None)
         self.slots, tensors = read_cache(cache)
@@ -264,6 +273,19 @@ class Step(nn.Module):
         self.anchored = any(s.kind in ANCHOR_KINDS for s in self.slots)
 
     def forward(self, ids, *states):
+        """Run one step from the given cache states.
+
+        Args:
+            ids: the new token ids.
+            *states: the cache states, in the order of ``slots``.
+
+        Returns:
+            The tuple (logits, every cache state after the step).
+
+        Raises:
+            UnsupportedOpError: TS1150 when the model takes positions but its cache has no keys, the cache
+                after the step holds other states than it was given, or anchored states were not all read.
+        """
         cslots, cstates, pairs = split_anchors(self.slots, states)
         cache = build_cache(self.model.config, cslots, cstates)
         past = 0
@@ -415,6 +437,14 @@ class Trainer(nn.Module):
         self.model = model
 
     def forward(self, ids):
+        """Run a whole sequence with no cache, positions counted from 0 when the model takes them.
+
+        Args:
+            ids: the token ids.
+
+        Returns:
+            The logits.
+        """
         kw = {"position_ids": positions(ids, 0)} if takes_positions(self.model) else {}
         return self.model(input_ids=ids, use_cache=False, **kw).logits
 

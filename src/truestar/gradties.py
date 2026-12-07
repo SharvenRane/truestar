@@ -139,6 +139,9 @@ def _trace(module: nn.Module, prefix: str, args, kwargs) -> List[_Relu]:
 
 @dataclasses.dataclass
 class TieExplanation:
+    """Why a backend's gradient differs at ReLU near ties: the flipped elements per call, how close to
+    the tie they were, and the error of a correctly rounded run with the backend's masks.
+    """
     flips: List[Tuple[str, int]]  # (ReLU call, flipped elements), in call order
     total: int
     max_tie: float  # largest |x64| / RMS among flipped elements
@@ -147,6 +150,15 @@ class TieExplanation:
     rounded_threshold: float
 
     def note(self, backend: str, dtype: torch.dtype) -> str:
+        """The explanation as one note for the report.
+
+        Args:
+            backend: the backend name.
+            dtype: the dtype.
+
+        Returns:
+            The note.
+        """
         dt = str(dtype).replace("torch.", "")
         top = sorted(self.flips, key=lambda f: -f[1])  # most flips first
         where = ", ".join(f"{n} ({c})" for n, c in top[:4])
@@ -159,6 +171,11 @@ class TieExplanation:
                 f"backward bug")
 
     def as_dict(self) -> Dict[str, Any]:
+        """The explanation as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"flips": [{"relu": n, "elements": c} for n, c in self.flips], "total": self.total,
                 "max_tie": self.max_tie, "band": self.band, "rounded_err": self.rounded_err,
                 "rounded_threshold": self.rounded_threshold}

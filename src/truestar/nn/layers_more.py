@@ -109,6 +109,17 @@ class InstanceNorm(Layer):
         eps: added to the variance before the square root (float, default 1e-5).
         affine: whether there is a learned scale and shift per channel (default False).
         dtype: parameter dtype name (default "f32").
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        norm = nn.InstanceNorm(3, dtype="f64")
+        p = norm.init(seed=0)
+        x = torch.randn(2, 3, 4, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        y = norm(p, x)
+        assert torch.allclose(y, F.instance_norm(x, eps=1e-5))
+        print(y.shape)
     """
 
     channels: int
@@ -324,6 +335,16 @@ class Upsample(Layer):
         scale: integer enlargement factor of H and W (default 2).
         mode: "nearest" or "bilinear" (default "nearest").
         align_corners: for "bilinear", whether the corner pixels of input and output line up (default False).
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        up = nn.Upsample(2)
+        x = torch.arange(4, dtype=torch.float64).reshape(1, 1, 2, 2)
+        y = up(x)
+        assert torch.equal(y, F.interpolate(x, scale_factor=2, mode="nearest"))
+        print(y[0, 0])
     """
 
     scale: int = 2
@@ -374,6 +395,17 @@ class PixelShuffle(Layer):
 
     Args:
         factor: upscale factor r (int); the channel count must be a multiple of r squared.
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        shuffle = nn.PixelShuffle(2)
+        x = torch.arange(32, dtype=torch.float64).reshape(1, 8, 2, 2)
+        y = shuffle(x)
+        assert y.shape == (1, 2, 4, 4)
+        assert torch.equal(y, F.pixel_shuffle(x, 2))
+        print(y.shape)
     """
 
     factor: int
@@ -408,6 +440,17 @@ class LSTM(Layer):
         hidden: hidden state width H (int).
         bias: whether the gates have biases (default True).
         dtype: parameter dtype name (default "f32").
+    Example:
+        import torch
+        from truestar import nn
+
+        lstm = nn.LSTM(3, 5, dtype="f64")
+        p = lstm.init(seed=0)
+        x = torch.randn(2, 4, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        out, h, c = lstm(p, x)
+        assert out.shape == (2, 4, 5) and h.shape == (2, 5) and c.shape == (2, 5)
+        assert torch.allclose(out[:, -1], h)
+        print(out.shape)
     """
 
     d_in: int
@@ -473,6 +516,17 @@ class GRU(Layer):
         hidden: hidden state width H (int).
         bias: whether the gates have biases (default True).
         dtype: parameter dtype name (default "f32").
+    Example:
+        import torch
+        from truestar import nn
+
+        gru = nn.GRU(3, 5, dtype="f64")
+        p = gru.init(seed=0)
+        x = torch.randn(2, 4, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        out, h = gru(p, x)
+        assert out.shape == (2, 4, 5) and h.shape == (2, 5)
+        assert torch.allclose(out[:, -1], h)
+        print(out.shape)
     """
 
     d_in: int
@@ -540,6 +594,17 @@ class EmbeddingBag(Layer):
         mode: how the rows of a bag are reduced, "sum", "mean" or "max" (default "mean").
         std: standard deviation of the normal the table starts from (float, default 1.0).
         dtype: parameter dtype name (default "f32").
+    Example:
+        import torch
+        from truestar import nn
+
+        bag = nn.EmbeddingBag(10, 4, mode="sum", dtype="f64")
+        p = bag.init(seed=0)
+        ids = torch.tensor([[1, 2], [3, 3]])
+        y = bag(p, ids)
+        assert y.shape == (2, 4)
+        assert torch.allclose(y[1], 2 * p["w"][3])
+        print(y.shape)
     """
 
     count: int
@@ -594,6 +659,17 @@ class Rotary(Layer):
     Args:
         head_dim: size D of each attention head (int, must be even).
         base: base of the frequencies (float, default 10000.0).
+    Example:
+        import torch
+        from truestar import nn
+
+        rot = nn.Rotary(8)
+        x = torch.randn(2, 3, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        y = rot(x, torch.arange(3))
+        assert y.shape == x.shape
+        assert torch.allclose(y[:, 0], x[:, 0])           # position 0 is not rotated
+        assert torch.allclose(y.norm(dim=-1), x.norm(dim=-1))
+        print(y.shape)
     """
 
     head_dim: int
@@ -633,6 +709,15 @@ class ALiBi(Layer):
 
     Args:
         heads: number of attention heads (int).
+    Example:
+        import torch
+        from truestar import nn
+
+        alibi = nn.ALiBi(4)
+        bias = alibi(3, 3)
+        assert bias.shape == (4, 3, 3)
+        assert torch.all(bias[:, 0, 0] == 0)
+        print(alibi.slopes())
     """
 
     heads: int
@@ -688,6 +773,17 @@ class GatedMLP(Layer):
         act: activation of the gate, "silu", "gelu" or "gelu_tanh" (default "silu").
         bias: whether the three linears have a bias (default False).
         dtype: parameter dtype name (default "f32").
+    Example:
+        import torch
+        import torch.nn.functional as F
+        from truestar import nn
+
+        mlp = nn.GatedMLP(4, 8, act="silu", dtype="f64")
+        p = mlp.init(seed=0)
+        x = torch.randn(2, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        y = mlp(p, x)
+        assert y.shape == (2, 4)
+        print(sorted(p))
     """
 
     dim: int
@@ -753,6 +849,15 @@ def SwiGLU(dim: int, hidden: int, bias: bool = False, dtype: str = "f32"):
         dtype: parameter dtype name (default "f32").
     Returns:
         A GatedMLP layer with the silu gate.
+    Example:
+        import torch
+        from truestar import nn
+
+        mlp = nn.SwiGLU(4, 8, dtype="f64")
+        p = mlp.init(seed=0)
+        y = mlp(p, torch.ones(3, 4, dtype=torch.float64))
+        assert y.shape == (3, 4)
+        print(y.shape)
     """
     return GatedMLP(dim, hidden, "silu", bias, dtype)
 
@@ -767,5 +872,14 @@ def GEGLU(dim: int, hidden: int, bias: bool = False, dtype: str = "f32"):
         dtype: parameter dtype name (default "f32").
     Returns:
         A GatedMLP layer with the exact gelu gate.
+    Example:
+        import torch
+        from truestar import nn
+
+        mlp = nn.GEGLU(4, 8, dtype="f64")
+        p = mlp.init(seed=0)
+        y = mlp(p, torch.ones(3, 4, dtype=torch.float64))
+        assert y.shape == (3, 4)
+        print(y.shape)
     """
     return GatedMLP(dim, hidden, "gelu", bias, dtype)

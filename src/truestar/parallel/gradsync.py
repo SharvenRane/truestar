@@ -37,6 +37,19 @@ import torch
 
 
 class GradientSync:
+    """Sums gradients over a data parallel group in buckets as backward produces them (reverse parameter
+    order, one dtype and device per bucket), overlapping the transfer with compute when the
+    communicator can start an all reduce early.
+
+    Args:
+        named_params: the named parameters; those that need no gradient are left out.
+        comm: the communicator.
+        group: the ranks of the group.
+        bucket_bytes: the bucket size.
+        overlap: start buckets during backward.
+        purpose: what the collectives are for, for the log.
+        first_bucket_bytes: the size of the first bucket; None uses ``bucket_bytes``.
+    """
     def __init__(self, named_params: Sequence[Tuple[str, torch.nn.Parameter]], comm, group: Sequence[int], *,
                  bucket_bytes: int = 25 << 20, overlap: bool = True, purpose: str = "gradient bucket all reduce over dp",
                  first_bucket_bytes: Optional[int] = None):
@@ -147,6 +160,7 @@ class GradientSync:
         self._reset()
 
     def remove(self) -> None:
+        """Remove the gradient hooks."""
         for h in self._handles:
             h.remove()
         self._handles = []

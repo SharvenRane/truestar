@@ -54,6 +54,14 @@ if "erf" not in reference.IMPLS:
 
 
 def grad_rule(*names: str):
+    """A decorator that registers a gradient rule under one or more op names.
+
+    Args:
+        *names: the op names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+    """
     def deco(fn):
         for n in names:
             GRAD_RULES[n] = fn
@@ -62,6 +70,14 @@ def grad_rule(*names: str):
 
 
 def lowering(*names: str):
+    """A decorator that registers a lowering under one or more op names.
+
+    Args:
+        *names: the op names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+    """
     def deco(fn):
         for n in names:
             LOWERINGS[n] = fn
@@ -429,6 +445,18 @@ def conv_input_grad(e, g: Value, w: Value, attrs, input_size) -> Value:
 
 
 def conv_weight_grad(e, x: Value, g: Value, attrs, kernel_size) -> Value:
+    """The weight gradient of a 2d convolution as one ``conv2d_weight_grad`` node.
+
+    Args:
+        e: the op emitter.
+        x: the convolution input.
+        g: the output cotangent.
+        attrs: the convolution attributes (stride, padding, dilation, groups).
+        kernel_size: the kernel's spatial size.
+
+    Returns:
+        The weight gradient.
+    """
     return e.op("conv2d_weight_grad", x, g, kernel_size=list(kernel_size), **attrs)
 
 
@@ -698,7 +726,8 @@ def _lower_layer_norm(e, n):
     r = x.type.rank
     dims = list(range(r - len(n.attrs["normalized_shape"]), r))
     if not dims:
-        raise UnsupportedOpError("the gradient of layer_norm with an empty normalized_shape is not supported")
+        raise UnsupportedOpError("the gradient of layer_norm with an empty normalized_shape is not supported",
+                                 code="TS2216")
     mu = e.op("mean", x, dims=dims, keepdim=True)
     centred = e.op("sub", x, mu)
     var = e.op("mean", e.op("mul", centred, centred), dims=dims, keepdim=True)

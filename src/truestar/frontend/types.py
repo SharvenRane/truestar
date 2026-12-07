@@ -86,6 +86,17 @@ def native_dtype_of(dt: Any, where: str) -> torch.dtype:
 
 
 def parse_dim(d: Any) -> Dim:
+    """A dim from an int, a sympy expression, or a symbol name or expression string.
+
+    Args:
+        d: the dim.
+
+    Returns:
+        The normalized dim.
+
+    Raises:
+        TypeError: TS1815 for a bool, a negative int, or a string that does not parse.
+    """
     if isinstance(d, bool):
         raise TypeError(f"[TS1815] a dim cannot be a bool: {d!r}")
     if isinstance(d, int):
@@ -115,6 +126,15 @@ class TensorSpec:
     Args:
         shape: the dims of the annotation, each an int or a symbol name.
         dtype: the torch dtype of the annotation.
+    Example:
+        import torch
+        from truestar import Tensor
+        from truestar.frontend import TensorSpec
+
+        spec = Tensor["B", 16, "f64"]
+        assert isinstance(spec, TensorSpec)
+        assert [str(d) for d in spec.shape] == ["B", "16"] and spec.dtype == torch.float64
+        print(spec.symbols())
     """
 
     shape: Tuple[Dim, ...]

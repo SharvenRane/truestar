@@ -358,6 +358,16 @@ Args:
     shuffle: shuffle items within buckets and batches across buckets (default True).
 Returns:
     The list of global batches in the order they are served.
+Example:
+    import numpy as np
+    from truestar.data import bucket_plan
+
+    bucket_ids = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)    # short and long items
+    plan = bucket_plan(bucket_ids, sizes=[2, 1], seed=0, epoch=0, world=2)
+    for bucket, items in plan:
+        assert len(items) == 2 * [2, 1][bucket] and set(bucket_ids[items]) == {bucket}
+    assert sorted(np.concatenate([items for _, items in plan]).tolist()) == list(range(8))
+    print([(int(b), len(items)) for b, items in plan])
 ```
 
 ## StreamLoader
@@ -475,6 +485,19 @@ Args:
     path: file to read (str, UTF-8).
 Returns:
     An iterator of parsed JSON objects, one per non empty line.
+Example:
+    import os
+    import tempfile
+
+    from truestar.data import json_lines
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rows.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"x": 1}\n\n{"x": 2}\n')
+        rows = list(json_lines(path))
+    assert rows == [{"x": 1}, {"x": 2}]                 # the empty line is skipped
+    print(rows)
 ```
 
 ## npy_rows
@@ -488,6 +511,21 @@ Args:
     path: a ``.npy`` file.
 Returns:
     A read only memory mapped numpy array.
+Example:
+    import os
+    import tempfile
+
+    import numpy as np
+    from truestar.data import npy_rows
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "x.npy")
+        np.save(path, np.arange(6, dtype=np.int64).reshape(3, 2))
+        rows = npy_rows(path)
+        assert rows.shape == (3, 2) and not rows.flags.writeable
+        assert rows[2].tolist() == [4, 5]
+        del rows
+    print("read only rows")
 ```
 
 ## record_key
@@ -504,6 +542,13 @@ Args:
     n: index of the record within that rank's stream (int).
 Returns:
     The int64 key.
+Example:
+    from truestar.data import record_key
+
+    k = record_key(seed=0, epoch=0, rank=0, n=5)
+    assert k == record_key(0, 0, 0, 5)
+    assert k != record_key(0, 1, 0, 5) and k != record_key(0, 0, 1, 5)
+    print(-2**63 <= k < 2**63)
 ```
 
 ## ArraySource
@@ -518,6 +563,15 @@ Args:
     arrays: one or more numpy arrays or torch tensors of the same length.
 Raises:
     TS1381: when no array is given or the lengths differ.
+Example:
+    import numpy as np
+    from truestar.data import ArraySource
+
+    src = ArraySource(np.arange(6).reshape(3, 2), np.array([10, 11, 12]))
+    assert len(src) == 3
+    x, y = src[1]
+    assert x.tolist() == [2, 3] and y == 11
+    print(src[2])
 ```
 
 ### ArraySource.get_batch
@@ -557,6 +611,21 @@ Args:
     offset: byte offset where the data starts in a raw file (int, default 0).
 Raises:
     TS1381: when a file does not exist.
+Example:
+    import os
+    import tempfile
+
+    import numpy as np
+    from truestar.data import MemmapSource
+
+    with tempfile.TemporaryDirectory() as d:
+        np.save(os.path.join(d, "x.npy"), np.arange(8, dtype=np.float32).reshape(4, 2))
+        np.save(os.path.join(d, "y.npy"), np.array([0, 1, 0, 1]))
+        src = MemmapSource(os.path.join(d, "x.npy"), os.path.join(d, "y.npy"))
+        x, y = src[3]
+        assert len(src) == 4 and x.tolist() == [6.0, 7.0] and y == 1
+        del src, x, y
+    print("4 rows")
 ```
 
 ### MemmapSource.fingerprint
@@ -589,6 +658,21 @@ Args:
 Raises:
     TS1381: when the folder does not exist, has no matching files, or ``labels`` is True and there are no sub
         folders.
+Example:
+    import os
+    import tempfile
+
+    from truestar.data import FolderSource
+
+    with tempfile.TemporaryDirectory() as d:
+        for folder, name in [("cat", "a.txt"), ("cat", "b.txt"), ("dog", "c.txt")]:
+            os.makedirs(os.path.join(d, folder), exist_ok=True)
+            with open(os.path.join(d, folder, name), "w") as f:
+                f.write(name)
+        src = FolderSource(d, suffixes=[".txt"], labels=True)
+        samples = [src[i] for i in range(len(src))]
+    assert samples == [(b"a.txt", 0), (b"b.txt", 0), (b"c.txt", 1)]
+    print(samples)
 ```
 
 ### FolderSource.path
@@ -629,9 +713,23 @@ a read seeks to the line, so the file is never held in memory.
 Args:
     path: text file (str, UTF-8).
     parse: function from a line without its ending to a sample (default None, the line as text).
-    skip_empty: whether lines of zero bytes are skipped (default True).
+    skip_empty: whether empty lines are skipped, a line holding only "\r" counting as empty
+        (default True).
 Raises:
     TS1381: when the file does not exist.
+Example:
+    import os
+    import tempfile
+
+    from truestar.data import LinesSource
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "words.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("one\ntwo\n\nthree\n")
+        with LinesSource(path, parse=str.upper) as src:
+            assert len(src) == 3 and src[2] == "THREE"
+            print([src[i] for i in range(len(src))])
 ```
 
 ### LinesSource.fingerprint
@@ -643,6 +741,15 @@ A short hash of the file size and the number of samples.
 
 Returns:
     16 hex characters.
+```
+
+### LinesSource.close
+
+method: `close(self)`
+
+```text
+Close the open file handle; a later read opens it again. Windows cannot delete a file
+that is still open, so close (or use ``with``) before removing the file.
 ```
 
 ## JsonLinesSource
@@ -657,6 +764,19 @@ Args:
     skip_empty: whether empty lines are skipped (default True).
 Raises:
     TS1381: when the file does not exist.
+Example:
+    import os
+    import tempfile
+
+    from truestar.data import JsonLinesSource
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rows.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"id": 0}\n{"id": 1}\n')
+        with JsonLinesSource(path) as src:
+            assert len(src) == 2 and src[1] == {"id": 1}
+            print(src[0])
 ```
 
 ## RandomCropFlip
@@ -670,6 +790,16 @@ whole batch at once with the same bits.
 
 Args:
     pad: number of zero pixels added on each side before the crop (int, default 4).
+Example:
+    import numpy as np
+    from truestar.data import RandomCropFlip
+
+    aug = RandomCropFlip(pad=2)
+    image = np.arange(3 * 8 * 8, dtype=np.float32).reshape(3, 8, 8)
+    a = aug(image, 123)
+    assert a.shape == (3, 8, 8)
+    assert np.array_equal(a, aug(image, 123))           # the same key gives the same crop and flip
+    print(a.shape)
 ```
 
 ### RandomCropFlip.batch
@@ -702,6 +832,16 @@ Args:
     site: name of the random site (str, default "truestar.data/aug").
 Returns:
     An int64 numpy array of ``count`` integers in [0, high).
+Example:
+    import torch
+    from truestar import rng
+    from truestar.data import key_ints
+
+    ints = key_ints(42, 5, high=10)
+    assert ints.min() >= 0 and ints.max() < 10
+    same = rng.generate("randint", (5,), torch.int64, 42, "truestar.data/aug", low=0, high=10)
+    assert ints.tolist() == same.tolist()
+    print(ints)
 ```
 
 ## collate
@@ -720,6 +860,14 @@ Returns:
     for arrays and numbers, a list for strings and other objects.
 Raises:
     TS1385: when the list is empty or the samples differ in structure or keys.
+Example:
+    import numpy as np
+    from truestar.data import collate
+
+    batch = collate([(np.array([1, 2]), 0, "a"), (np.array([3, 4]), 1, "b")])
+    x, y, names = batch
+    assert x.tolist() == [[1, 2], [3, 4]] and y.tolist() == [0, 1] and names == ["a", "b"]
+    print(collate([{"v": 1.0}, {"v": 2.0}]))
 ```
 
 ## to_torch
@@ -736,6 +884,15 @@ Args:
     device: device to move the tensors to without blocking (default None, they stay where they are).
 Returns:
     The same structure with torch tensors for numeric arrays; other entries are returned unchanged.
+Example:
+    import numpy as np
+    import torch
+    from truestar.data import to_torch
+
+    batch = to_torch((np.ones((2, 3), dtype=np.float32), np.array([0, 1])))
+    assert isinstance(batch[0], torch.Tensor) and batch[0].shape == (2, 3)
+    assert batch[1].dtype == torch.int64
+    print(batch[1])
 ```
 
 ## epoch_order
@@ -754,6 +911,14 @@ Returns:
     An int64 numpy array of length ``n``.
 Raises:
     TS1381: when ``n`` is negative.
+Example:
+    from truestar.data import epoch_order
+
+    a = epoch_order(6, seed=0, epoch=0)
+    assert sorted(a.tolist()) == list(range(6))
+    assert a.tolist() == epoch_order(6, 0, 0).tolist()           # the same seed and epoch, the same order
+    assert epoch_order(6, 0, 0, shuffle=False).tolist() == list(range(6))
+    print(a, epoch_order(6, 0, 1))
 ```
 
 ## sample_key
@@ -769,6 +934,14 @@ Args:
     index: dataset index of the sample (int).
 Returns:
     The signed int64 key.
+Example:
+    import numpy as np
+    from truestar.data import sample_key, sample_keys
+
+    k = sample_key(seed=0, epoch=0, index=3)
+    assert k == sample_key(0, 0, 3) and k != sample_key(0, 1, 3)
+    assert sample_keys(0, 0, np.array([3]))[0] == k
+    print(k)
 ```
 
 ## sample_keys
@@ -785,6 +958,14 @@ Args:
     indices: dataset indices (numpy int array).
 Returns:
     An int64 numpy array of keys, one per index.
+Example:
+    import numpy as np
+    from truestar.data import sample_key, sample_keys
+
+    keys = sample_keys(seed=0, epoch=2, indices=np.arange(4))
+    assert keys.dtype == np.int64
+    assert keys.tolist() == [sample_key(0, 2, i) for i in range(4)]
+    print(keys)
 ```
 
 ## shard
@@ -802,6 +983,14 @@ Args:
     stop: end position, exclusive (int, default None, the end of ``order``).
 Returns:
     The positions of ``order[start:stop]`` that belong to this rank, as an array.
+Example:
+    import numpy as np
+    from truestar.data import shard
+
+    order = np.array([7, 3, 5, 1, 0, 6])
+    assert shard(order, rank=0, world=2).tolist() == [7, 5, 0]
+    assert shard(order, rank=1, world=2).tolist() == [3, 1, 6]
+    print(shard(order, 1, 3, start=1))
 ```
 
 ## mix_array
@@ -815,6 +1004,16 @@ Args:
     z: array convertible to uint64.
 Returns:
     A uint64 numpy array of the same shape.
+Example:
+    import numpy as np
+    from truestar import rng
+    from truestar.data import mix_array
+
+    z = np.array([0, 1, 2], dtype=np.uint64)
+    out = mix_array(z)
+    assert out.dtype == np.uint64
+    assert [int(v) for v in out] == [rng.mix(i) for i in range(3)]
+    print(out)
 ```
 
 ## DataError
@@ -829,6 +1028,16 @@ Args:
     message: detail text (str).
 Raises:
     ValueError: when ``code`` is not a data code.
+Example:
+    from truestar.data import ArraySource, DataError
+
+    try:
+        ArraySource([1, 2, 3], [1, 2])
+    except DataError as e:
+        assert e.code == "TS1381"
+        print(e.code)
+    else:
+        raise AssertionError("arrays of different lengths must be refused")
 ```
 
 ## DATA_CODES

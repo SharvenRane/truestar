@@ -107,10 +107,13 @@ def _ref(attrs, args, shape):
     # the interpreter's compute dtype: float64 for the reference, float32 for the independent float32
     # evaluation the end to end check compares against (accept_ill_conditioned, docs/COMPILER.md)
     q, k, v, _o, do = (a.to(reference.compute_dtype()) for a in args)
-    return torch.stack(reference_grad(q, k, v, do, float(attrs["scale"]), bool(attrs["is_causal"])))
+    r = torch.stack(reference_grad(q, k, v, do, float(attrs["scale"]), bool(attrs["is_causal"])))
+    # pos_zero (compiler/layout_chain.merge_zero_cats): +0.0 where -0.0, as the zero padded sum it replaces
+    return r + 0.0 if attrs.get("pos_zero") else r
 
 
 def enabled() -> bool:
+    """False when ``TRUESTAR_FUSED_ATTENTION_GRAD`` is 0; True otherwise (the default)."""
     return os.environ.get("TRUESTAR_FUSED_ATTENTION_GRAD", "1") != "0"
 
 
@@ -135,11 +138,24 @@ def eligible(n) -> bool:
 
 
 def scale_of(n) -> float:
+    """The softmax scale of an attention node: its ``scale`` attribute, else ``1 / sqrt(head width)``.
+
+    Args:
+        n: the attention node.
+
+    Returns:
+        The scale.
+    """
     s = n.attrs.get("scale")
     return float(s) if s is not None else 1.0 / math.sqrt(n.inputs[0].type.shape[-1])
 
 
 def register_grad(grad_rule) -> None:
+    """Register the gradient rule of ``attention``: one fused ``attention_grad`` node for all three cotangents.
+
+    Args:
+        grad_rule: the decorator factory of the gradient rule table.
+    """
     @grad_rule("attention")
     def _grad(e, n, g):
         """One ``attention_grad`` for all three cotangents (emitted once, on the first request)."""
@@ -158,6 +174,11 @@ def register_grad(grad_rule) -> None:
 
 
 def register_lowering(lowering) -> None:
+    """Register the lowering of ``attention_grad`` into plain IR ops, for forward mode and a second reverse pass.
+
+    Args:
+        lowering: the decorator factory of the lowering table.
+    """
     @lowering(OP)
     def _lower(e, n):
         """attention_grad as its definition in IR ops (the reference's formulas), for transforms that
@@ -173,7 +194,7 @@ def register_lowering(lowering) -> None:
             if not (isinstance(rows, int) and isinstance(cols, int)):
                 from .core import UnsupportedOpError
                 raise UnsupportedOpError(f"{OP} with is_causal needs a fixed sequence length to be lowered, "
-                                         f"got {rows} x {cols}")
+                                         f"got {rows} x {cols}", code="TS2216")
             keep = e.tensor_const("causal_mask", torch.ones((rows, cols), dtype=torch.bool).tril(), torch.bool)
             s = e.op("where", keep, s, e.op("full_like", s, value=-math.inf, dtype=None))
         p = e.op("softmax", s, dim=-1)
@@ -188,6 +209,11 @@ def register_lowering(lowering) -> None:
 
 
 def register_batching(batch_rule) -> None:
+    """Register the batching rule of ``attention_grad``.
+
+    Args:
+        batch_rule: the decorator factory of the batching rule table.
+    """
     @batch_rule(OP)
     def _batch(bt, n, ins):
         """Every operand has the same shape: unbatched ones are expanded along the batch dim, the op

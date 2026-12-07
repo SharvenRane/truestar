@@ -105,13 +105,20 @@ def test_lowering_stores_few_pixel_3x3_weights_in_blocks():
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("acc", ["float64", "float32"])
 @pytest.mark.parametrize("ci,co,hw,stride", [(13, 41, 3, 2), (24, 32, 2, 1), (64, 128, 4, 1), (40, 96, 4, 2)])
-def test_compiled_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, hw, stride):
+def test_compiled_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, hw, stride, acc):
     """A compiled resnet block (convolutions fused with batch_norm, add and relu) whose 3 x 3
-    convolutions take conv_blk_3x3 gives the bits of TRUESTAR_CPU_TILE=0 (the plain loop nests,
-    which read the blocked weight per element), and is close to float64."""
+    convolutions take conv_blk_3x3 (TRUESTAR_CPU_ACC=float64; conv_f32_3x3 on the same blocks under
+    the float32 contract) gives the bits of TRUESTAR_CPU_TILE=0 (the plain loop nests, which read
+    the blocked weight per element), and is close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
+    if acc == "float32":
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    else:
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
+    want = "conv_blk_3x3" if acc == "float64" else "conv_f32_3x3"
     torch.manual_seed(ci * 100 + co)
     m = _Block(ci, co, stride).eval()
     with torch.no_grad():
@@ -123,15 +130,18 @@ def test_compiled_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, h
     x = torch.randn(1, ci, hw, hw)
     x.view(-1)[:3] = torch.tensor([-0.0, 1e-40, 3e4])     # (an infinity here makes every output NaN)
     prog = ir.import_module(copy.deepcopy(m).double(), (x.double(),))
-    outs = []
+    outs, srcs = [], []
     for tile in ("0", "1"):
         monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
-        if tile == "1":
-            monkeypatch.delitem(S._REG, "conv_blk_3x3", raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
+        srcs.append("\n".join(st.ck.art.source for st in cp.plan.steps
+                              if getattr(getattr(st, "ck", None), "art", None) is not None))
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
-    assert "conv_blk_3x3" in S._REG        # the tiled program called the blocked kernel
+    # the tiled program's kernels call the blocked kernel, the plain loop nests do not (read from
+    # the generated sources: cpu_shared._REG only gains the name when this worker first imports
+    # the kernel, so an earlier test that built the same kernel left it out)
+    assert f"_sh.{want}(" in srcs[1] and f"_sh.{want}(" not in srcs[0]
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))
     x[:] = torch.randn(1, ci, hw, hw)

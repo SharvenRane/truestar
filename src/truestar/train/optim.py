@@ -61,7 +61,7 @@ class Optimizer:
 
     def __init__(self, lr: float):
         if not lr >= 0.0:
-            raise IRError(f"lr must be >= 0, got {lr}")
+            raise IRError(f"lr must be >= 0, got {lr}", code="TS023")
         self.lr = lr
 
     # -- state
@@ -140,7 +140,7 @@ class Optimizer:
 
 def _check_beta(name, b):
     if not 0.0 <= b < 1.0:
-        raise IRError(f"{name} must be in [0, 1), got {b}")
+        raise IRError(f"{name} must be in [0, 1), got {b}", code="TS023")
 
 
 class SGD(Optimizer):
@@ -160,7 +160,7 @@ class SGD(Optimizer):
                  nesterov: bool = False):
         super().__init__(lr)
         if nesterov and (momentum <= 0 or dampening != 0):
-            raise IRError("Nesterov momentum requires a momentum and zero dampening (as torch.optim.SGD)")
+            raise IRError("Nesterov momentum requires a momentum and zero dampening (as torch.optim.SGD)", code="TS023")
         self.momentum, self.dampening, self.weight_decay, self.nesterov = momentum, dampening, weight_decay, nesterov
 
     def state_spec(self, params):
@@ -488,7 +488,7 @@ def clip_by_global_norm(e: Editor, grads: Sequence[Value], max_norm: float,
         IRError: max_norm is not above 0.
     """
     if not max_norm > 0:
-        raise IRError(f"max_norm must be > 0, got {max_norm}")
+        raise IRError(f"max_norm must be > 0, got {max_norm}", code="TS023")
     norm = norm if norm is not None else global_norm(e, grads)
     e.source = "truestar.train gradient clipping"
     coef = e.op("div", e.const(max_norm, norm.type.dtype), e.op("add", norm, e.const(1e-6, norm.type.dtype)))

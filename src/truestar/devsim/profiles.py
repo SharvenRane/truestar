@@ -134,15 +134,15 @@ class Profile:
 
     def __post_init__(self):
         if self.acc not in ("wide", "storage"):
-            raise ValueError(f"acc must be 'wide' or 'storage', got {self.acc!r}")
+            raise ValueError(f"[TS023] acc must be 'wide' or 'storage', got {self.acc!r}")
         if self.acc == "storage" and self.storage is None:
-            raise ValueError("a storage accumulator needs a storage dtype")
+            raise ValueError("[TS023] a storage accumulator needs a storage dtype")
         if self.low_ops and self.low_dtype is None:
-            raise ValueError("low_ops needs low_dtype")
+            raise ValueError("[TS023] low_ops needs low_dtype")
         if self.acc_block < 1 or self.tile < 0:
-            raise ValueError("acc_block must be >= 1 and tile >= 0")
+            raise ValueError("[TS023] acc_block must be >= 1 and tile >= 0")
         if self.mma and self.mma_fmt not in _MMA_FLOOR:
-            raise ValueError(f"mma needs mma_fmt in {sorted(_MMA_FLOOR)}, got {self.mma_fmt!r}")
+            raise ValueError(f"[TS023] mma needs mma_fmt in {sorted(_MMA_FLOOR)}, got {self.mma_fmt!r}")
 
     @property
     def floor_dtype(self) -> Optional[torch.dtype]:

@@ -31,6 +31,7 @@ _NUMPY = {0: np.float32, 1: np.float16, 2: np.int32, 3: np.uint8, 4: np.int64, 6
 
 @dataclass
 class Op:
+    """One operator of a TFLite subgraph: its position, builtin name, tensor indices and options."""
     index: int
     name: str  # builtin operator name, e.g. FULLY_CONNECTED
     inputs: List[int]
@@ -40,6 +41,9 @@ class Op:
 
 @dataclass
 class TfliteGraph:
+    """A read only view of one subgraph of a .tflite flatbuffer: its operators in order, tensors and
+    constant buffers.
+    """
     data: bytes
     model: object = None
     ops: List[Op] = field(default_factory=list)
@@ -66,17 +70,37 @@ class TfliteGraph:
 
     # ------------------------------------------------------------------ tensors
     def tensor_name(self, i: int) -> str:
+        """The tensor's name, or ``tensor_<i>`` when it has none.
+
+        Args:
+            i: the tensor index in this subgraph.
+        """
         n = self.sg.tensors[i].name
         return n.decode() if isinstance(n, bytes) else (n or f"tensor_{i}")
 
     def shape(self, i: int):
+        """The tensor's shape as a tuple of ints (empty for a scalar).
+
+        Args:
+            i: the tensor index in this subgraph.
+        """
         s = self.sg.tensors[i].shape
         return tuple(int(x) for x in (s if s is not None else []))
 
     def dtype(self, i: int):
+        """The NumPy dtype of the tensor; float32 for a type with no NumPy match.
+
+        Args:
+            i: the tensor index in this subgraph.
+        """
         return _NUMPY.get(int(self.sg.tensors[i].type), np.float32)
 
     def constant(self, i: int) -> Optional[np.ndarray]:
+        """The tensor's constant data, or None when it has no buffer (an activation).
+
+        Args:
+            i: the tensor index in this subgraph.
+        """
         t = self.sg.tensors[i]
         b = self.model.buffers[t.buffer] if t.buffer else None
         if b is None or b.data is None or len(b.data) == 0:
@@ -133,10 +157,12 @@ class TfliteGraph:
 
     @property
     def inputs(self) -> List[int]:
+        """The subgraph's input tensor indices."""
         return [int(x) for x in self.sg.inputs]
 
     @property
     def outputs(self) -> List[int]:
+        """The subgraph's output tensor indices."""
         return [int(x) for x in self.sg.outputs]
 
     def view(self, index: int) -> "TfliteGraph":
@@ -148,6 +174,11 @@ class TfliteGraph:
         return self._views[index]
 
     def producers(self) -> Dict[int, int]:
+        """The operator that writes each tensor.
+
+        Returns:
+            A map from tensor index to operator index; inputs and constants are absent.
+        """
         return {t: op.index for op in self.ops for t in op.outputs}
 
     # ------------------------------------------------------------------ cut

@@ -23,6 +23,9 @@ ROUNDINGS = ("rne", "rz", "rd", "ru", "satfinite")
 
 @dataclass(frozen=True)
 class Scalar:
+    """A scalar type of the Lumen IR: kind, bit width and, for floats, the fraction and exponent
+    fields, bias, infinities, NaN encoding and signed zero.
+    """
     name: str
     kind: str              # "float", "int", "bool"
     bits: int
@@ -37,10 +40,16 @@ class Scalar:
 
     @property
     def emin(self) -> int:
+        """The smallest normal exponent, ``1 - bias``."""
         return 1 - self.bias
 
     @property
     def maxval(self) -> float:
+        """The largest finite value of a float type.
+
+        Raises:
+            LumenError: TS1608 when the type is not a float.
+        """
         if self.kind != "float":
             raise LumenError("TS1608", f"{self.name} is not a float type")
         top = (1 << self.exp) - 1
@@ -83,6 +92,17 @@ FROM_KERNEL_IR = {"float64": "f64", "float32": "f32", "float16": "f16", "bfloat1
 
 
 def scalar(name: str) -> Scalar:
+    """The scalar type by name; kernel IR dtype names are accepted too.
+
+    Args:
+        name: the type name.
+
+    Returns:
+        The ``Scalar``.
+
+    Raises:
+        LumenError: TS1608 for an unknown type.
+    """
     name = FROM_KERNEL_IR.get(name, name)
     if name not in TYPES:
         raise LumenError("TS1608", f"unknown scalar type {name!r}")

@@ -83,6 +83,13 @@ def catalog_providers(ensure: str = "", timeout: float = 0.0):
 
 
 class Worker(_wg.Worker):
+    """The worker process side for a Windows ML execution provider.
+
+    Args:
+        short: the provider's short name.
+        device_index: the device index.
+        ep_options: options of the execution provider.
+    """
     def __init__(self, short: str, device_index: int, ep_options: dict):
         super().__init__("winml", device_index, ep_options)
         self.short = short
@@ -90,6 +97,14 @@ class Worker(_wg.Worker):
         self.builtin = False
 
     def hello(self, _payload):
+        """Load ONNX Runtime with the Windows ML provider and report what the catalog offers.
+
+        Args:
+            _payload: ignored.
+
+        Returns:
+            The info dict.
+        """
         import numpy as np
 
         self.ort = ort
@@ -212,6 +227,14 @@ class Worker(_wg.Worker):
         return sess, ep_error
 
     def run(self, payload):
+        """Run a request through the base worker, judging fallback by this provider's name.
+
+        Args:
+            payload: the request.
+
+        Returns:
+            The result, with ``fallback`` set.
+        """
         payload = dict(payload, provider=payload.get("provider", "winml"))
         res = super().run(payload)
         # the base class judges fallback by the WebGPU EP name; judge it by this EP
@@ -232,6 +255,7 @@ def _onnxruntime_package() -> str:
 
 
 def main() -> None:
+    """Entry of the worker process: answer requests on stdin until ``close``."""
     proto_out = os.fdopen(os.dup(1), "wb")
     proto_in = sys.stdin.buffer
     os.dup2(2, 1)

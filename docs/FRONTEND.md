@@ -24,6 +24,7 @@ def rnn(x: Tensor["B", "T", 16], wx: Tensor[16, 32], wh: Tensor[32, 32]) -> Tens
         h = ops.relu(h)
     return h
 
+wx, wh = torch.randn(16, 32) * 0.3, torch.randn(32, 32) * 0.2
 rnn(torch.randn(4, 9, 16), wx, wh)       # any B, any T: same compiled program
 print(rnn.signature)                     # rnn(x: f32[B, T, 16], wx: f32[16, 32], wh: f32[32, 32]) -> f32[B, 32]
 print(rnn.ir_text())                     # the IR, with the loop and cond regions
@@ -135,6 +136,20 @@ differentiated as written, one gradient program for every loop length; `loop_mem
 loops keep what their backward needs (docs/AUTODIFF.md, section "Control flow").
 
 ```python
+import torch
+import truestar
+from truestar import Tensor, ops
+
+@truestar.native
+def rnn_loss(params: {"wx": Tensor[4, 5], "wh": Tensor[5, 5]}, x: Tensor["B", "T", 4],
+             y: Tensor["B", 5]) -> Tensor[()]:
+    h = ops.zeros((x.shape[0], 5))
+    for t in range(x.shape[1]):
+        h = ops.tanh(x[:, t] @ params["wx"] + h @ params["wh"])
+    return ((h - y) * (h - y)).mean()
+
+params = {"wx": torch.randn(4, 5), "wh": torch.randn(5, 5) * 0.5}
+x, y = torch.randn(3, 7, 4), torch.randn(3, 5)
 loss, g = truestar.grad(rnn_loss, wrt="params")(params, x, y)   # g["wx"], g["wh"]
 ```
 

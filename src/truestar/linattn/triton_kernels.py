@@ -107,6 +107,18 @@ def config(B: int, H: int, dk: int, dv: int, *, deterministic: bool, chunk: Opti
 
 
 def check_config(cfg: Dict[str, int], dk: int, dv: int, deterministic: bool) -> None:
+    """Refuse a launch config the kernel cannot run.
+
+    Args:
+        cfg: the config.
+        dk: the key width.
+        dv: the value width.
+        deterministic: the deterministic mode, which pins the chunk.
+
+    Raises:
+        LinAttnError: TS1063 when deterministic and the chunk is not the pinned one, TS1061 for a chunk,
+            BK or BV the kernel does not take.
+    """
     if deterministic and cfg["CHUNK"] != DET_CHUNK:
         raise LinAttnError(f"[TS1063] launch config {cfg} does not use the pinned deterministic chunk {DET_CHUNK}")
     if cfg["CHUNK"] not in CHUNKS or cfg["BK"] < dk or cfg["BV"] < 16 or cfg["BV"] & (cfg["BV"] - 1):
@@ -878,6 +890,18 @@ def two_pass_config(dk: int, dv: int, *, deterministic: bool, chunk: Optional[in
 
 
 def check_two_pass_config(cfg: Dict[str, int], dk: int, dv: int, deterministic: bool) -> None:
+    """Refuse a two pass launch config the kernels cannot run.
+
+    Args:
+        cfg: the config.
+        dk: the key width.
+        dv: the value width.
+        deterministic: the deterministic mode.
+
+    Raises:
+        LinAttnError: TS1063 or TS1061 as ``check_config``, TS1061 for a second pass block or warp count
+            it does not take.
+    """
     check_config(cfg, dk, dv, deterministic)
     bv2 = cfg.get("BV2", 0)
     if bv2 < 16 or bv2 & (bv2 - 1) or cfg.get("QS1") not in (0, 1) or cfg.get("warps2") not in (1, 2, 4, 8, 16):

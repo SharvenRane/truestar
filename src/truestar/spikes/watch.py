@@ -49,7 +49,7 @@ def load_spec(path: str):
     spec.loader.exec_module(mod)
     for fn in ("get_model", "get_loss", "get_optimizer"):
         if not hasattr(mod, fn):
-            raise ValueError(f"{path} must define {fn}()")
+            raise ValueError(f"[TS020] {path} must define {fn}()")
     return mod
 
 
@@ -66,12 +66,35 @@ def loss_on(loss_fn, out: torch.Tensor, y, dtype: torch.dtype):
 
 
 def forward_backward(model: nn.Module, loss_fn, x, y, dtype: torch.dtype) -> float:
+    """Run the forward and backward of one batch in ``dtype``, gradients left on the parameters.
+
+    Args:
+        model: the model.
+        loss_fn: the loss.
+        x: the inputs.
+        y: the targets.
+        dtype: the dtype.
+
+    Returns:
+        The loss.
+    """
     loss = loss_on(loss_fn, model(_cast_batch(x, dtype)), y, dtype)
     loss.backward()
     return float(loss.detach())
 
 
 def apply_update(model: nn.Module, opt, lr: float, clip: float) -> float:
+    """Set the learning rate, clip the gradients, take the optimizer step and clear the gradients.
+
+    Args:
+        model: the model.
+        opt: the optimizer.
+        lr: the learning rate.
+        clip: the gradient norm limit; 0 or less for none.
+
+    Returns:
+        The gradient norm before clipping, summed in float64.
+    """
     for g in opt.param_groups:
         g["lr"] = lr
     grads = [p.grad for p in model.parameters() if p.grad is not None]
@@ -144,6 +167,16 @@ def own_errors(model: nn.Module, x, dtype: torch.dtype, names: Optional[Sequence
 
 
 def rel_error(lowp: torch.Tensor, ref: torch.Tensor) -> float:
+    """The largest absolute difference over the largest reference magnitude.
+
+    Args:
+        lowp: the low precision tensor.
+        ref: the reference.
+
+    Returns:
+        The error; inf when the low precision tensor has non finite values the reference does not, 0 when
+        both have the same non finite pattern.
+    """
     lowp, ref = lowp.double(), ref.double()
     if not bool(torch.isfinite(ref).all()):
         return 0.0 if torch.equal(torch.isfinite(lowp), torch.isfinite(ref)) else math.inf
@@ -247,7 +280,7 @@ class SpikeWatch:
                  clip: float = 0.0, shadow_every: int = 50, ckpt_every: int = 20, spike_factor: float = 3.0,
                  modules: Optional[Sequence[str]] = None, seed: int = 0, save_batches: bool = True) -> None:
         if dtype not in DTYPES:
-            raise ValueError(f"dtype {dtype!r}: one of {', '.join(DTYPES)}")
+            raise ValueError(f"[TS023] dtype {dtype!r}: one of {', '.join(DTYPES)}")
         self.spec_path = os.path.abspath(spec_path)
         self.spec = load_spec(spec_path)
         self.run_dir = run_dir

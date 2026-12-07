@@ -14,7 +14,7 @@
 <p align="center">
   <a href="docs/FIRST_TEN_MINUTES.md">First ten minutes</a> &middot;
   <a href="#install">Install</a> &middot;
-  <a href="#30-seconds">30 seconds</a> &middot;
+  <a href="#a-first-check">A first check</a> &middot;
   <a href="#whats-in-it">What's in it</a> &middot;
   <a href="#speed-measured-fairly">Speed</a> &middot;
   <a href="docs/index.md">Docs</a> &middot;
@@ -35,7 +35,7 @@ float64 on its first call per shape signature. Where Truestar promises identical
 devices, it says exactly which devices, dtypes and versions were run (Correctness evidence below),
 and claims nothing for the others.
 
-This page describes Truestar 0.3.0 (`pip install truestar`); rows marked **0.2** are in every
+This page describes Truestar 0.3.1 (`pip install truestar`); rows marked **0.2** are in every
 release since 0.2.0. Every number here links to the doc it comes from, losses are listed
 next to the wins, and speed numbers follow [one benchmark spec](docs/BENCHMARKING.md).
 
@@ -52,8 +52,12 @@ pip install truestar
 Python 3.10 to 3.13 and PyTorch `>=2.8,<2.16` (the versions tested together are in
 [COMPATIBILITY.md](docs/COMPATIBILITY.md)). Install PyTorch the way pytorch.org says for your machine
 first; in a Colab or Kaggle notebook it is already there and `pip install` leaves it alone
-([GETTING_STARTED.md](docs/GETTING_STARTED.md#in-a-notebook-colab-or-kaggle)).
-The checkers are pure Python: no CUDA toolkit, no compiler.
+([GETTING_STARTED.md](docs/GETTING_STARTED.md#in-a-notebook-colab-or-kaggle)). On Linux without
+PyTorch, `pip install truestar` pulls the CUDA build of torch (a 5.4 GB venv, measured 2026-12-06);
+on a CPU only machine run `pip install torch --index-url https://download.pytorch.org/whl/cpu`
+first. The checkers are pure Python: no CUDA toolkit, no compiler. Compiled functions, `truestar
+bits` and the examples that compile on the CPU need numba, so on a CPU start with the
+`cpu-kernels` extra below; without it they stop with TS022 and that command.
 
 ```
 pip install "truestar[cpu-kernels]"  # numba, for the compiler's CPU kernels
@@ -82,7 +86,7 @@ truestar check examples/cpu_check.py
 run on a CPU by the tests. No environment variable is needed; [SWITCHES.md](docs/SWITCHES.md) lists
 every one.
 
-## 30 seconds
+## A first check
 
 `examples/check_model.py` is a small net with a hand written layer norm that computes the variance
 as `mean(x * x) - mean(x) ** 2`. Its inputs sit near 3000, where that subtraction loses every digit
@@ -116,7 +120,8 @@ overall: DIVERGENT
 ```
 
 Real output from 2026-11-24 (Windows, torch 2.11, RTX 5070 Ti; paths shortened, lines cut and
-wrapped; the CPU part is from 2026-11-28). The
+wrapped; the CPU part is from 2026-11-28). On a machine without a GPU leave out `--backends` (the
+default is every backend there): naming `cuda` stops with TS001 and exit 2. The
 run took 2.9 s and exits 1. Each generated `repro.py` needs only PyTorch and exits 1 while the
 divergence is there.
 
@@ -134,7 +139,11 @@ A model file defines `get_model()` (an `nn.Module`), `get_inputs()` (a tensor or
 optionally `get_kwargs()`. Exit codes: 0 clean, 1 a finding, 2 a usage error. From Python:
 
 ```python
+import torch
 import truestar
+
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.Linear(32, 4)).eval()
+inputs = torch.randn(8, 16)
 report = truestar.check(model, inputs)          # every backend on this machine
 print(report.to_text())
 ```
@@ -209,44 +218,48 @@ precision pinned on both sides, every baseline in its best mode (CUDA graphs, to
 where it runs), interleaved rounds with the median ratio, Truestar as shipped with its first call
 float64 check on, and raw rows published under [results/bench/](results/bench/). Attention is judged
 against PyTorch's deterministic SDPA, because Truestar's attention is deterministic. PyTorch's flash
-SDPA backend (FlashAttention 2 kernels) runs on this GPU and is not deterministic; against it Truestar
-wins no row (wins, ties and losses over the 40 bfloat16 and float16 rows, the backend has no float32
-kernel: 0 / 4 / 36), so every attention win below is a win over the deterministic baseline only.
+SDPA backend (FlashAttention 2 kernels) runs on this GPU and is not deterministic; against PyTorch's
+fastest SDPA the 40 bfloat16 and float16 rows are 0.85x (geomean), with 33 of them losses (the backend
+has no float32 kernel), so every attention win below is a win over the deterministic baseline only.
 
-The rows below come from the official pass of 2026-12-06 on one NVIDIA L40S, sm_89 (clock locked at
-1500 MHz, Linux, PyTorch 2.11.0+cu128, Triton 3.6.0, CUDA 12.8, development commit 7b001cff, named in the raw files; it is not in the public history, and its src/ tree is the one tagged v0.3.0),
+The rows below come from the official pass of 2026-12-07 on NVIDIA L40S GPUs, sm_89 (clock locked at
+1500 MHz, Linux, PyTorch 2.11.0+cu128, Triton 3.6.0, CUDA 12.8, driver 620.70, development commit 97e40992, named in the raw files; it is not in the public history, and its kernels are the ones 0.3.1 ships),
 every group with Truestar's first call float64 check on and the baselines in the same process. The
 GEMM rows ran at a lower lock, TF32 at 1200 MHz and half and float32 at 900 MHz, where the card held
 the locked clock under sustained GEMM load; the CPU rows ran with 2 threads. Only
 files that `scripts/benchspec.py --check` rates QUOTABLE count; a group without one says so. Ratio =
 the best baseline's time (or peak memory for A2) over Truestar's (above 1: Truestar better), WIN at
 1.15x or more, LOSS under 0.95x. Raw rows and the per row table:
-[results/bench/2026-12-06_7b001cff/](results/bench/2026-12-06_7b001cff/INDEX.md).
+[results/bench/2026-12-07_97e40992/](results/bench/2026-12-07_97e40992/INDEX.md).
 
 | group | workload | best baseline per row | wins / ties / losses | ratio range (geomean) |
 |---|---|---|---|---|
-| S1 | LLM training step | eager, eager with CUDA graphs, torch.compile max-autotune | 0 / 4 / 12 of 16 rows | 0.62x to 1.12x (geomean 0.86x) |
-| S2 | resnet18 training, convolution backward, vision inference | eager with CUDA graphs, cuDNN, torch.compile max-autotune | 0 / 3 / 1 of 4 rows | 0.88x to 1.15x (geomean 1.02x) |
-| S3 | attention forward and backward | PyTorch deterministic SDPA | 45 / 1 / 4 of 50 rows | 0.79x to 5.52x (geomean 1.88x) |
-| S4 | decode attention and decode steps | eager with CUDA graphs, torch.compile reduce-overhead | 20 / 17 / 3 of 40 rows | 0.87x to 1.87x (geomean 1.21x) |
-| S5 | GEMM | cuBLAS through torch.matmul, a Triton matmul, torch.compile max-autotune | 7 / 31 / 4 of 42 rows | 0.79x to 1.86x (geomean 1.04x) |
-| S6 | small batch launch | eager, torch.compile reduce-overhead | 7 / 2 / 0 of 9 rows | 1.05x to 1.72x (geomean 1.33x) |
-| S7 | CPU executor | torch eager and torch.compile on the same CPU | 0 / 0 / 4 of 4 rows | 0.26x to 0.82x (geomean 0.47x) |
-| S8 | mixture of experts, forward and training | Hugging Face eager, grouped_mm, torch.compile | 16 / 7 / 1 of 24 rows | 0.94x to 2.22x (geomean 1.32x) |
-| A1 | cold compile and warm start | torch.compile default and max-autotune | 4 / 0 / 4 of 8 rows: cold start 0 / 0 / 4 (0.57x to 0.92x, Truestar slower), warm start 4 / 0 / 0 (1.29x to 2.07x) | 0.57x to 2.07x (geomean 1.09x) |
-| A2 | peak memory only, time not judged (a TS420 refusal counts as a loss); 8 of the 15 wins split the batch into slices, which trades time for memory | eager under `torch.no_grad()`, eager, `torch.utils.checkpoint` per layer | 15 / 2 / 0 of 17 rows | 1.00x to 12.69x (geomean 2.67x) |
-| A8 | data loader | torch DataLoader | 12 / 0 / 0 of 12 rows | 1.19x to 17.26x (geomean 4.63x) |
+| S1 | LLM training step | eager, eager with CUDA graphs, torch.compile max-autotune | 3 / 9 / 4 of 16 rows (the 4 losses are resnet18) | 0.81x to 1.25x (geomean 1.03x) |
+| S2 | resnet18 training, convolution backward, vision inference | eager with CUDA graphs, cuDNN, torch.compile max-autotune | 1 / 3 / 0 of 4 rows | 1.00x to 1.16x (geomean 1.10x) |
+| S3 | attention forward and backward | PyTorch deterministic SDPA | 49 / 1 / 0 of 50 rows | 1.14x to 7.45x (geomean 2.05x) |
+| S4 | decode attention and decode steps | eager with CUDA graphs, torch.compile reduce-overhead | 28 / 12 / 0 of 40 rows | 1.00x to 2.46x (geomean 1.46x) |
+| S5 | GEMM | cuBLAS through torch.matmul, a Triton matmul, torch.compile max-autotune | 8 / 30 / 4 of 42 rows | 0.80x to 1.88x (geomean 1.04x) |
+| S6 | small batch launch | eager, torch.compile reduce-overhead | 9 / 0 / 0 of 9 rows | 1.20x to 1.78x (geomean 1.40x) |
+| S7 | CPU executor | torch eager and torch.compile on the same CPU | 1 / 1 / 2 of 4 rows | 0.52x to 1.66x (geomean 0.84x) |
+| S8 | mixture of experts, forward and training | Hugging Face eager, grouped_mm, torch.compile | 16 / 7 / 1 of 24 rows | 0.94x to 2.25x (geomean 1.33x) |
+| A1 | cold compile and warm start | torch.compile default and max-autotune | 8 / 0 / 0 of 8 rows: cold start 4 / 0 / 0 (1.96x to 2.83x, from the prebuilt kernel library, which covers sm_89 with Triton 3.6.0 only; elsewhere a cold start compiles as in 0.3.0, where all 4 cold rows lost), warm start 4 / 0 / 0 (1.34x to 2.18x) | 1.34x to 2.83x (geomean 1.94x) |
+| A2 | peak memory only, time not judged (a TS420 refusal counts as a loss); 8 of the 16 wins split the batch into slices, which trades time for memory | eager under `torch.no_grad()`, eager, `torch.utils.checkpoint` per layer | 16 / 1 / 0 of 17 rows | 1.00x to 12.69x (geomean 2.71x) |
+| A8 | data loader | torch DataLoader | 12 / 0 / 0 of 12 rows | 2.57x to 17.77x (geomean 4.89x) |
+
+The S7 rows ran the 0.3.1 CPU contract: contractions accumulate in float32 with one fused multiply
+add per product, so their output bits differ from 0.3.0; `TRUESTAR_CPU_ACC=float64` gives the 0.3.0
+ones (CHANGELOG.md). torch.compile was the best baseline in all 4 rows.
 
 No row of this pass was refused or failed to compile.
 
 Overall score, stated plainly. On the project's internal 100 point scorecard (the
-RANKING_0.3.0_FINAL method, 20 weighted groups, the numbers above from the NVIDIA L40S), 0.3.0 scores
-74.7. Only 28.6 of those points are measured: they come from the 11 benchmark groups above, which are
-worth 42 points together. The other 9 groups (numerics, model coverage, dtypes and quantization,
-distributed, hardware breadth, debugging, docs, export, stability; 58 points) are judged, not
-measured; their judgment rose from 44.5 to 46.1 for this release, and without that rise the total
-would be 73.1. PyTorch 2.11 is at 83.0 on the same scorecard, itself a judged figure. Truestar does
-not beat PyTorch overall.
+RANKING_0.3.0_FINAL method, 20 weighted groups, the numbers above from the NVIDIA L40S), 0.3.1 scores
+77.4 (0.3.0: 74.7). Only 31.3 of those points are measured (0.3.0: 28.6): they come from the 11
+benchmark groups above, which are worth 42 points together. The other 9 groups (numerics, model
+coverage, dtypes and quantization, distributed, hardware breadth, debugging, docs, export, stability;
+58 points) are judged, not measured; their 46.1 is carried unchanged from 0.3.0 and was not judged
+again. PyTorch 2.11 (83.0) and JAX (79.1) on the same scorecard are judged estimates of 2026-11-28, not
+measured again. Truestar does not beat either overall.
 
 The fair benchmark of 2026-11-24 (0.2 development code) that this section quoted until 0.2.1 is retired:
 its matmul 4096^3 float32 tie with cuBLAS (0.99x) is contradicted by the locked pass of 2026-11-29, where
@@ -255,17 +268,17 @@ with a profiler.
 
 ## Correctness evidence
 
-* **Portable tensor cores.** Int8 digit blocks on the tensor cores give the same float16, bfloat16 and TF32 bits across NVIDIA generations: 48 of 48 half and TF32 fingerprint rows equal on A10G, L4 and H100, exact by an argument proved in Lean 4 for any instruction shape, and checked through bit accurate models of A100, B200 and sm_120, which have not run it ([PORTABLE_TC](docs/PORTABLE_TC.md), [PROOFS](docs/PROOFS.md)). Exact integer digit splitting
+* **Portable tensor cores.** Int8 digit blocks on the tensor cores give the same float16, bfloat16 and TF32 bits across NVIDIA generations: 48 of 48 half and TF32 fingerprint rows equal on A10G, L4 and H100 (raw files: [results/fingerprint_2026_11_24](results/fingerprint_2026_11_24/README.md)), exact by an argument proved in Lean 4 for any instruction shape, and checked through bit accurate models of A100, B200 and sm_120, which have not run it ([PORTABLE_TC](docs/PORTABLE_TC.md), [PROOFS](docs/PROOFS.md)). Exact integer digit splitting
   for portable bits is not new: Mojolearn's int15i64 profile (October 31, 2026) predates it (Prior art).
 * **Parallel layouts.** Data and tensor parallel results are bitwise equal to one device adding the
   same pieces in rank order, measured on 4 x A10G for data parallel ([PARALLEL](docs/PARALLEL.md),
   [TRAINING](docs/TRAINING.md) Scaling against torch DDP). Megatron Core, CertiSum and TBIK give
   bitwise equality across layouts too (Prior art).
-* **Same bits across GPUs, where measured (0.2 code).** float32 with `deterministic=True` and TF32 off,
-  PyTorch 2.11 and Triton 3.7.1: on the 0.2 code, compiled outputs were bitwise identical on an RTX 5070 Ti and a Tesla T4
+* **Same bits across GPUs, where measured (development code of 2026-11-24).** float32 with `deterministic=True` and TF32 off,
+  PyTorch 2.11 and Triton 3.7.1: on development code of 2026-11-24 that became 0.1.0, compiled outputs were bitwise identical on an RTX 5070 Ti and a Tesla T4
   for an MLP, a TransformerEncoderLayer and a Llama style decode step at batch 1, 7, 64 and 256 (12
-  of 12 rows; eager PyTorch and torch.compile differed in every row), and in a second run across A10G, L4, L40S, H100 and an RTX 5060 laptop for the MLP and transformer float32
-  rows. These rows were measured on the 0.2 code; 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows. Not the same without more work: float16, bfloat16 and TF32 split Ampere and Ada from Hopper
+  of 12 rows; eager PyTorch and torch.compile differed in every row), and in a second run across A10, L4, L40S, H100 and an RTX 5060 laptop for the MLP and transformer float32
+  rows (raw files: [results/fingerprint_2026_11_24](results/fingerprint_2026_11_24/README.md)). These rows were measured on development code of 2026-11-24 that became 0.1.0; 0.3's float32 attention differs on the T4, so the end pass fingerprint rerun decides the 0.3 whole model rows. Not the same without more work: float16, bfloat16 and TF32 split Ampere and Ada from Hopper
   and Blackwell (portable tensor cores close that, below), another Triton version changed bits, and
   convolutions follow cuDNN's choice. Across vendors, the cross vendor mode gave the same bits on an
   RTX 5060 and a Radeon 780M for 19 of 19 kernel cases and 6 of 6 whole programs, at 1.5x to 27.6x the
@@ -290,7 +303,7 @@ with a profiler.
   vendor bits (no portable tensor cores or round once attention on Metal). The cross vendor evidence
   is 19 kernel cases and 6 small forward programs on one NVIDIA and one AMD consumer GPU, not
   training runs; the cross vendor mode costs 1.5x to 27.6x of the default mode.
-* Speed: the losses above are real; the weakest groups of the official pass: S7 CPU executor (0 of 4 rows win); S1 LLM training step (0 of 16 rows win); S2 CNN training, convolution backward and vision inference (0 of 4 rows win).
+* Speed: the losses above are real; the weakest groups of the official pass: S7 CPU executor (1 of 4 rows wins, 2 lose); S1 training step (3 of 16 rows win, 4 lose, all of them resnet18).
 * Models imported for `truestar.train.Trainer` come in their eval form, so training mode batch norm
   and dropout are not expressible on that path ([TRAINING](docs/TRAINING.md)).
 * Compiled kernels are verified on the first call per shape signature in each process: data

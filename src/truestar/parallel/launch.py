@@ -301,6 +301,11 @@ def launch(cmd: Sequence[str], nproc: int, *, nnodes: int = 1, node_rank: int = 
 
 
 def add_parser(sub) -> None:
+    """Register the ``launch`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("launch", help="start the rank processes of a training script, restart them from the last "
                                       "checkpoint when one fails (docs/PARALLEL.md, Launching)")
     p.add_argument("--nproc", type=int, required=True, help="rank processes on this node (one per GPU)")
@@ -317,6 +322,15 @@ def add_parser(sub) -> None:
 
 
 def run(a) -> int:
+    """Run ``truestar launch``: start the rank processes, restarting from the last checkpoint on failure.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when the last attempt succeeded, 124 when it timed out, 2 for bad arguments, else the failed
+        rank's exit code (1 when it has none).
+    """
     try:
         att = launch([sys.executable, a.script] + list(a.args), a.nproc, nnodes=a.nnodes, node_rank=a.node_rank,
                      master=a.master, max_restarts=a.max_restarts, restart_nproc=a.restart_nproc, grace=a.grace,

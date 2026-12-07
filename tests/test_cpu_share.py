@@ -114,3 +114,26 @@ def test_long_chain_compiles_and_repeats_bits(monkeypatch, tmp_path):
     ref = _chain_ref(x, g)
     assert (a.double() - ref).abs().max().item() / ref.abs().max().item() < 1e-5
     compiler.clear_memory_cache()
+
+
+def test_key_text_of_a_30_step_shared_chain_is_short():
+    """kernel/ir.py to_text, the kernel cache key: a node read twice is printed once with an id,
+    so a 30 step chain (2^30 copies of the input as a tree) is a few thousand characters, growing
+    by a fixed amount per step."""
+    sizes = {n: len(_chain(n).to_text()) for n in (10, 30)}
+    assert sizes[30] < 10000, sizes
+    assert (sizes[30] - sizes[10]) / 20 < 300, sizes
+    text = _chain(30).to_text()
+    assert text == _chain(30).to_text()                               # deterministic
+    assert "#0=" in text and text.count("x[i, j]") == 2               # once per read in step 1
+    assert _chain(30).to_text() != _chain(29).to_text()
+
+
+def test_key_text_without_sharing_prints_as_before():
+    """A tree with no operation node read twice (leaves may repeat) prints the plain tree."""
+    x = K.buffer("x", (4, C))
+    i, j = K.axis("i", 4), K.axis("j", C)
+    y = K.sigmoid(x[i, j]) * 2.0 + x[i, j]
+    assert K.ir.to_text(y) == "((sigmoid(x[i, j]) * 2.0) + x[i, j])"
+    s = K.sigmoid(x[i, j])
+    assert K.ir.to_text(s * s) == "(#0=sigmoid(x[i, j]) * #0)"

@@ -29,6 +29,8 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional, Tuple
 
+import torch
+
 from .._sympy import sympy
 from ..ir.core import Node, Program, dims_equal, norm_dim
 
@@ -38,6 +40,7 @@ SOURCE_OPS = frozenset({"linear", "matmul", "attention", "attention_grad"})
 
 
 def enabled() -> bool:
+    """False when ``TRUESTAR_LAYOUT_COMPOSE`` is 0; True otherwise (the default)."""
     return os.environ.get("TRUESTAR_LAYOUT_COMPOSE", "1") != "0"
 
 
@@ -336,6 +339,314 @@ def compose_layout_chains(prog: Program) -> Program:
             break
         nodes = keep
     return Program(prog.name, prog.inputs, e.params, e.param_data, nodes, prog.outputs, prog.symbols,
+                   prog.state, prog.state_init, prog.key)
+
+
+
+# ----------------------------------------------------------------------------- zero padded sums of one result
+
+def zero_cats_enabled() -> bool:
+    """TRUESTAR_ZERO_CAT_VIEW (default 1): merge_zero_cats runs."""
+    return os.environ.get("TRUESTAR_ZERO_CAT_VIEW", "1") != "0"
+
+
+def _shape_at(shape, size: int) -> Optional[Tuple[int, ...]]:
+    """``shape`` with every symbol at ``size``; None when a dim is not an integer expression."""
+    out = []
+    for d in shape:
+        if isinstance(d, int):
+            out.append(d)
+            continue
+        try:
+            e = sympy.sympify(d)
+            out.append(int(e.subs({x: size for x in e.free_symbols})))
+        except Exception:  # noqa: BLE001
+            return None
+    return tuple(out)
+
+
+def _plus_zero(n: Optional[Node]) -> bool:
+    """``n`` fills its result with +0.0 (not -0.0: -0.0 + -0.0 keeps the sign)."""
+    if n is None or n.op != "full" or n.extra_outputs:
+        return False
+    v = n.attrs.get("value")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != 0:
+        return False
+    import math
+    return math.copysign(1.0, float(v)) > 0
+
+
+def _zero_cat_plan(root: Node, producer, readers, outputs):
+    """(source node, [layout chain from the source, in order] per piece, permutation) when ``root``
+    is a sum of zero padded concatenations (``add`` of ``cat`` s along one dim, each piece of the dim
+    non zero in exactly one of them) whose non zero pieces are layout chains over the selects of one
+    attention_grad result along its stacking dim, and that result read through the permutation and
+    a reshape is the sum's value up to the sign of a zero. None otherwise."""
+    if root.op != "add" or root.extra_outputs or len(root.inputs) != 2:
+        return None
+    dt = root.output.type.dtype
+    if not dt.is_floating_point:
+        return None
+    leaves: List[Node] = []
+    inner: List[Node] = []
+
+    def single(v) -> bool:
+        """``v`` has one reader and is no program output."""
+        return id(v) not in outputs and len(readers.get(id(v), [])) == 1
+
+    def walk(v) -> bool:
+        """Collects the adds and cats of the sum below ``v``; False on any other producer."""
+        p = producer.get(id(v))
+        if p is None or p.extra_outputs or not single(v) or p.output.type.dtype != dt:
+            return False
+        if p.op == "add" and len(p.inputs) == 2:
+            inner.append(p)
+            return all(walk(x) for x in p.inputs)
+        if p.op == "cat":
+            leaves.append(p)
+            return True
+        return False
+
+    if not all(walk(x) for x in root.inputs) or len(leaves) < 2:
+        return None
+    rank = root.output.type.rank
+    dims = {norm_dim_index(int(c.attrs.get("dim", 0)), rank) for c in leaves}
+    if len(dims) != 1:
+        return None
+    d = dims.pop()
+    total = root.output.type.shape[d]
+    if not isinstance(total, int):
+        return None
+    pieces: List[Tuple[int, int, object]] = []
+    for c in leaves:
+        if not dims_equal_shape(c.output.type.shape, root.output.type.shape):
+            return None
+        off = 0
+        for x in c.inputs:
+            if x is None:
+                return None
+            size = x.type.shape[d]
+            if not isinstance(size, int):
+                return None
+            if not _plus_zero(producer.get(id(x))):
+                pieces.append((off, off + size, x))
+            off += size
+        if off != total:
+            return None
+    pieces.sort(key=lambda t: t[0])
+    at = 0
+    for a, b, _ in pieces:
+        if a != at:
+            return None     # pieces overlap or leave a gap: the sum is not one piece per entry
+        at = b
+    if at != total:
+        return None
+    src = None
+    chains: List[List[Node]] = []
+    for _, _, x in pieces:
+        path: List[Node] = []
+        v = x
+        while True:
+            p = producer.get(id(v))
+            if p is None or p.op not in CHAIN_OPS or p.extra_outputs or not single(v):
+                return None
+            path.append(p)
+            if p.op == "select":
+                break
+            v = p.inputs[0]
+        sel = path[-1]
+        s = sel.inputs[0]
+        sp = producer.get(id(s))
+        if sp is None or sp.op != "attention_grad" or sp.extra_outputs or sp.attrs.get("pos_zero") \
+                or int(sel.attrs.get("dim", -1)) != 0 or id(s) in outputs:
+            return None
+        if src is None:
+            src = s
+        elif s is not src:
+            return None
+        chains.append(list(reversed(path)))
+    firsts = {id(ch[0]) for ch in chains}
+    if {id(r) for r in readers.get(id(src), [])} != firsts or len(firsts) != len(chains):
+        return None     # another reader would see the +0.0 entries
+    perm = None
+    import itertools
+    for size in (3, 5):     # two sizes for the symbolic dims: a match at one size alone may be a coincidence
+        got = _zero_cat_probe(src, chains, d, root.output.type.shape, size, perm)
+        if got is None:
+            return None
+        perm = got
+    return producer[id(src)], chains, perm
+
+
+def norm_dim_index(d: int, rank: int) -> int:
+    """A dim index counted from the front."""
+    return d + rank if d < 0 else d
+
+
+def dims_equal_shape(a, b) -> bool:
+    """Two shapes with equal dims (symbolic ones compared as expressions)."""
+    return len(a) == len(b) and all(dims_equal(x, y) for x, y in zip(a, b))
+
+
+def _zero_cat_probe(src, chains, d, out_shape, size, perm):
+    """The permutation p with ``src.permute(p).reshape(out)`` equal to the concatenation of the chains'
+    results along ``d`` on a probe of ``src`` (distinct entries) at ``size`` for the symbolic dims;
+    only ``perm`` is tried when given. None when there is none."""
+    import itertools
+    import torch
+    from ..ir import reference as iref
+    shape = _shape_at(src.type.shape, size)
+    oshape = _shape_at(out_shape, size)
+    if shape is None or oshape is None:
+        return None
+    x = torch.arange(1, 1 + int(torch.Size(shape).numel()), dtype=torch.float64).reshape(shape)
+    outs = []
+    for ch in chains:
+        t = x
+        for m in ch:
+            ms = _shape_at(m.output.type.shape, size)
+            if ms is None:
+                return None
+            try:
+                impl = iref.IMPLS[m.op]
+                t = impl(m.attrs, [t], ms)
+            except Exception:  # noqa: BLE001
+                return None
+        outs.append(t)
+    try:
+        want = torch.cat(outs, dim=d)
+    except Exception:  # noqa: BLE001
+        return None
+    if tuple(want.shape) != tuple(oshape):
+        return None
+    cands = [perm] if perm is not None else list(itertools.permutations(range(len(shape))))
+    for p in cands:
+        y = x.permute(*p)
+        if y.numel() == want.numel() and torch.equal(y.reshape(oshape), want):
+            return tuple(p)
+    return None
+
+
+def merge_zero_cats(prog: Program) -> Program:
+    """``prog`` with each sum of zero padded concatenations of an attention backward's dq, dk and dv
+    (the gradient of a fused in projection split three ways: cat(0, 0, dv) + cat(0, dk, 0) +
+    cat(dq, 0, 0) along the projection's dim, the torch encoder layer) read as a permute and a
+    reshape of the stacked result, which ``choose_source_orders`` then stores so that both are views:
+    the kernel that summed the pieces is gone. The sum's entries are 0 + x for the one non zero piece
+    of each entry, x with -0.0 as +0.0 (NaN and infinities as they are); the attention backward then
+    stores that (``pos_zero``, compiler/attention_bwd.py), so every entry keeps its bits. Taken only
+    when the stacked result has no other reader. TRUESTAR_ZERO_CAT_VIEW=0 turns it off."""
+    if not zero_cats_enabled():
+        return prog
+    import dataclasses
+    from ..ir.transform_util import Emitter
+    producer: Dict[int, Node] = {}
+    readers: Dict[int, List[Node]] = {}
+    for n in prog.nodes:
+        for o in n.outputs:
+            producer[id(o)] = n
+        for x in n.inputs:
+            if x is not None:
+                readers.setdefault(id(x), []).append(n)
+    outputs = {id(o) for o in prog.outputs}
+    plans: Dict[int, Tuple[Node, List[List[Node]], tuple]] = {}
+    marked: Dict[int, Node] = {}
+    for n in prog.nodes:
+        if n.op != "add" or any(r.op == "add" for r in readers.get(id(n.output), [])):
+            continue    # the root of a sum only
+        got = _zero_cat_plan(n, producer, readers, outputs)
+        if got is None or id(got[0]) in marked:
+            continue
+        plans[id(n)] = got
+        marked[id(got[0])] = got[0]
+    if not plans:
+        return prog
+    e = Emitter(Emitter.names_of(prog), "zc_", list(prog.params), dict(prog.param_data))
+    nodes: List[Node] = []
+    for n in prog.nodes:
+        if id(n) in marked:
+            nodes.append(dataclasses.replace(n, attrs={**n.attrs, "pos_zero": True}))
+            continue
+        plan = plans.get(id(n))
+        if plan is None:
+            nodes.append(n)
+            continue
+        src_node, _, perm = plan
+        e.nodes = []
+        e.context = n.source
+        x = src_node.output
+        if list(perm) != list(range(len(perm))):
+            x = e.op("permute", x, dims=list(perm))
+        e.op("reshape", x, out=n.output, shape=list(n.output.type.shape))
+        nodes.extend(e.nodes)
+    # drop what nothing reads any more of what the sums read: their adds, concatenations, zeros and
+    # the old chains (the attention_grad node itself stays)
+    gone = set()
+    todo = [x for r in plans for x in next(m for m in prog.nodes if id(m) == r).inputs]
+    while todo:
+        v = todo.pop()
+        p = producer.get(id(v)) if v is not None else None
+        if p is None or id(p) in gone or p.op not in CHAIN_OPS | {"add", "cat", "full"}:
+            continue
+        gone.add(id(p))
+        todo.extend(p.inputs)
+    while True:
+        used = {id(x) for m in nodes for x in m.inputs if x is not None} | outputs
+        keep = [m for m in nodes if id(m) not in gone or id(m.output) in used]
+        if len(keep) == len(nodes):
+            break
+        nodes = keep
+    return Program(prog.name, prog.inputs, e.params, e.param_data, nodes, prog.outputs, prog.symbols,
+                   prog.state, prog.state_init, prog.key)
+
+
+# ----------------------------------------------------------------------------- 16 bit gradients of the head
+
+def grad_casts_enabled() -> bool:
+    """TRUESTAR_CE_GRAD_CAST (default 1): merge_grad_casts runs."""
+    return os.environ.get("TRUESTAR_CE_GRAD_CAST", "1") != "0"
+
+
+def merge_grad_casts(prog: Program) -> Program:
+    """``prog`` with the 16 bit casts of a ``linear_cross_entropy``'s gradients (a mixed precision
+    step: the op's float32 dx and dw, cast to the 16 bit dtype of x and w by the reverse pass) moved
+    into the op as its ``grad_dtype`` (ir/fused_ce.py): the CUDA path stores each product's float32
+    result rounded to nearest even at its store, the rounding the cast makes, so every gradient keeps
+    its bits and the two cast kernels are gone (the Llama step: 0.044 ms). Taken when x is 16 bit and
+    each gradient's only reader is a cast to that dtype, neither a program output.
+    TRUESTAR_CE_GRAD_CAST=0 turns it off."""
+    if not grad_casts_enabled():
+        return prog
+    import dataclasses
+    readers: Dict[int, List[Node]] = {}
+    for n in prog.nodes:
+        for x in n.inputs:
+            if x is not None:
+                readers.setdefault(id(x), []).append(n)
+    outputs = {id(o) for o in prog.outputs}
+    swap: Dict[int, Node] = {}
+    gone: set = set()
+    for n in prog.nodes:
+        if n.op != "linear_cross_entropy" or not n.attrs.get("grads", False) or n.attrs.get("grad_dtype") is not None:
+            continue
+        xd = n.inputs[0].type.dtype
+        if not xd.is_floating_point or torch.finfo(xd).bits >= 32:
+            continue
+        casts = []
+        for g in n.extra_outputs:
+            rs = readers.get(id(g), [])
+            if id(g) in outputs or len(rs) != 1 or rs[0].op != "cast" or rs[0].attrs.get("dtype") != xd \
+                    or set(rs[0].attrs) != {"dtype"}:
+                break
+            casts.append(rs[0])
+        else:
+            swap[id(n)] = dataclasses.replace(n, attrs={**n.attrs, "grad_dtype": xd},
+                                              extra_outputs=tuple(c.output for c in casts))
+            gone.update(id(c) for c in casts)
+    if not swap:
+        return prog
+    nodes = [swap.get(id(n), n) for n in prog.nodes if id(n) not in gone]
+    return Program(prog.name, prog.inputs, prog.params, prog.param_data, nodes, prog.outputs, prog.symbols,
                    prog.state, prog.state_init, prog.key)
 
 

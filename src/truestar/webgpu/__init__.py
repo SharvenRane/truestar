@@ -62,7 +62,7 @@ def split_options(name: str) -> Tuple[str, Dict[str, str]]:
     opts: Dict[str, str] = {}
     for p in parts[1:]:
         if "=" not in p:
-            raise ValueError(f"EP option {p!r} in {name!r} must be key=value")
+            raise ValueError(f"[TS021] EP option {p!r} in {name!r} must be key=value")
         k, v = p.split("=", 1)
         opts[k.strip()] = v.strip()
     return parts[0].strip().lower(), opts
@@ -83,18 +83,18 @@ def parse_spec(name: str) -> Tuple[str, int]:
     spec, _ = split_options(name)
     parts = spec.split(":")
     if parts[0] != PREFIX or len(parts) > 3:
-        raise ValueError(f"not a WebGPU backend name: {name!r} (use webgpu, webgpu:d3d12, "
+        raise ValueError(f"[TS021] not a WebGPU backend name: {name!r} (use webgpu, webgpu:d3d12, "
                          "webgpu:vulkan, webgpu:metal, optionally :<adapter index>)")
     backend = default_dawn_backend()
     if len(parts) >= 2 and parts[1]:
         if parts[1] not in _DAWN:
-            raise ValueError(f"unknown Dawn backend {parts[1]!r} in {name!r}; use one of "
+            raise ValueError(f"[TS021] unknown Dawn backend {parts[1]!r} in {name!r}; use one of "
                              + ", ".join(sorted(_DAWN)))
         backend = _DAWN[parts[1]]
     index = 0
     if len(parts) == 3:
         if not parts[2].isdigit():
-            raise ValueError(f"adapter index must be a number in {name!r}")
+            raise ValueError(f"[TS021] adapter index must be a number in {name!r}")
         index = int(parts[2])
     return backend, index
 

@@ -7,7 +7,7 @@ listed in [index.md](index.md#commands); the Python API is in the
 [API reference](api/index.md). Exit codes: 0 clean, 1 a finding, 2 a usage error
 ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)).
 
-51 commands, 345 arguments.
+52 commands, 351 arguments.
 
 | command | what it does |
 |---|---|
@@ -36,9 +36,10 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar certify`](#truestar-certify) | run a model file's compiled program several times and certify that every run gives the same bits, or --verify an earlier certificate |
 | [`truestar backends`](#truestar-backends) | list the backends on this machine as JSON |
 | [`truestar cache`](#truestar-cache) | the persistent compile cache: info (JSON) or clear |
-| [`truestar codes`](#truestar-codes) | list every truestar code as JSON |
+| [`truestar codes`](#truestar-codes) | list truestar codes as JSON: code, severity and slug, one per line (--full adds meaning and fix) |
 | [`truestar explain`](#truestar-explain) | what a TS code means and how to fix it (docs/ERRORS.md) |
 | [`truestar switches`](#truestar-switches) | the TRUESTAR_* environment switches set here, and what each does to the bits (JSON; docs/SWITCHES.md) |
+| [`truestar bugreport`](#truestar-bugreport) | write versions, platform, switches set and the last error to a Markdown file for an issue (no personal data, no environment secrets) |
 | [`truestar mcp`](#truestar-mcp) | run the MCP server on stdin/stdout |
 | [`truestar export`](#truestar-export) | export a model to a verified .tstar artifact, or with --to to a deployable file verified in its own runtime |
 | [`truestar port`](#truestar-port) | check that a second implementation computes the same model |
@@ -133,7 +134,7 @@ usage: truestar fix [-h] [--backends BACKENDS] [--mechanism {mode,library}]
 predict low precision overflow and underflow before deployment, with a verified remedy
 
 ```text
-usage: truestar range [-h] [--target {ane,bf16,fp16,fp8-e4m3,fp8-e5m2,webgpu-f16}]
+usage: truestar range [-h] [--target {ane,bf16,fp16,fp8-e4m3,fp8-e5m2,webgpu-f16,fp8}]
                       [--headroom HEADROOM] [--no-remedy] [--top TOP] [--json JSON_PATH]
                       [--format {text,agent}] model
 ```
@@ -141,7 +142,7 @@ usage: truestar range [-h] [--target {ane,bf16,fp16,fp8-e4m3,fp8-e5m2,webgpu-f16
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
 | `model` | positional |  |  | python file defining get_model() and get_inputs() |
-| `--target` | TARGET | ane, bf16, fp16, fp8-e4m3, fp8-e5m2, webgpu-f16 | `fp16` | fp16, bf16, fp8-e4m3, fp8-e5m2, ane (fp16, NaN to infinity), webgpu-f16 (fp16, decomposed norms) |
+| `--target` | TARGET | ane, bf16, fp16, fp8-e4m3, fp8-e5m2, webgpu-f16, fp8 | `fp16` | fp16, bf16, fp8-e4m3, fp8-e5m2 (fp8 is fp8-e4m3), ane (fp16, NaN to infinity), webgpu-f16 (fp16, decomposed norms) |
 | `--headroom` | HEADROOM |  | `1.0` | bits of margin a value must keep below the format's maximum (default 1) |
 | `--no-remedy` | flag |  |  | report sites only, do not try remedies |
 | `--top` | TOP |  | `12` | sites to list in the text report |
@@ -541,11 +542,18 @@ usage: truestar cache [-h] {info,clear,trim}
 
 ## truestar codes
 
-list every truestar code as JSON
+list truestar codes as JSON: code, severity and slug, one per line (--full adds meaning and fix)
 
 ```text
-usage: truestar codes [-h]
+usage: truestar codes [-h] [--prefix PREFIX] [--search SEARCH] [--full] [code ...]
 ```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `code` | positional, nargs * |  |  | only these codes (TS010, ts10, 10 or a slug) |
+| `--prefix` | PREFIX |  |  | only codes starting with this, for example TS2 or ts21 |
+| `--search` | SEARCH |  |  | only codes whose slug, meaning or fix contains this text (case ignored) |
+| `--full` | flag |  |  | every field: meaning and fix too (about 320 KB for the whole table) |
 
 ## truestar explain
 
@@ -571,6 +579,19 @@ usage: truestar switches [-h] [--all]
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
 | `--all` | flag |  |  | also list every switch Truestar reads |
+
+## truestar bugreport
+
+write versions, platform, switches set and the last error to a Markdown file for an issue (no personal data, no environment secrets)
+
+```text
+usage: truestar bugreport [-h] [-o OUTPUT] [--backends]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `-o, --output` | OUTPUT |  | `truestar-bugreport.md` | file to write (default truestar-bugreport.md); - prints to stdout |
+| `--backends` | flag |  |  | also list the backends here (imports torch, a few seconds) |
 
 ## truestar mcp
 

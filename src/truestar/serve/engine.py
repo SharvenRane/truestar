@@ -198,6 +198,15 @@ def sample(logits: np.ndarray, temperature: float, top_p: float, seed: int, inde
 
     Raises:
         TS1437: the logits are not finite, so they cannot be sampled (ServeError).
+    Example:
+        import numpy as np
+        from truestar.serve import sample
+
+        logits = np.array([0.1, 2.0, 2.0, -1.0])
+        assert sample(logits, temperature=0.0, top_p=1.0, seed=0, index=0) == 1    # greedy: the first largest
+        draws = [sample(logits, 1.0, 1.0, seed=7, index=i) for i in range(5)]
+        assert draws == [sample(logits, 1.0, 1.0, seed=7, index=i) for i in range(5)]   # keyed: the same draws
+        print(draws)
     """
     if temperature <= 0.0:
         return int(np.argmax(logits))
@@ -232,6 +241,13 @@ def encode(text: str) -> List[int]:
 
     Returns:
         A list of ints, the UTF-8 bytes of ``text``.
+    Example:
+        from truestar.serve import encode, text_of
+
+        tokens = encode("hé")
+        assert tokens == [104, 195, 169]                    # UTF-8 bytes
+        assert text_of(tokens).decode("utf-8") == "hé"
+        print(tokens)
     """
     return list(text.encode("utf-8"))
 
@@ -244,6 +260,12 @@ def text_of(tokens: Sequence[int]) -> bytes:
 
     Returns:
         The bytes of the tokens below 256, with every other id written as ``<|id|>``.
+    Example:
+        from truestar.serve import text_of
+
+        assert text_of([104, 105]) == b"hi"
+        assert text_of([104, 300]) == b"h<|300|>"            # ids above 255 are written by number
+        print(text_of([104, 105, 300]))
     """
     out = bytearray()
     for t in tokens:
@@ -287,6 +309,12 @@ class Request:
 
 @dataclass
 class Seq:
+    """The state of one request inside the engine.
+
+    ``tokens`` holds the prompt then the generated tokens, ``computed`` the positions whose K and V are
+    in the pool, ``cached`` the positions taken from the prefix cache, ``hashes`` the chained hash of
+    every full block registered, and ``done`` is set when the request finishes (``finish`` holds why).
+    """
     req: Request
     blocks: List[int] = field(default_factory=list)
     tokens: List[int] = field(default_factory=list)     # prompt then generated
@@ -304,6 +332,7 @@ class Seq:
 
     @property
     def prefilling(self) -> bool:
+        """True while some prompt positions still have no K and V in the pool."""
         return self.computed < len(self.req.prompt)
 
 
@@ -325,9 +354,25 @@ class Blocks:
         self.hits = 0
 
     def available(self) -> int:
+        """The number of blocks that ``take`` can still hand out (free plus idle cached blocks).
+
+        Returns:
+            The count.
+        """
         return len(self.free) + len(self.idle)
 
     def take(self) -> int:
+        """Allocate a block with a reference count of 1.
+
+        A never used block is preferred; else the least recently released cached block is evicted from
+        the prefix cache and reused.
+
+        Returns:
+            The block index.
+
+        Raises:
+            ServeError: TS1403 when every block is held.
+        """
         if self.free:
             b = self.free.popleft()
         elif self.idle:
@@ -340,11 +385,24 @@ class Blocks:
         return b
 
     def hold(self, b: int) -> None:
+        """Add a holder to block ``b``, taking it off the idle list when it had none.
+
+        Args:
+            b: the block index.
+        """
         if self.ref[b] == 0:
             self.idle.pop(b, None)
         self.ref[b] += 1
 
     def release(self, b: int) -> None:
+        """Drop a holder of block ``b``.
+
+        With no holder left, a block registered in the prefix cache stays readable on the idle list; any
+        other block returns to the free list.
+
+        Args:
+            b: the block index.
+        """
         self.ref[b] -= 1
         if self.ref[b] == 0:
             if b in self.hash_of:
@@ -353,15 +411,40 @@ class Blocks:
                 self.free.append(b)
 
     def lookup(self, h: bytes) -> Optional[int]:
+        """The cached block whose chained hash is ``h``.
+
+        Args:
+            h: the chained hash of all tokens up to the end of the block.
+
+        Returns:
+            The block index, or None when there is no such block or the prefix cache is off.
+        """
         return self.by_hash.get(h) if self.prefix_cache else None
 
     def register(self, h: bytes, b: int) -> None:
+        """Record block ``b`` in the prefix cache under hash ``h``.
+
+        Nothing happens when the prefix cache is off or either the hash or the block is registered already.
+
+        Args:
+            h: the chained hash of all tokens up to the end of the block.
+            b: the block index.
+        """
         if self.prefix_cache and h not in self.by_hash and b not in self.hash_of:
             self.by_hash[h] = b
             self.hash_of[b] = h
 
 
 def chain(prev: bytes, toks: Sequence[int]) -> bytes:
+    """The chained hash of a block: 16 byte BLAKE2b of the previous hash and the block's tokens as int64.
+
+    Args:
+        prev: the hash of the block before (empty bytes for the first block).
+        toks: the token ids of this block.
+
+    Returns:
+        The 16 byte digest.
+    """
     return hashlib.blake2b(prev + np.asarray(toks, dtype=np.int64).tobytes(), digest_size=16).digest()
 
 
@@ -511,6 +594,14 @@ def _wants_logits(r: Request) -> bool:
 
 
 def bucket(n: int) -> int:
+    """The smallest power of two that is at least ``n`` (1 for ``n`` up to 1).
+
+    Args:
+        n: the row count.
+
+    Returns:
+        The padded row count.
+    """
     return 1 << max(0, (n - 1).bit_length())
 
 

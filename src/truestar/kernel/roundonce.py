@@ -130,6 +130,16 @@ def _horner(coefs: Sequence[float], z):
 
 
 def exp64(F, x):
+    """The round once algorithm for exp in float64: range reduction by ln 2, a polynomial, two power of two scales.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        exp(x) in float64; NaN stays NaN.
+    """
     nan = F.ne(x, x)
     xs = F.where(nan, 0.0, x)
     xs = F.where(xs > EXP_CLAMP, EXP_CLAMP, xs)
@@ -144,6 +154,16 @@ def exp64(F, x):
 
 
 def log64(F, x):
+    """The round once algorithm for log in float64: mantissa and exponent split, then an odd series in s = f / (m + 1).
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        log(x) in float64: -inf at 0, NaN below 0, inf at inf.
+    """
     ok = (x > 0.0) & (x < INF)
     xs = F.where(ok, x, 1.0)
     m, e = F.frexp1(xs)                  # xs = m 2^e, 1 <= m < 2
@@ -163,6 +183,18 @@ def log64(F, x):
 
 
 def tanh64(F, x):
+    """The round once algorithm for tanh in float64.
+
+    An expm1 series near 0, ``(1 - t) / (1 + t)`` with ``t = exp(-2|x|)`` above.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        tanh(x) in float64, sign of zero kept.
+    """
     nan = F.ne(x, x)
     xs = F.where(nan, 0.0, x)
     a = F.abs(xs)
@@ -178,6 +210,17 @@ def tanh64(F, x):
 
 
 def sigmoid64(F, x):
+    """The round once algorithm for sigmoid in float64: ``1 / (1 + exp(-x))``, and near 0 the series
+    ``1/2 + x/4 - x^3/48`` nudged one float64 ulp off a float32 rounding midpoint.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        sigmoid(x) in float64.
+    """
     e = exp64(F, -x)
     y = F.div(1.0, 1.0 + e)
     # Near 0, sigmoid(x) = 1/2 + x/4 - x^3/48 + ...: for a float32 x the leading part A = 1/2 + x/4
@@ -198,6 +241,16 @@ def sigmoid64(F, x):
 
 
 def erf64(F, x):
+    """The round once algorithm for erf in float64: a series times exp(-x^2), clamped to 1 past ``ERF_ONE``.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        erf(x) in float64, sign of zero kept.
+    """
     nan = F.ne(x, x)
     xs = F.where(nan, 0.0, x)
     ax = F.abs(xs)
@@ -213,6 +266,16 @@ def erf64(F, x):
 
 
 def rsqrt64(F, x):
+    """The round once algorithm for rsqrt in float64: one correctly rounded division of 1 by sqrt(x).
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        1 / sqrt(x) in float64.
+    """
     return F.div(1.0, F.sqrt(x))
 
 
@@ -382,26 +445,98 @@ def apply(name: str, x, dtype=None):
 
 
 def exp(x, dtype=None):
+    """``exp(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("exp", x, dtype)
 
 
 def log(x, dtype=None):
+    """``log(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("log", x, dtype)
 
 
 def tanh(x, dtype=None):
+    """``tanh(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("tanh", x, dtype)
 
 
 def erf(x, dtype=None):
+    """``erf(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("erf", x, dtype)
 
 
 def rsqrt(x, dtype=None):
+    """``rsqrt(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("rsqrt", x, dtype)
 
 
 def sigmoid(x, dtype=None):
+    """``sigmoid(x)`` rounded once to ``dtype``, with the same bits on every device.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
     return apply("sigmoid", x, dtype)
 
 
@@ -961,7 +1096,7 @@ def _fast_triton(name: str) -> str:
         return _fast_triton_erf()
     if name == "tanh":
         return _fast_triton_tanh()
-    raise ValueError(name)
+    raise ValueError(f"internal error: no fast Triton function {name!r}")
 
 
 # ---------------------------------------------------------------------------- erf and tanh pairs
@@ -1218,6 +1353,17 @@ def _ro_sure(h, l, bound):
 # ============================================================================ kernel checks
 
 def check_mode(mode: str) -> str:
+    """Validate a math mode name.
+
+    Args:
+        mode: ``"default"`` or ``"round_once"``.
+
+    Returns:
+        The mode.
+
+    Raises:
+        RoundOnceError: TS1090 for an unknown mode.
+    """
     if mode not in MODES:
         raise RoundOnceError("TS1090", f"unknown math mode {mode!r}; use one of {', '.join(MODES)}")
     return mode

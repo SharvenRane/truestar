@@ -52,6 +52,13 @@ def _write_msg(stream, obj) -> None:
 
 
 class Worker:
+    """The worker process side: an ONNX Runtime session per model on one WebGPU adapter.
+
+    Args:
+        backend_type: the Dawn backend.
+        adapter_index: the adapter index.
+        ep_options: options of the execution provider.
+    """
     def __init__(self, backend_type: str, adapter_index: int, ep_options: dict):
         self.backend_type = backend_type
         self.adapter_index = adapter_index
@@ -94,6 +101,14 @@ class Worker:
             return None, f"adapter enumeration failed: {type(exc).__name__}: {exc}"
 
     def hello(self, _payload):
+        """Load ONNX Runtime with the WebGPU provider and report what it found.
+
+        Args:
+            _payload: ignored.
+
+        Returns:
+            The info dict (versions, adapter, notes).
+        """
         preload = ""
         if self.backend_type == "Vulkan" and sys.platform == "win32":
             # Measured with onnxruntime-ep-webgpu 0.6.0 on Windows 11: Dawn inside the EP finds
@@ -288,6 +303,7 @@ def _stderr_since(mark: int) -> str:
 
 
 def main() -> None:
+    """Entry of the worker process: answer requests on stdin until ``close``; native output goes to the log."""
     global _LOG
     proto_out = os.fdopen(os.dup(1), "wb")
     proto_in = sys.stdin.buffer

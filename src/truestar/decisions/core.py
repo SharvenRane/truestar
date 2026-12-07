@@ -49,7 +49,7 @@ def shadow_lambda(samples: int, competitors: int, alpha: float = 1e-3) -> float:
         alpha: two sided error level shared by all competitors.
     """
     if samples < 2:
-        raise ValueError("decisions: shadow certificates need at least 2 shadow runs")
+        raise ValueError("decisions: [TS023] shadow certificates need at least 2 shadow runs")
     return element_lambda(samples - 1, max(1, competitors), alpha)
 
 
@@ -109,7 +109,7 @@ def certify_bound(scores: torch.Tensor, bound: torch.Tensor) -> Decisions:
     z = _rows(scores).to(F64)
     b = _rows(bound).to(F64)
     if z.shape != b.shape:
-        raise ValueError(f"decisions: bound shape {tuple(bound.shape)} != scores {tuple(scores.shape)}")
+        raise ValueError(f"decisions: [TS023] bound shape {tuple(bound.shape)} != scores {tuple(scores.shape)}")
     i = _top(z)
     zi = z.gather(1, i[:, None])
     bi = b.gather(1, i[:, None])
@@ -150,7 +150,7 @@ def certify_shadow(plain: torch.Tensor, shadows: Sequence[torch.Tensor], alpha: 
     zs = [_rows(s) for s in shadows]
     for s in zs:
         if s.shape != z0.shape:
-            raise ValueError(f"decisions: shadow shape {tuple(s.shape)} != plain {tuple(z0.shape)}")
+            raise ValueError(f"decisions: [TS023] shadow shape {tuple(s.shape)} != plain {tuple(z0.shape)}")
     N = z0.shape[0]
     u_out = SCORE_ROUNDOFF.get(z0.dtype, 0.0)
     # shadows that equal the plain run bit for bit carry no evidence (the noise never reached the
@@ -343,5 +343,5 @@ class Certificate:
         d["items"] = [Item(**it) for it in d.get("items", [])]
         c = Certificate(**d)
         if dig != c.digest:
-            raise ValueError(f"decisions: certificate {path} was changed after it was written (digest mismatch)")
+            raise ValueError(f"decisions: [TS2234] certificate {path} was changed after it was written (digest mismatch)")
         return c

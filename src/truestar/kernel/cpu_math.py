@@ -11,7 +11,8 @@ Every function here is written for Truestar and uses only operations IEEE 754 de
 rounded (+ - * /, fused multiply add, square root), exact operations (comparisons, selection,
 negation, bit manipulation of the representation, integer arithmetic) and constants derived at
 import with exact rational or decimal arithmetic (the decimal module is correctly rounded and
-Python's float() of a Decimal or a Fraction is too, on every platform). No C library function is
+Python's float() of a Decimal or a Fraction is too, on every platform), except the two fitted
+polynomials of log and cos, which are exact double literals written by tools/fit_cpu_math.py. No C library function is
 called on a kernel's values, so the bits are the same on every x86_64 and arm64 system numba
 supports. The kernels compile with fastmath off, so LLVM never reassociates or contracts these
 operations; the fused multiply adds are explicit (llvm.fma, correctly rounded in hardware or in
@@ -27,10 +28,11 @@ exp       x = k ln2/128 + r, 2^(k/128) from a double double table, exp(r) by   0
           its series to r^7; the sums in double double (cpu_vexp's algorithm)
 expm1     |x| < 0.34: x + x^2 Q(x), Q the series to x^16 / 16!; else the      1 ulp
           double double exp of x minus 1 by an exact two sum
-log       x = 2^k m, m in [sqrt(1/2), sqrt(2)), log(m) = 2 atanh(f / (2 + f))  1 ulp
-          with f = m - 1, the series to s^25; k ln2 in two parts
-tanh      t / (t + 2) with t = expm1(2|x|), the sign of x; x for |x| < 2^-28,   2 ulp
-          +-1 for |x| >= 22
+log       x = 2^k m, m in [sqrt(1/2), sqrt(2)], log(m) = 2 v + v^3 A(v^2),     0.6 ulp
+          v = (m - 1) / (m + 1) as a double double, A Truestar's own minimax
+          fit (tools/fit_cpu_math.py); k ln2 in two parts, one final rounding
+tanh      t / (t + 2) with t = expm1(2|x|), the sign of x; x for |x| < 2^-27,   2 ulp
+          +-1 for |x| >= 20 (both cuts derived where tanh rounds there)
 erf       |x| < 0.5: 2/sqrt(pi) x (1 + x^2 P(x^2)), the series to x^27;       2 ulp
           0.5 <= |x| < 6: 1 - erfc(|x|) with erfc(t) = exp(-t^2) g(t),
           g(t) = exp(t^2) erfc(t) from its Taylor series on 22 intervals of
@@ -38,8 +40,9 @@ erf       |x| < 0.5: 2/sqrt(pi) x (1 + x^2 P(x^2)), the series to x^27;       2 
           at 80 digits); +-1 beyond
 sin, cos  x = k pi/2 + r with r in double double: pi/2 in four parts for       1 ulp
           |x| < 1.6e6, else the bits of 2/pi (1280 of them) times the
-          significand in integer arithmetic; the series of sin and cos to
-          r^21 and r^20
+          significand in integer arithmetic; sin by its series to r^21, cos as
+          (1 - r^2/2 as an exact pair) + r^4 B(r^2), B Truestar's own minimax
+          fit (tools/fit_cpu_math.py)
 ========  ==================================================================  =========
 
 Special values follow C99 Annex F: a NaN operand comes back quieted with its payload (x + x), a NaN
@@ -111,7 +114,8 @@ _INF = math.inf
 _DEFAULT_NAN_BITS = -2251799813685248
 
 # ============================================================================ constants
-# Every constant is derived here from exact arithmetic; no table is copied from elsewhere.
+# Every constant is derived here from exact arithmetic, or fitted by tools/fit_cpu_math.py (LOG_FIT,
+# COS_FIT); no table is copied from elsewhere.
 
 
 def _pi_scaled(bits: int) -> int:
@@ -187,8 +191,22 @@ EXP_UNDER = -746.0         # below: +0 (exp(-745.2) < half the smallest subnorma
 # ---- log: ln2 in a 42 bit head (k * LN2_HI exact for |k| < 2^11) and a tail
 LN2_HI, LN2_LO = _split(_LN2, 2, 42)
 SQRT_HALF_2 = float(Fraction(_CTX.sqrt(Decimal(2))))   # sqrt(2)
-# log(1 + f) = f - f^2/2 + s (f^2/2 + R), s = f / (2 + f), R = 2 (z/3 + z^2/5 + ...), z = s^2
-LOG_R = tuple(float(Fraction(2, 2 * n + 1)) for n in range(1, 13))
+# The log kernel (log64 below has the derivation): with v = (m - 1) / (m + 1),
+# log m = 2 v + v^3 A(v^2), A(w) = sum_{n >= 0} 2 w^n / (2n + 3); LOG_FIT is Truestar's own minimax
+# fit of A on w in [0, 0.0295] (relative error), lowest degree first, made by tools/fit_cpu_math.py
+# (rerun it to regenerate; tests/test_cpu_math.py checks that it still gives these values).
+LOG_FIT = (float.fromhex('0x1.5555555555555p-1'), float.fromhex('0x1.9999999999a3bp-2'),
+           float.fromhex('0x1.24924924765d6p-2'), float.fromhex('0x1.c71c72021aaebp-3'),
+           float.fromhex('0x1.745cf8b501421p-3'), float.fromhex('0x1.3b1c4607ba8e6p-3'),
+           float.fromhex('0x1.0fbcdc65e45b0p-3'), float.fromhex('0x1.0c1575e8528a8p-3'))
+SUBNORMAL_LIFT = 2.0 ** 64   # a subnormal times this is normal (any power of two >= 2^52 works)
+
+# ---- tanh: the cuts where tanh rounds to x or to +-1. tanh x = x (1 - x^2/3 + ...) rounds to x
+# once x^2/3 < 2^-54 (half an ulp, relative, at worst): |x| < 2^-27 is the power of two below
+# sqrt(3) 2^-27. 1 - tanh x = 2 / (exp(2x) + 1) < 2 exp(-2x) is below 2^-54 (half the ulp below 1)
+# for x > 55 ln2 / 2 = 19.06: from 20 on, tanh rounds to 1.
+TANH_TINY = 2.0 ** -27
+TANH_ONE = 20.0
 
 # ---- expm1 on |x| < 0.34: x + x^2 (1/2! + x/3! + ... + x^14/16!)
 EXPM1_SMALL = 0.34
@@ -260,7 +278,16 @@ PIO2_L = float(_PIO2 - Fraction(PIO2_H))
 TWO_OVER_PI = float(1 / _PIO2)
 CW_MAX = 1.6e6              # Cody and Waite reduction below (k < 2^20), the integer one above
 SIN_S = tuple(float(Fraction((-1) ** n, math.factorial(2 * n + 1))) for n in range(1, 11))   # r^3 .. r^21
-COS_C = tuple(float(Fraction((-1) ** n, math.factorial(2 * n))) for n in range(2, 11))      # r^4 .. r^20
+# sin x = x (1 - x^2/6 + ...) rounds to x once x^2/6 < 2^-54: |x| < 2^-26, the power of two below
+# sqrt(6) 2^-27
+SIN_TINY = 2.0 ** -26
+# The cos kernel (_cos_k below has the derivation): cos r = 1 - r^2/2 + r^4 B(r^2),
+# B(w) = sum_{n >= 0} (-1)^n w^n / (2n + 4)!; COS_FIT is Truestar's own minimax fit of B on w in
+# [0, 0.617] (relative error), lowest degree first, made by tools/fit_cpu_math.py.
+COS_FIT = (float.fromhex('0x1.5555555555555p-5'), float.fromhex('-0x1.6c16c16c16c16p-10'),
+           float.fromhex('0x1.a01a01a019d05p-16'), float.fromhex('-0x1.27e4fb77124aap-22'),
+           float.fromhex('0x1.1eed8deab8535p-29'), float.fromhex('-0x1.9394b8c3cf7c7p-37'),
+           float.fromhex('0x1.ab77a54cf7026p-45'))
 
 # the fraction bits of 2/pi: word j holds bits 32j+1 .. 32j+32 after the binary point, most
 # significant first (2/pi = 0.101000101111...b). 1024 + 256 bits cover every double's window.
@@ -380,10 +407,48 @@ def expm1_64(x):
 # ============================================================================ log
 
 
+@numba.njit(inline="always")
+def _two_sum(a, b):
+    """a + b = s + t exactly, s the rounded sum (Knuth's six operation sum, any order of size)."""
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+
+
+@numba.njit(inline="always")
+def _log_fit(w):
+    """LOG_FIT at w by Estrin's scheme: pairs, then pairs of pairs (shorter dependency chain than
+    Horner's; every step a single rounding fma)."""
+    c = LOG_FIT
+    w2 = w * w
+    lo = _fma(_fma(c[3], w, c[2]), w2, _fma(c[1], w, c[0]))
+    hi = _fma(_fma(c[7], w, c[6]), w2, _fma(c[5], w, c[4]))
+    return _fma(hi, w2 * w2, lo)
+
+
 @numba.njit(cache=True)
 def log64(x):
     """Truestar's float64 log for every x: -inf at +-0, NaN below 0 (the default NaN of
-    0 * inf on x86), +inf at +inf, a NaN operand quieted."""
+    0 * inf on x86), +inf at +inf, a NaN operand quieted.
+
+    Derivation. Write x = 2^e m with m in [sqrt(1/2), sqrt(2)] (from the exponent field; m above
+    sqrt 2 is halved and e raised), so log x = e ln2 + log m. Put u = m - 1 (exact, Sterbenz) and
+    v = u / (2 + u), so that m = (1 + v) / (1 - v) and |v| <= 3 - 2 sqrt 2 < 0.1716. Then
+
+        log m = log(1 + v) - log(1 - v) = 2 v + v^3 A(v^2),  A(w) = 2/3 + 2w/5 + 2w^2/7 + ...
+
+    v is carried as a double double vh + vl: the divisor 2 + u is the exact pair dh + dl (Fast2Sum,
+    2 >= |u|), vh = u / dh rounded, and the remainder u - vh dh is exact as one fma, so
+    vl = (u - vh dh - vh dl) / dh leaves vh + vl within 2^-100 of v relative. 2 vh and 2 vl are
+    exact. A comes from LOG_FIT, Truestar's own minimax fit (tools/fit_cpu_math.py), at w = vh^2:
+    the tail v^3 A is below 1/100 of the result, so its rounding and fit errors stay under 0.01 ulp.
+    The result is assembled as a sum of a head and small terms:
+
+        head  = e LN2_HI + 2 vh               (a two sum: the exact pair big + err)
+        small = err + (e LN2_LO + 2 vl) + vh^3 A(vh^2)
+
+    and rounded once (big + small). e LN2_HI is exact (42 bit head, |e| < 1100); x near 1 has e = 0,
+    so nothing cancels. Measured worst error over a dense sweep: docs/SEMANTICS.md SEM-ELEM-9."""
     if x != x:
         return x + x
     if x <= 0.0:
@@ -392,25 +457,25 @@ def log64(x):
         return _from_bits(np.int64(_DEFAULT_NAN_BITS))
     if x == _INF:
         return x
-    b = _bits(x)
-    k = (b >> 52) - 1023
-    if k == -1023:                    # subnormal: scale by 2^54
-        b = _bits(x * 18014398509481984.0)
-        k = (b >> 52) - 1023 - 54
-    m = _from_bits((b & _FRACTION) | (np.int64(1023) << 52))   # [1, 2)
+    rep = _bits(x)
+    e = (rep >> 52) - 1023
+    if e == -1023:                    # subnormal: lift into the normal range first
+        rep = _bits(x * SUBNORMAL_LIFT)
+        e = (rep >> 52) - 1023 - 64
+    m = _from_bits((rep & _FRACTION) | (np.int64(1023) << 52))   # [1, 2)
     if m > SQRT_HALF_2:
         m = m * 0.5
-        k += 1
-    f = m - 1.0                       # exact (Sterbenz)
-    s = f / (2.0 + f)
-    z = s * s
-    r = LOG_R[11]
-    for i in range(10, -1, -1):
-        r = _fma(r, z, LOG_R[i])
-    r = r * z
-    hfsq = 0.5 * f * f
-    dk = np.float64(k)
-    return dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f)
+        e += 1
+    u = m - 1.0                       # exact
+    dh = 2.0 + u
+    dl = (2.0 - dh) + u               # 2 + u = dh + dl exactly
+    vh = u / dh
+    vl = (_fma(-vh, dh, u) - vh * dl) / dh
+    w = vh * vh
+    curve = (vh * w) * _log_fit(w)    # 2 atanh(v) - 2 v
+    ed = np.float64(e)
+    big, err = _two_sum(ed * LN2_HI, 2.0 * vh)
+    return big + (err + (_fma(ed, LN2_LO, 2.0 * vl) + curve))
 
 
 # ============================================================================ tanh
@@ -422,9 +487,9 @@ def tanh64(x):
     if x != x:
         return x + x
     ax = abs(x)
-    if ax < 2.0 ** -28:
+    if ax < TANH_TINY:
         return x                      # tanh(x) = x (1 - x^2/3 ...) rounds to x; keeps -0
-    if ax >= 22.0:
+    if ax >= TANH_ONE:
         return 1.0 if x > 0 else -1.0
     t = expm1_64(2.0 * ax)
     d = t + 2.0
@@ -562,13 +627,6 @@ def _reduce_big(ax):
 
 
 @numba.njit(inline="always")
-def _two_sum(a, b):
-    s = a + b
-    bb = s - a
-    return s, (a - (s - bb)) + (b - bb)
-
-
-@numba.njit(inline="always")
 def _reduce(x):
     """x = k pi/2 + rh + rl (|rh + rl| <= pi/4 + a little), k mod 4. x finite, |x| >= pi/4."""
     ax = abs(x)
@@ -598,17 +656,37 @@ def _sin_k(rh, rl):
 
 
 @numba.njit(inline="always")
+def _cos_fit(w):
+    """COS_FIT at w by Estrin's scheme (as _log_fit)."""
+    c = COS_FIT
+    w2 = w * w
+    lo = _fma(_fma(c[3], w, c[2]), w2, _fma(c[1], w, c[0]))
+    hi = _fma(c[6], w2, _fma(c[5], w, c[4]))
+    return _fma(hi, w2 * w2, lo)
+
+
+@numba.njit(inline="always")
 def _cos_k(rh, rl):
-    """cos(rh + rl), |rh| <= pi/4 + a little, |rl| <= ulp(rh)."""
-    z = rh * rh
-    ze = _fma(rh, rh, -z)
-    p = COS_C[8]
-    for i in range(7, -1, -1):
-        p = _fma(p, z, COS_C[i])
-    hz = 0.5 * z
-    w = 1.0 - hz
-    corr = (1.0 - w) - hz             # exact (Fast2Sum, 1 >= hz)
-    return w + (corr + (_fma(z * z, p, -(0.5 * ze)) - rh * rl))
+    """cos(rh + rl), |rh| <= pi/4 + a little, |rl| <= ulp(rh).
+
+    Derivation. With r = rh + rl, cos r = 1 - r^2/2 + r^4 B(r^2), B(w) = 1/24 - w/720 + ...
+    The square is taken as a double double: rh^2 = sq + sq_lo exactly (one fma), and
+    r^2 = sq + (sq_lo + 2 rh rl) up to rl^2 (below 2^-104 of r^2). So
+
+        cos r = (1 - sq/2) - (sq_lo/2 + rh rl) + sq^2 B(sq)   (+ under 2^-100)
+
+    Half of sq is exact, and 1 - sq/2 (between 0.69 and 1) is taken as the exact pair from the two
+    sum; the remaining terms are below 0.02 of the result, so they are summed in plain double
+    and added to the pair's error before the one final rounding. The exact pair is forced by the
+    accuracy goal: 1 - sq/2 rounded alone would already cost up to half an ulp. B comes from
+    COS_FIT, Truestar's own minimax fit (tools/fit_cpu_math.py), evaluated at sq by Estrin's scheme;
+    sq^2 B is below 0.016, so its errors stay under 0.01 ulp. For |r| < 2^-27, sq/2 < 2^-55 and
+    the sum rounds to 1, so the kernel needs no special case for tiny arguments."""
+    sq = rh * rh
+    sq_lo = _fma(rh, rh, -sq)
+    lead, lead_err = _two_sum(1.0, -0.5 * sq)
+    bend = _fma(sq * sq, _cos_fit(sq), -_fma(rh, rl, 0.5 * sq_lo))
+    return lead + (lead_err + bend)
 
 
 @numba.njit(cache=True)
@@ -619,7 +697,7 @@ def sin64(x):
     if abs(x) == _INF:
         return _from_bits(np.int64(_DEFAULT_NAN_BITS))
     if abs(x) < 0.7853981633974483:
-        if abs(x) < 2.0 ** -27:
+        if abs(x) < SIN_TINY:
             return x                  # sin(x) = x (1 - x^2/6 ...) rounds to x; keeps -0
         return _sin_k(x, 0.0)
     rh, rl, q = _reduce(x)
@@ -640,9 +718,7 @@ def cos64(x):
     if abs(x) == _INF:
         return _from_bits(np.int64(_DEFAULT_NAN_BITS))
     if abs(x) < 0.7853981633974483:
-        if abs(x) < 2.0 ** -27:
-            return 1.0
-        return _cos_k(x, 0.0)
+        return _cos_k(x, 0.0)         # 1.0 for |x| < 2^-27, subnormals and zeros included
     rh, rl, q = _reduce(x)
     if q == 0:
         return _cos_k(rh, rl)
@@ -672,7 +748,7 @@ def _typed(name, f64):
             return lambda x: np.float32(f64(np.float64(x)))
         if isinstance(x, (_nt.Float, _nt.Integer, _nt.Boolean)):
             return lambda x: f64(np.float64(x))
-        raise TypeError(f"cpu_math.{name}: a real number was expected, not {x}")
+        raise TypeError(f"internal error: cpu_math.{name} was typed with {x}, not a real number")
     return stub
 
 

@@ -377,6 +377,15 @@ class GlobalAvgPool(Layer):
 
     Args:
         none: this layer has no settings; it is built as ``GlobalAvgPool()``.
+    Example:
+        import torch
+        from truestar import nn
+
+        pool = nn.GlobalAvgPool()
+        x = torch.arange(16, dtype=torch.float64).reshape(1, 4, 2, 2)
+        y = pool(x)
+        assert torch.equal(y, x.mean(dim=(2, 3)))
+        print(y)
     """
 
     def forward(self, x):

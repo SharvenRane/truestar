@@ -15,9 +15,10 @@ What is exported, and from what:
 * :func:`export_program` takes an imported IR program (``truestar.ir.import_module``) and the
   target the compiled program runs on. Version 1 exports the CPU executor (Truestar's numba
   kernels, kernel/cpu_backend.py) in float32 (the default mode), whose contract is
-  stated in docs/BACKENDS.md and the backend's docstring: products of float32 operands taken
-  exactly in float64, a float64 accumulator starting at +0 adding the terms in increasing index
-  order, the bias added in float64, one rounding to float32 at the store; float32 elementwise
+  stated in docs/BACKENDS.md and the backend's docstring: a float32 accumulator starting at +0
+  adding each exact product of the float32 operands with one rounding (a fused multiply add) in
+  increasing index order (TRUESTAR_CPU_ACC=float64: a float64 accumulator, rounded once to float32
+  at the store), the bias added in float64, one rounding to float32 at the store; float32 elementwise
   arithmetic rounded once to float32 (numba computes some of it in float64 first, which gives the
   same value for +, -, *: binary64 has at least 2p + 2 bits for p = 24); ReLU exact; row sums
   sequential in float64.
@@ -74,9 +75,13 @@ def _r(fmt: str) -> Dict[str, str]:
 
 
 def cpu_dot_sum() -> Dict[str, Any]:
-    """The CPU executor's contraction: exact products into a float64 accumulator, in order."""
+    """The CPU executor's contraction, in order from +0: by default (kernel/cpu_backend.acc_mode
+    "float32") a binary32 accumulator adding each exact product with one rounding (a fused
+    multiply add); under TRUESTAR_CPU_ACC=float64 exact products into a binary64 accumulator."""
+    from ..kernel import cpu_backend
+    acc = "binary32" if cpu_backend.acc_mode() == "float32" else "binary64"
     return {"kind": "sequential", "order": "ascending", "init": "+0", "product": "exact",
-            "accumulator": _r("binary64")}
+            "accumulator": _r(acc)}
 
 
 def cpu_row_sum() -> Dict[str, Any]:
@@ -228,7 +233,7 @@ def export_program(prog, backend: str = "cpu", dtype: str = "float32") -> Dict[s
 
 def _cpu_contract() -> Dict[str, str]:
     from ..kernel import cpu_backend
-    return {"cpu_product_version": cpu_backend.PRODUCT_VERSION}
+    return {"cpu_product_version": cpu_backend.product_version()}
 
 
 def export_compiled(cp) -> Dict[str, Any]:

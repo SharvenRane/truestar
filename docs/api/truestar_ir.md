@@ -64,6 +64,17 @@ Args:
 >>> w = b.param("w", torch.randn(8, 16))
 >>> y = b.op("linear", x, w, None)
 >>> prog = b.build([y])
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("affine")
+    x = b.input("x", torch.float32, ("B", 4))
+    w = b.param("w", torch.ones(2, 4))
+    prog = b.build([b.op("linear", x, w, None)])
+    (y,) = ir.run(prog, torch.ones(3, 4))
+    assert torch.equal(y, torch.full((3, 2), 4.0, dtype=torch.float64))
+    print(prog)
 ```
 
 ### Builder.symbol
@@ -166,6 +177,20 @@ the error has a ``code`` attribute), the printed error ends with that code's fix
 Args:
     The arguments are those of ``Exception``: the message.
     code: the TS code of this refusal, keyword only, default None (then the class's ``code``, if any).
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("mul", x, x)])
+    try:
+        ir.grad(prog, ["z"])
+    except ir.IRError as e:
+        assert "not an input or param" in str(e)
+    else:
+        raise AssertionError("an unknown name must be refused")
+    print("ok")
 ```
 
 ## Node
@@ -265,6 +290,19 @@ Args:
     source: where the op came from, printed after ``at:``.
 Attributes:
     code: TS2172, or the TS code the reason names (a shape rule with a code of its own).
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("bad")
+    x = b.input("x", torch.float32, (3,))
+    y = b.input("y", torch.float32, (4,))
+    try:
+        b.op("add", x, y)
+    except ir.ShapeError as e:
+        print("refused:", str(e).splitlines()[0])
+    else:
+        raise AssertionError("adding [3] and [4] must be refused")
 ```
 
 ### ShapeError.with_source
@@ -289,6 +327,13 @@ expressions over the program's symbols. Prints as ``f32[B, 128]``.
 Args:
     dtype: the element type.
     shape: the dims, each an int or a sympy expression.
+Example:
+    import torch
+    from truestar import ir
+
+    t = ir.TensorType(torch.float32, (ir.symbol("B"), 128))
+    assert t.rank == 2 and str(t) == "f32[B, 128]"
+    print(t)
 ```
 
 ### TensorType.rank
@@ -364,6 +409,12 @@ A named symbolic dim. Symbolic dims are positive integers.
 
 Args:
     name: the symbol name.
+Example:
+    from truestar import ir
+
+    B = ir.symbol("B")
+    assert str(B) == "B" and (2 * B).subs(B, 3) == 6
+    print(B.is_positive)
 ```
 
 ## import_exported
@@ -390,6 +441,18 @@ Args:
     draw_plan: the sites of the random ops, taken before ``ep`` was decomposed (import_module
         does it).
     _decompose: internal.
+Example:
+    import torch
+    from truestar import ir
+
+    model = torch.nn.Linear(4, 2).eval()
+    x = torch.randn(3, 4, generator=torch.Generator().manual_seed(0))
+    ep = torch.export.export(model, (x,))
+    prog = ir.import_exported(ep, name="head")
+    assert prog.name == "head"
+    (y,) = ir.run(prog, x)
+    assert torch.allclose(y, model(x).double(), atol=1e-6)
+    print(prog.inputs)
 ```
 
 ## import_module
@@ -408,6 +471,17 @@ Args:
     **kw: passed on to ``import_exported``. ``training=True`` imports the training graph with
         explicit state; the model must then be in training mode, and nothing about it is
         changed (torch.export does not run it).
+Example:
+    import torch
+    from truestar import ir
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Tanh()).eval()
+    x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+    prog = ir.import_module(model, (x,))
+    assert [p.name for p in prog.params] == ["0.weight", "0.bias"]
+    (y,) = ir.run(prog, x)
+    assert y.dtype == torch.float64 and torch.allclose(y, model(x).double(), atol=1e-6)
+    print(prog.outputs)
 ```
 
 ## import_traced
@@ -430,6 +504,16 @@ Args:
     dynamic_shapes: as for ``torch.export.export``.
     decompose: import the core ATen graph.
     **kw: passed on to the importer.
+Example:
+    import torch
+    from truestar import ir
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.ReLU()).eval()
+    x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+    prog = ir.import_traced(model, (x,))
+    (y,) = ir.run(prog, x)
+    assert torch.allclose(y, model(x).double(), atol=1e-6)
+    print(type(prog).__name__, y.shape)
 ```
 
 ## initial_state
@@ -441,6 +525,17 @@ The state inputs of an imported training program at their starting values, in in
 
 Args:
     prog: a program imported with ``training=True``.
+Example:
+    import torch
+    from truestar import ir
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.BatchNorm1d(3)).train()
+    x = torch.randn(8, 4, generator=torch.Generator().manual_seed(0))
+    prog = ir.import_module(model, (x,), training=True)
+    state = ir.initial_state(prog)
+    assert len(state) == len(prog.state)
+    assert any(torch.equal(s, torch.zeros(3)) for s in state)       # running_mean starts at zero
+    print([tuple(s.shape) for s in state])
 ```
 
 ## supported_aten_ops
@@ -449,6 +544,13 @@ function: `supported_aten_ops()`
 
 ```text
 ATen overloads the importer converts (Python size arithmetic and getitem are also accepted).
+
+Example:
+    from truestar import ir
+
+    ops = ir.supported_aten_ops()
+    assert "aten.mm.default" in ops and ops == sorted(ops)
+    print(len(ops) > 100)
 ```
 
 ## run
@@ -478,6 +580,17 @@ winners (``max_pool2d_taps``), the decision that op takes inside, not its output
 step's index_copy) may come back as an ``ir.rowpatch.RowPatch`` instead of a dense float64 tensor
 (compiler.runtime._compare reads one by chunks). Inside the run such inputs are never copied whole
 whatever this flag says (ir/rowpatch.py).
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("square")
+    x = b.input("x", torch.float64, ("N",))
+    prog = b.build([b.op("mul", x, x)])
+    (y,) = ir.run(prog, torch.tensor([1.0, 2.0, 3.0]))
+    assert y.dtype == torch.float64
+    assert torch.equal(y, torch.tensor([1.0, 4.0, 9.0], dtype=torch.float64))
+    print(y)
 ```
 
 ## ir_ops
@@ -486,6 +599,13 @@ function: `ir_ops()`
 
 ```text
 Names of every op the IR defines.
+
+Example:
+    from truestar import ir
+
+    names = ir.ir_ops()
+    assert {"add", "mul", "sum", "linear"} <= set(names)
+    print(len(names) > 50)
 ```
 
 ## specialize
@@ -500,6 +620,16 @@ sizes). Weights are shared, not copied. A size outside the symbol's declared ran
 Args:
     prog: the program.
     **sizes: symbol name to its fixed size.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("square")
+    x = b.input("x", torch.float64, ("N",))
+    prog = b.build([b.op("mul", x, x)])
+    fixed = ir.specialize(prog, N=4)
+    assert tuple(fixed.inputs[0].type.shape) == (4,)
+    print(fixed.inputs)
 ```
 
 ## grad
@@ -533,6 +663,18 @@ The returned program has
 
 A ``wrt`` value that no differentiated output depends on gets a gradient of zeros.
 Raises UnsupportedOpError naming every op on the gradient path that has no gradient rule.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sumsq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+    g = ir.grad(prog, ["x"])
+    value, dx = ir.run(g, torch.tensor([1.0, 2.0, 3.0]))
+    assert value.item() == 14.0
+    assert torch.equal(dx, torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64))
+    print(dx)
 ```
 
 ## batched
@@ -559,6 +701,18 @@ Args:
 
 The new program verifies, and every node is checked to give the original type with the batch
 dim in front. Raises UnsupportedOpError naming the op where batching is undefined.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sumsq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+    many = ir.batched(prog)
+    xs = torch.tensor([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]])
+    (y,) = ir.run(many, xs)
+    assert torch.equal(y, torch.tensor([14.0, 56.0], dtype=torch.float64))
+    print(y)
 ```
 
 ## pushforward
@@ -582,6 +736,18 @@ The returned program has
 
 An output that does not depend on any ``wrt`` value gets a tangent of zeros. Raises
 UnsupportedOpError naming every op on the tangent path without a forward mode rule.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sumsq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+    jvp = ir.pushforward(prog, ["x"])
+    assert [v.name for v in jvp.inputs] == ["x", "t_x"]
+    value, tangent = ir.run(jvp, torch.tensor([1.0, 2.0, 3.0]), torch.ones(3))
+    assert value.item() == 14.0 and tangent.item() == 12.0        # 2 (1 + 2 + 3)
+    print(tangent)
 ```
 
 ## jacobian
@@ -607,6 +773,17 @@ Args:
 Raises:
     IRError: when ``mode`` is not "forward" or "reverse", or ``wrt`` / ``of`` name nothing in
         the program.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("square")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("mul", x, x)])
+    jac = ir.jacobian(prog, ["x"], mode="forward")
+    y, j = ir.run(jac, torch.tensor([1.0, 2.0, 3.0]))
+    assert torch.equal(j, torch.diag(torch.tensor([2.0, 4.0, 6.0], dtype=torch.float64)))
+    print(j)
 ```
 
 ## hessian
@@ -624,6 +801,16 @@ Args:
     wrt: the inputs or params to differentiate with respect to (names or values).
     of: the index of the scalar output.
     name: the new program's name; default ``hessian_<program name>``.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sumsq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+    value, h = ir.run(ir.hessian(prog, ["x"]), torch.tensor([1.0, 2.0, 3.0]))
+    assert torch.equal(h, 2 * torch.eye(3, dtype=torch.float64))
+    print(h)
 ```
 
 ## linearize
@@ -649,4 +836,17 @@ Args:
     wrt: names (or values) of the inputs and params that get a tangent.
     of: indices of the outputs whose tangents are returned. Default: every floating point output.
     name: the base of the two program names; default ``linearize_<program name>``.
+Example:
+    import torch
+    from truestar import ir
+
+    b = ir.Builder("sumsq")
+    x = b.input("x", torch.float64, (3,))
+    prog = b.build([b.op("sum", b.op("mul", x, x), dims=[0], keepdim=False)])
+    primal, linear = ir.linearize(prog, ["x"])
+    value, *residuals = ir.run(primal, torch.tensor([1.0, 2.0, 3.0]))
+    (t1,) = ir.run(linear, *residuals, torch.ones(3))
+    (t2,) = ir.run(linear, *residuals, torch.tensor([1.0, 0.0, 0.0]))
+    assert value.item() == 14.0 and t1.item() == 12.0 and t2.item() == 2.0
+    print(t1, t2)
 ```

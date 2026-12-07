@@ -47,7 +47,12 @@ Rot = Union[None, str, torch.Tensor]
 
 
 class RotationProofError(AssertionError):
-    """TS1020: the rotated model does not compute the original model in float64."""
+    """TS1020: the rotated model does not compute the original model in float64.
+
+    Args:
+        report: the failed proof, a `ProofReport`; its message becomes the error text and it is
+            kept as ``self.report``.
+    """
     code = "TS1020"
 
     def __init__(self, report: "ProofReport"):
@@ -56,7 +61,11 @@ class RotationProofError(AssertionError):
 
 
 class NotOrthogonalError(ValueError):
-    """TS1021: a rotation matrix is not orthogonal to float64 accuracy."""
+    """TS1021: a rotation matrix is not orthogonal to float64 accuracy.
+
+    Args:
+        message: the error text, starting with [TS1021], naming the matrix and its max |Q^T Q - I|.
+    """
     code = "TS1021"
 
 
@@ -64,6 +73,18 @@ class NotOrthogonalError(ValueError):
 
 @dataclass
 class Arch:
+    """The layout of a Llama style model that the folding needs.
+
+    Args:
+        hidden: residual width, an int.
+        heads: query heads, an int.
+        kv_heads: key and value heads, an int.
+        head_dim: width of one head, an int.
+        inter: MLP intermediate width (the down_proj input), an int.
+        layers: number of decoder layers, an int.
+        tied: whether the lm head shares the embedding weight, a bool.
+    """
+
     hidden: int
     heads: int
     kv_heads: int
@@ -74,7 +95,13 @@ class Arch:
 
 
 def arch_of(model: nn.Module) -> Arch:
-    """The layout of a Hugging Face Llama or Qwen2 causal LM; anything else is refused (TS1022)."""
+    """The layout of a Hugging Face Llama or Qwen2 causal LM; anything else is refused (TS1022).
+
+    Args:
+        model: the causal LM, an nn.Module with ``config``, ``model`` and ``lm_head``.
+    Returns:
+        Its `Arch`.
+    """
     cfg = getattr(model, "config", None)
     mt = getattr(cfg, "model_type", None)
     if mt not in ("llama", "qwen2") or not hasattr(model, "model") or not hasattr(model, "lm_head"):
@@ -101,6 +128,14 @@ def _hadamard_or(m: Rot, n: int, what: str) -> Optional[torch.Tensor]:
 
 
 def check_orthogonal(m: torch.Tensor, what: str) -> float:
+    """Measure max |Q^T Q - I| and raise NotOrthogonalError (TS1021) when it is over ``ORTHO_TOL``.
+
+    Args:
+        m: the square matrix, a float64 tensor on the CPU.
+        what: the matrix's name in the error message, a str.
+    Returns:
+        The measured max |Q^T Q - I|, a float.
+    """
     e = float((m.T @ m - torch.eye(m.shape[0], dtype=F64)).abs().max())
     if not e <= ORTHO_TOL:
         raise NotOrthogonalError(f"[TS1021] {what} is not orthogonal: max |Q^T Q - I| = {e:.3e} "
@@ -111,7 +146,19 @@ def check_orthogonal(m: torch.Tensor, what: str) -> float:
 @dataclass
 class Plan:
     """What to fold. Each rotation is ``"hadamard"`` (deterministic, the default), an orthogonal
-    float matrix (for example a learned one, truestar.rotate.learned) or None."""
+    float matrix (for example a learned one, truestar.rotate.learned) or None.
+
+    Args:
+        r1: the residual stream rotation (hidden x hidden), "hadamard", a tensor or None,
+            default "hadamard".
+        r2: the per head value rotation (head_dim x head_dim), "hadamard", a tensor or None,
+            default "hadamard".
+        r4: the online down_proj input rotation (inter x inter), "hadamard", a tensor or None,
+            default "hadamard".
+        fold_norms: fold each RMSNorm weight into the linears that read it, a bool, default True.
+        extra: steps that are wrong on purpose, a sequence of "qk_pre_rope" and "mlp_across_act",
+            default () (none); other names raise RotationError.
+    """
     r1: Rot = "hadamard"
     r2: Rot = "hadamard"
     r4: Rot = "hadamard"
@@ -119,6 +166,16 @@ class Plan:
     extra: Sequence[str] = ()
 
     def matrices(self, a: Arch) -> Dict[str, Optional[torch.Tensor]]:
+        """The float64 matrices of this plan for a model layout, each checked orthogonal (TS1021).
+
+        Raises RotationError (TS1022) for a wrong size, an unknown extra step, or
+        mlp_across_act together with R4.
+
+        Args:
+            a: the model layout, an `Arch`.
+        Returns:
+            A dict from "r1", "r2", "r4" (and "qk", "mlp" for the extra steps) to a tensor or None.
+        """
         m = {"r1": _hadamard_or(self.r1, a.hidden, "R1"),
              "r2": _hadamard_or(self.r2, a.head_dim, "R2"),
              "r4": _hadamard_or(self.r4, a.inter, "R4")}
@@ -157,7 +214,17 @@ def fold_state(sd: Dict[str, torch.Tensor], a: Arch, m: Dict[str, Optional[torch
     """The rotated weights, from a state dict of the original model (keys as in the Hugging Face
     model; an untied ``lm_head.weight`` is always returned). Differentiable in the matrices, so a
     learned rotation can be trained through it. Down weights are keyed ``...mlp.down_proj.weight``
-    here; ``apply`` moves them under the online wrapper."""
+    here; ``apply`` moves them under the online wrapper.
+
+    Args:
+        sd: the original weights, a dict from Hugging Face keys to tensors (not modified).
+        a: the model layout, an `Arch`.
+        m: the matrices from ``Plan.matrices``, a dict from "r1", "r2", "r4", "qk", "mlp" to a
+            tensor or None; each is cast to the embedding's dtype and device.
+        fold_norms: fold the RMSNorm weights into the linears that read them, a bool, default True.
+    Returns:
+        A new dict with the rotated weights.
+    """
     out = dict(sd)
     L = "model.layers.{}."
     dt = sd["model.embed_tokens.weight"].dtype
@@ -213,7 +280,13 @@ def fold_state(sd: Dict[str, torch.Tensor], a: Arch, m: Dict[str, Optional[torch
 class OnlineRotate(nn.Module):
     """y = linear(x R): the run time rotation of a linear layer's input (R4). For a Hadamard R
     the transform is the Walsh transform (float64, O(n log n) on the power of two factor);
-    otherwise a matmul by the stored matrix."""
+    otherwise a matmul by the stored matrix.
+
+    Args:
+        linear: the wrapped layer, an nn.Linear.
+        r: the rotation matrix, a tensor, or None when ``hadamard`` (then nothing is stored).
+        hadamard: rotate by the Walsh transform instead of a matmul by ``r``, a bool.
+    """
 
     def __init__(self, linear: nn.Linear, r: Optional[torch.Tensor], hadamard: bool):
         super().__init__()
@@ -223,20 +296,43 @@ class OnlineRotate(nn.Module):
 
     @property
     def weight(self):
+        """The wrapped linear layer's weight."""
         return self.linear.weight
 
     def rotate(self, x: torch.Tensor) -> torch.Tensor:
+        """x R: the Walsh transform (in float32 for float32 input, else float64) or a matmul by ``r``.
+
+        Args:
+            x: the input, a tensor [..., n].
+        Returns:
+            The rotated input, a tensor in ``x``'s dtype.
+        """
         if self.hadamard:
             return walsh(x, dtype=x.dtype if x.dtype == torch.float32 else F64).to(x.dtype)
         return x @ self.r.to(x.dtype)
 
     def forward(self, x):
+        """linear(x R).
+
+        Args:
+            x: the input, a tensor [..., n].
+        Returns:
+            The linear layer's output.
+        """
         return self.linear(self.rotate(x))
 
 
 @dataclass
 class Rotated:
-    """A rotated model and how it was made (needed by ``prove``)."""
+    """A rotated model and how it was made (needed by ``prove``).
+
+    Args:
+        model: the rotated model, an nn.Module.
+        arch: its layout, an `Arch`.
+        mats: the matrices folded in, a dict from "r1", "r2", "r4" (and "qk", "mlp") to a tensor
+            or None.
+        plan: the `Plan` it was made from.
+    """
     model: nn.Module
     arch: Arch
     mats: Dict[str, Optional[torch.Tensor]]
@@ -248,7 +344,17 @@ def apply(model: nn.Module, plan: Optional[Plan] = None, dtype=F64, device=None)
     """A rotated copy of ``model``, folded in float64 and returned in ``dtype`` (float64 by
     default: the program ``prove`` checks; casting it to float16 afterwards is a rounding of the
     weights like any other, outside the proof). Nothing is proven yet: call ``prove`` before
-    quantizing it. ``device`` (default: the model's) is where the folding and the copy live."""
+    quantizing it. ``device`` (default: the model's) is where the folding and the copy live.
+
+    Args:
+        model: the original Hugging Face Llama or Qwen2 causal LM, an nn.Module (not modified).
+        plan: what to fold, a `Plan` or None, default None (a default `Plan()`).
+        dtype: the dtype of the returned model, a torch.dtype, default torch.float64.
+        device: where the folding and the copy live, a torch device, str or None, default None
+            (the model's device).
+    Returns:
+        A `Rotated`.
+    """
     plan = plan or Plan()
     a = arch_of(model)
     m = plan.matrices(a)
@@ -295,7 +401,13 @@ class _Norm64(nn.Module):
 
 def norms64(m: nn.Module) -> List[tuple]:
     """Replace the RMSNorms of m in place by ones that compute in the input's dtype; returns what
-    ``restore_norms`` needs to put them back."""
+    ``restore_norms`` needs to put them back.
+
+    Args:
+        m: the model, an nn.Module; every submodule whose class name ends in "RMSNorm" is replaced.
+    Returns:
+        A list of (owner module, attribute name, original norm) tuples.
+    """
     swapped = []
     for name, mod in list(m.named_modules()):
         if type(mod).__name__.endswith("RMSNorm"):
@@ -307,12 +419,24 @@ def norms64(m: nn.Module) -> List[tuple]:
 
 
 def restore_norms(swapped: List[tuple]) -> None:
+    """Put back the RMSNorms that ``norms64`` replaced.
+
+    Args:
+        swapped: the list ``norms64`` returned, of (owner module, attribute name, original norm).
+    """
     for owner, leaf, mod in swapped:
         setattr(owner, leaf, mod)
 
 
 def to_float64(model: nn.Module, device="cpu") -> nn.Module:
-    """A float64 copy (on ``device``) whose RMSNorms run in float64."""
+    """A float64 copy (on ``device``) whose RMSNorms run in float64.
+
+    Args:
+        model: the model to copy, an nn.Module (not modified).
+        device: where to put the copy, a torch device or str, default "cpu".
+    Returns:
+        The float64 copy, an nn.Module.
+    """
     m = copy.deepcopy(model).to(device=device, dtype=F64)
     norms64(m)
     return m
@@ -320,6 +444,14 @@ def to_float64(model: nn.Module, device="cpu") -> nn.Module:
 
 @dataclass
 class Point:
+    """One checked point of a proof.
+
+    Args:
+        name: the point, a str (for example "model.layers.0.self_attn.q_proj" or "logits").
+        rel: max absolute difference over the original's max magnitude at the point, a float.
+        ok: whether ``rel`` is within the tolerance, a bool.
+    """
+
     name: str
     rel: float
     ok: bool
@@ -327,6 +459,17 @@ class Point:
 
 @dataclass
 class ProofReport:
+    """The result of ``prove``: every checked point in execution order.
+
+    Args:
+        points: the checked points, a list of `Point`.
+        tol: the relative tolerance used, a float.
+        orthogonality: the measured max |Q^T Q - I| per matrix, a dict from name to float.
+        first_bad: name of the first point over the tolerance, a str or None, default None (all held).
+        suspects: the steps between the last point that held and ``first_bad``, a list of str,
+            default empty.
+    """
+
     points: List[Point]
     tol: float
     orthogonality: Dict[str, float]
@@ -335,13 +478,16 @@ class ProofReport:
 
     @property
     def ok(self) -> bool:
+        """True when every point is within the tolerance."""
         return self.first_bad is None
 
     @property
     def worst(self) -> float:
+        """The largest relative difference over all points."""
         return max(p.rel for p in self.points)
 
     def message(self) -> str:
+        """A one line summary: the point count and worst difference, or the failing point and suspects."""
         if self.ok:
             return (f"rotated model equals the original in float64 at {len(self.points)} points "
                     f"(worst relative difference {self.worst:.2e}, bound {self.tol:.0e})")
@@ -425,7 +571,17 @@ def prove(original: nn.Module, rot: Rotated, ids: torch.Tensor, tol: float = TOL
     """Run both models in float64 with token ids [B, T] and compare every checked point (see the
     module docstring), on the rotated model's device (a float64 GPU matmul is still float64).
     Raises RotationProofError (TS1020) unless ``raise_on_error`` is False; the report lists every
-    point either way."""
+    point either way.
+
+    Args:
+        original: the original model, an nn.Module (copied to float64, not modified).
+        rot: the rotated model and its plan, a `Rotated`, as ``apply`` returns.
+        ids: token ids, a long tensor [B, T].
+        tol: the relative tolerance per point, a float, default ``TOL`` (1e-9).
+        raise_on_error: raise RotationProofError when a point fails, a bool, default True.
+    Returns:
+        A `ProofReport`.
+    """
     a = rot.arch
     ortho = {k: check_orthogonal(v, k.upper()) for k, v in rot.mats.items() if v is not None}
     dev = next(rot.model.parameters()).device

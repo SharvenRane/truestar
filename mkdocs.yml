@@ -112,6 +112,7 @@ nav:
       - Mixed vendor all reduce: MIXED_VENDOR_ALLREDUCE.md
       - Training spikes and replay: SPIKES.md
       - Cross chip fingerprint: CROSS_CHIP.md
+      - What keeps the bits identical: BITS_SCOPE.md
       - Prefix cache check: PREFIX_CHECK.md
       - Batch invariant LLM server: SERVE.md
       - Lean test on rounding errors: BIAS.md

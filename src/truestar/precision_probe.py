@@ -79,6 +79,12 @@ def _label(bits: int, dtype: torch.dtype) -> str:
 
 
 def flags(device: str) -> Dict[str, Any]:
+    """The precision flags torch has set: float32 matmul precision and, on CUDA, the TF32 and reduced
+    precision reduction flags.
+
+    Args:
+        device: the device.
+    """
     out: Dict[str, Any] = {"float32_matmul_precision": torch.get_float32_matmul_precision()}
     if device.startswith("cuda"):
         out.update({

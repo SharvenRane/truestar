@@ -31,8 +31,9 @@ Tiers (``TIERS``), each one stated bound in the code and the implementation it b
 | opbounds_sum_worst, opbounds_sum_probable | ``opbounds.bound_sum`` worst and probable | a sequential float32 sum and ``torch.sum`` | float64 sum (math.fsum) |
 | opbounds_matmul_worst, opbounds_matmul_probable | ``opbounds.bound_matmul`` worst and probable | a sequential float32 dot and ``torch.matmul`` | float64 matmul |
 | derived_tolerance | ``tolerance.derive(...).bound()`` (the bound ``truestar check``'s TS017 uses) | a sequential float32 dot and ``torch.matmul`` | ``derive``'s float64 run |
-| cpu_linear | ``roundmodel`` sequential bound: gamma_K(2**-53) sum|x w| (1 + u) + u |y| + 2**-150 | the CPU executor's float64 accumulation, one float32 rounding | exact products, math.fsum |
-| per_call_enclosure | ``gemmbound.enclose_matmul`` (one float32 GEMM of absolute values per call) | a sequential float32 dot, ``torch.matmul``, the CPU executor's accumulation | exact products, math.fsum, its rounding added to the error |
+| cpu_linear | the CPU executor's float32 contract (the default): gamma_K(2**-24) sum|x w| + (1 + gamma_K) K 2**-150 | one float32 accumulator, one fma per product in k order (``fma32_array``) | exact products, math.fsum |
+| cpu_linear_float64 | ``roundmodel`` sequential bound of TRUESTAR_CPU_ACC=float64: gamma_K(2**-53) sum|x w| (1 + u) + u |y| + 2**-150 | the CPU executor's float64 accumulation, one float32 rounding | exact products, math.fsum |
+| per_call_enclosure | ``gemmbound.enclose_matmul`` (one float32 GEMM of absolute values per call) | a sequential float32 dot, ``torch.matmul``, the CPU executor's accumulation under either contract | exact products, math.fsum, its rounding added to the error |
 
 The sliced float64 reference (kernel/f64emu.py) needs CUDA; its slope test is a GPU test
 (OWED_GPU.md).
@@ -230,26 +231,75 @@ def _derived(K, trials, rng, family, impl: str = "torch"):
 
 
 def cpu_linear_bound(S: np.ndarray, ref: np.ndarray, K: int) -> np.ndarray:
-    """Stated bound of the CPU executor's contraction (roundmodel, sequential float64 accumulation of
-    exact products, then one rounding to float32): gamma_K(2**-53) S (1 + 2**-24) + 2**-24 |ref| +
-    2**-150, S = sum |x_k w_k|."""
+    """Stated bound of the CPU executor's contraction under TRUESTAR_CPU_ACC=float64 (roundmodel,
+    sequential float64 accumulation of exact products, then one rounding to float32):
+    gamma_K(2**-53) S (1 + 2**-24) + 2**-24 |ref| + 2**-150, S = sum |x_k w_k|."""
     u64, u32 = 2.0 ** -53, 2.0 ** -24
     g = K * u64 / (1 - K * u64)
     return g * S * (1 + u32) + u32 * np.abs(ref) + 2.0 ** -150
 
 
+def cpu_linear_bound32(S: np.ndarray, K: int) -> np.ndarray:
+    """Stated bound of the CPU executor's contraction under its float32 contract (the default):
+    one float32 accumulator from +0, one fma per product in k order, K roundings of unit 2**-24, an
+    fma result in the subnormal range off by at most 2**-150 more: gamma_K(2**-24) S +
+    (1 + gamma_K) K 2**-150, S = sum |x_k w_k| (the any order float32 model, gemmbound)."""
+    u32 = 2.0 ** -24
+    g = K * u32 / (1 - K * u32)
+    return g * S + (1 + g) * K * 2.0 ** -150
+
+
+def fma32_array(a, b, c) -> np.ndarray:
+    """fusedMultiplyAdd(a, b, c) rounded once to float32, elementwise over float32 arrays.
+
+    The product of two float32 values is exact in float64; TwoSum gives the exact error e of the
+    float64 sum s = p + c; s moved to its odd neighbour towards e when e != 0 is the exact value
+    rounded to odd at 53 bits, which then rounds to float32 as the exact value would (53 >= 24 + 2;
+    Boldo and Melquiond, IEEE TC 2008). tests/cpu_acc_ref.py holds the same function, checked there
+    against fma32 in rational arithmetic."""
+    a64 = np.asarray(a, np.float32).astype(np.float64)
+    b64 = np.asarray(b, np.float32).astype(np.float64)
+    c64 = np.asarray(c, np.float32).astype(np.float64)
+    with np.errstate(invalid="ignore", over="ignore"):
+        p = a64 * b64
+        s = p + c64
+        bb = s - p
+        e = (p - (s - bb)) + (c64 - bb)
+        move = np.isfinite(s) & np.isfinite(e) & (e != 0) & ((s.view(np.int64) & 1) == 0)
+        s = np.where(move, np.nextafter(s, np.where(e > 0, np.inf, -np.inf)), s)
+        return s.astype(np.float32)
+
+
+def cpu_dot32(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """a [..., M, K] @ b [..., K, N] under the CPU executor's float32 contract: one float32
+    accumulator per output from +0, one fma32 per product, k = 0, 1, ..."""
+    acc = np.zeros(np.broadcast_shapes(a.shape[:-2], b.shape[:-2]) + (a.shape[-2], b.shape[-1]), np.float32)
+    for k in range(a.shape[-1]):
+        acc = fma32_array(a[..., :, k:k + 1], b[..., k:k + 1, :], acc)
+    return acc
+
+
 def _cpu_linear(K, trials, rng, family, impl: str = "cpu_executor"):
+    """impl "cpu_executor": the float32 contract against cpu_linear_bound32; "cpu_executor_float64":
+    TRUESTAR_CPU_ACC=float64 against cpu_linear_bound."""
     M = N = 4
+    draws = [(_draw(family, (M, K), rng), _draw(family, (N, K), rng)) for _ in range(max(1, trials // 4))]
+    if impl == "cpu_executor":
+        A = np.stack([a for a, _ in draws])
+        W = np.stack([w for _, w in draws])
+        Y = cpu_dot32(A, np.swapaxes(W, -1, -2)).astype(np.float64)
     errs, bounds = [], []
-    for _ in range(max(1, trials // 4)):
-        a = _draw(family, (M, K), rng)
-        w = _draw(family, (N, K), rng)
+    for d, (a, w) in enumerate(draws):
         p = a.astype(np.float64)[:, None, :] * w.astype(np.float64)[None, :, :]   # exact products
-        y = np.cumsum(p, axis=-1)[..., -1].astype(np.float32).astype(np.float64)  # sequential float64, one R32
         ref = np.array([[math.fsum(p[i, j]) for j in range(N)] for i in range(M)])
         S = np.abs(p).sum(-1)
+        if impl == "cpu_executor":
+            y, bound = Y[d], cpu_linear_bound32(S, K)
+        else:
+            y = np.cumsum(p, axis=-1)[..., -1].astype(np.float32).astype(np.float64)  # sequential float64, one R32
+            bound = cpu_linear_bound(S, ref, K)
         errs.append(np.abs(y - ref).ravel())
-        bounds.append((cpu_linear_bound(S, ref, K) + 2.0 ** -53 * np.abs(ref)).ravel())   # fsum's rounding
+        bounds.append((bound + 2.0 ** -53 * np.abs(ref)).ravel())   # fsum's rounding
     return np.concatenate(errs), np.concatenate(bounds)
 
 
@@ -269,22 +319,29 @@ def _per_call(K, trials, rng, family, impl: str):
     import torch
     from . import gemmbound
     M = N = 4
-    errs, bounds = [], []
+    draws = []
     for _ in range(max(1, trials // 4)):
         if family == "adversarial":
-            a, b = np.ones((M, K), dtype=np.float32), _adversarial_dot(K, rng, N)
+            draws.append((np.ones((M, K), dtype=np.float32), _adversarial_dot(K, rng, N)))
         else:
-            a, b = _draw(family, (M, K), rng), _draw(family, (K, N), rng)
+            draws.append((_draw(family, (M, K), rng), _draw(family, (K, N), rng)))
+    if impl == "cpu_executor":           # every draw's fma chain at once
+        Y = cpu_dot32(np.stack([a for a, _ in draws]), np.stack([b for _, b in draws]))
+    errs, bounds = [], []
+    for d, (a, b) in enumerate(draws):
         p64 = a.astype(np.float64)[:, :, None] * b.astype(np.float64)[None, :, :]      # exact products
         if impl == "sequential":
             p = (a[:, :, None] * b[None, :, :]).astype(np.float32)
             y = np.cumsum(p, axis=1, dtype=np.float32)[:, -1, :]
         elif impl == "cpu_executor":
+            y = Y[d]
+        elif impl == "cpu_executor_float64":
             y = np.cumsum(p64, axis=1)[:, -1, :].astype(np.float32)
         else:
             y = (torch.from_numpy(a) @ torch.from_numpy(b)).numpy()
         ref = np.array([[math.fsum(p64[i, :, j]) for j in range(N)] for i in range(M)])
-        model = "cpu_executor" if impl == "cpu_executor" else "any_order_float32"
+        model = {"cpu_executor": "cpu_executor_float32",
+                 "cpu_executor_float64": "cpu_executor_float64"}.get(impl, "any_order_float32")
         enc = gemmbound.enclose_matmul(torch.from_numpy(a), torch.from_numpy(b), torch.from_numpy(y), model=model)
         errs.append((np.abs(y.astype(np.float64) - ref) + 2.0 ** -52 * np.abs(ref)).ravel())
         bounds.append(enc.radius.numpy().ravel())
@@ -324,13 +381,18 @@ TIERS: Dict[str, Tier] = {
     "derived_tolerance": Tier("derived_tolerance", "lambda sigma + |rounded - ref| + ulp (error model runs)",
                               lambda K, t, r, f, i: _derived(K, t, r, f, i),
                               ("gaussian", "positive"), ("sequential", "torch"), fit_from=256),
-    "cpu_linear": Tier("cpu_linear", "gamma_K(2**-53) sum|x w| + u |y|: the float32 rounding, constant in K",
+    "cpu_linear": Tier("cpu_linear", "gamma_K(2**-24) sum|x w| + (1 + gamma_K) K 2**-150: K float32 roundings",
                        lambda K, t, r, f, i: _cpu_linear(K, t, r, f, i),
                        ("gaussian", "positive"), ("cpu_executor",)),
+    "cpu_linear_float64": Tier("cpu_linear_float64",
+                               "gamma_K(2**-53) sum|x w| + u |y|: the float32 rounding, constant in K",
+                               lambda K, t, r, f, i: _cpu_linear(K, t, r, f, i),
+                               ("gaussian", "positive"), ("cpu_executor_float64",)),
     "per_call_enclosure": Tier("per_call_enclosure",
                                "gemmbound.enclose_matmul: gamma_n (fl(|A||B|) + K eta/2) / (1 - n u) + ...",
                                lambda K, t, r, f, i: _per_call(K, t, r, f, i),
-                               ("gaussian", "wide", "adversarial"), ("sequential", "torch", "cpu_executor")),
+                               ("gaussian", "wide", "adversarial"),
+                               ("sequential", "torch", "cpu_executor", "cpu_executor_float64")),
 }
 
 

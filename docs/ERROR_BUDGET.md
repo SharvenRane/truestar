@@ -7,13 +7,19 @@ bet 8. Builds on `truestar.decisions` (streamed float64 runs).
 ## What it does
 
 ```python
+import torch
 from truestar import errbudget
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(32, 64), torch.nn.GELU(), torch.nn.Linear(64, 64), torch.nn.GELU(),
+                            torch.nn.Linear(64, 10)).eval()
+batches, held_out, x = [torch.randn(16, 32) for _ in range(2)], [torch.randn(16, 32)], torch.randn(4, 32)
 prof = errbudget.profile(model, batches, formats=("bf16", "fp8", "fp4"))
 print(prof.text())                      # flame table: error each layer adds alone, per format
 plan = errbudget.allocate(prof, budget=0.05, holdout=held_out)
 print(plan.text())                      # per layer format, predicted and measured error, CERTIFIED or not
 with errbudget.emulate(model, plan.assign):
-    y = model(x)                        # float64 emulation of the plan
+    y = model.double()(x.double())      # float64 emulation of the plan: model and input in float64
 ```
 
 * **Units**: every Linear, Conv1d, Conv2d and Embedding.

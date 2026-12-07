@@ -124,6 +124,19 @@ Args:
     op_repro_path: path of the one op repro script written, or None.
     blame_source: where the blamed module's class is defined.
     nonfinite: NaN and Inf provenance per side (``"recorded"``, ``"current"``).
+Example:
+    import json
+
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    x = torch.randn(3, 4)
+    report = recdiff.diff_recordings(recdiff.record(model, x), recdiff.record(model, x))
+    assert report.blamed is None and report.env_changes == []
+    assert json.loads(report.to_json())["status"] == "identical"
+    print(report.to_text().splitlines()[0])
 ```
 
 ### DiffReport.dtype_name
@@ -366,6 +379,8 @@ The file is not a valid recording (bad magic, version, truncation or checksum).
 
 Args:
     *args: the message, as for Exception.
+Attributes:
+    code: TS065.
 ```
 
 ## RecordTooLarge
@@ -394,6 +409,22 @@ Args:
     blob_of: callable that returns blob i as a tensor.
     raw: the whole file's bytes.
     path: the file it was read from or saved to, or None.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU())
+    rec = recdiff.record(model, torch.randn(3, 4))
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "run.tsrec")
+        rec.save(path)
+        again = recdiff.load(path)
+    assert again.dtype == rec.dtype and again.nbytes == rec.nbytes
+    print(again.device)
 ```
 
 ### Recording.env
@@ -511,6 +542,8 @@ Replay cannot start (missing backend, wrong model).
 
 Args:
     *args: the message, as for Exception.
+Attributes:
+    code: TS021, the code ``truestar diff --replay`` reports for it.
 ```
 
 ## SpliceError
@@ -680,6 +713,12 @@ Args:
 
 Returns:
     ``"identical"``, ``"noise"``, ``"precision"`` or ``"divergent"``.
+Example:
+    from truestar import recdiff
+
+    assert recdiff.classify(None, True, 1e-6, None, True) == "identical"
+    assert recdiff.classify(None, False, 1e-6, None, True) == "divergent"   # outputs that cannot be compared
+    print("ok")
 ```
 
 ## describe_backward
@@ -709,6 +748,17 @@ Args:
 
 Returns:
     A `DiffReport`.
+Example:
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    x = torch.randn(3, 4)
+    report = recdiff.diff_recordings(recdiff.record(model, x), recdiff.record(model, x))
+    assert isinstance(report, recdiff.DiffReport)
+    assert report.status == "identical" and report.exit_code() == 0
+    print(report.counts())
 ```
 
 ## diff_replay
@@ -730,6 +780,16 @@ Returns:
 
 Raises:
     ReplayError: the device is not available here or the model's dtype differs from the recording's.
+Example:
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    rec = recdiff.record(model, torch.randn(3, 4))
+    report = recdiff.diff_replay(rec, model)
+    assert report.mode == "replay" and report.status == "identical"
+    print(report.status)
 ```
 
 ## differences
@@ -742,6 +802,12 @@ function: `differences(a, b)`
 Args:
     a: the recorded fingerprint.
     b: the current fingerprint.
+Example:
+    from truestar import recdiff
+
+    changes = recdiff.differences({"torch": "2.4", "python": "3.12"}, {"torch": "2.5", "python": "3.12"})
+    assert changes == [("torch", "2.4", "2.5", "version")]
+    print(changes)
 ```
 
 ## find_layers
@@ -756,6 +822,15 @@ Args:
     a: run A's recording; every layer must have run exactly once in it.
     spec: None to pick the longest ModuleList or Sequential whose children each ran once;
         a container's name to take its children; or comma separated module names.
+Example:
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    rec = recdiff.record(model, torch.randn(3, 4))
+    assert recdiff.find_layers(model, rec) == ["0", "1", "2"]
+    print(recdiff.find_layers(model, rec))
 ```
 
 ## fingerprint
@@ -769,6 +844,13 @@ Returns:
     A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy and driver versions, the GPU,
     the torch precision and algorithm flags, and a few environment variables (None where not set or
     not available).
+Example:
+    import torch
+    from truestar import recdiff
+
+    fp = recdiff.fingerprint()
+    assert fp["torch"] == torch.__version__ and "python" in fp
+    print(sorted(fp)[:3])
 ```
 
 ## load
@@ -783,6 +865,24 @@ Args:
 
 Raises:
     RecordError: the file is missing or not a valid recording.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 2)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "run.tsrec")
+        recdiff.record(model, torch.randn(3, 4)).save(path)
+        rec = recdiff.load(path)
+        assert rec.path == path
+    try:
+        recdiff.load("missing.tsrec")
+    except recdiff.RecordError:
+        print("a missing file is refused")
 ```
 
 ## origin_kind
@@ -800,6 +900,15 @@ Args:
     args: the op's positional arguments, copied before the op ran (in place ops change them).
     kwargs: the op's keyword arguments, copied the same way.
     outputs: the op's output tensors.
+Example:
+    import torch
+    from truestar import recdiff
+
+    nan = torch.tensor([float("nan")])
+    assert recdiff.origin_kind((torch.zeros(1),), {}, [nan]) == "nan"      # a finite input made a NaN
+    assert recdiff.origin_kind((nan,), {}, [nan]) is None                  # the NaN came in
+    assert recdiff.origin_kind((torch.ones(1),), {}, [torch.ones(1)]) is None
+    print("ok")
 ```
 
 ## record
@@ -825,6 +934,16 @@ Args:
 
 Raises:
     RecordTooLarge: the recording would exceed `max_bytes`.
+Example:
+    import torch
+    from truestar import recdiff
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+    rec = recdiff.record(model, torch.randn(3, 4))
+    assert isinstance(rec, recdiff.Recording)
+    assert rec.dtype == torch.float32 and rec.device == "cpu"
+    print(rec.nbytes > 0)
 ```
 
 ## splice_bisect

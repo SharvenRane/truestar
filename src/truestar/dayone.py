@@ -106,6 +106,7 @@ def probe(platform: str) -> Tuple[bool, str, Dict]:
 
 
 def commit() -> Dict:
+    """The git commit and dirty state of this checkout, as the fingerprint records it."""
     import importlib
     fprun = importlib.import_module("truestar.fingerprint.run")
     return fprun._git()
@@ -157,6 +158,11 @@ def models():
 
 
 def dtypes_for(platform: str) -> List[str]:
+    """The dtypes a platform's day one row runs.
+
+    Args:
+        platform: ``cuda``, ``rocm``, ``metal`` or ``cpu``.
+    """
     return {"cuda": ["float32", "float16", "bfloat16"], "rocm": ["float32", "float16", "bfloat16"],
             "metal": ["float32", "float16"], "cpu": ["float32"]}[platform]
 
@@ -278,6 +284,15 @@ TPU_PASS = ("ok", "reduced_precision", "ulp_high")
 
 
 def tpu_rows(verdicts: List[Dict], top) -> List[Dict]:
+    """Day one rows from the TPU battery verdicts, top level issues added as failing rows.
+
+    Args:
+        verdicts: the case verdicts.
+        top: the top level (code, message) issues.
+
+    Returns:
+        The rows.
+    """
     rows = []
     for v in verdicts:
         m = v.get("metrics") or {}
@@ -295,11 +310,28 @@ def tpu_rows(verdicts: List[Dict], top) -> List[Dict]:
 # ----------------------------------------------------------------------------- row
 
 def geomean(xs: List[float]) -> Optional[float]:
+    """The geometric mean of the positive values, rounded to 3 places; None when there are none.
+
+    Args:
+        xs: the values.
+    """
     xs = [x for x in xs if x and x > 0]
     return round(math.exp(sum(math.log(x) for x in xs) / len(xs)), 3) if xs else None
 
 
 def summarize(platform: str, facts: Dict, rows: List[Dict], git: Dict) -> Dict:
+    """The summary of a day one run: cases passed, verified, bitwise repeatable and batch invariant,
+    fallbacks, the speedup geomean and the commit.
+
+    Args:
+        platform: the platform.
+        facts: the device facts.
+        rows: the rows.
+        git: the commit info.
+
+    Returns:
+        The summary.
+    """
     n = len(rows)
     ok = sum(bool(r.get("passed")) for r in rows)
     s = {"platform": platform, "device": facts.get("device") or facts.get("device_kind"),
@@ -316,6 +348,11 @@ def summarize(platform: str, facts: Dict, rows: List[Dict], git: Dict) -> Dict:
 
 
 def row_markdown(s: Dict) -> str:
+    """The summary as one row of the day one Markdown table.
+
+    Args:
+        s: the summary.
+    """
     sp = "n/a" if s.get("speedup_geomean") is None else f"{s['speedup_geomean']}x"
     bi = "n/a" if s.get("batch_invariant") is None else f"{s['batch_invariant']}/{s['cases']}"
     return (f"| {s['date']} | {s['platform']} | {s.get('device')} | {s.get('arch')} | {s['passed']}/{s['cases']} | "
@@ -329,6 +366,14 @@ ROW_HEADER = ("| date | platform | device | arch | passed | verified vs float64 
 
 
 def main(argv=None) -> int:
+    """Command line entry: run the day one cases on a platform and write ``dayone.json`` and ``ROW.md``.
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        0 when every case passed, else 1.
+    """
     import argparse
     ap = argparse.ArgumentParser(prog="dayone", description=__doc__.split("\n")[0])
     ap.add_argument("--platform", required=True, choices=PLATFORMS)

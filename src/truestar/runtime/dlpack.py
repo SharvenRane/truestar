@@ -38,19 +38,23 @@ VERSION = (1, 0)          # what this module produces and fully understands
 
 
 class DLDevice(Structure):
+    """The DLPack ``DLDevice`` struct: device type and id."""
     _fields_ = [("device_type", c_int32), ("device_id", c_int32)]
 
 
 class DLDataType(Structure):
+    """The DLPack ``DLDataType`` struct: type code, bits and lanes."""
     _fields_ = [("code", c_uint8), ("bits", c_uint8), ("lanes", c_uint16)]
 
 
 class DLTensor(Structure):
+    """The DLPack ``DLTensor`` struct: data pointer, device, dims, dtype, shape, strides and byte offset."""
     _fields_ = [("data", c_void_p), ("device", DLDevice), ("ndim", c_int32), ("dtype", DLDataType),
                 ("shape", POINTER(c_int64)), ("strides", POINTER(c_int64)), ("byte_offset", c_uint64)]
 
 
 class DLManagedTensor(Structure):
+    """The legacy DLPack ``DLManagedTensor`` struct: a tensor, its manager context and deleter."""
     pass
 
 
@@ -59,10 +63,14 @@ DLManagedTensor._fields_ = [("dl_tensor", DLTensor), ("manager_ctx", c_void_p), 
 
 
 class DLPackVersion(Structure):
+    """The DLPack version struct: major and minor."""
     _fields_ = [("major", c_uint32), ("minor", c_uint32)]
 
 
 class DLManagedTensorVersioned(Structure):
+    """The versioned DLPack ``DLManagedTensorVersioned`` struct: version, manager context, deleter,
+    flags and tensor.
+    """
     _fields_ = [("version", DLPackVersion), ("manager_ctx", c_void_p), ("deleter", DELETER),
                 ("flags", c_uint64), ("dl_tensor", DLTensor)]
 
@@ -84,6 +92,14 @@ USED_VERSIONED = b"used_dltensor_versioned"
 
 
 def device_tuple(dev: Device) -> Tuple[int, int]:
+    """The DLPack (device type, id) of a device: CPU, CUDA, or ROCm for anything else.
+
+    Args:
+        dev: the device.
+
+    Returns:
+        The pair.
+    """
     if dev.type == "cpu":
         return (KDL_CPU, 0)
     if dev.type == "cuda":
@@ -161,6 +177,25 @@ def _capsule_destructor(cap):
 
 
 def export_capsule(t: Tensor, stream=None, max_version=None, dl_device=None, copy=None, readonly: bool = False):
+    """Export a tensor as a DLPack capsule (``__dlpack__``).
+
+    When a stream is given, it waits for the tensor's pending work; with none, the host waits.
+
+    Args:
+        t: the tensor.
+        stream: the consumer's stream handle, or None.
+        max_version: the highest DLPack version the consumer takes; a major of 1 or more gives a
+            versioned capsule.
+        dl_device: the device the consumer wants; it must be the tensor's own.
+        copy: export a copy.
+        readonly: mark the versioned capsule read only.
+
+    Returns:
+        The capsule.
+
+    Raises:
+        BufferError: TS1594 when ``dl_device`` is another device.
+    """
     if dl_device is not None and tuple(dl_device) != device_tuple(t.device):
         raise BufferError(f"[TS1594] cannot export a {t.device} tensor to DLPack device {tuple(dl_device)} "
                           f"(no implicit device move)")

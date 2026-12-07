@@ -18,9 +18,19 @@ def rms_norm_residual(x: Tensor["B", 128], r: Tensor["B", 128], w: Tensor[128]) 
     h = x + r
     return h * ops.rsqrt((h * h).mean(-1, keepdim=True) + 1e-6) * w
 
+class Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.ones(128))
+
+    def forward(self, x, r):
+        return rms_norm_residual(x, r, self.w)
+
+x, r, w = torch.randn(4, 128, requires_grad=True), torch.randn(4, 128), torch.ones(128)
+model = Block()
 y = rms_norm_residual(x, r, w)                  # calls torch.ops.truestar.rms_norm_residual
 y.sum().backward()                              # gradients from truestar.ir.grad
-torch.compile(model, fullgraph=True)            # the op is one node, no graph break
+torch.compile(model, fullgraph=True)(x, r)      # the op is one node, no graph break
 torch.library.opcheck(rms_norm_residual.overload, (x, r, w))
 ```
 

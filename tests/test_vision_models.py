@@ -59,8 +59,10 @@ def test_import_matches_pytorch_float64(name):
 SLOW_COMPILES = {"deeplabv3_mobilenet", "detr", "fcn_resnet50", "maskrcnn_dense", "maskrcnn_roi", "retinanet_dense"}
 
 
-@pytest.mark.parametrize("name", [pytest.param(n, marks=pytest.mark.slow) if n in SLOW_COMPILES else n
-                                  for n in COVERED])
+# a cold compile of these peaks at 3.8 to 4.3 GB (retinanet_dense, maskrcnn_dense, fcn_resnet50 measured
+# on the CPU test box; 2.0 to 2.6 GB with the kernels cached): they wait for host memory (tests/conftest.py)
+@pytest.mark.parametrize("name", [pytest.param(n, marks=[pytest.mark.slow, pytest.mark.host_memory(4.5)])
+                                  if n in SLOW_COMPILES else n for n in COVERED])
 def test_compiled_cpu_float32_is_verified_on_first_call_with_no_fallback(name):
     pytest.importorskip("numba")
     from truestar.compiler import compile_program

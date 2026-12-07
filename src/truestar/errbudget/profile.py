@@ -41,7 +41,11 @@ class BudgetError(ValueError):
 
     Args:
         args: the message, as for ValueError.
+    Attributes:
+        code: TS2271.
     """
+
+    code = "TS2271"
 
 
 def _outputs(out: Any) -> List[torch.Tensor]:
@@ -211,7 +215,7 @@ def profile(model: nn.Module, batches, formats: Sequence[str] = ("bf16", "fp8", 
     mods = dict(model.named_modules())
     names = list(units) if units is not None else [n for n, m in mods.items() if isinstance(m, UNIT_TYPES)]
     if not names:
-        raise ValueError("errbudget: no Linear, Conv or Embedding units in the model")
+        raise ValueError("[TS023] errbudget: no Linear, Conv or Embedding units in the model")
     macs = {n: 0 for n in names}
     params = {n: sum(p.numel() for p in mods[n].parameters(recurse=False)) for n in names}
 

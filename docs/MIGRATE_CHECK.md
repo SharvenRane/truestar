@@ -83,4 +83,4 @@ modules and verdicts. Raw: [data/edge/](data/edge/migrate_rtx5060_to_radeon780m_
 * Truestar's same bits across vendors are measured on the cases of
   [CROSS_VENDOR.md](CROSS_VENDOR.md); a program with an op outside them may differ, and `compare`
   then reports the ULP gap instead of assuming.
-* Data center parts (MI300X, H100) are not measured here yet; runbooks in reports/xvendor.md.
+* Data center parts (MI300X, H100) are not measured here yet (their runbooks are not in this repository).

@@ -65,14 +65,33 @@ def elementwise(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> 
 
 
 def gelu(x: torch.Tensor, approximate: str = "none") -> torch.Tensor:
+    """GELU of `x` through `elementwise`, so every element takes the same code path.
+
+    Args:
+        x: input tensor.
+        approximate: passed to `F.gelu`, "none" or "tanh".
+
+    Returns:
+        A tensor of the shape and dtype of `x`.
+    """
     return elementwise(lambda t: F.gelu(t, approximate=approximate), x)
 
 
 def silu(x: torch.Tensor) -> torch.Tensor:
+    """SiLU of `x` through `elementwise`, so every element takes the same code path.
+
+    Args:
+        x: input tensor.
+    """
     return elementwise(F.silu, x)
 
 
 def sigmoid(x: torch.Tensor) -> torch.Tensor:
+    """Sigmoid of `x` through `elementwise`, so every element takes the same code path.
+
+    Args:
+        x: input tensor.
+    """
     return elementwise(torch.sigmoid, x)
 
 
@@ -90,7 +109,7 @@ def _tree(x: torch.Tensor, dim: int, op, identity: float, keepdim: bool,
     dim = dim % x.ndim
     n = x.shape[dim]
     if n == 0:
-        raise ValueError("tree reduction over an empty dimension")
+        raise ValueError("[TS023] tree reduction over an empty dimension")
     pad = (-n) % width
     if pad:
         shape = list(x.shape)
@@ -113,15 +132,52 @@ def tree_sum(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Ten
 
 
 def tree_max(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
+    """Maximum over `dim` by a fixed pairwise tree of `torch.maximum`, padded with -inf.
+
+    Args:
+        x: input tensor, reduced in its own dtype.
+        dim: dimension to reduce.
+        keepdim: keep the reduced dimension with size 1.
+
+    Raises:
+        ValueError: TS023 when `dim` has length 0.
+    """
     return _tree(x, dim, torch.maximum, float("-inf"), keepdim)
 
 
 def mean(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
+    """Mean over `dim`: the fixed tree sum divided by the length of `dim`.
+
+    float16 and bfloat16 inputs are summed and divided in float32, then cast back.
+
+    Args:
+        x: input tensor.
+        dim: dimension to reduce.
+        keepdim: keep the reduced dimension with size 1.
+
+    Raises:
+        ValueError: TS023 when `dim` has length 0.
+    """
     acc = _acc_dtype(x.dtype)
     return (_tree(x.to(acc), dim, torch.add, 0.0, keepdim) / x.shape[dim]).to(x.dtype)
 
 
 def softmax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Softmax over `dim` with the max and the sum taken by fixed trees.
+
+    float16 and bfloat16 inputs are computed in float32. A row whose max is not finite (all -inf)
+    is shifted by 0 instead of by its max.
+
+    Args:
+        x: input tensor.
+        dim: dimension to normalize over.
+
+    Returns:
+        A tensor of the shape and dtype of `x`.
+
+    Raises:
+        ValueError: TS023 when `dim` has length 0.
+    """
     acc = _acc_dtype(x.dtype)
     xa = x.to(acc)
     m = tree_max(xa, dim, keepdim=True)
@@ -132,6 +188,21 @@ def softmax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
 
 def layer_norm(x: torch.Tensor, normalized_shape: Sequence[int], weight=None, bias=None,
                eps: float = 1e-5) -> torch.Tensor:
+    """Layer norm over the trailing `normalized_shape` dims with mean and variance by fixed trees.
+
+    The variance is the biased mean of squared deviations; float16 and bfloat16 are computed in
+    float32 and cast back.
+
+    Args:
+        x: input tensor.
+        normalized_shape: shape of the trailing dims to normalize; only its length is used.
+        weight: optional scale, multiplied after normalizing.
+        bias: optional shift, added after the scale.
+        eps: added to the variance before `rsqrt`.
+
+    Returns:
+        A tensor of the shape and dtype of `x`.
+    """
     k = len(tuple(normalized_shape))
     acc = _acc_dtype(x.dtype)
     xa = x.to(acc).reshape(*x.shape[: x.ndim - k], -1)
@@ -148,6 +219,16 @@ def layer_norm(x: torch.Tensor, normalized_shape: Sequence[int], weight=None, bi
 
 
 def rms_norm(x: torch.Tensor, weight=None, eps: float = 1e-6) -> torch.Tensor:
+    """RMS norm over the last dim with the mean of squares taken by a fixed tree.
+
+    Args:
+        x: input tensor; float16 and bfloat16 are computed in float32 and cast back.
+        weight: optional scale, multiplied after normalizing.
+        eps: added to the mean of squares before `rsqrt`.
+
+    Returns:
+        A tensor of the shape and dtype of `x`.
+    """
     acc = _acc_dtype(x.dtype)
     xa = x.to(acc)
     ms = _tree(xa * xa, -1, torch.add, 0.0, True) / x.shape[-1]
@@ -204,12 +285,23 @@ def matmul(x: torch.Tensor, w: torch.Tensor, mode: str = "tile", tile: int = TIL
     elif mode == "tree":
         out = _mm_tree(a, w, chunk).to(x.dtype)
     else:
-        raise ValueError(f"unknown mode {mode!r}")
+        raise ValueError(f"[TS023] unknown mode {mode!r}")
     return out.reshape(*lead, w.shape[1])
 
 
 def linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor] = None,
            mode: str = "tile") -> torch.Tensor:
+    """`x @ weight.T + bias` with the invariant `matmul`.
+
+    Args:
+        x: input of shape [..., in_features].
+        weight: weight of shape [out_features, in_features], as in `nn.Linear`.
+        bias: optional bias of shape [out_features], added after the product.
+        mode: "tile" or "tree", passed to `matmul`.
+
+    Raises:
+        ValueError: TS023 when `mode` is neither "tile" nor "tree".
+    """
     y = matmul(x, weight.t(), mode=mode)
     return y + bias if bias is not None else y
 
@@ -250,16 +342,35 @@ class Linear(nn.Linear):
     """nn.Linear with the invariant matmul (same parameters, drop in)."""
 
     def forward(self, x):
+        """Apply `linear` with this module's weight and bias in "tile" mode.
+
+        Args:
+            x: input of shape [..., in_features].
+        """
         return linear(x, self.weight, self.bias)
 
 
 class LayerNorm(nn.LayerNorm):
+    """nn.LayerNorm with the invariant `layer_norm` (same parameters, drop in)."""
+
     def forward(self, x):
+        """Apply `layer_norm` with this module's shape, weight, bias and eps.
+
+        Args:
+            x: input tensor whose trailing dims match `normalized_shape`.
+        """
         return layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
 
 
 class GELU(nn.GELU):
+    """nn.GELU with the invariant `gelu` (same `approximate` setting, drop in)."""
+
     def forward(self, x):
+        """Apply `gelu` with this module's `approximate` setting.
+
+        Args:
+            x: input tensor.
+        """
         return gelu(x, self.approximate)
 
 

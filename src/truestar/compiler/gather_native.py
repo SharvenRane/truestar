@@ -109,6 +109,14 @@ class Plan:
         self.pos, self.flat, self.launch = tuple(pos), flat, None
 
     def index_tensors(self, idx):
+        """The index tensors of this read, in order; index_select's is flattened.
+
+        Args:
+            idx: the op's index arguments.
+
+        Returns:
+            The tensors.
+        """
         ts = [idx[k] for k in self.pos]
         return [ts[0].reshape(-1)] if self.flat else ts
 
@@ -186,6 +194,14 @@ def _padded(vals: Sequence[int], fill: int) -> List[int]:
 
 
 _K = {}
+
+
+def _indexed(*fns):
+    """The kernels, their compiles routed through the Truestar index and the shipped ahead of time
+    library (kernel/triton_index.wrap_static), as a generated kernel's are."""
+    from ..kernel import triton_index
+    triton_index.wrap_static(fns, __file__)
+    return fns
 
 
 def _triton_gather():
@@ -274,7 +290,7 @@ def _triton_gather():
             fz = tl.zeros((BR, BC), dtype=tl.int64)
             tl.store(pflag + fz, (fz + 1).to(tl.int8), mask=bad)
 
-    _K["g"] = ts_gather
+    _K["g"] = _indexed(ts_gather)[0]
     return ts_gather
 
 
@@ -339,7 +355,7 @@ def _triton_arg():
         res = tl.where(best_nan < BIG, best_nan, best_idx)
         tl.store(po + o, res, mask=om)
 
-    _K["a"] = ts_arg_extreme
+    _K["a"] = _indexed(ts_arg_extreme)[0]
     return ts_arg_extreme
 
 
@@ -396,7 +412,7 @@ def _triton_scatter():
         fz = tl.zeros((BCOL,), dtype=tl.int64)
         tl.store(pflag + fz, (fz + 1).to(tl.int8), mask=bad)
 
-    _K["s"] = ts_scatter_add
+    _K["s"] = _indexed(ts_scatter_add)[0]
     return ts_scatter_add
 
 
@@ -475,7 +491,7 @@ def _triton_scatter_rows():
                 acc = acc + v.to(tl.float32)
         tl.store(po + r * os0 + col, acc.to(po.dtype.element_ty), mask=cm)
 
-    _K["r"] = (ts_rows_count, ts_rows_place, ts_rows_sum)
+    _K["r"] = _indexed(ts_rows_count, ts_rows_place, ts_rows_sum)
     return _K["r"]
 
 
@@ -488,6 +504,15 @@ def scatter_rows_workspace(n_rows: int, m: int) -> int:
 
 
 def scatter_rows_applies(x_shape, i_shape, i_stride, src_shape) -> bool:
+    """True when the row scatter kernel applies: a 2d target, an index of 256 to ``ROWS_MAX_M`` rows that
+    spans the target's width and repeats one row index across it, and a wide enough source.
+
+    Args:
+        x_shape: the target's shape.
+        i_shape: the index's shape.
+        i_stride: the index's strides.
+        src_shape: the source's shape.
+    """
     return (len(x_shape) == 2 and len(i_shape) == 2 and 256 <= i_shape[0] <= ROWS_MAX_M
             and i_shape[1] == x_shape[1] and src_shape[1] >= i_shape[1]
             and (i_shape[1] == 1 or i_stride[1] == 0) and x_shape[0] > 0)
@@ -578,7 +603,38 @@ def _triton_index_copy():
         v = tl.load(ps + (o * M + r) * C + col, mask=cm)
         tl.store(px + (o * N + j) * C + col, v, mask=cm)
 
-    _K["ic"] = (ts_index_check, ts_index_copy, ts_index_check_one)
+    @triton.jit
+    def ts_index_check_copy(px, pi, ps, pflag, N, C, M, istride, BC: tl.constexpr, BLK: tl.constexpr):
+        # ts_index_check_one and ts_index_copy in one launch (M <= INDEX_CHECK_ONE_ROWS): every program
+        # checks all M indices itself (range, repeats), so all of them copy or none does; program
+        # (0, 0) writes the flag, 0 or 1
+        found = tl.zeros((BLK,), dtype=tl.int32)
+        for r0 in range(0, M):
+            jr = tl.load(pi + r0 * istride).to(tl.int64)
+            bad = (jr < -N) | (jr >= N)
+            jr = tl.where(jr < 0, jr + N, jr)
+            for m0 in range(0, M, BLK):
+                mm = (m0 + tl.arange(0, BLK)).to(tl.int64)
+                live = mm < M
+                o2 = tl.load(pi + mm * istride, mask=live, other=0).to(tl.int64)
+                o2 = tl.where(o2 < 0, o2 + N, o2)
+                found = found | (live & (mm != r0) & (o2 == jr)).to(tl.int32) | bad.to(tl.int32)
+        hit = tl.max(found, axis=0) != 0
+        p = tl.program_id(0).to(tl.int64)
+        cb = tl.program_id(1)
+        if (p == 0) & (cb == 0):
+            tl.store(pflag, hit.to(tl.int8))
+        r = p % M
+        o = p // M
+        j = tl.load(pi + r * istride).to(tl.int64)
+        j = tl.where(j < 0, j + N, j)
+        j = tl.minimum(tl.maximum(j, 0), N - 1)      # an address inside x even when nothing is stored
+        col = (cb * BC + tl.arange(0, BC)).to(tl.int64)
+        cm = (col < C) & (hit == 0)
+        v = tl.load(ps + (o * M + r) * C + col, mask=cm)
+        tl.store(px + (o * N + j) * C + col, v, mask=cm)
+
+    _K["ic"] = _indexed(ts_index_check, ts_index_copy, ts_index_check_one, ts_index_check_copy)
     return _K["ic"]
 
 
@@ -590,6 +646,14 @@ def index_copy_on() -> bool:
     """TRUESTAR_NATIVE_INDEX_COPY=0 keeps the torch index_copy_ and its separate index checks."""
     import os
     return os.environ.get("TRUESTAR_NATIVE_INDEX_COPY", "1") != "0"
+
+
+def index_copy_fused() -> bool:
+    """TRUESTAR_INDEX_COPY_FUSED=0 keeps the check and the copy as two launches for up to
+    INDEX_CHECK_ONE_ROWS rows (one launch checks and copies by default: a decode step writes one
+    row per cache, and the check launch cost about 1.5 us of a 1.6 us copy)."""
+    import os
+    return os.environ.get("TRUESTAR_INDEX_COPY_FUSED", "1") != "0"
 
 
 def index_copy_rows(x: torch.Tensor, d: int, i: torch.Tensor, src: torch.Tensor):
@@ -616,22 +680,92 @@ def index_copy_rows(x: torch.Tensor, d: int, i: torch.Tensor, src: torch.Tensor)
         return None
     if not x.is_contiguous() or not src.is_contiguous() or x.numel() == 0:
         return None
+    flag, launches = _index_copy_launches(x, d, i, src)
+    w = _warm.pop(_warm_key(x, d, i, src), None)
+    if w is not None:       # the dry run's warmup of these kernels (compile and launcher): wait for it
+        try:
+            w.result()
+        except Exception:  # noqa: BLE001 (the launch below compiles and raises its own)
+            pass
+    for fn, grid, args, meta in launches:
+        fn[grid](*args, **meta)
+    return flag
+
+
+def _index_copy_launches(x, d, i, src, flag=None):
+    """The flag and the launches (kernel, grid, arguments, meta) of index_copy_rows."""
     import triton
     N = x.shape[d]
     C = math.prod(x.shape[d + 1:])
     outer = math.prod(x.shape[:d])
+    M = i.shape[0]
     BC = min(1024, max(16, _np2(C)))
     BLK = min(256, max(16, _np2(M)))
-    check, copy, check_one = _triton_index_copy()
+    check, copy, check_one, check_copy = _triton_index_copy()
+    if M <= INDEX_CHECK_ONE_ROWS and index_copy_fused():
+        flag = torch.empty(1, dtype=torch.int8, device=x.device) if flag is None else flag
+        return flag, [(check_copy, (outer * M, triton.cdiv(C, BC)), (_bits(x), i, _bits(src), flag, N, C, M, i.stride(0)),
+                       dict(BC=BC, BLK=BLK, num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False))]
     if M <= INDEX_CHECK_ONE_ROWS:
-        flag = torch.empty(1, dtype=torch.int8, device=x.device)
-        check_one[(1,)](i, flag, M, N, i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
+        flag = torch.empty(1, dtype=torch.int8, device=x.device) if flag is None else flag
+        first = (check_one, (1,), (i, flag, M, N, i.stride(0)), dict(BLK=BLK, num_warps=1, enable_fp_fusion=False))
     else:
+        flag = torch.zeros(1, dtype=torch.int8, device=x.device) if flag is None else flag
+        first = (check, (M,), (i, flag, M, N, i.stride(0)), dict(BLK=BLK, num_warps=1, enable_fp_fusion=False))
+    second = (copy, (outer * M, triton.cdiv(C, BC)), (_bits(x), i, _bits(src), flag, N, C, M, i.stride(0)),
+              dict(BC=BC, num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False))
+    return flag, [first, second]
+
+
+# warmups the dry run started for a native index_copy: (shapes, strides, dtypes, dim) -> future
+_warm: dict = {}
+
+
+def _warm_key(x, d, i, src) -> tuple:
+    return (d, x.device.index, tuple(x.shape), x.dtype, tuple(i.shape), tuple(i.stride()), i.dtype,
+            tuple(src.shape), src.dtype)
+
+
+def prefetch_index_copy(x, d: int, i, src) -> bool:
+    """Dry run of a first call (Plan.prefetch): start compiling and loading the launchers of the two
+    native index_copy kernels this call would launch, in the prefetch threads (kernel/compiler.py
+    _submit_prefetch: Triton warmup, no launch), so the host C compile of their launchers (0.3 s in
+    a cold cache, a decode step's KV cache write) overlaps the program's other work instead of
+    running at the step. Operands are the dry run's zeros of the call's shapes and dtypes; nothing
+    is launched. True when started."""
+    if not index_copy_on() or not isinstance(x, torch.Tensor) or x.device.type != "cuda" or not _have("triton"):
+        return False
+    try:
+        if i.device != x.device or src.device != x.device or i.dim() != 1 or src.dtype != x.dtype or \
+                i.dtype not in (torch.int64, torch.int32) or not 0 < i.shape[0] <= INDEX_COPY_MAX_ROWS or \
+                tuple(src.shape) != tuple(x.shape[:d]) + (i.shape[0],) + tuple(x.shape[d + 1:]) or \
+                not x.is_contiguous() or not src.is_contiguous() or x.numel() == 0:
+            return False
+        key = _warm_key(x, d, i, src)
+        if key in _warm:
+            return True
+        from ..kernel import compiler as kc
         flag = torch.zeros(1, dtype=torch.int8, device=x.device)
-        check[(M,)](i, flag, M, N, i.stride(0), BLK=BLK, num_warps=1, enable_fp_fusion=False)
-    copy[(outer * M, triton.cdiv(C, BC))](_bits(x), i, _bits(src), flag, N, C, M, i.stride(0), BC=BC,
-                                          num_warps=max(1, min(4, BC // 256)), enable_fp_fusion=False)
-    return flag
+        _, launches = _index_copy_launches(x, d, i, src, flag)
+        futs = []
+        for fn, grid, args, meta in launches:
+            a = tuple(kc._PtrArg(t) if isinstance(t, torch.Tensor) else t for t in args)
+            ident = ("gather_native", fn.fn.__name__, repr([(type(t).__name__, getattr(t, "dtype", t)) for t in a]),
+                     repr(sorted(meta.items())))
+            futs.append(kc._submit_prefetch(ident, fn, grid, meta, None, a, x.device))
+        _warm[key] = _All(futs)
+        return True
+    except Exception:  # noqa: BLE001 (the step compiles its kernels itself, as before)
+        return False
+
+
+class _All:
+    def __init__(self, futs):
+        self.futs = futs
+
+    def result(self):
+        for f in self.futs:
+            f.result()
 
 
 def _np2(v: int) -> int:

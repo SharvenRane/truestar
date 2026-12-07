@@ -29,7 +29,8 @@ from torch import nn
 
 
 class TfliteBuildError(RuntimeError):
-    pass
+    """A .tflite file cannot be built from the model (TS2214)."""
+    code = "TS2214"
 
 
 def _schema():

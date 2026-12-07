@@ -39,15 +39,24 @@ def parse_sweep(spec: str) -> Tuple[str, int, int]:
         lo, hi = rng.split("..", 1)
         lo_i, hi_i = int(lo), int(hi)
     except ValueError:
-        raise ValueError(f"--sweep takes NAME:LO..HI, for example n:512..8192; got {spec!r}") from None
+        raise ValueError(f"[TS021] --sweep takes NAME:LO..HI, for example n:512..8192; got {spec!r}") from None
     if not name.isidentifier():
-        raise ValueError(f"--sweep size name must be a Python identifier, got {name!r}")
+        raise ValueError(f"[TS021] --sweep size name must be a Python identifier, got {name!r}")
     if not 1 <= lo_i < hi_i:
-        raise ValueError(f"--sweep needs 1 <= LO < HI, got {lo_i}..{hi_i}")
+        raise ValueError(f"[TS021] --sweep needs 1 <= LO < HI, got {lo_i}..{hi_i}")
     return name, lo_i, hi_i
 
 
 def ladder(lo: int, hi: int) -> List[int]:
+    """The sizes the sweep checks: ``lo``, ``hi`` and each ``2^k`` and ``2^k + 1`` strictly between.
+
+    Args:
+        lo: the smallest size.
+        hi: the largest size.
+
+    Returns:
+        The sizes, sorted ascending.
+    """
     sizes = {lo, hi}
     k = 1
     while 2 ** k < hi:
@@ -60,6 +69,12 @@ def ladder(lo: int, hi: int) -> List[int]:
 
 @dataclass
 class BackendSweep:
+    """Sweep result for one backend.
+
+    ``verdict`` is ``clean``, ``cliff`` (OK up to ``last_ok``, failing from ``first_bad``),
+    ``fails_at_lo`` or ``error``. The module, op, errors and repro come from the full check run at
+    ``first_bad``; ``checked`` lists every (size, status) in run order.
+    """
     backend: str
     verdict: str = "clean"  # clean, cliff, fails_at_lo, error
     last_ok: Optional[int] = None
@@ -77,6 +92,11 @@ class BackendSweep:
     error: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a JSON ready dict; non finite errors become None.
+
+        Returns:
+            The dict.
+        """
         fin = lambda x: None if x is None or not math.isfinite(x) else x
         return {"backend": self.backend, "verdict": self.verdict, "last_ok": self.last_ok,
                 "first_bad": self.first_bad, "status_at_first_bad": self.status_at_first_bad,
@@ -89,6 +109,7 @@ class BackendSweep:
 
 @dataclass
 class SweepReport:
+    """Result of a ``check --sweep`` run: the size range, one ``BackendSweep`` per backend, checks run and time."""
     model: str
     name: str
     lo: int
@@ -99,14 +120,26 @@ class SweepReport:
 
     @property
     def status(self) -> str:
+        """``ok`` when every backend is clean at every size, else ``divergent``."""
         return "ok" if all(r.verdict == "clean" for r in self.results) else "divergent"
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict, the ladder of sizes included.
+
+        Returns:
+            The dict.
+        """
         return {"model": self.model, "size_name": self.name, "lo": self.lo, "hi": self.hi,
                 "ladder": ladder(self.lo, self.hi), "status": self.status, "checks_run": self.runs,
                 "seconds": round(self.seconds, 3), "backends": [r.as_dict() for r in self.results]}
 
     def to_text(self) -> str:
+        """The report for a terminal: one line per backend with the cliff, then its module, op, output
+        error and repro command.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         lines = [f"truestar check --sweep {self.name}:{self.lo}..{self.hi}: {self.model} "
                  f"({self.runs} checks, {self.seconds:.1f} s)"]
         for r in self.results:

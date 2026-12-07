@@ -36,18 +36,40 @@ class CpuMemory:
         self._live: Dict[int, np.ndarray] = {}
 
     def alloc(self, nbytes: int) -> int:
+        """Allocate an aligned host buffer and keep it alive until ``free``.
+
+        Args:
+            nbytes: the size (at least 1 byte is allocated).
+
+        Returns:
+            The address.
+        """
         a = aligned_bytes(max(int(nbytes), 1), self.align)
         self._live[a.ctypes.data] = a
         return a.ctypes.data
 
     def free(self, addr: int) -> None:
+        """Release the buffer at ``addr``.
+
+        Args:
+            addr: the address ``alloc`` returned.
+        """
         del self._live[addr]
 
     def array(self, addr: int) -> np.ndarray:
+        """The byte array behind an address.
+
+        Args:
+            addr: the address ``alloc`` returned.
+
+        Returns:
+            The array.
+        """
         return self._live[addr]
 
     @property
     def live_count(self) -> int:
+        """The number of buffers not freed yet."""
         return len(self._live)
 
 
@@ -58,15 +80,30 @@ class CpuStream:
     handle = 0
 
     def synchronize(self) -> None:
+        """Nothing to do on the CPU, where every operation completes when it returns."""
         pass
 
     def query(self) -> bool:
+        """True: CPU work is always complete."""
         return True
 
     def record(self, event=None):
+        """Nothing to do on the CPU, where every operation completes when it returns.
+
+        Args:
+            event: ignored.
+
+        Returns:
+            None.
+        """
         return None
 
     def wait(self, event) -> None:
+        """Nothing to do on the CPU, where every operation completes when it returns.
+
+        Args:
+            event: ignored.
+        """
         pass
 
 

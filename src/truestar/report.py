@@ -20,7 +20,29 @@ def _e(x) -> str:
     return f"{x:.1e}"
 
 
+def skipped_lines(skipped) -> list:
+    """One line per reason for the backends a check skipped: on a CPU only machine "skipped cuda, mps,
+    xpu (TS001): not available on this machine" instead of a line each.
+
+    Args:
+        skipped: (backend name, reason) pairs, in the report's order.
+    """
+    by_reason: dict = {}
+    for name, reason in skipped:
+        by_reason.setdefault(reason, []).append(name)
+    return [f"  skipped {', '.join(names)} (TS001): {reason}" for reason, names in by_reason.items()]
+
+
 def render_text(report: "CheckReport", top: int = 5) -> str:
+    """A check report as text for people.
+
+    Args:
+        report: the ``CheckReport``.
+        top: how many modules over threshold to list per backend.
+
+    Returns:
+        The text.
+    """
     lines = []
     dt = str(report.dtype).replace("torch.", "")
     lines.append(f"truestar check: {report.model_name} ({dt}), reference {report.reference}")
@@ -28,8 +50,7 @@ def render_text(report: "CheckReport", top: int = 5) -> str:
         lines.append(f"  note: {n}")
     for i in report.issues:
         lines.append(f"  {i.code}: {i.message}")
-    for name, reason in report.skipped:
-        lines.append(f"  skipped {name} (TS001): {reason}")
+    lines.extend(skipped_lines(report.skipped))
     lines.append("")
     for r in report.results:
         b = r.backend
@@ -80,7 +101,9 @@ def render_text(report: "CheckReport", top: int = 5) -> str:
             )
             src = (r.blame_source or {}).get("user")
             if src is not None:
-                lines.append(f"  source: {src['file']}:{src['line']} ({src['qualname']})")
+                from .agent import display_path
+
+                lines.append(f"  source: {display_path(src['file'])}:{src['line']} ({src['qualname']})")
         op = r.first_divergent_op
         if op is not None:
             why = "  (NaN/Inf mismatch)" if op.isolated.nonfinite_mismatch else ""

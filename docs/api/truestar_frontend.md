@@ -394,6 +394,15 @@ The parsed form of a ``Tensor[...]`` annotation.
 Args:
     shape: the dims of the annotation, each an int or a symbol name.
     dtype: the torch dtype of the annotation.
+Example:
+    import torch
+    from truestar import Tensor
+    from truestar.frontend import TensorSpec
+
+    spec = Tensor["B", 16, "f64"]
+    assert isinstance(spec, TensorSpec)
+    assert [str(d) for d in spec.shape] == ["B", "16"] and spec.dtype == torch.float64
+    print(spec.symbols())
 ```
 
 ### TensorSpec.to_type
@@ -634,6 +643,19 @@ Runs the float64 reference interpreter. Outputs are float64 for floating point r
 
 Args:
     No constructor arguments.
+Example:
+    import torch
+    import truestar
+    from truestar import Tensor, ops
+    from truestar.frontend import ReferenceExecutor
+
+    @truestar.native(executor=ReferenceExecutor())
+    def f(x: Tensor["N"]):
+        return ops.exp(x)
+
+    y = f(torch.zeros(3))
+    assert y.dtype == torch.float64 and torch.equal(y, torch.ones(3, dtype=torch.float64))
+    print(y)
 ```
 
 ### ReferenceExecutor.prepare
@@ -661,6 +683,24 @@ Args:
 
 Returns:
     The Executor that was the default before.
+Example:
+    import torch
+    import truestar
+    from truestar import Tensor
+    from truestar.compiler import CompiledExecutor
+    from truestar.frontend import set_default_executor
+
+    old = set_default_executor(CompiledExecutor("cpu", "float32"))
+    try:
+        @truestar.native
+        def f(x: Tensor["N"]):
+            return x * 3.0
+
+        y = f(torch.ones(4))
+        assert y.dtype == torch.float32 and torch.equal(y, torch.full((4,), 3.0))
+    finally:
+        set_default_executor(old)
+    print(type(old).__name__)
 ```
 
 ## compile_count

@@ -350,7 +350,8 @@ def test_mcp_lists_every_tool(client):
                                           "grad_check", "port_check", "invariance_check",
                                           "record", "diff", "export_model", "verify_kernel",
                                           "verify_foreign_kernel", "first_divergence",
-                                          "bits_check", "migrate_check", "evalcert_check"]
+                                          "bits_check", "migrate_check", "evalcert_check",
+                                          "explain_code"]
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["description"]
         assert set(t["inputSchema"].get("required", [])) <= set(t["inputSchema"]["properties"])

@@ -62,6 +62,12 @@ def _mm(a, b, *, floor_n=False, f16acc=False, rowmajor=False, BM=64, BN=64, BK=3
 
 
 def mm_triton(a, b):
+    """The Triton matmul candidate.
+
+    Args:
+        a: the left operand.
+        b: the right operand.
+    """
     return _mm(a, b)
 
 
@@ -103,6 +109,11 @@ def _softmax(x, edge_bug=False):
 
 
 def softmax_triton(x):
+    """The Triton softmax candidate.
+
+    Args:
+        x: the input.
+    """
     return _softmax(x)
 
 
@@ -140,6 +151,11 @@ def _rows(d, dtype, g, scale=1.0):
 
 
 def cases():
+    """The Triton kernel cases: correct matmuls and softmax, and variants with planted bugs.
+
+    Returns:
+        The list of ``Case``.
+    """
     mm_d = dict(M=192, K=512, N=200)
     sm_d = dict(M=64, N=1000)
     rs_d = dict(M=64, N=8192)
@@ -177,6 +193,26 @@ def cases():
 @triton.jit
 def autotune_mm_kernel(a_ptr, b_ptr, c_ptr, M, N, K, sam, sak, sbk, sbn, scm, scn,
               BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, KMASK: tl.constexpr):
+    """A Triton matmul tile kernel, float32 accumulator, with an optional K mask.
+
+    Args:
+        a_ptr: A.
+        b_ptr: B.
+        c_ptr: C.
+        M: rows.
+        N: columns.
+        K: the summed length.
+        sam: A's row stride.
+        sak: A's column stride.
+        sbk: B's row stride.
+        sbn: B's column stride.
+        scm: C's row stride.
+        scn: C's column stride.
+        BM: the block rows.
+        BN: the block columns.
+        BK: the K step.
+        KMASK: mask the last K step.
+    """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     rm = pid_m * BM + tl.arange(0, BM)
@@ -200,6 +236,16 @@ def autotune_mm_kernel(a_ptr, b_ptr, c_ptr, M, N, K, sam, sak, sbk, sbn, scm, sc
 
 @triton.jit
 def autotune_softmax_kernel(x_ptr, y_ptr, N, sx, sy, BLOCK: tl.constexpr):
+    """A Triton row softmax kernel, one program per row of at most ``BLOCK`` columns.
+
+    Args:
+        x_ptr: the input.
+        y_ptr: the output.
+        N: the row length.
+        sx: the input's row stride.
+        sy: the output's row stride.
+        BLOCK: the block width.
+    """
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK)
     x = tl.load(x_ptr + row * sx + cols, mask=cols < N, other=-float("inf")).to(tl.float32)

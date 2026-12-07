@@ -93,6 +93,9 @@ def symbolic_rnns(model: torch.nn.Module) -> Iterator[int]:
 
 
 def register_handler() -> None:
+    """Register the importer of ``torch.ops.truestar.rnn_seq``: each layer and direction as a loop over
+    the time steps of one cell.
+    """
     from .core import Builder
     from .importer import _emit_multi, aten
     from .importer_extra import _cell, _op, _reshape

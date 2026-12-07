@@ -200,6 +200,83 @@ def test_in_place_reuse_is_planned_and_happens(monkeypatch):
     assert all(torch.equal(a, b) for a, b in zip(out, ref))
 
 
+class ResidualProjection(nn.Module):
+    """``h + W2 relu(W1 h)``: the residual add lands in the output projection's epilogue, and h
+    dies there, so the projection's output may take h's buffer."""
+
+    def __init__(self, d=256, f=1024):
+        super().__init__()
+        self.pre = nn.Linear(d, d)
+        self.up = nn.Linear(d, f)
+        self.down = nn.Linear(f, d)
+
+    def forward(self, x):
+        h = self.pre(x)                         # an intermediate (a program input is never written over)
+        return h + self.down(torch.relu(self.up(h)))
+
+
+@gpu
+@pytest.mark.parametrize("side", ["lumen", "triton", "deterministic"])
+def test_projection_output_takes_the_residual_buffer(monkeypatch, side):
+    """A contraction with a residual add epilogue writes its output over the residual when the
+    residual dies there (memory._product_epilogue), on the library slot (Lumen's GEMM), on the
+    Triton launch, and on a deterministic program (always Triton). Before: in place steps 0 and the
+    output took a buffer of its own (TransformerEncoderLayer d256 B1: 768 KiB, eager's peak). After:
+    the planned in place write happens, the measured requested peak is the plan's and is lower than
+    without in place reuse, and the bits equal those of the program without reuse."""
+    from truestar.compiler import compile_program, runtime as R
+    from truestar.kernel import compiler as KC
+    if side != "deterministic":
+        lib = int(side == "lumen")
+        monkeypatch.setattr(KC.CompiledKernel, "_route_choice",
+                            lambda self, got, L, form, canon, mats: ({"LIB": lib}, {}))
+    torch.manual_seed(0)
+    model = ResidualProjection().eval()
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 16, 256),), dynamic_shapes=({0: Dim("B", max=8)},))
+    det = side == "deterministic"
+    cp = compile_program(prog, "cuda", "float32", deterministic=det, graphs="off")
+    ref = compile_program(prog, "cuda", "float32", deterministic=det, memory_reuse=False, graphs="off")
+    x = torch.randn(4, 16, 256, device="cuda")
+    mp = cp.memory_plan([x])
+    assert mp.inplace_steps >= 1
+    assert mp.peak_bytes < mp.no_inplace_peak_bytes
+    want = ref([x])[0].clone()
+    assert torch.equal(cp([x])[0], want)          # the checked first call
+    calls = []
+    real = R.KernelStep.run_into
+    monkeypatch.setattr(R.KernelStep, "run_into", lambda self, env, rt, j: (calls.append(self.name),
+                                                                             real(self, env, rt, j))[1])
+    _, req, out = _measure(lambda: cp([x]))
+    assert len(calls) == mp.inplace_steps
+    assert req == cp.memory_plan([x], rounding=False).peak_bytes
+    assert torch.equal(out[0], want)
+
+
+def test_product_epilogue_offers_the_residual_only():
+    """The index rule still holds for a product: the residual (loaded at the output's index) is
+    offered, the operands (loaded along K) and the bias (another shape) are not."""
+    from truestar import kernel as K
+    i, n, k = K.axis("i", 8), K.axis("n", 16), K.axis("k", 32)
+    r = K.Buffer("r", (8, 16), "float32")
+    a = K.Buffer("a", (8, 32), "float32")
+    w = K.Buffer("w", (16, 32), "float32")
+    b = K.Buffer("b", (16,), "float32")
+    kern = K.kernel("proj", [K.output("o", (i, n), r[i, n] + (K.reduce_sum(k, a[i, k] * w[n, k]) + b[n]))])
+
+    class _Art:
+        backend = "triton"
+
+        class plan:
+            kind = "contraction"
+
+    fake = _Fake(kern)
+    fake.art = _Art()
+    names = [buf.name for buf in kern.inputs]
+    assert [names[j] for j in M.elementwise_inputs(fake)] == ["r"]
+    fake2 = _Fake(kern)                 # no contraction plan: a reduction keeps every buffer its own
+    assert M.elementwise_inputs(fake2) == []
+
+
 def test_elementwise_inputs_rejects_reductions_and_shifted_reads():
     from truestar import kernel as K
     x = K.Buffer("x", (8, 16), "float32")
@@ -384,7 +461,12 @@ def test_recompute_fits_the_budget_with_bitwise_equal_gradients():
     assert all(torch.equal(a, b) for a, b in zip(out, ref))
     cp(inputs)
     _, req, out = _measure(lambda: cp(inputs))
-    assert req == cp.memory_plan({"B": 8}, rounding=False).peak_bytes
+    # planned with the tensors: the params are program inputs, and given dims alone their storage
+    # offsets are unknown, so a library step reading a weight plans its aligned copy as a bound. Since
+    # the projections write over their residual (memory._product_epilogue, 2026-12-07) the peak is at
+    # such a step (d_add_9: the bound is the 64 KiB weight copy the aligned call never makes)
+    assert req == cp.memory_plan(inputs, rounding=False).peak_bytes
+    assert cp.memory_plan({"B": 8}, rounding=False).peak_bytes >= req
     assert all(torch.equal(a, b) for a, b in zip(out, ref))
     assert "recomputed" in mp.to_text()
 
@@ -612,3 +694,76 @@ def test_recompute_training_grad_with_accept_ill_conditioned():
     params = [dict(model.named_parameters())[n].detach().cuda() for n in names]
     outs = cp([x, y] + params)
     assert len(outs) > 0
+
+
+@gpu
+def test_plan_reads_the_storage_order_of_ordered_outputs():
+    """An attention output (and the attention backward's stacked gradients) is stored in the dim
+    order its layout readers view without a copy (layout_chain.choose_source_orders). The plan lays
+    the value out the same way, so those readers are views in the plan as in the call. Before
+    (2026-12-07), the dry run made every output contiguous, planned a 64 KiB copy at each merge of
+    the heads and 192 KiB at each attention gradient (the plain LM step: 2965892 bytes planned
+    against 2770328 requested), and that excess decided the recompute and offload test peaks."""
+    from truestar.compiler import compile_program
+    from truestar.compiler import runtime as R
+    gp, inputs = _lm()
+    cp = compile_program(gp, "cuda", "float32", graphs="off")    # the ordinary call's own allocations
+    ordered = [s for s in cp.plan.steps if (isinstance(s, R.KernelStep) and getattr(s.ck, "out_orders", None))
+               or (isinstance(s, R.IndexStep) and s.attrs.get("out_order") is not None)]
+    assert len(ordered) >= 2, "the LM step no longer stores an output in another order"
+    cp(inputs)
+    _, req, _ = _measure(lambda: cp(inputs))
+    assert req == cp.memory_plan(inputs, rounding=False).peak_bytes
+
+
+@gpu
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_linear_cross_entropy_workspace_counts_its_small_temporaries(bias, reduction):
+    """linear_workspace_bytes lists every temporary the fused head allocates next to its block
+    buffers: the bias gradient's row of ones, the mean's count and scales, the loss sum. Before
+    (2026-12-07) those were left out and the LM step's plan was 1044 bytes under the call there.
+    float32 (the LM step's dtype) is exact; a 16 bit head is within a few bytes either way."""
+    from truestar.compiler.fused_ce import linear_cross_entropy, linear_workspace_bytes
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(256, 64, generator=g, device="cuda")
+    w = torch.randn(96, 64, generator=g, device="cuda") * 0.1
+    b = torch.randn(96, generator=g, device="cuda") if bias else None
+    t = torch.randint(0, 96, (256,), generator=g, device="cuda")
+    linear_cross_entropy(x, w, b, t, reduction, -100, grads=True)
+    peak, req, out = _measure(lambda: linear_cross_entropy(x, w, b, t, reduction, -100, grads=True))
+    outs = sum(o.numel() * o.element_size() for o in out)
+    ws = linear_workspace_bytes(x, w, True, bias=b, target=t, reduction=reduction)
+    assert req == outs + sum(ws)
+
+
+def test_cpu_plan_keeps_kernel_outputs_contiguous_as_the_cpu_backend_stores_them():
+    """The storage order a program asks of an attention output is honored by the Triton and Metal
+    launches only; the CPU backend stores it contiguous, so a reshape of it copies there and the
+    plan must count that copy. Each layout step of the LM step on the CPU: planned as a view
+    exactly when the call returns a view."""
+    from truestar import train as T
+    from truestar.compiler import compile_program
+    from truestar.compiler import runtime as R
+    torch.manual_seed(0)
+    model = TinyLM(d=32, layers=1, vocab=48).eval()
+    names = [n for n, _ in model.named_parameters()]
+    prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 16, 32),), dynamic_shapes=({0: Dim("B", max=8)},))
+    gp, _, _ = T.step.loss_and_grad(prog, T.CausalLM(), names)
+    inputs = [torch.randn(4, 16, 32), torch.randint(0, 48, (4, 16))] + \
+        [dict(model.named_parameters())[n].detach() for n in names]
+    cp = compile_program(gp, "cpu", "float32")
+    assert any(isinstance(s, R.KernelStep) and getattr(s.ck, "out_orders", None) for s in cp.plan.steps)
+    cp(inputs)
+    views = {}
+    for i, s in enumerate(cp.plan.steps):
+        if isinstance(s, R.ImplStep) and s.in_slots:
+            def run(env, rt, _f=s.run, _s=s, _i=i):
+                _f(env, rt)
+                views[_i] = env[_s.out].untyped_storage().data_ptr() == env[_s.in_slots[0]].untyped_storage().data_ptr()
+            s.run = run
+    cp(inputs)
+    metas = M.input_metas(cp, inputs)[1]
+    facts, _ = M.dry_run(cp.plan, cp.plan.table.evaluate((4,)), {"B": 4}, metas)
+    assert views
+    assert {i: all(nb == 0 for _, nb, _ in facts[i].writes) for i in views} == views

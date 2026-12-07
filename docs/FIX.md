@@ -12,8 +12,14 @@ agent JSON, `cli.py` the command). Tests: `tests/test_fix.py`.
 ## Op remedies
 
 ```python
+import torch
 import truestar.fix
+from truestar.testing import OpFault
 
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 10)).eval()
+x = torch.randn(32, 64)
+OpFault("aten.addmm.default", "cpu", amount=0.05, skip_float64=True).__enter__()   # a simulated bad kernel
 report = truestar.fix.fix(model, x)            # check, then find and verify remedies
 print(report.to_text())
 
@@ -111,6 +117,12 @@ resolves it with the `library` mechanism, which is what a real MPS run would use
 ## Precision remedies (INT8)
 
 ```python
+import torch
+import truestar.fix
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 10)).eval()
+eval_x, calib_x = torch.randn(256, 64), torch.randn(64, 64)     # rows to count flips on, rows to calibrate on
 plan = truestar.fix.select_precision(model, eval_x, calib_x, target_flips=4)
 print(plan.to_text())      # also plan.as_dict(), plan.to_agent()
 ```

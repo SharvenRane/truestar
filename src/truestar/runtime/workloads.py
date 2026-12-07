@@ -42,6 +42,16 @@ def gelu_residual(M: int, N: int, seed: int = 0) -> Workload:
 
 
 def softmax(M: int, N: int, seed: int = 0) -> Workload:
+    """A softmax over rows of an ``M x N`` input, with its torch counterpart.
+
+    Args:
+        M: rows.
+        N: the row width.
+        seed: the seed of the CUDA random inputs.
+
+    Returns:
+        The tuple (compiled kernel, the torch function it should match, the inputs by name).
+    """
     g = Graph()
     x = g.input("x", (K.sym("M"), N))
     ck = _single(g, g.softmax(x))
@@ -51,6 +61,16 @@ def softmax(M: int, N: int, seed: int = 0) -> Workload:
 
 
 def layer_norm(M: int, N: int, seed: int = 0) -> Workload:
+    """A layer norm over rows of an ``M x N`` input with weight and bias, with its torch counterpart.
+
+    Args:
+        M: rows.
+        N: the row width.
+        seed: the seed of the CUDA random inputs.
+
+    Returns:
+        The tuple (compiled kernel, the torch function it should match, the inputs by name).
+    """
     g = Graph()
     x = g.input("x", (K.sym("M"), N))
     w = g.input("w", (N,))
@@ -129,9 +149,19 @@ class MLPStack:
 
     @property
     def kernels_per_step(self) -> int:
+        """Kernel launches per step, 5 per block."""
         return 5 * self.blocks
 
     def step(self, x):
+        """Run every block with the compiled kernels: layer norm, up projection, GELU, down projection and
+        residual.
+
+        Args:
+            x: the input rows.
+
+        Returns:
+            The output rows.
+        """
         for p in self.params:
             h = self.k_ln(x=x, w=p["w"], b=p["b"])
             u = self.k_up(a=h, w1=p["w1"])
@@ -141,6 +171,14 @@ class MLPStack:
         return x
 
     def torch_step(self, x):
+        """The same step in torch ops, for comparison.
+
+        Args:
+            x: the input rows.
+
+        Returns:
+            The output rows.
+        """
         F_ = torch.nn.functional
         for p in self.params:
             h = F_.layer_norm(x, (self.hidden,), p["w"], p["b"])

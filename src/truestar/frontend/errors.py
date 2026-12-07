@@ -170,4 +170,9 @@ class InputError(FrontendError, ShapeError):
 
 
 def to_dicts(errors: List[FrontendError]) -> List[Dict[str, Any]]:
+    """Every error as a dict.
+
+    Args:
+        errors: the errors.
+    """
     return [e.to_dict() for e in errors]

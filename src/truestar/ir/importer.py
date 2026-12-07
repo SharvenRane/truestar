@@ -374,6 +374,17 @@ HANDLERS: Dict[str, Handler] = {}
 
 
 def aten(*names: str):
+    """A decorator that registers a function in ``HANDLERS`` under one or more names.
+
+    Args:
+        *names: the names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+
+    Example:
+        An importer is registered with ``@aten("aten.relu.default")``.
+    """
     def deco(fn):
         for n in names:
             HANDLERS[n] = fn
@@ -415,13 +426,21 @@ _DATA_DEPENDENT_SIZE = frozenset({"aten.nonzero.default", "aten.masked_select.de
 
 
 def supported_aten_ops() -> List[str]:
-    """ATen overloads the importer converts (Python size arithmetic and getitem are also accepted)."""
+    """ATen overloads the importer converts (Python size arithmetic and getitem are also accepted).
+
+    Example:
+        from truestar import ir
+
+        ops = ir.supported_aten_ops()
+        assert "aten.mm.default" in ops and ops == sorted(ops)
+        print(len(ops) > 100)
+    """
     return sorted(k for k in HANDLERS if k.startswith("aten."))
 
 
 def _unsupported(c: _Ctx, why: str, code: str = "TS860"):
     """Refuse the node: TS860, a setting its lowering cannot express exactly, unless ``code`` says otherwise."""
-    raise UnsupportedOpError(f"{_describe(c.node)}: {why}", code=code)
+    raise UnsupportedOpError(f"{_describe(c.node)}: {why}", code=code or "TS860")
 
 
 @aten("aten.conv2d.default")
@@ -2288,6 +2307,18 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
         draw_plan: the sites of the random ops, taken before ``ep`` was decomposed (import_module
             does it).
         _decompose: internal.
+    Example:
+        import torch
+        from truestar import ir
+
+        model = torch.nn.Linear(4, 2).eval()
+        x = torch.randn(3, 4, generator=torch.Generator().manual_seed(0))
+        ep = torch.export.export(model, (x,))
+        prog = ir.import_exported(ep, name="head")
+        assert prog.name == "head"
+        (y,) = ir.run(prog, x)
+        assert torch.allclose(y, model(x).double(), atol=1e-6)
+        print(prog.inputs)
     """
     if seed is not None:
         from ..rng import as_i64
@@ -2525,6 +2556,17 @@ def initial_state(prog: Program) -> List[torch.Tensor]:
 
     Args:
         prog: a program imported with ``training=True``.
+    Example:
+        import torch
+        from truestar import ir
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.BatchNorm1d(3)).train()
+        x = torch.randn(8, 4, generator=torch.Generator().manual_seed(0))
+        prog = ir.import_module(model, (x,), training=True)
+        state = ir.initial_state(prog)
+        assert len(state) == len(prog.state)
+        assert any(torch.equal(s, torch.zeros(3)) for s in state)       # running_mean starts at zero
+        print([tuple(s.shape) for s in state])
     """
     return [prog.state_init[t].clone() for t, _, _ in getattr(prog, "state", [])]
 
@@ -2749,6 +2791,17 @@ def import_module(model: torch.nn.Module, args: Tuple[Any, ...], dynamic_shapes:
         **kw: passed on to ``import_exported``. ``training=True`` imports the training graph with
             explicit state; the model must then be in training mode, and nothing about it is
             changed (torch.export does not run it).
+    Example:
+        import torch
+        from truestar import ir
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Tanh()).eval()
+        x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+        prog = ir.import_module(model, (x,))
+        assert [p.name for p in prog.params] == ["0.weight", "0.bias"]
+        (y,) = ir.run(prog, x)
+        assert y.dtype == torch.float64 and torch.allclose(y, model(x).double(), atol=1e-6)
+        print(prog.outputs)
     """
     if kw.get("training") and not model.training:
         raise UnsupportedOpError("import_module(..., training=True) needs the model in training mode: call "
@@ -2804,16 +2857,14 @@ def _import_module(model, args, dynamic_shapes, name, decompose, **kw) -> Progra
             except UnsupportedOpError as explained:
                 if getattr(e, "traced_failure", None) is None:
                     raise
-                both = UnsupportedOpError(f"{explained}\n{_trace_note(e.traced_failure)}")
-                # the code of either refusal (torch.export's explained one first) reaches the caller
-                code = getattr(explained, "code", None) or getattr(e.traced_failure, "code", None)
-                if code:
-                    both.code = code
-                raise both from e
+                # the traced import is the last path tried: its code (TS2162 for an op with no lowering)
+                # reaches the caller, else torch.export's explained one (TS2170); the message holds both
+                raise UnsupportedOpError(f"{Exception.__str__(explained)}\n{_trace_note(e.traced_failure)}",
+                                         code=getattr(e.traced_failure, "code", None) or "TS2170") from e
             why = vmap_export_failure(e)   # torch 2.8 failing inside a torch.vmap: name the cause
             if why is None:
                 raise
-            raise UnsupportedOpError(why) from None
+            raise UnsupportedOpError(why, code="TS2253") from None
     from .split_import import needs_split
     if needs_split(ep.graph_module) and not decompose:   # nonzero, masked_select: a chain of programs
         if dynamic_shapes is not None:

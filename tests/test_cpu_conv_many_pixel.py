@@ -264,6 +264,16 @@ def test_compiled_block_same_bits_as_the_plain_loop_nests(monkeypatch, ci, co, h
     assert torch.allclose(new.double(), ref, rtol=1e-5, atol=1e-5)
 
 
+def _acc(monkeypatch, acc):
+    """The contraction contract of a compiled test: the float64 one (TRUESTAR_CPU_ACC=float64), whose
+    tiles these are, or the default float32 one, whose convs take conv_f32_KxK on the same blocks
+    (tests/test_cpu_conv_f32.py)."""
+    if acc == "float32":
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+    else:
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", acc)
+
+
 def _blocks(w, B=16):
     """w [O, C, 3, 3] stored as the lowering stores it: [ceil(O / B), C, 9, B], zero after O."""
     O, C, KH, KW = w.shape
@@ -289,7 +299,8 @@ def test_lowering_stores_layer1_and_layer2_like_3x3_weights_in_blocks():
     assert R._cpu_many_pixel_blocks(L("cpu", (1, 64, 16, 16)), node, (64, 64, 3, 3))      # layer1
     assert not R._cpu_many_pixel_blocks(L("cpu", (1, 64, 16, 17)), node, (64, 64, 3, 3))  # 272 pixels
     assert not R._cpu_many_pixel_blocks(L("cpu", (1, 64, 4, 8)), node, (64, 64, 3, 3))    # 32 pixels
-    assert not R._cpu_many_pixel_blocks(L("cpu", (1, 64, 8, 8)), node, (64, 64, 1, 1))
+    assert not R._cpu_many_pixel_blocks(L("cpu", (1, 64, 8, 8)), node, (64, 64, 5, 5))
+    # 1 x 1 (a downsample) is stored in blocks too: tests/test_cpu_conv_ds_blocks.py
     assert not R._cpu_many_pixel_blocks(L("cuda", (1, 128, 8, 8)), node, (128, 128, 3, 3))
 
 
@@ -373,13 +384,17 @@ def test_many_pixel_tiles_on_weight_blocks_give_the_nested_sums_bits(case, padva
         assert np.array_equal(c[~nan].view(np.int64), ref[~nan].view(np.int64)), (case, padval)
 
 
+@pytest.mark.parametrize("acc", ["float64", "float32"])
 @pytest.mark.parametrize("ci,co,hw,stride", [(24, 40, 8, 1), (16, 37, 14, 2)])
-def test_compiled_layer2_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, hw, stride):
+def test_compiled_layer2_block_takes_the_weight_blocks_same_bits(monkeypatch, ci, co, hw, stride, acc):
     """A compiled resnet block of 8 x 8 and 7 x 7 output pixels (its 3 x 3 convs lowered to conv_blkd_3x3
-    with the many pixel tiles on float64 blocks) gives the bits of TRUESTAR_CPU_TILE=0, and is close to float64."""
+    with the many pixel tiles on float64 blocks; conv_f32_3x3 under the float32 contract) gives the
+    bits of TRUESTAR_CPU_TILE=0, and is close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
     from test_cpu_conv_channel_lanes import _Block as _Plain
+    _acc(monkeypatch, acc)
+    want = "conv_blkd_3x3" if acc == "float64" else "conv_f32_3x3"
     torch.manual_seed(ci * 100 + co)
     m = _Plain(ci, co, stride).eval()
     with torch.no_grad():
@@ -395,11 +410,12 @@ def test_compiled_layer2_block_takes_the_weight_blocks_same_bits(monkeypatch, ci
     for tile in ("0", "1"):
         monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
         if tile == "1":
-            monkeypatch.delitem(S._REG, "conv_blkd_3x3", raising=False)
+            for n in S.need_names(want):
+                monkeypatch.delitem(S._REG, n, raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
-    assert "conv_blkd_3x3" in S._REG       # the tiled program called the float64 blocked kernel
+    assert any(n in S._REG for n in S.need_names(want))       # the tiled program called the blocked kernel
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))
     with torch.no_grad():
@@ -436,14 +452,18 @@ def test_prefetching_block_tiles_give_the_nested_sums_bits(Ci, H, O, s):
     assert np.array_equal(c[~nan].view(np.int64), ref[~nan].view(np.int64))
 
 
+@pytest.mark.parametrize("acc", ["float64", "float32"])
 @pytest.mark.parametrize("ci,co,hw", [(16, 24, 16), (8, 21, 13)])
-def test_compiled_layer1_block_takes_the_widened_weight_blocks_same_bits(monkeypatch, ci, co, hw):
+def test_compiled_layer1_block_takes_the_widened_weight_blocks_same_bits(monkeypatch, ci, co, hw, acc):
     """A compiled resnet block of 16 x 16 and 13 x 13 output pixels (layer1's class, stride 1): its
-    3 x 3 convs are lowered to conv_blkd_3x3 (the many pixel tiles on float64 blocks), not
-    conv_pad_3x3, and give the bits of TRUESTAR_CPU_TILE=0, close to float64."""
+    3 x 3 convs are lowered to conv_blkd_3x3 (the many pixel tiles on float64 blocks; conv_f32_3x3
+    under the float32 contract), not conv_pad_3x3, and give the bits of TRUESTAR_CPU_TILE=0, close
+    to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
     from test_cpu_conv_channel_lanes import _Block as _Plain
+    _acc(monkeypatch, acc)
+    want = "conv_blkd_3x3" if acc == "float64" else "conv_f32_3x3"
     torch.manual_seed(ci * 100 + co)
     m = _Plain(ci, co, 1).eval()
     with torch.no_grad():
@@ -460,12 +480,14 @@ def test_compiled_layer1_block_takes_the_widened_weight_blocks_same_bits(monkeyp
     for tile in ("0", "1"):
         monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
         if tile == "1":
-            monkeypatch.delitem(S._REG, "conv_blkd_3x3", raising=False)
-            monkeypatch.delitem(S._REG, "conv_pad_3x3", raising=False)
+            for n in S.need_names(want):
+                monkeypatch.delitem(S._REG, n, raising=False)
+            for n in S.need_names("conv_pad_3x3"):
+                monkeypatch.delitem(S._REG, n, raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
-    assert "conv_blkd_3x3" in S._REG and "conv_pad_3x3" not in S._REG
+    assert any(n in S._REG for n in S.need_names(want)) and not any(n in S._REG for n in S.need_names("conv_pad_3x3"))
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))
     with torch.no_grad():
@@ -516,13 +538,17 @@ def test_few_pixel_offset_tiles_give_the_nested_sums_bits(case):
     assert np.array_equal(c[~nan].view(np.int64), ref[~nan].view(np.int64)), case
 
 
+@pytest.mark.parametrize("acc", ["float64", "float32"])
 @pytest.mark.parametrize("ci,co,hw,stride", [(24, 40, 4, 1), (16, 37, 8, 2), (12, 33, 2, 1)])
-def test_compiled_layer3_block_takes_the_offset_tiles_same_bits(monkeypatch, ci, co, hw, stride):
+def test_compiled_layer3_block_takes_the_offset_tiles_same_bits(monkeypatch, ci, co, hw, stride, acc):
     """A compiled resnet block of 16 and 4 output pixels (layer3 and layer4's class: its 3 x 3 convs on
-    conv_blk_3x3's few pixel offset tiles) gives the bits of TRUESTAR_CPU_TILE=0, close to float64."""
+    conv_blk_3x3's few pixel offset tiles; conv_f32_3x3's few pixel grid tiles under the float32
+    contract) gives the bits of TRUESTAR_CPU_TILE=0, close to float64."""
     from truestar import ir
     from truestar.compiler import compile_program
     from test_cpu_conv_channel_lanes import _Block as _Plain
+    _acc(monkeypatch, acc)
+    want = "conv_blk_3x3" if acc == "float64" else "conv_f32_3x3"
     torch.manual_seed(ci * 100 + co)
     m = _Plain(ci, co, stride).eval()
     with torch.no_grad():
@@ -539,11 +565,12 @@ def test_compiled_layer3_block_takes_the_offset_tiles_same_bits(monkeypatch, ci,
     for tile in ("0", "1"):
         monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
         if tile == "1":
-            monkeypatch.delitem(S._REG, "conv_blk_3x3", raising=False)
+            for n in S.need_names(want):
+                monkeypatch.delitem(S._REG, n, raising=False)
         cp = compile_program(prog, "cpu", "float32")
         outs.append(cp([x])[0])
     monkeypatch.delenv("TRUESTAR_CPU_TILE")
-    assert "conv_blk_3x3" in S._REG
+    assert any(n in S._REG for n in S.need_names(want))
     old, new = outs
     assert torch.equal(old.view(torch.int32), new.view(torch.int32))
     with torch.no_grad():

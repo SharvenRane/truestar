@@ -432,6 +432,13 @@ Args:
 
 Returns:
     A list of ints, the UTF-8 bytes of ``text``.
+Example:
+    from truestar.serve import encode, text_of
+
+    tokens = encode("hé")
+    assert tokens == [104, 195, 169]                    # UTF-8 bytes
+    assert text_of(tokens).decode("utf-8") == "hé"
+    print(tokens)
 ```
 
 ## sample
@@ -453,6 +460,15 @@ Returns:
 
 Raises:
     TS1437: the logits are not finite, so they cannot be sampled (ServeError).
+Example:
+    import numpy as np
+    from truestar.serve import sample
+
+    logits = np.array([0.1, 2.0, 2.0, -1.0])
+    assert sample(logits, temperature=0.0, top_p=1.0, seed=0, index=0) == 1    # greedy: the first largest
+    draws = [sample(logits, 1.0, 1.0, seed=7, index=i) for i in range(5)]
+    assert draws == [sample(logits, 1.0, 1.0, seed=7, index=i) for i in range(5)]   # keyed: the same draws
+    print(draws)
 ```
 
 ## text_of
@@ -467,6 +483,12 @@ Args:
 
 Returns:
     The bytes of the tokens below 256, with every other id written as ``<|id|>``.
+Example:
+    from truestar.serve import text_of
+
+    assert text_of([104, 105]) == b"hi"
+    assert text_of([104, 300]) == b"h<|300|>"            # ids above 255 are written by number
+    print(text_of([104, 105, 300]))
 ```
 
 ## ServeConfig

@@ -47,6 +47,15 @@ def _header(dtype: str) -> str:
 
 
 def shader_matmul(dtype: str, acc: str) -> str:
+    """A WGSL matmul shader, one thread per output, the k sum in order in the ``acc`` type.
+
+    Args:
+        dtype: the WGSL storage type, ``"f32"`` or ``"f16"``.
+        acc: the accumulator type.
+
+    Returns:
+        The WGSL source.
+    """
     return _header(dtype) + f"""
 struct Dims {{ m: u32, n: u32, k: u32, pad: u32 }};
 @group(0) @binding(0) var<storage, read> a: array<{dtype}>;
@@ -67,6 +76,14 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
 
 
 def shader_sum(dtype: str) -> str:
+    """A WGSL row sum shader, one thread per row, summed in order in the storage type.
+
+    Args:
+        dtype: the WGSL storage type, ``"f32"`` or ``"f16"``.
+
+    Returns:
+        The WGSL source.
+    """
     return _header(dtype) + f"""
 struct Dims {{ m: u32, n: u32, k: u32, pad: u32 }};
 @group(0) @binding(0) var<storage, read> a: array<{dtype}>;
@@ -84,6 +101,14 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
 
 
 def shader_sum_tree(dtype: str) -> str:
+    """A WGSL row sum shader, 256 lanes per row then a halving tree in workgroup memory.
+
+    Args:
+        dtype: the WGSL storage type, ``"f32"`` or ``"f16"``.
+
+    Returns:
+        The WGSL source.
+    """
     return _header(dtype) + f"""
 struct Dims {{ m: u32, n: u32, k: u32, pad: u32 }};
 @group(0) @binding(0) var<storage, read> a: array<{dtype}>;
@@ -110,6 +135,14 @@ fn main(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_id) l: ve
 
 
 def shader_softmax(dtype: str) -> str:
+    """A WGSL softmax shader, one thread per row: max, exp, an ordered sum and a division.
+
+    Args:
+        dtype: the WGSL storage type, ``"f32"`` or ``"f16"``.
+
+    Returns:
+        The WGSL source.
+    """
     return _header(dtype) + f"""
 struct Dims {{ m: u32, n: u32, k: u32, pad: u32 }};
 @group(0) @binding(0) var<storage, read> a: array<{dtype}>;
@@ -162,6 +195,15 @@ def round_toward_zero_f16(x) -> np.ndarray:
 
 
 def emulate_sum(a, dt):
+    """What ``shader_sum`` gives, in NumPy: an ordered sum rounded after every add.
+
+    Args:
+        a: the ``[rows, len]`` input.
+        dt: the NumPy dtype every step is rounded to.
+
+    Returns:
+        The result.
+    """
     s = np.zeros(a.shape[0], dtype=dt)
     for p in range(a.shape[1]):
         s = (s + a[:, p]).astype(dt)
@@ -169,6 +211,15 @@ def emulate_sum(a, dt):
 
 
 def emulate_sum_tree(a, dt):
+    """What ``shader_sum_tree`` gives, in NumPy: 256 lane partial sums, then the halving tree.
+
+    Args:
+        a: the ``[rows, len]`` input.
+        dt: the NumPy dtype every step is rounded to.
+
+    Returns:
+        The result.
+    """
     m, k = a.shape
     lanes = np.zeros((m, 256), dtype=dt)
     for start in range(0, k, 256):
@@ -182,6 +233,15 @@ def emulate_sum_tree(a, dt):
 
 
 def emulate_softmax(a, dt):
+    """What ``shader_softmax`` gives, in NumPy, each step rounded to ``dt``.
+
+    Args:
+        a: the ``[rows, len]`` input.
+        dt: the NumPy dtype every step is rounded to.
+
+    Returns:
+        The result.
+    """
     mx = a.max(axis=1, keepdims=True)
     e = np.exp((a - mx).astype(dt)).astype(dt)
     s = np.zeros((a.shape[0], 1), dtype=dt)
@@ -218,7 +278,7 @@ class _Dawn:
         ads = [a for a in wgpu.gpu.enumerate_adapters_sync()
                if a.info["backend_type"] == backend]
         if adapter >= len(ads):
-            raise RuntimeError(f"Dawn lists {len(ads)} {backend} adapter(s); index {adapter} "
+            raise RuntimeError(f"[TS001] Dawn lists {len(ads)} {backend} adapter(s); index {adapter} "
                                "does not exist")
         self.adapter = ads[adapter]
         self.info = {k: self.adapter.info.get(k, "") for k in
@@ -226,7 +286,7 @@ class _Dawn:
         self.info["toggles"] = toggles
         self.info["shader_f16"] = "shader-f16" in self.adapter.features
         if dtype == "f16" and not self.info["shader_f16"]:
-            raise RuntimeError(f"{self.info['device']} on Dawn {backend} reports no shader-f16")
+            raise RuntimeError(f"[TS001] {self.info['device']} on Dawn {backend} reports no shader-f16")
         feats = ["shader-f16"] if dtype == "f16" else []
         self.device = self.adapter.request_device_sync(required_features=feats)
         self.wgpu = wgpu
@@ -263,6 +323,18 @@ class _Dawn:
 
 def probe_all(backend: str, adapter: int, dtype: str, seed: int = 0,
               sizes: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+    """Run every probe shader on one adapter and compare each with its emulation and float64.
+
+    Args:
+        backend: the Dawn backend, ``"D3D12"``, ``"Vulkan"`` or ``"Metal"``.
+        adapter: the adapter index.
+        dtype: ``"f32"`` or ``"f16"``.
+        seed: the seed of the inputs.
+        sizes: sizes that replace the defaults.
+
+    Returns:
+        The adapter info and one result per probe.
+    """
     sizes = dict({"m": 64, "n": 64, "k": 1024, "rows": 64, "len": 4096, "sm_len": 1024},
                  **(sizes or {}))
     dt = _NP[dtype]
@@ -344,6 +416,14 @@ def run_probes(backend: str = "D3D12", adapter: int = 0, dtype: str = "f32",
 
 
 def main(argv=None) -> int:
+    """Command line entry: run the probes and print one JSON document (an error document when they fail).
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        0.
+    """
     ap = argparse.ArgumentParser(prog="python -m truestar.webgpu.dawn")
     ap.add_argument("--backend", default="D3D12", choices=["D3D12", "Vulkan", "Metal"])
     ap.add_argument("--adapter", type=int, default=0)

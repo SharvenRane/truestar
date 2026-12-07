@@ -43,6 +43,7 @@ _ERR_FACTOR = 2.0         # a run passes when its error is within this factor of
 
 @dataclass
 class Where:
+    """Where a range site is in the user's model: the ATen op, file, line, code and module."""
     aten: str = ""
     file: str = ""
     line: Optional[int] = None
@@ -51,6 +52,11 @@ class Where:
     module_type: str = ""
 
     def short(self) -> str:
+        """The site in one line: module (type), op and file:line.
+
+        Returns:
+            The text.
+        """
         loc = f"{self.file}:{self.line}" if self.file else ""
         mod = f"{self.module} ({self.module_type})" if self.module else "<model>"
         return f"{mod}, {self.aten or '?'}" + (f", {loc}" if loc else "")
@@ -61,6 +67,14 @@ _SRC = re.compile(r"^(?P<aten>\S+)(?: \(node %\S+\))?(?:, (?P<file>[^:,]+):(?P<l
 
 
 def parse_source(src: str) -> Where:
+    """Read an op's source annotation into a ``Where``; an annotation that does not parse is kept as code.
+
+    Args:
+        src: the source annotation.
+
+    Returns:
+        The ``Where``.
+    """
     m = _SRC.match(src.strip()) if src else None
     if not m:
         return Where(code=src)
@@ -130,6 +144,9 @@ class Site:
 
 @dataclass
 class Attempt:
+    """One remedy tried on a range site (rescale, fp32 or clamp): whether it passed, the comparison after
+    it, its cost and, for a rescale, the float64 error of the rewritten model against the original.
+    """
     remedy: str             # rescale, fp32, clamp
     passed: bool
     result: Optional[Compare]
@@ -138,6 +155,11 @@ class Attempt:
     exact_rel_err: Optional[float] = None  # rescale only: float64 rewritten vs original
 
     def as_dict(self) -> Dict[str, Any]:
+        """The attempt as a dict.
+
+        Returns:
+            The dict.
+        """
         return {"remedy": self.remedy, "passed": self.passed,
                 "result": None if self.result is None else self.result.as_dict(),
                 "detail": self.detail, "cost": self.cost, "exact_rel_err": self.exact_rel_err}
@@ -272,6 +294,16 @@ def range_check(model, inputs, target: str = "fp16", headroom_bits: float = 1.0,
 
     Returns:
         A `RangeReport`.
+    Example:
+        import torch
+        from truestar.rangecheck import range_check
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        assert range_check(model, torch.randn(3, 4), target="fp16").status == "ok"
+        report = range_check(model, torch.randn(3, 4) * 1e5, target="fp16")    # past float16's 65504
+        assert report.status == "overflow" and "TS301" in report.codes
+        print(report.status, report.codes)
     """
     from .. import ir
 

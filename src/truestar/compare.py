@@ -60,6 +60,11 @@ _RANK = {OK: 0, SUSPECT: 1, DIVERGENT: 2}
 
 
 def worst(*statuses: str) -> str:
+    """The worst of the statuses (ok, then suspect, then divergent); ok with none.
+
+    Args:
+        *statuses: the statuses.
+    """
     return max(statuses, key=lambda s: _RANK[s]) if statuses else OK
 
 
@@ -96,6 +101,9 @@ def lifted_by_noise(err: float, threshold: float, dtype: torch.dtype) -> bool:
 
 @dataclass
 class Diff:
+    """The difference of a result from its reference: relative and absolute error over finite elements,
+    non finite and shape mismatches, and the worst local error with where it is.
+    """
     rel_err: float  # ||a - b|| / ||b|| over finite elements
     max_abs: float
     nonfinite_mismatch: bool  # NaN or Inf where the reference has none (or vice versa)
@@ -107,11 +115,22 @@ class Diff:
     local_at: str = ""
 
     def status(self, threshold: float) -> str:
+        """The status against a threshold: divergent on a shape or non finite mismatch, else the worse of
+        the aggregate and local statuses.
+
+        Args:
+            threshold: the threshold.
+        """
         if self.shape_mismatch or self.nonfinite_mismatch:
             return DIVERGENT
         return worst(self.aggregate_status(threshold), self.local_status(threshold))
 
     def aggregate_status(self, threshold: float) -> str:
+        """The status of the relative error: divergent past the divergent limit, suspect past the threshold.
+
+        Args:
+            threshold: the threshold.
+        """
         if self.rel_err > divergent_limit(threshold):
             return DIVERGENT
         if self.rel_err > threshold:
@@ -119,6 +138,11 @@ class Diff:
         return OK
 
     def local_status(self, threshold: float) -> str:
+        """The status of the worst local error against the local limits.
+
+        Args:
+            threshold: the threshold.
+        """
         lim = local_limit(threshold)
         if self.local_err > local_divergent_limit(threshold):
             return DIVERGENT

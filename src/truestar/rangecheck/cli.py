@@ -19,15 +19,23 @@ EXIT_USAGE = 2
 # kept here (not imported from .formats) so building the parser does not import torch;
 # tests/test_rangecheck.py checks it equals sorted(formats.TARGETS)
 TARGET_NAMES = ("ane", "bf16", "fp16", "fp8-e4m3", "fp8-e5m2", "webgpu-f16")
+# ``fp8`` is the float8 most inference stacks store activations and weights in (e4m3, max 448); the
+# report names the target it resolved to, so the choice is visible. e5m2 is asked for by its name.
+TARGET_ALIASES = {"fp8": "fp8-e4m3"}
 
 
 def add_parser(sub) -> None:
+    """Register the ``range`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     r = sub.add_parser("range", help="predict low precision overflow and underflow before deployment, "
                                      "with a verified remedy")
     r.add_argument("model", help="python file defining get_model() and get_inputs()")
-    r.add_argument("--target", default="fp16", choices=TARGET_NAMES,
-                   help="fp16, bf16, fp8-e4m3, fp8-e5m2, ane (fp16, NaN to infinity), webgpu-f16 "
-                        "(fp16, decomposed norms)")
+    r.add_argument("--target", default="fp16", choices=TARGET_NAMES + tuple(TARGET_ALIASES),
+                   help="fp16, bf16, fp8-e4m3, fp8-e5m2 (fp8 is fp8-e4m3), ane (fp16, NaN to infinity), "
+                        "webgpu-f16 (fp16, decomposed norms)")
     r.add_argument("--headroom", type=float, default=1.0,
                    help="bits of margin a value must keep below the format's maximum (default 1)")
     r.add_argument("--no-remedy", action="store_true", help="report sites only, do not try remedies")
@@ -38,11 +46,21 @@ def add_parser(sub) -> None:
 
 
 def run(a) -> int:
+    """Run ``truestar range``: predict overflow and underflow in a low precision target and try remedies.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when every value fits, 1 for a finding, 2 for a usage error (TS020 for the model file, TS021
+        when the analysis cannot run).
+    """
     from ..agent import dumps, error_to_agent
     from ..cli import ModelFileError, _load
     from .output import exit_code
 
     agent = a.format == "agent"
+    a.target = TARGET_ALIASES.get(a.target, a.target)
 
     def fail(code: str, msg: str) -> int:
         if agent:

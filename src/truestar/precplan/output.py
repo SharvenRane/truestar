@@ -20,6 +20,16 @@ def _row(m) -> str:
 
 
 def plan_text(plan, top: int = 60) -> str:
+    """The plan for a terminal: budget, measured end to end times against the uniform baselines,
+    then the choice and reason per unit in execution order.
+
+    Args:
+        plan: the ``PrecisionPlan``.
+        top: units listed at most; the rest are left to the JSON.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     L: List[str] = []
     r = plan.result
     counts = ", ".join(f"{v} {k}" for k, v in sorted(plan.counts().items(), key=lambda kv: -kv[1]))
@@ -52,6 +62,16 @@ def plan_text(plan, top: int = 60) -> str:
 
 
 def plan_agent(plan, model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The plan as the agent JSON document (docs/AGENT_INTERFACE.md), with next actions.
+
+    Args:
+        plan: the ``PrecisionPlan``.
+        model_file: the model file, used in the suggested check command.
+
+    Returns:
+        The document: status ``ok``, ``budget_not_met`` or ``kernel_rejected`` (TS664), exit code 0
+        for ``ok`` and 1 otherwise.
+    """
     from ..agent import _envelope
 
     bug = "TS664" in plan.codes

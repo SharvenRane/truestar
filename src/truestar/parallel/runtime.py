@@ -127,6 +127,9 @@ class CrossEntropy:
 
 @dataclasses.dataclass
 class Call:
+    """One call of a module on a rank: its outputs, their gradients and how they are laid out
+    (``("rep",)`` or ``("split", dim)``).
+    """
     out: List[torch.Tensor]
     grad: List[Optional[torch.Tensor]]
     hint: Tuple  # ("rep",) or ("split", dim)
@@ -134,6 +137,9 @@ class Call:
 
 @dataclasses.dataclass
 class RankRecord:
+    """What one rank recorded in a checked step: loss, the calls per module, initial and updated
+    parameters, gradients, ownership, the clip norm, the collective log and any error.
+    """
     rank: int
     tp_rank: int
     dp_rank: int
@@ -154,6 +160,11 @@ class RankRecord:
     seconds: float = 0.0              # real ranks: wall time of this rank's step
 
     def strip_for_transfer(self) -> "RankRecord":
+        """Turn the log entries into tuples so the record pickles across processes.
+
+        Returns:
+            This record.
+        """
         self.log = [tuple(x) for x in self.log]
         return self
 
@@ -177,6 +188,19 @@ def _split_batch(x, n: int, i: int):
 
 
 def make_optimizer(params, name: str, lr: float) -> torch.optim.Optimizer:
+    """The optimizer of the checked step.
+
+    Args:
+        params: the parameters.
+        name: ``"sgd"`` (momentum 0.9) or ``"adamw"`` (weight decay 0.01).
+        lr: the learning rate.
+
+    Returns:
+        The optimizer.
+
+    Raises:
+        ValueError: TS1819 for another name.
+    """
     if name == "sgd":
         return torch.optim.SGD(params, lr=lr, momentum=0.9)
     if name == "adamw":

@@ -229,12 +229,12 @@ def certify(fn: Callable[[], Any], *, runs: int = 2, programs: Iterable[Any] = (
         assert not bad["bit_equal"] and bad["first_difference"] == {"run": 1, "output": 0}
     """
     if runs < 2:
-        raise ValueError("certify needs runs >= 2 to compare")
+        raise ValueError("[TS021] certify needs runs >= 2 to compare")
     rec = []
     for _ in range(runs):
         d = _outputs_digest(fn())
         if not d["outputs"]:
-            raise ValueError("certify: fn() returned no tensor")
+            raise ValueError("[TS023] certify: fn() returned no tensor")
         rec.append(d)
     first = None
     for i, r in enumerate(rec[1:], 1):
@@ -257,21 +257,21 @@ def _recompute(cert: Dict[str, Any]) -> str:
     sha256 is not the hash of its outputs (an edited file: the JSON is not signed)."""
     runs = cert.get("runs") or []
     if not runs:
-        raise ValueError("the certificate holds no runs")
+        raise ValueError("[TS2242] the certificate holds no runs")
     shas = []
     for i, r in enumerate(runs):
         h = hashlib.sha256()
         for d in r.get("outputs", []):
             h.update(json.dumps(d, sort_keys=True).encode())
         if h.hexdigest() != r.get("sha256"):
-            raise ValueError(f"{CODE_MISMATCH} run {i} of the certificate: its sha256 is not the hash of its outputs "
+            raise ValueError(f"TS1991 run {i} of the certificate: its sha256 is not the hash of its outputs "
                              f"(the file was edited)")
         shas.append(r["sha256"])
     if len(set(shas)) != 1:
-        raise ValueError(f"{CODE_NOT_EQUAL} the certificate's own runs gave different bits; there is no digest to "
+        raise ValueError(f"TS1990 the certificate's own runs gave different bits; there is no digest to "
                          f"verify against")
     if cert.get("digest") != shas[0]:
-        raise ValueError(f"{CODE_MISMATCH} the certificate's digest is not the hash of its runs (the file was edited)")
+        raise ValueError(f"TS1991 the certificate's digest is not the hash of its runs (the file was edited)")
     return shas[0]
 
 
@@ -298,9 +298,9 @@ def verify_certificate(cert: Dict[str, Any], fn: Callable[[], Any], *, files: Se
             own runs differed, TS1990).
     """
     if cert.get("schema") != CERT_SCHEMA:
-        raise ValueError(f"not a Truestar bit equality certificate (schema {cert.get('schema')!r})")
+        raise ValueError(f"[TS2242] not a Truestar bit equality certificate (schema {cert.get('schema')!r})")
     if not cert.get("bit_equal"):
-        raise ValueError(f"{CODE_NOT_EQUAL} the certificate's own runs gave different bits; there is no digest "
+        raise ValueError(f"TS1990 the certificate's own runs gave different bits; there is no digest "
                          f"to verify against (first difference {cert.get('first_difference')})")
     expected = _recompute(cert)
     rec = cert.get("manifest", {}).get("inputs", {})
@@ -364,7 +364,7 @@ def _model_fn(a):
     from .compiler.executor import compile_program
     model, inputs, kwargs = _load(a.model)
     if kwargs:
-        raise ValueError("certify takes positional tensor inputs only; get_kwargs() is not supported")
+        raise ValueError("[TS021] certify takes positional tensor inputs only; get_kwargs() is not supported")
     if isinstance(inputs, torch.Tensor):
         inputs = (inputs,)
     model = model.eval()

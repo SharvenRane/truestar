@@ -98,4 +98,4 @@ def quantize(x: torch.Tensor, fmt: str) -> torch.Tensor:
         q = _e2m1(blocks / (sb * g)) * sb * g
         q = q.reshape(flat.shape[0], -1)[:, :last]
         return q.reshape(x.shape)
-    raise ValueError(f"errbudget: unknown format {fmt!r}; known: {', '.join(FORMATS)}")
+    raise ValueError(f"[TS023] errbudget: unknown format {fmt!r}; known: {', '.join(FORMATS)}")

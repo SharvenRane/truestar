@@ -51,9 +51,18 @@ SELF_CHECKS = [  # (key, code, label, (setting, pass) baseline, (setting, pass) 
 class ServingBundleError(Exception):
     """The results directory cannot be judged (TS1322)."""
 
+    code = "TS1322"
+
 
 @dataclass
 class PassVerdict:
+    """The verdict of one engine pass against the float64 reference.
+
+    `positions` counts judged positions with a logprob, `over_tol` those whose error exceeds the
+    tolerance, `real_flips` and `tie_flips` prompt top 1 differences, `greedy_real` and `greedy_tie`
+    generated token differences, and `missing` positions with no engine logprob. `worst`, `first_real`
+    and `first_tie` locate the largest error and the earliest greedy differences.
+    """
     setting: str
     name: str
     positions: int = 0
@@ -69,11 +78,19 @@ class PassVerdict:
     missing: int = 0               # positions the engine returned no logprob for
 
     def as_dict(self) -> Dict[str, Any]:
+        """The fields as a plain dict."""
         return dict(self.__dict__)
 
 
 @dataclass
 class SelfVerdict:
+    """The verdict of one comparison of the engine against itself (one row of SELF_CHECKS).
+
+    `bitwise` is False when any prompt entry, generated entry or generated token differs;
+    `max_dlogprob` is the largest logprob change on a shared context, `generations_changed` the number
+    of prompts whose generation differs and `first_change` the earliest changed token.
+    `available` is False, with `reason`, when either pass is missing.
+    """
     key: str
     code: str
     label: str
@@ -90,11 +107,17 @@ class SelfVerdict:
     notes: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The fields as a plain dict."""
         return dict(self.__dict__)
 
 
 @dataclass
 class ServingReport:
+    """The judgment of one serving results directory: tolerances, per pass and self verdicts, issues.
+
+    `issues` holds (code, message) pairs; `setting_errors` maps each setting that failed on the engine
+    to its error.
+    """
     engine: str
     results_dir: str
     meta: Dict[str, Any]
@@ -110,11 +133,15 @@ class ServingReport:
 
     @property
     def finding(self) -> bool:
+        """True when any issue has a code whose severity is not "info"."""
         from ..codes import severity
 
         return any(severity(c) != "info" for c, _ in self.issues)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as the JSON dict `truestar conform` prints: engine, dtype, tolerance, settings,
+        the float64 verdicts under "vs_float64" and the self verdicts under "vs_itself".
+        """
         m = self.meta
         return {"engine": self.engine, "engine_version": m.get("engine_version"), "gpu": m.get("gpu"),
                 "dtype": m["spec"]["dtype"], "results_dir": self.results_dir,
@@ -128,6 +155,18 @@ class ServingReport:
 
 
 def load(results_dir: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Read meta.json and runs.json (or runs.json.gz) from a results directory.
+
+    Args:
+        results_dir: the directory written by `serving_battery run`.
+
+    Returns:
+        The (meta, runs) dicts.
+
+    Raises:
+        ServingBundleError: TS1322 when the directory or either file is missing or unreadable, the
+            format tag is not FORMAT, or the serving dtype is unknown.
+    """
     mp, rp = os.path.join(results_dir, "meta.json"), os.path.join(results_dir, "runs.json")
     if not os.path.isfile(rp) and os.path.isfile(rp + ".gz"):
         rp += ".gz"
@@ -194,6 +233,20 @@ def _tolerance(spec: ServeSpec, P: List[List[int]], recs: List[Dict[str, Any]], 
 
 def judge_pass(setting: str, name: str, P: List[List[int]], recs: List[Dict[str, Any]], ref: _Ref,
                tol: float, tol_tie: float) -> PassVerdict:
+    """Judge one pass against the float64 reference, teacher forced on the engine's own tokens.
+
+    Args:
+        setting: the setting name, for example "base".
+        name: the pass name, for example "batch1".
+        P: the prompts, as token lists.
+        recs: the engine's record per prompt, with "tokens", "prompt" and "gen" entries.
+        ref: the reference log probabilities.
+        tol: the logprob error tolerance in nats.
+        tol_tie: the float64 margin in nats at or below which a different choice is a near tie.
+
+    Returns:
+        The PassVerdict.
+    """
     v = PassVerdict(setting, name)
     sq = 0.0
     for i, (p, rec) in enumerate(zip(P, recs)):
@@ -238,6 +291,22 @@ def judge_pass(setting: str, name: str, P: List[List[int]], recs: List[Dict[str,
 
 
 def judge_self(key, code, label, base, cand, runs, ref: _Ref, P, tie) -> SelfVerdict:
+    """Compare two passes of the engine with each other.
+
+    Args:
+        key: the check key from SELF_CHECKS.
+        code: the code the check reports under.
+        label: the human readable name of the check.
+        base: the (setting, pass) baseline.
+        cand: the (setting, pass) candidate.
+        runs: the runs dict read by `load`.
+        ref: the reference log probabilities, used for the float64 margin at the first changed token.
+        P: the prompts, as token lists.
+        tie: the float64 margin in nats at or below which a changed token is a near tie.
+
+    Returns:
+        The SelfVerdict; `available` is False when either pass is missing.
+    """
     bs, bp = base
     cs, cp = cand
     v = SelfVerdict(key, code, label, f"{bs}.{bp}", f"{cs}.{cp}")
@@ -295,6 +364,23 @@ def judge_self(key, code, label, base, cand, runs, ref: _Ref, P, tie) -> SelfVer
 
 
 def check(results_dir: str, engine: Optional[str] = None) -> ServingReport:
+    """Judge a serving results directory against float64 and against itself.
+
+    Rebuilds the weights and prompts from the saved spec and checks them against the run, derives the
+    tolerance from the base batch1 pass, judges every pass and every check in SELF_CHECKS, and
+    collects issues under TS1322 to TS1329.
+
+    Args:
+        results_dir: the directory written by `serving_battery run`.
+        engine: when given, the engine the directory must hold ("vllm" or "sglang").
+
+    Returns:
+        The ServingReport.
+
+    Raises:
+        ServingBundleError: TS1322 when the results cannot be loaded, hold another engine, the rebuilt
+            weights or prompts differ from the run, or the base setting has no batch1 results.
+    """
     meta, runs = load(results_dir)
     if engine and meta.get("engine") != engine:
         raise ServingBundleError(f"{results_dir} holds a {meta.get('engine')} run, not {engine}")
@@ -361,6 +447,14 @@ def _f(x: Optional[float]) -> str:
 
 
 def to_text(rep: ServingReport) -> str:
+    """Render a report as the human readable text of `truestar conform vllm` or `sglang`.
+
+    Args:
+        rep: the report.
+
+    Returns:
+        The text, ending with an "overall: FINDING" or "overall: OK" line.
+    """
     m, spec = rep.meta, rep.meta["spec"]
     L = spec["prefix_len"] + spec["suffix_len"]
     lines = [f"truestar conform {rep.engine}: {rep.results_dir}",

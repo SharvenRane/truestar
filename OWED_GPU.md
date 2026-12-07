@@ -165,3 +165,34 @@ Written on box F (CPU only). Each test below skips here.
 | `tests/test_arithprofile.py::test_gpu_an_emulated_layer_moved_to_cuda_refuses` (any CUDA GPU) | a module whose declared layer was moved to the GPU refuses its forward with TS1106 instead of running the layer in cuBLAS arithmetic | pass or fail, GPU name, torch version |
 | `tests/test_arithprofile.py::test_gpu_sm120_cublas_computes_the_declared_layer[dtype0-fp16]` and `[dtype1-bf16]` (sm_120, RTX 50 series) | cuBLAS fp16 and bf16 at 256 x 64 x 256 with fp32 output give the same bits as the CPU emulation of the validated `sm120:fp16` and `sm120:bf16` units, so a checkpoint trained there declares what its hardware computed | pass or fail; on a failure the number of equal elements, GPU name, torch and CUDA versions |
 | `tests/test_arithprofile.py::test_gpu_h100_fp8_fast_accumulation_against_the_published_model` (sm_90, H100 or H200) | whether `torch._scaled_mm` with fast accumulation matches the published 13 bit `h100:e4m3` unit bit for bit; a pass is the first Truestar evidence for validating it (today it loads only by opt in) | equal count out of 16,384, GPU name, torch and CUDA versions; on a failure also rerun with `use_fast_accum=False` and record that count |
+# GPU tests owed by wt/v04-mxfp4int8 (plan insert 8a, MXFP4 int8 rows)
+
+These tests skip on the CPU box where they were written. Run them on a CUDA GPU with Triton
+(any NVIDIA GPU with int8 `mma`, sm_80 or newer; the RTX 5060 or 5070 Ti and the L4 are fine):
+
+    PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_mxint8.py -k cuda
+
+| test node id | what it proves | what to record |
+|---|---|---|
+| tests/test_mxint8.py::test_cuda_triton_int8_rows_have_the_cpu_bits | the Triton `_mx_i8_dot` kernel (int8 `tl.dot`, int32 accumulation) gives the CPU bits and `fp4train.gemm`'s CUDA bits for spans 2, 3 and 4 into float32, bfloat16, float16 and float64, also with K split into chunks of 1024 | pass or fail, GPU name, torch and Triton versions, commit |
+| tests/test_mxint8.py::test_cuda_training_linear_with_mx_int8_has_the_cpu_bits | an `mxfp4` FP4TrainLinear with `mx_int8=True` on CUDA gives the CPU default path's output, input gradient and weight gradient bits on the first step (first step bit check included) | pass or fail, GPU name, commit |
+
+Also owed, not a test yet: a GPU timing of `mxint8.gemm_int8_rows` against `fp4train.gemm` at the
+shapes of `scripts/mxfp4_int8_rows.py` (only CPU numbers exist, docs/FP4_TRAINING.md); a ranking
+number needs the L40S.
+
+# GPU work owed by wt/invariance (release to release hashes, docs/BITS_SCOPE.md)
+
+The GPU set of `scripts/release_bits.py` (16 cases: the 7 forward models in float32 on `cuda`, the
+MLP and causal attention in float16 and bfloat16 with and without `same_bits=True`, and the MLP
+gradient step) is written and has never run. Run it on an NVIDIA GPU (sm_80 or newer for the
+`same_bits` cases) once on this tree and once on 0.3.0, and record both:
+
+    PYTHONPATH=src python scripts/release_bits.py record --set gpu --label integ033-186589223f --kind tree --source "wt/integ033 186589223f"
+    PYTHONPATH=<0.3.0 checkout>/src python scripts/release_bits.py record --set gpu --label 0.3.0 --kind release --source "public main 67a81ba"
+    PYTHONPATH=src python scripts/release_bits.py check --set gpu
+
+| what | proves | what to record |
+|---|---|---|
+| `release_bits.py record --set gpu` on 0.3.0 and on the tree | which GPU cases keep their bits from 0.3.0 to the tree; every case's two calls equal (`repeat_equal`) | the RECORDED.json runs (GPU name, torch, Triton in `env`), the `check` table, any case that raises |
+| the same on a second NVIDIA generation | fills the GPU model column of the release corpus (data only) | the same |

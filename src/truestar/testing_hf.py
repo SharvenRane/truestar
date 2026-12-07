@@ -76,7 +76,7 @@ class _Wrap(nn.Module):
         if self.kind == "speech":          # Whisper: encoder on the features, decoder on fixed ids
             ids = torch.arange(4, device=x.device).expand(x.shape[0], 4)
             return (self.model(input_features=x, decoder_input_ids=ids, use_cache=False).last_hidden_state,)
-        raise ValueError(self.kind)
+        raise ValueError(f"internal error: unknown model kind {self.kind!r}")
 
 
 def _ids(batch: int, seq: int = SEQ, seed: int = 0) -> torch.Tensor:
@@ -875,7 +875,7 @@ def register_family(family: Family) -> Family:
         family: the Family to add; its name must not be registered yet.
     """
     if family.name in FAMILIES:
-        raise ValueError(f"family {family.name!r} is registered already")
+        raise ValueError(f"[TS023] family {family.name!r} is registered already")
     FAMILIES[family.name] = family
     return family
 
@@ -985,6 +985,14 @@ def available(table) -> Dict[str, Callable]:
 
 
 def example_inputs(kind: str, batch: int, seed: int = 0, size: int = 32) -> Tuple[torch.Tensor, ...]:
+    """Seeded inputs for a test model kind: images, mel features or token ids.
+
+    Args:
+        kind: the model kind.
+        batch: the batch.
+        seed: the seed.
+        size: the image side.
+    """
     g = torch.Generator().manual_seed(seed)
     if kind in ("vision", "vision_pooled", "siglip2", "pixtral"):
         return (torch.randn(batch, 3, size, size, generator=g),)

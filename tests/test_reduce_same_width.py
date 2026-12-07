@@ -79,8 +79,9 @@ def test_residual_add_of_16_bit_product_inside_layer_norm_statistics_same_bits(m
     """The encoder layer's residual adds (float32 input plus a 16 bit product, cast up) join the
     LayerNorm mean kernels: their 16 bit loads go 4 wide (ir.Buffer.vec), the float32 vector, so
     the mean sums in the order of the kernel that read the stored sum."""
-    n_new, _, loss_new, st_new = _run(monkeypatch, "", dtype, opt)
-    n_old, _, loss_old, st_old = _run(monkeypatch, "reduce_vec", dtype, opt)
+    # rowchain and rowtail join these norm kernels by their own rules: left out on both sides
+    n_new, _, loss_new, st_new = _run(monkeypatch, "rowchain,rowtail", dtype, opt)
+    n_old, _, loss_old, st_old = _run(monkeypatch, "reduce_vec,rowchain,rowtail", dtype, opt)
     assert n_new < n_old
     assert loss_new == loss_old
     assert [n for n in st_new if st_new[n] != st_old[n]] == []
@@ -125,9 +126,17 @@ def test_rounded_product_read_by_one_add_becomes_its_epilogue_same_bits(monkeypa
     """A 16 bit product stored only to be cast up and added (the encoder layer's input gradient of
     its first feed forward linear plus the residual gradient) is the epilogue of the product's
     kernel, rounded there as its store rounded it (epi_round): one launch and one 16 bit round
-    trip less, every value with the bits of the stored product."""
+    trip less, every value with the bits of the stored product.
+
+    The epilogue reader rule (Lowering._epilogue_readers, TRUESTAR_FUSE_SKIP=epireaders) takes the
+    same reader into the same product's epilogue when epi_round is left out, so the stored plan is
+    the one with both left out; epi_round alone is checked against it with epireaders left out
+    (by default epi_round runs first and makes the default plan, measured on the RTX 5070 Ti)."""
     n_new, _, loss_new, st_new = _run(monkeypatch, "", dtype, opt)
-    n_old, _, loss_old, st_old = _run(monkeypatch, "epi_round", dtype, opt)
+    n_old, _, loss_old, st_old = _run(monkeypatch, "epi_round,epireaders", dtype, opt)
+    n_rnd, _, loss_rnd, st_rnd = _run(monkeypatch, "epireaders", dtype, opt)
     assert n_new < n_old
-    assert loss_new == loss_old
+    assert n_rnd < n_old
+    assert loss_new == loss_old and loss_rnd == loss_old
     assert [n for n in st_new if st_new[n] != st_old[n]] == []
+    assert [n for n in st_rnd if st_rnd[n] != st_old[n]] == []

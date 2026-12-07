@@ -43,6 +43,13 @@ DIVERGENT_ABOVE = 1e-6  # over threshold and above this: divergent; over thresho
 
 
 class FrameworkError(Exception):
+    """A framework port check that cannot run, with a Truestar code.
+
+    Args:
+        code: the Truestar code, a str such as "TS652".
+        message: the reason, a str.
+    """
+
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
@@ -59,7 +66,14 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> Optional[float]:
 
 
 class Child:
-    """A framework process speaking one JSON line per request."""
+    """A framework process speaking one JSON line per request.
+
+    Starts `python -m truestar.engines.xport_child` with CUDA devices hidden.
+
+    Args:
+        framework: label of the framework, a str, used in error messages.
+        backend: Keras backend set as KERAS_BACKEND, a str, default None (not set).
+    """
 
     def __init__(self, framework: str, backend: Optional[str] = None):
         env = dict(os.environ)
@@ -77,6 +91,19 @@ class Child:
         self.framework = framework
 
     def request(self, req: Dict[str, Any], timeout: float = 600.0) -> Dict[str, Any]:
+        """Send one request and read one reply line.
+
+        Args:
+            req: the request, a JSON serializable dict with an "op" key.
+            timeout: seconds, a float, default 600.0; accepted but not applied to the read.
+
+        Returns:
+            The decoded reply dict, whose "ok" is true.
+
+        Raises:
+            FrameworkError: TS652 when the process ended, or when a "load" fails on a missing module;
+                TS021 for any other failed request.
+        """
         try:
             self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()
@@ -93,6 +120,7 @@ class Child:
         return rep
 
     def close(self):
+        """Ask the process to quit, kill it, close its pipes and wait up to 30 seconds; errors are ignored."""
         try:
             self.request({"op": "quit"}, timeout=30)
         except Exception:
@@ -116,6 +144,23 @@ def _missing(rep) -> bool:
 
 @dataclass
 class Pair:
+    """A reference module mapped to a candidate module, with the candidate's own error on one call.
+
+    Args:
+        reference: reference module path, a str.
+        candidate: candidate module path, a str.
+        ref_type: reference module class name, a str.
+        cand_type: candidate module type, a str.
+        call: index of the call of the module, an int, default 0.
+        rel_err: relative error of the candidate replayed on the reference inputs, a float or None
+            (default).
+        threshold: error above which the pair is over threshold, a float, default `FLOOR`.
+        accumulated: the candidate's own full run output against the reference's, a float or None
+            (default).
+        status: OK, SUSPECT or DIVERGENT, default OK.
+        note: why no error was computed, a str, default "".
+    """
+
     reference: str
     candidate: str
     ref_type: str
@@ -128,6 +173,7 @@ class Pair:
     note: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
+        """The pair as a JSON ready dict; an empty note becomes None."""
         return {"reference": self.reference, "candidate": self.candidate, "reference_type": self.ref_type,
                 "candidate_type": self.cand_type, "call": self.call, "rel_err": self.rel_err,
                 "accumulated_rel_err": self.accumulated, "threshold": self.threshold, "status": self.status,
@@ -136,6 +182,25 @@ class Pair:
 
 @dataclass
 class BackendReport:
+    """The port check result on one framework backend.
+
+    Args:
+        label: the backend label, a str such as "jax" or "keras:torch".
+        version: framework version the child reported, a str, default "".
+        status: OK, SUSPECT or DIVERGENT, default OK.
+        output_rel_err: relative error of the final output, a float or None (default).
+        pairs: the replayed module pairs, a list of `Pair`, default empty.
+        blamed: the pair blamed, a `Pair` or None (default).
+        edge_kinds: number of weight matches per kind, a dict, default empty.
+        ref_unmatched: reference weight names without a counterpart, default empty.
+        cand_unmatched: candidate weight names matching nothing, default empty.
+        ref_unmapped: reference modules with weights but no mapped candidate module, default empty.
+        lower_precision: candidate modules that compute below float64, default empty.
+        hint: a likely converter fault, a str, default "".
+        issues: the coded issues found, a list of `Issue`, default empty.
+        seconds: wall time per phase, a dict of str to float, default empty.
+    """
+
     label: str
     version: str = ""
     status: str = OK
@@ -152,6 +217,7 @@ class BackendReport:
     seconds: Dict[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The backend result as a JSON ready dict; at most 5 pairs over threshold and 20 module names per list."""
         return {"backend": self.label, "version": self.version, "status": self.status,
                 "output_rel_err": self.output_rel_err, "blamed": self.blamed.as_dict() if self.blamed else None,
                 "hint": self.hint or None, "pairs_checked": len(self.pairs),
@@ -164,6 +230,19 @@ class BackendReport:
 
 @dataclass
 class FrameworkPortReport:
+    """Result of `framework_port_check` over every backend checked.
+
+    Args:
+        reference_name: display name of the reference, a str.
+        candidate_name: display name of the candidate, a str.
+        kind: the framework, "jax" or "keras".
+        backends: one `BackendReport` per backend, default empty.
+        status: OK, SUSPECT or DIVERGENT, default OK.
+        issues: the coded issues of every backend, a list of `Issue`, default empty.
+        explanation: a plain text summary, a str, default "".
+        seconds: total wall time, a float, default 0.0.
+    """
+
     reference_name: str
     candidate_name: str
     kind: str
@@ -175,6 +254,7 @@ class FrameworkPortReport:
 
     @property
     def codes(self) -> List[str]:
+        """The distinct issue codes, in the order the issues were added."""
         out: List[str] = []
         for i in self.issues:
             if i.code not in out:
@@ -182,11 +262,13 @@ class FrameworkPortReport:
         return out
 
     def as_dict(self) -> Dict[str, Any]:
+        """The report as a JSON ready dict with one entry per backend."""
         return {"kind": self.kind, "status": self.status, "codes": self.codes,
                 "issues": [i.as_dict() for i in self.issues], "backends": [b.as_dict() for b in self.backends],
                 "explanation": self.explanation, "seconds": self.seconds}
 
     def to_text(self) -> str:
+        """The report as plain text lines for a terminal."""
         L = [f"truestar port: reference {self.reference_name} vs {self.kind} candidate {self.candidate_name}"]
         for b in self.backends:
             k = ", ".join(f"{n} {k}" for k, n in sorted(b.edge_kinds.items()))
@@ -231,6 +313,24 @@ def _thr(module: torch.nn.Module, call, out64: torch.Tensor) -> float:
 def framework_port_check(reference: torch.nn.Module, inputs: Any, kind: str, candidate_file: str,
                          backends: Optional[Sequence[str]] = None, reference_name: str = "reference",
                          workdir: Optional[str] = None) -> FrameworkPortReport:
+    """Compare a PyTorch reference with a JAX or Keras port, module by module, in float64.
+
+    Args:
+        reference: the PyTorch reference model, an `nn.Module`.
+        inputs: forward inputs, a tensor or a tuple of tensors.
+        kind: the framework, "jax" or "keras".
+        candidate_file: path of the candidate file defining `get_model(weights_path)`, a str.
+        backends: Keras backends to run, default None (["jax", "torch"]); not used for "jax".
+        reference_name: display name of the reference, a str, default "reference".
+        workdir: directory for the temporary files, a str, default None (the system temp directory).
+
+    Returns:
+        A `FrameworkPortReport`.
+
+    Raises:
+        FrameworkError: TS652 for an unknown framework, a framework that cannot be imported or a child
+            process that ended; TS021 when a request fails in the child.
+    """
     t_all = time.perf_counter()
     if kind not in ("jax", "keras"):
         raise FrameworkError("TS652", f"unknown framework {kind!r} (jax or keras)")
@@ -467,6 +567,17 @@ def _explain(rep: FrameworkPortReport) -> str:
 
 
 def report_to_agent(rep: FrameworkPortReport, reference_file: Optional[str], candidate_file: str) -> Dict[str, Any]:
+    """The agent JSON document for a framework port report.
+
+    Args:
+        rep: the report, a `FrameworkPortReport`.
+        reference_file: path of the reference model file, a str or None.
+        candidate_file: path of the candidate file, a str.
+
+    Returns:
+        A dict with the envelope, the report fields and `next_actions` (a rerun command is added when
+        there is an action and `reference_file` is set).
+    """
     from ..agent import _envelope, exit_code_for
 
     doc = _envelope(rep.status, exit_code_for(rep.status))

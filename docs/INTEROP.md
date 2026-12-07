@@ -12,9 +12,18 @@ benchmarks, for comparison.
 ## DLPack
 
 ```python
+import numpy as np
+import truestar
+from truestar import Tensor, ops
 from truestar.interop import from_dlpack, to_dlpack
-t = from_dlpack(numpy_or_cupy_or_jax_array)            # a torch tensor on the same memory
-t = from_dlpack(x, name="x", expect=Tensor["B", 128])   # dtype, rank and fixed dims checked first
+
+@truestar.native
+def layer(x: Tensor["B", 128], w: Tensor[128, 16]) -> Tensor["B", 16]:
+    return ops.tanh(x @ w)
+
+numpy_x, numpy_w = np.random.rand(4, 128).astype(np.float32), np.random.rand(128, 16).astype(np.float32)
+t = from_dlpack(numpy_x)                               # numpy, CuPy or JAX: a torch tensor on the same memory
+t = from_dlpack(numpy_x, name="x", expect=Tensor["B", 128])   # dtype, rank and fixed dims checked first
 y = layer(numpy_x, numpy_w)                             # native functions take DLPack arrays directly
 np.from_dlpack(y)                                       # outputs are torch tensors: zero copy back
 ```

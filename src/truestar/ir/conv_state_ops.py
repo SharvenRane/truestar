@@ -179,6 +179,11 @@ def register_grad_multi(rules: dict) -> None:
 
 
 def register_pushforward(pushforward_rule) -> None:
+    """Register the forward mode rule of ``causal_conv_state``.
+
+    Args:
+        pushforward_rule: the decorator factory of the forward mode rule table.
+    """
     @pushforward_rule("causal_conv_state")
     def _jvp(e, n, ts):
         ts = list(ts) + [None] * (4 - len(ts))
@@ -189,10 +194,20 @@ def register_pushforward(pushforward_rule) -> None:
 
 
 def register_batching(loop_fallback: set) -> None:
+    """Register the causal conv state ops as batched by a loop over the batch.
+
+    Args:
+        loop_fallback: the set of ops batched by a loop; the ops are added to it.
+    """
     loop_fallback.update(OPS)
 
 
 def register_import(aten) -> None:
+    """Register the importer of ``torch.ops.truestar.causal_conv_state``.
+
+    Args:
+        aten: the decorator factory of the importer table.
+    """
     @aten("truestar.causal_conv_state.default")
     def _import(c, a):
         """torch.ops.truestar.causal_conv_state (truestar/linattn/torch_op.py), produced by the

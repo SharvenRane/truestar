@@ -170,7 +170,7 @@ def combine(runs: Sequence[Dict[str, Any]], golden: Optional[Dict[str, Any]] = N
     devs = [r["device"] for r in runs]
     dup = sorted({d for d in devs if devs.count(d) > 1})
     if dup:
-        raise ValueError(f"gpuaudit: device labels used twice: {dup} (give each run its own --label)")
+        raise ValueError(f"[TS021] gpuaudit: device labels used twice: {dup} (give each run its own --label)")
     warnings: List[Finding] = []
     if golden is not None:
         for r in runs:

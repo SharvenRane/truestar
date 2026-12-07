@@ -2030,6 +2030,8 @@ CODES: Dict[str, tuple] = {
                "An exact data parallel checkpoint does not match the run that loads it (units, global batch, scale block, model or optimizer layout)."),
     "TS1947": (ERROR, "exact_dp_replicas_differ",
                "The replicas of an exact data parallel run hold different parameter bits after a step; the run stops instead of training diverged copies."),
+    "TS1948": (ERROR, "exact_dp_overlap_nondeterministic",
+               "An overlapped exact data parallel step on CUDA with more than one rank runs without torch.use_deterministic_algorithms(True): kernels sharing the GPU with the collectives could change the gradient bits, so the step is refused before any work."),
     # checks beyond the first call (docs/VERIFY_COST.md, Projection checks), TS1950 to TS1952
     "TS1950": (ERROR, "recompute_hash_mismatch",
                "Under TRUESTAR_RECOMPUTE_HASH=1, a value recomputed on a later call does not hash to the bits of the stored value it replaces; the result was not returned."),
@@ -2049,6 +2051,18 @@ CODES: Dict[str, tuple] = {
                "The runs of a bit equality certificate gave different output bits on the same machine and inputs; nothing is certified."),
     "TS1991": (ERROR, "certificate_mismatch",
                "A rerun's output bits differ from a bit equality certificate; the result lists the differing outputs and every environment or kernel version change since the certificate."),
+    "TS2242": (ERROR, "certificate_invalid",
+               "The file given as a bit equality certificate is not one (another schema) or holds no runs, so there is nothing to verify against."),
+    # change packs of a model update (docs/CHANGE_PACK.md)
+    "TS2243": (ERROR, "changepack_seal_invalid",
+               "A change pack manifest's digest or signature does not verify: the content was edited after it was written, the key is wrong, or the seal has another scheme than the key given."),
+    # analysis helpers: logit bounds, error budgets, tensor dumps (TS2270 to TS2279)
+    "TS2270": (ERROR, "logit_bound_no_attention",
+               "truestar.logitbound found no attention layer it can read in the model (torch Transformer layers and Hugging Face decoder layers with q_proj and k_proj are read), so there is nothing to bound."),
+    "TS2271": (ERROR, "error_budget_unmet",
+               "truestar.errbudget found no per unit format plan whose measured error stays within the budget on every batch set; the message gives the measured error of the plan it reached."),
+    "TS2272": (ERROR, "tensor_dump_invalid",
+               "A tensor dump given to firstdiff or prefixcheck cannot be read: an unknown file extension, or the file lacks the logits or logprobs entry, or holds something other than tensors."),
     # splice bisection and NaN and Inf provenance (docs/DEBUGGER.md), TS2110 to TS2119
     "TS2110": (ERROR, "splice_layer_divergence",
                "Splice bisection found a layer whose own computation diverges: splicing the reference run's output of the layer before it still changes the observed tensor, splicing the layer's own output does not, and the layer fed the reference input alone diverges too."),
@@ -2079,6 +2093,62 @@ CODES: Dict[str, tuple] = {
                "A weight given to quantize_weight, or a cache given to kvquant.quantize, is not a real floating point tensor (complex, integer or bool); quantizing it would drop the imaginary part or treat codes as values."),
     "TS2193": (ERROR, "multinomial_input_invalid",
                "Eager ops.multinomial got weights it cannot draw from (a negative, infinite or NaN weight, a row without a positive weight, an integer dtype or a rank other than 1 or 2), a seed outside [0, 2**64) or num_samples below 1, the inputs the compiled op refuses."),
+    "TS2210": (ERROR, "kernel_ir_invalid",
+               "A kernel built with truestar.kernel is malformed (an unknown op, operands of other shapes or dtypes, a repeated or unbound axis, a graph edge that does not fit); it is refused when it is built, before anything is compiled."),
+    "TS2211": (ERROR, "kernel_call_invalid",
+               "A compiled kernel was called with inputs it was not compiled for: the wrong number or names, another dtype, tensors on another device than its backend or on different devices, or without the flag buffer its compiled in checks need."),
+    "TS2212": (ERROR, "kernel_options_invalid",
+               "A kernel compile option or launch setting is not one Truestar defines: an unknown backend, compile option or check class, a launch config that does not fit the kernel, or a TRUESTAR_DECODE_FUSION or TRUESTAR_BUCKET_TILES value it cannot read."),
+    "TS2213": (ERROR, "quant_kernel_cannot_run",
+               "A quantized kernel cannot run as asked: Triton or CUDA is missing, the activations have another shape or dtype than the kernel takes, or an option (an injected bug name, a K that is not a multiple of the block) is not one it defines; no other kernel runs in its place."),
+    "TS2214": (ERROR, "tflite_build_failed",
+               "truestar.conform could not write the .tflite file: the ai-edge-litert package is missing, a planted fault name is unknown, or the graph holds a node the writer does not emit."),
+    "TS2215": (ERROR, "ir_program_invalid",
+               "An IR program is not well formed: a value defined twice, a value used before it is defined, an output that is never defined, a param without data, or an op whose shape rule gives another number of values than it defines."),
+    "TS2216": (ERROR, "ir_transform_unsupported",
+               "A program transform (grad, pushforward or batched) or a lowering has no rule for an op or one of its settings (the message names the op and where it came from); nothing is approximated."),
+    # truestar.train refusals (docs/TRAIN.md), TS2230 to TS2239
+    "TS2230": (ERROR, "train_options_unsupported",
+               "build_train_step was given a combination of options it does not build yet (weights='bfloat16_sr' with param_group, data_parallel or clip_grad_norm, or weight_copies without float32 master weights); nothing was built."),
+    "TS2231": (ERROR, "train_distributed_not_initialized",
+               "A data parallel training step ran its all_reduce without an initialized torch.distributed process group."),
+    "TS2232": (ERROR, "pytree_structure_mismatch",
+               "A structured input or output (tuples, lists, dicts, NamedTuples, dataclasses of tensors) holds a type that cannot be a leaf or does not match the structure its signature declares; the message names the leaf path."),
+    "TS2233": (ERROR, "rng_argument_invalid",
+               "A truestar.rng call got an argument it does not take: a key that is not an int or does not fit in 64 bits, an unknown distribution or backend, a dtype or parameter outside the distribution's range, a batch shape without a leading dim, a key count that differs from the rows, or a backend on a device it does not run on."),
+    "TS2234": (ERROR, "decision_certificate_modified",
+               "A saved decision certificate's digest does not match its contents: the file was changed after it was written, so it is not loaded."),
+    "TS2235": (ERROR, "verify_switch_invalid",
+               "TRUESTAR_VERIFY_PROJECT or TRUESTAR_VERIFY_SAMPLE holds a value the projection checks do not take (off, shadow or accept; a rate in [0, 1])."),
+    "TS2236": (ERROR, "sim_peer_aborted",
+               "A simulated rank left its collective because another rank raised; the first rank's own error is the cause and is raised with it."),
+    # custom ops from native functions (docs/CUSTOM_OPS.md)
+    "TS2240": (ERROR, "customop_path_mismatch",
+               "A custom op's fast path (compiled kernel or torch fallback) gave outputs that differ from the float64 reference interpreter of the same program, in shape, dtype or beyond the program tolerance."),
+    "TS2241": (ERROR, "customop_unregistrable",
+               "A native function cannot be registered or run as a torch op: structured arguments, no outputs, a dim expression torch sizes cannot evaluate, or a backward that was asked for and does not exist."),
+    # import refusals that carried no code before (scripts/refusal_audit.py), TS2250 to TS2259
+    "TS2250": (ERROR, "import_model_assertion_failed",
+               "An assertion in the model's own code (torch._assert, a shape check) is false on the constant values it reads at import; torch raises the same error when it runs the model, so nothing was imported."),
+    "TS2251": (ERROR, "split_empty_selection_undefined",
+               "A boolean selection of an imported program chain selected no rows at run time, and the rest of the model is not defined on an empty selection (a max of nothing, which torch refuses too); no output was returned."),
+    "TS2252": (ERROR, "import_random_unmatched",
+               "A random op of the model cannot be given its keyed draw: the decomposed graph draws other distributions than the exported one, or the op has no keyed form."),
+    "TS2253": (ERROR, "import_torch_version_unsupported",
+               "torch.export of the installed torch version fails on a construct of the model (torch 2.8 inside a torch.vmap in forward, which transformers 4.53 to 4.57 use for causal masks); the message names the versions measured to work."),
+    # refusals of the training, probe and kernel tools that carried no code before, TS2260 to TS2269
+    "TS2260": (ERROR, "train_replay_mismatch",
+               "A training replay did not reproduce its recorded bits: a replayed step, a restored snapshot or a stored blob differs from what was recorded, or a branch file is corrupt before its last line; the message names the step."),
+    "TS2261": (ERROR, "record_path_unsafe",
+               "A record read from a file (BITS.json, a .tsmig) names a model file outside its own folder (an absolute path, a path with .., or one that resolves elsewhere) or none at all; the model file is executed, so it is not run."),
+    "TS2262": (ERROR, "train_check_random_unkeyed",
+               "A random op ran during a training mode check that Truestar cannot give a keyed draw (a random op of PyTorch's generator, attention dropout inside a fused kernel or with grouped query heads, dropout outside any module), so backends would draw different masks and nothing is compared."),
+    "TS2263": (ERROR, "tolerance_reference_nondeterministic",
+               "Two float64 runs of the function on the same inputs differ by more than float64 rounding (random numbers, dropout in training mode, state the function updates), so no tolerance is derived: one derived from such runs would pass almost anything."),
+    "TS2264": (ERROR, "derived_close_failed",
+               "assert_derived_close failed: the output is further from the float64 reference than a correct implementation of the function can be on these inputs; the report names the worst elements."),
+    "TS2265": (ERROR, "expert_parallel_rank_failed",
+               "A step of expert parallel routing (the local experts, a dispatch or a combine) failed on one or more ranks; every member raises with each rank's error, so none waits in the next exchange."),
     "TS1791": (ERROR, "context_parallel_bad_layout",
                "A context parallel layout cannot cut the sequence: seq must be a multiple of 2 * cp * block (two chunks per rank, whole tiles per chunk)."),
     "TS1792": (ERROR, "context_parallel_tree_not_aligned",
@@ -2154,12 +2224,36 @@ def fix(code: str) -> str:
         the fix text of the code.
     Raises:
         KeyError: code is not in CODES.
+    Example:
+        from truestar import codes
+
+        text = codes.fix("TS010")
+        assert "repro" in text
+        print(text.splitlines()[0])
     """
     from .code_fixes import FIXES
 
     if code not in CODES:
         raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
     return FIXES[code]
+
+
+def normalize(code: str) -> str:
+    """The registered spelling of a code as people type it: ``ts10``, ``10``, ``[TS010]:`` and the slug
+    ``divergence`` all give ``TS010``. Anything else comes back upper cased, so a lookup fails cleanly.
+
+    Args:
+        code: a TS code, a number, or a code's slug, a str.
+    Returns:
+        the code, a str.
+    """
+    text = code.strip().strip("[]:").strip()
+    up = text.upper()
+    digits = up[2:] if up.startswith("TS") else up
+    if digits.isdigit():
+        return "TS" + digits.lstrip("0").zfill(3)
+    by_slug = {row[1]: c for c, row in CODES.items()}
+    return by_slug.get(text.lower().replace("-", "_"), up)
 
 
 def explain(code: str) -> Dict[str, str]:
@@ -2171,8 +2265,14 @@ def explain(code: str) -> Dict[str, str]:
         a dict with the keys "code", "severity", "slug", "meaning" and "fix".
     Raises:
         KeyError: code is not in CODES.
+    Example:
+        from truestar import codes
+
+        info = codes.explain("[ts010]:")            # case, brackets and the colon are ignored
+        assert info["code"] == "TS010" and info["slug"] == "divergence" and info["severity"] == "error"
+        print(sorted(info))
     """
-    code = code.strip().upper().strip("[]:")
+    code = normalize(code)
     if code not in CODES:
         raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
     sev, name, meaning = CODES[code]
@@ -2194,6 +2294,13 @@ def fix_line(message: str, code: Optional[str] = None) -> str:
         code: the code the error carries apart from its message, a str, default None.
     Returns:
         the fix line (starting with a newline) or an empty string.
+    Example:
+        from truestar import codes
+
+        line = codes.fix_line("[TS010] the cuda backend diverged")
+        assert line.startswith("\\n  fix (TS010): ")
+        assert codes.fix_line("no code here") == ""
+        print(line.strip()[:40])
     """
     global _CODE_IN_TEXT
     if "\n  fix (TS" in message:
@@ -2221,6 +2328,15 @@ class CodedError:
 
     Args:
         The arguments are those of the exception class it is mixed into; the mixin adds none.
+    Example:
+        from truestar import codes
+
+        class MyError(codes.CodedError, ValueError):
+            pass
+
+        text = str(MyError("[TS010] the output diverged"))
+        assert text.startswith("[TS010] the output diverged") and "fix (TS010)" in text
+        print(text.splitlines()[1][:40])
     """
 
     def __str__(self) -> str:
@@ -2237,6 +2353,12 @@ def ts_code_of(err: BaseException) -> Optional[str]:
         err: an exception.
     Returns:
         a TS code in CODES, a str, or None.
+    Example:
+        from truestar import codes
+
+        assert codes.ts_code_of(ValueError("[TS010] the output diverged")) == "TS010"
+        assert codes.ts_code_of(ValueError("plain")) is None
+        print(codes.ts_code_of(RuntimeError("TS002: failed")))
     """
     c = getattr(err, "code", None)
     if isinstance(c, str) and c in CODES:
@@ -2265,6 +2387,16 @@ class Issue:
         backend: the backend the finding is about, a str, default empty (a report level issue).
     Raises:
         ValueError: code is not in CODES.
+    Example:
+        from truestar import codes
+
+        issue = codes.Issue("TS010", "output 0 diverged", backend="cuda")
+        assert issue.as_dict() == {"code": "TS010", "slug": "divergence", "severity": "error", "backend": "cuda",
+                                   "message": "output 0 diverged"}
+        try:
+            codes.Issue("TS99999", "not a code")
+        except ValueError:
+            print("an unknown code is refused")
     """
     code: str
     message: str
@@ -2272,7 +2404,7 @@ class Issue:
 
     def __post_init__(self) -> None:
         if self.code not in CODES:
-            raise ValueError(f"unknown truestar code {self.code}")
+            raise ValueError(f"internal error: unknown truestar code {self.code}")
 
     def as_dict(self) -> Dict[str, str]:
         """The issue as a JSON ready dict.

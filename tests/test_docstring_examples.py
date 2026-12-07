@@ -18,6 +18,9 @@ Docstring form, one section per header line, the body indented four spaces under
         ...
 
 An Example is a complete script (its own imports) that runs on a CPU in a few seconds; it may assert.
+The Examples of public methods and properties run too. An Example that needs CUDA or an optional
+package names it on a line of its own, ``# needs: cuda`` or ``# needs: onnxruntime`` (several names
+separated by commas); it is skipped, with that reason, where one is missing.
 """
 
 import importlib.util
@@ -172,7 +175,31 @@ def _examples():
             ex = sections(e["doc"]).get("Example")
             if ex:
                 found.append((f"{modname}.{e['name']}", ex))
+            for mname, _kind, _sig, mdoc in e["members"]:
+                ex = sections(mdoc).get("Example")
+                if ex:
+                    found.append((f"{modname}.{e['name']}.{mname}", ex))
     return found
+
+
+NEEDS = re.compile(r"^\s*#\s*needs:\s*(.+?)\s*$", re.M)
+
+
+def needs(code):
+    """The names on the ``# needs:`` lines of an Example: "cuda" or importable package names."""
+    return [n.strip() for m in NEEDS.finditer(code) for n in m.group(1).split(",") if n.strip()]
+
+
+def missing(names):
+    """The reason an Example cannot run here, or None: the first name of ``names`` that is not available."""
+    for n in names:
+        if n == "cuda":
+            import torch
+            if not torch.cuda.is_available():
+                return "needs CUDA"
+        elif importlib.util.find_spec(n) is None:
+            return f"needs the optional package {n}"
+    return None
 
 
 def test_there_are_forty_distinct_names():
@@ -196,6 +223,23 @@ def test_full_docstring(qual):
 
 
 EXAMPLES = _examples()
+EXAMPLE_TIMEOUT = 300          # seconds per Example, a guard; each one is meant to take a few
+
+
+def test_needs_lines_are_read():
+    code = "import torch\n# needs: cuda, onnxruntime\nx = 1\n"
+    assert needs(code) == ["cuda", "onnxruntime"]
+    assert needs("x = 1  # needs is only read on a line of its own\n") == []
+    assert missing(["no_such_package_for_the_example_test"]) == \
+        "needs the optional package no_such_package_for_the_example_test"
+    assert missing(["torch"]) is None
+
+
+def test_method_examples_are_collected():
+    assert all(q.count(".") >= 1 for q, _ in EXAMPLES)
+    members = {f"{m}.{e['name']}.{n}" for m, _, _ in G.MODULES for e in G.describe(m)[1]
+               for n, _k, _s, d in e["members"] if sections(d).get("Example")}
+    assert members <= {q for q, _ in EXAMPLES}
 
 
 def test_every_full_name_has_a_runnable_example():
@@ -205,10 +249,19 @@ def test_every_full_name_has_a_runnable_example():
 
 @pytest.mark.parametrize("qual,code", EXAMPLES, ids=[q for q, _ in EXAMPLES])
 def test_docstring_example_runs(qual, code, tmp_path):
+    want = needs(code)
+    why = missing(want)
+    if why:
+        pytest.skip(f"{qual}: {why}")
     path = tmp_path / "example.py"
     path.write_text(code + "\n", encoding="utf-8")
-    env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8", CUDA_VISIBLE_DEVICES="-1")
-    r = subprocess.run([sys.executable, str(path)], cwd=str(tmp_path), env=env, capture_output=True, text=True,
-                       timeout=300)
+    env = dict(os.environ, PYTHONPATH=SRC, PYTHONIOENCODING="utf-8")
+    if "cuda" not in want:
+        env["CUDA_VISIBLE_DEVICES"] = "-1"
+    try:
+        r = subprocess.run([sys.executable, str(path)], cwd=str(tmp_path), env=env, capture_output=True, text=True,
+                           timeout=EXAMPLE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{qual}: the Example ran over {EXAMPLE_TIMEOUT} seconds")
     last = (r.stderr.strip().splitlines() or [""])[-1]
     assert r.returncode == 0, f"{qual}: {last}\n{r.stderr[-1500:]}"

@@ -134,6 +134,14 @@ def _ref_grad(attrs, args, shape):
 
 
 def register_grad(grad_rule, lowering, keep_whole: set) -> None:
+    """Register the gradient rule of ``moe_experts`` (one ``moe_experts_grad`` node for the four
+    cotangents) and its lowering, and keep ``moe_experts`` whole.
+
+    Args:
+        grad_rule: the decorator factory of the gradient rule table.
+        lowering: the decorator factory of the lowering table.
+        keep_whole: the set of ops not decomposed; ``moe_experts`` is added.
+    """
     from .core import Node, Value
     from .shapes import infer_outputs
 
@@ -204,10 +212,20 @@ def register_grad(grad_rule, lowering, keep_whole: set) -> None:
 
 
 def register_batching(loop_fallback: set) -> None:
+    """Register the MoE ops as batched by a loop over the batch.
+
+    Args:
+        loop_fallback: the set of ops batched by a loop; the ops are added to it.
+    """
     loop_fallback.update(("moe_experts", "moe_experts_grad"))
 
 
 def register_import(aten) -> None:
+    """Register the importer of ``torch.ops.truestar.moe_experts``.
+
+    Args:
+        aten: the decorator factory of the importer table.
+    """
     @aten("truestar.moe_experts.default")
     def _import(c, a):
         """torch.ops.truestar.moe_experts (truestar/moe/torch_op.py), produced by truestar.moe.lowered."""

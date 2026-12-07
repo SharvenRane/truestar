@@ -28,6 +28,15 @@ OPS = {"reshape": (0,), "index_copy": (0,), "paged_attention": (1, 2)}
 
 
 class RowPatch:
+    """A float64 view of ``base`` with some rows replaced (module docstring).
+
+    Args:
+        base: the caller's tensor, never copied.
+        shape: the logical shape.
+        rows: the sorted row numbers written; None for none.
+        vals: their float64 values, ``[k, r]``; None for none.
+        device: where rows and values live; None uses the base's device.
+    """
     dtype = torch.float64
 
     def __init__(self, base: torch.Tensor, shape: Sequence[int], rows: Optional[torch.Tensor] = None,
@@ -42,26 +51,44 @@ class RowPatch:
     # -- what the interpreter reads of a value
     @property
     def device(self):
+        """The base's device."""
         return self.base.device
 
     def dim(self) -> int:
+        """The number of dims of the logical shape."""
         return len(self.shape)
 
     def numel(self) -> int:
+        """The element count of the logical shape."""
         return math.prod(self.shape)
 
     def detach(self):
+        """This patch (it holds no autograd state)."""
         return self
 
     @property
     def n_rows(self) -> int:
+        """The number of rows of ``r`` elements in the base."""
         return self.base.numel() // max(self.r, 1)
 
     def keeps_rows(self, shape: Sequence[int]) -> bool:
+        """True when ``shape`` keeps the last dim and the element count, so the rows stay whole.
+
+        Args:
+            shape: the new shape.
+        """
         return len(shape) >= 1 and int(shape[-1]) == self.r and math.prod(shape) == self.base.numel()
 
     # -- the three ops
     def reshape(self, shape: Sequence[int]):
+        """Reshape; one dim may be -1.
+
+        Args:
+            shape: the new shape.
+
+        Returns:
+            A ``RowPatch`` when the rows stay whole, else the dense float64 tensor reshaped.
+        """
         shape = [int(s) for s in shape]
         if shape.count(-1) == 1:                  # one dim left to infer, as torch reshape
             known = math.prod(s for s in shape if s != -1)
@@ -104,6 +131,11 @@ class RowPatch:
         return block[lo - first * r: lo - first * r + n]
 
     def dense(self) -> torch.Tensor:
+        """The full float64 tensor: the base widened, the written rows replaced.
+
+        Returns:
+            The tensor, on the rows' device.
+        """
         out = self.base.to(self.vals.device, torch.float64).reshape(-1, self.r).clone()
         if self.rows.numel():
             out[self.rows] = self.vals
@@ -111,6 +143,11 @@ class RowPatch:
 
 
 def dense(t):
+    """The dense tensor of a ``RowPatch``; anything else is returned as is.
+
+    Args:
+        t: a ``RowPatch`` or a tensor.
+    """
     return t.dense() if isinstance(t, RowPatch) else t
 
 

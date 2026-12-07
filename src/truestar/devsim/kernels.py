@@ -161,6 +161,21 @@ def matmul_like(name: str, a: dict, p: Profile, sdt, notes: set) -> torch.Tensor
 
 
 def convolution(a: dict, p: Profile, sdt, notes: set) -> torch.Tensor:
+    """Convolution under the profile's accumulator, as unfold plus ``contract`` per group.
+
+    1d and 2d forward convolutions are lowered to matmuls, so the profile's accumulation model
+    applies; transposed and 3d convolutions are summed exactly and a note says the accumulator was not
+    modelled. The bias is added after the output is rounded to storage.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+        notes: set the function adds a note to when the accumulator could not be modelled.
+
+    Returns:
+        The float64 output, rounded to ``sdt``.
+    """
     x, w, bias = a["input"], a["weight"], a["bias"]
     stride, padding, dilation = list(a["stride"]), list(a["padding"]), list(a["dilation"])
     groups, transposed = int(a["groups"]), bool(a["transposed"])
@@ -207,6 +222,17 @@ def _dims(a: dict, key: str = "dim") -> Optional[List[int]]:
 
 
 def reduce_sum(a: dict, p: Profile, sdt, mean: bool) -> torch.Tensor:
+    """``sum`` or ``mean`` over the op's ``dim`` with the profile's accumulator.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+        mean: divide the rounded sum by the element count.
+
+    Returns:
+        The float64 sum (or mean); a mean is not rounded again after the division.
+    """
     x = a["self"]
     dims = _dims(a)
     keep = bool(a.get("keepdim", False))
@@ -229,6 +255,19 @@ def _var_parts(x, dims, correction, keepdim, p, sdt):
 
 
 def var_like(name: str, a: dict, p: Profile, sdt):
+    """``var``, ``std`` or ``var_mean`` with the correction the op asked for.
+
+    The correction comes from ``correction`` when given, else from ``unbiased`` (1 or 0).
+
+    Args:
+        name: ``"var"``, ``"std"`` or ``"var_mean"``.
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The variance, the rounded square root of it for ``std``, or the pair (variance, mean).
+    """
     x = a["self"]
     if "correction" in a and a["correction"] is not None:
         corr = float(a["correction"])
@@ -243,6 +282,16 @@ def var_like(name: str, a: dict, p: Profile, sdt):
 
 
 def layer_norm(a: dict, p: Profile, sdt):
+    """Layer norm with every step (mean, centring, variance, rsqrt, affine) rounded to storage.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The tuple (output, mean, rstd), each float64, as ``native_layer_norm`` returns them.
+    """
     x, shape, w, b, eps = a["input"], list(a["normalized_shape"]), a["weight"], a["bias"], a["eps"]
     dims = list(range(x.dim() - len(shape), x.dim()))
     n = math.prod(shape)
@@ -259,6 +308,16 @@ def layer_norm(a: dict, p: Profile, sdt):
 
 
 def vector_norm(a: dict, p: Profile, sdt):
+    """The 2 norm over the op's ``dim``: squares, accumulated sum and square root, each rounded.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The float64 norm, or None for any order other than 2 (the caller then runs the op exactly).
+    """
     x, order = a["self"], float(a.get("ord", 2))
     if order != 2:
         return None
@@ -268,6 +327,20 @@ def vector_norm(a: dict, p: Profile, sdt):
 
 
 def softmax(a: dict, p: Profile, sdt, log: bool):
+    """Softmax or log softmax along ``dim`` with the profile's rounding.
+
+    A profile with ``nan_to_inf`` (the ANE) shares the mass of a row among its +inf lanes, since NaN
+    arrives here as +inf; other rows take the plain max shifted formulation.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+        log: compute log softmax instead.
+
+    Returns:
+        The float64 result.
+    """
     x, dim = a["self"], int(a["dim"])
     if p.nan_to_inf and not log and bool(torch.isposinf(x).any()):
         # ANE: "softmax puts all mass on a NaN lane" (arXiv 2606.22283 section 3.6); NaN arrives
@@ -290,6 +363,20 @@ def _softmax_plain(x, dim, p, sdt, log=False):
 
 
 def logsumexp(a: dict, p: Profile, sdt):
+    """Logsumexp over ``dim``, max shifted unless the profile overrides it.
+
+    With the ``logsumexp`` override (coremltools#2690) no max shift is applied and a sum that
+    overflows the storage format gives 0, as that runtime does. A non finite max is replaced by 0
+    before the shift.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The float64 result, with the reduced dims dropped unless ``keepdim``.
+    """
     x, dims, keep = a["self"], _dims(a), bool(a.get("keepdim", False))
     if "logsumexp" in p.overrides:
         # coremltools#2690: no max shift; a sum that overflows float16 gives 0.
@@ -309,6 +396,19 @@ ANE_SOFTPLUS_CLIFF = math.log(2.0 ** 15)  # 10.3972; coremltools#2687
 
 
 def softplus(a: dict, p: Profile, sdt):
+    """Softplus with the op's ``beta`` and ``threshold``.
+
+    With the ``softplus`` override the output is 0 wherever ``beta * x`` rounded to storage passes
+    ``ANE_SOFTPLUS_CLIFF``, the cliff that runtime has.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The float64 result (not rounded here).
+    """
     x, beta, thr = a["self"], float(a.get("beta", 1)), float(a.get("threshold", 20))
     bx = x * beta
     out = torch.where(bx > thr, x, torch.log1p(torch.exp(bx)) / beta)
@@ -318,6 +418,19 @@ def softplus(a: dict, p: Profile, sdt):
 
 
 def mish(a: dict, p: Profile, sdt):
+    """Mish, ``x * tanh(softplus(x))``.
+
+    With the ``mish`` override (coremltools#2687) the inner softplus is the profile's own, cliff
+    included, rounded to storage.
+
+    Args:
+        a: the op's arguments by schema name (float64 tensors and scalars).
+        p: the profile whose rounding and accumulation rules are applied.
+        sdt: the storage dtype values are rounded to between steps (None: no rounding).
+
+    Returns:
+        The float64 result (not rounded here).
+    """
     x = a["self"]
     if "mish" in p.overrides:  # coremltools#2687, M5 comment: the softplus cliff inside mish
         return x * torch.tanh(rnd(softplus({"self": x}, p, sdt), sdt, p))

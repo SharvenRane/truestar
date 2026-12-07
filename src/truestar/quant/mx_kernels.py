@@ -141,10 +141,12 @@ class MXLinear(torch.nn.Module):
 
     @property
     def in_features(self) -> int:
+        """The input width."""
         return self.w.codes.shape[1]
 
     @property
     def out_features(self) -> int:
+        """The output width."""
         return self.w.codes.shape[0]
 
     def _apply(self, fn, *args, **kwargs):  # keep the MX weight on the module's device
@@ -155,6 +157,19 @@ class MXLinear(torch.nn.Module):
         return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Quantize the input to the MX format, multiply by the MX weight and add the bias.
+
+        With ``verify``, each new input shape is checked once against the exact product.
+
+        Args:
+            x: the input, last dim ``in_features``.
+
+        Returns:
+            The output in ``x``'s dtype.
+
+        Raises:
+            MXKernelMismatchError: when the check finds the kernel off its bound.
+        """
         from . import mx
         N, K = self.out_features, self.in_features
         shp = x.shape

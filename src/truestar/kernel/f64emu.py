@@ -72,6 +72,9 @@ class SlicedF64Mismatch(AssertionError):
 
 @dataclass
 class SlicedInfo:
+    """What one sliced float64 matmul did: slices and GEMMs used, entries recomputed natively, the worst
+    ratio of its bound to float64's guarantee, and the CPU and modular cross checks when run.
+    """
     slices: int
     gemms: int
     native_entries: int          # entries recomputed as native float64 dot products
@@ -84,6 +87,11 @@ class SlicedInfo:
     modular_miss_log2: float = 0.0
 
     def as_dict(self) -> Dict:
+        """The info as a dict, notes as a list.
+
+        Returns:
+            The dict.
+        """
         return dict(self.__dict__, notes=list(self.notes))
 
 
@@ -91,6 +99,15 @@ _checked_shapes = set()
 
 
 def gamma(n: int, u: float = U64) -> float:
+    """The classic rounding error factor ``n u / (1 - n u)`` of a sum of ``n`` terms.
+
+    Args:
+        n: the term count.
+        u: the unit roundoff (float64's by default).
+
+    Returns:
+        The factor.
+    """
     return n * u / (1 - n * u)
 
 

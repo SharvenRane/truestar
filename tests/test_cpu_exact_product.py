@@ -1,9 +1,13 @@
-"""The CPU contraction contract (kernel/cpu_wide.py): every float64 accumulated sum takes the
-product of two float32 values exactly (operands widened to float64), so its only rounding is the
-add. Checked against the contract written in numpy for compiled kernels with tiling on and off,
-for the shared kernels' float64 accumulators against the exactly rounded sum (math.fsum), and for
-the same bits at every batch size and thread count. The float32 product contract from before, a
-planted error of real bug size, differs on every case."""
+"""The products of the CPU contraction contracts (kernel/cpu_wide.py, kernel/cpu_backend.acc_mode).
+
+The float32 contract (the default from 0.3.1): each product of two float32 values goes into the
+float32 accumulator by one fused multiply add, so the product itself is never rounded (the bits of
+tests/cpu_acc_ref.py). TRUESTAR_CPU_ACC=float64 (0.3.0): every float64 accumulated sum takes the
+product exactly (operands widened to float64), so its only rounding is the add. Checked for
+compiled kernels with tiling on and off under both, for the shared kernels' float64 accumulators
+against the exactly rounded sum (math.fsum), and for the same bits at every batch size and thread
+count. The float32 product contract from before 0.3.0 (a product rounded to float32, then added), a
+planted error of real bug size, differs on every case, and so does the other contract at k >= 33."""
 
 import math
 import os
@@ -16,6 +20,7 @@ os.environ.setdefault("TRUESTAR_CACHE_DIR", tempfile.mkdtemp(prefix="truestar_kc
 np = pytest.importorskip("numpy")
 numba = pytest.importorskip("numba")
 
+import cpu_acc_ref as R  # noqa: E402
 from truestar import kernel as K  # noqa: E402
 
 
@@ -48,19 +53,43 @@ def _model(a, w, exact=True):
 SHAPES = [(1, 7, 40), (3, 33, 5), (8, 130, 96), (64, 70, 64), (5, 257, 33)]
 
 
+def _acc(monkeypatch, acc):
+    if acc == "float64":
+        monkeypatch.setenv("TRUESTAR_CPU_ACC", "float64")
+    else:
+        monkeypatch.delenv("TRUESTAR_CPU_ACC", raising=False)
+
+
+@pytest.mark.parametrize("acc", ["float32", "float64"])
 @pytest.mark.parametrize("tile", ["0", "1"])
 @pytest.mark.parametrize("m,n,kd", SHAPES)
-def test_compiled_contraction_takes_exact_products(monkeypatch, tile, m, n, kd):
+def test_compiled_contraction_takes_exact_products(monkeypatch, tile, m, n, kd, acc):
     monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")      # wide range rows: the bits are the check here
+    _acc(monkeypatch, acc)
     f = K.compile(_matmul(), "cpu")
-    assert "_wide(" in f.art.source or "_sh.contract(" in f.art.source or "_sh.contract32(" in f.art.source
+    src = f.art.source
     a = _wide_range(m, kd, m * 31 + n)
     w = np.random.default_rng(n).standard_normal((n, kd)).astype(np.float32)
     y = f(a=torch.from_numpy(a), w=torch.from_numpy(w)).numpy()
-    want = _model(a, w).astype(np.float32)
+    f64 = _model(a, w).astype(np.float32)
+    f32 = R.matmul_array(a, np.ascontiguousarray(w.T))
     old = _model(a, w, exact=False).astype(np.float32)
-    assert np.array_equal(y.view(np.int32), want.view(np.int32)), (tile, m, n, kd)
+    # the two contracts give other bits on every shape with a k of 33 or more (at k = 5 the 15
+    # sums of the (3, 33, 5) case happen to round alike)
+    differ = kd >= 33
+    if acc == "float32":
+        # one fma32 per product (the plain loop nest, or the float32 tiles of kernel/cpu_mm32.py)
+        assert "_fma32(" in src or "_mm.mm32(" in src
+        assert "_wide(" not in src and "_sh.contract" not in src
+        want = f32
+        assert not differ or not np.array_equal(y.view(np.int32), f64.view(np.int32)), "the float64 contract must differ"
+    else:
+        assert "_wide(" in src or "_sh.contract(" in src or "_sh.contract32(" in src
+        assert "_fma32(" not in src
+        want = f64
+        assert not differ or not np.array_equal(y.view(np.int32), f32.view(np.int32)), "the float32 contract must differ"
+    assert np.array_equal(y.view(np.int32), want.view(np.int32)), (tile, m, n, kd, acc)
     assert not np.array_equal(y.view(np.int32), old.view(np.int32)), "the float32 product contract must differ"
 
 
@@ -88,10 +117,12 @@ def test_shared_kernel_accumulators_are_closer_to_the_exact_sum():
         assert now < 2.0 ** -40, (key, now)
 
 
+@pytest.mark.parametrize("acc", ["float32", "float64"])
 @pytest.mark.parametrize("tile", ["0", "1"])
-def test_rows_keep_their_bits_at_every_batch_size_and_thread_count(monkeypatch, tile):
+def test_rows_keep_their_bits_at_every_batch_size_and_thread_count(monkeypatch, tile, acc):
     monkeypatch.setenv("TRUESTAR_CPU_TILE", tile)
     monkeypatch.setenv("TRUESTAR_VERIFY", "off")
+    _acc(monkeypatch, acc)
     f = K.compile(_matmul(), "cpu")
     a = _wide_range(64, 96, 3)
     w = np.random.default_rng(4).standard_normal((70, 96)).astype(np.float32)

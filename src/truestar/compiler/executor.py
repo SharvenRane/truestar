@@ -240,7 +240,19 @@ def compile_program(program: Program, device: str = "cuda", dtype: str = "float3
             an unsupported block).
         ProgramMismatchError: at a verified call, when an output is over its float64 bar and beyond the bound derived
             from the program (an output within that bound is returned with a TS784 warning).
+    Example:
+        import torch
+        from truestar import compiler, ir
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Tanh()).eval()
+        x = torch.randn(2, 4, generator=torch.Generator().manual_seed(0))
+        cp = compiler.compile_program(ir.import_module(model, (x,)), "cpu", "float32")
+        (y,) = cp([x])
+        assert y.dtype == torch.float32 and torch.allclose(y, model(x), atol=1e-5)
+        assert cp.report.counts()["fallback"] == 0
+        print(cp.report.counts()["kernel"], "kernel(s)")
     """
+    _warm_cpu(device)
     from ..ir.split_import import ProgramChain
     if isinstance(program, ProgramChain):     # nonzero, masked_select: every part compiled (ir/split_import.py)
         from ..ir.split_import import compile_chain
@@ -265,6 +277,18 @@ def compile_program(program: Program, device: str = "cuda", dtype: str = "float3
         cp.auto_graphs = False
     cp.end_to_end = end_to_end
     return cp
+
+
+def _warm_cpu(device) -> None:
+    """On a machine that never built Truestar's shared CPU kernels: start their compiles in worker
+    processes now, while the program is traced and lowered (kernel/cpu_shared.warm_start)."""
+    if str(device).split(":")[0] != "cpu":
+        return
+    try:
+        from ..kernel import cpu_shared
+    except ImportError:         # no numba: the CPU backend refuses later, with its own message
+        return
+    cpu_shared.warm_start()
 
 
 class CompiledExecutor(Executor):
@@ -360,6 +384,7 @@ class CompiledExecutor(Executor):
         self.memory = dict(memory_budget=memory_budget, memory_dims=memory_dims, recompute=recompute)
         self.device = self.options.platform or self.options.device
         self.dtype = self.options.dtype
+        _warm_cpu(device)
         self.verify = verify
         self.allow_fallback = allow_fallback
         self.compile_count = 0

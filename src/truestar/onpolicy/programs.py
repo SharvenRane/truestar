@@ -209,7 +209,7 @@ class PolicyModel:
         rt = torch.from_numpy(np.broadcast_to(np.arange(k, dtype=np.int64), (R, len(rollouts), T, k)).copy())
         for b, r in enumerate(rollouts):
             if r.routes is None:
-                raise ValueError("a rollout without routes cannot be replayed (sampled by a dense model?)")
+                raise ValueError("[TS023] a rollout without routes cannot be replayed (sampled by a dense model?)")
             n = r.routes.shape[1]
             rt[:, b, :n] = torch.from_numpy(r.routes)
         return rt

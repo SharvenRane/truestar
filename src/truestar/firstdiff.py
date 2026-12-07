@@ -87,7 +87,7 @@ def ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         1
     """
     if a.dtype != b.dtype or a.shape != b.shape:
-        raise ValueError("ulp_distance needs two tensors of one dtype and shape")
+        raise ValueError("[TS023] ulp_distance needs two tensors of one dtype and shape")
     ia, ib = ordered_ints(a), ordered_ints(b)
     if a.dtype == torch.float64:  # opposite sign extremes overflow int64: subtract in float64
         big = float(torch.iinfo(torch.int64).max)
@@ -217,7 +217,7 @@ def _logprob_tensors(rows: Sequence[Any]) -> "OrderedDict[str, torch.Tensor]":
         if isinstance(r, list):
             r = {"logprobs": r}
         if not isinstance(r, dict) or "logprobs" not in r:
-            raise ValueError(f"logprob dump row {i} has no 'logprobs'")
+            raise ValueError(f"[TS2272] logprob dump row {i} has no 'logprobs'")
         toks = r.get("tokens", r.get("token_ids"))
         lps = []
         for j, v in enumerate(r["logprobs"]):
@@ -267,7 +267,7 @@ def load_dump(path: str) -> "OrderedDict[str, torch.Tensor]":
             flat = OrderedDict()
             _flatten({str(i): v for i, v in enumerate(obj)}, "", flat)
             return flat
-        raise ValueError(f"{path}: expected a tensor, a dict, a list or a tuple of tensors")
+        raise ValueError(f"[TS2272] {path}: expected a tensor, a dict, a list or a tuple of tensors")
     if ext == ".npz":
         import numpy as np
 
@@ -282,7 +282,7 @@ def load_dump(path: str) -> "OrderedDict[str, torch.Tensor]":
             doc = json.loads(text)
             rows = doc if isinstance(doc, list) else doc.get("sequences", [doc])
         return _logprob_tensors(rows)
-    raise ValueError(f"{path}: unknown dump format {ext!r} (use .safetensors, .pt, .npz, "
+    raise ValueError(f"[TS2272] {path}: unknown dump format {ext!r} (use .safetensors, .pt, .npz, "
                      f".jsonl or .json)")
 
 
@@ -466,17 +466,17 @@ def compare_files(path_a: str, path_b: str, reference: Optional[str] = None,
 
 def run(a) -> int:
     """`truestar firstdiff` (called from truestar.cli). Exit 0 identical, 1 divergent, 2 error."""
-    from .agent import _envelope, dumps, error_to_agent
+    from .agent import _envelope, dumps, error_to_agent, exception_code
 
     try:
         rep = compare_files(a.a, a.b, a.reference, a.order)
     except Exception as exc:  # unreadable file, unknown format
         if a.format == "agent":
-            doc = error_to_agent("TS021", f"{type(exc).__name__}: {exc}", a.a)
+            doc = error_to_agent(*exception_code(exc), a.a)
             doc["command"] = "firstdiff"
             print(dumps(doc))
         else:
-            print(f"error [TS021]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print("error [{}]: {}".format(*exception_code(exc)), file=sys.stderr)
         return 2
     code = 0 if rep.status == "identical" else 1
     doc = _envelope("ok" if code == 0 else "divergent", code)

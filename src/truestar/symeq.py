@@ -1175,6 +1175,9 @@ class _Mode(TorchDispatchMode):
 
 @dataclass
 class EquivResult:
+    """The verdict of a symbolic equivalence check: verdict, code and reason, time, trials, a witness
+    input when they differ, and details.
+    """
     verdict: str
     reason: str
     seconds: float
@@ -1184,6 +1187,11 @@ class EquivResult:
     detail: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
+        """The result as a dict, with the modulus.
+
+        Returns:
+            The dict.
+        """
         d = {"verdict": self.verdict, "code": self.code, "reason": self.reason,
              "seconds": round(self.seconds, 4), "trials": self.trials, "modulus": P}
         if self.witness is not None:

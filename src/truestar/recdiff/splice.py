@@ -398,6 +398,15 @@ def find_layers(model: nn.Module, a: Recording, spec: Optional[str] = None) -> L
         a: run A's recording; every layer must have run exactly once in it.
         spec: None to pick the longest ModuleList or Sequential whose children each ran once;
             a container's name to take its children; or comma separated module names.
+    Example:
+        import torch
+        from truestar import recdiff
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        rec = recdiff.record(model, torch.randn(3, 4))
+        assert recdiff.find_layers(model, rec) == ["0", "1", "2"]
+        print(recdiff.find_layers(model, rec))
     """
     mods = dict(model.named_modules())
 

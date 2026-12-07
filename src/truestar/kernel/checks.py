@@ -56,7 +56,7 @@ def parse(checks) -> FrozenSet[str]:
         elif p in ("bounds", "index"):
             continue
         else:
-            raise ValueError(f"unknown check class {p!r}; use any of {', '.join(CLASSES)}, 'bounds' "
+            raise ValueError(f"[TS2212] unknown check class {p!r}; use any of {', '.join(CLASSES)}, 'bounds' "
                              f"(always on), 'all' or True (nan and div)")
     return frozenset(out)
 

@@ -102,7 +102,13 @@ class KernelFileError(Exception):
 
     Args:
         message: which file and what is wrong with it.
+        code: TS020 (the default) for a file problem, TS021 for an argument that is not one of its
+            choices; kept as ``.code``.
     """
+
+    def __init__(self, message: str, code: str = "TS020"):
+        super().__init__(message)
+        self.code = code
 
 
 # ----------------------------------------------------------------------------- variants
@@ -407,7 +413,7 @@ def task_modes(reference, candidate, inputs, mode: Optional[str] = None) -> str:
     Raises KernelFileError for any other ``mode``.
     """
     if mode not in (None, "train", "eval"):
-        raise KernelFileError(f"MODE must be 'train' or 'eval', not {mode!r}")
+        raise KernelFileError(f"MODE must be 'train' or 'eval', not {mode!r}", code="TS021")
     train = is_train_task(reference) if mode is None else mode == "train"
     set_task_mode(reference, train)
     if train and mode is None:
@@ -623,13 +629,20 @@ def _poison(device: torch.device, nbytes: int) -> None:
     showed through, so a kernel that leaves a tile unwritten came out TS200, TS202 or TS203 under
     the shared GPU suite and TS205 alone. Releasing the cache instead (empty_cache) does not help:
     blocks in a segment that also holds a live tensor stay cached (measured: the planted stale
-    blocks still showed through)."""
+    blocks still showed through).
+
+    A block is added only when no free block it could stand for was taken: the largest free block of
+    the small pool for the 1 KB to 1 MB ones, of the large pool for the last. Adding them on every
+    call (before 12-07) cut a fresh 20 MB segment each time, and the next call took that one too and
+    cut another: 23 calls per triton_mm_fp16 check, reserved memory grew by 460 MB per check, and
+    the GPU suite's kernelcheck file left 43 GB reserved on an L40S, so later tests ran out of memory."""
     if device.type != "cuda":
         return
     torch.cuda.synchronize(device)
     idx = device.index if device.index is not None else torch.cuda.current_device()
     stream = torch.cuda.current_stream(device).cuda_stream
     sizes = []
+    big_small = big_large = 0      # the largest free block taken from each pool
     try:
         for seg in torch.cuda.memory_snapshot():
             if seg.get("device") != idx or seg.get("stream", stream) != stream:
@@ -640,16 +653,28 @@ def _poison(device: torch.device, nbytes: int) -> None:
                 # a request goes to the small pool up to 1 MB; a large pool block of that size or
                 # less serves no request, so no output is carved from it
                 if b.get("state") == "inactive" and s > 0 and (small or s > 2 ** 20):
+                    if small:
+                        # a request over 1 MB goes to the large pool: a free small block of 2 MB (a
+                        # whole free small segment) is taken as 1 MB pieces, or its request would
+                        # split a large block and the large block's own request cut a new segment
+                        big_small = max(big_small, min(s, 2 ** 20))
+                        while s > 2 ** 20:
+                            sizes.append(2 ** 20)
+                            s -= 2 ** 20
+                    else:
+                        big_large = max(big_large, s)
                     sizes.append(s)
     except Exception:  # noqa: BLE001  no snapshot: the added blocks below still go in
         sizes = []
     held = []
     try:
-        for s in sorted(sizes):
+        for s in sorted(sizes, reverse=True):   # largest first: best fit then lands each on its own block
             held.append(torch.empty(s, dtype=torch.uint8, device=device))
         for k in range(10, 21):
-            held.append(torch.empty(2 ** k, dtype=torch.uint8, device=device))
-        held.append(torch.empty(max(2 ** 20, nbytes), dtype=torch.uint8, device=device))
+            if big_small < 2 ** k:
+                held.append(torch.empty(2 ** k, dtype=torch.uint8, device=device))
+        if nbytes > 2 ** 20 and big_large < nbytes:     # up to 1 MB the small pool block above covers it
+            held.append(torch.empty(nbytes, dtype=torch.uint8, device=device))
     except Exception:  # noqa: BLE001  out of memory: poison what was taken
         pass
     for t in held:
@@ -1737,6 +1762,21 @@ def check_kernel(reference: Callable, candidate: Callable, example_inputs, *,
         exceedance: the bounded exceedance policy, or None for the strict bound.
         degeneracy: run the degeneracy check.
         driven: add the driven output variants when ``families`` is on.
+    Example:
+        import torch
+        from truestar.kernelcheck import check_kernel
+
+        def reference(x):
+            return torch.softmax(x, -1)
+
+        def half_softmax(x):
+            return torch.softmax(x.half(), -1).float()
+
+        x = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
+        assert check_kernel(reference, reference, (x,)).status == "ok"
+        report = check_kernel(reference, half_softmax, (x,))     # float16 inside a float32 kernel
+        assert report.status == "divergent" and "TS200" in report.codes
+        print(report.status, report.codes)
     """
     t0 = time.perf_counter()
     base = tuple(example_inputs) if not isinstance(example_inputs, torch.Tensor) \
@@ -2101,7 +2141,7 @@ def cli(a) -> int:
                                   reference_name=os.path.basename(a.reference),
                                   candidate_name=os.path.basename(a.candidate))
         except KernelFileError as exc:
-            failure = ("TS020", str(exc))
+            failure = (exc.code, str(exc))
         except Exception as exc:
             failure = ("TS021", f"{type(exc).__name__}: {exc}")
     if failure is not None:

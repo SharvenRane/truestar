@@ -31,11 +31,41 @@ class _Parser(argparse.ArgumentParser):
     """argparse that raises instead of exiting, so `--format agent` can still emit JSON."""
 
     def error(self, message):
-        raise _UsageError(message)
+        raise _UsageError(_suggest_choice(message), self)
 
 
 class _UsageError(Exception):
-    pass
+    """A usage error, with the parser (command or subcommand) whose usage line fits it."""
+
+    def __init__(self, message, parser=None):
+        super().__init__(message)
+        self.parser = parser
+
+
+def _suggest_choice(message: str) -> str:
+    """An argparse "invalid choice" message with the nearest choices instead of the full list
+    (`truestar chek` -> did you mean 'check'?); the full list stays when nothing is near."""
+    import difflib
+    import re
+
+    m = re.match(r"argument (\S+): invalid choice: '?(.*?)'? \(choose from (.*)\)$", message, re.S)
+    if not m:
+        return message
+    choices = [c.strip().strip("'\"") for c in m.group(3).split(",")]
+    near = difflib.get_close_matches(m.group(2), choices, n=3, cutoff=0.6)
+    if not near:
+        return message
+    return (f"argument {m.group(1)}: invalid choice: {m.group(2)!r}; did you mean "
+            f"{' or '.join(repr(n) for n in near)}?")
+
+
+_EPILOG = """start here:
+  truestar check model.py      check a model (get_model(), get_inputs()) against float64
+  truestar backends            the backends PyTorch can use on this machine
+  truestar explain TS010       what a TS code means and how to fix it
+  truestar COMMAND --help      the flags of one command
+
+guide: https://github.com/SharvenRane/truestar/blob/main/docs/FIRST_TEN_MINUTES.md"""
 
 
 def _load(path: str):
@@ -56,7 +86,8 @@ def _load(path: str):
     for fn in ("get_model", "get_inputs"):
         if not hasattr(mod, fn):
             raise ModelFileError(f"{path} must define {fn}(): get_model() returns an nn.Module, get_inputs() a "
-                                  "tensor or a tuple of forward arguments (see examples/)")
+                                  "tensor or a tuple of forward arguments (an example: "
+                                  "https://github.com/SharvenRane/truestar/blob/main/examples/cpu_check.py)")
     try:
         kwargs = mod.get_kwargs() if hasattr(mod, "get_kwargs") else None
         return mod.get_model(), mod.get_inputs(), kwargs
@@ -86,7 +117,8 @@ def _load_sized(path: str, name: str):
     for fn in ("get_model", "get_inputs"):
         if not hasattr(mod, fn):
             raise ModelFileError(f"{path} must define {fn}(): get_model() returns an nn.Module, get_inputs() a "
-                                  "tensor or a tuple of forward arguments (see examples/)")
+                                  "tensor or a tuple of forward arguments (an example: "
+                                  "https://github.com/SharvenRane/truestar/blob/main/examples/cpu_check.py)")
 
     def takes(fn) -> bool:
         try:
@@ -114,8 +146,13 @@ def _load_sized(path: str, name: str):
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = _Parser(prog="truestar", description="Check ML results against float64 and find where they change across backends and chips.")
-    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
+    from . import __version__
+    from ._commands import SUMMARY
+
+    p = _Parser(prog="truestar", description=SUMMARY,
+                epilog=_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-V", "--version", action="version", version=f"truestar {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_Parser, metavar="COMMAND")
     c = sub.add_parser("check", help="compare a model across every backend on this machine")
     c.add_argument("model", help="python file defining get_model() and get_inputs()")
     c.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
@@ -209,16 +246,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="info: size and entries as JSON; clear: delete every entry; trim: delete least "
                          "recently used entries until the cache is under 90%% of its cap")
     cc.set_defaults(format="agent")
-    k = sub.add_parser("codes", help="list every truestar code as JSON")
-    k.set_defaults(format="agent")
-    ex = sub.add_parser("explain", help="what a TS code means and how to fix it (docs/ERRORS.md)")
-    ex.add_argument("code", nargs="+", help="one or more codes, for example TS861")
-    ex.add_argument("--format", choices=("text", "agent"), default="text",
-                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
-    sw = sub.add_parser("switches", help="the TRUESTAR_* environment switches set here, and what each does "
-                        "to the bits (JSON; docs/SWITCHES.md)")
-    sw.add_argument("--all", action="store_true", help="also list every switch Truestar reads")
-    sw.set_defaults(format="agent")
+    _add_reference_parsers(sub)
     m = sub.add_parser("mcp", help="run the MCP server on stdin/stdout")
     m.add_argument("--impl", choices=("auto", "sdk", "builtin"), default="auto",
                    help="auto uses the official mcp package when installed, else the builtin one")
@@ -319,6 +347,55 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_REFERENCE = ("codes", "explain", "switches", "bugreport")  # answered without building the full parser
+
+
+def _add_reference_parsers(sub) -> None:
+    """`truestar codes`, `explain` and `switches`: read only tables, no torch."""
+    k = sub.add_parser("codes", help="list truestar codes as JSON: code, severity and slug, one per line "
+                       "(--full adds meaning and fix)")
+    k.add_argument("code", nargs="*", help="only these codes (TS010, ts10, 10 or a slug)")
+    k.add_argument("--prefix", help="only codes starting with this, for example TS2 or ts21")
+    k.add_argument("--search", help="only codes whose slug, meaning or fix contains this text (case ignored)")
+    k.add_argument("--full", action="store_true", help="every field: meaning and fix too (about 320 KB "
+                   "for the whole table)")
+    k.set_defaults(format="agent")
+    ex = sub.add_parser("explain", help="what a TS code means and how to fix it (docs/ERRORS.md)")
+    ex.add_argument("code", nargs="+", help="one or more codes, for example TS861")
+    ex.add_argument("--format", choices=("text", "agent"), default="text",
+                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    sw = sub.add_parser("switches", help="the TRUESTAR_* environment switches set here, and what each does "
+                        "to the bits (JSON; docs/SWITCHES.md)")
+    sw.add_argument("--all", action="store_true", help="also list every switch Truestar reads")
+    sw.set_defaults(format="agent")
+    from .bugreport import add_parser as _add_bugreport
+
+    _add_bugreport(sub)
+
+
+def _reference_parser() -> argparse.ArgumentParser:
+    p = _Parser(prog="truestar")
+    _add_reference_parsers(p.add_subparsers(dest="cmd", required=True, parser_class=_Parser))
+    return p
+
+
+def _fast(argv) -> "int | None":
+    """Answers that need no torch: --version and the top level help (both exit through SystemExit(0),
+    as argparse does), and the help on stderr with exit 2 for a bare `truestar`. None means: parse."""
+    from . import _commands
+
+    if argv in (["--version"], ["-V"]):
+        print(f"truestar {_commands.version()}")
+        raise SystemExit(EXIT_OK)
+    if argv in (["-h"], ["--help"]):
+        print(_commands.render_help())
+        raise SystemExit(EXIT_OK)
+    if not argv:
+        print(_commands.render_help(), file=sys.stderr)
+        return EXIT_USAGE
+    return None
+
+
 def _add_profile_parser(sub) -> None:
     """`truestar profile`; kept here so building the parser does not import torch."""
     r = sub.add_parser("profile", help="GPU or CPU time per compiled step, mapped to IR ops and source lines")
@@ -392,20 +469,89 @@ _VALUE_FLAGS = ("--backends", "--json", "--repro-dir", "--top", "--format", "--s
                 "--sweep")
 
 
-def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else list(argv)
+def _vtuple(v: str):
+    import re
+
+    return tuple(int(x) for x in re.findall(r"\d+", v.split("+")[0])[:3])
+
+
+def untested_torch():
+    """(installed torch version, the installed truestar's declared torch range) when the installed
+    torch is outside that range, else None. Read from package metadata, without importing torch;
+    None when either distribution has no metadata (a source checkout on PYTHONPATH)."""
+    import re
+    from importlib import metadata
+
     try:
-        a = _build_parser().parse_args(argv)
+        have = metadata.version("torch")
+        reqs = metadata.requires("truestar") or []
+    except Exception:  # noqa: BLE001  (no metadata: nothing to compare)
+        return None
+    for r in reqs:
+        m = re.match(r"\s*torch(?![\w.-])\s*([^;]*)$", r)
+        if not m:
+            continue
+        spec = m.group(1).strip().strip("()")
+        lo = re.search(r">=\s*([\d.]+)", spec)
+        hi = re.search(r"<\s*([\d.]+)", spec)
+        v = _vtuple(have)
+        if (lo and v < _vtuple(lo.group(1))) or (hi and v >= _vtuple(hi.group(1))):
+            return have, spec
+        return None
+    return None
+
+
+def _warn_untested_torch() -> None:
+    """One line on stderr when torch is outside the range this release declares (pip install
+    --no-deps, or a torch installed after Truestar): the commands still run, untested."""
+    bad = untested_torch()
+    if bad is not None:
+        print(f"truestar: warning: torch {bad[0]} is outside the range this release is tested with "
+              f"({bad[1]}); results are untested (docs/COMPATIBILITY.md)", file=sys.stderr)
+
+
+def main(argv=None) -> int:
+    """The ``truestar`` command line: parse the arguments and run the subcommand.
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        The subcommand's exit code: 0 ok, 1 a finding, 2 a usage error (TS021 for bad arguments).
+    """
+    if argv is None:  # a real command line run: remember an uncaught exception for `truestar bugreport`
+        from .bugreport import install_hook
+
+        install_hook(sys.argv[1:])
+    argv = sys.argv[1:] if argv is None else list(argv)
+    fast = _fast(argv)
+    if fast is not None:
+        return fast
+    build = _reference_parser if argv[0] in _REFERENCE else _build_parser
+    try:
+        a = build().parse_args(argv)
     except _UsageError as exc:
+        from .bugreport import remember
+
+        remember("usage", str(exc), argv, code="TS021")
         if _wants_agent(argv):
             from .agent import dumps, error_to_agent
 
             print(dumps(error_to_agent("TS021", str(exc), _model_arg(argv))))
+        elif not argv:
+            # bare `truestar`: the whole help, with the commands to start from
+            _build_parser().print_help(sys.stderr)
         else:
-            _build_parser().print_usage(sys.stderr)
-            print(f"truestar: error: {exc}", file=sys.stderr)
+            # the usage line of the command that failed (`truestar check` without a model shows
+            # check's usage, not the list of every command)
+            parser = exc.parser if exc.parser is not None else build()
+            parser.print_usage(sys.stderr)
+            print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+            if parser.prog != "truestar":
+                print(f"run '{parser.prog} --help' for every flag", file=sys.stderr)
         return EXIT_USAGE
 
+    _warn_untested_torch()
     if a.cmd == "backends":
         from .backends import available_backends
 
@@ -422,10 +568,11 @@ def main(argv=None) -> int:
     if a.cmd == "probe":
         return _probe(a)
     if a.cmd == "codes":
-        from .agent import code_table
+        from .agent import code_rows, dumps_rows
 
-        print(json.dumps({"codes": code_table()}, indent=2))
-        return EXIT_OK
+        doc = code_rows(a.code, a.prefix, a.search, a.full)
+        print(json.dumps(doc, indent=2) if a.full else dumps_rows(doc))
+        return EXIT_USAGE if doc.get("unknown") else EXIT_OK
     if a.cmd == "explain":
         from .codes import explain
 
@@ -443,8 +590,13 @@ def main(argv=None) -> int:
                 print(f"  meaning: {r['meaning']}")
                 print(f"  fix: {r['fix']}")
             for name in unknown:
-                print(f"{name}: not a truestar code (`truestar codes` lists every code)")
+                print(f"{name}: not a truestar code (`truestar codes --search WORD` finds codes by text)",
+                      file=sys.stderr)
         return EXIT_OK if not unknown else EXIT_USAGE
+    if a.cmd == "bugreport":
+        from .bugreport import run_cli as bugreport_cli
+
+        return bugreport_cli(a)
     if a.cmd == "switches":
         from .switches import SWITCHES, active
 

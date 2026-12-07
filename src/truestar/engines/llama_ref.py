@@ -19,6 +19,9 @@ F64 = torch.float64
 
 @dataclass
 class LlamaConfig:
+    """The shape of a Llama family model: vocabulary, width, layers, heads, KV heads, FFN width, norm
+    eps, rope theta and scale, head width, tied output and context.
+    """
     vocab: int
     dim: int
     n_layers: int
@@ -37,6 +40,11 @@ class LlamaConfig:
             self.head_dim = self.dim // self.n_heads
 
     def as_dict(self) -> Dict[str, Any]:
+        """The config as a dict.
+
+        Returns:
+            The dict.
+        """
         return asdict(self)
 
     @staticmethod
@@ -47,7 +55,7 @@ class LlamaConfig:
         if scaling:
             kind = scaling.get("rope_type", scaling.get("type"))
             if kind not in (None, "default", "linear"):
-                raise ValueError(f"rope scaling {kind!r} is not replayed (default and linear are)")
+                raise ValueError(f"[TS1319] rope scaling {kind!r} is not replayed (default and linear are)")
             scale = float(scaling.get("factor", 1.0)) if kind == "linear" else 1.0
         theta = getattr(cfg, "rope_theta", None)
         if theta is None:
@@ -62,11 +70,32 @@ class LlamaConfig:
 
 
 def rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float, dt=F64) -> torch.Tensor:
+    """RMS norm in ``dt``.
+
+    Args:
+        x: the input.
+        w: the weight.
+        eps: the epsilon.
+        dt: the compute dtype (float64 by default).
+
+    Returns:
+        The output.
+    """
     x = x.to(dt)
     return x * torch.rsqrt((x * x).mean(-1, keepdim=True) + eps) * w.to(dt)
 
 
 def linear(x: torch.Tensor, w: torch.Tensor, dt=F64) -> torch.Tensor:
+    """``x @ w.T`` in ``dt``.
+
+    Args:
+        x: the input.
+        w: the weight.
+        dt: the compute dtype.
+
+    Returns:
+        The output.
+    """
     return x.to(dt) @ w.to(dt).T
 
 
@@ -105,6 +134,16 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_heads: int, n
 
 
 def silu_mul(g: torch.Tensor, u: torch.Tensor, dt=F64) -> torch.Tensor:
+    """``silu(g) * u`` in ``dt`` (the gated FFN's product).
+
+    Args:
+        g: the gate.
+        u: the up projection.
+        dt: the compute dtype.
+
+    Returns:
+        The output.
+    """
     g = g.to(dt)
     return g * torch.sigmoid(g) * u.to(dt)
 
@@ -125,10 +164,19 @@ class Step:
 
     @property
     def key(self) -> str:
+        """The activation key of the step: ``<layer>.<name>``, or the name for a step outside the layers."""
         return f"{self.layer}.{self.name}" if self.layer >= 0 else self.name
 
 
 def steps(cfg: LlamaConfig) -> List[Step]:
+    """The steps of a Llama forward in order, each with the activations it reads and its weight role.
+
+    Args:
+        cfg: the config.
+
+    Returns:
+        The steps.
+    """
     out = [Step("embd", -1, ["ids"], "embed", "embed")]
     for i in range(cfg.n_layers):
         src = "embd" if i == 0 else f"{i - 1}.out"
@@ -157,6 +205,11 @@ def steps(cfg: LlamaConfig) -> List[Step]:
 
 
 def weight_key(step: Step) -> Optional[str]:
+    """The weight a step reads, or None for a step without weights.
+
+    Args:
+        step: the step.
+    """
     if step.role is None:
         return None
     return step.role if step.layer < 0 else f"{step.layer}.{step.role}"
@@ -186,7 +239,7 @@ def run_step(step: Step, cfg: LlamaConfig, W: Dict[str, torch.Tensor], acts: Dic
         return a[0].to(dt) + a[1].to(dt)
     if step.kind == "act":
         return silu_mul(a[0], a[1], dt)
-    raise ValueError(f"unknown step kind {step.kind}")
+    raise ValueError(f"internal error: unknown step kind {step.kind}")
 
 
 def forward(cfg: LlamaConfig, W: Dict[str, torch.Tensor], ids: torch.Tensor,
@@ -202,4 +255,10 @@ def forward(cfg: LlamaConfig, W: Dict[str, torch.Tensor], ids: torch.Tensor,
 
 
 def output_weight(W: Dict[str, torch.Tensor], cfg: LlamaConfig) -> torch.Tensor:
+    """The output projection, or the embedding when the output is tied.
+
+    Args:
+        W: the weights by name.
+        cfg: the config.
+    """
     return W["output"] if "output" in W else W["embed"]

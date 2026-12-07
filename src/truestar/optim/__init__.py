@@ -36,6 +36,12 @@ class Constant:
 
     Args:
         lr: the learning rate (float).
+    Example:
+        from truestar import optim
+
+        sched = optim.Constant(0.01)
+        assert sched(0) == sched(1000) == 0.01
+        print(sched(5))
     """
 
     lr: float
@@ -56,6 +62,14 @@ class WarmupCosine:
         total: step at which the cosine reaches ``final`` (int).
         final: learning rate from ``total`` on (float, default 0.0).
         start: fraction of ``peak`` the warmup starts from (float, default 0.0).
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.WarmupCosine(peak=1.0, warmup=2, total=6)
+        assert sched(0) == 0.0 and sched(1) == 0.5 and sched(2) == 1.0
+        assert math.isclose(sched(4), 0.5) and sched(6) == 0.0
+        print([round(sched(i), 3) for i in range(7)])
     """
 
     peak: float
@@ -85,6 +99,14 @@ class WarmupLinear:
         warmup: number of warmup steps (int).
         total: step at which the decay reaches ``final`` (int).
         final: learning rate from ``total`` on (float, default 0.0).
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.WarmupLinear(peak=1.0, warmup=2, total=6)
+        assert sched(1) == 0.5 and sched(2) == 1.0
+        assert math.isclose(sched(4), 0.5) and sched(6) == 0.0 and sched(9) == 0.0
+        print([sched(i) for i in range(7)])
     """
 
     peak: float
@@ -109,6 +131,12 @@ def constant(lr: float) -> Constant:
         lr: the learning rate (float).
     Returns:
         A Constant schedule.
+    Example:
+        from truestar import optim
+
+        sched = optim.constant(3e-4)
+        assert isinstance(sched, optim.Constant) and sched(0) == sched(10) == 3e-4
+        print(sched(7))
     """
     return Constant(float(lr))
 
@@ -176,6 +204,14 @@ def warmup_linear(peak: float, warmup: int, total: int, final: float = 0.0) -> W
         final: learning rate from ``total`` on (float, default 0.0).
     Returns:
         A WarmupLinear schedule.
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.warmup_linear(0.1, warmup=4, total=8, final=0.01)
+        assert isinstance(sched, optim.WarmupLinear)
+        assert math.isclose(sched(4), 0.1) and math.isclose(sched(8), 0.01)
+        print(round(sched(6), 4))
     """
     return WarmupLinear(float(peak), int(warmup), int(total), float(final))
 
@@ -188,6 +224,21 @@ class StepDecay:
         lr: starting learning rate (float).
         every: number of steps between decays (int, at least 1).
         gamma: factor applied at each decay (float, default 0.1).
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.StepDecay(0.1, every=3, gamma=0.5)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.StepLR(t_opt, step_size=3, gamma=0.5)
+        for step in range(8):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"])
+            t_opt.step()
+            t_sched.step()
+        print([sched(i) for i in range(8)])
     """
 
     lr: float
@@ -206,6 +257,21 @@ class MultiStep:
         lr: starting learning rate (float).
         milestones: steps at which the rate is multiplied by ``gamma``, in ascending order (tuple of ints).
         gamma: factor applied at each milestone (float, default 0.1).
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.MultiStep(0.1, milestones=(2, 5), gamma=0.1)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.MultiStepLR(t_opt, milestones=[2, 5], gamma=0.1)
+        for step in range(7):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"])
+            t_opt.step()
+            t_sched.step()
+        print([sched(i) for i in range(7)])
     """
 
     lr: float
@@ -223,6 +289,21 @@ class Exponential:
     Args:
         lr: starting learning rate (float).
         gamma: factor applied per step (float).
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.Exponential(0.1, gamma=0.9)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.ExponentialLR(t_opt, gamma=0.9)
+        for step in range(5):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"])
+            t_opt.step()
+            t_sched.step()
+        print(round(sched(4), 6))
     """
 
     lr: float
@@ -242,6 +323,21 @@ class Polynomial:
         total: step at which the rate reaches ``final`` (int, at least 1).
         power: exponent of the decay (float, default 1.0).
         final: learning rate from ``total`` on (float, default 0.0).
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.Polynomial(0.1, total=4, power=2.0)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.PolynomialLR(t_opt, total_iters=4, power=2.0)
+        for step in range(6):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"], abs_tol=1e-12)
+            t_opt.step()
+            t_sched.step()
+        print([round(sched(i), 5) for i in range(6)])
     """
 
     lr: float
@@ -264,6 +360,22 @@ class CosineRestarts:
         period: length of the first period in steps (int, at least 1).
         mult: factor each period is longer than the one before (int, default 1, at least 1).
         final: learning rate at the end of a period (float, default 0.0).
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.CosineRestarts(0.1, period=3, mult=2)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(t_opt, T_0=3, T_mult=2)
+        for step in range(12):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"], rel_tol=1e-9, abs_tol=1e-12)
+            t_opt.step()
+            t_sched.step()
+        assert sched(3) == 0.1                   # the first restart
+        print([round(sched(i), 4) for i in range(10)])
     """
 
     lr: float
@@ -306,6 +418,21 @@ class OneCycle:
         three_phase: whether the cycle has a middle phase back down to ``peak / div`` (default False).
     Raises:
         ValueError: when ``anneal`` is not "cos" or "linear", or ``pct_start`` or ``total`` is out of range.
+    Example:
+        import math
+
+        import torch
+        from truestar import optim
+
+        sched = optim.OneCycle(0.1, total=10)
+        p = torch.nn.Parameter(torch.zeros(1))
+        t_opt = torch.optim.SGD([p], lr=0.1)
+        t_sched = torch.optim.lr_scheduler.OneCycleLR(t_opt, max_lr=0.1, total_steps=10, cycle_momentum=False)
+        for step in range(10):
+            assert math.isclose(sched(step), t_opt.param_groups[0]["lr"], rel_tol=1e-9, abs_tol=1e-12)
+            t_opt.step()
+            t_sched.step()
+        print(max(sched(i) for i in range(10)))
     """
 
     peak: float
@@ -352,6 +479,14 @@ class Warmup:
         then: the schedule that follows the warmup.
         steps: number of warmup steps (int).
         start: fraction of ``then(0)`` the warmup starts from (float, default 0.0).
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.Warmup(optim.exponential(1.0, 0.5), steps=4)
+        assert [sched(i) for i in range(4)] == [0.0, 0.25, 0.5, 0.75]
+        assert sched(4) == 1.0 and math.isclose(sched(5), 0.5)       # then the exponential from its own step 0
+        print([sched(i) for i in range(7)])
     """
 
     then: Any
@@ -408,6 +543,14 @@ def multistep(lr: float, milestones, gamma: float = 0.1) -> MultiStep:
         gamma: factor applied at each milestone (float, default 0.1).
     Returns:
         A MultiStep schedule.
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.multistep(1.0, [5, 2], gamma=0.5)       # milestones are sorted
+        assert sched.milestones == (2, 5)
+        assert sched(1) == 1.0 and sched(2) == 0.5 and sched(5) == 0.25
+        print(sched(9))
     """
     ms = tuple(sorted(int(m) for m in milestones))
     return MultiStep(float(lr), ms, float(gamma))
@@ -421,6 +564,14 @@ def exponential(lr: float, gamma: float) -> Exponential:
         gamma: factor applied per step (float).
     Returns:
         An Exponential schedule.
+    Example:
+        import math
+        from truestar import optim
+
+        sched = optim.exponential(1.0, 0.5)
+        assert isinstance(sched, optim.Exponential)
+        assert sched(0) == 1.0 and math.isclose(sched(3), 0.125)
+        print(sched(3))
     """
     return Exponential(float(lr), float(gamma))
 
@@ -438,6 +589,15 @@ def polynomial(lr: float, total: int, power: float = 1.0, final: float = 0.0) ->
         A Polynomial schedule.
     Raises:
         ValueError: when ``total`` is below 1.
+    Example:
+        from truestar import optim
+
+        sched = optim.polynomial(1.0, total=4, final=0.2)
+        assert sched(0) == 1.0 and sched(4) == 0.2 and sched(10) == 0.2
+        try:
+            optim.polynomial(1.0, total=0)
+        except ValueError:
+            print("total 0 is refused")
     """
     if int(total) < 1:
         raise ValueError(f"[TS1807] total must be >= 1, got {total}")
@@ -727,6 +887,17 @@ class Optimizer:
     Args:
         slots: names of the per tensor state slots, a tuple of str (default empty). The subclasses set it as a class
             attribute and add their own fields, such as ``lr``.
+    Example:
+        import torch
+        from truestar import optim
+
+        opt = optim.SGD(lr=0.5)
+        assert isinstance(opt, optim.Optimizer)
+        params = {"w": torch.tensor([1.0, 2.0], dtype=torch.float64)}
+        state = opt.init(params)
+        new, state = opt.update(params, {"w": torch.tensor([1.0, -1.0], dtype=torch.float64)}, state, step=0)
+        assert torch.equal(new["w"], torch.tensor([0.5, 2.5], dtype=torch.float64))
+        print(opt.config()["optimizer"], new["w"])
     """
 
     slots: Tuple[str, ...] = ()
@@ -743,6 +914,13 @@ class Optimizer:
             step: 0 based update number.
         Returns:
             Float: ``lr`` when it is a number, else the schedule evaluated at ``step``.
+        Example:
+            from truestar import optim
+
+            opt = optim.AdamW(lr=optim.step_decay(0.1, every=2, gamma=0.5))
+            assert [opt.lr_at(s) for s in range(5)] == [0.1, 0.1, 0.05, 0.05, 0.025]
+            assert optim.SGD(lr=0.3).lr_at(1000) == 0.3
+            print(opt.lr_at(4))
         """
         return float(self.schedule(step))
 
@@ -776,6 +954,13 @@ class Optimizer:
             params: tree of parameter tensors.
         Returns:
             A dict ``{slot: tree shaped like params}`` of zero tensors in each parameter's dtype and device.
+        Example:
+            import torch
+            from truestar import optim
+
+            state = optim.AdamW(lr=1e-3).init({"w": torch.ones(2, 3)})
+            assert sorted(state) == ["m", "v"] and torch.equal(state["m"]["w"], torch.zeros(2, 3))
+            print(sorted(state))
         """
         return {s: _map(params, lambda t: torch.zeros(self.slot_shape(s, tuple(t.shape)), dtype=t.dtype,
                                                     device=t.device))
@@ -793,6 +978,17 @@ class Optimizer:
             The pair ``(new params, new state)``, trees shaped like the inputs.
         Raises:
             ValueError: when ``grads`` and ``params`` have different tree structures.
+        Example:
+            import torch
+            from truestar import optim
+
+            opt = optim.SGD(lr=0.1)
+            params = {"w": torch.tensor([1.0, 1.0], dtype=torch.float64)}
+            state = opt.init(params)
+            for step in range(2):
+                params, state = opt.update(params, {"w": torch.tensor([1.0, -2.0], dtype=torch.float64)}, state, step)
+            assert torch.allclose(params["w"], torch.tensor([0.8, 1.4], dtype=torch.float64))
+            print(params["w"])
         """
         ps, spec = _leaves(params)
         gs, gspec = _leaves(grads)
@@ -820,6 +1016,14 @@ class Optimizer:
         Returns:
             ``{"optimizer": class name, <field>: value, ...}`` over every field; a schedule field becomes its own
             fields plus ``"schedule": class name``.
+        Example:
+            from truestar import optim
+
+            cfg = optim.SGD(lr=0.1, momentum=0.9).config()
+            assert cfg["optimizer"] == "SGD" and cfg["momentum"] == 0.9
+            cfg = optim.AdamW(lr=optim.constant(1e-3)).config()
+            assert cfg["lr"] == {"lr": 1e-3, "schedule": "Constant"}
+            print(cfg["optimizer"])
         """
         out = {"optimizer": type(self).__name__}
         for f in dataclasses.fields(self):
@@ -1507,6 +1711,16 @@ class ParamGroups(Optimizer):
     Args:
         base: the plain optimizer used for parameters no group matches.
         groups: tuple of ``(pattern, optimizer, lr_scale)`` entries (default empty).
+    Example:
+        from truestar import optim
+
+        opt = optim.param_groups(optim.AdamW(lr=1e-3, weight_decay=0.1), {"*.b": {"weight_decay": 0.0}, "embed.*": {"lr_scale": 0.1}})
+        assert isinstance(opt, optim.ParamGroups)
+        leaf, scale = opt.for_leaf("blocks.0.b")
+        assert leaf.weight_decay == 0.0 and scale == 1.0
+        leaf, scale = opt.for_leaf("embed.w")
+        assert leaf.weight_decay == 0.1 and scale == 0.1
+        print(len(opt.groups))
     """
 
     base: Any

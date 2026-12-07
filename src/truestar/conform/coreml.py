@@ -44,7 +44,8 @@ STRUCTURAL_OPS = {"const", "reshape", "transpose", "expand_dims", "squeeze", "sl
 
 
 class CoreMLBundleError(Exception):
-    pass
+    """A Core ML results bundle cannot be read or is not this battery's (TS1168)."""
+    code = "TS1168"
 
 
 # ----------------------------------------------------------------------------- the battery
@@ -128,6 +129,14 @@ def _StaticEncoder(layer, B, T):
 
 
 def input_hash(x) -> str:
+    """SHA-256 of the input tensor's bytes.
+
+    Args:
+        x: the CPU tensor.
+
+    Returns:
+        The hex digest.
+    """
     return hashlib.sha256(np.ascontiguousarray(x.numpy()).tobytes()).hexdigest()
 
 
@@ -257,6 +266,9 @@ def collect(path: str, models=MODELS, precisions=PRECISIONS, units=UNITS, reps: 
 
 @dataclass
 class RunVerdict:
+    """The verdict on one Core ML run (``float32``, ``float16``, ``beyond_float16`` or ``failed``), with
+    its error metrics, the compute plan's placement and the issues raised as (code, message).
+    """
     run: str
     model: str
     precision: str
@@ -267,12 +279,29 @@ class RunVerdict:
     issues: List[Tuple[str, str]] = field(default_factory=list)
 
     def as_dict(self):
+        """The verdict as a dict, issues as code and message dicts.
+
+        Returns:
+            The dict.
+        """
         return {"run": self.run, "model": self.model, "precision": self.precision, "units": self.units,
                 "verdict": self.verdict, "metrics": self.metrics, "placement": self.placement,
                 "issues": [{"code": c, "message": m} for c, m in self.issues]}
 
 
 def load_summary(path: str) -> Dict:
+    """Read and validate a bundle's ``summary.json``.
+
+    Args:
+        path: the bundle directory or the summary file.
+
+    Returns:
+        The summary.
+
+    Raises:
+        CoreMLBundleError: TS1168 when the file cannot be read, is not a Core ML battery summary, or
+            comes from another battery version or seed.
+    """
     f = os.path.join(path, "summary.json") if os.path.isdir(path) else path
     try:
         with open(f, encoding="utf-8") as fh:
@@ -293,6 +322,15 @@ def _rel(a: np.ndarray, ref: np.ndarray) -> float:
 
 
 def placement(row: Dict) -> Dict:
+    """Where the compute plan put a run's compute operations against the units it asked for.
+
+    Args:
+        row: the run's summary row, with ``units`` and the planned ``ops``.
+
+    Returns:
+        A dict: ops per preferred unit, the compute op count, how many went off the requested units,
+        how many of those the requested unit supports, and their op names.
+    """
     ops = [o for o in row.get("ops") or [] if o.get("op") not in STRUCTURAL_OPS]
     counts: Dict[str, int] = {}
     for o in ops:
@@ -305,6 +343,22 @@ def placement(row: Dict) -> Dict:
 
 
 def judge(name: str, row: Dict, y: np.ndarray, refs: Dict[str, np.ndarray]) -> RunVerdict:
+    """Judge one Core ML run against float64 and the compute plan.
+
+    A run past a factor of the ``sim:ieee-f16`` error (or with a non finite value) is
+    ``beyond_float16`` (TS1163); past the float32 band it is ``float16`` (TS1162 when the program was
+    FLOAT32). Unequal repeated predictions add TS1167, a missing compute plan TS1165, and ops planned
+    off the requested units TS1160 or TS1161.
+
+    Args:
+        name: the run name.
+        row: the run's summary row.
+        y: the run's output.
+        refs: the reference outputs (``f64``, ``f32``, ``sim16``, ``simacc``).
+
+    Returns:
+        The ``RunVerdict``; ``failed`` with TS1164 when the output has the wrong size.
+    """
     rv = RunVerdict(name, row["model"], row["precision"], row["units"], "float32")
     f64 = refs["f64"]
     if y.size != f64.size:
@@ -388,10 +442,28 @@ ERROR_CODES = {"TS1163", "TS1164", "TS1166"}
 
 
 def is_finding(verdicts, top) -> bool:
+    """True when there are top level issues or any run carries an error code.
+
+    Args:
+        verdicts: the run verdicts.
+        top: the top level (code, message) issues.
+
+    Returns:
+        Whether the check found something.
+    """
     return bool(top) or any(c in ERROR_CODES for v in verdicts for c, _ in v.issues)
 
 
 def to_text(verdicts, top) -> str:
+    """The check for a terminal: top level issues, then per run its verdict, error and placement.
+
+    Args:
+        verdicts: the run verdicts.
+        top: the top level (code, message) issues.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines = ["truestar conform coreml: saved Core ML runs against float64, float32, sim:ieee-f16 and the "
              "compute plan's placement"]
     for c, msg in top:
@@ -410,6 +482,14 @@ def to_text(verdicts, top) -> str:
 
 
 def main(argv=None) -> int:
+    """Command line entry on a Mac: ``collect`` the Core ML battery into a directory.
+
+    Args:
+        argv: the arguments; None reads ``sys.argv``.
+
+    Returns:
+        0.
+    """
     import argparse
     ap = argparse.ArgumentParser(prog="python -m truestar.conform.coreml",
                                  description="collect the Core ML battery on a Mac (then: truestar conform coreml DIR)")

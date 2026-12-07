@@ -143,7 +143,7 @@ def test_verify_cli_needs_a_candidate_or_compile(tmp_path):
                    "    return [torch.ones(2)]\n")
     p = _cli("verify", str(ref), "--format", "agent")
     assert p.returncode == 2
-    assert json.loads(p.stdout)["issues"][0]["code"] == "TS020"
+    assert json.loads(p.stdout)["issues"][0]["code"] == "TS021"   # an argument missing, not a broken file
 
 
 def test_run_protocol_shape_mismatch_and_crash_fail():
@@ -583,7 +583,7 @@ def test_records_never_run_a_model_file_outside_their_folder(tmp_path):
         doc["model_file"] = bad
         bits.write_text(json.dumps(doc))
         p = _cli("bits", "check", str(bits))
-        assert p.returncode == 2 and "UnsafePath" in p.stderr, p.stderr[-500:]
+        assert p.returncode == 2 and "[TS2261]" in p.stderr, p.stderr[-500:]  # UnsafePath carries its code
     M.record(str(m), str(rec / "src.tsmig"), "cpu", truestar=False)
     meta_p = rec / "src.tsmig" / "meta.json"
     meta = json.loads(meta_p.read_text())

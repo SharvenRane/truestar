@@ -286,6 +286,17 @@ def test_sources(tmp_path):
     assert list(first) == ["a"] and first["a"].tolist() == [1, 2] and first["a"].dtype == np.int64
     lines = LinesSource(str(p), skip_empty=False)
     assert len(lines) == 4 and lines[1] == ""
+    crlf = tmp_path / "crlf.txt"            # a text mode write on Windows: blank line is "\r\n"
+    crlf.write_bytes(b"one\r\ntwo\r\n\r\nthree\r\n")
+    cl = LinesSource(str(crlf))
+    assert len(cl) == 3 and [cl[i] for i in range(3)] == ["one", "two", "three"]
+    assert len(LinesSource(str(crlf), skip_empty=False)) == 4
+    cl.close()
+    with LinesSource(str(crlf)) as cm:     # close releases the handle so the file can be removed
+        assert cm[0] == "one"
+    assert cm._fh is None
+    os.remove(str(crlf))
+    assert cm._fh is None and not crlf.exists()
     with pytest.raises(DataError, match="TS1381"):
         ArraySource(np.zeros(3), np.zeros(4))
     with pytest.raises(DataError, match="TS1381"):

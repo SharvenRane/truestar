@@ -28,6 +28,11 @@ def executor_unavailable(exc: BaseException) -> bool:
 
 
 def add_parser(sub) -> None:
+    """Register the ``serve`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     p = sub.add_parser("serve", help="a small LLM server whose answers do not change with batching, prefix "
                                      "caching or chunked prefill (OpenAI compatible subset)")
     p.add_argument("--preset", default="tiny", choices=("tiny", "bench"), help="model built from a config in code")
@@ -72,6 +77,16 @@ def _buckets(a):
 
 
 def run(a) -> int:
+    """Run ``truestar serve``: check the guarantee with ``--check``, else serve HTTP until interrupted.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        The exit code: 0 after a clean shutdown, 2 for bad decode buckets (TS1439), a checkpoint that
+        cannot be loaded or an executor that is unavailable (TS1407). With ``--check`` the code of the
+        check.
+    """
     from .buckets import BucketError
     from .model import TinyLM, config
 

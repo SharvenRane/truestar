@@ -222,6 +222,11 @@ class ProgramChecks:
 
     @property
     def cp(self):
+        """The compiled program these checks belong to.
+
+        Raises:
+            ReferenceError: when the program no longer exists.
+        """
         cp = self._cp()
         if cp is None:
             raise ReferenceError("the compiled program of these sentinels no longer exists")
@@ -348,6 +353,13 @@ class ProgramChecks:
         return slot
 
     def begin(self, rt, args: Sequence[torch.Tensor]) -> None:
+        """Start a call: take a flag buffer, zero it, point every checked step at its slot and check the
+        parameters once.
+
+        Args:
+            rt: the runtime.
+            args: the call's inputs.
+        """
         slot = self._buffer()
         self.slot = slot
         self.flags = slot[0]

@@ -876,6 +876,9 @@ constant returned as it is) or that shares its storage with an earlier output is
 inside the graph, into memory of that pool. Each such slot holds at most twice a copying slot's
 memory; the peak of the measured Mixtral rows went down (no separate slot buffers beside the first
 recording's pool). `own_pool_slots` and `slot_copied` count them (tests/test_graph_own_pool.py).
+Since 2026-12-06 a program whose whole working set is at most 64 MiB (`OWN_POOL_SMALL`) takes slots
+of their own as well, whatever its outputs: a decode step returns a few KiB, and the copy into a
+slot's buffers was one launch of 1.7 to 3.5 us per call of a 230 to 290 us decode block on an L40S.
 
 **A graphed training step's batch, read where it is (2026-12-05).** `CompiledTrainStep(graph=True)`
 copied every batch tensor into the graph's own buffer on each replay: two 16 MB copies, 69 us of a

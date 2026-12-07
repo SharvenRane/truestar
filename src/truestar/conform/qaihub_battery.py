@@ -74,17 +74,36 @@ def _conv(p: _Param, i: int, o: int, stride: int = 1, gain: float = 1.0) -> nn.C
 
 
 class BatteryMLP(nn.Module):
+    """The MLP of the float battery: 512 to 1024 (GELU), 1024 to 1024 (ReLU), 1024 to 10.
+
+    Args:
+        p: the seeded parameter source.
+    """
     def __init__(self, p: _Param):
         super().__init__()
         self.fc1, self.fc2, self.fc3 = _linear(p, 512, 1024), _linear(p, 1024, 1024, 1.4), _linear(p, 1024, 10)
 
     def forward(self, x):
+        """Run the MLP.
+
+        Args:
+            x: the ``[batch, 512]`` input.
+
+        Returns:
+            The taps (after GELU, after ReLU, output).
+        """
         h1 = torch.nn.functional.gelu(self.fc1(x))
         h2 = torch.relu(self.fc2(h1))
         return h1, h2, self.fc3(h2)
 
 
 class BatteryConv(nn.Module):
+    """The conv net of the float battery: a stem, two residual blocks around a stride 2 conv, global
+    average pool and a linear head to 10 classes.
+
+    Args:
+        p: the seeded parameter source.
+    """
     def __init__(self, p: _Param):
         super().__init__()
         self.stem = _conv(p, 3, 32, gain=1.4)
@@ -94,6 +113,14 @@ class BatteryConv(nn.Module):
         self.head = _linear(p, 64, 10, gain=3.0)
 
     def forward(self, x):
+        """Run the conv net.
+
+        Args:
+            x: the ``[batch, 3, 64, 64]`` input.
+
+        Returns:
+            The taps (stem, block 1, down, block 2, pooled, output).
+        """
         s = torch.relu(self.stem(x))
         b1 = torch.relu(s + self.b1b(torch.relu(self.b1a(s))))
         d = torch.relu(self.down(b1))
@@ -117,6 +144,14 @@ class BatteryEncoder(nn.Module):
                 n.bias.copy_(p((d,), 0.1))
 
     def forward(self, x):
+        """Run the encoder layer with explicit attention.
+
+        Args:
+            x: the ``[batch, tokens, width]`` input.
+
+        Returns:
+            The taps (attention probabilities, attention output, first norm, layer output).
+        """
         B, T, D = x.shape
         hd = D // self.h
 
@@ -133,11 +168,22 @@ class BatteryEncoder(nn.Module):
 
 
 class FloatBattery(nn.Module):
+    """The ``float`` battery model: the MLP, the conv net and the encoder side by side, every tap an output."""
     def __init__(self):
         super().__init__()
         self.mlp, self.conv, self.enc = BatteryMLP(_Param(1)), BatteryConv(_Param(2)), BatteryEncoder(_Param(3))
 
     def forward(self, x_mlp, x_conv, x_enc):
+        """Run the three networks.
+
+        Args:
+            x_mlp: the MLP input.
+            x_conv: the conv net input.
+            x_enc: the encoder input.
+
+        Returns:
+            Every tap, in the order of ``FLOAT_TAPS``.
+        """
         return (*self.mlp(x_mlp), *self.conv(x_conv), *self.enc(x_enc))
 
 
@@ -150,10 +196,19 @@ CASES = ("mlp", "conv", "enc", "int8")
 
 
 def case_of(tap: str) -> str:
+    """The network a tap belongs to: the part before the first dot (``mlp``, ``conv``, ``enc``, ``int8``).
+
+    Args:
+        tap: the tap name.
+
+    Returns:
+        The case name.
+    """
     return tap.split(".", 1)[0]
 
 
 def float_model() -> FloatBattery:
+    """The ``float`` battery model with its seeded weights, in eval mode."""
     return FloatBattery().eval()
 
 
@@ -170,6 +225,14 @@ def calibration_inputs() -> np.ndarray:
 
 
 def input_hash(arrs: Dict[str, np.ndarray]) -> str:
+    """SHA-256 over the battery version and, per input name (sorted), the dtype, shape and bytes.
+
+    Args:
+        arrs: the input arrays by name.
+
+    Returns:
+        The hex digest.
+    """
     h = hashlib.sha256(f"v{BATTERY_VERSION}".encode())
     for k in sorted(arrs):
         a = np.ascontiguousarray(arrs[k])
@@ -278,6 +341,14 @@ def int8_float_reference(arrs: Optional[Dict[str, np.ndarray]] = None) -> Dict[s
 
 
 def int8_steps(params: Optional[Dict] = None) -> Dict[str, float]:
+    """The output quantization step (scale) of each INT8 layer, keyed by tap.
+
+    Args:
+        params: the INT8 parameters; None computes them with ``int8_params``.
+
+    Returns:
+        The step per tap of ``INT8_TAPS``.
+    """
     P = params or int8_params()
     return {t: L["sy"] for t, L in zip(INT8_TAPS, P["layers"])}
 
@@ -304,6 +375,14 @@ def _onnx_name(tap: str) -> str:
 
 
 def tap_of_output(name: str) -> str:
+    """The tap name of an ONNX output name (``__`` back to ``.``).
+
+    Args:
+        name: the ONNX output name.
+
+    Returns:
+        The tap name.
+    """
     return name.replace("__", ".")
 
 
@@ -387,4 +466,12 @@ def int8_tflite_bytes() -> bytes:
 
 
 def tap_names(model: str) -> List[str]:
+    """The taps of a battery model.
+
+    Args:
+        model: ``"float"`` or ``"int8"``.
+
+    Returns:
+        ``FLOAT_TAPS`` for ``float``, else ``INT8_TAPS``, as a list.
+    """
     return list(FLOAT_TAPS if model == "float" else INT8_TAPS)

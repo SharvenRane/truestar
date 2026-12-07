@@ -77,6 +77,11 @@ def checked_here(key: str) -> bool:
 
 
 def mark_checked(key: str) -> None:
+    """Note that a verified call of this process wrote or rechecked the record of ``key``.
+
+    Args:
+        key: the program record key.
+    """
     _checked_here.add(key)
 
 
@@ -86,6 +91,7 @@ def forget_process() -> None:
 
 
 def enabled() -> bool:
+    """False when TRUESTAR_COMPILE_CACHE is 0, off, false or no (any case), True otherwise."""
     return os.environ.get("TRUESTAR_COMPILE_CACHE", "1").strip().lower() not in ("0", "off", "false", "no")
 
 
@@ -99,19 +105,26 @@ def keying() -> str:
 
 
 def root() -> Path:
+    """The cache directory: kernel.compiler.cache_dir(), TRUESTAR_CACHE_DIR or ``~/.cache/truestar/kernels``."""
     from .kernel.compiler import cache_dir
     return cache_dir()
 
 
 def programs_dir() -> Path:
+    """The directory of the program records, ``programs`` under the cache root."""
     return root() / "programs"
 
 
 def triton_dir() -> Path:
+    """The directory for Triton's compiled binaries, ``triton/bin`` under the cache root."""
     return root() / "triton" / "bin"
 
 
 def max_bytes() -> int:
+    """The cache size cap in bytes: TRUESTAR_CACHE_MAX_MB (default 4096) times 2**20.
+
+    A value that does not parse as a number falls back to 4096 MiB.
+    """
     try:
         return int(float(os.environ.get("TRUESTAR_CACHE_MAX_MB", DEFAULT_MAX_MB)) * 2 ** 20)
     except ValueError:
@@ -156,6 +169,16 @@ def source_digest() -> str:
 
 
 def environment(device: str) -> Dict[str, Any]:
+    """The versions and hardware a program record depends on.
+
+    Args:
+        device: the compile device; for "cuda", "gpu", "rocm" or "hip" with CUDA available, the
+            GPU name, compute capability, multiprocessor count and driver version are added.
+
+    Returns:
+        A dict with the record format, Truestar version, source digest, codegen and tune versions,
+        torch, CUDA and Triton versions (Triton None when it is not installed).
+    """
     import torch
     from . import __version__
     from .kernel import compiler as KC, tune
@@ -208,8 +231,10 @@ def program_hash(prog) -> str:
     """ir.serialize.program_hash (structure and weights), memoized per Program object while its
     nodes and weights are unchanged (an in place edit of a weight bumps its version counter)."""
     hit = _hash_memo.get(id(prog))
-    if hit is not None and hit[0]() is prog and hit[1] == _identity(prog):
-        return hit[2]
+    if hit is not None:
+        ref, ident, digest = hit
+        if ref() is prog and ident == _identity(prog):     # a weak reference: a dropped Program is freed
+            return digest
     from .ir.serialize import program_hash as ph
     h = ph(prog)
     remember_hash(prog, h)
@@ -251,6 +276,11 @@ def tensor_digest(ts: Iterable[Any]) -> str:
     return h.hexdigest()
 
 
+def _cpu_acc() -> str:
+    from .kernel import cpu_backend
+    return cpu_backend.acc_mode()
+
+
 def _flags() -> Dict[str, Any]:
     import torch
     from .kernel import verify
@@ -273,6 +303,15 @@ def _flags() -> Dict[str, Any]:
             "multi_output": os.environ.get("TRUESTAR_MULTI_OUTPUT"),
             # the CPU loop nests on or off: on, a CPU program groups an optimizer update into one kernel
             "cpu_tile": os.environ.get("TRUESTAR_CPU_TILE"),
+            # padded feeds on or off: another set of CPU kernels, the same bits (compiler/lower.py _pad_feeds)
+            "cpu_pad_feed": os.environ.get("TRUESTAR_CPU_PAD_FEED"),
+            # 1 x 1 conv weights in blocks on or off: other CPU kernels, the same bits (compiler/conv_rules.py)
+            "cpu_ds_blocks": os.environ.get("TRUESTAR_CPU_DS_BLOCKS"),
+            # the CPU max pool form on or off: another CPU kernel, the same bits (kernel/cpu_backend.py emit_pool)
+            "cpu_pool": os.environ.get("TRUESTAR_CPU_POOL"),
+            # the CPU contraction contract (kernel/cpu_backend.acc_mode): float32 accumulators (the
+            # default) or the float64 contract, other kernels and other bits
+            "cpu_acc": _cpu_acc(),
             "attention_lse": os.environ.get("TRUESTAR_ATTENTION_LSE"),
             # float32 attention products: split float16 (x3, default) or IEEE FMA, other kernels and bits
             "attention_f32": os.environ.get("TRUESTAR_ATTENTION_F32"),
@@ -280,6 +319,7 @@ def _flags() -> Dict[str, Any]:
             "view_fusion": os.environ.get("TRUESTAR_VIEW_FUSION"),
             "row_outputs": os.environ.get("TRUESTAR_ROW_OUTPUTS"),
             "fuse_skip": os.environ.get("TRUESTAR_FUSE_SKIP"),
+            "row_joins": os.environ.get("TRUESTAR_ROW_JOINS"),
             "row_fusion": os.environ.get("TRUESTAR_ROW_FUSION"),
             # default on (2026-11-29): unset reads as "1", so programs cached when unset meant off miss
             "native_conv_grad": os.environ.get("TRUESTAR_NATIVE_CONV_GRAD", "1"),
@@ -296,6 +336,11 @@ def _flags() -> Dict[str, Any]:
             # copying reshape: other layout steps and kernels
             "source_order": os.environ.get("TRUESTAR_SOURCE_ORDER", "1"),
             "cast_order": os.environ.get("TRUESTAR_CAST_ORDER", "1"),
+            # zero padded sums of dq, dk and dv read as a view of the stacked result: other steps
+            "zero_cat_view": os.environ.get("TRUESTAR_ZERO_CAT_VIEW", "1"),
+            # float32 x3 attention backward on the stored score gradient schedule: other bits
+            "attention_x3_stored": os.environ.get("TRUESTAR_ATTENTION_X3_STORED", "1"),
+            "ce_grad_cast": os.environ.get("TRUESTAR_CE_GRAD_CAST", "1"),
             "view_store": os.environ.get("TRUESTAR_VIEW_STORE", "1"),
             "scatter_order": os.environ.get("TRUESTAR_SCATTER_ORDER", "position"),
             # decode step fusions (twin contractions, row statistic prologues): another set of kernels
@@ -318,6 +363,7 @@ def _flags() -> Dict[str, Any]:
                                                   "TRUESTAR_METAL_ATT_GROUP", "TRUESTAR_METAL_ATT_TILE")],
             # the optimizer update inside the weight gradient kernel on or off (compiler/lower.py)
             "wgrad_update": os.environ.get("TRUESTAR_WGRAD_UPDATE"),
+            "conv_tail": os.environ.get("TRUESTAR_CONV_TAIL"),
             # programmatic dependent launch: other launches, other kernel binaries (kernel/compiler.py)
             "pdl": os.environ.get("TRUESTAR_PDL")}
 
@@ -520,6 +566,15 @@ def load(key: str) -> Optional[Dict[str, Any]]:
 
 
 def store(key: str, body: Dict[str, Any]) -> None:
+    """Write the record of ``key`` atomically (temporary file, then replace) and trim the cache once.
+
+    The body is stored with ``key`` and a ``created`` time added, wrapped with the format version
+    and the sha256 of the body.
+
+    Args:
+        key: the program record key, also the file name.
+        body: the record content.
+    """
     d = programs_dir()
     d.mkdir(parents=True, exist_ok=True)
     body = dict(body, key=key, created=time.time())
@@ -550,10 +605,14 @@ def replace(tmp: Path, path: Path, tries: int = 20) -> None:
 
 
 class Stats:
+    """Counters of this process's compile cache use: hits, misses, rejected, stores, mismatched,
+    evicted and rechecks.
+    """
     def __init__(self):
         self.reset()
 
     def reset(self):
+        """Set every counter to 0."""
         self.hits = self.misses = self.rejected = self.stores = self.mismatched = 0
         self.evicted = 0
         self.rechecks = 0       # a record from another process, verified again and found equal
@@ -599,6 +658,13 @@ def _entries(base: Path) -> List[Tuple[float, int, Path]]:
 
 
 def info() -> Dict[str, Any]:
+    """Summary of the cache for ``truestar cache info``.
+
+    Returns:
+        A dict with the directory, whether the cache is enabled, the Triton binary directory, the
+        total and maximum bytes, the record format and the count and bytes per entry kind (programs,
+        triton binaries, tuned configs, kernel sources).
+    """
     base = root()
     ents = _entries(base)
     kinds: Dict[str, List[int]] = {}

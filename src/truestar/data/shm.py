@@ -41,13 +41,13 @@ class _Lease(np.ndarray):
     so numpy keeps it in the base chain of every view instead of collapsing past it."""
 
 
-class NotShareable(Exception):
+class _NotShareable(Exception):
     pass
 
 
 def plan(batch: Any) -> Tuple[Any, int, list]:
     """(spec, bytes needed, [(offset, array)]) of a batch made of tuples, dicts and numeric arrays;
-    raises NotShareable for anything else."""
+    raises _NotShareable for anything else."""
     leaves: list = []
     total = 0
 
@@ -62,7 +62,7 @@ def plan(batch: Any) -> Tuple[Any, int, list]:
             total += -(-b.nbytes // ALIGN) * ALIGN
             leaves.append((off, b))
             return ("a", off, b.dtype.str, b.shape)
-        raise NotShareable
+        raise _NotShareable
 
     spec = walk(batch)
     return spec, total, leaves
@@ -137,7 +137,7 @@ def put(batch: Any, name: Optional[str], size: int, keep: int):
     their place in the slot (built there under ``filling``) are not copied."""
     try:
         spec, total, leaves = plan(batch)
-    except NotShareable:
+    except _NotShareable:
         return ("obj", batch, None)
     if name is None or total > size:
         return ("obj", batch, total)
@@ -215,11 +215,21 @@ class Ring:
         self.created = 0
 
     def grow(self, need: Optional[int]) -> None:
+        """Raise the slot size to fit ``need`` bytes, in 64 KiB steps.
+
+        Args:
+            need: the bytes, or None.
+        """
         if need:
             with self.lock:
                 self.size = max(self.size, -(-need // 65536) * 65536)
 
     def acquire(self) -> Optional[_Slot]:
+        """A free shared memory slot of the current size, or a new one.
+
+        Returns:
+            The slot, or None when the ring is closed, has no size yet, or shared memory is unavailable.
+        """
         with self.lock:
             if self.closed or self.size == 0:
                 return None
@@ -242,6 +252,11 @@ class Ring:
         return s
 
     def release(self, s: Optional[_Slot]) -> None:
+        """Return a slot; it is destroyed when the ring is closed, the slot is too small or enough are kept.
+
+        Args:
+            s: the slot, or None.
+        """
         if s is None:
             return
         with self.lock:
@@ -265,10 +280,12 @@ class Ring:
         return _build(spec, lease)
 
     def names(self) -> list:
+        """The names of every live slot."""
         with self.lock:
             return list(self.slots)
 
     def close(self) -> None:
+        """Close the ring and destroy every slot."""
         with self.lock:
             self.closed = True
             slots, self.slots, self.free = list(self.slots.values()), {}, []

@@ -74,6 +74,14 @@ def parse_bytes(v) -> int:
 
 
 def fmt_bytes(n: float) -> str:
+    """A byte count for people: GiB, MiB or KiB with two decimals, else whole bytes; the sign kept.
+
+    Args:
+        n: the bytes.
+
+    Returns:
+        The text.
+    """
     sign = "-" if n < 0 else ""
     n = abs(n)
     for unit, scale in (("GiB", 2 ** 30), ("MiB", 2 ** 20), ("KiB", 2 ** 10)):
@@ -158,7 +166,7 @@ def _step_io(step, with_check: bool) -> Tuple[List[int], List[int]]:
     elif isinstance(s, R.LoopStep):
         reads, writes = list(s.carried) + list(s.captures), list(s.outs)
     else:
-        raise IRError(f"the memory planner does not know step kind {type(s).__name__}")
+        raise IRError(f"internal error: the memory planner does not know step kind {type(s).__name__}")
     if with_check and s.check is not None:
         reads += [slot for _, _, slot, const in s.check.ext if slot is not None and const is None]
     return reads, writes
@@ -187,6 +195,12 @@ class Schedule:
     # -1, the donated one goes first, its donated root or None); such a step has no entry in the four
     # one output tables above. No input position is given to two outputs.
     inplace_multi: Dict[int, Tuple[Tuple[int, int, bool, Optional[int]], ...]] = field(default_factory=dict)
+    # steps whose in place write over a program input is for a donated call only, never for an
+    # ``update=`` target: a product with an epilogue (the residual add after a projection) writes
+    # over its residual when the call donates it or when it is an intermediate; the caller's
+    # update target is written only by an index_copy of it or an elementwise kernel, as update=
+    # promises (CompiledProgram.__call__)
+    donate_only: Set[int] = field(default_factory=set)
 
 
 class _Union:
@@ -244,12 +258,35 @@ def _update_epilogue(ck) -> bool:
                                                              and getattr(ck, "_lib_form", None) is None)
 
 
+def _product_epilogue(ck) -> bool:
+    """A one output contraction kernel (a product with its epilogue, such as ``R + (x @ W.T + b)``,
+    the residual add after an attention or MLP output projection) on the Triton launch or the
+    library slot. Only the epilogue loads a buffer at the output's own index: the product's
+    operands are loaded along K, so the index rule below never offers them. Each output tile is
+    stored by one program after its K loop (with split K: by the pass that adds the partials,
+    triton_backend.gen_contraction), and that program loads its own tile of the epilogue buffer
+    before it stores it; Lumen's GEMM and GEMV read the residual of an element before they store
+    that element, and time their candidates into a scratch buffer, never into the residual
+    (lumen/gemm_f32.matmul). So the output may take the epilogue buffer's storage. The arithmetic
+    is the same launch on the same values: the bits do not move."""
+    art = getattr(ck, "art", None)
+    return getattr(art, "backend", None) == "triton" and getattr(getattr(art, "plan", None), "kind", None) == "contraction"
+
+
+def product_epilogue_only(ck) -> bool:
+    """True when ``elementwise_inputs`` offers an input of this kernel only through
+    ``_product_epilogue`` (a one output contraction that is not an optimizer update epilogue)."""
+    k = ck.kernel
+    return (len(k.outputs) == 1 and kir.contains_reduce(k.outputs[0].expr) and not _update_epilogue(ck)
+            and _product_epilogue(ck))
+
+
 def _elementwise_inputs(ck) -> List[int]:
     k = ck.kernel
     if len(k.outputs) != 1:
         return []
     o = k.outputs[0]
-    if kir.contains_reduce(o.expr) and not _update_epilogue(ck):
+    if kir.contains_reduce(o.expr) and not (_update_epilogue(ck) or _product_epilogue(ck)):
         return []
     loads = [n for n in kir.walk(o.expr) if isinstance(n, kir.Load)]
     res = []
@@ -444,13 +481,15 @@ def schedule(plan, reuse: bool = True) -> Schedule:
     for i, st in enumerate(plan.steps):
         if type(st) is R.IndexStep and st.node.op == "index_copy" and len(st.outs) == 1:
             eligible = [0]       # index_copy rewrites rows of its input 0 and keeps the rest
-        elif type(st) is R.MultiKernelStep:
+        elif type(st) in (R.MultiKernelStep, R.ConvTailStep):     # ConvTailStep: a MultiKernelStep
             multi(i, st)
             continue
         elif type(st) is not R.KernelStep or st.scalar:
             continue
         else:
             eligible = elementwise_inputs(st.ck)
+            if eligible and product_epilogue_only(st.ck):
+                sched.donate_only.add(i)
         scalar_ins = getattr(st, "scalar_ins", ())
         # A program output written over a donated input keeps its address from call to call: a
         # training step's new momentum takes the old momentum's buffer, not the gradient's, so the
@@ -517,6 +556,9 @@ def sole_owner(t: torch.Tensor) -> bool:
 
 @dataclass
 class StepFacts:
+    """What one step does to memory: the slots it writes (new storage bytes, or the slot it views),
+    bytes allocated and freed inside it, the peak of a control flow region, and why it is not exact.
+    """
     writes: List[Tuple[int, int, Optional[int]]]   # (slot, bytes of a new storage, or the slot it is a view of)
     extra: int = 0                                 # bytes allocated and freed inside the step
     region_peak: Optional[int] = None              # cond, loop: peak inside, relative to entry
@@ -537,6 +579,46 @@ class _Fake:
 
 def _meta(shape, dtype) -> torch.Tensor:
     return torch.empty(tuple(int(x) for x in shape), dtype=dtype, device="meta")
+
+
+def _stored_meta(shape, dtype, order=None) -> torch.Tensor:
+    """A meta tensor of ``shape`` laid out the way its producer stores it: in the dim ``order``
+    (outermost first, the last dim innermost) that a kernel writes through strides when the
+    program chose one for its layout readers (kernel/compiler.py _OShape, attention_bwd._out_buffer,
+    layout_chain.choose_source_orders); contiguous without one. The readers' reshapes are then views
+    in the plan as they are at run time, not copies the call never makes."""
+    shape = tuple(int(x) for x in shape)
+    if order is None or len(order) != len(shape):
+        return _meta(shape, dtype)
+    order = [int(d) for d in order]
+    if order == list(range(len(shape))) or sorted(order) != list(range(len(shape))):
+        return _meta(shape, dtype)
+    phys = _meta([shape[d] for d in order], dtype)
+    return phys.permute(*[order.index(k) for k in range(len(shape))])
+
+
+def _out_order(ck, k: int):
+    """The storage order of a compiled kernel's output ``k`` (CompiledKernel.out_orders), or None.
+    Only the Triton and Metal launches allocate their outputs in that order (kernel/compiler.py
+    _out_empty); the CPU backend's outputs are contiguous whatever the order asks."""
+    if getattr(getattr(ck, "art", None), "backend", None) not in ("triton", "metal"):
+        return None
+    orders = getattr(ck, "out_orders", None) or ()
+    return orders[k] if k < len(orders) else None
+
+
+def _attention_grad_order(st, env, dev: str):
+    """The order the attention backward stores its stacked gradients in, where the call honors it:
+    runtime._index_attention_grad passes the step's ``out_order`` and attention_bwd._triton lays
+    its buffer out in it (_out_buffer) for a 4 dim q on the CUDA Triton path only; else None."""
+    order = st.attrs.get("out_order") if st.node.op == "attention_grad" else None
+    if order is None or dev != "cuda":
+        return None
+    from . import attention_bwd as AB
+    q = env[st.in_slots[0]]
+    if AB.triton is None or q.dim() != 4 or q.shape[-1] > 128 or q.numel() == 0:
+        return None
+    return order
 
 
 def _dev_bytes(t: torch.Tensor, on_device: bool, device: str) -> int:
@@ -604,13 +686,13 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
         elif isinstance(st, (R.FenceStep, R.WaitStep)):
             pass
         elif isinstance(st, R.KernelStep) and st.outs is not None:      # several outputs, each with its sizes
-            for slot, dt, sizes in zip(st.outs, st.out_dtypes, st.outs_sizes):
+            for k, (slot, dt, sizes) in enumerate(zip(st.outs, st.out_dtypes, st.outs_sizes)):
                 shape = tuple(eval_ksize(x, bindings) for x in sizes) or (1,)
-                f.writes.append(fresh(slot, _meta(shape, dt or wdt)))
+                f.writes.append(fresh(slot, _stored_meta(shape, dt or wdt, _out_order(st.ck, k))))
             _kernel_workspace(st, env, dev, f, loose)
         elif isinstance(st, R.KernelStep):
             shape = tuple(eval_ksize(x, bindings) for x in st.out_sizes) or (1,)
-            f.writes.append(fresh(st.out, _meta(shape, st.out_dtype or wdt)))
+            f.writes.append(fresh(st.out, _stored_meta(shape, st.out_dtype or wdt, _out_order(st.ck, 0))))
             if st.true_slot is not None:
                 f.writes.append(fresh(st.true_slot, _meta(shape if st.out_sizes else (), torch.bool)))
             _kernel_workspace(st, env, dev, f, loose)
@@ -668,8 +750,10 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
             f.note = "convolution gradient workspace"
         elif isinstance(st, R.IndexStep):
             res = st.fn(_Fake(), st.attrs, [None if x is None else env[x] for x in st.in_slots])
-            for slot, r in zip(st.outs, res):
-                f.writes.append(fresh(slot, r.contiguous()))
+            order = _attention_grad_order(st, env, dev)
+            for k, (slot, r) in enumerate(zip(st.outs, res)):
+                f.writes.append(fresh(slot, _stored_meta(r.shape, r.dtype, order) if k == 0 and order is not None
+                                      else r.contiguous()))
             f.note = "index range checks"
             if st.node.op in R.CE_TARGET_OPS:     # the targets' range check, freed before the loss runs
                 tslot = st.in_slots[3] if st.node.op == "linear_cross_entropy" else st.in_slots[1]
@@ -679,7 +763,10 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
                 f.extra = max(f.extra, sum(block_bytes(b, dev) for b in linear_workspace_bytes(
                     env[st.in_slots[0]], env[st.in_slots[1]], bool(st.node.attrs.get("grads", False)),
                     st.node.attrs.get("out_dtype"), tf32=bool(getattr(opts, "allow_tf32", False)),
-                    logits_dtype=st.node.attrs.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)))))
+                    logits_dtype=st.node.attrs.get("logits_dtype"), cublas=bool(getattr(opts, "cublas", False)),
+                    grad_dtype=st.node.attrs.get("grad_dtype"),
+                    bias=None if st.in_slots[2] is None else env[st.in_slots[2]], target=env[st.in_slots[3]],
+                    reduction=st.node.attrs.get("reduction"))))
                 f.note = "linear cross entropy workspace"
             if st.node.op == "attention_grad" and dev == "cuda":   # its workspace (attention_bwd.py)
                 from .attention_bwd import workspace_bytes
@@ -749,7 +836,7 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
                     f.writes.append(view(slot, m, parent[src]))
             f.note = "" if st.cond is None else "while loop: at least two iterations are planned"
         else:
-            raise IRError(f"the memory planner does not know step kind {type(st).__name__}")
+            raise IRError(f"internal error: the memory planner does not know step kind {type(st).__name__}")
         facts.append(f)
     return facts, env
 
@@ -772,6 +859,17 @@ def covers_of(env: Dict[int, torch.Tensor]) -> Dict[int, bool]:
 
 
 def plan_region(plan, dims, bindings, metas) -> _Region:
+    """The memory of a control flow region: its peak and, per output, its bytes or the input it views.
+
+    Args:
+        plan: the region's plan.
+        dims: the symbol values.
+        bindings: the bound values.
+        metas: the input metadata.
+
+    Returns:
+        The region summary.
+    """
     facts, env = dry_run(plan, dims, bindings, metas)
     w = walk(plan, facts, plan.schedule, donated=False, covers=covers_of(env))
     pos = {s: k for k, s in enumerate(plan.in_slots)}
@@ -787,6 +885,9 @@ def plan_region(plan, dims, bindings, metas) -> _Region:
 
 @dataclass
 class Walk:
+    """The result of walking a plan's steps: the peak and the step it falls on, live bytes per step, what
+    is live at the peak, live bytes after the call, storage roots, slot bytes and in place steps.
+    """
     peak: int = 0
     peak_step: int = -1
     timeline: List[int] = field(default_factory=list)           # live bytes during each step (with its extra)
@@ -948,12 +1049,26 @@ class MemoryPlan:
 
     @property
     def saved_by_reuse(self) -> float:
+        """The share of memory saved by reuse against holding every value to the end of the call."""
         return 1.0 - self.peak_bytes / self.hold_peak_bytes if self.hold_peak_bytes else 0.0
 
     def top_steps(self, n: int = 5) -> List[Dict[str, Any]]:
+        """The steps with the most live bytes.
+
+        Args:
+            n: how many.
+
+        Returns:
+            The timeline entries, largest first.
+        """
         return sorted(self.timeline, key=lambda e: -e["live"])[:n]
 
     def to_dict(self) -> Dict[str, Any]:
+        """The plan as a JSON ready dict (schema ``truestar.compiler.memory/1``).
+
+        Returns:
+            The dict.
+        """
         return {"schema": "truestar.compiler.memory/1", "program": self.program, "device": self.device,
                 "dtype": self.dtype, "dims": self.dims, "peak_bytes": self.peak_bytes,
                 "resident_bytes": self.resident_bytes, "total_bytes": self.total_bytes,
@@ -963,6 +1078,15 @@ class MemoryPlan:
                 "donated": self.donated, "notes": self.notes, "recompute": self.recompute, "timeline": self.timeline}
 
     def to_text(self, top: int = 5) -> str:
+        """The plan for a terminal: totals, savings, the peak step and what is live there, then the steps
+        with the most live bytes.
+
+        Args:
+            top: steps listed.
+
+        Returns:
+            The text, lines joined by newlines.
+        """
         dims = ", ".join(f"{k}={v}" for k, v in self.dims.items()) or "no symbols"
         ps = self.peak_step
         lines = [f"memory plan: {self.program} on {self.device}, {self.dtype}, {dims}",
@@ -1096,6 +1220,18 @@ def _kernel_workspace(st, env, dev, f, loose=frozenset()) -> None:
 
 
 def plan_memory(cp, dims_or_inputs=None, donate: bool = False, rounding: bool = True) -> MemoryPlan:
+    """The planned device memory of one call of a compiled program; nothing is launched.
+
+    Args:
+        cp: the ``CompiledProgram``.
+        dims_or_inputs: symbol values or the input tensors; None uses the largest declared value of
+            every symbol.
+        donate: count the inputs as donated to the call.
+        rounding: on CUDA, round every block up to 512 bytes as the caching allocator does.
+
+    Returns:
+        The ``MemoryPlan``.
+    """
     prev = _ROUND[0]
     _ROUND[0] = rounding
     try:

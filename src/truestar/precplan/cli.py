@@ -23,6 +23,11 @@ PRECISION_NAMES = ("fp32", "tf32", "bf16", "fp16", "int8w", "fp8", "int4w")
 
 
 def add_parser(sub) -> None:
+    """Register the ``compile`` subcommand and its options on an argparse subparsers object.
+
+    Args:
+        sub: the object ``add_subparsers`` returned.
+    """
     c = sub.add_parser("compile", help="choose a precision per layer: fastest plan on this GPU whose "
                                        "decision flips against float64 stay within a budget")
     c.add_argument("model", help="python file defining get_model() and get_inputs()")
@@ -55,6 +60,16 @@ def _module_of(path: str):
 
 
 def run(a) -> int:
+    """Run ``truestar compile --precision auto``: plan a precision per layer and report it.
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        The exit code: 0 when the budget is met, 1 when it is not or a quantized kernel failed its
+        exact check (TS664), 2 for an unknown precision, a bad budget or keyword inputs (TS021), an
+        invalid model file or failing calibration hooks (TS020), or no CUDA GPU (TS669).
+    """
     from ..agent import dumps, error_to_agent
     from ..cli import ModelFileError, _load
 

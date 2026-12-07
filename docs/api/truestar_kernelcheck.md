@@ -76,13 +76,15 @@ mode. `MODE = "eval"` in ref.py or `--eval-mode` runs both in eval mode.
 
 ## KernelFileError
 
-exception: `KernelFileError()`
+exception: `KernelFileError(message, code='TS020')`
 
 ```text
 ref.py or cand.py is missing, fails to import, or lacks the functions (TS020).
 
 Args:
     message: which file and what is wrong with it.
+    code: TS020 (the default) for a file problem, TS021 for an argument that is not one of its
+        choices; kept as ``.code``.
 ```
 
 ## Variant
@@ -478,6 +480,21 @@ Args:
     exceedance: the bounded exceedance policy, or None for the strict bound.
     degeneracy: run the degeneracy check.
     driven: add the driven output variants when ``families`` is on.
+Example:
+    import torch
+    from truestar.kernelcheck import check_kernel
+
+    def reference(x):
+        return torch.softmax(x, -1)
+
+    def half_softmax(x):
+        return torch.softmax(x.half(), -1).float()
+
+    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
+    assert check_kernel(reference, reference, (x,)).status == "ok"
+    report = check_kernel(reference, half_softmax, (x,))     # float16 inside a float32 kernel
+    assert report.status == "divergent" and "TS200" in report.codes
+    print(report.status, report.codes)
 ```
 
 ## load_pair

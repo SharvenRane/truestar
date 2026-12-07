@@ -39,6 +39,7 @@ _libs: Dict[Tuple, object] = {}
 
 
 def available() -> bool:
+    """True when MPS is available and torch can compile Metal shaders."""
     mps = getattr(torch.backends, "mps", None)
     return bool(mps is not None and mps.is_available() and hasattr(torch.mps, "compile_shader"))
 
@@ -258,6 +259,15 @@ def _lib(key):
 
 
 def config(dk: int, dv: int) -> Dict[str, int]:
+    """The launch config of the Metal kernels: chunk, value block and threads.
+
+    Args:
+        dk: the key width.
+        dv: the value width.
+
+    Returns:
+        The config.
+    """
     return {"CHUNK": CHUNK, "BV": _bv(dk, dv), "threads": THREADS}
 
 

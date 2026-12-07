@@ -25,7 +25,9 @@ Sides at each world size W (one process per GPU, NCCL, a file store):
                        For a fixed N the parameter bits are the same at W = 1, 2 and 4 and in both
                        modes, which the run checks (``bits``). units = W (``uW``) is accepted too: its
                        grid changes with W, so its bits differ between world sizes by design
-  mode native: NCCL's int64 SUM and MAX; bytes: NCCL moves bytes, Truestar adds.
+  mode native: NCCL's int64 SUM and MAX; bytes: NCCL moves bytes, Truestar adds; ovl: native with
+  overlap=True (per bucket exponent MAX and int64 reduce scatter during the last unit's backward, the
+  decoded float32 shards all gathered; the same bits as native).
 
 Timing: one warm process per rank holds every side; ``--warmup`` steps per side first, then
 ``--rounds`` interleaved rounds (every side once per round, in an order shuffled per round, the same
@@ -141,7 +143,11 @@ def adamw(params):
 
 def parse_side(name):
     """('ddp', None, None, None), ('fsdp', None, None, None) or ('truestar', units, mode, check_every) from
-    truestar_u<units>_<mode>[_c<check_every>]: units an int or W (the world size), check_every default 1."""
+    truestar_u<units>_<mode>[_c<check_every>]: units an int or W (the world size), check_every default 1.
+    A ``_cta<N>`` suffix (``ddp_cta1``, ``truestar_u4_ovl_c50_cta1``) runs the side's communicators with
+    NCCL's max_ctas = N: DDP on a process group of its own made with it, Truestar through
+    ``nccl_max_ctas`` (overlap sides); ``side_ctas`` reads it."""
+    name = name.split("_cta")[0]
     if name in ("ddp", "fsdp"):
         return name, None, None, None
     parts = name.split("_")
@@ -150,18 +156,55 @@ def parse_side(name):
     return "truestar", (u if u == "W" else int(u)), mode, check
 
 
+def side_ctas(name):
+    """The N of a ``_cta<N>`` suffix, None without one."""
+    return int(name.split("_cta")[1]) if "_cta" in name else None
+
+
+class deterministic_kernels:
+    """torch.use_deterministic_algorithms(True) for one Truestar step, the setting before restored: the
+    exact trainer makes the float work independent of W, it cannot make a kernel whose bits depend on
+    the SM schedule (atomics) deterministic, and with overlap=True NCCL kernels share the SMs with the
+    backward. DDP and FSDP keep torch's default dispatch. CUBLAS_WORKSPACE_CONFIG (which deterministic
+    cuBLAS needs) is set for the whole worker process before CUDA starts."""
+
+    def __enter__(self):
+        import torch
+        self.prev = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(True)
+
+    def __exit__(self, *exc):
+        import torch
+        torch.use_deterministic_algorithms(self.prev)
+
+
+def mode_args(mode):
+    """ExactDataParallel keywords of a side's mode: native, bytes, or ovl (native with overlap=True: the
+    per bucket exponent MAX and int64 reduce scatter start during the last unit's backward)."""
+    return {"mode": "native", "overlap": True} if mode == "ovl" else {"mode": mode}
+
+
 def make_side(name, cfg, base, data, rank, world, dev):
     """A function that runs one optimizer step of side ``name`` (step index k picks the batch)."""
     import torch
     from torch.nn.parallel import DistributedDataParallel
 
     kind, units, mode, check = parse_side(name)
+    ctas = side_ctas(name)
     m = build_model(cfg).to(dev)
     m.load_state_dict(base)
     per = cfg["batch"] // world
     info = {}
     if kind == "ddp":
-        ddp = DistributedDataParallel(m, device_ids=[dev.index])
+        group = None
+        if ctas is not None:
+            import torch.distributed as dist
+            from torch.distributed import ProcessGroupNCCL
+            opts = ProcessGroupNCCL.Options()
+            opts.config.max_ctas = ctas
+            group = dist.new_group(list(range(world)), pg_options=opts)
+            info["nccl_max_ctas"] = ctas
+        ddp = DistributedDataParallel(m, device_ids=[dev.index], process_group=group)
         opt, info["optimizer"] = adamw(ddp.parameters())
 
         def step(k):
@@ -190,12 +233,18 @@ def make_side(name, cfg, base, data, rank, world, dev):
     from truestar.parallel.transport import TorchDistTransport
     u = world if units == "W" else units
     opt, info["optimizer"] = adamw(m.parameters())
-    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)), mode=mode,
-                           check_every=check)
-    info.update(units=u, rows_per_unit=cfg["batch"] // u, units_per_rank=u // world, mode=mode, check_every=check)
+    kw = mode_args(mode)
+    if ctas is not None:
+        kw["nccl_max_ctas"] = ctas
+        info["nccl_max_ctas"] = ctas
+    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)),
+                           check_every=check, **kw)
+    info.update(units=u, rows_per_unit=cfg["batch"] // u, units_per_rank=u // world, mode=mode, check_every=check,
+                deterministic_algorithms=True)
 
     def step(k):
-        dp.step(data[k % NBATCH])
+        with deterministic_kernels():
+            dp.step(data[k % NBATCH])
     step.dp = dp
     return step, info
 
@@ -212,10 +261,14 @@ def bits_check(name, cfg, base, data, world, dev, steps=2):
     m = build_model(cfg).to(dev)
     m.load_state_dict(base)
     opt, _ = adamw(m.parameters())
-    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)), mode=mode)
+    kw = mode_args(mode)
+    if side_ctas(name) is not None:
+        kw["nccl_max_ctas"] = side_ctas(name)
+    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)), **kw)
     out = []
     for k in range(steps):
-        r = dp.step(data[k])
+        with deterministic_kernels():
+            r = dp.step(data[k])
         out.append({"loss": float(r.loss).hex(), "params_sha256": r.params_sha256, "grads_sha256": r.grads_sha256})
     del dp, m, opt
     torch.cuda.empty_cache()
@@ -245,6 +298,7 @@ def worker(a):
     from truestar.parallel.comm import file_init_method
 
     rank, world, cfg = a.rank, a.world, json.loads(a.cfg)
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")   # before CUDA starts (deterministic_kernels)
     pinned = BS.pin_fp32()               # a fresh interpreter: TF32 off as in the harness's own process
     torch.set_num_threads(a.threads)    # every side, every rank: 4 ranks do not oversubscribe the cores
     dev = torch.device("cuda", rank)
@@ -557,7 +611,8 @@ def main(argv=None):
     ap.add_argument("--json", help="result file")
     ap.add_argument("--worlds", default="1,2,4")
     ap.add_argument("--sides", default="ddp,fsdp,truestar_u4_native_c1,truestar_u4_native_c50,"
-                                       "truestar_u8_native_c1,truestar_u8_native_c50,truestar_u8_bytes_c1")
+                                       "truestar_u4_ovl_c1,truestar_u4_ovl_c50,truestar_u8_native_c1,truestar_u8_native_c50,"
+                                       "truestar_u8_ovl_c50,truestar_u8_bytes_c1")
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--steps", type=int, default=3, help="optimizer steps per round")
     ap.add_argument("--warmup", type=int, default=2)

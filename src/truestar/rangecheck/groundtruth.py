@@ -36,17 +36,24 @@ _LN = ("aten.native_layer_norm.default",)
 
 @dataclass
 class GroundSite:
+    """A site where a real low precision run saturated: module, op, count, and whether its inputs were
+    still in range.
+    """
     module: str
     op: str
     count: int
     inputs_in_range: bool = True  # False: an input was already past the range (saturated here)
 
     def family(self) -> str:
+        """The op's family, for matching with predicted sites."""
         return op_family(self.op)
 
 
 @dataclass
 class GroundTruth:
+    """The sites a real run found, the ops run, the sites that could not be matched and the ops not
+    supported.
+    """
     sites: List[GroundSite]
     ops: int
     misaligned: int

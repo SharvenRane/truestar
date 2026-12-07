@@ -814,6 +814,15 @@ def parallel_check(model: nn.Module, inputs, layout, *, targets=None, loss=None,
         LayoutError: the layout, plan, fault or ranks mode cannot run (TS680).
         DevicesUnavailable: the real ranks cannot start (TS821).
         RendezvousError: the ranks cannot meet (TS822).
+    Example:
+        import torch
+        from truestar.parallel import parallel_check, parse_layout
+
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2))
+        report = parallel_check(model, torch.randn(4, 4), parse_layout("dp=2"))
+        assert report.status == "ok"                  # two simulated data parallel ranks, the single device step
+        print(report.status)
     """
     lay = parse_layout(layout) if isinstance(layout, str) else layout
     unknown = [f for f in faults if f not in FAULTS]

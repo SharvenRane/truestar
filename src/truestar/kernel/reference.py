@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 import string
 from typing import Dict, List, Sequence, Tuple
 
@@ -21,11 +22,18 @@ Named = Tuple[np.ndarray, Tuple[Axis, ...]]
 
 
 class ShapeError(ValueError):
-    """Input shapes do not fit the kernel's buffers.
+    """Input shapes that do not fit a kernel's buffers (TS2211) or a graph op's shape rule (TS2210).
+
+    The code is the one the message names in brackets, else TS2211.
 
     Args:
         message: what does not fit, a str.
     """
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        named = re.search(r"\[(TS\d{3,4})\]", str(args[0]) if args else "")
+        self.code = named.group(1) if named else "TS2211"
 
 
 def bind_sizes(k: Kernel, shapes: Dict[str, Sequence[int]]) -> Dict[str, int]:
@@ -62,6 +70,15 @@ def bind_sizes(k: Kernel, shapes: Dict[str, Sequence[int]]) -> Dict[str, int]:
 
 
 def size_of(s, env: Dict[str, int]) -> int:
+    """The value of a size.
+
+    Args:
+        s: an int or a symbolic size.
+        env: the symbolic sizes by name.
+
+    Returns:
+        The int.
+    """
     return s if isinstance(s, int) else env[s.name]
 
 
@@ -205,15 +222,37 @@ def load_strided(e: Load, arr, axis_range, xp):
 
 
 class Evaluator:
+    """Evaluates kernel IR in float64 with NumPy, memoizing every subexpression.
+
+    Args:
+        inputs: the input arrays by buffer name (converted to float64).
+        env: the symbolic sizes by name.
+    """
     def __init__(self, inputs: Dict[str, np.ndarray], env: Dict[str, int]):
         self.inputs = {k: np.asarray(v, dtype=np.float64) for k, v in inputs.items()}
         self.env = env
         self.memo: Dict[ir.Expr, Named] = {}
 
     def size(self, s) -> int:
+        """The value of a size under this evaluator's sizes.
+
+        Args:
+            s: an int or a symbolic size.
+
+        Returns:
+            The int.
+        """
         return size_of(s, self.env)
 
     def ev(self, e: ir.Expr) -> Named:
+        """Evaluate an expression, once per distinct expression.
+
+        Args:
+            e: the expression.
+
+        Returns:
+            The pair (array, the axes its dims stand for).
+        """
         if e in self.memo:
             return self.memo[e]
         r = self._ev(e)
@@ -310,6 +349,14 @@ class Evaluator:
         return r, ax[:k] + ax[k + 1:]
 
     def output(self, o: ir.Output) -> np.ndarray:
+        """Evaluate an output and lay it out in the output's axis order, broadcasting missing axes.
+
+        Args:
+            o: the output.
+
+        Returns:
+            The float64 array of the output's full shape.
+        """
         v, ax = self.ev(o.expr)
         target = list(o.axes)
         (arr,), full = _align([(v, ax)])
@@ -723,6 +770,15 @@ class TorchEvaluator(Evaluator):
         return r, ax[:k] + ax[k + 1:]
 
     def output(self, o: ir.Output):
+        """Evaluate an output with torch and lay it out in the output's axis order, broadcasting missing
+        axes; axes evaluated over a window take the window's length.
+
+        Args:
+            o: the output.
+
+        Returns:
+            The float64 tensor.
+        """
         torch = self.torch
         v, ax = self.ev(o.expr)
         target = list(o.axes)

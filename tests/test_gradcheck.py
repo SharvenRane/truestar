@@ -147,8 +147,18 @@ def test_clean_models_report_clean(make, inp, dtype):
 
 
 def test_clean_float16_resnet_reports_clean():
-    rep = grad_check(resnet18().half(), torch.randn(2, 3, 32, 32), backends=BACKENDS)
+    # Batch 4 at 64 x 64: layer4 sees a 2 x 2 map, so each of its BatchNorms normalizes over 16
+    # values per channel. At batch 2 and 32 x 32 (1 x 1, 2 values) the float16 forward holds ReLU
+    # inputs a rounding away from 0, and a draw that puts one there (another CPU capability's
+    # normal_, another platform) flips masks in the whole model replay: TS188, a near tie, not a
+    # wrong kernel. scripts/probe_gradcheck_fp16_margin.py on the CPU box: at 2 x 32 x 32 and
+    # 4 x 32 x 32, 1 of 16 seeds hits TS188 on the DEFAULT capability; at 4 x 64 x 64 none of the
+    # seeds it ran on DEFAULT, AVX2 and AVX512 does, at 1, 4 and 8 threads (the same bits per
+    # thread count), and this draw stays at 0.15 to 0.2 of its threshold.
+    rep = grad_check(resnet18().half(), torch.randn(4, 3, 64, 64), backends=BACKENDS)
     assert rep.status == OK, rep.to_text()
+    for r in rep.results:
+        assert not r.codes, rep.to_text()
 
 
 # The draw of test_clean_float16_resnet_reports_clean depends on the CPU capability: normal_ for

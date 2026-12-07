@@ -156,5 +156,19 @@ def capture(layer: Layer, paths: Iterable[str]) -> Layer:
         A copy of ``layer`` with those taps; ``layer`` itself is not changed.
     Raises:
         TypeError: when ``layer`` is not a truestar.nn layer.
+    Example:
+        import torch
+        import truestar
+        from truestar import nn
+
+        net = nn.Sequential(nn.Linear(4, 8, dtype="f64"), nn.ReLU(), nn.Linear(8, 2, dtype="f64"))
+        p = net.init(seed=0)
+        x = torch.randn(3, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+        tapped = nn.capture(net, ["0"])
+        with truestar.debug.capture() as got:
+            y = tapped(p, x)
+        assert torch.equal(y, net(p, x))
+        assert [path for path, _ in got] == ["0"] and got[0][1].shape == (3, 8)
+        print(got[0][0], got[0][1].shape)
     """
     return hook(layer, {p: Tap(p) for p in paths})

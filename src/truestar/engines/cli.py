@@ -37,6 +37,15 @@ def _config(c: Any):
 
 
 def cli(a) -> int:
+    """Run ``truestar port`` against an engine candidate (``gguf:``, Flax, Keras).
+
+    Args:
+        a: the parsed arguments.
+
+    Returns:
+        0 when the port matches, 1 when it differs, 2 for a usage error (TS020 for the files, TS021
+        when the comparison cannot run).
+    """
     from ..agent import dumps, error_to_agent
     from ..portcheck import PortFileError
 

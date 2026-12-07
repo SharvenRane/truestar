@@ -40,6 +40,15 @@ _M2 = np.uint64(0x94D049BB133111EB)
 
 
 def stream_seed(case: str, name: str) -> int:
+    """The seed of one input tensor: the first 8 bytes of SHA-256 of the master seed, case and name.
+
+    Args:
+        case: the case name.
+        name: the input name within the case.
+
+    Returns:
+        The seed as an unsigned 64 bit integer.
+    """
     h = hashlib.sha256(f"{MASTER_SEED}:{case}:{name}".encode()).digest()
     return int.from_bytes(h[:8], "little")
 
@@ -67,7 +76,7 @@ def draw(case: str, name: str, shape, kind: str = "f32", log2_scale: int = 0) ->
     elif kind == "pos":  # (k + 1) / 2**24 in (0, 1], exact in float32
         v = ((z >> np.uint64(40)).astype(np.float64) + 1.0) / 2.0 ** 24
     else:
-        raise ValueError(kind)
+        raise ValueError(f"internal error: no input kind {kind!r}")
     return np.ldexp(v, log2_scale).astype(np.float32).reshape(shape)
 
 
@@ -120,11 +129,27 @@ CASES = {
 
 
 def inputs(case: str) -> dict:
+    """Draw every input of a case from its spec in ``CASES``.
+
+    Args:
+        case: the case name.
+
+    Returns:
+        The float32 arrays by input name.
+    """
     specs = CASES[case][3]
     return {k: draw(case, k, shape, kind, sc) for k, (shape, kind, sc) in specs.items()}
 
 
 def input_hash(arrs: dict) -> str:
+    """SHA-256 over the input names (sorted) and the float32 bytes of each array.
+
+    Args:
+        arrs: the input arrays by name.
+
+    Returns:
+        The hex digest.
+    """
     h = hashlib.sha256()
     for k in sorted(arrs):
         h.update(k.encode())
@@ -178,6 +203,20 @@ def _encoder(o, t):
 
 
 def compute(o, op: str, t: dict):
+    """Run one case op through an ops object, so NumPy, JAX and PyTorch share one definition.
+
+    Args:
+        o: the ops object (``NumpyRef`` or a framework's ops) providing mm, exp, sum_all and the rest.
+        op: the case op: ``matmul``, ``matmul_acc32``, ``softmax``, ``layernorm``, ``mlp``,
+            ``encoder``, ``sum``, ``exp``, ``tanh``, ``log`` or ``rsqrt``.
+        t: the input tensors by name.
+
+    Returns:
+        The op's output in the ops object's array type.
+
+    Raises:
+        ValueError: for an unknown op (an internal error).
+    """
     if op in ("matmul", "matmul_acc32"):
         return o.mm(t["a"], t["b"], acc32=op == "matmul_acc32")
     if op == "softmax":
@@ -194,56 +233,144 @@ def compute(o, op: str, t: dict):
         return getattr(o, op)(t["x"])
     if op == "rsqrt":
         return o.rsqrt(t["x"])
-    raise ValueError(op)
+    raise ValueError(f"internal error: no case op {op!r}")
 
 
 class NumpyRef:
     """float64 reference on the (exact) float32 or bfloat16 input values."""
 
     def mm(self, a, b, acc32=False):
+        """Matrix product.
+
+        Args:
+            a: the left operand.
+            b: the right operand.
+            acc32: ignored; the reference accumulates in float64.
+        """
         return np.matmul(a, b)
 
     def exp(self, x):
+        """Elementwise exponential.
+
+        Args:
+            x: the input array.
+        """
         return np.exp(x)
 
     def tanh(self, x):
+        """Elementwise hyperbolic tangent.
+
+        Args:
+            x: the input array.
+        """
         return np.tanh(x)
 
     def log(self, x):
+        """Elementwise natural logarithm.
+
+        Args:
+            x: the input array.
+        """
         return np.log(x)
 
     def sqrt(self, x):
+        """Elementwise square root.
+
+        Args:
+            x: the input array.
+        """
         return np.sqrt(x)
 
     def rsqrt(self, x):
+        """Elementwise reciprocal square root, ``1 / sqrt(x)``.
+
+        Args:
+            x: the input array.
+        """
         return 1.0 / np.sqrt(x)
 
     def erf(self, x):
+        """Elementwise error function through ``math.erf``.
+
+        Args:
+            x: the input array.
+        """
         return np.vectorize(math.erf, otypes=[np.float64])(x)
 
     def relu(self, x):
+        """Elementwise ``max(x, 0)``.
+
+        Args:
+            x: the input array.
+        """
         return np.maximum(x, 0.0)
 
     def max_last(self, x):
+        """Maximum over the last axis, kept as a size 1 axis.
+
+        Args:
+            x: the input array.
+        """
         return x.max(axis=-1, keepdims=True)
 
     def sum_last(self, x):
+        """Sum over the last axis, kept as a size 1 axis.
+
+        Args:
+            x: the input array.
+        """
         return x.sum(axis=-1, keepdims=True)
 
     def sum_all(self, v):
+        """The correctly rounded sum of every element (``math.fsum``), as a 0 dim array.
+
+        Args:
+            v: the input array.
+        """
         return np.array(math.fsum(v.tolist()))
 
     def tr(self, x):
+        """Swap the last two axes.
+
+        Args:
+            x: the input array.
+        """
         return np.swapaxes(x, -1, -2)
 
     def heads(self, y, b, s, h, dh):
+        """Split ``[b, s, h * dh]`` into heads, ``[b, h, s, dh]``.
+
+        Args:
+            y: the array.
+            b: batch size.
+            s: sequence length.
+            h: head count.
+            dh: head width.
+        """
         return y.reshape(b, s, h, dh).transpose(0, 2, 1, 3)
 
     def merge(self, y, b, s, d):
+        """Merge heads back, ``[b, h, s, dh]`` to ``[b, s, d]``.
+
+        Args:
+            y: the array.
+            b: batch size.
+            s: sequence length.
+            d: model width.
+        """
         return y.transpose(0, 2, 1, 3).reshape(b, s, d)
 
 
 def reference(case: str, arrs: dict = None) -> np.ndarray:
+    """The float64 reference output of a case, computed by ``NumpyRef`` on the exact input values.
+
+    Args:
+        case: the case name.
+        arrs: the inputs; None draws them with ``inputs``.
+
+    Returns:
+        The float64 output.
+    """
     arrs = inputs(case) if arrs is None else arrs
     op = CASES[case][0]
     return np.asarray(compute(NumpyRef(), op, {k: v.astype(np.float64) for k, v in arrs.items()}),
@@ -359,6 +486,16 @@ class _JaxOps:
 
 
 def run_jax(device_kind: str = "default", cases=None):
+    """Run the cases under JAX: ``REPEATS`` calls of one jitted program plus one recompiled call each.
+
+    Args:
+        device_kind: ``"default"`` for JAX's default device, anything else for its CPU.
+        cases: the case names; None runs every case.
+
+    Returns:
+        The pair (results, info): per case the first output and the hash of every call's bytes, or
+        an error string; info names the framework versions and the device.
+    """
     import jax
     import jax.numpy as jnp
     from jax import lax
@@ -452,6 +589,16 @@ class _TorchOps:
 
 
 def run_torch(device: str = "cpu", tf32: bool = False, cases=None):
+    """Run the cases under PyTorch, ``REPEATS`` calls plus one more each.
+
+    Args:
+        device: ``"cpu"`` or ``"cuda"``.
+        tf32: let matmuls and convolutions use TF32 (set globally for the run).
+        cases: the case names; None runs every case.
+
+    Returns:
+        The pair (results, info), as ``run_jax`` returns them.
+    """
     import torch
 
     torch.backends.cuda.matmul.allow_tf32 = tf32
@@ -568,6 +715,15 @@ def write(out_dir: str, backends: dict, extra: dict = None) -> dict:
 
 
 def main(argv=None) -> int:
+    """Command line entry: run the battery with the chosen runner and write OUT_DIR.
+
+    Args:
+        argv: the arguments (OUT_DIR, optional ``--runner auto|jax|torch|torch_xla``); None reads
+            ``sys.argv``.
+
+    Returns:
+        0; the per case summary is printed.
+    """
     argv = list(sys.argv[1:] if argv is None else argv)
     runner = "auto"
     if "--runner" in argv:

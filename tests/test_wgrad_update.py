@@ -622,9 +622,9 @@ def test_without_the_fpstrict_hook_the_fused_update_stays_off(monkeypatch):
 
 
 
-def _copies_graph_step():
+def _copies_graph_step(**kw):
     return CompiledTrainStep(_step("sgd", amp=T.AutocastPolicy.cuda(torch.bfloat16), weight_copies=True), "cuda",
-                             graph=True, warmup=2)
+                             graph=True, warmup=2, **kw)
 
 
 def _in_fresh_process(name: str) -> None:
@@ -655,11 +655,15 @@ def _ts780_stray_reference():
     buffer, and capture refuses with TS780. Since 12-01 a value counts as written in place only when
     its storage is the same one (train/compiled.py _same_buffer): the weight copies are written to
     new tensors on every call and are never in place (before, a copy whose new tensor got its old
-    block back from the caching allocator looked in place, which is what this test relied on)."""
+    block back from the caching allocator looked in place, which is what this test relied on).
+    The chain recording is asked for by name (branched=False): with branched replay on by default
+    (TRUESTAR_BRANCHED_REPLAY, the lmtrain merge) a failed branched recording restores the state
+    and records the chain again, and that chain recording captured on the L40S (BranchedReplayFallback
+    then no TS780), so the refusal this test pins is asked of the chain directly."""
     from truestar.train.compiled import GraphCaptureError
     import gc
     torch.backends.cuda.matmul.allow_tf32 = False
-    cs = _copies_graph_step()
+    cs = _copies_graph_step(branched=False)
     for q in range(2):                      # the warmup plain calls
         x, y = _batch(seed=q, device="cuda")
         cs(x, y, lr=1e-2)

@@ -67,6 +67,16 @@ def bucket_plan(bucket_ids: np.ndarray, sizes: Sequence[int], seed: int, epoch: 
         shuffle: shuffle items within buckets and batches across buckets (default True).
     Returns:
         The list of global batches in the order they are served.
+    Example:
+        import numpy as np
+        from truestar.data import bucket_plan
+
+        bucket_ids = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)    # short and long items
+        plan = bucket_plan(bucket_ids, sizes=[2, 1], seed=0, epoch=0, world=2)
+        for bucket, items in plan:
+            assert len(items) == 2 * [2, 1][bucket] and set(bucket_ids[items]) == {bucket}
+        assert sorted(np.concatenate([items for _, items in plan]).tolist()) == list(range(8))
+        print([(int(b), len(items)) for b, items in plan])
     """
     ids = np.asarray(bucket_ids, dtype=np.int64)
     batches: List[Tuple[int, np.ndarray]] = []

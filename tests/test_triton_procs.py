@@ -220,3 +220,34 @@ def test_a_gemm_timed_ahead_on_stand_ins_is_not_timed_again_and_gives_the_same_b
     assert on["before"] == 1 and on["autotunes"] == 1, on      # timed ahead, not again at the call
     assert off["ahead"]["timed"] == 0 and off["before"] == 0 and off["autotunes"] == 1, off
     assert on["sha"] == off["sha"]
+
+
+def test_the_pool_starts_small_and_grows_when_many_binaries_are_coming(monkeypatch):
+    """A cold first call with a few Triton compiles (decode 7, encoder 3) keeps FIRST workers: each
+    worker's start imports Triton (about 0.4 s of CPU), and on the 8 vCPU L40S box 7 of them cost
+    the decode first result 0.26 s. At GROW_AT coming binaries (resnet18 has 74) the pool grows to
+    tune._workers(), in a background thread."""
+    import time
+    from truestar.kernel import triton_procs as tp
+    tp.close()
+    monkeypatch.delenv("TRUESTAR_TRITON_PROCS", raising=False)
+    monkeypatch.setenv("TRUESTAR_TUNE_WORKERS", "5")
+    try:
+        tp.start()
+        assert len(tp._pool.all) == tp.FIRST == 2
+        for _ in range(tp.GROW_AT - 1):
+            tp.need()
+        time.sleep(0.2)
+        assert len(tp._pool.all) == 2             # 15 binaries: still the first two
+        tp.need()
+        t0 = time.time()
+        while len(tp._pool.all) < 5 and time.time() - t0 < 30:
+            time.sleep(0.05)
+        assert len(tp._pool.all) == 5             # grown to tune._workers(), once
+        for _ in range(40):
+            tp.need()
+        time.sleep(0.2)
+        assert len(tp._pool.all) == 5
+    finally:
+        tp.close()
+    assert tp._needed == 0 and tp._pool is None

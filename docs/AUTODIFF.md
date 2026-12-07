@@ -9,10 +9,21 @@ and `src/truestar/ir/grad_rules.py` (one rule per op), tests in `tests/test_auto
 ## Use
 
 ```python
+import torch
+from torch.export import Dim
 from truestar import ir
 from truestar.ir.autodiff import grad
 
-prog = ir.import_module(model, (x, y), dynamic_shapes=...)       # forward returns a scalar loss
+class Regression(torch.nn.Module):                  # forward returns a scalar loss
+    def __init__(self):
+        super().__init__()
+        self.body = torch.nn.Sequential(torch.nn.Linear(8, 4))
+
+    def forward(self, x, y):
+        return ((self.body(x) - y) ** 2).mean()
+
+model, x, y = Regression(), torch.randn(16, 8), torch.randn(16, 4)
+prog = ir.import_module(model, (x, y), dynamic_shapes=({0: Dim("B")}, {0: Dim("B")}))
 step = grad(prog, wrt=["body.0.weight", "body.0.bias"])          # a new program
 loss, g_weight, g_bias = ir.run(step, x, y)
 ```
@@ -110,7 +121,15 @@ cotangent `s^2` times its size). They now emit one op per gradient:
   `w_bar[o, c, u, v] = sum over n, i, j of x[n, c, i s + u d - p, ...] * g[n, o, i, j]`;
 * the bias gradient stays a `sum`;
 * `max_pool2d_grad(x, g)` (the pool's attrs): each window gives its cotangent to its first tap equal
-  to the pooled value, row major, so ties resolve the way PyTorch resolves them.
+  to the pooled value, row major, so ties resolve the way PyTorch resolves them. On CUDA the
+  winners (each window's first maximum) are stored once and each input cell gathers the windows it
+  won; when the forward `max_pool2d` of the same input and window is in the program (a training
+  step), its kernel writes the winners next to the pooled output, with the bits of the separate
+  winners kernel (`TRUESTAR_FUSE_SKIP=poolwin` keeps that kernel). A pooled input that is an
+  elementwise float32 value of one stored tensor (the stem's batch norm and relu over the
+  convolution output) is not stored when every kernel reading it is a window kernel: the forward
+  pool and the gradient compute it per tap from the convolution output, with the pool's pad
+  outside the input, the same float32 numbers (`TRUESTAR_FUSE_SKIP=winrecomp` stores it).
 
 Each op has a shape rule, a float64 reference written from the forward formulas (taps as strided
 slices, no `F.conv2d`), a finite difference case in tests/test_autodiff.py, and a kernel rule in the
@@ -160,6 +179,7 @@ rule for IR op 'loop'"), so a model written with the native front end could run 
 Now:
 
 ```python
+import torch
 import truestar
 from truestar import Tensor, ops
 
@@ -173,6 +193,8 @@ def rnn_loss(params: {"wx": Tensor[4, 5], "wh": Tensor[5, 5]}, x: Tensor["B", "T
         h = h * 2.0
     return ((h - y) * (h - y)).mean()
 
+params = {"wx": torch.randn(4, 5), "wh": torch.randn(5, 5) * 0.5}
+x, y = torch.randn(3, 7, 4), torch.randn(3, 5)
 loss, g = truestar.grad(rnn_loss, wrt="params")(params, x, y)   # g["wx"], g["wh"]
 ```
 
@@ -461,6 +483,9 @@ Code: `src/truestar/frontend/custom_grad.py` (registration and the check), `src/
 `tests/test_autodiff.py`. Comparison: `scripts/custom_grad_compare.py`.
 
 ```python
+import truestar
+from truestar import Tensor, ops
+
 @truestar.native
 def softplus(x: Tensor["N"]) -> Tensor["N"]:
     return ops.where(x > 20.0, x, ops.log(1.0 + ops.exp(x)))

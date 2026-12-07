@@ -65,10 +65,10 @@ class AutocastPolicy:
 
     def __post_init__(self):
         if self.dtype not in LOW_DTYPES:
-            raise IRError(f"autocast dtype must be float16 or bfloat16, got {self.dtype}")
+            raise IRError(f"autocast dtype must be float16 or bfloat16, got {self.dtype}", code="TS023")
         both = set(self.low_ops) & set(self.fp32_ops)
         if both:
-            raise IRError(f"ops {sorted(both)} are in both low_ops and fp32_ops")
+            raise IRError(f"ops {sorted(both)} are in both low_ops and fp32_ops", code="TS023")
 
     @classmethod
     def cuda(cls, dtype: torch.dtype = torch.bfloat16) -> "AutocastPolicy":
@@ -230,7 +230,7 @@ def emulate_precision(prog: Program, dtypes: Sequence[torch.dtype] = ROUNDED_DTY
     nodes: List[Node] = []
     names = {v.name for v in prog.inputs + prog.params} | {o.name for n in prog.nodes for o in n.outputs}
     if rounding not in ("nearest", "toward_zero", "random"):
-        raise IRError(f"emulate_precision: rounding must be nearest, toward_zero or random, not {rounding!r}")
+        raise IRError(f"emulate_precision: rounding must be nearest, toward_zero or random, not {rounding!r}", code="TS023")
     escapes = _group_escapes(prog) if kernel_groups else None
     k = 0
     site = [0]
@@ -377,11 +377,11 @@ def stochastic_round(e: Editor, v: Value, key: Value, site_name: str, dtype: tor
     (unbiased: E[result] = v). Normal numbers only: below bfloat16's smallest normal (1.2e-38) it
     rounds to nearest, and NaN passes through."""
     if dtype != torch.bfloat16:
-        raise IRError(f"stochastic rounding is defined for bfloat16, not {dtype}")
+        raise IRError(f"stochastic rounding is defined for bfloat16, not {dtype}", code="TS023")
     from .. import rng
     f32 = torch.float32
     if v.type.dtype != f32:
-        raise IRError(f"stochastic rounding takes a float32 value, %{v.name} is {v.type.dtype}")
+        raise IRError(f"stochastic rounding takes a float32 value, %{v.name} is {v.type.dtype}", code="TS023")
 
     def rne(x):
         return e.op("cast", e.op("cast", x, dtype=dtype, sr=True), dtype=f32)

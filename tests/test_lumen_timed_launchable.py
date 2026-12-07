@@ -40,8 +40,10 @@ def test_a_schedule_above_the_shared_memory_limit_is_not_timed(optin):
     full = g32._timed_list(64, 2048, 1024, "mk")
     kept = g32._timed_list(64, 2048, 1024, "mk", "kn", 0)
     dropped = [c for c in full if c not in kept]
-    assert dropped == [g32.SgemmConfig(16, 32, 256, 2, 4, 2, body="v2"),
-                       g32.SgemmConfig(32, 16, 128, 4, 2, 2, body="v2")]
+    # the deep block over the L40S's 99 KB, then every 2 column block (the v2 kn body reads B in
+    # groups of 4 columns: check() refuses them, 32 x 16 since 12-05, six more since 12-07)
+    assert dropped == [g32.SgemmConfig(16, 32, 256, 2, 4, 2, body="v2")] + [c for c in full if c.TN % 4]
+    assert g32.SgemmConfig(32, 16, 128, 4, 2, 2, body="v2") in dropped
     assert kept == [c for c in full if c not in dropped]          # the loop's order
     # B stored [N, K]: every schedule fits and check() accepts it
     assert g32._timed_list(64, 2048, 1024, "mk", "nk", 0) == full
@@ -62,7 +64,7 @@ def test_a_larger_limit_keeps_the_deep_block_and_no_limit_keeps_all(optin):
     optin(RuntimeError("no driver"))
     full = g32._timed_list(64, 2048, 1024, "mk")
     kept = g32._timed_list(64, 2048, 1024, "mk", "kn", 0)
-    assert [c for c in full if c not in kept] == [g32.SgemmConfig(32, 16, 128, 4, 2, 2, body="v2")]
+    assert [c for c in full if c not in kept] == [c for c in full if c.TN % 4]     # the kn refusals only
 
 
 @posix_workers

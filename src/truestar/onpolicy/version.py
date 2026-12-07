@@ -78,7 +78,7 @@ class PolicyClock:
 
     def __init__(self, params, max_lag: int = 0):
         if max_lag < 0:
-            raise ValueError("max_lag must be 0 or more")
+            raise ValueError("[TS023] max_lag must be 0 or more")
         self.max_lag = int(max_lag)
         self.history: Dict[int, str] = {0: param_digest(params)}
         self.step = 0

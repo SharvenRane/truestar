@@ -144,6 +144,15 @@ Args:
     lo: lower cut of "trunc_normal" (float, default -2.0).
     hi: upper cut of "trunc_normal" (float, default 2.0).
     mode: "fan_in" or "fan_out", read by the kaiming schemes (default "fan_in").
+Example:
+    import torch
+    from truestar import nn
+
+    init = nn.Init("uniform", 0.5)
+    lin = nn.Linear(8, 8, dtype="f64")
+    p = lin.init(seed=0, rules={"w": init})
+    assert p["w"].abs().max() < 0.5
+    print(init.kind, init.scale)
 ```
 
 ### Init.resolve
@@ -193,6 +202,17 @@ Args:
     fn: the plain Python function written in the native subset.
     name: name used for the wrapper and for the random sites inside it (str, default None, the function's own
         name).
+Example:
+    import torch
+    from truestar import nn, ops
+
+    def square_relu(x):
+        return ops.relu(x) * ops.relu(x)
+
+    f = nn.Inline(square_relu)
+    y = f(torch.tensor([-2.0, 3.0], dtype=torch.float64))
+    assert torch.equal(y, torch.tensor([0.0, 9.0], dtype=torch.float64))
+    print(y)
 ```
 
 ## Layer
@@ -306,6 +326,13 @@ property
 
 ```text
 The parameter tree as an annotation: a nested dict of ``Tensor[...]`` specs.
+
+Example:
+    from truestar import nn
+
+    spec = nn.Linear(4, 3, dtype="f64").spec
+    assert sorted(spec) == ["b", "w"]
+    print(spec["w"])
 ```
 
 ### Layer.state_spec
@@ -335,6 +362,18 @@ Args:
 Returns:
     The parameter tree: a nested dict with a torch tensor of the layer's dtype at every parameter path, the
     same bits on every machine for one seed.
+Example:
+    import torch
+    from truestar import nn
+
+    net = nn.Sequential(nn.Linear(4, 8, dtype="f64"), nn.ReLU(), nn.Linear(8, 2, dtype="f64"))
+    p = net.init(seed=0)
+    assert list(p) == ["0", "2"] and p["0"]["w"].shape == (8, 4)
+    assert torch.equal(p["2"]["w"], net.init(seed=0)["2"]["w"])          # one seed, the same bits
+    q = net.init(seed=0, rules={"0.w": nn.zeros})
+    assert torch.equal(q["0"]["w"], torch.zeros(8, 4, dtype=torch.float64))
+    assert torch.equal(q["2"]["w"], p["2"]["w"])                          # another parameter keeps its bits
+    print(sorted(p["0"]))
 ```
 
 ### Layer.init_state
@@ -347,6 +386,14 @@ Build the state tree, every entry drawn by its initializer.
 Returns:
     Nested dict of tensors shaped like ``state_spec`` (running means as zeros and variances as ones for batch
     norm); an entry exists only for layers that have state.
+Example:
+    import torch
+    from truestar import nn
+
+    net = nn.Sequential(nn.Linear(4, 3), nn.BatchNorm(3))
+    state = net.init_state()
+    assert list(state) == ["1"]                     # only the batch norm carries state
+    print({k: v.tolist() for k, v in state["1"].items()})
 ```
 
 ### Layer.parts
@@ -367,6 +414,12 @@ Count the elements of every trained parameter of this layer and its children.
 
 Returns:
     Int; state such as running statistics is not counted.
+Example:
+    from truestar import nn
+
+    net = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+    assert net.num_params() == (4 * 8 + 8) + (8 * 2 + 2)
+    print(net.num_params())
 ```
 
 ### Layer.named_params
@@ -380,6 +433,13 @@ Args:
     prefix: text put before every path (default "").
 Returns:
     Iterator of ``(path, Param)``: this layer's own entries first, then each child's under ``name.``.
+Example:
+    from truestar import nn
+
+    net = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+    names = [(path, p.shape) for path, p in net.named_params()]
+    assert names == [("0.w", (8, 4)), ("0.b", (8,)), ("2.w", (2, 8)), ("2.b", (2,))]
+    print(names)
 ```
 
 ### Layer.forward
@@ -413,6 +473,12 @@ Args:
     init: the Init the tensor is drawn from.
     dtype: the parameter's own torch dtype or dtype name when it differs from the layer's (default None, the
         layer's dtype).
+Example:
+    from truestar import nn
+
+    param = nn.Param((3, 4), nn.normal(0.02))
+    assert param.shape == (3, 4) and param.init.kind == "normal"
+    print(param.shape, param.init.scale)
 ```
 
 ## constant
@@ -426,6 +492,14 @@ Args:
     value: the number every element equals (float).
 Returns:
     An Init of kind "constant".
+Example:
+    import torch
+    from truestar import nn
+
+    lin = nn.Linear(3, 2, dtype="f64")
+    p = lin.init(seed=0, rules={"b": nn.constant(0.5)})
+    assert torch.equal(p["b"], torch.full((2,), 0.5, dtype=torch.float64))
+    print(p["b"])
 ```
 
 ## fan_in_uniform
@@ -440,6 +514,14 @@ Args:
     fan_in: number of inputs each output reads (int; values below 1 count as 1).
 Returns:
     An Init drawing uniformly on [-1/sqrt(fan_in), 1/sqrt(fan_in)).
+Example:
+    import math
+    from truestar import nn
+
+    lin = nn.Linear(16, 4, dtype="f64")
+    p = lin.init(seed=0, rules={"w": nn.fan_in_uniform(16)})
+    assert p["w"].abs().max() < 1 / math.sqrt(16)
+    print(nn.fan_in_uniform(16).scale)
 ```
 
 ## inline
@@ -538,6 +620,13 @@ Args:
     std: standard deviation (float).
 Returns:
     An Init of kind "normal" with that standard deviation and mean 0.
+Example:
+    from truestar import nn
+
+    lin = nn.Linear(64, 64, dtype="f64")
+    w = lin.init(seed=0, rules={"w": nn.normal(0.02)})["w"]
+    assert abs(w.std().item() - 0.02) < 0.002
+    print(round(w.std().item(), 3))
 ```
 
 ## ones
@@ -560,6 +649,13 @@ Args:
     path: dotted path of the parameter in the tree, such as "blocks.0.attn.q.w" (str).
 Returns:
     The int key of that parameter, ``rng.fold(seed, path)``; it depends on the seed and the path only.
+Example:
+    from truestar import nn
+
+    k = nn.param_key(0, "blocks.0.attn.q.w")
+    assert k == nn.param_key(0, "blocks.0.attn.q.w")
+    assert k != nn.param_key(1, "blocks.0.attn.q.w") and k != nn.param_key(0, "blocks.1.attn.q.w")
+    print(isinstance(k, int))
 ```
 
 ## uniform
@@ -573,6 +669,13 @@ Args:
     bound: half width of the interval (float).
 Returns:
     An Init of kind "uniform" on [-bound, bound).
+Example:
+    from truestar import nn
+
+    lin = nn.Linear(8, 8, dtype="f64")
+    w = lin.init(seed=0, rules={"w": nn.uniform(0.1)})["w"]
+    assert w.min() >= -0.1 and w.max() < 0.1
+    print(nn.uniform(0.1).kind)
 ```
 
 ## zeros
@@ -597,6 +700,13 @@ Returns:
     The pair ``(fan_in, fan_out)`` of ints.
 Raises:
     ValueError: when ``shape`` has no dims.
+Example:
+    from truestar import nn
+
+    assert nn.fans((3, 4)) == (4, 3)
+    assert nn.fans((8, 3, 5, 5)) == (75, 200)
+    assert nn.fans((7,)) == (7, 7)
+    print(nn.fans((8, 3, 5, 5)))
 ```
 
 ## gain
@@ -615,6 +725,14 @@ Returns:
     The gain as a float.
 Raises:
     ValueError: when there is no gain for ``nonlinearity``.
+Example:
+    import math
+    from truestar import nn
+
+    assert nn.gain("linear") == 1.0
+    assert nn.gain("tanh") == 5.0 / 3
+    assert math.isclose(nn.gain("relu"), math.sqrt(2.0))
+    print(nn.gain("leaky_relu", 0.2))
 ```
 
 ## kaiming_normal
@@ -632,6 +750,14 @@ Returns:
     An Init of kind "kaiming_normal".
 Raises:
     ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+Example:
+    import math
+    from truestar import nn
+
+    lin = nn.Linear(256, 128, dtype="f64")
+    w = lin.init(seed=0, rules={"w": nn.kaiming_normal(nonlinearity="relu")})["w"]
+    assert abs(w.std().item() - math.sqrt(2.0 / 256)) < 0.005
+    print(nn.kaiming_normal().kind)
 ```
 
 ## kaiming_uniform
@@ -650,6 +776,14 @@ Returns:
     An Init of kind "kaiming_uniform".
 Raises:
     ValueError: when ``mode`` is neither "fan_in" nor "fan_out", or the gain is unknown.
+Example:
+    import math
+    from truestar import nn
+
+    lin = nn.Linear(16, 4, dtype="f64")
+    w = lin.init(seed=0, rules={"w": nn.kaiming_uniform(a=math.sqrt(5))})["w"]
+    assert w.abs().max() <= 1 / math.sqrt(16)
+    print(nn.kaiming_uniform().kind)
 ```
 
 ## trunc_normal
@@ -701,6 +835,14 @@ Args:
     gain: multiplier of the standard deviation (float, default 1.0).
 Returns:
     An Init of kind "xavier_normal"; the standard deviation is taken from the parameter's fans when it is drawn.
+Example:
+    import math
+    from truestar import nn
+
+    lin = nn.Linear(200, 100, dtype="f64")
+    w = lin.init(seed=0, rules={"w": nn.xavier_normal()})["w"]
+    assert abs(w.std().item() - math.sqrt(2.0 / 300)) < 0.005
+    print(nn.xavier_normal(2.0).scale)
 ```
 
 ## xavier_uniform
@@ -1277,6 +1419,15 @@ class: `GlobalAvgPool()`
 
 Args:
     none: this layer has no settings; it is built as ``GlobalAvgPool()``.
+Example:
+    import torch
+    from truestar import nn
+
+    pool = nn.GlobalAvgPool()
+    x = torch.arange(16, dtype=torch.float64).reshape(1, 4, 2, 2)
+    y = pool(x)
+    assert torch.equal(y, x.mean(dim=(2, 3)))
+    print(y)
 ```
 
 ### GlobalAvgPool.forward
@@ -2063,6 +2214,15 @@ every other slope of the next higher one. ``alibi(q_len, k_len)`` returns the ad
 
 Args:
     heads: number of attention heads (int).
+Example:
+    import torch
+    from truestar import nn
+
+    alibi = nn.ALiBi(4)
+    bias = alibi(3, 3)
+    assert bias.shape == (4, 3, 3)
+    assert torch.all(bias[:, 0, 0] == 0)
+    print(alibi.slopes())
 ```
 
 ### ALiBi.slopes
@@ -2242,6 +2402,17 @@ Args:
     mode: how the rows of a bag are reduced, "sum", "mean" or "max" (default "mean").
     std: standard deviation of the normal the table starts from (float, default 1.0).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    from truestar import nn
+
+    bag = nn.EmbeddingBag(10, 4, mode="sum", dtype="f64")
+    p = bag.init(seed=0)
+    ids = torch.tensor([[1, 2], [3, 3]])
+    y = bag(p, ids)
+    assert y.shape == (2, 4)
+    assert torch.allclose(y[1], 2 * p["w"][3])
+    print(y.shape)
 ```
 
 ### EmbeddingBag.params
@@ -2283,6 +2454,17 @@ Args:
     act: activation of the gate, "silu", "gelu" or "gelu_tanh" (default "silu").
     bias: whether the three linears have a bias (default False).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    mlp = nn.GatedMLP(4, 8, act="silu", dtype="f64")
+    p = mlp.init(seed=0)
+    x = torch.randn(2, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = mlp(p, x)
+    assert y.shape == (2, 4)
+    print(sorted(p))
 ```
 
 ### GatedMLP.params
@@ -2325,6 +2507,15 @@ Args:
     dtype: parameter dtype name (default "f32").
 Returns:
     A GatedMLP layer with the exact gelu gate.
+Example:
+    import torch
+    from truestar import nn
+
+    mlp = nn.GEGLU(4, 8, dtype="f64")
+    p = mlp.init(seed=0)
+    y = mlp(p, torch.ones(3, 4, dtype=torch.float64))
+    assert y.shape == (3, 4)
+    print(y.shape)
 ```
 
 ## GroupNorm
@@ -2411,6 +2602,17 @@ Args:
     hidden: hidden state width H (int).
     bias: whether the gates have biases (default True).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    from truestar import nn
+
+    gru = nn.GRU(3, 5, dtype="f64")
+    p = gru.init(seed=0)
+    x = torch.randn(2, 4, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    out, h = gru(p, x)
+    assert out.shape == (2, 4, 5) and h.shape == (2, 5)
+    assert torch.allclose(out[:, -1], h)
+    print(out.shape)
 ```
 
 ### GRU.params
@@ -2454,6 +2656,17 @@ Args:
     eps: added to the variance before the square root (float, default 1e-5).
     affine: whether there is a learned scale and shift per channel (default False).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    norm = nn.InstanceNorm(3, dtype="f64")
+    p = norm.init(seed=0)
+    x = torch.randn(2, 3, 4, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = norm(p, x)
+    assert torch.allclose(y, F.instance_norm(x, eps=1e-5))
+    print(y.shape)
 ```
 
 ### InstanceNorm.params
@@ -2497,6 +2710,17 @@ Args:
     hidden: hidden state width H (int).
     bias: whether the gates have biases (default True).
     dtype: parameter dtype name (default "f32").
+Example:
+    import torch
+    from truestar import nn
+
+    lstm = nn.LSTM(3, 5, dtype="f64")
+    p = lstm.init(seed=0)
+    x = torch.randn(2, 4, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    out, h, c = lstm(p, x)
+    assert out.shape == (2, 4, 5) and h.shape == (2, 5) and c.shape == (2, 5)
+    assert torch.allclose(out[:, -1], h)
+    print(out.shape)
 ```
 
 ### LSTM.params
@@ -2536,6 +2760,17 @@ class: `PixelShuffle(factor)`
 
 Args:
     factor: upscale factor r (int); the channel count must be a multiple of r squared.
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    shuffle = nn.PixelShuffle(2)
+    x = torch.arange(32, dtype=torch.float64).reshape(1, 8, 2, 2)
+    y = shuffle(x)
+    assert y.shape == (1, 2, 4, 4)
+    assert torch.equal(y, F.pixel_shuffle(x, 2))
+    print(y.shape)
 ```
 
 ### PixelShuffle.forward
@@ -2564,6 +2799,17 @@ halves repeated. ``rot(x, pos)``: x [..., T, D], pos int [T].
 Args:
     head_dim: size D of each attention head (int, must be even).
     base: base of the frequencies (float, default 10000.0).
+Example:
+    import torch
+    from truestar import nn
+
+    rot = nn.Rotary(8)
+    x = torch.randn(2, 3, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = rot(x, torch.arange(3))
+    assert y.shape == x.shape
+    assert torch.allclose(y[:, 0], x[:, 0])           # position 0 is not rotated
+    assert torch.allclose(y.norm(dim=-1), x.norm(dim=-1))
+    print(y.shape)
 ```
 
 ### Rotary.forward
@@ -2595,6 +2841,15 @@ Args:
     dtype: parameter dtype name (default "f32").
 Returns:
     A GatedMLP layer with the silu gate.
+Example:
+    import torch
+    from truestar import nn
+
+    mlp = nn.SwiGLU(4, 8, dtype="f64")
+    p = mlp.init(seed=0)
+    y = mlp(p, torch.ones(3, 4, dtype=torch.float64))
+    assert y.shape == (3, 4)
+    print(y.shape)
 ```
 
 ## Upsample
@@ -2611,6 +2866,16 @@ Args:
     scale: integer enlargement factor of H and W (default 2).
     mode: "nearest" or "bilinear" (default "nearest").
     align_corners: for "bilinear", whether the corner pixels of input and output line up (default False).
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    up = nn.Upsample(2)
+    x = torch.arange(4, dtype=torch.float64).reshape(1, 1, 2, 2)
+    y = up(x)
+    assert torch.equal(y, F.interpolate(x, scale_factor=2, mode="nearest"))
+    print(y[0, 0])
 ```
 
 ### Upsample.forward
@@ -2725,6 +2990,13 @@ counts trained elements, ``state`` carried ones, ``bytes`` the storage of all of
 Args:
     name: label of the table, usually the layer's class name (str).
     rows: one Row per parameter or state tensor (tuple of Row).
+Example:
+    from truestar import nn
+
+    s = nn.summary(nn.Linear(4, 3), "head")
+    assert isinstance(s, nn.Summary)
+    assert s.name == "head" and s.params == 4 * 3 + 3 and s.state == 0
+    print(s)
 ```
 
 ### Summary.params
@@ -2770,6 +3042,14 @@ Args:
     tree: nested containers of tensors, such as a parameter tree, an optimizer state or a checkpoint.
 Returns:
     The pair ``(elements, bytes)`` of ints summed over every tensor leaf.
+Example:
+    import torch
+    from truestar import nn
+
+    p = nn.Linear(4, 3, dtype="f64").init(seed=0)
+    assert nn.count(p) == (15, 15 * 8)
+    assert nn.count({"a": torch.zeros(2, dtype=torch.float16), "b": [torch.zeros(3)]}) == (5, 2 * 2 + 3 * 4)
+    print(nn.count(p))
 ```
 
 ## summary
@@ -2823,6 +3103,20 @@ Returns:
     A copy of ``layer`` with those taps; ``layer`` itself is not changed.
 Raises:
     TypeError: when ``layer`` is not a truestar.nn layer.
+Example:
+    import torch
+    import truestar
+    from truestar import nn
+
+    net = nn.Sequential(nn.Linear(4, 8, dtype="f64"), nn.ReLU(), nn.Linear(8, 2, dtype="f64"))
+    p = net.init(seed=0)
+    x = torch.randn(3, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    tapped = nn.capture(net, ["0"])
+    with truestar.debug.capture() as got:
+        y = tapped(p, x)
+    assert torch.equal(y, net(p, x))
+    assert [path for path, _ in got] == ["0"] and got[0][1].shape == (3, 8)
+    print(got[0][0], got[0][1].shape)
 ```
 
 ## hook
@@ -2981,6 +3275,16 @@ class: `AdaptiveMaxPool2d(output_size)`
 
 Args:
     output_size: side of the square output (int).
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    pool = nn.AdaptiveMaxPool2d(2)
+    x = torch.randn(1, 3, 5, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = pool(x)
+    assert torch.equal(y, F.adaptive_max_pool2d(x, 2))
+    print(y.shape)
 ```
 
 ### AdaptiveMaxPool2d.forward
@@ -3005,6 +3309,16 @@ Mean over non overlapping windows of [N, C, L]; L a multiple of the kernel.
 
 Args:
     kernel: window length and stride (int).
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    pool = nn.AvgPool1d(2)
+    x = torch.arange(8, dtype=torch.float64).reshape(1, 2, 4)
+    y = pool(x)
+    assert torch.allclose(y, F.avg_pool1d(x, 2))
+    print(y)
 ```
 
 ### AvgPool1d.forward
@@ -3137,6 +3451,16 @@ Args:
     kernel: window length (int).
     stride: step between windows (int, default None, which means ``kernel``).
     padding: padding on each side (int, default 0).
+Example:
+    import torch
+    import torch.nn.functional as F
+    from truestar import nn
+
+    pool = nn.MaxPool1d(3, stride=1, padding=1)
+    x = torch.randn(1, 2, 6, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    y = pool(x)
+    assert torch.equal(y, F.max_pool1d(x, 3, stride=1, padding=1))
+    print(y.shape)
 ```
 
 ### MaxPool1d.forward
@@ -3326,6 +3650,19 @@ Raises:
     ValueError: when a name sits under a tensor of the same name.
     ArithProfileError: TS1106 when the file declares a reference arithmetic profile (docs/ARITH_PROFILE.md):
         ``truestar.nn`` layers compile to Truestar kernels and cannot emulate it.
+Example:
+    import os
+    import tempfile
+
+    import torch
+    from truestar import nn
+
+    p = nn.Linear(3, 2, dtype="f64").init(seed=0)
+    with tempfile.TemporaryDirectory() as d:
+        path = nn.save_params(os.path.join(d, "lin.safetensors"), p)
+        q = nn.load_params(path)
+    assert sorted(q) == ["b", "w"] and torch.equal(q["w"], p["w"])
+    print(q["w"].shape)
 ```
 
 ## Veloformer

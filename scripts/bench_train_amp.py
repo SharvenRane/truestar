@@ -438,9 +438,60 @@ def _mem_base() -> int:
     return torch.cuda.memory_allocated()
 
 
+# Declared bench change (2026-12-06): one retry of a side whose CUDA graph capture fails. torch's
+# own capture of a float16 encoder layer step fails in a few percent of processes with no other code
+# loaded (cudaErrorStreamCaptureInvalidated: a compiled Triton kernel that garbage collection
+# unloads inside the recording; measured 2 of 100 pure torch runs on an A10G, torch 2.14.1), and the
+# case then printed case_failed and lost every row. Every side, Truestar's and the baselines', gets
+# the same single retry for this error class only; each retry prints a capture_retry line and the
+# side's row carries capture_retries (0 when none). A second failure fails the side as before.
+CAPTURE_RETRIES = 1
+_CAPTURE_ERRORS = ("during capture", "stream is capturing", "StreamCaptureInvalidated",
+                   "capture sequence", "Invalid stream capture status")
+
+
+def is_capture_error(e: BaseException) -> bool:
+    """A CUDA graph capture that the driver invalidated (not any other failure of a side)."""
+    text = f"{type(e).__name__}: {e}"
+    return any(k in text for k in _CAPTURE_ERRORS)
+
+
+def _drain_capture_error() -> None:
+    """After an invalidated capture the next device call can raise the deferred error once: take it
+    here (a synchronize and one throwaway read), so the retry starts clean."""
+    for _ in range(2):
+        try:
+            torch.cuda.synchronize()
+            torch.zeros(1, device="cuda").item()
+        except Exception:  # noqa: BLE001 (the deferred error, taken on purpose)
+            pass
+
+
+def with_capture_retry(build, side, model, dtype, retries=CAPTURE_RETRIES, reset=None, log=print):
+    """build() -> anything, retried up to ``retries`` times when it fails with a capture error.
+    Returns (result, [error texts of the retried attempts]). ``reset`` runs before each retry."""
+    errs = []
+    while True:
+        try:
+            return build(), errs
+        except Exception as e:  # noqa: BLE001
+            if len(errs) >= retries or not is_capture_error(e):
+                raise
+            errs.append(f"{type(e).__name__}: {str(e)[:300]}")
+            log(json.dumps({"model": model, "dtype": dtype, "side": side, "capture_retry": len(errs),
+                            "retry_reason": errs[-1]}))
+            _drain_capture_error()
+            if reset is not None:
+                reset()
+
+
 def _mem_peak_mib(base: int) -> float:
     torch.cuda.synchronize()
     return round((torch.cuda.max_memory_allocated() - base) / 2 ** 20, 1)
+
+
+def _log(line: str) -> None:
+    print(line, flush=True)
 
 
 def run_case(a, model_name, dtype_name, extra):
@@ -459,26 +510,35 @@ def run_case(a, model_name, dtype_name, extra):
     for side in [t for t in ("truestar", "graph") if t in tools]:
         try:
             mb = _mem_base()
-            ts = TruestarStep(model, ex, tloss, dtype, graph=side == "graph", opt=a.opt)
-            t0 = time.perf_counter()
-            ts(x, y)
-            torch.cuda.synchronize()
-            first_mib = _mem_peak_mib(mb)
+
+            def build_ts():
+                ts = TruestarStep(model, ex, tloss, dtype, graph=side == "graph", opt=a.opt)
+                t0 = time.perf_counter()
+                ts(x, y)
+                torch.cuda.synchronize()
+                first = (round(time.perf_counter() - t0, 2), _mem_peak_mib(mb))
+                if side == "graph":     # the capture runs at the third call (warmup 2)
+                    mc = _mem_base()
+                    for _ in range(3):
+                        ts(x, y)
+                    torch.cuda.synchronize()
+                    return ts, first, _mem_peak_mib(mc)
+                return ts, first, None
+            (ts, (first_s, first_mib), cap_mib), retried = with_capture_retry(build_ts, side, a.model, a.dtype,
+                                                                              log=_log)
             info[side] = {"build_s": round(ts.build_s, 2), "compile_s": round(ts.compile_s, 2),
-                          "first_call_s": round(time.perf_counter() - t0, 2),
+                          "first_call_s": first_s,
                           "verify_s": round(ts.cs.cp.verify_seconds, 2),
                           "fallbacks": sum(1 for _, s in ts.cs.cp.plan.all_steps() if s.kind == "fallback"),
                           "kernels": ts.cs.cp.num_kernels,
                           "near_ties": sum(1 for b in ts.cs.cp.mixed_bounds if b and b.get("near_tie")),
                           "worst_bar_ratio": max((b["error"] / b["bar"] for b in ts.cs.cp.mixed_bounds
                                                   if b and "error" in b and not b.get("near_tie")), default=0.0),
-                          "first_call_peak_mib": first_mib}
+                          "first_call_peak_mib": first_mib, "capture_retries": len(retried)}
+            if retried:
+                info[side]["capture_retry_errors"] = retried
             if side == "graph":
-                mc = _mem_base()
-                for _ in range(3):
-                    ts(x, y)
-                torch.cuda.synchronize()
-                info[side]["capture_peak_mib"] = _mem_peak_mib(mc)
+                info[side]["capture_peak_mib"] = cap_mib
             ms = _mem_base()
             ts(x, y)
             info[side]["step_peak_mib"] = _mem_peak_mib(ms)
@@ -494,13 +554,23 @@ def run_case(a, model_name, dtype_name, extra):
         if name not in tools:
             continue
         mb = _mem_base()
-        t0 = time.perf_counter()
-        f, m = torch_step(model, loss_fn, dtype, mode, opt_kind=a.opt)
-        f(x, y)
-        torch.cuda.synchronize()
-        info[name] = {"first_call_s": round(time.perf_counter() - t0, 2), "first_call_peak_mib": _mem_peak_mib(mb)}
-        for _ in range(2):
+
+        def build_torch():
+            t0 = time.perf_counter()
+            f, m = torch_step(model, loss_fn, dtype, mode, opt_kind=a.opt)
             f(x, y)
+            torch.cuda.synchronize()
+            first = round(time.perf_counter() - t0, 2)
+            for _ in range(2):      # max-autotune records its CUDA graphs in these calls
+                f(x, y)
+            torch.cuda.synchronize()
+            return f, m, first
+        (f, m, first), retried = with_capture_retry(build_torch, name, a.model, a.dtype, log=_log,
+                                                    reset=_fresh_compile if mode else None)
+        info[name] = {"first_call_s": first, "first_call_peak_mib": _mem_peak_mib(mb),
+                      "capture_retries": len(retried)}
+        if retried:
+            info[name]["capture_retry_errors"] = retried
         ms = _mem_base()
         f(x, y)
         info[name]["step_peak_mib"] = _mem_peak_mib(ms)
@@ -514,13 +584,20 @@ def run_case(a, model_name, dtype_name, extra):
     if "eager_graph" in tools:
         try:
             mb = _mem_base()
-            t0 = time.perf_counter()
-            f, m = eager_graph_step(model, loss_fn, dtype, x, y, opt_kind=a.opt)
-            f(x, y)
-            torch.cuda.synchronize()
-            info["eager_graph"] = {"first_call_s": round(time.perf_counter() - t0, 2),
+
+            def build_eg():
+                t0 = time.perf_counter()
+                f, m = eager_graph_step(model, loss_fn, dtype, x, y, opt_kind=a.opt)
+                f(x, y)
+                torch.cuda.synchronize()
+                return f, m, round(time.perf_counter() - t0, 2)
+            (f, m, first), retried = with_capture_retry(build_eg, "eager_graph", a.model, a.dtype, log=_log)
+            info["eager_graph"] = {"first_call_s": first,
                                    "first_call_peak_mib": _mem_peak_mib(mb),
-                                   "loss_scale": EAGER_GRAPH_LOSS_SCALE if dtype == torch.float16 else None}
+                                   "loss_scale": EAGER_GRAPH_LOSS_SCALE if dtype == torch.float16 else None,
+                                   "capture_retries": len(retried)}
+            if retried:
+                info["eager_graph"]["capture_retry_errors"] = retried
             info["eager_graph"]["held_mib"] = round((torch.cuda.memory_allocated() - mb) / 2 ** 20, 1)
             sides["eager_graph"] = f
         except Exception as e:  # noqa: BLE001 (a failed side is a row: benchspec reads it PROVISIONAL)

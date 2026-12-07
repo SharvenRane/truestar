@@ -55,6 +55,7 @@ class AmdTarget:
 
     @property
     def max_wave_scratch(self) -> int:
+        """The most scratch memory one wave may use on this architecture, in bytes (gfx11 and newer differ)."""
         return MAX_WAVE_SCRATCH_GFX11 if _major(self.arch) >= 11 else MAX_WAVE_SCRATCH_GFX9
 
     @property
@@ -63,6 +64,11 @@ class AmdTarget:
         return self.max_wave_scratch // self.wave
 
     def as_dict(self) -> Dict:
+        """The target as a dict.
+
+        Returns:
+            The dict.
+        """
         return dict(arch=self.arch, product=self.product, wave=self.wave, cus=self.cus,
                     lds=self.lds, memory=self.memory, matrix=self.matrix, xf32=self.xf32,
                     scratch_per_lane=self.scratch_per_lane, notes=list(self.notes))
@@ -88,6 +94,7 @@ DOT_SHAPES = ("contraction", "attention", "conv")
 
 
 class RocmError(RuntimeError):
+    """A ROCm build or launch failed (TS881)."""
     code = "TS881"
 
 
@@ -126,6 +133,7 @@ def target(arch) -> AmdTarget:
 # ----------------------------------------------------------------------------- the attached GPU
 
 def hip_version() -> Optional[str]:
+    """The HIP version of the installed PyTorch, or None without torch or without a ROCm build."""
     try:
         import torch
     except ImportError:     # the torch free runtime (docs/RUNTIME_NATIVE.md): no ROCm torch either
@@ -148,6 +156,14 @@ def hip_available() -> Tuple[bool, str]:
 
 
 def require_hip(what: str) -> None:
+    """Refuse unless ROCm can run here.
+
+    Args:
+        what: what needs ROCm, for the message.
+
+    Raises:
+        RocmUnavailable: TS883 when ROCm is not available; nothing falls back to another device.
+    """
     ok, why = hip_available()
     if not ok:
         raise RocmUnavailable(f"[TS883] {what} needs ROCm: {why}. Nothing falls back to another "
@@ -316,6 +332,11 @@ class AmdBuild:
     source: str
 
     def as_dict(self) -> Dict:
+        """The build as a dict: kernel, target arch, plan and config, TF32 flag, notes and functions.
+
+        Returns:
+            The dict.
+        """
         return dict(kernel=self.kernel, target=self.target.arch, plan_kind=self.plan_kind,
                     config_kind=self.config_kind, config=self.config, tf32=self.tf32,
                     notes=list(self.notes),

@@ -84,7 +84,7 @@ class InvariantError(RuntimeError):
     def __init__(self, results: List["InvariantResult"]):
         self.results = [r for r in results if not r.ok]
         first = self.results[0]
-        self.code = first.code
+        self.code = CODES[first.kind]
         super().__init__("\n".join(r.message() for r in self.results))
 
     def issues(self) -> List[Issue]:
@@ -533,7 +533,7 @@ class Sentinels:
 
     def __init__(self, inst: Instrumented, runner=None, mode: str = "raise", compute_unit_: Optional[float] = None):
         if mode not in ("raise", "record"):
-            raise ValueError("mode is 'raise' or 'record'")
+            raise ValueError("[TS023] mode is 'raise' or 'record'")
         self.inst, self.runner, self.mode, self.uc = inst, runner, mode, compute_unit_
         self.history: List[List[InvariantResult]] = []
         self.last: List[InvariantResult] = []

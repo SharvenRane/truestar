@@ -28,6 +28,16 @@ def _fmt(x: Optional[float]) -> str:
 
 
 def render_text(rep: DiffReport, top: int = 8) -> str:
+    """The diff for a terminal: environment changes, the blamed module and op, and the modules that
+    changed most.
+
+    Args:
+        rep: the ``DiffReport``.
+        top: modules listed.
+
+    Returns:
+        The text, lines joined by newlines.
+    """
     lines: List[str] = []
     how = {"recordings": "two recordings", "replay": "replay, every module alone",
            "replay_outputs_only": "replay of an outputs only recording"}[rep.mode]
@@ -115,6 +125,16 @@ def _torch_pin(version: Any) -> Optional[str]:
 
 def next_actions(rep: DiffReport, recorded_path: Optional[str] = None,
                  model_file: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The agent's next actions for a diff, by its codes (run the repro, pin a setting, report upstream).
+
+    Args:
+        rep: the ``DiffReport``.
+        recorded_path: the recording, for the suggested commands.
+        model_file: the model file, for the suggested commands.
+
+    Returns:
+        The actions, each with kind, description and command.
+    """
     acts: List[Dict[str, Any]] = []
 
     def add(kind: str, description: str, command: Optional[str] = None, **extra):
@@ -204,6 +224,17 @@ def next_actions(rep: DiffReport, recorded_path: Optional[str] = None,
 
 def to_agent(rep: DiffReport, recorded_path: Optional[str] = None,
              model_file: Optional[str] = None, strict: bool = False) -> Dict[str, Any]:
+    """The diff as the agent JSON document.
+
+    Args:
+        rep: the ``DiffReport``.
+        recorded_path: the recording.
+        model_file: the model file.
+        strict: count explained precision changes as findings.
+
+    Returns:
+        The document.
+    """
     from ..agent import _envelope
 
     doc = _envelope(rep.status, rep.exit_code(strict))

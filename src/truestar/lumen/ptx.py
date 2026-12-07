@@ -35,6 +35,7 @@ ESIZE = {"float32": 4, "float16": 2, "bfloat16": 2}
 
 @dataclass(frozen=True)
 class TileSchedule:
+    """How a tile program maps a block of BR rows and BC columns onto W warps with v elements per thread."""
     mode: str       # pointwise | single | looped
     BR: int
     BC: int
@@ -43,33 +44,45 @@ class TileSchedule:
 
     @property
     def tc(self) -> int:
+        """Threads along the columns of a warp (at most 32)."""
         return min(32, max(1, self.BC // self.v))
 
     @property
     def tr(self) -> int:
+        """Threads along the rows of a warp, ``32 // tc``."""
         return 32 // self.tc
 
     @property
     def wc(self) -> int:
+        """Warps along the columns."""
         return min(self.W, max(1, self.BC // (self.v * self.tc)))
 
     @property
     def wr(self) -> int:
+        """Warps along the rows, ``W // wc``."""
         return self.W // self.wc
 
     @property
     def reps_c(self) -> int:
+        """Repetitions along the columns to cover BC."""
         return max(1, self.BC // (self.v * self.tc * self.wc))
 
     @property
     def reps_r(self) -> int:
+        """Repetitions along the rows to cover BR."""
         return max(1, self.BR // (self.tr * self.wr))
 
     @property
     def span(self) -> int:
+        """Columns covered in one repetition, ``v * tc * wc``."""
         return self.v * self.tc * self.wc
 
     def tree(self) -> T.Kind:
+        """The summation order of a row under this schedule: ``gpu_row``, chained over blocks of BC when looped.
+
+        Returns:
+            The tree kind.
+        """
         row = T.gpu_row(self.v, self.tc, self.wc, self.reps_c)
         return T.chain(self.BC, row) if self.mode == "looped" else row
 
@@ -87,6 +100,14 @@ def _hexf(v: float) -> str:
 
 
 def ptx_version(arch: str) -> str:
+    """The PTX ISA version emitted for an arch: 8.7 from sm_120, 8.6 from sm_100, 8.0 from sm_90, else 7.8.
+
+    Args:
+        arch: the arch such as ``"sm_89"``.
+
+    Returns:
+        The version text.
+    """
     cc = int(arch.split("_")[1])
     return "8.7" if cc >= 120 else ("8.6" if cc >= 100 else ("8.0" if cc >= 90 else "7.8"))
 

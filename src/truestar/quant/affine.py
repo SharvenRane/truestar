@@ -145,7 +145,7 @@ def matmul(x: torch.Tensor, qw: F.QuantWeight, inject: Optional[str] = None) -> 
         raise Q.QuantKernelError(f"affine matmul: got a {qw.fmt.spec} weight")
     Q._check_x(x, K, "affine matmul")
     if inject is not None and inject not in BUGS:
-        raise ValueError(f"unknown injected bug {inject!r} for affine; known: {sorted(BUGS)}")
+        raise ValueError(f"[TS2213] unknown injected bug {inject!r} for affine; known: {sorted(BUGS)}")
     if qw.perm is not None:
         x = x[:, qw.perm.to(x.device)].contiguous()      # kernel input k = model input perm[k]
     G = qw.fmt.group or K

@@ -35,6 +35,16 @@ sys.exit(1 if err > {band!r} else 0)
 
 
 def write_op_repro(repro_dir: str, rep, device: str) -> str:
+    """Write a standalone repro of the blamed op: its payload and a script that replays it on ``device``.
+
+    Args:
+        repro_dir: the directory repros go under.
+        rep: the diff report with a blamed op.
+        device: the device the script runs on.
+
+    Returns:
+        The script's path.
+    """
     op = rep.blamed_op
     out_dir = os.path.join(repro_dir, _slug(f"diff_{op.module}"))
     os.makedirs(out_dir, exist_ok=True)

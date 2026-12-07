@@ -32,7 +32,15 @@ from . import fft as _fft  # noqa: F401  registers fft and atan2 (complex values
 
 
 def ir_ops():
-    """Names of every op the IR defines."""
+    """Names of every op the IR defines.
+
+    Example:
+        from truestar import ir
+
+        names = ir.ir_ops()
+        assert {"add", "mul", "sum", "linear"} <= set(names)
+        print(len(names) > 50)
+    """
     return sorted(_RULES)
 
 

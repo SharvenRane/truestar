@@ -1051,7 +1051,7 @@ def _cell(c, kind: str, x: Value, h: Value, cstate: Optional[Value], w_ih, w_hh,
         nn_ = _op(c, "tanh", _op(c, "add", part(gi, 2), _op(c, "mul", r, part(gh, 2))))
         # (1 - z) n + z h
         return _op(c, "add", nn_, _op(c, "mul", z, _op(c, "sub", h, nn_))), None
-    raise UnsupportedOpError(kind)
+    raise UnsupportedOpError(f"recurrent layer kind {kind!r} has no lowering", code="TS2162")
 
 
 def _rnn(kind: str):

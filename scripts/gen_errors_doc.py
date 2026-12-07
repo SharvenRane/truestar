@@ -31,7 +31,8 @@ next, or for a finding, the command that narrows it down. Three ways to get it:
 ```
 truestar explain TS861              # meaning and fix, as text
 truestar explain TS861 --format agent   # the same as JSON
-truestar codes                      # every code, with severity, slug, meaning and fix
+truestar codes                      # every code: code, severity and slug, one per line
+truestar codes --search shape       # filter by text (--prefix TS21, or name codes); --full adds meaning and fix
 ```
 
 A raised Truestar error whose message names a code ends with its fix line:

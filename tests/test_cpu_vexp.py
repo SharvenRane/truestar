@@ -135,6 +135,16 @@ def test_vexp_masked_scores_take_no_fallback():
         u = np.uint64 if dt is np.float64 else np.uint32
         assert (got.view(u) == ref.view(u)).all()
 
+def _every_float32(chunk=1 << 22):
+    """Every float32 bit pattern, in order, as float32 arrays of chunk values. Chunks of 2^26 built
+    from a uint64 arange peaked at about 1.8 GB per test (the arange, its uint32 copy and the three
+    outputs of a comparison), enough to crash an xdist worker on a loaded box; 2^22 built in uint32
+    keep a comparison under about 100 MB."""
+    base = np.arange(chunk, dtype=np.uint32)
+    for start in range(0, 1 << 32, chunk):
+        yield (base + np.uint32(start)).view(np.float32)
+
+
 def _compare32(xs: np.ndarray):
     V = _vx()
     ref, got, fast = np.empty_like(xs), np.empty_like(xs), np.empty_like(xs)
@@ -170,11 +180,11 @@ def _fast32(xs):
 
 
 @pytest.mark.slow
+@pytest.mark.host_memory(2)          # 1.7 GB peak measured on the CPU test box (tests/conftest.py)
 def test_vexp32_every_float32():
-    """All 2^32 float32 inputs, in chunks of 2^26."""
+    """All 2^32 float32 inputs, in chunks of 2^22 (_every_float32)."""
     total_fb = total_in = 0
-    for start in range(0, 1 << 32, 1 << 26):
-        xs = np.arange(start, start + (1 << 26), dtype=np.uint64).astype(np.uint32).view(np.float32)
+    for xs in _every_float32():
         fb, inside = _compare32(xs)
         total_fb += int((fb & inside).sum())
         total_in += int(inside.sum())
@@ -267,6 +277,73 @@ def test_gelu32_polynomial_is_fused():
     assert np.array_equal(got[kept].view(np.uint32), ref[kept].view(np.uint32))
 
 
+def test_gelu32_series_form_error_bound():
+    """Fails before (no series form): the series form's W, (0.5 x)(1 + a Q(a^2)), is within
+    2^-46 of the true (0.5 x)(1 + erf(a)), a = fl(x GELU_C), measured against 110 bit mpmath values
+    over [-2, 2] (both ends, small magnitudes), well inside the 2^-44 its window test assumes."""
+    mp = pytest.importorskip("mpmath")
+    V = _vx()
+
+    @numba.njit(cache=False, error_model="numpy")
+    def w_of(xs, out):
+        for i in range(xs.size):
+            out[i] = V._gelu_small_w(xs[i])
+
+    rng = np.random.default_rng(17)
+    xs = np.concatenate([np.linspace(-2, 2, 4001), rng.uniform(-2, 2, 3000), -2 + rng.uniform(0, 0.05, 1000),
+                         2 - rng.uniform(0, 0.05, 1000),
+                         np.exp(rng.uniform(-60, 0.69, 1000)) * rng.choice([-1, 1], 1000)]).astype(np.float32)
+    xs = xs[(np.abs(xs) <= V.GELU_SMALL) & (np.abs(xs) >= 2.0 ** -100)]
+    ws = np.empty(xs.size)
+    w_of(xs, ws)
+    worst = mp.mpf(0)
+    with mp.workprec(110):
+        for x, w in zip(xs.astype(np.float64), ws):
+            a = float(x) * V.GELU_C
+            true = mp.mpf(0.5) * mp.mpf(float(x)) * (1 + mp.erf(mp.mpf(a)))
+            worst = max(worst, abs(mp.mpf(float(w)) / true - 1))
+    assert worst < 2.0 ** -46, float(mp.log(worst, 2))
+
+
+def test_gelu32_series_form_is_taken_per_block():
+    """Fails before: a block of GELU_BLK elements whose every |x| is at most GELU_SMALL runs the
+    series form (its narrower window keeps lanes the general form leaves to the scalar pass), one
+    |x| above it (or a NaN) sends the whole block to the general form, the elements after the last
+    whole block take the general form; every row keeps the scalar expression's bits, at any
+    length."""
+    V = _vx()
+    B = V.GELU_BLK
+    rng = np.random.default_rng(19)
+    xs = rng.uniform(-2, 2, 400_000).astype(np.float32)
+
+    @numba.njit(cache=False, error_model="numpy")
+    def lanes(xs, g, s):
+        for i in range(xs.size):
+            g[i] = V._gelu_lane(xs[i], V.T_HI)
+            s[i] = V._gelu_small_lane(xs[i])
+
+    g, sm = np.empty_like(xs), np.empty_like(xs)
+    lanes(xs, g, sm)
+    pick = xs[np.isnan(g) & ~np.isnan(sm)][:B]       # in the general window, not the series one
+    assert pick.size == B
+    fast = np.empty_like(pick)
+    V.gelu32_fast_only(pick, fast, B)
+    assert not np.isnan(fast).any()                  # the series form
+    for planted in (2.0078125, -2.0078125, math.nan):
+        r = pick.copy()
+        r[B // 2] = planted
+        V.gelu32_fast_only(r, fast, B)
+        assert np.isnan(fast).sum() >= B - 1         # the general form for the whole block
+    long = np.concatenate([pick, pick])
+    out = np.empty_like(long)
+    V.gelu32_fast_only(long[:B + 5], out, B + 5)
+    assert not np.isnan(out[:B]).any() and np.isnan(out[B:B + 5]).all()     # the tail: general form
+    for n in (0, 1, 63, 64, 65, 127, 128, 1000, 1024):
+        row = (rng.standard_normal(n) * 0.5).astype(np.float32)
+        row[::97] = pick[: row[::97].size]
+        _compare_gelu(row)
+
+
 def _mid_distance(w):
     """The exact distance from the float64 w to the nearest float32 rounding midpoint (Fractions)."""
     from fractions import Fraction
@@ -324,10 +401,81 @@ def _gelu_fast(xs):
 
 
 @pytest.mark.slow
+@pytest.mark.host_memory(2)          # the same 2^26 chunks as vexp32 (tests/conftest.py)
 def test_gelu32_every_float32():
+    for xs in _every_float32():
+        _compare_gelu(xs)
+
+
+# ----------------------------------------------------------------------------- 1 + erf, rounded
+
+@numba.njit(cache=False)
+def _erf1p_scalar(a, out):
+    for i in range(a.size):
+        out[i] = np.float32(1.0 + np.float32(CM.erf64(np.float64(a[i]))))    # cpu_math.erf of a float32
+
+
+def _compare_erf1p(xs):
+    V = _vx()
+    ref, got, fast = np.empty_like(xs), np.empty_like(xs), np.empty_like(xs)
+    _erf1p_scalar(xs, ref)
+    nb = V.erf1p32(xs, got, xs.size)
+    V.erf1p32_fast_only(xs, fast, xs.size)
+    same = (ref.view(np.uint32) == got.view(np.uint32)) | (np.isnan(ref) & np.isnan(got))
+    bad = np.flatnonzero(~same)[:5]
+    assert same.all(), [(repr(xs[i]), hex(ref.view(np.uint32)[i]), hex(got.view(np.uint32)[i])) for i in bad]
+    lanes = ~np.isnan(fast)
+    assert (fast[lanes].view(np.uint32) == ref[lanes].view(np.uint32)).all()
+    assert nb == int((~lanes).sum())
+    return ~lanes
+
+
+def test_erf1p32_bits_1m():
+    """float32(1.0 + cpu_math.erf(a)) from erf1p32 against the scalar expression: random bit patterns,
+    GELU arguments of several scales, sweeps around the form split, the saturation of erf and 0,
+    and the special values."""
+    rng = np.random.default_rng(8)
+    gelu = [(rng.standard_normal(100_000) * s * 0.7071067811865475).astype(np.float32) for s in (0.2, 0.6, 1.0, 3.0)]
+    parts = [rng.integers(0, 1 << 32, 400_000, dtype=np.uint64).astype(np.uint32).view(np.float32)] + gelu
+    for c in (0.0, 1.4142, -1.4142, 0.4769, -0.4769, 1.1631, 3.9, -3.9, 6.5, 2.0 ** -29, 2.0 ** -126):
+        b = np.float32(c).view(np.uint32).astype(np.int64)
+        parts.append((b + np.arange(-3000, 3000)).astype(np.uint32).view(np.float32))
+    parts.append(np.array([math.nan, -math.nan, math.inf, -math.inf, 0.0, -0.0, 1e-45, -1e-45,
+                           3.4028235e38, -3.4028235e38], dtype=np.float32))
+    _compare_erf1p(np.concatenate(parts))
+    kept = [1.0 - float(_compare_erf1p(p).mean()) for p in gelu]
+    print("erf1p32: all bits equal; certain lanes per GELU scale 0.2, 0.6, 1, 3:", [round(f, 3) for f in kept])
+    assert kept[0] > 0.6 and kept[1] > 0.3       # a linear layer's outputs mostly skip the erf call
+
+
+def test_erf1p32_interval_holds_every_erff_within_one_ulp():
+    """The certainty test assumes the float32 erf's error bound only: a lane kept gives the same S
+    for every float32 G within ERF32_ULP ulp of erf(a) (the float32 values around the float64 erf,
+    as far as 1 ulp of the binade from it), so cpu_math.erf's float32 value, within 0.5 + 2^-28
+    ulp, gives the kept value whichever way it rounds."""
+    V = _vx()
+    rng = np.random.default_rng(9)
+    xs = (rng.standard_normal(200_000) * 0.5).astype(np.float32)
+    fast = np.empty_like(xs)
+    V.erf1p32_fast_only(xs, fast, xs.size)
+    for a, f in zip(xs[:20000], fast[:20000]):
+        if f != f:
+            continue
+        v = math.erf(float(a))
+        u = 2.0 ** (math.frexp(abs(v))[1] - 24) if v != 0 else 2.0 ** -149
+        near = np.float32(v)
+        cands = [g for g in (np.nextafter(near, np.float32(-math.inf)), near, np.nextafter(near, np.float32(math.inf)))
+                 if abs(float(g) - v) <= u]
+        assert len(cands) >= 2 or v == float(near)
+        for gg in cands:
+            assert np.float32(1.0 + float(gg)) == f, (a, gg, f)
+
+
+@pytest.mark.slow
+def test_erf1p32_every_float32():
     for start in range(0, 1 << 32, 1 << 26):
         xs = np.arange(start, start + (1 << 26), dtype=np.uint64).astype(np.uint32).view(np.float32)
-        _compare_gelu(xs)
+        _compare_erf1p(xs)
 
 
 # ----------------------------------------------------------------------------- generated kernels
@@ -391,13 +539,51 @@ def test_flat_loop_gelu_backward_uses_vexp32_same_bits(monkeypatch):
     old, new = _both(k, monkeypatch)
     assert "_cm.exp(" in old.art.source and "_vx." not in old.art.source
     src = new.art.source
-    assert "_vx.vexp32(" in src and "_cm.erf(_vx.as32(" in src and "_vx.nan_bits32(" in src, src
+    # erf is used only as float32(1.0 + erf): cpu_vexp.erf1p32 gives that value for the row
+    assert "_vx.vexp32(" in src and "_vx.erf1p32(" in src and "_vx.nan_bits32(" in src, src
     body = src[src.index("def kern"):]
-    assert "_cm.exp(" not in body
+    assert "_cm.exp(" not in body and "_cm.erf(" not in body
     for m in (1, 5):
         ins = {"g": _rows((m, N), 20 + m), "x": _rows((m, N), 30 + m)}
         a, b = old(**ins), new(**ins)
         assert torch.equal(_bits(a), _bits(b))
+
+
+def test_flat_loop_gelu_backward_erf1p32_same_bits_any_thread_count(monkeypatch):
+    """The GELU backward on a linear layer's outputs (small magnitudes, where most lanes are
+    certain) and on wide ones, NaN and infinities planted: the bits of the scalar loop at 1, 2 and 3
+    numba threads. An erf whose value is also used elsewhere keeps its cpu_math.erf loop."""
+    monkeypatch.setenv("TRUESTAR_VERIFY", "off")
+    M, N = K.sym("M"), 1024
+    g, x = K.buffer("g", (M, N)), K.buffer("x", (M, N))
+    i, j = K.axis("i", M), K.axis("j", N)
+    xv = x[i, j]
+    erf = ir.erf(ir.round32(xv * 0.7071067811865475))
+    cdf = ir.round32(ir.round32(1.0 + ir.round32(erf)) * 0.5)
+    pdf = ir.round32(ir.round32(ir.exp(ir.round32(ir.round32(xv * xv) * -0.5))) * 0.3989422804014327)
+    k = K.kernel("gelu_bwd1p", [K.output("y", (i, j), g[i, j] * ir.round32(cdf + ir.round32(xv * pdf)))])
+    old, new = _both(k, monkeypatch)
+    assert "_vx.erf1p32(" in new.art.source and "_cm.erf(" in old.art.source
+    gen = torch.Generator().manual_seed(3)
+    threads = numba.get_num_threads()
+    try:
+        for scale in (0.2, 0.6, 4.0):
+            xs = torch.randn(7, N, generator=gen) * scale
+            xs.view(-1)[:8] = torch.tensor([math.nan, math.inf, -math.inf, 0.0, -0.0, 1e-40, -3.9, 4.0])
+            ins = {"g": torch.randn(7, N, generator=gen), "x": xs}
+            want = _bits(old(**ins))
+            for t in (1, 2, 3):
+                numba.set_num_threads(min(t, numba.config.NUMBA_NUM_THREADS))
+                assert torch.equal(want, _bits(new(**ins))), (scale, t)
+    finally:
+        numba.set_num_threads(threads)
+    # the erf also read on its own (a second use): not the erf1p32 form, the same bits
+    k2 = K.kernel("gelu_bwd1p_shared", [K.output("y", (i, j), g[i, j] * ir.round32(cdf + ir.round32(xv * pdf))
+                                                 + ir.round32(erf))])
+    old, new = _both(k2, monkeypatch)
+    assert "_vx.erf1p32(" not in new.art.source and "_cm.erf(" in new.art.source
+    ins = {"g": _rows((3, N), 61), "x": _rows((3, N), 62) * 0.1}
+    assert torch.equal(_bits(old(**ins)), _bits(new(**ins)))
 
 
 def test_vexp_switch_restores_the_old_key(monkeypatch):

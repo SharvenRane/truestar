@@ -67,7 +67,7 @@ def load_harness(path: str):
     spec.loader.exec_module(mod)
     for fn in ("get_model", "get_dataset"):
         if not hasattr(mod, fn):
-            raise ValueError(f"{path} must define {fn}()")
+            raise ValueError(f"[TS020] {path} must define {fn}()")
     return mod
 
 
@@ -264,7 +264,7 @@ def _sizes(s: Optional[str]) -> Optional[List[int]]:
 def run(a) -> int:
     """`truestar evalcert` (called from truestar.cli). run: 0 written, 1 not invariant (nothing
     written); check: 0 reproduced, 1 not; 2 on an error."""
-    from .agent import _envelope, dumps, error_to_agent
+    from .agent import _envelope, dumps, error_to_agent, exception_code
 
     agent = a.format == "agent"
     dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -288,11 +288,11 @@ def run(a) -> int:
                 code = 0 if res["reproduced"] else 1
     except Exception as exc:
         if agent:
-            d = error_to_agent("TS021", f"{type(exc).__name__}: {exc}", a.harness)
+            d = error_to_agent(*exception_code(exc), a.harness)
             d["command"] = "evalcert"
             print(dumps(d))
         else:
-            print(f"error [TS021]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print("error [{}]: {}".format(*exception_code(exc)), file=sys.stderr)
         return 2
     env = _envelope("ok" if code == 0 else "divergent", code)
     env["command"] = "evalcert " + a.cert_cmd

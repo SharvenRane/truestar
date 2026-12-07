@@ -52,7 +52,7 @@ def _exact_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b = np.asarray(b, dtype=np.int64)
     bound = float(np.abs(a).max(initial=0)) * float(np.abs(b).max(initial=0)) * a.shape[-1]
     if bound >= EXACT_LIMIT:
-        raise ValueError(f"accumulator bound {bound:.3g} is not exact in float64 (2^53); "
+        raise ValueError(f"[TS023] accumulator bound {bound:.3g} is not exact in float64 (2^53); "
                          "inputs are wider than int16 x int8 at this reduction length")
     return np.rint(a.astype(np.float64) @ b.astype(np.float64)).astype(np.int64)
 
@@ -99,7 +99,7 @@ def conv_accumulator(x: np.ndarray, w: np.ndarray, bias: Optional[np.ndarray], x
     N, C, H, W = x.shape
     _, Cg, KH, KW = w.shape
     if C != Cg * groups or O % groups:
-        raise ValueError(f"conv shapes do not fit: input channels {C}, weight {w.shape}, groups {groups}")
+        raise ValueError(f"[TS023] conv shapes do not fit: input channels {C}, weight {w.shape}, groups {groups}")
     xp = np.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw)))
     OH = (H + 2 * ph - dh * (KH - 1) - 1) // sh + 1
     OW = (W + 2 * pw - dw * (KW - 1) - 1) // sw_ + 1
@@ -391,5 +391,5 @@ def run_op(op: str, inputs: Dict[str, np.ndarray], params: Params, convention) -
         int64 output array. Raises ValueError for an unknown op.
     """
     if op not in OPS:
-        raise ValueError(f"unknown op {op!r}; known: {', '.join(OPS)}")
+        raise ValueError(f"[TS023] unknown op {op!r}; known: {', '.join(OPS)}")
     return OPS[op](inputs, params, convention)

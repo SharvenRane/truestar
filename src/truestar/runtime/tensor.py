@@ -23,7 +23,7 @@ from typing import Callable, Iterable, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .errors import TensorError, UseAfterFree
+from .errors import TensorError, UseAfterFree, ZeroDimLenError
 
 
 # --------------------------------------------------------------------------------- dtypes
@@ -113,6 +113,19 @@ def dtype(x) -> DType:
 
 
 def from_dlpack_dtype(code: int, bits: int, lanes: int = 1) -> DType:
+    """The DType of a DLPack (type code, bits, lanes) triple.
+
+    Args:
+        code: the DLPack type code.
+        bits: the bits per lane.
+        lanes: the lane count; any value other than 1 is refused.
+
+    Returns:
+        The matching DType.
+
+    Raises:
+        DLPackExchangeError: TS1594 when lanes is not 1 or (code, bits) has no DType.
+    """
     if lanes != 1 or (code, bits) not in _BY_DL:
         from .errors import DLPackExchangeError
         raise DLPackExchangeError("TS1594", f"DLPack dtype (code {code}, bits {bits}, lanes {lanes}) is not supported")
@@ -150,6 +163,14 @@ class Device:
 
 
 def as_device(d) -> Device:
+    """A Device from a Device (returned as is), None (the CPU) or a string such as "cuda:0".
+
+    Args:
+        d: the device spec; anything else is passed through str().
+
+    Raises:
+        TensorError: TS1593 when the device type is not cpu, cuda or hip.
+    """
     if d is None:
         return Device("cpu")
     if isinstance(d, Device):
@@ -195,6 +216,8 @@ class Buffer:
             self.uses.append(stream)
 
     def release(self) -> None:
+        """Mark the buffer freed, drop ``keep`` and call the owner's release callback once; later
+        calls do nothing."""
         if self.freed:
             return
         self.freed = True
@@ -210,6 +233,7 @@ class Buffer:
             pass
 
     def check(self) -> None:
+        """Raise UseAfterFree (TS1596) when the buffer was freed."""
         if self.freed:
             raise UseAfterFree("TS1596", f"buffer at 0x{self.addr:x} on {self.device} was used after it was freed")
 
@@ -229,6 +253,14 @@ class _HostOwner:
 # ---------------------------------------------------------------------------------- tensor
 
 def contiguous_strides(shape: Sequence[int]) -> Tuple[int, ...]:
+    """Row major strides in elements for ``shape``; a size 0 axis counts as size 1.
+
+    Args:
+        shape: the sizes per axis.
+
+    Returns:
+        One stride per axis, the last one 1.
+    """
     st, acc = [], 1
     for s in reversed(shape):
         st.append(acc)
@@ -237,6 +269,11 @@ def contiguous_strides(shape: Sequence[int]) -> Tuple[int, ...]:
 
 
 class Tensor:
+    """A strided view of a Buffer: byte offset, shape, strides in elements, dtype and the ready
+    event of the work that produces it. Raises TensorError (TS1593) when strides and shape differ
+    in rank, a size or stride is negative, the offset is not a multiple of the item size, or the
+    view reaches outside the buffer."""
+
     __slots__ = ("buffer", "offset", "shape", "strides", "dtype", "ready", "__weakref__")
 
     def __init__(self, buffer: Buffer, offset: int, shape: Sequence[int], strides: Optional[Sequence[int]],
@@ -265,30 +302,46 @@ class Tensor:
     # --- basic facts
     @property
     def device(self) -> Device:
+        """The device of the underlying buffer."""
         return self.buffer.device
 
     @property
     def ndim(self) -> int:
+        """The number of axes."""
         return len(self.shape)
 
     def numel(self) -> int:
+        """The number of elements (1 for a 0-d tensor)."""
         return math.prod(self.shape)
 
     @property
     def nbytes(self) -> int:
+        """Elements times item size; for a non contiguous view this differs from ``span_bytes``."""
         return self.numel() * self.dtype.itemsize
 
     def data_ptr(self) -> int:
+        """Buffer address plus byte offset; raises UseAfterFree (TS1596) when the buffer was freed."""
         self.buffer.check()
         return self.buffer.addr + self.offset
 
     def stride(self, dim: Optional[int] = None):
+        """The strides in elements, or the stride of one axis.
+
+        Args:
+            dim: the axis; None returns the whole strides tuple.
+        """
         return self.strides if dim is None else self.strides[dim]
 
     def size(self, dim: Optional[int] = None):
+        """The shape, or the size of one axis.
+
+        Args:
+            dim: the axis; None returns the whole shape tuple.
+        """
         return self.shape if dim is None else self.shape[dim]
 
     def is_contiguous(self) -> bool:
+        """True when the strides are row major, ignoring the stride of every size 1 axis."""
         exp = 1
         for s, st in zip(reversed(self.shape), reversed(self.strides)):
             if s != 1 and st != exp:
@@ -305,7 +358,7 @@ class Tensor:
 
     def __len__(self):
         if not self.shape:
-            raise TypeError("len() of a 0-d tensor")
+            raise ZeroDimLenError("len() of a 0-d tensor")
         return self.shape[0]
 
     # --- views (metadata only)
@@ -313,6 +366,17 @@ class Tensor:
         return Tensor(self.buffer, offset, shape, strides, self.dtype, self.ready)
 
     def reshape(self, *shape) -> "Tensor":
+        """A contiguous view with a new shape (also named ``view``); never copies.
+
+        Args:
+            *shape: the new sizes, or one tuple or list of them; one entry may be -1 to infer it.
+
+        Returns:
+            The view at the same offset.
+
+        Raises:
+            TensorError: TS1593 when the element count differs or the tensor is not contiguous.
+        """
         if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
             shape = tuple(shape[0])
         n = self.numel()
@@ -329,6 +393,17 @@ class Tensor:
     view = reshape
 
     def permute(self, *dims) -> "Tensor":
+        """A view with the axes reordered.
+
+        Args:
+            *dims: the new axis order, or one tuple or list of it; negative axes are not accepted.
+
+        Returns:
+            The view with shape and strides permuted.
+
+        Raises:
+            TensorError: TS1593 when ``dims`` is not a permutation of range(ndim).
+        """
         if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
             dims = tuple(dims[0])
         if sorted(dims) != list(range(self.ndim)):
@@ -336,15 +411,36 @@ class Tensor:
         return self._view(self.offset, [self.shape[d] for d in dims], [self.strides[d] for d in dims])
 
     def transpose(self, a: int, b: int) -> "Tensor":
+        """A view with axes ``a`` and ``b`` swapped.
+
+        Args:
+            a: one axis.
+            b: the other axis.
+
+        Returns:
+            The permuted view.
+        """
         d = list(range(self.ndim))
         d[a], d[b] = d[b], d[a]
         return self.permute(d)
 
     @property
     def T(self) -> "Tensor":
+        """A view with all axes reversed."""
         return self.permute(tuple(reversed(range(self.ndim))))
 
     def expand(self, *shape) -> "Tensor":
+        """A broadcast view: new leading axes and size 1 axes get stride 0.
+
+        Args:
+            *shape: the target sizes, or one tuple or list of them; -1 keeps an axis's size.
+
+        Returns:
+            The expanded view; no memory is copied.
+
+        Raises:
+            TensorError: TS1593 when ``shape`` has fewer axes or a size other than 1 would change.
+        """
         if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
             shape = tuple(shape[0])
         if len(shape) < self.ndim:
@@ -443,9 +539,11 @@ class Tensor:
                                                self.shape, byte_strides).copy()
 
     def tolist(self):
+        """The values as nested Python lists, through ``numpy()`` (raw bits for bfloat16 and float8)."""
         return self.numpy().tolist()
 
     def item(self):
+        """The value of a 1 element tensor as a Python scalar; raises TensorError (TS1593) otherwise."""
         if self.numel() != 1:
             raise TensorError("TS1593", f"item() of a tensor with {self.numel()} elements")
         return self.numpy().reshape(()).item()
@@ -459,9 +557,19 @@ class Tensor:
         return transfer.copy_to(self, device, stream)
 
     def cpu(self) -> "Tensor":
+        """``to("cpu")``: self on the CPU, else a copy to the CPU."""
         return self.to(CPU)
 
     def copy_(self, src: "Tensor", stream=None) -> "Tensor":
+        """Copy the values of ``src`` into this tensor (``transfer.copy_into``).
+
+        Args:
+            src: the source tensor.
+            stream: the stream for the copy; None lets ``transfer.copy_into`` choose.
+
+        Returns:
+            This tensor.
+        """
         from . import transfer
         transfer.copy_into(self, src, stream)
         return self
@@ -502,6 +610,17 @@ def empty(shape, dt="float32", device="cpu", allocator=None, stream=None) -> Ten
 
 
 def zeros(shape, dt="float32", device="cpu", allocator=None) -> Tensor:
+    """A contiguous tensor from ``empty`` with every byte set to 0.
+
+    Args:
+        shape: the sizes, or an int for 1 axis.
+        dt: the dtype, float32 by default.
+        device: the device, the CPU by default.
+        allocator: a pool or arena with ``buffer(nbytes)``; None uses the device's caching pool.
+
+    Returns:
+        The zero filled Tensor.
+    """
     t = empty(shape, dt, device, allocator)
     from . import transfer
     transfer.fill_bytes(t, 0)

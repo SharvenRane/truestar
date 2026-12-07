@@ -38,6 +38,14 @@ from .lower import NotLowerable, VIEW_RULES
 
 
 def view_rule(*names):
+    """A decorator that registers a view rule under one or more op names.
+
+    Args:
+        *names: the op names.
+
+    Returns:
+        The decorator; it returns the function unchanged.
+    """
     def deco(fn):
         for n in names:
             VIEW_RULES[n] = fn

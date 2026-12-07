@@ -57,6 +57,11 @@ class MissingDependencyError(ModuleNotFoundError):
         super().__init__(msg, name=module)
 
     def to_dict(self) -> Dict[str, Any]:
+        """The error as an agent issue with next actions: install the extra, or use the reference.
+
+        Returns:
+            The dict.
+        """
         actions = [{"kind": "install_extra",
                     "description": f"Install the optional module '{self.module}'"
                                    + (f" (the '{self.extra}' extra)." if self.extra else "."),

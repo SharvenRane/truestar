@@ -181,6 +181,16 @@ def inspect_capsule(capsule) -> DLPackInfo:
         a DLPackInfo describing the tensor; the capsule stays usable.
     Raises:
         DLPackError: code "dlpack_bad_capsule" when the object is not a capsule or was already consumed.
+    Example:
+        import torch
+        from truestar import interop
+
+        capsule = interop.to_dlpack(torch.zeros(4, 5, dtype=torch.float16))
+        info = interop.inspect_capsule(capsule)
+        assert isinstance(info, interop.DLPackInfo) and info.shape == (4, 5)
+        t = torch.from_dlpack(capsule)                     # the capsule is still usable
+        assert t.shape == (4, 5)
+        print(info)
     """
     name = _GetName(capsule) if type(capsule).__name__ == "PyCapsule" else None
     if name not in (b"dltensor", b"dltensor_versioned"):
@@ -414,6 +424,20 @@ def from_dlpack(obj: Any, *, name: str = "tensor", expect=None, device=None, str
         a torch tensor sharing obj's memory.
     Raises:
         DLPackError: with a stable code such as "dlpack_bad_capsule", "dlpack_dtype_mismatch", "dlpack_not_supported", "dlpack_refused_by_producer", "dlpack_unsupported_dtype", "dlpack_negative_strides", "dlpack_readonly" or "dlpack_device_mismatch".
+    Example:
+        import numpy as np
+        import torch
+        from truestar import Tensor, interop
+
+        a = np.arange(6, dtype=np.float32).reshape(2, 3)
+        t = interop.from_dlpack(a, expect=Tensor["B", 3], allow_readonly=True)
+        assert t.shape == (2, 3) and t.dtype == torch.float32
+        a[0, 0] = 42.0
+        assert t[0, 0].item() == 42.0                       # the memory is shared, not copied
+        try:
+            interop.from_dlpack(a, expect=Tensor["B", 4])
+        except interop.DLPackError as e:
+            print("refused:", e.code)
     """
     return import_with_info(obj, name=name, expect=expect, device=device, stream=stream,
                             allow_readonly=allow_readonly, copy=copy)[0]
@@ -437,6 +461,17 @@ def to_dlpack(t: torch.Tensor, *, stream=None, versioned: bool = True):
         the PyCapsule that carries t.
     Raises:
         DLPackError: code "dlpack_not_supported" (not a torch tensor), "dlpack_requires_grad", "dlpack_layout" (not strided) or "dlpack_lazy_view" (conjugate or negative view).
+    Example:
+        import torch
+        from truestar import interop
+
+        capsule = interop.to_dlpack(torch.arange(6.0).reshape(2, 3))
+        info = interop.inspect_capsule(capsule)
+        assert info.shape == (2, 3)
+        try:
+            interop.to_dlpack(torch.ones(2, requires_grad=True))
+        except interop.DLPackError as e:
+            print("refused:", e.code)
     """
     if not isinstance(t, torch.Tensor):
         raise DLPackError("dlpack_not_supported", f"to_dlpack takes a torch tensor, got {type(t).__name__}")

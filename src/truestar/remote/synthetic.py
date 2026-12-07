@@ -31,6 +31,9 @@ from torch import nn
 
 @dataclass
 class SyntheticTask:
+    """The model and data ``build_task`` returns: the classifier, evaluation inputs and labels, and the
+    calibration inputs.
+    """
     model: nn.Module
     eval_x: torch.Tensor
     eval_y: torch.Tensor
@@ -65,6 +68,20 @@ def _features(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 def build_task(num_classes: int = 20, image_size: int = 128, n_eval: int = 256, n_calib: int = 64,
                n_train_per_class: int = 16, logit_std: float = 2.5, seed: int = 0) -> SyntheticTask:
+    """Build the seeded ResNet18 classifier and its data, as the module docstring describes.
+
+    Args:
+        num_classes: the number of classes (prototypes).
+        image_size: the image height and width.
+        n_eval: evaluation samples.
+        n_calib: calibration samples, also used to set the batch norm statistics.
+        n_train_per_class: samples per class of the draw the head is fitted on.
+        logit_std: the standard deviation of the logits on that draw.
+        seed: the seed everything depends on.
+
+    Returns:
+        The ``SyntheticTask``, model in eval mode.
+    """
     import torchvision
 
     g = torch.Generator().manual_seed(seed)

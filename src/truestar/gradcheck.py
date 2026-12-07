@@ -77,10 +77,22 @@ from .trainmode import active as active_trainmode, train_outputs
 # explains), so its per element and per slice errors are not calibrated yet. The forward check
 # (truestar check) uses both measures.
 def diff_tensors(actual, reference):
+    """`compare.diff_tensors` with local (per element and per slice) scoring turned off.
+
+    Args:
+        actual: the backend's gradient tensor.
+        reference: the reference gradient tensor.
+    """
     return _diff_tensors(actual, reference, local=False)
 
 
 def diff_lists(actual, reference):
+    """`compare.diff_lists` with local (per element and per slice) scoring turned off.
+
+    Args:
+        actual: the backend's gradient tensors.
+        reference: the reference gradient tensors, in the same order.
+    """
     return _diff_lists(actual, reference, local=False)
 
 
@@ -92,6 +104,8 @@ LossFn = Callable[[List[torch.Tensor], List[torch.Tensor]], torch.Tensor]
 
 @dataclass
 class GradTensor:
+    """One gradient of a replayed module call (an input or a parameter) scored against the reference."""
+
     label: str  # "input 0" or "param weight"
     diff: Diff
     threshold: float
@@ -101,9 +115,11 @@ class GradTensor:
 
     @property
     def ratio(self) -> float:
+        """Relative error over threshold; inf when the threshold is 0."""
         return self.diff.rel_err / self.threshold if self.threshold else float("inf")
 
     def as_dict(self) -> Dict[str, Any]:
+        """The tensor's label, status, error, threshold, norm ratio, cosine and diff flags as a dict."""
         return {"label": self.label, "status": self.status, "rel_err": self.diff.rel_err,
                 "threshold": self.threshold, "norm_ratio": self.norm_ratio, "cosine": self.cosine,
                 "nonfinite_mismatch": self.diff.nonfinite_mismatch,
@@ -112,6 +128,9 @@ class GradTensor:
 
 @dataclass
 class GradLayer:
+    """The isolated backward replay of one module call on one backend: its gradient tensors, its
+    forward output diff from the same replay, and the status they give the call."""
+
     key: str
     name: str
     type_name: str
@@ -134,6 +153,8 @@ class GradLayer:
 
     @property
     def worst(self) -> Optional[GradTensor]:
+        """The tensor with the highest status, then without a diff note, then with the highest ratio;
+        None when there are no tensors."""
         if not self.tensors:
             return None
         rank = {OK: 0, SUSPECT: 1, DIVERGENT: 2}
@@ -142,15 +163,18 @@ class GradLayer:
 
     @property
     def rel_err(self) -> Optional[float]:
+        """Relative error of the `worst` tensor, or None when there are no tensors."""
         w = self.worst
         return None if w is None else w.diff.rel_err
 
     @property
     def threshold(self) -> Optional[float]:
+        """Threshold of the `worst` tensor, or None when there are no tensors."""
         w = self.worst
         return None if w is None else w.threshold
 
     def as_dict(self) -> Dict[str, Any]:
+        """The layer's identity, statuses, worst error and threshold, forward diff and tensors as a dict."""
         return {
             "key": self.key, "name": self.name, "type": self.type_name, "leaf": self.is_leaf,
             "status": self.status, "replayed": self.replayed, "rel_err": self.rel_err,
@@ -178,6 +202,7 @@ class StepTrend:
     losses: List[float] = field(default_factory=list)  # backend loss per step
 
     def as_dict(self) -> Dict[str, Any]:
+        """Every field of the trend as a dict."""
         return {"steps": self.steps, "lr": self.lr, "threshold": self.threshold,
                 "total_ratio": self.total_ratio, "control_ratio": self.control_ratio,
                 "modules": self.modules, "flagged": self.flagged, "losses": self.losses}
@@ -185,6 +210,9 @@ class StepTrend:
 
 @dataclass
 class GradBackendResult:
+    """The backward check of one backend: every replayed layer, the blamed module and op, the
+    optional step trend, repro paths and the issues found."""
+
     backend: Backend
     status: str = OK
     layers: List[GradLayer] = field(default_factory=list)  # forward start order
@@ -202,12 +230,20 @@ class GradBackendResult:
 
     @property
     def codes(self) -> List[str]:
+        """The codes of this backend's issues, duplicates removed, in order of appearance."""
         return _unique(i.code for i in self.issues)
 
     def add(self, code: str, message: str) -> None:
+        """Append an Issue for this backend.
+
+        Args:
+            code: the Truestar code, such as "TS180".
+            message: the issue text.
+        """
         self.issues.append(Issue(code, message, self.backend.name))
 
     def as_dict(self) -> Dict[str, Any]:
+        """The backend, status, blame, trend, repro paths, notes, issues and layers as a dict."""
         return {
             "backend": self.backend.as_dict(), "status": self.status,
             "injected_faults": list(self.injected),
@@ -224,6 +260,9 @@ class GradBackendResult:
 
 @dataclass
 class GradReport:
+    """The result of `grad_check`: one GradBackendResult per backend run, the skipped backends with
+    their reasons, and report level notes and issues."""
+
     model_name: str
     dtype: torch.dtype
     reference: str
@@ -235,17 +274,21 @@ class GradReport:
 
     @property
     def all_issues(self) -> List[Issue]:
+        """Report level issues followed by every backend's issues."""
         return list(self.issues) + [i for r in self.results for i in r.issues]
 
     @property
     def codes(self) -> List[str]:
+        """The codes of `all_issues`, duplicates removed, in order of appearance."""
         return _unique(i.code for i in self.all_issues)
 
     @property
     def status(self) -> str:
+        """The worst status over the backend results; OK when there are none."""
         return worst(*[r.status for r in self.results]) if self.results else OK
 
     def as_dict(self) -> Dict[str, Any]:
+        """The whole report as a dict with "mode" set to "backward"."""
         return {
             "mode": "backward", "model": self.model_name,
             "dtype": str(self.dtype).replace("torch.", ""), "reference": self.reference,
@@ -257,12 +300,23 @@ class GradReport:
         }
 
     def to_json(self) -> str:
+        """`as_dict` as JSON indented by 2, with non JSON values turned into strings."""
         return json.dumps(self.as_dict(), indent=2, default=str)
 
     def to_text(self, top: int = 5) -> str:
+        """The human readable report from `render_text`.
+
+        Args:
+            top: how many modules to list per backend, ranked by error over threshold.
+        """
         return render_text(self, top)
 
     def to_agent(self, model_file: Optional[str] = None) -> Dict[str, Any]:
+        """The agent JSON document from `report_to_agent`.
+
+        Args:
+            model_file: path of the model file, recorded as an absolute path when given.
+        """
         return report_to_agent(self, model_file)
 
 
@@ -293,7 +347,7 @@ def default_loss(outputs: List[torch.Tensor], targets: List[torch.Tensor]) -> to
         term = 0.5 * ((o.to(acc) - t.to(device=o.device, dtype=acc)) ** 2).mean()
         total = term if total is None else total + term
     if total is None:
-        raise ValueError("the model has no floating output to put a loss on")
+        raise ValueError("[TS005] the model has no floating output to put a loss on")
     return total
 
 
@@ -393,7 +447,7 @@ def _replay_backward(module: nn.Module, call: Call, upstream: List[Optional[torc
         out = module(*args, **kwargs)
         outs = flatten_tensors(out)
         if len(outs) != len(upstream):
-            raise RuntimeError(f"{len(outs)} outputs on replay vs {len(upstream)} in the reference")
+            raise RuntimeError(f"[TS002] {len(outs)} outputs on replay vs {len(upstream)} in the reference")
         pairs = [(o, g) for o, g in zip(outs, upstream)
                  if g is not None and o.requires_grad and o.is_floating_point()]
         wrt = leaves + [p for _, p in params]
@@ -1433,6 +1487,28 @@ if __name__ == "__main__":
 def write_grad_repro(repro_dir: str, model_name: str, backend: Backend, call: Call,
                      module: nn.Module, dtype: torch.dtype, upstream, ref: _Replay,
                      layer: GradLayer) -> str:
+    """Write a standalone backward repro for one module call and return the script's path.
+
+    Creates a directory under `repro_dir` named from the backend and the call key, holding
+    grad_payload.pt (the module cast to `dtype` on CPU, the call's inputs, the upstream gradients,
+    the reference gradients with their labels and the per tensor thresholds) and grad_repro.py.
+    Directories of user modules outside torch, truestar and torchvision go into the script's import
+    path.
+
+    Args:
+        repro_dir: directory the repro directory is created in.
+        model_name: model name written into the script.
+        backend: the backend the script runs on by default.
+        call: the recorded module call to replay.
+        module: the module of that call.
+        dtype: dtype the module is cast to.
+        upstream: the reference upstream gradients of the call's outputs.
+        ref: the float64 reference replay, the source of the reference gradients and labels.
+        layer: the scored layer, the source of the thresholds.
+
+    Returns:
+        The path of grad_repro.py.
+    """
     from .repro import _slug
 
     out_dir = os.path.join(repro_dir, _slug(f"{backend.name}_{call.key}_backward"))
@@ -1478,6 +1554,16 @@ def _e(x) -> str:
 
 
 def render_text(report: GradReport, top: int = 5) -> str:
+    """The human readable backward report: header, notes, skipped backends, then per backend its
+    status, issues, blamed source and op, repro commands, worst modules and the SGD step trend.
+
+    Args:
+        report: the report to render.
+        top: how many modules to list per backend, ranked by error over threshold.
+
+    Returns:
+        The text, ending in one newline.
+    """
     dt = str(report.dtype).replace("torch.", "")
     lines = [f"truestar check --backward: {report.model_name} ({dt}), reference "
              f"{report.reference}, loss: {report.loss}"]
@@ -1624,6 +1710,16 @@ def _agent_backend(r: GradBackendResult) -> Dict[str, Any]:
 
 
 def next_actions(report: GradReport) -> List[Dict[str, Any]]:
+    """The agent's next actions for every backend whose status is not OK, in report order.
+
+    Each action is a dict with "kind", "description", "command" (None when there is no command) and
+    extra keys such as "backend". Kinds: inspect_failure, confirm_op_repro, confirm_repro,
+    control_repro, injected_fault, accept_near_tie, check_forward, mitigate_fp32, inspect_source,
+    pin_torch and watch_grad_norm.
+
+    Args:
+        report: the backward report.
+    """
     from .agent import _repro_info, _torch_version
 
     acts: List[Dict[str, Any]] = []
@@ -1705,6 +1801,13 @@ def next_actions(report: GradReport) -> List[Dict[str, Any]]:
 
 
 def report_to_agent(report: GradReport, model_file: Optional[str] = None) -> Dict[str, Any]:
+    """The `--format agent` JSON document of a backward report: the common envelope plus model,
+    reference, loss, codes, issues, per backend results, skipped backends (TS001) and next actions.
+
+    Args:
+        report: the backward report.
+        model_file: path of the model file, recorded as an absolute path when given.
+    """
     from .agent import INFO, _envelope, exit_code_for
 
     doc = _envelope(report.status, exit_code_for(report.status))
