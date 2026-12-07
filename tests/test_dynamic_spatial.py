@@ -261,6 +261,9 @@ def test_grouped_and_depthwise_convs_bitwise_static(device):
     _bitwise_six(net, rnd(2, 8, 40, 36), [(8, 8), (17, 23), (40, 36), (31, 64), (77, 9), (96, 95)], device)
 
 
+# Six pooling kernels at six sizes each: 320 s alone on 4 cores of the CPU test box, and past the
+# suite's 600 s hang guard on a two worker CI runner (run 47708491016). Still a hang guard, at 20 min.
+@pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device", DEVICES)
 def test_average_and_ceil_mode_pooling_bitwise_static(device):
     """avg_pool2d with and without counting the padding, ceil mode max and average pooling, and
