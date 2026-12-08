@@ -1,6 +1,6 @@
 """Strict float32 routed experts, round 2 of the L40S tuning (routed.config):
 
-* the da kernel takes ``DA_TILE`` (64 x 256 on 8 warps) at every strict float32 batch of the 128
+* the da kernel takes ``DA_TILE`` (32 x 128 on 4 warps since 12-07, 64 x 256 on 8 before) at every strict float32 batch of the 128
   row rule, never the tile whose epilogue held three accumulators per thread;
 * from ``K_MAJOR_ROWS`` rows per expert on, the forward reads n contiguous copies of gate_up and
   down (``tw``, ``_k_major``): a function of the dims (mixtral T2048 and T8192, qwen3 T8192 take it,
@@ -26,8 +26,8 @@ def test_da_kernel_takes_its_own_tile_at_every_strict_float32_batch():
             c = R.config(torch.float32, T, k, E, H, I)
             if T * k / E < 96:
                 continue
-            assert c["da"] == dict(BM=64, BN=256, num_warps=8, num_stages=3) == R.DA_TILE, (E, T, c)
-            assert R._sub(c["BM"], c["da"]) == (2, 64)
+            assert c["da"] == dict(BM=32, BN=128, num_warps=4, num_stages=4) == R.DA_TILE, (E, T, c)
+            assert R._sub(c["BM"], c["da"]) == (4, 32)
 
 
 def test_k_major_rule_is_rows_per_expert_in_strict_float32_only():

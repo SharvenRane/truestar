@@ -282,6 +282,23 @@ def test_program_same_bits_options(monkeypatch):
     assert e.value.code == "TS1330"
 
 
+def test_compiled_executor_takes_same_bits(monkeypatch):
+    """CompiledExecutor(same_bits=True) is the cross vendor mode for every program it prepares
+    (scripts/attest_cross_machine.py --same-bits asks for it); it was TypeError TS1823, unknown option."""
+    from truestar.compiler.executor import CompiledExecutor
+    from truestar.kernel.tcexact import PortableTensorCoreError
+    import truestar.deps
+    monkeypatch.setattr(truestar.deps, "require", lambda *a, **k: None)
+    with pytest.raises(PortableTensorCoreError) as e:
+        CompiledExecutor("cpu", "float32", same_bits=True)
+    assert e.value.code == "TS1330"
+    if GPU:
+        ex = CompiledExecutor("cuda", "float32", same_bits=True)
+        o = ex.options
+        assert o.same_bits and o.portable_tensor_cores and o.deterministic
+        assert o.kernel_mode() == {"math": "round_once", "order_free": True}
+
+
 def test_program_portable_tensor_cores_accepted_on_amd(monkeypatch):
     """Fail before: TS1331 for any ROCm torch. Now an AMD GPU takes them (the int8 engine)."""
     from truestar.compiler import executor

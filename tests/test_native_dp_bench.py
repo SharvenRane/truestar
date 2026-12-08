@@ -1,4 +1,4 @@
-"""scripts/native_dp_bench.py: every rank runs the same number of steps (the 2x T4 gapdist runs hung
+"""scripts/native_dp_bench.py: every rank runs the same number of steps (the first 2x T4 runs hung
 because each rank warmed for 0.5 s of its own clock), and the CPU gloo mode runs end to end with the
 data parallel step bitwise equal to one process accumulating the replicas in rank order."""
 

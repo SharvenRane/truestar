@@ -14,6 +14,12 @@ def _runs(recipe):
     """Skip an NVFP4 recipe below sm_90, where the nvfp4 matmul is refused with TS1890."""
     if recipe.startswith("nvfp4") and torch.cuda.get_device_capability() < (9, 0):
         pytest.skip("NVFP4 kernels need sm_90 or newer; older GPUs refuse them with TS1890")
+    if recipe == "fp8_hybrid":
+        from truestar.quant.fp8units import record_for
+
+        rec = record_for(tuple(torch.cuda.get_device_capability()), torch.version.hip is not None)
+        if not rec.admitted:   # decision D6: tests/test_fp8_unit_admission.py checks the refusal here
+            pytest.skip(f"the cuBLASLt FP8 arm is refused on this GPU ({rec.code}, decision D6)")
 cuda = pytest.mark.skipif(not CUDA, reason="needs CUDA")
 F64 = torch.float64
 
@@ -112,6 +118,7 @@ def test_nvfp4_forward_and_its_backward_use_one_weight():
 
 @cuda
 def test_planner_keeps_the_layers_over_budget_in_bf16():
+    _runs("fp8_hybrid")
     x, y = _batch()
     kept, hist = G.plan(_make, "fp8_hybrid", LOSS, x, y, budget=1.0)
     assert kept == [] and len(hist) == 1

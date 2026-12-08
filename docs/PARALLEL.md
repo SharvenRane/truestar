@@ -256,6 +256,238 @@ row counts (TS1210). Measured throughput against torch DDP and FSDP2 on CPU gloo
 [history page](history/PARALLEL_LOG.md) (Native step data parallel throughput, dated 2026-11-28); on that
 MLP, two GPUs were slower than one for every arm, so read the rows as a correctness record, not a speed claim.
 
+## Order free gradient all reduce (opt in, 2026-12-05)
+
+The default gradient sum over data parallel replicas adds each element's pieces in rank order. That
+is bitwise the same on every rank and every run, and bitwise one device with `accumulate=W` when each
+replica holds one micro batch. It is not the same at another world size once a replica accumulates
+more than one micro batch: one rank computes `((g0 + g1) + g2) + g3`, two ranks `(g0 + g1) + (g2 + g3)`.
+The order free all reduce removes that dependence. Code: `src/truestar/parallel/gridsum.py`; tests:
+`tests/test_gridsum.py`.
+
+**How.** Per element of a bucket:
+
+1. Each rank takes the largest exponent field among its finite summands for that element (one byte),
+   and one MAX all reduce gives the anchor of the whole sum. A maximum is exact, so the anchor does
+   not depend on any order.
+2. Each rank writes every summand as an int64 integer on the anchor's grid (39 bits below the top of
+   that element's range, round half to even, as in [ORDER_FREE_SUM.md](ORDER_FREE_SUM.md)) and adds its
+   own integers.
+3. One int64 SUM all reduce. Integer addition is associative, so the total is the same integer for
+   any world size, arrival order, chunking or algorithm.
+4. One rounding back to float32.
+
+The anchor is per element, not per bucket. A per bucket anchor would cost 8 bytes per element instead
+of 9, but every element would keep 39 bits below the bucket's largest gradient, not its own: a bias
+gradient of 1e-8 in a bucket holding a 1e3 gradient would keep about 2 bits (the grid step is
+2**-29), and anything below about 2**-40 of the bucket maximum would become zero. That is worse than the float32 sum it replaces. With
+a per element anchor each element keeps 39 bits below its own largest summand, the result is
+`ordersum.order_free_sum` of the stacked summands along the rank axis bit for bit, and bucket splits
+cannot matter at all.
+
+**What it equals.** It is a new sum, not the default's: the rank order float sum rounds after every
+addition, this one rounds once. So it is opt in, and the default bits are unchanged (making it the
+default is an owner decision). Against the exact sum the error is at most `N * 2**(L - 1)` from the
+grid, `2**L <= 2 * max|g| * 2**-39` with `max|g|` the largest summand of that element and `N` the number of
+summands over all ranks, plus half an ulp of the float32 result (a second rounding only when the
+result is subnormal). `gridsum.error_bound` returns the first part; `test_error_bound_against_the_exact_sum`
+checks every element against exact rational sums. The rank order float32 sum is only guaranteed
+`(N - 1) * 2**-24 * sum|g|`.
+
+**Headroom.** Every grid integer is at most `GRID_TOP = 2**39 - 2**15`, and `SUMMAND_LIMIT = 2**24 - 1`
+summands times `GRID_TOP` stays below `2**63`, so the int64 total is exact. The count of summands
+rides in the same int64 all reduce; above `SUMMAND_LIMIT` every rank refuses with TS1088 after the
+sum (all ranks see the same count, so none waits). A total that may have wrapped is never returned and
+nothing is clipped. The lemma is T11 in [PROOFS.md](PROOFS.md) (`proofs/lean/TruestarProofs/Headroom.lean`,
+instantiated at the constants of gridsum.py; written in Lean, its `lake build` is owed, OWED_GPU.md),
+and `tests/test_gridsum.py` checks it on the constants in Python.
+
+**Special values.** One extra byte per rank in the anchor all reduce says whether the rank holds a
+NaN or an infinity. Only then does one more MAX all reduce of three bytes per element run, and the
+element follows the order free sum's rule: NaN for any NaN or for both infinities, else the
+infinity. A zero total is +0.0, also when every summand is -0.0.
+
+**Bytes on the wire.** 9 bytes per element (1 for the anchor, 8 for the integer) against 4 for
+float32, so 2.25 times the bytes, plus 9 bytes per bucket and 3 bytes per element when a NaN or
+infinity is present. A 25 MiB float32 bucket (6,553,600 entries) sends 58,982,409 bytes instead of
+26,214,400. `gridsum.wire_bytes(n)` returns these numbers.
+
+**Time.** CPU dev box only, not a ranking number (16 core Xeon shared with other jobs, gloo, one
+thread per rank, `scripts/bench_order_free_allreduce.py`, `results/order_free_allreduce/cpu_gloo.json`),
+median of 9 calls:
+
+| ranks | entries | float32 all reduce | order free | ratio |
+|---|---|---|---|---|
+| 2 | 65,536 | 0.4 ms | 4.7 ms | 10.4x |
+| 2 | 1,048,576 | 5.0 ms | 83.2 ms | 16.8x |
+| 2 | 4,194,304 | 17.4 ms | 375.0 ms | 21.5x |
+| 4 | 65,536 | 1.0 ms | 10.1 ms | 9.9x |
+| 4 | 1,048,576 | 15.5 ms | 167.0 ms | 10.8x |
+| 4 | 4,194,304 | 54.0 ms | 602.2 ms | 11.2x |
+
+Most of that time is the encoding and rounding in torch elementwise ops on one CPU thread; the
+collectives themselves (a uint8 MAX and an int64 SUM of 2**20 entries) took about 11 ms of the
+83 ms at 2 ranks, against 2.8 ms for the float32 all reduce in that probe. A fused encoding
+kernel is not written. NCCL and RCCL int64 all reduce throughput on GPUs is not measured.
+
+**Use it.** `GradientSync(named_params, comm, group, sum_mode="order_free")`. Each backward pass is one contribution: a backward inside
+`no_sync()` is set apart as its own float32 copy of the gradients (k micro batches hold k copies)
+and added on the integer grid at `finish()`, so W ranks with k micro batches each give the bits of
+one rank with W * k micro batches. Buckets are reduced in `finish()`, after the backward pass, not
+overlapped with it. Float32 parameters only: float64 needs more grid bits than one int64 holds, and a
+float16 or bfloat16 result would be rounded twice, so both are refused (TS1088). The layout check
+(`truestar parallel`) runs float64 arms, so it keeps the rank order sum and has no switch for
+this mode. Any communicator with an
+all reduce and an all gather works; `ThreadComm`, `GlooComm` and `DeviceComm` (gloo, NCCL) use their
+own MAX collective.
+
+**Proof by schedules.** `src/truestar/parallel/schedsim.py` runs every rank's side of the reduction
+in one thread under a seeded schedule: per collective each rank's simulated clock advances by a
+random 0 to 20 ms sleep (simulated time, nothing sleeps), the buffer is cut into 1 to 8 chunks at
+random boundaries, each chunk's ranks arrive in their own order and are combined by a random binary
+tree, and half the time every rank folds with a tree of its own. Each case also cuts the vector into
+random buckets, hands its 24 contributions to the ranks in a random partition (some ranks get none)
+and shuffles each rank's order. The data mixes wide exponents, cancellation, subnormals, signed zeros,
+grid ties, values near overflow and, in some cases, NaN and infinities.
+
+```python
+from truestar.parallel import gridsum, schedsim
+
+hashes = schedsim.sweep_case(seed=7, worlds=(1, 2, 3, 4, 8))
+print(len(set(hashes.values())))        # 1: the same bits at every world size
+x = schedsim.case_data(7)
+print(hashes[1] == schedsim.digest([gridsum.reference(x)]))   # True: the one process definition
+print(gridsum.wire_bytes(6_553_600))     # a 25 MiB float32 bucket: 2.25x the bytes
+```
+
+Measured on this box (2026-12-05): 10,000 seeds at W = 1, 2, 3, 4 and 8, every hash equal to the one
+process definition (`test_seeded_schedules_ten_thousand`, 20 slices of 500 seeds, marked slow; 300
+seeds run by default). Under the same schedules a plain float32 sum gave other bits at another world
+size for 60 of 60 seeds, and other bits on two ranks of one run at W = 8 for 45 of 60
+(`test_the_schedules_change_float_bits` requires at least 50 and 10), so the schedules do reach
+float bits. With real threads
+that sleep 0 to 20 ms and sum in their true arrival order (`schedsim.ArrivalComm`), the result did not
+move at W = 2, 3, 4, 8. With real gloo processes at W = 2 and 4 the hashes equal the one process
+definition, and three AdamW steps of a small MLP through `GradientSync(sum_mode="order_free")` give
+bitwise the parameters of one rank with four micro batches; on simulated ranks the same holds at
+W = 1, 2 and 4, where the default rank order sum differs between W = 1 and 2.
+
+## Mixed vendor all reduce: the transport only moves bytes (opt in, 2026-12-06)
+
+The order free all reduce above asks the collective library for two reductions, a MAX of uint8
+anchors and a SUM of int64 integers. Both are exact, so a correct library gives the same bits, but
+that is still a claim about the library's arithmetic on every rank. Ranks of two vendors (an NVIDIA
+GPU and an AMD GPU in one job) run two libraries whose reductions nobody has compared, and bridging
+libraries for NCCL and RCCL make no bitwise claim (HetCCL, arXiv 2601.22585). The bytes only all
+reduce takes the arithmetic away from the library. Code: `src/truestar/parallel/bytesreduce.py`;
+tests: `tests/test_bytesreduce.py`.
+
+**How.** Every rank all gathers (or broadcasts, one broadcast per rank) its anchors and its int64
+partials as raw uint8 bytes. Then each rank takes the maximum of the anchors, adds the integers in
+rank order and rounds back with its own torch code. The library moves bytes and nothing else, so the
+result is gridsum's result bit for bit: the order free sum of every contribution. Three collectives
+per call:
+
+1. the anchors, n bytes plus one byte that says whether the rank holds a NaN or an infinity;
+2. the n int64 partials and the int64 count as 8 (n + 1) bytes, plus 3 n flag bytes only when some
+   rank holds a NaN or an infinity;
+3. an agreement of 8 bytes per rank. Each rank checks that its own row came back unchanged in rounds
+   1 and 2 (an echo), and every rank refuses with TS1084 when any rank's verdict is not the exact pass
+   pattern, so all ranks stop together. The echo cannot see a change in another rank's row; the
+   transparency test is what covers those.
+
+The count is added in Python integers before any int64 addition, and gridsum's headroom refusal
+(TS1088) applies unchanged. No message is longer than the longest message the transparency test sent
+on that path in this process: a longer payload goes in pieces of that size.
+
+**The transparency test.** `bytesreduce.verify_transport(comm, group, device)` runs on every rank
+before the first such run. It sends known byte patterns through every identity path the run uses and
+checks every byte:
+
+* the patterns: all 256 byte values, int64 extremes, float32, float64, float16 and bfloat16 bit
+  patterns of signalling and quiet NaNs with payloads, both signs, infinities, signed zeros and
+  subnormals, odd lengths from 1 to 65,537 bytes, slices that start at byte offsets 1 to 7 of a larger
+  buffer, and one message of 4 MiB and 5 bytes (`longest`). Each pattern is computed on the device by
+  integer arithmetic, which is exact everywhere, and differs per rank; each rank computes every other
+  rank's patterns to check what it receives.
+* the paths: `view` (the packing into uint8, the int16, int32 and int64 views and float views with
+  their copies), `d2h` (device to host copy), `h2d` (host to device copy), `all_gather` and
+  `broadcast` (the transport, staged through the host when the communicator does that).
+
+Then every rank all gathers a 32 byte verdict and a label naming its device. The record passes only
+when every path passed on every rank and every verdict arrived as the exact pass pattern; a corrupted
+verdict counts as a failure. The record names the path, the pattern, the sending rank and the first
+changed byte. It lives in this process's memory only, per communicator object, group and device. It
+is never written to or read from a file, and a run checks that it was made by this process id (a
+forked child inherits its parent's memory and must run its own test). A run without a passing record
+is refused with TS1087; a run on a failed record, or a run whose echo check fails, is refused with
+TS1084 on every rank. Nothing falls back to the library's reductions or to a float sum.
+
+```python
+import torch
+
+from truestar.parallel import bytesreduce, gridsum, schedsim
+from truestar.parallel.comm import ThreadComm, _Hub
+
+comm = ThreadComm(_Hub(10.0), 0, 1)                 # one simulated rank; real jobs pass their DeviceComm
+record = bytesreduce.verify_transport(comm, (0,), "cpu")
+print(record.ok, sorted(record.paths))               # True, every path of the test
+x = schedsim.case_data(3)
+out = bytesreduce.bytes_only_all_reduce(comm, x, (0,))
+print(torch.equal(out.view(torch.int32), gridsum.reference(x).view(torch.int32)))   # True
+print(round(bytesreduce.wire_bytes(6_553_600, 4)["ratio_to_int64_sum"], 3))         # 2.0
+```
+
+In training: `GradientSync(named_params, comm, group, sum_mode="order_free_bytes")` gives the bits of
+`sum_mode="order_free"` and refuses at construction (TS1087) when the record is missing. The default
+stays `"rank_order"`, and `"order_free"` is unchanged.
+
+**Bytes on the wire.** An all gather hands the library the same 9 bytes per element as the int64 SUM
+path (plus 8 to 22 bytes of padding and agreement per buffer), but every rank then receives every other
+rank's row. In the textbook ring algorithms each rank sends W - 1 rows in an all gather against
+2 (W - 1) / W of its buffer in an all reduce, so the bytes only path sends W / 2 times the bytes of
+the int64 SUM path: the same at 2 ranks, twice at 4, four times at 8. These are the algorithm's
+counts (`bytesreduce.wire_bytes`), not a measurement. For a 25 MiB float32 bucket (6,553,600 entries):
+
+| ranks | float32 all reduce, sent per rank | int64 SUM path, sent per rank | bytes only, sent per rank | bytes only, gather buffer per rank |
+|---|---|---|---|---|
+| 2 | 26,214,400 | 58,982,409 | 58,982,424 | 117,964,848 |
+| 4 | 39,321,600 | 88,473,613 | 176,947,272 | 235,929,696 |
+| 8 | 45,875,200 | 103,219,215 | 412,876,968 | 471,859,392 |
+
+So the bytes only path is for jobs whose ranks do not share one collective library, or whose library
+is not trusted to add; ranks of one vendor keep `sum_mode="order_free"`.
+
+**Time.** CPU dev box only, not a ranking number (16 core Xeon shared with other jobs, gloo, one
+thread per rank, `scripts/bench_order_free_allreduce.py --bytes-only`,
+`results/order_free_allreduce/cpu_gloo_bytes_only.json`), median of 9 calls:
+
+| ranks | entries | float32 all reduce | int64 SUM path | bytes only |
+|---|---|---|---|---|
+| 2 | 65,536 | 0.3 ms | 1.7 ms | 2.7 ms |
+| 2 | 1,048,576 | 3.5 ms | 63.6 ms | 88.9 ms |
+| 2 | 4,194,304 | 14.6 ms | 381.2 ms | 488.3 ms |
+| 4 | 65,536 | 0.6 ms | 3.1 ms | 5.1 ms |
+| 4 | 1,048,576 | 5.0 ms | 82.9 ms | 171.3 ms |
+| 4 | 4,194,304 | 20.3 ms | 430.2 ms | 705.8 ms |
+
+The transparency test itself took 0.42 s at 2 gloo ranks on this box (4.3 MB of patterns per path,
+once per process). No GPU number is measured: NCCL, RCCL and a two vendor job are owed (OWED_GPU.md).
+
+**Proof on CPU.** At W = 1, 2 and 4 on thread ranks, with both movers, the result equals gridsum's
+all reduce and the one process definition bit for bit (`test_equal_bits_to_the_int64_sum_all_reduce_on_threads`),
+also with NaN, infinities, signed zeros and ranks that hold nothing. Real gloo processes at W = 2 and 4
+pass the test with the default 4 MiB message and give the one process hashes with both movers, and
+three AdamW steps through `sum_mode="order_free_bytes"` give the parameters of one rank with
+`sum_mode="order_free"`. Under the seeded schedule fuzzer (`schedsim.Schedule.gather` delivers every
+chunk of every row in its own seeded arrival order, with the item 5 buckets, partitions and local
+orders) 10,000 seeds at W = 1, 2, 3, 4 and 8 give one hash each, the one process definition
+(`test_seeded_schedules_ten_thousand`, slow; 200 seeds by default, also compared with gridsum's
+program under the same schedules). A corrupting transport that flips one bit, drops one byte or
+swaps two chunks in one call of one rank's all gather or broadcast was caught on every run where the
+bytes really changed, on every rank (`test_a_corrupting_transport_is_caught_on_every_rank`), and so
+were a corrupted host copy each way and a corrupted packing view.
+
 ## Bitwise tensor parallel: `tree_check`
 
 The layout check compares in float64 within 1e-9, because a tensor parallel step adds its partial sums in
@@ -318,6 +550,9 @@ strided view. Apply the activation to `g.contiguous()`; the tree does not change
 | TS828 | the process group environment is incomplete | set the variables the message lists |
 | TS1100 to TS1103 | `tree_check` results | TS1100 and TS1103 are information; for TS1101 start from the values named |
 | TS1211 | a reduce scatter dim does not split evenly | pad the dim to a multiple of the group size |
+| TS1088 | the order free gradient all reduce was refused: not float32, or more than 2**24 - 1 summands | keep `sum_mode="rank_order"` for those parameters, or add micro batches on each rank first |
+| TS1084 | a bytes only all reduce was refused: a byte changed on an identity path in the transparency test or the run's echo check, or another rank said so | the record's `failures()` names the path, pattern and byte; fix that path, or keep `sum_mode="order_free"` on ranks of one vendor |
+| TS1087 | a bytes only all reduce has no passing transparency record of this process for that communicator, group, device and path | call `bytesreduce.verify_transport(comm, group, device)` on every rank first |
 
 Every code with its fix: [ERRORS.md](ERRORS.md).
 
@@ -343,7 +578,7 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
   last complete folder on any number of ranks.
 * `--restart-nproc N` restarts on N ranks per node, for a single node that lost a device. The script
   keeps its global batch by raising `accumulate`.
-* Measured on OVH with real gloo processes, 5 passed:
+* Measured on a 16 core Linux server with real gloo processes, 5 passed:
   * A job whose rank 1 crashed at step 3 and restarted from step 2 ended bitwise equal to the
     uninterrupted job: every parameter and AdamW slot, sharded state (`shard=1`).
   * The same job restarted on one rank with accumulate 2 ended bitwise equal to the two rank job.
@@ -391,7 +626,7 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
   native step has `shard=2` with layers); vocabulary parallel embeddings and cross entropy, context parallel attention and expert parallel
   are not built. Pipeline stages (`pp`) run with dp and ga only, on simulated ranks; the native
   `pipeline_step` also runs on GPU ranks (`scripts/pp_gpu_check.py`, `executor="cuda"`): two ranks on
-  the G14's GPU, every stage compiled for CUDA, 1F1B with 4 micro batches, bitwise the one GPU step
+  a laptop GPU, every stage compiled for CUDA, 1F1B with 4 micro batches, bitwise the one GPU step
   with `accumulate=4` for stages written as native functions (loss, norm, every parameter and AdamW
   slot over 3 steps, max difference 0.0). A torch `nn.Sequential` through the TS680 bridge runs on
   GPU ranks too, but its stages run torch's own ops and inherit torch's op determinism: there it

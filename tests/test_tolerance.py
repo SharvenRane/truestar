@@ -46,30 +46,51 @@ def test_wrong_kernels_fail(case):
     assert not rep.ok, f"{case.name} ({case.bug}) passed: {rep.message()}"
 
 
+def _rounded_once(case, x):
+    """The reference evaluated in float64 and rounded once to the case's dtype: the best answer the
+    dtype can hold, and the same on every CPU (a float64 result moves by about 1e-16 between BLAS
+    builds, far from a float32 or float16 rounding boundary)."""
+    xd = tuple(t.double() if torch.is_tensor(t) and t.is_floating_point() else t for t in x)
+    return case.reference(*xd).to(case.dtype)
+
+
 def test_rates_against_torch_defaults():
     """The R6 acceptance numbers in small: zero false fails where torch's default assert_close
-    false fails, and fewer false passes than a loose allclose."""
-    ours_ff = torch_ff = ours_fp = loose_fp = 0
+    false fails, and fewer false passes than a loose allclose.
+
+    torch's tolerances and the loose allclose are judged against the correctly rounded answer, not
+    against the reference run in the case's own dtype on this CPU. That run is itself one more
+    implementation whose error depends on the CPU's BLAS and kernels: on one Windows AVX512 CPU the
+    count of correct kernels torch rejects against it was 8 at draws 0, 1, 2 and 4 and 5 at draw 3,
+    and a GitHub ubuntu runner gave 4 at draw 0 (the old `torch_ff >= 5` failed there). Against the
+    rounded once answer the rejected set is the same 3 kernels at draws 0 to 4 and under
+    ATEN_CPU_CAPABILITY avx2 and default, with worst ratios to torch's tolerance of 1.59, 3.17 and
+    5.35 at draw 0. A rejection there cannot be blamed on the reference: it is torch's default
+    tolerance refusing a correct kernel."""
+    ours_ff = ours_fp = loose_fp = 0
+    torch_rejects = set()
     for case in VISIBLE:
         x = _inputs(case)
         out = case.candidate(*x)
-        same = case.reference(*x)
+        best = _rounded_once(case, x)
         clear_cache()
         ok = close_report(case.reference, x, out).ok
         try:
-            torch.testing.assert_close(out, same)
+            torch.testing.assert_close(out, best)
             t_ok = True
         except AssertionError:
             t_ok = False
-        loose = bool(torch.allclose(out.double(), same.double(), rtol=1e-2, atol=1e-2))
+        loose = bool(torch.allclose(out.double(), best.double(), rtol=1e-2, atol=1e-2))
         if case.correct:
             ours_ff += not ok
-            torch_ff += not t_ok
+            if not t_ok:
+                torch_rejects.add(case.name)
         else:
             ours_fp += ok
             loose_fp += loose
     assert ours_ff == 0
-    assert torch_ff >= 5  # blocked fp32 GEMM, split K, attention, offset layer norm ...
+    # blocked and split K float32 GEMMs over K = 1000, Welford layer norm of rows with mean 300
+    assert {"mm_blocked_fp32", "mm_split_k_fp32", "ln_welford_offset_fp32"} <= torch_rejects, torch_rejects
     assert ours_fp <= len(BELOW_PRECISION)
     assert loose_fp >= 4  # wrong scale, wrong eps, tanh GELU, a constant off by 1e-5
 

@@ -49,6 +49,9 @@ PINNED = {
     "float16/rsqrt": "87d0a874cbf78a0e82326401468f258c0f7e28d56f2f65182ca1f9a4499187fb",
     "float16/sigmoid": "a1c114a164cf529daac76bff9657e9d4828d3617bf5eb7398732bf78730c252b",
     "float16/tanh": "fe29dbdff0de41fbffd617d5648cdcab89d76b8291b9e2e9ac08a6fc97f0089c",
+    # expm1 (2026-12-07): all 65,536 inputs of each format against mpmath, 0 mismatches
+    "bfloat16/expm1": "289ef2f4b124cec97810d4997b1a8aede719ffddbf04507bb4ba30727a7bddeb",
+    "float16/expm1": "326c848cd664bc0a76cb6b15874968469eee9ac812501bab9d15c288c8ecf5b1",
 }
 
 
@@ -129,6 +132,8 @@ HARD = {
     "erf": [0.0, -0.0, 1e-45, 1e-38, 1e-10, 0.5, 1.0, 2.0, 3.9192059, 3.9999998, 4.0, -2.5],
     "rsqrt": [1.0, 4.0, 2.0, 0.25, 1e-45, 1.1754944e-38, 3.4028235e38, 0.0, -0.0, 3.0],
     "sigmoid": [0.0, -0.0, 16.635532, 17.0, -87.33654, -103.27893, -104.0, 88.72283, 1e-8],
+    "expm1": [0.0, -0.0, 1e-45, 1e-38, 1e-8, 0.5, 0.49999997, -0.5, 1.0, -17.32868, -38.0, 88.72283,
+              88.72284, -0.0010005003],
 }
 
 

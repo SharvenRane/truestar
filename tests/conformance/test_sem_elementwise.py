@@ -492,7 +492,7 @@ def test_same_bits_is_refused_on_cpu():
     prog = sh.native(_exp1, torch.ones(3)).program
     with sh.raises_code("TS1330"):
         compile_program(prog, "cpu", same_bits=True)
-    with sh.raises_code("TS1823"):
+    with sh.raises_code("TS1330"):         # the executor's same_bits is that mode for every program
         CompiledExecutor("cpu", "float32", same_bits=True)
 
 

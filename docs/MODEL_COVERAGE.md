@@ -100,7 +100,7 @@ Qwen3 Next, Llama 4, Kimi Linear and Nemotron H since 2026-11-28 ("Coverage 3" b
 The rule matches exact class names first and then name parts (`SparseMoe`, `Experts`, `TopKRouter`,
 `GatedDeltaNet`, `DeltaAttention`, `LightningAttention`, `Mamba2`), so a new family built from the
 same layers is refused too; the Mamba 1 sequential scan (`MambaMixer`) and look alike names are
-not. Planned: MoE with the near tie routing report (`<research>/LIVE_RESEARCH_2026_11.md`
+not. Planned: MoE with the near tie routing report (the unpublished research notes
 4.3), chunked linear attention and SSD with chunk size invariance (5.2).
 
 **Former gaps, closed 2026-11-25** (`ir/importer_vision.py`): SigLIP2 vision and Pixtral vision
@@ -490,10 +490,10 @@ transformers 5.25.0 (PyPI 2026-12-01) and 5.25.1 (2026-12-02) change two things 
 Also found on 5.25: Qwen4 exp builds `torch.tensor(0, dtype=int)`, a Python type as dtype, which the
 traced import recorded as text that did not compile; it is recorded as the torch dtype now.
 
-The HF top 80 probe (`scripts/hf_top_coverage.py --top 80`, OVH, torch 2.11 CPU, transformers 5.25.1,
+The HF top 80 probe (`scripts/hf_top_coverage.py --top 80`, 16 core Linux server, torch 2.11 CPU, transformers 5.25.1,
 the 2026-11-29 ranking):
 
-| top 80 types, transformers 5.25.1 | release head 91dcc840 | wt/hf525 |
+| top 80 types, transformers 5.25.1 | release head 91dcc840 | transformers 5.25 fixes |
 |---|---|---|
 | import and match PyTorch float64 | 67 | 74 |
 | share of the top 80 downloads | 91.49% | 99.21% |

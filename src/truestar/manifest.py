@@ -151,7 +151,8 @@ def run_manifest(*, files: Sequence[str] = (), tensors: Optional[Dict[str, Any]]
         seed: the run's seed, an int, default None.
         extra: more fields (for example ``lm.info.load_check``), a dict, default None.
     Returns:
-        a dict with "schema", "created_utc", "environment", "settings", "switches", "kernels",
+        a dict with "schema", "created_utc", "environment", "settings", "switches", "kernelset"
+        (truestar.kernelset.record: the kernel set ID and the bit settings gate), "kernels",
         "inputs" ({"files": {path relative to the working folder: sha256}, "tensors": {name: digest}}), "receipts", "seed", "extra".
     Example:
         import torch
@@ -161,7 +162,7 @@ def run_manifest(*, files: Sequence[str] = (), tensors: Optional[Dict[str, Any]]
         assert m["schema"] == "truestar.manifest/1" and m["environment"]["truestar"]
         assert m["inputs"]["tensors"]["x"]["shape"] == [2] and m["seed"] == 0
     """
-    from . import switches
+    from . import kernelset, switches
     from .fingerprint.run import environment, global_settings
     env = environment()
     sw = {k: v for k, (v, _) in switches.active().items()}
@@ -171,6 +172,7 @@ def run_manifest(*, files: Sequence[str] = (), tensors: Optional[Dict[str, Any]]
         "environment": env,
         "settings": global_settings(),
         "switches": sw,
+        "kernelset": kernelset.record(),
         "kernels": kernel_versions(),
         # {path relative to the working folder: sha256}: two files of one name in different folders, and
         # two files with identical bytes, stay separate entries
@@ -291,7 +293,9 @@ def verify_certificate(cert: Dict[str, Any], fn: Callable[[], Any], *, files: Se
     Returns:
         {"same_bits": bool, "digest": the new sha256, "expected": the certificate's digest,
         "differing_outputs": [indices], "environment_changes": {field: [certified, now]},
-        "kernel_changes": {field: [certified, now]}, "input_changes": {name: [certified, now]}}. Bits are claimed only for the same environment:
+        "kernel_changes": {field: [certified, now]}, "input_changes": {name: [certified, now]},
+        "kernelset_change": {"id" or "effective_id": [certified, now]} (empty when the certificate has no
+        kernel set record)}. Bits are claimed only for the same environment:
         a difference with environment or kernel changes listed may be expected (docs/CROSS_CHIP.md).
     Raises:
         ValueError: when the certificate is not one (wrong schema) or records no common digest (its
@@ -328,9 +332,17 @@ def verify_certificate(cert: Dict[str, Any], fn: Callable[[], Any], *, files: Se
     k_old = cert.get("manifest", {}).get("kernels", {})
     k_now = kernel_versions()
     k_changes = {k: [k_old.get(k), k_now.get(k)] for k in sorted(set(k_old) | set(k_now)) if k_old.get(k) != k_now.get(k)}
+    from . import kernelset
+    ks_old = cert.get("manifest", {}).get("kernelset") or {}
+    ks_changes: Dict[str, Any] = {}
+    if ks_old:     # certificates written before the kernel set ID have none to compare
+        ks_now = kernelset.record()
+        ks_changes = {k: [ks_old.get(k), ks_now.get(k)] for k in ("id", "effective_id")
+                      if ks_old.get(k) != ks_now.get(k)}
     return {"same_bits": now["sha256"] == expected, "digest": now["sha256"], "expected": expected,
             "input_changes": inp,
-            "differing_outputs": diff, "environment_changes": env_changes, "kernel_changes": k_changes}
+            "differing_outputs": diff, "environment_changes": env_changes, "kernel_changes": k_changes,
+            "kernelset_change": ks_changes}
 
 
 # --------------------------------------------------------------------------- command line

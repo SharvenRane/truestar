@@ -95,7 +95,7 @@ Without a trace, opdrill compares the module's ops with float64 CPU math in the 
 environment, which names a wrong kernel but cannot compare against the old environment op by op;
 the report then suggests recording with `--ops`.
 
-`--repro-dir` (default `truestar_repro/`) receives `op_repro.py` and `op_payload.pt` for the
+`--repro-dir` (default `.truestar/repro/`) receives `op_repro.py` and `op_payload.pt` for the
 blamed op: the op, its recorded inputs and its recorded output, runnable with plain PyTorch.
 Exit code 1 means the op's result moved beyond the band. That is the upstream bug report.
 

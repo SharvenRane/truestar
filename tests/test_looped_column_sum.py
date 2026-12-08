@@ -3,7 +3,7 @@ triton_backend.LOOPED_COLUMN_ROWS rows per program, each row computed by its own
 program: the same bits as one row per program, fewer programs and shared memory sectors.
 
 tel's out_proj bias gradient was a looped kernel with one column per program at 178 GB/s (47 to 65
-us of its training step, reports-fixall/C_train.md round 2)."""
+us of its training step)."""
 
 from __future__ import annotations
 
@@ -86,6 +86,17 @@ def test_a_looped_column_sum_runs_four_rows_per_program():
     # a row sum (the reduced axis is the last, contiguous one) keeps one row per program
     p = _plan(_rowsum(64, 100000, "float32"))
     assert tb.config_kind(p, {}) == "tile_looped" and tb.looped_rows(p) == 1
+
+
+def test_an_order_free_column_sum_keeps_one_row_per_program():
+    # osum and bsum carry their own looped emitters; the four row form has none for them (a bsum
+    # column sum reached it and raised KeyError 'bsum' on the L40S and the A10G before this rule)
+    for op in ("osum", "bsum"):
+        k = _colsum(9000, 64, "float32", op)
+        p = _plan(k)
+        assert tb.looped_rows(p) == 1, op
+        src, _ = tb.generate(kir.canonicalize(k)[0], {})
+        assert "pid_r * 4 + 3" not in src, op
 
 
 def test_the_looped_column_launch_takes_a_quarter_of_the_programs():

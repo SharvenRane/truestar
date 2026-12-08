@@ -73,6 +73,8 @@ def run(path: str, only=None, backend: str = "cuda", extra: bool = False) -> dic
         out["triton"] = triton.__version__
     except Exception as e:     # recorded, not fatal: the run then fails per case
         out["triton"] = repr(e)
+    from truestar import toolchain
+    out["toolchain"] = toolchain.versions()     # the full Triton build, HIP, JAX (04-34)
     from truestar.kernel.rocm_cases import causal_float32_cases
     for name, k, shapes, kw in (causal_float32_cases() if extra else cases()):
         if only and name not in only:
@@ -136,6 +138,12 @@ def main(argv):
     if argv[:1] == ["compare"]:
         a, b = (json.load(open(p)) for p in argv[1:3])
         print(a["gpu"], a["torch"], "|", b["gpu"], b["torch"])
+        ta, tb = a.get("toolchain") or {}, b.get("toolchain") or {}
+        print("Triton builds:", ta.get("triton") or a.get("triton"), "|", tb.get("triton") or b.get("triton"))
+        if a.get("triton") != b.get("triton"):
+            # docs/CROSS_VENDOR.md states the claim for one Triton version on both sides (each
+            # vendor has its own wheel of it, so the builds differ by name)
+            print("WARNING: other Triton versions on the two sides (an unequal row is not a vendor finding)")
         r = compare(a, b)
         for arm in ARMS:
             print(f"{arm}: {len(r[arm])} of {r['cases']} bitwise equal")

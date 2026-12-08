@@ -21,18 +21,22 @@ corruption by replay.
 Truestar training steps are bitwise deterministic (same program, same inputs, same bits), so a
 replayed step that does not reproduce its recorded state hash is either a fault in the recorded run
 or in the machine replaying it; :meth:`TrainReplay.audit` tells the two apart by replaying twice.
+:func:`challenge` replays k steps drawn from the journal's own chained hash (docs/ATTEST.md).
 ```
 
-7 public names, 7 with a docstring.
+10 public names, 10 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
 | [`AuditReport`](#auditreport) | class | Silent data corruption audit: for each mismatching step, ``verdict`` is ``recorded`` (two |
+| [`ChallengeReport`](#challengereport) | class | Result of :func:`challenge`: ``doc`` is the report document (``to_dict``), the predicate of |
 | [`Divergence`](#divergence) | class | First difference between two branches. ``step``: first step whose resulting state differs |
 | [`ReplayMismatch`](#replaymismatch) | exception | A replayed step did not reproduce its recorded bits (raised by :meth:`TrainReplay.rewind`). |
 | [`ReplayReport`](#replayreport) | class | ``checked``: steps replayed; ``mismatches``: (step, what differed) per segment between two |
 | [`TrainReplay`](#trainreplay) | class | Record a Truestar training run so any step can be rewound to, replayed exactly or branched. |
+| [`challenge`](#challenge) | function | Replay k steps of a recorded run, chosen from its journal's own hash. |
 | [`diff`](#diff) | function | First divergence between two branches of one run: the first common step whose recorded state |
+| [`head`](#head) | function | The chained sha256 of a branch's journal (its ``log.jsonl`` entries in step order). |
 | [`state_sha`](#state_sha) | function | sha256 over the trainer's carried tensors (params and optimizer state), names, dtypes, shapes |
 
 ## AuditReport
@@ -60,6 +64,66 @@ True when nothing was found.
 ```
 
 ### AuditReport.text
+
+method: `text(self)`
+
+```text
+Readable summary.
+```
+
+## ChallengeReport
+
+class: `ChallengeReport(doc=<_HAS_DEFAULT_FACTORY_CLASS>)`
+
+```text
+Result of :func:`challenge`: ``doc`` is the report document (``to_dict``), the predicate of
+a ``trainchallenge`` attestation.
+
+Args:
+    doc: the report document, as :func:`challenge` writes it.
+```
+
+### ChallengeReport.passed
+
+property
+
+```text
+True when every selected step replayed to its recorded bits.
+```
+
+### ChallengeReport.selected
+
+property
+
+```text
+The selected steps in draw order.
+```
+
+### ChallengeReport.failed_steps
+
+property
+
+```text
+Selected steps that did not replay.
+```
+
+### ChallengeReport.miss_probability
+
+property
+
+```text
+The chance this draw selects none of ``bad_steps_assumed`` bad steps.
+```
+
+### ChallengeReport.to_dict
+
+method: `to_dict(self)`
+
+```text
+The report document.
+```
+
+### ChallengeReport.text
 
 method: `text(self)`
 
@@ -270,6 +334,35 @@ Args:
     k: the step.
 ```
 
+## challenge
+
+function: `challenge(tm, k=None, target_miss=None, bad_fraction=0.05, replacement=False, nonce=<bytes>, committed_head=None, executor=None, trust=None, step_keys=None, beacon=None)`
+
+```text
+Replay k steps of a recorded run, chosen from its journal's own hash.
+
+Args:
+    tm: the recorder of the run (its trainer runs the replays).
+    k: steps to draw; default the smallest k for ``target_miss`` (:func:`steps_needed`).
+    target_miss: the miss probability to reach when ``k`` is not given.
+    bad_fraction: the fraction of wrong steps the stated miss probability assumes.
+    replacement: draw with replacement (P(miss) = (1 - s)^k) instead of k distinct steps.
+    nonce: verifier bytes mixed into the draw, chosen after the commitment (against retries).
+    committed_head: the head the prover published; a journal whose head differs is refused
+        (TS2129) before anything is replayed.
+    executor: replay on this executor (another device); default the trainer's own.
+    trust: opt in: a :class:`truestar.attest.trust.TrustLedger`; every step is then replayed at its
+        key's rate (``k``, ``target_miss`` and ``replacement`` are not used) and the report states
+        the worst case miss probability over those rates.
+    step_keys: with ``trust``: ``{step: trust key}``, a function of the step, or one key for every
+        step (:func:`truestar.attest.trust.trust_key`).
+    beacon: with ``trust``: a public beacon value ``drand:ROUND:HEX`` or ``nist:PULSE:HEX`` mixed
+        into the draw and recorded.
+
+Returns:
+    The :class:`ChallengeReport`. The trainer is left as it was.
+```
+
 ## diff
 
 function: `diff(a, b)`
@@ -282,6 +375,20 @@ differs, the program inputs that differ there, the first program node whose resu
 Args:
     a: one branch.
     b: the other branch, of the same run and step program.
+```
+
+## head
+
+function: `head(tm)`
+
+```text
+The chained sha256 of a branch's journal (its ``log.jsonl`` entries in step order).
+
+Args:
+    tm: the recorder.
+
+Returns:
+    64 hex digits.
 ```
 
 ## state_sha

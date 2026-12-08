@@ -56,7 +56,8 @@ Args:
     seed: the run's seed, an int, default None.
     extra: more fields (for example ``lm.info.load_check``), a dict, default None.
 Returns:
-    a dict with "schema", "created_utc", "environment", "settings", "switches", "kernels",
+    a dict with "schema", "created_utc", "environment", "settings", "switches", "kernelset"
+    (truestar.kernelset.record: the kernel set ID and the bit settings gate), "kernels",
     "inputs" ({"files": {path relative to the working folder: sha256}, "tensors": {name: digest}}), "receipts", "seed", "extra".
 Example:
     import torch
@@ -126,7 +127,9 @@ Args:
 Returns:
     {"same_bits": bool, "digest": the new sha256, "expected": the certificate's digest,
     "differing_outputs": [indices], "environment_changes": {field: [certified, now]},
-    "kernel_changes": {field: [certified, now]}, "input_changes": {name: [certified, now]}}. Bits are claimed only for the same environment:
+    "kernel_changes": {field: [certified, now]}, "input_changes": {name: [certified, now]},
+    "kernelset_change": {"id" or "effective_id": [certified, now]} (empty when the certificate has no
+    kernel set record)}. Bits are claimed only for the same environment:
     a difference with environment or kernel changes listed may be expected (docs/CROSS_CHIP.md).
 Raises:
     ValueError: when the certificate is not one (wrong schema) or records no common digest (its

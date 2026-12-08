@@ -46,5 +46,9 @@ kernel off by 1e-5 relative (about 10x the float32 rounding of the dot) also cha
 REVALIDATE. A hash diff alone cannot tell the two apart; the float64 bound can. An edited manifest
 fails its digest; a wrong HMAC key fails; an edited Ed25519 manifest fails.
 
+Outside verification: `truestar attest wrap before.json --key signer --artifact weights.pt` signs a
+manifest (and, with `--report`, the compare verdict) as an in-toto statement in a DSSE envelope
+that securesystemslib and cosign verify ([ATTEST.md](ATTEST.md)).
+
 Caveat: regulators do not require bit identity. This cuts the cost of showing a stack change is
 harmless; it is not a compliance claim.

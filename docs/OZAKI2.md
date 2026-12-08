@@ -7,7 +7,7 @@ Date: 2026-11-25
 Code: `src/truestar/kernel/ozaki2.py` (method, proofs, CUDA kernels, NumPy twin). Tests:
 `tests/test_ozaki2.py` (CPU), `tests/test_ozaki2_gpu.py` (GPU). Measurements:
 `scripts/ozaki2_bench.py`, `scripts/bench_sliced_f64.py`, results in `results/ozaki2/`.
-Research item 7 of `<research>/LUMEN_MATH_FOUNDATIONS.md` section 10. Written from the
+Research item 7 of the unpublished research notes section 10. Written from the
 mathematics of Ozaki, Uchino and Imamura (arXiv 2504.08009, residue number system and the Chinese
 remainder theorem); no code was taken from cuBLAS or any other implementation.
 

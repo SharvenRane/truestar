@@ -376,6 +376,7 @@ class Trainer:
         s = self.step_def
         sched = self.schedule.config() if hasattr(self.schedule, "config") else {"schedule": repr(self.schedule)}
         state = {"step": self.step_count, "step_program_hash": serialize.program_hash(s.program),
+                 "step_semantic_hash": serialize.semantic_hash(s.program),
                  "params": s.param_names, "state": s.state_names, "config": _jsonable(s.config()),
                  "schedule": _jsonable(sched), "history": self.history,
                  "rng": {"seed": self.seed, "key_input": self.key_input},
@@ -461,19 +462,25 @@ class Trainer:
         """
         tensors, meta = ckpt.loads(path_or_bytes)
         s = self.step_def
-        want = serialize.program_hash(s.program)
+        # The checkpoint binds to what the step computes (ir.serialize.semantic_hash): the same step
+        # imported under another torch release differs only in the traced line numbers of its nodes
+        # and loads. A checkpoint written before the semantic hash existed has only the full hash.
+        if "step_semantic_hash" in meta:
+            key, want = "step_semantic_hash", serialize.semantic_hash(s.program)
+        else:
+            key, want = "step_program_hash", serialize.program_hash(s.program)
         copies = set((getattr(s, "weight_copies", None) or {}).values())
-        if copies and meta["step_program_hash"] != want and meta.get("params") == s.param_names \
+        if copies and meta[key] != want and meta.get("params") == s.param_names \
                 and list(meta.get("state") or []) == [n for n in s.state_names if n not in copies]:
             # a checkpoint of the same step before it carried the 16 bit weight copies
             # (build_train_step weight_copies): its state lacks them and its program differs
             raise DataError("TS1388", "the checkpoint was written by a step without 16 bit weight copies "
                             f"({len(copies)} values such as {sorted(copies)[0]} are missing): build the step "
                             "with weight_copies=False to resume it, then save again to move to the new layout")
-        if meta["step_program_hash"] != want:
+        if meta[key] != want:
             raise DataError("TS1388", "the checkpoint was written by a different training step program (model, "
                             f"loss, optimizer settings or policy differ, or another Truestar version built the step): "
-                            f"checkpoint {meta['step_program_hash'][:16]}, this step {want[:16]}. To resume, load it "
+                            f"checkpoint {meta[key][:16]}, this step {want[:16]} ({key}). To resume, load it "
                             "with the version that wrote it, or start new optimizer state from its weights: "
                             "truestar.train.checkpoint.load(path) returns the tensors, set the params from them "
                             "and keep the step count")

@@ -268,7 +268,7 @@ def plan_window(k: Kernel) -> WindowPlan:
     if not _has_strided(k):
         raise U("no strided load (the window shape is for convolution and pooling)")
     reds = k.reduces()
-    if any(r.op == "osum" for r in reds):
+    if any(r.op in ("osum", "bsum") for r in reds):
         raise U("order free sums run in the row reduction shapes only")
     for r in top_reduces(k.outputs[0].expr):
         if _gemm_shaped(r, axes0):

@@ -244,12 +244,17 @@ def quantize(x: torch.Tensor, fmt: str = "int8", group: int = 32, channel: bool 
         A ``QuantKV``. A group whose largest magnitude is 0 gets scale 1.
 
     Raises:
-        KVQuantError: TS701 for a tensor not on CUDA, an unknown format, a bad group or shape, or an
-            option the format does not take.
+        KVQuantError: TS701 for a tensor not on CUDA or holding NaN or inf, an unknown format, a bad
+            group or shape, or an option the format does not take.
     """
     if isinstance(x, torch.Tensor) and not x.dtype.is_floating_point:   # x.float() would drop parts
         raise KVQuantError(f"[TS2192] the cache must be a real floating point tensor, got {x.dtype}")
     _need(x, "the cache")
+    if not bool(torch.isfinite(x).all()):
+        # a NaN group max fails amax > 0 and got scale 1, so the group was stored as codes that
+        # read back finite (DUET-524); inf gave scale inf and zeroed the group
+        raise KVQuantError("[TS701] the cache holds NaN or inf values; a quantized cache cannot "
+                           "represent them, so it was refused instead of storing finite codes")
     if fmt not in FORMATS + LOW_FORMATS:
         raise KVQuantError(f"[TS701] unknown KV format {fmt!r}; use one of "
                            f"{', '.join(FORMATS + LOW_FORMATS)}")

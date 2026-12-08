@@ -236,10 +236,21 @@ loop nests.
 
 **Transcendental functions of Truestar's own (kernel/cpu_math.py).** The generated kernels never
 call the C library: exp, expm1, log, tanh, erf, sin and cos are Truestar's float64 functions, made
-of correctly rounded IEEE operations and constants derived from exact arithmetic, so a CPU kernel
-gives the same bits on Linux, Windows and macOS, x86_64 and arm64 (the Windows C library's erf, for
-one, rounds erf(-5.855) to -1.0 where the correctly rounded value is -0.9999999999999999). Error
-bounds and method per function: the module docstring and docs/SEMANTICS.md SEM-ELEM-9.
+of correctly rounded IEEE operations and constants derived from exact arithmetic, so one of
+Truestar's own generated CPU kernels gives the same bits on every OS and CPU by design; CI compares
+the recorded bits on Linux and Windows x86_64 (macOS and arm64 not recorded yet) (the Windows C library's erf, for one, rounds erf(-5.855) to -1.0 where the correctly rounded
+value is -0.9999999999999999). Error bounds and method per function: the module docstring and
+docs/SEMANTICS.md SEM-ELEM-9.
+
+That claim covers Truestar's own kernels, not every compiled program. A compiled CPU program that
+also runs torch ops gets those ops' bits from torch, and they can differ across CPU instruction
+sets: the fused cross entropy of a float32 training step, for one, calls torch's matmul (MKL sgemm),
+log_softmax and exp. Measured on a Xeon 8488C (Linux, torch 2.15.0+cpu, numba 0.68.1): one float32
+`mlp_train` step gave other parameter bits with torch's kernels capped at AVX2
+(`ATEN_CPU_CAPABILITY=avx2`, `MKL_ENABLE_INSTRUCTIONS=AVX2`, `ONEDNN_MAX_CPU_ISA=AVX2`) than with its
+AVX-512 code, while switching only Truestar's own kernels to AVX2 code left every output bit equal.
+Both runs were within float32 rounding of float64 and passed the first call check: different
+roundings, not an error. [MEDPATH.md](MEDPATH.md) states its model stage the same way.
 
 **Vector math in the flat loops (kernel/cpu_vexp.py), 64 bit x86 and arm.** An exp in a flat loop
 over at least 128 elements (softmax, the GELU backward, SiLU arguments) runs for the whole row in a
@@ -300,11 +311,11 @@ all threads), and warning `CpuThreadingNote` (TS1835, info) says so once; `pip i
 The bits are the same on every layer: each parallel iteration writes its own outputs and every sum
 runs inside one iteration in a fixed order (tests/test_cpu_threads.py compares the output bytes of
 the same programs under workqueue, OpenMP and TBB, and runs concurrent calls under workqueue).
-Measured layers (numba 0.68.1): Linux pip installs on the OVH box load OpenMP (no TBB; with the `tbb`
+Measured layers (numba 0.68.1): Linux pip installs on a 16 core Linux server load OpenMP (no TBB; with the `tbb`
 wheel and its lib directory on LD_LIBRARY_PATH they load TBB); the Windows PC venv
 loads OpenMP through the MSVC runtime (TBB fails without `tbb12.dll`).
 
-Measured on the OVH box (16 core x86_64, Linux), 2 threads for torch and numba alike, median of 21
+Measured on a Linux server (16 core x86_64), 2 threads for torch and numba alike, median of 21
 interleaved rounds, commit 523fd42f, `scripts/bench_cpu.py --ab` through
 `python -m pytest -n 0 -s --timeout 3000 scripts/bench_cpu_pytest.py -k <case>`.
 Old = the same commit with `TRUESTAR_CPU_TILE=0`. Same output hash for old and new on every row.

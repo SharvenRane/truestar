@@ -144,7 +144,7 @@ floor in some 1x1 convolutions (mean -1.6e-4 against 7.8e-5) without reaching si
 
 ## PyTorch MPS on a Mac mini M2 (2026-11-25)
 
-`mps_lean.py` (`<research>/mac_real/scripts/`) runs the module lean test on 15 PyTorch
+`mps_lean.py` runs the module lean test on 15 PyTorch
 ops on the M2's GPU in float32, float16 and bfloat16 (matmul K 1024 and 4096, linear, row sums and
 means of 4096, softmax, layer norm, an RMS norm, gelu, silu, exp, tanh, causal SDPA, a 3 x 3
 convolution, cumsum), 4096 to 1.5 million elements each, against float64 of the same rounded inputs,
@@ -154,7 +154,7 @@ outward), but under the floor: the largest significant effect is 0.26 of it (gel
 +6.6e-5 tolerance units). The largest effect of any is 0.46 of the floor (the RMS norm in bfloat16,
 outward, p 3e-5, not significant at ALPHA 1e-6). Matmuls, sums, convolution and cumsum show no
 significant lean; float32 softmax, layer norm, the RMS norm and SDPA lean significantly (p 1e-15 to
-1e-100) by 0.007 to 0.03 of the floor. Raw: `<research>/mac_real/mps_lean.txt`.
+1e-100) by 0.007 to 0.03 of the floor. Raw: the unpublished research notes.
 
 ## Not verified
 

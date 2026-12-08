@@ -1,6 +1,6 @@
 """GPU and host memory of the fair benchmark rows: Truestar against PyTorch eager and torch.compile.
 
-    python scripts/bench_memory_rows.py --fb <research>/FAIR_BENCH_2026_11 \\
+    python scripts/bench_memory_rows.py --fb FAIR_BENCH_DIR \\
         [--rows mlp:infer_fp32,...] [--tools truestar,eager,compile_default] [--src name=path ...] --json out.json
     python scripts/bench_memory_rows.py --one mlp:infer_fp32 --tool truestar --fb ... --out r.json
 

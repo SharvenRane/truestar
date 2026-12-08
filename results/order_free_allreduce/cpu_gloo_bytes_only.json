@@ -1,0 +1,132 @@
+{
+ "label": "CPU dev box only, not a ranking number",
+ "backend": "gloo, CPU processes, 1 thread each",
+ "rows": [
+  {
+   "world": 2,
+   "entries": 65536,
+   "float32_ms": 0.26774199795909226,
+   "order_free_ms": 1.7125860031228513,
+   "float32": 262144,
+   "order_free": 589833,
+   "ratio": 2.2500343322753906,
+   "bytes_only_ms": 2.7101050000055693,
+   "bytes_only_wire": {
+    "entries": 65536,
+    "world": 2,
+    "payload": 589848,
+    "gathered": 1179696,
+    "ring_sent": 589848,
+    "int64_sum_payload": 589833,
+    "int64_sum_ring_sent": 589833.0,
+    "float32_ring_sent": 262144.0,
+    "ratio_to_int64_sum": 1.000025430927059
+   }
+  },
+  {
+   "world": 2,
+   "entries": 1048576,
+   "float32_ms": 3.4905489956145175,
+   "order_free_ms": 63.59119399712654,
+   "float32": 4194304,
+   "order_free": 9437193,
+   "ratio": 2.250002145767212,
+   "bytes_only_ms": 88.88873799878638,
+   "bytes_only_wire": {
+    "entries": 1048576,
+    "world": 2,
+    "payload": 9437208,
+    "gathered": 18874416,
+    "ring_sent": 9437208,
+    "int64_sum_payload": 9437193,
+    "int64_sum_ring_sent": 9437193.0,
+    "float32_ring_sent": 4194304.0,
+    "ratio_to_int64_sum": 1.0000015894556782
+   }
+  },
+  {
+   "world": 2,
+   "entries": 4194304,
+   "float32_ms": 14.604521995352115,
+   "order_free_ms": 381.21173200488556,
+   "float32": 16777216,
+   "order_free": 37748745,
+   "ratio": 2.250000536441803,
+   "bytes_only_ms": 488.3025449962588,
+   "bytes_only_wire": {
+    "entries": 4194304,
+    "world": 2,
+    "payload": 37748760,
+    "gathered": 75497520,
+    "ring_sent": 37748760,
+    "int64_sum_payload": 37748745,
+    "int64_sum_ring_sent": 37748745.0,
+    "float32_ring_sent": 16777216.0,
+    "ratio_to_int64_sum": 1.0000003973642038
+   }
+  },
+  {
+   "world": 4,
+   "entries": 65536,
+   "float32_ms": 0.588647999393288,
+   "order_free_ms": 3.139184002066031,
+   "float32": 262144,
+   "order_free": 589833,
+   "ratio": 2.2500343322753906,
+   "bytes_only_ms": 5.125833995407447,
+   "bytes_only_wire": {
+    "entries": 65536,
+    "world": 4,
+    "payload": 589848,
+    "gathered": 2359392,
+    "ring_sent": 1769544,
+    "int64_sum_payload": 589833,
+    "int64_sum_ring_sent": 884749.5,
+    "float32_ring_sent": 393216.0,
+    "ratio_to_int64_sum": 2.000050861854118
+   }
+  },
+  {
+   "world": 4,
+   "entries": 1048576,
+   "float32_ms": 4.990068999177311,
+   "order_free_ms": 82.9348219995154,
+   "float32": 4194304,
+   "order_free": 9437193,
+   "ratio": 2.250002145767212,
+   "bytes_only_ms": 171.28368499834323,
+   "bytes_only_wire": {
+    "entries": 1048576,
+    "world": 4,
+    "payload": 9437208,
+    "gathered": 37748832,
+    "ring_sent": 28311624,
+    "int64_sum_payload": 9437193,
+    "int64_sum_ring_sent": 14155789.5,
+    "float32_ring_sent": 6291456.0,
+    "ratio_to_int64_sum": 2.0000031789113564
+   }
+  },
+  {
+   "world": 4,
+   "entries": 4194304,
+   "float32_ms": 20.30791599827353,
+   "order_free_ms": 430.18465700151864,
+   "float32": 16777216,
+   "order_free": 37748745,
+   "ratio": 2.250000536441803,
+   "bytes_only_ms": 705.7634039956611,
+   "bytes_only_wire": {
+    "entries": 4194304,
+    "world": 4,
+    "payload": 37748760,
+    "gathered": 150995040,
+    "ring_sent": 113246280,
+    "int64_sum_payload": 37748745,
+    "int64_sum_ring_sent": 56623117.5,
+    "float32_ring_sent": 25165824.0,
+    "ratio_to_int64_sum": 2.0000007947284075
+   }
+  }
+ ]
+}

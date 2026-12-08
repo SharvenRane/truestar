@@ -5,7 +5,7 @@ A batch norm backward in eval form sums g * xhat and g over each channel's H * W
 resnet18: 2048 rows of 12544). With a loop per sum its looped kernel read g twice from memory for
 the two sums. Each sum still takes tl.sum of the same (1, BC) block of each chunk, at the same BC and
 warps, and adds it to its own accumulator in chunk order, so the same values are added in the same
-order (reports-fixall/C_r4_bn.md)."""
+order."""
 
 from __future__ import annotations
 

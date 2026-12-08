@@ -1,7 +1,7 @@
 """Host side of truestar serve decode: time per step end to end against the replayed step alone,
 host syncs per step, and the GPU clock while it runs.
 
-    python <research>/tools/gpulock.py -- env PYTHONPATH=src python \
+    env PYTHONPATH=src python \
         scripts/profile_serve_host.py --preset bench --json out.json
 
 For B = 1, 8, 32 requests (--prompt tokens each, --new greedy tokens), with and without logprobs

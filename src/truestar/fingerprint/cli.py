@@ -6,7 +6,8 @@
 
 Exit codes. Run: 0 every claimed (deterministic) row was equal run to run, 1 one was not (TS741),
 2 usage error or no CUDA GPU. Compare: 0 every deterministic row present in both files is bitwise
-equal, 1 one differs (TS743), 2 a file is not a fingerprint (TS749).
+equal, 1 one differs (TS743) or a claimed row failed on either machine (TS742), 2 a file is not a
+fingerprint (TS749).
 """
 
 from __future__ import annotations

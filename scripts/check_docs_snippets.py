@@ -365,7 +365,7 @@ SHELL_PAGES = {
 # `# exit N` comment.
 SHELL_EXITS = [
     ("docs/GETTING_STARTED.md", "truestar check examples/check_model.py --backends cpu", 1),
-    ("docs/GETTING_STARTED.md", "python truestar_repro/cpu_norm_0/repro.py", 1),
+    ("docs/GETTING_STARTED.md", "python .truestar/repro/cpu_norm_0/repro.py", 1),
     ("docs/DEBUGGER.md", "PYTHONPATH=examples/splice_bad_build truestar splice good.tsrec --backend cpu", 1),
     ("docs/RANGE.md", "truestar range model.py --target", 1),
     ("docs/INVARIANCE.md", "truestar invariance model.py", 1),

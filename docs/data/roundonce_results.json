@@ -22,6 +22,17 @@
    "value64_cpu_vs_cuda": 0,
    "worst_input": -0.999975323677063
   },
+  "expm1": {
+   "float32_mismatch": 0,
+   "max_rel_error": 2.5624817211665024e-16,
+   "max_rel_error_in_2^-53": 2.3080783449178335,
+   "n": 100223,
+   "nonfinite_rel": 0,
+   "p99_rel_error_in_2^-53": 1.307805985024563,
+   "seconds": 1.4,
+   "value64_cpu_vs_cuda": 0,
+   "worst_input": 0.500024139881134
+  },
   "log": {
    "float32_mismatch": 0,
    "max_rel_error": 3.0186118329390875e-16,
@@ -89,6 +100,16 @@
    "live_inputs": 2287909764,
    "measured_max_rel": 1.675576801343808e-16,
    "mismatch_inputs": []
+  },
+  "expm1": {
+   "bound_B": 4.099970753866404e-15,
+   "bound_B_in_2^-53": 36.929253518685336,
+   "flagged": 52,
+   "flagged_mismatch": 0,
+   "inputs": 4294967296,
+   "measured_max_rel": 2.5624817211665024e-16,
+   "mismatch_inputs": [],
+   "note": "tests/test_roundonce_expm1.py::test_all_float32_inputs_round_correctly (TRUESTAR_RO_EXHAUSTIVE=1), RTX 5070 Ti, torch 2.11.0+cu128, 2026-12-07; every float32 input whose float64 value lies within bound_B of a float32 rounding midpoint checked against mpmath"
   },
   "log": {
    "bound_B": 4.82977893270254e-15,

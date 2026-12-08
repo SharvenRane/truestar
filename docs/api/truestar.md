@@ -1321,7 +1321,7 @@ Args:
     reset_to_zero: default (); names of arguments zeroed before every launch.
     warmup: default 25; the ``do_bench`` warmup, in milliseconds.
     rep: default 100; the ``do_bench`` repetition time, in milliseconds.
-    check_determinism: default True; run each passing config twice and record whether its bits differ.
+    check_determinism: default True; run each passing config twice and remove it (TS207) when its bits differ.
 Returns:
     A decorator. Applied to a ``@triton.jit`` function it gives a ``VerifiedAutotuner``: ``tuned[grid](*args)``
     launches it, ``reports`` maps each key to a ``TuneReport`` (each config's result, the removed ones, ``best``),

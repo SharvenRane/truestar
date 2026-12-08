@@ -181,6 +181,42 @@ loader=loader)`), schedules and the NaN report. The importer takes inference gra
 batch norm and dropout are not expressible on this path: train the model in its eval form, or port it
 to `truestar.nn` ([PORTING.md](PORTING.md)).
 
+## Attention backward visit order
+
+The compiled attention backward is deterministic without serializing anything: on its recompute
+schedule (16 bit operands, and float32 past the stored schedule) one kernel owns each query block and
+writes its dq, a second owns each key block and writes its dk and dv, and each recomputes the
+probabilities it needs (seven tile products per pair of tiles). Deterministic backwards that use one
+kernel instead (five products) add each key block's dq share with atomics in arrival order, which is
+not reproducible, or in a fixed order that makes programs wait; reordering their visits shortens the
+waits (DASH, ICLR 2026, up to 1.28x over such a backward).
+
+`TRUESTAR_ATTENTION_BWD_ORDER=onepass` (opt in; default `two`) runs that single kernel with an
+order of its own: each program owns one or two key blocks, walks the query tiles upward, and adds a
+tile's dq share to a float32 workspace when that tile's turn counter says every smaller key block has
+added its share. Programs launch key block major with the batch row fastest, so key block n starts
+after block n - 1 and reaches every shared tile later; a program only ever waits for one that started
+first. The tiles are chosen so every sum keeps the two kernel order's sequence: each dk and dv entry
+walks the queries in steps of the dk and dv kernel, each dq entry adds the key blocks of the dq
+kernel's step in increasing order.
+
+Contract (tests/test_attention_bwd_order.py): bitwise the same on every run (ten runs at
+[4, 16, 1024, 64]); dk and dv bitwise the default's; dq bitwise the default's for bfloat16, float16
+and IEEE float32 products (checked at head dims 64 and 128, causal and full, with and without the
+forward's log sum exp, sequences that are not a multiple of a tile); under float32 x3 products dq
+takes other bits within the float64 bar. Every launch setting tried (2, 4 or 8 warps, 1 to 3 stages,
+one or two key blocks per program) gave the default's bits. The workspace adds B x H x T x 64 or 128
+float32 values plus one counter per query tile (``workspace_bytes``).
+
+Measured on the RTX 5070 Ti (2026-12-07, bfloat16 and float16, with the forward's log sum exp; dev measurement, result file not published yet):
+the one pass order is **slower**, 0.68x to 0.89x of the default (default against one pass: causal [8, 16, 1024, 64] 0.94 ms
+against 1.12; full 1.60 against 2.36; [2, 16, 4096, 64] causal 3.22 against 3.62), at every launch
+setting. With the turn waits removed (a diagnostic build, not reproducible) it is no faster, so the
+cost is the single kernel's register pressure and its dq workspace traffic, not waiting: the two
+saved tile products per pair are cheaper to recompute on this GPU than to trade for a read and a
+write of a float32 dq tile. The default stays `two`; the one pass order is kept for GPUs with more
+tensor throughput per byte of L2 bandwidth, where it is owed a measurement.
+
 ## Codes you may meet
 
 | code | meaning | first thing to try |

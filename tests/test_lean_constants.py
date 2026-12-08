@@ -1,7 +1,8 @@
-"""The Lean proofs (proofs/lean) are instantiated at tcexact's constants.
+"""The Lean proofs (proofs/lean) are instantiated at tcexact's and gridsum's constants.
 
 * proofs/lean/TruestarProofs/Constants.lean must be the file scripts/gen_lean_constants.py writes
-  from the current src/truestar/kernel/tcexact.py, and its values must equal the imported module's;
+  from the current src/truestar/kernel/tcexact.py and src/truestar/parallel/gridsum.py, and its
+  values must equal the imported modules';
 * with `lake` on PATH: `lake build` passes, `lake exe tccheck` agrees with the Python simulator on
   every probe vector, and a weakened TC_FRAC_BITS_MIN, accumulator start or CDNA3 width (the
   AMD instance, AmdInstances.lean) makes the build fail.
@@ -21,6 +22,7 @@ import pytest
 
 from truestar.devsim import tensorcore as TC
 from truestar.kernel import tcexact as X
+from truestar.parallel import gridsum as GS
 
 ROOT = Path(__file__).resolve().parents[1]
 LEAN = ROOT / "proofs" / "lean"
@@ -60,6 +62,9 @@ def test_lean_values_equal_python_constants():
         "CDNA3_DOT_FRAC_BITS": TC.CDNA3_DOT_FRAC_BITS,
         "CDNA3_NORM_FRAC_BITS": TC.CDNA3_NORM_FRAC_BITS,
         "CDNA3_NORM_MIN_EXP": TC.CDNA3_NORM_MIN_EXP,
+        "OF_GRID_BITS": GS.GRID_BITS,
+        "OF_SUMMAND_LIMIT": GS.SUMMAND_LIMIT,
+        "OF_GRID_TOP": GS.GRID_TOP,
     }
     assert X._RN == 1.5 * 2 ** 23
     # the Lean CDNA3 instance is about the rule the simulator and the checker use
@@ -68,6 +73,9 @@ def test_lean_values_equal_python_constants():
         vals["CDNA3_GROUP"], vals["CDNA3_PROD_FRAC_BITS"], vals["CDNA3_DOT_FRAC_BITS"],
         vals["CDNA3_NORM_FRAC_BITS"], vals["CDNA3_NORM_MIN_EXP"])
     assert TC.GENERATIONS["cdna3"]["bf16"].frac_bits == vals["CDNA3_PROD_FRAC_BITS"]
+    # what Headroom.lean (T11) decides at these values, in Python too
+    assert GS.SUMMAND_LIMIT * GS.GRID_TOP < 2 ** 63 and GS.SUMMAND_LIMIT <= 2 ** 24 - 1
+    assert GS.GRID_TOP == (2 ** 24 - 1) * 2 ** (GS.GRID_BITS - 24) and GS.GRID_TOP < 2 ** 39
 
 
 def _lean_values(path):
@@ -137,7 +145,8 @@ def test_lake_build_and_cross_check():
                                         ("ACC_START", "8388608"), ("ACC_START", "16000000"),
                                         ("MAX_KB", "256"), ("CDNA3_PROD_FRAC_BITS", "23"),
                                         ("CDNA3_DOT_FRAC_BITS", "22"), ("CDNA3_NORM_FRAC_BITS", "22"),
-                                        ("CDNA3_NORM_MIN_EXP", "24")])
+                                        ("CDNA3_NORM_MIN_EXP", "24"), ("OF_SUMMAND_LIMIT", "33554432"),
+                                        ("OF_GRID_TOP", "1099511562240"), ("OF_GRID_BITS", "40")])
 def test_weakened_constant_fails_build(tmp_path, name, value):
     work = tmp_path / "lean"
     shutil.copytree(LEAN, work, ignore=shutil.ignore_patterns("fixtures"))
@@ -145,7 +154,8 @@ def test_weakened_constant_fails_build(tmp_path, name, value):
     text, n = re.subn(rf"^(def {name} : \w+ := )-?\d+$", rf"\g<1>{value}", c.read_text(), flags=re.M)
     assert n == 1
     c.write_text(text)
-    target = "TruestarProofs.AmdInstances" if name.startswith("CDNA3") else "TruestarProofs.Instances"
+    target = ("TruestarProofs.AmdInstances" if name.startswith("CDNA3") else
+              "TruestarProofs.Headroom" if name.startswith("OF_") else "TruestarProofs.Instances")
     r = _lake(work, "build", target)
     assert r.returncode != 0, f"build passed with {name} = {value}"
 

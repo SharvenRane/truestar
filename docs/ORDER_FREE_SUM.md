@@ -4,7 +4,7 @@
 
 First written 2026-11-24. Code: `src/truestar/kernel/ordersum.py`, the `osum`
 reduction of the kernel IR (`kernel/ir.py`, `kernel/triton_backend.py`, `kernel/cpu_backend.py`).
-Research item 1.4 of `<research>/LIVE_RESEARCH_2026_11.md`.
+Research item 1.4 of the unpublished research notes.
 
 ## The problem
 
@@ -220,8 +220,164 @@ on the CPU is not expected to win there (an expectation, not measured). The kern
   of the tests, subnormal terms and totals included, through a threadgroup per row and one thread
   per row. A body with arithmetic inherits the GPU's own float results, and the M2 flushes
   subnormal float32 arithmetic to zero (loads and stores keep subnormals; measured in
-  `<research>/mac_real/ftz_probe.txt`), so rows of subnormal products differ from a CPU
+  the unpublished research notes), so rows of subnormal products differ from a CPU
   or CUDA run there; on rows of normal products the bits are the same.
 * The body's own bits are not made portable here (exp, tanh: research item 1.7; FMA contraction).
 * +0.0 for a total of -0.0 terms, a documented difference from IEEE.
 * The two pass looped shape evaluates the body twice.
+
+## Binned variant: one pass, no anchor, mergeable (2026-12-05)
+
+Code: `ordersum.binned_sum`, `binned_state`, `binned_merge`, `binned_finish`, `BinnedState` and the
+NumPy twins in `src/truestar/kernel/ordersum.py`; IR op `bsum` (`K.binned_sum(axis, body)`);
+`K.compile(k, backend, order_free="binned")`. Tests: `tests/test_ordersum_binned.py`. Plan item 4
+of Truestar 0.4.
+
+### Why
+
+The anchored sum above needs the row's largest exponent before any term can be put on its grid. Where
+that maximum is not already known (a softmax denominator in a looped row, a weight gradient column
+sum, a loss sum) it costs a pass: the looped shape evaluates the body twice. Two partial sums on
+different anchors also cannot be added without going back to the terms, so a distributed reduce
+would need a MAX all reduce before the SUM. The binned variant takes its grid from the float32 format
+instead of from the data.
+
+### Definition
+
+Every finite float32 `x` is exactly `m * 2**(ee - 150)`, where `m < 2**24` is the significand with
+its hidden bit and `ee = max(e, 1)` for the biased exponent field `e` (a subnormal has `e = 0`,
+`ee = 1`, no hidden bit). Counted in units of `2**-149`, the smallest subnormal, `x` is the integer
+`m << p` with `p = ee - 1` in `[0, 253]`, and its top bit is below position 277.
+
+1. Bins. Bin `j` holds the bit positions `[32 j, 32 j + 32)` of that integer. Nine bins cover the
+   positions 0 to 287.
+2. Split. A term with `p = ee - 1` starts in bin `j = p >> 5`. With `w = m << (p & 31)`, which is
+   below `2**55`, the term is exactly `lo * 2**(32 j) + hi * 2**(32 (j + 1))` units, where
+   `lo = w mod 2**32` and `hi = w >> 32 < 2**23`. Both are integers on a grid fixed by the format
+   and chosen by the term's own exponent field, with the term's sign.
+3. State. A row's state is 14 int64 values: the nine bin sums, then the counts of terms, NaN, +inf,
+   -inf and -0.0 terms. Merging two states adds them.
+4. Finish. The exact total `T = sum_j bin_j * 2**(32 j)` units is carry normalized (bins 0 to 8 in
+   `[0, 2**32)`, a signed carry above), negated to a magnitude when negative, and rounded once to
+   float32, nearest even.
+
+Special values follow the anchored contract: any NaN, or both infinities, give NaN (the canonical
+quiet NaN `0x7FC00000`, payloads are not kept); else any +inf gives +inf and any -inf gives -inf.
+A zero total is -0.0 when the row has terms and every one is -0.0, else +0.0. That is the sign IEEE
+gives a sum whose exact value is zero. Here the binned variant differs from the anchored one, which
+gives +0.0 for a row of -0.0 terms.
+
+### What is proven
+
+Headroom lemma. A term adds at most `2**32 - 1` in magnitude to any one bin. With at most
+`n = 2**31 - 1` terms every bin stays within `n * (2**32 - 1) < 2**63 - 2**32`. The finish adds one
+carry of magnitude at most `2**31` to each bin, which still fits int64. So no bin overflows for up
+to `2**31 - 1` terms, and a row or a merged state with more is refused (TS1082). The count is part
+of the state, so a merge checks the limit too. `test_codes_and_constants_registered` checks the
+inequality on the constants.
+
+Order freedom. Each state entry is a sum of integers that each depend on one term only. Integer
+addition is associative and commutative and, by the lemma, never overflows. So the state is a
+function of the multiset of terms: every order, chunking, block size, tile width or merge tree gives
+the same state, not only the same result.
+
+Exactness. The split in step 2 is exact, so `T * 2**-149` is the exact rational sum of the finite
+terms. The carry normalization keeps `T`. The rounding takes the top bin `k` that is not zero, with
+bit length `b`, and forms the 63 bit window `x = (bin_k << 31) | (bin_(k-1) >> 1)`. Its top 24 bits
+are the significand candidate, the next bit is the guard bit, and the bits below, the dropped low
+bit of `bin_(k-1)` and every lower bin form the sticky bit. That is round to nearest even of `T`.
+Three cases close it:
+
+* `T < 2**24` units: the total is a float32 value exactly (subnormal, or in the smallest normal
+  binade), and its float32 bit pattern is the integer `T` itself. The grid step is the subnormal
+  step, so a subnormal total is never rounded twice.
+* A total at or beyond `2**128 - 2**103`, half an ulp above the largest float32, rounds to
+  infinity, as IEEE nearest even rounding does; `T >= 2**277` units is caught before the window.
+* Otherwise the exponent field is `32 k + b - 23` (plus one when rounding carries out of 24 bits).
+
+So `binned_sum` returns the correctly rounded exact sum: the float32 nearest to the exact rational
+sum of the terms, ties to even. It is not an approximation within a bound, so it needs no error
+bound function. `test_equal_to_the_exact_sum_correctly_rounded` checks it against a Fraction oracle
+that rounds the rational sum to float32 directly (no rounding through float64 first).
+
+Not the anchored sum. The anchored sum rounds each term to a grid 39 bits below the row's top
+before adding, so the two variants are different functions. On `[1.0, -1.0, 2**-70]` the anchored
+sum gives 0.0 and the binned sum gives `2**-70`. On the Gaussian rows of the CPU timing below the two
+gave the same bits on every element, but rows whose large terms cancel differ
+(`test_not_the_anchored_sum`). So `bsum` is a variant with its own name; `order_free=True` keeps
+`osum`, and no default path changes its bits.
+
+### Mergeable state for an integer all reduce
+
+`BinnedState` is a small fixed int64 tensor per row (14 values) with `merge` and `finish`. A
+gradient bucket's state is a function of its terms alone, so an integer SUM all reduce of the
+states of every rank, followed by one `finish`, gives the same bits at every rank count and in every
+reduction order, with no MAX all reduce of exponents first (plan item 5). The headroom lemma bounds
+the total over all ranks: the merged count must stay at or below `2**31 - 1`, which `merge` checks.
+
+### Where it runs
+
+| path | what |
+|---|---|
+| `ordersum.binned_sum(x, dim)`, `binned_state`, `BinnedState` | torch integer ops on any device: an integer scatter add into the nine bins, exact in any order, then the finish; `chunks=` and `perm=` exist to show order freedom |
+| `ordersum.binned_sum_numpy`, `binned_state_numpy` | an independent NumPy implementation: `np.add.at` into the bins and a finish with Python integers |
+| kernel IR `bsum` on `cpu` | the numba backend rounds the body to float32 and adds its parts to a 14 entry int64 state in one loop; a row longer than `2**31 - 1` is refused at the kernel's entry (TS1082) |
+| kernel IR `bsum` on `cuda` and `rocm` | the tile reduction shapes (`tile_single`, `tile_looped`) of the Triton backend: per tile, nine masked int64 row sums of the parts; per row, an integer finish (no float conversion or subnormal rule of the GPU involved). Looped rows evaluate the body once |
+| kernel IR `bsum` on `metal` | refused (TS1083); nothing falls back. `order_free=True` keeps the anchored sum there |
+| float64 reference | a `bsum` is a plain sum in float64 (same value), so verification is unchanged |
+
+`K.compile(k, backend, order_free="binned")` rewrites the same sums `order_free=True` rewrites
+(row reductions only) and adds `"variant": "binned"` to the kernel's `order_free` dict. A tile kernel
+whose sums are all binned has the same bits for every launch config, so it is tuned in deterministic
+mode, as an osum kernel is. Anything other than `False`, `True` or `"binned"` is refused (TS1082).
+
+### Measured (2026-12-05)
+
+Bitwise, on the CPU (tests/test_ordersum_binned.py, all pass):
+
+* torch and NumPy states equal entry for entry, and their results bit for bit, on random rows of
+  six kinds (Gaussian, any finite bit pattern, every exponent from subnormal to `2**127`,
+  cancelling halves, near overflow, exact ties);
+* equal to the Fraction oracle on 120 such rows and on edge rows: all subnormal, the spread from
+  `2**-149` to `2**127`, cancellation to zero, overflow to both infinities, the tie at
+  `2**128 - 2**103` that rounds to infinity and the sum one unit below it that does not, ties to
+  even, a sticky bit 116 bits below the guard bit; and on states at the headroom bound;
+* the same state after 40 random permutations with random chunkings and random merge trees;
+* the numba kernel equal to the torch definition on hard rows, with and without products in the
+  body, static and symbolic row length;
+* the Triton helpers, run on the CPU with a torch stand in for `tl`, equal to the definition for
+  tile widths 16, 128 and 1024, and their finish on random states at the headroom bound;
+* compiled softmax and column sum with `order_free="binned"` on `cpu`: rows of another batch and a
+  column sum over permuted rows give the same bits; the column sum equals the oracle.
+
+GPU: the Triton kernels are written and their tests skip on this CPU box; they are listed in
+`OWED_GPU.md` (equal bits across block row counts, warps and tile widths on CUDA and on ROCm, which
+gives both vendors the same hash, and the softmax and column sum opt in).
+
+Speed, CPU dev box only, not a ranking number (numba, 4 threads, median of 30 calls, ms,
+`scripts/bench_binned_sum.py`, `results/order_free_sum/binned_cpu.json`):
+
+| kernel, shape | plain sum | anchored osum | binned bsum | binned / anchored |
+|---|---|---|---|---|
+| softmax 4096 x 1024 | 23.5 | 60.9 | 40.6 | 0.67x |
+| softmax 1024 x 4096 | 19.4 | 56.7 | 36.5 | 0.64x |
+| softmax 64 x 65536 | 18.0 | 44.8 | 29.2 | 0.65x |
+| wgrad column sum 4096 x 1024 | 0.33 | 49.1 | 30.9 | 0.63x |
+| wgrad column sum 1024 x 4096 | 0.55 | 56.8 | 32.9 | 0.58x |
+| wgrad column sum 64 x 65536 | 0.32 | 24.1 | 18.9 | 0.78x |
+| row sum 4096 x 1024 | 0.87 | 22.3 | 17.5 | 0.79x |
+
+On this CPU the one pass saves 21% to 42% against the anchored two passes. Both order free
+variants are far slower than the plain numba sums here, whose loops LLVM vectorizes, while the
+order free helpers decompose each term with scalar steps. On GPUs the binned variant does nine
+masked int64 tile sums per tile where the anchored one does one; whether one pass pays for that is
+not measured yet.
+
+### Limits
+
+* At most `2**31 - 1` terms per row or merged state (TS1082); float32 terms only (half precision
+  terms widen to float32 exactly first).
+* No Metal lowering (TS1083).
+* NaN payloads are not kept (canonical quiet NaN).
+* The body's own bits are not made portable, as for the anchored sum (exp, tanh; FMA contraction).
+* Not for contractions and attention, as for the anchored sum.

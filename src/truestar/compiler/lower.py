@@ -903,8 +903,8 @@ def kn_weights(prog: Program, opts: "Options") -> set:
     contiguous as the B tile of x @ W^T; Triton then stages that tile K major in shared memory
     and the FMA loop reads it with 8 way bank conflicts. The same values stored [K, N] (the logical
     shape and every index unchanged, only the strides) give the same fused multiply add chain per
-    output, so the same bits, and 1.06x to 1.98x faster kernels (measured on 96 cases,
-    <research> lossmm/REPORT.md section 3). Only a 2 dim float32 param whose every use in
+    output, so the same bits, and 1.06x to 1.98x faster kernels (measured on 96
+    cases). Only a 2 dim float32 param whose every use in
     the program is the weight operand of a linear, and which is not itself an output, is
     relaid; a weight that is an input (computed or passed at run time) is read as it is. The copy
     replaces the param's device buffer, so no memory is added, and nothing is keyed by address."""
@@ -1141,7 +1141,35 @@ def _attention(L, node):
     out = _matmul_lv(L, node, w_lv, v, out_shape, round_b=True)
     if mask is None and not s_lv.force_mat:
         L.attention_scores[out.id] = s_lv      # for a log sum exp output of the same kernel (request_lse)
+    if mask is not None and node.attrs.get("masked_rows") == "zero":
+        if s_lv.force_mat:      # the scores are stored anyway: the select reads them
+            s_dead = s_lv
+        else:
+            # the same scores as a value of their own, read by the select only: fused, the kernel is
+            # one attention shape with the select as its epilogue (a second reader of s_lv would
+            # store the scores); alone, each value is a kernel of its own as the rule requires
+            s_dead = L.new(s_shape, "f", scores, (q, k, mask), heavy=True, node=node)
+            s_dead.contract = True
+        out = _dead_rows_zero(L, node, s_dead, out)
     return out
+
+
+def _dead_rows_zero(L: "Lowering", node: Node, s_lv: LV, out: LV) -> LV:
+    """Zeros for a query row whose every score is -inf (DUET-508, torch's scaled_dot_product_attention
+    with a mask), where the softmax alone gives 0 / 0. Written as a select on the row max of the
+    scores the softmax reads, so the GPU attention shape takes it as its epilogue (triton_backend
+    _dead_rows_select: the online softmax's running max is -inf exactly for such a row). A row with
+    a finite score keeps its value. A row whose only non -inf score is NaN stays NaN in the
+    reference; the GPU max skips the NaN and gives 0 there, which the first call check refuses."""
+    lid = len(L.lvs)
+    n = s_lv.shape[-1]
+
+    def fn(idx, lo):
+        r = K.axis(f"r{lid}z", n)
+        top = kir.Reduce("max", r, lo(s_lv, tuple(idx[:-1]) + (r,)))
+        return K.where(K.eq(top, K.NEG_INF), 0.0, lo(out, idx))
+
+    return L.new(out.shape, "f", fn, (s_lv, out), heavy=True, node=node)
 
 
 # ----------------------------------------------------------------------------- op classes

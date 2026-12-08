@@ -1,6 +1,6 @@
 # What keeps Truestar's output bits identical, and what does not
 
-Written 2026-12-06 for the 0.3 code, release rows updated for 0.3.1 on 2026-12-07. Each row names one thing that can change between two runs and
+Written 2026-12-06 for the 0.3 code, release rows updated for 0.3.1 on 2026-12-07 and for 0.4.0 on 2026-12-08. Each row names one thing that can change between two runs and
 says, for a compiled Truestar program, whether the output bytes stayed the same. A cell says
 **identical** only when it links to a test in this repository that checks it, or to a committed
 result file that records it; `tests/test_release_bits.py` fails if an "identical" cell has no link or
@@ -35,7 +35,7 @@ Scope words:
 | Python and torch version | identical on 0.3.0 for 8 of 8 corpus cases across Python 3.12.13 with torch 2.11.0 and Python 3.12.3 with torch 2.15.0, and on 0.3.1 across Python 3.13.14 with torch 2.13.0 and Python 3.12.3 with torch 2.11.0, each pair changing together with the OS row: [RECORDED.json](release_bits/RECORDED.json). The version alone: not measured | only torch 2.11 measured across GPUs: not measured | identical across torch 2.11.0+cu128 (RTX 5060) and 2.15.0 with ROCm 10.2 (Radeon 780M), which changed together with the vendor: [xvendor_rtx5060.json](cross_chip/xvendor_rtx5060.json), [xvendor_radeon780m.json](cross_chip/xvendor_radeon780m.json) record both versions. The torch version alone: not measured |
 | Triton version | does not apply | differs: Triton 3.6.0 against 3.7.1 on the same T4 changed the float32 encoder layer and decode step rows (the MLP kept its bits): [fp2_t4_triton360.json](cross_chip/fp2_t4_triton360.json), [fp2_t4_triton371.json](cross_chip/fp2_t4_triton371.json) | both sides on Triton 3.7.1; another version: not measured |
 | driver or CUDA version on the same GPU | does not apply | not measured | not measured |
-| Truestar release to release | no promise. Measured: 0.3.0 against 0.3.1, 1 of 8 release corpus cases equal (`logsumexp_rows`, the one case without a contraction) on Windows and on Linux; the other 7 differ by the declared CPU float32 accumulation contract (CHANGELOG 0.3.1, Release bits). With `TRUESTAR_CPU_ACC=float64`, 0.3.1 gives 0.3.0's hash for all 8. Data in [RECORDED.json](release_bits/RECORDED.json) | no promise. GPU rows can move between releases: CHANGELOG.md lists each deliberate one time bit change; not measured release to release | no promise; not measured across releases |
+| Truestar release to release | no promise. Measured: 0.3.0 against 0.3.1, 1 of 8 release corpus cases equal (`logsumexp_rows`, the one case without a contraction) on Windows and on Linux; the other 7 differ by the declared CPU float32 accumulation contract (CHANGELOG 0.3.1, Release bits). With `TRUESTAR_CPU_ACC=float64`, 0.3.1 gives 0.3.0's hash for all 8. 0.3.1 against 0.4.0: 8 of 8 equal on Linux and on Windows. Data in [RECORDED.json](release_bits/RECORDED.json) | no promise. GPU rows can move between releases: CHANGELOG.md lists each deliberate one time bit change; not measured release to release | no promise; not measured across releases |
 
 <!-- end scope table -->
 
@@ -75,7 +75,7 @@ written but has not run (no GPU was used for this page); it is owed (OWED_GPU.md
 ### Recorded runs
 
 CPU set, `deterministic=True`, every case equal on its two calls. 0.3.0 was recorded on 2026-12-06,
-0.3.1 on 2026-12-07:
+0.3.1 on 2026-12-07, 0.4.0 on 2026-12-08:
 
 | release | machine | OS | Python, torch, numpy, numba |
 |---|---|---|---|
@@ -83,6 +83,8 @@ CPU set, `deterministic=True`, every case equal on its two calls. 0.3.0 was reco
 | 0.3.0 | Intel Xeon Platinum 8488C | Linux (Ubuntu) | 3.12.3, 2.15.0+cpu, 2.5.4, 0.68.1 |
 | 0.3.1 | the same PC, AMD Zen 5 | Windows 11 | 3.13.14, 2.13.0+cpu, 2.4.6, 0.68.1 |
 | 0.3.1 | AMD Ryzen 7 9700X | Linux (Ubuntu) | 3.12.3, 2.11.0+cpu, 2.2.6, 0.68.1 |
+| 0.4.0 | Intel Xeon Platinum 8488C | Linux (Ubuntu) | 3.12.3, 2.15.0+cpu, 2.5.4, 0.68.1 |
+| 0.4.0 | the same PC, AMD Zen 5 | Windows 11 | 3.13.14, 2.13.0+cpu, 2.4.6, 0.68.1 |
 
 | case | 0.3.0, both machines | 0.3.1, both machines | 0.3.1 with `TRUESTAR_CPU_ACC=float64`, both machines |
 |---|---|---|---|
@@ -102,7 +104,8 @@ hold a matmul, linear, attention or convolution, the declared CPU float32 accumu
 `TRUESTAR_CPU_ACC=float64`, the 0.3.0 contract, 0.3.1 gives 0.3.0's hash for all 8, so the 0.3.1
 rewrite of the log and cos kernels moves none of these cases. The `0.3.1` entry of RECORDED.json is
 the release; the `tree` entry is the development snapshot the tests compare against, the same hashes
-until the next development tree records its own. 8 cases is a small corpus: matching cases say these
+until the next development tree records its own. 0.4.0 gives 0.3.1's hash for all 8 cases (the second
+column) on both of its machines. 8 cases is a small corpus: matching cases say these
 programs kept their bits, not that every program did.
 
 ## Not covered

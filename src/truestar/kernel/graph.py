@@ -557,8 +557,10 @@ class Graph:
                 for tid in sorted(mat)]
 
     def compile(self, outputs: Union[Dict[str, Tensor], Tensor], backend: str = "cuda",
-                allow_tf32: bool = False, tune=None, math: str = "default") -> "CompiledGraph":
-        """Compile every fused kernel; math="round_once" as in K.compile (docs/ROUND_ONCE.md).
+                allow_tf32: bool = False, tune=None, math: str = "default",
+                half_tables=None) -> "CompiledGraph":
+        """Compile every fused kernel; math="round_once" and half_tables as in K.compile
+        (docs/ROUND_ONCE.md).
 
         Args:
             outputs: output name -> Tensor, or one Tensor (named "out").
@@ -566,6 +568,7 @@ class Graph:
             allow_tf32: let float32 dot products use TF32, default False.
             tune: as K.compile's tune, default None.
             math: "default" or "round_once", default "default".
+            half_tables: as K.compile's half_tables (opt in 16 bit activation tables), default None.
 
         Returns:
             a CompiledGraph.
@@ -574,7 +577,8 @@ class Graph:
             outputs = {"out": outputs}
         from .compiler import compile as kcompile
         parts = self.fuse(outputs, backend)
-        compiled = [(root, kcompile(k, backend, allow_tf32=allow_tf32, tune=tune, math=math))
+        ht = {} if half_tables in (None, False) else {"half_tables": half_tables}
+        compiled = [(root, kcompile(k, backend, allow_tf32=allow_tf32, tune=tune, math=math, **ht))
                     for root, k in parts]
         return CompiledGraph(self, outputs, compiled)
 

@@ -586,9 +586,8 @@ input's order or decisions (comparisons, `argmax`, `argmin`, `sort` with `argsor
 and `median`, `topk`, max pool winners, `searchsorted`, `unique`) are keyed on their input values,
 so even within one process a record made on one input never stands for another order.
 
-Cost, measured on the OVH CPU box on toy sizes (median of 7): 22 to 131
-ms more on the first call of a restarted process than a trusted record. CUDA numbers:
-`reports/cachecheck.md`. Tests: `tests/test_compile_cache.py`.
+Cost, measured on a 16 core Linux server on toy sizes (median of 7; dev measurement, result file not published yet): 22 to 131
+ms more on the first call of a restarted process than a trusted record. Tests: `tests/test_compile_cache.py`.
 
 ## Sentinels (compiled in runtime checks, 2026-11-24)
 
@@ -805,7 +804,7 @@ program's back. Never in deterministic mode (cuBLAS picks its algorithm
 by shape, so a row's bits could depend on the batch size), never for kernels compiled directly with
 `truestar.kernel.compile` (opt in with `library=True`), never with compiled in sentinels.
 Since Lumen's float32 GEMM became the default, the slot is Lumen's own float32 GEMM (docs/LUMEN.md, section 11), with the
-Triton launch where Lumen does not take the operands. Since 2026-12-03 (R21-H4) nothing is timed
+Triton launch where Lumen does not take the operands. Since 2026-12-03 nothing is timed
 between the two: the side is the rule `library.covers` (Lumen whenever it takes the operands), since
 the two give other bits and a timed choice made the bits follow the tune cache; the cuBLAS call and its TEMPORARY switch
 `TRUESTAR_LIBRARY` are removed (Lumen measured at parity or better on the float32 MLP and Llama
@@ -949,7 +948,8 @@ GPU time back to these steps and source lines.
 generation, compiling and tuning: kernel sources, Triton and numba binaries, tuned launch configs, and program
 records (the launches and error numbers of a verified first call, plus a fingerprint of its outputs on a canary
 input), keyed on the program and weights, compile options, input shapes and dtypes, switches, a hash of the
-compiler sources, and the torch, CUDA, driver and Triton versions and the GPU. A record never replaces the
+compiler sources, and the torch, CUDA, driver and Triton versions, the installed Triton build, JAX, jaxlib and
+HIP versions (`truestar.toolchain`) and the GPU. A record never replaces the
 float64 check of a new process. Records are written atomically with a sha256: an unreadable one is TS1351 and
 rebuilt, a failed write is TS1353 and the call still returns. The directory is capped at
 `TRUESTAR_CACHE_MAX_MB` (default 4096), least recently used first (TS1352). `cp.compile_cache["verify"]` says
@@ -1253,7 +1253,7 @@ process needs to reach its first result without generating, compiling, tuning or
 | generated kernel source | `triton/k_<key>.py`, `numba/`, `metal/` | canonical kernel IR, backend, options, `CODEGEN_VERSION` (existed) |
 | Triton binaries | `triton/bin/` (Triton's own cache: `TRITON_CACHE_DIR` is pointed here unless the user set it) | Triton's key: source, Triton version, GPU, options |
 | numba binaries | `numba/__pycache__` (`cache=True`) | numba's key |
-| launch config and cuBLAS choice | `triton/tune/<key>.json` | kernel structure, size bucket, dtypes, GPU name, Triton version, search space (existed) |
+| launch config and cuBLAS choice | `triton/tune/<key>.json` | kernel structure, size bucket, dtypes, GPU name, Triton version and installed build, HIP version, search space (existed) |
 | first call verification result | `programs/<key>.json` | below |
 
 **The program record and when verification is skipped (2026-11-27: keyed on the input
@@ -1267,7 +1267,12 @@ the float64 reference runs (`TRUESTAR_VERIFY_DEVICE`, `TRUESTAR_VERIFY_GPU_MB`),
 matmul precision flags, the library slot (Lumen), `TRUESTAR_LUMEN` and `TRUESTAR_TUNE`, a content hash of the Truestar
 compiler, kernel and IR sources (an edit to any of them invalidates every record; the version
 number alone would not), `CODEGEN_VERSION`, `TUNE_VERSION`, torch, CUDA toolkit, CUDA driver and
-Triton versions and the GPU name, capability and SM count.
+Triton versions and the GPU name, capability and SM count. Since 0.4 also `toolchain`
+(`truestar.toolchain.versions()`, read from the installed distributions without importing them):
+the full Triton build (`triton.__version__` says `3.7.1` for every `triton-windows 3.7.1.postN`),
+JAX, jaxlib, JAX plugins and the ROCm runtime (`torch.version.hip`; on ROCm the CUDA version is
+None). A post release of Triton, a ROCm upgrade or a JAX upgrade therefore never reuses a record or
+a tuned config made before it.
 
 The canary: the program run without checks on inputs made from the record, floating inputs filled
 from their element index by integer arithmetic (the same values on every run, all in [-1, 1), no
@@ -1317,7 +1322,11 @@ record is written (TS1352); kernel sources, tuned configs and records are touche
 Triton's binary directories are ordered by when they were written (Triton does not report its hits).
 `TRUESTAR_COMPILE_CACHE=0` turns cross process reuse off: no records, Triton back in its default
 directory, tuned configs measured again. `truestar cache info` prints the directory, sizes per
-kind and the cap as JSON; `truestar cache clear` empties it; `truestar cache trim` applies the cap.
+kind and the cap as JSON (at 90% of the cap or more, `near_cap` is true and one line on stderr names
+`truestar cache trim`); `truestar cache clear` empties it; `truestar cache trim` applies the cap.
+When a process generates its first kernel that is not on disk, one line on stderr says that new kernels
+are being compiled and where later runs find them (on when stderr is a terminal; `TRUESTAR_PROGRESS=1`
+prints it into logs too, `0` never); stdout is never written.
 
 **Measured** (`scripts/bench_compile_cache.py`, RTX 5070 Ti shared with other jobs, torch 2.11.0,
 Triton 3.7.1, float32, one run each: small versions of the fair benchmark's models: MLP

@@ -94,6 +94,12 @@ seed and key input name, and the loader position. Version 1 files still load.
 * **Atomic writes.** Temporary file in the target folder, flush, `fsync`, rename. A crash leaves the
   old file or the new one.
 * **Same state, same bytes.** Two runs that reach the same state write identical files.
+* **Step identity.** The checkpoint carries the step program's full hash and its semantic hash
+  (`ir.serialize.semantic_hash`: the same encoding with the traced file and line text of each node
+  cleared; sources Truestar writes, `truestar.*`, are kept). Load compares the semantic hash, so a
+  step imported under another torch release, whose import moves only those line numbers (torch
+  2.11 and 2.14.1 put `Tanh.forward` on lines 432 and 433), resumes the checkpoint. A checkpoint
+  written before the semantic hash existed is compared by the full hash.
 * **Refusals.** Another step program, names, dtypes or shapes: TS1388. Another seed, or a loader
   passed to a checkpoint saved without its position: TS1389. Unknown checkpoint version: TS1387.
 

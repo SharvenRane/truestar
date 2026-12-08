@@ -242,7 +242,7 @@ class Runtime:
 
     __slots__ = ("dims", "values", "bindings", "mode", "opts", "stats", "cache", "pending", "checked", "chk",
                  "node", "timer", "update", "decisions", "quant_boundary", "on_output", "tight", "kenv",
-                 "after_step", "sorts", "tails")
+                 "after_step", "sorts", "project", "tails")
 
     def __init__(self, table: DimTable, values: Tuple[int, ...], mode: str, opts: Options):
         self.values = values
@@ -283,6 +283,8 @@ class Runtime:
         # the id orders (compiler/scatter_owner.SortCache) of this run's CPU row scatters: every
         # scatter_add of the run that reads the same ids sorts them once; None until the first
         self.sorts = None
+        # the opt in projection mode (TRUESTAR_VERIFY=first+project, compiler/project.py): False by default
+        self.project = False
 
     def raise_pending(self) -> None:
         """One host sync for every index check of the run (IndexStep): raise if any failed."""
@@ -3230,6 +3232,11 @@ def _cpu_tape():
     return cpu_tape
 
 
+def _project_mod():
+    from . import project
+    return project
+
+
 def host_reads(plan, opts, path: str = "") -> List[str]:
     """Every step of ``plan`` (and of its cond branches and loop bodies) that reads a device value on the
     host on every run, as "step name: why". A CUDA graph cannot record such a step (graphs.py refuses
@@ -3359,6 +3366,11 @@ class Plan:
             outs = self._run_instrumented(env, rt, check, own)
             self._outputs_at_end(outs, hook)
             return outs
+        if rt.project and not check:
+            # the opt in projection mode's later call checks (compiler/project.py)
+            outs = _project_mod().run_later(self, env, rt, own)
+            self._outputs_at_end(outs, hook)
+            return outs
         if not check and sched.recompute_slots and recompute_hash_enabled():
             outs = self._run_hashed(env, rt, own)
             self._outputs_at_end(outs, hook)
@@ -3385,16 +3397,23 @@ class Plan:
                 for i, (cur, frees, ip, ipd, dfirst) in enumerate(self._ops):
                     _stash_before(sched.stash.get(i, ()), env, stash)   # a recompute check compares against these
                     j = _inplace_input(cur, ip, ipd, own, rt.update, env, dfirst)
+                    done = False
                     if j.__class__ is tuple or j >= 0:
                         before = _keep_inputs(cur, env, j) if cur.check is not None else None
                         cur.run_into(env, rt, j)
                         if before is not None:              # the region check reads the input as it was
                             for s, t in before:
                                 env[s] = t
+                    elif rt.project and cur.check is not None:
+                        # opt in: a large contraction is judged by the projection prefilter, which
+                        # accepts or defers to these same checks (compiler/project.py)
+                        done = _project_mod().first_call(self, cur, env, rt)
+                        if not done:
+                            cur.run(env, rt)
                     else:
                         cur.run(env, rt)
                     _stash_after(sched.stash.get(i, ()), env, stash)
-                    if cur.check is not None:
+                    if cur.check is not None and not done:
                         cur.check.run(self, cur, env, rt)
                     recompute = sched.recompute_slots.get(i)
                     if recompute:
@@ -4514,7 +4533,8 @@ class CompiledProgram:
     Args:
         prog: the IR program to compile.
         opts: the compiler Options (device, dtype, TF32, determinism and the rest).
-        verify: None (default, follows TRUESTAR_VERIFY), "all" or "off".
+        verify: None (default, follows TRUESTAR_VERIFY), "all", "off" or "project" (the first call
+            checks with the opt in projection prefilter and later calls checked, docs/GEMM_VERIFY.md).
         allow_fallback: True (default); False refuses programs that need the fallback path.
         memory_budget: a size in bytes or a string such as "6 GiB", None (default) for no budget, or
             "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
@@ -4732,7 +4752,7 @@ class CompiledProgram:
         """Outputs replayed from this signature's CUDA graph, or None for an ordinary call: the first
         call at a signature, a signature whose recording was refused (a step that syncs with the host,
         such as a random op reading its key, a replay that was not bitwise equal: TS800, TS801), a
-        program that checks every call (TRUESTAR_VERIFY=all), one compiled with ``memory_budget`` or
+        program that checks every call (TRUESTAR_VERIFY=all, TRUESTAR_CHECKSUMS on), one compiled with ``memory_budget`` or
         ``recompute`` or with ``sentinel_read="deferred"``, an input that is not a CUDA tensor, or
         more than AUTO_GRAPHS_MAX signatures. ``auto_graph_refusals`` says why a signature was not.
 
@@ -4744,6 +4764,8 @@ class CompiledProgram:
         G = _graphs_module()            # (imported once, not on every call)
         if G._call_verify_mode(self.verify) == "all":
             return None
+        if G._getenv("TRUESTAR_CHECKSUMS") not in G._NO_CHECKSUMS:
+            return None                  # every call's outputs are checked (kernel/checksums.py)
         # a graph keeps its own memory pool for the call's working set: a program compiled under a
         # memory budget or with recompute stays on its planned memory; a deferred sentinel read is
         # the ordinary call's own schedule
@@ -4928,8 +4950,9 @@ class CompiledProgram:
         ``last_update_inplace`` says which. Input ``i`` must be a contiguous tensor on the executor's
         device in its precision. The first call's checks compare against the input as it was."""
         hook = getattr(self, "_hook", None)
+        project = _project_mod().requested(self.verify) if self._project_env() else False
         if (self.auto_graphs and not self._in_auto and not donate and hook is None
-                and self.opts.device == "cuda"):
+                and self.opts.device == "cuda" and not project):
             outs = self._auto_call(inputs, update)
             if outs is not None:
                 return outs
@@ -4956,6 +4979,7 @@ class CompiledProgram:
                     for t, k, idt in zip(inputs, self._kinds, self._in_dtypes)]
         mode = verify_mode(self.verify)
         rt.mode = mode
+        rt.project = project and mode == "first"
         rt.tight = self._writes_state
         self.calls += 1
         rt.pending, rt.checked = [], {}
@@ -5021,6 +5045,7 @@ class CompiledProgram:
             rt.kenv = None
             rt.on_output = None
             rt.update = {}
+            rt.project = False          # set per call: a graph recording or replay never projects
         if self._clone:
             outs = [o if (a and j in upd.values()) else (o.clone() if a else o)
                     for j, (o, a) in enumerate(zip(outs, self.plan.alias_out))]
@@ -5158,7 +5183,8 @@ class CompiledProgram:
         launches the recorded kernel binaries and returns the recorded output bits."""
         from .. import compile_cache as CC
         key, keyed = None, "inputs"
-        if mode == "first" and not own and rt.chk is None and not self.memory_budget:
+        # a call verified under the projection mode is never recorded: a record stands for the default checks
+        if mode == "first" and not own and rt.chk is None and not self.memory_budget and not rt.project:
             try:
                 if CC.keying() == "signature" and CC.canary_ok(self.program, args, self._kinds):
                     keyed = "signature"
@@ -5705,6 +5731,21 @@ class CompiledProgram:
             return
         import warnings
         warnings.warn(DerivedBoundAcceptWarning(msg), stacklevel=4)
+
+    def _project_env(self) -> bool:
+        """Whether the projection mode can be on at all (cheap: no environment read per call when
+        neither the program nor TRUESTAR_VERIFY mentions it)."""
+        if self.verify is not None:
+            return True
+        v = os.environ.get("TRUESTAR_VERIFY")
+        return v is not None and "project" in v
+
+    @property
+    def projection(self) -> Dict[str, Any]:
+        """The opt in projection mode's counters (docs/GEMM_VERIFY.md): contractions the first call
+        prefilter ``accepted`` and ``deferred`` (with the first 16 reasons), ``later_checks`` and
+        ``unjudged`` later call checks, recompute ``digests`` compared, and ``seconds`` spent."""
+        return _project_mod().summary([rt.stats for rt in self._bound.values()])
 
     @property
     def verify_seconds(self) -> float:

@@ -61,7 +61,7 @@ bound cannot be derived, a cap of 0 and a Truestar error on the target each give
 
 Real vendors, 2026-11-30, commit b93f9ea6: `examples/migrate/encoder.py` (the day one two layer
 causal transformer, portable weights and inputs, batch 8 x 64 x 32) recorded on the RTX 5060 Laptop
-(torch 2.11.0+cu128) and compared on the Radeon 780M (torch 2.15.0+rocm10.2.0), the same G14 laptop:
+(torch 2.11.0+cu128) and compared on the Radeon 780M (torch 2.15.0+rocm10.2.0), the same laptop:
 
 | dtype | eager outputs that differ | max ULP | max abs | modules that change on their own | first one | leaf verdicts | Truestar `same_bits` |
 |---|---|---|---|---|---|---|---|

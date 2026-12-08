@@ -82,7 +82,7 @@ of 4, then a shuffle tree over 32.
 
 Backends `torch:mps`, `compile:mps` and `truestar:mps` (a Truestar Metal kernel), 64 rows, 64
 columns. Every sum, linear and matmul tree replayed bit for bit (TS962); softmax trees are read from
-the triplet answers only. Raw: `<research>/mac_real/orderprobe_mps*.txt` and the JSON
+the triplet answers only. Raw: the unpublished research notes
 files next to them.
 
 | reduction | MPS eager | Truestar Metal | torch CPU (M2) |

@@ -36,7 +36,7 @@ per position, drawn from the position and a key) would make the accepted tokens 
 keyed sampling; not done here.
 ```
 
-4 public names, 4 with a docstring.
+6 public names, 6 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -44,6 +44,8 @@ keyed sampling; not done here.
 | [`check_rows`](#check_rows) | function | Prefill ``prompt``, then feed ``rows`` tokens as one call and one at a time from the same cache; |
 | [`greedy`](#greedy) | function | Plain greedy decoding: ``steps`` new tokens [B, steps]. |
 | [`speculative`](#speculative) | function | Greedy speculative decoding, batch 1: ``steps`` new tokens and statistics. |
+| [`CertifyStats`](#certifystats) | class | What ``certified_greedy`` did. |
+| [`certified_greedy`](#certified_greedy) | function | Greedy decoding by the exact path, sped up by a fast path that guesses ahead: batch 1, |
 
 ## RowCheck
 
@@ -129,4 +131,87 @@ Returns:
 
 Raises:
     ValueError: a batch other than 1.
+```
+
+## CertifyStats
+
+class: `CertifyStats(windows=0, proposed=0, accepted=0, agreement=1.0, rejected_windows=0, rows_rolled_back=0, fast_calls=0, exact_calls=0)`
+
+```text
+What ``certified_greedy`` did.
+
+Args:
+    windows: exact verify calls after the prefill.
+    proposed: fast path tokens offered for certification.
+    accepted: of those, the ones the exact path agreed with.
+    agreement: accepted / proposed (1.0 when nothing was proposed).
+    rejected_windows: windows with at least one refused proposal (their rows were rolled back).
+    rows_rolled_back: cache rows restored after a refusal.
+    fast_calls: one row calls of the fast path.
+    exact_calls: calls of the exact path, the prefill included.
+```
+
+### CertifyStats.to_dict
+
+method: `to_dict(self)`
+
+```text
+The fields as a JSON ready dict.
+```
+
+## certified_greedy
+
+function: `certified_greedy(fast, exact, prompt, steps, window, kc, vc, *, logits=False, check=False)`
+
+```text
+Greedy decoding by the exact path, sped up by a fast path that guesses ahead: batch 1,
+``steps`` new tokens [1, steps], bitwise the tokens and the cache of ``greedy(exact, ...)``.
+
+Both paths are steps of the same model over one shared dense cache [L, 1, HKV, S, HD] (rows by
+position on dim 3): ``exact`` is the program whose bits are the contract (``same_bits=True`` or
+deterministic), ``fast`` is any cheaper compile of it (TF32, split K, vendor kernels). Per window
+of ``w = window`` positions (fewer only where the cache ends) starting at the last emitted token
+``x``:
+
+1. the rows the window may write are copied aside;
+2. the fast path decodes ``w - 1`` guesses one row at a time from ``x`` (writing its own K and V);
+3. the exact path runs once over the ``w`` rows ``[x, guesses]``, writing exact K and V over every
+   fast row, and its argmax per row is the exact greedy token after that row;
+4. the guesses the exact path agrees with, in order, are kept with its next token; rows after the
+   last kept one are restored from the copy (rollback), so the cache never holds a fast bit or a
+   refused token. The last window may run past ``steps``: the tokens past it are dropped and
+   their rows restored the same way.
+
+Every exact call after the prefill has ``window`` rows and every fast call one, so a caller that
+replays CUDA graphs needs one graph per path (plus the prefill's).
+
+The exact tokens and rows are the ones one row decoding gives only when the exact step is row
+invariant (its bits for a row do not depend on how many rows the call has; ``check_rows``,
+TS706). ``check=True`` runs ``check_rows`` at ``window`` rows on a copy of the cache first and
+refuses a variant step (TS705). The fast path's bits never reach an output: it only decides how
+many rows each exact call covers, so a fast path that is wrong everywhere costs speed, never bits.
+A step that returns new caches may rewrite any row (the exact call starts from the cache before
+the guesses); a step that updates the cache in place must write its own rows only, as a compiled
+dense step's ``index_copy`` does.
+
+Args:
+    fast: the guessing step, ``step(ids [1, T], pos [T], kc, vc) -> (logits, kc, vc)``.
+    exact: the certifying step, same signature; called with the prompt, then with ``window`` rows.
+    prompt: int64 ids [1, T0].
+    steps: new tokens to return (at least 1).
+    window: rows per exact call (1 is plain exact greedy decoding).
+    kc: the K cache (zero or any fill past the prompt); steps may update it in place.
+    vc: the V cache.
+    logits: also return the exact logits of every emitted token [1, steps, V] (the rows plain
+        greedy decoding computes, for consumers of log probabilities).
+    check: run ``check_rows`` first and refuse a row variant exact step.
+
+Returns:
+    (tokens [1, steps], K cache, V cache, CertifyStats), plus the logits when ``logits=True``.
+    The caches hold rows [0, T0 + steps - 1) as plain greedy decoding leaves them and every other
+    row as it was passed in.
+
+Raises:
+    ValueError: TS023 for a batch other than 1, a window below 1 or a cache too short; TS705 when
+        ``check=True`` finds the exact step row variant.
 ```

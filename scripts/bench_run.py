@@ -102,7 +102,8 @@ def compact_env(env) -> dict:
     """What every row carries next to its numbers (the full record is in ``benchspec``)."""
     env = env or {}
     flags = env.get("flags") or {}
-    return {"clock_lock_mhz": env.get("clock_lock_mhz"), "torch": env.get("torch"),
+    engines = {k: env[k] for k in benchspec.ENGINE_VERSION_KEYS if k in env}   # 04-35
+    return {**engines, "clock_lock_mhz": env.get("clock_lock_mhz"), "torch": env.get("torch"),
             "triton": env.get("triton"), "cuda_runtime": env.get("cuda_runtime"),
             "driver": env.get("driver"), "gpu": env.get("gpu"), "git_commit": env.get("git_commit"),
             "matmul.allow_tf32": flags.get("matmul.allow_tf32"),

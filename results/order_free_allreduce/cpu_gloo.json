@@ -1,0 +1,60 @@
+{
+ "label": "CPU dev box only, not a ranking number",
+ "backend": "gloo, CPU processes, 1 thread each",
+ "rows": [
+  {
+   "world": 2,
+   "entries": 65536,
+   "float32_ms": 0.4479689996514935,
+   "order_free_ms": 4.656843997508986,
+   "float32": 262144,
+   "order_free": 589833,
+   "ratio": 2.2500343322753906
+  },
+  {
+   "world": 2,
+   "entries": 1048576,
+   "float32_ms": 4.96104500052752,
+   "order_free_ms": 83.19129099982092,
+   "float32": 4194304,
+   "order_free": 9437193,
+   "ratio": 2.250002145767212
+  },
+  {
+   "world": 2,
+   "entries": 4194304,
+   "float32_ms": 17.41541399678681,
+   "order_free_ms": 375.04683199949795,
+   "float32": 16777216,
+   "order_free": 37748745,
+   "ratio": 2.250000536441803
+  },
+  {
+   "world": 4,
+   "entries": 65536,
+   "float32_ms": 1.0232050008198712,
+   "order_free_ms": 10.092260999954306,
+   "float32": 262144,
+   "order_free": 589833,
+   "ratio": 2.2500343322753906
+  },
+  {
+   "world": 4,
+   "entries": 1048576,
+   "float32_ms": 15.538532999926247,
+   "order_free_ms": 167.0489930002077,
+   "float32": 4194304,
+   "order_free": 9437193,
+   "ratio": 2.250002145767212
+  },
+  {
+   "world": 4,
+   "entries": 4194304,
+   "float32_ms": 53.95424100061064,
+   "order_free_ms": 602.2274719980487,
+   "float32": 16777216,
+   "order_free": 37748745,
+   "ratio": 2.250000536441803
+  }
+ ]
+}

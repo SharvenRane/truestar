@@ -55,7 +55,7 @@ Budgets:
 ## Measurements
 
 Local runs (JAX CPU, PyTorch CPU, RTX 5070 Ti with TF32 off and on) and the TPU run status are in
-`<research>/tpu/README.md`. Locally: TF32 matmuls are flagged TS902 at 14.3
+the unpublished research notes. Locally: TF32 matmuls are flagged TS902 at 14.3
 effective bits against a budget of 16 (float32 paths give 23 to 24); XLA CPU's tanh is flagged
 TS905 at 4.5 ulp; everything else is within budget and bitwise stable.
 

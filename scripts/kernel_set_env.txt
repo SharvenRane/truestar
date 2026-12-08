@@ -1,0 +1,8 @@
+# The canonical environment of the kernel set digest (scripts/kernel_diff.py --canonical, scripts/bits_line.py).
+# Exact versions: a build in any other environment is refused. torch and torchvision come from
+# https://download.pytorch.org/whl/cpu (the local tag, +cpu, is ignored); transformers builds the zoo/hf
+# programs and the Llama decode steps; sympy prints the symbolic sizes of generated kernels.
+torch==2.15.0
+torchvision==0.29.2
+transformers==4.48.0
+sympy==1.14.0

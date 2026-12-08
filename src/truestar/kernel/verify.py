@@ -11,12 +11,13 @@ divided by the largest magnitude, so a small element could be completely wrong a
 infinity must appear at exactly the same places.
 
 A kernel with a sum reduction whose element fails that measure is measured once more with each
-element's denominator raised to the sum of its terms' magnitudes (``magnitude_kernel``): the
+element's denominator raised to the magnitude its sums carry to it (``magnitude_kernel``): the
 rounding error of a float32 sum is bounded by its length times the unit roundoff times the sum of
 the absolute terms, so a sum whose terms cancel (a bias gradient summed over the batch, zero in
 exact math behind batch norm) is judged by the size of what it added, element by element, while
 an element whose terms are small is still judged on its own magnitude (2026-11-24, found by
-training steps of docs/OPTIM.md).
+training steps of docs/OPTIM.md). Ops above a sum carry that magnitude through their own interval
+bound (0.4: exp of a sum is judged by exp(sum) times the sum's terms, not by exp of the terms).
 
 The tolerance depends on the kernel's compute
 precision (the lowest precision among its inputs and outputs, and TF32 when allowed) and grows
@@ -236,21 +237,86 @@ def _numel(x) -> int:
     return int(np.size(x))
 
 
-def magnitude_kernel(k: ir.Kernel) -> Optional[ir.Kernel]:
-    """``k`` with the body of every sum reduction replaced by its absolute value, or None when k has
-    no sum. Its outputs bound the size of what each sum added up."""
+# Unary ops through which the magnitude carries over unchanged (Lipschitz 1, or the identity in the
+# float64 reference), and the monotone ones whose image of an interval is its endpoints' images.
+_MAG_SAME = ("neg", "abs", "round32", "rnd_bfloat16", "rnd_float16", "sin", "cos")
+_MAG_MONOTONE = ("exp", "expm1", "log", "sqrt", "rsqrt", "sigmoid", "tanh", "erf")
+_MAG_SUMS = ("sum", "osum", "bsum")
+MAGNITUDE_TOL = 1e-3     # the deviation scale when the caller gives no tolerance
+
+
+class _NoMagnitude(Exception):
+    """A sum reaches the output through a comparison or a selection: no magnitude bounds it."""
+
+
+def magnitude_kernel(k: ir.Kernel, tol=None, tf32: bool = False) -> Optional[ir.Kernel]:
+    """The magnitudes the rescue of check_outputs measures against, as a kernel; None when k has no
+    sum. Each output element holds M with |error| <= tol * M wherever every sum below it is off by
+    at most tol times the sum of its terms' magnitudes: a sum's M is the sum of its terms' sizes
+    (plus their own M when they hold sums), and every op above carries M through its own interval
+    bound (add: Ma + Mb; mul: |a| Mb + |b| Ma + tol Ma Mb; div; maximum; a monotone unary f:
+    max |f(a +- tol Ma) - f(a)| / tol). A part of the expression that holds no sum has M = |value|.
+
+    Until 0.4 the kernel was ``k`` with every sum's body replaced by its absolute value and every op
+    above kept: exp(sum x) then had M = exp(sum |x|), so an exp(sum) output three times wrong passed
+    (DUET-510). An output whose sums feed a comparison or the condition of a select is not rescued
+    (M = |value|). ``tol``: one number or {output name: tolerance}, as check_outputs takes it.
+
+    Two limits keep that bound from lifting what the 0.3 rescue refused (DUET-510 follow up: a split
+    KV decode whose exp was 3% wrong passed). Every output's M is at most the 0.3 magnitude
+    (``_terms_magnitude_of``), so the interval bound only ever lowers it: the bound adds the size of
+    a value beside a sum at every op, so a softmax weighted sum counted each term about three times,
+    and more through the interval of exp. And in a kernel whose tolerance is wider than its sums'
+    float32 accumulation (a 16 bit kernel), M is also at most the bound whose sums carry into a
+    monotone unary or a product of two sums the deviation of that accumulation
+    (``_accumulation_ratio`` times tol), not the output's tolerance: a float16 tolerance of 5e-3 on
+    the scores of an attention let exp move every weight by about 6%.
+    ``tf32``: the kernel's float32 contractions may round their operands to TF32."""
+    if not any(isinstance(n, ir.Reduce) and n.op == "sum" for o in k.outputs for n in _walk(o.expr)):
+        return None
+    outs = []
+    kernels = output_kernels(k)
+    for o in k.outputs:
+        t = float(_tol_of(tol, o.name)) if tol is not None else MAGNITUDE_TOL
+        t = t if t > 0 else MAGNITUDE_TOL
+        try:
+            m = _magnitude_of(o.expr, t)
+            rho = _accumulation_ratio(kernels[o.name], tf32)
+            if m is not None and rho < 1.0:
+                m = ir.Binary("minimum", m, _magnitude_of(o.expr, t, t * rho))
+        except _NoMagnitude:
+            m = None
+        if m is not None:
+            m = ir.Binary("minimum", m, ir.Unary("abs", _terms_magnitude_of(o.expr)))
+        outs.append(ir.Output(o.name, o.axes, m if m is not None else ir.Unary("abs", o.expr), o.dtype))
+    return _sizes_of(ir.Kernel(f"{k.name}.magnitude", outs), k)
+
+
+def _accumulation_ratio(k: ir.Kernel, tf32: bool = False) -> float:
+    """The base tolerance of a float32 sum (TF32_TOL when ``tf32`` and ``k`` reads a float32 buffer;
+    the base of a 16 bit dtype ``k`` rounds a value to inside, when wider) over the base tolerance
+    of ``k`` (``tolerance``), at most 1. Every backend sums in float32 or wider (a 16 bit input is
+    widened exactly on load), so in a 16 bit kernel a sum is off by about its float32 rounding,
+    a hundred or more times less than the kernel's tolerance, which covers its 16 bit stores."""
+    dtypes = [b.dtype for b in k.inputs] + [o.dtype for o in k.outputs] + rounded_dtypes(k)
+    prec = ir.lowest_precision(dtypes)
+    base = TF32_TOL if tf32 and prec == "float32" else BASE_TOL[prec]
+    acc = TF32_TOL if tf32 and any(b.dtype == "float32" for b in k.inputs) else BASE_TOL["float32"]
+    acc = max([acc] + [BASE_TOL[d] for d in rounded_dtypes(k)])
+    return min(1.0, acc / base) if base > 0 else 1.0
+
+
+def _terms_magnitude_of(e):
+    """The 0.3 magnitude of ``e``: ``e`` with the body of every sum replaced by its absolute value
+    and every op above kept."""
     memo: Dict = {}
-    found = [False]
 
     def go(n):
         if n in memo:
             return memo[n]
         if isinstance(n, ir.Reduce):
             body = go(n.body)
-            if n.op == "sum":
-                found[0] = True
-                body = ir.Unary("abs", body)
-            r = ir.Reduce(n.op, n.axis, body)
+            r = ir.Reduce(n.op, n.axis, ir.Unary("abs", body) if n.op in _MAG_SUMS else body)
         elif isinstance(n, ir.Unary):
             r = ir.Unary(n.op, go(n.x))
         elif isinstance(n, ir.Binary):
@@ -262,8 +328,91 @@ def magnitude_kernel(k: ir.Kernel) -> Optional[ir.Kernel]:
         memo[n] = r
         return r
 
-    outs = [ir.Output(o.name, o.axes, go(o.expr), o.dtype) for o in k.outputs]
-    return _sizes_of(ir.Kernel(f"{k.name}.magnitude", outs), k) if found[0] else None
+    return go(e)
+
+
+def _walk(e):
+    stack, seen = [e], set()
+    while stack:
+        n = stack.pop()
+        if id(n) in seen:
+            continue
+        seen.add(id(n))
+        yield n
+        stack.extend(n.children())
+
+
+def _magnitude_of(e, tol: float, dev: Optional[float] = None):
+    """M of ``e`` (magnitude_kernel) as an expression, or None when ``e`` holds no sum. ``dev``
+    (default ``tol``, at most ``tol``): the deviation scale of the M that enters a monotone unary or
+    the product of two sums. The division keeps ``tol``: a smaller deviation there would rescue an
+    element whose divisor the full one reaches."""
+    memo: Dict = {}
+    t = ir.Const(tol)
+    dv = None if dev is None or dev >= tol else ir.Const(float(dev))
+
+    def size(n):
+        return ir.Unary("abs", n)
+
+    def go(n):
+        if n in memo:
+            return memo[n]
+        r = None
+        if isinstance(n, ir.Reduce):
+            mb = go(n.body)
+            if n.op in _MAG_SUMS:
+                r = ir.Reduce("sum", n.axis, size(n.body) if mb is None else size(n.body) + mb)
+            elif mb is not None:
+                r = ir.Reduce("max", n.axis, mb)
+        elif isinstance(n, ir.Unary):
+            ma = go(n.x)
+            if ma is None:
+                r = None
+            elif n.op in _MAG_SAME:
+                r = ma
+            elif n.op in _MAG_MONOTONE:
+                d = (t if dv is None else dv) * ma
+                f0 = ir.Unary(n.op, n.x)
+                up = size(ir.Unary(n.op, n.x + d) - f0)
+                down = size(ir.Unary(n.op, n.x - d) - f0)
+                r = ir.Binary("maximum", up, down) / t
+            else:
+                raise _NoMagnitude(n.op)
+        elif isinstance(n, ir.Binary):
+            ma, mb = go(n.a), go(n.b)
+            if ma is None and mb is None:
+                r = None
+            elif n.op in ir.COMPARE_OPS or n.op in ir.LOGIC_OPS:
+                raise _NoMagnitude(n.op)
+            else:
+                ma = size(n.a) if ma is None else ma
+                mb = size(n.b) if mb is None else mb
+                if n.op in ("add", "sub"):
+                    r = ma + mb
+                elif n.op in ("maximum", "minimum"):
+                    r = ir.Binary("maximum", ma, mb)
+                elif n.op == "mul":
+                    r = size(n.a) * mb + size(n.b) * ma + (t * ma * mb if dv is None else dv * ma * (dv * mb) / t)
+                elif n.op == "div":
+                    # |(a + da) / (b + db) - a / b| <= (|b| Da + |a| Db) / (|b| (|b| - Db)) while |b| > Db
+                    db = t * mb
+                    gap = size(n.b) - db
+                    r = ir.Where(ir.Binary("gt", gap, 0.0),
+                                 (size(n.b) * ma + size(n.a) * mb) / (size(n.b) * gap), 0.0)
+                else:
+                    raise _NoMagnitude(n.op)
+        elif isinstance(n, ir.Where):
+            if go(n.cond) is not None:
+                raise _NoMagnitude("where")
+            ma, mb = go(n.a), go(n.b)
+            if ma is None and mb is None:
+                r = None
+            else:
+                r = ir.Where(n.cond, size(n.a) if ma is None else ma, size(n.b) if mb is None else mb)
+        memo[n] = r
+        return r
+
+    return go(e)
 
 
 def _both_device_tensors(out, ref) -> bool:
@@ -591,7 +740,7 @@ def check_outputs(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float
                     still.append(c)
             bad = still
     if bad and magnitude is not None and not any(c.detail for c in bad):
-        mags = magnitude()
+        mags = _finite_magnitudes(magnitude())
         if mags is not None:
             again = []
             for c in bad:
@@ -674,6 +823,22 @@ def split_product_epilogue(k: ir.Kernel):
         rest.append(ir.Output(x.name, x.axes, e, x.dtype))
     return (_sizes_of(ir.Kernel(f"{k.name}:product", [o]), k), _sizes_of(ir.Kernel(f"{k.name}:epilogue", rest), k),
             o.name, buf.name)
+
+
+def _finite_magnitudes(mags):
+    """``mags`` with every value that is not finite set to 0 (no rescue at that element). An
+    infinite magnitude made the element's error 0, so any value passed there (DUET-510)."""
+    if mags is None:
+        return None
+    out = {}
+    for name, m in mags.items():
+        if hasattr(m, "is_floating_point"):
+            import torch
+            out[name] = torch.where(torch.isfinite(m), m, torch.zeros_like(m)) if m.is_floating_point() else m
+        else:
+            a = np.asarray(m)
+            out[name] = np.where(np.isfinite(a), a, 0.0) if np.issubdtype(a.dtype, np.floating) else m
+    return out
 
 
 def _tol_of(tol, name: str) -> float:
@@ -1288,7 +1453,7 @@ def check_lean(k: ir.Kernel, backend: str, outs: Dict, refs: Dict, tol: float, m
                             _floor_of(k, o.name), error_groupings(k, o))
         if r.biased and magnitude is not None:
             if not memo:
-                memo.append(magnitude())
+                memo.append(_finite_magnitudes(magnitude()))
             mags = memo[0]
             if mags is not None and o.name in mags:
                 r = B.lean_test(o.name, outs[o.name], refs[o.name], _tol_of(tol, o.name) * B.BIAS_FRACTION,
@@ -1339,7 +1504,8 @@ _tf32_warned: set = set()
 
 def verify_mode() -> str:
     """'first' (default): check each compiled kernel on its first call per shape signature.
-    'all': check every call. 'off': never (debugging only)."""
+    'all': check every call. 'off': never (debugging only). ``first+project`` is 'first' here: the
+    compiled executor adds its projection checks on top (compiler/project.py)."""
     v = os.environ.get("TRUESTAR_VERIFY", "first").strip().lower()
     if v in ("0", "off", "false", "no"):
         return "off"

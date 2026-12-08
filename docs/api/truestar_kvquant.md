@@ -211,8 +211,8 @@ Returns:
     A ``QuantKV``. A group whose largest magnitude is 0 gets scale 1.
 
 Raises:
-    KVQuantError: TS701 for a tensor not on CUDA, an unknown format, a bad group or shape, or an
-        option the format does not take.
+    KVQuantError: TS701 for a tensor not on CUDA or holding NaN or inf, an unknown format, a bad
+        group or shape, or an option the format does not take.
 ```
 
 ## chunk_for

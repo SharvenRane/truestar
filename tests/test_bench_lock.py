@@ -15,7 +15,11 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
-GPULOCK = os.environ.get("TRUESTAR_TEST_GPULOCK") or "<research>/tools/gpulock.py"
+sys.path.insert(0, SCRIPTS)
+from truestar_bench_lock import DEFAULT_GPULOCK  # noqa: E402
+
+sys.path.remove(SCRIPTS)
+GPULOCK = os.environ.get("TRUESTAR_TEST_GPULOCK") or DEFAULT_GPULOCK
 
 needs_lock = pytest.mark.skipif(not os.path.isfile(GPULOCK), reason="gpulock.py is not on this machine")
 

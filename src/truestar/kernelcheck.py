@@ -686,13 +686,27 @@ def _clone(inputs):
     return tuple(t.clone() if isinstance(t, torch.Tensor) else copy.deepcopy(t) for t in inputs)
 
 
+_INT_OF_SIZE = {8: torch.int64, 4: torch.int32, 2: torch.int16, 1: torch.uint8}
+
+
 def _same(a, b) -> bool:
+    """Same bits, a NaN of any payload matching a NaN. Before 0.4 floats went through nan_to_num
+    and torch.equal, so +0 matched -0 and +inf matched the dtype's largest finite value (DUET-534
+    K-08): a run that flipped a zero's sign or overflowed read as the same bits."""
     if isinstance(a, torch.Tensor):
         if a.shape != b.shape or a.dtype != b.dtype:
             return False
-        return bool(torch.equal(torch.nan_to_num(a), torch.nan_to_num(b))) and bool(
-            torch.equal(torch.isnan(a), torch.isnan(b))) if a.is_floating_point() else bool(
-            torch.equal(a, b))
+        if a.is_complex():
+            a, b = torch.view_as_real(a.resolve_conj()), torch.view_as_real(b.resolve_conj())
+        if not a.is_floating_point():
+            return bool(torch.equal(a, b))
+        na, nb = torch.isnan(a), torch.isnan(b)
+        if not torch.equal(na, nb):
+            return False
+        it = _INT_OF_SIZE[a.element_size()]
+        ia, ib = a.contiguous().view(it), b.contiguous().view(it)
+        zero = torch.zeros((), dtype=it, device=a.device)
+        return bool(torch.equal(torch.where(na, zero, ia), torch.where(nb, zero, ib)))
     return True
 
 

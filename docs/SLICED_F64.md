@@ -4,7 +4,7 @@
 
 First written 2026-11-24. Code: `src/truestar/kernel/f64emu.py`, hooked into
 the device reference by `reference.einsum64`. Research item 1.8 of
-`<research>/LIVE_RESEARCH_2026_11.md` (FP64 emulation on low precision tensor cores,
+the unpublished research notes (FP64 emulation on low precision tensor cores,
 Ozaki schemes).
 
 ## Why
@@ -94,7 +94,8 @@ arithmetic.
 
 ## Limits
 
-* Speedup is 1.4x to 2.7x measured, far from the vendor claims for FP64 emulation on data center
+* Speedup is 1.16x to 2.26x measured on a quiet L4 (the table above; 2.7x on the RTX 5070 Ti run
+  shared with another process, indicative only), far from the vendor claims for FP64 emulation on data center
   parts (up to 83x on B300 in arXiv 2609.37693): consumer int8 throughput, 7 bit digits (int8) and a
   float32 matmul for the bound all cost; no FP8 or FP4 digits yet.
 * Two operands with one contracted letter only; batches loop in Python.

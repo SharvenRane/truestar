@@ -12,7 +12,7 @@ check reports the finding an example is built to show). Without an install, run
 
 ```sh
 truestar check examples/check_model.py --backends cpu              # exit 1
-python truestar_repro/cpu_norm_0/repro.py                          # exit 1
+python .truestar/repro/cpu_norm_0/repro.py                          # exit 1
 ```
 
 The check blames `norm#0`, a layer norm whose variance formula cancels in float32, and writes a
@@ -170,6 +170,18 @@ truestar evalcert run examples/evalcert_mlp.py -o evalcert.json --device cpu --b
 ```
 
 Guide: [EVAL_CERT.md](EVAL_CERT.md).
+
+## Sign evidence and check the signature
+
+```sh
+truestar attest keygen -o signer
+truestar attest wrap evalcert.json --key signer --artifact examples/evalcert_mlp.py
+truestar attest verify evalcert.dsse.json --pubkey signer.pub
+```
+
+`wrap` puts the certificate above (or a changepack manifest, or a training challenge) in a DSSE
+envelope signed with Ed25519, its files named by sha256; `verify` checks the signature, the
+subjects' hashes and the certificate's own digest. Guide: [ATTEST.md](ATTEST.md).
 
 ## Move a model between GPU vendors
 

@@ -1,0 +1,2 @@
+{"schema": "truestar.input_ranges", "version": 1,
+ "inputs": [{"index": 0, "min": -100.0, "max": 100.0}]}

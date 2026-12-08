@@ -1,0 +1,29 @@
+{
+ "resample_cases_equal": 54,
+ "cpu_digests": {
+  "input": "71b4af2ff9ccb73c912a23971d272ee5801a1a751bba18cb5cda3b66ab1cdee1",
+  "resampled": "0196e527ce7e1a09397fe49b285a5d30479a2fc608144bec751912445ccf2109",
+  "preprocess": "4a3802608551d4e5bdff1c1873a0ae60c20c8d1e20a26d21ebcd3b90b764114b",
+  "model": "3a03de46556e14de481553899e87c4d820579047e71d5309180c1df991f45a12",
+  "back": "e8f64f11336ace806c6e38f41ac5e7de9256509cd8d185924f9a466921d7ec32",
+  "labels": "db2265f3e73e4e4f15c7afe27a911ffc3918e9185673a3308dbfa67a9785c172",
+  "all": "9730d297afb626bc3cecb45e6803f2032bd676a748a62e7274053a9aa92649f5"
+ },
+ "cuda_first_run_s": 8.472837599925697,
+ "cuda_digests": {
+  "input": "71b4af2ff9ccb73c912a23971d272ee5801a1a751bba18cb5cda3b66ab1cdee1",
+  "resampled": "0196e527ce7e1a09397fe49b285a5d30479a2fc608144bec751912445ccf2109",
+  "preprocess": "4a3802608551d4e5bdff1c1873a0ae60c20c8d1e20a26d21ebcd3b90b764114b",
+  "model": "a830485e3f701ba804b4da04e4f641413ddfaf515ca6c66f335990121c91d904",
+  "back": "6514b8d5eaa8cc2010133b986e1f1330b1f72b0d459e5c6e07d71f57b187150a",
+  "labels": "db2265f3e73e4e4f15c7afe27a911ffc3918e9185673a3308dbfa67a9785c172",
+  "all": "1e92f0e705668a367df096d3c25af64cf17ac9c525eb1b2ceee87ae1b6da356f"
+ },
+ "model_stage_cuda_equals_cpu": false,
+ "max_abs_probs_cuda_vs_cpu": 1.7881393432617188e-07,
+ "labels_differing_cuda_vs_cpu": 0,
+ "device": "NVIDIA GeForce RTX 5070 Ti",
+ "torch": "2.11.0+cu128",
+ "exact_trilinear_ms": 0.5421199952252209,
+ "torch_trilinear_ms": 0.053610000759363174
+}

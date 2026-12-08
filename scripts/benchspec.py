@@ -226,6 +226,14 @@ SIDES: Dict[str, Dict[str, Any]] = {
 
 _ENV_CACHE: Optional[Dict[str, Any]] = None
 
+# 04-35 (WATCH-14): serving engines whose version changes what a baseline row means. SGLang 1.0 made
+# the per request sampling seed work without its deterministic switch, so a row timed against SGLang
+# says which SGLang it was. environment() records the version under the engine's own key whenever the
+# measuring process has the engine loaded (read on every call: a script may import it after the
+# harness took the start record); validate() makes a file that names an SGLang side without that
+# record PROVISIONAL.
+ENGINE_VERSION_KEYS = ("sglang",)
+
 
 def _run(cmd: List[str], timeout: float = 10.0) -> str:
     try:
@@ -668,6 +676,27 @@ def environment(refresh: bool = False) -> Dict[str, Any]:
     out["flags"] = _flags()
     out["gpu_sample"] = gpu_sample()
     out["chicago_time"] = _chicago_now()
+    out.update(engine_versions())
+    return out
+
+
+def engine_versions() -> Dict[str, str]:
+    """{engine: version} for each ENGINE_VERSION_KEYS engine this process has imported. The engine is
+    never imported here (a CPU process stays light); its installed distribution version stands in when
+    the module carries no __version__."""
+    out: Dict[str, str] = {}
+    for name in ENGINE_VERSION_KEYS:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        ver = getattr(mod, "__version__", None)
+        if not ver:
+            try:
+                from importlib.metadata import version as _dist_version
+                ver = _dist_version(name)
+            except Exception:
+                ver = None
+        out[name] = str(ver) if ver else ""   # loaded, version unreadable: validate() names it
     return out
 
 
@@ -1242,6 +1271,55 @@ def _run_reasons(doc: Dict[str, Any], spec: Dict[str, Any], envs, checks) -> Lis
     return why
 
 
+_ENGINE_SIDE_FIELDS = ("method", "methods", "side", "sides", "engine", "arm", "baseline", "tool", "tools")
+
+
+def _names_engine(text: str, engine: str) -> bool:
+    return re.search(r"(?i)(?<![a-z0-9])" + re.escape(engine) + r"(?![a-z0-9])", text) is not None
+
+
+def _engine_use_and_versions(doc: Any, engine: str):
+    """(the document names an `engine` side, the versions it records for it). A side is a value of a
+    field in _ENGINE_SIDE_FIELDS that names the engine, or a key naming it that holds samples (a list
+    or an object); a version is a non empty string under the engine's own key (environment()) or under
+    ENGINE_version (a row's own record)."""
+    used, versions = False, set()
+
+    def walk(x):
+        nonlocal used
+        if isinstance(x, dict):
+            for k, v in x.items():
+                ks = str(k)
+                if ks in (engine, f"{engine}_version") and isinstance(v, str):
+                    if v.strip():
+                        versions.add(v.strip())
+                    continue
+                if isinstance(v, (list, dict)) and _names_engine(ks, engine):
+                    used = True
+                if ks in _ENGINE_SIDE_FIELDS:
+                    vals = v if isinstance(v, list) else [v]
+                    if any(isinstance(t, str) and _names_engine(t, engine) for t in vals):
+                        used = True
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(doc)
+    return used, versions
+
+
+def _engine_reasons(doc: Any) -> List[str]:
+    """04-35: a file timed against an engine of ENGINE_VERSION_KEYS records which version it ran."""
+    why = []
+    for engine in ENGINE_VERSION_KEYS:
+        used, versions = _engine_use_and_versions(doc, engine)
+        if used and not versions:
+            why.append(f"a {engine} baseline side without the {engine} version (1.0 changed its seed "
+                       f"behaviour; environment() records '{engine}' when the process loaded it, a row "
+                       f"may carry '{engine}_version')")
+    return why
+
+
 def validate(doc: Dict[str, Any]) -> List[str]:
     """Reasons a result document is not quotable; an empty list means QUOTABLE (module docstring)."""
     why: List[str] = []
@@ -1345,6 +1423,7 @@ def validate(doc: Dict[str, Any]) -> List[str]:
     status = spec.get("exit_status") if isinstance(spec, dict) else None
     if status not in (None, 0):
         why.append(f"the script exited with status {status}")
+    why += _engine_reasons(doc)
     if any(e.get("verify_mode", "first") != "first" for e in envs):
         why.append("TRUESTAR_VERIFY is not the default 'first' (user mode is required for quoted rows)")
     return sorted(set(why))
@@ -1379,7 +1458,7 @@ def _load_checked(path: str):
 # An absolute path on the machine that ran the pass, as a TRUESTAR_ switch or a log line may record it:
 # any drive letter path (either slash style) and any /home/, /srv/ or /Users/ path, up to the closing
 # JSON quote or the end of the line, spaces included (a Windows user folder holds the owner's name,
-# a user folder under drive:/Users/<First Last>/). The published folder ships in the public tree, so
+# a user folder under the Users folder of a drive). The published folder ships in the public tree, so
 # publish() writes each such path as LOCAL_PATH and counts it in INDEX.json. In a JSON file a
 # backslash is escaped, so the path runs to the closing quote either way.
 LOCAL_PATH_RE = re.compile(r"(?:(?<![A-Za-z0-9/])[A-Za-z]:[\\/]|(?<![A-Za-z0-9_.-])/(?:home|srv|Users)/)"

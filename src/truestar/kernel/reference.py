@@ -283,7 +283,7 @@ class Evaluator:
             (c, a, b), ax = _align([self.ev(e.cond), self.ev(e.a), self.ev(e.b)])
             return np.where(c, a, b), ax
         if isinstance(e, Reduce):
-            return self._reduce(e if e.op != "osum" else Reduce("sum", e.axis, e.body))  # same value in float64
+            return self._reduce(e if e.op not in ("osum", "bsum") else Reduce("sum", e.axis, e.body))  # same value in float64
         raise ir.IRError(f"reference: cannot evaluate {type(e).__name__}")
 
     def _chain(self, e: Reduce, einsum, widen):
@@ -730,7 +730,7 @@ class TorchEvaluator(Evaluator):
                 a, b = _f64(torch, a), _f64(torch, b)
             return torch.where(c, a, b), ax
         if isinstance(e, Reduce):
-            return self._reduce(e if e.op != "osum" else Reduce("sum", e.axis, e.body))  # same value in float64
+            return self._reduce(e if e.op not in ("osum", "bsum") else Reduce("sum", e.axis, e.body))  # same value in float64
         raise ir.IRError(f"reference: cannot evaluate {type(e).__name__}")
 
     def _reduce(self, e: Reduce):

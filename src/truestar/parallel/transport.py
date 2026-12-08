@@ -72,13 +72,18 @@ def as_bytes(t: torch.Tensor) -> torch.Tensor:
     return t.detach().contiguous().reshape(-1).view(torch.uint8)
 
 
+# the integer dtypes the reduce paths carry: int64 (the default grid) and int32 (the narrow grid of
+# fixedpoint.shifts(..., bits=30), exact while every partial sum stays below 2**31)
+INT_WIRE = (torch.int64, torch.int32)
+
+
 def reduce_by_bytes(tr: Transport, t: torch.Tensor, op: str) -> torch.Tensor:
     """int64 SUM or MAX where the transport only moves bytes: reduce scatter by an all to all of byte
     chunks, an integer fold of this rank's chunk (in rank order, though any order gives the same
     integers), then an all gather of the folded chunks. Each rank sends and receives about
     2 (world - 1) / world times the tensor, the bytes of a ring all reduce."""
-    if t.dtype != torch.int64:
-        raise FixedPointError("TS1944", f"the integer all reduce moves int64, got {t.dtype}")
+    if t.dtype not in INT_WIRE:
+        raise FixedPointError("TS1944", f"the integer all reduce moves int64 or int32, got {t.dtype}")
     if op not in ("sum", "max"):
         raise FixedPointError("TS1944", f"op {op!r}: sum or max")
     flat = t.detach().reshape(-1).contiguous()
@@ -94,20 +99,21 @@ def reduce_by_bytes(tr: Transport, t: torch.Tensor, op: str) -> torch.Tensor:
     got = tr.all_to_all_bytes(pieces)
     # a delivery of the wrong length is a transport fault (TS1943); this rank still joins the all gather
     # so its peers are not left waiting in it, then refuses
-    short = [j for j, g in enumerate(got) if g.numel() != 8 * c] if len(got) == w else list(range(w))
-    zero = torch.zeros(c, dtype=torch.int64)
-    rows = [as_bytes(g).cpu().view(torch.int64) if j not in short else zero
+    es, dt = flat.element_size(), flat.dtype
+    short = [j for j, g in enumerate(got) if g.numel() != es * c] if len(got) == w else list(range(w))
+    zero = torch.zeros(c, dtype=dt)
+    rows = [as_bytes(g).cpu().view(dt) if j not in short else zero
             for j, g in enumerate(got)] if len(got) == w else [zero] * w
     mine = rows[0].clone()
     for r in rows[1:]:
         mine = mine + r if op == "sum" else torch.maximum(mine, r)
     full = tr.all_gather_bytes(as_bytes(mine))
-    bad = [j for j, g in enumerate(full) if g.numel() != 8 * c] if len(full) == w else list(range(w))
+    bad = [j for j, g in enumerate(full) if g.numel() != es * c] if len(full) == w else list(range(w))
     if short or bad:
         raise FixedPointError("TS1943", f"{tr.name}: a byte path delivered the wrong length to rank {tr.rank} "
                                         f"(all to all from ranks {short}, all gather from ranks {bad}; "
-                                        f"{8 * c} bytes expected)")
-    out = torch.cat([as_bytes(g).cpu().view(torch.int64) for g in full]) if c else flat.new_zeros(0)
+                                        f"{es * c} bytes expected)")
+    out = torch.cat([as_bytes(g).cpu().view(dt) for g in full]) if c else flat.new_zeros(0)
     return out[:n].to(t.device).view(t.shape)
 
 
@@ -207,8 +213,8 @@ class TorchDistTransport(Transport):
         """int64 SUM or MAX over the ranks."""
         import torch.distributed as dist
 
-        if t.dtype != torch.int64:
-            raise FixedPointError("TS1944", f"the integer all reduce moves int64, got {t.dtype}")
+        if t.dtype not in INT_WIRE:
+            raise FixedPointError("TS1944", f"the integer all reduce moves int64 or int32, got {t.dtype}")
         x = self._dev(t.detach().reshape(-1)).clone()
         dist.all_reduce(x, op=dist.ReduceOp.SUM if op == "sum" else dist.ReduceOp.MAX, group=self.group)
         return x.to(t.device).view(t.shape)   # the caller's device: a device sum never visits the host

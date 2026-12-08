@@ -18,6 +18,8 @@ import json
 import os
 import sys
 
+from ._commands import REPRO_DIR
+
 EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
 
@@ -157,7 +159,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("model", help="python file defining get_model() and get_inputs()")
     c.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
     c.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
-    c.add_argument("--repro-dir", default="truestar_repro", help="where to write repro scripts")
+    c.add_argument("--repro-dir", default=REPRO_DIR, help="where to write repro scripts")
     c.add_argument("--no-repro", action="store_true", help="do not write repro scripts")
     c.add_argument("--top", type=int, default=5, help="layers to list per backend")
     c.add_argument("--format", choices=("text", "agent"), default="text",
@@ -195,6 +197,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .roundmodel.cli import add_parser as _add_roundmodel  # docs/ROUNDING_MODEL.md
 
     _add_roundmodel(sub)
+    from .bounds.cli import add_parser as _add_bounds  # docs/VERIFIER_BOUNDS.md
+
+    _add_bounds(sub)
     from .precplan.cli import add_parser as _add_compile  # docs/PRECISION.md
 
     _add_compile(sub)
@@ -228,6 +233,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from .orderprobe import add_parser as _add_orderprobe  # docs/ORDERPROBE.md
 
     _add_orderprobe(sub)
+    from .selftest.cli import add_parser as _add_selftest  # docs/SELFTEST.md
+
+    _add_selftest(sub)
     cw = sub.add_parser("convert-weights", help="convert a weights or inputs file to safetensors, checked in "
                         "float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md)")
     cw.add_argument("src", help="weights or inputs file to convert (safetensors, .npy, .npz or a torch.save file)")
@@ -316,6 +324,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
     from .edge_cli import add_parsers as _edge_parsers  # verify, firstdiff, bits, bisect, migrate-check, evalcert
     _edge_parsers(sub)
+    from .attest.cli import add_parser as _attest_parser  # keygen, wrap, verify, select (docs/ATTEST.md)
+    _attest_parser(sub)
     v = sub.add_parser("invariance", help="check that a row's result does not depend on the batch")
     v.add_argument("model", help="python file defining get_model() and get_inputs()")
     v.add_argument("--backends", help="comma separated, e.g. cpu,cuda (default: all available)")
@@ -367,6 +377,10 @@ def _add_reference_parsers(sub) -> None:
     sw = sub.add_parser("switches", help="the TRUESTAR_* environment switches set here, and what each does "
                         "to the bits (JSON; docs/SWITCHES.md)")
     sw.add_argument("--all", action="store_true", help="also list every switch Truestar reads")
+    sw.add_argument("--id", action="store_true", help="also give the kernel set ID: the digest of the code that "
+                    "decides the bits, with the bit affecting settings set here (truestar.kernelset)")
+    sw.add_argument("--strict", action="store_true", help="with --id: exit 1 (TS2401, TS2402) when a bit affecting "
+                    "switch or an unknown TRUESTAR_ name is set")
     sw.set_defaults(format="agent")
     from .bugreport import add_parser as _add_bugreport
 
@@ -418,8 +432,24 @@ def _add_profile_parser(sub) -> None:
 def _add_rlpair_parser(sub) -> None:
     """`truestar rlpair` (P15); kept here so building the parser does not import torch."""
     r = sub.add_parser("rlpair", help="compare RL trainer and sampler logprobs and localize the gap")
-    r.add_argument("pair", help="python file defining get_model(), get_tokens(), get_prompt_len() "
-                                "and sample_logits(model, tokens, prompt_len)")
+    r.add_argument("pair", nargs="?", default=None,
+                   help="python file defining get_model(), get_tokens(), get_prompt_len() "
+                        "and sample_logits(model, tokens, prompt_len); not used with --rollout or --score")
+    r.add_argument("--rollout", default=None, metavar="OUT.npz",
+                   help="sample the built in policy on --device and write the rollout file (the sampler of a "
+                        "pair on two machines or two GPU vendors)")
+    r.add_argument("--score", default=None, metavar="IN.npz",
+                   help="recompute a rollout file's logits and logprobs on --device and compare them bitwise; "
+                        "reports the KL divergence (exit 0 only when it is exactly 0)")
+    r.add_argument("--mode", choices=("same_bits", "policy", "eager"), default="policy",
+                   help="with --rollout: policy (policy invariant programs, default), eager (the same source "
+                        "run eagerly by PyTorch) or same_bits (cross vendor; refused for RoPE decoders such as "
+                        "the built in policy, TS1092)")
+    r.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32",
+                   help="with --rollout: the policy's precision (default float32)")
+    r.add_argument("--rows", type=int, default=8, help="with --rollout: prompts (default 8)")
+    r.add_argument("--steps", type=int, default=24, help="with --rollout: tokens per prompt (default 24)")
+    r.add_argument("--seed", type=int, default=7, help="with --rollout: weights, prompts and draws (default 7)")
     r.add_argument("--device", default=None, help="move the models here first, e.g. cpu or cuda")
     r.add_argument("--threshold", type=float, default=1e-3,
                    help="logprob difference counted as over threshold (default 1e-3)")
@@ -444,11 +474,49 @@ def _add_rlpair_parser(sub) -> None:
 
 
 def _wants_agent(argv) -> bool:
+    """True when the command line asks for agent JSON: --format agent, or TRUESTAR_FORMAT=agent with no
+    explicit --format."""
     argv = list(argv)
     for i, a in enumerate(argv):
-        if a == "--format=agent" or (a == "--format" and i + 1 < len(argv) and argv[i + 1] == "agent"):
-            return True
-    return False
+        if a.startswith("--format="):
+            return a == "--format=agent"
+        if a == "--format":
+            return i + 1 < len(argv) and argv[i + 1] == "agent"
+    return _env_format() == "agent"
+
+
+def _env_format() -> str:
+    """TRUESTAR_FORMAT: "agent" or "text"; unset or any other value gives "" (a warning on stderr for
+    a value that is neither)."""
+    v = os.environ.get("TRUESTAR_FORMAT", "").strip().lower()
+    if v in ("", "agent", "text"):
+        return v
+    if not _WARNED_FORMAT:
+        _WARNED_FORMAT.append(v)
+        print(f"truestar: warning: TRUESTAR_FORMAT={v!r} is not agent or text; ignored", file=sys.stderr)
+    return ""
+
+
+_WARNED_FORMAT: list = []
+
+
+def _format_from_env(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """TRUESTAR_FORMAT=agent: every command whose --format takes agent defaults to it, so an agent that
+    forgets the flag still gets one JSON document on stdout. An explicit --format still wins."""
+    if _env_format() != "agent":
+        return parser
+    stack, seen = [parser], set()
+    while stack:
+        p = stack.pop()
+        if id(p) in seen:
+            continue
+        seen.add(id(p))
+        for act in p._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                stack.extend(act.choices.values())
+            elif act.dest == "format" and act.choices and "agent" in act.choices:
+                act.default = "agent"
+    return parser
 
 
 def _model_arg(argv):
@@ -529,7 +597,7 @@ def main(argv=None) -> int:
         return fast
     build = _reference_parser if argv[0] in _REFERENCE else _build_parser
     try:
-        a = build().parse_args(argv)
+        a = _format_from_env(build()).parse_args(argv)
     except _UsageError as exc:
         from .bugreport import remember
 
@@ -611,8 +679,19 @@ def main(argv=None) -> int:
                "unknown": [n for n, (_, sw) in active().items() if sw is None], "doc": "docs/SWITCHES.md"}
         if a.all:
             doc["switches"] = [row(n, sw) for n, sw in sorted(SWITCHES.items())]
+        code = EXIT_OK
+        if a.id or a.strict:
+            from .kernelset import KernelSetError, gate, record
+
+            doc["kernelset"] = record()
+            if a.strict:
+                try:
+                    gate(strict=True)
+                except KernelSetError as e:
+                    doc["kernelset"]["refused"] = {"code": e.code, "message": str(e)}
+                    code = 1
         print(json.dumps(doc, indent=2))
-        return EXIT_OK
+        return code
     if a.cmd == "export":
         return _export(a)
     if a.cmd == "port":
@@ -643,6 +722,10 @@ def main(argv=None) -> int:
         from .evalcert import run as evalcert_run
 
         return evalcert_run(a)
+    if a.cmd == "attest":
+        from .attest.cli import run as attest_run
+
+        return attest_run(a)
     if a.cmd == "run":
         from .export.runner import main as run_main
         rargs = [a.artifact] + ([a.inputs] if a.inputs else []) + (["-o", a.output] if a.output else [])
@@ -669,6 +752,10 @@ def main(argv=None) -> int:
         if a.cmd == "splice":
             return run_splice(a)
         return run_record(a) if a.cmd == "record" else run_diff(a)
+    if a.cmd == "bounds":
+        from .bounds.cli import run as bounds_run
+
+        return bounds_run(a)
     if a.cmd == "range":
         from .rangecheck.cli import run as range_run
 
@@ -699,6 +786,10 @@ def main(argv=None) -> int:
         from .conform.cli import run as conform_run
 
         return conform_run(a)
+    if a.cmd == "selftest":
+        from .selftest.cli import run as selftest_run
+
+        return selftest_run(a)
     if a.cmd == "orderprobe":
         from .orderprobe import run as orderprobe_run
 
@@ -736,6 +827,8 @@ def main(argv=None) -> int:
         elif a.action == "trim":
             doc = {"dir": doc["dir"], "deleted": CC.trim(), "after": CC.info()}
         print(json.dumps(doc, indent=2))
+        if doc.get("hint"):
+            print(f"truestar: {doc['hint']}", file=sys.stderr)
         return EXIT_OK
     if a.cmd == "mcp":
         from .mcp_server import serve

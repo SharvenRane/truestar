@@ -80,8 +80,10 @@ version = { attr = "truestar.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"truestar" = ["py.typed"]
 "truestar.intref" = ["data/*.json"]
 "truestar.kernel" = ["tcprobe_records.json", "aotlib/*/*"]
+"truestar.selftest" = ["expected.json", "requirements.json"]
 "truestar.webnn" = ["page.js"]
 "truestar.conform" = ["llamacpp_driver.cpp"]
 "truestar.lumen" = ["shipped/*"]

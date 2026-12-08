@@ -125,7 +125,7 @@ def _digits(xs, s):
     (None from the fused CUDA kernel, which gives the same digits)."""
     import torch
 
-    if xs.is_cuda and xs.dim() == 2 and _triton_ok():
+    if xs.is_cuda and xs.dim() == 2 and _triton_ok() and _fits_int32(s * xs.numel()):
         return _digits_cuda(xs.contiguous(), s), None
 
     out = []
@@ -136,6 +136,21 @@ def _digits(xs, s):
         out.append(d.to(torch.int8))
         r = r - d
     return torch.stack(out), r
+
+
+INT32_LAST = 2 ** 31 - 1
+
+
+def _fits_int32(n: int) -> bool:
+    """True when every offset below ``n`` elements is a 32 bit int. The Triton kernels here index with
+    products of int32 arguments (``(p - 1) * s_ap``, ``i * total``, ``rm * N``), which wrap past it
+    (DUET-513); a larger call takes the torch path, whose indexing is 64 bit."""
+    return n - 1 <= INT32_LAST
+
+
+def _triton_fits(s: int, M: int, K: int, N: int) -> bool:
+    """The Triton digit product kernel's offsets fit: digits of A (s, M, K), of B (s, K, N), and C (M, N)."""
+    return _fits_int32(s * M * K) and _fits_int32(s * K * N) and _fits_int32(M * N)
 
 
 def _pad32(n: int) -> int:
@@ -306,6 +321,8 @@ def sliced_matmul(a, b, slices: Optional[int] = None, check_cpu: Optional[bool] 
     native = gamma(K) * P_lo
 
     use_triton = engine == "triton" or (engine is None and _triton_ok())
+    if use_triton and not _triton_fits(slices or MAX_SLICES, M, K, N):
+        use_triton = False      # past 32 bit offsets: the int_mm engine, 64 bit indexing (DUET-513)
 
     def combine_terms(s):
         # float64 additions into C: one per weight (int_mm path: K chunks add exactly in int64),

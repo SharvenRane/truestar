@@ -503,6 +503,8 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
                                     f"{', '.join(spec['runtimes']) or 'none (Core ML runs only on Apple devices)'}")
     if output is not None and not output.lower().endswith(spec["ext"]):
         raise DeployError("TS1419", f"{to} files end in {spec['ext']}, got {output}")
+    if output is not None:
+        _check_replaceable(os.path.abspath(output))
     if opset is not None and to != "onnx":
         raise DeployError("TS1419", f"opset is an ONNX setting; {to} files have none")
     if recurrence not in ("loop", "unroll") or (recurrence != "loop" and to != "litert"):
@@ -890,6 +892,17 @@ def _put_bytes(path: str, blob: bytes) -> None:
             raise ExportError(f"internal error: {path} does not hold the bytes that were written", "TS2184")
 
 
+def _check_replaceable(path: str) -> None:
+    """Refuse (TS1419) to replace a directory Truestar did not write: an existing directory is
+    replaced only when it is empty or carries the evidence file of an earlier export
+    (``path + EVIDENCE_SUFFIX``). Before 0.4 any directory at the output path was deleted with
+    everything in it (DUET-530)."""
+    if os.path.isdir(path) and os.listdir(path) and not os.path.isfile(path + EVIDENCE_SUFFIX):
+        raise DeployError("TS1419", f"{path} is a directory that an earlier Truestar export did not write "
+                                    f"(no {os.path.basename(path)}{EVIDENCE_SUFFIX} beside it); it was left as "
+                                    "it is. Remove it or choose another output path")
+
+
 def _put(path: str, data) -> None:
     if isinstance(data, (bytes, bytearray)):
         _put_bytes(path, bytes(data))
@@ -904,6 +917,7 @@ def _put(path: str, data) -> None:
             with open(p, "wb") as f:
                 f.write(blob)
         if os.path.isdir(path):
+            _check_replaceable(path)
             shutil.rmtree(path)
         os.replace(tmp, path)
     except BaseException:

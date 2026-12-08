@@ -72,7 +72,7 @@ class MetalUnavailable(MetalError):
 
 
 class MetalUnsupported(ValueError):
-    """TS841, TS842, TS845: a kernel or option the Metal backend refuses before any launch."""
+    """TS841, TS842, TS845, TS1083: a kernel or option the Metal backend refuses before any launch."""
 
     def __init__(self, code: str, msg: str):
         super().__init__(f"[{code}] {msg}")
@@ -231,6 +231,10 @@ def _rows_group(rsize) -> int:
 def plan(k: Kernel, simdgroup: bool = True, attention: str = "auto", mm: str = "") -> MetalPlan:
     """The Metal loop shape for kernel k. Raises triton_backend.Unschedulable (the fusion pass then
     splits the kernel, exactly as for CUDA) or MetalUnsupported."""
+    if any(r.op == "bsum" for r in k.reduces()):
+        raise MetalUnsupported("TS1083", f"kernel {k.name}: binned order free sums (bsum) are not generated "
+                                         f"for Metal; compile with order_free=True (the anchored osum) or "
+                                         f"for 'cpu', 'cuda' or 'rocm'")
     for b in k.inputs:
         if b.dtype == "float64":
             raise MetalUnsupported("TS841", f"kernel {k.name}: input {b.name} is float64; Metal has no "
@@ -327,7 +331,10 @@ def _att_simd_tile(ap, sizes=None) -> Optional[Tuple[int, int]]:
 
 def _attention_ok(ap) -> bool:
     """The attention shape takes a static head dim up to ATT_MAX_D and up to ATT_MAX_TERMS softmax
-    terms; other attention kernels run in the loops shape."""
+    terms; other attention kernels run in the loops shape, and so does one that zeros its rows
+    without a finite score (torch's masked rows, DUET-508: its epilogue has no Metal spelling yet)."""
+    if getattr(ap, "dead", None) is not None:
+        return False
     return isinstance(ap.d.size, int) and 0 < ap.d.size <= ATT_MAX_D and 0 < len(ap.terms) <= ATT_MAX_TERMS
 
 
@@ -506,7 +513,7 @@ static inline float ts_os_finish(long acc, int emax, int flags) {
 }
 """
 
-RO_OPS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "sqrt")   # roundonce.FUNCTIONS and sqrt
+RO_OPS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1", "sqrt")   # roundonce.FUNCTIONS and sqrt
 
 _UNARY = {
     "neg": "(-{0})", "exp": "precise::exp({0})", "log": "ts_log({0})", "sqrt": "ts_sqrt({0})",
@@ -1656,6 +1663,15 @@ def params(k: Kernel, env: Dict[str, int], in_shapes: Dict[str, tuple],
         if v > MAX_THREADS:
             raise MetalUnsupported("TS845", f"kernel {k.name}: a size or stride of {v} needs more than 32 "
                                             f"bit offsets, which Metal kernels use")
+    # every size and stride can fit while an offset into the buffer does not: [70000, 40000] has
+    # sizes under 2^31 and 2.8e9 elements, whose int offsets wrapped (DUET-512)
+    for name, shape in list(in_shapes.items()) + list(out_shapes.items()):
+        n = 1
+        for d in shape:
+            n *= int(d)
+        if n - 1 > MAX_THREADS:
+            raise MetalUnsupported("TS845", f"kernel {k.name}: {name} holds {n} elements, past the 32 bit "
+                                            f"offsets Metal kernels use")
     return vals or [0]
 
 

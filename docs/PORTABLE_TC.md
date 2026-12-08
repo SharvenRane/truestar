@@ -27,7 +27,7 @@ truestar fingerprint --arms truestar_det,truestar_portable --json fp.json
 
 ## Why
 
-The cross chip run of 2026-11-24 (`<research>/xchip`, commit 9a9ad96) found every
+The cross chip run of 2026-11-24 (the unpublished research notes, commit 9a9ad96) found every
 float32 row of the four cases (16 of 16; the three legacy rows used different inputs on the laptop) bitwise equal on A10, L4, L40S, H100 and an RTX 5060 laptop, and every
 half precision and TF32 row split into two groups: Ampere and Ada (sm_86, sm_89) against Hopper and
 Blackwell (sm_90, sm_120). The probe (`scripts/xchip_mma_probe.py`) located it in one instruction:
