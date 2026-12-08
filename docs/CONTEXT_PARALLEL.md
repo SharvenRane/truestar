@@ -71,7 +71,7 @@ marks a send complete only in `wait`, and keeping every send until the end held 
 The wait closes no cycle: the rank with the smallest current key only waits for receivers that have
 already passed that key.
 
-Measured on OVH (CPU gloo, 2026-12-01), per rank peak memory growth in MB, heads 2, head dim 64,
+Measured on a 16 core Linux server (CPU gloo, 2026-12-01), per rank peak memory growth in MB, heads 2, head dim 64,
 block 128:
 
 | seq | cp 1 | cp 2 | cp 4 |

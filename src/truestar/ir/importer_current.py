@@ -654,11 +654,12 @@ def _bitwise_xor(c, a):
 
 @aten("aten.clamp.Tensor", "aten.clip.Tensor")
 def _clamp_tensor(c, a):
+    from .importer import clamp_by_tensor
     x = c.tensor(a["self"])
     if a.get("min") is not None:
-        x = _op(c, "maximum", x, c.tensor(a["min"]))
+        x = clamp_by_tensor(c, x, c.tensor(a["min"]), True, "clamp")
     if a.get("max") is not None:
-        x = _op(c, "minimum", x, c.tensor(a["max"]))
+        x = clamp_by_tensor(c, x, c.tensor(a["max"]), False, "clamp")
     return x
 
 

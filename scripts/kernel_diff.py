@@ -48,7 +48,27 @@ Verdicts of ``diff``
 Limits: the gate covers the programs of the set and the default (untuned) launch path. Launch
 choices made at run time (the tuning cache, measured library duels, memory planning) are not in
 the manifest, and neither are kernels of other backends (numba, Metal). Compare manifests built
-on the same machine: the torch version decides what torch.export produces.
+in the same environment: the torch version decides what torch.export produces.
+
+The program set is complete or the build fails
+
+The core set is listed by name in ``scripts/kernel_set_programs.txt`` (190 programs). A core build
+whose program table differs from that list (a program missing because an optional package such as
+transformers or torchvision does not import, or a family that could not be listed) stops with exit
+2 and names the difference; so does a program that fails with ImportError. Nothing is dropped
+silently, so a digest always covers the whole set. A commit that adds or removes a core program
+updates the list in the same commit.
+
+The canonical environment (``--canonical``)
+
+The kernel set digest that ``scripts/bits_line.py`` declares and checks is built with
+``--canonical``: the build first checks that the installed versions match
+``scripts/kernel_set_env.txt`` (torch, torchvision, transformers, sympy) and refuses otherwise.
+Those versions are the only inputs besides the tree: the platform, the Python version (static
+kernels are hashed by a syntax tree walk that does not depend on Python's ``ast.dump``), the CPU,
+the GPU (hidden; planning uses the fixed TARGETS, and Lumen plans as if no driver were present),
+paths and the hash seed (fixed to 0 in the build processes) do not enter it. The torch build's
+local tag (``+cpu``, ``+cu128``) is ignored. No input is hardware specific.
 
 How it runs without a GPU: the plan is built for the "cuda" device with tensors kept on the host;
 ``kernel.compile`` runs as usual except that the generated module is hashed, not imported, so
@@ -66,6 +86,7 @@ import dataclasses
 import fnmatch
 import gc
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -79,13 +100,24 @@ import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-FORMAT = 1
+FORMAT = 2   # 2: static kernels hashed by _ast_text, program list and canonical environment enforced
 PROBES = (1, 64, 4096)            # sizes a symbolic kernel is planned at
 TARGETS = {"sm70": None, "sm26": (26, None, 8 * 1024 ** 3)}   # None: the reference GPU's value
 CORE_TV = ("resnet18", "mobilenet_v3_small", "efficientnet_b0", "convnext_tiny", "regnet_y_400mf",
            "squeezenet1_1", "shufflenet_v2_x0_5")
 BF16_TOO = ("zoo/tv/resnet18", "zoo/hf/llama", "zoo/hf/gpt2")
 HERE = Path(__file__).resolve()
+PROGRAM_LIST = "kernel_set_programs.txt"      # under scripts/: the names of the core set
+ENV_PINS = HERE.parent / "kernel_set_env.txt"  # the canonical environment of the digest
+
+
+class IncompleteSet(Exception):
+    """The program set cannot be built whole here (a missing package, a family that fails to list,
+    a table that differs from the listed set). Never a smaller set: the build stops."""
+
+
+class NotCanonical(Exception):
+    """The installed packages are not the canonical environment's versions."""
 
 
 def _sha(text: str) -> str:
@@ -379,6 +411,24 @@ def _strip_docstrings(tree: ast.AST) -> ast.AST:
     return tree
 
 
+def _ast_text(node) -> str:
+    """A text of a syntax tree that is the same on every Python version this tool runs on: node
+    names and fields, positions left out, and fields that hold None or an empty list left out
+    (``ast.dump`` writes those on Python 3.12 and omits them from 3.13, so its text, and every hash
+    over it, depended on the Python version)."""
+    if isinstance(node, ast.AST):
+        parts = []
+        for name in node._fields:
+            value = getattr(node, name, None)
+            if value is None or (isinstance(value, list) and not value):
+                continue
+            parts.append(f"{name}={_ast_text(value)}")
+        return f"{type(node).__name__}({','.join(parts)})"
+    if isinstance(node, list):
+        return "[" + ",".join(_ast_text(v) for v in node) + "]"
+    return repr(node)
+
+
 def static_kernels(src_root: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
     """({module:function -> hash} of every hand written Triton kernel, {module -> hash} of the
     modules holding one). Comments, blank lines and docstrings do not change a hash."""
@@ -406,7 +456,7 @@ def static_kernels(src_root: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     decs = [ast.unparse(d) for d in child.decorator_list]
                     if any("triton.jit" in d or d.split("(")[0] in makers for d in decs):
-                        add(".".join(stack + [child.name]), _sha(ast.dump(child)))
+                        add(".".join(stack + [child.name]), _sha(_ast_text(child)))
                     visit(child, stack + [child.name])
                 elif isinstance(child, ast.ClassDef):
                     visit(child, stack + [child.name])
@@ -421,7 +471,7 @@ def static_kernels(src_root: Path) -> Tuple[Dict[str, str], Dict[str, str]]:
         if found:
             for name, digest in found.items():
                 kernels[f"{mod}:{name}"] = digest
-            hosts[mod] = _sha(ast.dump(tree))
+            hosts[mod] = _sha(_ast_text(tree))
     return kernels, hosts
 
 
@@ -445,12 +495,13 @@ class Programs:
         self.which = which
         self.table: Dict[str, Callable[[], Tuple[Any, str, Dict[str, Any]]]] = {}
         self._last: Tuple[Optional[str], Any] = (None, None)
-        self.skipped: Dict[str, str] = {}      # a whole family this machine cannot build
+        self.skipped: Dict[str, str] = {}      # always empty: a family that cannot be listed stops the build
         for family in (self._zoo, self._fair, self._decode, self._train):
             try:
                 family()
             except Exception as e:  # noqa: BLE001  a missing package or an older commit
-                self.skipped[family.__name__.strip("_")] = _err(e)
+                raise IncompleteSet(f"the program family {family.__name__.strip('_')} cannot be listed here "
+                                    f"({_err(e)}); the set would be smaller, so nothing is built") from e
 
     def _once(self, key: str, make: Callable[[], Any]):
         if self._last[0] != key:
@@ -471,13 +522,21 @@ class Programs:
         sources = [("nn", cov._nn_models(None)), ("op", cov._cur_models(None)),
                    ("tv", cov._tv_models(None if full else set(CORE_TV)))]
         hf = list(cov._hf_models(None))
+        missing = []                 # name every package the zoo lacks, not only the first
+        try:
+            import torchvision  # noqa: F401
+        except ImportError as e:     # the tv programs would fail to list
+            missing.append(f"the torchvision zoo ({_err(e)})")
+        try:
+            from truestar import testing_hf
+        except ImportError as e:     # transformers missing: the hf programs would vanish from the set
+            missing.append(f"the transformers zoo ({_err(e)})")
+        if missing:
+            raise IncompleteSet("cannot be imported: " + "; ".join(missing)
+                                + f"; install the versions of {ENV_PINS.name}")
         if not full:
-            try:
-                from truestar import testing_hf
-                base = {f"hf/{n}" for n in testing_hf.MODELS}
-                hf = [(n, m) for n, m in hf if n in base]
-            except ImportError:
-                hf = []
+            base = {f"hf/{n}" for n in testing_hf.MODELS}
+            hf = [(n, m) for n, m in hf if n in base]
         sources.append(("hf", hf))
         if full and hasattr(cov, "_gen_models"):
             sources.append(("gen", cov._gen_models(None)))
@@ -576,6 +635,91 @@ class Programs:
         return names
 
 
+def listed_programs(tree: Path) -> List[str]:
+    """The core set by name: ``scripts/kernel_set_programs.txt`` of ``tree``, else of this tool's tree
+    (a commit from before the list). Blank lines and ``#`` comments are ignored."""
+    path = tree / "scripts" / PROGRAM_LIST
+    if not path.exists():
+        path = HERE.parent / PROGRAM_LIST
+    names = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()]
+    return sorted(n for n in names if n and not n.startswith("#"))
+
+
+def check_program_set(names: List[str], expected: List[str]) -> None:
+    """Raise IncompleteSet unless ``names`` is exactly the listed set."""
+    missing, extra = sorted(set(expected) - set(names)), sorted(set(names) - set(expected))
+    if missing or extra:
+        msg = []
+        if missing:
+            msg.append(f"{len(missing)} listed programs are missing here: {', '.join(missing[:12])}"
+                       + (" ..." if len(missing) > 12 else ""))
+        if extra:
+            msg.append(f"{len(extra)} programs are not in scripts/{PROGRAM_LIST} (add them in the commit that "
+                       f"adds them): {', '.join(extra[:12])}" + (" ..." if len(extra) > 12 else ""))
+        raise IncompleteSet("the core program set is not complete; " + "; ".join(msg)
+                            + f". A missing optional package must be installed ({ENV_PINS.name}).")
+
+
+def _base_version(v: str) -> str:
+    return v.split("+", 1)[0]
+
+
+def env_pins(path: Path = ENV_PINS) -> Dict[str, str]:
+    """{package: version} of the canonical environment (``name==version`` lines)."""
+    pins = {}
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        ln = ln.split("#", 1)[0].strip()
+        if ln:
+            name, _, ver = ln.partition("==")
+            if not ver:
+                raise ValueError(f"{path.name}: {ln!r} is not an exact pin (name==version)")
+            pins[name.strip().lower()] = ver.strip()
+    return pins
+
+
+def installed_versions(names) -> Dict[str, Optional[str]]:
+    """{package: installed version or None}."""
+    from importlib import metadata
+    out: Dict[str, Optional[str]] = {}
+    for n in names:
+        try:
+            out[n] = metadata.version(n)
+        except metadata.PackageNotFoundError:
+            out[n] = None
+    return out
+
+
+def canonical_problems(pins: Optional[Dict[str, str]] = None,
+                       have: Optional[Dict[str, Optional[str]]] = None, try_import: bool = True) -> List[str]:
+    """Why this environment is not the canonical one (empty when it is). A package must be installed
+    at the pinned version (the local tag such as ``+cpu`` aside) and, with ``try_import``, import."""
+    pins = env_pins() if pins is None else pins
+    have = installed_versions(pins) if have is None else have
+    problems = []
+    for name, want in sorted(pins.items()):
+        got = have.get(name)
+        if got is None:
+            problems.append(f"{name} is not installed (the canonical environment has {name}=={want})")
+        elif _base_version(got) != want:
+            problems.append(f"{name} {got} is installed, the canonical environment has {name}=={want}")
+    for name in sorted(pins) if try_import else ():
+        if have.get(name) is None:
+            continue
+        try:
+            importlib.import_module(name.replace("-", "_"))
+        except Exception as e:  # noqa: BLE001  installed but broken or blocked: the set would shrink
+            problems.append(f"{name} is installed but does not import here ({_err(e)})")
+    return problems
+
+
+def require_canonical() -> None:
+    problems = canonical_problems()
+    if problems:
+        raise NotCanonical("not the canonical environment of the kernel set digest: " + "; ".join(problems)
+                           + f". Install it with: pip install -r scripts/{ENV_PINS.name} (torch and torchvision "
+                           "from https://download.pytorch.org/whl/cpu)")
+
+
 # ============================================================================== build
 
 
@@ -594,18 +738,25 @@ def _meta(tree: Path, which: str, only) -> Dict[str, Any]:
     return {"commit": _git(tree, "rev-parse", "HEAD"), "dirty": bool(_git(tree, "status", "--porcelain", "-uno")),
             "set": which, "only": sorted(only) if only else None, "tool": _sha(HERE.read_text(encoding="utf-8")),
             "torch": torch.__version__, "python": platform.python_version(), "platform": sys.platform,
-            "codegen_version": getattr(kc, "CODEGEN_VERSION", "")}
+            "codegen_version": getattr(kc, "CODEGEN_VERSION", ""),
+            "env": installed_versions(sorted(env_pins())) if ENV_PINS.exists() else {}}
 
 
 def build_manifest(tree: Path, which: str = "core", only: Optional[List[str]] = None,
                    programs: Optional[Dict[str, Callable]] = None, static: bool = True,
                    sources: Optional[Dict[str, str]] = None, log=None) -> Dict[str, Any]:
     """The manifest of ``tree`` (whose ``src`` must be the importable truestar). ``programs``
-    replaces the program set with {name: thunk -> (program, dtype, options)}."""
+    replaces the program set with {name: thunk -> (program, dtype, options)}.
+
+    A whole core build (no ``only``) must hold exactly the listed programs (IncompleteSet otherwise),
+    and a program that fails with ImportError stops the build: a missing package is never recorded
+    as a program that does not compile."""
     skipped: Dict[str, str] = {}
     if programs is None:
         ps = Programs(tree, which)
         names, table, skipped = ps.names(only), ps.table, ps.skipped
+        if which == "core" and not only:
+            check_program_set(names, listed_programs(tree))
     else:
         table = programs
         names = sorted(n for n in table if not only or any(fnmatch.fnmatch(n, p) for p in only))
@@ -617,8 +768,11 @@ def build_manifest(tree: Path, which: str = "core", only: Optional[List[str]] = 
             try:
                 prog, dtype, kw = table[name]()
                 man["programs"][name] = {"dtype": dtype, "options": _canon(kw), "steps": lower_program(prog, dtype, **kw)}
+            except ImportError as e:
+                raise IncompleteSet(f"{name} needs a package that does not import here ({_err(e)}); install "
+                                    f"the versions of {ENV_PINS.name}") from e
             except Exception as e:  # noqa: BLE001  a program this commit refuses is recorded, and compared
-                man["programs"][name] = {"error": _err(e)}
+                man["programs"][name] = {"error": _scrub(_err(e), tree)}
             if log:
                 p = man["programs"][name]
                 log(f"[{i + 1}/{len(names)}] {name}: " + (p.get("error") or f"{len(p['steps'])} steps, "
@@ -629,6 +783,14 @@ def build_manifest(tree: Path, which: str = "core", only: Optional[List[str]] = 
         man["static"], man["hosts"] = static_kernels(tree / "src" / "truestar")
     man["digest"] = digest(man)
     return man
+
+
+def _scrub(text: str, tree: Path) -> str:
+    """An error text without the machine's paths (the tree and the temporary directory)."""
+    for root in (str(tree), tree.as_posix(), tempfile.gettempdir(), Path(tempfile.gettempdir()).as_posix()):
+        if root:
+            text = text.replace(root, "<path>")
+    return text
 
 
 def _program_view(man: Dict[str, Any], name: str) -> Any:
@@ -678,11 +840,13 @@ def _child_env(tree: Path) -> Dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(tree / "src")
     env["CUDA_VISIBLE_DEVICES"] = "-1"
+    env["PYTHONHASHSEED"] = "0"     # no set or dict order of str keys may differ between two builds
     env.pop("TRUESTAR_LUMEN", None)
     return env
 
 
-def build_parallel(tree: Path, which: str, only, jobs: int, out: Path, keep_sources: bool) -> Dict[str, Any]:
+def build_parallel(tree: Path, which: str, only, jobs: int, out: Path, keep_sources: bool,
+                   canonical: bool = False) -> Dict[str, Any]:
     """Build with ``jobs`` processes (each imports and lowers a share of the programs)."""
     listing = subprocess.run([sys.executable, str(HERE), "list", "--tree", str(tree), "--set", which]
                              + (["--only", ",".join(only)] if only else []),
@@ -690,6 +854,8 @@ def build_parallel(tree: Path, which: str, only, jobs: int, out: Path, keep_sour
     if listing.returncode != 0:
         raise SystemExit(f"listing the programs failed:\n{listing.stderr[-2000:]}")
     names = [n for n in listing.stdout.split() if n]
+    if which == "core" and not only:
+        check_program_set(names, listed_programs(tree))
     # variants share an import: keep "name" and "name@variant" in one process
     groups: Dict[str, List[str]] = {}
     for n in names:
@@ -706,6 +872,7 @@ def build_parallel(tree: Path, which: str, only, jobs: int, out: Path, keep_sour
                    str(tmp / f"names{i}.txt"), "--out", str(tmp / f"part{i}.json")]
             cmd += [] if i == 0 else ["--no-static"]
             cmd += ["--sources"] if keep_sources else []
+            cmd += ["--canonical"] if canonical else []
             procs.append(subprocess.Popen(cmd, env=_child_env(tree)))
         codes = [p.wait() for p in procs]
         if any(codes):
@@ -713,6 +880,8 @@ def build_parallel(tree: Path, which: str, only, jobs: int, out: Path, keep_sour
         parts = [json.loads((tmp / f"part{i}.json").read_text(encoding="utf-8")) for i in range(len(shares))]
         man = _merge(parts)
         man["meta"]["only"] = sorted(only) if only else None
+        if which == "core" and not only:
+            check_program_set(sorted(man["programs"]), listed_programs(tree))
         sources = None
         if keep_sources:
             sources = {}
@@ -882,19 +1051,20 @@ def _show(k, base, head, dirs: Tuple[Path, Path], out) -> None:
 
 
 def _manifest_for(repo: Path, ref: Optional[str], which: str, only, jobs: int, cache: Path,
-                  keep_sources: bool, log) -> Tuple[Dict[str, Any], Path]:
+                  keep_sources: bool, log, canonical: bool = False) -> Tuple[Dict[str, Any], Path]:
     """The manifest of ``ref`` (None: the working tree of ``repo``), built in a temporary worktree
     by this copy of the tool and cached per commit."""
     if ref is None:
         out = cache / "worktree.json"
         log(f"building the working tree of {repo}")
-        _run_build(repo, which, only, jobs, out, keep_sources)
+        _run_build(repo, which, only, jobs, out, keep_sources, canonical)
         return json.loads(out.read_text(encoding="utf-8")), out
     sha = _git(repo, "rev-parse", "--verify", ref + "^{commit}")
     if not sha:
         raise SystemExit(f"{ref!r} is not a commit of {repo}")
     tool = _sha(HERE.read_text(encoding="utf-8"))
-    tag = _sha(_canon([which, sorted(only) if only else None, keep_sources]))[:8]
+    tag = _sha(_canon([which, sorted(only) if only else None, keep_sources,
+                       env_pins() if canonical else installed_versions(sorted(env_pins()))]))[:8]
     out = cache / f"{sha[:16]}-{tool[:8]}-{tag}.json"
     if out.exists():
         log(f"{ref} = {sha[:10]}: manifest from the cache ({out})")
@@ -904,7 +1074,7 @@ def _manifest_for(repo: Path, ref: Optional[str], which: str, only, jobs: int, c
     try:
         subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "--force", str(wt), sha],
                        check=True, capture_output=True, text=True)
-        _run_build(wt, which, only, jobs, out, keep_sources)
+        _run_build(wt, which, only, jobs, out, keep_sources, canonical)
     finally:
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], capture_output=True)
         shutil.rmtree(wt, ignore_errors=True)
@@ -912,9 +1082,11 @@ def _manifest_for(repo: Path, ref: Optional[str], which: str, only, jobs: int, c
     return json.loads(out.read_text(encoding="utf-8")), out
 
 
-def _run_build(tree: Path, which: str, only, jobs: int, out: Path, keep_sources: bool) -> None:
+def _run_build(tree: Path, which: str, only, jobs: int, out: Path, keep_sources: bool,
+               canonical: bool = False) -> None:
     cmd = [sys.executable, str(HERE), "build", "--tree", str(tree), "--set", which, "--out", str(out),
            "--jobs", str(jobs), "--quiet"]
+    cmd += ["--canonical"] if canonical else []
     cmd += ["--only", ",".join(only)] if only else []
     cmd += ["--sources"] if keep_sources else []
     r = subprocess.run(cmd, env=_child_env(tree))
@@ -954,6 +1126,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     b.add_argument("--names-file", default=None, help=argparse.SUPPRESS)
     b.add_argument("--no-static", action="store_true", help=argparse.SUPPRESS)
     b.add_argument("--quiet", action="store_true")
+    b.add_argument("--canonical", action="store_true",
+                   help=f"refuse unless the installed versions are those of scripts/{ENV_PINS.name} (the digest "
+                        "bits_line declares)")
     ls = sub.add_parser("list", help="print the program names")
     common(ls)
     d = sub.add_parser("diff", help="compare two manifests")
@@ -983,6 +1158,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     tree = Path(a.tree).resolve()
     only = [s for s in (a.only or "").split(",") if s] or None
+    try:
+        return _main_build(a, tree, only)
+    except (IncompleteSet, NotCanonical) as e:
+        print(f"[kernel_diff] FAILED: {e}", file=sys.stderr, flush=True)
+        return 2
+
+
+def _main_build(a, tree: Path, only) -> int:
     if a.cmd == "compare":
         common_dir = _git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")
         cache = Path(a.cache) if a.cache else Path(common_dir or tempfile.gettempdir()) / "kernel_diff"
@@ -993,15 +1176,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         show = (Path(str(pb) + ".src"), Path(str(ph) + ".src")) if a.show else None
         return report(diff_manifests(base, head), base, head, a.strict, show)
 
+    if a.cmd == "build" and a.canonical:
+        _use_tree(tree)          # hide the GPU before the check imports torch
+        require_canonical()
     if a.cmd == "build" and a.jobs > 1 and not a.names_file:
-        man = build_parallel(tree, a.which, only, a.jobs, Path(a.out), a.sources)
+        man = build_parallel(tree, a.which, only, a.jobs, Path(a.out), a.sources, a.canonical)
     else:
         _use_tree(tree)
         if a.cmd == "list":
             ps = Programs(tree, a.which)
             print("\n".join(ps.names(only)))
-            for fam, why in ps.skipped.items():
-                print(f"[kernel_diff] family {fam} not available: {why}", file=sys.stderr)
             return 0
         if a.names_file:
             only = [n for n in Path(a.names_file).read_text(encoding="utf-8").split("\n") if n]

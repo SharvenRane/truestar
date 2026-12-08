@@ -135,6 +135,40 @@ def test_a_step_inside_a_single_forward_is_refused_by_the_float64_check_ts944():
         check_module(_model(OneForwardWithAStep)[0], "tiny")
 
 
+class OneForwardWithAScalarStep(T._TinyExpertWeights):
+    """A single forward that clamps by a non tensor attribute, ``cap``: with a huge cap the clamp does
+    nothing and the static form matches; with a small one it does not."""
+
+    def __init__(self, E, H, inter, cap=1e30):
+        super().__init__(E, H, inter)
+        self.cap = cap
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        out = torch.zeros_like(hidden_states)
+        for e in range(self.gate_up_proj.shape[0]):
+            pos, tok = torch.where((top_k_index == e).t())
+            if tok.numel() == 0:
+                continue
+            gate, up = nn.functional.linear(hidden_states[tok], self.gate_up_proj[e]).chunk(2, dim=-1)
+            y = nn.functional.linear(self.act_fn(gate) * up, self.down_proj[e]).clamp(-self.cap, self.cap)
+            out.index_add_(0, tok, (y * top_k_weights[tok, pos, None]).to(out.dtype))
+        return out
+
+
+def test_the_cached_verdict_is_keyed_by_scalar_attributes_r21_l7():
+    """R21-L7: two instances of one class differing only in a scalar the forward reads (a clamp limit)
+    shared the first verdict: a clean first instance let the second import with the wrong math. Now the
+    second is checked on its own and refused (TS944); a third with the first one's value is a cache hit."""
+    known.clear_cache()
+    assert _import_or_refuse(*_model(OneForwardWithAScalarStep))[0] is None
+    tight = lambda E, H, inter: OneForwardWithAScalarStep(E, H, inter, cap=0.05)  # noqa: E731
+    code, err = _import_or_refuse(*_model(tight))
+    assert code == "TS944", (code, err)
+    assert known.stats["checks"] == 2
+    _import_or_refuse(*_model(OneForwardWithAScalarStep, seed=5))
+    assert known.stats["checks"] == 2 and known.stats["hits"] >= 1
+
+
 @pytest.mark.parametrize("cls", [T.TinyExperts, T.TinyGptOssExperts, T.TinyUngatedExperts, T.TinyPostNormExperts])
 def test_clean_layouts_still_import_and_match_float64_and_the_check_is_cached(cls):
     known.clear_cache()

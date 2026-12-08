@@ -62,3 +62,7 @@ and a fourth on the AMD GPU; its nll differs from the 8th significant digit. The
 the NVIDIA GPU reproduces bit for bit on the AMD GPU. Every argmax equals float64's (512 of 512) in
 every run, so accuracy agrees here; the difference shows in the continuous metric. Raw:
 [data/edge/](data/edge/evalcert_rtx5060.json) (`evalcert_*.json`).
+
+To hand a certificate to someone who checks signatures and not Truestar, sign it:
+`truestar attest wrap cert.json --key signer --artifact eval.py` writes `cert.dsse.json`, an in-toto
+statement whose subjects are the certificate and the harness by sha256 ([ATTEST.md](ATTEST.md)).

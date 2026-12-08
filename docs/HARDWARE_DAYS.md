@@ -67,7 +67,7 @@ exposes them on gfx950.
 ## Google TPU (Kaggle v5e now, TPU Research Cloud when granted)
 
 Kaggle (private kernel, batch queue of 10 to 24 hours, never repush a queued kernel):
-`<research>/tpu/samebits_2026-11-30` (kernel `sharvenrane/truestar-tpu-samebits`,
+the unpublished research notes (kernel `sharvenrane/truestar-tpu-samebits`,
 dataset `sharvenrane/truestar-tpu-samebits-src`). On a TPU VM:
 
 ```

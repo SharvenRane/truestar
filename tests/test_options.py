@@ -61,7 +61,7 @@ def test_a_switch_that_is_not_a_setting_is_refused():
 
 
 def test_a_value_outside_the_listed_choices_is_refused_but_sizes_and_paths_pass():
-    with pytest.raises(ValueError, match="not one of first, all, 0, off"):
+    with pytest.raises(ValueError, match=r"not one of first, all, first\+project, 0, off"):
         truestar.options(verify="sometimes")
     assert os.environ.get("TRUESTAR_VERIFY") is None
     with truestar.options(cache_max_mb=512, cache_dir="/some/where", tune_budget=5):

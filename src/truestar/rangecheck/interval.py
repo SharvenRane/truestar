@@ -27,6 +27,14 @@ INF = math.inf
 UNBOUNDED: Interval = (-INF, INF)
 
 
+class _NoRule(tuple):
+    """The unbounded interval an op without a rule gets; ``Bounds.no_rule`` lists those ops, so a
+    proof can tell "no rule here" from "the rule's bound is infinite" (rangecheck/declared.py)."""
+
+
+NO_RULE: Interval = _NoRule((-INF, INF))
+
+
 def _of(t: torch.Tensor) -> Interval:
     if t.numel() == 0:
         return (0.0, 0.0)
@@ -105,9 +113,11 @@ def _linear_bound(x: Interval, w: torch.Tensor, b: Optional[torch.Tensor]) -> In
 class Bounds:
     """Static bounds for every value of a program, plus bounds of hidden intermediates per node."""
 
-    def __init__(self, values: Dict[int, Interval], hidden: Dict[int, Dict[str, Interval]]):
+    def __init__(self, values: Dict[int, Interval], hidden: Dict[int, Dict[str, Interval]],
+                 no_rule: Optional[Dict[int, str]] = None):
         self.values = values
         self.hidden = hidden
+        self.no_rule = no_rule if no_rule is not None else {}   # id(node) -> why it has no bound
 
     def of(self, v) -> Interval:
         """The static bound of a value; unbounded when none was derived.
@@ -121,13 +131,18 @@ class Bounds:
         return self.values.get(id(v), UNBOUNDED)
 
 
-def propagate(prog: Program, input_box: Sequence[Interval], shapes: Dict[int, Tuple[int, ...]]) -> Bounds:
+def propagate(prog: Program, input_box: Sequence[Interval], shapes: Dict[int, Tuple[int, ...]],
+              widen: Optional[Callable] = None) -> Bounds:
     """Interval of every value, from the input box and the stored weights.
 
-    ``shapes`` maps id(value) to its concrete shape for the run (reductions need counts)."""
+    ``shapes`` maps id(value) to its concrete shape for the run (reductions need counts).
+    ``widen(node, interval, input_shapes, out_shape)``, when given, returns each op's interval
+    widened by the rounding error the computation may add (declared range proofs,
+    rangecheck/declared.py); hidden intermediates are widened with the node's rule too."""
     env: Dict[int, Interval] = {}
     data: Dict[int, torch.Tensor] = {}
     hidden: Dict[int, Dict[str, Interval]] = {}
+    no_rule: Dict[int, str] = {}
     for v, box in zip(prog.inputs, input_box):
         env[id(v)] = box
     for p in prog.params:
@@ -140,13 +155,19 @@ def propagate(prog: Program, input_box: Sequence[Interval], shapes: Dict[int, Tu
         shp = [None if x is None else shapes.get(id(x)) for x in node.inputs]
         try:
             out, hid = _rule(node, ins, ws, shp, shapes.get(id(node.output)))
-        except Exception:  # a rule that cannot handle a corner case proves nothing
+        except Exception as exc:  # a rule that cannot handle a corner case proves nothing
             out, hid = UNBOUNDED, {}
+            no_rule[id(node)] = f"its interval rule raised {type(exc).__name__}"
+        if isinstance(out, _NoRule):
+            no_rule[id(node)] = "no interval rule for this op"
+        if widen is not None:
+            out = widen(node, out, shp, shapes.get(id(node.output)))
+            hid = {k: widen(node, v, shp, shapes.get(id(node.output))) for k, v in hid.items()}
         for o in node.outputs:
             env[id(o)] = out
         if hid:
             hidden[id(node)] = hid
-    return Bounds(env, hidden)
+    return Bounds(env, hidden, no_rule)
 
 
 def _rule(node: Node, ins: List[Optional[Interval]], ws, shp, out_shape):
@@ -327,7 +348,7 @@ def _rule(node: Node, ins: List[Optional[Interval]], ws, shp, out_shape):
         s = mag(q) * mag(k) * d * abs(sc)
         n = shp[1][-2]
         return v, {"q k^T * scale": (-s, s), "sum(exp)": (1.0, float(n))}
-    return UNBOUNDED, {}
+    return NO_RULE, {}
 
 
 def _scale_affine(bound: float, w: Optional[Interval], b: Optional[Interval]) -> Interval:

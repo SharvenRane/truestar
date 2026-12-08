@@ -31,7 +31,7 @@ import roundonce_ref as ref  # noqa: E402
 
 RESULTS = os.path.join(ROOT, "docs", "data", "roundonce_results.json")
 CACHE = os.environ.get("ROUNDONCE_CACHE", os.path.join(os.environ.get("TEMP", "/tmp"), "roundonce_cache"))
-FUNCS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
+FUNCS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
 
 
 def save(section: str, data):
@@ -133,7 +133,7 @@ def cmd_small(a):
                    "reference_seconds": round(tref, 1)}
             # native torch in the same dtype, for scale
             fn = {"exp": torch.exp, "log": torch.log, "tanh": torch.tanh, "erf": torch.erf,
-                  "rsqrt": torch.rsqrt, "sigmoid": torch.sigmoid}[name]
+                  "rsqrt": torch.rsqrt, "sigmoid": torch.sigmoid, "expm1": torch.expm1}[name]
             for dev in ("cpu", "cuda"):
                 try:
                     nat = fn(x.to(dev)).cpu().to(torch.float64).numpy()
@@ -158,6 +158,7 @@ THRESH = {
     "erf": [0.0, 3.9192059, -3.9192059, 4.0, -4.0, 1e-4, 1.0, 2.0],
     "rsqrt": [1.0, 4.0, 0.25, 1.1754944e-38, 1.4e-45, 3.4028235e38, 2.0],
     "sigmoid": [0.0, 16.635532, -87.33654, -103.27893, -103.97208, 88.72283, 1e-4],
+    "expm1": [0.0, 0.5, -0.5, 1e-4, 88.72283, -17.32868, -38.0, 0.34657359, 1e-8],
 }
 
 
@@ -290,7 +291,7 @@ def cmd_sweep(a):
 
 def _native(torch, name):
     return {"exp": torch.exp, "log": torch.log, "tanh": torch.tanh, "erf": torch.erf,
-            "rsqrt": torch.rsqrt, "sigmoid": torch.sigmoid}[name]
+            "rsqrt": torch.rsqrt, "sigmoid": torch.sigmoid, "expm1": torch.expm1}[name]
 
 
 def _ulp32(torch, y64):

@@ -85,7 +85,7 @@ tensor core digits and the CRT residues are bounded by construction.
 ## What is proven
 
 T10 in [PROOFS.md](PROOFS.md), Lean core only: the triangle inequality (`dot_abs_le`); the bound on
-every partial sum of a chunk in any order (`partial_le`, over any `Subperm` of the chunk); int32
+every partial sum of a chunk in any order (`partial_le`, over any reordered sublist of the chunk, `PartOf`); int32
 wrapping addition along any reduction tree of a certified chunk returns the exact integer
 (`chunk_int32_exact`); chunk totals added in int64 along any tree are exact within `2**63 - 1`
 (`combine_int64_exact`). The instances check, with `decide`, the constants generated from the Python

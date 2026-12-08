@@ -1,6 +1,6 @@
 """Modal entry for bench_gapinfer.py: installs torchvision, transformers and a JAX venv, then runs it.
 
-    python <research>/tools/modal_gpu.py <worktree> --gpu L4 --script scripts/modal_gapinfer.py -- <bench args>
+    python scripts/modal_gpu.py <worktree> --gpu L4 --script scripts/modal_gapinfer.py -- <bench args>
 """
 
 import os

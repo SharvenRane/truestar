@@ -218,7 +218,7 @@ FWD_DGRAD_TILES = {
         (64, 128, 3, 3, 2, 56, 56): (64, 64, 32, 4, 3, True, False, True),     # l2_3x3s2 L40S 0.068 (G14 entry 0.075)
         # "t16" entries: L40S at 1500 MHz, batch 16, GPU time of a CUDA graph of 20 calls (2026-12-06), the best
         # of 108 tiles on the entry's flags, then every flag on the best 3 to 4 tiles, each checked bitwise equal
-        # to the entry first (reports-fixall/r11s2)
+        # to the entry first
         (128, 128, 3, 3, 1, 28, 28): (64, 64, 32, 4, 3, False, True, True),   # l2_3x3 t16 69.5 us (L40S entry 77.1)
         (128, 256, 3, 3, 2, 28, 28): (64, 64, 32, 4, 3, True, False, True),    # l3_3x3s2 L40S 0.073 (G14 entry 0.080)
         (256, 256, 3, 3, 1, 14, 14): (64, 128, 64, 8, 3, False, True, True),   # l3_3x3 t16 78.8 us (L40S entry 81.9)
@@ -1187,7 +1187,7 @@ _PLAN_MAX = 4096             # signatures kept; a process that sees more starts 
 # A call's arguments as given (tensor geometry, the other arguments unnormalized, the module switches)
 # -> its plan: one dict lookup instead of normalizing every argument and building _sig keys (measured per
 # call, L40S 1500 MHz, the TF32 l3_3x3 input gradient: 110.6 us with the full key against 104.5 with a
-# ready key, reports-fixall/r11s2/wrapab2.py). Filled only after the full path found or built the plan,
+# ready key). Filled only after the full path found or built the plan,
 # so a hit is a call the full path has answered with that plan; an unhashable argument (a list) takes
 # the full path every time.
 _FAST: dict = {}
@@ -1359,7 +1359,7 @@ class _Plan:
         # A copy into LATE_COPY_BYTES or more of the workspace does hide it: L40S at 1500 MHz, batch 16,
         # event per call, the input gradient of l4_3x3 (9.4 MiB weight and 1.6 MiB cotangent copies)
         # 250.8 -> 247.8 us float32 and 127.0 -> 123.9 TF32, l1_3x3 TF32 (12.8 MiB) 108.5 -> 104.4, while
-        # copies of 5 to 7 MiB measured within 1 us either way (reports-fixall/r11s2/late_ab.txt).
+        # copies of 5 to 7 MiB measured within 1 us either way.
         first = next((i for i, r in enumerate(self.runs) if "out" in r.args), 0)
         late = first if any(r.fn is not _permute_copy for r in self.runs[:first]) else -1
         if late < 0 and first > 0 and n >= LATE_COPY_BYTES:

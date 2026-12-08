@@ -169,8 +169,8 @@ def _cudnn():
 
 
 def environment() -> dict:
-    """The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton,
-    torchvision), driver, platform, CPU, the floating point fusion settings, and GPU 0 (name, compute
+    """The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton
+    and its installed build, torchvision, JAX, jaxlib, JAX plugins, HIP), driver, platform, CPU, the floating point fusion settings, and GPU 0 (name, compute
     capability, SM count, memory in MiB; None without CUDA)."""
     import numpy
 
@@ -193,6 +193,12 @@ def environment() -> dict:
         env["torchvision"] = torchvision.__version__
     except ImportError:
         env["torchvision"] = None
+    from .. import toolchain
+    tc = toolchain.versions()
+    # the full Triton build ("triton-windows 3.7.1.post27": __version__ says 3.7.1 for every post
+    # release), JAX, jaxlib and its plugins, and the ROCm runtime: a change in any can move bits
+    env.update(triton_build=tc["triton"], jax=tc["jax"], jaxlib=tc["jaxlib"], jax_plugins=tc["jax_plugins"],
+               hip=tc["hip"])
     env.update(_fp_fusion())
     env["TRITON_DEFAULT_FP_FUSION"] = os.environ.get("TRITON_DEFAULT_FP_FUSION")
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:

@@ -1,4 +1,4 @@
-"""Round once elementwise math: exp, log, tanh, erf, rsqrt and sigmoid with portable bits.
+"""Round once elementwise math: exp, log, tanh, erf, rsqrt, sigmoid and expm1 with portable bits.
 
 Each function is evaluated in float64 by an algorithm written for Truestar that uses only
 operations IEEE 754 defines as correctly rounded (+ - * /, sqrt, comparisons, selection) plus exact
@@ -32,12 +32,15 @@ measured error bound; see docs/ROUND_ONCE.md for what is proven and what is samp
 
 from __future__ import annotations
 
+import contextlib
 import decimal
 import math
 from fractions import Fraction
 from typing import Dict, Iterable, List, Sequence
 
-FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
+# expm1 added 2026-12-07 (0.4): AdamW's bias correction 1 - b^t is -expm1(t ln b), so without it no
+# same_bits (cross vendor) training program compiled. It comes last: fast_key hashes FUNCTIONS[:4].
+FUNCTIONS = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
 MODES = ("default", "round_once")
 # ops that are already correctly rounded natively; round once mode only asks for the IEEE form
 NATIVE_EXACT = ("neg", "abs", "not", "sqrt", "round32", "rnd_bfloat16", "rnd_float16")
@@ -114,6 +117,7 @@ SIGMOID_SMALL_HI = 2.0 ** -14  # above: the ordinary path (its one float32 hard 
 TANH_CLAMP = 20.0      # tanh(20) is 1 - 8.5e-18: rounds to 1 in float64 and every output format
 TANH_SMALL = 0.5       # below: expm1 series; above: (1 - e^-2a) / (1 + e^-2a)
 ERF_ONE = 4.0          # erfc(4) = 1.5e-8 < half an ulp of 1 in float32 (2.98e-8): erf rounds to 1
+EXPM1_SMALL = 0.5      # below: the expm1 series; above: exp - 1 (no cancellation past 1/2)
 
 
 # ============================================================================ the algorithms
@@ -265,6 +269,33 @@ def erf64(F, x):
     return F.where(nan, x, v)
 
 
+def expm1_64(F, x):
+    """The round once algorithm for expm1 (e^x - 1) in float64: a series below ``EXPM1_SMALL``, exp
+    minus one above.
+
+    For |x| < 1/2 the value is x * sum x^n / (n+1)!, n = 0..19 (the tanh series' coefficients,
+    remainder below 2^-80 relative), so it keeps its digits where e^x - 1 cancels: for x < 0 the
+    terms alternate, but every Horner partial sum stays within [0.78, 1.3] times its leading
+    coefficient, so nothing cancels. From 1/2 on, exp64(x) - 1 loses at most a factor 2.6
+    (x >= 1/2) or 1.6 (x <= -1/2) of exp64's relative error. -inf gives -1, +inf gives +inf
+    (exp64's clamps), x < -38 gives -1 exactly, the sign of zero is kept.
+
+    Args:
+        F: the evaluator (torch, Triton source or numba source) supplying where, floor, div and the
+            other operations, so one description gives every backend the same operation sequence.
+        x: the input, holding float16, bfloat16 or float32 values in float64.
+
+    Returns:
+        e^x - 1 in float64.
+    """
+    nan = F.ne(x, x)
+    xs = F.where(nan, 0.0, x)
+    small = xs * _horner(EXPM1_C, xs)
+    big = exp64(F, xs) - 1.0
+    y = F.where(F.abs(xs) < EXPM1_SMALL, small, big)
+    return F.where(nan, x, y)
+
+
 def rsqrt64(F, x):
     """The round once algorithm for rsqrt in float64: one correctly rounded division of 1 by sqrt(x).
 
@@ -304,7 +335,7 @@ def evaluate(F, name: str, x, patched: bool = True):
 
 
 ALGORITHMS = {"exp": exp64, "log": log64, "tanh": tanh64, "erf": erf64, "rsqrt": rsqrt64,
-              "sigmoid": sigmoid64}
+              "sigmoid": sigmoid64, "expm1": expm1_64}
 
 
 def round64(F, y, fmt: str):
@@ -540,6 +571,23 @@ def sigmoid(x, dtype=None):
     return apply("sigmoid", x, dtype)
 
 
+def expm1(x, dtype=None):
+    """``exp(x) - 1`` rounded once to ``dtype``, with the same bits on every device, accurate where
+    ``exp(x)`` is close to 1.
+
+    Args:
+        x: a float16, bfloat16 or float32 tensor.
+        dtype: the output dtype (float32, float16 or bfloat16); None keeps ``x``'s dtype.
+
+    Returns:
+        The rounded tensor.
+
+    Raises:
+        RoundOnceError: TS1091 for an unsupported output dtype.
+    """
+    return apply("expm1", x, dtype)
+
+
 # ============================================================================ source evaluators
 
 class _Val:
@@ -743,13 +791,14 @@ def triton_source(names: Iterable[str], hip: bool = False, fast: bool = True) ->
         _check_name(n)
     dialect = "hip" if hip else "triton"
     parts = []
-    if fast and any(n in FAST_FUNCTIONS for n in names):
+    active = fast_functions()
+    if fast and any(n in active for n in names):
         parts.append(_SURE_TRITON)
-    if fast and "tanh" in names and "exp" not in names:
-        # the tanh pair takes e^(-2a) from the exp pair
+    if fast and "exp" not in names and ("tanh" in names or ("sigmoid" in names and "sigmoid" in active)):
+        # the tanh and sigmoid pairs take e^(-2a), e^(-x) from the exp pair
         parts.append(_fast_triton("exp").split("\n\n\n@triton.jit\ndef _ro_exp(x):")[0] + "\n")
     for n in names:
-        if fast and n in FAST_FUNCTIONS:
+        if fast and n in active:
             parts.append(_helper(n, dialect, f"_ro_{n}_f64"))
             parts.append(_fast_triton(n))
         else:
@@ -813,14 +862,19 @@ def fast_key() -> str:
     FAST_VERSION alone, so a process that changed FAST_FUNCTIONS (an A/B of the erf pair) reused
     the kernels another FAST_FUNCTIONS had compiled. Memoized per functions, fallback size and
     generator (a patched generator gets a key of its own)."""
-    memo = (tuple(FAST_FUNCTIONS), FAST_VERSION, FALLBACK_SINGLES, _fast_triton, _helper)
+    active = fast_functions()
+    memo = (active, FAST_VERSION, FALLBACK_SINGLES, _fast_triton, _helper,
+            tuple(fast_bound(n) for n in active))
     k = _FAST_KEY.get(memo)
     if k is None:
         import hashlib
         h = hashlib.sha256()
+        # the four default pairs, and an opt in pair (FAST_OPT_IN) when it is active; with the
+        # default settings the hashed text is the one from before the opt in pairs existed
+        hashed = list(FUNCTIONS[:4]) + [n for n in FAST_OPT_IN if n in active]
         for hip in (False, True):
-            h.update(triton_source(FUNCTIONS[:4], hip=hip).encode())
-        k = _FAST_KEY[memo] = f"v{FAST_VERSION};{','.join(sorted(FAST_FUNCTIONS))};fb{FALLBACK_SINGLES};{h.hexdigest()[:16]}"
+            h.update(triton_source(hashed, hip=hip).encode())
+        k = _FAST_KEY[memo] = f"v{FAST_VERSION};{','.join(sorted(active))};fb{FALLBACK_SINGLES};{h.hexdigest()[:16]}"
     return k
 
 
@@ -875,6 +929,60 @@ FAST_LOG_SPLIT = 4        # terms of Q from z^4 on in float32
 # (docs/ROUND_ONCE.md, "Certified float32 pairs").
 FAST_BOUND = {"exp": 2.0 ** -43, "log": 2.0 ** -42, "erf": 2.0 ** -42, "tanh": 2.0 ** -42}
 FAST_FUNCTIONS = ("exp", "log", "erf", "tanh")
+# Derived certificate constants (kernel/pairbound.py, docs/ROUND_ONCE.md "Derived bounds"): for each
+# pair a proven bound D on |h + l - f(x)| / |f(x)| over its certified range, widened for the
+# certificate's own rounding (pairbound.cert_bound). pairbound.RECORDED holds D; the slow tests of
+# tests/test_pairbound.py derive it again. The measured FAST_BOUND entries above are each at least
+# DERIVED_CERT, so the default certificate is covered by the derivation too.
+DERIVED_CERT = {"exp": 2.1316282072803006e-14, "log": 7.105427357601002e-14, "erf": 4.263256414560601e-14, "tanh": 7.105427357601002e-14, "rsqrt": 4.263256414560601e-14, "sigmoid": 5.684341886080802e-14}
+# rsqrt and sigmoid have no measured bound: their certificate constant is the derived one
+FAST_BOUND.update({"rsqrt": DERIVED_CERT["rsqrt"], "sigmoid": DERIVED_CERT["sigmoid"]})
+# pairs that exist but are not in FAST_FUNCTIONS: no exhaustive GPU sweep of their source is on record
+FAST_OPT_IN = ("rsqrt", "sigmoid")
+BOUND_MODES = ("measured", "derived")
+PAIR_MODES = ("default", "all")
+
+
+def bounds_mode() -> str:
+    """TRUESTAR_RO_BOUNDS: 'measured' (default, FAST_BOUND) or 'derived' (DERIVED_CERT)."""
+    import os
+    m = os.environ.get("TRUESTAR_RO_BOUNDS", "") or "measured"
+    if m not in BOUND_MODES:
+        raise RoundOnceError("TS1090", f"TRUESTAR_RO_BOUNDS={m!r}: use one of {', '.join(BOUND_MODES)}")
+    return m
+
+
+def fast_bound(name: str) -> float:
+    """The certificate constant of a fast pair under the current TRUESTAR_RO_BOUNDS."""
+    return DERIVED_CERT[name] if bounds_mode() == "derived" else FAST_BOUND[name]
+
+
+def fast_functions() -> tuple:
+    """FAST_FUNCTIONS, plus FAST_OPT_IN when TRUESTAR_RO_PAIRS=all."""
+    import os
+    m = os.environ.get("TRUESTAR_RO_PAIRS", "") or "default"
+    if m not in PAIR_MODES:
+        raise RoundOnceError("TS1090", f"TRUESTAR_RO_PAIRS={m!r}: use one of {', '.join(PAIR_MODES)}")
+    fs = tuple(FAST_FUNCTIONS)
+    if m == "all":
+        fs += tuple(n for n in FAST_OPT_IN if n not in fs)
+    return fs
+
+
+@contextlib.contextmanager
+def fast_settings(bounds: Dict[str, float] = None, functions: Iterable[str] = None):
+    """Within the block, FAST_BOUND entries replaced by ``bounds`` and FAST_FUNCTIONS by
+    ``functions`` (each left as is when None); restored afterwards."""
+    global FAST_BOUND, FAST_FUNCTIONS
+    old = FAST_BOUND, FAST_FUNCTIONS
+    try:
+        if bounds:
+            FAST_BOUND = {**FAST_BOUND, **bounds}
+        if functions is not None:
+            FAST_FUNCTIONS = tuple(functions)
+        yield
+    finally:
+        FAST_BOUND, FAST_FUNCTIONS = old
 FAST_VERSION = "4"      # in the cache key of round once Triton kernels (compiler._key_text)
 # float32 inputs certified at all: exp keeps a normal float32 result (no subnormal output, no
 # overflow); log takes normal positive inputs. Below EXP_ZERO exp is +0, above EXP_INF +inf.
@@ -978,7 +1086,7 @@ def _fast_triton(name: str) -> str:
             "@triton.jit",
             "def _ro_exp(x):",
             "    h, l, k, live = _ro_exp_pair(x)",
-            f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['exp'])})",
+            f"    ok = live & _ro_sure(h, l, {L(fast_bound('exp'))})",
             "    ki = k.to(tl.int32)",
             "    k1 = ki >> 1",
             "    k2 = ki - k1",
@@ -1074,7 +1182,7 @@ def _fast_triton(name: str) -> str:
             "@triton.jit",
             "def _ro_log(x):",
             "    h, l, live = _ro_log_pair(x)",
-            f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['log'])})",
+            f"    ok = live & _ro_sure(h, l, {L(fast_bound('log'))})",
             "    xf = x.to(tl.float32)",
             "    one = xf == 1.0",
             "    zero = xf == 0.0",
@@ -1096,6 +1204,10 @@ def _fast_triton(name: str) -> str:
         return _fast_triton_erf()
     if name == "tanh":
         return _fast_triton_tanh()
+    if name == "rsqrt":
+        return _fast_triton_rsqrt()
+    if name == "sigmoid":
+        return _fast_triton_sigmoid()
     raise ValueError(f"internal error: no fast Triton function {name!r}")
 
 
@@ -1243,7 +1355,7 @@ def _fast_triton_erf() -> str:
         "@triton.jit",
         "def _ro_erf(x):",
         "    h, l, live = _ro_erf_pair(x)",
-        f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['erf'])})",
+        f"    ok = live & _ro_sure(h, l, {L(fast_bound('erf'))})",
         "    xf = x.to(tl.float32)",
         "    a = tl.abs(xf)",
         "    one = (a >= 4.0) & (a == a)",
@@ -1317,7 +1429,7 @@ def _fast_triton_tanh() -> str:
         "@triton.jit",
         "def _ro_tanh(x):",
         "    h, l, live = _ro_tanh_pair(x)",
-        f"    ok = live & _ro_sure(h, l, {L(FAST_BOUND['tanh'])})",
+        f"    ok = live & _ro_sure(h, l, {L(fast_bound('tanh'))})",
         "    xf = x.to(tl.float32)",
         "    a = tl.abs(xf)",
         "    one = (a >= 10.0) & (a == a)",
@@ -1326,6 +1438,104 @@ def _fast_triton_tanh() -> str:
         "    y = tl.where(xf < 0.0, -y, y)",
         "    ok = ok | one",
         *_fallback("tanh"),
+        "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+        "    return yb.to(tl.float32, bitcast=True)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------- rsqrt and sigmoid pairs
+# Opt in (docs/ROUND_ONCE.md, "Derived bounds"): not in the default FAST_FUNCTIONS until an exhaustive
+# GPU sweep of their source is on record. Their certificate constants are derived bounds
+# (kernel/pairbound.py); there is no measured bound for them.
+
+def _fast_triton_rsqrt() -> str:
+    L = _lit32
+    lines = [
+        "@triton.jit",
+        "def _ro_rsqrt_pair(x):",
+        "    # rsqrt(x) = (h + l) 2^-j for x = m 4^j, m in [1, 4), x a positive normal float32",
+        "    xf = x.to(tl.float32)",
+        "    live = (xf >= 1.1754943508222875e-38) & (xf < float('inf'))",
+        "    xs = tl.where(live, xf, 1.0)",
+        "    b = xs.to(tl.int32, bitcast=True)",
+        "    ex = ((b >> 23) & 0xFF) - 127",
+        "    j = ex >> 1",
+        "    m = ((b & 0x7FFFFF) | ((ex - 2 * j + 127) << 23)).to(tl.float32, bitcast=True)",
+        # y = RN(1 / RN(sqrt m)), then eps = 1 - m y^2 from the exact square of y
+        "    sq = tl.math.sqrt_rn(m)",
+        "    y = tl.math.div_rn(1.0, sq)",
+        "    yy = y * y",
+        "    yye = tl.fma(y, y, -yy)",
+        "    t = tl.fma(-m, yy, 1.0)",
+        "    t = tl.fma(-m, yye, t)",
+        # 1/sqrt(m) = y (1 - eps)^(-1/2) = y (1 + eps/2 + 3 eps^2/8 + ...), |eps| < 2^-21
+        "    c = t * tl.fma(t, 0.375, 0.5)",
+        "    l0 = y * c",
+        "    h = y + l0",
+        "    l = l0 - (h - y)",
+        "    return h, l, j, live",
+        "",
+        "",
+        "@triton.jit",
+        "def _ro_rsqrt(x):",
+        "    h, l, j, live = _ro_rsqrt_pair(x)",
+        f"    ok = live & _ro_sure(h, l, {L(fast_bound('rsqrt'))})",
+        # 0, negative, subnormal, inf and NaN inputs take the float64 helper
+        "    y = h * ((127 - j) << 23).to(tl.float32, bitcast=True)",
+        *_fallback("rsqrt"),
+        "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
+        "    return yb.to(tl.float32, bitcast=True)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+FAST_SIGMOID_LO, FAST_SIGMOID_HI = -87.0, 32.0   # certified: a normal result; above 32 it rounds to 1
+FAST_SIGMOID_ZERO = -104.0                       # sigmoid(x) < e^x < 2^-150 here: +0
+
+
+def _fast_triton_sigmoid() -> str:
+    L = _lit32
+    excl = " & ".join(f"(xf != {L(xin)})" for xin, _ in EXCEPTIONS.get("sigmoid", ()))
+    lines = [
+        "@triton.jit",
+        "def _ro_sigmoid_pair(x):",
+        "    # sigmoid(x) = (h + l) 2^-k = 2^-k / (2^-k + e^(-x) 2^-k), e^(-x) = (eh + el) 2^k from the exp pair",
+        "    xf = x.to(tl.float32)",
+        "    a = tl.abs(xf)",
+        # the float64 sequence's small x path and its EXCEPTIONS input take the float64 helper
+        f"    live = (xf >= {L(FAST_SIGMOID_LO)}) & (xf <= {L(FAST_SIGMOID_HI)}) & "
+        f"((a < {L(SIGMOID_SMALL_LO)}) | (a >= {L(SIGMOID_SMALL_HI)}))" + (f" & {excl}" if excl else ""),
+        "    xs = tl.where(live, xf, 0.0)",
+        "    eh, el, ek, elive = _ro_exp_pair(-xs)",
+        "    ki = ek.to(tl.int32)",
+        "    c = ((127 - ki) << 23).to(tl.float32, bitcast=True)",
+        # d = 2^-k + eh + el as a pair: two sum of (c, eh), its error plus el rounded once
+        "    dh = c + eh",
+        "    bb = dh - c",
+        "    de = (c - (dh - bb)) + (eh - bb) + el",
+        # 1 / d as a pair: exact remainder of the correctly rounded quotient
+        "    qh = tl.math.div_rn(1.0, dh)",
+        "    r = tl.fma(-qh, dh, 1.0)",
+        "    r = tl.fma(-qh, de, r)",
+        "    ql = tl.math.div_rn(r, dh)",
+        "    h = qh + ql",
+        "    l = ql - (h - qh)",
+        "    return h, l, ki, live",
+        "",
+        "",
+        "@triton.jit",
+        "def _ro_sigmoid(x):",
+        "    h, l, ki, live = _ro_sigmoid_pair(x)",
+        f"    ok = live & _ro_sure(h, l, {L(fast_bound('sigmoid'))})",
+        "    y = h * ((127 - ki) << 23).to(tl.float32, bitcast=True)",
+        "    xf = x.to(tl.float32)",
+        f"    one = xf > {L(FAST_SIGMOID_HI)}",
+        f"    zero = xf <= {L(FAST_SIGMOID_ZERO)}",
+        "    y = tl.where(one, 1.0, y)",
+        "    y = tl.where(zero, 0.0, y)",
+        "    ok = ok | one | zero",
+        *_fallback("sigmoid"),
         "    yb = tl.where(y != y, 0x7FC00000, y.to(tl.int32, bitcast=True))",
         "    return yb.to(tl.float32, bitcast=True)",
     ]

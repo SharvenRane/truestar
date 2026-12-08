@@ -33,7 +33,7 @@ from typing import Dict, Optional
 import numpy as np
 
 from . import checks as checks_mod
-from . import ir, projcheck, reference, tune, verify
+from . import checksums, ir, projcheck, reference, tune, verify
 from .. import progress as _progress
 
 CODEGEN_VERSION = "27"  # 3: contraction tiles and split K (main); 4: strided loads, conv and window shapes; 5: sentinels in the conv and window shapes; 6: batch axes folded into contraction rows; 7: deterministic K chunks (det_k_chunk); 8: deterministic attention spells out its fused multiply adds; 9: deterministic contractions start their K sum from an opaque zero (triton_backend._acc_zero); 10: every contraction and implicit GEMM convolution does, in the default mode too, and Metal sources turn FP contraction off; 11: the sprint 1 merge (round32 for fused CPU float32 values, rnd_bfloat16 and rnd_float16 inline roundings, twin contractions and row statistic prologues, the frozen K walk buckets, folded grouped query decode, attention log sum exp output, 512 element pointwise tiles, unrolled short reductions); 12: one split KV chunk rule for every mode (decode_kv_chunk) and the chunk merge kernel of the decode attention; 13: strided loads compute in the kernel's math dtype (float64 islands read through a concatenation); 14: every contraction takes the deterministic K walk (batch invariant rows in the default mode); 15: contraction kernels with several outputs of one product (the optimizer update in the weight gradient epilogue) and the programmatic dependent launch header (TRUESTAR_PDL); 16: cross vendor exact kernels (portable tensor cores on AMD integer matrix instructions, round once attention); 17: half precision contractions sum K in deterministic chunks (HALF_K_CHUNK), decode rows split along them, twins too; split KV decodes run whole leaves per program, KV_LEAF and KV_ALL; 18: float32 attention products as three float16 tensor core products (x3); 19: max and min (elementwise, reductions, max pool windows, Lumen tiles) propagate NaN (a development branch; 19 in merge order after decode03's 17 and attn03's 18); 21: a row reduction over a symbolic size of at most UNROLL_MAX terms is written out first to last at run time, as the static kernel of that size is (triton_backend.unrolled_when_short; 21 in merge order after attn03b's 20); 22: a float32 exp of a kernel expression forms x log2 e with log2 e in two float32 parts (triton_backend.EXP_SOURCE: no one way lean from log2 e rounded to float32); 23: a float64 contraction (a float64 island of a float32 program) dots float64 operands into a float64 accumulator, one program along K (triton_backend ContractionPlan.f64, a development branch; 23 in merge order after expcodegen's 22); 24: a launch over tensors past 2**31 elements runs the wide form of its program, int64 strides and program indices (triton_backend.widen, a development branch; narrow programs unchanged); 25: a tap mode implicit GEMM conv addresses and masks its A tile per tile row (triton_conv.ROW_OPERAND; same bits, a new source under the same kernel text, and the conv tiles are tuned again for it); 26: K chunk contractions take tk_addr and FUSE, the split K merge fused into the main kernel by the last program of each tile (triton_backend.splitk_tickets; FUSE 0 keeps kern_splitk, the same bits); 27: float32 split product attention takes 64 row forward tiles and 32 key, one stage backward tiles (the same bits, new launch defaults) (26 and 27 in merge order after the tap conv's 25)
@@ -239,12 +239,18 @@ def _key_text(ck: ir.Kernel, be: str, opts: Dict) -> str:
         text += f"\nshared_loop=v{SHARED_LOOP_VERSION}"
     if be == "triton" and opts.get("math") == "round_once":
         from . import roundonce
-        if roundonce.FAST_FUNCTIONS:
+        if roundonce.fast_functions():
             # certified float32 pairs (roundonce.FAST_FUNCTIONS): another program with the same bits;
             # a cached float64 only program is not reused, so the speed reaches warm caches. The key
             # names the fast functions and hashes the generated helpers (roundonce.fast_key), so a
             # program built under another FAST_FUNCTIONS or fallback is never reused
             text += f"\nro_fast={roundonce.fast_key()}"
+    if opts.get("half_tables"):
+        from . import halftable
+        # half tables (kernel/halftable.py): another program with the same bits
+        text += f"\nhalf_tables=v{halftable.VERSION}"
+        if be == "triton":
+            text += f"\nht_read=v{halftable.TRITON_READ_VERSION}"
     if be == "numba":
         from . import cpu_backend   # not cpu_wide: it imports numba (TS022 must come from _build)
         # the contraction contract (cpu_backend.acc_mode): version 2, float32 accumulators with one
@@ -420,6 +426,8 @@ def _build(ck: ir.Kernel, backend: str, opts: Dict, key: str) -> _Artifact:
         # write and its import (2 processes, 7 of 300 loads, docs/FLAKY_TESTS.md); the key's file is
         # now created and never replaced, and a program that finds another one there gets a file of its own.
         stats.misses += 1
+        _progress.stage("cold_compile", f"compiling new kernels ({backend}); the first run on a cold cache takes "
+                        f"longer, later runs reuse them from {cache_dir()}")
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(src, encoding="utf-8")
         if not _create(tmp, path, src) and not _same_text(path, src):
@@ -1633,7 +1641,7 @@ class CompiledKernel:
         except AttributeError:
             return self(*args, _chk=_chk)
         L = self._fast.get(sig)
-        if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or                 getattr(_tls, "collect", None) is not None or                 ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) or                 any([type(v) is not T for v in args]):
+        if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or                 getattr(_tls, "collect", None) is not None or                 ((verify.verify_mode() == "all" or _later_checks()) if _env is None else (_env[0] == "all" or _env[2])) or                 any([type(v) is not T for v in args]):
             return self(*args, _chk=_chk)
         go = L.go
         if go is None:
@@ -1683,6 +1691,7 @@ class CompiledKernel:
                 else:
                     L.verified = True
                 mode = "off"
+        judged = False
         if mode == "all" or (mode == "first" and not L.verified):
             # a different launch config is a different binary, so it is verified on its own
             vkey = _vkey(self.key, L, sig, got, self.art.backend)
@@ -1695,14 +1704,29 @@ class CompiledKernel:
                 self.verify_seconds += time.perf_counter() - t
                 _verified.add(vkey)
                 _checked_errors[vkey] = getattr(self, "checked_error", None)
+                judged = True
             elif getattr(self, "checked_error", None) is None:
                 self.checked_error = _checked_errors.get(vkey)
             L.verified = True
         elif mode == "first":
             self._sample_later(got, outs, L)
+        if not judged and checksums.enabled():
+            self._checksum_call(got, outs, True)
         if len(outs) == 1:
             return next(iter(outs.values()))
         return outs
+
+    def _checksum_call(self, got: Dict, outs: Dict, inputs_intact: bool) -> None:
+        """TRUESTAR_CHECKSUMS (opt in, kernel/checksums.py): the GEMM checksums and the softmax and
+        layer norm tripwires of a call its float64 check did not judge. They read the inputs and
+        outputs only. ``inputs_intact``: False when the launch wrote over one of its inputs (then
+        only the checks that read the output alone run). A breach raises its coded error."""
+        t = time.perf_counter()
+        try:
+            checksums.check_call(self.kernel, got, outs, tf32=bool(self.opts.get("allow_tf32")),
+                                 inputs_intact=inputs_intact)
+        finally:
+            self.__dict__["checksum_seconds"] = self.__dict__.get("checksum_seconds", 0.0) + time.perf_counter() - t
 
     def _sample_later(self, got: Dict, outs: Dict, L) -> None:
         """TRUESTAR_VERIFY_SAMPLE (opt in, kernel/projcheck.py): a later call of a verified GEMM shaped
@@ -1767,7 +1791,7 @@ class CompiledKernel:
         L = self._fast.get(sig)
         if L is None or not L.verified or (_chk is None and (_m[1] if (_m := self.__dict__.get("_checks_memo")) is not None else self.checks)) or \
                 getattr(_tls, "collect", None) is not None or \
-                ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) or \
+                ((verify.verify_mode() == "all" or _later_checks()) if _env is None else (_env[0] == "all" or _env[2])) or \
                 any([type(v) is not T for v in args]):
             return self._into_slow(js, args, _chk, multi)
         into = L.into
@@ -1870,6 +1894,7 @@ class CompiledKernel:
         if self.checks and _chk is None:
             raise TypeError(f"[TS2211] kernel {self.name} was compiled with checks; pass the flag buffer as _chk")
         outs = self._run_triton(got, L, targets) if _chk is None else self._run_triton(got, L, targets, _chk)
+        judged = False
         if mode == "all" or (mode == "first" and not L.verified):
             if check:
                 t = time.perf_counter()
@@ -1877,12 +1902,16 @@ class CompiledKernel:
                 self.check(seen, outs, L.env_user)
                 self.verify_seconds += time.perf_counter() - t
                 _verified.add(vkey)
+                judged = True
             L.verified = True
         elif mode == "first" and col is None and not any(
                 isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() in bases for v in got.values()):
             # a GEMM never writes over its own input (memory planner: elementwise kernels only), so the
             # inputs are the values the launch read
             self._sample_later(got, outs, L)
+        if not judged and checksums.enabled():
+            self._checksum_call(got, outs, not any(
+                isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() in bases for v in got.values()))
         return outs if multi else out
 
     def tolerance(self, env: Dict[str, int]) -> float:
@@ -2013,7 +2042,7 @@ class CompiledKernel:
             refs = reference.run_reference_torch(self.kernel, inputs, dev)
 
             def mag():
-                mk = verify.magnitude_kernel(self.kernel)
+                mk = verify.magnitude_kernel(self.kernel, self.tolerances(env), tf32=bool(self.opts.get("allow_tf32")))
                 return None if mk is None else reference.run_reference_torch(mk, inputs, dev)
             def rounded():
                 return _derived_runs(self.kernel, {n: _to_f64(v) for n, v in inputs.items()},
@@ -2034,7 +2063,7 @@ class CompiledKernel:
         np_out = {n: _to_f64(v) for n, v in outs.items()}
 
         def mag_np():
-            mk = verify.magnitude_kernel(self.kernel)
+            mk = verify.magnitude_kernel(self.kernel, self.tolerances(env), tf32=bool(self.opts.get("allow_tf32")))
             return None if mk is None else reference.run_reference(mk, np_in)
         def rounded_np():
             return _derived_runs(self.kernel, np_in, refs)
@@ -2223,7 +2252,7 @@ class CompiledKernel:
         plan = None if L is None else L.cpu_lean
         # a plan exists only for a kernel without compiled in checks (_cpu_lean_plan)
         if plan is None or not L.verified or getattr(_tls, "collect", None) is not None \
-                or ((verify.verify_mode() == "all" or projcheck.sample_rate() > 0) if _env is None else (_env[0] == "all" or _env[2])) \
+                or ((verify.verify_mode() == "all" or _later_checks()) if _env is None else (_env[0] == "all" or _env[2])) \
                 or any([type(v) is not T for v in args]):
             if L is not None and plan is None and L.verified:
                 L.cpu_lean = self._cpu_lean_plan(L)
@@ -2266,6 +2295,7 @@ class CompiledKernel:
             shape = tuple(a.size if isinstance(a.size, int) else env[a.size.name] for a in co.axes)
             outs.append((shape if shape else (1,), np.float64 if o.dtype == "float64" else np.float32, bool(shape)))
         syms = tuple(env[s.name] for s in sorted(self.ck.symbols(), key=lambda s: s.name))
+        syms += tuple(getattr(self.art.module, "TS_HALF_TABLES", ()))   # half tables follow the sizes
         from . import cpu_threads     # workqueue layer: concurrent launches take one lock (TS1835)
         return pos, outs, syms, cpu_threads.locked(self.art.module.kern), _from_numpy()
 
@@ -2295,6 +2325,7 @@ class CompiledKernel:
         args = [arrays[b.name] for b in sorted(self.ck.inputs, key=lambda b: b.name)]
         args += [outs_np[o.name] for o in self.ck.outputs]
         args += [env[s.name] for s in sorted(self.ck.symbols(), key=lambda s: s.name)]
+        args += list(getattr(self.art.module, "TS_HALF_TABLES", ()))   # half tables (kernel/halftable.py)
         words = None
         if chk is not None:
             words = np.zeros(checks_mod.WORDS, dtype=np.int32)
@@ -2549,10 +2580,18 @@ def _cuda_device() -> int:
 def _call_env(mode: Optional[str] = None) -> tuple:
     """What a kernel launch reads from the process environment, read once for a whole program call
     (compiler/runtime.py passes it to run_args): (TRUESTAR_VERIFY's mode, TRUESTAR_LUMEN on,
-    TRUESTAR_VERIFY_SAMPLE above 0: later calls of verified kernels take ``__call__`` to be sampled).
+    TRUESTAR_VERIFY_SAMPLE above 0 or TRUESTAR_CHECKSUMS on: later calls of verified kernels take
+    ``__call__`` to be sampled or checked).
     ``mode``: the verify mode when the caller has already read it."""
     from . import library
-    return (verify.verify_mode() if mode is None else mode, library._lumen_requested(), projcheck.sample_rate() > 0)
+    return (verify.verify_mode() if mode is None else mode, library._lumen_requested(), _later_checks())
+
+
+def _later_checks() -> bool:
+    """A check of later calls is asked for: TRUESTAR_VERIFY_SAMPLE above 0 (kernel/projcheck.py) or
+    TRUESTAR_CHECKSUMS on (kernel/checksums.py). Later calls of verified kernels then take
+    ``__call__``, which runs them; with both off the bound launches run as before."""
+    return projcheck.sample_rate() > 0 or checksums.enabled()
 
 
 def _bind_launch(ck: "CompiledKernel", L: "_Launch", sig: tuple):
@@ -3323,8 +3362,8 @@ def _f32_x3(ck, opts) -> bool:
 def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
             tune: Optional[bool] = None, deterministic: bool = False, checks=None,
             check_loads: Optional[Dict[str, tuple]] = None, library: bool = False,
-            order_free: bool = False, math: str = "default", portable_tensor_cores: bool = False,
-            policy_invariant: bool = False, **hidden) -> CompiledKernel:
+            order_free=False, math: str = "default", portable_tensor_cores: bool = False,
+            policy_invariant: bool = False, half_tables=None, **hidden) -> CompiledKernel:
     """Compile kernel k for backend 'cuda' (Triton), 'rocm' (Triton on an AMD GPU), 'cpu'
     (numba) or 'metal' (Metal Shading Language compiled at run time on macOS, docs/METAL.md).
 
@@ -3346,7 +3385,7 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     GPU model, driver, Truestar, Triton and PyTorch versions give the same output bits in every
     call and every process, with the tune cache cold, warm, cleared or written by an older version,
     and with tuning on or off. No kernel uses atomics; split K adds partials in a fixed order; and
-    no choice that can change bits is made by a timing (since 2026-12-03, R21-H4): tuning times
+    no choice that can change bits is made by a timing (since 2026-12-03): tuning times
     only parameters that keep the summation order (triton_backend.ORDER_FREE, each pick checked
     bitwise against the default, a cached pick with another order refused), the order setting
     parameters are the default's, a rule of the shapes and the GPU's SM count, and the library
@@ -3365,6 +3404,10 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     docs/ORDER_FREE_SUM.md): the same float32 bits for any block size, order, split or SM count,
     so such a kernel is tuned even when deterministic. Contractions and attention keep their sums
     (tensor core inner loops; the result's order_free dict says which way a kernel went).
+    order_free="binned" rewrites them into the binned variant (bsum) instead: one pass and no
+    anchor, the exact sum of the float32 terms rounded once, with other bits than osum in general
+    (docs/ORDER_FREE_SUM.md, binned variant). Generated for 'cpu', 'cuda' and 'rocm'; refused on
+    'metal' (TS1083). Anything else than False, True or "binned" is refused (TS1082).
 
     math: "default" (native exp, log, tanh, erf, rsqrt, sigmoid) or "round_once": each of those is
     evaluated in float64 by Truestar's own correctly rounded operation sequence and rounded once to
@@ -3374,6 +3417,15 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     (Triton). Refused, never silently downgraded (Metal has a round once form since 2026-11-25): an
     unknown mode (TS1090), float64 buffers (TS1091), ops without a round once form (TS1092) and a
     loop shape function without one (TS1093).
+
+    half_tables (opt in, with math="round_once"): a round once function whose input is a float16
+    or bfloat16 value (a load of such a buffer, or rnd_float16 / rnd_bfloat16) is read from a
+    65,536 entry table built from the float64 sequence (kernel/halftable.py, docs/ROUND_ONCE.md,
+    "16 bit input tables"): the same bits as without it. True or "functions": the functions alone;
+    "expressions": every largest subexpression of one 16 bit value that holds a round once function
+    (GELU, SiLU), its table computed by the backend's own code for it. 'cpu' (numba) and Triton
+    elementwise and row kernels; the result's ``half_tables`` dict says what was tabled. Refused
+    (TS2041): another backend, another math mode, an unknown mode.
 
     portable_tensor_cores: float16, bfloat16 and TF32 dot products (contraction, convolution and
     attention kernels) run as exact tensor core blocks (kernel/tcexact.py, docs/PORTABLE_TC.md):
@@ -3407,8 +3459,11 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
         a CompiledKernel.
     """
     of_note = None
+    if order_free not in (False, True, None, "binned"):
+        from .ordersum import BinnedSumError
+        raise BinnedSumError(f"order_free takes False, True or 'binned', got {order_free!r} (TS1082)")
     if order_free:
-        k, of_note = _order_free_kernel(k)
+        k, of_note = _order_free_kernel(k, binned=order_free == "binned")
     if backend not in _BACKENDS:
         raise ValueError(f"[TS2212] unknown backend {backend!r}; use 'cuda', 'rocm', 'cpu' or 'metal'")
     be = _BACKENDS[backend]
@@ -3416,6 +3471,8 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     roundonce.check_mode(math)
     if math == "round_once":
         roundonce.check_kernel(k, be)
+    from . import halftable
+    ht_mode = halftable.check_request(half_tables, math, be)
     amd = None
     if backend in ("rocm", "hip"):
         from . import rocm
@@ -3441,6 +3498,8 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
         opts["allow_tf32"] = True
     if math == "round_once":
         opts["math"] = "round_once"
+    if ht_mode:
+        opts["half_tables"] = ht_mode
     if portable_tensor_cores:
         from . import tcexact
         if be != "triton":
@@ -3509,6 +3568,7 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
             triton_procs.need()     # enough of them grow the compile workers (triton_procs.GROW_AT)
         elif lib is not True and not _lumen_pool_started:
             _start_lumen_pool()
+    out.half_tables = halftable.note(ck, be, ht_mode, art) if ht_mode else None
     if be == "triton" and amd is None and art.plan is not None and art.plan.kind == "conv":
         from ..lumen import conv as lumen_conv   # the tap conv: the Triton conv's order, same bits
         if lumen_conv.enabled():
@@ -3523,8 +3583,9 @@ def compile(k: ir.Kernel, backend: str = "cuda", allow_tf32: bool = False,
     return out
 
 
-def _order_free_kernel(k: ir.Kernel):
-    """(kernel, note): k with its sums made order free when it is a row reduction kernel."""
+def _order_free_kernel(k: ir.Kernel, binned: bool = False):
+    """(kernel, note): k with its sums made order free when it is a row reduction kernel (binned:
+    the binned variant bsum, else the anchored osum)."""
     from . import triton_backend as tb
     sums = sum(1 for r in k.reduces() if r.op == "sum")
     if not sums:
@@ -3541,14 +3602,17 @@ def _order_free_kernel(k: ir.Kernel):
     if kind != "tile":
         return k, {"applied": False, "sums": sums,
                    "reason": f"loop shape {kind}: only row reductions take order free sums"}
-    new = ir.Kernel(k.name, [ir.Output(o.name, o.axes, ir.to_order_free(o.expr), o.dtype, getattr(o, "vec", 0))
+    new = ir.Kernel(k.name, [ir.Output(o.name, o.axes, ir.to_order_free(o.expr, binned), o.dtype, getattr(o, "vec", 0))
                              for o in k.outputs])
     # the sizes no input dim carries (a reduction over a symbolic batch folded with a static dim,
     # d64xB) are bound from the same rules: before (2026-12-03) the rewrite dropped them and a same
     # bits training step over a dynamic batch failed its first call with a ShapeError
     for nm, rule in (getattr(k, "derived", None) or {}).items():
         new.derive_size(nm, rule)
-    return new, {"applied": True, "sums": sums, "reason": ""}
+    note = {"applied": True, "sums": sums, "reason": ""}
+    if binned:
+        note["variant"] = "binned"     # the anchored note stays as it was (tests compare it whole)
+    return new, note
 
 
 def _sum_lengths(kernel, env: Dict[str, int], cfg=None, art=None) -> Dict[str, tuple]:

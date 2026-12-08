@@ -15,9 +15,12 @@ corruption by replay.
 Truestar training steps are bitwise deterministic (same program, same inputs, same bits), so a
 replayed step that does not reproduce its recorded state hash is either a fault in the recorded run
 or in the machine replaying it; :meth:`TrainReplay.audit` tells the two apart by replaying twice.
+:func:`challenge` replays k steps drawn from the journal's own chained hash (docs/ATTEST.md).
 """
 
+from .challenge import ChallengeReport, challenge, head
 from .machine import (AuditReport, Divergence, ReplayMismatch, ReplayReport, TrainReplay, diff,
                       state_sha)
 
-__all__ = ["AuditReport", "Divergence", "ReplayMismatch", "ReplayReport", "TrainReplay", "diff", "state_sha"]
+__all__ = ["AuditReport", "ChallengeReport", "Divergence", "ReplayMismatch", "ReplayReport", "TrainReplay",
+           "challenge", "diff", "head", "state_sha"]

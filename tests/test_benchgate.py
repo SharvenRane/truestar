@@ -64,10 +64,19 @@ class FakeSmi:
         return ""
 
 
+def _clear_gate_env(monkeypatch):
+    """Unset the gate's variables for one test and give their old values back after it, also when the
+    test sets them in process (benchspec.register_gate_process, called by every gated Row). A bare
+    delenv of an unset name records nothing to undo, so a value set later in the test outlived it and
+    reached every later test of the worker (an unknown TRUESTAR_ name for `truestar switches --strict`)."""
+    for k in (B.GATE_ENV, B.GATE_PIDS_ENV, B.GATE_SCRIPT_ENV, B.PINNED_PID_ENV, B.NONCE_ENV):
+        monkeypatch.setenv(k, "")
+        monkeypatch.delenv(k)
+
+
 @pytest.fixture
 def smi(monkeypatch):
-    monkeypatch.delenv(B.GATE_PIDS_ENV, raising=False)
-    monkeypatch.delenv(B.GATE_ENV, raising=False)
+    _clear_gate_env(monkeypatch)
 
     def install(**kw):
         fake = FakeSmi(**kw)
@@ -176,6 +185,20 @@ def test_a_gated_row_refuses_before_its_first_sample(smi, monkeypatch):
     smi(utils=[50.0])
     with pytest.raises(B.GpuBusy):
         ST.Row(["truestar", "eager"], truestar=["truestar"], max_rounds=2, min_rounds=2, adaptive=False)
+
+
+def test_a_gated_row_test_gives_the_gate_variables_back():
+    """A gated Row registers its process in os.environ (GATE_ENV, GATE_PIDS_ENV). Fails before: the smi
+    fixture deleted the unset names with delenv, which records no undo, so TRUESTAR_BENCH_GATE_PIDS
+    outlived the test and `truestar switches --id --strict` in tests/test_doc_shell_blocks.py later in
+    the same worker refused with TS2402."""
+    names = (B.GATE_ENV, B.GATE_PIDS_ENV)
+    before = {k: os.environ.get(k) for k in names}
+    with pytest.MonkeyPatch.context() as mp:
+        _clear_gate_env(mp)
+        B.register_gate_process()
+        assert os.environ.get(B.GATE_PIDS_ENV)
+    assert {k: os.environ.get(k) for k in names} == before
 
 
 def _tf32(torch, on):

@@ -77,7 +77,24 @@ def test_cast_to_float8_rounds_to_its_grid():
         return ops.cast(x, torch.float8_e4m3fn)
     x = torch.tensor([1.0, 0.3, 500.0, -3.0])
     got = _native(f)(x)
-    assert got.double().tolist() == x.to(torch.float8_e4m3fn).double().tolist() == [1.0, 0.3125, 448.0, -3.0]
+    # in range values round as torch rounds them; 500 saturates to 448 whatever the installed torch does
+    assert got.double().tolist() == [1.0, 0.3125, 448.0, -3.0]
+    assert got[[0, 1, 3]].double().tolist() == x[[0, 1, 3]].to(torch.float8_e4m3fn).double().tolist()
+
+
+def test_float8_e4m3fn_cast_saturates_finite_values_on_every_torch():
+    """Fails before: the cast followed the installed torch, and torch 2.11 gives NaN for |x| >= 464 (older
+    releases gave 448), so the same program had other bits under another torch. The rule is now Truestar's:
+    a finite value saturates to +-448 on both executors, +-inf and NaN give NaN."""
+    from truestar.compiler import CompiledExecutor
+
+    def f(x: Tensor[9, "f32"]):
+        return ops.cast(x, torch.float8_e4m3fn)
+    x = torch.tensor([463.0, 464.0, 500.0, 1e30, -600.0, -3e38, float("inf"), float("-inf"), float("nan")])
+    want = [448.0, 448.0, 448.0, 448.0, -448.0, -448.0]
+    for fn in (_native(f), truestar.native(f, executor=CompiledExecutor("cpu", "float32"))):
+        got = fn(x).double()
+        assert got[:6].tolist() == want and bool(torch.isnan(got[6:]).all())
 
 
 @pytest.mark.parametrize("w", [torch.randn(4, 8, dtype=torch.complex64), torch.ones(4, 8, dtype=torch.int8),
@@ -108,8 +125,8 @@ def test_float8_inputs_widen_exactly_and_a_cast_rounds_to_the_grid():
 
     def f(x: Tensor[4, torch.float8_e4m3fn]):
         return x * 3.0, ops.cast(x * 3.0, torch.float8_e4m3fn)
-    want = (x.double() * 3).tolist(), (x.double() * 3).to(torch.float8_e4m3fn).double().tolist()
-    assert want == ([3.0, 0.9375, 576.0, -9.0], [3.0, 0.9375, 448.0, -9.0])
+    want = (x.double() * 3).tolist(), [3.0, 0.9375, 448.0, -9.0]     # 576 saturates (Truestar's rule)
+    assert want[0] == [3.0, 0.9375, 576.0, -9.0]
     for fn, dt in ((_native(f), torch.float64), (truestar.native(f, executor=CompiledExecutor("cpu", "float32")),
                                                   torch.float32)):
         a, b = fn(x)

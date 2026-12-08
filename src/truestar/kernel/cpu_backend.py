@@ -450,6 +450,105 @@ def _ndivc(a, b, chk):
     return _ndiv(a, b)
 
 '''
+BINNED_MAX_TERMS = (1 << 31) - 1   # kernel/ordersum.BINNED_MAX_TERMS (tests check they match)
+# binned order free sum (kernel/ordersum.py, binned variant): numba helpers, added to a kernel's
+# module only when it has a bsum. State layout: ordersum.STATE_WIDTH int64 entries (BINS bin sums,
+# then the counts of terms, NaN, +inf, -inf, -0.0); tests/test_ordersum_binned.py checks the constants.
+BINNED_SOURCE = """
+BS_BINS = 9
+BS_WIDTH = 14
+BS_MAX_TERMS = 2147483647
+
+
+@numba.njit(inline="always")
+def _bs_add(st, v):
+    # v: a float32 value held in a float64; its exact parts on the fixed bin grids
+    st[9] += 1
+    if v != v:
+        st[10] += 1
+    elif v == math.inf:
+        st[11] += 1
+    elif v == -math.inf:
+        st[12] += 1
+    elif v == 0.0:
+        if math.copysign(1.0, v) < 0:
+            st[13] += 1
+    else:
+        a = abs(v)
+        ee = max(math.frexp(a)[1] + 126, 1)
+        m = np.int64(math.ldexp(a, 150 - ee))
+        p = ee - 1
+        w = m << (p & 31)
+        lo = w & np.int64(4294967295)
+        hi = w >> 32
+        k0 = p >> 5
+        if v < 0:
+            st[k0] -= lo
+            st[k0 + 1] -= hi
+        else:
+            st[k0] += lo
+            st[k0 + 1] += hi
+
+
+@numba.njit(inline="always")
+def _bs_finish(st):
+    if st[10] > 0 or (st[11] > 0 and st[12] > 0):
+        return math.nan
+    if st[11] > 0:
+        return math.inf
+    if st[12] > 0:
+        return -math.inf
+    d = np.zeros(BS_BINS + 1, np.int64)
+    for j in range(BS_BINS):
+        d[j] = st[j]
+    for j in range(BS_BINS):
+        c = d[j] >> 32
+        d[j] -= c << 32
+        d[j + 1] += c
+    neg = d[BS_BINS] < 0
+    if neg:
+        for j in range(BS_BINS + 1):
+            d[j] = -d[j]
+        for j in range(BS_BINS):
+            c = d[j] >> 32
+            d[j] -= c << 32
+            d[j + 1] += c
+    k = -1
+    for j in range(BS_BINS):
+        if d[j] != 0:
+            k = j
+    if k < 0 and d[BS_BINS] == 0:
+        return -0.0 if (st[9] > 0 and st[13] == st[9]) else 0.0
+    if d[BS_BINS] != 0 or d[BS_BINS - 1] >= 2097152:
+        return -math.inf if neg else math.inf
+    dk = d[k]
+    if k == 0 and dk < 16777216:
+        r = math.ldexp(float(dk), -149)
+    else:
+        dk1 = d[k - 1] if k > 0 else np.int64(0)
+        pre = False
+        for j in range(k - 1):
+            if d[j] != 0:
+                pre = True
+        bl = math.frexp(float(dk))[1]
+        x = (dk << 31) | (dk1 >> 1)
+        sh = bl + 7
+        m = x >> sh
+        rem = x & ((np.int64(1) << sh) - 1)
+        half = np.int64(1) << (sh - 1)
+        if rem > half or (rem == half and (pre or (dk1 & 1) != 0 or (m & 1) == 1)):
+            m += 1
+        field = 32 * k + bl - 23
+        if m >= 16777216:
+            m = m >> 1
+            field += 1
+        if field >= 255:
+            return -math.inf if neg else math.inf
+        r = math.ldexp(float(m), field - 150)
+    return -r if neg else r
+
+
+"""
 
 
 class _Gen:
@@ -465,6 +564,8 @@ class _Gen:
         self.tile = tile_enabled()
         self.local: Set[str] = set()   # hoisted buffers written like outputs (emit_hoisted)
         self.uses_shared = False       # calls kernel/cpu_shared.py (emit_shared)
+        self.uses_binned = False       # has a binned order free sum (BINNED_SOURCE)
+        self.binned_sizes: Set[str] = set()   # symbolic lengths of its rows (checked at entry)
         self.uses_mm32 = False         # calls kernel/cpu_mm32.py (emit_shared, float32 contract)
         # (entry, C buffer when C is an argument of kern else "", C's dtype) per call: the
         # entries are one cfunc per C dtype (cpu_mm32.bind)
@@ -494,6 +595,12 @@ class _Gen:
         self.feed_dtype = "float64"    # the padded copy's dtype: float32 under the float32 contract
         self.feed_on = False
         self.feed_done = False
+        # half tables (kernel/halftable.py, opt in): node -> Site read from a 16 bit table
+        self.ht: Dict[Expr, object] = {}
+        self.ht_off = False
+        if opts.get("half_tables"):
+            from . import halftable
+            self.ht = {s.node: s for s in halftable.sites(k, opts["half_tables"])}
 
     def line(self, s):
         self.lines.append("    " * self.ind + s)
@@ -597,6 +704,8 @@ class _Gen:
         if e in self.values:
             v = self.values[e]
             return v() if callable(v) else v   # a hoisted reduction: its buffer at the current loop variables
+        if self.ht and not self.ht_off and e in self.ht:
+            return self.ht_lookup(self.ht[e])
         if isinstance(e, Const):
             if isinstance(e.value, bool):
                 return "True" if e.value else "False"
@@ -911,6 +1020,21 @@ class _Gen:
                 self.vtypes[n] = t
             moved = True
         return moved
+    def ht_lookup(self, site) -> str:
+        """A half table read (kernel/halftable.py): the entry at the 16 bit pattern of the leaf's
+        value. A function table entry is the round once helper's float32 result for that input; an
+        expression table entry is this backend's own code for the node, so the read is the inline
+        value; an expression entry that is NaN is not used, the element is computed inline."""
+        x = self.ex(site.leaf)
+        t = f"_ht{site.slot}[_ht_i_{site.fmt}({x}) & 65535]"
+        if site.kind == "function":
+            return t
+        self.ht_off = True
+        try:
+            inline = self.ex(site.node)
+        finally:
+            self.ht_off = False
+        return f"({t} if {t} == {t} else {inline})"
 
     def strided_load(self, e: Load) -> str:
         """buf[...] where every strided index is exact and in range, else the load's pad value.
@@ -1077,6 +1201,8 @@ class _Gen:
     def emit_reduce(self, r: Reduce, bound: Set[Axis]):
         if r.op == "osum":
             return self.emit_osum(r, bound)
+        if r.op == "bsum":
+            return self.emit_bsum(r, bound)
         con = self.contraction(r)
         if con is not None:
             return self.emit_contraction(r, bound, *con)
@@ -1197,6 +1323,37 @@ class _Gen:
             self.ind -= 1
         acc = self.fresh("acc")
         self.line(f"{acc} = _os_finish({tot}, {emax}, {nan}, {pinf}, {ninf})")
+        self.values[r] = acc
+
+    def emit_bsum(self, r: Reduce, bound: Set[Axis]):
+        """Binned order free sum (kernel/ordersum.py): the body is rounded to float32 and its exact
+        bin parts added to an int64 state in one pass (no anchor), then rounded once. A row longer
+        than BS_MAX_TERMS is refused at run time (TS1082)."""
+        self.uses_binned = True
+        st, n = self.fresh("bs"), self.size(r.axis.size)
+        if isinstance(r.axis.size, int):
+            if r.axis.size > BINNED_MAX_TERMS:
+                from .ordersum import BinnedSumError
+                raise BinnedSumError(f"kernel {self.k.name}: a binned sum over {r.axis.size} terms; at most "
+                                     f"{BINNED_MAX_TERMS} per row (TS1082)")
+        else:
+            self.binned_sizes.add(n)      # checked once at the kernel's entry, outside the parallel loop
+        self.line(f"{st} = np.zeros(BS_WIDTH, np.int64)")
+        inner = bound | {r.axis}
+        lv = self.fresh("r")
+        self.loopvar[r.axis] = lv
+        self.line(f"for {lv} in range({n}):")
+        self.ind += 1
+        saved = dict(self.values)
+        for sub in self.pending([r.body], inner):
+            self.emit_reduce(sub, inner)
+        v = self.fresh("bv")
+        self.line(f"{v} = float(np.float32({self.ex(r.body)}))")
+        self.line(f"_bs_add({st}, {v})")
+        self.values = saved
+        self.ind -= 1
+        acc = self.fresh("acc")
+        self.line(f"{acc} = _bs_finish({st})")
         self.values[r] = acc
 
     # ------------------------------------------------------------------ tiled contractions
@@ -2725,7 +2882,7 @@ def _makes_nan_constant(e: Expr) -> bool:
     return False
 
 
-_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
+_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
 # unary ops whose code is one C library call, moved out of a flat loop by vector_math
 _VECTOR_MATH = ("exp", "erf", "tanh", "expm1", "cos", "sin")
 _GELU_C = 0.7071067811865475   # cpu_vexp.GELU_C: 1 / sqrt(2) in torch's erf GELU
@@ -2840,6 +2997,41 @@ def padded_feed_of(k: Kernel):
     return m, p, ph, pw
 
 
+def half_tables_source(k: Kernel, opts, g: "_Gen") -> str:
+    """Module source that builds the half tables kernel k reads (``TS_HALF_TABLES``, passed to the
+    kernel after its size arguments, in slot order), with each table's SHA256; sets g.ht_slots."""
+    g.ht_slots = []
+    if not g.ht:
+        return ""
+    from . import halftable, roundonce
+    by_slot = {}
+    for s in g.ht.values():
+        by_slot.setdefault(s.slot, s)
+    g.ht_slots = [by_slot[j] for j in range(len(by_slot))]
+    plain = {kk: v for kk, v in opts.items() if kk not in ("half_tables", "checks", "_break")}
+    out = [halftable.INDEX_NUMBA, "from truestar.kernel import halftable as _htm", ""]
+    rows = []
+    for j, s in enumerate(g.ht_slots):
+        if s.kind == "function":
+            t = halftable.function_table(s.node.op, s.fmt, "float32")
+            rows.append(f"    _htm.function_table({s.node.op!r}, {s.fmt!r}, 'float32').numpy(),   # sha256 {t.sha256}")
+            continue
+        sub = _Gen(k, plain)
+        sub.values[s.leaf] = "x"
+        code = sub.ex(s.node)
+        names = sorted({n.op for n in ir.walk(s.node) if isinstance(n, Unary) and n.op in _ROUND_ONCE})
+        src = (HEADER + "\n\n" + roundonce.numba_source(names) + "\n\n"
+               + f"@numba.njit(fastmath=False)\ndef _ht_value(x):\n    return {code}\n\n" + halftable.FILL_NUMBA)
+        leaf_type = "float32" if isinstance(s.leaf, Load) else "float64"
+        text = ir.to_text(s.node)
+        t = halftable.numba_expression_table(src, s.fmt, leaf_type, text)
+        out.append(f"_HT_SRC{j} = {src!r}")
+        rows.append(f"    _htm.numba_expression_table(_HT_SRC{j}, {s.fmt!r}, {leaf_type!r}, {text!r}).numpy(),"
+                    f"   # {t.out_fmt}, sha256 {t.sha256}")
+    out.append("TS_HALF_TABLES = (\n" + "\n".join(rows) + "\n)\n\n")
+    return "\n".join(out) + "\n"
+
+
 def generate(k: Kernel, opts) -> str:
     """The numba source of the 'cpu' backend for a kernel: a fused loop when the outputs allow it,
     else one loop nest per output, with the round once math and shared helpers it uses.
@@ -2859,6 +3051,8 @@ def generate(k: Kernel, opts) -> str:
     args = [b.name for b in sorted(k.inputs, key=lambda b: b.name)]
     args += [o.name for o in k.outputs]
     args += [f"S_{s.name}" for s in sorted(k.symbols(), key=lambda s: s.name)]
+    tables = half_tables_source(k, opts, g)
+    args += [f"_ht{j}" for j in range(len(g.ht_slots))]
     if g.checks:
         args.append("chk")    # int32 flag words (kernel/checks.py)
     feed = padded_feed_of(k) if g.tile and not g.checks and not opts.get("_break") else None
@@ -2876,11 +3070,18 @@ def generate(k: Kernel, opts) -> str:
     else:
         for o in k.outputs:
             g.emit_output(o)
-    body = "\n".join(g.lines)
+    entry = []
+    for n in sorted(g.binned_sizes):
+        entry += [f"    if {n} > BS_MAX_TERMS:",
+                  "        raise ValueError('TS1082: a binned sum takes at most 2**31 - 1 terms per row')"]
+    body = "\n".join(entry + g.lines)
     if g.nan_used:
         head += _NAN_HEADER
         if "_ndivc(" in body:
             head += _NAN_CHECK_HEADER
+    if g.uses_binned:
+        head += BINNED_SOURCE
+    head += tables
     if g.uses_wide:
         head += "from truestar.kernel.cpu_wide import wide as _wide\n\n\n"
     if g.uses_fma32:

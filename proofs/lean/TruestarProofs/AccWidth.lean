@@ -15,7 +15,7 @@ violation). When `A * l1 chunk <= 2^31 - 1`, int32 holds the chunk.
 Proved here (Lean core only):
 * `term_le`, `dot_abs_le`: the triangle inequality `|sum a_k w_k| <= A * sum |w_k|`;
 * `partial_le`: every partial sum the hardware may form inside a chunk (any subset of its terms,
-  in any order: a `Subperm` of the chunk) is bounded by the same `A * l1 chunk`, so a saturating
+  in any order: `PartOf` the chunk) is bounded by the same `A * l1 chunk`, so a saturating
   unit never saturates;
 * `wrap_tree`, `chunk_int32_exact`: int32 wrapping addition along any reduction tree of the
   chunk's products returns the exact integer when `A * l1 chunk <= ACC_INT32_MAX`;
@@ -62,11 +62,15 @@ theorem l1_sublist {l₁ l₂ : List (Int × Int)} (h : l₁.Sublist l₂) : l1 
   induction h with
   | slnil => simp [l1]
   | cons a _ ih => simp only [l1, sumBy_cons] at *; omega
-  | cons₂ a _ ih => simp only [l1, sumBy_cons] at *; omega
+  | cons_cons a _ ih => simp only [l1, sumBy_cons] at *; omega
+
+/-- `part` is some of `chunk`'s terms in some order: a reordering of a sublist of it (Lean core has
+no such relation, so it is spelled out here). -/
+def PartOf (part chunk : List (Int × Int)) : Prop := ∃ l, List.Perm l part ∧ List.Sublist l chunk
 
 /-- **Every partial sum.** Any subset of a chunk's terms, added in any order, stays within
 `A * l1 chunk`. -/
-theorem partial_le (A : Nat) (chunk part : List (Int × Int)) (hs : part.Subperm chunk)
+theorem partial_le (A : Nat) (chunk part : List (Int × Int)) (hs : PartOf part chunk)
     (h : ∀ p ∈ chunk, p.1.natAbs ≤ A) :
     -((A : Int) * l1 chunk) ≤ dot part ∧ dot part ≤ (A : Int) * l1 chunk := by
   obtain ⟨l, hperm, hsub⟩ := hs

@@ -180,15 +180,21 @@ truestar_det,truestar_default,eager,inductor`. `--data-dir` keeps the weights an
 gives one JSON document. The full matrix took 78 s on an idle 5070 Ti and 882 s to 979 s on the T4.
 
 The JSON records the git commit and dirty flag, Truestar, torch, Triton, CUDA runtime, driver, cuDNN,
-numpy, Python and platform, GPU name, compute capability, SM count and memory, the tuning mode and
+numpy, Python and platform, since 0.4 the installed Triton build (`triton_build`, for example
+`triton-windows 3.7.1.post27`: `triton` alone says `3.7.1` for every post release), HIP, JAX, jaxlib
+and JAX plugins, GPU name, compute capability, SM count and memory, the tuning mode and
 budget, `CUBLAS_WORKSPACE_CONFIG`, per arm the deterministic algorithm, cuDNN and TF32 switches, and
 for Truestar arms every launch config with its source (`default`, `tuned`, `cache`, `reused`,
 `pinned`), the library ops and the compile time. Per row: sha256 of every output, of a second call,
 of row 0, and the error against float64.
 
-`compare` exits 1 only when a deterministic float32 row (TF32 off) differs between two files of the
-same Truestar version and commit (TS743), the claim this page states; every other difference is listed
-with its key: environment (TS747), settings (TS745), rows without a claim (TS746: other arms,
+`compare` exits 1 when a deterministic float32 row (TF32 off) differs between two files of the
+same Truestar version and commit (TS743), the claim this page states, and when such a claimed row or
+arm failed on either machine (TS742 on a claimed row: its bits were never compared, so the claim is
+not shown; before 0.4 that exited 0); every other difference is listed
+with its key: environment (TS747; when a claimed row differs and both files record other Triton,
+HIP, torch, CUDA or JAX builds, the TS743 message names them, since the claim is stated for one
+toolchain), settings (TS745), rows without a claim (TS746: other arms,
 deterministic float16, bfloat16 and TF32, files of different Truestar code), rows in one file
 only (TS748), different inputs (TS744). Python: `truestar.fingerprint.run(...)`,
 `truestar.fingerprint.compare_files(a, b)`.

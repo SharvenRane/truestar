@@ -114,8 +114,7 @@ theorem late_group_exact (u : LateUnit) (round : Int → Int) (L : Nat)
       exact cut_id _ _ _ L (by omega) ⟨q, by rw [hv, Int.mul_comm]⟩
     have hcd : (2 : Int) ^ L ∣ c.v := ⟨qc, by rw [hcv, Int.mul_comm]⟩
     have hpd : (2 : Int) ^ L ∣ sumBy Term.v ps :=
-      ⟨n - qc, by rw [Int.mul_sub, Int.mul_comm _ n, Int.mul_comm _ qc, ← hsum, hcv,
-        Int.add_sub_cancel_left]⟩
+      ⟨n - qc, by rw [Int.mul_sub, Int.mul_comm _ n, Int.mul_comm _ qc, ← hsum, hcv]; omega⟩
     by_cases hcE : c.e ≤ E
     · rw [if_pos hcE, hcut, cut_id Cut.rd c.v (E - u.pF) L (by omega) hcd, Int.add_comm, hsum,
         hround n hn]

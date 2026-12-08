@@ -13,7 +13,7 @@ See docs/KERNEL_IR.md.
 """
 
 from .ir import (Axis, Buffer, Const, Dim, Expr, Index, IRError, Kernel, Load, NEG_INF, Output,
-                 Reduce, Sym, abs_, axis, buffer, canonicalize, const, dim, eq, exp, index, kernel,
+                 Reduce, Sym, abs_, axis, binned_sum, buffer, canonicalize, const, dim, eq, exp, index, kernel,
                  log, maximum, minimum, ne, order_free_sum, output, reduce_max, reduce_min, reduce_sum, relu,
                  rsqrt, sigmoid, softmax_weight, sqrt, Strided, strided, sym, tanh, Term,
                  to_order_free, where)

@@ -102,3 +102,40 @@ def test_cli_switches_reports_what_is_set(extra):
         assert {r["name"] for r in doc["switches"]} == set(sw.SWITCHES)
     else:
         assert "switches" not in doc
+
+
+# The benchmark harness (scripts/benchspec.py, scripts/bench_run.py) exports TRUESTAR_BENCH_ bookkeeping
+# into every process of a bench run: GATE and GATE_PIDS from register_gate_process, and the rest from
+# bench_run.py. Fails before: no row named them, so `truestar switches --id --strict` inside a bench run
+# (and in tests/test_doc_shell_blocks.py after a test leaked GATE_PIDS) refused with TS2402.
+_BENCH_RUN_ENV = {"TRUESTAR_BENCH_GATE": "1", "TRUESTAR_BENCH_GATE_PIDS": os.pathsep.join(["101", "202"]),
+                  "TRUESTAR_BENCH_SCRIPT": "bench_toy.py", "TRUESTAR_BENCH_PINNED_PID": "202",
+                  "TRUESTAR_BENCH_RUN_NONCE": "0" * 32, "TRUESTAR_BENCH_SETTLE_S": "0"}
+
+
+def test_the_strict_gate_accepts_a_bench_run_environment():
+    from truestar import kernelset
+    st = kernelset.gate(dict(_BENCH_RUN_ENV), strict=True)
+    assert st["unknown"] == [] and st["settings"] == {}
+
+
+def test_cli_switches_strict_exits_0_inside_a_bench_run():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TRUESTAR_")}
+    env.update(PYTHONPATH=SRC, PYTHONIOENCODING="utf-8", **_BENCH_RUN_ENV)
+    p = subprocess.run([sys.executable, "-m", "truestar", "switches", "--id", "--strict"], env=env,
+                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
+    doc = json.loads(p.stdout)
+    assert doc["unknown"] == []
+    assert {r["name"] for r in doc["set"]} == set(_BENCH_RUN_ENV)
+
+
+def test_a_bench_name_in_scripts_without_a_row_is_caught(tmp_path):
+    src, doc = _tree(tmp_path)
+    scripts = tmp_path / "scripts"
+    shutil.copytree(os.path.join(ROOT, "scripts"), scripts, ignore=shutil.ignore_patterns("__pycache__"))
+    with open(scripts / "benchspec.py", "a", encoding="utf-8") as f:
+        f.write('\n\nPLANTED_ENV = "TRUESTAR_BENCH_PLANTED"\n')
+    bad = _gen().problems(src, doc, str(scripts))
+    assert any(b.startswith("TRUESTAR_BENCH_PLANTED is in the source (scripts/benchspec.py:") for b in bad), bad
+    assert not any("TRUESTAR_BENCH_GATE" in b for b in bad), bad

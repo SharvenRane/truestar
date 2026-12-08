@@ -45,6 +45,47 @@ ran on main with that branch merged locally. The gain depends on the pair: a dra
 often gains less, and one that never agrees is slower than greedy (every round still pays `k` draft
 calls). The tokens do not depend on the pair.
 
+## Speculate then certify: one model, a fast compile guesses, the exact compile decides
+
+`SD.certified_greedy(fast, exact, prompt, steps, window, kc, vc)` needs no draft model. `exact` is
+the step whose bits are the contract (compiled `same_bits=True`, or deterministic), `fast` is a
+cheaper compile of the same model (TF32, no determinism, vendor kernels). Both run on one shared
+dense cache. Per window the fast path guesses `window - 1` tokens one row at a time, then the exact
+path runs once over the `window` rows, writing exact K and V over every row the fast path wrote, and
+its argmax per row is the exact greedy token after that row. The guesses it agrees with, in order,
+are kept with its own next token; every row after the last kept one, and every row past the
+requested tokens, is restored from a copy taken before the window.
+
+```python
+toks, kc, vc, stats, logits = SD.certified_greedy(fast, exact, prompt, steps, 8, kc, vc,
+                                                  logits=True, check=True)
+```
+
+What is certified: the tokens, the exact logits of every emitted token and the KV cache, bitwise
+those of one row exact greedy decoding (rows `[0, T0 + steps - 1)` as that decode leaves them, every
+other row as passed in), provided the exact step is row invariant (`check=True` runs `check_rows` at
+the window and refuses TS705). The fast path never reaches an output; a fast path that is always
+wrong costs speed only. Every exact call after the prefill has `window` rows and every fast call one,
+so CUDA graph replay needs one graph per path. A step that updates the cache in place must write only
+its own rows (a compiled dense step's `index_copy` does).
+
+Measured (RTX 5070 Ti, 2026-12-07, HuggingFaceTB/SmolLM2-360M, 32 layers, float32, batch 1, both
+paths replayed from CUDA graphs, 6 prompts of 12 tokens, 128 new tokens, best of 3 interleaved
+rounds; rotary cos and sin read from a float64 rounded table because the same_bits mode has no round
+once cos, TS1092; dev measurement, result file not published yet, so the table is provisional):
+
+| method | tokens/s | vs exact greedy | agreement | exact calls per token | bitwise equal to exact greedy |
+|---|---|---|---|---|---|
+| exact greedy (same_bits, one row per call) | 60 | 1.00x | | 1.00 | reference |
+| fast only (TF32, not certified) | 258 | 4.29x | | 0 | tokens equal on 6 of 6 prompts |
+| certified, window 2 | 95 | 1.58x | 0.997 | 0.51 | tokens, logits and KV, 6 of 6 |
+| certified, window 4 | 139 | 2.31x | 1.000 | 0.26 | tokens, logits and KV, 6 of 6 |
+| certified, window 8 | 180 | 3.00x | 1.000 | 0.13 | tokens, logits and KV, 6 of 6 |
+
+L40S and A10G rows are owed. The gain depends on agreement: here the TF32 compile
+agreed with same_bits on almost every token; a fast path that disagrees often (FP8, another vendor)
+gains less, and the window should shrink. Batch 1 and greedy only, like `speculative`.
+
 ## Limits
 
 * Greedy only. Speculative sampling keeps the target's distribution, not its samples: the accept test

@@ -186,7 +186,10 @@ reads it back. Anything else (a set, a `torch.device`, a `torch.Size`, an arbitr
 **Identity.** `program_hash` is the sha256 of the canonical program JSON plus the data section. It
 excludes the metadata, so the same model exported twice (on different days, from different example
 inputs) has the same program hash; the evidence differs. `dumps` of the same program gives the same
-bytes, and reading then writing an artifact gives the same bytes.
+bytes, and reading then writing an artifact gives the same bytes. `semantic_hash` is the same hash
+with each node's traced provenance (`activation.py:432 in forward: ...`) cleared: it names what the
+program computes, so the same model imported under two torch releases has two program hashes and one
+semantic hash (training checkpoints bind to it, docs/DATA.md).
 
 **Versions.** Version 1 is the layout above. Version 2 adds device probes: `probes` lists
 `{name, inputs, outputs}`, each tensor a `{dtype, shape, offset, nbytes, sha256}` reference into the data

@@ -497,6 +497,15 @@ itself passes and is not called a code generator bug.
 
 Measured on the fair benchmark's 12 training configs and a Llama style full fine tune step: results/pc-trainverify/README.md.
 
+## Slope tests of the bounds (2026-12-05)
+
+`truestar bounds slopes` sweeps K from 2^4 to 2^16 for the worst case and probable bounds of
+`truestar.opbounds` and for the running sum sigma of this page, on random and adversarial inputs,
+and fits the log log slope: [VERIFIER_BOUNDS.md](VERIFIER_BOUNDS.md#slope-tests). The worst case
+bound holds (slope 1.021 against 1); the running sum sigma does not hold on inputs whose every add
+rounds the same way yet pass the independence test (slope 0.545, 56.9 sigma at K = 4096), an open
+problem listed there.
+
 ## Limits
 
 * `fn` is run in float64 and must mean the same function there. A function whose meaning depends on

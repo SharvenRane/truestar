@@ -46,15 +46,18 @@ module the lowering replaces, whatever its parent:
   of its own over its parent's (a scale, a norm, a clamp around `super().forward`) is refused, unless it
   is listed with the steps the lowering writes (`PER_EXPERT_NORM`). The same rule holds for the
   Llama 4 dense block and the 4.x Qwen3 Next block. Before, a subclass of a plain experts class adding
-  one step imported 0.47 off float64 (0.54 for the post expert norm layout), no refusal (REVIEW_03
-  R21-H3).
+  one step imported 0.47 off float64 (0.54 for the post expert norm layout), no refusal (measured before the fix).
 * TS944 `moe_lowering_float64_mismatch`: before an import uses the static form, it runs against the
   module's own forward in float64 on a small generated case (the module's first two or three experts
   with generated weights, eight tokens, two routes each; casts to float32 kept in float64 on both
   sides as the reference interpreter reads them). Over `8 * (H + I + k + 8) * 2**-53` of the largest
   output, the module is refused. This catches a step inside a single forward that TS943 cannot see.
-  Cached per class, layout, shapes and activation: measured on OVH (2 threads) 1.7 ms for a tiny
-  layer, 70 ms for a Qwen3 30B A3B layer, 0.97 s for a Mixtral 8x7B layer, 0.1 ms cached.
+  Cached per class, layout, shapes, activation and the non tensor scalar attributes of the module and
+  its submodules (a clamp limit, an alpha: two instances that differ only there are checked apart):
+  measured on a 16 core Linux server (2 threads; dev measurement, result file not published yet) 1.7 ms for a tiny layer, 70 ms for a Qwen3 30B A3B layer, 0.97 s for a
+  Mixtral 8x7B layer, 0.1 ms cached. The generated case has eight tokens on distinct routes, so a
+  branch that depends on the data (expert capacity, token dropping, a route with no tokens) is not
+  exercised; such a branch inside a single forward is not proven by this check.
 
 A recurrent subclass of `torch.nn.RNN`, `LSTM` or `GRU` with a forward of its own is no longer
 replaced by `rnn_seq` over a symbolic length (that dropped its steps the same way); torch.export

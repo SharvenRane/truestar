@@ -109,6 +109,25 @@ def _cfg_kwargs(cfg) -> Dict[str, Any]:
     return {k: v for k, v in kw.items() if v is not None}
 
 
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Equal bit for bit, NaN matching NaN of any payload. torch.equal says 0.0 equals -0.0, and
+    nan_to_num made NaN equal 0 and inf equal the largest float (DUET-516)."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    if a.is_complex():
+        a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if not a.is_floating_point():
+        return torch.equal(a, b)
+    na, nb = torch.isnan(a), torch.isnan(b)
+    if not torch.equal(na, nb):
+        return False
+    ints = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+    if a.element_size() not in ints:
+        return torch.equal(a.masked_fill(na, 0), b.masked_fill(nb, 0))
+    it = ints[a.element_size()]
+    return torch.equal(a.masked_fill(na, 0).contiguous().view(it), b.masked_fill(nb, 0).contiguous().view(it))
+
+
 def _cfg_name(cfg) -> str:
     return ", ".join(f"{k}={v}" for k, v in _cfg_kwargs(cfg).items())
 
@@ -127,7 +146,10 @@ class VerifiedAutotuner:
         reset_to_zero: arguments zeroed before every trial.
         warmup: warmup runs per timing.
         rep: timed runs per config.
-        check_determinism: reject configs whose outputs differ between two runs.
+        check_determinism: reject configs whose outputs differ between two runs (TS207).
+
+    Every trial and the timing start from the inputs as passed; a config that writes into an
+    input is removed (TS207) and the input is put back.
 
     Raises:
         ValueError: TS023 when a named argument is not one of the kernel's.
@@ -190,6 +212,20 @@ class VerifiedAutotuner:
         outs = [named[n] for n in self.outputs]
         clear_cache()
         tol = derive(self.reference, ins, like=outs, device=outs[0].device, cache=False)
+        # the inputs as the caller passed them: every trial and the timing start from them, so a
+        # config that writes into an input cannot change what the next one is checked on (DUET-516)
+        out_ptrs = {o.data_ptr() for o in outs if isinstance(o, torch.Tensor)}
+        saved = {n: named[n].clone() for n in self.inputs
+                 if isinstance(named[n], torch.Tensor) and named[n].data_ptr() not in out_ptrs}
+
+        def restore():
+            for n, t in saved.items():
+                if not _same_bits(named[n], t):
+                    named[n].copy_(t)
+
+        def mutated():
+            return [n for n, t in saved.items() if not _same_bits(named[n], t)]
+
         rep.derive_seconds = time.perf_counter() - t0
         t1 = time.perf_counter()
         ok_cfgs = []
@@ -197,6 +233,7 @@ class VerifiedAutotuner:
             name = _cfg_name(cfg)
             for o in outs:
                 o.fill_(float("nan")) if o.is_floating_point() else o.fill_(-1)
+            restore()
             try:
                 self._launch(grid, args, kwargs, cfg, named)
                 torch.cuda.synchronize(outs[0].device)
@@ -206,6 +243,13 @@ class VerifiedAutotuner:
                                                                     f"{str(exc)[:200]}"))
                 continue
             got = [o.clone() for o in outs]
+            wrote = mutated()
+            if wrote:
+                why = f"it writes into its input {', '.join(wrote)}"
+                rep.results.append(ConfigResult(name, False, reason=why, code="TS207"))
+                warnings.warn(f"[TS207] {self.__name__}: config {name} removed from autotuning: {why}",
+                              VerifiedAutotuneWarning, stacklevel=4)
+                continue
             res = tol.check(got, explain=False)
             if not res.ok:
                 why = res.message()
@@ -217,13 +261,21 @@ class VerifiedAutotuner:
             if self.check_determinism:
                 for o in outs:
                     o.fill_(float("nan")) if o.is_floating_point() else o.fill_(-1)
+                restore()
                 self._launch(grid, args, kwargs, cfg, named)
                 torch.cuda.synchronize(outs[0].device)
-                nondet = any(not torch.equal(torch.nan_to_num(a), torch.nan_to_num(b))
-                             for a, b in zip(got, outs))
+                nondet = any(not _same_bits(a, b) for a, b in zip(got, outs))
+            if nondet:
+                # recorded and still timed before 0.4, so the tuner could pick it (DUET-516)
+                why = "its outputs differ bit for bit between two runs on the same inputs"
+                rep.results.append(ConfigResult(name, False, reason=why, code="TS207", nondeterministic=True))
+                warnings.warn(f"[TS207] {self.__name__}: config {name} removed from autotuning: {why}",
+                              VerifiedAutotuneWarning, stacklevel=4)
+                continue
             ok_cfgs.append(cfg)
             rep.results.append(ConfigResult(name, True, nondeterministic=nondet))
         rep.check_seconds = time.perf_counter() - t1
+        restore()
         if not ok_cfgs:
             self.reports[key] = rep
             raise VerifiedAutotuneError(
@@ -240,6 +292,7 @@ class VerifiedAutotuner:
             except Exception:
                 times[id(cfg)] = float("inf")
         rep.bench_seconds = time.perf_counter() - t2
+        restore()
         best = min(ok_cfgs, key=lambda c: times[id(c)])
         for r, cfg in zip([r for r in rep.results if r.accepted], ok_cfgs):
             r.ms = times[id(cfg)]
@@ -297,7 +350,7 @@ def verified_autotune(configs: Sequence, key: Sequence[str], reference: Callable
         reset_to_zero: default (); names of arguments zeroed before every launch.
         warmup: default 25; the ``do_bench`` warmup, in milliseconds.
         rep: default 100; the ``do_bench`` repetition time, in milliseconds.
-        check_determinism: default True; run each passing config twice and record whether its bits differ.
+        check_determinism: default True; run each passing config twice and remove it (TS207) when its bits differ.
     Returns:
         A decorator. Applied to a ``@triton.jit`` function it gives a ``VerifiedAutotuner``: ``tuned[grid](*args)``
         launches it, ``reports`` maps each key to a ``TuneReport`` (each config's result, the removed ones, ``best``),

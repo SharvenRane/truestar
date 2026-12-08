@@ -1,6 +1,6 @@
 """Warm start: time to the first result in a new process, against torch.compile and JAX caches.
 
-    python scripts/bench_warm_start.py --fb <research>/FAIR_BENCH_2026_11 \\
+    python scripts/bench_warm_start.py --fb FAIR_BENCH_DIR \\
         --src new=src --src base=<old src> --out results.json [--rows mlp:infer_fp32,...] [--reps 7]
 
 Rows and models are the fair benchmark's (FAIR_BENCH_2026_11/scripts/fb_models.py: same seeds,

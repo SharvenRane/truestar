@@ -199,7 +199,7 @@ the functionalized and then the core ATen graph tried when a write through a vie
   `dynamic_shapes` or examples of other shapes (TS1775: every size is recorded as a number).
 * **Compiled.** `compile_program` compiles every option; each is the ordinary bitwise program with its
   first call float64 check. `graphed()` is refused (TS1774): the host reads the decisions.
-* Measured (transformers 5.24, OVH): Longformer imports and matches float64 (3.4e-16) with one
+* Measured (transformers 5.24, 16 core Linux server): Longformer imports and matches float64 (3.4e-16) with one
   decision, `is_global_attn`; global attention on any token is refused with TS1771 unless an example
   with it was given.
 

@@ -60,8 +60,8 @@ per round and data availability for the inputs.
 x -> silu -> softmax -> multiply by x -> row sums: four kernels, 64 x 1000. A cheating worker
 changes one ulp of one element at op k (inside an allclose tolerance, checked in the test). For
 every k the referee names the claimer at op k in at most 2 rounds with under 80 hashes exchanged (bisection plus segment checks); a
-cheating challenger is named the same way; a forged leaf fails its Merkle proof. GPU (G14, RTX 5060
-Laptop, 11-30, under the G14 queue): the GPU worker's trace equals the CPU trace bit for bit on all
+cheating challenger is named the same way; a forged leaf fails its Merkle proof. GPU (RTX 5060
+Laptop, 11-30): the GPU worker's trace equals the CPU trace bit for bit on all
 four ops, and a GPU cheat at op 1 is named by the CPU referee in 2 rounds, 41 hashes and a 1.6 ms CPU
 rerun (current protocol, commit bb79af86; log reports/edge_certs/g14_gpu_2026-11-30.log in the research
 folder). One GPU model so far.

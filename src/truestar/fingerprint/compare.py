@@ -25,7 +25,10 @@ from .run import SCHEMA
 ENV_KEYS = ("gpu", "capability", "sm_count", "gpu_memory_mib", "driver", "cuda_runtime", "cudnn", "torch",
             "triton", "torchvision", "numpy", "python", "platform", "cpu", "truestar",
             "enable_fp_fusion", "triton_default_fp_fusion", "TRITON_DEFAULT_FP_FUSION",
-            "fpstrict_hook", "fpstrict_key")
+            "fpstrict_hook", "fpstrict_key", "triton_build", "hip", "jax", "jaxlib", "jax_plugins")
+# the code generator and runtime builds among them: a claimed row that differs across one of these
+# is named with it in the TS743 message (docs/CROSS_CHIP.md states the claim for one Triton build)
+TOOLCHAIN_KEYS = ("triton", "triton_build", "hip", "torch", "cuda_runtime", "jax", "jaxlib", "jax_plugins")
 
 
 class FingerprintFileError(Exception):
@@ -152,11 +155,14 @@ class Comparison:
     data: List[dict] = field(default_factory=list)
     rows: List[dict] = field(default_factory=list)
     issues: List[dict] = field(default_factory=list)
+    failed_claims: List[str] = field(default_factory=list)
 
     @property
     def claim_ok(self) -> bool:
-        """False when a claimed row (truestar_det, bitwise) gave different bits on the two machines (TS743)."""
-        return not any(i["code"] in ("TS743",) for i in self.issues)
+        """False when a claimed row (truestar_det, bitwise) gave different bits on the two machines (TS743),
+        or when a claimed arm or row failed on either machine (TS742 on a claimed row): its bits were never
+        compared, so the claim is not shown to hold (before 0.4 that read as holding, exit 0: DUET-521)."""
+        return not any(i["code"] in ("TS743",) for i in self.issues) and not self.failed_claims
 
     def summary(self) -> Dict[str, Dict[str, int]]:
         """Per arm, the number of rows with each status, for example ``{"eager": {"equal": 3}}``."""
@@ -172,7 +178,7 @@ class Comparison:
                       "commit": (self.a_env.get("git") or {}).get("commit")},
                 "b": {"file": self.b_name, **{k: self.b_env.get(k) for k in ENV_KEYS},
                       "commit": (self.b_env.get("git") or {}).get("commit")},
-                "claim_ok": self.claim_ok, "claim_tested": self.claim_tested,
+                "claim_ok": self.claim_ok, "claim_tested": self.claim_tested, "failed_claims": self.failed_claims,
                 "other_code": other_code(self.a_env, self.b_env), "env_diff": self.env_diff, "settings_diff": self.settings_diff,
                 "data": self.data, "summary": self.summary(), "rows": self.rows, "issues": self.issues}
 
@@ -220,7 +226,9 @@ class Comparison:
         why = other_code(self.a_env, self.b_env)
         lines.append("claim (truestar_det float32 bitwise equal on both): "
                      + (f"not tested, the files come from different Truestar code ({why}); compare two "
-                        "fingerprints of one version" if why else "holds" if self.claim_ok else "BROKEN"))
+                        "fingerprints of one version" if why else "holds" if self.claim_ok
+                        else "BROKEN" if any(i["code"] == "TS743" for i in self.issues)
+                        else f"NOT SHOWN, a claimed run failed ({', '.join(self.failed_claims[:3])})"))
         return "\n".join(lines)
 
 
@@ -241,6 +249,10 @@ def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Compariso
     cmp = Comparison(a_name, b_name, ea, eb)
     code_differs = other_code(ea, eb) is not None
     cmp.env_diff = [{"key": k, "a": ea.get(k), "b": eb.get(k)} for k in ENV_KEYS if ea.get(k) != eb.get(k)]
+    # both sides recorded and different (a file older than a key leaves it None: not recorded)
+    moved = [d["key"] for d in cmp.env_diff if d["key"] in TOOLCHAIN_KEYS and None not in (d["a"], d["b"])]
+    toolchain_note = (f" (the toolchain differs: {', '.join(moved)}; the claim is stated for one Triton build, "
+                      f"rerun both sides on one toolchain before calling it a vendor difference)" if moved else "")
     ga, gb = (ea.get("git") or {}), (eb.get("git") or {})
     if ga.get("commit") != gb.get("commit"):
         cmp.env_diff.append({"key": "git.commit", "a": ga.get("commit"), "b": gb.get("commit")})
@@ -314,9 +326,14 @@ def compare(a: dict, b: dict, a_name: str = "A", b_name: str = "B") -> Compariso
                     row["config_diffs"] = config_diffs
                     row["library_ops"] = lib
             cmp.rows.append(row)
+            if row["status"] == "error" and claim == "bitwise":
+                cmp.failed_claims.append(f"{case} {dtype} {arm} batch {n}")
             if row["status"] == "different" and claim == "bitwise":
                 cmp.issues.append({"code": "TS743", "message": f"{case} {dtype} {arm} batch {n}: deterministic "
-                                                               f"mode gave different bits on the two machines"})
+                                                               f"mode gave different bits on the two machines"
+                                                               + toolchain_note})
+        if (g1.get("error") or g2.get("error")) and claim == "bitwise":
+            cmp.failed_claims.append(f"{case} {dtype} {arm}")
         if g1.get("error") or g2.get("error"):
             g = g1 if g1.get("error") else g2
             cmp.issues.append({"code": "TS742", "message": f"{case} {dtype} {arm} failed on "

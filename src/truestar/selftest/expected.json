@@ -1,0 +1,47 @@
+{
+ "cases": {
+  "cpu:float32": {
+   "arith": "05a50092d8a9cab0fc5d68509d9f1989a0477b04bdac6a653e1abfa3293410ff",
+   "casts": "017925bbe8e7e850fcef13ccd57cca90b8b07d0153e57ffffdff687f82e77495",
+   "linear": "f7efe43c7e68fffc1ef046454b1093568fd20ebaeecc585703dd62faec79acce",
+   "norms": "b2f03a09646565839643436a0d266a86f7191177a40e7f24626709f83382a0ef",
+   "ordering_ties": "d935ab0ce35001fca1c95b6a7fca034d13eb278137582a14cf7051775f420a9a",
+   "row_sum_spread": "f0878ce06cc9aa7b1dd99521df48b5b653b91374009338fe6b21b726419c4c16",
+   "transcendental": "7cb5ebe8723fb93b4652d3717e7edddb8fb3b41bc692ec080721440b2c9056c3"
+  },
+  "cuda:float32": {
+   "arith": "05a50092d8a9cab0fc5d68509d9f1989a0477b04bdac6a653e1abfa3293410ff",
+   "casts": "017925bbe8e7e850fcef13ccd57cca90b8b07d0153e57ffffdff687f82e77495",
+   "linear": "f7efe43c7e68fffc1ef046454b1093568fd20ebaeecc585703dd62faec79acce",
+   "norms": "4920d06cce3566c82a712aaed90988d94680af6a565c4738d93c76bb3257d9da",
+   "ordering_ties": "d935ab0ce35001fca1c95b6a7fca034d13eb278137582a14cf7051775f420a9a",
+   "transcendental": "aa08e5f7a299c41651a87d21ec3452a32f95d19962ae382236ac291c1420137f"
+  }
+ },
+ "recorded_on": {
+  "cpu:float32": {
+   "cpu": "x86_64",
+   "llvmlite": "0.50.0",
+   "numba": "0.68.1",
+   "numpy": "2.5.4",
+   "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "python": "3.12.3",
+   "torch": "2.15.0+cpu"
+  },
+  "cuda:float32": {
+   "capability": "8.6",
+   "cpu": "x86_64",
+   "cuda_runtime": "13.0",
+   "driver": "620.70.10",
+   "gpu": "NVIDIA A10G",
+   "llvmlite": "0.50.0",
+   "numba": "0.68.1",
+   "numpy": "2.5.5",
+   "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+   "python": "3.12.3",
+   "torch": "2.14.1+cu130",
+   "triton": "3.8.0"
+  }
+ },
+ "truestar": "0.3.1"
+}

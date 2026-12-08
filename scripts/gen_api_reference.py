@@ -20,6 +20,7 @@ import importlib
 import inspect
 import json
 import os
+import pathlib
 import re
 import sys
 
@@ -52,6 +53,9 @@ MODULES = [
     ("truestar.track", "truestar.track", "experiment tracking: fit callbacks, rank 0 logging, MLflow and W&B"),
     ("truestar.testing", "truestar.testing", "fault injection layers and ops to validate a check setup"),
     ("truestar.manifest", "truestar.manifest", "run manifests and bit equality certificates"),
+    ("truestar.kernelset", "truestar.kernelset", "the kernel set ID of the bit deciding code and the gate of bit affecting settings"),
+    ("truestar.attest", "truestar.attest", "signed in-toto attestations of Truestar evidence, build records, training challenges"),
+    ("truestar.selftest", "truestar.selftest", "install time self test and the qualification kit record"),
     ("truestar.codes", "truestar.codes", "every TS code, its meaning and its fix"),
     # the checks behind the commands (docs/CLI.md has every flag)
     ("truestar.recdiff", "truestar.recdiff", "record a run, diff it after an upgrade, splice bisection"),
@@ -65,8 +69,12 @@ MODULES = [
     ("truestar.conform", "truestar.conform", "a deployed .onnx, .tflite, .pte or .tstar file in its own runtime"),
     ("truestar.fingerprint", "truestar.fingerprint", "bit level hashes of compiled and eager results per GPU"),
     ("truestar.rlpair", "truestar.rlpair", "RL trainer and sampler logprobs compared"),
+    ("truestar.rlpair_xvendor", "truestar.rlpair_xvendor", "RL rollout on one device or vendor, trainer on another"),
     ("truestar.changepack", "truestar.changepack", "upgrade packs that carry their own revalidation"),
     ("truestar.referee", "truestar.referee", "the CPU referee for verifiable inference"),
+    ("truestar.live", "truestar.live", "exact redundancy at run time: twin runs and lockstep votes"),
+    ("truestar.medpath", "truestar.medpath", "a medical imaging inference path with the same bits end to end"),
+    ("truestar.medpath.dicom", "truestar.medpath.dicom", "an integer only reader for uncompressed grayscale DICOM"),
     ("truestar.export.deploy", "truestar.export.deploy", "ONNX, LiteRT, Core ML, ExecuTorch, run in their runtime"),
     ("truestar.interop.safetensors", "truestar.interop.safetensors", "safetensors without the safetensors package"),
     ("truestar.interop.safeload", "truestar.interop.safeload", "weights loaded with pickle refused, float64 checked"),
@@ -173,6 +181,12 @@ def _kind(obj):
     if callable(obj):
         return "function"
     return "value"
+
+
+def _type_name(obj):
+    """The type of a constant as the page names it: a path is Path on every platform (WindowsPath
+    on Windows and PosixPath on Linux would make the page depend on the machine)."""
+    return "Path" if isinstance(obj, pathlib.PurePath) else type(obj).__name__
 
 
 def _own_doc(obj):
@@ -301,7 +315,7 @@ def describe(modname):
             entries.append({"name": n, "kind": kind, "sig": "", "doc": doc, "members": []})
             continue
         if kind == "value":
-            entries.append({"name": n, "kind": kind, "sig": "", "doc": "A constant: " + type(obj).__name__ + ".",
+            entries.append({"name": n, "kind": kind, "sig": "", "doc": "A constant: " + _type_name(obj) + ".",
                             "members": []})
             continue
         entries.append({"name": n, "kind": kind, "sig": _signature(obj), "doc": _own_doc(obj),

@@ -37,7 +37,7 @@ only, its times say nothing about scaling).
 Every rank runs the same number of steps: the warm count comes from the slowest rank (agreed by a
 collective), and an arm that fails on one rank is skipped on every rank. Before 2026-11-28 each rank
 warmed for 0.5 s of its own clock, so ranks ran different step counts and the next collective never
-matched (the 2x T4 runs of gapdist hung there: rank 0 in the barrier, a one element all reduce,
+matched (the first 2x T4 runs hung there: rank 0 in the barrier, a one element all reduce,
 rank 1 still in a gradient all reduce).
 """
 

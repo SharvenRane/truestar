@@ -1,6 +1,6 @@
 """The headline proof of exact data parallel training on real GPUs: the same bits at 1, 2 and 4 GPUs.
 
-    PYTHONPATH=src python scripts/dist_proof.py --json reports-fixall/dist_proof_a10g.json --steps 50
+    PYTHONPATH=src python scripts/dist_proof.py --json out/dist_proof_a10g.json --steps 50
 
 Trains one small GPT style decoder LM (embedding, causal attention, MLP, LayerNorm, dropout 0.1,
 AdamW with weight decay) with ``ExactDataParallel`` on NCCL ranks, one process per GPU, the model and
@@ -47,6 +47,7 @@ import torch
 from torch import nn
 
 ROWS, SEQ, UNITS = 32, 128, 8   # defaults; --units sets UNITS and ROWS = 4 UNITS
+TRAINER = {"grid": "int64", "replica_check": "sha256"}   # --grid and --replica-check
 VOCAB, DIM, LAYERS, HEADS = 4096, 256, 4, 4
 
 
@@ -113,17 +114,17 @@ def train_exact(transport, device, mode, start, stop, every, ckpt_in=None, ckpt_
 
     model, opt = build(device)
     if ckpt_in:
-        dp = ExactDataParallel.load(ckpt_in, model, opt, loss_fn, transport=transport, mode=mode)
+        dp = ExactDataParallel.load(ckpt_in, model, opt, loss_fn, transport=transport, mode=mode, **TRAINER)
     else:
         kw = {"mode": "native", "overlap": True} if mode == "overlap" else {"mode": mode}
-        dp = ExactDataParallel(model, opt, loss_fn, units=UNITS, transport=transport, **kw)
+        dp = ExactDataParallel(model, opt, loss_fn, units=UNITS, transport=transport, **kw, **TRAINER)
     hashes, loss = {}, None
     t0 = time.time()
     for k in range(start, stop):
         r = dp.step(batch_at(k, device))
         loss = r.loss
         if (k + 1) % every == 0 or k + 1 == stop:
-            hashes[k + 1] = r.params_sha256
+            hashes[k + 1] = r.params_sha256 or state_sha256(model)   # None under the fingerprint check
     torch.cuda.synchronize(device)
     out = {"hashes": hashes, "final": state_sha256(model), "loss_hex": float(loss).hex(),
            "seconds": round(time.time() - t0, 2)}
@@ -160,6 +161,7 @@ def _rank_main(rank, world, d, job):
 
     global ROWS, UNITS
     ROWS, UNITS = job["rows"], job["units"]
+    TRAINER.update(job["trainer"])
     torch.set_num_threads(4)   # four ranks of the default 48 threads each oversubscribe the cores
 
     from truestar.parallel.comm import file_init_method
@@ -215,15 +217,21 @@ def main(argv=None):
     ap.add_argument("--units", type=int, default=UNITS,
                     help="units per global batch (a multiple of 4; the batch is 4 rows per unit). 12 checks a "
                          "unit count that is not a power of two")
+    ap.add_argument("--grid", choices=["int64", "int32"], default="int64",
+                    help="the exact sum's grid (ExactDataParallel grid=, docs/DISTRIBUTED.md G8)")
+    ap.add_argument("--replica-check", choices=["sha256", "fingerprint"], default="sha256",
+                    help="ExactDataParallel replica_check= (the recorded hashes are sha256 either way)")
     a = ap.parse_args(argv)
     UNITS, ROWS = a.units, 4 * a.units
+    TRAINER.update(grid=a.grid, replica_check=a.replica_check)
     n_gpu = torch.cuda.device_count()
     worlds = [w for w in (1, 2, 4) if w <= n_gpu]
     S, E = a.steps, a.every
     runs = []
 
     def add(label, world, job):
-        job = {"start": 0, "stop": S, "every": E, "mode": "native", "rows": ROWS, "units": UNITS, **job}
+        job = {"start": 0, "stop": S, "every": E, "mode": "native", "rows": ROWS, "units": UNITS,
+               "trainer": dict(TRAINER), **job}
         t0 = time.time()
         res = run(world, job)
         res.update(label=label, kind=job["kind"], mode=job.get("mode"), start=job["start"], stop=job["stop"],
@@ -262,7 +270,7 @@ def main(argv=None):
     doc = {
         "what": "exact data parallel: same parameter bits at W = 1, 2, 4 GPUs (scripts/dist_proof.py)",
         "ok": ok,
-        "steps": S, "global_rows": ROWS, "seq": SEQ, "units": UNITS,
+        "steps": S, "global_rows": ROWS, "seq": SEQ, "units": UNITS, **TRAINER,
         "model": {"vocab": VOCAB, "dim": DIM, "layers": LAYERS, "heads": HEADS,
                   "params": sum(p.numel() for p in TinyGPT().parameters())},
         "env": {"torch": torch.__version__, "cuda": torch.version.cuda, "nccl": ".".join(map(str, torch.cuda.nccl.version())),

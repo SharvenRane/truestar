@@ -499,6 +499,37 @@ def program_hash(program: Program) -> str:
     return _encode(program)[2]
 
 
+SEMANTIC_TAG = b"truestar program semantics v1\0"
+
+
+def _without_provenance(j: Any) -> Any:
+    """The encoded program with every node's provenance text cleared: the file, line and code of the
+    PyTorch module an op was traced from ("activation.py:432 in forward: ..."), which moves with
+    the torch release and says nothing about what the op computes. A source Truestar writes itself
+    ("truestar.train ...") is kept: some of them mark nodes the compiler treats differently
+    (runtime.WEIGHT_COPY_SOURCE). Nested programs (attributes) are cleared the same way."""
+    if isinstance(j, dict):
+        out = {k: _without_provenance(v) for k, v in j.items()}
+        if "op" in j and "source" in j and not str(j["source"]).startswith("truestar."):
+            out["source"] = ""
+        return out
+    if isinstance(j, list):
+        return [_without_provenance(v) for v in j]
+    return j
+
+
+def semantic_hash(program: Program) -> str:
+    """sha256 identifying what the program computes, independent of the machine and of where its ops
+    were traced from: the same encoding as :func:`program_hash` (ops, attributes, value names, types,
+    symbols, parameter bytes, nested programs) with only the traced provenance text of each node
+    cleared (:func:`_without_provenance`). Two programs with one semantic hash compile to the same
+    plan on every device; the device specific code (launch configs, PTX, tiles) is not part of it.
+    A checkpoint binds to it (truestar.train.Trainer), so a step built under another torch release,
+    whose import differs only in the traced line numbers, loads; any other difference refuses."""
+    pj, data, _ = _encode(program)
+    return hashlib.sha256(SEMANTIC_TAG + _canonical(_without_provenance(pj)) + b"\0" + data).hexdigest()
+
+
 def _encode_probes(program: Program, probes: List[Dict[str, Any]]):
     enc = _Encoder()
     pj = enc.program(program, [])

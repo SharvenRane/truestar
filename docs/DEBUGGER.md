@@ -24,8 +24,8 @@ started with that folder on `PYTHONPATH` gets it, including the repro script.
 truestar record examples/splice_model.py -o good.tsrec --backend cpu      # run A, good build
 truestar splice good.tsrec --backend cpu                                  # exit 0: MATCH
 PYTHONPATH=examples/splice_bad_build truestar splice good.tsrec --backend cpu
-PYTHONPATH=examples/splice_bad_build python truestar_repro/splice_layers.13_0/op_repro.py   # exit 1
-python truestar_repro/splice_layers.13_0/op_repro.py                      # exit 0: the control
+PYTHONPATH=examples/splice_bad_build python .truestar/repro/splice_layers.13_0/op_repro.py   # exit 1
+python .truestar/repro/splice_layers.13_0/op_repro.py                      # exit 0: the control
 ```
 
 (Without an install, prefix each command with `PYTHONPATH=src` and use `python -m truestar`; in the
@@ -38,7 +38,7 @@ Verdict: DIVERGENT: first culprit is layer layers.13 (ISRULayer)
   alone on run A's input: change 7.12e-03 (diverges)
   inside your code: examples/splice_model.py:21 (splice_model.ISRULayer)
   op: aten.rsqrt.default (op 5 of 6), change 9.21e-04 vs band 1.0e-04, against float64 math
-  one op repro: truestar_repro/splice_layers.13_0/op_repro.py
+  one op repro: .truestar/repro/splice_layers.13_0/op_repro.py
 Final output change, unspliced: 1.33e-02 (max abs 1.85e-02)
 Replays: 9 (8 model, 1 single layer); one culprit over 24 layers costs at most ceil(log2 24) + 4 = 9
 
@@ -129,7 +129,7 @@ the head after the last layer is reported as the head in 3 replays.
 When the culprit is a layer, op drilldown runs inside it on run A's recorded input, as in
 `truestar diff`: with an op trace in run A (`truestar record --ops layers.13`) each op is fed the
 inputs it had in run A, else each op is compared with float64 math here. The op found is written
-to `truestar_repro/splice_<layer>/` (`--repro-dir`, `--no-repro`):
+to `.truestar/repro/splice_<layer>/` (`--repro-dir`, `--no-repro`):
 
 * `op_inputs.pt`: the op's inputs, in types `torch.load(weights_only=True)` reads, so the file is
   safe to open from an issue;

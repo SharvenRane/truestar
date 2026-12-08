@@ -167,7 +167,7 @@ def record_bits(model_file: str, out: str, device: str = "cpu", engine: str = "t
         "fingerprint": _sha_tensors(outs),
         "outputs": [{"shape": list(o.shape), "dtype": str(o.dtype).replace("torch.", ""),
                      "sha256": _sha_tensors([o])} for o in outs],
-        "torch": torch.__version__, "dump": None}
+        "torch": torch.__version__, "toolchain": _toolchain(), "dump": None}
     if d is not None:
         p = os.path.splitext(out)[0] + ".pt"
         torch.save(d, p)
@@ -175,6 +175,13 @@ def record_bits(model_file: str, out: str, device: str = "cpu", engine: str = "t
     with open(out, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1)
     return doc
+
+
+def _toolchain() -> Dict[str, Any]:
+    """The installed Triton build, JAX, jaxlib, JAX plugin and HIP versions (truestar.toolchain):
+    a `check` that sees other bits names which of them moved since `record`."""
+    from . import toolchain
+    return toolchain.versions()
 
 
 def rel_inside(path: str, root: str) -> Optional[str]:
@@ -267,6 +274,11 @@ def check_bits(bits_path: str, model_file: Optional[str] = None, ack: Optional[s
     res: Dict[str, Any] = {"recorded": want["fingerprint"], "current": fp,
                            "engine": want["engine"], "device": device,
                            "torch_recorded": want.get("torch"), "torch_current": torch.__version__}
+    if "toolchain" in want:      # a BITS.json older than the toolchain record has none to compare
+        now = _toolchain()
+        res["toolchain_recorded"], res["toolchain_current"] = want["toolchain"], now
+        res["toolchain_changed"] = sorted(k for k in set(now) | set(want["toolchain"])
+                                          if now.get(k) != want["toolchain"].get(k))
     if fp == want["fingerprint"]:
         res["status"] = "unchanged"
         return res
@@ -510,6 +522,9 @@ def _text(a, res: Dict[str, Any]) -> str:
         if res.get("torch_recorded") != res.get("torch_current"):
             lines.append(f"  torch {res.get('torch_recorded')} when recorded, "
                          f"{res.get('torch_current')} now")
+        for k in res.get("toolchain_changed") or ():
+            lines.append(f"  {k} {res['toolchain_recorded'].get(k)} when recorded, "
+                         f"{res['toolchain_current'].get(k)} now")
         if res.get("first_divergent"):
             lines.append("  " + _fd(res["first_divergent"]))
         if res["status"] == "changed":

@@ -415,12 +415,14 @@ def _model_dtype(model: nn.Module) -> torch.dtype:
 
 
 def _cast_inputs(obj: Any, device: str, dtype: torch.dtype) -> Any:
-    """Move tensors to device; floating tensors take dtype, integer tensors keep theirs."""
+    """Copies of the tensors on device; floating tensors take dtype, integer tensors keep theirs.
+    Always a copy: a model that writes into its input (x.mul_(2)) changed the caller's tensor
+    and the inputs every later backend ran on (DUET-499)."""
 
     def fn(t: torch.Tensor) -> torch.Tensor:
         if t.is_floating_point():
-            return t.detach().to(device=device, dtype=dtype)
-        return t.detach().to(device=device)
+            return t.detach().to(device=device, dtype=dtype, copy=True)
+        return t.detach().to(device=device, copy=True)
 
     return map_tensors(obj, fn)
 

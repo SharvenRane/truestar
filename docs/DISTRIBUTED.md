@@ -90,6 +90,15 @@ payloads, infinities, odd lengths) on every identity path. It raises TS1943 on e
 differs. It passes on gloo at W = 2, 3, 4 and 8, and each of 4 injected faults on each of 5 paths is
 caught (`tests/test_transport_bits.py`).
 
+**G8. The int32 grid.** `grid="int32"` is G2 with 30 in place of 62: `s_b = 30 - c - e_b`, every
+encoded summand satisfies `|q| <= 2**(30 - c)` and every partial sum `|S| <= 2**30 < 2**31`, so the
+int32 sum is exact in any order and G1, G4, G5 and G6 hold as stated, with bits of their own. G3's
+bound becomes `2**32` times larger: an entry near its block maximum keeps `30 - c` bits (22 at the
+256 unit limit, 27 with 8 units; float32 has 24), and an entry `2**k` times smaller keeps `30 - c - k`.
+So it is a coarser rounding of the mean gradient than float32 for small entries of a block, deterministic
+and within the bound. Checked at W = 1, 2 and 4 over gloo, flat and overlapped, against `Fraction`
+sums at 1, 7 and 256 summands, and on the wire dtype (`tests/test_int32_grid.py`).
+
 ## The proof by simulated schedules
 
 `truestar.parallel.dsim` runs the network inside one process, and a seeded fuzzer picks every order.
@@ -172,6 +181,8 @@ thread each, calls `fn(transport, *args)` on every rank and returns the results 
 | `overlap` | False | with `mode="native"` on torch.distributed: each bucket's exponent MAX and int64 reduce scatter start during the last unit's backward and the decoded float32 shards are all gathered; the same bits as the flat sum. The float kernels must be deterministic (`torch.use_deterministic_algorithms(True)`): NCCL shares the SMs with the backward, and a kernel with atomics changes its bits under that, so such a step stops with TS1948 before any work. At W = 2 with two units per rank the ranks exchange the float32 unit gradients (the earlier unit's all to all during the later unit's pass). At W = 1 it runs the flat path |
 | `nccl_max_ctas` | None | with `overlap=True` on NCCL: the thread block (CTA) cap of the two communicators of the overlapped sum, so NCCL takes fewer SMs from the backward. On 4 A10G behind a host bridge (no P2P) 1 took the W = 4 step from 108.6 to 91.2 ms; with NVLink a low cap can cut the bandwidth, so it is off by default. The bits do not depend on it. Anything but a positive int, or a value without overlap, stops with TS1944 |
 | `check_every` | 1 | steps between replica hash checks; 0 turns the check off. The step's `params_sha256` and `grads_sha256` are taken on checking steps only (None on the others): each costs a copy to the host and a CPU sha256 |
+| `replica_check` | `"sha256"` | `"fingerprint"`: the replica check of G6 compares a 128 bit integer fingerprint computed on the parameters' device (`fingerprint.py`: a Triton kernel on CUDA, torch elsewhere, the same bits on both) instead of copying them to the host for a sha256; the step gives `params_fp` and `grads_fp` in place of the two sha256 fields. The training bits do not depend on it. It catches every difference in one 32 bit word and is a check against drift, not against an adversary. Anything else stops with TS1944 |
+| `grid` | `"int64"` | `"int32"`: the sum on a 30 bit grid (G8) that travels as int32, 4 bytes per entry, the bytes of a float32 all reduce; with `overlap=True` it reduce scatters int32 sums and does not exchange unit gradients. Other bits than the int64 grid, the same at every W. At most 256 units (TS1941); a checkpoint records it (TS1946 on a mismatch) |
 
 Checkpoints: `dp.save(path)` (rank 0 writes, every rank waits) and
 `ExactDataParallel.load(path, model, optimizer, loss_fn, transport=...)` at any W that divides
@@ -210,7 +221,8 @@ in turn and a RuntimeWarning names the variable
 * **Memory.** Each rank keeps one float copy of the gradients for every unit it owns (units / W copies)
   until the exponents are agreed, plus one int64 vector of the parameter count.
 * **Wire bytes.** The sum moves int64, twice the bytes of float32 per entry, plus one int64 exponent per
-  scale block (about 8.008 bytes per entry against 4 with the default block). Throughput on NCCL or
+  scale block (about 8.008 bytes per entry against 4 with the default block); `grid="int32"` moves
+  about 4.008 at the cost of G8's coarser grid. Throughput on NCCL or
   RCCL is not measured; the measurement is owed ([OWED_GPU.md](../OWED_GPU.md)).
 * **Buffers updated in the forward.** BatchNorm running statistics in training mode update from one
   rank's units only, so the replicas differ and the run stops with TS1947.

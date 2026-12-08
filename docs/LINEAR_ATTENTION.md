@@ -509,7 +509,7 @@ the sweep below picks the tiles for dk = dv = 64 and 128, strict and TF32. If th
 set `TWO_PASS_MIN_T` (calls of at least that many steps then run two passes; for no decay and a per
 head decay that changes no bits).
 
-Commands for the quiet window (idle GPU; on the desktop under `tools/gpulock.py`; fla-core 0.6.0
+Commands for the quiet window (idle GPU; on the desktop under an exclusive GPU lock; fla-core 0.6.0
 installed for the fla arm, else that arm is skipped and says so):
 
     python scripts/bench_linattn_prefill.py --rounds 20 --inner 5 --warm 0.5 --out results/linattn_prefill/ab.json
@@ -654,7 +654,7 @@ expected to be refused by TS1060 as in section 10, and `test_state_op_compiled_o
 for the op on the Triton kernels) but had not run when this was written: the desktop GPU's lock
 queue did not reach it on 2026-11-28. Nothing here claims a CUDA result. The command:
 
-    python <research>/tools/gpulock.py -- python -m pytest -q -n 1 tests/test_hf_cache.py tests/test_linattn.py -k "compiled_cuda or state_op_compiled_on_cuda"
+    python -m pytest -q -n 1 tests/test_hf_cache.py tests/test_linattn.py -k "compiled_cuda or state_op_compiled_on_cuda"
 
 A real checkpoint, `scripts/linattn_decode_checkpoint.py` on tiiuae/Falcon-H1-Tiny-90M-Instruct
 (91.1 M parameters, 24 layers, each a Mamba 2 SSD mixer of 24 heads with state 64 next to grouped
@@ -873,7 +873,7 @@ state equal the whole call's. At real widths (dk = dv = 128, 64; dk 256 with dv 
 dots and decays down to -13 per step: equal. Rows at positions 3, 21 and 16 decoding together (single
 tokens, then a piece of 9): each row equals its own whole call; a row alone and in a reordered batch give
 the same bits. The check is not vacuous: chunks anchored one token later, and the step kernel, both agree
-with float64 to 1e-5 and are caught as different bits. RTX 5060 Laptop (G14, sm_120), commit 0eee022d.
+with float64 to 1e-5 and are caught as different bits. RTX 5060 Laptop (sm_120), commit 0eee022d.
 
 **Float64 running sums (Falcon H1 on CUDA).** The Falcon H1 test model's SSD layers (128 heads, state 256,
 value 8) have per step log decays from -1.1 down to -193 (captured from its cached decode), so a chunk's
@@ -886,7 +886,7 @@ keeps the value) and passed. Now `_cum` forms the running sums in float64 and sp
 `hi + lo`; a difference is `(hi_i - hi_j) + (lo_i - lo_j)` (the first subtraction rounds at the size of
 the difference, not of the sums) and `exp(c) = exp(hi) * exp(lo)`. All four kernels (prep, one pass, both
 passes of the two pass prefill) and both decay kinds use it, so the two pass prefill keeps the one pass
-bits. No tolerance changed. Measured on the G14 (`test_falcon_h1_strong_decays_pass_the_float64_check`,
+bits. No tolerance changed. Measured on an RTX 5060 Laptop (`test_falcon_h1_strong_decays_pass_the_float64_check`,
 B 3, 16 heads, dk 256, dv 8, T 7): final state 6.1e-5 off float64 before (base 5be9cd9a), under 1e-5
 after; the Falcon H1 CUDA forward program (tests/test_hf_models.py) and prefill now pass their checks.
 `testing_hf.LOWERED_CUDA_GAPS` is empty. The CUDA cached decode then stops at another kernel of the step

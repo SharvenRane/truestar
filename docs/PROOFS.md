@@ -5,7 +5,8 @@ in Lean 4 (no `sorry`; the axioms used are Lean's standard `propext`, `Classical
 `Quot.sound`, no `native_decide`).
 
 * `proofs/lean/`: Lean core only (no mathlib). T1, T1L, T2, T3, T6, T8 (uniqueness half only), T9, T10, the instantiation at the
-  Python constants, and the cross check executable.
+  Python constants, and the cross check executable. T11 is written in the same project; its `lake build`
+  is owed (OWED_GPU.md), so it is not machine checked yet.
 * `proofs/lean-analysis/`: needs real numbers, so it uses mathlib (pinned to commit
   `fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, the `v4.36.0` tag). T4, T5 and T7 (T7 in real arithmetic; its rounding bound is not done).
 
@@ -23,8 +24,9 @@ PATH it also builds, runs the cross check, and checks that weakened constants fa
 
 ## The constants link: the build fails if a constant is weakened
 
-`scripts/gen_lean_constants.py` reads the constants of `src/truestar/kernel/tcexact.py` and the
-`CDNA3_*` widths of `src/truestar/devsim/tensorcore.py` (with `ast`, no import) and writes
+`scripts/gen_lean_constants.py` reads the constants of `src/truestar/kernel/tcexact.py`, the
+`CDNA3_*` widths of `src/truestar/devsim/tensorcore.py` and those of `src/truestar/parallel/gridsum.py`
+(with `ast`, no import) and writes
 `proofs/lean/TruestarProofs/Constants.lean`.
 `TruestarProofs/Instances.lean` instantiates the theorems at those values and discharges every
 side condition with `decide`, so `lake build` fails when:
@@ -38,6 +40,8 @@ side condition with `decide`, so `lake build` fails when:
 | `TOP_MAX` not 127, `LOW_MAX` not 64, `DIGIT_BITS` not 7, `DIGITS` not 3 | `digit_consts_ok` |
 | `SUM_BITS` such that `2,605,056 >= 2^SUM_BITS` | `sum_bits_ok` |
 | in `devsim/tensorcore.py`: `CDNA3_PROD_FRAC_BITS` below `TC_FRAC_BITS_MIN`, `CDNA3_DOT_FRAC_BITS` or `CDNA3_NORM_FRAC_BITS` below 23, `CDNA3_NORM_MIN_EXP` above 23 | `cdna3_shared_window`, `cdna3_widths_ok`, `cdna3_floor_ok` (`AmdInstances.lean`) |
+| gridsum.py: `GRID_BITS` not 39, or `GRID_TOP` not `(2^24 - 1) * 2^(GRID_BITS - 24)` | `grid_top_ok` (`Headroom.lean`) |
+| gridsum.py: `SUMMAND_LIMIT` above `2^24 - 1`, or `SUMMAND_LIMIT * GRID_TOP >= 2^63` | `summands_ok`, `headroom_ok` (`Headroom.lean`) |
 
 `tests/test_lean_constants.py` fails if the generated file is stale or differs from the imported
 module's values.
@@ -234,7 +238,7 @@ within `2^63 - 1`. That is the rule `kernel/accwidth.py` applies to choose a wid
 
 **Model.** int32 and int64 addition are wrapping `BitVec` additions; a reduction is any `Tree` of
 T2 over the chunk's terms. **Statements.** `term_le`, `dot_abs_le` (the triangle inequality),
-`l1_sublist`, `partial_le` (every partial sum, any `Subperm` of the chunk), `wrap_tree` (wrapping
+`l1_sublist`, `partial_le` (every partial sum, any reordered sublist of the chunk, `PartOf`), `wrap_tree` (wrapping
 addition along any tree is the sum modulo `2^n`), `chunk_int32_exact`, `combine_int64_exact`, and the
 instances at the generated constants (`int32_limit_ok`, `int64_limit_ok`, `int8_mag_ok`,
 `int8_covers`, `crt_k_ok`, `tc_digit_k_ok`).
@@ -244,6 +248,23 @@ int32 adder; `tests/test_accwidth.py` runs torch's CPU int32 matmul at the bound
 exactly at `2^31 - 1` and one past it). **Status.** Written where Lean is not installed: `lake build`
 of `AccWidth.lean` has not been run yet (owed, OWED_GPU.md); the Python side of every instance is
 checked by `tests/test_lean_constants.py`.
+## T11: headroom of the order free gradient all reduce (`Headroom.lean`)
+
+**Plain words.** `parallel/gridsum.py` sums gradients over ranks as int64 grid integers on a per
+element anchor (docs/PARALLEL.md, Order free gradient all reduce). Every grid integer is at most
+`GRID_TOP = 2^39 - 2^15`; the code accepts at most `SUMMAND_LIMIT = 2^24 - 1` summands over all
+ranks and refuses more (TS1088). Then the largest possible total, `SUMMAND_LIMIT * GRID_TOP`, is
+below `2^63`, so any tree of int64 additions (any world size, arrival order or chunking) reads back
+as the exact integer sum, and the anchor, a maximum, is the same for any tree.
+
+**Statements.** `grid_top_ok`, `summands_ok`, `headroom_ok` (decided at the generated constants);
+`headroom` (`n * GRID_TOP < 2^63` for every `n <= SUMMAND_LIMIT`); `allreduce_exact` (from T6's
+`osum_exact`); `anchor_order_free` (T6's `tree_perm` with `max`). **Assumed:** as in T6, the grid
+rounding and the final rounding are elementwise functions, and the collective delivers each rank's
+message once. That `GRID_TOP` is the largest integer `quantize` returns is checked in Python
+(`tests/test_gridsum.py::test_headroom_lemma_and_largest_grid_integer`), not in Lean. **Not built
+here:** Lean is not installed on the box this was written on, so `lake build` of this file is owed
+(OWED_GPU.md); `tests/test_lean_constants.py` checks the constants link on every run.
 
 ## Cross check against the Python simulator
 

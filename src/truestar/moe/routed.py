@@ -405,7 +405,8 @@ if triton is not None:
 
 SMALL_GRID_UP = 2048     # strict float32 small grid thresholds of ``config`` (programs at the
 SMALL_GRID_ROWS = 512    # 128 row tile: up 128 columns wide, the row kernels 256)
-DA_TILE = dict(BM=64, BN=256, num_warps=8, num_stages=3)   # strict float32 da kernel, every batch
+DA_TILE = dict(BM=32, BN=128, num_warps=4, num_stages=4)   # strict float32 da kernel, every batch
+WG_TILE = dict(BM=128, BN=128, BK=16, num_warps=8, num_stages=2)   # strict float32 weight gradients
 K_MAJOR_ROWS = 512       # rows per expert from which the forward reads n contiguous weight copies
 
 
@@ -434,11 +435,19 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
       (``_sub``) with 4 warps, so a short batch fills more of the GPU (the L40S sweep of
       2026-12-05: mixtral T512 forward 2.32 -> 1.69 ms, step 4.93 -> 3.52 ms; no effect at large
       grids). A fixed program count from the dims, never the GPU's SM count.
-      The da kernel (its epilogue reads h and writes two outputs per element) takes ``DA_TILE``, 64
-      rows by 256 columns on 8 warps, at every batch: the 128 by 256 tile on 8 warps, or 64 by 256
-      on 4, holds three tiles per thread at the epilogue and slows that kernel (isolated L40S
+      The da kernel (its epilogue reads h and writes two outputs per element) takes ``DA_TILE`` at
+      every batch. Round 2 made it 64 rows by 256 columns on 8 warps: the 128 by 256 tile on 8
+      warps, or 64 by 256 on 4, holds three tiles per thread at the epilogue and slows that kernel (isolated L40S
       times, mixtral dims: T512 0.39 -> 0.30 ms, T2048 1.51 -> 0.98, T8192 5.35 -> 3.71; qwen3
-      T8192 7.6 -> 6.0).
+      T8192 7.6 -> 6.0). Round 3 (12-07, L40S at 1500 MHz, the benchmark's 0.5 s warm, every
+      variant bitwise equal to the old tiles): ``DA_TILE`` 32 rows by 128 columns on 4 warps over 4
+      stages and ``WG_TILE``, 128 by 128 weight gradient tiles on 8 warps over 2 stages (twice the
+      programs of the 128 by 256 tile, each thread 64 accumulators). Training step (forward and
+      backward): mixtral T512 5.24 -> 4.99 ms, T2048 10.91 -> 10.63, T8192 39.48 -> 38.60; qwen3
+      T2048 24.06 -> 23.68, T8192 70.13 -> 69.01.
+      Under 96 rows per expert (64 row tiles): the up projection takes 128 columns (two 64 x 128
+      accumulators on 4 warps) instead of 64, and the weight gradients ``WG_TILE``: qwen3 T512
+      forward 4.95 -> 3.62 ms, step 9.58 -> about 8.3 (12-07, same conditions, same bits).
       From ``K_MAJOR_ROWS`` rows per expert on (``tw``), the forward first copies gate_up and down
       to n contiguous layouts (``_k_major``, one transpose launch each) and the up and down kernels
       read those: Triton's strict float32 dot is slow on a k contiguous B operand (a dense 4096 x
@@ -464,8 +473,7 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
                     wg=dict(BM=128, BN=128, BK=32, num_warps=4, num_stages=3))
     if rows >= 96:
         cfg = dict(BM=128, BK=16, up=dict(BN=128, num_warps=8, num_stages=3),
-                   rows=dict(BN=256, num_warps=8, num_stages=3),
-                   wg=dict(BM=128, BN=256, BK=16, num_warps=8, num_stages=3))
+                   rows=dict(BN=256, num_warps=8, num_stages=3), wg=dict(WG_TILE))
         tiles = -(-T * k // 128)                 # plan tiles, about (no per expert padding)
         if tiles * -(-I // 128) < SMALL_GRID_UP:
             cfg["up"] = dict(BM=64, BN=128, num_warps=4, num_stages=3)
@@ -476,9 +484,8 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
         if rows >= K_MAJOR_ROWS:
             cfg["tw"] = True
         return cfg
-    return dict(BM=64, BK=16, up=dict(BN=64, num_warps=4, num_stages=3),
-                rows=dict(BN=128, num_warps=4, num_stages=3),
-                wg=dict(BM=128, BN=128, BK=16, num_warps=4, num_stages=3))
+    return dict(BM=64, BK=16, up=dict(BN=128, num_warps=4, num_stages=3),
+                rows=dict(BN=128, num_warps=4, num_stages=3), wg=dict(WG_TILE))
 
 
 def plan(idx: torch.Tensor, E: int, BM: int):

@@ -130,7 +130,8 @@ CODES: Dict[str, tuple] = {
               "running statistics the call leaves in the candidate (its tensors named as the "
               "reference's layers) are not the ones the reference's BatchNorm leaves."),
     "TS207": (ERROR, "autotune_config_rejected",
-              "`truestar.verified_autotune`: an autotune config gives a wrong result and was removed "
+              "`truestar.verified_autotune`: an autotune config gives a wrong result, gives different "
+              "bits on a second run (with check_determinism) or writes into an input, and was removed "
               "from the tuning set."),
     "TS090": (INFO, "remedy_verified",
               "A remedy was applied and the rerun check on this backend is clean."),
@@ -1348,10 +1349,32 @@ CODES: Dict[str, tuple] = {
     "TS1080": (ERROR, "order_free_sum_refused",
                "An order free sum was asked for on terms it cannot take: not float32, or more than "
                "2**24 - 1 terms per row, where the exact int64 total could overflow."),
+    "TS1088": (ERROR, "order_free_all_reduce_refused",
+               "An order free gradient all reduce (GradientSync sum_mode='order_free') was asked for on "
+               "values it cannot take: not float32, or more than 2**24 - 1 contributions in one sum over "
+               "all ranks, where the int64 total could leave its range (every rank refuses; nothing is "
+               "clipped or wrapped)."),
+    "TS1084": (ERROR, "byte_transport_not_transparent",
+               "A bytes only order free all reduce (parallel/bytesreduce.py) was refused because a byte did not "
+               "arrive unchanged on an identity path it uses (a view, a device to host or host to device "
+               "copy, the transport's all gather or broadcast), in the transparency test or in a run's own "
+               "echo check, or another rank reported so; every rank refuses and nothing falls back to the "
+               "library's reductions."),
+    "TS1087": (ERROR, "byte_transport_unverified",
+               "A bytes only order free all reduce was asked for without a passing transparency record of "
+               "this process for that communicator, group, device and path (records are never reused from "
+               "another process), or over a path the communicator does not have."),
     "TS1081": (ERROR, "order_free_sum_backend_unsupported",
                "Reserved, not reported by any command yet: a kernel with an order free sum was compiled for a backend that does not generate "
                "them; nothing falls back to a plain sum. Every kernel backend generates them since "
                "2026-11-25 (Metal included), so no current backend raises it."),
+    "TS1082": (ERROR, "binned_sum_refused",
+               "A binned order free sum was asked for on terms it cannot take: not float32, more than "
+               "2**31 - 1 terms in a row or in a merged state, where a bin could overflow int64, a "
+               "state of the wrong shape, or an order_free option other than False, True or 'binned'."),
+    "TS1083": (ERROR, "binned_sum_backend_unsupported",
+               "A kernel with a binned order free sum (bsum) was compiled for Metal, which does not "
+               "generate it; nothing falls back to another sum."),
 
     # owner computes gather row scatters (docs/SCATTER.md)
     "TS2150": (ERROR, "scatter_owner_refused",
@@ -1483,10 +1506,14 @@ CODES: Dict[str, tuple] = {
                "outputs must be float32, float16 or bfloat16."),
     "TS1092": (ERROR, "round_once_op_unsupported",
                "A kernel compiled with round once math uses an op that has no round once form (it "
-               "covers exp, log, tanh, erf, rsqrt, sigmoid; sqrt, abs and neg are exact natively)."),
+               "covers exp, log, tanh, erf, rsqrt, sigmoid, expm1; sqrt, abs and neg are exact natively)."),
     "TS1093": (ERROR, "round_once_shape_unsupported",
                "The kernel's loop shape evaluates a function itself that has no round once form "
                "(the attention online softmax's exp has one; its base 2 form does not)."),
+    "TS2041": (ERROR, "half_table_unsupported",
+               "A 16 bit input table (half_tables, kernel/halftable.py) was asked for where none "
+               "is built: math other than round_once, a backend other than numba and Triton, an "
+               "unknown mode, or a function, input or output format the tables do not cover."),
 
     # verified rotations before quantization (docs/ROTATION.md)
     "TS1020": (ERROR, "rotation_equivalence_failed",
@@ -1997,6 +2024,8 @@ CODES: Dict[str, tuple] = {
                "A sample's parameter digest is not the trainer's digest at the step it names: the sampler ran other weights than it claims (a missed or corrupt weight sync)."),
     "TS1832": (ERROR, "onpolicy_delta_mismatch",
                "After a delta weight sync the sampler's weights do not hash to the trainer's digest; the delta was not applied to the weights it was made from, or was corrupted."),
+    "TS1833": (ERROR, "onpolicy_cross_device_mismatch",
+               "The trainer's logits or logprobs of a rollout sampled on another device (another GPU, vendor or machine) are not bitwise the sampler's: the KL divergence between the two policies is not 0."),
     # compiled CPU kernels called from several threads (kernel/cpu_threads.py), TS1835 to TS1839
     "TS1835": (INFO, "cpu_launches_serialized",
                "numba runs on its workqueue threading layer (TBB and OpenMP did not load, or NUMBA_THREADING_LAYER asked for it), which aborts the process when two threads launch parallel kernels at once, so compiled CPU kernels called from several threads run one at a time (each still parallel inside). The bits are the same on every layer."),
@@ -2006,6 +2035,11 @@ CODES: Dict[str, tuple] = {
     # GPUs older than a kernel's instructions (stream C, Kaggle T4 suite), TS1890 to TS1894
     "TS1890": (ERROR, "quant_format_needs_newer_gpu",
                "A quantized format whose kernels need a newer NVIDIA GPU than this one (the FP8 kernels and quantizers, and the fp8, int4 and nvfp4 KV cache decode, need sm_89: Triton has no E4M3 type and no FP8 dot below it): refused before any compile, never run in another format."),
+    # FP8 matrix unit admission (decision D6, truestar.quant.fp8units)
+    "TS1891": (ERROR, "fp8_unit_narrow_accumulator",
+               "An FP8 GEMM that a vendor library would run on a matrix unit keeping 13 fraction bits per group of products (Ada sm_89 QMMA, Hopper sm_90 wgmma): its result is neither exact nor inside the float32 accumulation bound, so it is refused before it runs, never served in a tolerance lane; the message quotes the unit's probe record."),
+    "TS1892": (ERROR, "fp8_unit_no_probe_record",
+               "An FP8 GEMM that a vendor library would run on an FP8 matrix unit no probe record covers (a capability without a record, or a ROCm GPU): nothing shows its accumulation is exact or bounded, so it is refused before it runs."),
     # quantized checkpoint breadth (truestar.quant, docs/QUANT.md), TS1895 to TS1899
     "TS1895": (INFO, "quant_layout_cost",
                "An imported quantized layout is kept exactly but in a costlier form than its file (one scale and zero per weight for HQQ groups that are strided or cross rows): the values are exact, the memory is larger."),
@@ -2063,6 +2097,50 @@ CODES: Dict[str, tuple] = {
                "truestar.errbudget found no per unit format plan whose measured error stays within the budget on every batch set; the message gives the measured error of the plan it reached."),
     "TS2272": (ERROR, "tensor_dump_invalid",
                "A tensor dump given to firstdiff or prefixcheck cannot be read: an unknown file extension, or the file lacks the logits or logprobs entry, or holds something other than tensors."),
+    "TS2280": (ERROR, "function_bound_not_proven",
+               "The derivation of a round once function pair's error bound (kernel/pairbound.py) could not prove one step: an exactness or range condition its interval enclosures do not cover. No bound is reported for that piece; the measured FAST_BOUND stays in force."),
+    "TS2281": (ERROR, "simulated_collective_mismatch",
+               "The all reduce schedule simulator (parallel/schedsim.py) found ranks asking for different collectives at the same point (another op, size, dtype or group), or a collective the simulated communicator does not offer."),
+    # kernel set ID and its gate of bit affecting settings (truestar.kernelset, docs/SWITCHES.md), TS2400 to TS2402
+    "TS2400": (ERROR, "kernelset_mismatch",
+               "The kernel set ID of this install (the digest of its bit deciding code, truestar.kernelset) is not the one a record names: the code that decides the bits differs, so the record's bits are not claimed here."),
+    "TS2401": (ERROR, "bit_setting_refused",
+               "The strict kernel set gate found TRUESTAR_ switches set to a non default value that docs/SWITCHES.md marks as changing the outputs (other or unproven), so the run cannot claim the default kernel set's bits."),
+    "TS2402": (ERROR, "unknown_setting_refused",
+               "The strict kernel set gate found a TRUESTAR_ name that no row of the switch table knows (a typo, or a switch that was removed), so nothing says what it does to the bits."),
+    # live exact redundancy (docs/LIVE.md), TS2300 to TS2309
+    "TS2300": (ERROR, "live_twin_mismatch",
+               "The twin execution of a call picked by a live check gave other output bits than the primary execution; under on_mismatch=refuse the result is not returned. The message names the leaf, the first differing element and its bits."),
+    "TS2301": (ERROR, "live_lane_fenced",
+               "A live check saw as many differences as its strikes setting and now refuses every call of that lane until reset() is called."),
+    "TS2302": (ERROR, "live_inputs_mutated",
+               "The primary call of a live check changed its own inputs, so a twin would run on other inputs and could report a false difference; nothing was compared."),
+    "TS2303": (ERROR, "live_tree_unsupported",
+               "A value in an output or input tree given to the live check has no defined bits (an object other than a tensor, array, number, str, bytes, None, dict, list, tuple or dataclass), or a tensor is too large for device_digest."),
+    "TS2304": (WARNING, "live_alarm",
+               "Under on_mismatch=alarm, the twin of a call gave other output bits; the primary result was returned and the difference was reported to on_alarm."),
+    "TS2305": (ERROR, "lockstep_mismatch",
+               "The lanes of a lockstep check (processes, possibly on devices of different vendors) gave different digests of their outputs at a step; the message lists the groups of agreeing ranks and the differing leaves."),
+    "TS2306": (ERROR, "live_policy_invalid",
+               "A live check or lockstep setting is out of range: rate outside 0 to 1, a negative count or budget, or an unknown on_mismatch or timing value."),
+    # per call GEMM checksums and softmax and layer norm tripwires (docs/CHECKSUMS.md), TS2310 to TS2319
+    "TS2310": (ERROR, "gemm_checksum_breach",
+               "TRUESTAR_CHECKSUMS: a row or column sum of a GEMM kernel's output differs from the sum computed from its operands by more than the tolerance derived from the arithmetic premise; no correct GEMM can, so the output is refused. The message names the worst sum and, for a single faulty element, its position."),
+    "TS2311": (ERROR, "softmax_tripwire",
+               "TRUESTAR_CHECKSUMS: a softmax kernel's output row breaks an invariant every correct softmax keeps under the premise: a NaN in a row that is not all NaN, an infinite or negative value, a value above the derived upper bound, or a row sum outside 1 plus or minus the derived bound."),
+    "TS2312": (ERROR, "layer_norm_tripwire",
+               "TRUESTAR_CHECKSUMS: an element of a layer norm kernel's output is further from the float64 recomputation from the kernel's input than the bound derived from the premise, or is not finite where its input row is."),
+    "TS2313": (ERROR, "checksums_switch_invalid",
+               "TRUESTAR_CHECKSUMS has a value other than off, gemm, tripwires or all, or it is on while a CUDA graph is captured (a replay would run no check)."),
+    # medical imaging inference path (docs/MEDPATH.md), TS2290 to TS2299
+    "TS2290": (ERROR, "dicom_unsupported",
+               "A DICOM file the medical imaging path does not decode: compressed or encapsulated pixel data, a transfer syntax other than implicit, explicit or deflated little endian or explicit big endian, color, or Bits Allocated other than 8, 16 or 32."),
+    "TS2291": (ERROR, "dicom_invalid",
+               "The bytes are not a well formed DICOM file: no DICM marker and no data set at byte 0, an element length past the end of the file, a bad VR, a non numeric number, or a missing image attribute."),
+    "TS2292": (ERROR, "medpath_bad_setting",
+               "A preprocessing or patch setting of the medical imaging path is out of range: a window width of 0 or less, a resize target below 1, a patch larger than the image, an overlap outside [0, 1), an order that is not a permutation, or more terms than one order free sum takes."),
+    "TS2293": (ERROR, "medpath_nonfinite_score",
+               "A model score that a decision of the medical imaging path reads (a class label, a region score, a box score) is NaN or infinite; no label or box is given a meaning for it."),
     # splice bisection and NaN and Inf provenance (docs/DEBUGGER.md), TS2110 to TS2119
     "TS2110": (ERROR, "splice_layer_divergence",
                "Splice bisection found a layer whose own computation diverges: splicing the reference run's output of the layer before it still changes the observed tensor, splicing the layer's own output does not, and the layer fed the reference input alone diverges too."),
@@ -2157,6 +2235,75 @@ CODES: Dict[str, tuple] = {
                "A context parallel option is not one of its values: the fold order (canonical or arrival) or a Links call the group cannot make (cp = 1 sends no message)."),
     "TS1794": (ERROR, "context_parallel_rank_failed",
                "A context parallel rank failed or did not finish in time; the message names the rank, the group size and the rank's error. The other ranks' results were not used."),
+    # the opt in projection checks of contractions (docs/GEMM_VERIFY.md), TS2130 to TS2139
+    "TS2130": (ERROR, "projection_fault",
+               "A later call projection check (TRUESTAR_VERIFY=first+project) of a matmul or linear found a residual C r - A (B r) larger than any correct evaluation in the working precision can leave, summing in any order: an element of that call's output is wrong. The result was not returned."),
+    "TS2131": (ERROR, "recompute_digest_mismatch",
+               "On a later call under TRUESTAR_VERIFY=first+project, a value recomputed under recompute= has another digest than the stored value it replaces; the result was not returned."),
+    # attestations and sampled training challenges (docs/ATTEST.md), TS2120 to TS2129
+    "TS2120": (ERROR, "attest_signature_invalid",
+               "No signature of the DSSE envelope verifies under the trusted Ed25519 key over the pre authentication encoding of its payload type and payload: the payload or payload type was edited, or another key signed it."),
+    "TS2121": (ERROR, "attest_wrong_payload_type",
+               "The envelope is validly signed but its payloadType is not application/vnd.in-toto+json, so its payload is not read as an in-toto statement."),
+    "TS2122": (ERROR, "attest_wrong_predicate_type",
+               "The signed payload is not an in-toto Statement v1, or its predicateType is not one of Truestar's (or not the one asked for)."),
+    "TS2123": (ERROR, "attest_subject_mismatch",
+               "A subject file of the statement is missing under the root directory, has no sha256 digest, or its bytes hash to another sha256 than the statement says."),
+    "TS2124": (ERROR, "attest_malformed",
+               "The envelope, statement or key cannot be read: not JSON, missing fields, bad base64, a subject name that leaves the root directory, or a key that is not Ed25519 in a form attest reads."),
+    "TS2125": (ERROR, "attest_nothing_to_wrap",
+               "attest wrap was given a document of no kind it signs (changepack manifest, evalcert certificate, training challenge report, bench result, bit certificate, bits record, kernel manifest, selftest record, qualification kit), a digest kind not given as a file, --base with a document that is not a kernel manifest, an artifact that is not a file or lies outside the root, or no subject at all; or attest provenance recorded a command that failed; nothing was written."),
+    "TS2126": (ERROR, "challenge_step_failed",
+               "A training step a challenge selected did not replay to its recorded loss, gradient norm or state bits (or the rewind to it stopped at an earlier step that did not)."),
+    "TS2127": (ERROR, "challenge_bad_request",
+               "A training challenge cannot be posed as asked: no recorded step, k above the step count without replacement, a miss target or bad fraction out of range, or a malformed journal head."),
+    "TS2128": (ERROR, "attest_predicate_inconsistent",
+               "The signed predicate's own evidence does not hold together: the changepack manifest fails its digest, the evalcert certificate_id does not match, a challenge report's selected steps, verdict or miss probability are not what its journal head and parameters give, a bit certificate's digest is not the hash of its runs, a kernel manifest's digest is not that of its content, a bench or kernel summary or verdict differs from its subject file, a selftest record or kit fails its seal, or a build record lacks a required field or names a source commit it does not list."),
+    "TS2129": (ERROR, "challenge_journal_changed",
+               "The training journal's chained hash is not the head the prover committed: the record changed after the commitment, so the challenge is refused before any replay."),
+    # verifier bounds and declared input ranges (docs/VERIFIER_BOUNDS.md), TS2140 to TS2149
+    "TS2140": (ERROR, "declared_range_can_overflow",
+               "For some input inside the declared ranges a value can pass the target format's largest finite value: the op, its module and source line, its bound and the margin in bits are named; nothing beyond it is claimed."),
+    "TS2141": (WARNING, "declared_range_unproven",
+               "An op has no interval rule (or its rule cannot bound it from finite inputs), so the values computed from it are not proved to stay in range; the op is named and the values before it are proved."),
+    "TS2142": (ERROR, "declared_range_invalid",
+               "An input range declaration cannot be used: not the truestar.input_ranges schema, a float input with no range, an unknown input, min above max or a non finite end."),
+    "TS2143": (ERROR, "rounding_model_unavailable",
+               "No rounding model can be exported for this program: it is not compiled for the CPU, a size is not bound, or the compiled call failed its own check."),
+    "TS2144": (ERROR, "rounding_model_replay_mismatch",
+               "The exported rounding model does not reproduce the compiled bits when re-executed from the file alone, or a step's derived rounding contradicts the SEMANTICS.md rule it names: a bug in Truestar."),
+    "TS2145": (ERROR, "certified_interval_violated",
+               "A compiled output on a point of the certified box lies outside the interval the exact rounding model gives: the certificate is unsound, a bug in Truestar."),
+    "TS2146": (ERROR, "certify_unsupported",
+               "certify takes a float32 network of Linear layers with optional ReLU and reshapes, one input and one output; this program has another step."),
+    "TS2147": (WARNING, "slope_exceeds_claim",
+               "The fitted log log slope of a bounded tier's observed error grows faster than the exponent the claim states, or the error passes the stated bound at some K: the claim does not hold for these inputs."),
+    # qualification kit and selftest on change (docs/QUALIFICATION.md, docs/SELFTEST.md), TS2200 to TS2205
+    "TS2200": (ERROR, "qualkit_requirement_failed",
+               "A tool operational requirement of the qualification kit is not met on this stack: one of its listed tests failed, or one of its selftest cases did not pass."),
+    "TS2201": (INFO, "qualkit_requirement_owed",
+               "A tool operational requirement is not claimed on this device in this version (owed, with the reason in the kit); it is reported, not checked."),
+    "TS2202": (WARNING, "qualkit_requirement_not_run",
+               "A requirement's listed tests were not run (no source checkout given with --tests) or were skipped, so the kit cannot say it is met."),
+    "TS2203": (ERROR, "qualkit_test_missing",
+               "A test the requirements list names does not exist in the checkout given with --tests (removed or renamed), so its requirement is not checked."),
+    "TS2204": (INFO, "selftest_stack_unchanged",
+               "truestar selftest --on-change found the same stack fingerprint (environment, device, version, shipped hashes) as the last passing run it keeps, and did not run again."),
+    "TS2205": (ERROR, "qualkit_requirements_invalid",
+               "The requirements document is not a truestar.requirements/1 file: a field is missing or a requirement id is listed twice."),
+    # install time self test (truestar selftest, docs/SELFTEST.md), TS2100 to TS2105
+    "TS2100": (INFO, "selftest_case_passed",
+               "A selftest case is within its bound of the float64 reference and has the bits shipped with this version (or no hash was shipped for this device, and its bits were recorded)."),
+    "TS2101": (ERROR, "selftest_bits_differ",
+               "An exact tier selftest case gave other bits than the hash shipped with this version, or two calls on the same inputs gave other bits: the installed stack does not compute what this version promises."),
+    "TS2102": (ERROR, "selftest_case_failed",
+               "A selftest case is farther from the float64 reference than its bound, was refused, raised, or its first call was not verified."),
+    "TS2103": (INFO, "selftest_platform_bits",
+               "A bounded tier selftest case (one that calls the C math library) is within its bound but its bits differ from the shipped hash; recorded, not a failure."),
+    "TS2104": (WARNING, "selftest_changed_since_record",
+               "Compared with an earlier selftest record, a case changed bits or status; an exact tier change fails the run. The comparison lists every environment key that changed."),
+    "TS2105": (ERROR, "selftest_record_invalid",
+               "The earlier selftest record given to --against is not a selftest record, or its content does not match its seal (edited, or sealed with another key)."),
 }
 
 

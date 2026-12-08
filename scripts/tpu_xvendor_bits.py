@@ -45,6 +45,8 @@ def run(path: str, only=None, err=True) -> dict:
     dev = jax.devices()[0]
     out = {"gpu": f"{dev.platform}:{getattr(dev, 'device_kind', '?')}", "torch": torch.__version__,
            "jax": jax.__version__, "backend": "truestar.tpu.same_bits", "cases": {}}
+    from truestar import toolchain
+    out["toolchain"] = toolchain.versions()     # jaxlib and the JAX plugins too (roadmap 04-34)
     for name, k, shapes, kw in cases():
         if only and name not in only:
             continue

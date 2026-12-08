@@ -343,7 +343,8 @@ def covers(form: LibForm, by_canon: Dict[str, object], mats=None) -> bool:
     """The route rule of a library slot (R21-H4, 2026-12-03): True when Lumen's GEMM takes this
     call's operands, decided from their shapes, strides and dtypes and PyTorch's float32 matmul
     precision alone (``gemm_f32.takes``: B a [K, N] or [N, K] matrix with a contiguous axis, K and
-    N multiples of 4, row strides multiples of 4, offsets within 32 bits). An A stored [K, M] is
+    N multiples of 4, row strides multiples of 4, offsets within 32 bits; a call past those offsets
+    only on its rows is taken in row blocks, _row_blocks). An A stored [K, M] is
     read in place only where that gives the row order bits, else copied to row order (_km_copy), so
     the rule never reads the row count M (R21-M8). Where an operand's base is off Lumen's alignment ``run``
     copies it to an aligned place, so the address is never a reason. Meta tensors are fine.
@@ -381,8 +382,16 @@ def covers(form: LibForm, by_canon: Dict[str, object], mats=None) -> bool:
         R2 = R.view(M, N) if R.is_contiguous() else torch.empty((M, N), dtype=R.dtype, device="meta")
     out = torch.empty((M, N), dtype=torch.float32, device="meta")
     from ..lumen import gemm_f32
-    return gemm_f32.takes(A, Bm, layout, "tf32" if torch_precision_is(True) else "strict", bias, R2,
-                          out, form.gelu)
+    prec = "tf32" if torch_precision_is(True) else "strict"
+    if gemm_f32.takes(A, Bm, layout, prec, bias, R2, out, form.gelu):
+        return True
+    blocks = _row_blocks(A, B, R2)
+    if not blocks:
+        return False
+    Ab, rows = blocks
+    rb = None if R2 is None else torch.empty((rows, N), dtype=R2.dtype, device="meta")
+    return gemm_f32.takes(Ab[:rows], Bm, layout, prec, bias, rb,
+                          torch.empty((rows, N), dtype=torch.float32, device="meta"), form.gelu)
 
 
 def prefetch_lumen(form: LibForm, by_canon: Dict[str, object], mats=None) -> bool:
@@ -488,7 +497,9 @@ def call_elems(form: LibForm, by_canon: Dict[str, object], reserve: int, loose=(
     """float32 elements one ``run`` call allocates beside its output, from the inputs' shapes,
     strides and storage offsets alone (meta tensors are fine): what the memory plan of a step the
     duel gave to the library holds. Lumen's split partials (when ``reserve``), the row order copy of
-    a left factor without a 2D view, a reshaped residual that is not contiguous, and the buffers of
+    a left factor without a 2D view, the row order copy of a left factor not stored in row order
+    when the call passes Lumen's 32 bit offsets and is cut into row blocks (``_row_blocks``,
+    R21-L13), a reshaped residual that is not contiguous, and the buffers of
     the aligned copies when an operand's storage offset leaves it off Lumen's alignment (inputs
     start on the caching allocator's 512 byte blocks, so the offset decides). The reservation
     (``reserve_elems``) stays the bound before the duel has picked a side (2026-12-01: run stopped
@@ -531,6 +542,8 @@ def call_elems(form: LibForm, by_canon: Dict[str, object], reserve: int, loose=(
         else:
             R2 = torch.empty((M, N), dtype=R.dtype, device="meta")
             extra += M * N * R.element_size()
+    if A_left is not None and _split_copies(A_left, B, R2):    # _lumen's row block split (R21-L13)
+        extra += int(A_left.numel()) * A_left.element_size()
     bias = by_canon[form.bias] if form.bias else None
 
     def off(x, align, name):
@@ -572,14 +585,88 @@ def _lumen(A, B, o2, bias, R2, relu: bool, gelu: bool = False, workspace=None) -
         Bm, layout = B.t(), "nk"
     else:
         return False
+    prec = "tf32" if torch_precision_is(True) else "strict"
+    parts = [(A, R2, o2, workspace)]
+    if _past_offsets(A, B, R2, o2):
+        blocks = _row_blocks(A, B, R2)
+        if not blocks:
+            return False
+        A, rows = blocks
+        M = int(A.shape[0])
+        parts = [(A[r:r + rows], None if R2 is None else R2[r:r + rows], o2[r:r + rows], None)
+                 for r in range(0, M, rows)]
     try:
-        gemm_f32.matmul(A, Bm, b_layout=layout,
-                        precision="tf32" if torch_precision_is(True) else "strict",
-                        bias=bias, residual=R2, relu=bool(relu), gelu=bool(gelu), out=o2,
-                        workspace=workspace)
+        for a_, r_, o_, ws_ in parts:
+            gemm_f32.matmul(a_, Bm, b_layout=layout, precision=prec, bias=bias, residual=r_,
+                            relu=bool(relu), gelu=bool(gelu), out=o_, workspace=ws_)
     except LumenError:
         return False
     return True
+
+
+# Outputs past Lumen's 32 bit element offsets (R21-L13, 2026-12-07). Lumen's PTX addresses each
+# operand with 32 bit element offsets, so it refuses an M x N output (or a left factor, or a
+# residual) that reaches 2**31 elements. The route rule then sent such a weight to the Triton launch,
+# and a batch that pushed one output over the limit got other bits than the same rows in a smaller
+# batch. Lumen's order is per row (each output row is the row order fma chain of its own A row with B,
+# whatever the row count, tile or schedule: tests/test_batch_invariance.py), so the call is cut into
+# row blocks that each fit 32 bit offsets and every row keeps the bits of the unsplit GEMM. A left
+# factor stored [K, M] is copied to row order first (a [K, M] view spans about M K elements whatever
+# the rows); row order is the order Lumen's km form gives at the sizes it reads it in place
+# (_km_copy). B is not split: a weight past the limit still goes to the Triton launch. The limit is
+# gemm_f32.I32_MAX, read at each call (the tests lower it).
+
+
+def _span_elems(t) -> int:
+    return 0 if t is None else _span(t)
+
+
+def _past_offsets(A, B, R2, o2) -> bool:
+    """True when the call passes Lumen's 32 bit offsets on its rows (outputs, left factor, residual)."""
+    from ..lumen import gemm_f32
+    lim = gemm_f32.I32_MAX
+    M, N = int(A.shape[0]), int(B.shape[1])
+    return (M * N > lim or _span_elems(A) > lim or _span_elems(R2) > lim
+            or (o2 is not None and _span_elems(o2) > lim))
+
+
+def _not_row_order(A) -> bool:
+    """True when ``_row_blocks`` copies the left factor to row order before cutting it."""
+    return A.dim() != 2 or bool(A.numel() and A.shape[1] > 1 and A.stride(1) != 1)
+
+
+def _split_copies(A, B, R2) -> bool:
+    """True when ``_lumen`` copies the left factor ``A`` to row order for its row block split: the
+    call passes Lumen's 32 bit offsets on its rows, B fits them (else no split is tried) and ``A`` is
+    not in row order (a [K, M] factor Lumen would read in place under the limit). The memory plan
+    (``call_elems``) counts that copy; shapes, strides and the limit only (meta tensors are fine)."""
+    from ..lumen import gemm_f32
+    if not _past_offsets(A, B, R2, None):
+        return False
+    if _span_elems(B) > gemm_f32.I32_MAX or int(B.shape[1]) == 0:
+        return False
+    return _not_row_order(A)
+
+
+def _row_blocks(A, B, R2):
+    """(A in row order, rows per block) so that each block's outputs, left factor and residual fit
+    Lumen's 32 bit offsets, or None when no block does (B itself past the limit, or one row too long)."""
+    from ..lumen import gemm_f32
+    lim = gemm_f32.I32_MAX
+    K, N = int(B.shape[0]), int(B.shape[1])
+    if _span_elems(B) > lim or N == 0:
+        return None
+    if _not_row_order(A):          # call_elems counts this copy (_split_copies)
+        A = A.contiguous()
+    lda = int(A.stride(0)) if A.shape[0] > 1 else K
+    rows = lim // N
+    if lda > 0 and K > 0:
+        rows = min(rows, (lim - K) // lda + 1)
+    if R2 is not None and R2.shape[0] > 1:
+        rows = min(rows, (lim - N) // max(int(R2.stride(0)), 1) + 1)
+    if rows < 1:
+        return None
+    return A, rows
 
 
 def _lumen_requested() -> bool:

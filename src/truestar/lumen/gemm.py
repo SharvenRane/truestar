@@ -761,22 +761,35 @@ def _disk_dir():
 
 # Every source a Lumen validation reads (the validator, the generators whose constants it reads:
 # smem_bytes, ORDERS and their kstep, DTYPES, ORDER; the MMA models; the error types). A change to
-# any of them, or to the Truestar or NumPy version, gives every stored pass a new key (
-# 2026-11-30: a pass keyed on gemm_validate.py alone survived an edit of gemm_f32.smem_bytes).
+# any of them gives every stored pass a new key (2026-11-30: a pass keyed on gemm_validate.py alone
+# survived an edit of gemm_f32.smem_bytes).
+#
+# The key holds what decides a validation's verdict and nothing else (2026-12-08): the PTX text (the
+# kernel itself, with its .target, so the device capability and every arch dependent choice of the
+# generator are in it), the tag (the check and all its other arguments: config, layouts, epilogue,
+# smem bytes, kstep, order) and these sources. Not the Truestar version: a version bump changes no
+# kernel and no validator, and keying on it made every release miss its whole shipped library (the
+# first call of a pip install validated every schedule again). Not the NumPy version: the validator
+# runs the PTX symbolically on int64 and bool arrays only (addresses, leaf and node ids, all below
+# 2**51), no float arithmetic, and NumPy's int64 arithmetic is exact and the same in every version,
+# so a verdict cannot depend on it (another NumPy could only raise, never pass a wrong kernel). Not
+# the Triton version: Lumen writes its own PTX and the validator never calls Triton (Triton's ptxas
+# assembles the cubin, keyed on its version in ``assemble``). Line endings of the sources are
+# normalized, so a checkout with CRLF files gives the key of the LF package.
 _PROOF_SOURCES = ("gemm_validate.py", "gemm_f32.py", "gemm.py", "mma.py", "errors.py", "driver.py")
+_PROOF_KEY_FORMAT = "lumen proof 2"
 ASSEMBLE_FLAGS = ("-O3", "--fmad=false")
 
 
 def _validator_id() -> str:
     global _VALIDATOR_ID
     if _VALIDATOR_ID is None:
-        import numpy
-        from .. import __version__
-        h = hashlib.sha256(f"truestar {__version__}|numpy {numpy.__version__}|".encode())
+        h = hashlib.sha256(f"{_PROOF_KEY_FORMAT}|".encode())
         here = os.path.dirname(os.path.abspath(__file__))
         for name in _PROOF_SOURCES:
             with open(os.path.join(here, name), "rb") as f:
-                h.update(name.encode() + b"|" + hashlib.sha256(f.read()).digest())
+                src = f.read().replace(b"\r\n", b"\n")
+            h.update(name.encode() + b"|" + hashlib.sha256(src).digest())
         _VALIDATOR_ID = h.hexdigest()[:32]
     return _VALIDATOR_ID
 
@@ -824,10 +837,11 @@ def validated(ptx_text: str, tag: str, run) -> Dict:
 # not a cache, so a new TRUESTAR_CACHE_DIR still finds them, as every install does). The schedules'
 # PTX does not depend on the GEMM's shape, so the entries serve every model whose GEMMs time the
 # same schedules. A validation entry is the one validated() stores, under the same key (the PTX
-# text, the check and the validator's own sources and NumPy version); a cubin entry is keyed on the
+# text, the check and the validator's own sources, see _validator_id); a cubin entry is keyed on the
 # arch, the ptxas version, the flags and the PTX text (``p_``: no install path in the key) and
-# carries its sha256. Built by scripts/build_aot_library.py (TRUESTAR_AOT_RECORD);
-# TRUESTAR_AOT=0 turns them off.
+# carries its sha256. Built by scripts/build_aot_library.py (TRUESTAR_AOT_RECORD); after an edit of
+# a proof source only, scripts/rekey_lumen_validations.py validates the shipped entries again on the
+# CPU under the new key. TRUESTAR_AOT=0 turns them off.
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shipped")
 _shipped_names = None
 

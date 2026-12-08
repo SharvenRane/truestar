@@ -161,6 +161,73 @@
     }
    ],
    "source": "the 0.3.1 release tree (the next development snapshot replaces this entry)"
+  },
+  {
+   "kind": "release",
+   "label": "0.4.0",
+   "runs": [
+    {
+     "env": {
+      "machine": "x86_64",
+      "numba": "0.68.1",
+      "numpy": "2.5.4",
+      "os": "Linux",
+      "python": "3.12.3",
+      "toolchain": {
+       "hip": null,
+       "jax": null,
+       "jax_plugins": null,
+       "jaxlib": null,
+       "triton": null
+      },
+      "torch": "2.15.0+cpu",
+      "triton": null,
+      "truestar": "0.4.0"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    },
+    {
+     "env": {
+      "machine": "AMD64",
+      "numba": "0.68.1",
+      "numpy": "2.4.6",
+      "os": "Windows",
+      "python": "3.13.14",
+      "toolchain": {
+       "hip": null,
+       "jax": null,
+       "jax_plugins": null,
+       "jaxlib": null,
+       "triton": null
+      },
+      "torch": "2.13.0+cpu",
+      "triton": null,
+      "truestar": "0.4.0"
+     },
+     "errors": {},
+     "hashes": {
+      "causal_attention": "229118c3f0712834",
+      "conv_pool": "2e504266119f174b",
+      "layernorm_tanh": "f29ed0b7d35efc0a",
+      "logsumexp_rows": "1e1f34961be119f4",
+      "mlp_gelu": "b6c434b8ade9999e",
+      "mlp_grad": "6ceeab7db8e9213c",
+      "rmsnorm_gated": "887d83c20b892077",
+      "softmax_head": "43c24720e79c4c91"
+     }
+    }
+   ],
+   "source": "the 0.4.0 release tree (Linux and Windows, 2026-12-08)"
   }
  ],
  "schema": 1

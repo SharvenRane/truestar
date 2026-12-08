@@ -115,6 +115,30 @@ So NVFP4 and MXFP4 both run on native block scaled FP4 tensor cores here; nothin
   cannot cover raises `QuantKernelError` or `FormatError`; an FP8 kernel or quantizer on a GPU below
   sm_89 raises `QuantKernelError` TS1890 before compiling.
 
+## FP8 matrix unit admission (decision D6)
+
+Ada (sm_89, QMMA) and Hopper (sm_90, wgmma) FP8 matrix units keep 13 fraction bits per group of
+products (docs/TENSOR_CORE_MODELS.md, section 3), about 2^12 times coarser per group than the
+float32 accumulation the bound below assumes. Truestar does not admit them: it refuses rather than
+serving their result in a tolerance lane, and the refusal quotes the unit's probe record.
+`truestar.quant.fp8units.record_for(capability)` gives the record.
+
+| capability | fraction bits | status | vendor library FP8 GEMM | Truestar's FP8 kernels |
+|---|---|---|---|---|
+| sm_89 | 13 | contradicted by the L4 probe | refused, TS1891 | operands widened exactly to float16, float32 accumulation |
+| sm_90 | 13 | published | refused, TS1891 | `max_num_imprecise_acc=0` keeps the dot off wgmma |
+| sm_100 | 25 | published | admitted | native FP8 dot |
+| sm_120 | 25 | validated by Truestar | admitted | native FP8 dot |
+| any other capability, any ROCm GPU | unknown | no probe record | refused, TS1892 | operands widened exactly to float16 |
+
+A vendor library GEMM is one where the library picks the unit (`torch._scaled_mm`, the cuBLASLt
+arm of `truestar.lpgemm` recipe `fp8_hybrid`); it is refused before it runs. Truestar's own kernels
+never reach a refused unit, so they still run there with their first call float64 check. A
+checkpoint that declares the H100 fp8 unit as its reference arithmetic (docs/ARITH_PROFILE.md) is
+not affected: that path emulates the declared unit exactly on the CPU and never runs it. The
+`ops.cast` to float8_e4m3fn keeps its rule (finite values past the grid saturate to +-448): a cast is
+one exact rounding rule, not a matrix unit.
+
 ## Verdict (a): the bound
 
 Per output element, for a kernel that promises float32 accumulation of exact products (every
@@ -219,6 +243,11 @@ M = 1 (decode at batch 1):
 | 11008 x 4096 | 110 | 111 | 38 | 23 | 33 | 23 | 18 | 40 |
 | 4096 x 11008 | 116 | 111 | 36 | 28 | 39 | 27 | 25 | 76 |
 
+The 4096 x 4096 row is L2 resident: its float16 weights (32 MB) fit in the card's 48 MB L2, and
+graph replay reads them again from there, so 19 us (1.77 TB/s of weights) is above the card's
+896 GB/s DRAM bandwidth and is not what a decode step that streams the weights from DRAM gets. The
+two larger shapes (90 MB of float16 weights) do not fit and are DRAM bound.
+
 Linear layers of one 7B class block (4 x 4096 x 4096, 2 x 11008 x 4096, 1 x 4096 x 11008) at
 batch 1: cuBLAS 508 us, Truestar fp16 409 us, int8 160 us, int4:g128 118 us, fp8 153 us, nvfp4
 125 us, mxfp4 105 us, `torch._scaled_mm` FP8 252 us. INT4 weight only is 3.5x Truestar's float16
@@ -276,7 +305,7 @@ against 65 (4096 x 11008); at M = 2048 1.5x to 2.1x of cuBLAS for ours against 1
 ## Low precision formats: MX, the FP8 variant trap, keyed stochastic rounding
 
 Added 2026-11-24 (ledger row P50; research items 2.4, 2.3 and 2.1 of
-`<research>/LIVE_RESEARCH_2026_11.md`). Code: `quant/mx.py`, `quant/mx_kernels.py`,
+the unpublished research notes). Code: `quant/mx.py`, `quant/mx_kernels.py`,
 `quant/fp8variant.py`, `quant/sround.py`, the `sim:mi350-tf32` profile in `devsim/profiles.py`. Tests: `tests/test_lowp.py`. Numbers:
 `scripts/lowp_study.py`, `results/lowp/study.json` (RTX 5070 Ti, torch 2.11, Triton 3.7.1).
 
@@ -422,7 +451,7 @@ Injected kernel bugs and their diagnosis:
 
 ### Speed (`scripts/bench_quant.py --lean`, `results/quant/bench_2026-11-29.json`)
 
-RTX 5070 Ti, clock locked at 2400 MHz, one gpulock job at priority 0, commit 13574d05, torch
+RTX 5070 Ti, clock locked at 2400 MHz, an exclusive GPU lock, commit 13574d05, torch
 2.11, Triton 3.7.1, 3 rounds, GPU time per call with the activation quantizer included, speedup
 over cuBLAS float16 (Llama 7B class shapes, ranges over the three shapes):
 
@@ -557,7 +586,7 @@ with the kernel's own first call check off) is still refused.
   scales and zero points); a block FP8 split that cuts a 128 row scale block is TS464.
 * Tests (tests/test_quant_moe.py): Mixtral, Qwen2 MoE with a shared expert, and Phi 3 GPTQ folders give the
   logits of the float folder of their exact dequantization (rtol 1e-5); one zero point one step off in one
-  expert moves them; compiled on CUDA (G14) within 2e-2 of the float model.
+  expert moves them; compiled on CUDA (RTX 5060 Laptop) within 2e-2 of the float model.
 
 ## FP8 training GEMMs on the tensor cores (`quant/fp8train.py`, 11-29, gap G22)
 
@@ -568,13 +597,13 @@ gradient of the weight the forward used). The first step of every shape checks a
 exact float64 product of the operands the kernel read (TS460) and every quantizer against the format rule
 (TS461); later steps run unchecked. Deterministic, and the forward rows are batch invariant (tested).
 
-Tests (tests/test_fp8train.py, G14): first step checks at M 16, 200, 1024 in bf16 and fp16; a result off by
+Tests (tests/test_fp8train.py, RTX 5060 Laptop): first step checks at M 16, 200, 1024 in bf16 and fp16; a result off by
 2^-7 in each of the three GEMMs is TS460 naming that GEMM; a float16 accumulator is caught; gradients within
 15% of bf16; a 30 step AdamW run learns. Found: the GPU writes negative zero (0x80) for a negative quotient
 that rounds to zero, which the table encodes as 0; the quantizer check compares values.
 
 Speed (scripts/bench_fp8train.py, results/fp8train/bench_2026-11-29.json; PC RTX 5070 Ti, clock 2392 MHz,
-gpulock, 11-29 15:10, adaptive stop), one training step (forward plus both gradients, quantizers included)
+exclusive GPU lock, 11-29 15:10, adaptive stop), one training step (forward plus both gradients, quantizers included)
 against the bf16 nn.Linear step on cuBLAS:
 
 | shape | M = 2048 | M = 4096 |
@@ -608,7 +637,7 @@ the tensor cores; verdict (a) bounds each weight by (u + 3 u32) |w| (three float
 cast). Layers whose widths differ (EXL2 picks them per layer) are joined to one native format by
 `ckpt.unify` (`affineB:gG`, B the widest, G the largest common group, every value unchanged).
 
-Checked against the producers on OVH (CPU, `bitsandbytes` 0.50.2, `hqq` 0.2.8.post1, Marlin's own
+Checked against the producers on a 16 core Linux server (CPU, `bitsandbytes` 0.50.2, `hqq` 0.2.8.post1, Marlin's own
 `Layer.pack`): bitsandbytes int8 3 of 3 shapes (our float64 value equals CB SCB / 127, and its own
 float32 dequantization is reproduced bit for bit from our leaves), HQQ 29 of 29 (bits 1 to 8, axis 0
 and 1, groups inside and across rows: the codes, scales and zeros equal the producer's, and its own

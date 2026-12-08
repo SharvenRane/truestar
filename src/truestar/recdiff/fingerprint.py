@@ -36,7 +36,7 @@ _PRECISION_KEYS = (
     "env.TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
 )
 _VERSION_KEYS = ("python", "torch", "torch.git", "cuda.runtime", "hip", "cudnn", "triton",
-                 "numpy", "driver")
+                 "numpy", "driver", "jax", "jaxlib", "jax.plugins")
 _HARDWARE_KEYS = ("platform", "machine", "gpu.name", "gpu.capability", "gpu.count")
 
 
@@ -109,7 +109,8 @@ def fingerprint() -> Dict[str, Any]:
     """The numerics relevant environment of this process.
 
     Returns:
-        A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy and driver versions, the GPU,
+        A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy, JAX, jaxlib, JAX plugin
+        and driver versions, the GPU,
         the torch precision and algorithm flags, and a few environment variables (None where not set or
         not available).
     Example:
@@ -120,7 +121,10 @@ def fingerprint() -> Dict[str, Any]:
         assert fp["torch"] == torch.__version__ and "python" in fp
         print(sorted(fp)[:3])
     """
+    from .. import toolchain
+
     cuda = torch.cuda.is_available() and torch.cuda.device_count() > 0
+    tc = toolchain.versions()
     m = torch.backends.cuda.matmul
     cudnn = torch.backends.cudnn
     fp: Dict[str, Any] = {
@@ -135,6 +139,11 @@ def fingerprint() -> Dict[str, Any]:
         "triton": _dist_version("triton", "pytorch-triton", "triton-windows",
                                 "pytorch-triton-rocm"),
         "numpy": _dist_version("numpy"),
+        # JAX 0.12.1 moved lax.logistic bits on GPU and in float16: a JAX side of a recording
+        # (a baseline, a cross framework port) depends on it (read from metadata, never imported)
+        "jax": tc["jax"],
+        "jaxlib": tc["jaxlib"],
+        "jax.plugins": tc["jax_plugins"],
         "driver": _driver() if cuda and not getattr(torch.version, "hip", None) else None,
         "gpu.name": _safe(lambda: torch.cuda.get_device_name(0)) if cuda else None,
         "gpu.capability": _safe(lambda: ".".join(map(str, torch.cuda.get_device_capability(0))))

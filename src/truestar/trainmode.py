@@ -42,7 +42,25 @@ _RANDOM_OPS = {"bernoulli", "bernoulli_", "native_dropout", "rand", "rand_like",
                "_standard_gamma", "binomial", "dirichlet"}
 _SDPA_DROPOUT = {"_scaled_dot_product_flash_attention", "_scaled_dot_product_efficient_attention",
                  "_scaled_dot_product_cudnn_attention", "_scaled_dot_product_flash_attention_for_cpu",
-                 "_flash_attention_forward", "_efficient_attention_forward"}
+                 "_flash_attention_forward", "_efficient_attention_forward",
+                 "_scaled_dot_product_fused_attention_overrideable"}
+
+
+def _dropout_p(func, args, kwargs) -> float:
+    """The dropout_p argument of a fused attention op, found by name in its schema: it sits at
+    position 3, 5, 7 or 8 depending on the op (DUET-518: reading position 3 missed p=0.5 of the
+    efficient and cuDNN kernels)."""
+    if "dropout_p" in kwargs:
+        return float(kwargs["dropout_p"] or 0.0)
+    try:
+        names = [a.name for a in func._schema.arguments]
+    except AttributeError:
+        return 0.0
+    if "dropout_p" not in names:
+        return 0.0
+    i = names.index("dropout_p")
+    v = args[i] if i < len(args) else None
+    return float(v) if isinstance(v, (int, float)) else 0.0
 
 _ACTIVE: List["TrainMode"] = []
 
@@ -84,7 +102,7 @@ class _Guard(TorchDispatchMode):
                 "(nn.Dropout, nn.MultiheadAttention, Transformer layers); replace this op by a keyed one "
                 "(truestar.rng.dropout, truestar.rng.generate) or check this model with train=False")
         if name in _SDPA_DROPOUT:
-            p = args[3] if len(args) > 3 and isinstance(args[3], float) else kwargs.get("dropout_p", 0.0)
+            p = _dropout_p(func, args, kwargs)
             if p:
                 raise TrainModeError(f"{func} runs attention dropout (dropout_p={p}) inside a fused kernel with "
                                      "PyTorch's generator; pass dropout_p=0 and apply nn.Dropout to the weights, "
@@ -254,9 +272,9 @@ class TrainMode:
             out = torch.where(keep, input * (1.0 / (1.0 - p)), torch.zeros((), dtype=input.dtype,
                                                                             device=input.device))
         if inplace:
-            with torch.no_grad():
-                input.copy_(out)
-            return input
+            # recorded by autograd: under no_grad the copy hid the mask from the backward pass, so a
+            # gradient through Dropout(inplace=True) missed the mask and its scale (DUET-519)
+            return input.copy_(out)
         return out
 
 

@@ -34,6 +34,6 @@ float32, TF32, float16 and bfloat16 linear, causal attention, 3x3 conv) on porta
 Proof (tests, CPU): a run with one flipped output byte in one repeat is close to float64 and its
 first repeat is clean (fail before: nothing in it looks wrong), and the audit names it (`repeat`);
 a stuck corruption is named by peers and by a golden run; a wrong answer 10x over the bar is named
-by the float64 check. GPU (G14, RTX 5060 Laptop, 11-30, heads 046663a3 and 601fcb21, log reports/edge_certs/g14_gpu_2026-11-30.log in the research folder): the three CPU cases give the CPU
+by the float64 check. GPU (RTX 5060 Laptop, 11-30, heads 046663a3 and 601fcb21): the three CPU cases give the CPU
 backend's bits exactly; all 12 default cases repeat bit for bit 3 times under their bars; a flipped
 repeat is named. A second GPU model has not run it yet.

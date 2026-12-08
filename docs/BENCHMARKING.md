@@ -44,8 +44,7 @@ Spec version 1 (2026-11-30). It answers the fair rerun list of the pre launch re
   locked reading (an unlocked boost near the lock is not a lock); otherwise PROVISIONAL. SM and memory
   clock, power, temperature and the Chicago time are in every record.
 * **The reference PC is the bench's alone, at any hour.** A row on the reference PC is valid when its
-  preflight records show all of: the GPU lock held exclusively (`tools/gpulock.py` with
-  `GPULOCK_EXCLUSIVE=1`: its token holds the lock file, no shared test slot, no open phase), PC free
+  preflight records show all of: the GPU lock held exclusively (no shared test slot, no open phase), PC free
   mode off (`tools/pc_free_mode.json`: the owner released the PC), the idle and no other process check
   passed, and the declared clock lock confirmed by the sampled SM clock. Missing any one of them makes
   the row PROVISIONAL with that reason. The clock hour is not a rule: a full pass takes 10 to 14 h.
@@ -55,7 +54,7 @@ Spec version 1 (2026-11-30). It answers the fair rerun list of the pre launch re
 * **Versions.** torch, Triton, CUDA runtime, cuDNN, driver, GPU, SM count and compute capability are
   recorded. Quoted numbers name the torch version; a result older than the newest supported torch
   says so next to the number.
-* Other machines (the G14 laptop, Kaggle T4, cloud L4) give second data points, labelled with the
+* Other machines (a laptop, Kaggle T4, cloud L4) give second data points, labelled with the
   machine; they never replace a reference row.
 
 ## 2. Precision, pinned and printed
@@ -187,7 +186,10 @@ the run nonce, the exit status) and a compact `gate_env` in every row (declared 
 Triton, CUDA runtime, driver, the harness start TF32 flags, the run nonce). The script runs in a child
 process that pins TF32 off once before its first line; each row's own TF32 record is in the row.
 `Row` records also carry the full environment in each row. A JSON lines file or a bare list is
-PROVISIONAL ("not one JSON object"), as is a file missing torch, Triton or driver versions. Then
+PROVISIONAL ("not one JSON object"), as is a file missing torch, Triton or driver versions. A row
+timed against SGLang records which SGLang it was (SGLang 1.0 changed the per request seed behaviour):
+the environment carries `sglang` whenever the measuring process loaded it, a row may carry
+`sglang_version` itself, and a file with an SGLang side and neither record is PROVISIONAL. Then
 
 ```
 PYTHONPATH=src python scripts/benchspec.py --check out/*.json
@@ -197,6 +199,32 @@ PYTHONPATH=src python scripts/benchspec.py --publish <date>_<commit> out/*.json
 copies the raw files into `results/bench/<date>_<commit>/` with `INDEX.md` and `INDEX.json`: per
 file the script, QUOTABLE or PROVISIONAL with the reasons, and the baselines it did not run. Only
 QUOTABLE rows are quoted without a label.
+
+A file measured at another commit than the pass (a rerun after a fix that changes nothing but what the
+file measures) is never mixed into the pass's INDEX: it is published in a folder of its own inside the
+pass folder, `--publish <date>_<commit>/<name>_<its commit>`, with its own INDEX, and the README and
+CHANGELOG name both commits. The 0.4 pass is the example: its A1 file ran on a stale prebuilt kernel
+library at 88005e21, and A1 was run again at 39bd9b29 (88005e21 with only the library rebuilt), in
+`results/bench/2026-12-08_88005e21/aotlib_39bd9b29/`; the 0.4 score counts that file for A1. A third
+A1 run, from the installed 0.4.0 wheel at 0dbf2d33, is in `results/bench/2026-12-08_88005e21/wheel_0dbf2d33/` (the same 8 verdicts);
+the README quotes it.
+
+A group (S1 to S8, A1, A2, A8) is QUOTABLE in a pass when every one of its files is. The quotable gate
+(`scripts/quotable_gate.py`, workflow `quotable-gate.yml`, nightly and on demand) fails when a group
+that was QUOTABLE in the last recorded pass under `results/bench/` is PROVISIONAL or missing in the
+pass it checks:
+
+```
+PYTHONPATH=src python scripts/quotable_gate.py check out/                                 # a fresh pass
+PYTHONPATH=src python scripts/quotable_gate.py check latest --revalidate --baseline self  # rule drift
+PYTHONPATH=src python scripts/quotable_gate.py replay --out out/ [--only S4,A2]           # rerun, then check
+```
+
+`replay` reruns the newest recorded pass's files with the arguments they recorded, each through
+`scripts/bench_run.py --result`; on a machine without an NVIDIA GPU the GPU files are skipped and listed
+in `SKIPPED.json`, and `check` gates only the groups that ran. The hosted nightly job only rates the
+recorded files (no GPU); the rerun job runs on a self hosted runner labelled `gpu`, on demand or nightly
+when the repository variable `TRUESTAR_GPU_GATE` is `1`.
 
 ## 6. Rerunning it yourself
 

@@ -344,6 +344,21 @@ def _layer_norm(attrs, args, shape):
     return y
 
 
+def attention_probs(scores: torch.Tensor, attrs=None) -> torch.Tensor:
+    """softmax over the keys (the last dim). With ``attrs`` given, only an attention node whose
+    ``masked_rows`` attribute is "zero" (torch's scaled_dot_product_attention, set by the importer)
+    gives zeros for a row whose every score is -inf, as torch's math attention does (DUET-508: a
+    left padded batch's fully masked rows made every correct kernel fail); Truestar's own
+    ``ops.attention`` keeps NaN there (SEMANTICS.md SEM-ATTENTION-5). A NaN score keeps its row NaN."""
+    if attrs is not None and attrs.get("masked_rows") != "zero":
+        return softmax(scores, -1)
+    dead = (scores == -math.inf).all(dim=-1, keepdim=True)
+    if not bool(dead.any()):
+        return softmax(scores, -1)
+    zero = torch.zeros((), dtype=scores.dtype, device=scores.device)
+    return torch.where(dead, zero, softmax(torch.where(dead, zero, scores), -1))
+
+
 @impl("attention")
 def _attention(attrs, args, shape):
     """softmax(q k^T * scale + mask) v, with scale = 1 / sqrt(head dim) unless given."""
@@ -361,7 +376,7 @@ def _attention(attrs, args, shape):
             scores = torch.where(mask, scores, torch.full_like(scores, -math.inf))
         else:
             scores = scores + mask
-    return torch.matmul(softmax(scores, -1), v)
+    return torch.matmul(attention_probs(scores, attrs), v)
 
 
 # ----------------------------------------------------------------------------- pooling
@@ -790,7 +805,7 @@ def _attention_rows(attrs, args, shape):
                 scores = torch.where(m, scores, torch.full_like(scores, -math.inf))
             else:
                 scores = scores + m
-        out[..., lo:hi, :] = torch.matmul(softmax(scores, -1), v)
+        out[..., lo:hi, :] = torch.matmul(attention_probs(scores, attrs), v)
         del scores
     return out
 
@@ -1160,6 +1175,14 @@ def _cast(attrs, args, shape):
         # precision and can overflow, so it rounds through the target dtype (mixed precision training
         # and its loss scaling depend on that). float32 and wider stay exact, matching how models are
         # compared against their float64 PyTorch copies.
+        if dtype == torch.float8_e4m3fn:
+            # e4m3fn has no infinity. PyTorch's own conversion of a finite value past the grid changed
+            # between releases (448 in older ones, NaN from 2.11 for |x| >= 464), so the bits followed
+            # the installed torch. Truestar fixes the rule: a finite value saturates to +-448 (the
+            # satfinite conversion of the NVIDIA fp8 instructions), +-inf and NaN give NaN.
+            m = torch.finfo(dtype).max
+            y = x.clamp(-m, m).to(dtype).to(compute_dtype())
+            return torch.where(torch.isfinite(x), y, torch.full_like(y, math.nan))
         if torch.finfo(dtype).bits < 32:
             return x.to(dtype).to(compute_dtype())
         return x.to(compute_dtype())
