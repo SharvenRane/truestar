@@ -621,8 +621,16 @@ class GroupView:
     def all_reduce_start(self, t, group, purpose, **kw):
         return self.base.all_reduce_start(t, self._g(group), purpose, **kw)
 
+    def all_reduce_maximum(self, t, group, purpose):
+        """`comm`'s elementwise maximum over the ranks at these positions of the view."""
+        return self.base.all_reduce_maximum(t, self._g(group), purpose)
+
     def all_gather_start(self, t, group, dim, purpose):
         return self.base.all_gather_start(t, self._g(group), dim, purpose)
+
+    def broadcast(self, t, src, group, purpose):
+        """`comm`'s broadcast from the rank at position `src` of the view."""
+        return self.base.broadcast(t, self.members[src], self._g(group), purpose)
 
     def rendezvous(self, purpose, timeout, members=None, refusal=None):
         return self.base.rendezvous(purpose, timeout, self._g(members if members is not None else
@@ -864,7 +872,10 @@ class DeviceComm(Comm):
         members = tuple(range(self.world)) if members is None else tuple(members)
         if len(members) < 2:
             return None
-        self._rdv = getattr(self, "_rdv", 0) + 1
+        # one count per member set: a rank that meets two different sets (a middle pipeline stage
+        # meets the stage before it and the stage after it) keeps each set's count equal on its members
+        counts = self.__dict__.setdefault("_rdv_by", {})
+        counts[members] = n = counts.get(members, 0) + 1
         try:
             store = dist.distributed_c10d._get_default_store()
         except Exception:  # noqa: BLE001 (no store: a barrier of the group, no verdict)
@@ -873,7 +884,7 @@ class DeviceComm(Comm):
             if refusal is None:
                 dist.barrier(group=self._pg(members))
             return None
-        base = "truestar/rdv/" + ",".join(map(str, members)) + f"/{self._rdv}"
+        base = "truestar/rdv/" + ",".join(map(str, members)) + f"/{n}"
         from .. import progress
 
         progress.tick()                         # reaching a meeting is progress
@@ -947,6 +958,23 @@ class DeviceComm(Comm):
                 dist.all_reduce(x, group=self._pg(group))
         return x.to(t.device)
 
+    def all_reduce_maximum(self, t, group, purpose):
+        """Elementwise maximum with the backend's own MAX (exact, so any algorithm gives the same bits;
+        the anchor of the order free all reduce, gridsum.py).
+
+        Args:
+            t: this rank's tensor; every rank's must have the same shape and dtype.
+            group: the global ranks taking part, a key of `groups`.
+            purpose: what the maximum is for, recorded in the log.
+        """
+        import torch.distributed as dist
+
+        self._note("all_reduce_maximum", purpose, group, t)
+        x = self._on_wire(t)
+        if len(group) > 1:
+            dist.all_reduce(x, op=dist.ReduceOp.MAX, group=self._pg(group))
+        return x.to(t.device)
+
     def all_gather(self, t, group, dim, purpose):
         """Every rank's `t` of `group`, concatenated along `dim` in group order, on `t`'s device.
 
@@ -965,6 +993,25 @@ class DeviceComm(Comm):
         bufs = [torch.empty_like(x) for _ in group]
         dist.all_gather(bufs, x, group=self._pg(group))
         return torch.cat(bufs, dim=dim).to(t.device)
+
+    def broadcast(self, t, src, group, purpose):
+        """Rank `src`'s `t` on every member of `group` with the backend's broadcast (`src` is a rank of
+        the world, as in `group`); the others pass a buffer of the same shape and dtype. Moves bytes
+        only (the bytes only all reduce, bytesreduce.py).
+
+        Args:
+            t: the tensor to send on rank `src`, a buffer of the same shape and dtype elsewhere.
+            src: the sending rank, a rank of the world.
+            group: the global ranks taking part, a key of `groups`.
+            purpose: what the broadcast is for, recorded in the log.
+        """
+        import torch.distributed as dist
+
+        self._note("broadcast", purpose, group, t)
+        x = self._on_wire(t)
+        if len(group) > 1:
+            dist.broadcast(x, src=src, group=self._pg(group))
+        return x.to(t.device)
 
     def all_gather_start(self, t, group, dim, purpose) -> "Gathering":
         """``all_gather`` without waiting: ``wait()`` returns what ``all_gather`` returns. A small

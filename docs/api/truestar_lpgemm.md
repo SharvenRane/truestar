@@ -27,7 +27,7 @@ Recipes (``RECIPES``):
 |---|---|---|---|---|
 | ``fp8`` | E4M3 x rows, E4M3 W tensor | E4M3 dY rows, E4M3 W^T tensor | E4M3 dY^T rows, E4M3 X^T tensor | Truestar Triton (`quant.kernels.matmul_fp8`) |
 | ``fp8_channel`` | as fp8, W per channel | W^T per channel (other values) | as fp8 | Truestar Triton |
-| ``fp8_hybrid`` | E4M3 x E4M3, tensor scales | E5M2 dY x E4M3 W | E5M2 dY^T x E4M3 X^T | cuBLASLt (`torch._scaled_mm`) |
+| ``fp8_hybrid`` | E4M3 x E4M3, tensor scales | E5M2 dY x E4M3 W | E5M2 dY^T x E4M3 X^T | cuBLASLt (`torch._scaled_mm`); refused on sm_89, sm_90 (TS1891) and unrecorded GPUs (TS1892), decision D6 |
 | ``nvfp4_fwd`` | NVFP4 x, NVFP4 W (Truestar Triton, native FP4 MMA on sm_120) | bf16 dY x the forward's dequantized W | bf16 | Truestar Triton, cuBLAS |
 | ``bf16`` | bf16 | bf16 | bf16 | cuBLAS |
 

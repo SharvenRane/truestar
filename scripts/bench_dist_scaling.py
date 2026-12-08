@@ -146,14 +146,35 @@ def parse_side(name):
     truestar_u<units>_<mode>[_c<check_every>]: units an int or W (the world size), check_every default 1.
     A ``_cta<N>`` suffix (``ddp_cta1``, ``truestar_u4_ovl_c50_cta1``) runs the side's communicators with
     NCCL's max_ctas = N: DDP on a process group of its own made with it, Truestar through
-    ``nccl_max_ctas`` (overlap sides); ``side_ctas`` reads it."""
+    ``nccl_max_ctas`` (overlap sides); ``side_ctas`` reads it. A ``_fp`` suffix (before any ``_cta``:
+    ``truestar_u4_ovl_c1_fp_cta1``) checks the replicas with the device fingerprint
+    (``replica_check="fingerprint"``) instead of sha256; ``side_check`` reads it. A ``_i32`` suffix
+    (before any ``_fp``: ``truestar_u4_ovl_c1_i32_fp``) sums on the int32 grid (``grid="int32"``);
+    ``side_grid`` reads it."""
     name = name.split("_cta")[0]
+    if name.endswith("_fp"):
+        name = name[:-3]
+    if name.endswith("_i32"):
+        name = name[:-4]
     if name in ("ddp", "fsdp"):
         return name, None, None, None
     parts = name.split("_")
     u, mode = parts[1][1:], parts[2]
     check = int(parts[3][1:]) if len(parts) > 3 else 1
     return "truestar", (u if u == "W" else int(u)), mode, check
+
+
+def side_check(name):
+    """ExactDataParallel's replica_check of a side: "fingerprint" with a ``_fp`` suffix, else "sha256"."""
+    return "fingerprint" if name.split("_cta")[0].endswith("_fp") else "sha256"
+
+
+def side_grid(name):
+    """ExactDataParallel's grid of a side: "int32" with a ``_i32`` suffix, else "int64"."""
+    base = name.split("_cta")[0]
+    if base.endswith("_fp"):
+        base = base[:-3]
+    return "int32" if base.endswith("_i32") else "int64"
 
 
 def side_ctas(name):
@@ -238,9 +259,9 @@ def make_side(name, cfg, base, data, rank, world, dev):
         kw["nccl_max_ctas"] = ctas
         info["nccl_max_ctas"] = ctas
     dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)),
-                           check_every=check, **kw)
+                           check_every=check, replica_check=side_check(name), grid=side_grid(name), **kw)
     info.update(units=u, rows_per_unit=cfg["batch"] // u, units_per_rank=u // world, mode=mode, check_every=check,
-                deterministic_algorithms=True)
+                replica_check=side_check(name), grid=side_grid(name), deterministic_algorithms=True)
 
     def step(k):
         with deterministic_kernels():
@@ -264,7 +285,8 @@ def bits_check(name, cfg, base, data, world, dev, steps=2):
     kw = mode_args(mode)
     if side_ctas(name) is not None:
         kw["nccl_max_ctas"] = side_ctas(name)
-    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)), **kw)
+    dp = ExactDataParallel(m, opt, lm_loss, units=u, transport=TorchDistTransport(device=str(dev)),
+                           grid=side_grid(name), **kw)   # the int32 grid has bits of its own
     out = []
     for k in range(steps):
         with deterministic_kernels():

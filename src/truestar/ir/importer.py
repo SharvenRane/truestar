@@ -1150,14 +1150,45 @@ def _clamp_max(c, a):
     return c.emit("clamp", [c.tensor(a["self"])], min=None, max=a["max"], **_clamp_strict())
 
 
+_TIE_TO_X: Dict[str, bool] = {}
+
+
+def torch_clamp_tie_to_x(op: str) -> bool:
+    """Whether the installed torch gives a tie's whole cotangent to x for a clamp by a tensor bound
+    (``op``: "clamp_min", "clamp_max" or "clamp"): torch 2.11 and 2.13 do (1 and 0), other releases
+    split it half and half as maximum does. Measured once per op on two one element CPU tensors."""
+    if op not in _TIE_TO_X:
+        import torch
+        x = torch.ones(1, dtype=torch.float64, requires_grad=True)
+        b = torch.ones(1, dtype=torch.float64, requires_grad=True)
+        y = {"clamp_min": lambda: torch.clamp_min(x, b), "clamp_max": lambda: torch.clamp_max(x, b),
+             "clamp": lambda: torch.clamp(x, min=b)}[op]()
+        gx, = torch.autograd.grad(y.sum(), (x,))
+        _TIE_TO_X[op] = float(gx) == 1.0
+    return _TIE_TO_X[op]
+
+
+def clamp_by_tensor(c, x, bound, lower: bool, op: str = ""):
+    """torch's clamp of ``x`` by a tensor bound: where(x >= lo, x, maximum(x, lo)) (``lower``) or
+    where(x <= hi, x, minimum(x, hi)). The value is maximum's (minimum's), NaN of either operand
+    included, but a tie keeps x, so the cotangent goes all to x there as in torch 2.11 and 2.13 (1
+    and 0, not maximum's half and half: DUET-506), and a signed zero tie gives x's zero as torch
+    does. When the installed torch splits the tie (``torch_clamp_tie_to_x(op)`` false), plain
+    maximum (minimum), whose rule is that split."""
+    if op and not torch_clamp_tie_to_x(op):
+        return c.emit("maximum" if lower else "minimum", [x, bound])
+    keep = c.emit("ge" if lower else "le", [x, bound])
+    return c.emit("where", [keep, x, c.emit("maximum" if lower else "minimum", [x, bound])])
+
+
 @aten("aten.clamp_min.Tensor")
 def _clamp_min_t(c, a):
-    return c.emit("maximum", [c.tensor(a["self"]), c.tensor(a["min"])])
+    return clamp_by_tensor(c, c.tensor(a["self"]), c.tensor(a["min"]), True, "clamp_min")
 
 
 @aten("aten.clamp_max.Tensor")
 def _clamp_max_t(c, a):
-    return c.emit("minimum", [c.tensor(a["self"]), c.tensor(a["max"])])
+    return clamp_by_tensor(c, c.tensor(a["self"]), c.tensor(a["max"]), False, "clamp_max")
 
 
 # dtype conversion ---------------------------------------------------------------
@@ -2968,7 +2999,16 @@ def _sdpa_gqa(c, a):
             _unsupported(c, "grouped query attention needs k and v with the same number of heads")
         if n > 1:
             return _gqa_grouped(c, q, k, v, c.tensor(a["attn_mask"]), n, a)
-    return c.emit("attention", [q, k, v, c.tensor(a["attn_mask"])], scale=a["scale"], is_causal=bool(a["is_causal"]))
+    mask = c.tensor(a["attn_mask"])
+    return c.emit("attention", [q, k, v, mask], scale=a["scale"], is_causal=bool(a["is_causal"]),
+                  **_torch_masked_rows(mask))
+
+
+def _torch_masked_rows(mask) -> Dict[str, str]:
+    """torch's scaled_dot_product_attention gives zeros for a query row whose every key is masked;
+    the attribute tells the float64 reference to do the same (DUET-508). Only a mask can mask a
+    whole row, so programs without one keep their nodes as before."""
+    return {} if mask is None else {"masked_rows": "zero"}
 
 
 def _gqa_grouped(c, q: Value, k: Value, v: Value, mask: Optional[Value], n: int, a) -> Value:
@@ -2992,7 +3032,8 @@ def _gqa_grouped(c, q: Value, k: Value, v: Value, mask: Optional[Value], n: int,
         md = mask.type.rank - 3
         hm = mask.type.shape[md]
         m5 = split(mask, md, [1, 1] if dims_equal(hm, 1) else [hk, n])
-    out = c.emit("attention", [q5, k5, v5, m5], scale=a["scale"], is_causal=bool(a["is_causal"]))
+    out = c.emit("attention", [q5, k5, v5, m5], scale=a["scale"], is_causal=bool(a["is_causal"]),
+                 **_torch_masked_rows(m5))
     s = list(out.type.shape)
     return c.emit("reshape", [out], shape=s[:d] + [q.type.shape[d]] + s[d + 2:])
 

@@ -25,7 +25,7 @@ PyTorch, torch.compile and the compiled executor's default mode are recorded for
 |---|---|---|
 | [`run`](#run) | function | Run the fingerprint and return the JSON document (see docs/CROSS_CHIP.md). |
 | [`to_text`](#to_text) | function | A human readable summary of one fingerprint: the machine, one line per group with the first 8 hex |
-| [`environment`](#environment) | function | The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton, |
+| [`environment`](#environment) | function | The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton |
 | [`compare`](#compare) | function | Compare two fingerprint documents row by row and collect the TS742 to TS748 issues. |
 | [`compare_files`](#compare_files) | function | :func:`load` two fingerprint files and :func:`compare` them, labelled with their paths. |
 | [`load`](#load) | function | Read a fingerprint JSON file; a file of the first cross chip script is converted to the current schema. |
@@ -82,8 +82,8 @@ Args:
 function: `environment()`
 
 ```text
-The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton,
-torchvision), driver, platform, CPU, the floating point fusion settings, and GPU 0 (name, compute
+The machine a fingerprint ran on: versions (Truestar, git, Python, torch, NumPy, CUDA, cuDNN, Triton
+and its installed build, torchvision, JAX, jaxlib, JAX plugins, HIP), driver, platform, CPU, the floating point fusion settings, and GPU 0 (name, compute
 capability, SM count, memory in MiB; None without CUDA).
 ```
 
@@ -154,7 +154,7 @@ Returns:
 
 ## Comparison
 
-class: `Comparison(a_name, b_name, a_env, b_env, env_diff=<_HAS_DEFAULT_FACTORY_CLASS>, settings_diff=<_HAS_DEFAULT_FACTORY_CLASS>, data=<_HAS_DEFAULT_FACTORY_CLASS>, rows=<_HAS_DEFAULT_FACTORY_CLASS>, issues=<_HAS_DEFAULT_FACTORY_CLASS>)`
+class: `Comparison(a_name, b_name, a_env, b_env, env_diff=<_HAS_DEFAULT_FACTORY_CLASS>, settings_diff=<_HAS_DEFAULT_FACTORY_CLASS>, data=<_HAS_DEFAULT_FACTORY_CLASS>, rows=<_HAS_DEFAULT_FACTORY_CLASS>, issues=<_HAS_DEFAULT_FACTORY_CLASS>, failed_claims=<_HAS_DEFAULT_FACTORY_CLASS>)`
 
 ```text
 What differs between two fingerprints: environment, settings, data and the output bits per row.
@@ -177,7 +177,9 @@ Args:
 property
 
 ```text
-False when a claimed row (truestar_det, bitwise) gave different bits on the two machines (TS743).
+False when a claimed row (truestar_det, bitwise) gave different bits on the two machines (TS743),
+or when a claimed arm or row failed on either machine (TS742 on a claimed row): its bits were never
+compared, so the claim is not shown to hold (before 0.4 that read as holding, exit 0: DUET-521).
 ```
 
 ### Comparison.summary

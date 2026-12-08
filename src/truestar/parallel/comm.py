@@ -100,6 +100,14 @@ class Comm:
         """
         raise NotImplementedError
 
+    def all_reduce_maximum(self, t: torch.Tensor, group: Sequence[int], purpose: str) -> torch.Tensor:
+        """Elementwise maximum over `group` (exact, so order free): an all gather and a maximum unless
+        the communicator has a MAX collective of its own (the order free all reduce's anchor, gridsum.py)."""
+        if len(group) == 1:
+            self._note("all_reduce_maximum", purpose, group, t)
+            return t.detach().clone()
+        return self.all_gather(t.detach().unsqueeze(0), group, 0, purpose).amax(dim=0)
+
     def reduce_scatter(self, t: torch.Tensor, group: Sequence[int], dim: int, purpose: str) -> torch.Tensor:
         """Sum ``t`` over ``group`` with all_reduce, then keep this rank's piece of ``dim``.
 
@@ -214,6 +222,22 @@ class ThreadComm(Comm):
         self._note("all_gather", purpose, group, t)
         return torch.cat(self._exchange(t.detach().contiguous(), group), dim=dim)
 
+    def all_reduce_maximum(self, t, group, purpose):
+        """Elementwise maximum over `group`, folded in rank order (exact, so any order gives these bits)."""
+        self._note("all_reduce_maximum", purpose, group, t)
+        got = self._exchange(t.detach(), group)
+        acc = got[0].clone()
+        for g in got[1:]:
+            acc = torch.maximum(acc, g)
+        return acc
+
+    def broadcast(self, t: torch.Tensor, src: int, group: Sequence[int], purpose: str) -> torch.Tensor:
+        """Rank `src`'s `t` on every member of `group` (the others pass a buffer of the same shape and
+        dtype): a copy of the source's tensor, no arithmetic (the bytes only all reduce, bytesreduce.py)."""
+        self._note("broadcast", purpose, group, t)
+        got = self._exchange(t.detach(), group)
+        return got[tuple(group).index(src)].clone()
+
     def send(self, t: torch.Tensor, dst: int, purpose: str) -> None:
         """`t` to rank `dst` (pipeline stages): a copy into the mailbox of the pair."""
         self._note("send", purpose, (self.rank, dst), t)
@@ -280,6 +304,27 @@ class GlooComm(Comm):
         out = t.detach().clone().contiguous()
         if len(group) > 1:
             dist.all_reduce(out, group=self.groups[tuple(group)])
+        return out
+
+    def all_reduce_maximum(self, t, group, purpose):
+        """Elementwise maximum over `group` with gloo's own MAX (exact, so order free)."""
+        import torch.distributed as dist
+
+        self._note("all_reduce_maximum", purpose, group, t)
+        out = t.detach().clone().contiguous()
+        if len(group) > 1:
+            dist.all_reduce(out, op=dist.ReduceOp.MAX, group=self.groups[tuple(group)])
+        return out
+
+    def broadcast(self, t, src, group, purpose):
+        """Rank `src`'s `t` on every member of `group` with gloo's broadcast (`src` is a rank of the
+        world, as in `group`); the others pass a buffer of the same shape and dtype."""
+        import torch.distributed as dist
+
+        self._note("broadcast", purpose, group, t)
+        out = t.detach().clone().contiguous()
+        if len(group) > 1:
+            dist.broadcast(out, src=src, group=self.groups[tuple(group)])
         return out
 
     def all_gather(self, t, group, dim, purpose):

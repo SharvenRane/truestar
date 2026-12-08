@@ -661,7 +661,7 @@ input's order or decisions (comparisons, `argmax`, `argmin`, `sort` with `argsor
 and `median`, `topk`, max pool winners, `searchsorted`, `unique`) are keyed on their input values,
 so even within one process a record made on one input never stands for another order.
 
-Cost, measured on the OVH CPU box on toy sizes (median of 7): 22 to 131
+Cost, measured on a 16 core Linux server on toy sizes (median of 7): 22 to 131
 ms more on the first call of a restarted process than a trusted record. CUDA numbers:
 `reports/cachecheck.md`. Tests: `tests/test_compile_cache.py`.
 

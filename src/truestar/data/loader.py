@@ -384,10 +384,23 @@ class Loader:
         self.close()
 
     def __del__(self):
-        try:
-            self.close()
-        except Exception:
-            pass
+        # Never wait here. Garbage collection runs this finalizer on whatever thread allocates at that
+        # moment, including inside threading's own bookkeeping: a new thread's bootstrap collects while
+        # it holds threading's _shutdown_locks_lock, and joining a worker (close(), shutdown(wait=True))
+        # needs that same lock, so the process hung for good (2026-12-08, tests/test_dataio.py on box L,
+        # CPython 3.12). So the finalizer only lets the workers go: a thread pool is told to stop and to
+        # drop its queued batches without joining (it takes only the pool's own lock, which no thread
+        # holds unless it is inside this loader's own iteration, which keeps the loader alive); a
+        # process pool is only let go, and its manager thread stops the processes once the pool is
+        # collected (its shutdown lock is shared with that manager thread, which may be the thread
+        # running this collection). The ring is released by its own weakref.finalize. close() and the
+        # context manager still wait for every worker.
+        pool, self._pool = getattr(self, "_pool", None), None
+        if isinstance(pool, cf.ThreadPoolExecutor):
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001 (a finalizer must not raise)
+                pass
 
     # ------------------------------------------------------------------ position
     def state_dict(self) -> Dict[str, Any]:

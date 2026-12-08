@@ -70,6 +70,9 @@ nav:
       - truestar.track: api/truestar_track.md
       - truestar.manifest: api/truestar_manifest.md
       - truestar.codes: api/truestar_codes.md
+      - truestar.live: api/truestar_live.md
+      - truestar.medpath: api/truestar_medpath.md
+      - truestar.medpath.dicom: api/truestar_medpath_dicom.md
   - Error codes and fixes: ERRORS.md
   - Environment switches: SWITCHES.md
   - Cookbook:
@@ -118,6 +121,8 @@ nav:
       - Lean test on rounding errors: BIAS.md
       - Summation order probe: ORDERPROBE.md
       - Speculative decoding: SPEC_DECODE.md
+      - Live checks (exact redundancy): LIVE.md
+      - Checksums and tripwires on every call: CHECKSUMS.md
   - For AI agents: AGENT_INTERFACE.md
   - Libraries:
       - Native front end: FRONTEND.md
@@ -155,6 +160,7 @@ nav:
       - Multi head latent attention: MLA.md
       - Quantized KV cache: KV_QUANT.md
       - Linear attention and SSM kernels: LINEAR_ATTENTION.md
+      - Medical imaging path, same bits end to end: MEDPATH.md
   - Background:
       - Design: DESIGN.md
       - Quality bar and status log: QUALITY_BAR.md

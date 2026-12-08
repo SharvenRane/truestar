@@ -277,6 +277,11 @@ LUMEN_CANDIDATES += [gemm.GemmConfig(256, 128, 32, 4, 2, 3, group_m=16, fragpipe
                      gemm.GemmConfig(32, 64, 64, 2, 2, 4, fragpipe=True),
                      gemm.GemmConfig(32, 128, 64, 2, 4, 4, fragpipe=True),
                      gemm.GemmConfig(64, 128, 32, 2, 4, 6, fragpipe=True)]
+# 12-07 (L40S, 900 MHz lock, a sweep of 1167 schedules of the 2048 cube, every one bitwise equal): the
+# 256 x 64 block on 8 warps (64 x 32 warp tiles) over 3 stages reads 164.6 us where the best of the list
+# above read 166.8 (cuBLAS 158.0). Schedules only, checked per row like the others.
+LUMEN_CANDIDATES += [gemm.GemmConfig(256, 64, 32, 4, 2, 3, fragpipe=True),
+                     gemm.GemmConfig(256, 64, 32, 4, 2, 4, fragpipe=True)]
 
 
 def lumen_tune(a, b, bl, out):
@@ -444,6 +449,12 @@ F32_CANDIDATES["tf32"] += [gemm.GemmConfig(256, 128, 16, 4, 2, 3, group_m=16, fr
 # 12-05: 16 row TF32 blocks with more K in flight (memory bound decode rows; gemm_f32.TCONFIGS["decode"])
 F32_CANDIDATES["tf32"] += [gemm.GemmConfig(16, 32, 128, 1, 2, 4), gemm.GemmConfig(16, 16, 64, 1, 2, 8),
                            gemm.GemmConfig(16, 32, 64, 1, 2, 6)]
+# 12-07 (L40S, 1200 MHz lock, a sweep of 1583 schedules of the 1024 cube, same bits): 64 x 128 blocks of
+# four 64 x 32 warp tiles and 128 x 64 blocks with a 32 wide reduction block, 44.9 us against 46.1 for
+# the best of the list above (cuBLAS 36.4)
+F32_CANDIDATES["tf32"] += [gemm.GemmConfig(64, 128, 32, 1, 4, 4, fragpipe=True),
+                           gemm.GemmConfig(128, 64, 32, 2, 2, 3, fragpipe=True),
+                           gemm.GemmConfig(64, 128, 32, 1, 4, 3, fragpipe=True)]
 _seen = {str(c) for c in F32_CANDIDATES["fma"]}
 for _c in list(g32.AUTO) + list(g32.AUTO_BIG) + _V2_EXTRA:
     if str(_c) not in _seen:

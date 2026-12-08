@@ -70,7 +70,7 @@ Returns:
 
 ## CompiledExecutor
 
-class: `CompiledExecutor(device='cuda', dtype='float32', *, verify=None, allow_tf32=None, allow_fallback=True, deterministic=None, memory_budget=None, memory_dims=None, recompute=False, memory_reuse=True, sentinels=None, sentinel_read='call', library=(), accept_ill_conditioned=False, policy_invariant=False, **hidden)`
+class: `CompiledExecutor(device='cuda', dtype='float32', *, verify=None, allow_tf32=None, allow_fallback=True, deterministic=None, memory_budget=None, memory_dims=None, recompute=False, memory_reuse=True, sentinels=None, sentinel_read='call', library=(), accept_ill_conditioned=False, policy_invariant=False, same_bits=False, **hidden)`
 
 ```text
 Runs programs through Truestar kernels on ``device`` in ``dtype``.
@@ -114,6 +114,8 @@ Args:
         deterministic contractions and one attention launch config per dtype with no split KV, so a
         row's bits do not depend on the batch, its padding, its query count or the cache capacity
         (docs/ONPOLICY.md).
+    same_bits: False (default); True is the cross vendor mode of ``compile_program(same_bits=True)``
+        (docs/CROSS_VENDOR.md) for every program this executor prepares.
 Returns:
     The executor. ``prepare(program)`` returns a ``CompiledProgram`` (called with a list of input
     tensors, it returns the list of outputs; ``.report`` is the compile report). ``name`` is
@@ -332,7 +334,8 @@ the batch size (``follows_deterministic``).
 Args:
     prog: the IR program to compile.
     opts: the compiler Options (device, dtype, TF32, determinism and the rest).
-    verify: None (default, follows TRUESTAR_VERIFY), "all" or "off".
+    verify: None (default, follows TRUESTAR_VERIFY), "all", "off" or "project" (the first call
+        checks with the opt in projection prefilter and later calls checked, docs/GEMM_VERIFY.md).
     allow_fallback: True (default); False refuses programs that need the fallback path.
     memory_budget: a size in bytes or a string such as "6 GiB", None (default) for no budget, or
         "min" with recompute=True and memory_dims: the lowest peak the greedy pass reaches there.
@@ -441,6 +444,16 @@ method: `read_sentinels(self)`
 
 ```text
 With sentinel_read="deferred": wait for every pending call and raise SentinelError if one fired.
+```
+
+### CompiledProgram.projection
+
+property
+
+```text
+The opt in projection mode's counters (docs/GEMM_VERIFY.md): contractions the first call
+prefilter ``accepted`` and ``deferred`` (with the first 16 reasons), ``later_checks`` and
+``unjudged`` later call checks, recompute ``digests`` compared, and ``seconds`` spent.
 ```
 
 ### CompiledProgram.verify_seconds

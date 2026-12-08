@@ -34,6 +34,9 @@ change of the semantics: `python scripts/gen_conformance.py` rerecords them, and
 must change the rule. Where an option legitimately changes bits (a named variant), each variant has
 its own golden; no comparison is loosened to make two variants agree.
 
+`truestar selftest` runs a small part of the same contract at install time
+([SELFTEST.md](SELFTEST.md)); each of its cases names the rules it exercises.
+
 ## Execution model
 
 These rules hold for every op below. Code: `src/truestar/frontend/function.py` (`ReferenceExecutor`,
@@ -174,8 +177,8 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
   store every NaN result as 0x7FC00000.
 - **[SEM-ELEM-13]** Round once math (docs/ROUND_ONCE.md) is not used by compiled native functions on
   the CPU. The cross vendor mode that turns it on is refused there: `compile_program(program, "cpu",
-  same_bits=True)` raises `PortableTensorCoreError` with code TS1330 (it runs on GPUs only), and
-  `CompiledExecutor` has no `same_bits` option (`TypeError` with code TS1823, unknown options).
+  same_bits=True)` raises `PortableTensorCoreError` with code TS1330 (it runs on GPUs only), and so
+  does `CompiledExecutor("cpu", same_bits=True)`, which applies that mode to every program it prepares.
 - **[SEM-ELEM-14]** At the kernel layer, `K.compile(kernel, "cpu", math="round_once")` evaluates
   `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` with the round once algorithms
   (`kernel/roundonce.py`, `numba_source`): a float32 output has the bits of `roundonce.apply` (the
@@ -454,8 +457,7 @@ roundings to float32 and to the executor dtype D, to nearest even.
   rndD(rnd32(S) / n) in float16 and bfloat16. Two roundings, so about 1 in 4 means of the corpus
   differ by one ulp from rnd32(S / n).
 - **[SEM-MEAN-4]** The mean of finite float32 terms whose float64 mean is within the float32 range
-  is finite: the mean of [3e38, 3e38] is rnd32(3e38). Deviation: BUG-RED-5 (see
-  reports-fixall/BUGS.md). Today rnd32(S) overflows to +inf and the first call check refuses the
+  is finite: the mean of [3e38, 3e38] is rnd32(3e38). Deviation: BUG-RED-5. Today rnd32(S) overflows to +inf and the first call check refuses the
   program with `ProgramMismatchError`.
 
 ### any, all
@@ -743,7 +745,9 @@ setting.
   eagerly a window without `is_causal` raises `ValueError` naming TS1813.
 - **[SEM-ATTENTION-5]** A query row whose every key is masked (by a bool mask, an additive -inf
   mask, or both) gives NaN in every entry of its output row, on the reference, on the compiled
-  executor and eagerly.
+  executor and eagerly. Attention imported from torch's `scaled_dot_product_attention` with a mask
+  (the node attribute `masked_rows="zero"`) gives zeros there instead, as torch does, on the
+  reference and on the compiled executor (CPU and GPU).
 - **[SEM-ATTENTION-6]** Compiled CPU: each score is the float32 sequential sum over D of
   SEM-MATMUL-4 (under `TRUESTAR_CPU_ACC=float64` a float64 sequential sum of exact products) times
   the scale, the weights a float64 max, exp and sum per row rounded to float32, the result their
@@ -865,7 +869,6 @@ setting.
   payload and sign of the first NaN are kept.
 - **[SEM-ADAPTIVE_MAX_POOL2D-3]** A window whose largest values are +0 and -0 gives +0 (IEEE 754-2019
   `maximum`, as SEM-MAX_POOL2D-4). The reference follows it. Deviation (compiled CPU): BUG-CON-3
-  (see reports-fixall/BUGS.md)
 
 ## Indexing, ordering, shape and creation ops
 

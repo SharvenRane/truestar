@@ -87,7 +87,7 @@ import test.
 ### 2026-11-30, head of the 0.3 integration branch (5be9cd9a)
 
 The 20 Linux rows of `scripts/compat_matrix.py`, each in a fresh venv with exactly the pinned versions
-and the head wheel, the workflow's CPU test subset run from a copy outside the checkout (OVH Linux
+and the head wheel, the workflow's CPU test subset run from a copy outside the checkout (Linux
 server, `-rfE`, full logs kept). Every supported row passes with 0 failures, the torch 2.15.0 rows
 included. The three torch floor probes below 2.8 fail as expected: 2.1.2 does not import
 (`torch.library.custom_op` and `torch.export.Dim` are missing), 2.5.1 fails 25 tests, 2.7.1 fails 117

@@ -154,7 +154,7 @@ on either side (`kernel.verify.to_host_f64`, `to_device`, and the IR reference's
 ## 5. Measured on a real Apple M2 (2026-11-25)
 
 Mac mini M2 (8 CPU cores, 10 core GPU, 16 GB), macOS 26.6.2, torch 2.14.1 and 2.15.0, MLX 0.32.4,
-rented bare metal (Scaleway). Raw files: `<research>/mac_real/`.
+rented bare metal (Scaleway). Raw files: the unpublished research notes.
 
 **Tests.** On main 9a9ad96, `tests/test_metal.py` had 4 failures on the real GPU (69 passed): every
 `TransformerEncoderLayer` end to end test failed to generate a contraction, because main's CUDA plan
@@ -173,7 +173,7 @@ parallel step is not bitwise the one device step on the M2's CPU (9 tests; torch
 other bits in the scalar tail than in the vector body, so a sharded tensor changes them: tp 2 is
 bitwise with silu written as g / (1 + exp(-g)), tp 4 still is not; on the PC's x86 CPU torch's silu
 is position dependent too), torch's arm64 CPU SDPA with float64 q, k, v and a float32 mask returns
-wrong values (1.8 off; right on x86; repro `<research>/mac_real/repros/cpu_sdpa_mixed_mask.py`),
+wrong values (1.8 off; right on x86; repro the unpublished research notes),
 an AdamW update at 1.19e-10 against a test bound of 1e-10, and 5 tests that need `transformers`.
 
 **The two torch MPS faults, on real hardware.** `F.linear` with a bias is **right** on the real M2
@@ -183,11 +183,11 @@ runners belongs to their paravirtual GPU, so docs/upstream/mps_linear_bias_DRAFT
 filed as a torch bug. The combined copy `t.to("cpu", torch.float64)` is **wrong** on the real M2
 with torch 2.14.1 (all zeros, every element of every shape) and raises `RuntimeError: Undefined
 type Double` on torch 2.15.0; the two step copy is right on both. Plain PyTorch repro:
-`<research>/mac_real/repros/mps_to_cpu_float64.py`.
+the unpublished research notes.
 
 **Subnormals.** The M2 GPU flushes float32 subnormals to zero in arithmetic (multiply, add), in
 Metal kernels compiled with `math_mode(safe)` and in torch MPS ops alike; loads, stores and bit
-casts keep them (`<research>/mac_real/ftz_probe.txt`). Results with subnormal
+casts keep them. Results with subnormal
 intermediates therefore differ from CPU and CUDA runs.
 
 **Speed and accuracy** (`scripts/apple_speed_table.py` in the research folder, idle machine, 20
@@ -201,7 +201,7 @@ relative error against float64 on the CPU). Truestar after the attention work of
 | same, 4 x 128 tokens | 0.80, 1.6e-7 | 0.62, 1.8e-7 | 1.25, 1.8e-7 | 0.59, 1.8e-7 | 0.58 |
 | Llama style decode step (2 layers, dim 256, GQA, batch 4) | 1.82, 1.0e-6 | 2.67, 2.6e-7 | 0.90, 5.2e-7 | 0.67, 8.3e-7 | 0.56 |
 
-float16 rows are in `<research>/mac_real/speed_table_after.md` (errors 6e-4 to 2e-3 for every framework). Truestar's
+float16 rows are in the unpublished research notes (errors 6e-4 to 2e-3 for every framework). Truestar's
 accuracy is at the level of the others in every row. Times after the second round of the same day
 (vector staged and directly loaded matmul operands, a batch axis folded into the rows, vector staged
 attention chunks; every step bitwise equal to the one before it): the 32 token encoder is 1.1x
@@ -231,7 +231,7 @@ per element rescaling of the output (2.30 ms), both slower than the staged two p
 
 **A Metal ordering hazard.** `simdgroup_barrier(mem_flags::mem_threadgroup)` did not make a lane's
 threadgroup store visible to the next `simdgroup_load` on the M2: rows 7 and 15 of a tile lost one
-key (reproduced with structured inputs, `<research>/mac_real/scripts/simd_att_debug2.py`).
+key (reproduced with structured inputs, the unpublished research notes).
 The attention kernels use threadgroup barriers instead.
 
 **Cross chip bits.** The portable fingerprint (same weights and inputs as `truestar fingerprint`,

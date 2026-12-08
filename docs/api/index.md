@@ -33,6 +33,9 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.track`](truestar_track.md) | experiment tracking: fit callbacks, rank 0 logging, MLflow and W&B | 9 | 9 |
 | [`truestar.testing`](truestar_testing.md) | fault injection layers and ops to validate a check setup | 2 | 2 |
 | [`truestar.manifest`](truestar_manifest.md) | run manifests and bit equality certificates | 8 | 8 |
+| [`truestar.kernelset`](truestar_kernelset.md) | the kernel set ID of the bit deciding code and the gate of bit affecting settings | 11 | 11 |
+| [`truestar.attest`](truestar_attest.md) | signed in-toto attestations of Truestar evidence, build records, training challenges | 34 | 34 |
+| [`truestar.selftest`](truestar_selftest.md) | install time self test and the qualification kit record | 7 | 7 |
 | [`truestar.codes`](truestar_codes.md) | every TS code, its meaning and its fix | 9 | 9 |
 | [`truestar.recdiff`](truestar_recdiff.md) | record a run, diff it after an upgrade, splice bisection | 26 | 26 |
 | [`truestar.invariance`](truestar_invariance.md) | does a row's result depend on the rest of its batch | 18 | 18 |
@@ -41,12 +44,16 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.rangecheck`](truestar_rangecheck.md) | float16, bfloat16 and float8 range failures before deployment | 8 | 8 |
 | [`truestar.precplan`](truestar_precplan.md) | a precision per layer within a decision flip budget | 8 | 8 |
 | [`truestar.spikes`](truestar_spikes.md) | loss spikes: a float64 shadow of sampled steps and their replay | 8 | 8 |
-| [`truestar.trainreplay`](truestar_trainreplay.md) | training replay: rewind, branch, exact replay | 7 | 7 |
+| [`truestar.trainreplay`](truestar_trainreplay.md) | training replay: rewind, branch, exact replay | 10 | 10 |
 | [`truestar.conform`](truestar_conform.md) | a deployed .onnx, .tflite, .pte or .tstar file in its own runtime | 13 | 13 |
 | [`truestar.fingerprint`](truestar_fingerprint.md) | bit level hashes of compiled and eager results per GPU | 16 | 16 |
 | [`truestar.rlpair`](truestar_rlpair.md) | RL trainer and sampler logprobs compared | 19 | 19 |
+| [`truestar.rlpair_xvendor`](truestar_rlpair_xvendor.md) | RL rollout on one device or vendor, trainer on another | 14 | 14 |
 | [`truestar.changepack`](truestar_changepack.md) | upgrade packs that carry their own revalidation | 13 | 13 |
 | [`truestar.referee`](truestar_referee.md) | the CPU referee for verifiable inference | 12 | 12 |
+| [`truestar.live`](truestar_live.md) | exact redundancy at run time: twin runs and lockstep votes | 23 | 23 |
+| [`truestar.medpath`](truestar_medpath.md) | a medical imaging inference path with the same bits end to end | 31 | 31 |
+| [`truestar.medpath.dicom`](truestar_medpath_dicom.md) | an integer only reader for uncompressed grayscale DICOM | 5 | 5 |
 | [`truestar.export.deploy`](truestar_export_deploy.md) | ONNX, LiteRT, Core ML, ExecuTorch, run in their runtime | 5 | 5 |
 | [`truestar.interop.safetensors`](truestar_interop_safetensors.md) | safetensors without the safetensors package | 18 | 18 |
 | [`truestar.interop.safeload`](truestar_interop_safeload.md) | weights loaded with pickle refused, float64 checked | 11 | 11 |
@@ -58,7 +65,7 @@ New here? Start with [GETTING_STARTED.md](../GETTING_STARTED.md), then the
 | [`truestar.moe`](truestar_moe.md) | mixture of experts with deterministic routing | 11 | 11 |
 | [`truestar.mla`](truestar_mla.md) | multi head latent attention with a latent KV cache | 15 | 15 |
 | [`truestar.linattn`](truestar_linattn.md) | chunked linear attention and state space recurrences | 18 | 18 |
-| [`truestar.specdec`](truestar_specdec.md) | speculative decoding bitwise equal to greedy decoding | 4 | 4 |
+| [`truestar.specdec`](truestar_specdec.md) | speculative decoding bitwise equal to greedy decoding | 6 | 6 |
 | [`truestar.lumen`](truestar_lumen.md) | Truestar's own kernel language and PTX backend | 21 | 21 |
 | [`truestar.kernel`](truestar_kernel.md) | the loop level kernel IR, fusion, backends and float64 verification | 58 | 58 |
 | [`truestar.intref.ops`](truestar_intref_ops.md) | integer reference ops for INT8 conventions | 13 | 13 |

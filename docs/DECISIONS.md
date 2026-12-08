@@ -83,7 +83,7 @@ covers it is the calibration below, on one model. Pooled draws correlate noise s
 It does not check that kernels are correct (the first call float64 check does that), only that
 rounding did not change the decision.
 
-## The 1B experiment (11-30, OVH CPU, 2 threads, PROVISIONAL timings)
+## The 1B experiment (11-30, Linux server CPU, 2 threads, PROVISIONAL timings)
 
 TinyLlama v1.1 (1.1B, Llama architecture), bfloat16 weights and compute, eager attention, 8
 sequences x 256 positions of the repo's docs, next token decision at every position. Truth: the

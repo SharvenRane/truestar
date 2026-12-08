@@ -55,6 +55,9 @@ rep.sites        # where values leave the range, with op, module, file, line, pe
 rep.chosen       # the remedy that passed verification
 ```
 
+With `--declare RANGES.json` the command proves instead that no value overflows for every input in
+declared ranges, or names the op where it can (TS2140, TS2141): [VERIFIER_BOUNDS.md](VERIFIER_BOUNDS.md#declared-input-ranges).
+
 ## How it works
 
 1. **Import once** to the tensor IR (`torch.export`, docs/IR.md). Every node keeps its ATen op,

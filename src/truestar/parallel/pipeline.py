@@ -27,6 +27,16 @@ One step, for `micro_batches` = k equal micro batches:
    pipeline gives every rank every share and the loss, the norm is combined in parameter order, and
    each rank clips and updates its own tensors.
 
+A step whose programs run their first call float64 checks (the first step, and any step with batch
+shapes not seen before, agreed over all ranks by one small maximum) meets neighbour by neighbour
+through the key value store before every send and receive of its schedule (`_PairMeet`): one stage's
+check can take far longer than the receiving stage waits under the job's collective timeout (NCCL's
+watchdog), and a meeting of all ranks inside the schedule would deadlock, because the ranks are at
+different ticks. Each pair meets exactly where it would exchange the tensor anyway, in the same order
+on both sides, so the meetings add no wait the schedule does not have. A stage whose call raised posts
+its code to both neighbours, which stop with ReplicaRefused instead of waiting; the replicas of a stage
+meet before their gradient sum too. Steady steps send without meeting.
+
 Every op a rank runs is an op of the single device program on the same values, and every sum has the
 single device order, so the step is bitwise `train_step(loss, ..., accumulate=k)` on one device (and,
 with D replicas, the data parallel step over D replicas) when the stages compose to the loss
@@ -442,6 +452,49 @@ def sum_over_replicas(comm, tensors: Sequence[torch.Tensor], what: str) -> List[
     return out
 
 
+class _PairMeet:
+    """The neighbour meetings of one first call pipeline step (module docstring). ``comm`` is the
+    pipeline's communicator, ``r`` this stage. Every meeting goes through ``comm.rendezvous`` with the
+    two ranks of one link, which counts meetings per pair, so a middle stage meeting the stage before it
+    and the stage after it keeps both counts equal on both sides."""
+
+    def __init__(self, comm, r: int, S: int, dp=None) -> None:
+        from ..fitting import FIRST_CALL_WAIT_S
+
+        self.comm, self.r, self.S, self.wait = comm, r, S, FIRST_CALL_WAIT_S
+        self.dp, self.dp_met = dp, False      # the replicas of this stage (data_parallel > 1), met yet?
+
+    def before(self, peer: int, what: str) -> None:
+        """Meet ``peer`` before the send or receive ``what``; raise ReplicaRefused when it refused."""
+        from ..fitting import ReplicaRefused
+
+        got = self.comm.rendezvous(f"{what} (pipeline first call)", self.wait, tuple(sorted((self.r, peer))))
+        if got is not None:
+            rr, code, msg = got
+            raise ReplicaRefused(f"pipeline rank {rr} refused its first call, so stage {self.r} stops too: {msg}",
+                                 code, rr)
+
+    def refuse(self, exc: BaseException) -> None:
+        """Post this stage's error to both neighbours' next meeting with it, so neither waits for a
+        tensor that will not come. A neighbour that already stopped never reads it."""
+        from ..fitting import _code_of
+
+        note = (_code_of(exc), f"{type(exc).__name__}: {exc}")
+        for peer in (self.r - 1, self.r + 1):
+            if 0 <= peer < self.S:
+                try:
+                    self.comm.rendezvous(f"stage {self.r} refused (pipeline first call)", self.wait,
+                                         tuple(sorted((self.r, peer))), refusal=note)
+                except Exception:  # noqa: BLE001 (the store itself failed: the first error is the one raised)
+                    pass
+        if self.dp is not None and not self.dp_met:
+            self.dp_met = True
+            try:
+                self.dp.rendezvous(f"stage {self.r} replica refused (pipeline first call)", self.wait, refusal=note)
+            except Exception:  # noqa: BLE001 (as above)
+                pass
+
+
 class PipelineStep:
     """One pipeline parallel training step (see the module docstring). Build it with
     `truestar.pipeline_step`."""
@@ -537,11 +590,40 @@ class PipelineStep:
         kws = {n: split(x, n) for n, x in batch_kw.items()}
         return [(tuple(c[m] for c in cols), {n: v[m] for n, v in kws.items()}) for m in range(k)]
 
-    def __call__(self, ts, *batch, **batch_kw):
-        from ..fitting import StepResult
+    def _first_call_meet(self, batch, batch_kw) -> Optional[_PairMeet]:
+        """The neighbour meetings when this step runs first call checks on some rank, else None.
+        A rank sees only its own batch (a middle stage none), so the ranks agree with one maximum of
+        their flags over all ranks; the first step needs no agreement (every rank is new). Only
+        communicators with a key value store meet (real ranks); simulated ranks run as before."""
+        base = self.base
+        root = getattr(base, "base", base)
+        if getattr(base, "world", 1) < 2 or getattr(root, "rendezvous", None) is None:
+            return None
+        vals = list(batch) + [batch_kw[n] for n in sorted(batch_kw)]
+        new = self.step._fresh_call("pipeline step", vals)
+        first = not self.__dict__.get("_stepped", False)
+        self._stepped = True
+        if not first:
+            flag = torch.tensor([1 if new else 0], dtype=torch.int64)
+            got = base.all_reduce_maximum(flag, tuple(range(base.world)), "pipeline first call agreement")
+            new = bool(int(got.reshape(-1)[0]))
+        return _PairMeet(self.comm, self.rank, self.S, self.dp) if (first or new) else None
 
+    def __call__(self, ts, *batch, **batch_kw):
         t0 = time.perf_counter()
         meet_first_step(self.base, self, "pipeline step")   # every rank, before the first send
+        meet = self._first_call_meet(batch, batch_kw)
+        if meet is None:
+            return self._step(ts, t0, None, batch, batch_kw)
+        try:
+            return self._step(ts, t0, meet, batch, batch_kw)
+        except BaseException as exc:
+            meet.refuse(exc)
+            raise
+
+    def _step(self, ts, t0, meet, batch, batch_kw):
+        from ..fitting import ReplicaRefused, StepResult
+
         st, comm, r, S = self.step, self.comm, self.rank, self.S
         stage = self.stage
         last = r == S - 1
@@ -601,12 +683,17 @@ class PipelineStep:
                     continue
                 f_op, b_op = row[link], row[link + 1]
                 if f_op is not None and f_op[0] == "F":
+                    if meet is not None:
+                        meet.before(r + 1 if link == r else r - 1, f"activation of micro batch {f_op[1]}, link {link}")
                     if link == r:
                         comm.send(send_f, r + 1, f"pipeline activation of micro batch {f_op[1]}, stage {r} to {r + 1}")
                     else:
                         h_in[f_op[1]] = comm.recv(r - 1, f"pipeline activation of micro batch {f_op[1]}, stage "
                                                          f"{r - 1} to {r}")
                 if b_op is not None and b_op[0] in ("B", "FB"):
+                    if meet is not None:
+                        meet.before(r + 1 if link == r else r - 1,
+                                    f"input gradient of micro batch {b_op[1]}, link {link}")
                     if link == r:
                         cot[b_op[1]] = comm.recv(r + 1, f"pipeline input gradient of micro batch {b_op[1]}, stage "
                                                         f"{r + 1} to {r}")
@@ -618,6 +705,13 @@ class PipelineStep:
         dev = ref.device if ref is not None else torch.device("cpu")
         if self.dp is not None:
             # the replicas of this stage: the sums of their micro batch sums in replica order
+            if meet is not None:       # the replicas of this stage may finish their first calls apart
+                meet.dp_met = True
+                got = self.dp.rendezvous(f"pipeline stage {r} replicas before their gradient sum (first call)",
+                                         meet.wait)
+                if got is not None:
+                    raise ReplicaRefused(f"replica rank {got[0]} of stage {r} refused its first call: {got[2]}",
+                                         got[1], got[0])
             both = list(grad_sums) + ([loss_sum.reshape(1)] if last else [])
             both = sum_over_replicas(self.dp, both, f"pipeline stage {r} gradient sum over {self.D} replicas")
             grad_sums = both[:len(grad_sums)]

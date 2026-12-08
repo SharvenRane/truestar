@@ -219,7 +219,7 @@ def stores_ds(dtype: torch.dtype, T: int, has_lse: bool = True, prec: Optional[s
 def x3_stores() -> bool:
     """True (the default) when float32 under x3 products takes the stored schedule as well: five
     products per tile pair instead of seven, up to X3_DS_MAX_T tokens, 1.5x to 3.3x faster on an
-    A10G (reports-fixall/DONE_N2.md), other bits than the x3 recompute schedule, which
+    A10G, other bits than the x3 recompute schedule, which
     TRUESTAR_ATTENTION_X3_STORED=0 keeps."""
     return os.environ.get("TRUESTAR_ATTENTION_X3_STORED", "1") != "0"
 
@@ -821,6 +821,216 @@ if triton is not None:
             if mirror != pid:
                 _bwd_q_ds_one(mirror, local, DS, K, DQ, sb, sh, st, gb, gh, gt, H, T, D, BH0, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
 
+if triton is not None:
+
+    # ---- the one pass schedule (opt in, ``order()``): dk, dv and dq from one visit of each tile pair
+    #
+    # A program owns a key block (as _bwd_kv) and computes each tile's score gradients once, for dk,
+    # dv and the tile's dq share. dq lives in a float32 workspace; the shares of one query tile are
+    # added in increasing key block order, the order the two kernel schedule sums them in, because a
+    # turn counter per query tile lets key block n add only after key blocks 0 to n - 1 have. The
+    # visit order makes the turns arrive in order on their own: programs launch key block major
+    # (the batch row is grid dim 0, the fastest), so key block n starts after block n - 1 and, both
+    # walking their query tiles upward, it reaches a shared tile later. A program only ever waits for
+    # a program with a smaller launch index, which started first: no wait cycle, the progress
+    # assumption of every in order dispatch scheme (decoupled look back). Tiles: BM queries by BN
+    # keys with BM the dk and dv kernel's query step and BN the dq kernel's key step, so each dk and
+    # dv entry and each dq share is the sum the two kernel schedule computes (tests compare the bits).
+
+    @triton.jit
+    def _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rn, mn, rd, md, kh, kl, ik, vh, vl, iv, dk,
+                 dv, qk_scale, MASK: tl.constexpr, BM: tl.constexpr, PREC: tl.constexpr):
+        # _kv_tile's sums, plus the tile's score gradients [BN, BM] (masked pairs and keys past T as 0)
+        rm = m0 + tl.arange(0, BM)
+        mm = rm < T
+        q = tl.load(Q + base + rm[:, None] * st + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
+        do = tl.load(DO + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
+        lse = tl.load(LSE + lbase + rm, mask=mm, other=0.0)
+        delta = tl.load(DELTA + lbase + rm, mask=mm, other=0.0)
+        s = _mml(kh, kl, ik, tl.trans(q), PREC) * qk_scale          # [BN, BM]
+        p = tl.exp2(s - lse[None, :])
+        if MASK:
+            p = tl.where(rn[:, None] <= rm[None, :], p, 0.0)
+        dv += _mmu(p.to(do.dtype), do, PREC)
+        dp = _mml(vh, vl, iv, tl.trans(do), PREC)
+        ds = p * (dp - delta[None, :])
+        if MASK:
+            ds = tl.where(rn[:, None] <= rm[None, :], ds, 0.0)
+            q = _finite(q)
+        dk += _mm(ds.to(q.dtype), q, PREC)
+        return dk, dv, tl.where(mn[:, None], ds, 0.0)
+
+    @triton.jit
+    def _op_dq(DQ, DQW, SEM, ds, kq, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, LAST,
+               BM: tl.constexpr, BD: tl.constexpr, PREC: tl.constexpr, POSZ: tl.constexpr):
+        # add this key block's share to the query tile's dq on its turn
+        rm = m0 + tl.arange(0, BM)
+        qi = m0 // BM
+        turn = SEM + bh.to(tl.int64) * nq + qi
+        wq = DQW + (bh.to(tl.int64) * nq * BM + rm[:, None]) * BD + tl.arange(0, BD)[None, :]
+        if pn > 0:
+            seen = tl.atomic_add(turn, 0, sem="acquire")
+            while seen < pn:
+                seen = tl.atomic_add(turn, 0, sem="acquire")
+            dq = tl.load(wq, cache_modifier=".cg")
+        else:
+            dq = tl.zeros((BM, BD), tl.float32)
+        dq = dq + _mm(tl.trans(ds).to(kq.dtype), kq, PREC)
+        if pn == LAST:
+            mm = rm < T
+            tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], _pz((dq * scale).to(DQ.dtype.element_ty), POSZ),
+                     mask=mm[:, None] & md[None, :])
+        else:
+            tl.store(wq, dq, cache_modifier=".cg")
+            tl.debug_barrier()
+            tl.atomic_add(turn, 1, sem="release")
+
+    @triton.jit
+    def _bwd_onepass(Q, K, V, DO, LSE, DELTA, DQ, DK, DV, DQW, SEM, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D,
+                     qk_scale, scale, CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
+                     PREC: tl.constexpr, POSZ: tl.constexpr = False):
+        bh = tl.program_id(0)
+        pn = tl.program_id(1)
+        nq = tl.cdiv(T, BM)
+        nk = tl.cdiv(T, BN)
+        b = bh // H
+        h = bh % H
+        base = b.to(tl.int64) * sb + h.to(tl.int64) * sh
+        obase = b.to(tl.int64) * ob + h.to(tl.int64) * oh
+        gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
+        lbase = bh.to(tl.int64) * T
+        rn = pn * BN + tl.arange(0, BN)
+        rd = tl.arange(0, BD)
+        mn = rn < T
+        md = rd < D
+        k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
+        v = tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
+        dk = tl.zeros((BN, BD), tl.float32)
+        dv = tl.zeros((BN, BD), tl.float32)
+        kh, kl, ik = _lhs(k, PREC)
+        vh, vl, iv = _lhs(v, PREC)
+        if CAUSAL:
+            kf = _finite(k)      # the dq kernel's diagonal operand
+            lo = (pn * BN // BM) * BM
+            full = tl.cdiv(pn * BN + BN - 1, BM) * BM
+            full = tl.minimum(full, nq * BM)
+            for m0 in range(lo, full, BM):
+                dk, dv, ds = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rn, mn, rd, md, kh, kl,
+                                      ik, vh, vl, iv, dk, dv, qk_scale, True, BM, PREC)
+                last = tl.minimum((m0 + BM - 1) // BN, nk - 1)
+                _op_dq(DQ, DQW, SEM, ds, kf, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, last, BM, BD, PREC, POSZ)
+            for m0 in range(full, T, BM):
+                dk, dv, ds = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rn, mn, rd, md, kh, kl,
+                                      ik, vh, vl, iv, dk, dv, qk_scale, False, BM, PREC)
+                last = tl.minimum((m0 + BM - 1) // BN, nk - 1)
+                _op_dq(DQ, DQW, SEM, ds, k, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, last, BM, BD, PREC, POSZ)
+        else:
+            for m0 in range(0, T, BM):
+                dk, dv, ds = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rn, mn, rd, md, kh, kl,
+                                      ik, vh, vl, iv, dk, dv, qk_scale, False, BM, PREC)
+                _op_dq(DQ, DQW, SEM, ds, k, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, nk - 1, BM, BD, PREC, POSZ)
+        msk = mn[:, None] & md[None, :]
+        tl.store(DK + gbase + rn[:, None] * gt + rd[None, :], _pz((dk * scale).to(DK.dtype.element_ty), POSZ), mask=msk)
+        tl.store(DV + gbase + rn[:, None] * gt + rd[None, :], _pz(dv.to(DV.dtype.element_ty), POSZ), mask=msk)
+
+    @triton.jit
+    def _op_dq2(DQ, DQW, SEM, dsa, ka, dsb, kb, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, LAST,
+                TWO: tl.constexpr, BM: tl.constexpr, BD: tl.constexpr, PREC: tl.constexpr, POSZ: tl.constexpr):
+        # _op_dq for a program that owns two key blocks: their shares added in key order on one turn
+        rm = m0 + tl.arange(0, BM)
+        qi = m0 // BM
+        turn = SEM + bh.to(tl.int64) * nq + qi
+        wq = DQW + (bh.to(tl.int64) * nq * BM + rm[:, None]) * BD + tl.arange(0, BD)[None, :]
+        if pn > 0:
+            seen = tl.atomic_add(turn, 0, sem="acquire")
+            while seen < pn:
+                seen = tl.atomic_add(turn, 0, sem="acquire")
+            dq = tl.load(wq, cache_modifier=".cg")
+        else:
+            dq = tl.zeros((BM, BD), tl.float32)
+        dq = dq + _mm(tl.trans(dsa).to(ka.dtype), ka, PREC)
+        if TWO:
+            dq = dq + _mm(tl.trans(dsb).to(kb.dtype), kb, PREC)
+        if pn == LAST:
+            mm = rm < T
+            tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], _pz((dq * scale).to(DQ.dtype.element_ty), POSZ),
+                     mask=mm[:, None] & md[None, :])
+        else:
+            tl.store(wq, dq, cache_modifier=".cg")
+            tl.debug_barrier()
+            tl.atomic_add(turn, 1, sem="release")
+
+    @triton.jit
+    def _bwd_onepass2(Q, K, V, DO, LSE, DELTA, DQ, DK, DV, DQW, SEM, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D,
+                      qk_scale, scale, CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
+                      PREC: tl.constexpr, POSZ: tl.constexpr = False):
+        # _bwd_onepass with two key blocks per program (a = 2 pn, b = 2 pn + 1; BM == BN): half the turns
+        # and half the dq workspace traffic per key; each block's sums are the ones it has alone
+        bh = tl.program_id(0)
+        pn = tl.program_id(1)
+        nq = tl.cdiv(T, BM)
+        npr = tl.cdiv(T, 2 * BN)
+        b = bh // H
+        h = bh % H
+        base = b.to(tl.int64) * sb + h.to(tl.int64) * sh
+        obase = b.to(tl.int64) * ob + h.to(tl.int64) * oh
+        gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
+        lbase = bh.to(tl.int64) * T
+        rd = tl.arange(0, BD)
+        md = rd < D
+        ra = 2 * pn * BN + tl.arange(0, BN)
+        rb = ra + BN
+        ma = ra < T
+        mb = rb < T
+        ka = tl.load(K + base + ra[:, None] * st + rd[None, :], mask=ma[:, None] & md[None, :], other=0.0)
+        va = tl.load(V + base + ra[:, None] * st + rd[None, :], mask=ma[:, None] & md[None, :], other=0.0)
+        kb = tl.load(K + base + rb[:, None] * st + rd[None, :], mask=mb[:, None] & md[None, :], other=0.0)
+        vb = tl.load(V + base + rb[:, None] * st + rd[None, :], mask=mb[:, None] & md[None, :], other=0.0)
+        dka = tl.zeros((BN, BD), tl.float32)
+        dva = tl.zeros((BN, BD), tl.float32)
+        dkb = tl.zeros((BN, BD), tl.float32)
+        dvb = tl.zeros((BN, BD), tl.float32)
+        kah, kal, iak = _lhs(ka, PREC)
+        vah, val, iav = _lhs(va, PREC)
+        kbh, kbl, ibk = _lhs(kb, PREC)
+        vbh, vbl, ibv = _lhs(vb, PREC)
+        if CAUSAL:
+            m0 = 2 * pn * BN                      # a's diagonal; b sees none of these rows
+            dka, dva, dsa = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, ra, ma, rd, md, kah, kal,
+                                     iak, vah, val, iav, dka, dva, qk_scale, True, BM, PREC)
+            _op_dq2(DQ, DQW, SEM, dsa, _finite(ka), dsa, ka, pn, bh, gbase, gt, T, m0, rd, md, nq, scale,
+                    tl.minimum((m0 + BM - 1) // (2 * BN), npr - 1), False, BM, BD, PREC, POSZ)
+            m0 = m0 + BM                          # a sees all of these rows, b's diagonal
+            if m0 < T:
+                dka, dva, dsa = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, ra, ma, rd, md, kah,
+                                         kal, iak, vah, val, iav, dka, dva, qk_scale, False, BM, PREC)
+                dkb, dvb, dsb = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rb, mb, rd, md, kbh,
+                                         kbl, ibk, vbh, vbl, ibv, dkb, dvb, qk_scale, True, BM, PREC)
+                _op_dq2(DQ, DQW, SEM, dsa, ka, dsb, _finite(kb), pn, bh, gbase, gt, T, m0, rd, md, nq, scale,
+                        tl.minimum((m0 + BM - 1) // (2 * BN), npr - 1), True, BM, BD, PREC, POSZ)
+            start = m0 + BM
+        else:
+            start = 0
+        for m0 in range(start, T, BM):
+            dka, dva, dsa = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, ra, ma, rd, md, kah, kal,
+                                     iak, vah, val, iav, dka, dva, qk_scale, False, BM, PREC)
+            dkb, dvb, dsb = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, rb, mb, rd, md, kbh, kbl,
+                                     ibk, vbh, vbl, ibv, dkb, dvb, qk_scale, False, BM, PREC)
+            last = npr - 1
+            if CAUSAL:
+                last = tl.minimum((m0 + BM - 1) // (2 * BN), npr - 1)
+            _op_dq2(DQ, DQW, SEM, dsa, ka, dsb, kb, pn, bh, gbase, gt, T, m0, rd, md, nq, scale, last, True, BM, BD,
+                    PREC, POSZ)
+        tl.store(DK + gbase + ra[:, None] * gt + rd[None, :], _pz((dka * scale).to(DK.dtype.element_ty), POSZ),
+                 mask=ma[:, None] & md[None, :])
+        tl.store(DV + gbase + ra[:, None] * gt + rd[None, :], _pz(dva.to(DV.dtype.element_ty), POSZ),
+                 mask=ma[:, None] & md[None, :])
+        tl.store(DK + gbase + rb[:, None] * gt + rd[None, :], _pz((dkb * scale).to(DK.dtype.element_ty), POSZ),
+                 mask=mb[:, None] & md[None, :])
+        tl.store(DV + gbase + rb[:, None] * gt + rd[None, :], _pz(dvb.to(DV.dtype.element_ty), POSZ),
+                 mask=mb[:, None] & md[None, :])
+
+
 def pairs(causal: bool) -> bool:
     """Causal launches pair block i with block n - 1 - i in one program (the kernels' PAIR), so every
     program has n + 1 tiles instead of 1 to n and a launch no longer waits for its longest program
@@ -828,6 +1038,21 @@ def pairs(causal: bool) -> bool:
     Each block is computed exactly as alone, so the bits do not change. TRUESTAR_ATTENTION_PAIR=0
     launches one block per program (for the bitwise test and the before/after benchmark)."""
     return causal and os.environ.get("TRUESTAR_ATTENTION_PAIR", "1") != "0"
+
+
+
+def order() -> str:
+    """The recompute schedule's tile visit order: "two" (default), the dq kernel then the dk and dv
+    kernel, each recomputing the probabilities (seven tile products per pair of tiles); "onepass"
+    (TRUESTAR_ATTENTION_BWD_ORDER=onepass, opt in), one kernel that visits each pair once (five
+    products) and adds the dq shares through a float32 workspace in turn, key blocks in increasing
+    order (``_bwd_onepass``). Both are bitwise reproducible run to run; docs/TRAINING.md (Attention
+    backward visit order) states which bits they share. The stored schedule (``stores_ds``) is not
+    affected."""
+    v = os.environ.get("TRUESTAR_ATTENTION_BWD_ORDER", "two").strip().lower()
+    if v not in ("two", "onepass"):
+        raise ValueError(f"[TS1828] TRUESTAR_ATTENTION_BWD_ORDER={v!r}: use 'two' (default) or 'onepass'")
+    return v
 
 
 def _grid(blocks: int, causal: bool) -> int:
@@ -874,6 +1099,11 @@ def workspace_bytes(q, k, v, o, do, has_lse: bool = False, tf32: bool = False, p
     out += [B * H * T * 4, B * H * T * 4]
     if stores_ds(q.dtype, T, has_lse, precision(q.dtype, tf32, portable)):     # and the score gradients of the heads held at once
         out.append(ds_heads(T, B * H, q.dtype) * T * T * _ds_size(q.dtype))
+    elif order() == "onepass":     # the float32 dq workspace and the turn counters
+        cfg = configs(q4.shape[-1], q.dtype, precision(q.dtype, tf32, portable), device=q.device)
+        BM, BD = cfg["kv"][0], max(16, 1 << (q4.shape[-1] - 1).bit_length())
+        nq = -(-T // BM)
+        out += [B * H * nq * BM * BD * 4, B * H * nq * 4]
     return out
 
 
@@ -940,12 +1170,14 @@ def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, prec, cfg, events, 
 
 def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, events=None,
             lse: Optional[torch.Tensor] = None, num_stages: Optional[int] = None,
-            use_ds: bool = True, portable: bool = False, out_order=None, pos_zero: bool = False) -> torch.Tensor:
+            use_ds: bool = True, portable: bool = False, out_order=None, pos_zero: bool = False,
+            schedule: Optional[str] = None) -> torch.Tensor:
     """``cfg`` overrides the block table, ``num_stages`` the stage count and ``events`` (a list)
     collects one CUDA event before and after each kernel (with ``lse``: before dq, between, after
     dk and dv; without it one more after the row statistics, which run first; in the stored schedule
     before, after the first dk and dv launch, at the end),
-    ``use_ds=False`` keeps the recompute schedule: for scripts/bench_attention_grad.py and the tests only."""
+    ``use_ds=False`` keeps the recompute schedule: for scripts/bench_attention_grad.py and the tests only.
+    ``schedule``: the recompute schedule's visit order, "two" or "onepass" (None follows ``order()``)."""
     shape = q.shape
     q4, k4, v4, o4, do4 = (_as4(t) for t in (q, k, v, o, do))
     if not (q4.stride() == k4.stride() == v4.stride()):
@@ -967,6 +1199,10 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
     ob, oh, ot, _ = o4.stride()
     gb, gh, gt, _ = out[0].stride()
     qk_scale = float(scale) * LOG2E
+    sched = schedule or order()
+    if sched in ("onepass", "onepass1"):
+        return _triton_onepass(q4, k4, v4, o4, do4, lse, out, lse2, delta, scale, causal, prec, cfg, events, ns,
+                               pos_zero, two=sched == "onepass").reshape((3,) + tuple(shape))
     # dq first: its programs own the query rows and leave lse2 and delta for the dk and dv kernel
     BM, BN, w = cfg["q"]
     _mark(events)
@@ -993,6 +1229,46 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
                                         POSZ=bool(pos_zero), num_warps=w, num_stages=ns, enable_fp_fusion=False)
     _mark(events)
     return out.reshape((3,) + tuple(shape))
+
+
+def _triton_onepass(q4, k4, v4, o4, do4, lse, out, lse2, delta, scale, causal, prec, cfg, events, ns, pos_zero,
+                    two: bool = True):
+    """The one pass order: the row statistics (the dq kernel's tile rows with the forward's log sum
+    exp, ``_rowstats`` without), then ``_bwd_onepass2`` over (batch row, pair of key blocks) where
+    the dq kernel's key step equals the dk and dv kernel's query step (``two``; every 16 bit table),
+    else ``_bwd_onepass`` over (batch row, key block). ``two=False`` (schedule "onepass1", tests and
+    measurement only) keeps one key block per program; both give the same bits."""
+    B, H, T, D = q4.shape
+    BD = max(16, 1 << (D - 1).bit_length())
+    sb, sh, st, _ = q4.stride()
+    ob, oh, ot, _ = o4.stride()
+    gb, gh, gt, _ = out[0].stride()
+    qk_scale = float(scale) * LOG2E
+    _mark(events)
+    if lse is None:
+        RM, RN, rw = cfg["rowstats"]
+        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
+                                              qk_scale, CAUSAL=causal, BM=RM, BN=RN, BD=BD, PREC=prec,
+                                              num_warps=rw, num_stages=1, enable_fp_fusion=False)
+    else:
+        lin = _lse4(lse, B, H, T)
+        RM, _, rw = cfg["q"]      # the rows the dq kernel computes the statistics over
+        _rowdelta[(triton.cdiv(T, RM), B * H)](o4, do4, lin, lse2, delta, ob, oh, ot, lin.stride(0), lin.stride(1),
+                                              H, T, D, BM=RM, BD=BD, num_warps=rw, num_stages=1,
+                                              enable_fp_fusion=False)
+    _mark(events)
+    BM, w = cfg["kv"][0], cfg["kv"][2]
+    BN = cfg["q"][1]
+    nq = triton.cdiv(T, BM)
+    dqw = torch.empty((B * H, nq * BM, BD), dtype=torch.float32, device=q4.device)
+    sem = torch.zeros((B * H * nq,), dtype=torch.int32, device=q4.device)
+    kern, per = (_bwd_onepass2, 2 * BN) if two and BM == BN else (_bwd_onepass, BN)
+    kern[(B * H, triton.cdiv(T, per))](q4, k4, v4, do4, lse2, delta, out[0], out[1], out[2], dqw, sem,
+                                              sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, float(scale),
+                                              CAUSAL=causal, BM=BM, BN=BN, BD=BD, PREC=prec, POSZ=bool(pos_zero),
+                                              num_warps=w, num_stages=ns, enable_fp_fusion=False)
+    _mark(events)
+    return out
 
 
 def _out_buffer(shape, dtype, device, order=None) -> torch.Tensor:

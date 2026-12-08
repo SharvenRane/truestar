@@ -73,7 +73,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "backends": {"type": "array", "items": {"type": "string"},
                              "description": "for example [\"cpu\", \"cuda\"]; default: all"},
                 "repro_dir": {"type": "string",
-                              "description": "where repros go; default: truestar_repro next to "
+                              "description": "where repros go; default: .truestar/repro next to "
                                              "the model file"},
                 "write_repro": {"type": "boolean", "default": True},
                 "timeout_s": {"type": "number", "default": 900},
@@ -120,7 +120,7 @@ TOOLS: List[Dict[str, Any]] = [
                           "description": "SGD steps for the gradient norm trend; 0 skips it"},
                 "lr": {"type": "number", "default": 0.01},
                 "repro_dir": {"type": "string",
-                              "description": "default: truestar_repro next to the model file"},
+                              "description": "default: .truestar/repro next to the model file"},
                 "write_repro": {"type": "boolean", "default": True},
                 "timeout_s": {"type": "number", "default": 900},
             },
@@ -228,7 +228,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "model_path": {"type": "string", "description": "model file for the replay"},
                 "backend": {"type": "string", "description": "default: the recorded device"},
                 "repro_dir": {"type": "string",
-                              "description": "default: truestar_repro next to the recording"},
+                              "description": "default: .truestar/repro next to the recording"},
                 "write_repro": {"type": "boolean", "default": True},
                 "strict": {"type": "boolean", "default": False,
                            "description": "count a precision change as a failure (exit 1)"},
@@ -612,7 +612,7 @@ def _repro_args(args: Dict[str, Any], next_to: str) -> List[str]:
     if not _arg(args, "write_repro", bool, True):
         return ["--no-repro"]
     repro_dir = _arg(args, "repro_dir", str) or os.path.join(os.path.dirname(next_to),
-                                                             "truestar_repro")
+                                                             ".truestar", "repro")
     return ["--repro-dir", os.path.abspath(repro_dir)]
 
 
@@ -621,7 +621,7 @@ def tool_check_model(args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
 
     Args:
         args: the tool arguments: model_path (required), backends, write_repro, repro_dir (default
-            truestar_repro beside the model) and timeout_s (default 900).
+            .truestar/repro beside the model) and timeout_s (default 900).
 
     Returns:
         (the command's agent JSON document, is_error), is_error being True when the document's exit_code is 2

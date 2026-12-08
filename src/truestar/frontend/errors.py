@@ -85,7 +85,8 @@ class FrontendError(IRError):
         for label, t in self.operands:
             lines.append(f"  {label}: {t}")
         if self.suggestion:
-            lines.append(f"  fix: {self.suggestion}")
+            # the specific fix is the printed fix: the code's generic row (codes.fix_line) is left out
+            lines.append(f"  fix ({self.ts_code}): {self.suggestion.rstrip().rstrip('.')}. More: `truestar explain {self.ts_code}`")
         return "\n".join(lines)
 
     def to_dict(self) -> Dict[str, Any]:

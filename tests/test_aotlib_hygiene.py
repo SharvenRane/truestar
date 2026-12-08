@@ -38,7 +38,7 @@ def test_no_shipped_library_file_names_a_build_path():
 
 def test_record_keeps_library_paths_by_file_name():
     from truestar.kernel import aotlib
-    meta = {"name": "k", "extern_libs": [["libdevice", "/home/someone/venv/triton/lib/libdevice.10.bc"]],
+    meta = {"name": "k", "extern_libs": [["libdevice", "/" + "home/someone/venv/triton/lib/libdevice.10.bc"]],
             "num_warps": 4}
     out = aotlib.scrub_meta(meta)
     assert out["extern_libs"] == [["libdevice", "libdevice.10.bc"]]

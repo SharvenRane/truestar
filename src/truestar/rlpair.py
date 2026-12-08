@@ -1890,6 +1890,25 @@ def run_cli(a) -> int:
     from .cli import ModelFileError
 
     agent = a.format == "agent"
+    xv = (getattr(a, "rollout", None), getattr(a, "score", None))
+    if any(xv) or not a.pair:
+        problem = None
+        if all(xv):
+            problem = "--rollout and --score are two sides of one check: give one of them"
+        elif not any(xv):
+            problem = "give a pair file, or --rollout OUT.npz or --score IN.npz"
+        elif a.pair:
+            problem = "a pair file is not used with --rollout or --score"
+        if problem is None:
+            from .rlpair_xvendor import run_cli as xv_cli
+            return xv_cli(a)
+        if agent:
+            doc = error_to_agent("TS199", problem)
+            doc["command"] = "rlpair"
+            print(dumps(doc))
+        else:
+            print(f"error [TS199]: {problem}", file=sys.stderr)
+        return 2
     quiet = contextlib.redirect_stdout(sys.stderr) if agent else contextlib.nullcontext()
     failure = None
     rep = None

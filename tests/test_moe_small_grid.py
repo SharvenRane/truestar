@@ -79,7 +79,7 @@ def test_small_grid_configs_keep_the_bits_and_match_float64(monkeypatch):
     monkeypatch.delenv("TRUESTAR_MOE_METHOD", raising=False)
     T, E, H, I, k = 300, 4, 256, 384, 2
     cfg = R.config(torch.float32, T, k, E, H, I)
-    assert all(cfg[kn]["BM"] == 64 for kn in SUBS), cfg
+    assert all(cfg[kn]["BM"] == 64 for kn in ("up", "down", "dx")) and cfg["da"] == R.DA_TILE, cfg
     a = _args(T, E, H, I, k)
     got = _step(*a)
     assert all(torch.equal(p, q) for p, q in zip(got, _step(*a)))
@@ -108,7 +108,7 @@ def test_token_bits_do_not_depend_on_whether_its_batch_takes_the_small_grid_rule
     full_cfg = R.config(torch.float32, T, k, E, H, I)
     assert not any(kn in full_cfg for kn in ("down", "dx")) and full_cfg.get("tw"), full_cfg
     part_cfg = R.config(torch.float32, 512, k, E, H, I)
-    assert all(part_cfg[kn]["BM"] == 64 for kn in SUBS), part_cfg
+    assert all(part_cfg[kn]["BM"] == 64 for kn in ("up", "down", "dx")), part_cfg
     x, idx, w, gu, dn, dout = _args(T, E, H, I, k)
     full = _step(x, idx, w, gu, dn, dout)
     for sel in (slice(0, 512), slice(100, 101), slice(3, 3000, 7)):

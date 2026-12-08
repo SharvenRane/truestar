@@ -115,6 +115,20 @@ Args:
     purpose: what the sum is for, recorded in the log.
 ```
 
+### DeviceComm.all_reduce_maximum
+
+method: `all_reduce_maximum(self, t, group, purpose)`
+
+```text
+Elementwise maximum with the backend's own MAX (exact, so any algorithm gives the same bits;
+the anchor of the order free all reduce, gridsum.py).
+
+Args:
+    t: this rank's tensor; every rank's must have the same shape and dtype.
+    group: the global ranks taking part, a key of `groups`.
+    purpose: what the maximum is for, recorded in the log.
+```
+
 ### DeviceComm.all_gather
 
 method: `all_gather(self, t, group, dim, purpose)`
@@ -127,6 +141,22 @@ Args:
     group: the global ranks taking part, a key of `groups`.
     dim: the dimension to concatenate along.
     purpose: what the gather is for, recorded in the log.
+```
+
+### DeviceComm.broadcast
+
+method: `broadcast(self, t, src, group, purpose)`
+
+```text
+Rank `src`'s `t` on every member of `group` with the backend's broadcast (`src` is a rank of
+the world, as in `group`); the others pass a buffer of the same shape and dtype. Moves bytes
+only (the bytes only all reduce, bytesreduce.py).
+
+Args:
+    t: the tensor to send on rank `src`, a buffer of the same shape and dtype elsewhere.
+    src: the sending rank, a rank of the world.
+    group: the global ranks taking part, a key of `groups`.
+    purpose: what the broadcast is for, recorded in the log.
 ```
 
 ### DeviceComm.all_gather_start

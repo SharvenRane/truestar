@@ -227,3 +227,54 @@ def test_data_parallel_scaling_rows_need_ddp_and_fsdp():
         assert any("required side" in w and f"torch_{drop}" in w for w in why), why
     why = B.validate(_dist_doc(["ddp", "fsdp"]))
     assert any("measured" in w for w in why), why
+
+
+# 04-35 (WATCH-14): SGLang 1.0 changed the seed behaviour, so a row timed against SGLang says which one.
+
+def _sglang_doc(env, row_extra=None):
+    doc = _doc(env)
+    doc["rows"][0]["stop"]["raw"]["sglang"] = [[1.0]] * 5
+    doc["rows"][0].update(row_extra or {})
+    return doc
+
+
+def test_an_sglang_side_without_its_version_is_provisional():
+    why = B.validate(_sglang_doc(_good_env()))
+    assert any("sglang baseline side without the sglang version" in w for w in why), why
+    # named as a method field rather than a sample key
+    doc = _doc(_good_env())
+    doc["rows"][0]["method"] = "sglang-det:bfloat16:triton"
+    assert any("sglang version" in w for w in B.validate(doc))
+
+
+def test_an_sglang_side_with_its_version_is_quotable():
+    assert B.validate(_sglang_doc(_good_env(sglang="1.0.0"))) == []                     # environment()
+    assert B.validate(_sglang_doc(_good_env(), {"sglang_version": "0.5.23"})) == []     # the row's own
+    assert any("sglang version" in w for w in B.validate(_sglang_doc(_good_env(sglang=""))))
+    # a file with no SGLang side needs no SGLang version
+    assert B.validate(_doc(_good_env())) == []
+
+
+def test_environment_records_the_sglang_version_only_when_loaded(monkeypatch):
+    import types
+    monkeypatch.delitem(sys.modules, "sglang", raising=False)
+    assert "sglang" not in B.engine_versions() and "sglang" not in B.environment()
+    monkeypatch.setitem(sys.modules, "sglang", types.SimpleNamespace(__version__="1.0.0"))
+    assert B.engine_versions() == {"sglang": "1.0.0"}
+    assert B.environment()["sglang"] == "1.0.0"     # read on every call, after the cached part
+
+
+def test_the_harness_row_env_carries_the_sglang_version():
+    import bench_run as R
+    assert R.compact_env({"sglang": "1.0.0", "torch": "2.11.0"})["sglang"] == "1.0.0"
+    assert "sglang" not in R.compact_env({"torch": "2.11.0"})
+
+
+def test_the_determinism_bench_records_the_sglang_version_even_when_the_engine_fails(monkeypatch, tmp_path):
+    import bench_determinism as D
+    monkeypatch.setattr(D, "installed_version", lambda dist: "1.0.0" if dist == "sglang" else None)
+    monkeypatch.setattr(D, "make_method", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no engine")))
+    rec = D.decode_one("sglang-det:bfloat16:triton", [1], 4, 2, 1, str(tmp_path), log=lambda *a, **k: None)
+    assert rec["sglang_version"] == "1.0.0" and "error" in rec
+    rec = D.decode_one("eager:float32", [1], 4, 2, 1, str(tmp_path), log=lambda *a, **k: None)
+    assert "sglang_version" not in rec

@@ -14,6 +14,8 @@ import json
 import os
 import sys
 
+from .._commands import REPRO_DIR
+
 EXIT_OK, EXIT_DIVERGENT, EXIT_USAGE = 0, 1, 2
 
 
@@ -45,7 +47,7 @@ def add_parsers(sub) -> None:
     d.add_argument("--backend", help="replay on this backend (default: the recorded device)")
     d.add_argument("--no-exact", action="store_true",
                    help="skip the float64 calibration in replay (faster, dtype bands only)")
-    d.add_argument("--repro-dir", default="truestar_repro", help="where to write the op repro")
+    d.add_argument("--repro-dir", default=REPRO_DIR, help="where to write the op repro")
     d.add_argument("--no-repro", action="store_true", help="do not write an op repro")
     d.add_argument("--strict", action="store_true", help="exit 1 on precision changes too")
     d.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
@@ -65,7 +67,7 @@ def add_parsers(sub) -> None:
                                     "names (default: the longest ModuleList or Sequential)")
     s.add_argument("--exact", action="store_true",
                    help="compare bits instead of the dtype noise band (same bits builds)")
-    s.add_argument("--repro-dir", default="truestar_repro", help="where to write the one op repro")
+    s.add_argument("--repro-dir", default=REPRO_DIR, help="where to write the one op repro")
     s.add_argument("--no-repro", action="store_true", help="do not write a one op repro")
     s.add_argument("--json", dest="json_path", help="also write the full report as JSON here")
     s.add_argument("--format", choices=("text", "json", "agent"), default="text",

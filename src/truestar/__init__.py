@@ -3,7 +3,7 @@
 import sys as _sys
 import types as _types
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "check",
@@ -52,6 +52,24 @@ _LAZY = {
 
 
 _SUBPACKAGES = ("nn", "optim", "models")
+
+# For type checkers only (the package ships py.typed): the lazy names with their real types. Never
+# runs, so importing truestar still loads none of these modules.
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+if _TYPE_CHECKING:  # pragma: no cover
+    from . import models, nn, optim
+    from .autotune import verified_autotune
+    from .backends import Backend, available_backends, resolve_backends
+    from .check import BackendResult, CheckReport, LayerResult, check
+    from .compiler.l2persist import l2_persist
+    from .customop import torch_op
+    from .fitting import fit, train_step
+    from .frontend import Tensor, debug, grad, native, ops, value_and_grad
+    from .gradcheck import grad_check
+    from .parallel.pipeline import pipeline_step
+    from .switches import options
+    from .tolerance import assert_derived_close, close_report
 
 # Names 0.2 had, for the error text only: the old names are not defined.
 _RENAMED_IN_03 = {"function": "native", "assert_close": "assert_derived_close",

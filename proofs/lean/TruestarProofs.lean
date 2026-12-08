@@ -11,3 +11,4 @@ import TruestarProofs.Crt
 import TruestarProofs.Fp8
 import TruestarProofs.AccConstants
 import TruestarProofs.AccWidth
+import TruestarProofs.Headroom

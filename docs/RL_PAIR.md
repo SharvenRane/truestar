@@ -141,6 +141,83 @@ at rounding level: bitwise equal logprobs need batch invariant kernels (P14, `tr
 part of the report and nothing else: every injected bug above shows up only as a logprob gap of 2e-3
 to 0.6, with no module, no position and no op.
 
+## Two machines (`--rollout`, `--score`)
+
+The pair file mode needs both sides in one process. When the sampler runs in one process or on one
+machine and the trainer in another, the check goes through a file:
+
+```
+# on the rollout machine
+truestar rlpair --rollout roll.npz --device cuda --mode policy --dtype float32
+# on the trainer machine (the same kind of GPU)
+truestar rlpair --score roll.npz --device cuda            # exit 0 only when the KL is exactly 0
+```
+
+The same from Python, here both sides on the CPU (on a GPU use `"cuda"`):
+
+```python
+from truestar import rlpair_xvendor as XV
+XV.rollout(XV.Setup(mode="policy", rows=3, steps=5), "cpu", "roll.npz")   # sampler side
+rep = XV.score("roll.npz", "cpu")                                         # trainer side
+print(rep.to_text())                                                      # KL exactly 0
+```
+
+Both sides build the same policy from the seed: a Qwen3 style `truestar.models.DecoderLM` (vocabulary
+1000, width 128, 2 layers by default) whose weights come from `DecoderLM.init(seed)` on the host, and
+`--rows` prompts of 3 to 17 tokens from a counter based generator. The rollout side samples
+`--steps` tokens per prompt with `onpolicy.PolicyModel.generate` (temperature 1, top k 50, top p
+0.95, keyed draws) and writes one `.npz` (read without pickle) with the prompts, the drawn tokens,
+their float64 logprobs, the packed sampling masks, the raw bits of the logits each token was drawn
+from, the policy digest (`onpolicy.param_digest`) and who ran it (vendor, GPU, torch, Triton, host).
+
+The trainer side rebuilds the weights, refuses the file when their digest differs (TS1831), runs the
+teacher forced forward of the right padded batch (`PolicyModel.score`) and compares:
+
+| field | meaning |
+|---|---|
+| `logits_bitwise_equal` | generated positions whose whole logits row has the sampler's bits |
+| `logprobs_bitwise_equal` | generated tokens whose float64 logprob has the sampler's bits |
+| `kl_max`, `kl_mean` | KL(sampler, trainer) at each position over the sampler's kept vocabulary, from both full logit rows (largest magnitude, mean) |
+| `k1`, `k3` | the estimates over the drawn tokens: mean of s minus t, mean of exp(t minus s) minus 1 minus (t minus s) |
+| `ratio_min`, `ratio_max` | the importance ratios exp(t minus s) |
+
+Exit 0 only when every logits row and every logprob is bitwise equal, so the KL is exactly 0; any
+difference is TS1833 with the first tokens named (exit 1); a refused or unreadable file exits 2.
+
+`--mode` chooses how both sides compile. `policy` (default, the supported path) is
+`CompiledExecutor(policy_invariant=True)`, the policy invariant programs of docs/ONPOLICY.md: the
+trainer gets the sampler's bits on the same kind of device, not promised across GPU models or
+vendors. `eager` runs the same model source eagerly through PyTorch, the baseline. The trainer
+always uses the mode written in the file.
+
+**same_bits mode does not yet support RoPE decoders; use policy mode.** `--mode same_bits` would add
+the cross vendor mode of docs/CROSS_VENDOR.md (`same_bits=True`), which compiles every kernel with
+round once math (docs/ROUND_ONCE.md). Round once math has no form of cos and sin, and the rotary
+tables of a RoPE decoder (the built in Qwen3 style policy is one) use both, so same_bits refuses
+such a policy on both sides before anything compiles or is written: TS1092, naming the ops and the
+programs (train, step), exit 2. `rlpair_xvendor.same_bits_blockers(model)` lists them for any
+`DecoderLM`. Round once cos and sin, which would enable same_bits for RoPE decoders and the NVIDIA
+and AMD pair (RTX 5060 Laptop and Radeon 780M), are planned for 0.5.
+
+Measured on the CPU (numba, float32, 3 rows of 5 tokens, two separate runs through the file):
+`policy` 15 of 15 logits and logprobs bitwise equal, KL max 0.0, k1 0.0, k3 0.0; `eager`, the same
+model run eagerly by PyTorch on the same CPU, 3 of 15 bitwise, KL max 4.7e-14, logprob gap up to
+6.7e-07 (TS1833).
+
+Measured on one RTX 5070 Ti (rollout and score in two processes, 4 rows, 2026-12-08; dev measurement, result file not published yet):
+
+| mode | dtype | tokens | logits bitwise | logprobs bitwise | kl_max | exit |
+|---|---|---|---|---|---|---|
+| policy | float32 | 48, 192 | all | all | 0.0 | 0 |
+| policy | bfloat16 | 48, 192 | all | all | 0.0 | 0 |
+| eager | float32 | 48 | 0 | 0 | 5.19e-14 | 1 (TS1833) |
+| eager | float32 | 192 | 0 | 0 | 6.37e-14 | 1 (TS1833) |
+| eager | bfloat16 | 48, 192 | all | all | 0.0 | 0 |
+| same_bits | float32, bfloat16 | | | | | 2 (TS1092, refused) |
+
+These are single GPU numbers, not a cross vendor result. The eager float32 gap is incremental
+decode against the teacher forced forward inside eager PyTorch.
+
 ## Limits
 
 * Both sides must run in one process as `nn.Module`s with the same module names. A remote engine

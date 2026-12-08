@@ -189,6 +189,8 @@ def main():
         row["via_cut"] = sum(1 for d in cp.derived_accepts if "via_outputs" in d)
         row["region_s"] = cp.region_verify_seconds
         row["end_to_end_s"] = cp.end_to_end_verify_seconds
+        row["kernel_s"] = cp.kernel_verify_seconds
+        row["projection"] = cp.projection      # TRUESTAR_VERIFY=first+project (docs/GEMM_VERIFY.md), else zeros
         row["e2e_device"] = cp.end_to_end_device
         row["compile_cache"] = cp.compile_cache.get("verify")
         row["derived_unavailable"] = bool(getattr(cp, "derived_unavailable", False))

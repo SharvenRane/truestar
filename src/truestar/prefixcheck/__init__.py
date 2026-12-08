@@ -32,6 +32,7 @@ checked without Truestar running the model. The command is ``truestar prefixchec
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -76,10 +77,16 @@ class PrefixReport:
 
     def to_dict(self) -> Dict[str, Any]:
         """Plain data for JSON."""
-        return {"bitwise": self.bitwise, "max_abs_difference": self.max_abs, "first_token": self.first_token,
-                "tokens": self.tokens, "first_layer": self.first_layer, "layer_max_abs": self.layer_diffs,
-                "error_full_vs_reference": self.error_full, "error_cached_vs_reference": self.error_cached,
-                "tolerance": self.tolerance, "issues": self.issues}
+        # strict JSON: a NaN or infinite difference or error is null, with nonfinite naming the fields
+        nonfinite = [k for k, v in (("max_abs_difference", self.max_abs), ("error_full_vs_reference", self.error_full),
+                                    ("error_cached_vs_reference", self.error_cached))
+                     if isinstance(v, float) and not math.isfinite(v)]
+        return {"bitwise": self.bitwise, "max_abs_difference": _finite_or_none(self.max_abs),
+                "first_token": self.first_token, "tokens": self.tokens, "first_layer": self.first_layer,
+                "layer_max_abs": {k: _finite_or_none(v) for k, v in self.layer_diffs.items()},
+                "error_full_vs_reference": _finite_or_none(self.error_full),
+                "error_cached_vs_reference": _finite_or_none(self.error_cached),
+                "tolerance": self.tolerance, "nonfinite": nonfinite, "issues": self.issues}
 
     def to_text(self) -> str:
         """Readable report: verdict, first differing token and layer, reference errors, issues."""
@@ -96,8 +103,44 @@ class PrefixReport:
         return "\n".join(lines)
 
 
+_INT_OF_SIZE = {8: torch.int64, 4: torch.int32, 2: torch.int16, 1: torch.uint8}
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """t's bits as integers of its width (complex as its real and imaginary parts)."""
+    if t.is_complex():
+        t = torch.view_as_real(t.resolve_conj())
+    if t.is_floating_point():
+        return t.contiguous().view(_INT_OF_SIZE[t.element_size()])
+    return t
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Same dtype, shape and bits. torch.equal calls -0.0 and 0.0 equal (DUET-536 TL-16), so a
+    run that flipped a zero's sign read as bitwise."""
+    return a.dtype == b.dtype and a.shape == b.shape and bool(torch.equal(_bits(a), _bits(b)))
+
+
 def _rel(a: torch.Tensor, ref: torch.Tensor) -> float:
-    return ((a.double() - ref.double()).abs().max() / ref.double().abs().max().clamp_min(1e-300)).item()
+    """The largest error of ``a`` over the reference's largest finite magnitude; inf when ``a`` has a
+    NaN or infinity the reference does not have at that place (it was NaN, so a cached run with NaN
+    logits never raised TS703: DUET-520)."""
+    a, r = a.double(), ref.double()
+    fa, fr = torch.isfinite(a), torch.isfinite(r)
+    same_nonfinite = (torch.isnan(a) & torch.isnan(r)) | (a == r)
+    if bool((fa != fr).any()) or bool((~fr & ~same_nonfinite).any()):
+        return math.inf
+    zero = torch.zeros((), dtype=torch.float64)
+    d = torch.where(fr, a - r, zero).abs().max() if a.numel() else zero
+    den = torch.where(fr, r, zero).abs().max().clamp_min(1e-300) if r.numel() else zero + 1e-300
+    return (d / den).item()
+
+
+def _finite_or_none(x):
+    """x for JSON: a NaN or infinity becomes None (strict JSON has no such numbers)."""
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
 
 
 def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict[str, torch.Tensor]] = None,
@@ -119,12 +162,18 @@ def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict
     if tuple(full.shape) != tuple(cached.shape):
         raise ValueError(f"[TS023] the two runs' logits have different shapes {tuple(full.shape)} and {tuple(cached.shape)}")
     f, c = full.detach().cpu(), cached.detach().cpu()
-    bitwise = f.dtype == c.dtype and torch.equal(f, c)
+    bitwise = _same_bits(f, c)
     diff = (f.double() - c.double()).abs()
     first = None
     if not bitwise:
-        per_token = diff.reshape(-1, diff.shape[-2], diff.shape[-1]).amax(dim=(0, 2)) if diff.dim() >= 2 else diff
-        nz = torch.nonzero(per_token > 0)
+        if f.dtype == c.dtype:
+            moved = _bits(f) != _bits(c)          # every changed bit pattern: -0.0, NaN payloads too
+            if f.is_complex():
+                moved = moved.any(-1)
+        else:
+            moved = (diff > 0) | (diff != diff)
+        per_token = moved.reshape(-1, moved.shape[-2], moved.shape[-1]).any(dim=2).any(dim=0)             if moved.dim() >= 2 else moved
+        nz = torch.nonzero(per_token)
         first = int(nz[0]) if len(nz) else 0
     rep = PrefixReport(bitwise, diff.max().item() if diff.numel() else 0.0, first,
                        f.shape[-2] if f.dim() >= 2 else 1, tolerance=tolerance)
@@ -133,7 +182,7 @@ def compare(full: torch.Tensor, cached: torch.Tensor, full_layers: Optional[Dict
             b = cached_layers[name]
             d = (a.detach().cpu().double() - b.detach().cpu().double()).abs().max().item()
             rep.layer_diffs[name] = d
-            if rep.first_layer is None and not torch.equal(a.detach().cpu(), b.detach().cpu()):
+            if rep.first_layer is None and not _same_bits(a.detach().cpu(), b.detach().cpu()):
                 rep.first_layer = name
     if reference is not None:
         rep.error_full, rep.error_cached = _rel(f, reference.cpu()), _rel(c, reference.cpu())

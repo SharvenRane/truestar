@@ -85,3 +85,23 @@ def test_default_run_writes_a_file_and_imports_no_torch(tmp_path):
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
     assert r.returncode == 0, r.stderr
     assert out.read_text(encoding="utf-8").startswith("## Truestar bug report")
+
+
+def test_the_issue_templates_ask_for_the_bugreport_with_flags_that_exist():
+    """The GitHub bug template asks for `truestar bugreport` output; every option it names is one the
+    command takes, and the repro location it names is the default of `truestar check --repro-dir`."""
+    import re
+    from pathlib import Path
+
+    from truestar._commands import REPRO_DIR
+    from truestar.cli import _build_parser
+
+    root = Path(__file__).resolve().parent.parent / ".github" / "ISSUE_TEMPLATE"
+    bug = (root / "bug_report.md").read_text(encoding="utf-8")
+    assert bug.startswith("---\nname: Bug report\n") and "truestar bugreport" in bug
+    assert (root / "feature_request.md").is_file() and (root / "config.yml").is_file()
+    sub = next(a for a in _build_parser()._actions if a.dest == "cmd").choices["bugreport"]
+    known = {s for a in sub._actions for s in a.option_strings}
+    named = set(re.findall(r"truestar bugreport ((?:-{1,2}[a-z]+))", bug)) | set(re.findall(r"`(--[a-z]+)`", bug))
+    assert named and named <= known, named - known
+    assert REPRO_DIR + "/" in bug

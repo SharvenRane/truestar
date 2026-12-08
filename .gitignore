@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 truestar_repro/
+.truestar/
 .pytest_cache/
 site/
 
@@ -14,3 +15,4 @@ site/
 # raw run output, never committed (scripts/fetch_heldout.py, METR tasks have no license)
 results/heldout_metr/
 tests/conformance/golden/*.lock
+reports-fixall/

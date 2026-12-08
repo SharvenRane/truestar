@@ -32,7 +32,7 @@ What each part removes:
 float32 contractions and convolutions already gave the same bits on both GPUs in deterministic mode
 (the FMA dot sums in increasing K order on both); the mode keeps them as they are.
 
-## Measured (2026-11-29, G14 laptop: RTX 5060 Laptop sm_120 and Radeon 780M gfx1103)
+## Measured (2026-11-29, a laptop: RTX 5060 Laptop sm_120 and Radeon 780M gfx1103)
 
 `scripts/xvendor_bits.py run` on each GPU (Triton 3.7.1; torch 2.11.0+cu128 on the 5060, 2.15.0 with
 ROCm 10.2 on the 780M), then `scripts/xvendor_bits.py compare`. Inputs are portable draws with
@@ -63,9 +63,9 @@ recorded hashes.
 
 Every case is also equal run to run on each GPU, and its error against the float64 reference (last column, max abs error over max abs reference) is the same size as in deterministic mode. The 11-28 run (other inputs, 5070 Ti against 780M) had the same 6 of 19 in deterministic mode. Files: [xvendor_rtx5060.json](cross_chip/xvendor_rtx5060.json), [xvendor_radeon780m.json](cross_chip/xvendor_radeon780m.json).
 
-## Whole programs (compile_program(same_bits=True), 2026-11-29)
+## Small compiled programs (compile_program(same_bits=True), 2026-11-29)
 
-The day one MLP and two layer causal transformer (src/truestar/dayone.py) with portable weights and inputs, batch 8, through `scripts/xvendor_programs.py` on the same two GPUs in one G14 window. Bits: deterministic only, 1 of 6 programs equal across the vendors; same_bits, **6 of 6**, each equal run to run, 0 fallbacks. Time: median of 20 calls at batch 32, ms, one warm process per GPU.
+The day one MLP and two layer causal transformer (src/truestar/dayone.py) with portable weights and inputs, batch 8, through `scripts/xvendor_programs.py` on the same two GPUs in one window. Bits: deterministic only, 1 of 6 programs equal across the vendors; same_bits, **6 of 6**, each equal run to run, 0 fallbacks. Time: median of 20 calls at batch 32, ms, one warm process per GPU.
 
 | program | det equal | same_bits equal | 5060 det / same_bits / eager | 5060 same_bits over det | 780M det / same_bits / eager | 780M same_bits over det |
 |---|---|---|---|---|---|---|
@@ -76,7 +76,7 @@ The day one MLP and two layer causal transformer (src/truestar/dayone.py) with p
 | transformer_float16 | no | yes | 0.1175 / 3.2476 / 0.6074 | 27.6x | 0.9208 / 9.7758 / 2.8347 | 10.6x |
 | transformer_bfloat16 | no | yes | 0.1236 / 3.2294 / 0.5753 | 26.1x | 0.9817 / 9.3192 / 2.7991 | 9.5x |
 
-The MLP costs 2.8x to 3.6x on the 5060 and 1.5x (float32) to 11x (half precision: the int8 exact blocks against WMMA) on the 780M. The window held the TruestarAMD slot, which the G14 test runner yields to; the numbers are one run of 20 calls, not a gated bench. The transformer costs 2.6x to 27.6x: its attention evaluates exp in float64 per score, and both GPUs run float64 at a small fraction of their float32 rate. Since 0.3.1 exp and log are certified float32 pairs with the same bits (docs/ROUND_ONCE.md, "Certified float32 pairs"): round once attention 2.6x to 3.3x faster on an RTX 5070 Ti, but this transformer only 1.04x to 1.16x, and 1.12x to 1.16x with erf and tanh as pairs too (RTX 5060 Laptop): its same bits cost is mostly not in the transcendental functions; where it is has not been profiled yet. The bfloat16 MLP gives the same bits in both arms here, since its outputs keep 8 bits and the vendors differ below them. Files: [xvendor_programs_rtx5060.json](cross_chip/xvendor_programs_rtx5060.json), [xvendor_programs_radeon780m.json](cross_chip/xvendor_programs_radeon780m.json).
+The MLP costs 2.8x to 3.6x on the 5060 and 1.5x (float32) to 11x (half precision: the int8 exact blocks against WMMA) on the 780M. The window held the TruestarAMD slot, which the test runner yields to; the numbers are one run of 20 calls, not a gated bench. The transformer costs 2.6x to 27.6x: its attention evaluates exp in float64 per score, and both GPUs run float64 at a small fraction of their float32 rate. Since 0.3.1 exp and log are certified float32 pairs with the same bits (docs/ROUND_ONCE.md, "Certified float32 pairs"): round once attention 2.6x to 3.3x faster on an RTX 5070 Ti, but this transformer only 1.04x to 1.16x, and 1.12x to 1.16x with erf and tanh as pairs too (RTX 5060 Laptop): its same bits cost is mostly not in the transcendental functions; where it is has not been profiled yet. The bfloat16 MLP gives the same bits in both arms here, since its outputs keep 8 bits and the vendors differ below them. Files: [xvendor_programs_rtx5060.json](cross_chip/xvendor_programs_rtx5060.json), [xvendor_programs_radeon780m.json](cross_chip/xvendor_programs_radeon780m.json).
 
 ## Cost
 

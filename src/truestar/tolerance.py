@@ -840,6 +840,8 @@ def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: b
         s, acc, lin, smax, ex = _partial_sum_sigma_blocked(x, y, cap)
     else:
         s = acc = lin = smax = p = a = t = ex = None
+        fused = _fused_ok(x, y)
+        css = _fused().css_pass if fused else _chunk_square_sum
         for k0 in range(0, k, CHUNK):
             xb, yb = x[..., k0:k0 + CHUNK], y[..., k0:k0 + CHUNK, :]
             w = float(xb.shape[-1])
@@ -848,10 +850,10 @@ def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: b
                 s = torch.matmul(xb, yb)
                 p, a, t = torch.empty_like(s), torch.empty_like(s), torch.empty_like(s)
                 acc, lin = torch.zeros_like(s), torch.zeros_like(s)
-                ex = _chunk_square_sum(w, torch.zeros_like(s), s, qb)
+                ex = css(w, torch.zeros_like(s), s, qb)
             else:
                 torch.matmul(xb, yb, out=p)
-                ex.add_(_chunk_square_sum(w, s, p, qb))
+                ex.add_(css(w, s, p, qb))
                 s.add_(p)
             del qb
             torch.matmul(xb.abs(), yb.abs(), out=a)
@@ -868,6 +870,20 @@ def _partial_sum_tile(x: torch.Tensor, y: torch.Tensor, u_acc: float, want_sq: b
     del nz, s, smax, ex
     sig = torch.where(ok, prob, lin.mul_(u_acc))
     return (sig, sq) if want_sq else sig
+
+
+def _fused():
+    from . import tolerance_fused
+    return tolerance_fused
+
+
+def _fused_ok(*ts: torch.Tensor) -> bool:
+    """The numba passes of tolerance_fused apply (float64 CPU operands, numba present, its bit check
+    passed once in this process); TRUESTAR_VERIFY_FUSED=0 keeps the torch expressions."""
+    import os
+    if os.environ.get("TRUESTAR_VERIFY_FUSED", "1") == "0":
+        return False
+    return _fused().usable(*ts)
 
 
 def _chunk_square_sum(w, s0: torch.Tensor, c: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
@@ -904,11 +920,25 @@ def _partial_sum_sigma_blocked(x: torch.Tensor, y: torch.Tensor, cap: int = 0):
     per = max(1, math.prod(out_shape))
     step = max(1, (cap or SIGMA_BLOCK_ELEMENTS) // per)
     s = acc = lin = smax = ex = None
+    fused = _fused_ok(x, y)
     for b0 in range(0, nb, step):
         xb, yb = X[..., b0:b0 + step, :, :], Y[..., b0:b0 + step, :, :]
         p = xb @ yb                                                  # (..., nbb, M, N)
         a = xb.abs() @ yb.abs()
         qb = (xb * xb) @ (yb * yb)
+        if fused:
+            # the elementwise passes below in one numba pass, the same bits (truestar/tolerance_fused.py);
+            # the reductions over the chunk axis stay torch's, on tensors of the same shape and layout
+            w = lens[b0:b0 + step].reshape(-1, 1, 1)
+            s, ra, e1, e2, e3 = _fused().blocked_pass(p, a, qb, w, s)
+            del p, a, qb
+            acc_b, lin_b, smax_b, ex_b = e1.sum(-3), e2.sum(-3), ra.amax(-3), e3.sum(-3)
+            del ra, e1, e2, e3
+            acc = acc_b if acc is None else acc + acc_b
+            ex = ex_b if ex is None else ex + ex_b
+            lin = lin_b if lin is None else lin + lin_b
+            smax = smax_b if smax is None else torch.maximum(smax, smax_b)
+            continue
         p_chunks = p
         if s is not None:
             p = torch.cat([s.unsqueeze(-3), p], -3)
@@ -1712,10 +1742,40 @@ def _cache_get(key, fn, objs) -> Optional[Tolerance]:
     return tol
 
 
+_INT_VIEW = {8: torch.int64, 4: torch.int32, 2: torch.int16, 1: torch.uint8}
+_CONTENT_CHUNK = 1 << 24
+
+
+def _content(t: torch.Tensor):
+    """A checksum of t's bits. `_version` and the address miss writes through `.data` (and
+    `.detach()`), which leave both unchanged (0.4 sweep, DUET-487), so the cache key carries the
+    values too: a plain and a position weighted sum of the bits, both wrapping in int64."""
+    if t.device.type == "meta" or t.layout != torch.strided or t.numel() == 0:
+        return 0
+    try:
+        flat = t.detach().reshape(-1)
+        if flat.is_complex():
+            flat = torch.view_as_real(flat).reshape(-1)
+        bits = flat.view(_INT_VIEW[flat.element_size()])
+        plain = weighted = 0
+        for s in range(0, bits.numel(), _CONTENT_CHUNK):
+            c = bits[s:s + _CONTENT_CHUNK].to(torch.int64)
+            w = torch.arange(s, s + c.numel(), dtype=torch.int64, device=c.device) % 65521 + 1
+            plain += int(c.sum())
+            weighted += int((c * w).sum())
+        return (plain, weighted)
+    except (RuntimeError, KeyError, TypeError):
+        return _UNCACHEABLE
+
+
+def _tsig(t: torch.Tensor) -> Tuple:
+    return ("T", t.data_ptr(), t._version, tuple(t.shape), tuple(t.stride()), str(t.dtype),
+            str(t.device), _content(t))
+
+
 def _sig(x) -> Tuple:
     if isinstance(x, torch.Tensor):
-        return ("T", x.data_ptr(), x._version, tuple(x.shape), tuple(x.stride()), str(x.dtype),
-                str(x.device))
+        return _tsig(x)
     if isinstance(x, (list, tuple)):
         return tuple(_sig(v) for v in x)
     if isinstance(x, dict):
@@ -1723,13 +1783,43 @@ def _sig(x) -> Tuple:
     return ("V", repr(x))
 
 
-def _module_sig(fn) -> Tuple:
+# nn.Module bookkeeping that cannot change what forward computes: the parameter, buffer and child
+# registries (walked through named_parameters / named_buffers / named_modules instead) and the
+# backward and state dict hooks. Every other entry of a module's __dict__ (eps, a float scale, an
+# unregistered tensor, the training flag, forward hooks) is part of the key.
+_MODULE_BOOKKEEPING = frozenset((
+    "_parameters", "_buffers", "_modules", "_non_persistent_buffers_set", "_backward_pre_hooks",
+    "_backward_hooks", "_is_full_backward_hook", "_state_dict_hooks", "_state_dict_pre_hooks",
+    "_load_state_dict_pre_hooks", "_load_state_dict_post_hooks"))
+
+
+def _is_library(obj) -> bool:
+    mod = getattr(obj, "__module__", None) or type(obj).__module__ or ""
+    return mod.split(".")[0] == "torch"
+
+
+def _module_sig(fn, depth: int = 0, seen=None):
+    """The key part of a module: every parameter and buffer (address, version, values), and every
+    other attribute of the module and its submodules (training flags, eps, Python scalars,
+    unregistered tensors, forward hooks), plus the globals a user defined forward reads.
+    _UNCACHEABLE when one of them cannot be summarized, as for a plain function (DUET-487)."""
     if not isinstance(fn, nn.Module):
         return ()
-    return (fn.training,) + tuple(
-        (n, t.data_ptr(), t._version, tuple(t.shape), str(t.dtype))
-        for n, t in itertools.chain(fn.named_parameters(), fn.named_buffers())
-    )
+    seen = (seen or set()) | {id(fn)}
+    tensors = tuple((n,) + _tsig(t)
+                    for n, t in itertools.chain(fn.named_parameters(), fn.named_buffers()))
+    attrs = []
+    for name, m in fn.named_modules():
+        seen = seen | {id(m)}
+        for k, v in vars(m).items():
+            if k not in _MODULE_BOOKKEEPING:
+                attrs.append((name, k, _state_sig(v, depth + 1, seen)))
+        fwd = getattr(type(m), "forward", None)
+        if isinstance(fwd, types.FunctionType) and not _is_library(fwd):
+            attrs.append((name, "forward", _state_sig(fwd, depth + 1, seen)))
+    if _has_uncacheable(tensors) or _has_uncacheable(attrs):
+        return _UNCACHEABLE
+    return (fn.training,) + tensors + tuple(attrs)
 
 
 _UNCACHEABLE = object()
@@ -1755,7 +1845,10 @@ def _state_sig(obj, depth: int = 0, seen=None):
         return _UNCACHEABLE
     seen = seen | {id(obj)}
     if isinstance(obj, nn.Module):
-        return ("M", id(obj)) + _module_sig(obj)
+        msig = _module_sig(obj, depth, seen)
+        return _UNCACHEABLE if msig is _UNCACHEABLE else ("M", id(obj)) + msig
+    if isinstance(obj, types.FunctionType) and _is_library(obj):
+        return ("V", repr(obj))  # torch's own Python functions (F.relu as a module's activation)
     if isinstance(obj, (list, tuple)):
         parts = tuple(_state_sig(v, depth + 1, seen) for v in obj)
     elif isinstance(obj, dict):
@@ -1877,6 +1970,9 @@ def derive(fn: Callable, inputs, *, like=None, dtype=None, device=None, tf32: Op
     fsig = _fn_sig(fn) if cache else _UNCACHEABLE
     if fsig is not _UNCACHEABLE:
         key = (id(fn), fsig, _sig(args), _sig(kwargs), pol, str(device), samples, seed)
+        if _has_uncacheable(key):
+            key = None      # an input whose values cannot be summarized
+    if key is not None:
         # a hit must be the very fn and input tensors the entry was derived for: a new tensor at a
         # freed one's address has the same signature (the entry was dropped when the old one died)
         hit = _cache_get(key, fn, (args, kwargs))

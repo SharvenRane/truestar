@@ -60,9 +60,11 @@ jobs:
           have = sorted({n.rsplit("/", 1)[0] for n in names if n.endswith("/__init__.py")})
           print("packages:", have)
           bad = [n for n in names if n.startswith(("tests/", "examples/", "scripts/", "docs/"))
-                 or (n.endswith(".json") and "/data/" not in n and n != "truestar/kernel/tcprobe_records.json"
+                 or (n.endswith(".json") and "/data/" not in n and n not in (
+                         "truestar/kernel/tcprobe_records.json", "truestar/selftest/expected.json",
+                         "truestar/selftest/requirements.json")
                       and not n.startswith(("truestar/kernel/aotlib/", "truestar/lumen/shipped/")))
-                 or n.endswith((".pyc", ".pt", ".log")) or "truestar_repro" in n]
+                 or n.endswith((".pyc", ".pt", ".log")) or "truestar_repro" in n or "/.truestar/" in n]
           meta = zipfile.ZipFile(whl).read(next(n for n in names if n.endswith("METADATA"))).decode()
           eps = zipfile.ZipFile(whl).read(next(n for n in names if n.endswith("entry_points.txt"))).decode()
           size = os.path.getsize(whl)

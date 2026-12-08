@@ -221,6 +221,19 @@ class AttentionPlan:
     # a second output: each query row's natural log of the sum of exponentials of its scores, which
     # the online softmax holds anyway as its running max and sum (_plan_attention_lse)
     lse: Optional[ir.Output] = None
+    # torch's rule for a query row whose every score is -inf (DUET-508): the output is
+    # where(max_j S == -inf, 0, attention), and this is that condition. The epilogue gives it as the
+    # online softmax's running max being -inf (_dead_rows_select)
+    dead: Optional[Expr] = None
+
+
+def _dead_rows_select(e: Expr):
+    """(condition, attention) of ``where(max_r S == -inf, 0, attention)``, else (None, e)."""
+    if not (isinstance(e, Where) and isinstance(e.a, Const) and e.a.value == 0.0
+            and isinstance(e.cond, Binary) and e.cond.op == "eq" and ir.is_neg_inf(e.cond.b)
+            and isinstance(e.cond.a, Reduce) and e.cond.a.op == "max"):
+        return None, e
+    return e.cond, e.b
 
 
 def _plan_attention_lse(k: Kernel) -> Optional[AttentionPlan]:
@@ -635,7 +648,8 @@ def _plan_attention(k: Kernel, reds: List[Reduce]) -> AttentionPlan:
     if len(k.outputs) != 1:
         raise Unschedulable("attention kernels have one output")
     o = k.outputs[0]
-    tops = top_reduces(o.expr)
+    dead, body = _dead_rows_select(o.expr)
+    tops = top_reduces(body)
     if len(tops) != 1 or tops[0].op != "sum":
         raise Unschedulable("needs one top level sum over keys")
     red = tops[0]
@@ -691,6 +705,13 @@ def _plan_attention(k: Kernel, reds: List[Reduce]) -> AttentionPlan:
             raise Unschedulable("the score contains a second reduction")
         terms.append(Term(coef, smod, q, kk, c, s))
     p = AttentionPlan(red, v, i, j, d, batch, terms)
+    if dead is not None:
+        # the max must be over the keys of the one softmax's own scores: the online softmax's
+        # running max is then that max
+        mx = dead.a
+        if len(terms) != 1 or ir.substitute(mx.body, {mx.axis: j}) != terms[0].full_score:
+            raise Unschedulable("the zero row select does not read the softmax's own scores")
+        p.dead = dead
     _mask_bounds(p)
     _fold_query_heads(p, i_s - {i})
     return p
@@ -1001,6 +1022,8 @@ class Emitter:
         self.floor = 0      # scopes below this index are not searched (isolate)
         self.n = 0
         self.values: Dict[Expr, str] = {}   # reductions and placeholders already computed
+        self.ht: Dict[Expr, object] = {}    # half tables (kernel/halftable.py): node -> Site (gen_tile)
+        self.ht_off = False
         # math dtype: float32, or float64 for a kernel that writes a float64 output (a float64 island
         # in a float32 program: compiler/lower.py is_island). Every other kernel is unchanged.
         self.cdt = "tl.float64" if any(o.dtype == "float64" for o in k.outputs) else "tl.float32"
@@ -1150,6 +1173,8 @@ class Emitter:
         """
         if e in self.values:
             return self.values[e]
+        if self.ht and not self.ht_off and e in self.ht:
+            return self.ht_lookup(self.ht[e], ctx)
         if isinstance(e, Const):
             if isinstance(e.value, bool):
                 return "True" if e.value else "False"
@@ -1218,6 +1243,43 @@ class Emitter:
         if isinstance(e, Placeholder):
             raise Unschedulable(f"internal: placeholder {e.tag} has no value")
         raise Unschedulable(f"cannot emit {type(e).__name__}")
+
+    def ht_lookup(self, site, ctx: Ctx) -> str:
+        """A half table read (kernel/halftable.py): the float32 entry at the 16 bit pattern of the
+        leaf's value, from the table whose address is the kernel argument HT<slot>. A function entry
+        is the round once helper's result and ends with the helper's own NaN select; an expression
+        entry is this kernel's code for the node (built by _ht_build<slot>), and a block holding an
+        entry that is NaN computes the node inline for those elements, as without tables."""
+        x = self.ex(site.leaf, ctx)
+        idx = self.var(f"_ht_i_{site.fmt}({x}) & 65535", "hi")
+        t = self.var(f"tl.load(HT{site.slot}.to(tl.pointer_type(tl.float32)) + {idx})", "ht")
+        if site.kind == "function":
+            return self.var(f"_ht_fin({t})")
+        bad = self.var(f"{t} != {t}", "hb")
+        yb = self.fresh("hy")
+        self.line(f"{yb} = {t}.to(tl.int32, bitcast=True)")
+        self.line(f"if tl.max(tl.where({bad}, 1, 0)) != 0:")
+        self.push()
+        self.ht_off = True
+        try:
+            inline = self.ex(site.node, ctx)
+        finally:
+            self.ht_off = False
+        self.line(f"{yb} = tl.where({bad}, ({inline}).to(tl.int32, bitcast=True), {yb})")
+        self.pop()
+        out = self.var(f"{yb}.to(tl.float32, bitcast=True)")
+        if isinstance(site.node, ir.Unary) and site.node.op in self._ro_functions():
+            # a node that is a round once function ends with the helper's NaN select inline; the
+            # bitcast above hides that select from the compiler, so a later add of a zero block
+            # folded differently (0x7FFFFFFF instead of 0x7FC00000, softplus on an A10G). The same
+            # select after the read makes the two forms fold the same way.
+            out = self.var(f"_ht_fin({out})")
+        return out
+
+    @staticmethod
+    def _ro_functions():
+        from . import roundonce
+        return roundonce.FUNCTIONS
 
     def check_div(self, den: Expr, b: str, ctx: Ctx):
         """Flag a zero denominator of a division (check class div) among the valid entries of
@@ -1340,7 +1402,7 @@ def _jit_line(sig: Sequence[str]) -> str:
     same MLP, dropping their alignment specialization made the matmul kernels 1.6x slower.
     """
     names = [x.split(":")[0].strip() for x in sig if "constexpr" not in x]
-    sizes = [n for n in names if n.startswith("S_") or n in ("ROWS", "LANES")]
+    sizes = [n for n in names if n.startswith("S_") or n in ("ROWS", "LANES") or n.startswith("HT")]
     return f"@triton.jit(do_not_specialize={sizes!r})"
 
 
@@ -1473,6 +1535,125 @@ def _emit_osum(em: "Emitter", r: Optional[Reduce], ctx: "Ctx", looped: bool, R: 
     return em.var(f"tl.where((({flags} & 4) != 0) | (({flags} & 3) == 3), float('nan'), {f})", "osum")
 
 
+def _bsum_source() -> str:
+    """Triton helpers of the binned order free sum (kernel/ordersum.py, binned variant), written
+    out bin by bin from the ordersum constants. ``_ts_bs_tile(bits)``: the per row bin sums of a
+    (rows, BC) tile of float32 bit patterns (masked lanes +0.0), its -0.0 count and special value
+    flags (bit 2 NaN, bit 1 +inf, bit 0 -inf). ``_ts_bs_finish(bins..., nz, flags, n)``: the float32
+    bit pattern (int32) of the exact total rounded once. Integer operations only: no float
+    conversion or subnormal rule of the GPU is involved, so every vendor computes the same bits.
+    tests/test_ordersum_binned.py runs both on the CPU through a torch stand in for tl."""
+    from .ordersum import BINS, BIN_BITS
+    assert BIN_BITS == 32
+    B = BINS
+    t = ["@triton.jit", "def _ts_bs_tile(bits):",
+         "    e = (bits >> 23) & 255",
+         "    mant = bits & 8388607",
+         "    m = tl.where(e > 0, mant | 8388608, mant).to(tl.int64)",
+         "    p = tl.maximum(e, 1) - 1",
+         "    k0 = p >> 5",
+         "    w = m << (p & 31).to(tl.int64)",
+         "    neg = bits < 0",
+         "    fin = e != 255",
+         "    lo = tl.where(fin, tl.where(neg, -(w & 4294967295), w & 4294967295), 0)",
+         "    hi = tl.where(fin, tl.where(neg, -(w >> 32), w >> 32), 0)"]
+    for j in range(B):
+        term = f"tl.where(k0 == {j}, lo, 0)" + (f" + tl.where(k0 == {j - 1}, hi, 0)" if j else "")
+        t.append(f"    s{j} = tl.sum({term}, axis=1, keep_dims=True)")
+    t += ["    nz = tl.sum((neg & ((bits & 2147483647) == 0)).to(tl.int32), axis=1, keep_dims=True)",
+          "    fl = tl.where(e == 255, tl.where(mant != 0, 4, tl.where(neg, 1, 2)), 0)",
+          "    flags = tl.reduce(fl, 1, _ts_or, keep_dims=True)",
+          f"    return {', '.join(f's{j}' for j in range(B))}, nz, flags", "", ""]
+    args = ", ".join(f"d{j}" for j in range(B))
+    f = ["@triton.jit", f"def _ts_bs_finish({args}, nz, flags, n):",
+         f"    d{B} = d0 * 0"]
+
+    def carry():
+        for j in range(B):
+            f.append(f"    c = d{j} >> 32")
+            f.append(f"    d{j} = d{j} - (c << 32)")
+            f.append(f"    d{j + 1} = d{j + 1} + c")
+    carry()
+    f.append(f"    neg = d{B} < 0")
+    for j in range(B + 1):
+        f.append(f"    d{j} = tl.where(neg, -d{j}, d{j})")
+    carry()
+    f.append(f"    over = (d{B} != 0) | (d{B - 1} >= {1 << (277 - 32 * (B - 1))})")
+    f += ["    zero = d0 * 0", "    k = zero - 1", "    dk = zero", "    dk1 = zero",
+          "    pre = zero != 0", "    below = zero != 0"]
+    for j in range(B):
+        f.append(f"    nzj = d{j} != 0")
+        f.append(f"    k = tl.where(nzj, {j}, k)")
+        f.append(f"    dk = tl.where(nzj, d{j}, dk)")
+        f.append(f"    dk1 = tl.where(nzj, {f'd{j - 1}' if j else 'zero'}, dk1)")
+        f.append("    pre = tl.where(nzj, below, pre)")
+        if j:
+            f.append(f"    below = below | (d{j - 1} != 0)")
+    f.append(f"    tot0 = (k < 0) & (d{B} == 0)")
+    # bit length of dk (below 2**32) by integer halving steps
+    f += ["    bl = zero + 1", "    v = dk"]
+    for b in (16, 8, 4, 2, 1):
+        f.append(f"    sb = v >= {1 << b}")
+        f.append(f"    bl = tl.where(sb, bl + {b}, bl)")
+        f.append(f"    v = tl.where(sb, v >> {b}, v)")
+    f += ["    sh = bl + 7",
+          "    x = (dk << 31) | (dk1 >> 1)",
+          "    m = x >> sh",
+          "    one = zero + 1",
+          "    rem = x & ((one << sh) - 1)",
+          "    half = one << (sh - 1)",
+          "    sticky = ((dk1 & 1) != 0) | pre",
+          "    up = (rem > half) | ((rem == half) & (sticky | ((m & 1) == 1)))",
+          "    m = m + up.to(tl.int64)",
+          "    field = 32 * k + bl - 23",
+          "    cr = m >> 24",
+          "    m = m >> cr",
+          "    field = field + cr",
+          "    exact = (k == 0) & (dk < 16777216)",
+          "    mag = tl.where(exact, dk, tl.where(over | (field >= 255), 2139095040, ((field - 1) << 23) + m))",
+          "    out = tl.where(neg, mag - 2147483648, mag)",
+          "    allneg0 = (nz == n) & (nz > 0)",
+          "    out = tl.where(tot0, tl.where(allneg0, zero - 2147483648, zero), out)",
+          "    out = tl.where((flags & 1) != 0, zero - 8388608, out)",
+          "    out = tl.where((flags & 2) != 0, zero + 2139095040, out)",
+          "    out = tl.where(((flags & 4) != 0) | ((flags & 3) == 3), zero + 2143289344, out)",
+          "    return out.to(tl.int32)", "", ""]
+    return "\n".join(t + f) + "\n"
+
+
+def _emit_bsum(em: "Emitter", r: Reduce, ctx: "Ctx", looped: bool, R: str) -> str:
+    """A binned order free sum per row (kernel/ordersum.py, binned variant): every float32 term is
+    split exactly into two parts on fixed bin grids chosen by its own exponent field, the parts
+    are added into BINS int64 sums per row (associative: any block size, tile or order gives the
+    same sums), and the exact total is rounded once (_bsum_source). One pass: looped rows evaluate
+    the body once, there is no anchor."""
+    from .ordersum import BINS
+    accs = [em.fresh(f"bacc{j}_") for j in range(BINS)]
+    nz, flags = em.fresh("bnz"), em.fresh("bflags")
+    for a in accs:
+        em.line(f"{a} = tl.zeros((BR, 1), tl.int64)")
+    em.line(f"{nz} = tl.zeros((BR, 1), tl.int32)")
+    em.line(f"{flags} = tl.zeros((BR, 1), tl.int32)")
+    if looped:
+        em.line(f"for off in range(0, {R}, BC):")
+        em.push()
+        em.line("lane = off + tl.arange(0, BC)[None, :]")
+        em.line(f"lmask = lane < {R}")
+    body = em.ex(r.body, ctx.extend({r.axis: ("lane", "lmask")}))
+    x = em.var(f"tl.where(lmask, ({body}) + tl.zeros((BR, BC), tl.float32), 0.0)", "bx")
+    bits = em.var(f"{x}.to(tl.int32, bitcast=True)", "bb")
+    parts = [em.fresh(f"bp{j}_") for j in range(BINS + 2)]
+    em.line(f"{', '.join(parts)} = _ts_bs_tile({bits})")
+    for a, q in zip(accs, parts):
+        em.line(f"{a} = {a} + {q}")
+    em.line(f"{nz} = {nz} + {parts[BINS]}")
+    em.line(f"{flags} = {flags} | {parts[BINS + 1]}")
+    if looped:
+        em.pop()
+    out = em.var(f"_ts_bs_finish({', '.join(accs)}, {nz}, {flags}, {R})", "bout")
+    return em.var(f"{out}.to(tl.float32, bitcast=True)", "bsum")
+
+
 # Order free sums of one row each, side by side (_emit_osum_stack): at most this many terms per stacked
 # tile, so a tile kernel with many such sums runs them in groups of STACK_ELEMS // BC rows.
 STACK_ELEMS = 8192
@@ -1556,8 +1737,8 @@ def looped_rows(p: TilePlan) -> int:
     stored over the lanes; a function of the kernel's loop shape only."""
     if p.lane is not None or getattr(p, "lane_split", None) or not p.reduces:
         return 1
-    if any(r.op == "osum" for r in p.reduces):
-        return 1
+    if any(r.op in ("osum", "bsum") for r in p.reduces):
+        return 1  # order free sums keep their own looped emitters (_emit_osum_stack, _emit_bsum)
     rows = set(p.rows)
     loads = [n for r in p.reduces for n in walk(r.body) if isinstance(n, Load)]
     if not loads:
@@ -1687,6 +1868,42 @@ def _gen_flat_pointwise(k: Kernel, p: TilePlan, opts, lanes: int) -> str:
     for o, val in zip(k.outputs, vals):
         _store(em, o, c, val, "(BR * BC,)", "rmask & lmask", full=_tile_full(p, o))
     return "\n".join(head + em.lines)
+def half_table_sites(k: Kernel, opts) -> list:
+    """The half table sites of a tile kernel (kernel/halftable.py), [] without the option."""
+    if not opts.get("half_tables"):
+        return []
+    from . import halftable
+    return halftable.sites(k, opts["half_tables"])
+
+
+def half_table_source(k: Kernel, opts, sites) -> str:
+    """Module source of the half tables a tile kernel reads: the index helpers, one builder kernel
+    per expression table (this backend's code for the expression over every 16 bit input, stored as
+    bits) and TS_HALF_TABLES, the table specs halftable.triton_addresses reads at launch."""
+    from . import halftable
+    specs, out = {}, [halftable.INDEX_TRITON]
+    plain = {kk: v for kk, v in opts.items() if kk not in ("half_tables", "checks", "check_loads", "_break")}
+    for st in sites:
+        if st.slot in specs:
+            continue
+        if st.kind == "function":
+            specs[st.slot] = ("function", st.node.op, st.fmt)
+            continue
+        specs[st.slot] = ("expression", ir.to_text(st.node), st.fmt)
+        be = Emitter(k, plain)
+        be.values[st.leaf] = "xv"
+        code = be.ex(st.node, Ctx({}, {}))
+        tl16 = "tl.float16" if st.fmt == "float16" else "tl.bfloat16"
+        out.append("\n".join([
+            "@triton.jit",
+            f"def _ht_build{st.slot}(p_out, BLOCK: tl.constexpr):",
+            "    hi = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)",
+            f"    xv = hi.to(tl.int16).to({tl16}, bitcast=True).to(tl.float32)",
+            *be.lines,
+            f"    tl.store(p_out + hi, ({code}).to(tl.int32, bitcast=True))",
+        ]) + "\n")
+    out.append("TS_HALF_TABLES = " + repr([specs[j] for j in range(len(specs))]) + "\n")
+    return "\n\n".join(out) + "\n\n"
 
 
 def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
@@ -1707,7 +1924,10 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
     if not looped and flat_lanes(p) is not None:
         return _gen_flat_pointwise(k, p, opts, flat_lanes(p))
     em = Emitter(k, opts)
-    sig = _signature(k, bool(em.checks)) + ["ROWS", "LANES", "BR: tl.constexpr", "BC: tl.constexpr"]
+    sites = half_table_sites(k, opts)
+    em.ht = {st.node: st for st in sites}
+    hts = [f"HT{j}" for j in range(len({st.slot for st in sites}))]
+    sig = _signature(k, bool(em.checks)) + ["ROWS", "LANES"] + hts + ["BR: tl.constexpr", "BC: tl.constexpr"]
     name = "kern_loop" if looped else "kern"
     head = [_jit_line(sig), f"def {name}({', '.join(sig)}):"]
     em.line("pid_r = tl.program_id(0)")
@@ -1788,6 +2008,9 @@ def gen_tile(k: Kernel, p: TilePlan, opts, looped: bool) -> str:
             continue
         if r.op == "osum":
             em.values[r] = _emit_osum(em, r, ctx, looped, R)
+            continue
+        if r.op == "bsum":
+            em.values[r] = _emit_bsum(em, r, ctx, looped, R)
             continue
         neutral = _NEUTRAL[r.op]
         if looped:
@@ -2295,6 +2518,12 @@ def _attention_epilogue(em: Emitter, k: Kernel, p: AttentionPlan, base, md):
             parts.append(f"({em.ex(term.coef, ci)}) * (acc{t} * {inv}[:, None])")
     total = em.var(" + ".join(parts), "att")
     em.values[p.red] = total
+    if getattr(p, "dead", None) is not None:
+        # a row with no finite score keeps the running max -inf (base e or base 2 alike). The select
+        # reads the max, not the row sum: a read of l0 here changed how the compiler contracts the
+        # loop's multiply adds, and float32 rows with keys then differed in the last bit (measured
+        # 2026-12-07 on the RTX 5070 Ti, 869 of 19712); with the max they keep their bits
+        em.values[p.dead] = em.var("(m0 == float('-inf'))[:, None]", "dead")
     val = em.ex(o.expr, ci)
     _store(em, o, ci, val, "(BM, BD)", "mi & md" if md else "mi",
            full={p.i, p.d} <= free_axes(o.expr))
@@ -2706,7 +2935,7 @@ HEADER = ("import triton\nimport triton.language as tl\nfrom triton.language.ext
           + EXP_SOURCE)
 
 
-_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid")
+_ROUND_ONCE = ("exp", "log", "tanh", "erf", "rsqrt", "sigmoid", "expm1")
 
 
 # float32 to float16 and bfloat16, rounded to nearest even on the bits. Round once kernels use these
@@ -2908,6 +3137,10 @@ def generate(k: Kernel, opts: Dict) -> Tuple[str, object]:
     """Source of a Python module with the Triton kernel(s) for canonical kernel k, and its plan."""
     p = plan(k)
     head = HEADER
+    if any(r.op == "bsum" for r in k.reduces()):
+        if p.kind != "tile":
+            raise Unschedulable(f"binned order free sums run in the row reduction shapes only, not {p.kind}")
+        head += _bsum_source() + "\n"
     if opts.get("math") == "round_once":
         from . import roundonce
         names = set(roundonce.used(k))
@@ -2938,6 +3171,9 @@ def generate(k: Kernel, opts: Dict) -> Tuple[str, object]:
     if p.kind == "attention" and opts.get("f32_x3"):
         p.x3 = True       # the launch blocks of split products (_attention_blocks)
     if p.kind == "tile":
+        ht_sites = half_table_sites(k, opts)
+        if ht_sites:
+            head += half_table_source(k, opts, ht_sites)
         src = gen_tile(k, p, opts, looped=False)
         if p.reduces:
             src += "\n\n\n" + gen_tile(k, p, opts, looped=True)
@@ -4790,8 +5026,8 @@ def bits_follow_config(p, env: Dict[str, int]) -> bool:
     count, so it is tuned even in deterministic mode (docs/ORDER_FREE_SUM.md). A max or min is
     exact and keeps that property; the one value it can leave order dependent is the sign of a
     zero maximum among +0 and -0 terms (documented there)."""
-    if (p.kind == "tile" and p.reduces and any(r.op == "osum" for r in p.reduces)
-            and all(r.op in ("osum", "max", "min") for r in p.reduces)):
+    if (p.kind == "tile" and p.reduces and any(r.op in ir.ORDER_FREE_OPS for r in p.reduces)
+            and all(r.op in ir.ORDER_FREE_OPS + ("max", "min") for r in p.reduces)):
         return False
     if unrolled(p) and config_kind(p, env) == "tile_single":
         return False        # the order is written out in the source (unrolled)
@@ -5015,19 +5251,25 @@ def _prepare(module, k: Kernel, p, env: Dict[str, int], config: Optional[Dict] =
     if p.kind == "tile":
         rows = _prod(p.rows, env)
         lanes = sz(p.lane.size) if p.lane is not None else 1
+        if getattr(module, "TS_HALF_TABLES", None):
+            from . import halftable    # the tables' device addresses follow ROWS and LANES
+            tables = halftable.triton_addresses(module)
+            kind_extra = lambda e: e + tables  # noqa: E731
+        else:
+            kind_extra = lambda e: e  # noqa: E731
         if kind == "tile_pointwise":
             br, bc = cfg["BR"], cfg["BC"]
             grid = (_cdiv(rows, br), _cdiv(lanes, bc))
             if flat_lanes(p) is not None:       # one flat program per BR * BC elements
                 grid = (_cdiv(rows * lanes, br * bc), 1)
-            return module.kern, grid, [rows, lanes], dict(BR=br, BC=bc,
-                                                          num_warps=cfg["num_warps"])
+            return module.kern, grid, kind_extra([rows, lanes]), dict(BR=br, BC=bc,
+                                                                      num_warps=cfg["num_warps"])
         if kind == "tile_single":
             bc = max(16, _pow2(sz(p.rsize)))
             br = cfg["BR"]
-            return (module.kern, (_cdiv(rows, br), 1), [rows, lanes],
+            return (module.kern, (_cdiv(rows, br), 1), kind_extra([rows, lanes]),
                     dict(BR=br, BC=bc, num_warps=cfg["num_warps"]))
-        return (module.kern_loop, (_cdiv(rows, looped_rows(p)), 1), [rows, lanes],
+        return (module.kern_loop, (_cdiv(rows, looped_rows(p)), 1), kind_extra([rows, lanes]),
                 dict(BR=1, BC=cfg["BC"], num_warps=cfg["num_warps"]))
     if p.kind == "contraction":
         M, N = _msize(p, env), sz(p.n.size)

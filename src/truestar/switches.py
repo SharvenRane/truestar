@@ -21,7 +21,10 @@ Bits, the question a user asks first ("does setting this change my numbers?"):
 Kinds: ``user`` (a setting a user may need), ``measure`` (a hook to time or bisect one part against
 the old path; candidates for removal), ``temporary`` (a vendor path kept only as a baseline, with a
 queue item to remove it), ``internal`` (Truestar sets it for its own worker processes), ``file`` (a
-file name Truestar looks for, not an environment variable).
+file name Truestar looks for, not an environment variable), ``bench`` (read or set by the benchmark
+harness under ``scripts/``, never by the package; its owner is a path from the repository root). A
+bench name is listed so that a process started inside a bench run, whose environment carries the
+harness's TRUESTAR_BENCH_ bookkeeping, has no unknown name in the kernel set gate.
 """
 
 from __future__ import annotations
@@ -33,7 +36,8 @@ from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple
 
 BITS = ("same", "other", "unproven", "checks", "none")
-KINDS = ("user", "measure", "temporary", "internal", "file")
+KINDS = ("user", "measure", "temporary", "internal", "file", "bench")
+BENCH_PREFIX = "TRUESTAR_BENCH_"   # every name the benchmark harness under scripts/ reads or sets
 NAME = re.compile(r"TRUESTAR_[A-Z0-9_]*[A-Z0-9]")
 
 
@@ -52,9 +56,12 @@ S = Switch
 SWITCHES: Dict[str, Switch] = {
     # ---------------------------------------------------------------- verification
     "TRUESTAR_VERIFY": S(
-        "first", "first, all, 0, off", "checks", "user", "kernel/verify.py",
+        "first", "first, all, first+project, 0, off", "checks", "user", "kernel/verify.py",
         "When a compiled program and its kernels are checked against float64: the first call per shape "
-        "signature, every call (refused inside graphed()), or never (0, debugging only)."),
+        "signature, every call (refused inside graphed()), or never (0, debugging only). first+project "
+        "(opt in): the first call's large contractions by the projection prefilter, which defers to the "
+        "full check when it cannot accept, and every later call's matmuls and recomputes checked by "
+        "projection and digest (docs/GEMM_VERIFY.md)."),
     "TRUESTAR_VERIFY_DEVICE": S(
         "auto", "auto, gpu, cpu", "checks", "user", "kernel/verify.py",
         "Where the float64 reference of a GPU kernel runs. Same math, tolerances and schedule on "
@@ -99,6 +106,11 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_VERIFY_SAMPLE_SEED": S(
         "0", "integer", "checks", "user", "kernel/projcheck.py",
         "Seed that picks the sampled later calls (with the kernel's key) and draws their vectors."),
+    "TRUESTAR_CHECKSUMS": S(
+        "off", "off, gemm, tripwires, all", "checks", "user", "kernel/checksums.py",
+        "Every later call of a GEMM kernel gets row and column checksums, and of a softmax or layer "
+        "norm kernel a tripwire, each with a tolerance derived from a stated arithmetic premise; a "
+        "breach refuses the call (TS2310 to TS2312). Reads inputs and outputs only: no output bit changes."),
     "TRUESTAR_RECOMPUTE_HASH": S(
         "0", "0, 1", "checks", "user", "compiler/runtime.py",
         "Later calls of a program with recompute steps hash every recomputed value and the stored value "
@@ -152,6 +164,10 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_VERIFY_BLOCK_MB": S(
         "256", "MB, at least 1", "checks", "user", "tolerance.py",
         "The float64 working set of one sigma block; the same numbers as one tile, in less memory."),
+    "TRUESTAR_VERIFY_FUSED": S(
+        "1", "0 or 1", "checks", "user", "tolerance.py",
+        "1: the partial sum bound's elementwise passes run as one numba pass (tolerance_fused.py, same "
+        "bits, checked once per process); 0: the torch expressions."),
     "TRUESTAR_VERIFY_COMMIT_RESERVE_MB": S(
         "768", "MB", "checks", "user", "kernel/verify.py",
         "Windows commit memory the CPU check leaves free before it stops by name."),
@@ -364,6 +380,14 @@ SWITCHES: Dict[str, Switch] = {
         "float32 attention backward under x3 products, up to 4096 tokens: 1 stores the score gradients "
         "(256 MiB at most) and takes five products per tile pair; 0 keeps the x3 recompute schedule "
         "(seven products, its own bits, nothing [T, T] held)."),
+    "TRUESTAR_ATTENTION_BWD_ORDER": S(
+        "two", "two, onepass", "other", "user", "compiler/attention_bwd.py",
+        "The attention backward's recompute schedule (16 bit operands, and float32 past the stored "
+        "schedule): two runs the dq kernel then the dk and dv kernel (seven tile products per pair); "
+        "onepass runs one kernel that visits each pair once (five products) and adds the dq shares in "
+        "increasing key block order through turn counters and a float32 workspace. dk and dv keep their "
+        "bits; dq keeps them where the score product is operand symmetric (16 bit, IEEE float32) and takes "
+        "other bits under x3 products. Any other value is refused (TS1828)."),
     "TRUESTAR_FUSED_ATTENTION_GRAD": S(
         "1", "1, 0", "other", "measure", "ir/attention_grad.py",
         "The fused attention backward (three Truestar kernels); 0 keeps the old lowering for timing."),
@@ -371,6 +395,19 @@ SWITCHES: Dict[str, Switch] = {
         "1", "1, 0", "other", "measure", "ir/fused_ce.py",
         "A training step fuses its linear head and its loss (the logits are never held whole), 16 bit "
         "logits included; 0 keeps the separate head for timing."),
+    "TRUESTAR_RO_BOUNDS": S(
+        "measured", "measured, derived", "same", "user", "kernel/roundonce.py",
+        "Round once Triton float32 pairs: certify with the measured FAST_BOUND or with the derived, "
+        "proven bounds (kernel/pairbound.py, docs/ROUND_ONCE.md), which certify more inputs, so fewer "
+        "blocks run the float64 fallback. Certified bits are the float64 sequence's either way (proof and "
+        "CPU mirror sweep); swept on an NVIDIA A10G and an L40S (docs/data/roundonce_fast_sweep.json), "
+        "the AMD sweep is owed (OWED_GPU.md)."),
+    "TRUESTAR_RO_PAIRS": S(
+        "default", "default, all", "same", "user", "kernel/roundonce.py",
+        "all: round once rsqrt and sigmoid also run as certified float32 pairs (derived bounds), not "
+        "only the float64 sequence; the same bits (proof and CPU mirror sweep of all 2^32 inputs), "
+        "swept on an NVIDIA A10G and an L40S (docs/data/roundonce_fast_sweep.json), the AMD sweep is "
+        "owed (OWED_GPU.md)."),
     "TRUESTAR_CPU_TILE": S(
         "1", "1, 0", "same", "measure", "kernel/cpu_backend.py",
         "The CPU executor runs contractions through shared tiled kernels (kernel/cpu_shared.py), same bits; "
@@ -547,9 +584,28 @@ SWITCHES: Dict[str, Switch] = {
         "File paths in check output (agent JSON and the text report's source line): relative to the working "
         "directory when the file is inside it, else absolute; absolute keeps every path absolute (the MCP "
         "server sets it for its child processes)."),
+    "TRUESTAR_FORMAT": S(
+        "unset", "unset, agent, text", "none", "user", "cli.py",
+        "agent: every command whose --format takes agent defaults to it (one JSON document on stdout, "
+        "docs/AGENT_INTERFACE.md), usage errors included; an explicit --format still wins. For coding agents "
+        "that forget the flag. text or unset: the text reports."),
+    "TRUESTAR_PROGRESS": S(
+        "unset (on when stderr is a terminal)", "unset, 1, 0", "none", "user", "progress.py",
+        "One stage line on stderr when slow work starts, once per process (today: the first cold kernel "
+        "compile, naming the cache that later runs reuse). 1 prints it into logs and pipes too, 0 never. "
+        "stdout is never written."),
+    "TRUESTAR_TRACEBACK": S(
+        "unset", "unset, 1", "none", "user", "_tb.py",
+        "The traceback of a Truestar error (one with a TS code) leaving the native front end leaves out the "
+        "frames inside the truestar package, so the user's own frames and the fix come first; 1 shows every "
+        "frame. Other exceptions always keep every frame."),
     "TRUESTAR_CACHE_DIR": S(
         "~/.cache/truestar/kernels", "directory", "none", "user", "compile_cache.py",
         "The persistent compile cache: kernel sources, tuned configs, Triton binaries, program records."),
+    "TRUESTAR_SELFTEST_KEY": S(
+        "unset", "a key, or ed25519:<hex>", "none", "user", "selftest/cli.py",
+        "Seals a truestar selftest record with an HMAC (or an Ed25519 signature); unset, the record carries "
+        "a digest only. --key-env names another variable."),
     "TRUESTAR_CACHE_MAX_MB": S(
         "4096", "MB", "none", "user", "compile_cache.py",
         "Size cap of the compile cache; least recently used entries are deleted (TS1352)."),
@@ -621,15 +677,61 @@ SWITCHES: Dict[str, Switch] = {
     "TRUESTAR_HANG_TIMEOUT": S(
         "1800", "seconds, a positive number", "none", "user", "parallel/devices.py",
         "How long a rank of a parallel job that is alive (its heartbeat beats) may do no work (no kernel compiled, no program called, no meeting reached) while the others wait for it at a first step meeting before the job fails with TS1821 as hung."),
+    # ---------------------------------------------------------------- benchmark harness (scripts/)
+    "TRUESTAR_BENCH_GATE": S(
+        "unset", "1", "none", "bench", "scripts/benchspec.py",
+        "Set to 1 by scripts/bench_run.py --result and by every gated row for itself and its children: "
+        "the process runs inside the bench gate, so a row refuses a busy or shared GPU before its first "
+        "sample. Bookkeeping of the harness; it changes no computation."),
+    "TRUESTAR_BENCH_GATE_PIDS": S(
+        "unset", "process ids separated by os.pathsep", "none", "bench", "scripts/benchspec.py",
+        "Set by the bench gate next to TRUESTAR_BENCH_GATE: the bench's own processes, left out when "
+        "the gate looks for other processes on the GPU. Bookkeeping of the harness; it changes no "
+        "computation."),
+    "TRUESTAR_BENCH_SCRIPT": S(
+        "unset", "file name", "none", "bench", "scripts/benchspec.py",
+        "Set by scripts/bench_run.py: the bench script's name, recorded in the environment of every row."),
+    "TRUESTAR_BENCH_PINNED_PID": S(
+        "unset", "process id", "none", "bench", "scripts/benchspec.py",
+        "Set by scripts/bench_run.py: the process the harness pinned TF32 off in, so a gated row in it "
+        "records the flags instead of setting them."),
+    "TRUESTAR_BENCH_RUN_NONCE": S(
+        "unset", "hex nonce", "none", "bench", "scripts/benchspec.py",
+        "Set by scripts/bench_run.py: one value per harness run, recorded in every environment of the "
+        "run so an older result file cannot pass as this run's."),
+    "TRUESTAR_BENCH_SETTLE_S": S(
+        "20", "seconds", "none", "bench", "scripts/benchspec.py",
+        "How long a gated row waits for the GPU to go idle before it refuses."),
+    "TRUESTAR_BENCH_END_SETTLE_S": S(
+        "10", "seconds", "none", "bench", "scripts/benchspec.py",
+        "How long the end of run check waits for the bench's own load to drain."),
+    "TRUESTAR_BENCH_CLOCK_LOCK_MHZ": S(
+        "unset", "MHz", "none", "bench", "scripts/benchspec.py",
+        "The SM clock lock the operator declares (it cannot be read back on Windows); a row is quotable "
+        "only with a declared lock its sampled clocks hold."),
+    "TRUESTAR_BENCH_ADAPTIVE": S(
+        "1", "1, 0", "none", "bench", "scripts/truestar_bench_stop.py",
+        "1: a bench row stops when its verdict is decisive; 0 runs the fixed max_rounds with the same "
+        "bookkeeping. Only how many timing rounds run."),
+    "TRUESTAR_BENCH_REL_PRECISION": S(
+        "unset", "a fraction, such as 0.03", "none", "bench", "scripts/truestar_bench_stop.py",
+        "A bench row also needs this relative half width of its ratio before it stops, for a pass whose "
+        "numbers are quoted."),
+    "TRUESTAR_BENCH_PYTHON": S(
+        "this Python", "interpreter path", "none", "bench", "scripts/fairbench/fb_run.py",
+        "The Python the torch side of a fair bench runs under (--python wins)."),
 }
 del S
 
 
-GROUPS = ("Verification", "Compiler and kernels", "Lumen", "Metal", "Caches, paths and tools", "Distributed")
+GROUPS = ("Verification", "Compiler and kernels", "Lumen", "Metal", "Caches, paths and tools", "Distributed",
+          "Benchmark harness")
 
 
 def group(name: str, sw: Switch) -> str:
     """The section of docs/SWITCHES.md an entry is listed in (one of GROUPS)."""
+    if sw.kind == "bench":
+        return "Benchmark harness"
     if name.startswith("TRUESTAR_VERIFY") or name in ("TRUESTAR_BIAS_LOG", "TRUESTAR_SENTINELS"):
         return "Verification"
     if name.startswith("TRUESTAR_LUMEN") or name == "TRUESTAR_PTXAS":
@@ -690,7 +792,7 @@ def choices(name: str) -> Optional[Tuple[str, ...]]:
     """The values a switch accepts when its table row lists them as words (``first, all, 0``), else None
     (a size, a path, a count: anything is passed on). ``unset`` is in the tuple when the row names it."""
     parts = [p.strip() for p in SWITCHES[name].values.split(",")]
-    if all(re.fullmatch(r"[A-Za-z0-9_]+", p) and p not in _NOT_CHOICES for p in parts):
+    if all(re.fullmatch(r"[A-Za-z0-9_+]+", p) and p not in _NOT_CHOICES for p in parts):
         return tuple(parts)
     return None
 

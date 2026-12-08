@@ -455,6 +455,43 @@ def test_return_annotation_and_annotated_assignment_are_checked():
     assert ei.value.line == line_of("E:annassign")
 
 
+def test_an_annotation_mismatch_prints_its_own_fix_not_the_generic_row():
+    """A return that is the annotation transposed: the printed fix says to drop the transpose or to
+    annotate the type the code computes, and the generic TS2173 row is not printed (before: no
+    suggestion, so the only fix shown was the generic row)."""
+    from truestar.code_fixes import FIXES
+
+    with pytest.raises(FrontendShapeError) as ei:
+        @truestar.native
+        def bad(x: Tensor["B", 4], w: Tensor[4, 4]) -> Tensor["B", 4]:
+            y = x @ w
+            return y.T  # E:rett
+    e = ei.value
+    assert e.line == line_of("E:rett")
+    assert e.suggestion == "drop the transpose, or annotate the return value as f32[4, B]"
+    text = str(e)
+    assert "  fix (TS2173): drop the transpose, or annotate the return value as f32[4, B]." in text
+    assert FIXES["TS2173"] not in text and text.count("fix (TS2173)") == 1
+    with pytest.raises(FrontendShapeError) as ei:
+        @truestar.native
+        def bad2(x: Tensor["B", 4], w: Tensor[4, 4]) -> Tensor[4, "B"]:
+            return x @ w
+    assert ei.value.suggestion == "transpose it with .T, or annotate the return value as f32[B, 4]"
+    with pytest.raises(FrontendShapeError) as ei:
+        @truestar.native
+        def bad3(x: Tensor["B", 8], w: Tensor[8, 4]) -> Tensor["B", 8]:
+            return x @ w
+    assert ei.value.suggestion == "annotate the return value as f32[B, 4]"
+
+
+def test_an_error_without_a_suggestion_keeps_the_generic_fix_row():
+    from truestar.code_fixes import FIXES
+    from truestar.frontend.errors import FrontendError
+
+    text = str(FrontendError("something is wrong", function="f", file="x.py", line=3))
+    assert "fix (TS2173): " + FIXES["TS2173"] in text
+
+
 def test_linear_and_layer_norm_errors_suggest_a_fix():
     with pytest.raises(FrontendShapeError) as ei:
         @truestar.native

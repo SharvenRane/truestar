@@ -66,6 +66,10 @@ measured ratio.
 * **At rest checks**: every snapshot must equal the state the log recorded after the step before
   it; a state that changed between a step and the next snapshot is reported at that step.
 
+**Sampled challenges**: `truestar.trainreplay.challenge(tm, target_miss=..., bad_fraction=...)`
+replays k steps drawn from the journal's chained hash and states the miss probability
+C(N - b, k) / C(N, k) ([ATTEST.md](ATTEST.md#sampled-training-challenges)).
+
 Honesty note: after a real change a branch diverges chaotically; the value is exact attribution of
 the first divergence and exact replay of the unchanged prefix, not noise free final metrics.
 

@@ -242,6 +242,9 @@ class StepResult:
     step: int
     params_sha256: Optional[str]
     grads_sha256: Optional[str]
+    # with replica_check="fingerprint": the device fingerprints (fingerprint.py) in place of the digests
+    params_fp: Optional[str] = None
+    grads_fp: Optional[str] = None
 
 
 class ExactDataParallel:
@@ -256,7 +259,8 @@ class ExactDataParallel:
                  loss_fn: Callable[[torch.nn.Module, Any], torch.Tensor], *, units: int,
                  transport: Optional[Transport] = None, block: int = fp.DEFAULT_BLOCK, mode: str = "bytes",
                  bucket_entries: Optional[int] = None, seed: int = 0, check_every: int = 1,
-                 overlap: bool = False, nccl_max_ctas: Optional[int] = None) -> None:
+                 overlap: bool = False, nccl_max_ctas: Optional[int] = None,
+                 replica_check: str = "sha256", grid: str = "int64") -> None:
         self.model = model
         self.optimizer = optimizer
         self.loss_fn = loss_fn
@@ -268,6 +272,8 @@ class ExactDataParallel:
             raise FixedPointError("TS1945", f"{units} units do not split evenly over {self.world} ranks; use a "
                                             f"multiple of {self.world} units")
         fp.summand_bits(units)  # TS1941 for too many units, before any work
+        if grid == "int32":
+            fp.shifts(torch.zeros(1, dtype=torch.int64), units, fp.GRID_BITS["int32"])  # TS1941 on the int32 grid
         if mode not in ("bytes", "native"):
             raise FixedPointError("TS1944", f"mode {mode!r}: bytes or native")
         if bucket_entries is not None and (not isinstance(bucket_entries, int) or bucket_entries < 1):
@@ -285,6 +291,18 @@ class ExactDataParallel:
             raise FixedPointError("TS1944", f"nccl_max_ctas={nccl_max_ctas!r}: None, or a positive int with "
                                             "overlap=True (it caps the CTAs of the overlapped sum's two "
                                             "communicators)")
+        if replica_check not in ("sha256", "fingerprint"):
+            raise FixedPointError("TS1944", f"replica_check={replica_check!r}: 'sha256' (the parameters and "
+                                            "gradients copied to the host and hashed there) or 'fingerprint' "
+                                            "(an integer fingerprint computed on their device, fingerprint.py)")
+        self.replica_check = replica_check
+        if grid not in fp.GRID_BITS:
+            raise FixedPointError("TS1944", f"grid={grid!r}: 'int64' (62 bits, the default) or 'int32' (30 bits: "
+                                            "half the bytes of the integer sum on the wire, a coarser grid, "
+                                            "docs/DISTRIBUTED.md)")
+        self.grid = grid
+        self._bits = fp.GRID_BITS[grid]
+        self._wire = fp.GRID_DTYPE[grid]
         self.nccl_max_ctas = nccl_max_ctas
         self.units = units
         self.mode = mode
@@ -505,7 +523,7 @@ class ExactDataParallel:
             fp.check_finite(exps, sp, what="gradient or loss")
         except FixedPointError as exc:
             raise FixedPointError("TS1940", f"step {self.step_count}: {str(exc).split('] ', 1)[1]}") from None
-        s = fp.shifts(exps, self.units)
+        s = fp.shifts(exps, self.units, self._bits)
         if all(g.data_ptr() == slab[k].data_ptr() and g.dtype == slab.dtype for k, g in enumerate(kept)):
             total = grid.encode_rows_of(slab[:len(kept)], s)      # every unit in one pass
         else:
@@ -513,7 +531,10 @@ class ExactDataParallel:
             for g in kept:
                 total = grid.encode(g, s, total)
         del kept
-        total = exact_all_reduce(total, self.transport, op="sum", mode=self.mode, buckets=self._buckets(grid.numel))
+        # the int32 grid's values and this rank's partial sum fit int32 (the headroom lemma with 30 bits),
+        # so the cast is exact and only the wire narrows; the decode reads int64
+        total = exact_all_reduce(total.to(self._wire), self.transport, op="sum", mode=self.mode,
+                                 buckets=self._buckets(grid.numel)).to(torch.int64)
         dtypes = [p.dtype for p in self.params] + [torch.float64]
         shapes = [p.shape for p in self.params] + [torch.Size([1])]
         dec = grid.decode(total, s, divisor=self.units, dtypes=dtypes, shapes=shapes)
@@ -526,6 +547,8 @@ class ExactDataParallel:
         # the digests cost a copy of the parameters and the gradients to the host and a CPU sha256 of
         # each; they are taken on the steps that check the replicas (every step at the default 1)
         checks = bool(self.check_every) and (self.step_count + 1) % self.check_every == 0
+        if checks and self.replica_check == "fingerprint":
+            return self._finish_fingerprint(dec, b)
         gh, hasher = None, None
         if checks:
             # the gradient digest hashes on a thread (hashlib lets go of the GIL for large buffers) while
@@ -556,6 +579,24 @@ class ExactDataParallel:
         grads_digest = gh.hexdigest() if gh is not None else None
         digest = self.check_replicas(params_digest) if checks else None
         return StepResult(loss, done, digest, grads_digest)
+
+    def _finish_fingerprint(self, dec: List[torch.Tensor], b: int) -> StepResult:
+        """``_finish`` on a checking step with ``replica_check="fingerprint"``: the fingerprints of the
+        decoded gradients (with the mean loss) and of the updated parameters and buffers are computed on
+        their device (one pass of integer arithmetic each, no copy to the host), and the replicas compare
+        the parameter fingerprint. The update and its bits are those of the sha256 check."""
+        from .fingerprint import state_fingerprint, tensors_fingerprint
+
+        grads_fp = tensors_fingerprint(list(dec))
+        loss = float(dec[-1].item())
+        self.optimizer.step()
+        done = self.step_count
+        self.step_count += 1
+        self.batch_size = b
+        if self.debug_after_update is not None:
+            self.debug_after_update(self)
+        params_fp = self.check_replicas(state_fingerprint(self.model), what="fingerprint")
+        return StepResult(loss, done, None, None, params_fp, grads_fp)
 
     # the overlapped sum (overlap=True) -----------------------------------------------------------
 
@@ -673,6 +714,7 @@ class ExactDataParallel:
         def finish(j, mine, shard, work):
             if work is not None:
                 work.wait()                     # the current stream waits for the reduce scatter
+            shard = shard.to(torch.int64)       # the decode reads int64 (a no op on the int64 grid)
             blo, bhi = ov["spans"][j]
             nbs = -(-(bhi - blo) // W)
             if wire == torch.float32 and dt == torch.float32:
@@ -699,8 +741,9 @@ class ExactDataParallel:
         # all of the same bytes was slower than its reduce scatter ring (2 units per rank: 158 against
         # 151 ms per step), so there the int64 sum stays
         k = len(kept) + 1
-        exchange = W > 1 and wire == torch.float32 and dt is not None and (k == 1 or W == 2) \
-            and k * torch.empty((), dtype=dt).element_size() <= self.EXCHANGE_MAX_BYTES
+        # the int32 grid reduce scatters int32 sums instead (4 bytes per entry whatever the units per rank)
+        exchange = W > 1 and self.grid == "int64" and wire == torch.float32 and dt is not None \
+            and (k == 1 or W == 2) and k * torch.empty((), dtype=dt).element_size() <= self.EXCHANGE_MAX_BYTES
         early = {}                                # bucket -> the received shards of the earlier units
         owned_exps = {}                           # bucket -> this rank's shard of its block exponents
 
@@ -754,7 +797,7 @@ class ExactDataParallel:
             rows = wide[:k * n]
             e = grid.exponents_of(rows).view(k, nbs).amax(0)    # frexp is monotone in |x|: the max of maxima
             owned_exps[j] = e
-            mine = fp.shifts(e, units)
+            mine = fp.shifts(e, units, self._bits)
             shard = grid.encode_rows_of(rows.view(k, n), mine)    # every unit of the shard in one pass
             finish(j, mine, shard, None)
 
@@ -769,7 +812,7 @@ class ExactDataParallel:
                 e = torch.maximum(e, prev[blo:bhi])
             if W > 1:
                 dist.all_reduce(e, op=dist.ReduceOp.MAX, group=gmax)
-            s = fp.shifts(e, units)
+            s = fp.shifts(e, units, self._bits)
             if in_slab:
                 q = grid.encode_rows_of(slab[:len(kept), lo:hi], s, first=buf[lo:hi])   # one pass
             else:
@@ -780,6 +823,7 @@ class ExactDataParallel:
             nbs = -(-nb // W)
             if nbs * W != nb:
                 q = torch.cat([q, q.new_zeros((nbs * W - nb) * B)])
+            q = q.to(self._wire)                # exact: the int32 grid's partial sums fit int32
             if W > 1:
                 shard = q.new_empty(nbs * B)
                 work = dist.reduce_scatter_tensor(shard, q, group=gsum, async_op=True)
@@ -838,7 +882,7 @@ class ExactDataParallel:
         for g in kept:
             le = torch.maximum(le, grid.exponents_of(g[st:st + B]))
         le = exact_all_reduce(le, self.transport, op="max", mode="native")
-        ls = fp.shifts(le, units)
+        ls = fp.shifts(le, units, self._bits)
         lq = grid.encode_of(lbuf, ls)
         for g in kept:
             grid.encode_of(g[st:st + B], ls, lq)
@@ -896,9 +940,10 @@ class ExactDataParallel:
         lossv = grid.decode_of(lq, ls, units)[:1].reshape(1)
         return dec + [lossv]
 
-    def check_replicas(self, digest: Optional[str] = None) -> str:
-        """Every rank compares its sha256 of the parameters and buffers with rank 0's (a collective); TS1947
-        on every rank names the lowest rank that differs."""
+    def check_replicas(self, digest: Optional[str] = None, what: str = "sha256") -> str:
+        """Every rank compares its digest of the parameters and buffers (sha256 by default, or the
+        fingerprint of fingerprint.py) with rank 0's (a collective); TS1947 on every rank names the lowest
+        rank that differs."""
         digest = digest or state_sha256(self.model)
         mine = torch.frombuffer(bytearray(bytes.fromhex(digest)), dtype=torch.uint8)
         got = self.transport.all_gather_bytes(mine)
@@ -906,7 +951,7 @@ class ExactDataParallel:
         for r, g in enumerate(got):
             if bytes(g.tolist()) != ref:
                 raise FixedPointError("TS1947", f"after step {self.step_count - 1} rank {r}'s parameters and buffers "
-                                                f"(sha256 {bytes(g.tolist()).hex()[:16]}) differ from rank 0's "
+                                                f"({what} {bytes(g.tolist()).hex()[:16]}) differ from rank 0's "
                                                 f"({ref.hex()[:16]}); the run stops instead of training diverged "
                                                 "replicas")
         return digest
@@ -924,6 +969,7 @@ class ExactDataParallel:
             "batch_size": self.batch_size,
             "block": self.block,
             "plan_sizes": list(self.plan.sizes),
+            "grid": self.grid,
             "seed": self.seed,
             "fingerprint": self.fingerprint(),
             "optimizer_layout": self.optimizer_layout(),
@@ -938,6 +984,9 @@ class ExactDataParallel:
             what = sd.get("format") if isinstance(sd, dict) else type(sd).__name__
             raise FixedPointError("TS1946", f"not an exact data parallel checkpoint (format {what!r})")
         bad = []
+        if sd.get("grid", "int64") != self.grid:       # checkpoints before the int32 grid were int64
+            raise FixedPointError("TS1946", f"the checkpoint does not match this run: grid: checkpoint "
+                                            f"{sd.get('grid', 'int64')!r}, this run {self.grid!r}")
         for key, mine in (("units", self.units), ("block", self.block), ("plan_sizes", list(self.plan.sizes)),
                           ("seed", self.seed), ("fingerprint", self.fingerprint()),
                           ("optimizer_layout", self.optimizer_layout()), ("num_threads", torch.get_num_threads())):
@@ -983,9 +1032,11 @@ class ExactDataParallel:
              loss_fn: Callable[[torch.nn.Module, Any], torch.Tensor], *, transport: Optional[Transport] = None,
              units: Optional[int] = None, block: Optional[int] = None, mode: str = "bytes",
              bucket_entries: Optional[int] = None, check_every: int = 1,
-             overlap: bool = False, nccl_max_ctas: Optional[int] = None) -> "ExactDataParallel":
+             overlap: bool = False, nccl_max_ctas: Optional[int] = None,
+             replica_check: str = "sha256", grid: Optional[str] = None) -> "ExactDataParallel":
         """A trainer resumed from ``path`` at this transport's world size. ``units`` and ``block`` default
-        to the checkpoint's; passing different ones raises TS1946. The seed is the checkpoint's."""
+        to the checkpoint's; passing different ones raises TS1946, and so does ``grid`` (default the
+        checkpoint's). The seed is the checkpoint's."""
         sd = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(sd, dict) or sd.get("format") != FORMAT:
             raise FixedPointError("TS1946", f"{path} is not an exact data parallel checkpoint")
@@ -999,7 +1050,8 @@ class ExactDataParallel:
             raise FixedPointError("TS1945", f"the checkpoint's {u} units do not split evenly over {tr.world} ranks")
         dp = cls(model, optimizer, loss_fn, units=u, transport=tr, block=b, mode=mode,
                  bucket_entries=bucket_entries, seed=sd["seed"], check_every=check_every, overlap=overlap,
-                 nccl_max_ctas=nccl_max_ctas)
+                 nccl_max_ctas=nccl_max_ctas, replica_check=replica_check,
+                 grid=sd.get("grid", "int64") if grid is None else grid)
         dp.load_state_dict(sd)
         return dp
 

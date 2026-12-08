@@ -13,7 +13,7 @@ machine install the torch build pytorch.org gives for it instead of the CPU whee
 ```
 truestar check examples/cpu_check.py
 truestar check examples/check_model.py --backends cpu
-python truestar_repro/cpu_norm_0/repro.py
+python .truestar/repro/cpu_norm_0/repro.py
 ```
 
 A model file defines `get_model()` (an `nn.Module`) and `get_inputs()` (a tensor or a tuple of

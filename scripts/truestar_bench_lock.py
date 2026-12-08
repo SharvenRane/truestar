@@ -51,7 +51,20 @@ import subprocess
 import sys
 import time
 
-DEFAULT_GPULOCK = "<research>/tools/gpulock.py"
+def _default_gpulock() -> str:
+    """The machine's gpulock.py when GPULOCK_PY is not set: TRUESTAR_GPULOCK_PY, else the path written
+    in ~/.truestar/gpulock_path (one line), else none. No machine path is written in the repository."""
+    v = os.environ.get("TRUESTAR_GPULOCK_PY", "").strip()
+    if v:
+        return v
+    try:
+        with open(os.path.expanduser("~/.truestar/gpulock_path"), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+DEFAULT_GPULOCK = _default_gpulock()
 WARM_S = 0.5
 IDLE_PCT = 20
 IDLE_S = 5
@@ -66,7 +79,7 @@ def _log(s: str) -> None:
 
 
 def _lock():
-    """gpulock.py as a module (GPULOCK_PY, else the PC's default path), or None on a machine without it."""
+    """gpulock.py as a module (GPULOCK_PY, else the machine default of _default_gpulock), or None on a machine without it."""
     if not _mod_cache:
         path = os.environ.get("GPULOCK_PY") or DEFAULT_GPULOCK
         mod = None

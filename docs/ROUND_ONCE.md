@@ -154,11 +154,13 @@ evaluate in float32 first and use the float64 sequence only where they cannot ce
 * **The certificate.** If |l| + bound |h| is below half the float32 spacing on l's side of h (the
   spacing halves below a power of two), every value within the error bound of h + l rounds to h, so
   h is the correctly rounded float32, which is what the float64 sequence returns. bound is 2^-43
-  for exp and 2^-42 for log, erf and tanh (`roundonce.FAST_BOUND`). These bounds are **measured**, not proven by
-  hand: they are the largest pair error over all 2^32 inputs times a margin of at least 4.
-  **The proof that the bits are equal is the exhaustive sweep below**, which is valid for the
-  generated source and Triton version it ran with (IEEE float32 operations, no fused multiply add
-  contraction: the module launches with `enable_fp_fusion=False`).
+  for exp and 2^-42 for log, erf and tanh (`roundonce.FAST_BOUND`). These bounds were **measured**:
+  the largest pair error over all 2^32 inputs times a margin of at least 4. Since 0.4 a derivation
+  proves a smaller bound for each pair ("Derived bounds" below), so FAST_BOUND is now shown to be
+  sufficient by an argument too, the certificate's own rounding included. The exhaustive sweep below
+  stays as the regression test of the generated source and the Triton version it ran with (IEEE
+  float32 operations, no fused multiply add contraction: the module launches with
+  `enable_fp_fusion=False`), which the derivation, an analysis of IEEE semantics, does not cover.
 * **The fallback.** Any element outside the certified range (exp: x outside [-87, 88.5], where the
   result would be subnormal or near overflow; it returns +0 for x <= -104 and +inf for x >= 89
   directly; log: x not a positive normal float32, with log 1 = 0, log 0 = -inf and log inf = inf
@@ -171,8 +173,10 @@ evaluate in float32 first and use the float64 sequence only where they cannot ce
   depends on its input alone, so the bits never depend on the block, the path, the launch or the
   vendor. The exhaustive sweeps run every block through this code.
 
-No intermediate of a certified element is a float32 subnormal, so a device that flushes float32
-subnormals still gives the same bits; Triton's AMD backend keeps them anyway ("ieee" denormal mode).
+Triton's AMD backend keeps float32 subnormals ("ieee" denormal mode), as NVIDIA does. A few certified
+elements do have subnormal intermediates (the derivation found them, 0.4): exp of a subnormal x,
+whose result is 1 either way, and the small error terms of the erf and tanh pairs near |x| = 2^-40.
+A device that flushes float32 subnormals is not covered there.
 
 **Proof, all 2^32 float32 inputs** (`tests/test_roundonce_fast.py::test_all_float32_inputs`,
 named only with TRUESTAR_RO_EXHAUSTIVE=1): every bit pattern through the fast `_ro_exp` / `_ro_log`
@@ -216,12 +220,218 @@ bench row; float32, ms, median; the output SHA256 is equal before and after in e
 | same_bits day one transformer (scripts/xvendor_programs.py), batch 32, fp32 / fp16 / bf16 | 1.48 / 1.31 to 1.36 / 1.31 to 1.32 | 1.28 / 1.23 to 1.25 / 1.18 | 1.16x / 1.04 to 1.10x / 1.11x |
 
 The whole day one transformer gains only 1.04x to 1.16x: at its size (batch 32, 64 tokens) the
-attention exp was not the main cost. A G14 A/B in one process (RTX 5060 Laptop,
+attention exp was not the main cost. An A/B in one process (RTX 5060 Laptop,
 scripts/xvendor_programs.py, median of 20 calls, two interleaved runs per arm, PROVISIONAL) gives:
 transformer float32 4.19 ms (float64 functions) -> 3.75 ms (exp and log pairs), 1.12x; float16
 3.55 -> 3.10, 1.15x; bfloat16 3.56 -> 3.08, 1.16x; output SHA256 equal in every arm. The erf and tanh
 pairs are not measured in this model yet (the A/B's arms with and without them shared one kernel
 key), so their effect, and how much of the model's time the transcendental functions take, is open.
+
+### Derived bounds (0.4, opt in)
+
+FAST_BOUND is measured. `kernel/pairbound.py` derives a bound for each pair instead: a forward error
+analysis in exact rational arithmetic (`fractions`) of the generated pair source, over a partition
+of the certified range. The result D bounds |h + l - f(x)| / |f(x)| for every float32 input of the
+certified range. It is smaller than FAST_BOUND for all four default pairs, so the default
+certificate is now covered by an argument and not only by the sweep, and a certificate with D
+itself (`TRUESTAR_RO_BOUNDS=derived`) leaves 3.1 to 5.4 times fewer inputs to the float64
+fallback. No proof tool was used or copied: the lemmas are the textbook
+facts about IEEE 754 round to nearest, applied by hand in Python.
+
+| function | derived D | FAST_BOUND (measured, default) | largest measured pair error (GPU sweep / CPU mirror sweep) | derived certificate constant (`DERIVED_CERT`) |
+|---|---|---|---|---|
+| exp | 2^-45.61 | 2^-43.00 | 2^-46.07 / 2^-46.07 | 2^-45.42 |
+| log | 2^-43.69 | 2^-42.00 | 2^-44.60 / 2^-44.60 | 2^-43.68 |
+| erf | 2^-44.66 | 2^-42.00 | 2^-45.50 / 2^-45.50 | 2^-44.42 |
+| tanh | 2^-43.81 | 2^-42.00 | 2^-44.70 / 2^-44.70 | 2^-43.68 |
+| rsqrt | 2^-44.63 | none (opt in) | 2^-45.89 / 2^-45.89 | 2^-44.42 |
+| sigmoid | 2^-44.18 | none (opt in) | 2^-44.88 / 2^-44.88 | 2^-44.00 |
+
+The measured error is against the float64 value of the unpatched algorithm, which is itself a few
+2^-53 off; that is far below the gap between the two, the derived bound being 1.4 to 2.4 times the
+largest measured error in every row. The CPU mirror sweep measures exactly the GPU's largest errors.
+
+**How the derivation goes.** For each pair:
+
+1. **Pieces.** The certified range is cut at the binades, at the runs of the exp reduction's
+   integer k and of the erf centre index (both monotone in x, so a bisection on the mirror below
+   finds the exact float32 boundaries), where e^r crosses 1 (and, for sigmoid, where 2^-k + e^r
+   does), and each part into a few equal pieces: 181 pieces for log up to 1,595 for exp.
+2. **Enclosures.** On a piece every intermediate float32 value is enclosed in a rational interval,
+   and its distance to the ideal value (the same formula with exact operations, exact constants and
+   the exact input) is bounded. A rounded float32 operation whose exact result has magnitude at
+   most M adds at most half an ulp at M's float32 exponent, 2^(max(e(M), -126) - 24), or
+   2^(e - 25) when M is the power of two 2^e itself (every smaller value has the lower exponent);
+   the enclosure of a rounded value is snapped outward to float32 values, since round to nearest
+   is monotone and keeps float32 values.
+3. **Error free steps** add nothing only when the enclosures prove their condition: Sterbenz's
+   subtraction (u = a - c in erf, f = m - 1 in log), k L1 exact (16 by 8 bits), x - k L1 exact
+   (both on a grid of min(ulp(x), 2^-16), the result below 2^24 grid steps), the exact error of a
+   product (fma(a, b, -RN(a b)), exact when ulp(a) ulp(b) is at least 2^-149), the exact remainder
+   of a correctly rounded quotient (log's s, the tanh and sigmoid quotients), Knuth's two sum
+   (always), Dekker's fast two sum (when the larger operand's exponent is at least the other's). A
+   fast two sum the enclosures cannot show exact gets its rounding counted instead (erf: once,
+   where a Taylor partial sum crosses 0 inside a piece).
+4. **Pair steps.** (h, l) z + c is written in the source as an error free product, two rounded
+   fused multiply adds, a two sum and a fast two sum. Their sum is (h + l) z + h zl + c_h + c_l
+   plus four roundings, exactly, because the error free parts cancel; so the step's error is
+   |V| err_z + err_V |z| + |l zl| + |c_h + c_l - c| plus those roundings (`pairbound.pair_step`).
+   The other segments (exp's reduction and final correction, log's quotient, square and product,
+   the tanh and sigmoid quotients, the rsqrt residual) have their identities written next to
+   their code.
+5. **Constants** against their true values: exact rationals for 1/n!, 1/(2n + 1), the small erf
+   series and tanh's Bernoulli coefficients; for ln 2, 2/sqrt(pi) and the erf centre coefficients
+   (erf(c) by its positive series with a geometric tail bound, the derivatives by Hermite
+   polynomials times e^(-c^2)) an enclosure from pi by Machin's formula with its remainder and
+   Python's correctly rounded decimal ln, exp and sqrt at 100 digits, widened by 10^5 decimal
+   ulps. tests/test_pairbound.py checks each enclosure against mpmath at 400 bits.
+6. **Truncation.** The Lagrange remainder (exp: |r|^13 / 13! e^|r|; the erf centres: |u|^17 / 17!
+   times a bound of 2/sqrt(pi) H_16 e^(-x^2) on the piece, H_16 by interval evaluation), the first
+   omitted term of an alternating series with decreasing terms (erf below 0.75), the tanh tail
+   from |tau_k| < 3 (4/pi^2)^(k+1), the log tail z^10 / 21 / (1 - z), the rsqrt expansion tail
+   |eps|^3 / (1 - |eps|).
+7. **Argument reduction.** |k| |L1 + L2 + L3 - ln 2| plus the three roundings of the reduction.
+8. **Relative.** The absolute bound divided by a rational lower bound of |f| on the piece
+   (monotonicity and series lower bounds), at least 2^-70 everywhere.
+
+**The certificate's own rounding** (`pairbound.certificate_covers`). `_ro_sure(h, l, B)` passes only
+if RN(|l| + RN(|h| B)) < hs, hs the half spacing on l's side of h, a power of two. Round to nearest
+is monotone and keeps hs, so |l| + RN(|h| B) < hs, and RN(|h| B) >= (1 - 2^-24) |h| B while |h| B is
+normal (|h| >= 2^-70 on every certified range). With |h + l - f| <= D |f| and
+|f| <= |h| (1 + 2^-24) / (1 - D), the condition D (1 + 2^-24) / (1 - D) <= B (1 - 2^-24) makes f lie
+strictly inside the rounding interval of h on l's side; on the other side D |f| < 2^-26 |h| is
+below the smaller half spacing, 2^-25 |h|. So h = RN32(f). DERIVED_CERT is the smallest float32 of
+3 significant bits meeting the condition; FAST_BOUND meets it too, with room to spare.
+
+**What this proves and what it does not.** Certified h is the correctly rounded float32 of f(x),
+for every certified input, given IEEE float32 semantics (round to nearest even, gradual underflow,
+an exact fused multiply add, a correctly rounded division and square root) and given that the
+analysed text is the generated source: `pairbound.RECORDED` holds the SHA256 of each analysed
+`_ro_<f>_pair` text and a default test fails when the generator changes it. That h is also the
+float64 sequence's result still rests on the float64 sequence being correctly rounded, which is the
+exhaustive sweep above, conditional on its sampled float64 bound; the CPU sweep below checks every
+certified result against the float64 sequence directly. The derivation is a Python program, not a
+machine checked proof (no Coq or other certificate). That the Triton compiler emits those IEEE
+operations is what the GPU sweep records show, per source and Triton version. The roundings assume
+gradual underflow: a device that flushes float32 subnormals is not covered for the inputs whose
+error terms are subnormal (exp of a subnormal x, where h = 1 either way, and the erf and tanh pairs
+near |x| = 2^-40).
+
+**The mirror** (`kernel/pairmirror.py`). The derivation's piece boundaries and the CPU sweep run the
+pairs on the CPU. The mirror restates nothing: it executes the Python text that
+`roundonce.triton_source` generates, with `tl` and `libdevice` bound to NumPy operations of the
+same IEEE semantics, so every constant and split parameter flows from the generator. `tl.fma` is
+an exact float32 fused multiply add from float64 operations: the product of two float32 values is
+exact in float64, the sum and its exact error come from a two sum, the sum is moved to the odd
+neighbour when it is inexact (round to odd at 53 bits), and one rounding to float32 then equals the
+direct rounding, since 53 >= 24 + 2 (checked against Fraction arithmetic on random, subnormal,
+cancelling and signed zero operands, tests/test_pairmirror.py). The mirror of the whole fast
+form gives the torch evaluator's bits on random and edge inputs for all six functions, and over the
+certified ranges it certifies exactly the inputs the GPU sweeps certified (exp 1,549, log 11,650,
+erf 3,610, tanh 1,554, the GPU table above) with the same largest errors. That the mirror is bitwise
+equal to the Triton pair on a GPU is tested by `test_mirror_equals_the_triton_pair`, owed
+(OWED_GPU.md).
+
+**Inputs left to the fallback, all inputs of each certified range** (`scripts/roundonce_cpu_sweep.py`,
+`docs/data/roundonce_cpu_sweep.json`; erf and tanh swept on x > 0 and doubled, the pair runs on |x|;
+CPU dev box only, the seconds there are not a speed number):
+
+| function | certified range inputs | not certified, FAST_BOUND (default) | not certified, derived | certified results that differ from the float64 sequence (either bound) | largest pair error |
+|---|---|---|---|---|---|
+| exp | 2,237,595,650 | 1,549 | 286 | 0 | 2^-46.07 |
+| log | 2,130,706,431 | 11,650 | 3,681 | 0 | 2^-44.60 |
+| erf | 704,643,072 | 3,610 | 858 | 0 | 2^-45.50 |
+| tanh | 725,614,592 | 1,554 | 506 | 0 | 2^-44.70 |
+| rsqrt | 2,130,706,432 | none (opt in) | 2,794 | 0 | 2^-45.89 |
+| sigmoid | 2,024,669,185 | none (opt in) | 1,029 | 0 | 2^-44.88 |
+
+GELU: the 0.3 profile found 4 uncertified erf inputs out of 524,288 in one GELU, enough to send whole
+8,192 element tiles to the float64 sequence before the single value fallback. On synthetic GELU
+inputs (pre activations normal with standard deviation 2, 16 draws of 524,288, the erf argument
+x / sqrt 2 and the tanh form's argument) the mirror counts 3.88 uncertified erf inputs per draw
+with FAST_BOUND and 0.38 with the derived bound, and 4.25 and 1.19 for tanh (dev measurement, result file not published yet). A GPU
+speed A/B is owed.
+
+**Switches** (docs/SWITCHES.md). `TRUESTAR_RO_BOUNDS=derived` writes DERIVED_CERT into the certificates instead of FAST_BOUND. The pairs are unchanged; the
+generated source, and so `fast_source_sha256` and the kernel cache key, change with the constant.
+`TRUESTAR_RO_PAIRS=all` adds the rsqrt and sigmoid pairs below to the fast functions. Both are off
+by default. `test_sweep_record_matches_this_source` requires an exhaustive GPU sweep record of the
+generated source; docs/data/roundonce_fast_sweep.json holds 0 difference records of the opt in
+sources (both switches set) on an A10G with Triton 3.8.0 and an L40S with Triton 3.6.0, and ROCm
+sweeps of them are owed (OWED_GPU.md). Making the derived bound and the two pairs the default is
+an owner decision. Another value of either variable is refused (TS1090).
+
+**rsqrt and sigmoid pairs** (opt in, `roundonce._fast_triton_rsqrt`, `_fast_triton_sigmoid`), in
+the style of the others: IEEE float32 operations, `tl.fma`, `tl.math.div_rn`, `tl.math.sqrt_rn`,
+integer bit steps, the same certificate, single value fallback and canonical NaN ending.
+
+* **rsqrt**: x = m 4^j from the bits (m in [1, 4)), y = RN(1 / RN(sqrt m)), eps = 1 - m y^2 from the
+  error free square of y and two fused multiply adds, h + l = y + y eps (1/2 + 3 eps / 8) by a fast
+  two sum, scaled by 2^-j exactly. Only positive normal finite x are certified: 0 (+inf, and -inf
+  for -0), negative, subnormal, infinite and NaN inputs take the float64 helper.
+* **sigmoid**: sigmoid(x) 2^k = 1 / (2^-k + e^(-x) 2^-k) with e^(-x) = (eh + el) 2^k from the exp
+  pair: a two sum of 2^-k and eh, its error plus el rounded once, a pair quotient (exact remainder,
+  one correction), scaled by 2^-k exactly. Certified for -87 <= x <= 32 (normal results); above 32
+  the result is 1 (sigmoid(32) > 1 - 2^-25), at or below -104 it is +0 (sigmoid(x) < e^x < 2^-150).
+  The float64 sequence's own special cases go to its helper: its small x path
+  (2^-26 <= |x| < 2^-14) and its EXCEPTIONS input, besides subnormal results and NaN.
+
+Over all 2^32 inputs the mirrored rsqrt and sigmoid fast forms (pair, certificate, special values,
+fallback) give the float64 sequence's bits (numba evaluator), 0 differences (table above).
+
+#### Narrow outputs
+
+A kernel that stores a round once function's float32 result as float16 or bfloat16 writes
+RN_n(RN32(f)) (the double rounding noted under "What does not work"; those bits stay as they are,
+changing them is an owner decision). The value stored depends on RN32(f) only through which side of
+the narrow format's decision points it falls: each narrow rounding midpoint, the overflow threshold
+and the subnormal and zero edges, each widened to the float32 values rounding onto it, that is the
+midpoint plus or minus half a float32 spacing. `pairmirror.narrow_certified` tests that without
+listing them: f lies in [v - R, v + R] (v = h + l scaled, R from the bound), so RN32(f) lies in
+[RN32(v - R), RN32(v + R)] and, both roundings being monotone, RN_n(RN32(f)) lies between the narrow
+roundings of the two ends; when those are equal the stored value is certain and equals RN_n(h).
+Over every input of every certified range (the CPU sweep above) with the derived bound, the inputs
+it does not certify are:
+
+| function | float16: not certified | bfloat16: not certified | float32: not certified (derived) |
+|---|---|---|---|
+| exp | 0 | 0 | 286 |
+| log | 0 | 0 | 3,681 |
+| erf | 0 | 0 | 858 |
+| tanh | 0 | 0 | 506 |
+| rsqrt | 1 | 0 | 2,794 |
+| sigmoid | 0 | 0 | 1,029 |
+
+and every narrow certified result equals the float64 sequence's float32 result rounded to the narrow
+format (0 differences). So for a direct narrow store the pair alone decides every input of its
+certified range but one: rsqrt of 0x587ffffe (2^50 (1 - 2^-24)), whose result lies just above 2^-25,
+the float16 rounding point between 0 and the smallest subnormal; that input is not float32
+certified either. This is not wired into code generation: the motivating kernels (GELU, SiLU, the
+attention softmax) never store the function's value directly, it feeds more float32 arithmetic
+first, so they need RN32(f) itself; a direct store of f(x) alone would need a use analysis that
+triton_backend does not have (an expression may be shared by several outputs) and a float32 form
+of the test for the GPU (the mirror's uses float64). A cheaper evaluation for narrow stores is
+likewise not built.
+
+### expm1 (0.4, 2026-12-07)
+
+AdamW's bias correction 1 - b^t is computed as -expm1(t ln b) (train/optim.py), because 1 - exp
+cancels for b = 0.999 and small t. Until 0.4 expm1 had no round once form, so every same_bits
+(cross vendor) training program with Adam or AdamW stopped at TS1092 on every GPU, and no cross
+vendor attestation of a training run could be recorded (scripts/attest_cross_machine.py).
+
+* **expm1**: below |x| = 1/2, x times the series sum x^n / (n+1)!, n = 0..19 (the tanh series'
+  coefficients; for x < 0 the terms alternate, but every Horner partial sum stays within 0.78 to 1.3
+  times its leading coefficient, so nothing cancels); from 1/2 on, exp(x) - 1 with the exp sequence
+  above, which loses at most a factor 2.6 (x >= 1/2) or 1.6 (x <= -1/2) of its relative error.
+  -inf gives -1, +inf gives +inf, the sign of zero is kept. It has no float32 pair (every element
+  runs the float64 sequence) and no 16 bit table (`halftable.TABLE_FUNCTIONS` keeps the six tabled
+  functions; an expression holding expm1 is computed inline, with the same bits).
+* Proof, the same as the other functions: float16 and bfloat16, all 65,536 inputs each, 0
+  mismatches against mpmath; float32 sample of 100,223 inputs, maximum relative error 2.31 x 2^-53
+  (at x = 0.500024); exhaustive float32 sweep on an RTX 5070 Ti with B = 4.1e-15: 52 inputs
+  flagged, 0 mismatches against mpmath, so expm1 needs no exception (docs/data/roundonce_results.json,
+  tests/test_roundonce_expm1.py). GPU records on the L40S and a second chip are owed.
 
 ### Pitfalls found on the way
 
@@ -250,7 +460,8 @@ key), so their effect, and how much of the model's time the transcendental funct
 | float32, all 2^32 inputs: correctly rounded | exhaustive sweep on CUDA, conditional on the error bound B = 16 times the sampled maximum (at least 2^-50): every input whose float64 value lies within B of a float32 rounding midpoint is flagged and checked against mpmath | 0 mismatches for all six after the six exceptions (table below) |
 | float32: CPU and CUDA give the same bits | 2^28 random bit patterns per function, raw bits | 0 differences |
 | float32: kernels give the torch evaluator's bits | Triton (CUDA) and numba (CPU) kernels with a float32 output, against the torch evaluator: all float16 inputs, all bfloat16 inputs, 2^22 random float32 inputs | 0 differences for all six, Triton vs numba also 0 |
-| Apple M2 GPU (Metal, soft float64) gives the CPU evaluator's bits | the soft float64 operations against NumPy float64 on 200,484 operand pairs (edge values, random bit patterns, random normals); the kernels against `R.apply` on all float16 and bfloat16 inputs; then an exhaustive sweep: every one of the 2^32 float32 bit patterns per function through the Metal kernel against the torch CPU evaluator on the same Mac (`ro_sweep.py`, `<research>/mac_real/scripts/`) | 0 differences in every operation and for all six functions over all 2^32 inputs (NaN bits included, -0 and +0 equal); the round once sqrt equals torch's correctly rounded sqrt on 2^20 inputs |
+| Apple M2 GPU (Metal, soft float64) gives the CPU evaluator's bits | the soft float64 operations against NumPy float64 on 200,484 operand pairs (edge values, random bit patterns, random normals); the kernels against `R.apply` on all float16 and bfloat16 inputs; then an exhaustive sweep: every one of the 2^32 float32 bit patterns per function through the Metal kernel against the torch CPU evaluator on the same Mac (`ro_sweep.py`, the unpublished research notes) | 0 differences in every operation and for all six functions over all 2^32 inputs (NaN bits included, -0 and +0 equal); the round once sqrt equals torch's correctly rounded sqrt on 2^20 inputs |
+| certified float32 pairs (exp, log, erf, tanh; rsqrt, sigmoid opt in): h + l within D of f(x), so a certified h is RN32(f(x)) | derivation in exact rational arithmetic over every piece of the certified range (kernel/pairbound.py, "Derived bounds"), the certificate's own rounding included; not machine checked | D from 2^-45.61 (exp) to 2^-43.69 (log), below FAST_BOUND for all four default pairs |
 | two machines give the same bits | `scripts/roundonce_hashes.py` on this desktop (Windows, Zen 5, RTX 5070 Ti, torch 2.11 cu128) and on a Modal L4 (Linux, its x86 CPU, torch 2.11 cu130): SHA256 of the torch CPU, torch CUDA and Triton kernel outputs over all float16, all bfloat16 and 2^22 seeded float32 inputs | 72 of 72 hashes equal (docs/data/roundonce_hashes_*.json) |
 
 The float32 sweep in numbers (`scripts/roundonce_measure.py sweep`; "live" excludes NaN inputs,
@@ -292,6 +503,145 @@ float64 (data center parts) the gap is far smaller; not measured. The torch eval
 per step, is 10 to 70 times slower again and is meant for checking, not for speed. All numbers per
 size are in docs/data/roundonce_results.json.
 
+## 16 bit input tables (opt in, 0.4)
+
+A float16 or bfloat16 value has 65,536 bit patterns. When a round once function's input is such a
+value, its result can be read from a table of 65,536 entries built once from the float64 sequence.
+Each entry is the existing path evaluated at that input, so a lookup returns exactly the bits the
+float64 sequence would. Tables are opt in; without `half_tables` nothing changes (the cache key of
+a kernel without the option is the same as before; `scripts/kernel_diff.py compare 61a79c69`
+found no default program affected and every generated kernel the same, the only additions being
+the two new table source templates, which no default kernel uses).
+
+```python
+from truestar.kernel import halftable as H
+
+t = H.function_table("erf", "float16", "float32")   # 65,536 entries, t.values, t.sha256
+y = H.apply("erf", x16)                               # R.apply's bits for a float16 tensor
+fn = K.compile(kernel, "cpu", math="round_once", half_tables=True)            # functions
+fn = K.compile(kernel, "cuda", math="round_once", half_tables="expressions")  # GELU, SiLU
+fn.half_tables     # the tables the kernel reads (kind, format, SHA256), or why it reads none
+```
+
+### Function tables
+
+`function_table(name, input, output)` covers the six functions, the input formats float16 and
+bfloat16, and these output formats:
+
+| output | what the entry is | the same bits as |
+|---|---|---|
+| float32 | the correctly rounded float32 | the kernel helper `_ro_<name>` (numba, Triton), `R.apply(name, x, torch.float32)` |
+| float16, bfloat16 | rounded once from float64 | `R.apply(name, x, dtype)` |
+| float16_via_float32, bfloat16_via_float32 | the float32 result rounded again, NaN canonical | the store of a round once kernel with a half output (the twice rounded store under "What does not work", kept) |
+
+The tables are built by the torch evaluator and cached per function, input and output format. The
+SHA256 of every table's bits is recorded in `docs/data/halftables.json`
+(`PYTHONPATH=src python -m truestar.kernel.halftable` prints it), and the float16 output table of
+float16 inputs (and the bfloat16 one of bfloat16) has the hash `tests/test_roundonce.py` pins for
+the mpmath proven result. The twice rounded tables differ from the directly rounded ones in exactly
+the documented inputs: float16 exp 2, log 1, erf 2, sigmoid 7, tanh and rsqrt 0, bfloat16 0.
+
+Found on the way, not changed: the 'cpu' backend stores a half output by torch's cast of the
+float32 result, and torch 2.15 on this box casts a float32 NaN to the bfloat16 0xFFFF; Triton's
+round once store writes the canonical 0x7FC0. So a 'cpu' round once kernel with a bfloat16 output
+writes other NaN bits than the Triton one (every other bit is the same). The via tables hold the
+canonical NaN; a kernel's store is not touched by tables, so each backend keeps its own NaN bits.
+
+### Which compositions can be tabled
+
+A kernel computes the operations around a round once function in its own arithmetic, and that
+arithmetic is not the same on every backend. Triton round once kernels compute in float32: each
+constant is rounded to float32, each operation is one IEEE float32 operation, nothing is contracted.
+The numba backend computes a float32 times a float32 in float32 but anything with a Python float
+constant, or with a helper's result, in float64: GELU `0.5 * x * (1 + erf(x / sqrt 2))` of a float16
+x is a float64 value there, rounded only by the store. Over all float16 inputs the 'cpu' kernel's
+float32 GELU differs from the same expression evaluated one IEEE float32 operation at a time (the
+Triton arithmetic, evaluated with torch float32 on the CPU, not run on Triton) for 9,028 of 63,489
+inputs (bfloat16: 1,883 of 65,281). A table built from a float64 or mpmath GELU, or from one
+backend's arithmetic, is therefore not another backend's kernel value. What is valid:
+
+* **The node is a function of one 16 bit value.** Every leaf of the subexpression is the same
+  float16 or bfloat16 value (a plain load of such a buffer, or `rnd_float16` / `rnd_bfloat16`) or a
+  constant. No index, size, reduction or second value; no strided load (it may read its pad value,
+  which need not be a 16 bit value).
+* **The entry is the backend's own code for the node, at the backend's type.** numba: the code the
+  cpu backend generates for the node, compiled alone (`fastmath=False`), its entries of the type
+  numba infers for it, which is the type the kernel computes it in (float32 for SiLU, float64 for
+  GELU). Triton: a builder kernel in the same module (`_ht_build<slot>`, launched with
+  `enable_fp_fusion=False` like the kernel) runs the kernel's own generated lines over all 65,536
+  inputs on the device and stores the float32 bits.
+* **Every operation is deterministic given its operands.** IEEE + - * /, sqrt, the round once
+  helpers, comparisons, selections, maximum and minimum, the 16 bit roundings. Then every entry that
+  is a number is the inline value bit for bit: a number result of IEEE operations does not depend on
+  where the code runs, and a NaN operand's payload can only reach a NaN result (comparisons and
+  selections read no payload).
+* **NaN entries are not used.** A NaN's sign and payload are where the inline code may differ by
+  context (LLVM may commute the operands of an add of two NaNs; an NVIDIA add returns 0x7FFFFFFF).
+  So an element whose expression entry is NaN is computed inline, as today: per element on the CPU,
+  per block holding such an element on Triton. Function table NaN entries are used: the helper sets
+  the canonical NaN itself, whatever the input's payload, and the Triton lookup ends with the
+  helper's own NaN select (`_ht_fin`). Where the kernel stores a NaN as computed (a one axis CPU
+  kernel with several outputs, SEM-ELEM-12) rather than as the canonical NaN, LLVM is free to give
+  the inline fallback another NaN than the same line gives in the kernel without tables (it may
+  replace one NaN by another in a float select, as above): that element is a NaN in both, its sign
+  and payload are not specified.
+
+`half_tables=True` (or "functions") tables a round once function applied directly to a 16 bit value
+(`sigmoid(x)` in SiLU, not the `erf(x / sqrt 2)` in GELU, whose argument is not a 16 bit value).
+`half_tables="expressions"` tables every largest subexpression of one 16 bit value that holds a
+round once function and is a number (a comparison is not tabled; its operand is): the whole GELU,
+both GELU forms, SiLU `x * sigmoid(x)` (in SwiGLU `silu(g) * u` the product with u is computed),
+softplus, a select of one value.
+
+**The gated multiply.** x * g(x) with the gate g = 0.5 (1 + erf(x / sqrt 2)) tabled and the multiply
+done by the kernel gives today's bits too: the multiply is the kernel's own correctly rounded
+operation on the same two operands. It is not exact in float32 in general: x has 11 (float16) or 8
+(bfloat16) significant bits and g up to 24, so the product needs up to 35 or 32 bits. With g the
+float32 gate, the float32 product is inexact for 34,448 of 63,488 finite float16 products (bfloat16:
+6,496 of 65,280); it is exact in float64, which is the 'cpu' GELU's case. Exactness is not what makes
+the bits equal; one IEEE multiply rounds the same way on every device. In "expressions" mode the
+whole x * g(x) is one table, since it is itself a function of x, which saves the multiply and the
+second read.
+
+### In the kernel layer
+
+Detection is in the IR (`halftable.sites`): a load of a float16 or bfloat16 buffer keeps its format
+in the IR, and `rnd_float16` / `rnd_bfloat16` say so for a fused value, so no explicit API is needed.
+In the kernel the index is the 16 bit pattern computed from the value's float32 bits (bfloat16: the
+high half; float16: 13 fraction bits dropped and the exponent rebiased, a subnormal as |x| 2^24),
+every NaN reading the canonical NaN's entry. The tables are kernel arguments: numba gets the arrays
+after its size arguments (`TS_HALF_TABLES` of the generated module); a Triton elementwise or row
+kernel gets each table's device address (`HT0`, `HT1`, after `ROWS` and `LANES`) and gathers from
+global memory. Triton contraction, convolution, window and attention kernels compute the functions
+inline and their `half_tables` note says so. Every kernel is still checked against float64 on its
+first call.
+
+Proof (CPU, this box; `tests/test_halftable.py`): every function table entry equals `R.apply` for
+all 65,536 inputs of both formats and the three direct output formats; the via tables equal torch's
+cast of the float32 result (NaN canonical); numba kernels with `half_tables=True` give the bits of
+the same kernel without tables for all inputs, six functions, two input formats and three output
+formats; with `"expressions"`, GELU, tanh GELU, SiLU, softplus and the gate, float32 and half
+outputs (a NaN output a NaN in both, its payload not compared); and in context (a GELU times a float32 weight, SwiGLU, a rounding leaf, a row sum, a
+contraction operand, with NaN and infinities), in both modes. The Triton tests are written and owed
+on a GPU (OWED_GPU.md).
+
+**Speed** (`scripts/halftable_speed.py`, CPU dev box only, not a ranking number: Xeon Platinum
+8488C, 4 numba threads on a shared box, torch 2.15 CPU, numba 0.68.1; one elementwise kernel over
+2^22 normal random values, float16 in and out, median of 15 interleaved calls, ms; the output SHA256
+is equal in both arms of every row; dev measurement, result file not published yet):
+
+| kernel | round once inline | with tables | speedup |
+|---|---|---|---|
+| erf | 139.8 | 1.60 | 87x |
+| sigmoid | 42.4 | 1.15 | 37x |
+| GELU (erf) | 143.1 | 3.11 | 46x |
+| GELU (tanh) | 42.5 | 2.80 | 15x |
+| SiLU | 43.1 | 2.57 | 17x |
+
+bfloat16 gives 91x, 39x, 68x, 23x and 24x. The CPU float64 sequences are what tables replace here;
+on a GPU the certified float32 pairs are already near native speed for exp, log, erf and tanh, so the
+gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
+
 ## What does not work, or was not done
 
 * **Stores in float16 or bfloat16 round twice.** A kernel computes in float32, so a round once
@@ -310,18 +660,34 @@ size are in docs/data/roundonce_results.json.
   bits as an RTX 5060 (docs/CROSS_VENDOR.md, 2026-11-29). Other AMD GPUs were not run. The cross device evidence is two NVIDIA GPUs of different generations (Blackwell
   desktop, Ada L4), an Apple M2 GPU (exhaustive float32 sweep, above) and three CPUs on three
   operating systems.
+* **16 bit input tables** cover float16 and bfloat16 inputs only (a float32 input has 2^32 values), the
+  'cpu' and Triton backends (TS2041 elsewhere; Metal is not done), and on Triton elementwise and row
+  kernels only. They keep the twice rounded half store: a table could hold the directly rounded float16
+  of a whole kernel, but that changes committed kernel bits, an owner decision not taken.
 * **Only these six functions.** cos, sin, pow, and the float32 arithmetic around them are not
   covered. Bitwise results for a whole model also need fixed reduction orders (research item 1.4);
   this item covers the elementwise functions only. Triton's float32 division is not checked here.
-* **float32 correct rounding rests on a sampled error bound** (above), not on a hand proof.
+* **float32 correct rounding of the float64 sequences rests on a sampled error bound** (above), not
+  on a hand proof. The certified float32 pairs have a derived bound since 0.4 ("Derived bounds"),
+  a Python program in exact arithmetic, not a machine checked proof; that the certified h is also
+  the float64 sequence's result still rests on the sampled bound.
+* **Narrow certificates are not used by code generation** ("Narrow outputs"): the kernels that
+  motivate them feed the function's float32 value into more arithmetic.
 * **No exhaustive CPU vs CUDA comparison of the round once float32 path**: 2^28 random inputs per
   function, not all 2^32 (the torch evaluator on the CPU would need about 30 minutes for all).
 
 ## Files
 
 * `src/truestar/kernel/roundonce.py`: constants, algorithms, the three evaluators, refusals.
+* `src/truestar/kernel/halftable.py`: 16 bit input tables (builder, detection, index helpers);
+  `tests/test_halftable.py`, `docs/data/halftables.json`, `scripts/halftable_speed.py`.
 * `src/truestar/kernel/triton_backend.py`, `cpu_backend.py`, `compiler.py`, `graph.py`: the `math`
   option and code generation.
-* `tests/test_roundonce.py`, `tests/roundonce_ref.py` (the mpmath reference).
+* `src/truestar/kernel/pairmirror.py`: the generated Triton pairs executed by NumPy (exact float32
+  fused multiply add), the CPU float64 sequence reference, the narrow certificate.
+* `src/truestar/kernel/pairbound.py`: the derivation of the pair error bounds, `RECORDED`.
+* `tests/test_roundonce.py`, `tests/roundonce_ref.py` (the mpmath reference), `tests/test_pairmirror.py`,
+  `tests/test_pairbound.py`, `tests/test_roundonce_fast.py`.
+* `scripts/roundonce_cpu_sweep.py` and docs/data/roundonce_cpu_sweep.json (the CPU sweep of the pairs).
 * `scripts/roundonce_measure.py` (every number above), `scripts/roundonce_hashes.py` (machine
   comparison), docs/data/roundonce_results.json and docs/data/roundonce_hashes_*.json.

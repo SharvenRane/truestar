@@ -106,11 +106,16 @@ NVFP4_MIN_CC = (9, 0)
 # K 512, 1.5x at K 4096, so every FP8 first call check refused the kernel, TS664 / TS460). On sm_89 the
 # operands widen to float16 first (exact for e4m3 and e5m2) and the dot is a float16 one with a true
 # float32 accumulator (1e-4 of the bound). _widen8 gives the kernels' WIDEN argument.
+# Decision D6 (quant/fp8units.py) states the rule behind both: a 13 bit FP8 unit is never used, and a
+# GPU whose FP8 unit has no probe record widens as sm_89 does.
 
 
 def _widen8(t: torch.Tensor) -> bool:
-    """True on sm_89, where a float8 dot's accumulation is reduced precision: widen to float16 first."""
-    return tuple(torch.cuda.get_device_capability(t.device)) == (8, 9)
+    """True where the FP8 unit is not admitted and Triton would reach it (sm_89, or a GPU no probe
+    record covers): the operands widen exactly to float16 first (quant/fp8units.py, route widen_f16)."""
+    from .fp8units import WIDEN_F16, kernel_route
+
+    return kernel_route(t.device) == WIDEN_F16
 
 
 def _need_cc(t: torch.Tensor, what: str, cc=FP8_MIN_CC) -> None:

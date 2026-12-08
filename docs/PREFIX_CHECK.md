@@ -25,7 +25,9 @@ same tokens, when one exists. Exit codes: 0 bitwise equal, 1 they differ, 2 usag
 
 From Python: `truestar.prefixcheck.compare(full, cached, full_layers, cached_layers, reference)` and
 `check_files(...)` return a report with `bitwise`, `first_token`, `first_layer`, `layer_max_abs`,
-`error_full_vs_reference`, `error_cached_vs_reference` and the codes.
+`error_full_vs_reference`, `error_cached_vs_reference` and the codes. A NaN or infinity in a
+run's logits where the reference is finite is an infinite error (TS703 for the cached run); in the
+JSON such values are `null` and `nonfinite` names the fields.
 
 ## Truestar's own caches
 

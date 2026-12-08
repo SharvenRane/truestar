@@ -54,6 +54,10 @@ DEFAULT_BLOCK = 1024
 NONFINITE = 1 << 30   # the exponent of a block that holds an inf or a nan
 ZERO = -(1 << 30)     # the exponent of a zero entry and of a block of zeros: below every finite exponent
 MAX_C = 24            # at most 2**24 summands: the grid keeps 38 bits below each block maximum
+# grid widths: the int64 grid (62 bits below the sign and one carry bit) and the narrow int32 grid (30)
+GRID_BITS = {"int64": 62, "int32": 30}
+GRID_DTYPE = {"int64": torch.int64, "int32": torch.int32}
+MAX_C_INT32 = 8       # at most 256 summands on the int32 grid: it keeps 22 bits below each block maximum
 _SUPPORTED = (torch.float32, torch.float16, torch.bfloat16, torch.float64)
 
 
@@ -199,14 +203,27 @@ def _pow2(k: torch.Tensor) -> torch.Tensor:
     return ((k + 1023) << 52).view(torch.float64)
 
 
-def shifts(exps: torch.Tensor, summands: int) -> torch.Tensor:
-    """``s_b = 62 - c - e_b`` per block (int64), clamped to [-1022, 1023 - 62] so both ``2**s`` and
+def shifts(exps: torch.Tensor, summands: int, bits: int = 62) -> torch.Tensor:
+    """``s_b = bits - c - e_b`` per block (int64), clamped to [-1022, 1023 - 62] so both ``2**s`` and
     ``2**-s`` are normal float64 powers of two. A finite float64 has ``e_b <= 1024``, so ``s_b >= -986``
     and the lower clamp never moves a shift (a tighter lower clamp would break the headroom lemma for
     float64 values above ``2**(1021 - c)``); only blocks of zeros and float64 values below about
-    ``2**-900`` reach the upper clamp."""
+    ``2**-900`` reach the upper clamp.
+
+    ``bits=30`` is the narrow int32 grid (``GRID_BITS["int32"]``): the same lemma with 30 in place of 62
+    bounds every partial sum of ``summands`` encoded values by ``2**30 < 2**31``, so an int32 sum is exact
+    in any order. It keeps ``30 - c`` bits below each block maximum, so its error bound (``error_bound``
+    of the int32 shifts) is ``2**32`` times the int64 grid's; more than ``2**MAX_C_INT32``
+    summands is refused (TS1941)."""
+    if bits not in GRID_BITS.values():
+        raise FixedPointError("TS1944", f"grid bits {bits!r}: {sorted(GRID_BITS.values())}")
     c = summand_bits(summands)
-    s = 62 - c - exps
+    if bits == GRID_BITS["int32"] and c > MAX_C_INT32:
+        raise FixedPointError("TS1941", f"{summands} summands need {c} bits of headroom; the int32 grid allows "
+                                        f"{MAX_C_INT32} (2**{MAX_C_INT32} summands) before it keeps fewer than "
+                                        f"{30 - MAX_C_INT32} bits below each block maximum. Use the int64 grid "
+                                        "or fewer units")
+    s = bits - c - exps
     return s.clamp(-1022, 1023 - 62)
 
 
