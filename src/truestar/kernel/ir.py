@@ -366,9 +366,12 @@ BINARY_OPS = ("add", "sub", "mul", "div", "maximum", "minimum",
               "lt", "le", "gt", "ge", "eq", "ne", "and", "or")
 COMPARE_OPS = ("lt", "le", "gt", "ge", "eq", "ne")
 LOGIC_OPS = ("and", "or")
-REDUCE_OPS = ("sum", "max", "min", "osum")
+REDUCE_OPS = ("sum", "max", "min", "osum", "bsum")
 # osum: an order free float32 sum (kernel/ordersum.py, docs/ORDER_FREE_SUM.md): the same bits for
 # any order, block size, split or SM count; same value as "sum" in the float64 reference
+# bsum: the binned order free sum (same file and doc): one pass, no anchor, the exact sum of the
+# float32 terms rounded once; other bits than osum in general, same value as "sum" in float64
+ORDER_FREE_OPS = ("osum", "bsum")
 
 
 class Expr:
@@ -830,6 +833,13 @@ def erf(x):
         x: an Expr or a number.
     """
     return Unary("erf", x)
+def expm1(x):
+    """Elementwise exp(x) - 1, accurate where exp(x) is close to 1.
+
+    Args:
+        x: an Expr or a number.
+    """
+    return Unary("expm1", x)
 def round32(x):
     """Elementwise rounding of x to float32 (round to nearest even).
 
@@ -910,9 +920,16 @@ def order_free_sum(ax: Axis, body) -> Reduce:
     return Reduce("osum", ax, body)
 
 
-def to_order_free(e: Expr) -> Expr:
-    """e with every sum replaced by an order free sum."""
-    return substitute_reduces(e, lambda r: Reduce("osum", r.axis, r.body) if r.op == "sum" else r)
+def binned_sum(ax: Axis, body) -> Reduce:
+    """Binned order free sum: the float32 terms' exact sum rounded once, in one pass, with the same
+    bits for every order and merge tree (docs/ORDER_FREE_SUM.md, binned variant)."""
+    return Reduce("bsum", ax, body)
+
+
+def to_order_free(e: Expr, binned: bool = False) -> Expr:
+    """e with every sum replaced by an order free sum (the binned variant when binned)."""
+    op = "bsum" if binned else "osum"
+    return substitute_reduces(e, lambda r: Reduce(op, r.axis, r.body) if r.op == "sum" else r)
 
 
 def substitute_reduces(e: Expr, fn) -> Expr:

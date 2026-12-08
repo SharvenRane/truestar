@@ -12,6 +12,10 @@ from __future__ import annotations
 import textwrap
 from typing import Tuple
 
+# Where check, fix and diff write repro scripts by default: a hidden directory of the working
+# directory (beside the model or recording for the MCP tools), not a visible truestar_repro/.
+REPRO_DIR = ".truestar/repro"
+
 SUMMARY = ("Truestar: a deterministic ML compiler and runtime. Write models as native code, compile, "
            "train, export and run them with the same bits on every run, and check any imported model "
            "or kernel against float64.")
@@ -41,7 +45,9 @@ GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         ("parallel", "check one training step under a parallel layout"),
         ("conform", "check a deployed .onnx, .tflite, .pte or .tstar file in its own runtime"),
         ("probe", "special value probe: NaN, inf, subnormals, minus zero and casts"),
+        ("selftest", "install time self test against float64 and the bits shipped with this version"),
         ("roundmodel", "export where a CPU compiled model rounds, for an independent verifier"),
+        ("bounds", "the per op rounding model for a verifier: export, certify, slope test"),
         ("intref", "integer INT8 reference: which rounding convention a device uses"),
         ("orderprobe", "recover the summation order a backend uses"),
         ("prefixcheck", "does a cached prefix run give the full prefill's bits"),
@@ -56,6 +62,7 @@ GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         ("bisect", "find the first commit or environment whose output bits change"),
         ("migrate-check", "what changes when a model moves between GPU vendors"),
         ("evalcert", "bit exact evaluation certificates"),
+        ("attest", "sign evidence as an in-toto DSSE statement, verify it, or pick challenge steps"),
         ("fingerprint", "bit level hashes of compiled results on this GPU, or compare two"),
         ("replay", "replay a training step from a spike watch run directory"),
     )),

@@ -461,6 +461,25 @@ def test_cli_info_and_clear(cache):
     assert doc["deleted"] > 0 and doc["after"]["bytes"] == 0
 
 
+def test_cli_info_says_when_the_cache_is_near_its_cap(cache, monkeypatch):
+    """At 90% of the cap or more, `truestar cache info` marks near_cap, carries the trim hint and prints it
+    as one line on stderr (stdout stays one JSON document); under it, neither."""
+    d = cache / "programs"
+    d.mkdir(parents=True)
+    (d / "a.json").write_bytes(b"x" * 950_000)
+    env = dict(os.environ, PYTHONPATH=SRC, TRUESTAR_CACHE_MAX_MB="1")
+    p = subprocess.run([sys.executable, "-m", "truestar", "cache", "info"], env=env, capture_output=True,
+                       text=True, check=True)
+    doc = json.loads(p.stdout)
+    assert doc["near_cap"] is True and "truestar cache trim" in doc["hint"]
+    assert "near its cap" in p.stderr and "truestar cache trim" in p.stderr
+    env["TRUESTAR_CACHE_MAX_MB"] = "4"
+    p = subprocess.run([sys.executable, "-m", "truestar", "cache", "info"], env=env, capture_output=True,
+                       text=True, check=True)
+    doc = json.loads(p.stdout)
+    assert doc["near_cap"] is False and "hint" not in doc and "near its cap" not in p.stderr
+
+
 _CHILD = """
 import hashlib, json, sys, torch, torch.nn as nn
 from truestar import ir

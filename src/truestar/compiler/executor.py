@@ -333,6 +333,8 @@ class CompiledExecutor(Executor):
             deterministic contractions and one attention launch config per dtype with no split KV, so a
             row's bits do not depend on the batch, its padding, its query count or the cache capacity
             (docs/ONPOLICY.md).
+        same_bits: False (default); True is the cross vendor mode of ``compile_program(same_bits=True)``
+            (docs/CROSS_VENDOR.md) for every program this executor prepares.
     Returns:
         The executor. ``prepare(program)`` returns a ``CompiledProgram`` (called with a list of input
         tensors, it returns the list of outputs; ``.report`` is the compile report). ``name`` is
@@ -378,9 +380,11 @@ class CompiledExecutor(Executor):
                  deterministic: Optional[bool] = None, memory_budget=None,
                  memory_dims: Optional[Dict[str, int]] = None, recompute: bool = False, memory_reuse: bool = True,
                  sentinels=None, sentinel_read: str = "call", library: Sequence[str] = (),
-                 accept_ill_conditioned: bool = False, policy_invariant: bool = False, **hidden):
+                 accept_ill_conditioned: bool = False, policy_invariant: bool = False, same_bits: bool = False,
+                 **hidden):
         self.options = _options(device, dtype, allow_tf32, hidden, deterministic, memory_reuse, sentinels,
-                                sentinel_read, library, accept_ill_conditioned, policy_invariant=policy_invariant)
+                                sentinel_read, library, accept_ill_conditioned, same_bits=same_bits,
+                                policy_invariant=policy_invariant)
         self.memory = dict(memory_budget=memory_budget, memory_dims=memory_dims, recompute=recompute)
         self.device = self.options.platform or self.options.device
         self.dtype = self.options.dtype

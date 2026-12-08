@@ -1,10 +1,12 @@
-"""Write docs/SWITCHES.md from truestar.switches and the read sites found in src/truestar.
+"""Write docs/SWITCHES.md from truestar.switches and the read sites found in src/truestar (and, for
+the TRUESTAR_BENCH_ names of the benchmark harness, in scripts/).
 
     PYTHONPATH=src python scripts/gen_switches.py           # write the doc
     PYTHONPATH=src python scripts/gen_switches.py --check   # exit 1 when the doc or the table is stale
 
 --check fails when a TRUESTAR_ name appears in src/truestar without an entry in the table, when an
-entry is no longer in the source, or when docs/SWITCHES.md differs from what this script writes.
+entry is no longer in the source, or when docs/SWITCHES.md differs from what this script writes. The
+same holds for the TRUESTAR_BENCH_ names under scripts/, whose rows are of kind bench.
 tests/test_switches.py runs the same checks.
 """
 
@@ -19,6 +21,7 @@ from truestar import switches as sw  # noqa: E402
 
 SRC = os.path.join(ROOT, "src", "truestar")
 DOC = os.path.join(ROOT, "docs", "SWITCHES.md")
+SCRIPTS = os.path.join(ROOT, "scripts")
 
 HEAD = """# Environment switches
 
@@ -35,6 +38,23 @@ truestar switches --all    # the same, plus every switch Truestar reads
 ```
 
 A name Truestar does not read is listed under `unknown`: a typo, or a switch that was removed.
+
+## Kernel set ID and the bit settings gate
+
+```
+truestar switches --id            # adds "kernelset": the kernel set ID and the effective ID
+truestar switches --id --strict   # refuses with exit 1 when a bit affecting switch or an unknown name is set
+```
+
+The kernel set ID (`truestar.kernelset`) is the sha256 of the code that decides the bits: every file
+of the package except the modules that only report, sign or explain (`kernelset.NOT_BITS`), Python
+sources by their syntax tree without docstrings, so comments and docs never move it. The gate is one
+function, `kernelset.bit_settings`: the switches set here to a non default value whose row below says
+**other** or **unproven**, and any unknown TRUESTAR_ name. The effective ID hashes the two together;
+two processes with equal effective IDs run the same numerics code with the same bit settings. With
+`--strict` (or `kernelset.gate(strict=True)`) the gate refuses instead: TS2401 for a bit setting, TS2402
+for an unknown name. A run manifest records the kernel set, and `manifest.verify_certificate` lists a
+different one under `kernelset_change`. Compare IDs made with the same Python minor version.
 
 To set one from Python instead of the shell, use `truestar.options`: `truestar.options(verify="all")` for the
 rest of the process, or `with truestar.options(verify="all"):` for one block (the old value comes back on
@@ -55,7 +75,10 @@ TS021 and changes nothing.
 Kinds: **user** is a setting you may need; **measure** is a hook to time or bisect one part against
 the old path, and may be removed; **temporary** is a vendor path kept only as a baseline;
 **internal** is set by Truestar for its own worker processes; **file** is a file name Truestar looks
-for, not an environment variable. Owner is the module that reads it and decides what it means.
+for, not an environment variable; **bench** is read or set by the benchmark harness under `scripts/`,
+never by the package, and is listed so that a process inside a bench run has no unknown name in the
+gate. Owner is the module that reads it and decides what it means (for a bench row, a path from the
+repository root).
 """
 
 
@@ -73,8 +96,26 @@ def _cell(text):
     return text.replace("|", "\\|")
 
 
-def render(src=SRC):
+def _bench(scripts):
+    """(mentioned, read) for the TRUESTAR_BENCH_ names under ``scripts``, sites as ``scripts/<path>:<line>``."""
+    out = []
+    for d in sw.scan(scripts, skip=()):
+        out.append({n: [f"scripts/{x}" for x in v] for n, v in d.items() if n.startswith(sw.BENCH_PREFIX)})
+    return out[0], out[1]
+
+
+def _names(src, scripts):
     mentioned, read = sw.scan(src)
+    bm, br = _bench(scripts)
+    for n, v in bm.items():
+        mentioned[n] = mentioned.get(n, []) + v
+    for n, v in br.items():
+        read[n] = read.get(n, []) + v
+    return mentioned, read
+
+
+def render(src=SRC, scripts=SCRIPTS):
+    mentioned, read = _names(src, scripts)
     counts = {}
     for s in sw.SWITCHES.values():
         counts.setdefault(s.bits, 0)
@@ -100,9 +141,10 @@ def render(src=SRC):
     return "\n".join(out).rstrip() + "\n"
 
 
-def problems(src=SRC, doc=DOC):
+def problems(src=SRC, doc=DOC, scripts=SCRIPTS):
     """Every way the table, the source and the doc disagree, as messages (empty when they agree)."""
-    mentioned, _ = sw.scan(src)
+    mentioned, _ = _names(src, scripts)
+    root = os.path.dirname(os.path.abspath(scripts))
     bad = []
     for n in sorted(set(mentioned) - set(sw.SWITCHES)):
         bad.append(f"{n} is in the source ({', '.join(mentioned[n][:3])}) but not in truestar/switches.py")
@@ -113,11 +155,19 @@ def problems(src=SRC, doc=DOC):
             bad.append(f"{n}: bits {s.bits!r} is not one of {sw.BITS}")
         if s.kind not in sw.KINDS:
             bad.append(f"{n}: kind {s.kind!r} is not one of {sw.KINDS}")
-        if not os.path.isfile(os.path.join(src, s.owner)):
+        if (s.kind == "bench") != n.startswith(sw.BENCH_PREFIX):
+            bad.append(f"{n}: kind bench is for the {sw.BENCH_PREFIX} names of the harness, and only them")
+        if s.kind == "bench":
+            owner = os.path.join(root, s.owner)
+            if not s.owner.startswith("scripts/") or not os.path.isfile(owner):
+                bad.append(f"{n}: owner {s.owner} is not a file under scripts")
+            elif n not in open(owner, encoding="utf-8").read():
+                bad.append(f"{n}: owner {s.owner} does not name it")
+        elif not os.path.isfile(os.path.join(src, s.owner)):
             bad.append(f"{n}: owner {s.owner} is not a file under src/truestar")
         elif n not in open(os.path.join(src, s.owner), encoding="utf-8").read():
             bad.append(f"{n}: owner {s.owner} does not name it")
-    want = render(src)
+    want = render(src, scripts)
     have = open(doc, encoding="utf-8").read() if os.path.isfile(doc) else ""
     if have != want:
         bad.append("docs/SWITCHES.md is out of date: run PYTHONPATH=src python scripts/gen_switches.py")

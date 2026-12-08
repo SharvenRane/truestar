@@ -230,7 +230,7 @@ Returns:
 
 ### PolicyModel.generate
 
-method: `generate(self, params, prompts, steps, temperature=1.0, top_k=0, top_p=1.0, seed=0, chunk=0, eos=None, version=None)`
+method: `generate(self, params, prompts, steps, temperature=1.0, top_k=0, top_p=1.0, seed=0, chunk=0, eos=None, version=None, logits_out=None)`
 
 ```text
 Sample ``steps`` tokens after each prompt, rows in lockstep.
@@ -246,6 +246,8 @@ Args:
     chunk: prefill in pieces of this many slots, default 0 (one call).
     eos: optional token id that ends a row.
     version: the PolicyVersion of ``params``, tagged on every rollout.
+    logits_out: optional dict; entry b becomes the list of the logits [V] row b's tokens were
+        drawn from, on the host (``truestar rlpair --rollout`` checks them on another machine).
 Returns:
     one Rollout per prompt.
 ```

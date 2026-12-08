@@ -141,3 +141,36 @@ def test_explain_takes_any_case_padding_or_slug_and_reports_unknown_on_stderr(ca
     cap = capsys.readouterr()
     assert cap.out.startswith("TS010 error divergence") and "nope" not in cap.out
     assert "nope: not a truestar code" in cap.err
+
+
+def test_truestar_format_agent_makes_agent_json_the_default(capsys, monkeypatch):
+    """TRUESTAR_FORMAT=agent: commands that take --format agent print one JSON document without the flag,
+    an explicit --format text still wins, a usage error is agent JSON too, and an unknown value is
+    ignored with one warning. Before: the switch did nothing and the text report came out."""
+    import json
+
+    from truestar.cli import _build_parser, _format_from_env, main
+
+    monkeypatch.setenv("TRUESTAR_FORMAT", "agent")
+    assert main(["explain", "ts10"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert [r["code"] for r in doc["codes"]] == ["TS010"]
+    assert main(["explain", "ts10", "--format", "text"]) == 0
+    assert capsys.readouterr().out.startswith("TS010 error divergence")
+    assert main(["check"]) == 2                                 # no model: a usage error, as agent JSON
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["exit_code"] == 2 and "TS021" in doc["codes"]
+
+    # every --format that takes agent defaults to it, and nothing else changes
+    parser = _format_from_env(_build_parser())
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    with_agent = [n for n, p in sub.choices.items()
+                  for a in p._actions if a.dest == "format" and a.choices and "agent" in a.choices]
+    assert len(with_agent) >= 20
+    assert all(a.default == "agent" for p in sub.choices.values() for a in p._actions
+               if a.dest == "format" and a.choices and "agent" in a.choices)
+
+    monkeypatch.setenv("TRUESTAR_FORMAT", "yaml")
+    assert main(["explain", "ts10"]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.startswith("TS010 error divergence") and "TRUESTAR_FORMAT='yaml'" in cap.err

@@ -27,6 +27,8 @@ Exit codes are the same in every format:
 
 With `--format agent`, stdout holds exactly one JSON document even on exit 2, and anything the user's
 model prints is sent to stderr instead. The default output stays the human text report.
+`TRUESTAR_FORMAT=agent` makes `--format agent` the default of every command that takes it (usage
+errors included); an explicit `--format text` still wins.
 
 ## Schema (schema_version 1)
 
@@ -223,9 +225,9 @@ wrong only on CUDA (shortened: the cpu backend entry and `skipped` are cut):
          "accumulated_rel_err": 0.5, "threshold": 0.005}
       ],
       "repro": {
-        "path": "/work/truestar_repro/cuda_bad_0/repro.py",
-        "command": "\"/usr/bin/python3\" \"/work/truestar_repro/cuda_bad_0/repro.py\"",
-        "control_command": "\"/usr/bin/python3\" \"/work/truestar_repro/cuda_bad_0/repro.py\" cpu",
+        "path": "/work/.truestar/repro/cuda_bad_0/repro.py",
+        "command": "\"/usr/bin/python3\" \"/work/.truestar/repro/cuda_bad_0/repro.py\"",
+        "control_command": "\"/usr/bin/python3\" \"/work/.truestar/repro/cuda_bad_0/repro.py\" cpu",
         "device": "cuda:0"
       },
       "error": null
@@ -234,10 +236,10 @@ wrong only on CUDA (shortened: the cpu backend entry and `skipped` are cut):
   "next_actions": [
     {"kind": "confirm_repro", "backend": "cuda",
      "description": "Run the repro on cuda; exit code 1 confirms the divergence on its own.",
-     "command": "\"/usr/bin/python3\" \"/work/truestar_repro/cuda_bad_0/repro.py\""},
+     "command": "\"/usr/bin/python3\" \"/work/.truestar/repro/cuda_bad_0/repro.py\""},
     {"kind": "control_repro", "backend": "cuda",
      "description": "Run the same repro on CPU; exit code 0 shows the module itself is fine and the cuda kernel is at fault.",
-     "command": "\"/usr/bin/python3\" \"/work/truestar_repro/cuda_bad_0/repro.py\" cpu"},
+     "command": "\"/usr/bin/python3\" \"/work/.truestar/repro/cuda_bad_0/repro.py\" cpu"},
     {"kind": "inspect_source", "backend": "cuda", "file": "/work/faulty.py", "line": 6, "command": null,
      "description": "The blamed module bad#0 is your class truestar_user_model.Scaler. Check its forward for code that behaves differently on cuda."}
   ]
@@ -280,7 +282,7 @@ overwrite their output file: `destructiveHint` true); the writing tools are `ide
 Results carry the document both as `structuredContent` and as JSON text in `content`. `isError` is
 true only when the tool could not do its job (exit 2, bad arguments, a crashed repro), never because a
 divergence was found or an export was refused. `check_model`, `grad_check` and `diff` write repros
-to `truestar_repro/` next to the model file (for `diff`, next to the recording) by default. Every
+to `.truestar/repro/` next to the model file (for `diff`, next to the recording) by default. Every
 tool runs the CLI in a child process, so a crash or a print in the model cannot break the protocol
 stream, and the server itself never imports torch.
 
@@ -393,6 +395,15 @@ the document carries `precision_plan` instead of `backends`, with next action
 `first_position`, `first_step`, `input_diffs`, `source`), `blamed_op` (with `sampler_scalars`,
 `trainer_scalars` and a `hint`), `temperature`, `weights`, `batch_composition`, `batch_invariant`
 and `next_actions`. Fields and method: docs/RL_PAIR.md. Additive, so `schema_version` stays 1.
+
+`truestar rlpair --rollout OUT.npz --format agent` (`"role": "rollout"`: `digest`, `setup`, `sampler`)
+and `truestar rlpair --score IN.npz --format agent` (`"role": "trainer"`: `tokens`,
+`logits_bitwise_equal`, `logprobs_bitwise_equal`, `kl_max`, `kl_mean`, `k1`, `k3`, `ratio_min`,
+`ratio_max`, `sampler`, `trainer`, `worst`; exit 1 with TS1833 on any difference) run the sampler and
+the trainer on two devices through a file (docs/RL_PAIR.md, "Two machines"). `--mode policy` is the
+default and the supported path; `--mode same_bits` does not yet support RoPE decoders (the built in
+policy is one) and is refused on both sides before anything compiles with TS1092 (exit 2), the
+document's message naming the ops (cos, sin) and pointing to `--mode policy`.
 
 | code | severity | slug | meaning |
 |---|---|---|---|
@@ -814,17 +825,23 @@ verification step), `verification_runs`, `seconds`, `fingerprint`. `next_actions
 | TS1009 | error | mx_element_differs | an MX quantizer's element codes are not round to nearest even of the input over its block scale |
 | TS1080 | error | order_free_sum_refused | an order free sum on terms it cannot take (not float32, or more than 2**24 - 1 per row), raised as `truestar.kernel.ordersum.OrderFreeSumError` (docs/ORDER_FREE_SUM.md) |
 | TS1081 | error | order_free_sum_backend_unsupported | a kernel with an order free sum compiled for a backend that does not generate them; no current backend raises it (Metal generates them since 2026-11-25) |
+| TS1088 | error | order_free_all_reduce_refused | an order free gradient all reduce on values it cannot take (not float32, or more than 2**24 - 1 contributions over all ranks), raised on every rank as `truestar.parallel.gridsum.OrderFreeReduceError` (docs/PARALLEL.md) |
+| TS1084 | error | byte_transport_not_transparent | a bytes only order free all reduce refused because a byte changed on an identity path it uses (view, device to host, host to device, all gather, broadcast) in the transparency test or the run's echo check, raised on every rank as `truestar.parallel.bytesreduce.TransportNotTransparent` (docs/PARALLEL.md) |
+| TS1087 | error | byte_transport_unverified | a bytes only order free all reduce without a passing transparency record of this process for the communicator, group, device and path, `truestar.parallel.bytesreduce.TransportUnverified` (docs/PARALLEL.md) |
 | TS2150 | error | scatter_owner_refused | `truestar.compiler.scatter_owner` called on a layout, device or dtype it does not take (it runs a 2D CPU dim 0 scatter_add whose index repeats one id per row), raised as `ScatterOwnerError` (docs/SCATTER.md) |
 | TS2151 | error | scatter_order_unknown | `TRUESTAR_SCATTER_ORDER` or an `order` argument names no order of the row scatter (position, order_free), raised as `ScatterOrderError` (docs/SCATTER.md) |
 | TS1085 | error | sliced_f64_mismatch | the sliced float64 matmul (verification only) disagreed with a CPU float64 matmul beyond both proven bounds, raised as `truestar.kernel.f64emu.SlicedF64Mismatch` (docs/SLICED_F64.md) |
 | TS1086 | error | sliced_f64_unavailable | the sliced float64 matmul cannot run (no CUDA, non finite operands), `SlicedF64Error`; verification keeps the native float64 reference |
+| TS1082 | error | binned_sum_refused | a binned order free sum on terms it cannot take (not float32, more than 2**31 - 1 per row or per merged state), a malformed state, or an order_free option other than False, True or "binned", raised as `truestar.kernel.ordersum.BinnedSumError` (docs/ORDER_FREE_SUM.md) |
+| TS1083 | error | binned_sum_backend_unsupported | a kernel with a binned order free sum compiled for Metal, raised as `truestar.kernel.metal_backend.MetalUnsupported`; no fallback (docs/ORDER_FREE_SUM.md) |
 | TS1098 | warning | local_bound_look_closer | two stacks differ on an operator above the probable but within the worst case rounding bound (`truestar.opbounds.compare`, docs/TOLERANCE.md) |
 | TS1099 | error | local_bound_not_rounding | two stacks differ on an operator, same inputs, above twice the worst case rounding bound: not rounding (`truestar.opbounds.compare`) |
 | TS1089 | error | round_once_backend_unsupported | `K.compile(..., math="round_once")` on a backend that does not generate it (Triton, numba and Metal do); refused, raised as `truestar.kernel.roundonce.RoundOnceError` (docs/ROUND_ONCE.md) |
 | TS1090 | error | math_mode_unknown | the `math` compile option is not `default` or `round_once` |
 | TS1091 | error | round_once_dtype_unsupported | a round once function or kernel input or output is not float32, float16 or bfloat16 |
-| TS1092 | error | round_once_op_unsupported | a round once kernel uses an op without a round once form (cos, sin), or a function name round once does not cover |
+| TS1092 | error | round_once_op_unsupported | a round once kernel uses an op without a round once form (cos, sin), or a function name round once does not cover (it covers exp, log, tanh, erf, rsqrt, sigmoid, expm1) |
 | TS1093 | error | round_once_shape_unsupported | a loop shape computes a function itself that has no round once form (attention's exp has one) |
+| TS2041 | error | half_table_unsupported | `half_tables` (16 bit input tables, docs/ROUND_ONCE.md) asked for without `math="round_once"`, on a backend other than cpu and cuda/rocm, with an unknown mode, or a table of a function or format not covered, raised as `truestar.kernel.halftable.HalfTableError` |
 | TS1020 | error | rotation_equivalence_failed | a rotated model (`truestar.rotate.fold`) does not compute the original in float64 within the stated bound; the first differing point and the folding steps before it are named, raised as `RotationProofError` (docs/ROTATION.md); nothing is quantized |
 | TS1021 | error | rotation_not_orthogonal | a rotation matrix given to the rotation pass is not orthogonal to float64 accuracy (`NotOrthogonalError`) |
 | TS1022 | error | rotation_unsupported | no Hadamard construction for the size, an unknown model layout or step (`truestar.rotate.hadamard.RotationError`); nothing falls back to a random rotation |
@@ -1060,9 +1077,12 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1830 | error | onpolicy_stale_sample | a sample lags the trainer's policy by more than max_lag optimizer steps, or carries no version (truestar.onpolicy) |
 | TS1831 | error | onpolicy_foreign_sample | a sample's parameter digest is not the trainer's at the step it names: the sampler ran other weights |
 | TS1832 | error | onpolicy_delta_mismatch | after a delta weight sync the sampler's weights do not hash to the trainer's digest |
+| TS1833 | error | onpolicy_cross_device_mismatch | `truestar rlpair --score`: the trainer's logits or logprobs of a rollout sampled on another device are not bitwise the sampler's, so the KL is not 0 |
 | TS1835 | info | cpu_launches_serialized | numba's workqueue threading layer is in use, so compiled CPU kernels called from several threads run one at a time (warning `CpuThreadingNote`); same bits |
 | TS1875 | error | cached_decoder_not_trainer_decode | a policy invariant compile of a cached decoder whose recurrent layers were imported in decode mode 'fast' (they sum from the running state); import with decode='trainer' |
 | TS1890 | error | quant_format_needs_newer_gpu | an FP8 quantized kernel or quantizer on an NVIDIA GPU below sm_89 (Triton has no E4M3 type or FP8 dot there), raised by `quant.kernels` and `quant.fp8train` as `QuantKernelError`, and by `kvquant.decode_attention` for the fp8, int4 and nvfp4 caches as a `KVQuantError`, before any compile; never run in another format |
+| TS1891 | error | fp8_unit_narrow_accumulator | an FP8 GEMM a vendor library would run on a 13 fraction bit FP8 unit (sm_89 QMMA, sm_90 wgmma), raised by `quant.fp8units.require_admitted` as `FP8UnitRefused` (the cuBLASLt arm of `lpgemm` recipe `fp8_hybrid`) before it runs; the message quotes the probe record (decision D6) |
+| TS1892 | error | fp8_unit_no_probe_record | the same where no probe record covers the GPU (another capability, any ROCm GPU) |
 | TS1895 | info | quant_layout_cost | an imported quantized layout is kept exactly but in a costlier form than its file (e.g. one scale and zero per weight for strided HQQ groups); values exact (truestar.quant) |
 | TS1896 | error | qat_unsupported | quantization aware training cannot fake quantize this: a format outside the QAT formats, an input width not a multiple of the group, or no Linear matched |
 | TS1897 | error | qat_convert_mismatch | a converted QAT weight differs from the fake quantized weight the forward used: a Truestar bug |
@@ -1083,6 +1103,33 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1962 | warning | bound_growth_exceeds_claim | `truestar.slopecheck`: a stated error bound exceeded at some K, or the observed error growing faster in K than the bound claims |
 | TS1990 | error | certify_runs_differ | the runs of a bit equality certificate gave different output bits on the same machine and inputs |
 | TS1991 | error | certificate_mismatch | a rerun's output bits differ from a bit equality certificate; environment and kernel version changes are listed |
+| TS2140 | error | declared_range_can_overflow | `truestar range --declare`: for an input inside the declared ranges a value can pass the target's largest finite value; the op, module, line, bound and margin are named |
+| TS2141 | warning | declared_range_unproven | `truestar range --declare`: an op has no interval rule, so the values from it on are not proved; the op is named |
+| TS2142 | error | declared_range_invalid | the input range declaration is not usable (schema, a missing float input, min above max, a non finite end) |
+| TS2143 | error | rounding_model_unavailable | `truestar bounds export` cannot export a rounding model (not compiled for the CPU, an unbound size) |
+| TS2144 | error | rounding_model_replay_mismatch | the exported rounding model does not reproduce the compiled bits, or contradicts the SEMANTICS.md rule it names: a Truestar bug |
+| TS2145 | error | certified_interval_violated | `truestar bounds certify`: a compiled output lies outside its exact interval: a Truestar bug |
+| TS2146 | error | certify_unsupported | `truestar bounds certify` takes a float32 Linear and ReLU network with one input and one output |
+| TS2147 | warning | slope_exceeds_claim | `truestar bounds slopes`: an observed error grows faster than the claimed exponent or passes the stated bound |
+| TS2100 | info | selftest_case_passed | a `truestar selftest` case is within its bound of float64 and has the bits shipped with this version (docs/SELFTEST.md) |
+| TS2101 | error | selftest_bits_differ | an exact tier selftest case gave other bits than the shipped hash, or two calls differ |
+| TS2102 | error | selftest_case_failed | a selftest case is beyond its bound, refused, raised or not verified |
+| TS2103 | info | selftest_platform_bits | a bounded tier selftest case (C math library) is within bound with other bits than shipped; recorded, not failed |
+| TS2104 | warning | selftest_changed_since_record | compared with `--against`, a case changed bits or status; an exact case fails the run |
+| TS2105 | error | selftest_record_invalid | the `--against` record is not a selftest record or fails its seal |
+| TS2200 | error | qualkit_requirement_failed | `truestar selftest --kit`: a requirement's listed test failed or one of its selftest cases did not pass (docs/QUALIFICATION.md) |
+| TS2201 | info | qualkit_requirement_owed | a requirement is not claimed on this device in this version; the kit row gives the reason |
+| TS2202 | warning | qualkit_requirement_not_run | a requirement's tests were not run (no `--tests` checkout) or were skipped |
+| TS2203 | error | qualkit_test_missing | a test the requirements name does not exist in the `--tests` checkout |
+| TS2204 | info | selftest_stack_unchanged | `truestar selftest --on-change`: same stack fingerprint as the last passing run kept; not run again |
+| TS2205 | error | qualkit_requirements_invalid | the requirements document is not a valid `truestar.requirements/1` file |
+
+`truestar selftest --kit DIR` exits 0 when the kit verdict is `all_met` or `incomplete`, 1 when
+`failed`, 2 when the selftest record given with `--selftest` fails its seal. `--format json` prints
+`kit.json` (schema `truestar.qualkit/1`: `requirements` rows with `id`, `status` = `met`, `failed`,
+`not_run` or `owed`, `code`, `detail`, `tests`, `selftest`; `counts`; `verdict`; `seal`).
+`truestar selftest --on-change --format json` prints `{"code": "TS2204", "ran": false, ...}` when it
+does not run, else the record as without the flag.
 
 ## LoRA and QLoRA (added 2026-11-24)
 
@@ -1431,7 +1478,27 @@ Refusals of the kernel language, quantized kernels, the conform writers and IR p
 | TS2243 | error | changepack_seal_invalid | a change pack manifest's digest or signature does not verify (edited, wrong key or another scheme) |
 | TS2270 | error | logit_bound_no_attention | truestar.logitbound found no attention layer it can read in the model |
 | TS2271 | error | error_budget_unmet | truestar.errbudget found no format plan within the error budget on every batch set |
+| TS2280 | error | function_bound_not_proven | the derivation of a round once function pair's bound could not prove one step (an exactness or range condition), raised as `truestar.kernel.pairbound.NotProven` (docs/ROUND_ONCE.md) |
+| TS2281 | error | simulated_collective_mismatch | the all reduce schedule simulator found ranks asking for different collectives, or one the simulated communicator lacks, raised as `truestar.parallel.schedsim.CollectiveMismatch` (docs/PARALLEL.md) |
 | TS2272 | error | tensor_dump_invalid | a tensor dump for firstdiff or prefixcheck has an unknown extension or lacks its logits or logprobs entry |
+| TS2300 | error | live_twin_mismatch | the twin execution of a live checked call gave other output bits; under refuse nothing is returned |
+| TS2301 | error | live_lane_fenced | a live check reached its strikes and refuses every call until reset() |
+| TS2302 | error | live_inputs_mutated | the primary call of a live check changed its inputs; pass clone_inputs=True |
+| TS2303 | error | live_tree_unsupported | a value in a live checked tree has no defined bits |
+| TS2304 | warning | live_alarm | under on_mismatch=alarm a twin gave other bits; the primary result was returned |
+| TS2305 | error | lockstep_mismatch | lockstep lanes gave different output digests at a step; names the agreeing groups |
+| TS2306 | error | live_policy_invalid | a live check or lockstep setting is out of range |
+| TS2310 | error | gemm_checksum_breach | `TRUESTAR_CHECKSUMS`: a GEMM output row or column sum differs from the sum computed from its operands by more than the derived tolerance; the result is not returned (docs/CHECKSUMS.md) |
+| TS2311 | error | softmax_tripwire | `TRUESTAR_CHECKSUMS`: a softmax output row breaks an invariant every correct softmax keeps (a stray NaN, an infinite or negative value, a row sum off its bound) |
+| TS2312 | error | layer_norm_tripwire | `TRUESTAR_CHECKSUMS`: a layer norm output element is further from the float64 recomputation than the derived bound, or is not finite |
+| TS2313 | error | checksums_switch_invalid | `TRUESTAR_CHECKSUMS` is not off, gemm, tripwires or all, or is on while a CUDA graph is captured |
+| TS2400 | error | kernelset_mismatch | this install's kernel set ID (its bit deciding code) is not the recorded one |
+| TS2401 | error | bit_setting_refused | the strict kernel set gate found a bit affecting switch set to a non default value |
+| TS2402 | error | unknown_setting_refused | the strict kernel set gate found a TRUESTAR_ name no switch table row knows |
+| TS2290 | error | dicom_unsupported | a DICOM file with compressed, color or other pixel data this path does not decode |
+| TS2291 | error | dicom_invalid | the bytes are not a well formed DICOM file, or an image attribute is missing |
+| TS2292 | error | medpath_bad_setting | a preprocessing or patch setting of the medical imaging path is out of range |
+| TS2293 | error | medpath_nonfinite_score | a score read by a label, region or box decision is NaN or infinite |
 | TS2250 | error | import_model_assertion_failed | the model's own assertion is false on the constants it reads at import; torch raises it too |
 | TS2251 | error | split_empty_selection_undefined | a selection of a program chain picked no rows and the rest of the model is not defined on none |
 | TS2252 | error | import_random_unmatched | a random op cannot be given its keyed draw (decomposed draws differ, or no keyed form) |
@@ -1442,3 +1509,55 @@ Refusals of the kernel language, quantized kernels, the conform writers and IR p
 | TS2263 | error | tolerance_reference_nondeterministic | two float64 runs of the function differ beyond rounding, so no tolerance is derived |
 | TS2264 | error | derived_close_failed | assert_derived_close: the output is further off than a correct implementation can be |
 | TS2265 | error | expert_parallel_rank_failed | an expert parallel step failed on a rank; every member raises with each rank's error |
+## Attestations and training challenges (added 2026-12-05)
+
+Signed in-toto statements in DSSE envelopes around changepack, evalcert and training challenge evidence, and sampled replay of recorded training steps (docs/ATTEST.md). `truestar attest verify` exits 1 on TS2120 to TS2123 and TS2128, 2 on TS2124.
+
+Added 2026-12-06: `wrap` also takes bench results, bit certificates, bits records, kernel_diff
+manifests (`--base` for the IDENTICAL or CHANGED verdict), selftest records and qualification kits;
+`truestar attest provenance` writes a build record (SLSA build provenance v1 layout). The agent
+document of `attest verify` gains `kind` for these (`benchrow`, `bitcert`, `bitsgate`, `kernelset`,
+`selftest`, `qualkit`, `cirun`) and, for a bench result, `verdict` (QUOTABLE, PROVISIONAL or
+UNCHECKED) and `verdict_recomputed`. `attest provenance --format agent`: `written`, `signed`,
+`predicate_type`, `subject`, `builder`, `commit`; exit 2 (TS2125) when the recorded command fails.
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS2120 | error | attest_signature_invalid | No signature of the DSSE envelope verifies under the trusted Ed25519 key over the pre authentication encoding of its payload type and payload: the payload or payload type was edited, or another key signed it. |
+| TS2121 | error | attest_wrong_payload_type | The envelope is validly signed but its payloadType is not application/vnd.in-toto+json, so its payload is not read as an in-toto statement. |
+| TS2122 | error | attest_wrong_predicate_type | The signed payload is not an in-toto Statement v1, or its predicateType is not one of Truestar's (or not the one asked for). |
+| TS2123 | error | attest_subject_mismatch | A subject file of the statement is missing under the root directory, has no sha256 digest, or its bytes hash to another sha256 than the statement says. |
+| TS2124 | error | attest_malformed | The envelope, statement or key cannot be read: not JSON, missing fields, bad base64, a subject name that leaves the root directory, or a key that is not Ed25519 in a form attest reads. |
+| TS2125 | error | attest_nothing_to_wrap | attest wrap was given a document that is not a changepack manifest, evalcert certificate or training challenge report, an artifact that is not a file or lies outside the root, or no subject at all; nothing was written. |
+| TS2126 | error | challenge_step_failed | A training step a challenge selected did not replay to its recorded loss, gradient norm or state bits (or the rewind to it stopped at an earlier step that did not). |
+| TS2127 | error | challenge_bad_request | A training challenge cannot be posed as asked: no recorded step, k above the step count without replacement, a miss target or bad fraction out of range, or a malformed journal head. |
+| TS2128 | error | attest_predicate_inconsistent | The signed predicate's own evidence does not hold together: the changepack manifest fails its digest, the evalcert certificate_id does not match, or a challenge report's selected steps, verdict or miss probability are not what its journal head and parameters give. |
+| TS2129 | error | challenge_journal_changed | The training journal's chained hash is not the head the prover committed: the record changed after the commitment, so the challenge is refused before any replay. |
+
+## Projection check codes (added 2026-12-05)
+
+| code | severity | name | meaning |
+|---|---|---|---|
+| TS2130 | error | projection_fault | A later call projection check (TRUESTAR_VERIFY=first+project) of a matmul or linear found a residual C r - A (B r) larger than any correct evaluation in the working precision can leave, summing in any order; the result was not returned (docs/GEMM_VERIFY.md). |
+| TS2131 | error | recompute_digest_mismatch | On a later call under TRUESTAR_VERIFY=first+project, a value recomputed under recompute= has another digest than the stored value it replaces; the result was not returned. |
+
+## Verifier bounds and declared ranges (added 2026-12-05)
+
+`truestar bounds export|certify|slopes ... --format agent` and `truestar range ... --declare
+RANGES.json --format agent` print one JSON document with the usual envelope (`schema_version`,
+`tool`, `command` `bounds export`, `bounds certify`, `bounds slopes` or `range --declare`, `status`,
+`exit_code`, `codes`, `issues`, `next_actions`), see docs/VERIFIER_BOUNDS.md:
+
+* `bounds export`: `output` (the written file), `schema` (`truestar.rounding_model`),
+  `model_schema_version`, `emulation`, `rule_checks` (counts per verdict), `replay` (`ran`,
+  `elements`, `bit_equal`, `max_ulps`) and `steps` (ops, rule ids, formula per step).
+* `bounds certify`: `eps`, `rows` (per centre: class, radius per model, widths per eps), `samples`,
+  `outside`, `generic_outside`, `bit_exact_at_0` and `boundary` (near boundary points with the radius
+  per model).
+* `bounds slopes`: `results` (per claim and input kind: `Ks`, `errors`, `slope`, `exponent`,
+  `within`, `over_bound`, `premise`).
+* `range --declare`: `proof` (`status` proved or refused, `target`, `code`, `message`, `scope`,
+  `op`, `value`, `module`, `source`, `bound`, `max`, `headroom_bits`, `declared`, `unproven`).
+
+Exit codes follow the table above: 0 replayed, certified, within or proved; 1 a finding (TS2140,
+TS2141, TS2144, TS2145, TS2147); 2 a usage error (TS020, TS021, TS2142, TS2143, TS2146).

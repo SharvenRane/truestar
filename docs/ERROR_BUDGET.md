@@ -57,7 +57,7 @@ with the outlier layer kept in bf16 or fp8 and the two others in fp4, cheaper th
 cost proxy; an fp16 overflow that turns into NaN through a LayerNorm is an infinite error, never a
 certified plan.
 
-## Real model (SmolLM2 135M, 210 Linear units, OVH CPU, 11-30)
+## Real model (SmolLM2 135M, 210 Linear units, Linux server CPU, 11-30)
 
 Splits of 32 token sequences of the repo docs: calibration 2, validation 6, test 4. Data:
 `docs/data/errbudget/errbudget_smollm135_v2.log` and `.json` (v1, 2 validation sequences and no

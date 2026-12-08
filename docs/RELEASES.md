@@ -18,7 +18,7 @@ named as examples; reporting duties from 2026-09-11, full application 2027-12-11
 sources, market research round 2). Nothing in it requires bit equality; the manifest and
 certificate answer the audit question "can an independent reviewer reconstruct this result".
 
-## Measured (2026-11-30, OVH Linux server, Python 3.12)
+## Measured (2026-11-30, 16 core Linux server, Python 3.12)
 
 * SBOM of a fresh venv with the head wheel (0.2.1) and torch 2.15.0+cpu: 12 components (truestar
   0.2.1, torch, numpy, sympy and their dependencies), 2.6 s; two runs gave byte identical files

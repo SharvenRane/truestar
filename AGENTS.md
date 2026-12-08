@@ -8,8 +8,9 @@ that change.
 
 ## Contract, every command
 
-* Add `--format agent`: stdout holds exactly one JSON document, even on errors. `schema_version` is 1
-  and only changes when a field is removed or changes meaning; ignore fields you do not know.
+* Add `--format agent` (or set `TRUESTAR_FORMAT=agent` once): stdout holds exactly one JSON document,
+  even on errors. `schema_version` is 1 and only changes when a field is removed or changes meaning;
+  ignore fields you do not know.
 * Act on `next_actions` in order: each has `kind`, `description`, `command` (shell, or null) and
   sometimes `file` and `line`. Schema: [docs/AGENT_INTERFACE.md](docs/AGENT_INTERFACE.md).
 * Exit 0 ok or match, 1 a finding, 2 usage error or refusal.
@@ -71,6 +72,7 @@ forward arguments); `get_kwargs()` is optional. Examples for every command are i
 | is a kernel right on every input | `truestar kernel ref.py cand.py --format agent` |
 | does a parallel layout compute the single device step | `truestar parallel model.py --layout tp=2,dp=2 --format agent` |
 | does a deployed .onnx, .tflite, .pte or .tstar file compute the model | `truestar conform model.py model.onnx --format agent` |
+| is signed evidence (changepack, evalcert, training challenge) from the trusted key, and are its files the attested ones | `truestar attest verify before.dsse.json --pubkey signer.pub --format agent` (written by `truestar attest wrap`; [docs/ATTEST.md](docs/ATTEST.md)) |
 
 A check finding (TS010) comes with the blamed module, its source line, the ATen op and a `diagnosis`:
 `ill_conditioned_formula` means no kernel is wrong and the user's math loses its digits (next action
@@ -96,6 +98,13 @@ with `cpu` (the control) before reporting a bug.
 * Tests: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider`; add `-m "not slow"` while iterating.
 * A refactor that should not change any kernel: `PYTHONPATH=src python scripts/kernel_diff.py compare
   <base ref>` must print IDENTICAL.
+* Every commit subject ends with a bits marker: ` [bits same]`, or ` [bits changed <digest>]` with the
+  digest of `python scripts/bits_line.py digest` (the kernel_diff core set digest after the commit). It is
+  not a trailer; commit messages here carry no trailers. CI (`.github/workflows/bits-line.yml`) checks the
+  markers against the built digests of the base and the head. The digest is built only in the canonical
+  environment (`pip install -r scripts/kernel_set_env.txt`, torch and torchvision from the PyTorch CPU
+  index) over all programs of `scripts/kernel_set_programs.txt`; anywhere else `digest` refuses (exit 2),
+  it never prints a digest of a smaller set. A commit that adds or removes a core program updates that list.
 * Read docs/QUALITY_BAR.md before adding a feature: no false alarm, no silent fallback.
 * Never put code, data or weights from a private source into this repo.
 * Docs show only commands that run today; tests/test_examples.py runs every example.

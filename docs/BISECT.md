@@ -102,7 +102,7 @@ failing points separate the last good from the first bad one, the result says so
 * `bisect` over 6 commits with the change planted in the fourth: names that commit and its
   subject, the tensor `l2`, in at most 5 runs.
 
-## Measured across vendors (G14, commit 49596184)
+## Measured across vendors (one laptop, commit 49596184)
 
 `examples/migrate/encoder.py` (the day one two layer causal transformer, portable weights and
 inputs, float32), `bits record` on the RTX 5060 Laptop, `bits check` on the Radeon 780M:
@@ -118,7 +118,7 @@ vendor holds on the other with Truestar, and the eager fingerprint cannot be use
 Raw: [data/edge/](data/edge/firstdiff_eager_rtx5060_vs_radeon780m.json)
 (`bits_check_*_rtx5060_on_radeon780m.json`, `firstdiff_eager_rtx5060_vs_radeon780m.json`).
 
-## Measured across torch versions (OVH CPU, 2026-11-30, commit 7e7cc2c1)
+## Measured across torch versions (16 core Linux server, CPU, 2026-11-30, commit 7e7cc2c1)
 
 `truestar bisect --pythons` over four environments, torch 2.5.1, 2.8.0, 2.11.0 and 2.15.0 (CPU
 wheels, Python 3.12), with a seeded two block transformer that dumps every module output

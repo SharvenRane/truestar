@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .. import pytree
+from .._tb import boundary
 from ..ir import reference
 from ..ir.core import Builder, Program, ShapeError, TensorType
 from .errors import FrontendError, FrontendShapeError, InputError, UnsupportedConstructError
@@ -625,6 +626,7 @@ class NativeFunction:
         """The random sites of the default specialization (``fn/dropout#0`` and so on)."""
         return self.specialize().sites
 
+    @boundary
     def __call__(self, *args, **kwargs):
         if _SOURCE_MODE[0]:
             return self.python(*args, **kwargs)
@@ -711,6 +713,7 @@ class NativeFunction:
             return f"<truestar.native {self.name} (not compiled)>"
 
 
+@boundary
 def native(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = None,
            executor: Optional[Executor] = None, eager: bool = True, seed: int = 0):
     """Compile a typed Python function to Truestar IR from its source.
@@ -771,6 +774,7 @@ def native(fn=None, *, dims: Optional[Dict[str, Tuple[int, Optional[int]]]] = No
         except InputError:
             pass
     """
+    @boundary
     def wrap(f):
         return NativeFunction(f, dims=dims, executor=executor, eager=eager, seed=seed)
     return wrap(fn) if fn is not None else wrap
@@ -855,6 +859,7 @@ class GradFunction:
         c = self.fn.specialize(**static)
         return self._prepared(c, self.fn._key({**self.fn._default_static(), **static}))[0]
 
+    @boundary
     def __call__(self, *args, **kwargs):
         fn = self.fn
         bound = fn.py_signature.bind(*args, **kwargs)
@@ -881,6 +886,7 @@ class GradFunction:
         return value, (grads[0] if self.single else tuple(grads))
 
 
+@boundary
 def grad(fn: "NativeFunction", wrt, loop_memory: str = "auto") -> GradFunction:
     """Gradients of a native function's scalar result: ``value, g = truestar.grad(loss, wrt="params")(...)``.
 
@@ -965,6 +971,7 @@ class ValueAndGrad:
         """
         return self.grad_fn.program(**static)
 
+    @boundary
     def __call__(self, *args, **kwargs):
         value, grads = self.grad_fn(*args, **kwargs)
         if self.has_aux:
@@ -976,6 +983,7 @@ class ValueAndGrad:
         return value, grads
 
 
+@boundary
 def value_and_grad(fn: "NativeFunction", wrt, has_aux: bool = False, loop_memory: str = "auto") -> ValueAndGrad:
     """``loss, g = truestar.value_and_grad(f, wrt="p")(...)``; with ``has_aux=True``,
     ``(loss, aux), g = ...`` (see ``ValueAndGrad``).

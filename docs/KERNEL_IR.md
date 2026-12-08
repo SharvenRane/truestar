@@ -500,7 +500,7 @@ been timed yet.
 * **Run to run:** every Truestar kernel gives the same bits for the same inputs, shapes and launch
   config. No kernel uses atomics; split K adds its partials in a fixed order in a second kernel.
   And in either mode the launch config itself never follows a timing where it could change bits
-  (since 2026-12-03, R21-H4), so the same program, inputs, options, GPU model, driver and versions
+  (since 2026-12-03), so the same program, inputs, options, GPU model, driver and versions
   of Truestar, Triton and PyTorch give the same bits in every process, with the tune cache cold,
   warm, cleared or written by an older version, and with tuning on or off:
   * a search times only the default and configs that differ from it in order free parameters
@@ -685,6 +685,12 @@ been timed yet.
 reductions whose float32 bits do not depend on the order, block size, split or SM count, so such a
 kernel is tuned even in deterministic mode. About 1.3x to 2x slower per sum. Contractions and
 attention keep ordered sums. Details and measurements: docs/ORDER_FREE_SUM.md.
+
+`K.binned_sum(axis, body)` (IR op `bsum`) and `compile(..., order_free="binned")` (2026-12-05) are
+the binned variant: one pass with no anchor, the exact sum of the float32 terms rounded once, and a
+mergeable int64 state. Its bits differ from `osum` in general, so it is opt in and never replaces
+it. Generated for `cpu`, `cuda` and `rocm`; Metal refuses it (TS1083). Same document, section
+"Binned variant".
 
 ### Round once elementwise math (2026-11-24)
 

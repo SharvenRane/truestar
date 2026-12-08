@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -39,7 +40,7 @@ from .agreement import (LayerBlame, PairAgreement, RunLogits, agreement_matrix, 
 # Extra outputs per model. Each tap is one more tensor per input to download and one more
 # point where the compiler must materialize a tensor it might otherwise fuse away, so keep it small.
 MAX_TAPS = 12
-CACHE_VERSION = 1
+CACHE_VERSION = 2     # 2: the key holds each module's forward code and the traced graph (DUET-529)
 DEFAULT_DEVICES = ("Samsung Galaxy S24 (Family)", "Samsung Galaxy S25 (Family)")
 
 
@@ -50,12 +51,38 @@ def _h() -> "hashlib._Hash":
     return hashlib.sha256()
 
 
+def _forward_code(model: nn.Module) -> str:
+    """The forward code of every module class in ``model`` (source, else its bytecode), so two
+    models with the same name, repr and weights but a different forward get different keys."""
+    parts = []
+    for name, m in model.named_modules():
+        fwd = getattr(type(m), "forward", None)
+        try:
+            code = inspect.getsource(fwd)
+        except (OSError, TypeError):
+            co = getattr(fwd, "__code__", None)
+            code = repr((co.co_code, co.co_consts, co.co_names)) if co is not None else repr(fwd)
+        parts.append(f"{name}|{type(m).__module__}.{type(m).__qualname__}|{code}")
+    return "\n".join(parts)
+
+
 def model_fingerprint(model: nn.Module, specs: Dict[str, Tuple[Tuple[int, ...], str]],
-                      extra: str = "") -> str:
-    """Stable hash of what the compiler sees: structure, every tensor's bytes, the input specs."""
+                      extra: str = "", graph: Any = None) -> str:
+    """Stable hash of what the compiler sees: structure, the forward code of every module, the
+    traced graph when given (``graph``: the torch.jit trace that is uploaded), every tensor's bytes
+    and the input specs. Until 0.4 the forward was not in the key, so a model whose forward changed
+    with its name and weights kept reused the old compile and its outputs (DUET-529)."""
     h = _h()
     h.update(f"v{CACHE_VERSION}|{type(model).__module__}.{type(model).__qualname__}|".encode())
     h.update(repr(model).encode())
+    h.update(_forward_code(model).encode())
+    if graph is not None:
+        g = getattr(graph, "inlined_graph", None)
+        text = str(g if g is not None else graph)
+        # each trace of one class gets a new mangled class name, and lines carry source paths
+        text = re.sub(r"___torch_mangle_\d+\.", "", text)
+        text = re.sub(r" # [^\n]*", "", text)
+        h.update(text.encode())
     for k, v in sorted(model.state_dict().items()):
         t = v.detach().cpu().contiguous()
         h.update(f"|{k}|{t.dtype}|{tuple(t.shape)}|".encode())
@@ -523,7 +550,7 @@ def onnx_and_quantized(sess: HubSession, model: nn.Module, calib_x: torch.Tensor
     """(float ONNX model, w8a8 QDQ ONNX model, job ids). Cached."""
     base, traced = _trace(model, calib_x)
     specs = _specs([calib_x])
-    fp = model_fingerprint(base, specs, tag)
+    fp = model_fingerprint(base, specs, tag, graph=traced)
     onnx_model = sess.compile(traced, fp, device, "--target_runtime onnx", input_specs=specs,
                               name=f"truestar-onnx{tag}")
     calib_entries = _entries(calib_x)
@@ -639,7 +666,7 @@ def int8_agreement_study(model: nn.Module, x: torch.Tensor, labels: torch.Tensor
 
     if float_units:
         base, traced = _trace(model, x)
-        fkey = model_fingerprint(base, _specs([x]))
+        fkey = model_fingerprint(base, _specs([x]), graph=traced)
         for device, unit in float_units:
             target = sess.compile(traced, fkey, devices[0], "--target_runtime tflite",
                                   input_specs=_specs([x]), name="truestar-float-tflite")
@@ -735,7 +762,7 @@ def layer_blame_study(model: nn.Module, x: torch.Tensor, taps: Optional[Sequence
         src, src_key, specs = q, "qmodel:" + _id(q, "model_id", "id"), None
     else:
         base, traced = _trace(wrapped, x)
-        src, src_key, specs = traced, model_fingerprint(base, _specs([x]), tag), _specs([x])
+        src, src_key, specs = traced, model_fingerprint(base, _specs([x]), tag, graph=traced), _specs([x])
     target = sess.compile(src, src_key, device, "--target_runtime tflite", input_specs=specs,
                           name="truestar-taps-tflite")
     jobs["tflite_compile"] = sess.job_id_for("compile", src_key, device, "--target_runtime tflite") or ""

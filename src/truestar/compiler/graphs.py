@@ -124,6 +124,7 @@ def _getenv(name: str):
 
 
 _NO_SAMPLE = (None, "", "0", "0.0", b"", b"0", b"0.0")
+_NO_CHECKSUMS = (None, "", "0", "off", "OFF", "no", "false", b"", b"0", b"off", b"OFF", b"no", b"false")
 
 VERDICT_COPY_MAX = 4        # up to this many one byte index verdicts are copied to the host one by one
 
@@ -277,6 +278,10 @@ class GraphedProgram:
         if _getenv("TRUESTAR_VERIFY_SAMPLE") not in _NO_SAMPLE:
             raise HostSyncError("[TS800] graphed(): TRUESTAR_VERIFY_SAMPLE samples later calls for a projection "
                                 "check on the host; a CUDA graph replays without checks. Unset it to replay.", code="TS800")
+        if _getenv("TRUESTAR_CHECKSUMS") not in _NO_CHECKSUMS:
+            raise HostSyncError("[TS800] graphed(): TRUESTAR_CHECKSUMS checks every later call's GEMM, softmax and "
+                                "layer norm outputs; a CUDA graph replays without checks. Unset it to replay.",
+                                code="TS800")
         if cp.follows_tf32 or cp.follows_deterministic:
             want = cp._wanted(cp.opts)
             o = cp.opts

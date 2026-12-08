@@ -236,7 +236,7 @@ class PolicyModel:
 
     def generate(self, params, prompts: Sequence, steps: int, temperature: float = 1.0, top_k: int = 0,
                  top_p: float = 1.0, seed: int = 0, chunk: int = 0, eos: Optional[int] = None,
-                 version: Optional[PolicyVersion] = None) -> List[Rollout]:
+                 version: Optional[PolicyVersion] = None, logits_out: Optional[dict] = None) -> List[Rollout]:
         """Sample ``steps`` tokens after each prompt, rows in lockstep.
 
         Args:
@@ -250,6 +250,8 @@ class PolicyModel:
             chunk: prefill in pieces of this many slots, default 0 (one call).
             eos: optional token id that ends a row.
             version: the PolicyVersion of ``params``, tagged on every rollout.
+            logits_out: optional dict; entry b becomes the list of the logits [V] row b's tokens were
+                drawn from, on the host (``truestar rlpair --rollout`` checks them on another machine).
         Returns:
             one Rollout per prompt.
         """
@@ -263,6 +265,8 @@ class PolicyModel:
             lp = SP.policy_logprobs(x[None, :], [t], temperature if temperature > 0 else 1.0,
                                     None if m is None else m[None, :])[0]
             info.setdefault(b, []).append((t, lp, m))
+            if logits_out is not None:
+                logits_out.setdefault(b, []).append(lg)
             return t
 
         res = self._run(params, prompts, [steps] * len(prompts), pick, chunk, eos=eos)

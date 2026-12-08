@@ -1,7 +1,7 @@
 # Training spikes: float64 shadow and `truestar replay`
 
 First written 2026-11-24. Ledger row P35 (docs/QUALITY_BAR.md), research
-item R9 in `<research>/PAIN_RESEARCH_3.md`.
+item R9 in the unpublished research notes.
 
 When a run spikes, teams spend days deciding between bad data, the optimizer and numerics. The
 standard response (PaLM rewound about 100 steps and skipped 200 to 500 batches, about 20 times) hides

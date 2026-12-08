@@ -18,6 +18,8 @@ import json
 import os
 import sys
 
+from .._commands import REPRO_DIR
+
 EXIT_USAGE = 2
 
 
@@ -35,7 +37,7 @@ def add_parser(sub) -> None:
     f.add_argument("--format", choices=("text", "json", "agent"), default="text",
                    help="text: a report for people; json: the report as JSON; agent: one JSON document")
     f.add_argument("--json", dest="json_path", help="also write the full JSON report here")
-    f.add_argument("--repro-dir", default="truestar_repro", help="where repros are written")
+    f.add_argument("--repro-dir", default=REPRO_DIR, help="where repros are written")
     f.add_argument("--reps", type=int, default=20, help="timed forward runs for the cost (0: skip)")
     f.add_argument("--int8", action="store_true",
                    help="precision remedy: fewest layers kept in float for simulated INT8")

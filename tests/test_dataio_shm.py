@@ -147,7 +147,12 @@ def test_no_segment_left_after_close_or_a_dead_worker(tmp_path):
         list(ld)
     assert e.value.code == "TS1384" and "died" in str(e.value)
     assert ld._pool is None and ld._ring is None
-    want = _digest(Loader(src, 16, seed=7).batches(ld.epoch))
+    # only one worker dies (the first to make the marker); the other can hand over batch 0 before the
+    # broken pool is seen, and the loader then resumes after it (exact resume). So the reference is the
+    # epoch from the position the failed iteration reached, not always from batch 0 (CI ubuntu 3.10 slice 6,
+    # 2026-12-08: the full epoch digest against a resumed iteration).
+    skip = ld.position // 16
+    want = _digest(list(Loader(src, 16, seed=7).batches(ld.epoch))[skip:])
     assert _digest(ld) == want               # the next iteration starts new workers
     names = ld._ring.names()
     ld.close()

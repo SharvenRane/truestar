@@ -841,7 +841,8 @@ function: `fingerprint()`
 The numerics relevant environment of this process.
 
 Returns:
-    A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy and driver versions, the GPU,
+    A flat dict: Python, platform, torch, CUDA, HIP, cuDNN, Triton, NumPy, JAX, jaxlib, JAX plugin
+    and driver versions, the GPU,
     the torch precision and algorithm flags, and a few environment variables (None where not set or
     not available).
 Example:

@@ -97,7 +97,7 @@ deterministic rest (saturation, a zero block scale, the rounding of the quotient
    check that every element took the nearest format value.
 2. Kernel bar: the emulated GEMM against the float64 product of the operands it decoded,
    |y - ref_q| <= (u_out + 2^-24) |ref_q| + 2 gamma_64(K + nb + 4) S + floor_out, with S the product
-   of absolute values. Rigorous; a correct step uses up to one output rounding of it (0.997 measured: <research>/reports/fp4train_pc_40b2af30.log line 8, recipe row nvfp4_norht, column bar_ker);
+   of absolute values. Rigorous; a correct step uses up to one output rounding of it (0.997 measured on the development PC, recipe row nvfp4_norht, column bar_ker);
    an output off by 4 roundings (2^-6 relative in bfloat16) is refused.
 3. Format bar, the derived error bar: against the float64 product of the unquantized operands. For
    C = A B^T, with c_k the other operand's unquantized value:
@@ -180,7 +180,7 @@ Claims with a fail before / pass after test:
 | the rotation lowers MXFP4 weight gradient error on heavy tails | Student t (2 dof), 6 seeds: relative error 0.199 with, 0.227 without |
 | the bar has no false alarm | 12 first steps (3 shapes, heavy tails on half) per FP4 recipe, and the aligned repeated value case at K 256 to 16384, all at most 1 |
 | a resumed run is bitwise equal | 3 steps, save, load, 3 more: the same weights as 6 steps straight |
-| CPU and CUDA give the same bits | nvfp4 and mxfp4 layer outputs and both gradients equal, G14 RTX 5060 |
+| CPU and CUDA give the same bits | nvfp4 and mxfp4 layer outputs and both gradients equal, RTX 5060 Laptop |
 
 Rotation default: ON for both formats (maintainer decision 11-30, the paper's recipe; the NVFP4
 end to end difference below, 1.065 with and 1.059 without, is one run and within noise).
@@ -192,7 +192,7 @@ at 12B scale, which this run cannot test.
 
 End to end recipe (`scripts/fp4train_recipe.py`, 600 steps, batch 256, MLP 64 -> 256 -> 256 -> 16,
 head in bfloat16, same batches per row; loss = 10 step mean; eval on 2048 held out samples), PC RTX
-5070 Ti, CUDA, commit 40b2af30 (losses, accuracy and hashes identical to the G14 RTX 5060 run on
+5070 Ti, CUDA, commit 40b2af30 (losses, accuracy and hashes identical to the RTX 5060 Laptop run on
 55c0a788; only the format bar column moved with the review 03 bar):
 
 | row | loss@0 | loss@150 | loss@300 | loss@599 | eval loss | eval acc | vs bf16 | first step format bar | reruns |
@@ -205,7 +205,7 @@ head in bfloat16, same batches per row; loss = 10 step mean; eval on 2048 held o
 | mxfp4 | 2.768 | 0.852 | 0.842 | 0.788 | 0.756 | 0.726 | 1.084 | 0.572 | bitwise equal |
 | mxfp4, no rotation | 2.768 | 0.855 | 0.850 | 0.800 | 0.765 | 0.723 | 1.097 | 0.572 | |
 
-CPU (OVH, 2 threads, commit 55c0a788): the same 600 step run passes the same conditions in `tests/test_fp4train_recipe.py` (every row learns, quantized rows within 1.5x of bf16, first step bars at most 1, NVFP4 and MXFP4 reruns bitwise equal); OVH tests on this commit: 51 passed, 3 CUDA tests skipped.
+CPU (16 core Linux server, 2 threads, commit 55c0a788): the same 600 step run passes the same conditions in `tests/test_fp4train_recipe.py` (every row learns, quantized rows within 1.5x of bf16, first step bars at most 1, NVFP4 and MXFP4 reruns bitwise equal); Linux server tests on this commit: 51 passed, 3 CUDA tests skipped.
 
 Wall time (provisional, emulation): 12 to 19 s per FP4 row of 600 steps on either GPU, about 1 s bf16.
 `python scripts/fp4_recipe.py --out r.json` runs the same rows and exits 0 on pass.

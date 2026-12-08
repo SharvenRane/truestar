@@ -76,7 +76,15 @@ def check_speed_section(text, root):
                 assert "PROVISIONAL" in f.read()
     for lab in labels:
         d = os.path.join(root, "results", "bench", lab)
-        for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        # a supplement published inside a pass folder (benchspec --publish <pass>/<sub>) ships too, so
+        # every file below the folder is read, and a supplement's INDEX.json must be all QUOTABLE as well
+        names = sorted(os.path.relpath(os.path.join(w, f), d).replace(os.sep, "/")
+                       for w, _, fs in os.walk(d) for f in fs) if os.path.isdir(d) else []
+        for name in names:
+            if name.endswith("/INDEX.json") and not lab.endswith("_provisional"):
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    sub = json.load(f)
+                assert sub["files"] and all(x["verdict"] == "QUOTABLE" for x in sub["files"]), (lab, name)
             with open(os.path.join(d, name), encoding="utf-8", errors="replace") as f:
                 body = f.read()
             m = _LOCAL_PATH.search(body)
@@ -142,7 +150,7 @@ def test_a_published_pass_ships_without_local_paths(tmp_path):
     with pytest.raises(AssertionError, match="row.json"):
         check_speed_section(_FIXTURE_README, str(tmp_path))
     # a local path written into the folder after publish is caught too
-    (folder / "INDEX.md").write_text("see E:/cache/x\n", encoding="utf-8")
+    (folder / "INDEX.md").write_text("see " + "E:" + "/cache/x\n", encoding="utf-8")
     idx["files"][0]["verdict"] = "QUOTABLE"
     (folder / "INDEX.json").write_text(json.dumps(idx), encoding="utf-8")
     with pytest.raises(AssertionError, match="holds a local path"):

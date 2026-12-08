@@ -164,6 +164,11 @@ class Diff:
         return f"error {self.rel_err:.2e} vs threshold {threshold:.1e}"
 
 
+def _sizes(d: torch.Tensor, b: torch.Tensor):
+    """(d, b) for _local: complex values by their modulus, so each element is judged on |d| / |b|."""
+    return (d.abs(), b.abs()) if d.is_complex() or b.is_complex() else (d, b)
+
+
 def _local(d: torch.Tensor, b: torch.Tensor):
     """(worst element or slice error against its own magnitude, where it is). d and b are float64
     with every non finite place already set to zero."""
@@ -223,8 +228,11 @@ def diff_tensors(actual: torch.Tensor, reference: torch.Tensor, local: bool = Tr
         same = bool(torch.equal(actual.cpu(), reference.cpu().to(actual.dtype)))
         return Diff(0.0 if same else float("inf"), 0.0 if same else float("inf"), False, False,
                     note="" if same else "integer or boolean values differ")
-    a = actual.detach().cpu().to(torch.float64)
-    b = reference.detach().cpu().to(torch.float64)
+    # complex values compare as complex128: a cast to float64 kept the real part alone, so a
+    # complex output with every imaginary part wrong read rel_err 0 (DUET-504)
+    wide = torch.complex128 if actual.is_complex() or reference.is_complex() else torch.float64
+    a = actual.detach().cpu().to(wide)
+    b = reference.detach().cpu().to(wide)
     if a.numel() == 0:
         return Diff(0.0, 0.0, False, False)
     d = a - b
@@ -236,7 +244,7 @@ def diff_tensors(actual: torch.Tensor, reference: torch.Tensor, local: bool = Tr
             return Diff(0.0, mx, False, False)
         if den == 0.0:
             return Diff(float("inf") if num > 1e-30 else 0.0, mx, False, False)
-        loc, at = _local(d, b) if local and not d.is_complex() else (0.0, "")
+        loc, at = _local(*_sizes(d, b)) if local else (0.0, "")
         return Diff(num / den, mx, False, False, local_err=loc, local_at=at)
     fa, fb = torch.isfinite(a), torch.isfinite(b)
     nonfinite_mismatch = bool((fa != fb).any())
@@ -262,7 +270,7 @@ def diff_tensors(actual: torch.Tensor, reference: torch.Tensor, local: bool = Tr
     if den == 0.0:
         return Diff(float("inf") if num > 1e-30 else 0.0, float(d.abs().max()),
                     nonfinite_mismatch, False)
-    loc, at = _local(dm, bm) if local and not dm.is_complex() else (0.0, "")
+    loc, at = _local(*_sizes(dm, bm)) if local else (0.0, "")
     return Diff(num / den, float(d.abs().max()), nonfinite_mismatch, False,
                 local_err=loc, local_at=at)
 

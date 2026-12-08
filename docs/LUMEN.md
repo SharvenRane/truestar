@@ -375,7 +375,7 @@ whitelist, an undeclared relu or GELU).
 **Routing.** By default (since Lumen's float32 GEMM became the default, no switch) `library.run` computes a library form on
 the Lumen kernel when the operands fit: strict unless PyTorch's float32 matmul precision is TF32
 at the call, which the callers have already matched to the precision the kernel was compiled for.
-Which side runs is a fixed rule, never a timing (since 2026-12-03, R21-H4): Lumen whenever it
+Which side runs is a fixed rule, never a timing (since 2026-12-03): Lumen whenever it
 takes the operands (`library.covers`, from `gemm_f32.takes`: shapes, strides and dtypes; a base off
 the 16 byte alignment is copied to an aligned place), the Triton launch otherwise. The two sides
 give other bits, so until then the timed duel, whose winner the tune cache kept, made a program's
@@ -406,7 +406,7 @@ owner; such schedules are now refused with the reason (TS1600).
 8 x 8 block with BK = 16 uses 231 to 254 of 255 registers, no spill; 8 x 8 with BK = 32 spills
 and is not offered). The strict default is now the v2 autotune above (AUTO, measured 2026-11-29); SCONFIGS keeps the v1 schedules for the tests.
 
-**Results** (RTX 5070 Ti, clock locked at 2400 MHz, gpulock prio 0, commit a39469e, 2026-11-29,
+**Results** (RTX 5070 Ti, clock locked at 2400 MHz, exclusive GPU lock, commit a39469e, 2026-11-29,
 interleaved rounds with truestar_bench_stop, cuBLAS float32 with TF32 off as the baseline; ratio =
 cuBLAS time / Lumen time, above 1 Lumen is faster; every Lumen output passed the float64 check and
 reran bitwise; full table in reports/gemm32.md). Program rows (scripts/bench_library_flip.py at

@@ -1091,7 +1091,7 @@ process has verified (compile_cache.checked_here): what a new process starts fro
 
 ## compile
 
-function: `compile(k, backend='cuda', allow_tf32=False, tune=None, deterministic=False, checks=None, check_loads=None, library=False, order_free=False, math='default', portable_tensor_cores=False, policy_invariant=False, **hidden)`
+function: `compile(k, backend='cuda', allow_tf32=False, tune=None, deterministic=False, checks=None, check_loads=None, library=False, order_free=False, math='default', portable_tensor_cores=False, policy_invariant=False, half_tables=None, **hidden)`
 
 ```text
 Compile kernel k for backend 'cuda' (Triton), 'rocm' (Triton on an AMD GPU), 'cpu'
@@ -1115,7 +1115,7 @@ Run to run, in either mode: the same kernel, inputs (shapes, strides, dtypes, va
 GPU model, driver, Truestar, Triton and PyTorch versions give the same output bits in every
 call and every process, with the tune cache cold, warm, cleared or written by an older version,
 and with tuning on or off. No kernel uses atomics; split K adds partials in a fixed order; and
-no choice that can change bits is made by a timing (since 2026-12-03, R21-H4): tuning times
+no choice that can change bits is made by a timing (since 2026-12-03): tuning times
 only parameters that keep the summation order (triton_backend.ORDER_FREE, each pick checked
 bitwise against the default, a cached pick with another order refused), the order setting
 parameters are the default's, a rule of the shapes and the GPU's SM count, and the library
@@ -1134,6 +1134,10 @@ order_free: every sum of a row reduction kernel becomes an order free sum (osum,
 docs/ORDER_FREE_SUM.md): the same float32 bits for any block size, order, split or SM count,
 so such a kernel is tuned even when deterministic. Contractions and attention keep their sums
 (tensor core inner loops; the result's order_free dict says which way a kernel went).
+order_free="binned" rewrites them into the binned variant (bsum) instead: one pass and no
+anchor, the exact sum of the float32 terms rounded once, with other bits than osum in general
+(docs/ORDER_FREE_SUM.md, binned variant). Generated for 'cpu', 'cuda' and 'rocm'; refused on
+'metal' (TS1083). Anything else than False, True or "binned" is refused (TS1082).
 
 math: "default" (native exp, log, tanh, erf, rsqrt, sigmoid) or "round_once": each of those is
 evaluated in float64 by Truestar's own correctly rounded operation sequence and rounded once to
@@ -1143,6 +1147,15 @@ round once too, its key block row sums are exact fixed point sums and 1 / l is I
 (Triton). Refused, never silently downgraded (Metal has a round once form since 2026-11-25): an
 unknown mode (TS1090), float64 buffers (TS1091), ops without a round once form (TS1092) and a
 loop shape function without one (TS1093).
+
+half_tables (opt in, with math="round_once"): a round once function whose input is a float16
+or bfloat16 value (a load of such a buffer, or rnd_float16 / rnd_bfloat16) is read from a
+65,536 entry table built from the float64 sequence (kernel/halftable.py, docs/ROUND_ONCE.md,
+"16 bit input tables"): the same bits as without it. True or "functions": the functions alone;
+"expressions": every largest subexpression of one 16 bit value that holds a round once function
+(GELU, SiLU), its table computed by the backend's own code for it. 'cpu' (numba) and Triton
+elementwise and row kernels; the result's ``half_tables`` dict says what was tabled. Refused
+(TS2041): another backend, another math mode, an unknown mode.
 
 portable_tensor_cores: float16, bfloat16 and TF32 dot products (contraction, convolution and
 attention kernels) run as exact tensor core blocks (kernel/tcexact.py, docs/PORTABLE_TC.md):
@@ -1621,10 +1634,11 @@ Args:
 
 ### Graph.compile
 
-method: `compile(self, outputs, backend='cuda', allow_tf32=False, tune=None, math='default')`
+method: `compile(self, outputs, backend='cuda', allow_tf32=False, tune=None, math='default', half_tables=None)`
 
 ```text
-Compile every fused kernel; math="round_once" as in K.compile (docs/ROUND_ONCE.md).
+Compile every fused kernel; math="round_once" and half_tables as in K.compile
+(docs/ROUND_ONCE.md).
 
 Args:
     outputs: output name -> Tensor, or one Tensor (named "out").
@@ -1632,6 +1646,7 @@ Args:
     allow_tf32: let float32 dot products use TF32, default False.
     tune: as K.compile's tune, default None.
     math: "default" or "round_once", default "default".
+    half_tables: as K.compile's half_tables (opt in 16 bit activation tables), default None.
 
 Returns:
     a CompiledGraph.

@@ -156,7 +156,7 @@ def test_every_example_is_tested():
               "size_cliff.py", "parallel_model.py", "spike_demo.py", "precision_model.py", "nn_mlp.py",
               "nn_cnn.py", "nn_gpt.py", "llama_kvquant_decode.py", "quickstart.py", "compiled_native.py",
               "rng_keyed.py", "referee_dispute.py", "changepack_upgrade.py", "train_replay.py",
-              "evalcert_mlp.py", "exact_dp_train.py", "splice_model.py"}
+              "evalcert_mlp.py", "exact_dp_train.py", "splice_model.py", "bounds_mlp.py"}
     assert {f for f in os.listdir(EXAMPLES) if f.endswith(".py")} == tested
 
 
@@ -177,7 +177,7 @@ def test_check_blames_the_one_pass_variance(tmp_path):
     assert "first divergent op" not in p.stdout
     assert "no single ATen op was confirmed wrong for its own inputs" in p.stdout
     assert "the formula loses its digits at aten.sub.Tensor (op 5 of 10, amplification " in p.stdout
-    repro = tmp_path / "truestar_repro" / "cpu_norm_0" / "repro.py"
+    repro = tmp_path / ".truestar" / "repro" / "cpu_norm_0" / "repro.py"
     assert repro.is_file() and not (repro.parent / "op_repro.py").exists()
     assert "[DIVERGENT] cpu" in p.stdout and "TS015" not in p.stdout     # the norm itself is well conditioned
 
@@ -206,7 +206,7 @@ def test_backward_check_finds_what_the_forward_check_cannot(tmp_path):
     assert p.returncode == 1, p.stdout + p.stderr
     assert "TS180 first divergent backward: module act#0 (ScaledTanh)" in p.stdout
     assert "so the backward itself is wrong" in p.stdout
-    assert (tmp_path / "truestar_repro" / "cpu_act_0_backward" / "grad_repro.py").is_file()
+    assert (tmp_path / ".truestar" / "repro" / "cpu_act_0_backward" / "grad_repro.py").is_file()
 
 
 def test_record_then_diff(tmp_path):
@@ -394,6 +394,17 @@ def test_roundmodel_example_writes_a_verified_rounding_model(tmp_path):
     q = run(tmp_path, "-I", e, "mlp.rounding.json", "mlp.weights.json", "mlp.inputs.json", module=False)
     assert q.returncode == 0, q.stderr
     assert '"imported": []' in q.stdout
+def test_bounds_example_exports_certifies_and_proves(tmp_path):
+    # fails on c2971d7e: no `truestar bounds` command and no `range --declare`
+    p = run(tmp_path, "bounds", "export", ex("bounds_mlp.py"), "-o", "m.rounding.json")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "3 steps, emulation exact" in p.stdout and "32 of 32 elements bit equal" in p.stdout
+    p = run(tmp_path, "bounds", "certify", ex("bounds_mlp.py"), "--samples", "32")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "exact certifies, generic does not" in p.stdout
+    p = run(tmp_path, "range", ex("bounds_mlp.py"), "--target", "fp16", "--declare", ex("bounds_mlp.ranges.json"))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "fp16: proved: all 5 float values" in p.stdout
 
 
 @needs_cuda
@@ -413,7 +424,7 @@ def test_device_softplus_on_the_simulated_ane(tmp_path):
     assert "[DIVERGENT] sim:ane" in p.stdout
     assert "first divergent module: act#0 (Act)" in p.stdout
     assert "first divergent op: aten.softplus.default" in p.stdout
-    repro = tmp_path / "truestar_repro" / "sim_ane_act_0"
+    repro = tmp_path / ".truestar" / "repro" / "sim_ane_act_0"
     assert run(tmp_path, str(repro / "repro.py"), module=False).returncode == 1  # the simulation
     assert run(tmp_path, str(repro / "repro.py"), "cpu", module=False).returncode == 0  # control
     assert run(tmp_path, str(repro / "op_repro.py"), module=False).returncode == 1

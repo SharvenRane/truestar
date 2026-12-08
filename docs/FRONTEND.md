@@ -228,7 +228,7 @@ shape mismatch in matmul: inner dims differ: 32 vs 64
   148 |             h = h @ w
   h: f32[B, 32]
   w: f32[64, 32]
-  fix: w looks transposed: try h @ w.T
+  fix (TS2173): w looks transposed: try h @ w.T. More: `truestar explain TS2173`
 ```
 
 `e.to_dict()` returns the same facts as JSON compatible data (schema
@@ -240,7 +240,12 @@ can apply the suggestion and recompile without reading prose.
 
 Suggestions exist today for a transposed matmul operand, a linear weight given as `[in, out]`,
 elementwise operands that are transposes or permutations of each other, a wrong `layer_norm`
-normalized shape and a condition that is a whole tensor instead of a single value.
+normalized shape, a condition that is a whole tensor instead of a single value, and a value that
+does not match its annotation (drop or add a transpose, permute, or annotate the type the code
+computes). When an error has a suggestion, the printed `fix` line is that suggestion; otherwise it is
+the generic row of its TS code. The traceback Python prints for such an error shows your own frames
+and leaves out the ones inside Truestar (a note says how many); `TRUESTAR_TRACEBACK=1` shows every
+frame.
 
 ## Execution
 

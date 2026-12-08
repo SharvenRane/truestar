@@ -21,7 +21,7 @@ Recipes (``RECIPES``):
 |---|---|---|---|---|
 | ``fp8`` | E4M3 x rows, E4M3 W tensor | E4M3 dY rows, E4M3 W^T tensor | E4M3 dY^T rows, E4M3 X^T tensor | Truestar Triton (`quant.kernels.matmul_fp8`) |
 | ``fp8_channel`` | as fp8, W per channel | W^T per channel (other values) | as fp8 | Truestar Triton |
-| ``fp8_hybrid`` | E4M3 x E4M3, tensor scales | E5M2 dY x E4M3 W | E5M2 dY^T x E4M3 X^T | cuBLASLt (`torch._scaled_mm`) |
+| ``fp8_hybrid`` | E4M3 x E4M3, tensor scales | E5M2 dY x E4M3 W | E5M2 dY^T x E4M3 X^T | cuBLASLt (`torch._scaled_mm`); refused on sm_89, sm_90 (TS1891) and unrecorded GPUs (TS1892), decision D6 |
 | ``nvfp4_fwd`` | NVFP4 x, NVFP4 W (Truestar Triton, native FP4 MMA on sm_120) | bf16 dY x the forward's dequantized W | bf16 | Truestar Triton, cuBLAS |
 | ``bf16`` | bf16 | bf16 | bf16 | cuBLAS |
 
@@ -268,6 +268,12 @@ def gemm(a: torch.Tensor, b: torch.Tensor, g: Gemm, layer: str = "", which: str 
             ad = act.dequantize()
             bd = qw.dequantize()
         else:
+            from ..quant.fp8units import require_admitted
+
+            # decision D6: cuBLASLt picks the FP8 unit itself, so a 13 bit unit (sm_89, sm_90) or one no
+            # probe record covers is refused here, before anything runs (TS1891, TS1892)
+            require_admitted(a.device, f"lpgemm {layer or 'layer'} {which or 'GEMM'} {g.a} x {g.b} on "
+                             "torch._scaled_mm (cuBLASLt)")
             ac, sa = _fp8_tensor(a, g.a)
             bc, sb = _fp8_tensor(b, g.b)
             y = torch._scaled_mm(ac.contiguous(), bc.contiguous().t(), scale_a=sa, scale_b=sb, out_dtype=out)

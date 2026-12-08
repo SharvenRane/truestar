@@ -203,6 +203,47 @@ def test_worker_and_collate_errors_name_the_batch():
         Loader(np.arange(3), 1, rank=2, world=2)
 
 
+def _returns_within(fn, seconds):
+    import threading
+    t = threading.Thread(target=fn, daemon=True)
+    t.start()
+    t.join(seconds)
+    return not t.is_alive()
+
+
+def test_a_dropped_loader_never_waits_for_its_workers():
+    """Loader.__del__ runs from garbage collection on any thread, also inside threading's own thread
+    start while it holds the lock a thread join needs (the 2026-12-08 hang): it must not join. A
+    worker still busy does not hold it up, and it returns while that lock is held; close() still
+    waits for the workers."""
+    import threading
+    gate = threading.Event()
+    loader = Loader(np.arange(8), 2, workers=2)
+    pool = loader._executor()
+    busy = pool.submit(gate.wait, 60)
+    queued = [pool.submit(gate.wait, 60) for _ in range(4)]
+    try:
+        assert _returns_within(loader.__del__, 10), "Loader.__del__ waited for a busy worker"
+        assert all(f.cancelled() for f in queued[1:])     # queued batches are dropped, not run
+    finally:
+        gate.set()
+    assert busy.result(10) is True
+    lock = getattr(threading, "_shutdown_locks_lock", None)     # CPython 3.12 and earlier
+
+    def under_lock(loader):
+        with lock:
+            loader.__del__()
+    if lock is not None:
+        idle = Loader(np.arange(8), 2, workers=2)
+        idle._executor().submit(int).result(10)             # threads started and idle
+        assert _returns_within(lambda: under_lock(idle), 10), "Loader.__del__ needs threading's shutdown lock"
+    closing = Loader(np.arange(8), 2, workers=2)
+    ran = []
+    closing._executor().submit(lambda: (gate.wait(1), ran.append(1)))
+    closing.close()
+    assert ran == [1]                                       # close() waited for the worker
+
+
 # ----------------------------------------------------------------------------- resume
 
 

@@ -60,9 +60,11 @@ jobs:
           have = sorted({n.rsplit("/", 1)[0] for n in names if n.endswith("/__init__.py")})
           print("packages:", have)
           bad = [n for n in names if n.startswith(("tests/", "examples/", "scripts/", "docs/"))
-                 or (n.endswith(".json") and "/data/" not in n and n != "truestar/kernel/tcprobe_records.json"
+                 or (n.endswith(".json") and "/data/" not in n and n not in (
+                         "truestar/kernel/tcprobe_records.json", "truestar/selftest/expected.json",
+                         "truestar/selftest/requirements.json")
                       and not n.startswith(("truestar/kernel/aotlib/", "truestar/lumen/shipped/")))
-                 or n.endswith((".pyc", ".pt", ".log")) or "truestar_repro" in n]
+                 or n.endswith((".pyc", ".pt", ".log")) or "truestar_repro" in n or "/.truestar/" in n]
           meta = zipfile.ZipFile(whl).read(next(n for n in names if n.endswith("METADATA"))).decode()
           eps = zipfile.ZipFile(whl).read(next(n for n in names if n.endswith("entry_points.txt"))).decode()
           size = os.path.getsize(whl)
@@ -145,7 +147,7 @@ jobs:
         run: |
           t0=$(python -c "import time; print(time.time())")
           "$VPY" -m pip install dist/*.whl
-          python -c "import time; print(f'TRUESTAR_INSTALL_S={time.time() - $t0:.1f}')" | tee -a "$GITHUB_ENV"
+          python -c "import time; print(f'WHEEL_INSTALL_S={time.time() - $t0:.1f}')" | tee -a "$GITHUB_ENV"
           "$VPY" -m pip list
       - name: CLI from the installed wheel
         working-directory: ${{ runner.temp }}
@@ -221,7 +223,7 @@ jobs:
                   t, f, e, k = tot
                   counts = f"{t - f - e - k} passed, {f} failed, {e} errors, {k} skipped"
           line = (f"| {os.environ['MATRIX_OS']} | {os.environ['MATRIX_PYTHON']} | slice {os.environ['MATRIX_GROUP']}/20 | torch {os.environ.get('TORCH_INSTALL_S', '?')} s "
-                  f"| truestar {os.environ.get('TRUESTAR_INSTALL_S', '?')} s | check {os.environ.get('CHECK_S', '?')} s | {counts} |")
+                  f"| truestar {os.environ.get('WHEEL_INSTALL_S', '?')} s | check {os.environ.get('CHECK_S', '?')} s | {counts} |")
           print(line)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("| os | python | torch install | wheel install | check | tests |\n|---|---|---|---|---|---|\n" + line + "\n")

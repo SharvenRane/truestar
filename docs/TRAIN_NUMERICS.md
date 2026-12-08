@@ -108,7 +108,8 @@ the layers kept).
 Recipes: `fp8` (E4M3 everywhere, activation and gradient rows scaled, weights per tensor, Truestar
 Triton FP8 kernel), `fp8_channel` (weights per channel), `fp8_hybrid` (E4M3 forward, E5M2
 gradients, per tensor, cuBLASLt through `torch._scaled_mm`: rowwise scales are refused on sm_120
-in torch 2.11, and E5M2 x E5M2 is not supported), `nvfp4_fwd` (NVFP4 forward on the Truestar FP4
+in torch 2.11, and E5M2 x E5M2 is not supported; refused on the sm_89 and sm_90 FP8 units, which keep 13 fraction bits per group of products, with
+TS1891 and on GPUs no probe record covers with TS1892, docs/QUANT.md), `nvfp4_fwd` (NVFP4 forward on the Truestar FP4
 kernel with native FP4 MMA on sm_120; bf16 backward with the forward's weight), and `bf16`.
 
 **Measured, step 0** (MLP 256-512-512-256-64, batch 256, weight gradient error against float64, same

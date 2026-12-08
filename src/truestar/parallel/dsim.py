@@ -226,8 +226,8 @@ class SimTransport(Transport):
     def all_reduce_int64(self, t, op):
         """The simulated library's int64 SUM or MAX: the seed picks chunk boundaries and, per chunk, the
         order in which the ranks' contributions are folded (a different order on every rank)."""
-        if t.dtype != torch.int64:
-            raise fp.FixedPointError("TS1944", f"the integer all reduce moves int64, got {t.dtype}")
+        if t.dtype not in (torch.int64, torch.int32):
+            raise fp.FixedPointError("TS1944", f"the integer all reduce moves int64 or int32, got {t.dtype}")
         if op not in ("sum", "max"):
             raise fp.FixedPointError("TS1944", f"op {op!r}: sum or max")
         flat = t.detach().reshape(-1)

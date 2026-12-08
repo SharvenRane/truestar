@@ -134,7 +134,8 @@ def bucket(env: Dict[str, int], ignore=(), coarse=()) -> List[Tuple[str, int]]:
 
 def tune_key(kernel_key: str, env: Dict[str, int], dtypes, device: str, ignore=(), coarse=()) -> str:
     """The cache key of a tuned config: a hash of the tune version, search space, kernel, size bucket,
-    dtypes, device and Triton version.
+    dtypes, device, Triton version and the installed Triton build and HIP runtime
+    (truestar.toolchain: ``triton.__version__`` is the same for every post release of a build).
 
     Args:
         kernel_key: the kernel's key.
@@ -152,8 +153,11 @@ def tune_key(kernel_key: str, env: Dict[str, int], dtypes, device: str, ignore=(
         triton_version = triton.__version__
     except ImportError:
         triton_version = None
+    from .. import toolchain
+    tc = toolchain.versions()
     text = json.dumps({"v": TUNE_VERSION, "space": SEARCH_SPACE, "kernel": kernel_key, "bucket": bucket(env, ignore, coarse),
-                       "dtypes": list(dtypes), "device": device, "triton": triton_version},
+                       "dtypes": list(dtypes), "device": device, "triton": triton_version,
+                       "build": [tc["triton"], tc["hip"]]},
                       sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 

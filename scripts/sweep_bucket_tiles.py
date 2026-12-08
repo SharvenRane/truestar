@@ -5,7 +5,7 @@ Every candidate keeps the frozen K walk (BK, KTAIL), and is kept only if its who
 bitwise equal to the default tile's and its row 0 is bitwise equal to the same row computed alone:
 the float64 checked reference decides what may be timed, the clock only picks among equals.
 
-    python <research>/tools/gpulock.py -- env PYTHONPATH=src python \
+    env PYTHONPATH=src python \
         scripts/sweep_bucket_tiles.py --shapes 512x512,128x512,1408x512,512x1408,8192x512 \
         --dtype float32 --buckets 32,64 --out tiles_l4.json
 

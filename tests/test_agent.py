@@ -412,7 +412,7 @@ def test_mcp_check_then_run_repro_round_trip(client, tmp_path):
     acc = doc["backends"][1]
     assert acc["blamed_module"]["name"] == "bad"
     path = acc["repro"]["path"]
-    assert os.path.dirname(os.path.dirname(path)) == str(tmp_path / "truestar_repro")
+    assert os.path.dirname(os.path.dirname(path)) == str(tmp_path / ".truestar" / "repro")
     on_acc = client.call("run_repro", {"repro_path": path})
     assert on_acc["isError"] is False and on_acc["structuredContent"]["reproduced"] is True, on_acc
     on_cpu = client.call("run_repro", {"repro_path": path, "device": "cpu"})
@@ -573,7 +573,7 @@ def test_mcp_grad_check_blames_backward_only_bug(client, tmp_path):
     assert "TS180" in doc["codes"]
     cpu = doc["backends"][0]
     assert cpu["blamed_module"]["name"] == "act" and cpu["blamed_module"]["backward_only"] is True
-    assert os.path.dirname(os.path.dirname(cpu["repro"]["path"])) == str(tmp_path / "truestar_repro")
+    assert os.path.dirname(os.path.dirname(cpu["repro"]["path"])) == str(tmp_path / ".truestar" / "repro")
     # The forward check of the same model is clean: the bug lives only in backward.
     fwd = client.call("check_model", {"model_path": model, "backends": ["cpu"],
                                       "write_repro": False})

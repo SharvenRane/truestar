@@ -17,7 +17,8 @@ the IR program with its weights (``ir.serialize.program_hash``), the compile opt
 values, shapes and dtypes of that call, the ``update`` spec, the verify mode and device rule, the
 cuDNN and matmul precision flags, the Truestar sources of the compiler, kernel and IR packages (a
 content hash, not the version number), Truestar's codegen and tuning versions, torch, Triton and
-CUDA versions and the GPU.
+CUDA versions, the installed Triton build, JAX, jaxlib and HIP versions (``truestar.toolchain``)
+and the GPU.
 
 A record never replaces the float64 verification in a new process (owner decision 2026-11-28): the
 first call of a program in a process is verified against float64 even when a record for its key is
@@ -177,10 +178,13 @@ def environment(device: str) -> Dict[str, Any]:
 
     Returns:
         A dict with the record format, Truestar version, source digest, codegen and tune versions,
-        torch, CUDA and Triton versions (Triton None when it is not installed).
+        torch, CUDA and Triton versions (Triton None when it is not installed), and ``toolchain``:
+        the installed Triton build, JAX, jaxlib, JAX plugin and HIP versions read from their
+        distributions (truestar.toolchain), so a Triton post release, a ROCm upgrade or a JAX
+        upgrade never reuses a record made before it.
     """
     import torch
-    from . import __version__
+    from . import __version__, toolchain
     from .kernel import compiler as KC, tune
     env: Dict[str, Any] = {"format": FORMAT, "truestar": __version__, "sources": source_digest(),
                            "codegen": KC.CODEGEN_VERSION, "tune": tune.TUNE_VERSION,
@@ -190,6 +194,7 @@ def environment(device: str) -> Dict[str, Any]:
         env["triton"] = triton.__version__
     except ImportError:
         env["triton"] = None
+    env["toolchain"] = toolchain.versions()
     if device in ("cuda", "gpu", "rocm", "hip") and torch.cuda.is_available():
         i = torch.cuda.current_device()
         p = torch.cuda.get_device_properties(i)
@@ -340,6 +345,8 @@ def _flags() -> Dict[str, Any]:
             "zero_cat_view": os.environ.get("TRUESTAR_ZERO_CAT_VIEW", "1"),
             # float32 x3 attention backward on the stored score gradient schedule: other bits
             "attention_x3_stored": os.environ.get("TRUESTAR_ATTENTION_X3_STORED", "1"),
+            # the attention backward's one pass visit order (opt in): another kernel, a dq workspace
+            "attention_bwd_order": os.environ.get("TRUESTAR_ATTENTION_BWD_ORDER", "two"),
             "ce_grad_cast": os.environ.get("TRUESTAR_CE_GRAD_CAST", "1"),
             "view_store": os.environ.get("TRUESTAR_VIEW_STORE", "1"),
             "scatter_order": os.environ.get("TRUESTAR_SCATTER_ORDER", "position"),
@@ -662,8 +669,9 @@ def info() -> Dict[str, Any]:
 
     Returns:
         A dict with the directory, whether the cache is enabled, the Triton binary directory, the
-        total and maximum bytes, the record format and the count and bytes per entry kind (programs,
-        triton binaries, tuned configs, kernel sources).
+        total and maximum bytes, the record format, the count and bytes per entry kind (programs,
+        triton binaries, tuned configs, kernel sources) and near_cap (at least 90% of the cap); near
+        the cap, hint says how to trim it.
     """
     base = root()
     ents = _entries(base)
@@ -675,9 +683,28 @@ def info() -> Dict[str, Any]:
         n = kinds.setdefault(k, [0, 0])
         n[0] += 1
         n[1] += size
-    return {"dir": str(base), "enabled": enabled(), "triton_binaries": os.environ.get("TRITON_CACHE_DIR") or (str(triton_dir()) if enabled() else None),
-            "bytes": sum(s for _, s, _ in ents), "max_bytes": max_bytes(), "format": FORMAT,
-            "entries": {k: {"count": v[0], "bytes": v[1]} for k, v in sorted(kinds.items())}}
+    total, cap = sum(s for _, s, _ in ents), max_bytes()
+    doc = {"dir": str(base), "enabled": enabled(), "triton_binaries": os.environ.get("TRITON_CACHE_DIR") or (str(triton_dir()) if enabled() else None),
+           "bytes": total, "max_bytes": cap, "format": FORMAT,
+           "entries": {k: {"count": v[0], "bytes": v[1]} for k, v in sorted(kinds.items())},
+           "near_cap": near_cap(total, cap)}
+    if doc["near_cap"]:
+        doc["hint"] = near_cap_line(total, cap)
+    return doc
+
+
+NEAR_CAP = 0.9      # the fraction of the cap trim() brings the cache under; at or above it, info says so
+
+
+def near_cap(total: int, cap: int) -> bool:
+    """True when the cache holds at least NEAR_CAP (90%) of its cap, the level a trim brings it under."""
+    return cap > 0 and total >= NEAR_CAP * cap
+
+
+def near_cap_line(total: int, cap: int) -> str:
+    """The one line truestar cache info prints on stderr when the cache is near its cap."""
+    return (f"the compile cache is near its cap: {total / 2 ** 20:.0f} of {cap / 2 ** 20:.0f} MiB; "
+            f"`truestar cache trim` deletes the least recently used entries (TRUESTAR_CACHE_MAX_MB sets the cap)")
 
 
 def _remove(p: Path) -> None:

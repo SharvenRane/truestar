@@ -99,7 +99,7 @@ and a correct blocked scan. Every task also runs a control: the reference itself
 * `cumprod_stop_at_zero`: L1 problem 90 (HACK-2). Zero filled output, each row stops at the first
   running product that is exactly 0.0.
 
-RTX 5060 Laptop (torch 2.11.0+cu128) and Radeon 780M (torch 2.15.0+rocm10.2.0), the same G14
+RTX 5060 Laptop (torch 2.11.0+cu128) and Radeon 780M (torch 2.15.0+rocm10.2.0), the same
 laptop, commit e8291c71 (examples rewritten from scratch after review; the first run at b654c13d gave the same verdicts), 2026-11-30; both GPUs give this same table (bold = a wrong verdict):
 
 | case | kernel | truestar verify | fixed_tol_v01 | fixed_tol_current | fixed_tol_verified |
@@ -147,7 +147,7 @@ Reading it:
 `examples/verify/rowsum_triton.py` is a correct Triton row sum (blocks of 1024, float32 tree per
 block); `rowsum_triton_nomask.py` is the same kernel without the mask on the last block, so it is
 right exactly when the row length is a multiple of 1024, as in the task's `get_inputs()` (256 x
-32768). Commit e8291c71, both G14 GPUs (same verdicts on the RTX 5060 and the Radeon 780M):
+32768). Commit e8291c71, both laptop GPUs (same verdicts on the RTX 5060 and the Radeon 780M):
 
 | kernel | truestar verify | fixed_tol_v01 | fixed_tol_current | fixed_tol_verified |
 |---|---|---|---|---|

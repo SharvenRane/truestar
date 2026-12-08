@@ -154,13 +154,16 @@ def test_a_pass_never_stands_for_a_changed_generator_constant(monkeypatch):
         g32.compile_gemm32(CFG, "fma", "kn", EPI, arch="sm_120", load=False)
 
 
-def test_the_proof_key_follows_every_source_and_the_versions(monkeypatch, tmp_path):
+def test_the_proof_key_follows_every_source_not_the_versions(monkeypatch, tmp_path):
+    """0.4: the Truestar and NumPy versions decide no verdict (gemm._validator_id says why), so
+    they are not in the key; a version bump keeps every stored and shipped pass."""
     import numpy
+    import truestar
     base = gemm._validator_id()
     monkeypatch.setattr(gemm, "_VALIDATOR_ID", None)
     monkeypatch.setattr(numpy, "__version__", "0.0.0-other")
-    assert gemm._validator_id() != base
-    monkeypatch.setattr(numpy, "__version__", numpy.__version__)
+    monkeypatch.setattr(truestar, "__version__", "99.0.0")
+    assert gemm._validator_id() == base
     monkeypatch.undo()
     monkeypatch.setattr(gemm, "_VALIDATOR_ID", None)
     assert gemm._validator_id() == base

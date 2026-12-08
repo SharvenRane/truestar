@@ -864,7 +864,22 @@ class Translator:
         if not value.type.same_as(want):
             raise self.err(node, f"{label} is annotated {want} but has type {value.type}", FrontendShapeError,
                            code="annotation_mismatch", operands=[(f"{label} (actual)", value.type),
-                                                                 (f"{label} (annotation)", want)])
+                                                                 (f"{label} (annotation)", want)],
+                           suggestion=self._annotation_hint(value.type, want, label, self.src.source_line(node)))
+
+    @staticmethod
+    def _annotation_hint(got: TensorType, want: TensorType, label: str, line: str) -> str:
+        """What to write when a value does not match its annotation: undo or add a transpose when the
+        dims are the annotation's in another order, else annotate the type the code computes."""
+        annotate = f"annotate {label} as {got}"
+        g, w = [str(d) for d in got.shape], [str(d) for d in want.shape]
+        if got.dtype == want.dtype and len(g) == len(w) >= 2 and g != w and sorted(g) == sorted(w):
+            if len(g) == 2 and g == w[::-1]:
+                if ".T" in line or ".t()" in line or "transpose" in line:
+                    return f"drop the transpose, or {annotate}"
+                return f"transpose it with .T, or {annotate}"
+            return f"permute its dims to {want}, or {annotate}"
+        return annotate
 
     # -------------------------------------------------------------- if
 

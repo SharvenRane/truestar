@@ -3,7 +3,7 @@
 First written 2026-11-24.
 
 Pain row P32 (docs/QUALITY_BAR.md). Research items 11 and 12 of
-`<research>/GAP_DEVICES_FRAMEWORKS.md`, with their redesign sections. Code in
+the unpublished research notes, with their redesign sections. Code in
 `src/truestar/engines/`, tests in `tests/test_engine_port.py` and `tests/test_xport.py`, measurements
 by `scripts/engine_port_study.py`.
 

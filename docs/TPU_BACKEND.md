@@ -54,7 +54,7 @@ No float unit of the device takes part in a value: inputs enter as bits and outp
   NumPy's IEEE results on 200,000 operand pairs each (random bit patterns weighted to subnormals,
   infinities, NaN, ties and cancellation), the float32 FMA against exact rational arithmetic, the
   conversions to float32 and float16, floor and comparisons: all bit equal (XLA CPU, 2026-11-30).
-* The case matrix on XLA CPU (JAX 0.6.2, PC and the OVH Linux server): 19 of 19 cases have the bits of the
+* The case matrix on XLA CPU (JAX 0.6.2, PC and a 16 core Linux server): 19 of 19 cases have the bits of the
   RTX 5060 and the Radeon 780M (table below, column "XLA CPU"). The TPU column is
   from the Kaggle run `sharvenrane/truestar-tpu-samebits` (TPU v5e, JAX 0.11.0); there the
   integer IEEE tests (tests/test_tpu_ieeeint.py) also passed, 12 of 12, on the TPU.
@@ -85,7 +85,7 @@ No float unit of the device takes part in a value: inputs enter as bits and outp
 
 * Speed is not the point of this path: every float operation is tens of integer operations, and
   64 bit integers are pairs of 32 bit words on a TPU. It is the proof path and the reference for
-  results that must match a GPU bit for bit, like the mode itself on GPUs (1.5x to 27x there).
+  results that must match a GPU bit for bit, like the mode itself on GPUs (1.5x to 27.6x there, docs/CROSS_VENDOR.md).
 * The case kernels are hand written per loop shape (`same_bits.CASES`); whole programs
   (`compile_program(same_bits=True)`) do not lower to this backend yet.
 * Square root is not implemented in `ieeeint` (no case needs it), so round once `rsqrt` and the

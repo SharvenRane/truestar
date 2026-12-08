@@ -22,8 +22,11 @@ import without that step: a wrong program and no refusal. Two guards close that 
    the same float64 math in a different order (casts to float32 kept in float64 on both sides, as the
    reference interpreter reads them: ``ir.reference.exact_float32_casts``), so they agree to a few units in the last place of the
    longest reduction; the bound is ``8 * (H + I + k + 8) * 2**-53`` times the largest output
-   magnitude. Over it, the module is refused. The verdict is cached per class, layout, shapes and
-   activation, so a model checks each experts class once per process (cost in reports/hf525x_0.3.md).
+   magnitude. Over it, the module is refused. The verdict is cached per class, layout, shapes,
+   activation and the non tensor scalar attributes of the module and its submodules (a clamp limit,
+   an alpha), so a model checks each experts class once per process (cost in reports/hf525x_0.3.md).
+   The generated case has eight tokens on distinct routes, so a branch that depends on the data
+   (expert capacity, token dropping) is not exercised by it (docs/MOE.md).
 """
 
 from __future__ import annotations
@@ -173,11 +176,26 @@ def _f64(t: torch.Tensor) -> torch.Tensor:
     return (t.to(torch.float64) if t.is_floating_point() else t).clone()
 
 
+_SCALARS = (bool, int, float, complex, str, type(None))
+
+
+def _scalar(v) -> bool:
+    return isinstance(v, _SCALARS) or (isinstance(v, (tuple, list)) and all(isinstance(x, _SCALARS) for x in v))
+
+
+def _scalars(m: torch.nn.Module) -> tuple:
+    """The non tensor scalar attributes of ``m`` and its submodules (a clamp limit, an alpha, a flag):
+    a forward may read them, so two instances of one class that differ only there get two verdicts."""
+    return tuple((path, k, type(v).__name__, repr(v)) for path, s in m.named_modules()
+                 for k, v in sorted(s.__dict__.items()) if not k.startswith("_") and _scalar(v))
+
+
 def _key(m: torch.nn.Module, lay: Dict[str, object]) -> tuple:
     act = getattr(m, "act_fn", None)
     shapes = tuple((k, tuple(p.shape), p.dtype) for k, p in m.named_parameters())
     return (type(m), tuple(sorted((k, repr(v)) for k, v in lay.items())), shapes,
-            type(act), getattr(act, "__qualname__", None), tuple(f for _, f in definitions(type(m))))
+            type(act), getattr(act, "__qualname__", None), tuple(f for _, f in definitions(type(m))),
+            _scalars(m))
 
 
 def _dims(m: torch.nn.Module, lay: Dict[str, object]) -> Tuple[int, int, int]:

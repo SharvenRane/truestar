@@ -262,6 +262,8 @@ def environment() -> Dict:
     try:
         import truestar
         env["truestar"] = truestar.__version__
+        from truestar import toolchain      # the installed Triton build, HIP, JAX (roadmap 04-34)
+        env["toolchain"] = toolchain.versions()
     except Exception:       # pragma: no cover
         pass
     return env

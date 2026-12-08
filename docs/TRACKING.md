@@ -67,7 +67,7 @@ content, the float64 verdict of a compiled CPU step, the MLflow and W&B sinks ag
 modules that record every call, TS022 when a package is missing, and the real packages (an MLflow
 file store and an offline W&B run) where they are installed.
 
-Real packages, 2026-11-30 on the OVH Linux server (Python 3.12, torch 2.15.0+cpu, mlflow 3.18.0,
+Real packages, 2026-11-30 on a 16 core Linux server (Python 3.12, torch 2.15.0+cpu, mlflow 3.18.0,
 wandb 0.31.2): the W&B offline run passed; MLflow 3.18 refuses a `file:` tracking store (it is in
 maintenance mode and raises unless `MLFLOW_ALLOW_FILE_STORE=true`), so the examples and the test use
 a SQLite store (`sqlite:///mlflow.db`).

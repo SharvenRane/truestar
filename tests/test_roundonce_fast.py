@@ -329,7 +329,7 @@ def test_sweep_record_matches_this_source():
     the sweep (TRUESTAR_RO_EXHAUSTIVE=1 ... test_all_float32_inputs) on a GPU of that dialect and add
     the printed records to docs/data/roundonce_fast_sweep.json."""
     recs = _records()
-    for name in R.FAST_FUNCTIONS:
+    for name in R.fast_functions():       # with TRUESTAR_RO_BOUNDS / TRUESTAR_RO_PAIRS, their sources
         for dialect in ("cuda", "hip"):
             sha = R.fast_source_sha256(name, hip=dialect == "hip")
             assert any(r["function"] == name and r["dialect"] == dialect and r["source_sha256"] == sha
@@ -346,7 +346,7 @@ def test_sweep_record_covers_this_triton():
         pytest.skip("no Triton")
     dialect = "hip" if HIP else "cuda"
     recs = _records()
-    for name in R.FAST_FUNCTIONS:
+    for name in R.fast_functions():
         sha = R.fast_source_sha256(name, hip=HIP)
         assert any(r["function"] == name and r["dialect"] == dialect and r["source_sha256"] == sha
                    and r["triton"] == tv for r in recs), (name, dialect, tv, "no exhaustive sweep record for this Triton")
@@ -412,3 +412,159 @@ def test_gelu_bits_are_unchanged(monkeypatch, tmp_path, approximate):
         cp = compile_program(prog, "cuda", "float32", same_bits=True)
         outs.append(cp([x.cuda()])[0])
     assert torch.equal(outs[0].view(torch.int32), outs[1].view(torch.int32))
+
+
+
+# ----------------------------------------------------------------------------- opt in: derived bounds, rsqrt and sigmoid
+# docs/ROUND_ONCE.md "Derived bounds": TRUESTAR_RO_BOUNDS=derived and TRUESTAR_RO_PAIRS=all. These run
+# on a GPU only; OWED_GPU.md lists them with what to record.
+
+ALL6 = ("exp", "log", "erf", "tanh", "rsqrt", "sigmoid")
+_OPT = {}
+
+
+@pytest.fixture
+def opt_in(monkeypatch):
+    monkeypatch.setenv("TRUESTAR_RO_BOUNDS", "derived")
+    monkeypatch.setenv("TRUESTAR_RO_PAIRS", "all")
+    yield
+
+
+def _opt_module():
+    """Triton module of the opt in helpers (derived certificate constants, all six pairs), per
+    program of BLOCK float32 bit patterns: the check kernels of _check_module, and pair_<f> kernels
+    storing each pair's outputs (h, l, scale, live) for the mirror comparison."""
+    import importlib.util
+    import tempfile
+    key = (os.environ.get("TRUESTAR_RO_BOUNDS"), os.environ.get("TRUESTAR_RO_PAIRS"))
+    if key in _OPT:
+        return _OPT[key]
+    tr = {}
+    for name in ALL6:
+        t = R._Trace("hip" if HIP else "triton")
+        x = t.emit("x.to(tl.float64)")
+        y = R.evaluate(t, name, x, patched=False)
+        tr[name] = "@triton.jit\ndef _v64_%s(x):\n%s\n    return %s\n" % (name, "\n".join(t.lines), y.v)
+    body = ("import triton\nimport triton.language as tl\nfrom triton.language.extra import libdevice\n\n\n"
+            + R.triton_source(list(ALL6), hip=HIP) + "\n\n" + "\n\n".join(tr[n] for n in ALL6))
+    # unpack: (h, l, scale, live) for every pair; v is the float64 value scaled like h + l
+    spec = {"exp": ("h, l, sc, live", "_v64_exp(x) * (((-sc).to(tl.int64) + 1023) << 52).to(tl.float64, bitcast=True)", "sc"),
+            "log": ("h, l, live", "_v64_log(x)", "tl.zeros_like(h)"),
+            "erf": ("h, l, live", "_v64_erf(tl.abs(x))", "tl.zeros_like(h)"),
+            "tanh": ("h, l, live", "_v64_tanh(tl.abs(x))", "tl.zeros_like(h)"),
+            "rsqrt": ("h, l, sc, live", "_v64_rsqrt(x) * ((sc.to(tl.int64) + 1023) << 52).to(tl.float64, bitcast=True)", "sc.to(tl.float32)"),
+            "sigmoid": ("h, l, sc, live", "_v64_sigmoid(x) * ((sc.to(tl.int64) + 1023) << 52).to(tl.float64, bitcast=True)", "sc.to(tl.float32)")}
+    for name in ALL6:
+        outs, v, sc = spec[name]
+        body += f"""
+
+@triton.jit
+def check_{name}(start, p_out, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    bits = start + pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    x = bits.to(tl.int32).to(tl.float32, bitcast=True)
+    y = _ro_{name}(x)
+    y0 = _ro_{name}_f64(x)
+    diff = y.to(tl.int32, bitcast=True) != y0.to(tl.int32, bitcast=True)
+    {outs} = _ro_{name}_pair(x)
+    ok = live & _ro_sure(h, l, {R.fast_bound(name)!r})
+    v = {v}
+    err = tl.where(live, tl.abs((h.to(tl.float64) - v) + l.to(tl.float64)) / tl.abs(tl.where(live, v, 1.0)), 0.0)
+    tl.store(p_out + pid * 5 + 0, tl.sum(diff.to(tl.float64)))
+    tl.store(p_out + pid * 5 + 1, tl.sum((live & (ok == 0)).to(tl.float64)))
+    tl.store(p_out + pid * 5 + 2, tl.max(err))
+    tl.store(p_out + pid * 5 + 3, tl.sum(live.to(tl.float64)))
+    tl.store(p_out + pid * 5 + 4, tl.max(tl.where(diff, bits, -1)).to(tl.float64))
+
+
+@triton.jit
+def pair_{name}(p_x, p_h, p_l, p_s, p_live, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    x = tl.load(p_x + i, mask=m, other=1.0)
+    {outs} = _ro_{name}_pair(x)
+    tl.store(p_h + i, h, mask=m)
+    tl.store(p_l + i, l, mask=m)
+    tl.store(p_s + i, ({sc}).to(tl.float32), mask=m)
+    tl.store(p_live + i, live.to(tl.int32), mask=m)
+"""
+    d = tempfile.mkdtemp(prefix="ro_opt_")
+    path = os.path.join(d, "ro_opt_check.py")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    sp = importlib.util.spec_from_file_location("ro_opt_check", path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    _OPT[key] = mod
+    return mod
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ALL6)
+def test_mirror_equals_the_triton_pair(name, opt_in):
+    """The NumPy mirror (kernel/pairmirror.py) executes the generated pair source on the CPU; the
+    derivation and the CPU sweep rest on it. On 2^22 random bit patterns plus every threshold's
+    neighbours, the Triton pair's h, l, scale and live are bitwise the mirror's (IEEE float32
+    operations, fused multiply add tl.fma, launched without fp fusion). The mirror runs in the
+    launch's blocks: a pair skips a branch for a block with no live element, which leaves the outputs
+    of the elements that are not live at zero there."""
+    import numpy as np
+    from truestar.kernel import pairmirror as M
+    mod = _opt_module()
+    g = torch.Generator().manual_seed(9)
+    rnd = torch.randint(-(1 << 31), 1 << 31, (1 << 22,), generator=g, dtype=torch.int64).to(torch.int32)
+    x = torch.cat([rnd.view(torch.float32), _edges(name), torch.randn(1 << 20, generator=g) * 20.0]).contiguous()
+    n = x.numel()
+    xs = x.cuda()
+    outs = [torch.empty_like(xs) for _ in range(3)] + [torch.empty(n, dtype=torch.int32, device="cuda")]
+    BLOCK = 1024
+    getattr(mod, f"pair_{name}")[((n + BLOCK - 1) // BLOCK,)](xs, *outs, n, BLOCK=BLOCK, enable_fp_fusion=False)
+    ns = M.module([name], functions=R.fast_functions())
+    mo = M.call(ns, f"_ro_{name}_pair", x.numpy(), block=BLOCK)    # block level branches as launched
+    mh, ml, ml_live = np.asarray(mo[0]), np.asarray(mo[1]), np.asarray(mo[-1]).astype(np.int32)
+    ms = np.asarray(mo[2]).astype(np.float32) if len(mo) == 4 else np.zeros(n, np.float32)
+    for got, want, what in ((outs[0], mh, "h"), (outs[1], ml, "l"), (outs[2], ms, "scale")):
+        g32 = got.cpu().numpy().view(np.int32)
+        bad = g32 != want.view(np.int32)
+        assert not bad.any(), (name, what, int(bad.sum()), [hex(v) for v in x.numpy().view(np.uint32)[bad][:8]])
+    assert np.array_equal(outs[3].cpu().numpy(), ml_live), name
+
+
+@needs_gpu
+@pytest.mark.parametrize("name", ALL6)
+def test_all_float32_inputs_opt_in(name, request, opt_in):
+    """Every float32 bit pattern under TRUESTAR_RO_BOUNDS=derived and TRUESTAR_RO_PAIRS=all: the fast
+    form's bits equal the float64 sequence's (0 differences) and the measured pair error is at most
+    the derived bound (kernel/pairbound.py). Records as test_all_float32_inputs, with "settings"."""
+    if not (EXHAUSTIVE or any("test_all_float32_inputs_opt_in" in str(a) for a in
+                              list(request.config.args) + list(request.config.invocation_params.args))):
+        pytest.skip("all 2^32 inputs: TRUESTAR_RO_EXHAUSTIVE=1, or name this test")
+    import time
+    from truestar.kernel import pairbound as PB
+    mod = _opt_module()
+    fn = getattr(mod, f"check_{name}")
+    BLOCK = 1024
+    chunk = 1 << 24
+    progs = chunk // BLOCK
+    out = torch.empty(progs * 5, dtype=torch.float64, device="cuda")
+    diff = unsure = live = 0
+    bad, emax, t0 = [], 0.0, time.time()
+    for start in range(0, 1 << 32, chunk):
+        fn[(progs,)](start, out, BLOCK=BLOCK, enable_fp_fusion=False)
+        o = out.view(progs, 5)
+        if len(bad) < 20:
+            bad += [hex(int(v)) for v in o[:, 4][o[:, 4] >= 0].tolist()[:20]]
+        diff += int(o[:, 0].sum().item())
+        unsure += int(o[:, 1].sum().item())
+        emax = max(emax, float(o[:, 2].max().item()))
+        live += int(o[:, 3].sum().item())
+    rec = {"function": name, "settings": "TRUESTAR_RO_BOUNDS=derived TRUESTAR_RO_PAIRS=all", "inputs": 1 << 32,
+           "certified_range_inputs": live, "uncertified": unsure, "uncertified_rate": unsure / max(live, 1),
+           "differences": diff, "difference_inputs": bad[:20], "max_rel_error_pair": emax,
+           "max_rel_error_pair_log2": math.log2(emax) if emax > 0 else None, "bound": R.fast_bound(name),
+           "bound_log2": math.log2(R.fast_bound(name)), "gpu": torch.cuda.get_device_name(0),
+           "seconds": round(time.time() - t0, 1), "dialect": "hip" if HIP else "cuda",
+           "source_sha256": R.fast_source_sha256(name, hip=HIP), "triton": _triton_version(), "torch": torch.__version__}
+    print(json.dumps(rec), flush=True)
+    assert rec["differences"] == 0, rec
+    assert rec["max_rel_error_pair"] <= PB.RECORDED[name]["bound"], rec

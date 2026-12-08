@@ -1,0 +1,14 @@
+{
+ "spec_version": 1,
+ "label": "2026-12-08_88005e21/wheel_0dbf2d33",
+ "files": [
+  {
+   "file": "A1_compile_cold.json",
+   "script": "bench_compile_cold.py",
+   "verdict": "QUOTABLE",
+   "reasons": [],
+   "gaps": {},
+   "redacted": 2
+  }
+ ]
+}

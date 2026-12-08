@@ -23,6 +23,22 @@ the gradients are copied into it by one concatenation, the communicator reduces 
 of its own (`donate=True`), and the sums go back by one multi tensor copy. The padding (zeros) lets
 the fixed order sum cut the buffer into equal pieces without another copy.
 
+`sum_mode="order_free"` (opt in; the default is `"rank_order"`, everything above) sums every bucket with
+the order free all reduce of gridsum.py instead: one MAX all reduce of a per element exponent anchor,
+one int64 SUM all reduce of grid integers, one rounding back. Its bits do not depend on the number
+of ranks, the order of arrival, the chunking of a collective or the buckets; they are not the bits of
+the rank order sum. Each backward pass is one contribution: a backward inside `no_sync()` is kept
+apart (one float32 copy of the gradients per micro batch, so k micro batches hold k copies) and
+added on the integer grid at `finish()`, so W ranks with k micro batches each give the bits of one
+rank with W * k micro batches. Float32 parameters only (TS1088). In this mode buckets are reduced in
+`finish()`, after the backward pass, not overlapped with it.
+
+`sum_mode="order_free_bytes"` (opt in) gives the same bits with the communicator used only to move
+bytes (bytesreduce.py: an all gather of the anchors and int64 partials as uint8, every maximum and
+addition done by Truestar on each rank), for ranks of different vendors. It needs a passing
+`bytesreduce.verify_transport` record of this process for the communicator, group and device
+(TS1087 without one, TS1084 when the record failed).
+
 Written from the definitions above; no code from any data parallel wrapper is used.
 """
 
@@ -34,6 +50,10 @@ import time
 from typing import List, Optional, Sequence, Tuple
 
 import torch
+
+
+SUM_MODES = ("rank_order", "order_free", "order_free_bytes")
+ORDER_FREE_MODES = ("order_free", "order_free_bytes")
 
 
 class GradientSync:
@@ -52,10 +72,26 @@ class GradientSync:
     """
     def __init__(self, named_params: Sequence[Tuple[str, torch.nn.Parameter]], comm, group: Sequence[int], *,
                  bucket_bytes: int = 25 << 20, overlap: bool = True, purpose: str = "gradient bucket all reduce over dp",
-                 first_bucket_bytes: Optional[int] = None):
+                 first_bucket_bytes: Optional[int] = None, sum_mode: str = "rank_order"):
+        from .gridsum import CODE, OrderFreeReduceError
+
+        if sum_mode not in SUM_MODES:
+            raise OrderFreeReduceError(f"[{CODE}] GradientSync sum_mode={sum_mode!r}: one of {', '.join(SUM_MODES)}")
+        self.sum_mode = sum_mode
         self.comm, self.group, self.purpose = comm, tuple(group), purpose
         self.params = [(n, p) for n, p in named_params if p.requires_grad]
-        self.can_async = hasattr(comm, "all_reduce_start") and len(self.group) > 1
+        if sum_mode in ORDER_FREE_MODES:
+            bad = [f"{n} ({p.dtype})" for n, p in self.params if p.dtype != torch.float32]
+            if bad:
+                raise OrderFreeReduceError(f"[{CODE}] GradientSync sum_mode={sum_mode!r} takes float32 parameters only; "
+                                           f"{len(bad)} are not: {', '.join(bad[:4])}. Keep sum_mode='rank_order' "
+                                           "for them")
+        if sum_mode == "order_free_bytes" and self.params:
+            from .bytesreduce import require_record
+
+            for dev in sorted({str(p.device) for _, p in self.params}):
+                require_record(comm, self.group, dev, "all_gather")      # TS1087 or TS1084 before any step
+        self.can_async = hasattr(comm, "all_reduce_start") and len(self.group) > 1 and sum_mode == "rank_order"
         self.overlap = bool(overlap) and self.can_async
         self.buckets: List[List[int]] = []
         cur, size = [], 0
@@ -79,6 +115,8 @@ class GradientSync:
         self._sizes = [sum(self.params[i][1].numel() for i in b) for b in self.buckets]
         self._lock = threading.Lock()
         self._armed = True
+        self._kept: List[List[torch.Tensor]] = [[] for _ in self.buckets]  # order free: earlier micro batches
+        self._had = set()                     # order free: parameters with a gradient in a kept micro batch
         self._reset()
         self._handles = []
         if self.overlap:
@@ -99,6 +137,19 @@ class GradientSync:
             yield
         finally:
             self._armed = prev
+        if self.sum_mode in ORDER_FREE_MODES:
+            self._keep()
+
+    def _keep(self) -> None:
+        """Order free: set the gradients of this micro batch apart as one contribution."""
+        if not any(p.grad is not None for _, p in self.params):
+            return
+        for b in range(len(self.buckets)):
+            self._kept[b].append(self._flat(b)[:self._sizes[b]].clone())
+        for i, (_, p) in enumerate(self.params):
+            if p.grad is not None:
+                self._had.add(i)
+                p.grad = None
 
     def _flat(self, b: int) -> torch.Tensor:
         """The bucket's gradients, concatenated into its buffer (zeros for a missing gradient and for
@@ -139,6 +190,8 @@ class GradientSync:
     def finish(self, scale: Optional[float] = None) -> None:
         """Start what has not started (in bucket order), wait for every bucket, write the sums back.
         `scale` multiplies every sum (1 / dp for a mean)."""
+        if self.sum_mode in ORDER_FREE_MODES:
+            return self._finish_order_free(scale)
         with self._lock:
             while self._next < len(self.buckets):
                 self._start(self._next)
@@ -157,6 +210,40 @@ class GradientSync:
                 off += k
             if dst:
                 torch._foreach_copy_(dst, src)
+        self._reset()
+
+    def _finish_order_free(self, scale: Optional[float]) -> None:
+        from .bytesreduce import bytes_only_all_reduce
+        from .gridsum import order_free_all_reduce
+
+        reduce = bytes_only_all_reduce if self.sum_mode == "order_free_bytes" else order_free_all_reduce
+
+        current = any(p.grad is not None for _, p in self.params)
+        for b, idx in enumerate(self.buckets):
+            parts = list(self._kept[b])
+            if current:
+                parts.append(self._flat(b)[:self._sizes[b]])
+            first = self.params[idx[0]][1]
+            x = torch.stack(parts) if parts else torch.zeros(0, self._sizes[b], dtype=first.dtype, device=first.device)
+            what = f"{self.purpose} (order free), bucket {b} of {len(self.buckets)} ({self._sizes[b]} entries)"
+            red = reduce(self.comm, x, self.group, what)
+            self.launch_times.append(time.perf_counter())
+            if scale is not None:
+                red = red * scale
+            off, dst, src = 0, [], []
+            for i in idx:
+                p = self.params[i][1]
+                k = p.numel()
+                if p.grad is None and i in self._had:
+                    p.grad = torch.empty_like(p)
+                if p.grad is not None:
+                    dst.append(p.grad)
+                    src.append(red[off:off + k].view_as(p.grad))
+                off += k
+            if dst:
+                torch._foreach_copy_(dst, src)
+        self._kept = [[] for _ in self.buckets]
+        self._had = set()
         self._reset()
 
     def remove(self) -> None:

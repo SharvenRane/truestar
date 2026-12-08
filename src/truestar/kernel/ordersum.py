@@ -33,6 +33,10 @@ This module holds the definition. It is computed three ways that must agree bit 
 * :func:`order_free_sum_numpy` in NumPy (used by tests as an independent second implementation);
 * the kernel IR reduction ``osum`` (``K.order_free_sum(axis, body)``), emitted by the Triton and
   numba backends (kernel/triton_backend.py, kernel/cpu_backend.py) with the same integer steps.
+
+The binned variant (second half of this file, IR op ``bsum``) needs no anchor: its grid is fixed by
+the float32 format, its int64 state merges by addition, and its result is the exact sum rounded once.
+It is a different function from the anchored sum and never replaces its bits.
 """
 
 from __future__ import annotations
@@ -348,3 +352,336 @@ def describe() -> Tuple[str, ...]:
     """One line facts for reports."""
     return (f"order free sum: int64 total on a grid {PRECISION_BITS} bits below the row's top "
             f"exponent, at most {MAX_TERMS} terms per row",)
+
+
+# =========================================================================== binned order free sum
+#
+# The anchored sum above needs the row's largest exponent before it can put any term on its grid,
+# so a reduction whose maximum is not already known reads its terms twice, and two partial sums on
+# different anchors cannot be added. The binned sum fixes its grid by the float32 format instead.
+#
+# Every finite float32 x is exactly m * 2**(ee - 150), m an integer below 2**24 and ee = max(e, 1)
+# with e its biased exponent field (subnormals: e = 0, ee = 1, no hidden bit). In units of 2**-149,
+# the smallest subnormal, x is the integer m << (ee - 1): its lowest bit position ee - 1 is in
+# [0, 253] and its highest below 277. Bin j holds the bit positions [32 j, 32 j + 32); BINS = 9
+# bins cover positions 0 to 287. A term with p = ee - 1 starts in bin p >> 5, and w = m << (p & 31)
+# is below 2**55, so the term is exactly lo * 2**(32 j) + hi * 2**(32 (j + 1)) with lo = w mod 2**32
+# and hi = w >> 32 < 2**23: two integers on fixed global grids that depend on the term's own
+# exponent field only. The state of a row is the integer vector of per bin sums of these parts
+# (signed by the term), plus counts of terms, NaN, +inf, -inf and -0.0 terms. Each entry of the
+# state is a sum of integers that are each a function of one term, so the state is a function of
+# the multiset of terms, and merging two states is adding them: any order, chunking, block size or
+# merge tree gives the same state, not only the same result.
+#
+# Headroom (lemma): a term adds at most 2**32 - 1 in magnitude to any bin, so with at most
+# BINNED_MAX_TERMS = 2**31 - 1 terms every bin stays within (2**31 - 1)(2**32 - 1) < 2**63 - 2**32.
+# The finish adds one carry of magnitude at most 2**31 to each bin, still below 2**63. More terms
+# are refused (TS1082), in a state merge too (the count is part of the state).
+#
+# Finish: the exact total T = sum_j bin_j * 2**(32 j) (units of 2**-149) is normalized by carries
+# (bins 0 to 8 in [0, 2**32), a signed carry bin 9), negated to a magnitude when negative, and
+# rounded once to float32, nearest even, from its top 24 bits, a guard bit and a sticky bit. The
+# grid step 2**-149 is the float32 subnormal step, so a total below 2**24 units is a float32 value
+# exactly (its bit pattern is the integer itself), and a total at or beyond 2**128 - 2**103 rounds
+# to infinity, as IEEE nearest even rounding does. So the result is the correctly rounded exact
+# sum: the float32 nearest to the exact rational sum of the terms, ties to even.
+#
+# Special values follow the anchored contract: any NaN, or both infinities, give NaN (the canonical
+# quiet NaN 0x7FC00000, payloads are not kept); else any +inf gives +inf and any -inf gives -inf.
+# A zero total is -0.0 when the row has terms and every one is -0.0, else +0.0, which is the sign
+# IEEE gives a sum that is exactly zero (the anchored sum always gives +0.0 here).
+#
+# The binned and the anchored sum are different functions: the anchored one rounds each term to a
+# grid 39 bits below the row's top first, so its total is not the exact sum (it differs when the
+# row's terms span more than 39 bits or its total cancels). The binned sum is a named variant of its
+# own (IR op ``bsum``, ``compile(order_free="binned")``); it never replaces the ``osum`` bits.
+
+BIN_BITS = 32                      # bit positions per bin
+BINS = 9                           # bins 0..8: positions 0..287 of the 2**-149 grid
+BINNED_MAX_TERMS = (1 << 31) - 1   # n * (2**32 - 1) + 2**31 < 2**63: no bin can overflow
+S_COUNT, S_NAN, S_PINF, S_NINF, S_NEGZ = BINS, BINS + 1, BINS + 2, BINS + 3, BINS + 4
+STATE_WIDTH = BINS + 5             # bins, then the counts of terms, NaN, +inf, -inf, -0.0
+_LOW32 = (1 << 32) - 1
+_NAN_BITS, _INF_BITS = 0x7FC00000, 0x7F800000
+
+
+class BinnedSumError(OrderFreeSumError):
+    """A binned order free sum cannot run as asked: not float32 terms, more than
+    BINNED_MAX_TERMS terms in a row or in a merge, or a state of the wrong shape."""
+
+    code = "TS1082"
+
+
+def _binned_parts(x):
+    """(start bin, signed low part, signed high part, nan, +inf, -inf, -0.0) of float32 terms x."""
+    import torch
+
+    bits, e, ee, m = _fields(x)
+    pos = (ee - 1).to(torch.int64)
+    k0 = pos >> 5
+    w = m << (pos & 31)
+    lo = w & _LOW32
+    hi = w >> 32
+    fin = e != 0xFF
+    neg = bits < 0
+    zero = torch.zeros_like(lo)
+    lo = torch.where(fin, torch.where(neg, -lo, lo), zero)
+    hi = torch.where(fin, torch.where(neg, -hi, hi), zero)
+    nan = (e == 0xFF) & ((bits & 0x7FFFFF) != 0)
+    pinf = bits == 0x7F800000
+    ninf = bits == -8388608
+    negz = bits == -(1 << 31)
+    return k0, lo, hi, nan, pinf, ninf, negz
+
+
+def binned_state(x, dim: int = -1):
+    """The binned state of float32 terms x along dim: an int64 tensor of x's shape without dim,
+    with a last axis of STATE_WIDTH (BINS bin sums, then the counts of terms, NaN, +inf, -inf and
+    -0.0 terms). Runs with torch integer ops on x's device; integer scatter adds are exact in any
+    order, so the state is the same on every device."""
+    import torch
+
+    if x.dtype != torch.float32:
+        raise BinnedSumError(f"binned sums take float32 terms, got {x.dtype} (TS1082; widen half "
+                             "precision terms to float32 first, which is exact)")
+    if x.dim() == 0:
+        x = x.reshape(1)
+        dim = 0
+    x = x.movedim(dim % x.dim(), -1)
+    n = x.shape[-1]
+    if n > BINNED_MAX_TERMS:
+        raise BinnedSumError(f"a binned sum takes at most {BINNED_MAX_TERMS} terms per row "
+                             f"(2**31 - 1), got {n} (TS1082): a bin could overflow int64")
+    k0, lo, hi, nan, pinf, ninf, negz = _binned_parts(x.contiguous())
+    lead = x.shape[:-1]
+    bins = torch.zeros(lead + (BINS,), dtype=torch.int64, device=x.device)
+    if n:
+        bins.scatter_add_(-1, k0, lo)
+        bins.scatter_add_(-1, k0 + 1, hi)
+    cnt = lambda b: b.to(torch.int64).sum(-1, keepdim=True)  # noqa: E731
+    count = torch.full(lead + (1,), n, dtype=torch.int64, device=x.device)
+    return torch.cat([bins, count, cnt(nan), cnt(pinf), cnt(ninf), cnt(negz)], -1)
+
+
+def _check_state(s):
+    import torch
+
+    if s.dtype != torch.int64 or s.dim() == 0 or s.shape[-1] != STATE_WIDTH:
+        raise BinnedSumError(f"a binned state is an int64 tensor with a last axis of {STATE_WIDTH}, "
+                             f"got {s.dtype} of shape {tuple(s.shape)} (TS1082)")
+
+
+def binned_merge(a, b):
+    """The state of the union of two multisets of terms: a + b. Refused (TS1082) when the merged
+    term count passes BINNED_MAX_TERMS, where a bin could overflow."""
+    _check_state(a)
+    _check_state(b)
+    s = a + b
+    if s.numel() and int(s[..., S_COUNT].max()) > BINNED_MAX_TERMS:
+        raise BinnedSumError(f"a merged binned state would hold more than {BINNED_MAX_TERMS} terms "
+                             "(TS1082): a bin could overflow int64")
+    return s
+
+
+def _carry(d):
+    """Carry normalize a list of BINS + 1 int64 tensors: bins 0..BINS-1 to [0, 2**32), the signed
+    rest into the last."""
+    for j in range(BINS):
+        c = d[j] >> BIN_BITS
+        d[j] = d[j] - (c << BIN_BITS)
+        d[j + 1] = d[j + 1] + c
+    return d
+
+
+def binned_finish(state):
+    """The float32 sum of a binned state: the exact total rounded once to nearest even (shape:
+    the state's shape without its last axis)."""
+    import torch
+
+    _check_state(state)
+    st = state
+    zero = torch.zeros_like(st[..., 0])
+    d = _carry([st[..., j] for j in range(BINS)] + [zero])
+    neg = d[BINS] < 0
+    d = _carry([torch.where(neg, -v, v) for v in d])
+    over = (d[BINS] != 0) | (d[BINS - 1] >= (1 << (277 - BIN_BITS * (BINS - 1))))
+    k, dk, dk1 = zero - 1, zero, zero
+    pre = torch.zeros_like(neg)          # a nonzero bin below k - 1
+    below = torch.zeros_like(neg)        # a nonzero bin below j - 1, as j runs
+    for j in range(BINS):
+        nzj = d[j] != 0
+        k = torch.where(nzj, j, k)
+        dk = torch.where(nzj, d[j], dk)
+        dk1 = torch.where(nzj, d[j - 1] if j else zero, dk1)
+        pre = torch.where(nzj, below, pre)
+        if j:
+            below = below | (d[j - 1] != 0)
+    tot0 = (k < 0) & (d[BINS] == 0)
+    bl = torch.frexp(dk.to(torch.float64))[1].to(torch.int64)    # bit length of dk (exact, < 2**32)
+    sh = torch.clamp(bl + 7, min=8)
+    x = (dk << 31) | (dk1 >> 1)          # the top two bins less one bit: 63 bits
+    m = x >> sh
+    rem = x & ((torch.ones_like(x) << sh) - 1)
+    half = torch.ones_like(x) << (sh - 1)
+    sticky = ((dk1 & 1) != 0) | pre
+    up = (rem > half) | ((rem == half) & (sticky | ((m & 1) == 1)))
+    m = m + up.to(torch.int64)
+    field = BIN_BITS * k + bl - 23
+    cr = m >> 24
+    m = m >> cr
+    field = field + cr
+    exact = (k == 0) & (dk < (1 << 24))
+    mag = torch.where(exact, dk, torch.where(over | (field >= 255), _INF_BITS, ((field - 1) << 23) + m))
+    out = torch.where(neg, mag - (1 << 31), mag)
+    allneg0 = (st[..., S_COUNT] > 0) & (st[..., S_NEGZ] == st[..., S_COUNT])
+    out = torch.where(tot0, torch.where(allneg0, -(1 << 31), 0), out)
+    pinf, ninf = st[..., S_PINF] > 0, st[..., S_NINF] > 0
+    out = torch.where(ninf, -8388608, out)
+    out = torch.where(pinf, _INF_BITS, out)
+    out = torch.where((st[..., S_NAN] > 0) | (pinf & ninf), _NAN_BITS, out)
+    return out.to(torch.int32).view(torch.float32)
+
+
+class BinnedState:
+    """The mergeable state of a binned order free sum: an int64 tensor ``t`` of shape
+    (rows..., STATE_WIDTH). ``merge`` adds two states (the sum of the union of their terms, in any
+    order or tree), ``finish`` rounds once to float32.
+
+    Example:
+        >>> import torch
+        >>> a = BinnedState.of(torch.tensor([1.0, 2.0 ** -40]))
+        >>> b = BinnedState.of(torch.tensor([-1.0]))
+        >>> a.merge(b).finish().item() == 2.0 ** -40
+        True
+    """
+
+    __slots__ = ("t",)
+
+    def __init__(self, t):
+        _check_state(t)
+        self.t = t
+
+    @classmethod
+    def of(cls, x, dim: int = -1) -> "BinnedState":
+        """The state of float32 terms x along dim (binned_state)."""
+        return cls(binned_state(x, dim))
+
+    @classmethod
+    def empty(cls, shape=(), device=None) -> "BinnedState":
+        """The state of no terms (its finish is +0.0), for rows of the given shape."""
+        import torch
+        return cls(torch.zeros(tuple(shape) + (STATE_WIDTH,), dtype=torch.int64, device=device))
+
+    def merge(self, other: "BinnedState") -> "BinnedState":
+        """The state of both term multisets (binned_merge)."""
+        return BinnedState(binned_merge(self.t, other.t))
+
+    def finish(self):
+        """The float32 sum (binned_finish)."""
+        return binned_finish(self.t)
+
+    @property
+    def count(self):
+        """Terms per row (an int64 tensor)."""
+        return self.t[..., S_COUNT]
+
+
+def binned_sum(x, dim: int = -1, keepdim: bool = False, chunks: Optional[int] = None, perm=None):
+    """Binned order free sum of a float32 tensor along dim: the exact sum of the terms rounded once
+    to float32 (correctly rounded), one pass, no anchor. chunks and perm only exist to show order
+    freedom: the terms are permuted by perm, cut into `chunks` states and merged in reverse order."""
+    import torch
+
+    if x.dtype != torch.float32:
+        raise BinnedSumError(f"binned sums take float32 terms, got {x.dtype} (TS1082)")
+    if x.dim() == 0:
+        return binned_finish(binned_state(x))
+    dim = dim % x.dim()
+    if perm is not None:
+        x = x.index_select(dim, perm.to(x.device))
+    if chunks and chunks > 1 and x.shape[dim]:
+        parts = [binned_state(p, dim) for p in torch.tensor_split(x, chunks, dim=dim)]
+        st = parts[-1]
+        for p in reversed(parts[:-1]):
+            st = binned_merge(st, p)
+    else:
+        st = binned_state(x, dim)
+    r = binned_finish(st)
+    return r.unsqueeze(dim) if keepdim else r
+
+
+# ---- NumPy: an independent implementation (np.add.at for the bins, Python integers for the finish)
+
+
+def binned_state_numpy(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    """The binned state in NumPy: shape x.shape without axis, plus a last axis of STATE_WIDTH."""
+    x = np.moveaxis(np.asarray(x), axis, -1)
+    if x.dtype != np.float32:
+        raise BinnedSumError(f"binned sums take float32 terms, got {x.dtype} (TS1082)")
+    n = x.shape[-1]
+    if n > BINNED_MAX_TERMS:
+        raise BinnedSumError(f"at most {BINNED_MAX_TERMS} terms per row (TS1082)")
+    lead = x.shape[:-1]
+    flat = np.ascontiguousarray(x).reshape(int(np.prod(lead, dtype=np.int64)), n)
+    u = flat.view(np.uint32).astype(np.int64)
+    e = (u >> 23) & 0xFF
+    frac = u & 0x7FFFFF
+    sign = u >> 31
+    m = np.where(e == 0, frac, frac + (1 << 23))
+    p = np.maximum(e, 1) - 1
+    w = m << (p % 32)
+    fin = e != 0xFF
+    s = np.where(sign == 1, -1, 1) * fin
+    out = np.zeros((flat.shape[0], STATE_WIDTH), np.int64)
+    rows = np.repeat(np.arange(flat.shape[0]), n)
+    np.add.at(out, (rows, (p // 32).ravel()), (s * (w % (1 << 32))).ravel())
+    np.add.at(out, (rows, (p // 32 + 1).ravel()), (s * (w // (1 << 32))).ravel())
+    out[:, S_COUNT] = n
+    out[:, S_NAN] = ((e == 0xFF) & (frac != 0)).sum(1)
+    out[:, S_PINF] = ((e == 0xFF) & (frac == 0) & (sign == 0)).sum(1)
+    out[:, S_NINF] = ((e == 0xFF) & (frac == 0) & (sign == 1)).sum(1)
+    out[:, S_NEGZ] = (u == (1 << 31)).sum(1)
+    return out.reshape(lead + (STATE_WIDTH,))
+
+
+def _finish_bits_int(st) -> int:
+    """float32 bits (unsigned) of one state row, with Python integers."""
+    st = [int(v) for v in st]
+    if st[S_NAN] or (st[S_PINF] and st[S_NINF]):
+        return _NAN_BITS
+    if st[S_PINF]:
+        return _INF_BITS
+    if st[S_NINF]:
+        return 0xFF800000
+    t = sum(st[j] << (BIN_BITS * j) for j in range(BINS))
+    if t == 0:
+        return 0x80000000 if st[S_COUNT] and st[S_NEGZ] == st[S_COUNT] else 0
+    sgn = 0x80000000 if t < 0 else 0
+    a = abs(t)
+    top = a.bit_length() - 1
+    if top <= 23:
+        return sgn | a                  # subnormal or the smallest binade: exact
+    sh = top - 23
+    m, rem = a >> sh, a & ((1 << sh) - 1)
+    half = 1 << (sh - 1)
+    if rem > half or (rem == half and m & 1):
+        m += 1
+    if m == 1 << 24:
+        m, sh = m >> 1, sh + 1
+    field = sh + 1
+    if field >= 255:
+        return sgn | _INF_BITS
+    return sgn | (((field - 1) << 23) + m)
+
+
+def binned_finish_numpy(state: np.ndarray) -> np.ndarray:
+    """float32 sums of NumPy binned states (rounded with Python integers, one row at a time)."""
+    st = np.asarray(state, np.int64)
+    flat = st.reshape(-1, STATE_WIDTH)
+    bits = np.array([_finish_bits_int(r) for r in flat], np.uint32)
+    return bits.view(np.float32).reshape(st.shape[:-1])
+
+
+def binned_sum_numpy(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    """The binned order free sum in NumPy (an independent implementation for the tests)."""
+    return binned_finish_numpy(binned_state_numpy(x, axis))

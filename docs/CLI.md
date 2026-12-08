@@ -7,7 +7,7 @@ listed in [index.md](index.md#commands); the Python API is in the
 [API reference](api/index.md). Exit codes: 0 clean, 1 a finding, 2 a usage error
 ([AGENT_INTERFACE.md](AGENT_INTERFACE.md)).
 
-52 commands, 351 arguments.
+63 commands, 428 arguments.
 
 | command | what it does |
 |---|---|
@@ -16,6 +16,10 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar fix`](#truestar-fix) | find, apply and verify remedies for what check finds |
 | [`truestar range`](#truestar-range) | predict low precision overflow and underflow before deployment, with a verified remedy |
 | [`truestar roundmodel`](#truestar-roundmodel) | export where a CPU compiled model rounds (exact products, accumulation order and format, named rounding points) for a verifier, checked bit for bit by an independent evaluator |
+| [`truestar bounds`](#truestar-bounds) | the per op rounding model a verifier can use: export it, certify a ReLU network with it, slope test the bounded tiers (docs/VERIFIER_BOUNDS.md) |
+| [`truestar bounds export`](#truestar-bounds-export) | write the rounding model of the model compiled for the CPU |
+| [`truestar bounds certify`](#truestar-bounds-certify) | interval certification of a Linear and ReLU network, exact rounding model against the generic float32 model |
+| [`truestar bounds slopes`](#truestar-bounds-slopes) | sweep K for every bounded tier claim and fit the log log slope |
 | [`truestar compile`](#truestar-compile) | choose a precision per layer: fastest plan on this GPU whose decision flips against float64 stay within a budget |
 | [`truestar intref`](#truestar-intref) | integer INT8 reference: which rounding convention a device uses |
 | [`truestar intref conventions`](#truestar-intref-conventions) | list rules and conventions as JSON |
@@ -31,6 +35,7 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar prefixcheck`](#truestar-prefixcheck) | does a cached prefix run give the full prefill's bits (files from any engine) |
 | [`truestar serve`](#truestar-serve) | a small LLM server whose answers do not change with batching, prefix caching or chunked prefill (OpenAI compatible subset) |
 | [`truestar orderprobe`](#truestar-orderprobe) | recover the summation order (tree) a backend uses for a sum, a matmul's K reduction or a softmax denominator |
+| [`truestar selftest`](#truestar-selftest) | install time self test: compiled results against float64 and the bits shipped with this version (docs/SELFTEST.md) |
 | [`truestar convert-weights`](#truestar-convert-weights) | convert a weights or inputs file to safetensors, checked in float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md) |
 | [`truestar manifest`](#truestar-manifest) | write a run manifest: versions, GPU, kernel generators, switches, input hashes (docs/RELEASES.md) |
 | [`truestar certify`](#truestar-certify) | run a model file's compiled program several times and certify that every run gives the same bits, or --verify an earlier certificate |
@@ -56,6 +61,12 @@ listed in [index.md](index.md#commands); the Python API is in the
 | [`truestar evalcert`](#truestar-evalcert) | bit exact evaluation certificates: a score that does not depend on the backend, batch size or GPU |
 | [`truestar evalcert run`](#truestar-evalcert-run) | evaluate and write a certificate |
 | [`truestar evalcert check`](#truestar-evalcert-check) | rerun here and compare with a certificate |
+| [`truestar attest`](#truestar-attest) | sign Truestar evidence as an in-toto statement in a DSSE envelope, verify one, or pick the training steps a challenge replays |
+| [`truestar attest keygen`](#truestar-attest-keygen) | write a new Ed25519 key: KEY, KEY.pub (hex) and KEY.pub.pem |
+| [`truestar attest wrap`](#truestar-attest-wrap) | sign Truestar evidence: a changepack manifest, evalcert certificate, challenge report, bench result, bit certificate, bits record, kernel manifest, selftest record or qualification kit |
+| [`truestar attest verify`](#truestar-attest-verify) | verify an envelope: signature, payload type, predicate type, subject files |
+| [`truestar attest select`](#truestar-attest-select) | the steps a training challenge replays, from a journal's own hash |
+| [`truestar attest provenance`](#truestar-attest-provenance) | write a signed build record (SLSA build provenance v1 layout) for the files a CI or release run produced; with `-- CMD` run CMD first |
 | [`truestar invariance`](#truestar-invariance) | check that a row's result does not depend on the batch |
 | [`truestar run`](#truestar-run) | run a .tstar artifact (no model code needed) |
 | [`truestar rlpair`](#truestar-rlpair) | compare RL trainer and sampler logprobs and localize the gap |
@@ -79,7 +90,7 @@ usage: truestar check [-h] [--backends BACKENDS] [--json JSON_PATH] [--repro-dir
 | `model` | positional |  |  | python file defining get_model() and get_inputs() |
 | `--backends` | BACKENDS |  |  | comma separated, e.g. cpu,cuda (default: all available) |
 | `--json` | JSON_PATH |  |  | also write the full report as JSON here |
-| `--repro-dir` | REPRO_DIR |  | `truestar_repro` | where to write repro scripts |
+| `--repro-dir` | REPRO_DIR |  | `.truestar/repro` | where to write repro scripts |
 | `--no-repro` | flag |  |  | do not write repro scripts |
 | `--top` | TOP |  | `5` | layers to list per backend |
 | `--format` | FORMAT | text, agent | `text` | text (default, for people) or agent (versioned JSON on stdout, see docs/AGENT_INTERFACE.md) |
@@ -123,7 +134,7 @@ usage: truestar fix [-h] [--backends BACKENDS] [--mechanism {mode,library}]
 | `--mechanism` | MECHANISM | mode, library | `mode` | mode: dispatch mode (default); library: kernel override on the device key |
 | `--format` | FORMAT | text, json, agent | `text` | text: a report for people; json: the report as JSON; agent: one JSON document |
 | `--json` | JSON_PATH |  |  | also write the full JSON report here |
-| `--repro-dir` | REPRO_DIR |  | `truestar_repro` | where repros are written |
+| `--repro-dir` | REPRO_DIR |  | `.truestar/repro` | where repros are written |
 | `--reps` | REPS |  | `20` | timed forward runs for the cost (0: skip) |
 | `--int8` | flag |  |  | precision remedy: fewest layers kept in float for simulated INT8 |
 | `--target-flips` | TARGET_FLIPS |  | `0` | with --int8: flips allowed |
@@ -135,8 +146,8 @@ predict low precision overflow and underflow before deployment, with a verified 
 
 ```text
 usage: truestar range [-h] [--target {ane,bf16,fp16,fp8-e4m3,fp8-e5m2,webgpu-f16,fp8}]
-                      [--headroom HEADROOM] [--no-remedy] [--top TOP] [--json JSON_PATH]
-                      [--format {text,agent}] model
+                      [--headroom HEADROOM] [--no-remedy] [--top TOP] [--declare RANGES.json]
+                      [--json JSON_PATH] [--format {text,agent}] model
 ```
 
 | argument | takes | choices | default | help |
@@ -146,6 +157,7 @@ usage: truestar range [-h] [--target {ane,bf16,fp16,fp8-e4m3,fp8-e5m2,webgpu-f16
 | `--headroom` | HEADROOM |  | `1.0` | bits of margin a value must keep below the format's maximum (default 1) |
 | `--no-remedy` | flag |  |  | report sites only, do not try remedies |
 | `--top` | TOP |  | `12` | sites to list in the text report |
+| `--declare` | RANGES.json |  |  | prove no overflow for every input in these declared ranges (truestar.input_ranges JSON, docs/VERIFIER_BOUNDS.md) instead of measuring calibration inputs |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
@@ -163,6 +175,68 @@ usage: truestar roundmodel [-h] -o OUT [--json JSON_PATH] [--format {text,agent}
 | `-o, --out` | OUT |  |  | rounding model JSON to write |
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | agent: one JSON document on stdout (docs/AGENT_INTERFACE.md); text: plain lines |
+
+## truestar bounds
+
+the per op rounding model a verifier can use: export it, certify a ReLU network with it, slope test the bounded tiers (docs/VERIFIER_BOUNDS.md)
+
+```text
+usage: truestar bounds [-h] {export,certify,slopes} ...
+```
+
+Subcommands: [`truestar bounds export`](#truestar-bounds-export), [`truestar bounds certify`](#truestar-bounds-certify), [`truestar bounds slopes`](#truestar-bounds-slopes).
+
+## truestar bounds export
+
+write the rounding model of the model compiled for the CPU
+
+```text
+usage: truestar bounds export [-h] -o OUTPUT [--dtype {float32,float16,bfloat16}]
+                              [--policy-invariant] [--no-params] [--format {text,agent}] model
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `model` | positional |  |  | python file defining get_model() and get_inputs() |
+| `-o, --output` | OUTPUT |  |  | the JSON file to write (model.rounding.json) |
+| `--dtype` | DTYPE | float32, float16, bfloat16 | `float32` | the dtype the model is compiled and exported in |
+| `--policy-invariant` | flag |  |  | compile with order free row sums (SEM-OSUM-1) |
+| `--no-params` | flag |  |  | list constants by hash instead of embedding them |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar bounds certify
+
+interval certification of a Linear and ReLU network, exact rounding model against the generic float32 model
+
+```text
+usage: truestar bounds certify [-h] [--eps EPS] [--samples SAMPLES] [--json JSON_PATH]
+                               [--format {text,agent}] model
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `model` | positional |  |  | python file defining get_model() and get_inputs() (the centres, one per row) |
+| `--eps` | EPS |  | `0,1e-4,1e-3,1e-2` | comma separated radii for the widths (default 0,1e-4,1e-3,1e-2) |
+| `--samples` | SAMPLES |  | `256` | random points per centre and radius (corners on top) |
+| `--json` | JSON_PATH |  |  | also write the JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar bounds slopes
+
+sweep K for every bounded tier claim and fit the log log slope
+
+```text
+usage: truestar bounds slopes [-h] [--claims CLAIMS] [--trials TRIALS] [--no-round-once]
+                              [--json JSON_PATH] [--format {text,agent}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--claims` | CLAIMS |  |  | comma separated claim names (default all) |
+| `--trials` | TRIALS |  | `6` | trials per K (the largest error is kept) |
+| `--no-round-once` | flag |  |  | skip the round once claims (they need mpmath) |
+| `--json` | JSON_PATH |  |  | also write the JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
 ## truestar compile
 
@@ -471,6 +545,31 @@ usage: truestar orderprobe [-h] [--op {sum,linear,matmul,softmax}] [--case CASE]
 | `--json` | JSON_PATH |  |  | write every result (with the trees) here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
+## truestar selftest
+
+install time self test: compiled results against float64 and the bits shipped with this version (docs/SELFTEST.md)
+
+```text
+usage: truestar selftest [-h] [--device {cpu,cuda}] [--case CASE] [--record PATH] [--against PATH]
+                         [--key-env NAME] [--list] [--on-change] [--state DIR] [--kit DIR]
+                         [--tests ROOT] [--selftest PATH] [--format {text,json}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--device` | DEVICE | cpu, cuda | `cpu` | cpu (default); cuda runs the GPU cases |
+| `--case` | CASE |  |  | run only this case (repeatable) |
+| `--record` | PATH |  |  | write the sealed record of this run as JSON |
+| `--against` | PATH |  |  | compare with an earlier record (its seal is checked) |
+| `--key-env` | NAME |  | `TRUESTAR_SELFTEST_KEY` | environment variable holding the sealing key (HMAC, or ed25519:<hex>); unset: digest only |
+| `--list` | flag |  |  | list the cases and exit |
+| `--on-change` | flag |  |  | run only when the stack changed since the last passing run kept in --state (driver, toolkit, torch, numba, Truestar or switch change); keep this run there when it passes |
+| `--state` | DIR |  |  | where --on-change keeps the last passing record (default ~/.cache/truestar/selftest) |
+| `--kit` | DIR |  |  | write the qualification kit record to DIR (docs/QUALIFICATION.md) |
+| `--tests` | ROOT |  |  | with --kit: a source checkout of this version whose listed tests are run |
+| `--selftest` | PATH |  |  | with --kit: use this sealed record instead of running now |
+| `--format` | FORMAT | text, json | `text` | text: a report for people; json: the selftest record on stdout |
+
 ## truestar convert-weights
 
 convert a weights or inputs file to safetensors, checked in float64 (pickle files only with --allow-pickle; docs/SAFE_LOADING.md)
@@ -573,12 +672,14 @@ usage: truestar explain [-h] [--format {text,agent}] code [code ...]
 the TRUESTAR_* environment switches set here, and what each does to the bits (JSON; docs/SWITCHES.md)
 
 ```text
-usage: truestar switches [-h] [--all]
+usage: truestar switches [-h] [--all] [--id] [--strict]
 ```
 
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
 | `--all` | flag |  |  | also list every switch Truestar reads |
+| `--id` | flag |  |  | also give the kernel set ID: the digest of the code that decides the bits, with the bit affecting settings set here (truestar.kernelset) |
+| `--strict` | flag |  |  | with --id: exit 1 (TS2401, TS2402) when a bit affecting switch or an unknown TRUESTAR_ name is set |
 
 ## truestar bugreport
 
@@ -889,6 +990,119 @@ usage: truestar evalcert check [-h] [--device DEVICE] [--batch-sizes BATCH_SIZES
 | `--json` | JSON_PATH |  |  | also write the agent JSON here |
 | `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
 
+## truestar attest
+
+sign Truestar evidence as an in-toto statement in a DSSE envelope, verify one, or pick the training steps a challenge replays
+
+```text
+usage: truestar attest [-h] {keygen,wrap,verify,select,provenance} ...
+```
+
+Subcommands: [`truestar attest keygen`](#truestar-attest-keygen), [`truestar attest wrap`](#truestar-attest-wrap), [`truestar attest verify`](#truestar-attest-verify), [`truestar attest select`](#truestar-attest-select), [`truestar attest provenance`](#truestar-attest-provenance).
+
+## truestar attest keygen
+
+write a new Ed25519 key: KEY, KEY.pub (hex) and KEY.pub.pem
+
+```text
+usage: truestar attest keygen [-h] -o OUTPUT [--format {text,agent}]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `-o, --output` | OUTPUT |  |  | private key path |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar attest wrap
+
+sign Truestar evidence: a changepack manifest, evalcert certificate, challenge report, bench result, bit certificate, bits record, kernel manifest, selftest record or qualification kit
+
+```text
+usage: truestar attest wrap [-h] --key KEY [--artifact ARTIFACT] [--report REPORT] [--root ROOT]
+                            [--base BASE] [--benchspec BENCHSPEC] [-o OUTPUT] [--bundle BUNDLE]
+                            [--format {text,agent}] manifest
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `manifest` | positional |  |  | the manifest JSON file |
+| `--key` | KEY |  |  | Ed25519 private key file (ed25519:<hex> or PEM) |
+| `--artifact` | ARTIFACT |  |  | another subject file (weights, inputs, outputs); repeatable |
+| `--report` | REPORT |  |  | changepack compare report JSON (`--json` of compare) whose verdict to carry |
+| `--root` | ROOT |  |  | directory subject names are relative to (default: the manifest's) |
+| `--base` | BASE |  |  | kernel manifest only: the base manifest; the predicate carries both digests and IDENTICAL or CHANGED |
+| `--benchspec` | BENCHSPEC |  |  | bench result only: the scripts/benchspec.py whose verdict to carry (default: found in the checkout above the result or the current directory) |
+| `-o, --output` | OUTPUT |  |  | envelope path (default: MANIFEST without .json plus .dsse.json) |
+| `--bundle` | BUNDLE |  |  | also write the envelope in a Sigstore bundle here, for cosign verify-blob-attestation --bundle |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar attest verify
+
+verify an envelope: signature, payload type, predicate type, subject files
+
+```text
+usage: truestar attest verify [-h] --pubkey PUBKEY [--root ROOT] [--predicate-type PREDICATE_TYPE]
+                              [--no-files] [--benchspec BENCHSPEC] [--json JSON_PATH]
+                              [--format {text,agent}] envelope
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `envelope` | positional |  |  | .dsse.json or .intoto.jsonl file |
+| `--pubkey` | PUBKEY |  |  | trusted signer: 64 hex digits, or a file holding hex or PEM |
+| `--root` | ROOT |  |  | directory of the subject files (default: the envelope's) |
+| `--predicate-type` | PREDICATE_TYPE |  |  | accept only this predicate type URI |
+| `--no-files` | flag |  |  | do not check subject files (signature and content only) |
+| `--benchspec` | BENCHSPEC |  |  | bench result only: recompute the QUOTABLE verdict with this benchspec.py |
+| `--json` | JSON_PATH |  |  | also write the agent JSON here |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar attest select
+
+the steps a training challenge replays, from a journal's own hash
+
+```text
+usage: truestar attest select [-h] [--branch BRANCH] [--k K] [--target-miss TARGET_MISS]
+                              [--bad-fraction BAD_FRACTION] [--replacement] [--nonce NONCE]
+                              [--trust TRUST] [--key KEY] [--beacon BEACON] [--format {text,agent}]
+                              run_dir
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `run_dir` | positional |  |  | the TrainReplay root directory |
+| `--branch` | BRANCH |  | `main` | the journal branch whose log the steps are drawn from (default main) |
+| `--k` | K |  |  | steps to draw |
+| `--target-miss` | TARGET_MISS |  |  | draw enough steps for this miss probability |
+| `--bad-fraction` | BAD_FRACTION |  | `0.05` | fraction of wrong steps the miss probability assumes (default 0.05) |
+| `--replacement` | flag |  |  | draw with replacement |
+| `--nonce` | NONCE |  |  | hex bytes chosen by the verifier after the commitment |
+| `--trust` | TRUST |  |  | opt in: a trust ledger JSON (truestar.trustledger/1); every step is drawn at its key's rate instead of k uniform draws |
+| `--key` | KEY |  |  | with --trust: the trust key of every step of the journal (device\|kernel\|shape) |
+| `--beacon` | BEACON |  |  | with --trust: a public beacon value drand:ROUND:HEX or nist:PULSE:HEX, published after the journal head, mixed into the draw |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+
+## truestar attest provenance
+
+write a signed build record (SLSA build provenance v1 layout) for the files a CI or release run produced; with `-- CMD` run CMD first
+
+```text
+usage: truestar attest provenance [-h] [--artifact ARTIFACT] [--material MATERIAL] [--key KEY]
+                                  [--unsigned] [--root ROOT] -o OUTPUT [--format {text,agent}]
+                                  [command ...]
+```
+
+| argument | takes | choices | default | help |
+|---|---|---|---|---|
+| `--artifact` | ARTIFACT |  |  | a produced file (subject); repeatable |
+| `--material` | MATERIAL |  |  | an input file (lock file, config) listed by sha256; repeatable |
+| `--key` | KEY |  |  | Ed25519 private key file; omit with --unsigned |
+| `--unsigned` | flag |  |  | write the bare in-toto statement, not an envelope |
+| `--root` | ROOT |  | `.` | the source checkout; subject names are relative to it |
+| `-o, --output` | OUTPUT |  |  | envelope (or statement) path |
+| `--format` | FORMAT | text, agent | `text` | text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md) |
+| `command` | positional, nargs * |  |  | after --: the command to run and record |
+
 ## truestar invariance
 
 check that a row's result does not depend on the batch
@@ -935,15 +1149,24 @@ usage: truestar run [-h] [--allow-pickle] [-o OUTPUT] [--info] [--executor EXECU
 compare RL trainer and sampler logprobs and localize the gap
 
 ```text
-usage: truestar rlpair [-h] [--device DEVICE] [--threshold THRESHOLD] [--clip CLIP]
+usage: truestar rlpair [-h] [--rollout OUT.npz] [--score IN.npz] [--mode {same_bits,policy,eager}]
+                       [--dtype {float32,bfloat16,float16}] [--rows ROWS] [--steps STEPS]
+                       [--seed SEED] [--device DEVICE] [--threshold THRESHOLD] [--clip CLIP]
                        [--batch-sizes BATCH_SIZES] [--step-module STEP_MODULE] [--no-ops] [--strict]
                        [--kernels {default,rl}] [--tp TP] [--top TOP] [--json JSON_PATH]
-                       [--format {text,agent}] pair
+                       [--format {text,agent}] [pair]
 ```
 
 | argument | takes | choices | default | help |
 |---|---|---|---|---|
-| `pair` | positional |  |  | python file defining get_model(), get_tokens(), get_prompt_len() and sample_logits(model, tokens, prompt_len) |
+| `pair` | positional, nargs ? |  |  | python file defining get_model(), get_tokens(), get_prompt_len() and sample_logits(model, tokens, prompt_len); not used with --rollout or --score |
+| `--rollout` | OUT.npz |  |  | sample the built in policy on --device and write the rollout file (the sampler of a pair on two machines or two GPU vendors) |
+| `--score` | IN.npz |  |  | recompute a rollout file's logits and logprobs on --device and compare them bitwise; reports the KL divergence (exit 0 only when it is exactly 0) |
+| `--mode` | MODE | same_bits, policy, eager | `policy` | with --rollout: policy (policy invariant programs, default), eager (the same source run eagerly by PyTorch) or same_bits (cross vendor; refused for RoPE decoders such as the built in policy, TS1092) |
+| `--dtype` | DTYPE | float32, bfloat16, float16 | `float32` | with --rollout: the policy's precision (default float32) |
+| `--rows` | ROWS |  | `8` | with --rollout: prompts (default 8) |
+| `--steps` | STEPS |  | `24` | with --rollout: tokens per prompt (default 24) |
+| `--seed` | SEED |  | `7` | with --rollout: weights, prompts and draws (default 7) |
 | `--device` | DEVICE |  |  | move the models here first, e.g. cpu or cuda |
 | `--threshold` | THRESHOLD |  | `0.001` | logprob difference counted as over threshold (default 1e-3) |
 | `--clip` | CLIP |  | `0.2` | importance ratio clip range (default 0.2) |
@@ -994,7 +1217,7 @@ usage: truestar diff [-h] [--replay] [--model MODEL] [--backend BACKEND] [--no-e
 | `--model` | MODEL |  |  | model file for --replay (default: the file named in the recording) |
 | `--backend` | BACKEND |  |  | replay on this backend (default: the recorded device) |
 | `--no-exact` | flag |  |  | skip the float64 calibration in replay (faster, dtype bands only) |
-| `--repro-dir` | REPRO_DIR |  | `truestar_repro` | where to write the op repro |
+| `--repro-dir` | REPRO_DIR |  | `.truestar/repro` | where to write the op repro |
 | `--no-repro` | flag |  |  | do not write an op repro |
 | `--strict` | flag |  |  | exit 1 on precision changes too |
 | `--json` | JSON_PATH |  |  | also write the full report as JSON here |
@@ -1019,7 +1242,7 @@ usage: truestar splice [-h] [--model MODEL] [--backend BACKEND] [--layers LAYERS
 | `--backend` | BACKEND |  |  | run B's backend here (default: run B's, else run A's recorded device) |
 | `--layers` | LAYERS |  |  | a ModuleList or Sequential name, or comma separated module names (default: the longest ModuleList or Sequential) |
 | `--exact` | flag |  |  | compare bits instead of the dtype noise band (same bits builds) |
-| `--repro-dir` | REPRO_DIR |  | `truestar_repro` | where to write the one op repro |
+| `--repro-dir` | REPRO_DIR |  | `.truestar/repro` | where to write the one op repro |
 | `--no-repro` | flag |  |  | do not write a one op repro |
 | `--json` | JSON_PATH |  |  | also write the full report as JSON here |
 | `--format` | FORMAT | text, json, agent | `text` | text: a report for people; json: the report as JSON; agent: one JSON document |

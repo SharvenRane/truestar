@@ -47,6 +47,14 @@ def _mp_value(name: str, x: float):
         if x == -math.inf:
             return 0.0
         return 1 / (1 + mpmath.exp(-x))
+    if name == "expm1":
+        if x == 0:
+            return x
+        if x == -math.inf:
+            return -1.0
+        if x == math.inf:
+            return math.inf
+        return mpmath.expm1(x)
     raise ValueError(name)
 
 

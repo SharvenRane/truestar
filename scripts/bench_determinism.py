@@ -837,10 +837,21 @@ def make_method(name, new, workdir):
     raise ValueError(name)
 
 
+def installed_version(dist):
+    """The installed version of a distribution, without importing it; None when it is not installed."""
+    try:
+        from importlib.metadata import version
+        return version(dist)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def decode_one(name, batches, plen, new, reps, workdir, log=print):
     """One method: build, check, time. Returns its record."""
     import torch
     rec = {"method": name}
+    if name.startswith("sglang"):   # 04-35: which SGLang, recorded even when the engine fails to build
+        rec["sglang_version"] = installed_version("sglang")
     t0 = time.perf_counter()
     try:
         meth = make_method(name, new, workdir)
