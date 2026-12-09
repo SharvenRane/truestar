@@ -75,9 +75,16 @@ HERE = Path(__file__).resolve()
 # it predate the marker and are not checked; every commit after it is. A repository without this commit
 # exempts nothing. "exempt" lists branch tips written before the marker and merged later (their own commits,
 # not the merge): e947ca53, wt/s5s8, merged by 269bfb6e.
+# The public repository holds one squashed commit per release, and it lacks the start commit above. Its
+# 0.4.0 commit 7f90f949 ("Truestar 0.4.0", tag v0.4.0) was pushed without a marker; as a squash of the whole
+# release its status is the tag's: bits changed, kernel set digest 40ea77e68755103a2c2e80df (CHANGELOG
+# 0.4.0). It and the release squashes before it are exempt here; every later public commit is checked,
+# and a release squash ends its subject with the marker for the whole release ("Truestar 0.5.0 [bits same]"
+# or "[bits changed D]" with D the tag's digest), checked against the built digests like any commit.
 REFERENCE = {"env": "scripts/kernel_set_env.txt", "programs": "scripts/kernel_set_programs.txt", "set": "core",
              "start": "12024bdab0b69d0b7ffa9b792aea5165713d4979",
-             "exempt": ("e947ca53beb0e7179dac0d0bd4c0a8838eb74e7d",)}
+             "exempt": ("e947ca53beb0e7179dac0d0bd4c0a8838eb74e7d",
+                        "7f90f949d6bc0c9b13420cb05f6e28c8b6a95f6d")}
 MARK = re.compile(r"\[bits\b[^\]]*\]", re.IGNORECASE)
 END = re.compile(r" \[bits ([^\]]*)\]$")
 SAME = "same"
