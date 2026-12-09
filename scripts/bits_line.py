@@ -27,7 +27,9 @@ digest an outsider can rebuild.
 What ``check`` proves
 
 * every non merge commit of BASE..HEAD carries a well formed marker at the end of its subject (no
-  build needed);
+  build needed); the one exception is a Dependabot commit (author name and email both Dependabot's)
+  whose every path is under ``.github/``, which may carry no marker and is read as ``same`` (Dependabot
+  sets only a message prefix; see BOT_AUTHOR);
 * the kernel set digests of BASE and HEAD are built (two kernel_diff builds), and: with no commit
   declaring a change, the two must be equal; with some, the last declared digest must be HEAD's (every
   commit after it declares ``same``, so HEAD has the digest the last change declared);
@@ -85,6 +87,13 @@ REFERENCE = {"env": "scripts/kernel_set_env.txt", "programs": "scripts/kernel_se
              "start": "12024bdab0b69d0b7ffa9b792aea5165713d4979",
              "exempt": ("e947ca53beb0e7179dac0d0bd4c0a8838eb74e7d",
                         "7f90f949d6bc0c9b13420cb05f6e28c8b6a95f6d")}
+# Dependabot can set a commit message prefix but no suffix, so its subjects cannot end with the marker. A
+# commit is read as `[bits same]` without one ONLY when its author is Dependabot (this exact name and
+# email) AND every path it touches (renames as delete plus add) is under BOT_PATHS: workflow and action
+# bumps, which cannot change a kernel. A Dependabot commit touching anything else, or anyone else's commit
+# without a marker, still fails. The range's digest check still runs over such commits like any `same`.
+BOT_AUTHOR = ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com")
+BOT_PATHS = (".github/",)
 MARK = re.compile(r"\[bits\b[^\]]*\]", re.IGNORECASE)
 END = re.compile(r" \[bits ([^\]]*)\]$")
 SAME = "same"
@@ -144,11 +153,13 @@ def parse(message: str) -> Tuple[str, Optional[str]]:
 
 def check_commits(commits: Sequence[Tuple[str, str]], base_digest: Optional[str], head_digest: Optional[str],
                   digest_of: Optional[Callable[[str], str]] = None,
-                  parents: Optional[Dict[str, str]] = None) -> List[str]:
+                  parents: Optional[Dict[str, str]] = None, implicit_same: Sequence[str] = ()) -> List[str]:
     """The problems of a range of commits (empty when every line holds).
 
     Args:
         commits: (sha, message) of the non merge commits, oldest first.
+        implicit_same: shas whose message may carry no marker and then reads as ``[bits same]`` (the
+            Dependabot commits of :func:`bot_same`); a malformed or misplaced marker still fails.
         base_digest: the kernel set digest of the base (None: check the markers' form only).
         head_digest: the digest of the head (None: form only).
         digest_of: with ``parents``: the digest of a commit, to check every commit against its parent.
@@ -163,8 +174,11 @@ def check_commits(commits: Sequence[Tuple[str, str]], base_digest: Optional[str]
         try:
             kind, d = parse(msg)
         except LineError as e:
-            problems.append(f"{sha[:10]}: {e}")
-            continue
+            if sha in implicit_same and not MARK.search(msg):
+                kind, d = SAME, None
+            else:
+                problems.append(f"{sha[:10]}: {e}")
+                continue
         decls.append((sha, kind, d))
     if problems or base_digest is None or head_digest is None:
         return problems
@@ -223,6 +237,21 @@ def range_commits(repo: Path, base: str, head: str, start: Optional[str] = None,
         msg = _git(repo, "log", "-1", "--format=%B", shas[0])
         rows.append((shas[0], shas[1] if len(shas) > 1 else "", msg))
     return rows
+
+
+def bot_same(repo: Path, sha: str) -> bool:
+    """True when ``sha`` is a Dependabot commit that touches only BOT_PATHS (so it may omit the marker).
+
+    The author name and email must both be Dependabot's, and every path of the commit against its first
+    parent, with rename detection off (a rename out of src/ shows its deleted source), must start with one
+    of BOT_PATHS. Any other commit, or a commit with no paths, is False.
+    """
+    name, email = _git(repo, "log", "-1", "--format=%an%x00%ae", sha).strip().split("\x00")
+    if (name, email) != BOT_AUTHOR:
+        return False
+    paths = [p for p in _git(repo, "diff-tree", "--root", "--no-commit-id", "--no-renames", "--name-only", "-r",
+                             sha).split("\n") if p.strip()]
+    return bool(paths) and all(p.startswith(BOT_PATHS) for p in paths)
 
 
 def _kernel_diff():
@@ -342,12 +371,15 @@ def _run(a, repo: Path, dig: "Digests") -> int:
     if not _has_commit(repo, a.start):
         print(f"[bits_line] start commit {a.start[:10]} is not in this repository: every commit is checked")
     commits = [(sha, msg) for sha, _, msg in rows]
-    problems = check_commits(commits, None, None)
+    bots = [sha for sha, msg in commits if not MARK.search(msg) and bot_same(repo, sha)]
+    for sha in bots:
+        print(f"[bits_line] {sha[:10]}: Dependabot commit touching only {', '.join(BOT_PATHS)}: read as [bits same]")
+    problems = check_commits(commits, None, None, implicit_same=bots)
     if not problems and not a.form_only and rows:
         base_d, head_d = dig(a.base), dig(a.head)
         print(f"[bits_line] kernel set digest {base_d} at {a.base}, {head_d} at {a.head}", flush=True)
         parents = {sha: par for sha, par, _ in rows} if a.each else None
-        problems = check_commits(commits, base_d, head_d, dig if a.each else None, parents)
+        problems = check_commits(commits, base_d, head_d, dig if a.each else None, parents, implicit_same=bots)
     note = _environment_note(dig.meta)
     for pr in problems:
         print(f"bits_line: {pr}")

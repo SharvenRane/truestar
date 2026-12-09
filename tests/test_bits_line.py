@@ -208,3 +208,81 @@ def test_an_exempt_branch_tip_merged_later_is_not_checked_but_its_merge_and_late
     _git(repo, "commit", "-q", "-am", "after the merge without a marker")
     bad = _git(repo, "rev-parse", "HEAD")
     assert m.main(["check", base, bad, "--exempt", tip] + form) == 1
+
+
+def _bot_commit(repo, path, text, msg="ci: bump actions/checkout from 4.4.0 to 7.0.1"):
+    p = repo / path
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    _git(repo, "add", path)
+    _git(repo, "commit", "-q", "--author=dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+         "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_a_dependabot_commit_touching_only_github_reads_as_same_and_nothing_else_does(tmp_path):
+    """Dependabot sets only a message prefix, so its action bumps carry no marker. Such a commit passes
+    only when its author is Dependabot AND every path is under .github/; a Dependabot commit touching
+    src/, the same .github change by anyone else, and a rename out of src/ all still fail, and the digest
+    rule still applies to the range."""
+    m = _mod()
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "src").mkdir()
+    (repo / "src" / "k.py").write_text("0")
+    _git(repo, "add", "src/k.py")
+    _git(repo, "commit", "-q", "-m", "base [bits same]")
+    base = _git(repo, "rev-parse", "HEAD")
+    form = ["--repo", str(repo), "--form-only"]
+
+    ok = _bot_commit(repo, ".github/workflows/ci.yml", "uses: actions/checkout@v7")
+    assert m.bot_same(repo, ok)
+    assert m.main(["check", base, ok] + form) == 0
+    table = tmp_path / "d.json"
+    table.write_text(json.dumps({base: D0, ok: D0}))
+    assert m.main(["check", base, ok, "--repo", str(repo), "--digests", str(table)]) == 0
+    table.write_text(json.dumps({base: D0, ok: D1}))                  # the digest rule still holds
+    assert m.main(["check", base, ok, "--repo", str(repo), "--digests", str(table)]) == 1
+
+    # Dependabot touching src/ (with or without .github/) fails
+    _git(repo, "checkout", "-q", "-b", "botsrc", base)
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("x")
+    bad = _bot_commit(repo, "src/k.py", "1")
+    assert not m.bot_same(repo, bad)
+    assert m.main(["check", base, bad] + form) == 1
+
+    # a rename out of src/ into .github/ shows its deleted source and fails
+    _git(repo, "checkout", "-q", "-b", "botmv", base)
+    _git(repo, "mv", "src/k.py", ".github/k.py")
+    _git(repo, "commit", "-q", "--author=dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+         "-m", "ci: move")
+    mv = _git(repo, "rev-parse", "HEAD")
+    assert not m.bot_same(repo, mv)
+    assert m.main(["check", base, mv] + form) == 1
+
+    # the same .github change by anyone else, or with Dependabot's name but another email, fails
+    _git(repo, "checkout", "-q", "-b", "human", base)
+    (repo / ".github").mkdir(exist_ok=True)
+    (repo / ".github" / "a.yml").write_text("y")
+    _git(repo, "add", ".github/a.yml")
+    _git(repo, "commit", "-q", "-m", "ci: bump by hand")
+    human = _git(repo, "rev-parse", "HEAD")
+    assert not m.bot_same(repo, human)
+    assert m.main(["check", base, human] + form) == 1
+    _git(repo, "checkout", "-q", "-b", "fake", base)
+    (repo / ".github").mkdir(exist_ok=True)
+    (repo / ".github" / "b.yml").write_text("z")
+    _git(repo, "add", ".github/b.yml")
+    _git(repo, "commit", "-q", "--author=dependabot[bot] <someone@example.com>",
+         "-m", "ci: bump")
+    fake = _git(repo, "rev-parse", "HEAD")
+    assert not m.bot_same(repo, fake)
+    assert m.main(["check", base, fake] + form) == 1
+
+    # a Dependabot .github commit with a malformed marker still fails on the marker
+    _git(repo, "checkout", "-q", "-b", "botbad", base)
+    badmark = _bot_commit(repo, ".github/c.yml", "w", msg="ci: bump [bits maybe]")
+    assert m.main(["check", base, badmark] + form) == 1
