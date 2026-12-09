@@ -1,5 +1,5 @@
-# Docs site for Truestar. Built locally with `mkdocs build --strict`; not deployed anywhere.
-# GitHub Pages: .github/workflows/docs.yml (manual dispatch only). Read the Docs: .readthedocs.yaml.
+# Docs site for Truestar, built with `mkdocs build --strict` and published to GitHub Pages at site_url by
+# .github/workflows/docs.yml on every push to main. Read the Docs: .readthedocs.yaml.
 site_name: Truestar
 site_description: "An ML framework whose compiled programs are checked against float64: find where a model's results diverge across backends and chips."
 site_author: Sharven Rane
@@ -19,11 +19,16 @@ theme:
 exclude_docs: |
   upstream/
 
+# Relative links to files and folders the site does not render (../examples, ../AGENTS.md, data/...)
+# are rewritten to their GitHub URLs, so a link that resolves nowhere fails the strict build.
+hooks:
+  - scripts/docs_site_hooks.py
+
 validation:
   links:
-    # docs link to ../AGENTS.md and ../README.md, which live outside docs_dir
-    not_found: info
-    unrecognized_links: info
+    not_found: warn
+    unrecognized_links: warn
+    anchors: warn
   omitted_files: info
 
 nav:

@@ -17,6 +17,7 @@
   <a href="#a-first-check">A first check</a> &middot;
   <a href="#whats-in-it">What's in it</a> &middot;
   <a href="#speed-measured-fairly">Speed</a> &middot;
+  <a href="https://sharvenrane.github.io/truestar/">Docs site</a> &middot;
   <a href="docs/index.md">Docs</a> &middot;
   <a href="docs/TASKS.md">How do I</a> &middot;
   <a href="docs/api/index.md">API</a> &middot;
@@ -273,8 +274,11 @@ RANKING_0.3.0_FINAL method, 20 weighted groups, the numbers above from the NVIDI
 11 benchmark groups above, which are worth 42 points together. The other 9 groups (numerics, model
 coverage, dtypes and quantization, distributed, hardware breadth, debugging, docs, export, stability;
 58 points) are judged, not measured; their 46.1 is carried unchanged from 0.3.0 and was not judged
-again. PyTorch 2.11 (83.0) and JAX (79.1) on the same scorecard are judged estimates of 2026-11-28, not
-measured again. Truestar is third of the three and does not beat either overall.
+again. The PyTorch 2.11 (83.0) and JAX (79.1) totals this section quoted until 0.4.0 are withdrawn: they
+were judged estimates of 2026-11-28, not measured, and in several measured groups the judged rival
+values sit above the most the scorecard's measured formula can give any framework, so they were not on
+the same scale as Truestar's measured points. No overall ranking against PyTorch or JAX is claimed, in
+either direction, until both run in the same measured pass as Truestar.
 
 The fair benchmark of 2026-11-24 (0.2 development code) that this section quoted until 0.2.1 is retired:
 its matmul 4096^3 float32 tie with cuBLAS (0.99x) is contradicted by the locked pass of 2026-11-29, where

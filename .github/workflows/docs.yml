@@ -1,8 +1,16 @@
 name: docs
 
-# Builds the docs site with mkdocs and deploys it to GitHub Pages. Manual dispatch only, so nothing
-# is published until the owner enables Pages and runs it.
+# Builds the docs site with mkdocs (--strict: a broken link or anchor fails the build) and deploys it to
+# GitHub Pages (source: GitHub Actions) at https://sharvenrane.github.io/truestar/ on every push to main
+# that touches the docs, and on manual dispatch.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "scripts/docs_site_hooks.py"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
@@ -32,6 +40,8 @@ jobs:
         with:
           path: site
   deploy:
+    # only main publishes; a dispatch on another branch builds and stops here
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:

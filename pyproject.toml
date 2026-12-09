@@ -45,7 +45,7 @@ dependencies = ["torch>=2.8,<2.16", "numpy>=1.22,<3", "sympy>=1.12,<1.15"]
 [project.urls]
 Homepage = "https://github.com/SharvenRane/truestar"
 Repository = "https://github.com/SharvenRane/truestar"
-Documentation = "https://github.com/SharvenRane/truestar/tree/main/docs"
+Documentation = "https://sharvenrane.github.io/truestar/"
 Issues = "https://github.com/SharvenRane/truestar/issues"
 Changelog = "https://github.com/SharvenRane/truestar/blob/main/CHANGELOG.md"
 
