@@ -38,6 +38,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from .. import _resident
+
 _TORCH_DIR = os.path.dirname(torch.__file__)
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -223,6 +225,14 @@ class MemoryTimeline:
                 "events": [vars(e) for e in self.events]}
 
 
+def _own_label(sizes: List[int]) -> str:
+    """The label of the one entry for Truestar's own resident tensors: their count, size and total."""
+    total = fmt_bytes(sum(sizes))
+    if len(set(sizes)) == 1:
+        return f"Truestar constant tables: {len(sizes)} x {fmt_bytes(sizes[0])} = {total}"
+    return f"Truestar constant tables: {len(sizes)} tensors = {total}"
+
+
 @dataclass
 class OOMReport:
     """A CUDA out of memory explained: the step, phase and module where it failed, the user line, memory
@@ -243,7 +253,9 @@ class OOMReport:
         capacity: device memory in bytes, an int.
         step_peak: peak bytes of the step, an int.
         top_modules: (module, bytes kept by its forward, output shapes) of the heaviest modules, a list.
-        top_tensors: (label, shape, dtype, bytes) of the largest tensors, a list.
+        top_tensors: (label, shape, dtype, bytes) of the largest tensors, a list; Truestar's own
+            resident tables are one entry with their total bytes, labelled with the count and sizes:
+            "Truestar constant tables: 24 x 256.00 KiB = 6.00 MiB" (mixed sizes: "N tensors = total").
         trend: the StepStats of recent steps, a list.
         trend_verdict: what the trend shows, a str.
         context: extra text, a str, default empty.
@@ -597,6 +609,11 @@ class MemoryTracker(ContextDecorator):
         # Unreachable reference cycles still in gc's lists are not holders: collect them first, so
         # the list names what is really alive (and their device memory is freed).
         gc.collect()
+        # Truestar's own resident tensors (constant tables, split K tickets) are ranked as one entry:
+        # each is a fixed cache the user cannot free, and 5 tables of 256 KiB would otherwise push the
+        # model's own parameters out of the list.
+        own = _resident.storages()
+        own_seen: Dict[int, int] = {}
         for o in gc.get_objects():
             try:
                 if not issubclass(type(o), torch.Tensor) or not o.is_cuda or not _owns_device_memory(o):
@@ -607,8 +624,13 @@ class MemoryTracker(ContextDecorator):
                 continue
             if ptr in seen or nb == 0:
                 continue
+            if ptr in own and ptr not in params:
+                own_seen[ptr] = nb
+                continue
             label = params.get(ptr) or (f"output of {self._producers[ptr]}" if ptr in self._producers else "tensor")
             seen[ptr] = (label, _shape(o), str(o.dtype).replace("torch.", ""), nb)
+        if own_seen:
+            seen[-1] = (_own_label(list(own_seen.values())), "", "", sum(own_seen.values()))
         return sorted(seen.values(), key=lambda x: x[3], reverse=True)[: self.top]
 
     @staticmethod

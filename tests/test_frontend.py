@@ -489,7 +489,10 @@ def test_an_error_without_a_suggestion_keeps_the_generic_fix_row():
     from truestar.frontend.errors import FrontendError
 
     text = str(FrontendError("something is wrong", function="f", file="x.py", line=3))
-    assert "fix (TS2173): " + FIXES["TS2173"] in text
+    from truestar.codes import with_doc_urls
+
+    assert "fix (TS2173): " + with_doc_urls(FIXES["TS2173"]) in text
+    assert text.endswith("https://sharvenrane.github.io/truestar/ERRORS/#ts2173")
 
 
 def test_linear_and_layer_norm_errors_suggest_a_fix():

@@ -10,7 +10,7 @@ node with its op name, typed attributes and source location, the outputs, and fr
 
     offset  size  field
     0       8     magic b"TRUESTAR"
-    8       4     u32 format version (1 or 2)
+    8       4     u32 format version (1, 2 or 3)
     12      4     u32 reserved, must be 0
     16      8     u64 header length H
     24      H     header: UTF 8 JSON, sorted keys, no whitespace
@@ -29,7 +29,10 @@ reference into the data section after the program's own data, and ``header["prog
 where the program's data ends. The program hash covers only the program's data, so adding probes
 never changes it. The writer uses the lowest version that holds the content (no probes: version 1,
 byte for byte what an older truestar wrote), and the reader reads every version up to the newest it
-knows; a newer version says to upgrade, an older unknown one is never guessed at.
+knows; a newer version says to upgrade, an older unknown one is never guessed at. Version 3 (0.5) is
+version 2's layout, written only when the program or a probe holds a float8 dtype (``f8e4m3fn``,
+``f8e5m2``), with ``probes`` empty when there are none: a reader older than 0.5 refuses such a file by
+its version, and a file without float8 keeps the bytes of version 1 or 2.
 
 Ops are encoded generically: op name, input value names, attributes, the output value and, for
 nodes that define several values (``cond``, ``loop``), the extra outputs. Attribute
@@ -63,7 +66,7 @@ import torch
 from .core import IRError, Node, Program, TensorType, Value, norm_dim, symbol
 
 FORMAT = "truestar.program"
-FORMAT_VERSION = 2          # the newest version this truestar reads and writes
+FORMAT_VERSION = 3          # the newest version this truestar reads and writes
 MIN_FORMAT_VERSION = 1      # the oldest it reads
 MAGIC = b"TRUESTAR"
 ALIGN = 64
@@ -74,6 +77,12 @@ _DTYPES = {
     torch.float64: "f64", torch.float32: "f32", torch.float16: "f16", torch.bfloat16: "bf16",
     torch.int64: "i64", torch.int32: "i32", torch.int16: "i16", torch.int8: "i8",
     torch.uint8: "u8", torch.bool: "bool",
+    # float8 (OCP e4m3fn and e5m2): the reference and the importer compute with both (a cast rounds to the
+    # grid, ir/reference.py), so a program holding them (Kolibri 1.1 rounds K and V to NVFP4 through an
+    # e4m3fn cast, transformers 5.26 on) is stored like any other dtype: one byte per value, the bits as
+    # written. A program without them encodes to the same bytes as before; a reader that predates these
+    # names refuses such a file with "unknown dtype", as it refuses an op name it does not know.
+    torch.float8_e4m3fn: "f8e4m3fn", torch.float8_e5m2: "f8e5m2",
 }
 _DTYPE_BY_NAME = {v: k for k, v in _DTYPES.items()}
 
@@ -530,6 +539,21 @@ def semantic_hash(program: Program) -> str:
     return hashlib.sha256(SEMANTIC_TAG + _canonical(_without_provenance(pj)) + b"\0" + data).hexdigest()
 
 
+_FLOAT8_NAMES = frozenset({"f8e4m3fn", "f8e5m2"})
+
+
+def _holds_float8(j: Any) -> bool:
+    """True when an encoded program or probe list names a float8 dtype anywhere (a tensor, a value
+    type or a dtype attribute): such a file is format version 3."""
+    if isinstance(j, dict):
+        if j.get("dtype") in _FLOAT8_NAMES:
+            return True
+        return any(_holds_float8(v) for v in j.values())
+    if isinstance(j, list):
+        return any(_holds_float8(v) for v in j)
+    return False
+
+
 def _encode_probes(program: Program, probes: List[Dict[str, Any]]):
     enc = _Encoder()
     pj = enc.program(program, [])
@@ -551,13 +575,18 @@ def dumps(program: Program, metadata: Optional[Dict[str, Any]] = None,
 
     ``probes`` (optional) are device probes, ``[{"name": str, "inputs": [tensor], "outputs": [tensor]}]``,
     stored in the data section after the program's data (format version 2). Without probes the bytes
-    are format version 1."""
+    are format version 1. A program or probe holding a float8 tensor or dtype is format version 3
+    (version 2's layout), so a reader older than 0.5 refuses it by its version, with the upgrade hint."""
     if probes:
         pj, data, refs, pn, phash = _encode_probes(program, probes)
         version, extra = 2, {"probes": refs, "program_nbytes": pn}
     else:
         pj, data, phash = _encode(program)
         version, extra = 1, {}
+    if _holds_float8(pj) or _holds_float8(extra.get("probes", [])):
+        if version == 1:
+            extra = {"probes": [], "program_nbytes": len(data)}
+        version = 3
     header = _canonical({"format": FORMAT, "format_version": version, "program_hash": phash,
                          "data_nbytes": len(data), "program": pj, "metadata": metadata or {}, **extra})
     head = _PREFIX.pack(MAGIC, version, 0, len(header)) + header

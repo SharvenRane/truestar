@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from truestar.quant import formats as F
+from gpucaps import fp8
 
 
 def _has_triton():
@@ -73,6 +74,7 @@ def _block_operands(M, N, K, seed=0):
 
 
 @cuda
+@fp8
 @pytest.mark.parametrize("M", [5, 40, 130])     # the three tile buckets (BN 32, 64, 128)
 def test_block_fp8_step_is_one_fma_by_the_weight_scale(M):
     """Fails before: the old step ((dot * sa) * sb) + acc gives other bits (the replay of the old
@@ -92,9 +94,12 @@ def test_block_fp8_step_is_one_fma_by_the_weight_scale(M):
 
 
 @cuda
+@fp8
 def test_block_fp8_scalar_and_vector_weight_scale_give_the_same_bits():
     """ONE_BLOCK (a tile's columns in one weight block, sb one scalar) and the per column form
-    compute the same fma(dot * sa, sb, acc), so the same bits."""
+    compute the same fma(dot * sa, sb, acc), so the same bits. It launches the private kernel itself,
+    past matmul_fp8_block's TS1890 check, so below sm_89 Triton cannot compile it (fp8e4nv): skipped
+    there, while tests/test_t4_refusals.py checks every public FP8 entry refuses first."""
     import triton
     from truestar.quant import kernels as Q
     M, N, K = 70, 256, 1024
@@ -115,6 +120,7 @@ def test_block_fp8_scalar_and_vector_weight_scale_give_the_same_bits():
 
 
 @cuda
+@fp8
 @pytest.mark.parametrize("bug", ["weight_block_row_shift", "act_group_shift"])
 def test_block_fp8_injected_bugs_still_named(bug):
     from truestar.quant import verify as V

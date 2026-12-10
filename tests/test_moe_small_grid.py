@@ -41,9 +41,13 @@ def test_small_grids_take_64_row_programs_in_strict_float32():
 
 def test_small_grid_rule_leaves_16_bit_tf32_and_wgrad_alone():
     for T in (512, 2048, 8192):
-        for dt, tf32 in ((torch.bfloat16, False), (torch.float16, False), (torch.float32, True)):
-            c = _cfg(T, dt, tf32)
-            assert set(c) == {"BM", "BK", "up", "rows", "wg"} and "BM" not in c["up"], (T, dt, c)
+        c = _cfg(T, torch.float32, True)
+        assert set(c) == {"BM", "BK", "up", "rows", "wg"} and "BM" not in c["up"], (T, c)
+        for dt in (torch.bfloat16, torch.float16):
+            # 16 bit: its own tiles (tests/test_moe_half_tiles.py), never the strict float32 small grid ones
+            c = _cfg(T, dt)
+            assert c["BK"] == 64 and c.get("up") in (R.HALF_UP, dict(BN=64, num_warps=4, num_stages=3), dict(BN=64, num_warps=8, num_stages=3)), (T, dt, c)
+            assert c.get("down", R.HALF_DOWN) == R.HALF_DOWN and c.get("dx", R.HALF_DX) == R.HALF_DX, (T, dt, c)
         assert not any(kn in _cfg(T) for kn in ("wgd", "wgu"))
 
 

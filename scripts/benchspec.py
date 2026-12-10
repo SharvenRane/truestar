@@ -97,6 +97,9 @@ REQUIRED = {
     # data parallel training over the GPUs of one box: the exact integer gradient sum against PyTorch's
     # own data parallel wrappers at the same world size, model, data and global batch
     "dist_train": ("torch_ddp", "torch_fsdp"),
+    # tensor parallel forward over the GPUs of one box: the canonical tree layers against PyTorch's own
+    # tensor parallel plan (DTensor parallelize_module) at the same world size, model and input
+    "dist_tp": ("torch_dtensor_tp",),
     # A2 (docs/BENCHMARKING.md, "Memory"): peak MiB, the best PyTorch way to save memory for the row's
     # kind (MEMORY_ROW_KINDS says which of these a row of each kind needs)
     "memory": ("eager", "eager_no_grad", "eager_checkpoint", "eager_optim_in_backward"),
@@ -175,6 +178,8 @@ GATE: Dict[str, Dict[str, Any]] = {
         "deterministic_baseline": "deterministic=True", "eager": "eager"}},
     "bench_dist_scaling.py": {"stamp": "wrapper", "kind": "dist_train", "group": "EXTRA", "covers": {
         "torch_ddp": "DistributedDataParallel", "torch_fsdp": "fully_shard"}},
+    "bench_tp_tree.py": {"stamp": "wrapper", "kind": "dist_tp", "group": "EXTRA", "covers": {
+        "torch_dtensor_tp": "parallelize_module"}},
     "bench_memory.py": {"stamp": "wrapper", "kind": "memory", "group": "A2", "covers": {
         "eager": "torch.optim.SGD", "eager_no_grad": "torch.no_grad()", "eager_checkpoint": "torch.utils.checkpoint",
         "eager_optim_in_backward": "register_post_accumulate_grad_hook"}},
@@ -218,6 +223,7 @@ SIDES: Dict[str, Dict[str, Any]] = {
     "bench_dataloader.py": {"measured": ("@other",), "torch_dataloader": ("torch",)},
     "xvendor_programs.py": {"measured": ("same_bits",), "deterministic_baseline": ("det",), "eager": ("eager",)},
     "bench_dist_scaling.py": {"measured": ("truestar*",), "torch_ddp": ("ddp",), "torch_fsdp": ("fsdp",)},
+    "bench_tp_tree.py": {"measured": ("truestar*",), "torch_dtensor_tp": ("dtensor", "dtensor_compile")},
     # rows are checked per row kind (_memory_reasons), not against every class of the kind
     "bench_memory.py": {"measured": ("truestar*",), "eager": ("eager",), "eager_no_grad": ("eager_no_grad",),
                         "eager_checkpoint": ("eager_checkpoint",),

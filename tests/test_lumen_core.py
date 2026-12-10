@@ -57,6 +57,36 @@ def test_tree_kinds_and_fingerprints():
     assert T.Tree.of(T.gpu_row(8, 1, 1, 1), 8).fingerprint() == seq.fingerprint()
     # gpu_row with v = 1, n lanes is the butterfly
     assert T.Tree.of(T.gpu_row(1, 8, 1, 1), 8).fingerprint() == bf.fingerprint()
+    # a pairwise thread fold (Triton 3.8 and 3.9's tl.sum) with one lane and one warp is pairwise
+    assert T.Tree.of(T.gpu_row(4, 1, 1, 2, "pairwise"), 8).fingerprint() == pw.fingerprint()
+    assert T.gpu_row(4, 1, 1, 2, "seq") == T.gpu_row(4, 1, 1, 2)
+    with pytest.raises(LumenError, match="TS1609"):
+        T.gpu_row(4, 1, 1, 2, "butterfly")
+
+
+def test_thread_fold_follows_the_triton_version():
+    """Lumen's row tree folds a thread's elements the way the installed Triton's tl.sum does
+    (measured on an L40S 2026-12-09: 3.8.0 and 3.9.0 pairwise, 3.7.1 a running sum)."""
+    from truestar.lumen import ptx
+    assert ptx.thread_fold("3.7.1") == "seq" and ptx.thread_fold("3.6.0") == "seq"
+    assert ptx.thread_fold("3.8.0") == "pairwise" and ptx.thread_fold("3.9.0") == "pairwise"
+    assert ptx.thread_fold("3.10.0+git1234") == "pairwise" and ptx.thread_fold("4.0.0") == "pairwise"
+    S = ptx.TileSchedule("single", 4, 1024, 4, 4, "pairwise")
+    assert S.tree() == T.gpu_row(4, 32, 4, 2, "pairwise")
+    rng = np.random.default_rng(3)
+    x = (rng.standard_normal((8, 1024)) * 3).astype(np.float32)
+    got = T.instantiate(S.tree(), 1024).evaluate(x, "add", 0.0)
+    # the model: a thread's 8 elements (rc, e) by adjacent pairs, then lanes and warps by halving
+    a = x.reshape(8, 2, 4, 32, 4).transpose(0, 2, 3, 1, 4).reshape(8, 4, 32, 8)
+    while a.shape[-1] > 1:
+        a = (a[..., 0::2] + a[..., 1::2]).astype(np.float32)
+    a = a[..., 0]
+    for _ in range(2):
+        while a.shape[-1] > 1:
+            h = a.shape[-1] // 2
+            a = (a[..., :h] + a[..., h:]).astype(np.float32)
+        a = a[..., 0]
+    np.testing.assert_array_equal(got, a)
 
 
 def test_tree_evaluate_and_bound():

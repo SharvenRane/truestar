@@ -22,11 +22,14 @@ activations into the other, see [DEBUGGER.md](DEBUGGER.md) (`truestar splice`).
 ```
 truestar firstdiff run_a.safetensors run_b.safetensors
 truestar firstdiff trainer.jsonl sampler.jsonl
-truestar firstdiff a.pt b.pt --reference ref64.pt --order natural
+truestar firstdiff a.safetensors b.safetensors --reference ref64.safetensors --order natural
+truestar firstdiff old_a.pt old_b.pt --allow-pickle     # pickle dumps you trust, read in a separate process
 ```
 
-It reads files any stack writes and never runs inside that stack: `.safetensors`, `.pt` / `.pth` /
-`.bin` (a dict, list or tuple of tensors, loaded with `weights_only=True`), `.npz`, and logprob
+It reads files any stack writes and never runs inside that stack: `.safetensors` (checked after the
+load, docs/SAFE_LOADING.md), `.npz`, `.pt` / `.pth` / `.bin` pickle files only with `--allow-pickle`
+(`allow_pickle=True` in Python; a dict, list or tuple of tensors, read in a separate process; refused
+with TS1980 otherwise, since 0.5), and logprob
 dumps (`.jsonl`, one JSON object per sequence with `logprobs` and optionally `tokens`; a `.json`
 file may hold a list). Tensors are compared in file order (or `--order natural`, or a file with one
 name per line). An order file only sets which tensors come first: tensors it does not list
@@ -54,7 +57,8 @@ truestar bits check BITS.json                           # in CI: exit 1 when the
 stores the sha256 of every output. `--engine truestar` (default) compiles the model with Truestar
 (`same_bits=True` on a GPU, `deterministic=True` on a CPU); `--engine eager` fingerprints plain
 PyTorch, which only makes sense on one machine with deterministic flags. With `--dump`, the outputs
-(and with the eager engine every module's output, in execution order) are saved to `BITS.pt`.
+(and with the eager engine every module's output, in execution order) are saved to `BITS.safetensors`
+(`BITS.pt`, a pickle, before 0.5: `bits check --allow-pickle` still reads such a dump, or record again).
 
 `check` reruns and compares. A different fingerprint fails the gate unless the acknowledgement file
 (default `BITS_ACK.txt` next to `BITS.json`, or `--ack`) has a line containing the new fingerprint,
@@ -66,7 +70,7 @@ path is stored only when the model file is inside the BITS.json folder (as a rel
 `..`); a model elsewhere, or on another drive, is recorded with no path and `record` says so, and
 `check` then needs `--model`. The MCP tool `bits_check` never uses the stored path.
 
-A GitHub Actions step (example, not shipped as a workflow):
+A GitHub Actions step:
 
 ```yaml
 - name: Bits unchanged
@@ -74,6 +78,10 @@ A GitHub Actions step (example, not shipped as a workflow):
     pip install truestar
     truestar bits check tests/numerics/BITS.json --model tests/numerics/model.py
 ```
+
+or the composite action in this repository, which also writes a PR receipt and puts its Markdown in
+the job summary: `uses: SharvenRane/truestar/actions/bits-unchanged@<commit>` with `bits:
+tests/numerics/BITS.json` (docs/RECEIPTS.md).
 
 ## `truestar bisect`: since when
 

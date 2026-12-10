@@ -767,3 +767,78 @@ def test_cpu_plan_keeps_kernel_outputs_contiguous_as_the_cpu_backend_stores_them
     facts, _ = M.dry_run(cp.plan, cp.plan.table.evaluate((4,)), {"B": 4}, metas)
     assert views
     assert {i: all(nb == 0 for _, nb, _ in facts[i].writes) for i in views} == views
+
+
+_FIRST_IMPORT = r"""
+import sys, torch
+from torch.utils._python_dispatch import TorchDispatchMode
+case, keep = sys.argv[1], []
+
+class Keeps(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        keep.append(out)
+        return out
+
+if case == "mode":
+    with Keeps():
+        from truestar.compiler import memory as M
+else:
+    import truestar.compiler    # outside the profile: CPython 3.12.3 breaks a module level comprehension
+    assert "truestar.compiler.memory" not in sys.modules   # whose frame locals a profile function reads
+    sys.setprofile(lambda frame, event, arg: frame.f_locals)
+    from truestar.compiler import memory as M
+    sys.setprofile(None)
+env = [torch.randn(8)]
+print(M.sole_owner(env[0]), M._owner_counts(env[0]))
+"""
+
+
+@pytest.mark.parametrize("case", ["mode", "profile"])
+def test_sole_owner_holds_wherever_the_module_is_first_imported(case):
+    """Fail before (2026-12-09): the runtime guard's calibration ran at this module's first import,
+    in whatever context that was. Imported under a dispatch mode that keeps its outputs it read
+    (5, 3), under a profile function that reads frame locals (6, 2), against the (4, 2) every
+    later slot shows: nothing was written in place again in that process (on the GPU suite every
+    donated input got a new buffer, tests/test_train_step_speed.py, tests/test_view_fusion.py)."""
+    import os
+    import subprocess
+    import sys
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]))
+    r = subprocess.run([sys.executable, "-c", _FIRST_IMPORT, case], capture_output=True, text=True, env=env,
+                       timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.stdout.split()[0] == "True", r.stdout
+
+
+_AFTER_DYNAMO = r"""
+import torch
+import torch._dynamo.config as dcfg
+from truestar import verify as V
+from truestar.compiler import memory as M
+V.RECOMPILE_LIMIT = 2
+with dcfg.patch(recompile_limit=1):
+    cand = V.compiled(lambda x: torch.softmax(x, -1), backend="eager")
+    rep = V.verify(lambda x: torch.softmax(x, -1), cand, (torch.randn(4, 33),), device="cpu",
+                   symbolic=False, protocols=[])
+env = [torch.randn(8)]
+print(M.sole_owner(env[0]), rep.status, M.sole_owner(env[0], M._CONTROL[0]), M._owner_counts(env[0]))
+"""
+
+
+def test_sole_owner_holds_after_a_compiled_candidate_past_the_recompile_limit():
+    """Fail before (2026-12-09): after verify judged a torch.compile candidate past dynamo's recompile
+    limit (tests/test_edge_tools.py) a tensor held by one slot read (6, 2) for the rest of the process
+    (CPython 3.12, torch 2.11 to 2.15) against the (4, 2) calibrated at import: nothing was written
+    in place again, and the GPU suite's worker that ran test_edge_tools.py first failed
+    test_view_fusion.py's memory plan and test_train_step_speed.py's donated buffers."""
+    import os
+    import subprocess
+    import sys
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([src, os.environ.get("PYTHONPATH", "")]))
+    r = subprocess.run([sys.executable, "-c", _AFTER_DYNAMO], capture_output=True, text=True, env=env, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    # the one argument form and the runtime's form (the control passed beside the tensor) both hold
+    assert r.stdout.split()[:3] == ["True", "divergent", "True"], r.stdout

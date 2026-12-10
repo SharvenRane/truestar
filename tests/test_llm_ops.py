@@ -305,11 +305,23 @@ def test_chunk_of_doubled_dim_keeps_the_root_symbol():
     assert "slice" not in prog.op_counts()  # pieces are selects of a [B, 2, T, 4] reshape
 
 
-def test_bool_mask_indexing_is_refused_loudly():
+def test_bool_mask_indexing_is_refused_loudly_with_dynamic_shapes():
     m = Fn(lambda s, x, mask: x[mask].sum(), 2).eval()
     x = _x(3, 4)
+    dim = torch.export.Dim("rows", min=2)
     with pytest.raises(ir.UnsupportedOpError, match="data dependent shape"):
-        ir.import_module(m, (x, x > 0))
+        ir.import_module(m, (x, x > 0), dynamic_shapes=({0: dim}, {0: dim}))
+
+
+def test_bool_mask_indexing_with_fixed_shapes_imports_as_a_chain_and_matches():
+    # cov80: refused before (TS860); now a chain of programs split at the mask, any mask of that shape
+    m = Fn(lambda s, x, mask: x[mask].sum(), 2).eval()
+    x = _x(3, 4).double()
+    prog = ir.import_module(m, (x, x > 0))
+    for mask in (x > 0, x < 0, torch.ones_like(x, dtype=torch.bool), torch.zeros_like(x, dtype=torch.bool)):
+        got = ir.run(prog, x, mask)
+        got = got[0] if isinstance(got, (list, tuple)) else got
+        assert torch.equal(torch.as_tensor(got).reshape(()), x[mask].sum())
 
 
 def test_uneven_chunk_of_symbolic_dim_is_refused_in_the_front_end():

@@ -22,6 +22,15 @@ MLP block without biases (residual adds, SiLU gate, d 512, 1408) and the Llama s
 of scripts/bench_compile_cache.py (RMS norm, rotary, 8 query and 2 KV heads of 64, KV cache 256)
 at 1, 2 and 8 rows; and
 the resnet18 layout of scripts/bench_compile_cold.py at batch 1 and 2, inference.
+
+One library per stack (kernel/aotlib.stack_tag: the Triton version and the GPU arch, e.g.
+``triton-3.9.0_cuda-89``): the Triton binaries go to ``kernel/aotlib/<stack>/`` with the builder's
+STACK.json, the Lumen cubins to ``lumen/shipped/ptxas-<version>_<arch>/`` (the ptxas Triton bundles,
+lumen/gemm._stack_sub); the Lumen validations, which no stack changes, stay in ``lumen/shipped/``. A build adds or replaces the stack of the machine it runs on
+and leaves every other stack as it is (``--clean`` empties this stack and the validations, which
+the build records again); run it once per supported stack, e.g. with each torch release's
+environment on the L40S. ``--stacks`` lists the stacks shipped. ``--check`` counts, for this
+machine's stack, Triton misses, Lumen validations and Lumen cubins (ptxas runs) built.
 """
 
 from __future__ import annotations
@@ -95,7 +104,8 @@ else:
     cp([x.cuda()])
 from truestar.lumen import gemm_f32
 gemm_f32.close_prebuild_pool()
-print(json.dumps({"recorded": aotlib.stats["recorded"], "misses": aotlib.stats["misses"]}))
+print(json.dumps({"recorded": aotlib.stats["recorded"], "misses": aotlib.stats["misses"],
+                  "foreign": aotlib.stats.get("foreign_stack", 0)}))
 '''
 
 # the A1 workloads of docs/BENCHMARKING.md at their benchmark shapes (``--check --a1``)
@@ -105,12 +115,52 @@ A1 = ({"layer": "encoder", "d": 512, "heads": 8, "ff": 2048, "batch": 8, "seq": 
       {"layer": "resnet18", "batch": 2})
 
 
+def this_stack() -> str:
+    """The stack tag of this machine (its Triton and its first GPU's arch)."""
+    import torch
+    from triton.backends.compiler import GPUTarget
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    from truestar.kernel import aotlib
+    major, minor = torch.cuda.get_device_capability(0)
+    return aotlib.stack_tag(GPUTarget("cuda", major * 10 + minor, 32))
+
+
+def this_lumen_sub() -> str:
+    """The Lumen cubin directory of this machine (its pinned ptxas and its first GPU's arch)."""
+    import torch
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    from truestar.lumen import gemm
+    major, minor = torch.cuda.get_device_capability(0)
+    return gemm._stack_sub(f"sm_{major}{minor}")
+
+
+def stacks(out, lumen_out) -> int:
+    for name in sorted(os.listdir(out)) if os.path.isdir(out) else ():
+        d = os.path.join(out, name)
+        if not os.path.isdir(d):
+            continue
+        rec = {}
+        try:
+            with open(os.path.join(d, "STACK.json")) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            pass
+        n = sum(1 for e in os.listdir(d) if os.path.isdir(os.path.join(d, e)))
+        print(f"{name}: {n} Triton binaries, built with {json.dumps(rec, sort_keys=True)}")
+    for name in sorted(os.listdir(lumen_out)) if os.path.isdir(lumen_out) else ():
+        ld = os.path.join(lumen_out, name)
+        if os.path.isdir(ld):
+            print(f"lumen {name}: {len([f for f in os.listdir(ld) if f.endswith('.cubin')])} cubins")
+    return 0
+
+
 def check(configs) -> int:
     """Run each configuration as a user would (the shipped library on, a new empty cache) and count
     what it still builds: Triton requests that miss kernel/aotlib (aotlib.stats) and Lumen schedule
-    validations that miss lumen/shipped (each one writes a v_*.json into the new cache; a shipped
-    one writes nothing). 0 when nothing is built, 1 when the library is stale for this tree: rebuild
-    it with --clean."""
+    validations and cubins that miss lumen/shipped (each one writes a v_*.json or an a_*.json into
+    the new cache; a shipped one writes nothing). 0 when nothing is built, 1 when the library is
+    stale for this tree and stack: rebuild it with --clean on this stack."""
+    print(f"stack {this_stack()}")
     stale = 0
     for c in configs:
         d = tempfile.mkdtemp(prefix="tsaot_check_")
@@ -120,15 +170,66 @@ def check(configs) -> int:
         r = subprocess.run([sys.executable, "-c", CHILD, json.dumps(c), os.path.join(ROOT, "scripts")], env=env,
                            capture_output=True, text=True)
         built = sum(1 for _, _, fs in os.walk(d) for f in fs if f.startswith("v_") and f.endswith(".json"))
+        assembled = sum(1 for _, _, fs in os.walk(d) for f in fs if f.startswith("a_") and f.endswith(".json"))
         shutil.rmtree(d, ignore_errors=True)
         if r.returncode:
             print(r.stderr[-3000:], file=sys.stderr)
             return 2
-        miss = json.loads(r.stdout.strip().splitlines()[-1])["misses"]
-        stale += miss + built
-        print(f"{json.dumps(c)}: {miss} Triton misses, {built} Lumen validations built")
-    print("library current" if not stale else "library STALE for this tree: run build_aot_library.py --clean")
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        miss = got["misses"]
+        stale += miss + built + assembled
+        print(f"{json.dumps(c)}: {miss} Triton misses, {built} Lumen validations built, {assembled} Lumen cubins built"
+              + (", the stack directory's STACK.json is not this install" if got.get("foreign") else ""))
+    print("library current" if not stale else "library STALE for this tree and stack: run build_aot_library.py --clean")
     return 1 if stale else 0
+
+
+def clean_stack(out, lumen_out, tag, lumen_sub) -> None:
+    """Empty stack ``tag`` (its Triton binaries), the Lumen cubins of ``lumen_sub`` and the stack
+    independent Lumen validations, which the build records again; every other stack stays as it is."""
+    for d in (os.path.join(out, tag), os.path.join(lumen_out, lumen_sub)):
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+    if os.path.isdir(lumen_out):
+        for f in os.listdir(lumen_out):
+            if f.startswith("v_") and f.endswith(".json"):
+                os.remove(os.path.join(lumen_out, f))
+
+
+def install(rec, out, lumen_out, tag, lumen_sub) -> bool:
+    """Copy what a build recorded (TRUESTAR_AOT_RECORD ``rec``) into the library: Triton entries to
+    ``out/<tag>``, Lumen cubins to ``lumen_out/<lumen_sub>``, validations to ``lumen_out``. False,
+    copying nothing, when ``rec`` holds another stack or another ptxas's cubins."""
+    names = os.listdir(rec)
+    if any(n not in ("lumen", tag) for n in names):
+        print(f"recorded stacks {names} are not this machine's {tag}", file=sys.stderr)
+        return False
+    os.makedirs(out, exist_ok=True)
+    os.makedirs(lumen_out, exist_ok=True)
+    if tag in names:
+        sdst = os.path.join(out, tag)
+        os.makedirs(sdst, exist_ok=True)
+        for name in os.listdir(os.path.join(rec, tag)):
+            src, dst = os.path.join(rec, tag, name), os.path.join(sdst, name)
+            if os.path.isdir(src):
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst)
+            else:
+                shutil.copyfile(src, dst)
+    lrec = os.path.join(rec, "lumen")
+    if any(os.path.isdir(os.path.join(lrec, n)) and n != lumen_sub for n in (os.listdir(lrec) if os.path.isdir(lrec) else ())):
+        print(f"recorded Lumen cubins {os.listdir(lrec)} are not this machine's {lumen_sub}", file=sys.stderr)
+        return False
+    for name in os.listdir(lrec) if os.path.isdir(lrec) else ():
+        src = os.path.join(lrec, name)
+        if os.path.isdir(src):
+            os.makedirs(os.path.join(lumen_out, name), exist_ok=True)
+            for f in os.listdir(src):
+                shutil.copyfile(os.path.join(src, f), os.path.join(lumen_out, name, f))
+        else:
+            shutil.copyfile(src, os.path.join(lumen_out, name))
+    return True
 
 
 def main(argv=None) -> int:
@@ -136,21 +237,24 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=os.path.join(ROOT, "src", "truestar", "kernel", "aotlib"))
     ap.add_argument("--lumen-out", default=None, help="default src/truestar/lumen/shipped")
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--clean", action="store_true", help="empty the library first")
+    ap.add_argument("--clean", action="store_true", help="empty this stack (and the Lumen validations) first")
     ap.add_argument("--check", action="store_true", help="build nothing; exit 1 when a listed layer misses the library")
     ap.add_argument("--a1", action="store_true", help="with --check: only the A1 benchmark workloads")
+    ap.add_argument("--stacks", action="store_true", help="list the stacks the library holds")
     a = ap.parse_args(argv)
+    lumen_out = os.path.join(ROOT, "src", "truestar", "lumen", "shipped") if a.lumen_out is None else a.lumen_out
+    if a.stacks:
+        return stacks(a.out, lumen_out)
     if a.check:
         return check(A1 if a.a1 else CONFIGS)
     if a.list:
         for c in CONFIGS:
             print(json.dumps(c))
         return 0
-    lumen_out = os.path.join(ROOT, "src", "truestar", "lumen", "shipped") if a.lumen_out is None else a.lumen_out
+    tag, lumen_sub = this_stack(), this_lumen_sub()
+    print(f"stack {tag}, Lumen cubins {lumen_sub}")
     if a.clean:
-        for d in (a.out, lumen_out):
-            if os.path.isdir(d):
-                shutil.rmtree(d)
+        clean_stack(a.out, lumen_out, tag, lumen_sub)
     os.makedirs(a.out, exist_ok=True)
     os.makedirs(lumen_out, exist_ok=True)
     rec = tempfile.mkdtemp(prefix="tsaot_rec_")
@@ -170,21 +274,15 @@ def main(argv=None) -> int:
         n = json.loads(r.stdout.strip().splitlines()[-1])["recorded"]
         total += n
         print(f"{json.dumps(c)}: {n} binaries")
-    for name in os.listdir(rec):        # Triton entries to kernel/aotlib, Lumen ones to lumen/shipped
-        src = os.path.join(rec, name)
-        if name == "lumen":
-            for f in os.listdir(src):
-                shutil.copyfile(os.path.join(src, f), os.path.join(lumen_out, f))
-        else:
-            dst = os.path.join(a.out, name)
-            if os.path.isdir(dst):
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst)
+    if not install(rec, a.out, lumen_out, tag, lumen_sub):
+        return 1
     shutil.rmtree(rec, ignore_errors=True)
-    lsize = sum(os.path.getsize(os.path.join(lumen_out, f)) for f in os.listdir(lumen_out))
-    print(f"lumen {lumen_out}: {len(os.listdir(lumen_out))} files, {lsize / 1e6:.1f} MB")
-    size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(a.out) for f in fs)
-    print(f"library {a.out}: {len(os.listdir(a.out))} entries, {size / 1e6:.1f} MB ({total} recorded)")
+    lfiles = [os.path.join(dp, f) for dp, _, fs in os.walk(lumen_out) for f in fs]
+    print(f"lumen {lumen_out}: {len(lfiles)} files, {sum(map(os.path.getsize, lfiles)) / 1e6:.1f} MB")
+    sd = os.path.join(a.out, tag)
+    size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(sd) for f in fs)
+    n = sum(1 for e in os.listdir(sd) if os.path.isdir(os.path.join(sd, e))) if os.path.isdir(sd) else 0
+    print(f"library {sd}: {n} entries, {size / 1e6:.1f} MB ({total} recorded)")
     return 0
 
 

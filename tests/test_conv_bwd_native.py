@@ -1324,3 +1324,157 @@ def test_a_portable_mixed_precision_conv_train_step_keeps_the_kernel_rules(monke
     x, y = _amp_batches(1)[0]
     cs(x.cuda(), y.cuda(), lr=1e-2)
     assert cs.cp.verified and _conv_impls(cs) == []
+
+
+@pytest.mark.parametrize("version,on", [("3.6.0", False), ("3.8.0", False), ("3.9.0", True), ("3.10.1", True),
+                                        ("4.0.0+git1234", True), ("garbage", False)])
+def test_rows_last_follows_the_triton_version(version, on, monkeypatch):
+    """Fails before (no rows_last): the conv gradient kernels turn their tie broken loads and stores
+    around from Triton 3.9 (its layout tie rule runs a tile's last axis fastest, 3.6 its first);
+    TRUESTAR_CONV_ROWS_LAST forces either way, and ROWS_LAST pins it."""
+    import types
+    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST", raising=False)
+    monkeypatch.setattr(CB, "ROWS_LAST", None)
+    monkeypatch.setattr(CB, "triton", types.SimpleNamespace(__version__=version))
+    assert CB.rows_last() is on
+    monkeypatch.setenv("TRUESTAR_CONV_ROWS_LAST", "0")
+    assert CB.rows_last() is False
+    monkeypatch.setenv("TRUESTAR_CONV_ROWS_LAST", "1")
+    assert CB.rows_last() is True
+    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST")
+    monkeypatch.setattr(CB, "ROWS_LAST", not on)
+    assert CB.rows_last() is (not on)
+
+
+# (N, C, O, H, kernel, stride, pad): the kernels the rows last switch touches. A stride 2 3 x 3 input
+# gradient (column pairs), a stride 1 one (stored over all images), a per tap weight gradient on NCHW
+# and channels last operands, resnet18's stem (the turned gather kernel for 16 bit and TF32, the gather
+# kernel for float32), and a ragged one
+RL_CASES = [
+    (4, 32, 32, 14, 3, 1, 1),
+    (4, 32, 64, 14, 3, 2, 1),
+    (2, 64, 64, 7, 3, 1, 1),
+    (2, 3, 64, 64, 7, 2, 3),
+    (3, 40, 24, 9, 3, 2, 1),
+]
+
+
+@needs_gpu
+@pytest.mark.parametrize("mode", [torch.float32, "tf32", torch.bfloat16])
+@pytest.mark.parametrize("case", RL_CASES)
+def test_rows_last_kernels_keep_the_bits(case, mode, monkeypatch):
+    """Fails before (no RL launch flag): the input and weight gradient plans pass the rows last switch
+    to their kernels, set only where a tile is a tie (a gather, a store over all images, an NCHW operand
+    read in place), and turned around and plain loads and stores give the same bits on both layouts of
+    the operands and on the in place, over all images and default plans (the same elements, the same
+    dots), within the float64 bar."""
+    N, C, O, H, k, s, p = case
+    dtype = torch.float32 if mode == "tf32" else mode
+    tf32 = mode == "tf32"
+    gen = torch.Generator(device="cuda").manual_seed(61)
+    x = torch.randn(N, C, H, H, device="cuda", generator=gen).to(dtype)
+    w = torch.randn(O, C, k, k, device="cuda", generator=gen).to(dtype)
+    OH = (H + 2 * p - k) // s + 1
+    g = torch.randn(N, O, OH, OH, device="cuda", generator=gen).to(dtype)
+    monkeypatch.delenv("TRUESTAR_CONV_ROWS_LAST", raising=False)
+    cl_kernel = C >= CB.WGRAD_CL_MIN_C
+    outs = {}
+    for rl in (False, True):
+        monkeypatch.setattr(CB, "ROWS_LAST", rl)
+        for layout in ("nchw", "cl"):
+            xl, gl = (x, g) if layout == "nchw" else (x.to(memory_format=torch.channels_last),
+                                                      g.to(memory_format=torch.channels_last))
+            CB._PLANS.clear()
+            got = [CB.conv_weight_grad(xl, gl, (k, k), s, p, tf32=tf32),
+                   CB.conv_input_grad(gl, w, (H, H), s, p, tf32=tf32)]
+            if layout == "nchw":
+                # NCHW operands read in place by the per tap kernel, and an input gradient over all images
+                if cl_kernel:
+                    got.append(CB.conv_weight_grad(x, g, (k, k), s, p, tf32=tf32,
+                                                   cl_tiles=(32, 32, 32, 4, 2, False, False)))
+                got.append(CB.conv_input_grad(g, w, (H, H), s, p, tf32=tf32, across=True))
+            runs = [r for plan in CB._PLANS.values() for r in plan.runs if "RL" in r.meta]
+            assert runs, (case, layout)
+            if not rl:
+                assert not any(r.meta["RL"] for r in runs), (case, layout)
+            elif layout == "nchw":
+                assert any(r.meta["RL"] for r in runs), (case, layout)
+            outs[(rl, layout)] = got
+    for (rl, layout), got in outs.items():
+        for a, b in zip(got, outs[(False, layout)]):
+            assert torch.equal(a, b), (rl, layout)
+    for layout in ("nchw", "cl"):
+        assert torch.equal(outs[(True, layout)][0], outs[(True, "nchw")][0])
+    ref = _ref(x, g, w, s, p, 1, [True, True, False])
+    for t in (outs[(True, "nchw")][1], outs[(True, "nchw")][-1]):
+        assert _rel(t, ref[0]) < TOL[mode] * 16
+    for t in [outs[(True, "nchw")][0]] + (outs[(True, "nchw")][2:3] if cl_kernel else []):
+        assert _rel(t, ref[1]) < TOL[mode] * max(1, N * H)
+
+
+class _CountedVersion(str):
+    """A version string that counts its split() calls (how often the version is parsed)."""
+    splits = 0
+
+    def split(self, *a, **k):
+        type(self).splits += 1
+        return super().split(*a, **k)
+
+
+def test_the_triton_version_is_parsed_once(monkeypatch):
+    """Fails before (no _TRITON_AT_LEAST: the version string was split and parsed on every call, and a
+    plan build asks once per launch it writes): the answer for a version string is kept."""
+    import types
+    monkeypatch.setattr(CB, "_TRITON_AT_LEAST", {})
+    monkeypatch.setattr(_CountedVersion, "splits", 0)
+    monkeypatch.setattr(CB, "triton", types.SimpleNamespace(__version__=_CountedVersion("3.9.0")))
+    assert [CB._triton_at_least(3, 9) for _ in range(5)] == [True] * 5
+    assert _CountedVersion.splits == 1
+    monkeypatch.setattr(CB, "triton", types.SimpleNamespace(__version__=_CountedVersion("3.6.0")))
+    assert CB._triton_at_least(3, 9) is False
+
+
+@needs_gpu
+def test_a_planned_call_does_not_read_the_rows_last_switch(monkeypatch):
+    """Fails before (rows_last() was part of both plan keys: an environment read and a version parse
+    on every call, about 1 us of a small layer's host time): the switch is read when a plan is built
+    only, and a repeat call gives the same bits."""
+    gen = torch.Generator().manual_seed(62)
+    x, g, w = _data(CASES[7], torch.bfloat16, gen)
+    calls = [lambda: CB.conv_weight_grad(x, g, (3, 3), 1, 1), lambda: CB.conv_input_grad(g, w, x.shape[2:], 1, 1)]
+    first = [f() for f in calls]
+    real = CB.rows_last
+    n = [0]
+
+    def counted():
+        n[0] += 1
+        return real()
+    monkeypatch.setattr(CB, "rows_last", counted)
+    again = [f() for f in calls]
+    assert n[0] == 0
+    for a, b in zip(first, again):
+        assert torch.equal(a, b)
+
+
+@needs_gpu
+def test_the_per_tap_kernel_with_rl_0_does_not_spill():
+    """Fails before (the per tap chunk loaded its tiles through a called jit helper; that helper's
+    inlining debug info moved ptxas's register allocation of the RL 0 kernel to 128 registers and 4
+    spills, 12% slower on resnet18's float32 1 x 1 stride 2 weight gradients): the float32 per tap
+    kernel compiles without spills, as before RL."""
+    gen = torch.Generator(device="cuda").manual_seed(63)
+    x = torch.randn(16, 128, 28, 28, device="cuda", generator=gen)
+    g = torch.randn(16, 256, 14, 14, device="cuda", generator=gen)
+    CB._PLANS.clear()
+    CB.conv_weight_grad(x, g, (1, 1), 2, 0)
+    torch.cuda.synchronize()
+    plan = next(iter(CB._PLANS.values()))
+    runs = [r for r in plan.runs if r.fn is CB._wgrad_cl_kernel]
+    assert runs and not any(r.meta["RL"] for r in runs)
+    # the binaries this plan launches (other specializations in the process may spill: not these)
+    kernels = [b[0] for r in runs for b in r.bins.values()]
+    assert kernels
+    for k in kernels:
+        if hasattr(k, "_init_handles"):
+            k._init_handles()
+        assert k.n_spills == 0, (k.n_regs, k.n_spills)

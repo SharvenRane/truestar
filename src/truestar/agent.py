@@ -501,7 +501,8 @@ def exception_code(exc: BaseException, default: str = "TS021"):
 
 def error_to_agent(code: str, message: str, model_file: Optional[str] = None,
                    **extra: Any) -> Dict[str, Any]:
-    """Agent document for a run that could not produce a report (exit code 2)."""
+    """Agent document for a run that could not produce a report (exit code 2); its ``error`` field is the
+    agent error contract v2 object of the failure (docs/ERROR_CONTRACT.md)."""
     doc = _envelope("error", EXIT_USAGE)
     issue = Issue(code, message).as_dict()
     actions = []
@@ -524,6 +525,12 @@ def error_to_agent(code: str, message: str, model_file: Optional[str] = None,
         "skipped": [],
         "next_actions": actions,
     })
+    try:  # the agent error contract v2 object of the same failure (docs/ERROR_CONTRACT.md)
+        from .errcontract import build
+
+        doc["error"] = build(code, message)
+    except KeyError:
+        doc["error"] = None
     doc.update(extra)
     return doc
 

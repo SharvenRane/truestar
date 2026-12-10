@@ -126,6 +126,14 @@ def test_launcher_built_ahead_is_the_one_the_first_load_uses(tmp_path):
     assert r.returncode == 0, r.stderr[-3000:]
     import json
     got = json.loads(r.stdout.strip().splitlines()[-1])
+    if not hasattr(nd, "make_launcher"):
+        # Triton 3.7 and later (3.7.1, 3.8.0, 3.9.0 read): CudaLauncher takes the driver utilities'
+        # one C launch and builds no module per kernel, so there is nothing to build ahead and the
+        # first load builds no launcher either (only the utilities, cuda_utils, in a cold cache).
+        # Fails before: launcher_ahead called the missing make_launcher and counted a failure.
+        assert got["ahead"] == [] and got["stats"] == {"built": 0, "failed": 0}, got
+        assert "__triton_launcher" not in got["after"], got
+        return
     assert got["ahead"] == ["__triton_launcher"] and got["stats"]["built"] == 1, got
     assert got["after"] == [], got
 

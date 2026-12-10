@@ -24,6 +24,42 @@
    "date": "2026-12-01",
    "where": "Kaggle sharvenrane/truestar-xnvidia-t4 v2, commit b0c5c829",
    "codegen": "22 (v2) and 24 (v5, commit d27fa943): the five cases equal at both"
+  },
+  {
+   "gpu": "NVIDIA A10G",
+   "cc": [
+    8,
+    6
+   ],
+   "torch": "2.11.0+cu128",
+   "triton": "3.7.1",
+   "date": "2026-12-09",
+   "where": "AWS us-west-2, commit 76189fc8, CODEGEN 27, driver 620.70.06, fresh caches",
+   "codegen": "27: the five cases equal; float32 attention gives other bits (other_bits_on_cc)"
+  },
+  {
+   "gpu": "NVIDIA L4",
+   "cc": [
+    8,
+    9
+   ],
+   "torch": "2.11.0+cu128",
+   "triton": "3.7.1",
+   "date": "2026-12-09",
+   "where": "AWS us-west-2, commit 76189fc8, CODEGEN 27, driver 620.70.06, fresh caches",
+   "codegen": "27: the five cases equal; float32 attention gives other bits (other_bits_on_cc)"
+  },
+  {
+   "gpu": "NVIDIA L40S",
+   "cc": [
+    8,
+    9
+   ],
+   "torch": "2.11.0+cu128",
+   "triton": "3.7.1",
+   "date": "2026-12-09",
+   "where": "AWS us-west-2, commit 76189fc8, CODEGEN 27, driver 620.70.06, fresh caches",
+   "codegen": "27: the five cases equal; float32 attention gives other bits (other_bits_on_cc)"
   }
  ],
  "cases": {
@@ -48,6 +84,16 @@
    "run_to_run": true,
    "not_on_cc": {
     "7.5": "measured different, not a shrink: Kaggle truestar-xnvidia-t4 v5 (commit d27fa943, CODEGEN 24) ran the fitted config BM 64, 3 stages (the default BM 128 needs 120 KiB, sm_75 has 64 KiB) and gave 468cd0751ad153a2; on sm_120 that config gives the default's bits (tests/test_shared_fit.py), eb60507a4b2c536c. Float32 attention (three float16 tensor core products) is not claimed equal between sm_75 and sm_120; the likely cause, the tensor core instruction shape of sm_75, is not isolated"
+   },
+   "other_bits_on_cc": {
+    "8.6": {
+     "sha": "42991d2af5e9d615",
+     "why": "measured 2026-12-09 on the A10G (sm_86), L4 and L40S (sm_89), the same bits on all three and run to run; not the pin's eb60507a4b2c536c (sm_120). Not a code change: the A10G at commit 5f85cf14 (CODEGEN 24, config BM 128, where the RTX 5070 Ti nightly passed this pin) gave the same 42991d2af5e9d615. Float32 attention is claimed equal within sm_86 and sm_89, not across sm_75, sm_8x and sm_120"
+    },
+    "8.9": {
+     "sha": "42991d2af5e9d615",
+     "why": "measured 2026-12-09 on the A10G (sm_86), L4 and L40S (sm_89), the same bits on all three and run to run; not the pin's eb60507a4b2c536c (sm_120). Not a code change: the A10G at commit 5f85cf14 (CODEGEN 24, config BM 128, where the RTX 5070 Ti nightly passed this pin) gave the same 42991d2af5e9d615. Float32 attention is claimed equal within sm_86 and sm_89, not across sm_75, sm_8x and sm_120"
+    }
    }
   },
   "exp_div_float32": {
@@ -59,6 +105,134 @@
    "inputs": "087636d026798ec8",
    "sha": "083cd420d7cd4878",
    "run_to_run": true
+  }
+ },
+ "by_triton": {
+  "3.8.0": {
+   "codegen": "27",
+   "commit": "0dbf2d33",
+   "why": "Triton 3.8 adds a thread's elements of a row as adjacent pairs (3.7: a running sum, docs/LUMEN.md 3), so softmax_float32 and attention_d64_float32 differ from the 3.7.1 record; the other four cases are equal",
+   "agreed_on": [
+    {
+     "gpu": "NVIDIA A10G",
+     "cc": [
+      8,
+      6
+     ],
+     "torch": "2.14.1+cu130",
+     "triton": "3.8.0",
+     "date": "2026-12-09",
+     "codegen": "27",
+     "where": "gpugreen full suite at commit 0dbf2d33: softmax_float32 and attention_d64_float32 reported with these hashes, the other four cases equal to the 3.7.1 record, every case run to run equal"
+    },
+    {
+     "gpu": "NVIDIA L40S",
+     "cc": [
+      8,
+      9
+     ],
+     "torch": "2.14.1+cu130",
+     "triton": "3.8.0",
+     "date": "2026-12-09",
+     "codegen": "27",
+     "where": "run() at commit 0dbf2d33 plus d889d689 (Lumen only, no Triton kernel change)"
+    }
+   ],
+   "cases": {
+    "pointwise_float32": {
+     "inputs": "8e0ad841cfacbcb3",
+     "sha": "c78eaef6302d9646",
+     "run_to_run": true
+    },
+    "softmax_float32": {
+     "inputs": "087636d026798ec8",
+     "sha": "c4c5be655b8ee8bc",
+     "run_to_run": true
+    },
+    "linear_1024_float32": {
+     "inputs": "d83ccf3e8944f774",
+     "sha": "0371dc7e79afbe6f",
+     "run_to_run": true
+    },
+    "attention_d64_float32": {
+     "inputs": "b9f010eb45f945f0",
+     "sha": "68d1f6923dafee00",
+     "run_to_run": true
+    },
+    "exp_div_float32": {
+     "inputs": "0c401a979ad4bf87",
+     "sha": "1502bd44a866fa19",
+     "run_to_run": true
+    },
+    "exp_scaled_float32": {
+     "inputs": "087636d026798ec8",
+     "sha": "083cd420d7cd4878",
+     "run_to_run": true
+    }
+   }
+  },
+  "3.9.0": {
+   "codegen": "27",
+   "commit": "0dbf2d33",
+   "why": "same thread fold as Triton 3.8 (adjacent pairs, docs/LUMEN.md 3): every case hash equals the 3.8.0 record",
+   "agreed_on": [
+    {
+     "gpu": "NVIDIA A10G",
+     "cc": [
+      8,
+      6
+     ],
+     "torch": "2.15.0+cu132",
+     "triton": "3.9.0",
+     "date": "2026-12-09",
+     "codegen": "27",
+     "where": "run() at wt/v05-gpugreen 3a63206b (0dbf2d33 plus test and Lumen only commits, no Triton kernel change)"
+    },
+    {
+     "gpu": "NVIDIA L40S",
+     "cc": [
+      8,
+      9
+     ],
+     "torch": "2.15.0+cu132",
+     "triton": "3.9.0",
+     "date": "2026-12-09",
+     "codegen": "27",
+     "where": "run() at 0dbf2d33 plus d889d689 (Lumen only, no Triton kernel change)"
+    }
+   ],
+   "cases": {
+    "attention_d64_float32": {
+     "inputs": "b9f010eb45f945f0",
+     "sha": "68d1f6923dafee00",
+     "run_to_run": true
+    },
+    "exp_div_float32": {
+     "inputs": "0c401a979ad4bf87",
+     "sha": "1502bd44a866fa19",
+     "run_to_run": true
+    },
+    "exp_scaled_float32": {
+     "inputs": "087636d026798ec8",
+     "sha": "083cd420d7cd4878",
+     "run_to_run": true
+    },
+    "linear_1024_float32": {
+     "inputs": "d83ccf3e8944f774",
+     "sha": "0371dc7e79afbe6f",
+     "run_to_run": true
+    },
+    "pointwise_float32": {
+     "inputs": "8e0ad841cfacbcb3",
+     "sha": "c78eaef6302d9646",
+     "run_to_run": true
+    },
+    "softmax_float32": {
+     "inputs": "087636d026798ec8",
+     "sha": "c4c5be655b8ee8bc",
+     "run_to_run": true
+    }
+   }
   }
  }
 }

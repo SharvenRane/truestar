@@ -535,6 +535,60 @@ One known source of a TS1101 on a CPU: torch's `silu`, `gelu` and `sigmoid` give
 view than on a contiguous tensor for some widths, and the gate half of a fused `gate_up` output is a
 strided view. Apply the activation to `g.contiguous()`; the tree does not change your model.
 
+## Tensor parallel layers at GEMM speed: `treedot` (2026-12-09)
+
+`truestar.parallel.treedot` keeps a canonical tree above a tensor core leaf, so a sharded layer costs a
+GEMM and its bits still do not depend on the GPU count. For one output element the tree depends only on
+the full reduction length K:
+
+* K is cut into G equal groups (`Canon.groups`, default 8). A group sum is one float32 accumulator from
+  zero over the group's features in fixed steps through the tensor core dot: the same instructions in the
+  same order for that element whatever M, N, the tile or the grid.
+* The group sums are cut into B blocks (`Canon.blocks`). A block root is the pairwise tree of its groups,
+  rounded once to the exchange type (`Canon.exchange`: float32 rounds nothing; bfloat16 at tp = B sends the bytes
+  of a bfloat16 all reduce). The block roots are added pairwise in float32, then the bias, then one
+  rounding to the output type.
+
+A row layer at tp ranks (tp a power of two dividing B) holds aligned blocks, so its entries are subtrees
+of the same tree. NCCL only moves them (an all gather, or an all to all and an all gather for large
+outputs); Truestar's finish kernel does the adds. A column layer runs the whole tree for its own columns.
+So tp 1, 2, 4 and 8 give the same bits, checked against float64 within a derived radius
+(`check_linear`, `check_gated`).
+
+```python
+from truestar.parallel import treedot as TD
+
+mlp = TD.TreeMLP(gate, up, down, tp=world, rank=rank, mover=TD.NcclMover(), canon_down=TD.Canon(8, 8))
+y = mlp(x)        # full [M, d] on every rank, the bits of tp = 1
+```
+
+`TreeMLP` runs gate and up as one column GEMM over interleaved weights with silu(gate) * up in its
+epilogue, and down through the tree. At 1024 rows or more it splits the rows into 8 pieces: piece c's
+GEMMs run while piece c - 1's all to all does, then piece c - 1 is finished and its all gather starts.
+A row's bits do not depend on the other rows, so the bits stay the same. `scripts/bench_tp_tree.py`
+times it against PyTorch's own tensor parallel plan (`parallelize_module` with ColwiseParallel and
+RowwiseParallel, eager and under torch.compile) under the official method, calls chained as in a stack
+of blocks.
+
+Measured 2026-12-09 on 4x A10G (g5.12xlarge, NCCL over PCIe without peer access, clocks locked at
+1500 MHz, torch 2.15.0, rounds 5 x reps 5, QUOTABLE), gated MLP d 4096, ffn 14336, bfloat16. Ratio is
+the faster PyTorch side (compiled, in every row) over the Truestar side; 0.95 to 1.15 is a tie:
+
+| tokens | W | `Canon(8, 4, bf16)` | `Canon(8, 2, bf16)` | `Canon(8, 8)` |
+|---|---|---|---|---|
+| 16 | 1 | 0.974 | 0.976 | 0.977 |
+| 16 | 2 | 0.982 | 1.077 | 0.996 |
+| 16 | 4 | 0.954 | (W > B) | 0.769 |
+| 2048 | 1 | 0.984 | 0.985 | 0.985 |
+| 2048 | 2 | 0.966 | 1.134 | 0.999 |
+| 2048 | 4 | 1.100 | (W > B) | 0.746 |
+
+Every column gave one digest at every W it ran (both token counts), every rank agreed, and the float64
+check passed (worst 0.20 of the radius). A tree moves the fewest bytes at tp = B: there each rank sends
+one bfloat16 entry per row, the bytes of a bfloat16 all reduce; at tp < B it sends B / tp entries, and
+float32 entries (`Canon(8, 8)`) cost twice the bytes, which is the W = 4 loss. Pick B as the largest tp
+the model will run at.
+
 ## Codes you may meet
 
 | code | meaning | first thing to try |
@@ -615,8 +669,9 @@ truestar launch --nproc 2 --nnodes 2 --node-rank 1 --master 192.0.2.10:29515 tra
 * Real ranks: two GPUs in one machine (T4 x2, NCCL), four A10G GPUs in one machine (NCCL over PCIe,
   data parallel at world 1, 2 and 4 with bitwise equal replicas:
   [results/multigpu_scaling/smoke_a10gx4.log](../results/multigpu_scaling/smoke_a10gx4.log)) and two
-  machines with one GPU each (gloo over wireless network) were run; more than four GPUs, NVLink,
-  InfiniBand and multi node NCCL were not. Gloo reduce
+  machines with one GPU each (gloo over wireless network) were run, and data parallel across 8 machines with
+  one L4 each (NCCL over TCP sockets, one parameter hash at W 1, 2, 4 and 8; scripts/multinode_ranks.py);
+  more than four GPUs in one machine, NVLink and InfiniBand were not. Gloo reduce
   scatter is an all reduce and a slice.
 * The layout arm is Truestar's own: a user's Megatron, FSDP or DeepSpeed step is not run. The
   check tells whether the model and its plan compose into the single device program, and shows on

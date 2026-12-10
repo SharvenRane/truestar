@@ -51,7 +51,8 @@ if triton is not None:
 
 
 def matmul(a: MXTensor, b: MXTensor, BM: int = 64, BN: int = 64, BK: int = 128) -> torch.Tensor:
-    """float32 y = dequant(a) @ dequant(b)^T on CUDA (a [M, K], b [N, K])."""
+    """float32 y = dequant(a) @ dequant(b)^T on CUDA (a [M, K], b [N, K]). An E4M3 operand on a GPU below
+    sm_89 raises QuantKernelError TS1890 before Triton compiles (no float8 E4M3 type there)."""
     if triton is None:
         raise FormatError("MX matmul needs Triton")
     for t in (a, b):
@@ -59,6 +60,12 @@ def matmul(a: MXTensor, b: MXTensor, BM: int = 64, BN: int = 64, BK: int = 128) 
             raise FormatError(f"MX matmul formats: {', '.join(TRITON_NAME)}; got {t.fmt}")
         if t.codes.device.type != "cuda":
             raise FormatError("MX matmul runs on CUDA tensors")
+    if "mxfp8_e4m3" in (a.fmt, b.fmt):
+        # Triton has no float8 E4M3 type below sm_89 (A10G sm_86, 12-09: 'type fp8e4nv not supported in
+        # this architecture' at compile); refused there with TS1890 first. E5M2 x E5M2 compiles on sm_86
+        # and passes verdict (a) (ratio 0.00095, Triton 3.8), so it is not refused.
+        from .kernels import _need_cc
+        _need_cc(a.codes, "mxfp8_e4m3 matmul")
     M, K = a.codes.shape
     N, K2 = b.codes.shape
     if K != K2 or K % BK:
@@ -169,6 +176,7 @@ class MXLinear(torch.nn.Module):
 
         Raises:
             MXKernelMismatchError: when the check finds the kernel off its bound.
+            QuantKernelError: TS1890 for an MXFP8 E4M3 weight on a GPU below sm_89 (`matmul`).
         """
         from . import mx
         N, K = self.out_features, self.in_features

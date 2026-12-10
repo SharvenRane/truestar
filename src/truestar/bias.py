@@ -256,7 +256,7 @@ def all_groupings(shape: Sequence[int], min_groups: int = MIN_GROUPS_BLACKBOX) -
     return out
 
 
-def normalized_errors(out, ref, floor_frac: float, mag=None):
+def normalized_errors(out, ref, floor_frac: float, mag=None, bar=None):
     """``(w, n)``: the errors ``(out - ref) / den`` of the size check and of the lean test, as one
     float64 tensor on ``ref``'s device, and the element count; or None when any value of ``out``,
     ``ref`` or ``mag`` is not finite (NaN, infinity, or a sum of squares that overflows). Callers
@@ -268,7 +268,12 @@ def normalized_errors(out, ref, floor_frac: float, mag=None):
     ``|mag|`` when given. With every value finite this is the general path's ``w`` element for
     element; only the order of the two sums behind ``lo`` (rms) differs. Every whole array pass is
     one read or one write: the finiteness of all three arrays comes from three sums (an infinity or
-    NaN anywhere makes its sum infinite or NaN), not from masks."""
+    NaN anywhere makes its sum infinite or NaN), not from masks.
+
+    ``bar``: the magnitude past which the output's stored dtype overflows (kernel.verify._overflow_bar),
+    or None. Reference elements at or past it are left out of rms(ref): the output holds an infinity
+    there (judged by the overflow rule), and a reference of 9.7e11 beside float16 values of size 1 made
+    the floor about 1e10 and normalized every other element's error away (05-39, DONE_05_37.md)."""
     import torch
     n = int(ref.numel())
     if n < 2 or ref.dim() == 0:
@@ -290,8 +295,13 @@ def normalized_errors(out, ref, floor_frac: float, mag=None):
     vals = torch.stack(parts).tolist()      # one device sync
     if not all(math.isfinite(x) for x in vals):
         return None
-    rms = math.sqrt(vals[1] / n)
     big = max(-vals[2], vals[3])
+    if bar is not None and big >= bar:
+        inr = torch.abs(r) < bar            # finite in the stored dtype
+        cnt, sq = torch.stack([inr.sum().to(torch.float64), torch.where(inr, r * r, 0.0).sum()]).tolist()
+        rms = math.sqrt(sq / cnt) if cnt else 0.0
+    else:
+        rms = math.sqrt(vals[1] / n)
     lo = max(min(floor_frac * rms, big), DEN_FLOOR)
     den = torch.abs(r).clamp_(min=lo)
     if mg is not None:

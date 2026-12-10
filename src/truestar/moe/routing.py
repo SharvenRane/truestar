@@ -51,5 +51,7 @@ class stable_topk(TorchFunctionMode):
             bound = dict(zip(names, args))
             bound.update(kwargs)
             out = route_topk(bound["input"], int(bound["k"]), bound.get("dim", -1), bound.get("largest", True))
-            return torch.return_types.topk(out)
+            # contiguous as torch.topk returns them: callers view the indices flat (DeepSeek V2's
+            # topk_idx.view(-1)), which a narrowed slice of the sort refuses
+            return torch.return_types.topk(tuple(t.contiguous() for t in out))
         return func(*args, **kwargs)

@@ -77,7 +77,9 @@ def test_onepass_bits_are_reproducible_and_match_the_two_kernel_order(dtype, D, 
     e1 = (one[0].double() - r[0]).abs().max().item()
     e2 = (two[0].double() - r[0]).abs().max().item()
     assert e1 <= 1.5 * e2 + 1e-30, (e1, e2)
-    if dtype != torch.float32 or AB.precision(dtype, False) == "ieee":
+    # 16 bit: the two kernel order corrects dq by (sum p dp - delta) sum p k (exact_delta), the one pass
+    # order takes sum p dp before its score gradients: dq within the float64 bar above, other bits
+    if not AB.exact_delta(dtype) and AB.precision(dtype, False) == "ieee":
         assert torch.equal(bits(one[0]), bits(two[0]))                  # dq too: symmetric products
 
 

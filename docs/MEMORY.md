@@ -91,6 +91,18 @@ program computes every output's block before it stores any of them. An input goe
 output. A fused optimizer update writes the new param and the new slots over the old ones in one
 launch; the planner counts that launch once and plans each of its outputs.
 
+**A new weight copy over the old copy (2026-12-08).** A mixed precision training step keeps each
+float32 master weight's 16 bit copy as carried state (train/step.py, weight copies, on by default):
+the forward reads the old copy, the update writes the new one. The kernel that stores the new copy
+does not read the old one, so the rules above never offered it that buffer, and a captured step
+copied every copy back inside the CUDA graph (one memcpy node per copy, each a barrier of the
+branched replay: an MLP step went from 4 barriers to 10). Now the lowering names, for each output
+that is a new copy, the program input it replaces (`Lowering._old_copy`); the step reads that slot
+for liveness only, and the planner lets the output take its buffer (`Schedule.into`) when it is
+donated, read by no later step (nor is any view of it), not read by the kernel itself, and the output
+takes no other buffer. The runtime guard is the one above (the slot holds the only reference, same shape and
+dtype). The kernel is the same; only its target changes, so the bits are the same.
+
 **Donation, inferred safely.** `cp(inputs, donate=True)` takes the tensors out of the caller's list.
 A donated input that dies is freed, and a kernel elementwise in it may write over it: a training
 step's new params and momentum take the old buffers. A tensor the caller kept a reference to (in

@@ -842,8 +842,38 @@ def validated(ptx_text: str, tag: str, run) -> Dict:
 # carries its sha256. Built by scripts/build_aot_library.py (TRUESTAR_AOT_RECORD); after an edit of
 # a proof source only, scripts/rekey_lumen_validations.py validates the shipped entries again on the
 # CPU under the new key. TRUESTAR_AOT=0 turns them off.
+#
+# Validations do not depend on the stack (see _PROOF_SOURCES) and sit in ``shipped/`` itself; a
+# cubin is the work of one ptxas (Triton's bundled one) for one arch, so cubins sit in that ptxas
+# and arch's directory ``shipped/ptxas-<version>_<arch>/``, and each release build machine adds its
+# own without touching another's. The name needs no Triton import: prebuild workers get the pinned
+# ptxas from their parent and never import Triton (an import there cost every process with Lumen
+# GEMMs about 0.13 s of its first result, L40S, 2026-12-09).
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shipped")
 _shipped_names = None
+_stack_names: Dict[str, frozenset] = {}
+
+
+def _stack_sub(arch: str) -> str:
+    """The directory (under SHIPPED) of the cubins the pinned ptxas makes for ``arch``."""
+    pa = ptxas()
+    if pa is None:
+        return "_no_ptxas"
+    return re.sub(r"[^A-Za-z0-9.+_-]", "_", f"ptxas-{pa[1]}_{arch}")
+
+
+def _stack_has(sub: str, name: str) -> bool:
+    if not _shipped_on():
+        return False
+    d = os.path.join(SHIPPED, sub)          # listed once per process and directory
+    got = _stack_names.get(d)
+    if got is None:
+        try:
+            got = frozenset(os.listdir(d))
+        except OSError:
+            got = frozenset()
+        _stack_names[d] = got
+    return name in got
 
 
 def _shipped_on() -> bool:
@@ -873,14 +903,14 @@ def _shipped_json(name: str):
         return None
 
 
-def _ship_record(name: str, data: bytes) -> None:
-    """Builder only: the entry into TRUESTAR_AOT_RECORD/lumen."""
+def _ship_record(name: str, data: bytes, sub: str = "") -> None:
+    """Builder only: the entry into TRUESTAR_AOT_RECORD/lumen (a cubin into its stack's ``sub``)."""
     out = os.environ.get("TRUESTAR_AOT_RECORD")
     if not out:
         return
     try:
         from pathlib import Path
-        d = Path(out) / "lumen"
+        d = Path(out) / "lumen" / sub
         d.mkdir(parents=True, exist_ok=True)
         _write_atomic(d / name, data)
     except OSError:
@@ -909,10 +939,17 @@ def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
         except (OSError, ValueError, KeyError):
             pass
     pkey = hashlib.sha256(f"{arch}|{pa[1]}|{' '.join(ASSEMBLE_FLAGS)}|".encode() + ptx_text.encode()).hexdigest()[:40]
-    got = _shipped_json(f"p_{pkey}.json")
-    if got is not None and got.get("key") == pkey and _shipped_has(f"p_{pkey}.cubin"):
+    sub = _stack_sub(arch)
+    got = None
+    if _stack_has(sub, f"p_{pkey}.json") and _stack_has(sub, f"p_{pkey}.cubin"):
         try:
-            with open(os.path.join(SHIPPED, f"p_{pkey}.cubin"), "rb") as f:
+            with open(os.path.join(SHIPPED, sub, f"p_{pkey}.json")) as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            got = None
+    if got is not None and got.get("key") == pkey:
+        try:
+            with open(os.path.join(SHIPPED, sub, f"p_{pkey}.cubin"), "rb") as f:
                 image = f.read()
             if got.get("sha256") == hashlib.sha256(image).hexdigest():
                 stats["assembles_shipped"] = stats.get("assembles_shipped", 0) + 1
@@ -921,9 +958,9 @@ def assemble(ptx_text: str, arch: str) -> Tuple[bytes, Dict]:
             pass
     image, info = _assemble(ptx_text, arch, pa)
     if os.environ.get("TRUESTAR_AOT_RECORD"):
-        _ship_record(f"p_{pkey}.cubin", image)
+        _ship_record(f"p_{pkey}.cubin", image, sub)
         _ship_record(f"p_{pkey}.json", json.dumps(
-            {"key": pkey, "sha256": hashlib.sha256(image).hexdigest(), "info": info}).encode())
+            {"key": pkey, "sha256": hashlib.sha256(image).hexdigest(), "info": info}).encode(), sub)
     if path is not None:
         try:
             from pathlib import Path

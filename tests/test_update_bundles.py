@@ -293,8 +293,10 @@ def test_16_bit_copies_of_params_of_one_shape_share_a_kernel_same_bits(dtype, mo
         monkeypatch.setenv("TRUESTAR_FUSE_SKIP", skip)
         prog = ir.import_module(copy.deepcopy(model), (torch.randn(2, 32, 128),),
                                 dynamic_shapes=({0: Dim("B", max=64)},))
+        # without weight copies (on by default for bfloat16 since 2026-12-08): with them the update
+        # writes each 16 bit copy and no cast kernel is left to bundle (28 kernels either way)
         step = T.build_train_step(prog, T.MSE(), T.SGD(1e-3, momentum=0.9), params=model,
-                                  amp=T.AutocastPolicy(dtype))
+                                  amp=T.AutocastPolicy(dtype), weight_copies=False)
         cs = CompiledTrainStep(step, "cuda", verify="all")
         losses = [cs(x.cuda(), y.cuda(), lr=1e-3)[0].item() for x, y in data]
         res[skip] = (cs.cp.num_kernels, losses, {n: t.clone() for n, t in cs.carried_state().items()})

@@ -61,7 +61,8 @@ gpu = pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
 
 
 def _bits(t: torch.Tensor) -> bytes:
-    return t.detach().cpu().contiguous().numpy().tobytes()
+    # as bytes: numpy has no bfloat16 (a step's carried 16 bit weight copies, on by default)
+    return t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
 @pytest.fixture(autouse=True)
@@ -576,7 +577,9 @@ def test_wgrad_fused_update_keeps_the_bits_of_one_kernel_per_value(opt, amp, mon
     The two tests above ran with it on since 2026-11-29 and failed on the output count."""
     torch.backends.cuda.matmul.allow_tf32 = False
     slots = OPTS[opt][1]
-    kw = {"amp": T.AutocastPolicy.cuda(torch.bfloat16)} if amp else {}
+    # without weight copies (on by default for bfloat16 since 2026-12-08): the counts below are of
+    # the update outputs; a copy is one more output of the same kernels (tests/test_wgrad_update.py)
+    kw = {"amp": T.AutocastPolicy.cuda(torch.bfloat16), "weight_copies": False} if amp else {}
     dt = "float32" if amp is None else None
     monkeypatch.setenv("TRUESTAR_MULTI_OUTPUT", "0")
     off = CompiledTrainStep(_step(opt, **kw), "cuda", *([dt] if dt else []))

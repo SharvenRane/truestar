@@ -53,10 +53,12 @@ the tile only, joined by one IEEE fma, the scalings undone. On GeForce Blackwell
 core product runs about 2x a TF32 one and 2x the FMA units (measured: 53, 47 and 25 TFLOPS on an
 RTX 5070 Ti), so three of them beat both the IEEE FMA kernels and the 3xTF32 products of torch's
 float32 SDPA. Error against float64: on random signs at or below the IEEE kernels and torch's
-deterministic SDPA; with every product of one sign (q, k, v and dO all positive) up to about 2x the
-IEEE kernels' in dq (1.6x measured at head dims 64 and 128; tests/test_attention_x3.py), because the
-tensor core truncates its partial sums and ds = p (dp - delta) cancels; the head dim long
-products are therefore summed over parts of 16 (_kdot). The scalings come from the
+deterministic SDPA; with every product of one sign (q, k, v and dO all positive) the tensor core
+truncates its partial sums toward zero and ds = p (dp - delta) cancels, so the head dim long products
+are summed over parts of 16 (_kdot) and dp and delta are both taken against the head's first value
+row (_vctr, _delta: dp then sums terms of both signs). dq on one sign inputs is 0.29x and 0.39x the
+IEEE kernels' error at head dims 64 and 128 (L40S, 2026-12-09; 2.5x and 2.2x before the centering,
+on an L40S and an A10G alike; tests/test_attention_x3.py bounds it at 2x). The scalings come from the
 row's or column's own values, so a sample's bits never depend on its batch. ``ieee`` keeps the FMA
 kernels (``tl.dot`` with ``input_precision="ieee"``). Both take, up to ``DS_MAX_T`` tokens, the
 stored schedule below (x3 since 12-06: ``x3_stores``; TRUESTAR_ATTENTION_X3_STORED=0 keeps the x3
@@ -118,9 +120,14 @@ TILES = {
 # 16384 causal and full: the kv kernel 3.87 to 3.23 ms at [16, 16, 1024, 64] causal). The keys per
 # program never change a sum: each key's dk and dv walk the queries in steps of BM (32) either way,
 # and the split products scale by maxima over that step only (tests/test_attention_bwd_tiles.py).
+# Head dim 128, dk and dv: 32 keys per program as well (2026-12-09). With 64 keys Triton 3.8.0 allocates
+# 106496 B of shared memory at one stage (sm_86 and sm_89 alike; 90112 B under Triton 3.9.0), over the
+# 101376 B one block has on an A10G or an L40S, so the recompute schedule raised OutOfResources there
+# (tests/test_xfmr_train_perf.py, head dim 128 float32). 32 keys take 65536 B (3.8.0) and 57344 B
+# (3.9.0), and give the same bits for the reason above (tests/test_attention_bwd_tiles.py).
 TILES_X3 = {
     64: {"q": (64, 32, 4), "kv": (32, 32, 4), "rowstats": (64, 64, 4)},
-    128: {"q": (64, 32, 4), "kv": (32, 64, 4), "rowstats": (64, 64, 4)},
+    128: {"q": (64, 32, 4), "kv": (32, 32, 4), "rowstats": (64, 64, 4)},
 }
 
 
@@ -435,6 +442,30 @@ if triton is not None:
 if triton is not None:
 
     @triton.jit
+    def _vctr(v, V, base, rd, md, PREC: tl.constexpr):
+        """v tile with the head's first value row subtracted under PREC "x3" (else v as loaded).
+        dp = do . v and delta = rowsum(do * o) are both taken against that row c (dp - delta is
+        do . (v - c) - do . (o - c) exactly), so the split product of dp sums terms of both signs:
+        on one sign data the tensor core's truncated partial sums drifted dp toward zero by about
+        1.8e-7 relative, against an unbiased delta, and the cancellation in dq amplified it (dq
+        2.5x the IEEE kernels' error on an L40S and an A10G). Keys past T load 0 and become -c; their
+        probabilities or stores are masked as before."""
+        if PREC == "x3":
+            c = tl.load(V + base + rd, mask=md, other=0.0)
+            return v - c[None, :]
+        else:
+            return v
+
+    @triton.jit
+    def _delta(o, do, V, base, rd, md, PREC: tl.constexpr):
+        """delta = rowsum(do * o), against the first value row under "x3" (see _vctr)."""
+        if PREC == "x3":
+            c = tl.load(V + base + rd, mask=md, other=0.0)
+            return tl.sum(do.to(tl.float32) * (o.to(tl.float32) - c[None, :]), axis=1)
+        else:
+            return tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
+
+    @triton.jit
     def _finite(x):
         """x with non finite entries as 0, finite entries bit for bit: an operand of a causal diagonal
         tile product, so a masked pair's exact 0 coefficient never meets inf or NaN. The exponent bits
@@ -450,7 +481,7 @@ if triton is not None:
             return tl.where(e != 0x7F80, x, tl.zeros_like(x))
 
     @triton.jit
-    def _rowstats(Q, K, O, DO, LSE, DELTA, sb, sh, st, ob, oh, ot, H, T, D, qk_scale,
+    def _rowstats(Q, K, V, O, DO, LSE, DELTA, sb, sh, st, ob, oh, ot, H, T, D, qk_scale,
                   CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
                   PREC: tl.constexpr):
         pm = tl.program_id(0)
@@ -466,7 +497,7 @@ if triton is not None:
         q = tl.load(Q + base + rm[:, None] * st + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
         o = tl.load(O + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
         do = tl.load(DO + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
-        delta = tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
+        delta = _delta(o, do, V, base, rd, md, PREC)
         m = tl.full((BM,), float("-inf"), tl.float32)
         l = tl.zeros((BM,), tl.float32)
         qh, ql, iq = _lhs(q, PREC)
@@ -529,7 +560,7 @@ if triton is not None:
         dk = tl.zeros((BN, BD), tl.float32)
         dv = tl.zeros((BN, BD), tl.float32)
         kh, kl, ik = _lhs(k, PREC)
-        vh, vl, iv = _lhs(v, PREC)
+        vh, vl, iv = _lhs(_vctr(v, V, base, rd, md, PREC), PREC)
         if CAUSAL:
             lo = (pn * BN // BM) * BM                        # first query block that sees a key here
             full = tl.cdiv(pn * BN + BN - 1, BM) * BM        # first query block that sees all of them
@@ -563,12 +594,16 @@ if triton is not None:
                 _bwd_kv_one(mirror, bh, Q, K, V, DO, LSE, DELTA, DK, DV, sb, sh, st, ob, oh, ot, gb, gh, gt, H, T, D, qk_scale, scale, CAUSAL, BM, BN, BD, PREC, POSZ)
 
     @triton.jit
-    def _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
-                CAUSAL_MASK: tl.constexpr, TAIL_MASK: tl.constexpr, BN: tl.constexpr, PREC: tl.constexpr):
+    def _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, pdp, pk, qk_scale,
+                CAUSAL_MASK: tl.constexpr, TAIL_MASK: tl.constexpr, BN: tl.constexpr, PREC: tl.constexpr,
+                EXACT: tl.constexpr):
+        # EXACT (16 bit operands): also sums the row's p * dp (pdp) and p k (pk), for the delta
+        # correction of _bwd_q_one
         rn = n0 + tl.arange(0, BN)
         mn = rn < T
         k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
-        v = tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
+        v = _vctr(tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0),
+                  V, base, rd, md, PREC)
         s = _mml(qh, ql, iq, tl.trans(k), PREC) * qk_scale
         p = tl.exp2(s - lse[:, None])
         if CAUSAL_MASK:
@@ -580,13 +615,22 @@ if triton is not None:
         if CAUSAL_MASK:   # masked pairs: exact zeros, not 0 * a NaN dp or 0 * an inf key
             ds = tl.where(rn[None, :] <= rm[:, None], ds, 0.0)
             k = _finite(k)
-        return dq + _mm(ds.to(k.dtype), k, PREC)
+        if EXACT:
+            pd = p * dp
+            if CAUSAL_MASK:
+                pd = tl.where(rn[None, :] <= rm[:, None], pd, 0.0)
+            # the row sums as a float32 IEEE product with a ones column block: one fma per key, keys in
+            # increasing order, the same order under any tile shape or warp count (tl.sum's tree follows
+            # the layout, so the bits followed the q tile: tests/test_attention_grad.py d128 tiles)
+            pdp = tl.dot(pd, tl.full((BN, 16), 1.0, tl.float32), pdp, input_precision="ieee")
+            pk = pk + _mm(p.to(k.dtype), k, PREC)
+        return dq + _mm(ds.to(k.dtype), k, PREC), pdp, pk
 
     @triton.jit
     def _bwd_q_one(pm, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D,
                qk_scale, scale,
                CAUSAL: tl.constexpr, HAS_LSE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-               BD: tl.constexpr, PREC: tl.constexpr, POSZ: tl.constexpr = False):
+               BD: tl.constexpr, PREC: tl.constexpr, POSZ: tl.constexpr = False, EXACT: tl.constexpr = False):
         nq = tl.cdiv(T, BM)
         b = bh // H
         h = bh % H
@@ -603,7 +647,7 @@ if triton is not None:
         # without it _rowstats ran first and both are read.
         if HAS_LSE:
             o = tl.load(O + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
-            delta = tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
+            delta = _delta(o, do, V, base, rd, md, PREC)
         if HAS_LSE:
             lin = tl.load(LIN + b.to(tl.int64) * lb + h.to(tl.int64) * lh + rm, mask=mm, other=0.0)
             lse = lin.to(tl.float32) * 1.4426950408889634
@@ -613,25 +657,37 @@ if triton is not None:
             lse = tl.load(LSE + bh.to(tl.int64) * T + rm, mask=mm, other=0.0)
             delta = tl.load(DELTA + bh.to(tl.int64) * T + rm, mask=mm, other=0.0)
         dq = tl.zeros((BM, BD), tl.float32)
+        pdp = tl.zeros((BM, 16), tl.float32)     # 16 equal columns (_q_tile)
+        pk = tl.zeros((BM, BD), tl.float32)
         qh, ql, iq = _lhs(q, PREC)
         doh, dol, ido = _lhs(do, PREC)
         if CAUSAL:
             hi = tl.minimum((pm + 1) * BM, T)
             full = (pm * BM // BN) * BN                  # key blocks wholly at or below the diagonal
             for n0 in range(0, full, BN):
-                dq = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
-                             False, False, BN, PREC)
+                dq, pdp, pk = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq,
+                                      pdp, pk, qk_scale, False, False, BN, PREC, EXACT)
             for n0 in range(full, hi, BN):
-                dq = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
-                             True, True, BN, PREC)
+                dq, pdp, pk = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq,
+                                      pdp, pk, qk_scale, True, True, BN, PREC, EXACT)
         else:
             full = (T // BN) * BN
             for n0 in range(0, full, BN):
-                dq = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
-                             False, False, BN, PREC)
+                dq, pdp, pk = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq,
+                                      pdp, pk, qk_scale, False, False, BN, PREC, EXACT)
             for n0 in range(full, T, BN):
-                dq = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq, qk_scale,
-                             False, True, BN, PREC)
+                dq, pdp, pk = _q_tile(K, V, base, st, T, n0, rm, rd, md, qh, ql, iq, doh, dol, ido, lse, delta, dq,
+                                      pdp, pk, qk_scale, False, True, BN, PREC, EXACT)
+        if EXACT:
+            # delta = rowsum(o * do) reads the forward's 16 bit o, rounded about 2^-9 away from the
+            # p v the probabilities here give; every ds of the row carries that error and their sum,
+            # 0 in exact math, no longer cancels, so dq took -(delta error) * scale * sum p k (the
+            # keys' common part, large in a ViT: 0.0953 against a bar of 0.0305 on blocks.11 of
+            # ViT-B/16, DONE_05_ATTNBWD197.md). sum p dp is that row's delta from the same p: dq
+            # gets the difference times sum p k, and the dk and dv kernel reads the new delta
+            prow = tl.max(pdp, axis=1)          # its 16 columns are equal: no sum here
+            dq = dq - (prow - delta)[:, None] * pk
+            tl.store(DELTA + bh.to(tl.int64) * T + rm, prow, mask=mm)
         gbase = b.to(tl.int64) * gb + h.to(tl.int64) * gh
         tl.store(DQ + gbase + rm[:, None] * gt + rd[None, :], _pz((dq * scale).to(DQ.dtype.element_ty), POSZ),
                  mask=mm[:, None] & md[None, :])
@@ -643,21 +699,60 @@ if triton is not None:
     def _bwd_q(Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D,
                qk_scale, scale,
                CAUSAL: tl.constexpr, HAS_LSE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-               BD: tl.constexpr, PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False):
+               BD: tl.constexpr, PREC: tl.constexpr, PAIR: tl.constexpr, POSZ: tl.constexpr = False,
+               EXACT: tl.constexpr = False):
         # PAIR (causal): this program also takes the mirror block, so every program has the same
         # number of tiles; each block is computed exactly as alone (same loops, same sums)
         pid = tl.program_id(0)
         blk = tl.cdiv(T, BM) - 1 - pid if CAUSAL and not PAIR else pid   # heaviest query block first
         bh = tl.program_id(1)
-        _bwd_q_one(blk, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ)
+        _bwd_q_one(blk, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ, EXACT)
         if PAIR:
             mirror = tl.cdiv(T, BM) - 1 - pid
             if mirror != pid:
-                _bwd_q_one(mirror, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ)
+                _bwd_q_one(mirror, bh, Q, K, V, O, DO, LIN, LSE, DELTA, DQ, sb, sh, st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, scale, CAUSAL, HAS_LSE, BM, BN, BD, PREC, POSZ, EXACT)
 
     @triton.jit
-    def _rowdelta(O, DO, LIN, LSE, DELTA, ob, oh, ot, lb, lh, H, T, D,
-                  BM: tl.constexpr, BD: tl.constexpr):
+    def _rowpdp(Q, K, V, DO, LSE, DELTA, sb, sh, st, ob, oh, ot, H, T, D, qk_scale,
+                CAUSAL: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr, PREC: tl.constexpr):
+        """delta as sum p dp over the keys, from the row statistics in LSE (one pass of two tile
+        products): the one pass order's 16 bit delta, for the reason given at _bwd_q_one's EXACT."""
+        pm = tl.program_id(0)
+        bh = tl.program_id(1)
+        b = bh // H
+        h = bh % H
+        base = b.to(tl.int64) * sb + h.to(tl.int64) * sh
+        obase = b.to(tl.int64) * ob + h.to(tl.int64) * oh
+        rm = pm * BM + tl.arange(0, BM)
+        rd = tl.arange(0, BD)
+        mm = rm < T
+        md = rd < D
+        q = tl.load(Q + base + rm[:, None] * st + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
+        do = tl.load(DO + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
+        lse = tl.load(LSE + bh.to(tl.int64) * T + rm, mask=mm, other=0.0)
+        qh, ql, iq = _lhs(q, PREC)
+        doh, dol, ido = _lhs(do, PREC)
+        acc = tl.zeros((BM, 16), tl.float32)     # the dq kernel's ordered row sums (_q_tile)
+        hi = tl.minimum((pm + 1) * BM, T) if CAUSAL else T
+        for n0 in range(0, hi, BN):
+            rn = n0 + tl.arange(0, BN)
+            mn = rn < T
+            k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
+            v = _vctr(tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0),
+                      V, base, rd, md, PREC)
+            s = _mml(qh, ql, iq, tl.trans(k), PREC) * qk_scale
+            keep = mn[None, :] & mm[:, None]
+            if CAUSAL:
+                keep = keep & (rn[None, :] <= rm[:, None])
+            p = tl.where(keep, tl.exp2(s - lse[:, None]), 0.0)
+            dp = _mml(doh, dol, ido, tl.trans(v), PREC)
+            acc = tl.dot(tl.where(keep, p * dp, 0.0), tl.full((BN, 16), 1.0, tl.float32), acc,
+                         input_precision="ieee")
+        tl.store(DELTA + bh.to(tl.int64) * T + rm, tl.max(acc, axis=1), mask=mm)
+
+    @triton.jit
+    def _rowdelta(O, DO, LIN, LSE, DELTA, V, sb, sh, ob, oh, ot, lb, lh, H, T, D,
+                  BM: tl.constexpr, BD: tl.constexpr, PREC: tl.constexpr = "ieee"):
         pm = tl.program_id(0)
         bh = tl.program_id(1)
         b = bh // H
@@ -669,7 +764,7 @@ if triton is not None:
         md = rd < D
         o = tl.load(O + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
         do = tl.load(DO + obase + rm[:, None] * ot + rd[None, :], mask=mm[:, None] & md[None, :], other=0.0)
-        delta = tl.sum(o.to(tl.float32) * do.to(tl.float32), axis=1)
+        delta = _delta(o, do, V, b.to(tl.int64) * sb + h.to(tl.int64) * sh, rd, md, PREC)
         lse = tl.load(LIN + b.to(tl.int64) * lb + h.to(tl.int64) * lh + rm, mask=mm, other=0.0)
         tl.store(LSE + bh.to(tl.int64) * T + rm, lse.to(tl.float32) * 1.4426950408889634, mask=mm)
         tl.store(DELTA + bh.to(tl.int64) * T + rm, delta, mask=mm)
@@ -722,7 +817,7 @@ if triton is not None:
         k = tl.load(K + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
         v = tl.load(V + base + rn[:, None] * st + rd[None, :], mask=mn[:, None] & md[None, :], other=0.0)
         kh, kl, ik = _lhs(k, PREC)
-        vh, vl, iv = _lhs(v, PREC)
+        vh, vl, iv = _lhs(_vctr(v, V, base, rd, md, PREC), PREC)
         dk = tl.zeros((BN, BD), tl.float32)
         dv = tl.zeros((BN, BD), tl.float32)
         if CAUSAL:
@@ -908,7 +1003,7 @@ if triton is not None:
         dk = tl.zeros((BN, BD), tl.float32)
         dv = tl.zeros((BN, BD), tl.float32)
         kh, kl, ik = _lhs(k, PREC)
-        vh, vl, iv = _lhs(v, PREC)
+        vh, vl, iv = _lhs(_vctr(v, V, base, rd, md, PREC), PREC)
         if CAUSAL:
             kf = _finite(k)      # the dq kernel's diagonal operand
             lo = (pn * BN // BM) * BM
@@ -991,9 +1086,9 @@ if triton is not None:
         dkb = tl.zeros((BN, BD), tl.float32)
         dvb = tl.zeros((BN, BD), tl.float32)
         kah, kal, iak = _lhs(ka, PREC)
-        vah, val, iav = _lhs(va, PREC)
+        vah, val, iav = _lhs(_vctr(va, V, base, rd, md, PREC), PREC)
         kbh, kbl, ibk = _lhs(kb, PREC)
-        vbh, vbl, ibv = _lhs(vb, PREC)
+        vbh, vbl, ibv = _lhs(_vctr(vb, V, base, rd, md, PREC), PREC)
         if CAUSAL:
             m0 = 2 * pn * BN                      # a's diagonal; b sees none of these rows
             dka, dva, dsa = _op_tile(Q, DO, LSE, DELTA, base, obase, st, ot, lbase, T, m0, ra, ma, rd, md, kah, kal,
@@ -1031,13 +1126,18 @@ if triton is not None:
                  mask=mb[:, None] & md[None, :])
 
 
+# False launches one causal block per program, for the bitwise test and the before/after benchmark
+# (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+PAIR = True
+
+
 def pairs(causal: bool) -> bool:
     """Causal launches pair block i with block n - 1 - i in one program (the kernels' PAIR), so every
     program has n + 1 tiles instead of 1 to n and a launch no longer waits for its longest program
     (a causal backward cost 0.89x of the full one at 4096 tokens in float32 without it, 2026-11-29).
-    Each block is computed exactly as alone, so the bits do not change. TRUESTAR_ATTENTION_PAIR=0
-    launches one block per program (for the bitwise test and the before/after benchmark)."""
-    return causal and os.environ.get("TRUESTAR_ATTENTION_PAIR", "1") != "0"
+    Each block is computed exactly as alone, so the bits do not change. ``PAIR = False`` launches one
+    block per program (for the bitwise test and the before/after benchmark)."""
+    return causal and PAIR
 
 
 
@@ -1053,6 +1153,18 @@ def order() -> str:
     if v not in ("two", "onepass"):
         raise ValueError(f"[TS1828] TRUESTAR_ATTENTION_BWD_ORDER={v!r}: use 'two' (default) or 'onepass'")
     return v
+
+
+def exact_delta(dtype: torch.dtype) -> bool:
+    """True for 16 bit operands: the recompute schedule takes each row's delta as sum p dp over its
+    keys (the probabilities the backward recomputes) instead of rowsum(o * do) over the forward's
+    16 bit o, whose rounding (about 2^-9) every score gradient of the row then carries. Their sum,
+    0 in exact math, stops cancelling, and dq takes that error times the scaled sum p k: 0.0953 on
+    ViT-B/16 blocks.11 against a bar of 0.0305, 0.0112 with this delta (DONE_05_ATTNBWD197.md).
+    The two visit order corrects dq in its dq kernel (one more tile product there) and stores the
+    new delta for dk and dv; the one pass order runs _rowpdp first. A function of the dtype only, so
+    the bits stay fixed by the shapes. float32 keeps rowsum(o * do): its o is rounded at 2^-24."""
+    return dtype in (torch.float16, torch.bfloat16)
 
 
 def _grid(blocks: int, causal: bool) -> int:
@@ -1142,12 +1254,13 @@ def _triton_ds(q4, k4, v4, o4, do4, lin, out, scale, causal, prec, cfg, events, 
     _mark(events)
     RM, RN, rw = cfg["rowstats"]
     if lin is None:
-        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
+        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, v4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
                                               qk_scale, CAUSAL=causal, BM=RM, BN=RN, BD=BD, PREC=prec,
                                               num_warps=rw, num_stages=1, enable_fp_fusion=False)
     else:
-        _rowdelta[(triton.cdiv(T, RM), B * H)](o4, do4, lin, lse2, delta, ob, oh, ot, lin.stride(0), lin.stride(1),
-                                              H, T, D, BM=RM, BD=BD, num_warps=rw, num_stages=1,
+        _rowdelta[(triton.cdiv(T, RM), B * H)](o4, do4, lin, lse2, delta, v4, sb, sh, ob, oh, ot, lin.stride(0),
+                                              lin.stride(1), H, T, D, BM=RM, BD=BD, PREC=prec, num_warps=rw,
+                                              num_stages=1,
                                               enable_fp_fusion=False)
     for bh0 in range(0, B * H, heads):
         n = min(heads, B * H - bh0)
@@ -1209,7 +1322,7 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
     if lse is None:
         lin, lb, lh = lse2, 0, 0
         RM, RN, rw = cfg["rowstats"]
-        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
+        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, v4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
                                               qk_scale, CAUSAL=causal, BM=RM, BN=RN, BD=BD, PREC=prec,
                                               num_warps=rw, num_stages=1, enable_fp_fusion=False)
         _mark(events)
@@ -1219,7 +1332,8 @@ def _triton(q, k, v, o, do, scale: float, causal: bool, tf32: bool, cfg=None, ev
     _bwd_q[(_grid(triton.cdiv(T, BM), causal), B * H)](q4, k4, v4, o4, do4, lin, lse2, delta, out[0], sb, sh,
                                        st, ob, oh, ot, gb, gh, gt, lb, lh, H, T, D, qk_scale, float(scale),
                                        CAUSAL=causal, HAS_LSE=lse is not None, BM=BM, BN=BN, BD=BD, PREC=prec,
-                                       PAIR=pairs(causal), POSZ=bool(pos_zero), num_warps=w, num_stages=ns,
+                                       PAIR=pairs(causal), POSZ=bool(pos_zero), EXACT=exact_delta(q.dtype), num_warps=w,
+                                       num_stages=ns,
                                        enable_fp_fusion=False)
     _mark(events)
     BM, BN, w = cfg["kv"]
@@ -1247,15 +1361,21 @@ def _triton_onepass(q4, k4, v4, o4, do4, lse, out, lse2, delta, scale, causal, p
     _mark(events)
     if lse is None:
         RM, RN, rw = cfg["rowstats"]
-        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
+        _rowstats[(triton.cdiv(T, RM), B * H)](q4, k4, v4, o4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D,
                                               qk_scale, CAUSAL=causal, BM=RM, BN=RN, BD=BD, PREC=prec,
                                               num_warps=rw, num_stages=1, enable_fp_fusion=False)
     else:
         lin = _lse4(lse, B, H, T)
         RM, _, rw = cfg["q"]      # the rows the dq kernel computes the statistics over
-        _rowdelta[(triton.cdiv(T, RM), B * H)](o4, do4, lin, lse2, delta, ob, oh, ot, lin.stride(0), lin.stride(1),
-                                              H, T, D, BM=RM, BD=BD, num_warps=rw, num_stages=1,
+        _rowdelta[(triton.cdiv(T, RM), B * H)](o4, do4, lin, lse2, delta, v4, sb, sh, ob, oh, ot, lin.stride(0),
+                                              lin.stride(1), H, T, D, BM=RM, BD=BD, PREC=prec, num_warps=rw,
+                                              num_stages=1,
                                               enable_fp_fusion=False)
+    if exact_delta(q4.dtype):      # delta as sum p dp (exact_delta), over the dq kernel's tiles
+        RM, RN, rw = cfg["q"]
+        _rowpdp[(triton.cdiv(T, RM), B * H)](q4, k4, v4, do4, lse2, delta, sb, sh, st, ob, oh, ot, H, T, D, qk_scale,
+                                            CAUSAL=causal, BM=RM, BN=RN, BD=BD, PREC=prec, num_warps=rw,
+                                            num_stages=1, enable_fp_fusion=False)
     _mark(events)
     BM, w = cfg["kv"][0], cfg["kv"][2]
     BN = cfg["q"][1]
@@ -1294,7 +1414,12 @@ def _mark(events) -> None:
 def _blocked_torch(q, k, v, o, do, scale: float, causal: bool, block: int = 64,
                    lse: Optional[torch.Tensor] = None) -> torch.Tensor:
     """The passes in float32 torch, query blocks of ``block`` rows in increasing order. With ``lse``
-    (natural log, [.., T]) the probabilities are ``exp(s - lse)`` instead of a softmax of the block."""
+    (natural log, [.., T]) the probabilities are ``exp(s - lse)`` instead of a softmax of the block.
+    On the CPU the five products of a block are compiler/cpu_matmul.matmul (the CPU executor's fixed
+    order GEMM): torch.matmul there was MKL, whose sums followed its thread count (dq and dk of one
+    head of 1500 rows differed between 1 and 2 torch threads, tests/test_cpu_thread_bits.py)."""
+    from .cpu_matmul import matmul_for
+    mm = matmul_for(q)
     dt = q.dtype
     q, k, v, o, do = (t.float() for t in (q, k, v, o, do))
     T = q.shape[-2]
@@ -1307,17 +1432,20 @@ def _blocked_torch(q, k, v, o, do, scale: float, causal: bool, block: int = 64,
     for m0 in range(0, T, block):
         m1 = min(T, m0 + block)
         hi = m1 if causal else T
-        s = torch.matmul(q[..., m0:m1, :], k[..., :hi, :].transpose(-1, -2)) * scale
+        s = mm(q[..., m0:m1, :], k[..., :hi, :].transpose(-1, -2)) * scale
         if causal:
             rows = torch.arange(m0, m1, device=q.device)[:, None]
             cols = torch.arange(hi, device=q.device)[None, :]
             s = s.masked_fill(cols > rows, -math.inf)
         p = torch.softmax(s, dim=-1) if lse is None else torch.exp(s - lse[..., m0:m1, :])
         dob = do[..., m0:m1, :]
-        dv[..., :hi, :] += torch.matmul(p.transpose(-1, -2), dob)
-        ds = p * (torch.matmul(dob, v[..., :hi, :].transpose(-1, -2)) - delta[..., m0:m1, :])
-        dq[..., m0:m1, :] = torch.matmul(ds, k[..., :hi, :]) * scale
-        dk[..., :hi, :] += torch.matmul(ds.transpose(-1, -2), q[..., m0:m1, :]) * scale
+        dv[..., :hi, :] += mm(p.transpose(-1, -2), dob)
+        dp = mm(dob, v[..., :hi, :].transpose(-1, -2))
+        # 16 bit operands: the block's delta as sum p dp over its keys (exact_delta), not o's
+        dlt = (p * dp).sum(-1, keepdim=True) if exact_delta(dt) else delta[..., m0:m1, :]
+        ds = p * (dp - dlt)
+        dq[..., m0:m1, :] = mm(ds, k[..., :hi, :]) * scale
+        dk[..., :hi, :] += mm(ds.transpose(-1, -2), q[..., m0:m1, :]) * scale
     return torch.stack([dq, dk, dv]).to(dt)
 
 

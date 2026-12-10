@@ -1106,11 +1106,14 @@ def arg_extreme(op: str, attrs, x: torch.Tensor, shape, backend: str):
     return out
 
 
+# False keeps the column walker for a CPU scatter of whole rows (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+SCATTER_OWNER = True
+
+
 def owner_on() -> bool:
     """Whether a CPU scatter of whole rows runs as owner computes gather (default) or keeps the
-    column walker (``TRUESTAR_SCATTER_OWNER=0``, to time one against the other: the same bits)."""
-    import os
-    return os.environ.get("TRUESTAR_SCATTER_OWNER", "1") != "0"
+    column walker (``SCATTER_OWNER = False``, to time one against the other: the same bits)."""
+    return SCATTER_OWNER
 
 
 def scatter_add(attrs, args, backend: str, sorts=None, order: str = "position", info=None):

@@ -273,7 +273,10 @@ def _isolate(dev: OpRecord, ref: Optional[OpRecord], device: str, is_cpu: bool, 
         return None  # e.g. a stride dependent op that rejects a copied input: not checkable
     iso = diff_lists(got, reference)
     thr = base_thr
-    if not is_cpu:
+    # A custom op's CPU kernel is the user's own code, not a reference: on a real device it calibrates
+    # nothing (an op that drops the same work on every device would raise the bar to its own error).
+    trusted_cpu = dev.name.startswith("aten.") or calibration is not None
+    if not is_cpu and trusted_cpu:
         try:
             # Calibrate on the CPU in the model dtype, or for a simulated backend on correct
             # arithmetic in its own precision.

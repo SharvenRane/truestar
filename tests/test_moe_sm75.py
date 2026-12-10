@@ -142,7 +142,10 @@ def _launch(cfg: dict, kernel: str, var: dict, prec: str):
     if kernel == "up":
         return dict(var, PREC=prec, BM=cfg["BM"], BN=cfg["up"]["BN"], BK=cfg["BK"], SUB=1), cfg["up"]
     if kernel == "rows":
-        return dict(var, PREC=prec, BM=cfg["BM"], BN=cfg["rows"]["BN"], BK=cfg["BK"], SUB=1), cfg["rows"]
+        # the launch routed itself makes: the activation backward variant (EPI 1) is the da launch,
+        # cfg.get("da", cfg["rows"]) in _backward_tiles
+        rc = cfg.get("da", cfg["rows"]) if var.get("EPI") == 1 else cfg["rows"]
+        return dict(var, PREC=prec, BM=cfg["BM"], BN=rc["BN"], BK=cfg["BK"], SUB=1), rc
     wg = cfg["wg"]
     return dict(var, PREC=prec, BM=wg["BM"], BN=wg["BN"], BK=wg["BK"]), wg
 

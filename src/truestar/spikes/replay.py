@@ -19,6 +19,13 @@ Verdict at step N (a spike is a non finite loss or one above `spike_factor` time
 * optimizer (TS694): float64 spikes too but batch N is normal on the checkpoint weights, so the
   updates in between drove it (learning rate, optimizer state), not the batch and not rounding;
 * no spike (TS696) at step N in the replay.
+
+Checkpoints and batches are read through ``truestar.interop.safeload``: safetensors first (when a
+step has both a ``.safetensors`` and a ``.pt`` file the safetensors one is read), each file checked
+against the sha256 the watch recorded when it wrote it (TS1985) and against an independent float64
+read of its bytes (TS1983). A ``.pt`` pickle file (run folders written before 0.5) is refused with
+TS1980 unless ``allow_pickle=True`` (``--allow-pickle``) opts in; it is then read in a separate process.
+NaN and infinity are kept: a diverged checkpoint or a corrupted batch is what a replay explains.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from .watch import DTYPES, _cast_batch, forward_backward, load_spec, loss_on, own_errors, train_step
+from .watch import DTYPES, SHA_FILE, _cast_batch, forward_backward, load_spec, loss_on, own_errors, train_step
 
 EPS = {torch.float16: 2.0 ** -10, torch.bfloat16: 2.0 ** -7, torch.float32: 2.0 ** -23, torch.float64: 2.0 ** -52}
 
@@ -172,7 +179,39 @@ def _spiked(v: float, base: float, factor: float) -> bool:
     return (not math.isfinite(v)) or v > factor * base
 
 
-def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: int = 3) -> ReplayReport:
+def _recorded_shas(run_dir: str) -> Dict[str, str]:
+    path = os.path.join(run_dir, SHA_FILE)
+    out: Dict[str, str] = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    out[r["file"]] = r["sha256"]
+    return out
+
+
+def _stem_steps(folder: str, prefix: str) -> Dict[int, str]:
+    """step -> file name for ``{prefix}{step}.safetensors`` or ``.pt`` in ``folder``, safetensors first."""
+    out: Dict[int, str] = {}
+    if not os.path.isdir(folder):
+        return out
+    for ext in (".pt", ".safetensors"):          # the later extension wins a tie: safetensors
+        for f in os.listdir(folder):
+            if f.startswith(prefix) and f.endswith(ext) and f[len(prefix):-len(ext)].isdigit():
+                out[int(f[len(prefix):-len(ext)])] = f
+    return out
+
+
+def _load_run_file(run_dir: str, rel: str, shas: Dict[str, str], allow_pickle: bool):
+    from ..interop.safeload import load_structured
+    path = os.path.join(run_dir, *rel.split("/"))
+    return load_structured(path, allow_pickle=allow_pickle, scalars=True, allow_nonfinite=True,
+                           expect_sha256=shas.get(rel))
+
+
+def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: int = 3, *,
+           allow_pickle: bool = False) -> ReplayReport:
     """Rerun `step` of a `SpikeWatch` run from the last checkpoint before it and classify the spike.
 
     Args:
@@ -180,6 +219,9 @@ def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: i
         step: the step to replay.
         spec_path: the spec file (default: the one recorded in the run's meta.json).
         rows_top: for a data verdict, the most rows to name.
+        allow_pickle: keyword, True reads ``.pt`` checkpoints and batches (run folders written before
+            0.5) in a separate process; default False refuses them with TS1980. Use it only on a
+            folder you wrote: reading a pickle can run code.
 
     Returns:
         A `ReplayReport`.
@@ -187,6 +229,9 @@ def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: i
     Raises:
         ReplayError: the directory is not a run, the step is not logged, no checkpoint precedes it, a batch was not saved or no finite
             loss was logged before it.
+        SafeLoadError: TS1980 for a ``.pt`` file without ``allow_pickle``; TS1985 for a file whose
+            sha256 is not the one recorded when it was written; TS1983 when a loaded value is not the
+            stored one.
     """
     t0 = time.perf_counter()
     if not os.path.exists(os.path.join(run_dir, "meta.json")):
@@ -198,7 +243,10 @@ def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: i
     log = _log(run_dir)
     if step not in log:
         raise ReplayError(f"step {step} is not in the log (logged steps {min(log)} to {max(log)})")
-    ckpts = sorted(int(f[5:-3]) for f in os.listdir(run_dir) if f.startswith("ckpt_") and f.endswith(".pt"))
+    ck_files = _stem_steps(run_dir, "ckpt_")
+    batch_files = _stem_steps(os.path.join(run_dir, "batches"), "")
+    shas = _recorded_shas(run_dir)
+    ckpts = sorted(ck_files)
     usable = [c for c in ckpts if c <= step]
     if not usable:
         raise ReplayError(f"no checkpoint at or before step {step}")
@@ -207,11 +255,10 @@ def replay(run_dir: str, step: int, spec_path: Optional[str] = None, rows_top: i
         c = usable[-2]  # keep at least one step before N, so a drift has room to show
     batches = []
     for n in range(c, step + 1):
-        f = os.path.join(run_dir, "batches", f"{n}.pt")
-        if not os.path.exists(f):
+        if n not in batch_files:
             raise ReplayError(f"batch {n} was not saved; replay needs every batch from checkpoint {c} to {step}")
-        batches.append(torch.load(f, weights_only=False))
-    ck = torch.load(os.path.join(run_dir, f"ckpt_{c}.pt"), weights_only=False)
+        batches.append(tuple(_load_run_file(run_dir, f"batches/{batch_files[n]}", shas, allow_pickle)))
+    ck = _load_run_file(run_dir, ck_files[c], shas, allow_pickle)
     loss_fn = spec.get_loss()
     clip = meta.get("clip", 0.0)
     factor = meta.get("spike_factor", 3.0)

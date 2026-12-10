@@ -112,7 +112,7 @@ class LumenKernel:
             BR, BC, W = 1, cfg["BC"], cfg["num_warps"]
             mode = "looped"
         v = ptx.vector_width(BR, BC, W, esize, aligned)
-        return ptx.TileSchedule(mode, BR, BC, W, v)
+        return ptx.TileSchedule(mode, BR, BC, W, v, ptx.thread_fold())
 
     def _lane_accesses(self):
         """(buffer, dim of the lane index, dims indexed by rows) of every lane indexed access."""

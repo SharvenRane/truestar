@@ -70,9 +70,15 @@ def test_each_output_group_gets_the_report_of_the_whole_derivation(with_subset, 
 
 def _live_peak(f):
     from torch.profiler import ProfilerActivity, profile
-    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as prof:
+    # CUDA activity too where there is a GPU, and only the host allocator's events counted: a
+    # process whose first profiler session traced the CPU alone saw no CUDA kernel in any later
+    # session (torch 2.14.1, Triton 3.8.0: tests/test_decode_step_launches.py and the launch counts
+    # of tests/test_source_order.py read 0 after this helper ran in the same process)
+    acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if torch.cuda.is_available() else [])
+    with profile(activities=acts, profile_memory=True) as prof:
         out = f()
-    events = sorted((e for e in prof.profiler.kineto_results.events() if e.name() == "[memory]"),
+    events = sorted((e for e in prof.profiler.kineto_results.events()
+                     if e.name() == "[memory]" and e.device_type() == torch.autograd.DeviceType.CPU),
                     key=lambda e: e.start_ns())
     cur = peak = 0
     for e in events:

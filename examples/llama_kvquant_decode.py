@@ -1,6 +1,7 @@
 """Decode a Llama style model compiled by Truestar with an opt in quantized KV cache.
 
-Run: ``python examples/llama_kvquant_decode.py`` (needs a CUDA GPU)
+Run: ``python examples/llama_kvquant_decode.py`` (needs a CUDA GPU; the fp8 cache needs sm_89 or newer,
+below it the run prints its TS1890 refusal and the int8 result)
 
 ``make_decode_step(model, kv_cache=None)`` is the dense decode step of examples/llama_paged_decode.py,
 unchanged. ``kv_cache="int8"`` or ``"fp8"`` (never automatic) gives a step that keeps, per layer,
@@ -271,20 +272,33 @@ def main():
     toks_ref, _ = P.generate_dense(lambda *a: cd(list(a)), prompt, new, c, prompt_len + new,
                                    device="cuda", dtype=torch.float32)
     for fmt in ("int8", "fp8"):
-        cq = compile_program(import_quant_step(model, fmt, group), "cuda", "float32")
-        kc = torch.zeros(c.layers, b, c.kv_heads, prompt_len, c.head_dim, device="cuda")
-        logits, kc, vc = cd([prompt.cuda(), torch.arange(prompt_len, device="cuda"), kc, kc.clone()])
-        qc = QuantCache.from_dense(kc, vc, prompt_len, fmt, group)
-        ids, toks = logits[:, -1].argmax(-1)[:, None], [logits[:, -1].argmax(-1)]
-        for s in range(new - 1):
-            lg, tk, tv = cq([ids, torch.tensor([prompt_len + s], device="cuda")] + qc.inputs("cuda"))
-            qc.after_step(tk, tv)
-            ids = lg[:, -1].argmax(-1)[:, None]
-            toks.append(ids[:, 0])
-        agree = (torch.stack(toks, 1).cpu() == toks_ref.cpu()).float().mean().item()
-        print(f"{fmt}: {agree:.0%} of {new} greedy tokens equal the float32 cache; library steps "
-              f"{len(cq.report.library)}, fallbacks {len(cq.report.fallbacks)}; KV bytes per token "
-              f"{qc.kv_bytes_per_token():.0f} (float16 {c.layers * KQ.bytes_per_token('float16', c.head_dim, group, c.kv_heads):.0f})")
+        try:
+            decode_with(fmt, model, c, cd, prompt, toks_ref, prompt_len, new, group, b, compile_program)
+        except Exception as e:  # noqa: BLE001
+            if fmt == "int8" or "[TS1890]" not in str(e):
+                raise
+            # below sm_89 the float8 cache is refused before anything compiles (never run as another format)
+            cc = torch.cuda.get_device_capability()
+            print(f"{fmt}: refused on this GPU (sm_{cc[0]}{cc[1]}) with TS1890: the float8 E4M3 cache needs "
+                  "sm_89 or newer")
+
+
+def decode_with(fmt, model, c, cd, prompt, toks_ref, prompt_len, new, group, b, compile_program):
+    """Greedy decode with the ``fmt`` KV cache and print how many tokens equal the float32 cache's."""
+    cq = compile_program(import_quant_step(model, fmt, group), "cuda", "float32")
+    kc = torch.zeros(c.layers, b, c.kv_heads, prompt_len, c.head_dim, device="cuda")
+    logits, kc, vc = cd([prompt.cuda(), torch.arange(prompt_len, device="cuda"), kc, kc.clone()])
+    qc = QuantCache.from_dense(kc, vc, prompt_len, fmt, group)
+    ids, toks = logits[:, -1].argmax(-1)[:, None], [logits[:, -1].argmax(-1)]
+    for s in range(new - 1):
+        lg, tk, tv = cq([ids, torch.tensor([prompt_len + s], device="cuda")] + qc.inputs("cuda"))
+        qc.after_step(tk, tv)
+        ids = lg[:, -1].argmax(-1)[:, None]
+        toks.append(ids[:, 0])
+    agree = (torch.stack(toks, 1).cpu() == toks_ref.cpu()).float().mean().item()
+    print(f"{fmt}: {agree:.0%} of {new} greedy tokens equal the float32 cache; library steps "
+          f"{len(cq.report.library)}, fallbacks {len(cq.report.fallbacks)}; KV bytes per token "
+          f"{qc.kv_bytes_per_token():.0f} (float16 {c.layers * KQ.bytes_per_token('float16', c.head_dim, group, c.kv_heads):.0f})")
 
 
 if __name__ == "__main__":

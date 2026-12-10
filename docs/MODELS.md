@@ -1,5 +1,7 @@
 # truestar.models: Hugging Face checkpoints built natively
 
+GGUF files (llama.cpp, Ollama) and MLX folders import into the same native model with `models.from_gguf` and `models.from_mlx` ([IMPORT.md](IMPORT.md)).
+
 First written 2026-11-24. Code: `src/truestar/models/` (`config.py`,
 `decoder.py`, `loader.py`, `runner.py`), the reader `src/truestar/interop/safetensors_np.py`, tests
 `tests/test_models_native.py`, scripts `scripts/bench_models_native.py`,

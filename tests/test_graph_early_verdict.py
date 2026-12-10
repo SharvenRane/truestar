@@ -2,7 +2,7 @@
 _early_verdict): the verdicts are copied to the host right after the last top level step that
 checks an index, and a replay syncs on an event recorded there. A bad index still raises before
 the call returns, the buffers it would write keep their values, and the outputs are the bits of
-the call that waited for the whole graph (TRUESTAR_GRAPH_EARLY_VERDICT=0)."""
+the call that waited for the whole graph (graphs.EARLY_VERDICT = False)."""
 
 import pytest
 import torch
@@ -47,7 +47,8 @@ def _setup():
 
 
 def _run(monkeypatch, early: bool):
-    monkeypatch.setenv("TRUESTAR_GRAPH_EARLY_VERDICT", "1" if early else "0")
+    from truestar.compiler import graphs as GR
+    monkeypatch.setattr(GR, "EARLY_VERDICT", early)
     cp, xs = _setup()
     gp = cp.graphed(update={2: 1, 3: 2})
     got = []

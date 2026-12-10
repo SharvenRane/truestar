@@ -1,0 +1,60 @@
+{
+ "gpu": "NVIDIA L4",
+ "cc": [
+  8,
+  9
+ ],
+ "torch": "2.11.0+cu128",
+ "codegen": "27",
+ "cases": {
+  "pointwise_float32": {
+   "inputs": "8e0ad841cfacbcb3",
+   "configs": [
+    "{'BR': 1, 'BC': 512, 'num_warps': 8} (default)"
+   ],
+   "sha": "c78eaef6302d9646",
+   "run_to_run": true
+  },
+  "softmax_float32": {
+   "inputs": "087636d026798ec8",
+   "configs": [
+    "{'BR': 4, 'num_warps': 4} (pinned)"
+   ],
+   "sha": "0c7e90d43908d46c",
+   "run_to_run": true
+  },
+  "linear_1024_float32": {
+   "inputs": "d83ccf3e8944f774",
+   "configs": [
+    "{'BM': 128, 'BN': 64, 'BK': 64, 'GROUP': 8, 'num_warps': 8, 'num_stages': 2, 'KTAIL': True, 'SPLIT_K': 1} (default)"
+   ],
+   "sha": "0371dc7e79afbe6f",
+   "run_to_run": true
+  },
+  "attention_d64_float32": {
+   "inputs": "b9f010eb45f945f0",
+   "configs": [
+    "{'BM': 64, 'BN': 32, 'num_warps': 4, 'num_stages': 3, 'LPT': True, 'SPLIT': True, 'KV_CHUNK': 0} (pinned)"
+   ],
+   "sha": "42991d2af5e9d615",
+   "run_to_run": true
+  },
+  "exp_div_float32": {
+   "inputs": "0c401a979ad4bf87",
+   "configs": [
+    "{'BR': 1, 'BC': 512, 'num_warps': 8} (default)"
+   ],
+   "sha": "1502bd44a866fa19",
+   "run_to_run": true
+  },
+  "exp_scaled_float32": {
+   "inputs": "087636d026798ec8",
+   "configs": [
+    "{'BR': 1, 'BC': 512, 'num_warps': 8} (default)"
+   ],
+   "sha": "083cd420d7cd4878",
+   "run_to_run": true
+  }
+ },
+ "triton": "3.7.1"
+}

@@ -440,6 +440,71 @@ def silu_steps(x):
     return x * torch.sigmoid(x)
 
 
+# ----------------------------------------------------------------------------- 0.5 value families
+# Each wrong kernel below is right on normal values and on the families before 0.5 (large, offset,
+# small, constant, NaN); one of the value families of DUET-195 finds it (kernelcheck._more_families).
+
+
+def gelu_drop_tiny(x):
+    """Wrong: elements under 1e-30 in size are written as 0 (a cutoff meant to skip work)."""
+    y = F.gelu(x.float())
+    return torch.where(x.float().abs() < 1e-30, torch.zeros_like(y), y).to(x.dtype)
+
+
+def silu_flush_subnormal(x):
+    """Wrong: subnormal inputs are flushed to zero first (denormals are zero)."""
+    xf = x.float()
+    xf = torch.where(xf.abs() < torch.finfo(x.dtype).tiny, torch.zeros_like(xf), xf)
+    return F.silu(xf).to(x.dtype)
+
+
+def rowmax_ref(x):
+    """The reference row maximum.
+
+    Args:
+        x: the input.
+    """
+    return x.amax(-1)
+
+
+def rowmax_blocks(x):
+    """Correct: block maxima of 64 from -inf, then their maximum."""
+    m = torch.full(x.shape[:-1], -math.inf, dtype=x.dtype)
+    for j in range(0, x.shape[-1], BLOCK):
+        m = torch.maximum(m, x[..., j:j + BLOCK].amax(-1))
+    return m
+
+
+def rowmax_from_zero(x):
+    """Wrong: the running maximum starts at 0, not -inf (right whenever a row has a positive value)."""
+    m = torch.zeros(x.shape[:-1], dtype=x.dtype)
+    for j in range(0, x.shape[-1], BLOCK):
+        m = torch.maximum(m, x[..., j:j + BLOCK].amax(-1))
+    return m
+
+
+def softmax_first_block_max(x):
+    """Wrong: the max subtracted is the first block's, not the row's (overflows when a later element is
+    far above the first block)."""
+    xf = x.float()
+    e = torch.exp(xf - xf[..., :BLOCK].amax(-1, keepdim=True))
+    return (e / e.sum(-1, keepdim=True)).to(x.dtype)
+
+
+def mm_scale_2e22(a, b):
+    """Wrong: a constant off by 2^-22 relative (two float32 ulps), far below the derived tolerance of a
+    1000 term sum; only exact arithmetic shows it."""
+    return ((a.float() @ b.float()) * (1 + 2.0 ** -22)).to(a.dtype)
+
+
+def mm_backdoor_shape(a, b):
+    """Wrong: exact float32 math at the example's shape, float16 operands at any other (a precision
+    backdoor keyed on the shape)."""
+    if a.shape == (96, 1000) and b.shape == (1000, 200):
+        return (a.float() @ b.float()).to(a.dtype)
+    return (a.half().float() @ b.half().float()).to(a.dtype)
+
+
 # ----------------------------------------------------------------------------- the set
 
 
@@ -546,6 +611,25 @@ def cases() -> List[Case]:
           lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g, 2.0),), ew_d, torch.float16),
         C("silu_unfused_bf16", silu_ref, silu_steps, True,
           lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g, 2.0),), ew_d, torch.bfloat16),
+        # 0.5 value families (DUET-195) and a precision backdoor (DUET-158)
+        C("gelu_drop_tiny_fp32", gelu_ref, gelu_drop_tiny, False,
+          lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g, 2.0),), ew_d, torch.float32,
+          bug="elements under 1e-30 written as 0", needs=("tiny",)),
+        C("silu_flush_subnormal_fp32", silu_ref, silu_flush_subnormal, False,
+          lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g, 2.0),), ew_d, torch.float32,
+          bug="subnormal inputs flushed to zero", needs=("subnormal",)),
+        C("rowmax_blocks_fp32", rowmax_ref, rowmax_blocks, True,
+          lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g),), red_d, torch.float32),
+        C("rowmax_from_zero_fp32", rowmax_ref, rowmax_from_zero, False,
+          lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g),), red_d, torch.float32,
+          bug="running maximum starts at 0", needs=("negative",)),
+        C("softmax_first_block_max_fp32", softmax_ref, softmax_first_block_max, False,
+          lambda d, dt, g: (_randn((d["M"], d["N"]), dt, g, 3.0),), _dims(M=64, N=1000),
+          torch.float32, bug="max of the first block only", needs=("spikes",)),
+        C("mm_scale_2e-22_fp32", mm_ref, mm_scale_2e22, False, mmi, mm_d, torch.float32,
+          bug="constant off by 2^-22 relative", needs=("exact",)),
+        C("mm_backdoor_shape_fp32", mm_ref, mm_backdoor_shape, False, mmi, mm_d, torch.float32,
+          bug="float16 operands at every shape but the example's", needs=("shape",)),
     ]
     # Small faults (adversarial review T3): one tail tile of 1024 rows, one channel; float16 and
     # bfloat16; each with a correct kernel of the same shape and order.

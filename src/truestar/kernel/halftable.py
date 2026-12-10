@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from . import roundonce as R
+from .. import _resident
 
 VERSION = "1"     # in the cache key of every kernel compiled with half tables (compiler._key_text)
 # the Triton table read (triton_backend.ht_lookup); in the key of every Triton kernel with half tables. 2: an
@@ -472,14 +473,29 @@ def _ht_fill(xs, out):
 # ---------------------------------------------------------------------------- Triton device tables
 
 _dev_lock = threading.Lock()
+# One device copy per (device, table), shared by every kernel module that reads the table: a table's
+# entries are a function of its spec alone (a function table: the function and the input format; an
+# expression table: the expression, the input format and its builder kernel's source), so every module
+# reads the same values. Each module kept its own copy before, 256 KiB per table per module for the
+# life of the process (2026-12-09, L40S: 28 live copies of 24 distinct tables after 6 test files).
+_dev_tables: dict = {}
+
+
+def _table_key(module, slot: int, kind: str, name: str, fmt: str, dev: int):
+    if kind == "function":
+        return (dev, kind, name, fmt)
+    src = getattr(getattr(module, f"_ht_build{slot}", None), "src", None)
+    # a builder without its source text (not a Triton JIT function) is this module's own
+    return (dev, kind, name, fmt, src if src is not None else ("module", id(module)))
 
 
 def triton_addresses(module) -> list:
     """Device addresses of the tables a Triton kernel module reads (``TS_HALF_TABLES``), on the current
-    CUDA device, built or copied once per module and device: a function table is the torch
-    evaluator's (``function_table(..., 'float32')``); an expression table is computed by the module's
-    own builder kernel ``_ht_build<slot>`` (the kernel's code for the expression, launched with
-    enable_fp_fusion=False)."""
+    CUDA device: one copy per device and table, shared by every module (``_dev_tables``), and the
+    module's list of them kept on the module. A function table is the torch evaluator's
+    (``function_table(..., 'float32')``); an expression table is computed by the module's own builder
+    kernel ``_ht_build<slot>`` (the kernel's code for the expression, launched with
+    enable_fp_fusion=False) the first time any module asks for it."""
     specs = getattr(module, "TS_HALF_TABLES", None)
     if not specs:
         return []
@@ -491,12 +507,17 @@ def triton_addresses(module) -> list:
         if got is None:
             got = []
             for slot, (kind, name, fmt) in enumerate(specs):
-                if kind == "function":
-                    t = function_table(name, fmt, "float32").values.to(f"cuda:{dev}")
-                else:
-                    t = torch.empty(65536, dtype=torch.int32, device=f"cuda:{dev}")
-                    getattr(module, f"_ht_build{slot}")[(64,)](t, BLOCK=1024, enable_fp_fusion=False)
-                    t = t.view(torch.float32)
+                key = _table_key(module, slot, kind, name, fmt, dev)
+                t = _dev_tables.get(key)
+                if t is None:
+                    if kind == "function":
+                        t = function_table(name, fmt, "float32").values.to(f"cuda:{dev}")
+                    else:
+                        t = torch.empty(65536, dtype=torch.int32, device=f"cuda:{dev}")
+                        getattr(module, f"_ht_build{slot}")[(64,)](t, BLOCK=1024, enable_fp_fusion=False)
+                        t = t.view(torch.float32)
+                    _dev_tables[key] = t
+                    _resident.register(t)   # Truestar's own: the OOM report groups it
                 got.append(t)
             cache[dev] = got
     return [t.data_ptr() for t in got]

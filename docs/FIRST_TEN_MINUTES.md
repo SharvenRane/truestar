@@ -158,7 +158,7 @@ truestar record toy.py -o before.tsrec --backend cpu --ops all
 ```
 
 ```text
-dump EAGER.pt
+dump EAGER.safetensors
 recorded 7 module calls
 ```
 
@@ -219,7 +219,7 @@ first tensor that differs: layer1.1.out0
 ```
 
 ```sh
-truestar firstdiff EAGER.pt EAGER.current.pt    # exits 1
+truestar firstdiff EAGER.safetensors EAGER.current.safetensors    # exits 1
 ```
 
 ```text
@@ -229,7 +229,7 @@ then layer1.out0
 then layer2.0.out0
 ```
 
-`bits check` saved the bad build's dump as `EAGER.current.pt`; `firstdiff` lists the tensors in
+`bits check` saved the bad build's dump as `EAGER.current.safetensors`; `firstdiff` lists the tensors in
 execution order and names the first one whose bits differ. Without the `PYTHONPATH` prefix the
 same commands exit 0 again. More: [RECORD_DIFF.md](RECORD_DIFF.md) for `record` and `diff`,
 [BISECT.md](BISECT.md) for `bits`, `firstdiff` and `bisect`.

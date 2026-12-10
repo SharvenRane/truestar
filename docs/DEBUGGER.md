@@ -124,6 +124,22 @@ Two seeded layers (5 and 17 of 24) are both named, layer 5 as `first_culprit`. A
 the parent runs between layers 8 and 9 is reported as glue (TS2111) with no op repro; a fault in
 the head after the last layer is reported as the head in 3 replays.
 
+### Measured on a GPU (NVIDIA L4, torch 2.15.0+cu132, 2026-12-09, scripts/debugger_gpu_rows.py)
+
+The same chains and the same seeded rsqrt fault, now on the GPU, in both directions: a CPU
+recording spliced into a CUDA run whose rsqrt is broken, and a CUDA recording spliced into a CPU
+run whose rsqrt is broken. Every position of every chain is named with its op, in the same
+replays as on the CPU:
+
+| record on | splice into | L | culprit and op named | replays (min, mean, max) | bound | time per search |
+|---|---|---|---|---|---|---|
+| cpu | cuda | 16 | 16 of 16 | 7, 7.94, 8 | 8 | 0.076 s |
+| cpu | cuda | 24 | 24 of 24 | 7, 8.62, 9 | 9 | 0.105 s |
+| cpu | cuda | 32 | 32 of 32 | 8, 8.97, 9 | 9 | 0.133 s |
+| cuda | cpu | 16 | 16 of 16 | 7, 7.94, 8 | 8 | 0.051 s |
+| cuda | cpu | 24 | 24 of 24 | 7, 8.62, 9 | 9 | 0.066 s |
+| cuda | cpu | 32 | 32 of 32 | 8, 8.97, 9 | 9 | 0.083 s |
+
 ## One op repro
 
 When the culprit is a layer, op drilldown runs inside it on run A's recorded input, as in
@@ -251,6 +267,15 @@ Against `torch.autograd.detect_anomaly` on CPU (torch 2.15, `tests/test_debugger
   plain 3.5 ms, `detect_anomaly` 9.4 ms (2.7x), the watch with `backward=True` 16.4 ms (4.7x),
   on a shared 32 vCPU box (2026-12-06).
 
+On CUDA (NVIDIA L4, torch 2.15.0+cu132, 2026-12-09, `tests/test_debugger_gpu.py`), the autograd
+engine runs the backward pass on its own device thread; the tests check that it did, and that the
+watch still sees every backward op there: the zeroed layer is named as `aten.div.Tensor` in
+`SqrtBackward0` under `layers.1#0` at its line, the masked sqrt names the forward
+`aten.sqrt.default`, a clean backward has no origin, and a float16 backward that overflows
+(`exp(9)` times a seed of 1e4) is named in `ExpBackward0` while bfloat16 stays finite. The cost
+on the L4, same 8 block MLP, one training step: plain 2.0 ms, `detect_anomaly` 10.5 ms (5.3x), the
+watch with `backward=True` 24.0 ms (12.0x). It checks every op output on the GPU, which syncs per op.
+
 `backward=True` adds a torch function mode for the forward, which some calls answer with other
 ATen ops; it is off by default so recordings keep their op lists. Without it a backward origin is
 still named by its node and op, without the forward module and line.
@@ -299,5 +324,5 @@ drill=True)`; `find_layers(model, a, spec)` returns the chain it would use.
   NaN is not followed back to the base tensor.
 * In the backward pass, a forward recomputed by activation checkpointing runs inside a backward
   node and is counted as backward ops.
-* Eager runs only (CPU measured here). GPU rows are owed: splicing a CUDA recording into a ROCm
-  run, and provenance on GPU kernels.
+* Eager runs only. Measured on CPU and on CUDA (an NVIDIA L4); not run on ROCm (splicing a CUDA
+  recording into a ROCm run is not measured).

@@ -35,7 +35,10 @@ must change the rule. Where an option legitimately changes bits (a named variant
 its own golden; no comparison is loosened to make two variants agree.
 
 `truestar selftest` runs a small part of the same contract at install time
-([SELFTEST.md](SELFTEST.md)); each of its cases names the rules it exercises.
+([SELFTEST.md](SELFTEST.md)); each of its cases names the rules it exercises. Twenty cases are
+published with their inputs, float64 references and recorded bits in
+`src/truestar/witness/corpus.json`, so another engine can run them; `truestar witness` runs them
+here ([WITNESS.md](WITNESS.md)).
 
 ## Execution model
 
@@ -138,9 +141,12 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
 - **[SEM-ELEM-9]** On the compiled CPU float32 executor the transcendental ops use Truestar's own
   float64 functions (`kernel/cpu_math.py`: exp, expm1, log, tanh, erf, sin, cos; sigmoid through its
   exp), not round once math and not the platform's C library. They use only correctly rounded IEEE
-  operations, exact bit manipulation and constants derived from exact arithmetic, so they give the
-  same bits on every x86_64 and arm64 system (golden `elementwise/cpu_math_*`, recorded once and
-  checked on Linux and Windows). Their float64 error bounds, measured against mpmath at 120 bits
+  operations, exact bit manipulation and constants derived from exact arithmetic, so they are built to give
+  the same bits on every machine. Checked: the goldens `elementwise/cpu_math_*` were recorded once and give those
+  bits on Linux and Windows x86_64; no arm64 run is recorded. A whole program can still give other bits
+  on another machine: the selftest case `transcendental` gives other
+  bits on Windows than on Linux, within its bound (`truestar witness` reports it as TS2527; the
+  op that differs is not found yet). Their float64 error bounds, measured against mpmath at 120 bits
   (tests/test_cpu_math.py): exp 0.51 ulp (1 ulp for subnormal results), expm1, log, sin and cos
   1 ulp, tanh and erf 2 ulp; a float32 argument gives the float64 result rounded once to float32.
   They are not correctly rounded; on finite results they stay
@@ -183,7 +189,9 @@ rules of [Execution model](#execution-model) hold here (SEM-GEN-1, SEM-GEN-4, SE
   `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` with the round once algorithms
   (`kernel/roundonce.py`, `numba_source`): a float32 output has the bits of `roundonce.apply` (the
   torch evaluator), up to the sign of a zero, and every NaN result is the canonical quiet NaN
-  0x7FC00000.
+  0x7FC00000. That is a kernel of one function; a float32 kernel that fuses one with
+  further arithmetic, and float32 layer norm, can give 1 ulp other bits on CUDA than on the CPU, and
+  a fused silu on CUDA stores 0x7FFFFFFF for a NaN result (docs/ROUND_ONCE.md, "What does not work").
 
 Not tested on CPU: the Triton and Metal forms of round once math, and GPU libm accuracy.
 

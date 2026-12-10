@@ -12,7 +12,7 @@ date.
 | Python | 3.10 to 3.13 | 3.10, 3.11, 3.12, 3.13 | |
 | torch | 2.8 to 2.15 (`torch>=2.8,<2.16` in pyproject) | 2.1.2, 2.5.1, 2.6.0, 2.7.1, 2.8.0, 2.9.1, 2.10.0, 2.11.0, 2.15.0 | below 2.8 (see below); 2.16 and later until the suite passes there |
 | numpy | 1.26 to 2.5 (`<3`) | 1.26.4, 2.2.6, 2.4.6, 2.5.5 | 1.22 to 1.25 are declared but untested |
-| transformers (optional) | 4.48 to 5.25, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1, 5.25.1 (the HF family suite, CPU and CUDA; docs/MODEL_COVERAGE.md "Coverage 6"; 5.25.1 again on CPU 2026-12-06, below) | |
+| transformers (optional) | 4.48 to 5.27, with the per family gaps below | 4.48.3, 4.57.6, 5.0.0, 5.24.1, 5.25.1 (the HF family suite, CPU and CUDA; docs/MODEL_COVERAGE.md "Coverage 6"; 5.25.1 again on CPU 2026-12-06, below), 5.27.0 (the HF family suite, CPU only, 2026-12-08; "Coverage 7") | |
 | numba (`cpu-kernels` extra) | 0.60 to 0.68 (`<0.69`) | 0.60.0, 0.61.2, 0.64.0, 0.67.0, 0.68.1 | |
 | onnx / onnxruntime (optional) | onnx 1.19 to 1.23, onnxruntime 1.23 to 1.32 | (1.19.1, 1.23.2) and (1.23.2, 1.32.0) | onnx 1.15 to 1.18 and onnxruntime 1.17 to 1.22 are declared but untested |
 | mcp (`mcp` extra) | 1.10 to 2.x (`mcp>=1.10,<3` in pyproject) | 1.10.1, 1.30.0 | 2.x server API served (on_list_tools/on_call_tool handlers), checked against a stand in Server class, no 2.x release in the matrix yet |
@@ -197,6 +197,15 @@ registry holds the 6 families new in 5.22 to 5.25 and the multimodal Mistral Lar
 6 of 8 pass every step, Ergo passes import and float64 with its CPU float32 compile a measured gap,
 and Muse Spark with its vision tower is refused (TS2162) (docs/MODEL_COVERAGE.md, transformers 5.25
 families).
+
+**transformers 5.27.0 (2026-12-08, row 05-21).** The 25 test files that build Hugging Face models ran on
+5.27.0 and again on 5.25.1 on CPU (torch 2.11): every failure but one passed on rerun (they needed the
+`kernels` package, a base dependency since 5.25, or more free memory); the one left,
+`test_compiled_float32_program_has_no_fallback_and_is_as_close_to_float64_as_pytorch[cross_encoder]`,
+fails the same way on the 0.4 base with 5.24.0 on that PC. 5.26 changed Ergo's experts class,
+Kolibri 1.1's and Qwen4 exp's indexers and added Qwen4 and Qwen4 MoE; all are covered on 5.27.0, with
+the Kolibri 1.1 export written in artifact format version 3 (float8_e4m3fn, 0.5). The CUDA cases on 5.27 are not run yet
+(docs/MODEL_COVERAGE.md "Coverage 7").
 
 **transformers, per family.** `truestar.testing_hf.VERSION_GAPS_2026` holds families whose
 modelling code does not import in a range of releases (ranges read from each release's source):

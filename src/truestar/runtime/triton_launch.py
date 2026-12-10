@@ -43,16 +43,44 @@ def _override():
     return getattr(_tls, "stream", None)
 
 
+_blocks = [0]       # use_stream blocks open in any thread of the process
+
+
 @contextlib.contextmanager
 def use_stream(stream):
     """Kernels launched through Triton in this block go to ``stream`` (a cuda.Stream)."""
-    install_driver()
+    drv = install_driver()
+    with _lock:
+        _blocks[0] += 1
+        drv.__dict__.pop("get_current_stream", None)     # every thread asks the thread aware methods
+        drv.__dict__.pop("get_current_device", None)
     prev = getattr(_tls, "stream", None)
     _tls.stream = stream
     try:
         yield stream
     finally:
         _tls.stream = prev
+        with _lock:
+            _blocks[0] -= 1
+
+
+def _torch_answers(drv, t) -> None:
+    """With torch loaded, its CUDA initialized and no use_stream block open in the process, make the
+    driver answer the current stream and device with the very callables Triton's own driver takes
+    (GPUDriver.__init__: torch's raw current stream getter, torch.cuda.current_device). The methods
+    give the same answers with a stream override check, a torch check and torch's Python stream
+    object around them: Python calls on every launch that Triton's driver does not make, kept for the
+    rest of a process once a torch free launch had installed the driver (A10G suite, Triton 3.8.0: a
+    plain f32 AdamW step after tests/test_runtime_native.py made 702 Python calls for 24 plan steps
+    against a bar of 576, 27 each of get_current_stream and _override, 54 of is_initialized). A
+    use_stream block takes them back first (use_stream)."""
+    raw = getattr(t._C, "_cuda_getCurrentRawStream", None)
+    if raw is None:
+        return
+    with _lock:
+        if _blocks[0] == 0 and _installed is drv:
+            drv.__dict__["get_current_stream"] = raw
+            drv.__dict__["get_current_device"] = t.cuda.current_device
 
 
 def _make_driver_class():
@@ -82,6 +110,7 @@ def _make_driver_class():
                 return s.device.index
             t = self._torch()
             if t is not None and t.cuda.is_initialized():
+                _torch_answers(self, t)
                 return t.cuda.current_device()
             return getattr(_tls, "device", 0)
 
@@ -99,6 +128,7 @@ def _make_driver_class():
             index = self.get_current_device() if index is None else index
             t = self._torch()
             if t is not None and t.cuda.is_initialized():
+                _torch_answers(self, t)
                 return t.cuda.current_stream(index).cuda_stream
             return cuda.device(int(index)).stream().handle
 

@@ -36,7 +36,10 @@ def test_every_lumen_default_schedule_builds(arch):
     if nvaot.ptxas() is None:
         pytest.skip("no ptxas")
     cases = nvaot.lumen_cases()
-    assert len(cases) == 72
+    # 72 when this test was written (6850d405: 6 mma schedules x 8, 6 FMA x 2, 6 TF32 x 2); f4aee9a6
+    # (12-04, Lumen GEMM speed on the L40S) added the "huge" 256 x 128 schedule to the mma and TF32
+    # defaults: 7 x 8 + 6 x 2 + 7 x 2 = 82. Each one is built and checked below for spills and smem.
+    assert len(cases) == 82
     for name, fam, cfg, kw in cases:
         r = nvaot.lumen_build(fam, cfg, kw, arch)
         assert r["spill_stores"] == 0, name
@@ -76,21 +79,31 @@ SPILLERS = {"sm_80": ["linear_1024_float32", "attention_causal_d64_float16", "at
             "sm_90": ["linear_1024_float32", "attention_d64_float32"]}
 
 
+def _triton_at_least(major, minor):
+    try:
+        import triton
+        return tuple(int(x) for x in triton.__version__.split(".")[:2]) >= (major, minor)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+if _triton_at_least(3, 8):
+    # Triton 3.8.0 and 3.9.0 compile the float32 3 x 3 convolution's default (64 x 64, BK 16, 4 warps,
+    # 2 stages) for sm_80 with 0 bytes of local memory (ptxas -v, 2026-12-09), so it is no longer a
+    # spilling default there; the ladder stays checked on the four sm_80 cases that still spill
+    SPILLERS["sm_80"].remove("conv3x3_float32")
+
+
 def _plan_env(case):
+    """The plan nvaot.build compiles for the case. It was the IEEE plan (options {}) here while build
+    has compiled a float32 attention as split products (f32_x3) since 09c76884: the x3 plan's default
+    is 64 x 32 at head dim 64, the IEEE plan's 128 x 32, so the ladder test compared build's
+    relieved x3 config with the IEEE default and failed on BM (attention_d64_float32, sm_80 and sm_90)."""
     pytest.importorskip("triton")      # the plan builder imports Triton; the default OVH venv has none
-    from truestar.kernel import compiler, ir, reference
     from truestar.kernel import triton_backend as tb
     name, k, shapes, kw = next(c for c in rocm_cases.cases() if c[0] == case)
-    ck, in_map, _ = ir.canonicalize(k)
-    art = compiler._build(ck, "triton", {}, compiler.kernel_key(k, "triton", {}))
-    env_user = reference.bind_sizes(k, {n: tuple(s) for n, s in shapes.items()})
-    env = {}
-    for b in k.inputs:
-        cb = next(x for x in ck.inputs if x.name == in_map[b.name])
-        for su, sc in zip(b.shape, cb.shape):
-            if isinstance(sc, ir.Sym):
-                env[sc.name] = env_user[su.name]
-    return art.plan, env, tb
+    p, env = nvaot.plan_env(k, shapes, **kw)
+    return p, env, tb
 
 
 def test_the_ladder_never_touches_the_order_of_a_sum():
@@ -140,7 +153,7 @@ def _default_cfg(case, arch):
     from truestar.kernel import triton_backend as tb
     p, env, _ = _plan_env(case)
     t = nvaot.target(arch)
-    with tb.target_limits(t.sms, t.smem, t.memory, nvidia=True):
+    with tb.target_limits(t.sms, t.smem, t.memory, nvidia=True, cc=divmod(t.cc, 10)):   # as build plans
         return tb.default_config(p, env)
 
 

@@ -62,12 +62,81 @@ first call. Only the sm_75 rule selects it (the tensors' own device, and in the 
 planned target's compute capability): sm_80 and newer never take that table, and a newer GPU whose own
 table is over its shared memory at one stage keeps its tiles and is refused with TS700. The sm_75 forward
 blocks (at most 64 x 32, 4 warps, 1 stage) are planned the same way by the torch path and the torch free
-runtime. The 0.3 tiles have not been rerun on Ampere, Ada or Hopper.
+runtime. The forward tiles ran on Ampere and Ada on 2026-12-09 (next section); the backward tiles have not
+been rerun on Ampere, Ada or Hopper.
+
+On an A10G (sm_86), an L4 and an L40S (sm_89), commit 76189fc8 (CODEGEN 27), the pin's five other cases gave
+the committed hashes, and float32 attention gave 42991d2af5e9d615 on all three, not the pin's eb60507a (sm_120).
+That is a GPU difference, not a code change: the A10G at commit 5f85cf14 (CODEGEN 24, the BM 128 config, the
+commit at which the RTX 5070 Ti nightly passed this pin) gave the same 42991d2a. Float32 attention therefore
+has three measured values across NVIDIA architectures (sm_75, sm_86 and sm_89, sm_120) and is claimed equal
+within sm_86 and sm_89 only. The pin records it as `other_bits_on_cc` for 8.6 and 8.9, so those GPUs are held
+to their own hash (a planted wrong hash for 8.6 fails the test on the A10G); the sm_120 hash is unchanged.
 
 "The same answer on every chip" is the goal, not the claim (the README no longer uses it as
 the tagline). This table is the claim. Across vendors (an RTX
 5060 and a Radeon 780M), the cross vendor mode gives the same bits for all 19 kernel cases, half
 precision and attention included: docs/CROSS_VENDOR.md.
+
+## Same vendor records at one commit: A10G, L4, L40S
+
+`truestar fingerprint --fresh-cache` (every case, dtype, batch and arm) ran on 2026-12-09 on three AWS
+instances in us-west-2, all at commit 76189fc8 with a clean tree, each from an empty kernel, Triton and
+Inductor cache, twice in two processes with two empty caches:
+
+| GPU | architecture | SMs | driver | CUDA | torch | Triton | cuDNN | file |
+|---|---|---|---|---|---|---|---|---|
+| A10G (g5.xlarge) | Ampere, cc 8.6 | 80 | 620.70.06 | 12.8 | 2.11.0+cu128 | 3.7.1 | 9.28 | [fp05_a10g.json](cross_chip/fp05_a10g.json) |
+| L4 (g6.xlarge) | Ada, cc 8.9 | 58 | 620.70.06 | 12.8 | 2.11.0+cu128 | 3.7.1 | 9.28 | [fp05_l4.json](cross_chip/fp05_l4.json) |
+| L40S (g6e.xlarge) | Ada, cc 8.9 | 142 | 620.70.06 | 12.8 | 2.11.0+cu128 | 3.7.1 | 9.28 | [fp05_l40s.json](cross_chip/fp05_l40s.json) |
+
+All three: Ubuntu 24.04 (Linux 7.0 aws kernel), Python 3.12.3, numpy 2.5.4, the same AMI, the default
+settings of the command (`CUBLAS_WORKSPACE_CONFIG=:4096:8`, tuning mode auto). The weights and inputs
+matched the pinned hashes (`golden_match`) on all three.
+
+Rows of 4 (batch 1, 7, 64, 256) whose output hashes are equal on all three GPUs. The `truestar_det` column
+is the claim; the other columns are recorded and carry none. `tests/test_cross_chip_records.py` recomputes
+every cell from the three files.
+
+| case | dtype | truestar_det | truestar_default | eager | inductor |
+|---|---|---|---|---|---|
+| mlp | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| mlp | bfloat16 | **4 of 4** | 4 of 4 | 1 of 4 | 1 of 4 |
+| transformer | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| transformer | tf32 | **4 of 4** | 4 of 4 | 2 of 4 | 2 of 4 |
+| transformer | float16 | **4 of 4** | 4 of 4 | 3 of 4 | 3 of 4 |
+| transformer | bfloat16 | **4 of 4** | 4 of 4 | 3 of 4 | 3 of 4 |
+| llama_step | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| llama_step | bfloat16 | **4 of 4** | 4 of 4 | 1 of 4 | 1 of 4 |
+| resnet18 | float32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | tf32 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | float16 | **4 of 4** | 4 of 4 | 0 of 4 | 0 of 4 |
+| resnet18 | bfloat16 | **4 of 4** | 4 of 4 | 2 of 4 | 0 of 4 |
+
+What this shows, and what it does not:
+
+* Every Truestar row (67 deterministic rows, the three legacy cases included, and 64 default mode rows) gave
+  the same bits on the A10G, the L4 and the L40S, in all four dtypes. The transformer rows include float32 attention, which gives
+  other bits on sm_120 and sm_75 (the pin above): these rows are claimed within sm_86 and sm_89, not against
+  the RTX 5070 Ti or the T4.
+* resnet18 is now Truestar kernels end to end (39 kernels, no library op in the compile report), so its rows
+  carry the claim here, unlike the cuDNN rows of 2026-11-24.
+* The launch configs differ between the GPUs (12 of the 16 deterministic case and dtype groups record other
+  configs on the L4 or the L40S than on the A10G); the bits do not, as the deterministic mode promises.
+* Largest error against float64 in deterministic mode (worst batch, the same on all three): float32
+  1.0e-6 (llama_step), tf32 2.0e-3, float16 1.6e-3, bfloat16 3.0e-2.
+* Run to run: every Truestar and eager row equal in process and between the two processes on each GPU.
+  `torch.compile` was not: llama_step float32 differed between the two processes at batch 1 on the A10G and at
+  batch 7, 64 and 256 on the L4.
+* Not compared: these files against the RTX 5070 Ti and T4 fingerprints above (other code, every row
+  differs for that reason), and the 0.4 code on the RTX 5070 Ti, the T4, Hopper or Blackwell datacenter
+  GPUs. `tests/test_xvendor.py`, `tests/test_half_k_chunks.py` and `tests/test_fingerprint.py` passed on all
+  three (80 passed, 80 skipped each: ROCm, Metal and the cross machine test); `tests/test_shared_fit.py`
+  passed (11 of 11).
 
 ## The three GPUs
 
@@ -214,7 +283,8 @@ only (TS748), different inputs (TS744). Python: `truestar.fingerprint.run(...)`,
 Run later (2026-11-24, development commit 9a9ad96, not in the public history; research run `xchip`, raw files in [results/fingerprint_2026_11_24](../results/fingerprint_2026_11_24/README.md)): A10 (sm_86), L4 and L40S (sm_89) and
 H100 (sm_90) against the RTX 5060 Laptop, PyTorch 2.11.0 and Triton 3.7.1: every float32 MLP and
 transformer row bitwise equal on all five; float16, bfloat16 and TF32 rows split sm_86 and sm_89
-from sm_90 and sm_120 (docs/PORTABLE_TC.md explains and closes it). Across vendors: docs/CROSS_VENDOR.md.
+from sm_90 and sm_120 (docs/PORTABLE_TC.md explains and closes it). The A10G, L4 and L40S ran again at commit
+76189fc8 on 2026-12-09 ("Same vendor records at one commit", above). Across vendors: docs/CROSS_VENDOR.md.
 
 Still not run: A100 (sm_80) and datacenter Blackwell (sm_100) hardware, AMD datacenter GPUs, Apple
 MPS, Intel XPU, CPU rows, other drivers on the same GPU, Triton other than 3.6.0 and 3.7.1, PyTorch

@@ -90,7 +90,9 @@ Args:
     capacity: device memory in bytes, an int.
     step_peak: peak bytes of the step, an int.
     top_modules: (module, bytes kept by its forward, output shapes) of the heaviest modules, a list.
-    top_tensors: (label, shape, dtype, bytes) of the largest tensors, a list.
+    top_tensors: (label, shape, dtype, bytes) of the largest tensors, a list; Truestar's own
+        resident tables are one entry with their total bytes, labelled with the count and sizes:
+        "Truestar constant tables: 24 x 256.00 KiB = 6.00 MiB" (mixed sizes: "N tensors = total").
     trend: the StepStats of recent steps, a list.
     trend_verdict: what the trend shows, a str.
     context: extra text, a str, default empty.

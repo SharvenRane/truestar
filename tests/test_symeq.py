@@ -30,11 +30,24 @@ def test_below_resolution_faults_are_not_equivalent(name):
         assert w["elements_differing"] == kb.TILE_ROWS * 64
 
 
-@pytest.mark.parametrize("name", [c.name for c in kb.cases() if c.correct])
+# Correct self set kernels whose agreement rests on a max taken in another grouping: symeq keeps
+# selections uninterpreted, so the honest verdict is unknown (never "not equivalent").
+SELECTION_REGROUPED = {"rowmax_blocks_fp32"}
+
+
+@pytest.mark.parametrize("name", [c.name for c in kb.cases() if c.correct and c.name not in SELECTION_REGROUPED])
 def test_correct_self_set_kernels_are_equivalent(name):
     c = _case(name)
     r = check_equivalence(c.reference, c.candidate, _inputs(c))
     assert r.verdict == EQUIVALENT and r.code == "TS1571", r.reason
+
+
+@pytest.mark.parametrize("name", sorted(SELECTION_REGROUPED))
+def test_correct_regrouped_max_is_unknown_never_different(name):
+    c = _case(name)
+    assert c.correct
+    r = check_equivalence(c.reference, c.candidate, _inputs(c))
+    assert r.verdict == UNKNOWN and "selection" in r.reason, (r.verdict, r.reason)
 
 
 def _x(*shape, seed=0, dtype=torch.float32):

@@ -211,10 +211,15 @@ def test_every_loop_shape_compiles_for_amd(name, arch):
 @compile_only
 def test_wave32_default_spills_and_ladder_relieves():
     """Measured: the NVIDIA derived default for a float16 linear spills on wave32 RDNA3 (128
-    lanes per 4 wave program) and not on wave64 CDNA; the ladder's first step (8 waves) does not."""
-    k, shapes, kw = CASES["linear_1024_float16"]
+    lanes per 4 wave program) and not on wave64 CDNA; its relief ladder spills nothing.
+
+    The 4096 wide linear: the 1024 wide one this test used stopped spilling under Triton 3.9.0 (255
+    VGPRs, 0 VGPR spills, 0 scratch on gfx1100; 320 B of scratch under 3.8.0). The 4096 wide one
+    spills under both (212 B of scratch under 3.9.0, 532 B under 3.8.0; 2026-12-09, ROCm compile of
+    every rocm_cases linear), so the ladder is still exercised."""
+    k, shapes, kw = CASES["linear_4096_float16"]
     with tb.target_limits(96, 65536, 24 * 2 ** 30):
-        p, env = _plan("linear_1024_float16")
+        p, env = _plan("linear_4096_float16")
         d = tb.default_config(p, env)
     forced = rocm.build(k, "gfx1100", shapes, config=d)
     assert forced.functions[0].scratch > 0

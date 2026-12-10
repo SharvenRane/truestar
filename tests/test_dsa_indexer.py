@@ -90,9 +90,10 @@ def test_a_selection_changed_away_from_a_near_tie_is_refused():
 def test_only_the_adjudicated_indexers_are_lifted():
     from truestar.ir.refusals import SPARSE_ADJUDICATED, refusal_for
     # DeepSeek V4, Qwen4 exp QSA and GLM 5 next since import03 (12-01), Mistral Large 4 since hf525
-    # (12-03; planted tie tests in test_hf_models)
+    # (12-03; planted tie tests in test_hf_models), Qwen4 and Qwen4 MoE QSA since row 05-21 (12-08, same tests)
     assert SPARSE_ADJUDICATED == {"DeepseekV32Indexer", "GlmMoeDsaIndexer", "DeepseekV4Indexer",
-                                  "Qwen4ExpTextQSAIndexer", "Glm5NextTextIndexer", "MistralLarge4TextIndexer"}
+                                  "Qwen4ExpTextQSAIndexer", "Glm5NextTextIndexer", "MistralLarge4TextIndexer",
+                                  "Qwen4TextQSAIndexer", "Qwen4MoeTextQSAIndexer"}
     for lifted in SPARSE_ADJUDICATED:
         assert refusal_for([("model.layers.0.self_attn.indexer", lifted)]) is None
     got = refusal_for([("model.layers.0.self_attn.indexer", "HYV4Indexer")])

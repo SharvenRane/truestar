@@ -104,6 +104,12 @@ kernels (compiler/conv_bwd.py: 16 bit operands, float32 accumulation, one roundi
 result, fixed order sums), each checked against float64 on its first call; with portable tensor
 cores they keep the kernel rules, whose exact tensor core blocks give the same bits on every GPU.
 
+With a bfloat16 policy over float32 params, `build_train_step` keeps each weight's bfloat16 copy as
+carried state by default (`weight_copies=None`; TRUESTAR_WEIGHT_COPIES=0 turns it off; float16 only
+with `weight_copies=True`; not with bfloat16_sr weights, a param group or a data parallel average): the forward reads the copy, and the
+update writes the next copy from the new weight in the same kernel, over the old copy's buffer. The
+forward's casts go away and every value keeps its bits.
+
 ## Memory
 
 * `accumulate=k` runs k micro batches per update, one forward and backward each.
@@ -174,7 +180,7 @@ trainer.save("run.tstar")
 ```
 
 Losses: `MSE`, `CrossEntropy(label_smoothing, reduction, ignore_index)`, `CausalLM`. Optimizers:
-`SGD`, `Adam`, `AdamW`, `Lion`. Mixed precision: `amp=T.AutocastPolicy.cuda(torch.bfloat16)`.
+`SGD`, `Adam`, `AdamW`, `Lion`. Mixed precision: `amp=T.AutocastPolicy.cuda(torch.bfloat16)` (batch norm of a 16 bit input computes in float32 and stores a 16 bit result, as torch.autocast on CUDA; TRUESTAR_BN_LOW_RESULT=0 keeps it float32).
 `truestar.train.compiled.CompiledTrainStep(step, "cuda")` runs the step compiled; `Trainer` runs it on
 the reference interpreter by default (`executor=CompiledExecutor("cpu")` runs it compiled) and adds checkpoints with the loader position (`trainer.save("run.tstar",
 loader=loader)`), schedules and the NaN report. The importer takes inference graphs, so training mode
@@ -233,8 +239,8 @@ Every code with its fix: [ERRORS.md](ERRORS.md).
 
 ## Limits
 
-* Several GPUs: up to 4 in one machine and 2 machines with one GPU each have been run; no NVLink and
-  no multi node NCCL run yet.
+* Several GPUs: up to 4 in one machine, and data parallel over NCCL across 8 machines with one L4 each
+  (NCCL over TCP sockets, one parameter hash at W 1, 2, 4 and 8), have been run; no NVLink run yet.
 * Sharded state shards whole tensors, so shares are uneven (the largest tensor sets the largest
   share). The pipeline step is bitwise only on the reference executor and runs a non last stage's
   forward twice.

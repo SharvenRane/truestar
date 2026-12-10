@@ -35,7 +35,10 @@ Rotary frequencies are computed the way transformers computes them (float32 arit
 ``rope_scaling`` rule: none, "default", "linear", "llama3", "yarn" or "longrope"). yarn and longrope
 also scale cos and sin by an attention factor; longrope switches from the short to the long
 factors when the largest position of a call reaches ``original_max_position_embeddings``, as
-transformers does. "dynamic" scaling is refused (TS1391).
+transformers does. "dynamic" scaling is refused (TS1391). One more rule, "factors", is not a
+transformers rule: ``{"rope_type": "factors", "freq_factors": [...]}`` divides each default
+frequency by its own factor in float32. ``truestar.models.from_gguf`` writes it for a GGUF file that
+carries its rotary frequency factors as a tensor (``rope_freqs.weight``, the Llama 3 files).
 """
 
 from __future__ import annotations
@@ -190,6 +193,8 @@ class RopeSpec:
         inv = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.int64).float() / self.dim))
         if kind == "linear":
             inv = inv / float(sc["factor"])
+        elif kind == "factors":
+            inv = inv / torch.tensor(list(sc["freq_factors"]), dtype=torch.float32)
         elif kind == "llama3":
             factor = float(sc["factor"])
             low, high = float(sc["low_freq_factor"]), float(sc["high_freq_factor"])
@@ -386,11 +391,12 @@ def read_config(path: str) -> Dict[str, Any]:
         return json.load(f)
 
 
-_ROPE_KINDS = ("default", "linear", "llama3", "yarn", "longrope")
+_ROPE_KINDS = ("default", "linear", "llama3", "yarn", "longrope", "factors")
 _ROPE_NEEDS = {"linear": ("factor",), "llama3": ("factor", "low_freq_factor", "high_freq_factor",
                                                  "original_max_position_embeddings"),
                "yarn": ("factor", "original_max_position_embeddings"),
-               "longrope": ("long_factor", "short_factor", "factor", "original_max_position_embeddings")}
+               "longrope": ("long_factor", "short_factor", "factor", "original_max_position_embeddings"),
+               "factors": ("freq_factors",)}
 
 
 def _frozen(v):

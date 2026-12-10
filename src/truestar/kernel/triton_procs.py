@@ -240,6 +240,24 @@ def _send(pool, job, src) -> bool:
 
 early_stats = {"sent": 0, "skipped": 0}
 
+_RUN_KEYS_HOOK: list = []
+
+
+def _run_keys_hook(jit_function) -> bool:
+    """True when the installed Triton's JITFunction.run adds the stages inspection hook's field to a
+    request (Triton 3.9 does; Triton 3.6 has the hook, which its compiler calls, but run adds no
+    field). compile_early forms its request the way run does: with the field on Triton 3.6 the two
+    requests differed and the worker compiled the cold first call's binary twice
+    (tests/test_triton_procs.py on torch 2.11). Read once from run's source; unreadable source
+    keeps the field (the newer layout)."""
+    if not _RUN_KEYS_HOOK:
+        try:
+            import inspect
+            _RUN_KEYS_HOOK.append("custom_pipeline" in inspect.getsource(jit_function.run))
+        except (OSError, TypeError):
+            _RUN_KEYS_HOOK.append(True)
+    return _RUN_KEYS_HOOK[0]
+
 
 def compile_early(fn, args, meta, capability) -> None:
     """Send a prefetch's compile to a worker before Triton's driver exists (in a cold cache the
@@ -270,7 +288,16 @@ def compile_early(fn, args, meta, capability) -> None:
         kwargs = dict(meta)
         kwargs["debug"] = kwargs.get("debug", fn.debug) or knobs.runtime.debug
         kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+        if hasattr(knobs.compilation, "fpsan_homomorphic_casts"):      # Triton 3.9.0's run sets it too
+            kwargs["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
         bound_args, specialization, options = binder(*map(MockTensor.wrap_dtype, args), **kwargs)
+        # JITFunction.run adds a cache field for a stage inspection hook (Truestar's own fpstrict
+        # hook is one, installed in every process): without it this request had one attribute
+        # fewer than the warmup's, so compile_in_worker took them for two binaries and the worker
+        # compiled each first call binary twice (tests/test_triton_procs.py, the cold first call)
+        hook = getattr(knobs.runtime, "add_stages_inspection_hook", None)
+        if hook is not None and _run_keys_hook(JITFunction):
+            specialization.append(f'("custom_pipeline", {hook()[1]})')
         options, signature, constexprs, attrs = fn._pack_args(backend, kwargs, bound_args, specialization, options)
         src = ASTSource(fn, signature, constexprs, attrs)
         env_vars = get_cache_invalidating_env_vars()
@@ -300,9 +327,16 @@ def launcher_ahead(src) -> None:
     its tensor descriptors (none in a generated Truestar kernel), all known before the compile, so
     it is built here with the very arguments Triton's CudaLauncher passes; the later load finds it
     under the same key. A different source (another Triton layout, descriptors after all) only means
-    the load builds its own, as before."""
+    the load builds its own, as before.
+
+    Triton 3.7 and later build no launcher per kernel: CudaLauncher takes the one C launch of the
+    driver's utilities (driver.py: ``launcher = triton.runtime.driver.active.utils.launch``), and the
+    module has no ``make_launcher``. There is nothing to build ahead then, so nothing is built or
+    counted (it counted a failure per compile before)."""
     try:
         from triton.backends.nvidia import driver as nd
+        if not hasattr(nd, "make_launcher"):
+            return
         constants = dict(getattr(src, "constants", {}) or {})
         arg_idx = lambda x: (src.fn.arg_names.index(x), ) if isinstance(x, str) else x  # noqa: E731
         constants = {arg_idx(i): v for i, v in constants.items()}

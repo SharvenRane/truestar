@@ -207,7 +207,7 @@ paused and no reboot pending, so the bring your own packages are what ran.
 `CompiledExecutor("cpu")` runs Truestar's numba kernels (kernel/cpu_backend.py). From 0.3.1 every
 contraction accumulates in float32 by default: one float32 accumulator per output element from
 +0.0, one fused multiply add per product in the flattened reduction order (docs/SEMANTICS.md,
-SEM-MATMUL-4, SEM-CONV2D-5), the same bits at any thread count. Matmuls run in the float32 register
+SEM-MATMUL-4, SEM-CONV2D-5), the same bits at 1, 2 and 4 CPU threads (tested). Matmuls run in the float32 register
 tiles below, forward convolutions in the float32 conv tiles below, other contractions in the plain
 loop nests. The other tiles keep the 0.3.0 float64 contract and run under `TRUESTAR_CPU_ACC=float64`,
 which reproduces the 0.3.0 bits (CHANGELOG.md, 0.3.1, lists the goldens that changed). Under that switch, contractions
@@ -232,7 +232,11 @@ whose float32 accumulators are stored and resumed (the same operations per lane)
 k at 16 rows or more, swap roles (the rows of A become the lanes). Measured on the Xeon 8488C, 2
 threads: 64 x 1024 x 1024 on panels 0.53 ms (torch 0.68 ms); S7 mlp_fwd 50.7 to 1.05 ms, decode 5.4
 to 1.09 ms, output shas unchanged (75c33a5f25, 5a0474de02). `TRUESTAR_CPU_TILE=0` keeps the plain
-loop nests.
+loop nests. Where the compiled code has no AVX-512 (AVX2 x86 such as the AMD EPYC 7R13, and arm64)
+24 accumulators of 16 float32 do not fit the vector registers, so every tile runs narrow
+(`cpu_mm32.NARROW`, read from numba's target features; `TRUESTAR_MM32_NARROW=0` or `1` forces it):
+half panels of up to 6 rows, or whole panels of up to 3. Same per lane sequence, same bits
+(tests/test_cpu_mm32_narrow.py).
 
 **Transcendental functions of Truestar's own (kernel/cpu_math.py).** The generated kernels never
 call the C library: exp, expm1, log, tanh, erf, sin and cos are Truestar's float64 functions, made
@@ -262,8 +266,11 @@ only when its float32 rounding is certain; 0.15 percent of N(0, 1) inputs fall b
 The GELU backward's float32(1 + erf(x)) of a float32 x, when that is erf's only use, runs for the row
 in erf1p32: an erf approximation of Truestar's own gives an interval of 1 float32 ulp around erf(x),
 which holds cpu_math.erf's float32 value (within 0.5 + 2^-28 ulp), and a lane is kept when 1 + G
-rounds to one float32 over all of it (on a linear layer's outputs 40 to 75 percent of the lanes); the
-others call cpu_math.erf.
+rounds to one float32 over all of it (on a linear layer's outputs 40 to 75 percent of the lanes).
+The lanes left over (of both) are listed and sorted by the form cpu_math.erf takes for them (the
+series below 0.5, one of the 22 intervals of its erfc table, saturation), and each form runs in a
+vectorized loop of the same IEEE operations in the same order (tests/test_cpu_erf_lane.py compares
+it with cpu_math.erf over every binade); a NaN argument still calls cpu_math.erf.
 erf, tanh, expm1, cos and sin are called in a loop of their own, and such a loop stores branch
 free, so LLVM vectorizes the loop itself. Same bits: tests/test_cpu_vexp.py compares the vector exp
 with the scalar function on 12.6 million float64 inputs, and the float32 exp, the GELU and erf1p32 on

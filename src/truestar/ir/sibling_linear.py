@@ -1,4 +1,4 @@
-"""Sibling linears of a decode step as one product (TRUESTAR_SIBLING_LINEAR, default on).
+"""Sibling linears of a decode step as one product (``ENABLED``, default on).
 
 A decode step reads its weights once per call, and a few rows make each product a launch of a few
 microseconds: the q and k projections of a Llama style block were two launches of 14 and 7 us plus
@@ -16,9 +16,11 @@ The bias, when every linear has one, is stacked the same way and added in the sa
 
 Which linears: top level linears of one input whose rows (the input's dims but the last) are known
 and at most FOLDED_ROWS, with weight params (not computed weights), each consumed only by kernels.
-A linear whose output reaches an op that copies rows as they are stored (index_copy, index_put,
-scatter: the cache write of a decode's value projection) is left alone: its slice of the stacked
-output would be a strided view, and those ops take contiguous rows. Two linears whose outputs meet in
+A linear whose output reaches an op that copies rows as they are stored (index_put, scatter) is
+left alone: its slice of the stacked output would be a strided view, and those ops take contiguous
+rows. index_copy (the cache write of a decode's value projection) stacks: a strided source is
+written in one launch by compiler/index_copy_strided.py (until 0.5 v stayed apart, a 2 MB weight
+read by a launch of its own: 7.8 us of a 279 us batch 8 step on the L40S, 2026-12-09). Two linears whose outputs meet in
 one elementwise expression (a SwiGLU gate and up projection) stay two: the fusion pass already runs
 them as one twin contraction with their product in its epilogue.
 """
@@ -26,7 +28,6 @@ them as one twin contraction with their product in its epilogue.
 from __future__ import annotations
 
 import copy
-import os
 from typing import Dict, List, Optional, Set
 
 import torch
@@ -37,14 +38,19 @@ FOLDED_ROWS = 16          # rows of one decode tile (kernel/triton_backend.py DE
 # ops a value passes through as a view of the same elements
 _VIEWS = {"reshape", "permute", "expand", "slice", "select", "unsqueeze", "squeeze", "transpose", "view"}
 # ops that store their rows as they are and want them contiguous
-_ROW_COPIES = {"index_copy", "index_put", "scatter", "slice_scatter", "index_add", "scatter_add"}
+# (index_copy is not here: compiler/index_copy_strided.py writes a strided source row by row)
+_ROW_COPIES = {"index_put", "scatter", "slice_scatter", "index_add", "scatter_add"}
 # a unary elementwise step a gate passes through before it meets its twin
 _UNARY = {"silu", "gelu", "relu", "sigmoid", "tanh", "neg", "exp"}
 
 
+# False leaves sibling linears apart (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
+ENABLED = True
+
+
 def enabled() -> bool:
-    """Whether sibling linears are stacked into one (TRUESTAR_SIBLING_LINEAR, default 1; 0 turns it off)."""
-    return os.environ.get("TRUESTAR_SIBLING_LINEAR", "1").strip() != "0"
+    """Whether sibling linears are stacked into one (``ENABLED``, default True; False turns it off)."""
+    return ENABLED
 
 
 def _rows(t: TensorType) -> Optional[int]:

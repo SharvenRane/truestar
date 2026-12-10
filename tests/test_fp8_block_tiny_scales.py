@@ -6,12 +6,14 @@ import pytest
 import torch
 
 from truestar.quant import formats as F
+from gpucaps import fp8
 from truestar.quant import verify as V
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda")
 
 
 @cuda
+@fp8
 @pytest.mark.parametrize("dt", [torch.bfloat16])
 @pytest.mark.parametrize("s", [1.0, 1e-18, 1e-19, 5e-20, 3e-20, 2e-20, 1e-20])
 def test_review03_block_fp8_tiny_scales_inside_the_bound(s, dt):

@@ -48,7 +48,7 @@ See docs/TRAINING.md.
 
 ## AutocastPolicy
 
-class: `AutocastPolicy(dtype=<dtype>, low_ops=<frozenset>, fp32_ops=<frozenset>)`
+class: `AutocastPolicy(dtype=<dtype>, low_ops=<frozenset>, fp32_ops=<frozenset>, low_result_ops=<frozenset>)`
 
 ```text
 Which ops run in low precision. The default matches torch.autocast on CPU as measured on
@@ -61,8 +61,12 @@ Args:
     dtype: the low precision dtype, torch.float16 (default) or torch.bfloat16.
     low_ops: names of the ops that run in dtype, a frozenset, default {"linear", "matmul", "conv2d", "attention"}.
     fp32_ops: names of the ops that run in float32 with their low precision inputs cast up, a frozenset, default empty.
+    low_result_ops: names of ops in fp32_ops whose float32 result is rounded to dtype when their
+        first input was low precision (computed in float32, stored in dtype, as torch.autocast
+        on CUDA runs batch norm on a 16 bit input), a frozenset, default empty.
 Raises:
-    IRError: dtype is not float16 or bfloat16, or an op is in both low_ops and fp32_ops.
+    IRError: dtype is not float16 or bfloat16, an op is in both low_ops and fp32_ops, or an op
+        of low_result_ops is not in fp32_ops.
 ```
 
 ### AutocastPolicy.cuda
@@ -74,6 +78,10 @@ torch.autocast("cuda")'s lists for the ops the IR has: linear, matmul, conv2d an
 in ``dtype``; softmax, log_softmax, the norms (batch norm too: its float32 statistics, as
 cuDNN keeps them), exp, log, pow, rsqrt and sum in float32
 (torch 2.11; scripts/bench_train_amp.py prints the live lists next to its rows).
+Batch norm of a 16 bit input returns ``dtype`` (``low_result_ops``), as torch.autocast on
+CUDA does: the normalization runs in float32 and its result is rounded once, so the
+activation after it and the gradients that flow back through relu, max pool and residual
+adds are 16 bit. TRUESTAR_BN_LOW_RESULT=0 keeps the float32 result (the 0.4 policy).
 
 Args:
     dtype: the low precision dtype, torch.bfloat16 (default) or torch.float16.
@@ -941,7 +949,7 @@ Returns:
 
 ## build_train_step
 
-function: `build_train_step(model, loss, optimizer, params, *, clip_grad_norm=None, amp=None, scaler='auto', data_parallel=False, name=None, param_group=False, weights='float32', sr_seed=0, weight_copies=False, monitor=True)`
+function: `build_train_step(model, loss, optimizer, params, *, clip_grad_norm=None, amp=None, scaler='auto', data_parallel=False, name=None, param_group=False, weights='float32', sr_seed=0, weight_copies=None, monitor=True)`
 
 ```text
 Compose forward, loss, gradient and update into one program.
@@ -971,9 +979,14 @@ Args:
       (``_weight_copies``): the next step reads it and casts nothing. The copy is the same number the
       cast would give, so every value has the bits of a step without copies; the end to end check
       requires each copy to be, bit for bit, the rounding to nearest even of the new float32 weight
-      that passed its own float64 bar. Needs a policy with float32 master weights and no param group
-      or data parallel average. Off by default while a step with copies cannot always be replayed
-      from a CUDA graph (TS780: a copy moved to another buffer during capture, 2026-11-29).
+      that was accepted end to end. None (the default) keeps copies whenever the step can
+      (``weight_copies_auto``: a bfloat16 policy with float32 master weights, no
+      ``bfloat16_sr`` weights, no param group, no data parallel average; TRUESTAR_WEIGHT_COPIES=0
+      turns the default off); True asks for them (TS2230 where the step cannot), False never keeps
+      them. Measured on an L40S (2026-12-08, scripts/bench_train_amp.py rows, graph side): the
+      weight casts of the forward were 0.21 ms of the mlp step's 1.47 ms, and each copy is written
+      by the kernel that updates its weight. A checkpoint keeps the layout of its step: one saved
+      without copies resumes in a step built with weight_copies=False (TS1388 names it).
     monitor: True (default) computes ``grad_norm`` and the non finite flag over every gradient.
       False (no loss scaler, no clipping: they read both) checks the loss alone for the flag and
       returns ``grad_norm`` as NaN (not computed). Nothing then reads a weight gradient but its

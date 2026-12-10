@@ -1,0 +1,165 @@
+{
+ "schema": "truestar.errcert",
+ "version": 1,
+ "id": "magnitude_mul",
+ "title": "K-04 interval rescue, kernel/verify.py _magnitude_of: the mul rule",
+ "claim": "When two sums a and b are each off by at most dev times their magnitudes MA and MB (dev <= tol, dev = tol when no deviation scale is given), a mul b is off by at most tol times the magnitude _magnitude_of builds for it.",
+ "assumptions": [
+  "the operation itself is exact in the float64 reference that judges it (its own rounding is the output tolerance's business)"
+ ],
+ "basis": [
+  "the triangle inequality and |x' y' - x y| <= |x| |y' - y| + |y| |x' - x| + |x' - x| |y' - y|"
+ ],
+ "grid": {
+  "case": [
+   "mul"
+  ],
+  "t": [
+   "pow2(-7)",
+   "pow2(-10)",
+   "pow2(-16)",
+   "pow2(-24)"
+  ],
+  "devf": [
+   "1",
+   "pow2(-6)",
+   "pow2(-20)"
+  ]
+ },
+ "let": [
+  [
+   "dv",
+   "t * devf"
+  ],
+  [
+   "dev",
+   "dv"
+  ]
+ ],
+ "scales": {
+  "A": "|a|",
+  "B": "|b|",
+  "MA": "magnitude of a (sum |terms|)",
+  "MB": "magnitude of b"
+ },
+ "model": [
+  {
+   "name": "a",
+   "op": "exact"
+  },
+  {
+   "name": "b",
+   "op": "exact"
+  },
+  {
+   "name": "ah",
+   "op": "exact"
+  },
+  {
+   "name": "bh",
+   "op": "exact"
+  },
+  {
+   "name": "ab",
+   "op": "mul",
+   "args": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "name": "ab_hat",
+   "op": "mul",
+   "args": [
+    "ah",
+    "bh"
+   ]
+  }
+ ],
+ "hypotheses": [
+  {
+   "id": "h_da",
+   "fact": [
+    "dist",
+    "ah",
+    "a"
+   ],
+   "bound": {
+    "MA": "dv"
+   },
+   "why": "the rescue's premise: the sum a is off by at most dev times its magnitude MA"
+  },
+  {
+   "id": "h_db",
+   "fact": [
+    "dist",
+    "bh",
+    "b"
+   ],
+   "bound": {
+    "MB": "dv"
+   },
+   "why": "the same for b"
+  },
+  {
+   "id": "h_a",
+   "fact": [
+    "abs",
+    "a"
+   ],
+   "bound": {
+    "A": 1
+   },
+   "why": "A is |a|"
+  },
+  {
+   "id": "h_b",
+   "fact": [
+    "abs",
+    "b"
+   ],
+   "bound": {
+    "B": 1
+   },
+   "why": "B is |b|"
+  }
+ ],
+ "steps": [
+  {
+   "id": "err",
+   "rule": "mul_dist",
+   "uses": [
+    "h_da",
+    "h_db",
+    "h_a",
+    "h_b"
+   ],
+   "args": {
+    "a": "ab_hat",
+    "b": "ab"
+   },
+   "fact": [
+    "dist",
+    "ab_hat",
+    "ab"
+   ],
+   "bound": {
+    "A*MB": "dv",
+    "B*MA": "dv",
+    "MA*MB": "dv * dv"
+   }
+  }
+ ],
+ "conclusion": {
+  "fact": [
+   "dist",
+   "ab_hat",
+   "ab"
+  ],
+  "link": "verify.magnitude_rule",
+  "cover": "dominate"
+ },
+ "cases": {
+  "mul": {}
+ }
+}

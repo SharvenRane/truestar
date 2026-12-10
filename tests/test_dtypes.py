@@ -136,7 +136,9 @@ def test_float8_inputs_widen_exactly_and_a_cast_rounds_to_the_grid():
 def test_export_refuses_a_dtype_without_an_encoding():
     from truestar import ir
     from truestar.ir import serialize as S
-    for dt in (torch.float8_e4m3fn, torch.float8_e5m2, torch.complex64, torch.uint16):
+    # float8 e4m3fn and e5m2 have encodings since 2026-12-09 (Kolibri 1.1 on transformers 5.26 exports
+    # through an e4m3fn cast); the fnuz variants, complex and wide unsigned dtypes still have none
+    for dt in (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.complex64, torch.uint16):
         b = ir.Builder("p")
         x = b.input("x", torch.float32, (2,))
         b.param("w", torch.zeros(2, dtype=dt))
@@ -144,11 +146,68 @@ def test_export_refuses_a_dtype_without_an_encoding():
             S.dumps(b.build([b.op("relu", x)]))
     b = ir.Builder("q")
     for k, dt in enumerate((torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.int32,
-                            torch.int16, torch.int8, torch.uint8, torch.bool)):
+                            torch.int16, torch.int8, torch.uint8, torch.bool, torch.float8_e4m3fn,
+                            torch.float8_e5m2)):
         b.param(f"w{k}", torch.zeros(2, dtype=dt))
     prog = b.build([b.op("relu", b.input("x", torch.float32, (2,)))])
     back = S.loads(S.dumps(prog)).program
     assert [back.param_data[p.name].dtype for p in back.params] == [prog.param_data[p.name].dtype for p in prog.params]
+
+
+@pytest.mark.parametrize("dt", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_float8_weights_inputs_and_casts_round_trip_an_artifact_bit_for_bit(dt):
+    """A float8 weight keeps its bytes, a float8 input and a cast to float8 keep their dtype, and the
+    loaded program computes what the written one computes (the cast rounding to the grid, saturating
+    for e4m3fn). The first write of a float8 program raised SerializeError "has no encoding" before."""
+    from truestar import ir
+    from truestar.ir import serialize as S
+    w = torch.tensor([1.0, 0.3, -200.0, 2.5e-3, 57344.0 if dt == torch.float8_e5m2 else 448.0]).to(dt)
+    b = ir.Builder("f8")
+    x = b.input("x", dt, (5,))
+    p = b.param("w", w)
+    y = b.op("mul", b.op("cast", x, dtype=torch.float32), b.op("cast", p, dtype=torch.float32))
+    three = b.op("full", shape=[], value=3.0, dtype=torch.float32)
+    prog = b.build([y, b.op("cast", b.op("mul", y, three), dtype=dt)])
+    blob = S.dumps(prog)
+    assert S.dumps(prog) == blob                       # the same program writes the same bytes
+    back = S.loads(blob).program
+    assert back.inputs[0].type.dtype == dt and back.outputs[1].type.dtype == dt
+    assert back.param_data["w"].dtype == dt
+    assert back.param_data["w"].view(torch.uint8).tolist() == w.view(torch.uint8).tolist()
+    xs = torch.tensor([2.0, -0.5, 1.0, 3.0, 1.0]).to(dt)
+    for got, want in zip(ir.run(back, xs), ir.run(prog, xs)):
+        assert got.dtype == want.dtype and got.double().tolist() == want.double().tolist()
+
+
+@pytest.mark.parametrize("where", ["weight", "cast", "probe", "none"])
+def test_only_a_float8_artifact_is_format_version_3_and_a_0_4_reader_refuses_it(where, monkeypatch):
+    """A program or probe holding float8 is format version 3, so a reader that knows only versions 1 and
+    2 (0.4) refuses it by its version with the upgrade hint; without float8 the file keeps version 1 or
+    2 and its bytes, and a version 3 file reads back and writes the same bytes."""
+    from truestar import ir
+    from truestar.ir import serialize as S
+    b = ir.Builder("v3")
+    x = b.input("x", torch.float32, (2,))
+    w = torch.tensor([0.5, 2.0])
+    p = b.param("w", w.to(torch.float8_e4m3fn) if where == "weight" else w)
+    y = b.op("mul", x, b.op("cast", p, dtype=torch.float32))
+    if where == "cast":
+        y = b.op("cast", b.op("cast", y, dtype=torch.float8_e5m2), dtype=torch.float32)
+    prog = b.build([y])
+    xs = torch.tensor([1.0, 3.0])
+    probes = [{"name": "p", "inputs": [xs.to(torch.float8_e4m3fn) if where == "probe" else xs],
+               "outputs": [ir.run(prog, xs)[0]]}]
+    for pr in ([], probes):
+        blob = S.dumps(prog, {"m": 1}, pr)
+        art = S.loads(blob)
+        want = 3 if where != "none" and (where != "probe" or pr) else (2 if pr else 1)
+        assert art.format_version == want and art.program_hash == S.program_hash(prog)
+        assert S.dumps(art.program, art.metadata, art.probes) == blob
+        if want == 3:
+            monkeypatch.setattr(S, "FORMAT_VERSION", 2)
+            with pytest.raises(S.ArtifactError, match=r"unsupported artifact format version 3.*upgrade truestar"):
+                S.loads(blob)
+            monkeypatch.undo()
 
 
 class _Mixed(torch.nn.Module):

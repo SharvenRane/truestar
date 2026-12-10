@@ -87,6 +87,7 @@ NEXT = {
 # _ROUTE_DECISION_OPS: a selection changed on a near tie of the scores is named and replayed, one
 # changed away from a near tie is refused), as the router of a mixture of experts
 SPARSE_ADJUDICATED = {"DeepseekV32Indexer", "GlmMoeDsaIndexer", "DeepseekV4Indexer", "Qwen4ExpTextQSAIndexer",
+                      "Qwen4TextQSAIndexer", "Qwen4MoeTextQSAIndexer",
                       "Glm5NextTextIndexer", "MistralLarge4TextIndexer"}
 
 EXACT = {
@@ -102,7 +103,8 @@ EXACT = {
     "DeepseekV32Indexer": "sparse", "DeepseekV4Indexer": "sparse", "GlmMoeDsaIndexer": "sparse",
     "Glm5NextTextIndexer": "sparse", "MistralLarge4TextIndexer": "sparse", "HYV4Indexer": "sparse",
     "HYV4VLIndexer": "sparse", "AXK2Indexer": "sparse", "Dots3NoteTextIndexer": "sparse",
-    "MiniMaxM3VLIndexer": "sparse", "Qwen4ExpTextQSAIndexer": "sparse",
+    "MiniMaxM3VLIndexer": "sparse", "Qwen4ExpTextQSAIndexer": "sparse", "Qwen4TextQSAIndexer": "sparse",
+    "Qwen4MoeTextQSAIndexer": "sparse", "Qwen4TextGatedDeltaNet": "linear", "Qwen4MoeTextGatedDeltaNet": "linear",
 }
 
 # torchvision's detection modules whose eval forward selects boxes by value. Matched only with their

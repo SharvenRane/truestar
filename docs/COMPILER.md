@@ -534,6 +534,13 @@ are both 0.00754 off float64 on `layers.1.linear1.weight`'s gradient (bar 0.0015
 decision the float64 reference matches every output to 1.72e-6. Tests:
 `tests/test_near_tie_diagnosis.py`.
 
+The first of those two reference runs keeps every value of the program at once. When its float64 size
+(`ir.reference.all_values_bytes`) is over `FLIPS_HOST_FRACTION` (0.5) of the host memory available at
+that moment, the diagnosis is skipped and the error says so with both sizes: no decision is then
+accepted as a near tie, and a mixed precision output is judged by the cut verdict or refused (TS1480).
+The S1 GPT-124M training step needs about 160 GiB for it, so before this rule its first call was killed
+for memory on 64 GB and 128 GB hosts (2026-12-09). Tests: `tests/test_flips_budget.py`.
+
 A mismatch raises `ProgramMismatchError` and the result is not returned. The error names the region
 (`rnn/loop %h/body`), the kernel and every op fused in it with its source line. To name the single
 op, each op of the region is then compiled alone, fed the reference inputs and compared: the first

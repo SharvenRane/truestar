@@ -55,6 +55,7 @@ from . import formats as F
 
 AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
 CODE_UNSUPPORTED, CODE_ZERO_WRAP, CODE_STATIC_INPUT = "TS464", "TS465", "TS466"
+CODE_DEQUANTIZED = "TS467"
 CODE_LAYOUT_COST = "TS1895"
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
@@ -886,19 +887,55 @@ def from_nvfp4(packed: torch.Tensor, block_scale: torch.Tensor, tensor_scale: to
                          meta={"source": source})
 
 
+@dataclass
+class DividedNVFP4:
+    """A compressed tensors NVFP4 weight whose global scale g has no exact float32 reciprocal (every
+    real checkpoint read so far): the value is E2M1(code) * weight_scale / g. `base` is the NVFP4
+    weight with tensor scale 1 (its products are exact in float64); `dequantize()` divides by g in
+    float64, one correctly rounded division per value (relative error at most 2^-53). No kernel runs
+    this form: it loads as float weights only (`dequantize_state_dict`, `from_pretrained(...,
+    dequantize=True)`); `load_into` and the native quantized model refuse it with TS464."""
+
+    base: F.QuantWeight
+    divisor: torch.Tensor                       # float32 [1], the checkpoint's weight_global_scale
+
+    @property
+    def shape(self):
+        """[N, K], the weight's shape."""
+        return self.base.shape
+
+    @property
+    def meta(self):
+        """The base weight's meta plus `divisor`, the global scale g as a float."""
+        return dict(self.base.meta, divisor=float(self.divisor))
+
+    def dequantize(self) -> torch.Tensor:
+        """The weight in float64 [N, K]: E2M1(code) * weight_scale (exact) divided by g, one rounding."""
+        return self.base.dequantize() / self.divisor.to(F.F64)
+
+
 def from_compressed_nvfp4(weight_packed: torch.Tensor, weight_scale: torch.Tensor,
-                          weight_global_scale: torch.Tensor) -> F.QuantWeight:
+                          weight_global_scale: torch.Tensor, divided: bool = False):
     """compressed tensors `nvfp4-pack-quantized`: the value is E2M1 * weight_scale / g. Imported as
     NVFP4 with tensor scale 1/g only when 1/g is exactly a float32 (g a power of two); any other g
-    is refused with TS464, since a float32 tensor scale would round it."""
+    is refused with TS464, since a float32 tensor scale would round it, unless `divided` is True:
+    then a `DividedNVFP4` (float weights only, one float64 division per value)."""
     g = weight_global_scale.detach().to(torch.float64).reshape(-1)
     if g.numel() != 1 or not bool(torch.isfinite(g).all()) or float(g) == 0.0:
         _refuse(f"compressed tensors NVFP4: weight_global_scale must be one finite nonzero float, got {g}")
     inv = (1.0 / g).to(torch.float32)
     if float(inv.to(torch.float64) * g) != 1.0:
+        if divided:
+            g32 = weight_global_scale.detach().to(torch.float32).reshape(1)
+            if float(g32.to(torch.float64)) != float(g):
+                _refuse(f"compressed tensors NVFP4: weight_global_scale {float(g)!r} is not a float32 value")
+            base = from_nvfp4(weight_packed, weight_scale, torch.ones(1, dtype=torch.float32),
+                              source="compressed-tensors:nvfp4:divided")
+            return DividedNVFP4(base, g32.contiguous())
         _refuse(f"compressed tensors NVFP4: weight_global_scale {float(g)!r} has no exact float32 "
                 "reciprocal, and the value E2M1 * scale / g is a division Truestar's NVFP4 tensor scale "
-                "(a float32 multiplier) cannot hold exactly")
+                "(a float32 multiplier) cannot hold exactly (dequantize_state_dict and "
+                "from_pretrained(..., dequantize=True) load it as float weights)")
     return from_nvfp4(weight_packed, weight_scale, inv, source="compressed-tensors:nvfp4")
 
 
@@ -925,6 +962,7 @@ class Imported:
     issues: List[Issue] = field(default_factory=list)
     mx: Dict[str, object] = field(default_factory=dict)            # MXFP8 weights (mx.MXTensor)
     stacked: Dict[str, List[str]] = field(default_factory=dict)    # stacked tensor -> its experts
+    divided: Dict[str, DividedNVFP4] = field(default_factory=dict)  # float only NVFP4 (divided=True)
 
 
 def read_quant_config(folder: str) -> Dict:
@@ -934,14 +972,16 @@ def read_quant_config(folder: str) -> Dict:
 
 
 def import_linears(state_dict: Mapping[str, torch.Tensor],
-                   quant_config: Optional[Mapping] = None) -> Imported:
-    """Every quantized linear of a state dict, by module name."""
+                   quant_config: Optional[Mapping] = None, *, divided: bool = False) -> Imported:
+    """Every quantized linear of a state dict, by module name. `divided`: a compressed tensors NVFP4
+    weight with a general global scale becomes a `DividedNVFP4` in `Imported.divided` (float weights
+    only) instead of TS464."""
     cfg = dict(quant_config or {})
     method = str(cfg.get("quant_method", "")).lower()
     out = Imported()
-    _import_block_scaled(state_dict, cfg, method, out)
+    _import_block_scaled(state_dict, cfg, method, out, divided)
     for p in sorted({k[: -len(".weight_packed")] for k in state_dict if k.endswith(".weight_packed")}):
-        if p in out.weights:
+        if p in out.weights or p in out.divided:
             continue
         names = [f"{p}.{n}" for n in ("weight_packed", "weight_scale", "weight_shape", "weight_zero_point",
                                       "weight_g_idx") if f"{p}.{n}" in state_dict]
@@ -1017,7 +1057,7 @@ def import_linears(state_dict: Mapping[str, torch.Tensor],
             out.issues.append(Issue(CODE_STATIC_INPUT,
                                     f"{p}: the checkpoint's static input_scale is not used; "
                                     "activations are quantized per token at run time"))
-    for p in list(out.weights) + list(out.mx):
+    for p in list(out.weights) + list(out.mx) + list(out.divided):
         b = state_dict.get(f"{p}.bias")
         if b is not None:
             out.biases[p] = b
@@ -1026,13 +1066,16 @@ def import_linears(state_dict: Mapping[str, torch.Tensor],
 
 
 def _add(out: Imported, name: str, w, stack: Optional[str] = None):
-    (out.mx if not isinstance(w, F.QuantWeight) else out.weights)[name] = w
+    if isinstance(w, DividedNVFP4):
+        out.divided[name] = w
+    else:
+        (out.mx if not isinstance(w, F.QuantWeight) else out.weights)[name] = w
     if stack is not None:
         out.stacked.setdefault(stack, []).append(name)
 
 
 def _import_block_scaled(state_dict: Mapping[str, torch.Tensor], cfg: Mapping, method: str,
-                         out: Imported) -> None:
+                         out: Imported, divided: bool = False) -> None:
     """The MXFP4, MXFP8 and NVFP4 layouts of the table above `from_mxfp4`."""
     sd = state_dict
     e8m0 = getattr(torch, "float8_e8m0fnu", None)
@@ -1082,10 +1125,11 @@ def _import_block_scaled(state_dict: Mapping[str, torch.Tensor], cfg: Mapping, m
             gs = sd.get(f"{p}.weight_global_scale")
             if gs is None:
                 _refuse(f"{p}: E4M3 FP4 block scales without weight_global_scale")
-            _add(out, p, from_compressed_nvfp4(wp, sc, gs))
+            _add(out, p, from_compressed_nvfp4(wp, sc, gs, divided))
         ws = sd.get(f"{p}.weight_shape")
-        if ws is not None and [int(v) for v in ws.flatten()] != list(out.weights[p].shape):
-            _refuse(f"{p}: weight_shape {ws.flatten().tolist()} but the codes hold {list(out.weights[p].shape)}")
+        got = (out.weights.get(p) or out.divided[p]).shape
+        if ws is not None and [int(v) for v in ws.flatten()] != list(got):
+            _refuse(f"{p}: weight_shape {ws.flatten().tolist()} but the codes hold {list(got)}")
         out.consumed += [f"{p}.{n}" for n in ("weight_packed", "weight_scale", "weight_global_scale",
                                               "weight_shape") if f"{p}.{n}" in sd]
         if f"{p}.input_global_scale" in sd:
@@ -1165,17 +1209,20 @@ def load_into(model: nn.Module, state_dict: Mapping[str, torch.Tensor],
 
 def dequantize_state_dict(state_dict: Mapping[str, torch.Tensor],
                           quant_config: Optional[Mapping] = None,
-                          dtype: torch.dtype = torch.float32) -> Tuple[Dict[str, torch.Tensor], List[Issue]]:
+                          dtype: torch.dtype = torch.float32,
+                          divided: bool = True) -> Tuple[Dict[str, torch.Tensor], List[Issue]]:
     """A plain state dict in which every quantized linear's tensors are replaced by `<name>.weight`
     in `dtype`, for loaders that take float weights (truestar.models.from_pretrained). Returns the
     issues, plus an info line per dtype with the count of values that `dtype` cannot hold exactly
+    (`divided`, default True: compressed tensors NVFP4 with a general global scale is dequantized
+    with one float64 division per value, reported, instead of TS464)
     (int4 with float16 scales is exact in float32; FP8 with float32 block scales is not always)."""
-    imp = import_linears(state_dict, quant_config)
+    imp = import_linears(state_dict, quant_config, divided=divided)
     out = {k: v for k, v in state_dict.items() if k not in set(imp.consumed)}
     inexact = 0
     member = {n: s for s, names in imp.stacked.items() for n in names}
     deq = {}
-    for p, w in list(imp.weights.items()) + list(imp.mx.items()):
+    for p, w in list(imp.weights.items()) + list(imp.mx.items()) + list(imp.divided.items()):
         d64 = w.dequantize()
         d = d64.to(dtype)
         inexact += int((d.to(F.F64) != d64).sum())
@@ -1190,4 +1237,7 @@ def dequantize_state_dict(state_dict: Mapping[str, torch.Tensor],
     issues = list(imp.issues)
     if inexact:
         issues.append(Issue("TS1396", f"{inexact} dequantized weight values are rounded to {dtype}"))
+    if imp.divided:
+        issues.append(Issue("TS1396", f"{len(imp.divided)} compressed tensors NVFP4 weights divide by their "
+                                      "global scale: each value is that division rounded once in float64"))
     return out, issues

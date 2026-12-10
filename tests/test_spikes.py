@@ -99,7 +99,7 @@ def test_missing_batch_and_checkpoint_are_refused(runs, tmp_path):
 
     d = str(tmp_path / "nobatch")
     shutil.copytree(runs["data"][0], d)
-    os.remove(os.path.join(d, "batches", "43.pt"))
+    os.remove(os.path.join(d, "batches", "43.safetensors"))   # 0.5: batches are safetensors
     with pytest.raises(ReplayError, match="batch 43 was not saved"):
         replay(d, 45)
     with pytest.raises(ReplayError, match="not in the log"):

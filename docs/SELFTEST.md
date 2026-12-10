@@ -14,6 +14,9 @@ truestar selftest --on-change              # run only if the stack changed since
 truestar selftest --kit kit                # the qualification kit record (QUALIFICATION.md)
 ```
 
+For a check in well under a minute with one JSON verdict (one native function, one small model, two
+runs certified), use `truestar vouch` ([VOUCH.md](VOUCH.md)).
+
 ## Run on install and on every stack change
 
 pip has no hook that runs code after a wheel installs, so "at install" means the first command of
@@ -132,6 +135,8 @@ another version is compared case by case and every difference is listed; nothing
 the version changed. The selftest checks the cases it runs, not every program: it is the install
 check of [QUALIFICATION.md](QUALIFICATION.md), next to the conformance corpus of
 [SEMANTICS.md](SEMANTICS.md) (`tests/conformance/`), which a release runs in full.
+[`truestar witness`](WITNESS.md) runs these cases together with the published corpus, tampers one
+output by one ulp to show the comparison refuses it, and lists what it cannot check as owed.
 
 GPU cases: `truestar selftest --device cuda` runs the cases with the compiled executor on CUDA,
 except `row_sum_spread`: its rules (SEM-SUM-3, SEM-SUM-4) are those of the CPU executor, and a

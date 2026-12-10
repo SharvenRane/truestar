@@ -19,9 +19,10 @@ double double) and its error analysis are in cpu_math: within 2^-67 of exp(x) / 
 rounding, so 0.51 ulp.
 
 float32. numba gives math.exp of a float32 the float32 type, and so does cpu_math.exp: the float64
-exp of the widened argument rounded once to float32. vexp32's pass 1 is cheaper than that: the same
-reduction in double and exp(r) = 1 + r + r^2 (1/2 + r/6 + r^2/24), y = Th (1 + q) scaled by 2^n,
-within 2^-49 relative of exp(x) (truncation r^5 / 120 under 2^-49.6, Th alone 2^-53). The float64
+exp of the widened argument rounded once to float32. vexp32's pass 1 is cheaper than that: x = n ln2
++ r in double and exp(r) by a polynomial of degree 12 without a table (_exp_nt), y = exp(r) 2^n,
+within 2^-50 relative of exp(x) (before 0.5 it used the table 2^(j/128) and a degree 4 series, 2^-49;
+the table's gather and the float to integer conversion ran lane by lane on AVX2). The float64
 value H the scalar function rounds is within 2^-52 relative of exp(x). A lane keeps float32(y) only
 when y is farther than 2^-37 |y| from every float32 rounding midpoint (_far_from_mid32, integer
 operations on its bits): then y, exp(x) and H lie between the same two midpoints and round to the
@@ -52,6 +53,7 @@ from numba import types as _nt
 from numba.extending import intrinsic, overload
 
 from .cpu_math import HI, INV_STEP, LO, SHIFT, STEP1, STEP2, T_HI, T_LO, _EXP_FIELD, _bits, _fma, _from_bits, erf64, exp64, exp_lane  # noqa: F401
+from .cpu_math import ERF_KH, ERF_KL, ERF_ONE, ERF_P, ERF_SMALL, ERFC_G, ERFC_NI, ERFC_TERMS
 
 EPS = 2.0 ** -64         # bound on |exp(x) / 2^n - (H + L)| of cpu_math.exp_core, unscaled
 
@@ -124,26 +126,69 @@ def vexp_fast_only(a, out, n):
 LO32, HI32 = -87.0, 88.0   # results normal (>= 1.6e-38) and finite (< 1.7e38) in float32
 
 
+# The double part of pass 1 has no table and no float to integer conversion (_exp_nt): on AVX2,
+# which has no packed float64 to int64 conversion, LLVM converted k lane by lane and read the table
+# entry 2^(j/128) with a scalar load per lane, and the select of the clamped argument became a
+# branch per lane (vexp32 2.6 ns per value on one thread of the AMD EPYC 7R13 of the S7 host). The
+# integer n = round(x / ln2) is read from the low bits of fma(x, 1/ln2, SHIFT) (as cpu_math's k is
+# the value of fma(x, c, SHIFT) - SHIFT), r = x - n ln2 in two fused multiply adds (LN2_HI has 45
+# significant bits, so n LN2_HI is exact for |n| < 2^8), and exp(r), |r| <= 0.3467, is the Taylor
+# polynomial of degree 12 (truncation r^13 / 13! < 2^-52.4) in Estrin's scheme, each step one fused
+# multiply add. The value is within 2^-50 relative of exp(x) (measured 2^-50.8 against long double
+# on 2^20 arguments of [-42.25, 0]), inside the 2^-49 that the tests below the window assume.
+
+def _ln2_parts():
+    from fractions import Fraction
+    from .cpu_math import _LN2, _round_bits
+    hi = _round_bits(_LN2, 45, down=True)
+    return float(1 / _LN2), hi, float(_LN2 - Fraction(hi))
+
+
+INV_LN2, LN2_HI, LN2_LO = _ln2_parts()
+(_E0, _E1, _E2, _E3, _E4, _E5, _E6, _E7, _E8, _E9, _E10, _E11, _E12) = [1.0 / math.factorial(k) for k in range(13)]
+_M52 = (1 << 52) - 1
+
+
+@numba.njit(inline="always")
+def _exp_nt(v):
+    """exp(v) for v in [-708, 709] (a normal result), relative error under
+    2^-50: no table, no float to integer conversion, branch free (the comment above)."""
+    ks = _fma(v, INV_LN2, SHIFT)
+    kd = ks - SHIFT
+    kb = _bits(ks)
+    r = _fma(-kd, LN2_HI, v)
+    r = _fma(-kd, LN2_LO, r)
+    r2 = r * r
+    r4 = r2 * r2
+    r8 = r4 * r4
+    a0 = _fma(r, _E1, _E0)
+    a1 = _fma(r, _E3, _E2)
+    a2 = _fma(r, _E5, _E4)
+    a3 = _fma(r, _E7, _E6)
+    a4 = _fma(r, _E9, _E8)
+    a5 = _fma(r, _E11, _E10)
+    b0 = _fma(r2, a1, a0)
+    b1 = _fma(r2, a3, a2)
+    b2 = _fma(r2, a5, a4)
+    p = _fma(r8, _fma(r4, _E12, b2), _fma(r4, b1, b0))
+    # 2^n from the low bits of ks: n + 2^51 sits in its 52 fraction bits (n + 1023 > 0 here)
+    e = np.uint64((kb & _M52) - (1 << 51) + 1023) << np.uint64(52)
+    return p * _from_bits(np.int64(e & np.uint64(0x7FF0000000000000)))
+
+
 @numba.njit(inline="always")
 def _fast_lane32(xf, th_t):
     """cpu_math.exp(xf) of a float32 when the cheap value is certain to round alike, else NaN
-    (branch free)."""
+    (branch free). ``th_t`` is not read (kept for the callers' signature)."""
     x = np.float64(xf)
     inside = (x >= LO32) & (x <= HI32)
-    xs = x if inside else 0.0
-    kd = _fma(xs, INV_STEP, SHIFT) - SHIFT
-    k = np.int64(kd)
-    n = k >> 7
-    a = _fma(-kd, STEP1, xs)            # exact
-    r = _fma(-kd, STEP2, a)
-    q = _fma(r * r, _fma(r, _fma(r, 1.0 / 24.0, 1.0 / 6.0), 0.5), r)
-    th = th_t[k & 127]
-    y = _fma(th, q, th) * _from_bits((n + 1023) << 52)   # times 2^n, exact
+    # outside [LO32, HI32] the lane is discarded; the clamp (not a select) keeps the loop free of
+    # branches, and a NaN stays a NaN there
+    y = _exp_nt(min(max(x, LO32), HI32))
     ok = inside & _far_from_mid32(y)
-    if ok:
-        return np.float32(y)
     # exp(-inf) is +0 (C99 F.9.3.1), as for vexp
-    return np.float32(0.0) if x == -math.inf else np.float32(math.nan)
+    alt = np.float32(0.0) if x == -math.inf else np.float32(math.nan)
+    return np.float32(y) if ok else alt
 
 
 @numba.njit(cache=True, fastmath=False, boundscheck=False)
@@ -301,14 +346,8 @@ _ERFQ = (1.1283791670955126, -0.37612638903183193, 0.11283791670937544, -0.02686
 
 @numba.njit(inline="always")
 def _exp_neg(v, th_t):
-    """exp(v) for v in [-42.25, 0], relative error under 2^-49 (vexp32's double part)."""
-    kd = _fma(v, INV_STEP, SHIFT) - SHIFT
-    k = np.int64(kd)
-    a = _fma(-kd, STEP1, v)
-    r = _fma(-kd, STEP2, a)
-    q = _fma(r * r, _fma(r, _fma(r, 1.0 / 24.0, 1.0 / 6.0), 0.5), r)
-    th = th_t[k & 127]
-    return _fma(th, q, th) * _from_bits(((k >> 7) + 1023) << 52)
+    """exp(v) for v in [-42.25, 0], relative error under 2^-49 (_exp_nt; ``th_t`` is not read)."""
+    return _exp_nt(v)
 
 
 @numba.njit(inline="always", error_model="numpy")
@@ -414,17 +453,30 @@ def gelu32(a, out, n):
     """out[i] = float32((0.5 * a[i]) * (1.0 + cpu_math.erf(a[i] * GELU_C))) for a float32 row, the same
     bits (a, out: contiguous float32). Returns the number of elements pass 2 computed with the
     scalar expression: pass 1 counts the lanes it left (NaN), and a row with none skips pass 2,
-    which would have read the whole row back to change nothing."""
+    which would have read the whole row back to change nothing. Pass 2 lists the lanes left and
+    computes them with erf64_lane (the scalar erf's operations, branch free: vectorized), a NaN
+    argument with the scalar erf itself."""
     _wide_vectors()
     if not _gelu_pass1(a, out, n, T_HI):
         return 0
+    at = np.empty(n, dtype=np.int32)
     nb = 0
     for i in range(n):
         v = out[i]
-        if v != v:
-            x = a[i]
+        at[nb] = i
+        nb += np.int64(v != v)
+    xs = np.empty(nb, dtype=np.float64)
+    for q in range(nb):
+        xs[q] = np.float64(a[at[q]])
+    ys = np.empty(nb, dtype=np.float32)
+    _gelu_exact_rows(xs, ys, nb)
+    for q in range(nb):
+        i = at[q]
+        x = a[i]
+        if x != x:
             out[i] = np.float32((0.5 * x) * (1.0 + erf64(np.float64(x) * GELU_C)))
-            nb += 1
+        else:
+            out[i] = ys[q]
     return nb
 
 
@@ -459,6 +511,17 @@ def gelu32_fast_only(a, out, n):
 # form alone (a NaN is not at most it). A lane keeps s(W - R) when it equals s(W + R); every other
 # lane (NaN, and the uncertain ones) computes S with cpu_math.erf. tests/test_cpu_vexp.py checks
 # erf1p32 against the scalar expression on every float32 input (slow tier) and on 1e6 of them.
+#
+# ERF_MID, a second test on the lanes the first leaves: E = float32(erf64(A)) and erf64 is within
+# 2 float64 ulps of V (cpu_math's table), so |erf64(A) - W| <= (ERF_EPS + 2^-51) |W| (1 + 2^-40),
+# under 2^-43 |W|. When W is farther than 2^16 of its own float64 ulps (more than 2^-37 |W|) from
+# every float32 rounding midpoint (_far_from_mid32, gelu32's test, |W| >= 2^-100 so it is a normal
+# float32 magnitude), no midpoint lies between W and erf64(A): both round to the same float32, so E
+# is float32(W) and S is float32(1.0 + float64(float32(W))), the scalar expression's operations on
+# that E. On normal inputs of standard deviation 0.2 to 2 (1e6 of each) it leaves under 0.05 percent
+# of the lanes to the exact pass, where the interval test alone left 37 to 91 percent (for |G| under
+# 0.5 no low bits of G drop in 1 + G); erf1p32 went from 7.6 to 18.6 ns per value to 4.9 to 9.6 on
+# one thread of the AMD EPYC 7R13 of the S7 host. tests/test_cpu_vexp.py checks under 0.1 percent.
 
 ERF32_ULP = 1.0          # the bound taken on E's error, in ulp (cpu_math's float32 erf: 0.5 + 2^-28)
 ERF_EPS = 2.0 ** -44     # bound on |W - erf(A)| relative to |W|
@@ -498,6 +561,17 @@ def _erf_far(t, th_t):
 
 @numba.njit(inline="always", error_model="numpy")
 def _erf1p_pick(x, w):
+    """float32(1.0 + E) from W = w (within ERF_EPS |w| of erf(x)) when the interval test
+    (_erf1p_interval) or ERF_MID makes it certain, else NaN (branch free)."""
+    lo = _erf1p_interval(x, w)
+    e = np.float32(w)
+    sm = np.float32(1.0 + np.float64(e))
+    mid = (abs(w) >= 2.0 ** -100) & _far_from_mid32(w) & (x == x)
+    return lo if lo == lo else (sm if mid else np.float32(math.nan))
+
+
+@numba.njit(inline="always", error_model="numpy")
+def _erf1p_interval(x, w):
     """float32(1.0 + E) from W = w (within ERF_EPS |w| of erf(x)) when certain for every float32 E
     within ERF32_ULP of erf(x), cpu_math.erf's float32 value among them, else NaN (branch free)."""
     aw = abs(w)
@@ -554,17 +628,213 @@ def erf1p32(a, out, n):
     _wide_vectors()
     _erf1p_pass1(a, out, n, T_HI)
     # the lanes left are listed without a branch, then computed: a test per lane mispredicted on
-    # about half of them (the uncertain lanes are spread evenly), which cost more than the erf calls
+    # about half of them (the uncertain lanes are spread evenly), which cost more than the erf calls.
+    # The list is computed with erf64_lane (the scalar erf's operations, branch free: a vectorized
+    # loop over the gathered arguments); a NaN argument takes the scalar erf itself.
     at = np.empty(n, dtype=np.int32)
     nb = 0
     for i in range(n):
         v = out[i]
         at[nb] = i
         nb += np.int64(v != v)
+    xs = np.empty(nb, dtype=np.float64)
+    for q in range(nb):
+        xs[q] = np.float64(a[at[q]])
+    ys = np.empty(nb, dtype=np.float32)
+    _erf1p_exact_rows(xs, ys, nb)
     for q in range(nb):
         i = at[q]
-        out[i] = np.float32(1.0 + np.float32(erf64(np.float64(a[i]))))
+        x = xs[q]
+        if x != x:
+            out[i] = np.float32(1.0 + np.float32(erf64(x)))
+        else:
+            out[i] = ys[q]
     return nb
+
+
+# ---------------------------------------------------------------- cpu_math.erf, without a call per lane
+# The fallback passes of erf1p32 and gelu32 used to call cpu_math.erf64 on every lane they left, a
+# call with branches per lane (about 24 ns on the Xeon 8488C: on the S7 training row 27 to 60
+# percent of the GELU backward's lanes). They now list those lanes and compute erf64 over the list
+# with the same IEEE operations in the same order (explicit fused multiply adds, no reassociation,
+# fastmath off), so every result has erf64's bits, in vectorized loops:
+#
+# * _erf_list sorts the list by the form erf64 takes, by counting: the series form (|x| <
+#   ERF_SMALL), 1 - erfc_mid(|x|) on each of the ERFC_NI intervals of [ERF_SMALL, ERF_ONE) of the
+#   g table, and +-1 (|x| >= ERF_ONE). Each group runs one form in a branch free loop; on an
+#   interval the 24 table coefficients are the same for every lane (loop invariant, no gathers).
+#   The interval of a lane is erfc_mid's own index, computed the same way.
+# * exp of -s, s = t^2 in [0.25, 36), is cpu_math.exp_lane: exp64 runs that same function on
+#   [LO, HI]. The tables are read as globals (constants of the compiled code): as arguments, LLVM
+#   could not rule out that the stores change them and left the loops scalar.
+# * x = 0 keeps x (erf64 returns it), so -0.0 stays -0.0.
+#
+# A NaN argument is not computed here (it sorts with the saturated group and gets a number): the
+# callers compute those lanes with erf64 itself. tests/test_cpu_erf_lane.py compares _erf_list
+# with erf64 bit for bit on every float32 argument of [-8, 8] at a stride, on float64 arguments
+# over every binade, at the form and interval edges, and through erf1p32 and gelu32.
+
+ERFC_GF = np.ascontiguousarray(ERFC_G.reshape(-1))     # ERFC_G[i, n] at i * ERFC_TERMS + n
+ERF_GROUPS = ERFC_NI + 2       # 0: series form; 1 + i: interval i of erfc_mid; ERFC_NI + 1: +-1
+assert ERFC_TERMS == 24 and len(ERF_P) == 13 and ERFC_NI == 22
+
+
+@numba.njit(inline="always", error_model="numpy")
+def _erf_small_exact(x):
+    """erf64's series form (|x| < ERF_SMALL), the same operations; x itself for x = 0."""
+    z = x * x
+    p = ERF_P[12]
+    p = _fma(p, z, ERF_P[11])
+    p = _fma(p, z, ERF_P[10])
+    p = _fma(p, z, ERF_P[9])
+    p = _fma(p, z, ERF_P[8])
+    p = _fma(p, z, ERF_P[7])
+    p = _fma(p, z, ERF_P[6])
+    p = _fma(p, z, ERF_P[5])
+    p = _fma(p, z, ERF_P[4])
+    p = _fma(p, z, ERF_P[3])
+    p = _fma(p, z, ERF_P[2])
+    p = _fma(p, z, ERF_P[1])
+    p = _fma(p, z, ERF_P[0])
+    q = z * p
+    hi = ERF_KH * x
+    he = _fma(ERF_KH, x, -hi)
+    y = hi + (he + _fma(ERF_KL, x, hi * q))
+    return x if x == 0.0 else y
+
+
+@numba.njit(inline="always", error_model="numpy")
+def _erfc_interval(t):
+    """cpu_math.erfc_mid's table interval of t, computed as it computes it."""
+    i = np.int64((t - 0.5) * 4.0)
+    return min(max(i, 0), ERFC_NI - 1)
+
+
+@numba.njit(inline="always", error_model="numpy")
+def _erfc_mid_at(t, i, th_t, tl_t, g_t):
+    """cpu_math.erfc_mid(t) for t in [ERF_SMALL, ERF_ONE) whose interval is i, the same operations
+    (g_t: ERFC_GF)."""
+    h = t - (0.5 + 0.25 * i + 0.125)
+    b = i * 24
+    g = g_t[b + 23]
+    g = _fma(g, h, g_t[b + 22])
+    g = _fma(g, h, g_t[b + 21])
+    g = _fma(g, h, g_t[b + 20])
+    g = _fma(g, h, g_t[b + 19])
+    g = _fma(g, h, g_t[b + 18])
+    g = _fma(g, h, g_t[b + 17])
+    g = _fma(g, h, g_t[b + 16])
+    g = _fma(g, h, g_t[b + 15])
+    g = _fma(g, h, g_t[b + 14])
+    g = _fma(g, h, g_t[b + 13])
+    g = _fma(g, h, g_t[b + 12])
+    g = _fma(g, h, g_t[b + 11])
+    g = _fma(g, h, g_t[b + 10])
+    g = _fma(g, h, g_t[b + 9])
+    g = _fma(g, h, g_t[b + 8])
+    g = _fma(g, h, g_t[b + 7])
+    g = _fma(g, h, g_t[b + 6])
+    g = _fma(g, h, g_t[b + 5])
+    g = _fma(g, h, g_t[b + 4])
+    g = _fma(g, h, g_t[b + 3])
+    g = _fma(g, h, g_t[b + 2])
+    g = _fma(g, h, g_t[b + 1])
+    g = _fma(g, h, g_t[b + 0])
+    s = t * t
+    se = _fma(t, t, -s)
+    e = exp_lane(-s, th_t, tl_t)
+    ge = g * e
+    return ge - ge * se
+
+
+@numba.njit(cache=True, fastmath=False, boundscheck=False, error_model="numpy")
+def _erf_list(xs, es, n):
+    """es[q] = cpu_math.erf64(xs[q]) for q < n, xs[q] not a NaN (the section above)."""
+    _wide_vectors()
+    th_t, tl_t, g_t = T_HI, T_LO, ERFC_GF
+    grp = np.empty(n, dtype=np.int32)
+    for q in range(n):
+        ax = abs(xs[q])
+        mid = (ax >= ERF_SMALL) & (ax < ERF_ONE)
+        i = _erfc_interval(ax if mid else ERF_SMALL)
+        g = np.int32(1) + np.int32(i)
+        g = g if mid else np.int32(ERF_GROUPS - 1)
+        grp[q] = np.int32(0) if ax < ERF_SMALL else g
+    start = np.zeros(ERF_GROUPS + 1, dtype=np.int64)
+    for q in range(n):
+        start[grp[q] + 1] += 1
+    for c in range(ERF_GROUPS):
+        start[c + 1] += start[c]
+    pos = start[:ERF_GROUPS].copy()
+    srt = np.empty(n, dtype=np.float64)
+    idx = np.empty(n, dtype=np.int32)
+    for q in range(n):
+        c = grp[q]
+        o = pos[c]
+        pos[c] = o + 1
+        srt[o] = xs[q]
+        idx[o] = q
+    res = np.empty(n, dtype=np.float64)
+    # each group through slices indexed from 0 (an index read from start could be negative for
+    # numba's wraparound rule, which turned the contiguous reads into gathers)
+    sx = srt[start[0]:start[1]]
+    sr = res[start[0]:start[1]]
+    for k in range(sx.size):
+        sr[k] = _erf_small_exact(sx[k])
+    for i in range(ERFC_NI):
+        sx = srt[start[1 + i]:start[2 + i]]
+        sr = res[start[1 + i]:start[2 + i]]
+        for k in range(sx.size):
+            x = sx[k]
+            y = 1.0 - _erfc_mid_at(abs(x), i, th_t, tl_t, g_t)
+            sr[k] = y if x > 0 else -y
+    sx = srt[start[ERF_GROUPS - 1]:start[ERF_GROUPS]]
+    sr = res[start[ERF_GROUPS - 1]:start[ERF_GROUPS]]
+    for k in range(sx.size):
+        sr[k] = 1.0 if sx[k] > 0 else -1.0
+    for o in range(n):
+        es[idx[o]] = res[o]
+
+
+@numba.njit(cache=True, fastmath=False, boundscheck=False, error_model="numpy")
+def _erf1p_exact_rows(xs, ys, n):
+    """ys[q] = float32(1.0 + float32(erf64(xs[q]))) for xs[q] not a NaN (erf1p32's pass 2)."""
+    es = np.empty(n, dtype=np.float64)
+    _erf_list(xs, es, n)
+    for q in range(n):
+        ys[q] = np.float32(1.0 + np.float32(es[q]))
+
+
+@numba.njit(cache=True, fastmath=False, boundscheck=False, error_model="numpy")
+def _gelu_exact_rows(xs, ys, n):
+    """ys[q] = float32((0.5 x) (1.0 + erf64(x GELU_C))), x = xs[q] a widened float32 that is not a
+    NaN (gelu32's pass 2: 0.5 times the float32 x is that product in float64, as the scalar
+    expression computes it, and x GELU_C the float64 product it passes to erf)."""
+    xg = np.empty(n, dtype=np.float64)
+    for q in range(n):
+        xg[q] = xs[q] * GELU_C
+    es = np.empty(n, dtype=np.float64)
+    _erf_list(xg, es, n)
+    for q in range(n):
+        ys[q] = np.float32((0.5 * xs[q]) * (1.0 + es[q]))
+
+
+def erf64_rows(xs, ys, n):
+    """ys[q] = erf64(xs[q]) for xs[q] not a NaN, through _erf_list (tests)."""
+    _erf_list(xs, ys, n)
+
+
+@numba.njit(cache=True, fastmath=False, boundscheck=False, error_model="numpy")
+def erf1p32_interval_only(a, out, n):
+    """The interval test alone of pass 1 (NaN where it does not decide; tests)."""
+    _wide_vectors()
+    for i in range(n):
+        x = np.float64(a[i])
+        t = abs(x)
+        ws = _erf_series(min(t, ERF_SPLIT))
+        wl = _erf_far(max(t, ERF_SPLIT), T_HI)
+        w = ws if t <= ERF_SPLIT else wl
+        out[i] = _erf1p_interval(x, -w if x < 0.0 else w)
 
 
 @numba.njit(cache=True, fastmath=False, boundscheck=False, error_model="numpy")

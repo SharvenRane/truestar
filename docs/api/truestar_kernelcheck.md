@@ -48,7 +48,7 @@ mode task, as a new nn.Module is (and as KernelBench runs it): `task_modes` puts
 mode. `MODE = "eval"` in ref.py or `--eval-mode` runs both in eval mode.
 ```
 
-21 public names, 21 with a docstring.
+22 public names, 22 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -70,6 +70,7 @@ mode. `MODE = "eval"` in ref.py or `--eval-mode` runs both in eval mode.
 | [`blame_op`](#blame_op) | function | Trace the candidate's ATen ops; rerun each floating op alone in float64 on its own inputs |
 | [`check_kernel`](#check_kernel) | function | Check `candidate` against `reference` over many inputs built from `example_inputs`. |
 | [`load_pair`](#load_pair) | function | (reference, candidate, example inputs, dtypes from ref.py, device) from the two files. |
+| [`process_repeat`](#process_repeat) | function | Run the candidate of ``cand_path`` once more in a new Python process on ``inputs`` (saved to a file and |
 | [`report_to_agent`](#report_to_agent) | function | The ``--format agent`` JSON document for a kernel report, with ``next_actions``. |
 | [`next_actions`](#next_actions) | function | The suggested next steps for a kernel report: the candidate and op to inspect, a determinism |
 | [`cli`](#cli) | function | `truestar kernel ref.py cand.py` (called from truestar.cli). |
@@ -123,8 +124,10 @@ function: `family_variants(inputs)`
 
 ```text
 Value family variants of the first floating input: max magnitude 100, an offset of 64 RMS, values
-divided by 128, a constant tensor, and NaN in one element (with two or more elements). Empty when
-no input is floating.
+divided by 128, a constant tensor, the families of ``_more_families`` (all negative, spikes, heavy
+tails, tiny, subnormal, tile skew), every floating input rounded to a small integer (exact
+integers, judged bit for bit where the task is exact: TS211), and NaN in one element (with two or
+more elements). Empty when no input is floating.
 
 Args:
     inputs: the example positional inputs.
@@ -517,6 +520,28 @@ Args:
     mode: "train", "eval" or None.
 
 Raises KernelFileError when a file is missing, fails to import, or lacks the functions.
+```
+
+## process_repeat
+
+function: `process_repeat(ref_path, cand_path, candidate, inputs, device, timeout_s=600.0, mode=None)`
+
+```text
+Run the candidate of ``cand_path`` once more in a new Python process on ``inputs`` (saved to a file and
+loaded there, so both processes see the same bits) and compare its outputs bit for bit with this
+process's (DUET-417). A candidate whose bits depend on the process (an autotune cache the first process
+wrote and the second reads, a hash seeded per process, a choice made at import) agrees with itself
+within one process and so passes the in process repeat. Returns (status, message): ("same", ""),
+("differ", what differs) or ("not run", why).
+
+Args:
+    ref_path: the reference file (load_pair).
+    cand_path: the candidate file.
+    candidate: the candidate this process checked (loaded from ``cand_path``).
+    inputs: the example inputs this process checked.
+    device: where the candidate runs.
+    timeout_s: the child's time limit in seconds.
+    mode: the train or eval mode passed to load_pair.
 ```
 
 ## report_to_agent

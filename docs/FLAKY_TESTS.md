@@ -98,3 +98,28 @@ and catch_lying_runtime failures did not follow the kills (7 of 16, 13 of 22).
   would set it for every test of that worker. Session wide settings go in `tests/conftest.py`.
 * A timed child starts from a stated cache state (an empty kernel cache of its own), and the one
   time compile of the library is not part of its time.
+
+## The 2026-12-09 GPU round (L40S and A10G)
+
+The full GPU suite (every test file that names CUDA or a GPU, 404 files) at 0dbf2d33 on an L40S (sm_89,
+torch 2.15.0, Triton 3.9.0) and an A10G (sm_86, torch 2.14.1, Triton 3.8.0) failed 74 and 101 ids. Root
+causes and fixes are in local_agents/DONE_05_GPUGREEN.md of the research repository; the skips added
+there, each for an absent capability with its reason string:
+
+| test id | skips when | reason string names |
+|---|---|---|
+| FP8 only cases of `test_quant.py`, `test_quant_import.py`, `test_quant_tiles.py`, `test_lpgemm.py`, `test_quant_native.py`, `test_fp8_block_tiny_scales.py` (`tests/gpucaps.py`) | the GPU is below sm_89 (no FP8 tensor cores) or below sm_90 for NVFP4 | the compute capability FP8 or NVFP4 needs; mixed format tests do not skip, they check the TS1890 refusal and still run their int8, int4 and MXFP4 parts |
+| `test_attention_bwd_tiles.py::test_the_recompute_schedule_takes_32_key_programs_with_the_bits_of_64` | the old 64 key comparison tile is over the GPU's shared memory (OutOfResources; 2 cases on an A10G under Triton 3.8) | the shared memory error; the bitwise check runs where both tiles fit (L40S) |
+| `test_region_gpu_verify.py` resnet rows, `test_memory_rows.py::test_memory_row[resnet18 rows]` | torchvision is not installed | torchvision |
+| `test_bench_quant_decode_smoke.py::test_static_cache_greedy_tokens_equal_eager`, `test_quant_exl2_rotary_round.py` | transformers or safetensors is not installed | the package |
+
+Order dependent reds of this round (class c), fixed at the root: the in place write guard
+(`memory.sole_owner`) calibrated once at import and read wrong counts after a `torch.compile` candidate
+past dynamo's recompile limit (`test_edge_tools.py`), so no later test wrote in place; a first profiler
+session tracing only the CPU (`_live_peak` of `test_verifymem.py`, `test_verify_groups.py`) left every
+later CUDA profile of the process without kernels on torch 2.14.1; the torch free driver installed by
+`test_runtime_native.py` added Python calls to every later launch.
+
+* A test whose premise is a property of one chip (a spill, a first cut that falls short, the layer
+  TF32 reaches) builds or measures that premise on the GPU it runs on and asserts it, then checks the
+  behavior; it does not pin the number one chip gave.

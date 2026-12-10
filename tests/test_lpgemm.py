@@ -6,12 +6,16 @@ import pytest
 import torch
 
 from truestar import lpgemm as G
+from gpucaps import need_fp8
 
 CUDA = torch.cuda.is_available()
 
 
 def _runs(recipe):
-    """Skip an NVFP4 recipe below sm_90, where the nvfp4 matmul is refused with TS1890."""
+    """Skip an NVFP4 recipe below sm_90 and an FP8 one below sm_89, where the kernels are refused
+    with TS1890."""
+    if recipe in ("fp8", "fp8_channel"):        # truestar's Triton FP8 kernels (fp8_hybrid: cuBLASLt, below)
+        need_fp8()
     if recipe.startswith("nvfp4") and torch.cuda.get_device_capability() < (9, 0):
         pytest.skip("NVFP4 kernels need sm_90 or newer; older GPUs refuse them with TS1890")
     if recipe == "fp8_hybrid":
@@ -84,6 +88,7 @@ def test_injected_kernel_bugs_are_ts1042_and_not_format_loss(recipe, which, bug)
 @cuda
 def test_strict_mode_refuses_the_wrong_gemm_before_its_result_spreads():
     """A float16 accumulating forward kernel overflows; strict mode raises TS1042 at that GEMM."""
+    _runs("fp8")
     x, y = _batch()
     m = G.convert(_make().cuda(), "fp8")
     for l in G.layers(m):

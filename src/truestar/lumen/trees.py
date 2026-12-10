@@ -12,11 +12,13 @@ Kinds (PHASE_E_DESIGN 3.3, plus the two that describe what GPU code does today):
 * pairwise           balanced tree pairing adjacent indices
 * butterfly          balanced tree pairing i with i + n/2 (the warp shuffle xor tree)
 * blocked(b, i, o)   chunks of b consecutive indices reduced by i, partials by o
-* gpu_row(v, lanes, warps, reps)
+* gpu_row(v, lanes, warps, reps, fold)
                      the tree of a register tiled row reduction: thread (warp w, lane l) owns
                      columns rc*(v*lanes*warps) + w*(v*lanes) + l*v + e for rc < reps, e < v and
-                     folds them in that order (seq); lanes then combine by butterfly; warps by
-                     butterfly. This is the layout tree of Triton's tl.sum and of Lumen's PTX.
+                     folds them in that order, by seq (fold "seq") or by pairwise (fold
+                     "pairwise"); lanes then combine by butterfly; warps by butterfly. This is the
+                     layout tree of Triton's tl.sum and of Lumen's PTX: Triton 3.7 folds a
+                     thread's elements by seq, Triton 3.8 and 3.9 by pairwise (measured, docs/LUMEN.md 3).
 * chain(block, inner) a looped reduction: seq over NEUTRAL then inner(block k) for k = 0, 1, ...
 
 Two trees are the same order when they are equal up to swapping the children of a node (IEEE
@@ -123,7 +125,8 @@ class Kind:
             parts = [inner.build(B, hs[i:i + b]) for i in range(0, len(hs), b)]
             return outer.build(B, parts)
         if n == "gpu_row":
-            v, lanes, warps, reps = self.params
+            v, lanes, warps, reps = self.params[:4]
+            fold = _pairwise if self.params[4:] == ("pairwise",) else _seq
             if len(hs) != v * lanes * warps * reps:
                 raise LumenError("TS1609", f"gpu_row{self.params} covers {v * lanes * warps * reps} "
                                            f"slots, got {len(hs)}")
@@ -134,7 +137,7 @@ class Kind:
                 for ln in range(lanes):
                     cols = [rc * span + w * (v * lanes) + ln * v + e
                             for rc in range(reps) for e in range(v)]
-                    lane_parts.append(_seq(B, [hs[c] for c in cols]))
+                    lane_parts.append(fold(B, [hs[c] for c in cols]))
                 warp_parts.append(_butterfly(B, lane_parts))
             return _butterfly(B, warp_parts)
         if n == "chain":
@@ -183,26 +186,31 @@ def blocked(b: int, inner: Kind, outer: Kind) -> Kind:
     return Kind("blocked", (int(b), inner, outer))
 
 
-def gpu_row(v: int, lanes: int, warps: int, reps: int) -> Kind:
-    """The order of a GPU row reduction: ``v`` elements per lane summed in sequence over ``reps``
-    repetitions, then a butterfly over the lanes and another over the warps.
+def gpu_row(v: int, lanes: int, warps: int, reps: int, fold: str = "seq") -> Kind:
+    """The order of a GPU row reduction: a lane's ``v`` elements over ``reps`` repetitions folded
+    in (rep, element) order by ``fold``, then a butterfly over the lanes and another over the warps.
 
     Args:
         v: elements per lane per repetition.
         lanes: lanes per warp.
         warps: warps.
         reps: repetitions along the row.
+        fold: ``"seq"`` (a running sum, Triton 3.7's tl.sum) or ``"pairwise"`` (adjacent pairs
+            level by level, Triton 3.8 and 3.9's tl.sum).
 
     Returns:
-        The kind.
+        The kind (a seq fold keeps the four parameter form).
 
     Raises:
-        LumenError: TS1609 when a parameter is not a power of two.
+        LumenError: TS1609 when a parameter is not a power of two or the fold is unknown.
     """
     for x in (v, lanes, warps, reps):
         if not _pow2(x):
             raise LumenError("TS1609", f"gpu_row parameters must be powers of two, got {(v, lanes, warps, reps)}")
-    return Kind("gpu_row", (int(v), int(lanes), int(warps), int(reps)))
+    if fold not in ("seq", "pairwise"):
+        raise LumenError("TS1609", f"gpu_row fold must be seq or pairwise, got {fold!r}")
+    base = (int(v), int(lanes), int(warps), int(reps))
+    return Kind("gpu_row", base if fold == "seq" else base + ("pairwise",))
 
 
 def chain(block: int, inner: Kind) -> Kind:
@@ -357,7 +365,7 @@ def slots_for(kind: Kind, extent: int) -> int:
     """Leaf slots a kind needs for a reduction of `extent` entries (padding included)."""
     n = kind.name
     if n == "gpu_row":
-        v, lanes, warps, reps = kind.params
+        v, lanes, warps, reps = kind.params[:4]
         return v * lanes * warps * reps
     if n == "chain":
         block, _ = kind.params

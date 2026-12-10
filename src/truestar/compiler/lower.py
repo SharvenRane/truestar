@@ -281,7 +281,7 @@ class LV:
 
     __slots__ = ("id", "shape", "kind", "fn", "args", "heavy", "node", "value", "leaf", "const", "slot",
                  "kslot", "uses", "must_mat", "need_true", "_force", "pos", "name", "contract", "fdtype",
-                 "need_pos", "sdims", "round_only", "rnd_inline", "strided_only")
+                 "need_pos", "sdims", "round_only", "rnd_inline", "strided_only", "cl_store")
 
     # ``force_mat``: stored whatever its readers. ``strided_only``: forced only because a
     # convolution or pooling rule reads it at strided indices (Lowering.strided_operand); any
@@ -331,6 +331,10 @@ class LV:
         # a 16 bit value that a store used to round before its reader loaded it: computed inline it
         # is rounded with the kernel IR's rnd, so the reader uses the number the buffer held
         self.rnd_inline = False
+        # a 4D activation a forward convolution reads, stored channels last (strides of [N, H, W, C])
+        # when every kernel that loads it is elementwise or a convolution (conv_rules.act_channels_last,
+        # runtime.cl_conflicts): the values are the same, only their addresses move
+        self.cl_store = False
 
 
 def row_drop(head_shape, row_shape) -> int:
@@ -1093,6 +1097,9 @@ def _layer_norm(L, node):
 # Ops in a value computed again in each reader (Lowering._recomputable_cheap): at most four of the
 # value's own size, and at most this many in all (the rest on broadcast operands).
 CHEAP_MAX_OPS = 8
+# ops of a channels last activation computed again in a kernel that loads its one stored operand
+# (Lowering._cl_recompute): a 16 bit batch norm, its cast and a relu are 9
+CL_RECOMP_MAX_OPS = 12
 
 ATTENTION_MAX_HEAD = 256  # limit of the GPU attention loop shape (docs/KERNEL_IR.md, section 8)
 
@@ -1178,8 +1185,10 @@ LAYOUT_OPS = ("reshape", "permute", "expand", "select", "slice", "select_dynamic
 CREATE_OPS = ("full", "full_like", "arange")
 # Layout and create ops tried by their kernel rule first (coverage_rules.py): a float ``cat`` is read
 # where it is used instead of copied, a constant ``full`` is a number inside its reader. When the
-# rule refuses, the op keeps its step. TRUESTAR_KERNEL_CAT=0 turns this off (the steps as before).
+# rule refuses, the op keeps its step. KERNEL_CAT = False turns this off (the steps as before)
+# (a measurement hook, not an environment switch since 2026-12-09: tests and benchmarks set it).
 KERNEL_FIRST_OPS = ("cat", "full")
+KERNEL_CAT = True
 
 
 # Ops with a torch library kernel (cuDNN on the GPU). Since 2026-11-24 they all have kernel rules;
@@ -1370,6 +1379,12 @@ class KernelSpec:
 
 
 MULTI_OUTPUT_MAX = 8      # most outputs one fused kernel writes (an optimizer update writes 2 to 4)
+# the smallest weight gradient (elements) whose row reductions join its kernel (_monitor_rows_in):
+# 128 tiles of 128 x 128, about one wave of an L40S. The fold runs one program along K, and a smaller
+# gradient over many tokens wants split K: on an L40S the S1 Llama's 512 x 512 to 1408 x 512 gradients
+# (K = 2048 tokens) were 4 to 7% slower per step folded, the S1 MLP's 4096 x 1024 and 4096 x 4096
+# (K = 512) 3 to 7% faster.
+RFOLD_MIN_ELEMS = 1 << 21
 
 
 class Lowering:
@@ -1407,6 +1422,9 @@ class Lowering:
         self.wgrad_heads: set = set()               # group heads whose kernel also computes the weight gradient
         self.conv_wgrad_outs: Dict[int, Any] = {}   # native conv weight gradient (lowered value id): its node
         self.conv_tails: Dict[int, int] = {}        # update group head: the native weight gradient it reads
+        # activations kept in the plain layout (runtime.build_plan, cl_conflicts)
+        from .runtime import _CL_REFUSED
+        self.cl_refused = _CL_REFUSED[-1] if _CL_REFUSED else set()
 
     # ---- bookkeeping
     def tick(self) -> float:
@@ -1527,8 +1545,8 @@ class Lowering:
     def _skip(self, part: str) -> bool:
         """Measurement hook: TRUESTAR_FUSE_SKIP names parts of view fusion and of the groupings to
         leave out (comma separated: cat, views, rnd, reduce_inline, reduce_same, reduce_vec, epi_round, rows, rows_same, rowonly_same, rowonly, rowpairs, pairs,
-        redpairs, rowbundles, updatebundles, rowreaders, rowcopies, rowsums, rowcasts, castbundles, epireaders,
-        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp;
+        redpairs, rowbundles, updatebundles, rowreaders, rowcopies, rowsums, wgradbias, rowcasts, castbundles, epireaders,
+        rowloads, normfold, normtwin, foldinline, poolwin, rowchain, rowtail, winrecomp, chanrecomp, actcl, reduce_same16, clrecomp;
         updbundles is the same as updatebundles),
         to find which one a difference comes from (the program record key includes it).
 
@@ -1719,7 +1737,27 @@ class Lowering:
         dtype = "float32" if lv.kind == "i" else (lv.fdtype or self.opts.dtype) if lv.kind == "f" else self.opts.dtype
         # a 16 bit value read in float32 sized vectors by the kernel being built (_same_width_loads)
         vec = 4 if lv.id in self.__dict__.get("_kernel_caps", ()) else 0
-        return K.Buffer(f"b{lv.id}", lv.shape or (1,), dtype, vec)   # a scalar is loaded as one element
+        # a channels last activation (LV.cl_store): its memory is [N, H, W, C] (ir.Buffer.cl)
+        cl = bool(lv.cl_store) and lv.shape is not None and len(lv.shape) == 4
+        return K.Buffer(f"b{lv.id}", lv.shape or (1,), dtype, vec, cl)   # a scalar is loaded as one element
+
+    def _recomp_of(self, members) -> set:
+        """Ids of the stored channels last values a kernel over ``members`` (the values whose
+        expressions it holds) computes again instead of loading (_cl_recompute): none in a
+        product's kernel (a convolution reads its operand from the buffer)."""
+        cands = self.__dict__.get("_recomp_cands") or set()
+        if not cands or any(m.contract for m in members):
+            return set()
+        return {a.id for m in members for a in m.args if a.id in cands}
+
+    def _recomp_in(self, roots, stored) -> set:
+        """The _recomp_of set of the kernel of ``roots`` over the stored values ``stored``."""
+        if not self.__dict__.get("_recomp_cands"):
+            return set()
+        members = list(roots)
+        for r in roots:
+            members += self.inlined(r, stored)
+        return self._recomp_of(members)
 
     def _caps_of(self, roots) -> set:
         caps = self.__dict__.get("vec_caps") or {}
@@ -1752,9 +1790,18 @@ class Lowering:
     def _expr(self, lv: LV, idx, mat, root: LV, pad, memo: Dict):
         if lv.const is not None:
             return kir.Const(bool(lv.const) if lv.kind == "b" else float(lv.const))
-        if lv.leaf or (lv.id in mat and lv is not root):
+        # a candidate of _cl_recompute is elementwise all the way down (sdims everywhere), so it
+        # may be computed at a reduction's split index too; a padded window read loads it
+        again = lv.id in self.__dict__.get("_recomp_now", ()) and lv is not root and pad is None
+        if lv.leaf or (lv.id in mat and lv is not root and not again):
             e = kir.Load(self.buffer(lv), tuple(idx) if lv.shape else (0,), pad)
             return K.ne(e, 0.0) if lv.kind == "b" else e
+        if again:
+            # a stored channels last value computed here from the operand this kernel loads
+            # anyway (_cl_recompute), rounded as its store rounds it
+            sub = set(mat) - {lv.id}
+            e = kir.as_expr(lv.fn(tuple(idx), lambda a, ix, pad=None: self.expr(a, ix, sub, root, pad, memo)))
+            return kir.rnd(e, lv.fdtype or self.opts.dtype) if self.is_16bit(lv) else e
         strided = any(isinstance(a, kir.Strided) for a in idx)
         if (pad is not None or strided) and lv.sdims is None:
             raise kir.IRError(f"internal: a strided read of {self.kernel_name(lv)}, which is not a buffer")
@@ -1813,7 +1860,9 @@ class Lowering:
         reduction as a loop over its taps in order (no Triton block reduction whose order could
         follow the loads, the concern of REORDERING), launches run with contraction of a * b + c
         off, and a float32 value inlined is the float32 number its buffer held (_keeps_rounding).
-        Only float32 values (no 16 bit rounding to redo), an elementwise chain of at most
+        A float32 or 16 bit value (each 16 bit value of the chain is rounded where it is computed,
+        rnd_inline, as its store rounded it: the mixed precision stem relu is 16 bit since
+        AutocastPolicy.cuda rounds the batch norm result), an elementwise chain of at most
         CHEAP_MAX_OPS ops over exactly one stored operand of the value's size (the others
         broadcast per channel), no product reader, not a program output; GPU only.
         TRUESTAR_FUSE_SKIP=winrecomp keeps the store."""
@@ -1845,12 +1894,13 @@ class Lowering:
             lv = self.lvs[lid]
             if not lv.strided_only or lv.leaf or lv.heavy or lv.contract or lv.must_mat or lv.kind != "f" \
                     or not lv.shape or lv.sdims is None or lid in finals \
-                    or (lv.fdtype or self.opts.dtype) != "float32":
+                    or ((lv.fdtype or self.opts.dtype) != "float32" and not self.is_16bit(lv)):
                 continue
             trial = mat - {lid}
             sub = [lv] + self.inlined(lv, trial)
-            if len(sub) > CHEAP_MAX_OPS or any(m.heavy or m.contract or m.kind != "f" or m.must_mat
-                                               for m in sub):
+            # a 16 bit chain holds the cast that rounds its batch norm result (CL_RECOMP_MAX_OPS)
+            most = CL_RECOMP_MAX_OPS if self.is_16bit(lv) else CHEAP_MAX_OPS
+            if len(sub) > most or any(m.heavy or m.contract or m.kind != "f" or m.must_mat for m in sub):
                 continue
             full = {a.id for m in sub for a in m.args
                     if (a.leaf or a.id in trial) and a.const is None and a.shape == lv.shape}
@@ -1859,6 +1909,10 @@ class Lowering:
             readers = kernel_readers(lv, trial)
             if not readers:
                 continue
+            # a 16 bit value of the chain is rounded where it is computed, as its store rounded it
+            rounded = [(m, m.rnd_inline) for m in sub if self.is_16bit(m)]
+            for m, _ in rounded:
+                m.rnd_inline = True
             self._padwrap.add(lid)
             self._verdicts = {}
             ok = True
@@ -1877,8 +1931,49 @@ class Lowering:
                 mat = trial
             else:
                 self._padwrap.discard(lid)
+                for m, was in rounded:
+                    m.rnd_inline = was
             self._verdicts = {}
         return mat
+
+    def _cl_recompute(self, mat) -> None:
+        """A 16 bit channels last activation (LV.cl_store) that a kernel loads next to the one
+        stored tensor it is computed from is computed again in that kernel instead of loaded
+        (``_recomp_cands``, read by ``expr``): resnet18's in block relu, whose backward mask the batch
+        norm backward needs, comes from the convolution output that kernel loads already, plus
+        per channel statistics. The kernel then loads no channels last buffer (a reducing kernel
+        that did would make runtime.cl_conflicts store it plain) and two bytes less per element.
+        The value is the expression its own kernel stores, rounded to 16 bits where the store
+        rounds (kir.rnd). GPU, mixed precision only; TRUESTAR_FUSE_SKIP=clrecomp loads it."""
+        self._recomp_cands = set()
+        if self.opts.device != "cuda" or not getattr(self.opts, "mixed", False) or self._skip("clrecomp"):
+            return
+        cands: set = set()
+        for lid in sorted(mat):
+            lv = self.lvs[lid]
+            if not lv.cl_store or lv.kind != "f" or lv.heavy or lv.contract or lv.leaf \
+                    or not self.is_16bit(lv) or not lv.shape or len(lv.shape) != 4:
+                continue
+            members = self.inlined(lv, mat)
+            if len(members) + 1 > CL_RECOMP_MAX_OPS or lv.sdims is None \
+                    or any(m.heavy or m.contract or m.kind != "f" or m.sdims is None for m in members):
+                continue
+            chan = (1, lv.shape[1], 1, 1)
+            full, ok = set(), True
+            for m in [lv] + members:
+                for a in m.args:
+                    if a.const is None and (a.leaf or a.id in mat):
+                        if a.shape == lv.shape:
+                            full.add(a.id)
+                        elif not (a.shape is not None and (tuple(a.shape) == chan or all(x == 1 for x in a.shape))):
+                            ok = False
+            if not ok or len(full) != 1:
+                continue
+            f = next(iter(full))
+            if self._bytes_per(self.lvs[f], lv) != 2:
+                continue
+            cands.add(lid)
+        self._recomp_cands = cands
 
     def _as_stored(self, lv: LV, e):
         """e, the expression of a float value inlined into another value's kernel, with the bits the
@@ -1914,10 +2009,12 @@ class Lowering:
             The kernel, with the rules of its build attached (``_with_rules``).
         """
         self._kernel_caps = self._caps_of([root])
+        self._recomp_now = self._recomp_in([root], mat)
         try:
             return self._kernel_for(root, mat)
         finally:
             self._kernel_caps = set()
+            self._recomp_now = set()
 
     def _kernel_for(self, root: LV, mat) -> Any:
         axes = tuple(K.axis(f"o{root.id}_{k}", s) for k, s in enumerate(root.shape))
@@ -1927,15 +2024,21 @@ class Lowering:
         if not axes:   # a scalar is computed as one element; the runtime drops the unit dim
             axes = (K.axis(f"o{root.id}_unit", 1),)
         dt = (root.fdtype or self.opts.dtype) if root.kind == "f" else self.opts.dtype
+        if root.cl_store and len(axes) == 4:
+            # stored [N, H, W, C]: the same expression at the same logical index, the store
+            # contiguous along the channels (runtime.PermKernelStep shows it as [N, C, H, W])
+            axes = (axes[0], axes[2], axes[3], axes[1])
         return _with_rules(K.kernel(self.kernel_name(root), [K.output(f"o{root.id}", axes, e, dt)]))
 
     def kernel_for_group(self, roots: Sequence[LV], stored, rows: Sequence[LV] = ()) -> Any:
         """One kernel writing every root of a group, with the capabilities of its roots and rows."""
         self._kernel_caps = self._caps_of(list(roots) + list(rows))
+        self._recomp_now = self._recomp_in(list(roots) + list(rows), stored)
         try:
             return self._kernel_for_group(roots, stored, rows)
         finally:
             self._kernel_caps = set()
+            self._recomp_now = set()
 
     def _kernel_for_group(self, roots: Sequence[LV], stored, rows: Sequence[LV] = ()) -> Any:
         """One kernel that writes every value of ``roots`` (``_output_groups``; the head last).
@@ -1949,6 +2052,10 @@ class Lowering:
         # scalars (the monitor's flag and sum of one length, _reduction_pairs) are computed as one
         # element over a unit axis, as kernel_for writes a scalar: the same tile program
         oaxes = axes or (K.axis(f"o{head.id}_unit", 1),)
+        if not rows and len(axes) == 4 and any(r.cl_store for r in roots) \
+                and all(tuple(r.shape) == tuple(head.shape) for r in roots):
+            # every member stored [N, H, W, C] (runtime.PermMultiKernelStep), as _kernel_for
+            oaxes = (axes[0], axes[2], axes[3], axes[1])
         outs = []
         for r in roots:
             e = self.expr(r, axes, stored, r)
@@ -2135,7 +2242,21 @@ class Lowering:
             if any(r.contract or (r.fdtype or self.opts.dtype) == "float64"
                    or any(m.contract for m in self.inlined(r, trial)) for r in readers):
                 continue
-            if len(readers) > 1 and not self._repeat_cost(lv, readers, trial):
+            if self._broadcast_rounding(lv, sub, trial):
+                continue
+            # a 16 bit relu backward read by one batch norm backward's input gradient and its first
+            # stage sums is _fold_inline's value: computed in their row program whatever its
+            # operands cost there, and stored under TRUESTAR_FUSE_SKIP=foldinline
+            # A channels last operand joins a reducing kernel only computed again there
+            # (_cl_recompute; a loaded one would make runtime.cl_conflicts store it plain), so
+            # with TRUESTAR_FUSE_SKIP=clrecomp such a value keeps the cost rule.
+            fold = self.opts.device == "cuda" and self.row_outputs_on() and self.is_16bit(lv) \
+                and lv.round_only and self._fold_readers(lv, readers) \
+                and not (self._skip("clrecomp") and any(
+                    a.cl_store for m in [lv] + sub for a in m.args if a.const is None and (a.leaf or a.id in trial)))
+            if fold and not self._fold_on():
+                continue
+            if len(readers) > 1 and not fold and not self._repeat_cost(lv, readers, trial):
                 continue
             caps = None
             if self._skip("reduce_inline") and any(r.heavy or any(m.heavy for m in self.inlined(r, trial))
@@ -2204,6 +2325,8 @@ class Lowering:
         a float32 load gets, so Triton lays the block out as for the float32 loads (the residual
         add of the encoder layer's 16 bit products into its LayerNorm statistics)."""
         mine = self._bytes_per(lv, lv)
+        if lv.kind == "f" and mine == 2 and not self._skip("reduce_same16"):
+            return self._same_width16(lv, readers, mat, trial)
         if lv.kind != "f" or mine != 4:
             return None
         for r in readers:
@@ -2233,6 +2356,85 @@ class Lowering:
                     return None
         return narrow
 
+    def _same_width16(self, lv: LV, readers: List[LV], mat, trial) -> Optional[set]:
+        """_same_width_loads for a 16 bit ``lv``: None when it may not join its reducing readers,
+        else an empty set. Every value it brings into a reader is loaded at its own shape and
+        width, 16 bits (broadcast per channel values aside), so each 16 bit load of the stored
+        ``lv`` is replaced by 16 bit loads of the same shape and Triton keeps the block layout,
+        and the order of its sums, of the reader that loaded ``lv``: a relu backward
+        ``where(r > 0, g, 0)`` inside its batch norm backward (resnet18, every row sum bit
+        for bit, tests/test_relu_bwd_inline.py). No reader may come to compute a reduction it
+        did not compute before, and no load may be a reduction's result.
+        TRUESTAR_FUSE_SKIP=reduce_same16 keeps the store."""
+        for r in readers:
+            had = {m.id for m in self.inlined(r, mat) if m.heavy}
+            if any(m.heavy and m.id not in had for m in self.inlined(r, trial)):
+                return None
+        members = [lv] + self.inlined(lv, trial)
+        if any(m.shape != lv.shape for m in members):
+            return None
+        for m in members:
+            for a in m.args:
+                if a.const is None and (a.leaf or a.id in trial):
+                    if a.heavy and not a.contract:
+                        return None
+                    w = self._bytes_per(a, lv)
+                    if w and (a.shape != lv.shape or w != 2 or a.kind != "f"):
+                        return None
+        return set()
+
+    _MOVES = ("reshape", "expand", "view", "unsqueeze", "squeeze", "permute")
+
+    def _broadcast_rounding(self, lv: LV, sub: List[LV], mat) -> bool:
+        """True when a 16 bit ``lv`` is arithmetic over operands that are all smaller than it,
+        broadcast up to its shape (a mean's gradient ``expand(g) * (1 / count)`` in 16 bits): its
+        rounding error is then one number repeated over every broadcast element. Stored, its
+        readers load the rounded value and their float64 checks start from it; rounded inside a
+        reader (rnd_inline), that repeated error lands in the reader's own check, where the bias
+        test reads it as a lean (TS960, kernel/verify.py) and refuses the step. So it stays
+        stored."""
+        if not self.is_16bit(lv) or not lv.shape:
+            return False
+        members = [lv] + list(sub)
+        if all(m.node is None or m.node.op in self._MOVES for m in members):
+            return False        # only moves elements: no rounding of its own
+        ops = [a for m in members for a in m.args if a.const is None and (a.leaf or a.id in mat)]
+        if not ops:
+            return False
+        def split(shape):
+            fixed, sym = 1, []
+            for d in shape:
+                if isinstance(d, int):
+                    fixed *= d
+                else:
+                    sym.append(str(d))
+            return fixed, sorted(sym)
+
+        pm = self.__dict__.get("_producer_map")
+        if pm is None:
+            pm = self._producer_map = {id(o): n for n in self.prog.nodes for o in n.outputs}
+
+        def expanded(a) -> bool:
+            """A stored view that repeats a smaller tensor (an expand, through moves)."""
+            v = a.value if a.leaf else None
+            for _ in range(8):
+                n = pm.get(id(v)) if v is not None else None
+                if n is None or n.op not in self._MOVES or not n.inputs:
+                    return False
+                if n.op == "expand":
+                    return True
+                v = n.inputs[0]
+            return False
+
+        mine, mine_sym = split(lv.shape)
+        for a in ops:
+            if a.shape is None or self._bytes_per(a, lv) == 0:
+                return False
+            n, sym = split(a.shape)
+            if not ((n < mine and set(sym) <= set(mine_sym)) or expanded(a)):
+                return False        # an operand as large as lv: its errors do not repeat
+        return True
+
     def _repeat_cost(self, lv: LV, readers: List[LV], mat) -> bool:
         """True when computing ``lv`` again in each of ``readers`` moves no more bytes than storing
         it once and loading it in each: per reader, the loads of its operands that reader does not
@@ -2245,6 +2447,12 @@ class Lowering:
         if len(ops) > 4:
             return False
         own = self._bytes_per(lv, lv)
+        if self.is_16bit(lv) and not self._skip("reduce_same16"):
+            # values over the rows of a reader of lv's shape (a batch norm backward's sums next to
+            # its input gradient) are computed in that reader's kernel (_row_groups): one reader
+            heads = [h for h in readers if h.shape is not None and tuple(h.shape) == tuple(lv.shape)]
+            if heads:
+                readers = [r for r in readers if r in heads or not any(row_drop(h.shape, r.shape) for h in heads)]
         store = own * (1 + len(readers))
         again = 0
         for r in readers:
@@ -2296,16 +2504,33 @@ class Lowering:
         number or the flag its buffer held (_keeps_rounding).
         TRUESTAR_FUSE_SKIP=normfold stores it as before. When the row program does not form after
         all, each reader computes the value itself: the same bits, one load more per reader.
-        TRUESTAR_FUSE_SKIP=foldinline stores it and keeps the row program."""
-        if not self.row_outputs_on() or self._skip("normfold") or self._skip("foldinline") \
-                or self.opts.device != "cuda":
+        TRUESTAR_FUSE_SKIP=foldinline stores it and keeps the row program.
+        A 16 bit relu backward (a 16 bit batch norm result, read through its cast to float32) is
+        stored only to round; _inline_rounded takes it into the same row program by the same rule
+        (_fold_readers), rounded there as its store rounded it."""
+        if not self._fold_on():
             return False
-        if lv.leaf or lv.kind not in "fb" or lv.heavy or lv.contract or lv.must_mat or lv.force_mat \
-                or lv.shape is None or len(lv.shape) < 3:
+        if lv.leaf or lv.kind not in "fb" or lv.heavy or lv.contract or lv.must_mat or lv.force_mat:
             return False
         if (lv.kind == "f" and (lv.fdtype or self.opts.dtype) != "float32") or (lv.kind == "b" and lv.need_true):
             return False        # a float32 value or a mask (the relu mask x > 0 the value reads)
         if any(m.heavy or m.contract for m in self.inlined(lv, mat)):
+            return False
+        if not self._fold_readers(lv, readers):
+            return False
+        return self._keeps_rounding(lv, readers)
+
+    def _fold_on(self) -> bool:
+        """Whether _fold_inline's rule runs: CUDA, row outputs on, neither TRUESTAR_FUSE_SKIP=normfold
+        nor foldinline."""
+        return self.row_outputs_on() and not self._skip("normfold") and not self._skip("foldinline") \
+            and self.opts.device == "cuda"
+
+    def _fold_readers(self, lv: LV, readers: List[LV]) -> bool:
+        """True when ``readers`` are one stored value D of ``lv``'s shape (rank 3 or more, not a
+        program output, no reduction) and first stage sums over the last two dims of that shape:
+        the kernels a batch norm backward's row program writes (_fold_inline)."""
+        if lv.shape is None or len(lv.shape) < 3:
             return False
         heads = [r for r in readers if r.value is not None]
         parts = [r for r in readers if r.value is None]
@@ -2316,9 +2541,7 @@ class Lowering:
         if d.kind != "f" or d.shape is None or tuple(d.shape) != tuple(lv.shape) or d.id in finals \
                 or d.heavy or d.contract:
             return False
-        if not all(r.kind == "f" and row_drop(d.shape, r.shape) == 2 and r.heavy for r in parts):
-            return False
-        return self._keeps_rounding(lv, readers)
+        return all(r.kind == "f" and row_drop(d.shape, r.shape) == 2 and r.heavy for r in parts)
 
     def _recomputable(self, lv: LV, readers: List[LV], mat) -> bool:
         """The one rule for computing a shared elementwise value again in each of its readers
@@ -2501,7 +2724,7 @@ class Lowering:
                 handlers.fallback(self, node, f"control flow region not compiled: {e}")
             return
         if op in KERNEL_FIRST_OPS and op in RULES and kinds[0] == "f" and len(node.outputs) == 1 \
-                and os.environ.get("TRUESTAR_KERNEL_CAT", "1") != "0" and self._try_rule(node) is None:
+                and KERNEL_CAT and self._try_rule(node) is None:
             return
         if op in VIEW_RULES and kinds[0] == "f" and len(node.outputs) == 1 and self._view_wanted(node) \
                 and self._try_rule(node, VIEW_RULES) is None:
@@ -2836,6 +3059,7 @@ class Lowering:
         mat = self._unmaterialize(mat, required)
         mat = self._inline_rounded(mat)
         mat = self._window_padded(mat)
+        self._cl_recompute(mat)
         carried: Dict[int, List[Node]] = {}   # virtual root id -> IR nodes whose work it holds
         specs = []
         groups = self._output_groups(mat)
@@ -2869,7 +3093,9 @@ class Lowering:
         for x, at in where.items():
             rowpos.setdefault(x, at)
         self._epilogue_readers(mat, groups, rowpos, runs_at, rowparts, rowonly)
+        self._bias_sums_in(mat, groups, rowparts, rowpos, rowonly, runs_at)
         self._update_bundles(mat, groups, rowpos, runs_at, rowparts, rowonly)
+        self._monitor_rows_in(mat, groups, rowparts, rowpos, rowonly, runs_at)
         absorbed = {x for head, (ids, _) in groups.items() for x in ids if x != head}
         absorbed |= {x for hs in rowparts.values() for x in hs} | {x for hs in rowonly.values() for x in hs}
         # kernels in the order they run: a row program that runs before its head's own position
@@ -2937,6 +3163,14 @@ class Lowering:
                 members = list(members.values())
                 if len(roots) == 1:
                     roots = None        # every other member is read inside the group only: inlined
+            have = {m.id for m in members}
+            for x in sorted(self._recomp_of(members)):
+                # a stored value this kernel computes again (_cl_recompute): its work and its
+                # operands are the kernel's too
+                for m in [self.lvs[x]] + self.inlined(self.lvs[x], stored):
+                    if m.id not in have:
+                        have.add(m.id)
+                        members.append(m)
             if lid in self._poolwin_heads:
                 # the winners' nodes (the pool's gradient) go to their reader's check (carried below)
                 mine = {m.id for m in [root] + self.inlined(root, stored)}
@@ -4943,6 +5177,258 @@ class Lowering:
                     head_of[x] = head
                 taken.update([gid] + list(ids))
                 break
+
+    def _bias_sums_in(self, mat, groups, rowparts, rowpos, rowonly, runs_at) -> None:
+        """Computes a linear layer's bias gradient in the kernel of its weight gradient, as one more
+        output per row, in place in ``rowparts``, ``rowpos`` and ``mat``.
+
+        The bias gradient is the sum of the output gradient G over every dim but the last
+        (grad_rules._linear), and the weight gradient is a product whose left factor P is G seen as
+        [out, rows] (a permute of G, or of G reshaped to [rows, out]): its K walks the same G over
+        the same rows. Alone, the sum read G again in kernels of its own (over a symbolic batch dim,
+        two: the rows of each batch entry, rounded to G's dtype, then the batch; tel at batch 32 x
+        256: 0.14 ms of such sums per step on an L40S).
+
+        A sum S over G joins the kernel of a product (a head of ``groups`` or a kernel of its own)
+        when
+
+        * S is the lowered value of a ``sum`` node over every dim of G but the last, G's last dim
+          is S's one dim, in no group and no row output;
+        * the product reads P, a permute of G (2 dims) or of a reshape of G to [rows, out];
+        * S read as the sum of P over its rows makes the product's kernel plan as a contraction
+          with that row sum (triton_backend._plan_rowsums): S is then the product of the left
+          factor with a column of ones, the same tensor core steps over K, in the same order, as
+          the product's own chain;
+        * every reader of S runs after the product's kernel.
+
+        S is then computed that way (its partial sums, read by nothing else, are no longer stored):
+        its bits are those of one float32 chain over all the rows, rounded once to S's dtype, not
+        those of its own kernels. That is a bits change of the fused steps only, checked against
+        float64 with S's own bound like every output. CUDA only, not in the cross vendor, policy
+        invariant or portable tensor core modes. TRUESTAR_FUSE_SKIP=wgradbias keeps them apart."""
+        if self._skip("wgradbias") or self.opts.device != "cuda" or not self.row_outputs_on() \
+                or self.opts.same_bits or self.opts.policy_invariant or self.opts.portable_tensor_cores:
+            return
+        head_of = {x: h for h, (ids, _) in groups.items() for x in ids}
+        taken = set(head_of) | set(groups)
+        taken |= {x for hs in rowparts.values() for x in hs} | {x for hs in rowonly.values() for x in hs}
+        taken |= set(rowparts) | set(rowonly)
+        finals = {self.vals[id(v)].id for v in self.prog.outputs if id(v) in self.vals}
+        reads = {lid: self._reads(self.lvs[lid], mat) for lid in mat}
+        kreaders: Dict[int, List[int]] = {}
+        for lid in sorted(mat):
+            for a in reads[lid]:
+                kreaders.setdefault(a, []).append(lid)
+        pm = self.__dict__.get("_producer_map")
+        if pm is None:
+            pm = self._producer_map = {id(o): n for n in self.prog.nodes for o in n.outputs}
+
+        def at(x: int) -> float:
+            """The position the step that writes ``x`` runs at (as in _epilogue_readers)."""
+            if self.lvs[x].leaf:
+                return self.lvs[x].pos
+            h = head_of.get(x)
+            if h is not None:
+                return rowpos.get(h, self.lvs[h].pos)
+            return runs_at.get(x, rowpos.get(x, self.lvs[x].pos))
+
+        def left_view(lv: LV, gval) -> bool:
+            """Whether leaf ``lv`` is G as [out, rows]: a permute of G (2 dims) or of G reshaped."""
+            n = pm.get(id(lv.value)) if lv.leaf and lv.value is not None else None
+            if n is None or n.op != "permute" or list(n.attrs.get("dims", ())) != [1, 0]:
+                return False
+            src = n.inputs[0]
+            if src is gval:
+                return gval.type.rank == 2
+            r = pm.get(id(src))
+            return r is not None and r.op == "reshape" and r.inputs[0] is gval and src.type.rank == 2
+
+        def inner(lv: LV, g_lv: LV) -> Optional[List[int]]:
+            """The stored partial sums of S's chain down to G (each read by the chain alone), or
+            None when a value of the chain is read elsewhere."""
+            chain, out, seen, todo = {lv.id}, [], set(), list(lv.args)
+            while todo:
+                a = todo.pop(0)
+                if a.id in seen or a.leaf or a is g_lv:
+                    continue
+                seen.add(a.id)
+                if a.id in mat:
+                    if a.id in finals or a.id in taken or a.need_pos != math.inf                             or not set(kreaders.get(a.id, [])) <= chain:
+                        return None
+                    out.append(a.id)
+                    chain.add(a.id)
+                todo.extend(a.args)
+            return out
+
+        prods = [g for g in sorted(mat) if self.lvs[g].contract and self.lvs[g].kind == "f"
+                 and self.lvs[g].shape is not None and len(self.lvs[g].shape) == 2]
+        for sid in sorted(mat):
+            s = self.lvs[sid]
+            n = s.node
+            if sid in taken or s.leaf or s.kind != "f" or n is None or n.op != "sum" or s.shape is None \
+                    or len(s.shape) != 1 or id(n.output) not in self.vals or self.vals[id(n.output)] is not s:
+                continue
+            gval = n.inputs[0]
+            if gval is None or gval.type.rank < 2 or n.attrs.get("keepdim") \
+                    or sorted(n.attrs.get("dims") or ()) != list(range(gval.type.rank - 1)):
+                continue
+            g_lv = self.vals.get(id(gval))
+            if g_lv is None or g_lv.shape is None or g_lv.shape[-1] != s.shape[0]:
+                continue
+            parts = inner(s, g_lv)
+            if parts is None:
+                continue
+            for gid in prods:
+                g = self.lvs[gid]
+                views = [a for a in reads[gid] if left_view(self.lvs[a], gval)]
+                if g.shape[0] != s.shape[0] or len(views) != 1:
+                    continue
+                pv = self.lvs[views[0]]
+                h = head_of.get(gid, gid)
+                if h in rowparts or h in rowonly or (h in taken and h not in groups):
+                    continue
+                hpos = at(h)
+                if s.need_pos <= hpos or pv.pos >= hpos or not all(at(r) > hpos for r in kreaders.get(sid, ())):
+                    continue
+                ids, outs = groups.get(h, ([h], [h]))
+                if gid not in ids:
+                    continue
+                rows = pv.shape[1]
+                old = (s.fn, s.args, s.sdims)
+
+                def fn(idx, lo, pv=pv, rows=rows, lid=sid):
+                    r = K.axis(f"r{lid}", rows)
+                    return kir.Reduce("sum", r, _num(lo(pv, (idx[0], r)), pv.kind))
+
+                s.fn, s.args, s.sdims = fn, (pv,), None
+                ok = False
+                try:
+                    k = self.kernel_for_group([self.lvs[x] for x in outs], set(mat) - set(ids) - {sid} - set(parts), [s])
+                    p = gpu_plan(kir.canonicalize(k)[0])
+                    ok = p.kind == "contraction" and bool(getattr(p, "rsums", ()))
+                except (kir.IRError, NotLowerable, Unschedulable):
+                    ok = False
+                if not ok:
+                    s.fn, s.args, s.sdims = old
+                    continue
+                for x in parts:
+                    mat.discard(x)
+                rowparts[h] = [sid]
+                rowpos[h] = hpos
+                runs_at[sid] = hpos
+                taken.add(sid)
+                break
+
+    def _monitor_rows_in(self, mat, groups, rowparts, rowpos, rowonly, runs_at) -> None:
+        """Computes a weight gradient's row reductions (the monitor's row sums of squares and row
+        flags, train/optim.py ``monitor``) in the kernel that computes the gradient and applies its
+        update (``_wgrad_groups``), in place in ``groups``, ``rowparts``, ``rowpos`` and ``runs_at``.
+
+        Alone, each such row value had a kernel of its own (with its sibling, ``_sibling_pairs``)
+        that read the gradient back, and the gradient was stored only for it: on an L40S the
+        4096 x 4096 bfloat16 gradient of the S1 MLP is 32 MiB written and read again per step.
+
+        A set of row values R joins the kernel of a weight gradient head H when
+
+        * every value of R is a stored value with one entry per row of the gradient G (G's first
+          dim), it reads no stored value but G, and it is in no group but a pair of values of R;
+        * every reader of a value of R runs after H's kernel;
+        * G has at least RFOLD_MIN_ELEMS elements (the fold runs one program along K);
+        * H's kernel with R as row outputs plans as a contraction with folded row reductions
+          (triton_backend._plan_rowfold): each tile reduces its block over fixed chunks of
+          RFOLD_CHUNK columns by a pairwise tree, and ``kern_rowfold`` adds a row's chunks in order.
+
+        G is then no longer stored when nothing else reads it. The values of R are those of the
+        reduction in that fixed order (a bits change of the fused steps, checked against float64
+        with each output's own bound). CUDA only, not in the cross vendor, policy invariant or
+        portable tensor core modes. TRUESTAR_FUSE_SKIP=monitorfold keeps them apart."""
+        if self._skip("monitorfold") or self.opts.device != "cuda" or not self.row_outputs_on() \
+                or self.opts.same_bits or self.opts.policy_invariant or self.opts.portable_tensor_cores \
+                or not self.wgrad_heads:
+            return
+        finals = {self.vals[id(v)].id for v in self.prog.outputs if id(v) in self.vals}
+        reads = {lid: self._reads(self.lvs[lid], mat) for lid in mat}
+        kreaders: Dict[int, List[int]] = {}
+        for lid in sorted(mat):
+            for a in reads[lid]:
+                kreaders.setdefault(a, []).append(lid)
+        head_of = {x: h for h, (ids, _) in groups.items() for x in ids}
+        inrows = {x for hs in rowparts.values() for x in hs} | {x for hs in rowonly.values() for x in hs}
+        inrows |= set(rowonly)
+
+        def at(x: int) -> float:
+            h = head_of.get(x)
+            if h is not None:
+                return rowpos.get(h, self.lvs[h].pos)
+            return runs_at.get(x, rowpos.get(x, self.lvs[x].pos))
+
+        for h in sorted(self.wgrad_heads):
+            if h not in groups or h in rowonly:
+                continue
+            have = list(rowparts.get(h, ()))       # row outputs the kernel already stores (its bias sums)
+            ids, outs = groups[h]
+            prods = [x for x in ids if self.lvs[x].contract and self.lvs[x].kind == "f"
+                     and self.lvs[x].shape is not None and len(self.lvs[x].shape) == 2]
+            if len(prods) != 1:
+                continue
+            gid = prods[0]
+            g = self.lvs[gid]
+            if not all(isinstance(d, int) for d in g.shape) or g.shape[0] * g.shape[1] < RFOLD_MIN_ELEMS:
+                continue
+            hpos = at(h)
+            cands = []
+            for sid in kreaders.get(gid, ()):
+                sv = self.lvs[sid]
+                if sid in ids or sid in inrows or sid in finals or sv.shape is None \
+                        or tuple(sv.shape) != (g.shape[0],) or set(reads[sid]) != {gid} \
+                        or sv.need_pos <= hpos:
+                    continue
+                if not all(at(r) > hpos for r in kreaders.get(sid, ())):
+                    continue
+                cands.append(sid)
+            if not cands:
+                continue
+            # the groups the candidates are in (a flag and a sum of squares paired, or bundled with the
+            # rows of other gradients of the same shape): every member is stored, and the members
+            # left keep their group at its position
+            pairs = {head_of[c] for c in cands if c in head_of}
+            if any(groups[q][0] != groups[q][1] for q in pairs):
+                continue
+            others = [r for r in kreaders.get(gid, ()) if r not in ids and r not in cands]
+            keep_g = bool(others) or gid in finals or g.need_pos < math.inf
+            new_outs = [x for x in outs if x != gid or keep_g]
+            rows = [self.lvs[c] for c in have + sorted(cands)]
+            try:
+                k = self.kernel_for_group([self.lvs[x] for x in new_outs],
+                                          set(mat) - set(ids) - set(cands) - set(have), rows)
+                p = gpu_plan(kir.canonicalize(k)[0])
+                ok = p.kind == "contraction" and len(getattr(p, "rfold", ())) == len(cands)
+            except (kir.IRError, NotLowerable, Unschedulable):
+                ok = False
+            if not ok:
+                continue
+            for q in pairs:
+                rest = [x for x in groups.pop(q)[0] if x not in cands]
+                qpos = rowpos.pop(q, None)
+                if len(rest) > 1:
+                    groups[rest[-1]] = (rest, list(rest))
+                    if qpos is not None:
+                        rowpos[rest[-1]] = qpos
+                    for x in rest:
+                        head_of[x] = rest[-1]
+                else:
+                    for x in rest:
+                        head_of.pop(x, None)
+                        if qpos is not None:
+                            runs_at[x] = qpos
+            groups[h] = (list(ids), new_outs)
+            rowparts[h] = have + sorted(cands)
+            rowpos[h] = rowpos.get(h, hpos)
+            for c in cands:
+                runs_at[c] = hpos
+                head_of.pop(c, None)
+            inrows |= set(cands) | {h}
+
     def conv_tails_on(self) -> bool:
         """An optimizer update reading a native convolution weight gradient runs right after it, so
         the gradient step can apply it in its last pass (_wgrad_groups, runtime.ConvGradStep);
@@ -4962,6 +5448,29 @@ class Lowering:
         except (kir.IRError, NotLowerable, Unschedulable):
             return False
         return momentum_pattern(k, f"b{gid}") is not None
+
+    def _old_copy(self, lq: LV) -> Optional[int]:
+        """The program input a training step's new 16 bit weight copy replaces (train/step.py
+        _weight_copies: the output ``<param>_lowp_new`` of the cast marked WEIGHT_COPY_SOURCE
+        replaces the input ``<param>.lowp``), as a lowered value id, or None. The kernel that stores
+        the new copy may write it over the old one's buffer when no step reads the old copy after it
+        (memory.schedule ``into``): the carried copy then keeps its address from step to step, as the
+        params and moments do, and a captured step needs no copy back for it (train/compiled.py)."""
+        from .runtime import WEIGHT_COPY_SOURCE
+        node = lq.node
+        if node is None or node.op != "cast" or node.source != WEIGHT_COPY_SOURCE or lq.value is None:
+            return None
+        name = lq.value.name
+        if not name.endswith("_lowp_new"):
+            return None
+        want = name[:-len("_lowp_new")] + ".lowp"
+        for v in self.prog.inputs:
+            if v.name == want:
+                old = self.vals.get(id(v))
+                if old is not None and old.leaf and tuple(old.shape) == tuple(lq.shape) and old.kind == "f" \
+                        and (old.fdtype or self.opts.dtype) == (lq.fdtype or self.opts.dtype):
+                    return old.id
+        return None
 
     def _wgrad_groups(self, mat, groups, busy=frozenset(), runs_at=None):
         """(groups, positions): ``_output_groups``'s groups, where an update that reads a weight

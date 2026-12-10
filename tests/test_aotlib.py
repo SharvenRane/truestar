@@ -65,7 +65,7 @@ def lib_key(d):
     return aotlib.key(src(128), target, dict(opts, extern_libs=(("libdevice", str(tmp / d / "libdevice.10.bc")),)), env)
 moved = lib_key("a") is not None and lib_key("a") == lib_key("b")
 changed = lib_key("a") != lib_key("c")
-entry = lib + "/" + aotlib.key(src(128), target, opts, env)
+entry = str(aotlib.stack_dir(target) / aotlib.key(src(128), target, opts, env))
 cubin = next(f for f in os.listdir(entry) if f.endswith(".cubin"))
 good = Path(entry, cubin).read_bytes()
 Path(entry, cubin).write_bytes(good[:-16] + bytes(16))     # a corrupt shipped file
@@ -104,7 +104,9 @@ def test_the_shipped_library_is_package_data():
     import tomllib
     with open(os.path.join(ROOT, "pyproject.toml"), "rb") as f:
         data = tomllib.load(f)["tool"]["setuptools"]["package-data"]
-    assert "aotlib/*/*" in data["truestar.kernel"] and "shipped/*" in data["truestar.lumen"]
+    # one directory per stack: kernel/aotlib/<stack>/<key>/<file>, lumen/shipped/<stack>/<cubin>
+    assert {"aotlib/*/*", "aotlib/*/*/*"} <= set(data["truestar.kernel"])
+    assert {"shipped/*", "shipped/*/*"} <= set(data["truestar.lumen"])
 
 
 def _has_gpu():
@@ -178,6 +180,12 @@ def test_shipped_lumen_validations_and_cubins_stand_in_for_the_build(tmp_path, m
     info = gemm.validated(PTX, "test-check", lambda: {"proved": 1})
     image, ainfo = gemm.assemble(PTX, "sm_89")
     assert info == {"proved": 1}
+    # the cubin goes to this stack's directory, the validation (no stack changes it) beside them
+    rec = tmp_path / "rec" / "lumen"
+    sub = gemm._stack_sub("sm_89")
+    assert sub == f"ptxas-{gemm.ptxas()[1]}_sm_89"
+    assert sorted(f[-5:] for f in os.listdir(rec / sub)) == [".json", "cubin"]
+    assert [f[:2] for f in os.listdir(rec) if os.path.isfile(rec / f)] == ["v_"]
     monkeypatch.delenv("TRUESTAR_AOT_RECORD")
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "c2"))      # a new, empty cache
     monkeypatch.setattr(gemm, "SHIPPED", str(tmp_path / "rec" / "lumen"))
@@ -190,6 +198,9 @@ def test_shipped_lumen_validations_and_cubins_stand_in_for_the_build(tmp_path, m
     assert gemm.assemble(PTX, "sm_89") == (image, ainfo)
     with pytest.raises(AssertionError):
         gemm.validated(PTX, "another-check", refuse)              # another check: not shipped
+    monkeypatch.setattr(gemm, "_stack_sub", lambda arch: "ptxas-0.0.1_sm_89")
+    with pytest.raises(AssertionError, match="ptxas ran"):
+        gemm.assemble(PTX, "sm_89")                                # another stack's cubins: not read
     monkeypatch.setenv("TRUESTAR_AOT", "0")
     monkeypatch.setenv("TRUESTAR_CACHE_DIR", str(tmp_path / "c3"))
     with pytest.raises(AssertionError):

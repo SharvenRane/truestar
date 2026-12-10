@@ -882,10 +882,15 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         raise VerificationError("\n".join(lines), checks)
 
     from .. import __version__
-    from .probe import make_probe
-    probe, probe_record = make_probe(shipped, ordered, batch_slicable=dynamic_batch)
+    from .probe import make_probes
+    # one probe per checked size (the example, the second batch, each named dim at its second size),
+    # in torch's input order like the artifact's inputs
+    probe_sets = [("example", ordered)] + [
+        (label, pytree.match(in_spec, _call_tree(*pytree.unflatten(call_spec, inputs)), _is_tensor))
+        for label, inputs in check_sets[1:]]
+    probes, probe_record = make_probes(shipped, probe_sets, batch_slicable=dynamic_batch)
     warnings = sorted({f"{c['name']}: {c['weak']}" for c in checks if c["weak"]}) + branch_warnings
-    if probe is None:
+    if not probes:
         warnings.append(f"no device probe stored: {probe_record['reason']}; load(..., verify_device=True) is "
                         "not available for this file")
     evidence = {
@@ -910,7 +915,7 @@ def export(model: torch.nn.Module, args: Any, output: Optional[str] = None, *, k
         "python_version": platform.python_version(),
         "created_utc": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat(),
     }
-    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, [probe] if probe else None)
+    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, probes or None)
     if serialize.loads(artifact, verify=False).program_hash != phash:
         raise ExportError("internal error: the artifact's program hash changed after verification", INTEGRITY)
     path = None

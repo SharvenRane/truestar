@@ -152,7 +152,10 @@ def _bound_steps(cp):
             into_bound += any(getattr(L, "into", None) for L in Ls)
         elif isinstance(st, MultiKernelStep):
             multi += 1
-            multi_bound += any(getattr(L, "go", None) is not None for L in Ls)
+            # a step that writes a weight copy over the old copy launches through its bound target
+            # launch (kernel/compiler.py _bind_targets, kept in L.into), never through L.go
+            multi_bound += any(getattr(L, "go", None) is not None
+                               or any(callable(v) for v in (getattr(L, "into", None) or {}).values()) for L in Ls)
     return into, into_bound, multi, multi_bound
 
 
@@ -305,6 +308,21 @@ def test_direct_launch_on_triton_3_8_unless_its_sanitizer_is_on(monkeypatch):
     assert _direct_with(monkeypatch, "3.8.0", Gsan()) is None
 
 
+def test_direct_launch_on_triton_3_9_unless_its_sanitizer_is_on(monkeypatch):
+    """Fails before (3.9.0 was not in DIRECT_LAUNCH_VERSIONS: every launch of the torch 2.15 stack
+    took the launcher's call, a DirectLaunchOff warning and the L40S plain step over its bar): Triton
+    3.9.0's launcher issues 3.8.0's C launch when it has no scratch and its sanitizer is off."""
+    from truestar.kernel import compiler as KC
+    assert "3.9.0" in KC.DIRECT_LAUNCH_VERSIONS
+    got = _direct_with(monkeypatch, "3.9.0", _FakeRun())
+    assert got is not None and len(got) == 5
+
+    class Gsan(_FakeRun):
+        gsan_enabled = True
+    Gsan.__name__ = "CudaLauncher"
+    assert _direct_with(monkeypatch, "3.9.0", Gsan()) is None
+
+
 @gpu
 def test_llama_plain_steps_keep_the_bits_of_the_unbound_launches():
     """The bench Llama (fused cross entropy head, attention, in place AdamW): four plain steps on the
@@ -341,3 +359,42 @@ def test_llama_plain_step_python_calls_stay_under_the_bar():
     n_py, _, per = _count_one_step(cs, x, y, 1e-3)
     n_steps = len(cs.cp.plan._ops)
     assert n_py <= LLAMA_PY_CALLS_PER_STEP * n_steps, (n_py, n_steps, per.most_common(12))
+
+
+AFTER_NATIVE = r'''
+import json, os, sys
+import torch
+sys.path.insert(0, sys.argv[1])
+import test_plain_step_host as H
+from truestar.runtime import cuda, triton_launch as TL
+drv = TL.install_driver()                     # what a torch free launch test leaves in its process
+torch.zeros(1, device="cuda")
+s = cuda.device(0).stream()
+with TL.use_stream(s):
+    inside = drv.get_current_stream(0) == s.handle
+cs, x, y = H._steady("f32-adamw")
+n_py, _, per = H._count_one_step(cs, x, y, 1e-3)
+print(json.dumps({"inside": inside, "n_py": n_py, "steps": len(cs.cp.plan._ops),
+                  "raw": drv.get_current_stream is torch._C._cuda_getCurrentRawStream,
+                  "same": drv.get_current_stream(0) == torch.cuda.current_stream(0).cuda_stream,
+                  "top": per.most_common(6)}))
+'''
+
+
+@gpu
+def test_a_plain_step_after_a_torch_free_launch_stays_under_the_bar():
+    """Fails before (A10G suite: the torch free driver a native launch test installed stayed active
+    for the process, and its current stream answer added Python calls to every later launch, 702 for
+    24 plan steps): once torch's CUDA is initialized and no use_stream block is open, the installed
+    driver answers with torch's own raw stream getter, as Triton's driver does; inside a block it
+    still answers the block's stream."""
+    import json
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(here), "src"))
+    r = subprocess.run([sys.executable, "-c", AFTER_NATIVE, here], capture_output=True, text=True, env=env,
+                       timeout=600)
+    assert r.returncode == 0, r.stderr[-3000:]
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    assert got["inside"] and got["raw"] and got["same"], got
+    assert got["n_py"] <= PY_CALLS_PER_STEP * got["steps"], got

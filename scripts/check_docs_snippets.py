@@ -14,7 +14,7 @@ examples/, so relative example paths resolve and nothing lands in the checkout):
   ``record`` then ``diff`` or ``export`` then ``run`` work. An exit code of 0 or 1 without a Python
   traceback counts as running, since 1 is how a check reports the finding an example demonstrates.
 * the code cells of examples/notebooks/*.ipynb, as one script (``%%writefile`` becomes a file write).
-* the pages in PAGE_SCRIPTS (docs/PORTING.md and docs/tutorials/): every block of the page, in order,
+* the pages in PAGE_SCRIPTS (docs/PORTING.md, docs/MIGRATING.md and docs/tutorials/): every block of the page, in order,
   as one script, which must exit 0. These pages are tutorials, so a block may not lean on a name the
   reader supplies.
 * the shell commands of the pages in SHELL_PAGES (README.md, docs/GETTING_STARTED.md,
@@ -96,6 +96,9 @@ SKIP = [
      "tests/test_export.py"),
     ("docs/EXPORT.md", "--dynamic extras.mask:1=T", "schematic",
      "the reader's model taking x and a dict with a mask; the Python form is tested in tests/test_export.py"),
+    ("docs/EXPORT.md", "--dynamic input:1=T", "schematic",
+     "the reader's sequence model whose input argument is named input; the C and ONNX forms of a named dim beyond "
+     "the batch are tested in tests/test_export_c.py"),
     ("docs/EXPORT.md", "--executor cuda --verify-device", "gpu", "runs the artifact on a CUDA device"),
     ("docs/EXPORT.md", "--runtime ort:cuda", "gpu", "runs the written file in ONNX Runtime on CUDA"),
     ("docs/RECORD_DIFF.md", "--backend cuda --ops all", "gpu", "records on a CUDA device"),
@@ -242,7 +245,7 @@ def notebook_script(path):
 
 # Pages whose Python blocks are one program, run top to bottom as one script that must pass: no
 # fragments, no sketches, nothing the reader supplies (tests/test_tutorials.py).
-PAGE_SCRIPTS = ("docs/PORTING.md", "docs/tutorials/")
+PAGE_SCRIPTS = ("docs/PORTING.md", "docs/MIGRATING.md", "docs/tutorials/")
 
 
 # Pages whose shell commands run, in order, in one directory (see the module docstring). The value is
@@ -299,7 +302,9 @@ from truestar.interop.safetensors import save_file
 a = {"x": torch.ones(4), "y": torch.arange(4.0)}
 b = {"x": torch.ones(4), "y": torch.arange(4.0) + 1e-6}
 save_file(a, "run_a.safetensors"); save_file(b, "run_b.safetensors")
-torch.save(a, "a.pt"); torch.save(b, "b.pt"); torch.save({k: v.double() for k, v in a.items()}, "ref64.pt")
+save_file(a, "a.safetensors"); save_file(b, "b.safetensors")
+save_file({k: v.double() for k, v in a.items()}, "ref64.safetensors")
+torch.save(a, "old_a.pt"); torch.save(b, "old_b.pt")   # pickle dumps of a trusted run, read with --allow-pickle
 open("trainer.jsonl", "w").write(json.dumps({"tokens": [1, 2], "logprobs": [-0.5, -1.0]}) + "\n")
 open("sampler.jsonl", "w").write(json.dumps({"tokens": [1, 2], "logprobs": [-0.5, -1.25]}) + "\n")
 '''

@@ -48,6 +48,7 @@ import pickle
 import random
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -138,6 +139,34 @@ def _bytes_of(tensors: List[torch.Tensor]) -> List[memoryview]:
 
 _COPY_STREAMS: dict = {}   # (device, purpose) -> the stream the digests copy to the host on
 _HASH_CHUNK = 1 << 24      # bytes per copy of a streamed digest
+
+
+# torch.utils.deterministic.fill_uninitialized_memory is one setting for the whole process. Steps that run
+# at the same time in several threads share one save and restore: the first to start saves the caller's
+# value and turns the fill off, the last to finish puts the saved value back, so overlapping steps never
+# leave the setting off (a per step save and restore would: A saves on, B saves off, A restores on, B
+# restores off). While a step runs, torch work in other threads of the process also runs without the fill.
+_FILL_LOCK = threading.Lock()
+_FILL_STATE = {"depth": 0, "saved": None}
+
+
+@contextlib.contextmanager
+def _fill_scope(fill: bool):
+    import torch.utils.deterministic as det
+
+    with _FILL_LOCK:
+        if _FILL_STATE["depth"] == 0:
+            _FILL_STATE["saved"] = det.fill_uninitialized_memory
+        _FILL_STATE["depth"] += 1
+        det.fill_uninitialized_memory = bool(fill) and bool(_FILL_STATE["saved"])
+    try:
+        yield
+    finally:
+        with _FILL_LOCK:
+            _FILL_STATE["depth"] -= 1
+            if _FILL_STATE["depth"] == 0:
+                det.fill_uninitialized_memory = _FILL_STATE["saved"]
+                _FILL_STATE["saved"] = None
 
 
 def _hash_streamed(h: Any, tensors: List[torch.Tensor], prefixes: Optional[List[bytes]] = None,
@@ -464,10 +493,22 @@ class ExactDataParallel:
         buf[st:st + 1].copy_(loss.detach().to(grid.device).reshape(1))  # the copy before the widening (MPS)
         return buf
 
+    # torch.utils.deterministic.fill_uninitialized_memory during a step. With deterministic algorithms on,
+    # torch fills every new tensor (NaN, or the integer max) before its kernel writes it, unless this flag
+    # is off; every kernel of the step writes all of its output, so the fill never reaches a value. It
+    # cost 7.1 of a 150 ms W = 4 step on 4 T4 (about 260 fills per step, most in the unit's backward). The
+    # caller's setting is restored after the step (_fill_scope: one save for steps that overlap in threads).
+    # True keeps the caller's setting inside the step too
+    FILL_UNINITIALIZED = False
+
     def step(self, global_batch: Any) -> StepResult:
         """One optimizer step on ``global_batch`` (a tensor, or a tuple, list or dict of tensors with the
         batch on dim 0; every rank passes the same global batch). A refusal (TS1940, TS1945) leaves the
         parameters, the optimizer state and the step counter as they were, on every rank together."""
+        with _fill_scope(self.FILL_UNINITIALIZED):
+            return self._step(global_batch)
+
+    def _step(self, global_batch: Any) -> StepResult:
         rows: List[int] = []
         _batch_rows(global_batch, rows)
         if not rows:

@@ -12,6 +12,8 @@ truestar.models: Hugging Face decoder checkpoints built natively (docs/MODELS.md
     logits = lm(ids, mask=attention_mask)                # a padded batch
     out = lm.generate(ids, 16)                           # greedy, through the KV cache
     lm = models.from_hf(hf_model)                        # a transformers model already in memory
+    lm = models.from_gguf("model.Q4_K_M.gguf")          # a llama.cpp / Ollama file, one way (docs/IMPORT.md)
+    lm = models.from_mlx("path/to/mlx_folder")           # an mlx_lm folder, one way (docs/IMPORT.md)
 
 Families: Llama (incl. Llama 3 rope scaling), Mistral, Qwen2, Qwen3, Phi 3 (incl. LongRoPE), Gemma 2,
 Gemma 3 (text, and the text model of a multimodal folder), and the mixture of experts families
@@ -19,7 +21,7 @@ Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE, DeepSeek V3. Rope scaling: linear, llama3,
 Only local folders are read; nothing is downloaded (TS1397).
 ```
 
-32 public names, 32 with a docstring.
+35 public names, 35 with a docstring.
 
 | name | kind | first line |
 |---|---|---|
@@ -50,6 +52,9 @@ Only local folders are read; nothing is downloaded (TS1397).
 | [`from_hf`](#from_hf) | function | The native model of a transformers model object in memory: its ``config`` read as |
 | [`from_pretrained`](#from_pretrained) | function | Build the native model of a local Hugging Face folder. |
 | [`name_map`](#name_map) | function | Checkpoint name -> [(tree path, cut)]. A fused or stacked tensor maps to several leaves, each |
+| [`from_gguf`](#from_gguf) | function | Build the native model of a GGUF file (llama.cpp, Ollama): llama, qwen2 and qwen3 architectures. |
+| [`from_mlx`](#from_mlx) | function | Build the native model of an MLX folder (``mlx_lm.convert`` output, quantized or not). |
+| [`import_to_folder`](#import_to_folder) | function | Import a GGUF file or MLX folder and write the folder ``from_pretrained`` reads (config.json and |
 | [`PretrainedLM`](#pretrainedlm) | class | ``lm(ids)`` gives the logits [B, T, vocab] of int64 ids [B, T]; ``lm.init_cache(B, S)`` and |
 | [`check_mask`](#check_mask) | function | A [batch, length] 0/1 (or bool) mask as bool; TS1399 for a wrong shape, other values or a |
 | [`masked_functions`](#masked_functions) | function | (prefill, decode) for padded batches: ``valid`` bool [B, S] marks real key slots, ``rpos`` |
@@ -1028,7 +1033,7 @@ Returns:
 
 ## LoadInfo
 
-class: `LoadInfo(source, family, dtype, tensors=0, bytes=0, shards=1, zero_copy=0, cast=<_HAS_DEFAULT_FACTORY_CLASS>, ignored=<_HAS_DEFAULT_FACTORY_CLASS>, vision=<_HAS_DEFAULT_FACTORY_CLASS>, seconds=0.0, quant='', quant_issues=<_HAS_DEFAULT_FACTORY_CLASS>, load_check=<_HAS_DEFAULT_FACTORY_CLASS>)`
+class: `LoadInfo(source, family, dtype, tensors=0, bytes=0, shards=1, zero_copy=0, cast=<_HAS_DEFAULT_FACTORY_CLASS>, ignored=<_HAS_DEFAULT_FACTORY_CLASS>, vision=<_HAS_DEFAULT_FACTORY_CLASS>, seconds=0.0, quant='', quant_issues=<_HAS_DEFAULT_FACTORY_CLASS>, load_check=<_HAS_DEFAULT_FACTORY_CLASS>, imported=<_HAS_DEFAULT_FACTORY_CLASS>)`
 
 ```text
 What the load did: the source, counts, conversions (TS1396) and ignored names.
@@ -1050,6 +1055,8 @@ Args:
     load_check: the float64 check after the load (``truestar.interop.safeload.LoadCheck.as_dict()``:
         file sha256, tensors and values compared, non finite tensors, seconds), a dict, default empty
         (the check was off).
+    imported: what a GGUF or MLX import read (``truestar.models.from_gguf``, ``from_mlx``: "format",
+        "dequantized" tensor count and the reader's report), a dict, default empty (not an import).
 ```
 
 ### LoadInfo.findings
@@ -1061,7 +1068,8 @@ The load's notices as report entries.
 
 Returns:
     list of {"code", "severity", "message"} dicts: TS1396 when weights were converted from the stored
-    dtype, TS1520 when vision tensors were left out, and the codes of the quantized import findings.
+    dtype, TS1520 when vision tensors were left out, the codes of the quantized import findings, and
+    TS2345 when a GGUF or MLX import dequantized weights.
 ```
 
 ## build_model
@@ -1104,7 +1112,7 @@ Raises:
 
 ## from_pretrained
 
-function: `from_pretrained(path, *, dtype=None, executor=None, check=True)`
+function: `from_pretrained(path, *, dtype=None, executor=None, check=True, allow_pickle=False, dequantize=False)`
 
 ```text
 Build the native model of a local Hugging Face folder.
@@ -1119,6 +1127,11 @@ The folder is what ``save_pretrained`` writes: ``config.json`` and the weights a
 ``.safetensors`` file. Every tensor is checked against the native model before anything is kept:
 a missing, unexpected or misshapen tensor refuses the whole load (docs/MODELS.md).
 
+Safetensors first: when the folder holds safetensors weights, those are read and any pickle
+weights beside them (``pytorch_model.bin``) are never opened. A folder with only pickle weights is
+refused (TS1980) unless ``allow_pickle=True`` opts in for a folder you trust: each pickle file is then
+read by ``truestar.interop.safeload`` in a separate process and checked like a safetensors file.
+
 Args:
     path: a local folder (str or path like).
     dtype: keyword, "f64", "f32", "bf16" or "f16"; default None, from the checkpoint as above.
@@ -1127,6 +1140,15 @@ Args:
     check: keyword, the float64 check after the load (``truestar.interop.safeload``): every tensor
         read is compared with an independent read of the file's bytes in float64, NaN and
         infinity are refused, and each file's sha256 is kept in ``lm.info.load_check``; default True.
+    allow_pickle: keyword, True reads a folder whose weights are only pickle files
+        (``pytorch_model.bin``, or the files a ``pytorch_model.bin.index.json`` names) in a separate
+        process; default False refuses it with TS1980. Ignored when safetensors weights are present.
+    dequantize: keyword, for a quantized folder: load every quantized linear as a float weight equal
+        to the checkpoint's codes times scales (exact in float64 for every layout
+        ``truestar.quant.ckpt`` reads, MXFP4, MXFP8 and NVFP4 included; a compressed tensors NVFP4
+        division by its global scale rounds once in float64), instead of native quantized layers.
+        Activation and KV cache scales are not used. dtype defaults to "f32" then; "f64" keeps every
+        value exact. Finding TS467. Default False.
 Returns:
     A ``PretrainedLM``: ``lm(ids)`` gives logits [B, T, vocab] for int64 ids [B, T];
     ``lm.init_cache(B, S)``, ``lm.step(ids, pos, cache)`` and ``lm.generate(ids, n)`` decode
@@ -1142,9 +1164,10 @@ Raises:
     TS1393 (ModelLoadError): when the folder holds a tensor the model does not use.
     TS1394 (ModelLoadError): when a tensor's shape differs from the model's.
     TS1395 (SafetensorsError): when the folder's safetensors files or sharded index are inconsistent.
-    TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``); they are
-        never unpickled here (``truestar convert-weights --allow-pickle`` converts a file you trust).
-    TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway).
+    TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``) and
+        ``allow_pickle`` is False (``truestar convert-weights --allow-pickle`` converts a file you trust).
+    TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway);
+        with ``allow_pickle`` on a pickle only folder, this and TS1983 come as safeload's SafeLoadError.
     TS1983 (ModelLoadError): when a loaded tensor differs from the file read again in float64.
     TS1106 (ArithProfileError): when the checkpoint declares a reference arithmetic profile
         (docs/ARITH_PROFILE.md); the native model cannot emulate it.
@@ -1205,6 +1228,136 @@ Args:
     cfg: the DecoderConfig whose checkpoint names are wanted.
 Returns:
     a dict from checkpoint tensor name to a list of (tree path, cut) pairs; the cut is (expert, (start, stop) rows), each None when the whole tensor is taken.
+```
+
+## from_gguf
+
+function: `from_gguf(path, *, dtype=None, executor=None, check=True)`
+
+```text
+Build the native model of a GGUF file (llama.cpp, Ollama): llama, qwen2 and qwen3 architectures.
+
+Quantized tensors (every block format of ``truestar.interop.gguf.QUANTIZED``, from Q8_0 and the K formats
+to IQ4_XS, MXFP4 and NVFP4) are dequantized exactly to float64 first; the model is then
+built by the loader of ``from_pretrained`` from the Hugging Face named tensors, so it equals, bit for bit,
+``from_pretrained`` on a folder holding those tensors (docs/IMPORT.md).
+
+Args:
+    path: the .gguf file (str or path like). An Ollama model is the blob file its manifest names.
+    dtype: keyword, "f64", "f32", "bf16" or "f16"; default None: f64 when every tensor is stored as F64,
+        else f32. Pass "f64" to keep the exact dequantized values.
+    executor: keyword, where the compiled programs run; default None, the float64 reference interpreter.
+    check: keyword, refuse NaN and infinity and record the file's sha256 in ``lm.info.load_check``,
+        default True.
+Returns:
+    a PretrainedLM (``lm(ids)``, ``lm.generate``, ``lm.info``); ``lm.info.findings()`` lists TS2345 when
+    weights were dequantized.
+Raises:
+    TS2340, TS2341, TS2342, TS2346, TS1982 (ModelLoadError): see ``gguf_state_dict``.
+    TS1392, TS1393, TS1394 (ModelLoadError): the tensors do not fit the native model.
+    ValueError: ``dtype`` is not one of the four names.
+Example:
+    import os
+    import struct
+    import tempfile
+
+    import numpy as np
+    import torch
+    from truestar import models
+
+    V, D, I, H = 32, 8, 16, 2
+    rng = np.random.default_rng(0)
+
+    def s(x):
+        b = x.encode()
+        return struct.pack("<Q", len(b)) + b
+
+    meta = [("general.architecture", 8, s("llama")), ("llama.block_count", 4, struct.pack("<I", 1)),
+            ("llama.embedding_length", 4, struct.pack("<I", D)),
+            ("llama.feed_forward_length", 4, struct.pack("<I", I)),
+            ("llama.attention.head_count", 4, struct.pack("<I", H)),
+            ("llama.attention.layer_norm_rms_epsilon", 6, struct.pack("<f", 1e-6))]
+    shapes = {"token_embd.weight": (V, D), "output_norm.weight": (D,), "output.weight": (V, D),
+              "blk.0.attn_norm.weight": (D,), "blk.0.ffn_norm.weight": (D,),
+              "blk.0.attn_q.weight": (D, D), "blk.0.attn_k.weight": (D, D), "blk.0.attn_v.weight": (D, D),
+              "blk.0.attn_output.weight": (D, D), "blk.0.ffn_gate.weight": (I, D),
+              "blk.0.ffn_up.weight": (I, D), "blk.0.ffn_down.weight": (D, I)}
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(shapes), len(meta))
+    for key, vt, val in meta:
+        head += s(key) + struct.pack("<I", vt) + val
+    data, off = b"", 0
+    for name, shp in shapes.items():
+        arr = (rng.standard_normal(shp) * 0.2).astype(np.float32)
+        head += s(name) + struct.pack("<I", len(shp)) + struct.pack(f"<{len(shp)}Q", *reversed(shp))
+        head += struct.pack("<IQ", 0, len(data))
+        data += arr.tobytes() + b"\0" * (-len(arr.tobytes()) % 32)
+    head += b"\0" * (-len(head) % 32)
+    path = os.path.join(tempfile.mkdtemp(), "tiny.gguf")
+    with open(path, "wb") as f:
+        f.write(head + data)
+    lm = models.from_gguf(path)
+    assert lm.info.family == "llama" and lm.model.dtype == "f32"
+    assert lm(torch.arange(6).reshape(1, 6)).shape == (1, 6, V)
+```
+
+## from_mlx
+
+function: `from_mlx(path, *, dtype=None, executor=None, check=True, rounding='exact')`
+
+```text
+Build the native model of an MLX folder (``mlx_lm.convert`` output, quantized or not).
+
+Affine quantized layers (1, 2, 3, 4, 5, 6 or 8 bit codes) and mxfp4, mxfp8 and nvfp4 layers are dequantized
+to float64 first (``truestar.interop.mlxckpt.dequantize_affine``, ``dequantize_fp``); float tensors are read
+as stored. The model is built by
+the loader of ``from_pretrained``, so it equals, bit for bit, ``from_pretrained`` on a folder holding the
+same Hugging Face tensors (docs/IMPORT.md).
+
+Args:
+    path: the folder (config.json plus safetensors or one .npz), or one weights file next to config.json.
+    dtype: keyword, "f64", "f32", "bf16" or "f16"; default None: f64 when every float tensor is F64,
+        else f32.
+    executor: keyword, where the compiled programs run; default None, the float64 reference interpreter.
+    check: keyword, the float64 check of the loader on the float tensors and NaN and infinity refused in
+        dequantized ones, default True.
+    rounding: keyword, "exact" (default) or "mlx": affine layers take the values ``mlx.core.dequantize``
+        returns (see ``mlx_state_dict``).
+Returns:
+    a PretrainedLM; ``lm.info.findings()`` lists TS2345 when weights were dequantized.
+Raises:
+    TS2343, TS2344, TS2346, TS1982 (ModelLoadError): see ``mlx_state_dict``.
+    TS1390, TS1391 (ModelLoadError): the model_type or a setting has no native implementation.
+    TS1392, TS1393, TS1394 (ModelLoadError): the tensors do not fit the native model.
+    ValueError: ``dtype`` is not one of the four names.
+```
+
+## import_to_folder
+
+function: `import_to_folder(fmt, path, out, *, dtype=None, check=True, rounding='exact')`
+
+```text
+Import a GGUF file or MLX folder and write the folder ``from_pretrained`` reads (config.json and
+model.safetensors), after building the native model from it once to prove it loads.
+
+Tensors stored as F64, F32, F16 or BF16 are written as stored. Dequantized tensors are written as F64 when
+``dtype`` is "f64", else as F32 (the float32 rounding of the exact value, the value the format's own
+float32 formula gives). ``from_pretrained(out, dtype=d)`` then builds the same model, bit for bit, as
+``from_gguf(path, dtype=d)`` or ``from_mlx(path, dtype=d)`` for d in f64 and f32 (and for bf16 and f16 too
+when nothing was dequantized).
+
+Args:
+    fmt: "gguf" or "mlx".
+    path: the source file or folder.
+    out: the folder to write (created; existing config.json and model.safetensors are replaced).
+    dtype: keyword, the dtype of the check build and of dequantized tensors as above; default None.
+    check: keyword, as for ``from_gguf`` and ``from_mlx``, default True.
+    rounding: keyword, as for ``from_mlx`` (MLX affine layers only), default "exact".
+Returns:
+    a dict: "format", "source", "out", "family", "dtype", "tensors", "dequantized", "sha256" of the written
+    model.safetensors, "findings".
+Raises:
+    ValueError: ``fmt`` is not "gguf" or "mlx".
+    the errors of ``from_gguf`` and ``from_mlx``.
 ```
 
 ## PretrainedLM

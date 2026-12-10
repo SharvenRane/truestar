@@ -19,6 +19,11 @@ Two parts:
 * **`truestar replay RUN --step N`** reruns the window from the checkpoint and gives a verdict:
   numerics, data or optimizer.
 
+Checkpoints and batches are safetensors files (`ckpt_N.safetensors`, `batches/N.safetensors`) with
+their sha256 in `sha256.jsonl`; replay refuses a file changed since it was written (TS1985). A run
+folder written before 0.5 holds `.pt` pickle files, which replay reads only with `--allow-pickle`
+(`allow_pickle=True`), and only for a folder you wrote (docs/SAFE_LOADING.md).
+
 ```python
 from truestar.spikes import SpikeWatch
 with SpikeWatch("spec.py", "run_dir", dtype="float16", shadow_every=50, ckpt_every=100) as w:
@@ -29,6 +34,7 @@ with SpikeWatch("spec.py", "run_dir", dtype="float16", shadow_every=50, ckpt_eve
 ```
 truestar replay run_dir --step 45
 truestar replay run_dir --step 45 --format agent
+truestar replay old_run_dir --step 45 --allow-pickle    # a folder written before 0.5
 ```
 
 The spec file defines `get_model()`, `get_loss()` (a mean loss callable such as `F.mse_loss`) and

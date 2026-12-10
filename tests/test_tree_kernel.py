@@ -5,6 +5,7 @@ with the kernel bitwise equal to the one without it. CUDA only.
 """
 
 import os
+import sys
 
 import pytest
 import torch
@@ -157,6 +158,13 @@ print("BAD", bad)
 """
 
 
+def _interp_prelude():
+    """Triton 3.6 interpreter loop bounds under NumPy 2.5 (tests/_triton_interp_compat.py)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _triton_interp_compat
+    return _triton_interp_compat.PRELUDE
+
+
 def test_fused_tree_logic_on_the_interpreter(tmp_path):
     """The generated kernel's tree logic on Triton's CPU interpreter (plain float32 * and +), in a
     fresh process because TRITON_INTERPRET is read when triton is imported."""
@@ -166,7 +174,7 @@ def test_fused_tree_logic_on_the_interpreter(tmp_path):
 
     shapes = [s for s in FUSED_SHAPES if s[0] * s[2] <= 64 * 64 and s[1] <= 512]
     env = dict(os.environ, TRITON_INTERPRET="1", TRUESTAR_CACHE_DIR=str(tmp_path), CUDA_VISIBLE_DEVICES="")
-    r = subprocess.run([sys.executable, "-c", _INTERP, repr(shapes)], env=env, capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-c", _interp_prelude() + _INTERP, repr(shapes)], env=env, capture_output=True, text=True,
                        timeout=600)
     assert r.returncode == 0, r.stderr[-3000:]
     assert "BAD []" in r.stdout, r.stdout[-2000:]

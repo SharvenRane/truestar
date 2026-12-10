@@ -283,7 +283,7 @@ mLSTM, the layers of Qwen3.5 MoE and Granite 4 hybrids; Kimi Delta Attention, Qw
 Nemotron H are lowered since 2026-11-28), a transformers without the module function (4.48) and a
 program exported without the lowering. A call with an initial recurrent state or a final state
 request (generation with a cache) was refused with TS1150 until 2026-11-28 and is lowered since
-(section 13), except for Kimi Delta Attention, which keeps TS1150 there.
+(section 13), Kimi Delta Attention's since 2026-12-08 (section 17).
 
 Measured, transformers 5.24.0 (from a local wheel on the ts env), torch 2.11, CPU, test configs of
 `testing_hf.LOWERED_2026`:
@@ -968,3 +968,26 @@ since the boundary). The prompt starts every layer from zeros; each step adds on
   "trainer" (compiler/runtime.py), and a policy invariant compile of a decoder imported in decode mode
   "fast" is refused with TS1875 (its steps sum from the running state, in another order).
 * `scripts/rl_bitwise_demo.py --hybrid qwen3_next,qwen3_5,mamba2` prints the per family rows (no timings).
+
+## 17. Kimi Delta Attention with a state: Kimi Linear and Ling 3 generate with a cache, 2026-12-08 (row 05-21)
+
+Kimi Delta Attention (Kimi Linear, GLM 5 next, Bailing Hybrid's Ling 3.0 and 3.1) is the delta rule
+with one log decay per key channel. Its chunked transformers function (`chunk_kimi_delta_attention`)
+was lowered for a call without a cache only: an initial state or a final state request was refused
+with TS1150, and the token by token function (`recurrent_kimi_delta_attention`, called for one token
+from a state and for the last tokens of a prompt whose intermediate states a cache keeps) was not
+lowered at all. Both are now `linear_attention_state` with the channel decay (`hf_linattn.kda_chunk`,
+`hf_linattn.kda_step`); the state is transformers' own `[B, H, dk, dv]` in float32 and enters before
+the first step's decay, as for Gated DeltaNet. A decay that is not `[B, T, H, dk]` is refused with
+TS1150, never read as a scalar decay.
+
+Measured (CPU, float64, transformers 5.25.1; tests/test_hf_cache.py,
+`test_kimi_delta_lowerings_with_a_state_equal_transformers_functions`): both functions against the
+lowerings at 6 tokens (chunk 4), 1 token and 3 tokens, from a random state and from zeros, output and
+final state under 1e-12; a zero state planted in the lowering moves the output above 1e-3.
+
+`testing_hf.CACHED_2026` now holds Kimi Linear and Bailing Hybrid, so every test of section 13 and
+section 16 runs for them: the prefill and step programs against transformers' cached forward under
+1e-10, one state op per recurrent layer in both programs, the stale recurrent, convolution and key
+states, the float64 reference decode against transformers' `generate`, the compiled CPU decode token
+for token, and the anchored programs. The CUDA cases of those files are owed (DONE_05_21.md).

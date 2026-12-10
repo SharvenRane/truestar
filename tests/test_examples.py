@@ -474,7 +474,10 @@ def test_spike_demo_replay_says_numerics(tmp_path):
 def test_llama_kvquant_decode_runs(tmp_path):
     p = run(tmp_path, ex("llama_kvquant_decode.py"), module=False)
     assert p.returncode == 0, p.stdout + p.stderr
-    for fmt in ("int8", "fp8"):
+    fp8 = torch.cuda.get_device_capability() >= (8, 9)
+    if not fp8:     # the float8 E4M3 cache needs sm_89 (an A10G is sm_86): refused, never run as another format
+        assert "fp8: refused on this GPU" in p.stdout and "TS1890" in p.stdout, p.stdout
+    for fmt in ("int8", "fp8") if fp8 else ("int8",):
         line = next(l for l in p.stdout.splitlines() if l.startswith(fmt + ":"))
         assert "fallbacks 0" in line
         assert int(line.split("%")[0].split()[-1]) >= 90      # greedy tokens equal to float32

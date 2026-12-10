@@ -1,5 +1,5 @@
 """The split K merge fused into the main kernel (kernel/triton_backend.py, gen_contraction FUSE,
-splitk_tickets; TRUESTAR_SPLITK_MERGE).
+splitk_tickets; triton_backend.SPLITK_MERGE).
 
 A decode row contraction splits along its K chunks; the last program of each output tile to store
 its partials adds them in the fixed order and runs the epilogue, instead of a second kernel
@@ -29,8 +29,10 @@ def _compile(monkeypatch, merge: str, dtype: str):
     from truestar import ir
     from truestar.compiler import compile_program
     from truestar.kernel import compiler as kc
-    monkeypatch.setenv("TRUESTAR_SPLITK_MERGE", merge)
-    monkeypatch.setenv("TRUESTAR_SIBLING_LINEAR", "0")
+    from truestar.ir import sibling_linear as SL
+    from truestar.kernel import triton_backend as TB
+    monkeypatch.setattr(TB, "SPLITK_MERGE", merge != "0")
+    monkeypatch.setattr(SL, "ENABLED", False)
     kc.clear_memory_cache()
     torch.manual_seed(0)
     prog = ir.import_module(Proj().eval(), (torch.randn(4, 1, 2048),), name="splitk_proj")
@@ -49,6 +51,10 @@ def _kernels(fn):
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 def test_the_fused_merge_gives_the_two_kernel_bits_call_after_call(monkeypatch, dtype):
+    # FOLDED_TILE's 16 x 64 tile, which splits along K at 4 rows (DECODE_TILE gives enough tiles to
+    # run one program per tile, so nothing would merge)
+    from truestar.kernel import triton_backend as tb
+    monkeypatch.setattr(tb, "DECODE_TILE", None)
     g = torch.Generator(device="cuda").manual_seed(3)
     xs = [torch.randn(4, 1, 2048, device="cuda", generator=g).to(getattr(torch, dtype)) for _ in range(4)]
     two = _compile(monkeypatch, "0", dtype)
@@ -66,7 +72,8 @@ def test_the_fused_merge_gives_the_two_kernel_bits_call_after_call(monkeypatch, 
             assert torch.equal(gp([x])[0].view(torch.uint8), w.view(torch.uint8))
 
 
-def test_the_switch_is_registered_as_same_bits():
+def test_the_merge_is_a_module_flag_not_an_environment_switch():
     from truestar import switches as sw
-    s = sw.SWITCHES["TRUESTAR_SPLITK_MERGE"]
-    assert s.default == "1" and s.bits == "same"
+    from truestar.kernel import triton_backend as TB
+    assert TB.SPLITK_MERGE is True and TB.splitk_merge_on()
+    assert "TRUESTAR_SPLITK_MERGE" not in sw.SWITCHES

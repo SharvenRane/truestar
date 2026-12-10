@@ -1,0 +1,422 @@
+{
+ "schema": "truestar.errcert",
+ "version": 1,
+ "basis": [
+  "proofs/lean-analysis/TruestarAnalysis/TreeBound.lean: tree_bound, pow_sub_one_le_gamma"
+ ],
+ "cases": {
+  "float64__none": {
+   "u": "pow2(-53)",
+   "uo": "0"
+  },
+  "float64__float32": {
+   "u": "pow2(-53)",
+   "uo": "pow2(-24)"
+  },
+  "float64__float16": {
+   "u": "pow2(-53)",
+   "uo": "pow2(-11)"
+  },
+  "float64__bfloat16": {
+   "u": "pow2(-53)",
+   "uo": "pow2(-8)"
+  },
+  "float32__none": {
+   "u": "pow2(-24)",
+   "uo": "0"
+  },
+  "float32__float32": {
+   "u": "pow2(-24)",
+   "uo": "pow2(-24)"
+  },
+  "float32__float16": {
+   "u": "pow2(-24)",
+   "uo": "pow2(-11)"
+  },
+  "float32__bfloat16": {
+   "u": "pow2(-24)",
+   "uo": "pow2(-8)"
+  },
+  "tf32__none": {
+   "u": "pow2(-11)",
+   "uo": "0"
+  },
+  "tf32__float32": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-24)"
+  },
+  "tf32__float16": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-11)"
+  },
+  "tf32__bfloat16": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-8)"
+  },
+  "float16__none": {
+   "u": "pow2(-11)",
+   "uo": "0"
+  },
+  "float16__float32": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-24)"
+  },
+  "float16__float16": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-11)"
+  },
+  "float16__bfloat16": {
+   "u": "pow2(-11)",
+   "uo": "pow2(-8)"
+  },
+  "bfloat16__none": {
+   "u": "pow2(-8)",
+   "uo": "0"
+  },
+  "bfloat16__float32": {
+   "u": "pow2(-8)",
+   "uo": "pow2(-24)"
+  },
+  "bfloat16__float16": {
+   "u": "pow2(-8)",
+   "uo": "pow2(-11)"
+  },
+  "bfloat16__bfloat16": {
+   "u": "pow2(-8)",
+   "uo": "pow2(-8)"
+  }
+ },
+ "vacuous_when": "nr * u >= 1",
+ "id": "opbounds_mean",
+ "title": "opbounds.bound_sum worst case (mean): the sum, one rounded division, the output rounding",
+ "claim": "Any implementation of the mean of n terms that sums them with n - 1 standard model additions of unit u in any order, divides by n with one rounding of unit u and stores with unit uo, is within the worst bound of opbounds.bound_sum(mean=True) of the exact mean.",
+ "assumptions": [
+  "the standard model: every rounding of the accumulator (and of a product) has relative error at most u, in any order or tree; no underflow or overflow",
+  "the output store has relative error at most uo (0 when there is no output format)",
+  "the bound is evaluated exactly (opbounds evaluates it in float64 and does not cover that rounding)"
+ ],
+ "grid": {
+  "case": [
+   "float64__none",
+   "float64__float32",
+   "float64__float16",
+   "float64__bfloat16",
+   "float32__none",
+   "float32__float32",
+   "float32__float16",
+   "float32__bfloat16",
+   "tf32__none",
+   "tf32__float32",
+   "tf32__float16",
+   "tf32__bfloat16",
+   "float16__none",
+   "float16__float32",
+   "float16__float16",
+   "float16__bfloat16",
+   "bfloat16__none",
+   "bfloat16__float32",
+   "bfloat16__float16",
+   "bfloat16__bfloat16"
+  ],
+  "n": {
+   "union": [
+    {
+     "range": [
+      1,
+      300
+     ]
+    },
+    {
+     "geom": [
+      300,
+      16777216,
+      4
+     ]
+    }
+   ]
+  }
+ },
+ "let": [
+  [
+   "nr",
+   "n - 1"
+  ],
+  [
+   "g",
+   "gamma(nr, u)"
+  ]
+ ],
+ "scales": {
+  "S": "sum of |x|",
+  "Y": "|y|, the exact mean"
+ },
+ "model": [
+  {
+   "name": "s",
+   "op": "exact",
+   "note": "the exact sum"
+  },
+  {
+   "name": "sh",
+   "op": "sum_rounded",
+   "of": "s",
+   "n": "nr",
+   "u": "u",
+   "scale": "S"
+  },
+  {
+   "name": "inv",
+   "op": "const",
+   "value": "expr:1 / n"
+  },
+  {
+   "name": "q",
+   "op": "mul",
+   "args": [
+    "sh",
+    "inv"
+   ]
+  },
+  {
+   "name": "y",
+   "op": "mul",
+   "args": [
+    "s",
+    "inv"
+   ]
+  },
+  {
+   "name": "md",
+   "op": "round",
+   "of": "q",
+   "unit": "u",
+   "note": "fl(sh / n)"
+  },
+  {
+   "name": "o",
+   "op": "round",
+   "of": "md",
+   "unit": "uo"
+  }
+ ],
+ "hypotheses": [
+  {
+   "id": "h_y",
+   "fact": [
+    "abs",
+    "y"
+   ],
+   "bound": {
+    "Y": 1
+   },
+   "why": "Y is |y|"
+  },
+  {
+   "id": "h_s",
+   "fact": [
+    "abs",
+    "s"
+   ],
+   "bound": {
+    "Y": "n"
+   },
+   "why": "s = n y"
+  }
+ ],
+ "steps": [
+  {
+   "id": "acc",
+   "rule": "sum_any_order",
+   "args": {
+    "def": "sh"
+   },
+   "fact": [
+    "dist",
+    "sh",
+    "s"
+   ],
+   "bound": {
+    "S": "g"
+   }
+  },
+  {
+   "id": "inv0",
+   "rule": "identity",
+   "args": {
+    "a": "inv",
+    "b": "inv"
+   },
+   "fact": [
+    "dist",
+    "inv",
+    "inv"
+   ],
+   "bound": {}
+  },
+  {
+   "id": "inv_abs",
+   "rule": "const",
+   "args": {
+    "a": "inv"
+   },
+   "fact": [
+    "abs",
+    "inv"
+   ],
+   "bound": {
+    "1": "1 / n"
+   }
+  },
+  {
+   "id": "q_y",
+   "rule": "mul_dist",
+   "uses": [
+    "acc",
+    "inv0",
+    "h_s",
+    "inv_abs"
+   ],
+   "args": {
+    "a": "q",
+    "b": "y"
+   },
+   "fact": [
+    "dist",
+    "q",
+    "y"
+   ],
+   "bound": {
+    "S": "g / n"
+   }
+  },
+  {
+   "id": "abs_q",
+   "rule": "abs_from",
+   "uses": [
+    "h_y",
+    "q_y"
+   ],
+   "args": {
+    "a": "q"
+   },
+   "fact": [
+    "abs",
+    "q"
+   ],
+   "bound": {
+    "Y": 1,
+    "S": "g / n"
+   }
+  },
+  {
+   "id": "div",
+   "rule": "round",
+   "uses": [
+    "abs_q"
+   ],
+   "args": {
+    "def": "md"
+   },
+   "fact": [
+    "dist",
+    "md",
+    "q"
+   ],
+   "bound": {
+    "Y": "u",
+    "S": "u * g / n"
+   }
+  },
+  {
+   "id": "md_y",
+   "rule": "triangle",
+   "uses": [
+    "div",
+    "q_y"
+   ],
+   "args": {
+    "a": "md",
+    "via": "q",
+    "c": "y"
+   },
+   "fact": [
+    "dist",
+    "md",
+    "y"
+   ],
+   "bound": {
+    "Y": "u",
+    "S": "(1 + u) * g / n"
+   }
+  },
+  {
+   "id": "abs_md",
+   "rule": "abs_from",
+   "uses": [
+    "h_y",
+    "md_y"
+   ],
+   "args": {
+    "a": "md"
+   },
+   "fact": [
+    "abs",
+    "md"
+   ],
+   "bound": {
+    "Y": "1 + u",
+    "S": "(1 + u) * g / n"
+   }
+  },
+  {
+   "id": "store",
+   "rule": "round",
+   "uses": [
+    "abs_md"
+   ],
+   "args": {
+    "def": "o"
+   },
+   "fact": [
+    "dist",
+    "o",
+    "md"
+   ],
+   "bound": {
+    "Y": "uo * (1 + u)",
+    "S": "uo * (1 + u) * g / n"
+   }
+  },
+  {
+   "id": "err",
+   "rule": "triangle",
+   "uses": [
+    "store",
+    "md_y"
+   ],
+   "args": {
+    "a": "o",
+    "via": "md",
+    "c": "y"
+   },
+   "fact": [
+    "dist",
+    "o",
+    "y"
+   ],
+   "bound": {
+    "Y": "u + uo * (1 + u)",
+    "S": "(1 + uo) * (1 + u) * g / n"
+   }
+  }
+ ],
+ "conclusion": {
+  "fact": [
+   "dist",
+   "o",
+   "y"
+  ],
+  "link": "opbounds.mean",
+  "cover": "dominate"
+ }
+}

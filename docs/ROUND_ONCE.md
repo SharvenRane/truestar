@@ -3,7 +3,9 @@
 Date: 2026-11-24
 
 Round once math is an opt in mode in which `exp`, `log`, `tanh`, `erf`, `rsqrt` and `sigmoid` give
-the same bits on every device, and those bits are the correctly rounded result. It is research item
+the same bits on every device, and those bits are the correctly rounded result. That is measured for
+each function on its own; a float32 kernel that fuses one of them with further arithmetic, and
+layer norm, can differ between the CPU and CUDA by 1 ulp (see "What does not work"). It is research item
 1.7 of the November research list (idea from arXiv 2510.09180: correct rounding for the basic
 operations is what makes results bit identical across hardware; no code or coefficients were taken
 from it or from any math library).
@@ -644,6 +646,15 @@ gain there is open: an A/B on the L40S is owed (OWED_GPU.md).
 
 ## What does not work, or was not done
 
+* **Fused float32 kernels, CPU against CUDA.** Each function alone gives the same bits on the CPU
+  (numba) and on CUDA (Triton), but a float32 kernel that fuses a round once function with further
+  arithmetic (for example sigmoid(x) minus x / 3), and float32 layer norm, gave 1 ulp different bits
+  on CUDA (L4 and A10G) than on the CPU on 8 to 28 percent of elements, in the referee's same bits
+  mode. float16 and bfloat16 programs agreed at small widths (a float16 layer norm at width 1000 did
+  not). GPU against GPU is not affected (docs/CROSS_VENDOR.md). Open for 0.6.
+* **Canonical NaN in one fused kernel.** silu (h * sigmoid(h)) on -inf and NaN inputs stored
+  0x7FFFFFFF in float32 on CUDA and 0xFFFF in bfloat16 on the CPU, not the canonical quiet NaN this
+  page promises for elementwise kernels; finite and infinite results agree. Open for 0.6.
 * **Stores in float16 or bfloat16 round twice.** A kernel computes in float32, so a round once
   function's correctly rounded float32 is rounded again when stored as float16. Over all float16
   inputs that differs from the directly rounded result for exp 2, log 1, erf 2 and sigmoid 7 inputs

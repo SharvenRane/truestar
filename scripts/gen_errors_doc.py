@@ -39,10 +39,15 @@ A raised Truestar error whose message names a code ends with its fix line:
 
 ```text
 truestar.ir.core.UnsupportedOpError: [TS861] ...: a comparison of data dependent sizes
-  fix (TS861): Make the named size fixed: ... More: `truestar explain TS861`, or its row in docs/ERRORS.md.
+  fix (TS861): Make the named size fixed: ... More: `truestar explain TS861`, or https://sharvenrane.github.io/truestar/ERRORS/#ts861
 ```
 
-In Python: `truestar.codes.explain("TS861")` returns the same fields as a dict, and
+Paths such as `docs/MODEL_COVERAGE.md` in a raised fix line are printed as full URLs of the published site
+(https://sharvenrane.github.io/truestar/MODEL_COVERAGE/), and every code's row here has the anchor
+`#tsNNN`, so the URL at the end of a fix line opens the row.
+
+In Python: `truestar.codes.explain("TS861")` returns the same fields as a dict (plus `url`, the row's
+address on this page), and
 `truestar.codes.fix("TS861")` the fix alone. The JSON schema the codes appear in is in
 [AGENT_INTERFACE.md](AGENT_INTERFACE.md).
 

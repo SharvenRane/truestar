@@ -346,7 +346,31 @@ class _Buf:
         return self._ptr
 
 
+CANON_TRITON = "3.9.0"   # the Triton of the canonical environment's torch (scripts/kernel_set_env.txt)
+
+
 def _lumen(ck_obj, sources: Optional[Dict[str, str]]) -> Any:
+    """``_lumen_schedules`` with Lumen's thread fold (lumen.ptx.thread_fold) read for the canonical
+    environment's Triton, not the installed one: the fold follows the installed Triton's tl.sum
+    (running sum before 3.8, adjacent pairs from 3.8), so on a machine with Triton 3.6 the schedules
+    read fold='seq' and the digest differed from the one built with Triton absent or 3.9
+    (tests/test_kernel_set_canonical.py, tests/test_kernel_diff.py on torch 2.11). The digest
+    describes the canonical environment's kernels wherever it is built."""
+    try:
+        from truestar.lumen import ptx
+    except ImportError:
+        return _lumen_schedules(ck_obj, sources)
+    installed = getattr(ptx, "thread_fold", None)
+    if installed is None:   # a tree from before the fold rule (0.4.0 and earlier): one fold for every Triton
+        return _lumen_schedules(ck_obj, sources)
+    ptx.thread_fold = lambda version=None: installed(CANON_TRITON if version is None else version)
+    try:
+        return _lumen_schedules(ck_obj, sources)
+    finally:
+        ptx.thread_fold = installed
+
+
+def _lumen_schedules(ck_obj, sources: Optional[Dict[str, str]]) -> Any:
     """sha256 of the Lumen PTX per schedule, 'no: <code>' for a kernel Lumen does not cover, None
     when the kernel would never be routed to Lumen (or this commit has no Lumen)."""
     try:

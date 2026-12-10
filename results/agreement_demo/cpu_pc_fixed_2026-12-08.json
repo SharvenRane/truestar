@@ -1,0 +1,40 @@
+{
+ "check": [
+  {
+   "backend": "cpu",
+   "codes": [],
+   "module": null,
+   "module_error": null,
+   "op": null,
+   "status": "ok",
+   "threshold": null
+  }
+ ],
+ "check_s": 0.3021465999772772,
+ "fixed": true,
+ "hashes_agree": true,
+ "platform": "Windows-11-10.0.26200-SP0",
+ "processor": "AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+ "runs": [
+  {
+   "device": "cpu",
+   "forward_s": 0.0014502499834634364,
+   "hash_s": 0.0001058999914675951,
+   "run": "cpu, 1 thread",
+   "sha256": "0d30c138ba362e3c30e04e16c010c99aa1818c3109f9ef21d1ecac353c8f0293",
+   "threads": 1
+  },
+  {
+   "device": "cpu",
+   "forward_s": 0.001379149965941906,
+   "hash_s": 4.740001168102026e-05,
+   "run": "cpu, 12 threads",
+   "sha256": "0d30c138ba362e3c30e04e16c010c99aa1818c3109f9ef21d1ecac353c8f0293",
+   "threads": 12
+  }
+ ],
+ "schema": "truestar.agreement_demo/1",
+ "torch": "2.11.0+cu128",
+ "truestar": "0.3.1",
+ "when": "2026-12-08T01:51:47-0600"
+}

@@ -54,6 +54,7 @@ Top level:
 | `skipped` | list | `{name, reason, code: "TS001", severity: "info"}` for backends not present |
 | `next_actions` | list | what to do next, below; empty when status is `ok` |
 | `available` | list of str | only on TS001 errors: backends that do exist here |
+| `error` | object | only when `status` is `error`: the failure as one agent error contract v2 object (`truestar.error/2`, [ERROR_CONTRACT.md](ERROR_CONTRACT.md)) |
 | `stderr_tail` | str | only from the MCP `check_model` tool, when the check wrote to stderr |
 
 Each entry of `backends`:
@@ -272,7 +273,7 @@ tools:
 | `bits_check` | `bits_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `bits check` agent JSON (docs/BISECT.md) |
 | `migrate_check` | `recorded_path`, `root`, `model_path` (all required; `model_path` is relative to `root` and is executed), `device`, `timeout_s` | the `migrate-check compare` agent JSON (docs/MIGRATE_CHECK.md) |
 | `evalcert_check` | `certificate_path`, `harness_path` (both required), `device`, `timeout_s` | the `evalcert check` agent JSON (docs/EVAL_CERT.md) |
-| `explain_code` | `codes` (required, list: `TS010`, `ts10`, `10` or a slug) | `{codes: [{code, severity, slug, meaning, fix}], unknown: [...]}`, answered in process |
+| `explain_code` | `codes` (required, list: `TS010`, `ts10`, `10` or a slug) | `{codes: [{code, severity, slug, meaning, fix, url}], unknown: [...]}` (`url`: the code's row on the published Error codes page), answered in process |
 
 Every tool carries MCP `annotations` (spec 2025-11-25 `ToolAnnotations`; hints, not guarantees):
 `openWorldHint` false on all (no network); `readOnlyHint` true except `check_model`, `grad_check`
@@ -502,6 +503,7 @@ docs/KERNEL_CHECK.md; the tolerance: docs/TOLERANCE.md. Additive, so `schema_ver
 | TS202 | warning | kernel_nonfinite_mismatch | NaN or infinity in the inputs is handled differently from the float64 reference while every finite element is right; a verdict of its own, not a wrong number |
 | TS203 | warning | kernel_nondeterministic | the same inputs give different bits from run to run |
 | TS210 | warning | kernel_range_overflow | a right float32 calculation leaves the float32 range partway where float64 does not (the candidate in float64 matches the reference); the first op past the range is named; `numerics` is `overflow` |
+| TS211 | error | kernel_exact_mismatch | on the exact integers family (every floating input rounded to an integer in [-4, 4]) the reference in the task's dtype returns float64 to the bit, and the candidate does not: a fault below the derived tolerance |
 | TS204 | error | kernel_stride_dependent | wrong on non contiguous inputs while contiguous inputs are right |
 | TS205 | error | kernel_unwritten_output | output elements never written (NaN from the allocator shows through) |
 | TS206 | error | kernel_mutates_inputs | the candidate writes into its inputs |
@@ -548,6 +550,7 @@ element and backend (`float64`, `ieee`, `got`, `verdict`). Additive, so `schema_
 | TS464 | error | quant_format_unsupported | a quantized checkpoint Truestar cannot represent exactly (bits, group size, layout, scale dtype), raised by `quant.ckpt` as `QuantImportError`; never approximated |
 | TS465 | warning | quant_gptq_zero_wrap | a GPTQ v1 checkpoint stores a zero point as the 4 bit wrap of 0 - 1; Truestar reads 0, a runtime adding 1 without the wrap reads 16 |
 | TS466 | warning | quant_static_input_scale | an FP8 checkpoint's static input_scale is replaced by per token scaling at run time |
+| TS467 | info | quant_weights_dequantized | a quantized folder loaded with `dequantize=True`: float weights equal to the checkpoint's codes times scales; activation and KV cache scales unused |
 
 ## Parallel layouts (added 2026-11-24)
 
@@ -1044,6 +1047,7 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1982 | error | loaded_nonfinite | a floating point tensor read from a file holds NaN or infinity; the load is refused |
 | TS1983 | error | loaded_values_changed | a loaded tensor differs from the same bytes of the file read again independently in float64 |
 | TS1984 | error | load_format_unknown | a file to load is not safetensors, .npy or .npz, or an opted in pickle holds something other than tensors |
+| TS1985 | error | loaded_file_changed | a file Truestar wrote with a recorded sha256 (spike watch checkpoints and batches) has other bytes now; nothing was loaded |
 | TS1800 | error | init_bad_argument | a truestar.nn initializer got an argument it cannot use: an unknown kind, mode or nonlinearity, bounds with lo >= hi or std <= 0, a tensor without dims, or init rules that are not Init values |
 | TS1801 | error | dtype_name_unknown | a dtype given by name is not one Truestar knows (f64, f32, bf16, f16), or a tensor's dtype has no native annotation |
 | TS1802 | error | layer_bad_config | a truestar.nn layer was built with settings that do not fit together: channels or heads not divisible by groups or kv heads, an odd head or embedding dim where an even one is needed, a probability outside [0, 1), or an unknown activation, norm or mode |
@@ -1080,7 +1084,7 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS1833 | error | onpolicy_cross_device_mismatch | `truestar rlpair --score`: the trainer's logits or logprobs of a rollout sampled on another device are not bitwise the sampler's, so the KL is not 0 |
 | TS1835 | info | cpu_launches_serialized | numba's workqueue threading layer is in use, so compiled CPU kernels called from several threads run one at a time (warning `CpuThreadingNote`); same bits |
 | TS1875 | error | cached_decoder_not_trainer_decode | a policy invariant compile of a cached decoder whose recurrent layers were imported in decode mode 'fast' (they sum from the running state); import with decode='trainer' |
-| TS1890 | error | quant_format_needs_newer_gpu | an FP8 quantized kernel or quantizer on an NVIDIA GPU below sm_89 (Triton has no E4M3 type or FP8 dot there), raised by `quant.kernels` and `quant.fp8train` as `QuantKernelError`, and by `kvquant.decode_attention` for the fp8, int4 and nvfp4 caches as a `KVQuantError`, before any compile; never run in another format |
+| TS1890 | error | quant_format_needs_newer_gpu | an FP8 quantized kernel or quantizer on an NVIDIA GPU below sm_89 (Triton has no E4M3 type or FP8 dot there), raised by `quant.kernels`, `quant.mx_kernels` (MXFP8 E4M3) and `quant.fp8train` as `QuantKernelError`, and by `kvquant.decode_attention` for the fp8, int4 and nvfp4 caches as a `KVQuantError`, before any compile; never run in another format |
 | TS1891 | error | fp8_unit_narrow_accumulator | an FP8 GEMM a vendor library would run on a 13 fraction bit FP8 unit (sm_89 QMMA, sm_90 wgmma), raised by `quant.fp8units.require_admitted` as `FP8UnitRefused` (the cuBLASLt arm of `lpgemm` recipe `fp8_hybrid`) before it runs; the message quotes the probe record (decision D6) |
 | TS1892 | error | fp8_unit_no_probe_record | the same where no probe record covers the GPU (another capability, any ROCm GPU) |
 | TS1895 | info | quant_layout_cost | an imported quantized layout is kept exactly but in a costlier form than its file (e.g. one scale and zero per weight for strided HQQ groups); values exact (truestar.quant) |
@@ -1117,6 +1121,19 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 | TS2103 | info | selftest_platform_bits | a bounded tier selftest case (C math library) is within bound with other bits than shipped; recorded, not failed |
 | TS2104 | warning | selftest_changed_since_record | compared with `--against`, a case changed bits or status; an exact case fails the run |
 | TS2105 | error | selftest_record_invalid | the `--against` record is not a selftest record or fails its seal |
+| TS2500 | info | sentinel_case_passed | a `truestar sentinel` case ran through the installed library and every element is within the worst case float64 bound (docs/SENTINEL.md) || TS2501 | error | sentinel_library_wrong | an installed library gave a result outside the worst case float64 bound for its op class; the op, shape, dtype and worst element are named || TS2502 | error | sentinel_library_raised | an installed library raised on a sentinel case it should accept, so the case has no result to check || TS2503 | error | sentinel_device_unavailable | the device asked of `truestar sentinel` is not available here, or the arguments do not go together |
+| TS2501 | error | sentinel_library_wrong | an installed library gave a result outside the worst case float64 bound for its op class; the op, shape, dtype and worst element are named |
+| TS2502 | error | sentinel_library_raised | an installed library raised on a sentinel case it should accept, so the case has no result to check |
+| TS2503 | error | sentinel_device_unavailable | the device asked of `truestar sentinel` is not available here, or the arguments do not go together |
+| TS2520 | info | witness_same_bits | a `truestar witness` case gave the recorded bits within its bound (docs/WITNESS.md) |
+| TS2521 | error | witness_bits_differ | an exact witness case gave other bits than recorded, or two calls differ; the first differing element is named |
+| TS2522 | error | witness_beyond_bound | a witness case is beyond its bound of the published float64 reference, refused, raised or not verified |
+| TS2523 | info | witness_owed | no bits recorded for this case on this device (or nothing passed to tamper); listed as owed, checked against float64 only |
+| TS2524 | error | witness_tamper_not_refused | the one ulp tamper of a passing exact case was accepted: the check is broken |
+| TS2525 | error | witness_records_disagree | `truestar witness --compare`: two machines give other bits for an exact case |
+| TS2526 | error | witness_corpus_invalid | the witness corpus is not a corpus file, fails its digest, or names an unknown op or case |
+| TS2527 | info | witness_platform_bits | a bounded witness case within bound with other bits; recorded, not failed |
+| TS2528 | error | witness_record_invalid | a `--compare` record is not a witness record or fails its seal |
 | TS2200 | error | qualkit_requirement_failed | `truestar selftest --kit`: a requirement's listed test failed or one of its selftest cases did not pass (docs/QUALIFICATION.md) |
 | TS2201 | info | qualkit_requirement_owed | a requirement is not claimed on this device in this version; the kit row gives the reason |
 | TS2202 | warning | qualkit_requirement_not_run | a requirement's tests were not run (no `--tests` checkout) or were skipped |
@@ -1130,6 +1147,26 @@ Replica checkpoints of the native step and the stream loader (added 2026-11-29, 
 `not_run` or `owed`, `code`, `detail`, `tests`, `selftest`; `counts`; `verdict`; `seal`).
 `truestar selftest --on-change --format json` prints `{"code": "TS2204", "ran": false, ...}` when it
 does not run, else the record as without the flag.
+
+`truestar witness` exits 0 when no case failed and the one ulp tamper was refused (owed cases are
+listed; `--strict` makes them exit 1), 1 on a failed case, an accepted tamper or, with `--compare`,
+an exact case whose bits differ between records, 2 when the corpus fails its digest, a `--compare`
+record fails its seal, or the device cannot run. `--format json` prints the record (schema
+`truestar.witness/1`: `cases` with `name`, `part` = `corpus` or `selftest`, `status` = `same`,
+`within`, `owed` or `fail`, `code`, `sha256`, `expected_sha256`, `max_rel_err`, `bound`, `difference`;
+`tamper` with `refused`, `case`, `index`, `bound_alone_passes`; `owed`; `counts`; `verdict`; `seal`).
+
+## Self check of an install (`truestar vouch`, added 2026-12-08)
+
+`truestar vouch` prints one JSON verdict (schema `truestar.vouch/1`: `verdict`, `code`, `failed_step`,
+`seconds`, `over_budget`, `steps` with `name`, `status`, `code`, `detail` and, for a raised error, `error` as
+an agent error contract v2 object, `digest`, `environment`). Exit 0 on pass, 1 when a step failed.
+Fields and steps: docs/VOUCH.md.
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS2440 | info | vouch_passed | every step passed: one native function, one small model against float64, two runs with the same bits |
+| TS2441 | error | vouch_step_failed | a step failed; the verdict names it, with its own code and error object |
 
 ## LoRA and QLoRA (added 2026-11-24)
 
@@ -1236,7 +1273,7 @@ float32 path does not judge mixed programs.
 | code | severity | name | meaning |
 |---|---|---|---|
 | TS1480 | error | mixed_precision_mismatch | a compiled mixed precision program (16 bit working precision, float32 islands) has a float32 output beyond the end to end bar derived for its declared precision: 4x the larger of how far an independent evaluation rounded to the declared dtypes is from float64 and how far one ulp of every 16 bit value moves the output. A wrong cast, a 16 bit master weight or a missing unscale lands here; the result is not returned |
-| TS1481 | info | mixed_precision_near_tie | a mixed precision output over its bar was accepted because every difference is explained by branch decisions on near ties (a relu input within rounding of 0): the float64 reference taking this run's decisions matches every output within its bar. Listed in mixed_bounds |
+| TS1481 | info | mixed_precision_near_tie | a mixed precision output over its bar was accepted because every difference is explained by branch decisions on near ties (a relu input within rounding of 0): the float64 reference taking this run's decisions matches every output within its bar. Listed in mixed_bounds. Not reported when the diagnosis is skipped for host memory (FLIPS_HOST_FRACTION, docs/COMPILER.md): the output is then judged by the cut verdict or refused (TS1480) |
 | TS1482 | info | mixed_precision_ill_conditioned | an output that the declared precision itself leaves more than 0.1 from float64 (a cancelling bias gradient behind batch norm); its bar follows that distance and it is listed as ill conditioned in mixed_bounds |
 
 ## ONNX import (added 2026-11-27)
@@ -1495,12 +1532,24 @@ Refusals of the kernel language, quantized kernels, the conform writers and IR p
 | TS2400 | error | kernelset_mismatch | this install's kernel set ID (its bit deciding code) is not the recorded one |
 | TS2401 | error | bit_setting_refused | the strict kernel set gate found a bit affecting switch set to a non default value |
 | TS2402 | error | unknown_setting_refused | the strict kernel set gate found a TRUESTAR_ name no switch table row knows |
+| TS2470 | error | receipt_unreadable | `truestar receipt`: the file is not a PR receipt this Truestar reads (exit 2) |
+| TS2471 | error | receipt_edited | `truestar receipt`: the receipt's hash is not its content's, the file was edited (exit 2) |
+| TS2472 | error | receipt_rerun_differs | `truestar receipt verify`: the rerun's verdict or result is not the receipt's (exit 1) |
+| TS2473 | error | receipt_input_changed | `truestar receipt verify`: an input file the receipt hashed changed or is missing; not rerun (exit 1) |
 | TS2290 | error | dicom_unsupported | a DICOM file with compressed, color or other pixel data this path does not decode |
 | TS2291 | error | dicom_invalid | the bytes are not a well formed DICOM file, or an image attribute is missing |
 | TS2292 | error | medpath_bad_setting | a preprocessing or patch setting of the medical imaging path is out of range |
 | TS2293 | error | medpath_nonfinite_score | a score read by a label, region or box decision is NaN or infinite |
+| TS2340 | error | gguf_unreadable | a file given to the GGUF importer is not a readable little endian GGUF version 2 or 3 file |
+| TS2341 | error | gguf_type_unsupported | a GGUF tensor type the importer does not dequantize (other IQ formats, F8_E4M3, integer types); every such tensor is listed |
+| TS2342 | error | gguf_arch_unsupported | a GGUF architecture or setting with no native import; every problem is listed |
+| TS2343 | error | mlx_quant_unsupported | an MLX quantization mode, code width or group size that is not read, or an nvfp4 global scale |
+| TS2344 | error | mlx_folder_unreadable | an MLX folder without config.json or weights, an .npz needing pickle, or an incomplete quantized layer |
+| TS2345 | info | import_dequantized | a GGUF or MLX import dequantized weights to float64 before building the model |
+| TS2346 | error | quant_scale_invalid | a GGUF or MLX block scale with no value (E8M0 255, E4M3 NaN, a signed NVFP4 scale) |
 | TS2250 | error | import_model_assertion_failed | the model's own assertion is false on the constants it reads at import; torch raises it too |
 | TS2251 | error | split_empty_selection_undefined | a selection of a program chain picked no rows and the rest of the model is not defined on none |
+| TS2254 | error | split_count_fixed | a program chain stage holds the count it was traced with (the rest of the model ties it to another size) and the input keeps another count |
 | TS2252 | error | import_random_unmatched | a random op cannot be given its keyed draw (decomposed draws differ, or no keyed form) |
 | TS2253 | error | import_torch_version_unsupported | torch.export of this torch version fails on a construct of the model (vmap in forward on torch 2.8) |
 | TS2260 | error | train_replay_mismatch | a replayed training step, snapshot or stored blob does not reproduce its recorded bits |
@@ -1561,3 +1610,28 @@ RANGES.json --format agent` print one JSON document with the usual envelope (`sc
 
 Exit codes follow the table above: 0 replayed, certified, within or proved; 1 a finding (TS2140,
 TS2141, TS2144, TS2145, TS2147); 2 a usage error (TS020, TS021, TS2142, TS2143, TS2146).
+
+## PR receipts (added 2026-12-08)
+
+`--receipt PATH` on `check`, `certify`, `bits record`, `bits check` and `export` writes a PR receipt
+(format `truestar.pr-receipt` version 1, docs/RECEIPTS.md) after the command ran; stdout and the
+exit code are unchanged, so `--format agent` still prints one JSON document. `truestar receipt
+verify RECEIPT --format agent` prints the envelope (`command` `receipt verify`, `status` ok or
+divergent, `exit_code`, `codes`) with `receipt_status` (same, checked, inputs_changed or differs),
+`argv`, `root`, `input_changes`, `verdict`, `result_changes`, `environment_changes`, `elapsed_s`
+and `rerun_stderr`. Exit 0 the same (or `--no-rerun` and every input hash matches); 1 TS2472 or
+TS2473; 2 TS2470 or TS2471. `truestar receipt render RECEIPT` prints Markdown for a pull request.
+
+## Error certificates (added 2026-12-09)
+
+`truestar certs check --format agent` prints one JSON document with the usual envelope (`command`
+`certs check`, `status` ok or finding, `exit_code`, `issues`) and `certificates`: per certificate `id`,
+`path`, `ok`, `points` (grid points checked), `failure` (`code`, `where`, `message`, `at`: the grid point),
+`worst_ratio` (the largest proven coefficient over the code's), `worst_at`, `link`, `title`. See
+docs/CERTIFICATES.md. Exit 0 every certificate checks, 1 one does not, 2 a usage error.
+
+| code | severity | slug | meaning |
+|---|---|---|---|
+| TS221 | error | certificate_step_invalid | an error certificate's proof does not check: a step claims less than its rule gives, a side condition fails, or a step uses a fact that does not exist or does not fit the rule |
+| TS222 | error | certificate_code_drift | the bound the code uses is below the bound a certificate proves at some grid point, or the code no longer has the bound the certificate is about |
+| TS223 | error | certificate_malformed | a certificate file is not valid: not JSON, a wrong schema, an unknown rule, link or name, an expression that does not evaluate |

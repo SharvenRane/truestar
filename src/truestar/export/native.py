@@ -386,10 +386,11 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
         raise VerificationError("\n".join(lines), checks)
 
     from .. import __version__
-    from .probe import make_probe
+    from .probe import make_probes
     batch_rows = {i for i, ax in axes.get("B", []) if ax == 0}
-    probe, probe_record = make_probe(shipped, kept, batch_slicable=batch_rows == set(range(len(kept))))
-    if probe is None:
+    probes, probe_record = make_probes(shipped, [(lab, ins) for lab, ins, _ in check_sets],
+                                       batch_slicable=batch_rows == set(range(len(kept))))
+    if not probes:
         warnings.append(f"no device probe stored: {probe_record['reason']}; load(..., verify_device=True) is "
                         "not available for this file")
     dyn_dims: Dict[str, Dict[str, str]] = {}   # input path -> axis -> symbol, the batch symbol left out
@@ -430,7 +431,7 @@ def export_native(fn, args: Any = (), output: Optional[str] = None, *, kwargs: O
         "python_version": platform.python_version(),
         "created_utc": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat(),
     }
-    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, [probe] if probe else None)
+    artifact = serialize.dumps(shipped, {EVIDENCE_KEY: evidence}, probes or None)
     if serialize.loads(artifact, verify=False).program_hash != phash:
         raise ExportError("internal error: the artifact's program hash changed after verification", INTEGRITY)
     path = None

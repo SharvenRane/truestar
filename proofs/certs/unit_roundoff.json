@@ -1,0 +1,25 @@
+{
+  "schema": "truestar.errcert",
+  "version": 1,
+  "id": "unit_roundoff",
+  "title": "Unit roundoff tables: opbounds.UNIT_ROUNDOFF, errbudget UNIT_ROUNDOFF, reference.U16, verify._U",
+  "claim": "Rounding a real x inside the normal range of a format with p significant bits to nearest moves it by at most 2^-p |x|; every table entry the code uses for that format is at least 2^-p.",
+  "assumptions": ["x inside the format's normal range (no overflow, no subnormal result)", "rounding to nearest (ties do not matter)"],
+  "basis": ["Higham, Accuracy and Stability, Theorem 2.2", "tests/test_certs.py enumerates every normal value of float16, bfloat16, e4m3 and E2M1 and of custom formats with p = 2 to 8 and finds the largest relative rounding error below 2^-p"],
+  "grid": {"case": ["opbounds:float64", "opbounds:float32", "opbounds:tf32", "opbounds:float16", "opbounds:bfloat16",
+                    "errbudget:fp64", "errbudget:fp32", "errbudget:fp16", "errbudget:bf16", "errbudget:fp8", "errbudget:fp4",
+                    "reference:float16", "reference:bfloat16", "verify:float32"]},
+  "cases": {
+    "opbounds:float64": {"p": "53"}, "opbounds:float32": {"p": "24"}, "opbounds:tf32": {"p": "11"},
+    "opbounds:float16": {"p": "11"}, "opbounds:bfloat16": {"p": "8"},
+    "errbudget:fp64": {"p": "53"}, "errbudget:fp32": {"p": "24"}, "errbudget:fp16": {"p": "11"}, "errbudget:bf16": {"p": "8"},
+    "errbudget:fp8": {"p": "4"}, "errbudget:fp4": {"p": "2"},
+    "reference:float16": {"p": "11"}, "reference:bfloat16": {"p": "8"}, "verify:float32": {"p": "24"}
+  },
+  "let": [],
+  "scales": {"X": "|x|"},
+  "model": [{"name": "x", "op": "exact"}, {"name": "v", "op": "round", "of": "x", "p": "p", "mode": "nearest"}],
+  "hypotheses": [{"id": "h_x", "fact": ["abs", "x"], "bound": {"X": 1}, "why": "X is |x|"}],
+  "steps": [{"id": "rnd", "rule": "round", "uses": ["h_x"], "args": {"def": "v"}, "fact": ["dist", "v", "x"], "bound": {"X": "pow2(-p)"}}],
+  "conclusion": {"fact": ["dist", "v", "x"], "link": "units.table", "cover": "dominate"}
+}

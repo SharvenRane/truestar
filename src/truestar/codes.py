@@ -6,10 +6,14 @@ report, in the full JSON report and in the agent JSON (docs/AGENT_INTERFACE.md).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 INFO, WARNING, ERROR = "info", "warning", "error"
+
+# The published docs site (mkdocs.yml site_url). Every code has an anchor on its Error codes page.
+DOCS_URL = "https://sharvenrane.github.io/truestar/"
 
 # code: (severity, slug, one line meaning)
 CODES: Dict[str, tuple] = {
@@ -112,6 +116,20 @@ CODES: Dict[str, tuple] = {
               "reference is finite, and the calculation is right: the same candidate in float64 matches "
               "the reference, and a named op went past the dtype's largest value partway; a verdict of "
               "its own, not a wrong number."),
+    "TS211": (ERROR, "kernel_exact_mismatch",
+              "`truestar kernel`: on the exact integers family the reference in the task's dtype returns the "
+              "float64 result to the bit at every element, and the candidate does not: a fault below the "
+              "derived tolerance (a constant written with too few digits, a needless rounding)."),
+    "TS221": (ERROR, "certificate_step_invalid",
+              "`truestar certs check`: an error certificate's proof does not check: a step claims a smaller "
+              "bound than its rule gives, a side condition of the rule fails, or a step uses a fact that is "
+              "missing or does not fit the rule."),
+    "TS222": (ERROR, "certificate_code_drift",
+              "`truestar certs check`: the bound the code uses is below the bound an error certificate "
+              "proves at a grid point, or the code no longer has the bound the certificate is about."),
+    "TS223": (ERROR, "certificate_malformed",
+              "`truestar certs check`: an error certificate file is not valid: not JSON, a wrong schema, an "
+              "unknown rule, link or name, or an expression that does not evaluate."),
     "TS203": (WARNING, "kernel_nondeterministic",
               "`truestar kernel`: the same inputs give different bits from run to run."),
     "TS204": (ERROR, "kernel_stride_dependent",
@@ -438,6 +456,11 @@ CODES: Dict[str, tuple] = {
     "TS466": (WARNING, "quant_static_input_scale",
               "An FP8 checkpoint's static input_scale is not used: Truestar quantizes the "
               "activations per token at run time, so its results differ from a static run."),
+    "TS467": (INFO, "quant_weights_dequantized",
+              "A quantized folder was loaded with dequantize=True: each quantized linear is a float "
+              "weight equal to the checkpoint's codes times scales (exact in float64; a compressed "
+              "tensors NVFP4 division by its global scale rounds once); activation and KV cache "
+              "scales are not used."),
 
     # WebGPU backend (truestar.webgpu, docs/WEBGPU.md)
     "TS560": (ERROR, "webgpu_session_on_cpu",
@@ -1838,7 +1861,8 @@ CODES: Dict[str, tuple] = {
     "TS1481": (INFO, "mixed_precision_near_tie",
                "A mixed precision output over its bar was accepted because every difference is explained by "
                "branch decisions on near ties (a relu input within rounding of 0): the float64 reference "
-               "taking this run's decisions matches every output within its bar. Listed in mixed_bounds."),
+               "taking this run's decisions matches every output within its bar. Listed in mixed_bounds."
+               " Not reported when the diagnosis is skipped for host memory (FLIPS_HOST_FRACTION, docs/COMPILER.md): the output is then judged by the cut verdict or refused (TS1480)."),
     "TS1482": (INFO, "mixed_precision_ill_conditioned",
                "Reserved, not reported by any command yet: an output that the declared precision itself leaves more than 0.1 from float64 (a cancelling "
                "bias gradient behind batch norm); its bar follows that distance and it is listed as ill "
@@ -1956,6 +1980,8 @@ CODES: Dict[str, tuple] = {
                'A tensor after loading differs from the same bytes of the file read again independently and compared in float64: the reader, an offset or a dtype conversion is wrong.'),
     "TS1984": (ERROR, "load_format_unknown",
                'A file to load is not safetensors, .npy or .npz, or an opted in pickle holds something other than tensors.'),
+    "TS1985": (ERROR, "loaded_file_changed",
+               'A file Truestar wrote and recorded the sha256 of (a spike watch checkpoint or batch) has other bytes now: it was changed or replaced after it was written. Nothing was loaded.'),
     # plain errors of the user facing packages (G24 audit, 12-01), TS1800 to TS1829
     "TS1800": (ERROR, "init_bad_argument",
                'A truestar.nn initializer got an argument it cannot use: an unknown kind, mode or nonlinearity, bounds with lo >= hi or std <= 0, a tensor without dims, or init rules that are not Init values.'),
@@ -2108,6 +2134,15 @@ CODES: Dict[str, tuple] = {
                "The strict kernel set gate found TRUESTAR_ switches set to a non default value that docs/SWITCHES.md marks as changing the outputs (other or unproven), so the run cannot claim the default kernel set's bits."),
     "TS2402": (ERROR, "unknown_setting_refused",
                "The strict kernel set gate found a TRUESTAR_ name that no row of the switch table knows (a typo, or a switch that was removed), so nothing says what it does to the bits."),
+    # PR receipts (truestar.prreceipt, docs/RECEIPTS.md), TS2470 to TS2474
+    "TS2470": (ERROR, "receipt_unreadable",
+               "The file given to `truestar receipt` is not a PR receipt this Truestar reads: not JSON, another format, or another receipt version or command."),
+    "TS2471": (ERROR, "receipt_edited",
+               "The receipt's sha256 (or its result_sha256) is not the hash of its content: the file was edited after the command wrote it."),
+    "TS2472": (ERROR, "receipt_rerun_differs",
+               "`truestar receipt verify` reran the receipt's command and its verdict or result (statuses and codes, digests, fingerprints, program hash) is not the receipt's."),
+    "TS2473": (ERROR, "receipt_input_changed",
+               "An input file the receipt hashed (a model file, BITS.json, an acknowledgement file, a certificate) has other bytes now, or is missing, so the receipt's command was not rerun."),
     # live exact redundancy (docs/LIVE.md), TS2300 to TS2309
     "TS2300": (ERROR, "live_twin_mismatch",
                "The twin execution of a call picked by a live check gave other output bits than the primary execution; under on_mismatch=refuse the result is not returned. The message names the leaf, the first differing element and its bits."),
@@ -2141,6 +2176,21 @@ CODES: Dict[str, tuple] = {
                "A preprocessing or patch setting of the medical imaging path is out of range: a window width of 0 or less, a resize target below 1, a patch larger than the image, an overlap outside [0, 1), an order that is not a permutation, or more terms than one order free sum takes."),
     "TS2293": (ERROR, "medpath_nonfinite_score",
                "A model score that a decision of the medical imaging path reads (a class label, a region score, a box score) is NaN or infinite; no label or box is given a meaning for it."),
+    # one way GGUF and MLX importers (docs/IMPORT.md), TS2340 to TS2349
+    "TS2340": (ERROR, "gguf_unreadable",
+               "A file given to the GGUF importer is not a readable GGUF file: wrong magic, a version other than 2 or 3, big endian, truncated, or a tensor whose data lies outside the file or off the alignment."),
+    "TS2341": (ERROR, "gguf_type_unsupported",
+               "A GGUF tensor is stored in a type the importer does not dequantize (it reads F64, F32, F16, BF16, the legacy formats Q4_0 to Q8_0, the K formats Q2_K to Q8_K, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, Q1_0, Q2_0, MXFP4 and NVFP4; not the other IQ formats, F8_E4M3 or the integer types); every such tensor is listed."),
+    "TS2342": (ERROR, "gguf_arch_unsupported",
+               "A GGUF file's architecture or one of its settings has no native import (architectures llama, qwen2 and qwen3; rope scaling none or linear, or Llama 3 frequency factors in rope_freqs; one head count for every layer); every problem is listed."),
+    "TS2343": (ERROR, "mlx_quant_unsupported",
+               "An MLX layer is quantized in a way the importer does not read: a mode other than affine, mxfp4, mxfp8 and nvfp4, an affine code width outside 1 to 8 bits (7 is not one), a floating point mode with other than its own width and group size, or an nvfp4 layer with a global scale."),
+    "TS2344": (ERROR, "mlx_folder_unreadable",
+               "An MLX folder cannot be read: no config.json or no weights, an .npz array that needs pickle, or a quantized layer without its weight, scales or biases or without a quantization setting; every problem is listed."),
+    "TS2345": (INFO, "import_dequantized",
+               "A GGUF or MLX import dequantized quantized weights to float64 before building the native model; the float64 values are the format's formula computed exactly (MLX: rounded once)."),
+    "TS2346": (ERROR, "quant_scale_invalid",
+               "A block or group scale of a GGUF or MLX quantized tensor has no value: an E8M0 scale of 255 (NaN in the MX specification), an E4M3 scale coded as NaN (0x7F, 0xFF), or a sign on the unsigned E4M3 scales of GGUF NVFP4. The values it scales are not dequantized; the message names the tensor and the first such scale."),
     # splice bisection and NaN and Inf provenance (docs/DEBUGGER.md), TS2110 to TS2119
     "TS2110": (ERROR, "splice_layer_divergence",
                "Splice bisection found a layer whose own computation diverges: splicing the reference run's output of the layer before it still changes the observed tensor, splicing the layer's own output does not, and the layer fed the reference input alone diverges too."),
@@ -2210,6 +2260,8 @@ CODES: Dict[str, tuple] = {
                "An assertion in the model's own code (torch._assert, a shape check) is false on the constant values it reads at import; torch raises the same error when it runs the model, so nothing was imported."),
     "TS2251": (ERROR, "split_empty_selection_undefined",
                "A boolean selection of an imported program chain selected no rows at run time, and the rest of the model is not defined on an empty selection (a max of nothing, which torch refuses too); no output was returned."),
+    "TS2254": (ERROR, "split_count_fixed",
+               "A boolean selection of an imported program chain kept another number of rows at run time than when it was imported, and the rest of the model ties that count to another of its sizes (image tokens in the text against image features), so that stage was imported for the traced count only; no output was returned."),
     "TS2252": (ERROR, "import_random_unmatched",
                "A random op of the model cannot be given its keyed draw: the decomposed graph draws other distributions than the exported one, or the op has no keyed form."),
     "TS2253": (ERROR, "import_torch_version_unsupported",
@@ -2291,6 +2343,34 @@ CODES: Dict[str, tuple] = {
                "truestar selftest --on-change found the same stack fingerprint (environment, device, version, shipped hashes) as the last passing run it keeps, and did not run again."),
     "TS2205": (ERROR, "qualkit_requirements_invalid",
                "The requirements document is not a truestar.requirements/1 file: a field is missing or a requirement id is listed twice."),
+    # one command outsider check (truestar witness, docs/WITNESS.md), TS2520 to TS2528
+    "TS2520": (INFO, "witness_same_bits",
+               "A witness case gave the bits recorded for this version on this device and is within its bound of the published float64 reference."),
+    "TS2521": (ERROR, "witness_bits_differ",
+               "An exact witness case gave other bits than the bits recorded for this version, or two calls on the same inputs gave other bits: this machine does not compute what the version promises."),
+    "TS2522": (ERROR, "witness_beyond_bound",
+               "A witness case is farther from the published float64 reference than its bound, was refused, raised, or its first call was not verified."),
+    "TS2523": (INFO, "witness_owed",
+               "Nothing was recorded for this case on this device in this version (or no exact case passed to tamper), so its bits are not checked; it is listed as owed with the reason, and checked against float64 only."),
+    "TS2524": (ERROR, "witness_tamper_not_refused",
+               "The tamper probe moved one output element of a passing exact case by one ulp and the check accepted it: the check itself is broken, so no pass of this run can be trusted."),
+    "TS2525": (ERROR, "witness_records_disagree",
+               "Witness records from two machines give other bits for an exact case: the same version computes different results there."),
+    "TS2526": (ERROR, "witness_corpus_invalid",
+               "The witness corpus is not a truestar.witness.corpus/1 file, its cases do not match its digest (edited after it was written), or a case names an op or input count the corpus does not define."),
+    "TS2527": (INFO, "witness_platform_bits",
+               "A bounded witness case is within its bound of the float64 reference with other bits than recorded; recorded, not a failure."),
+    "TS2528": (ERROR, "witness_record_invalid",
+               "A record given to truestar witness --compare is not a witness record, or its content does not match its seal (edited, or sealed with another key)."),
+    # silent wrong result sentinel for the installed libraries (truestar sentinel, docs/SENTINEL.md), TS2500 to TS2503
+    "TS2500": (INFO, "sentinel_case_passed",
+               "A sentinel case ran through the installed library (cuBLAS, cuDNN, hipBLASLt, MIOpen, the CPU math libraries or XLA) and every element is within the worst case float64 bound of the arithmetic the library promises."),
+    "TS2501": (ERROR, "sentinel_library_wrong",
+               "An installed library gave a result outside the worst case float64 bound for its op class: no correct implementation under these settings can produce it. The finding names the op, dtype, shape, worst element and the library versions."),
+    "TS2502": (ERROR, "sentinel_library_raised",
+               "An installed library raised on a sentinel case (a shape or dtype the library should accept), so the case has no result to check."),
+    "TS2503": (ERROR, "sentinel_device_unavailable",
+               "The device asked of truestar sentinel is not available here (no CUDA or ROCm device, or JAX does not import for xla), or the arguments do not go together."),
     # install time self test (truestar selftest, docs/SELFTEST.md), TS2100 to TS2105
     "TS2100": (INFO, "selftest_case_passed",
                "A selftest case is within its bound of the float64 reference and has the bits shipped with this version (or no hash was shipped for this device, and its bits were recorded)."),
@@ -2304,6 +2384,11 @@ CODES: Dict[str, tuple] = {
                "Compared with an earlier selftest record, a case changed bits or status; an exact tier change fails the run. The comparison lists every environment key that changed."),
     "TS2105": (ERROR, "selftest_record_invalid",
                "The earlier selftest record given to --against is not a selftest record, or its content does not match its seal (edited, or sealed with another key)."),
+    # quick CPU self check of an install (truestar vouch, docs/VOUCH.md), TS2440 to TS2449
+    "TS2440": (INFO, "vouch_passed",
+               "truestar vouch passed: a native function compiled and matched its shipped bits, a small model compiled and matched float64 within its bound on a verified first call, and two runs gave the same bits."),
+    "TS2441": (ERROR, "vouch_step_failed",
+               "A step of truestar vouch failed (native function, small model or two run certificate): the verdict names the step, its own code and the error; this install does not compute what this version promises, or could not run the check."),
 }
 
 
@@ -2409,7 +2494,8 @@ def explain(code: str) -> Dict[str, str]:
     Args:
         code: a TS code, a str; case, spaces, brackets and a trailing colon are ignored.
     Returns:
-        a dict with the keys "code", "severity", "slug", "meaning" and "fix".
+        a dict with the keys "code", "severity", "slug", "meaning", "fix" and "url" (the code's row on the
+        published Error codes page, ``docs_url``).
     Raises:
         KeyError: code is not in CODES.
     Example:
@@ -2423,7 +2509,78 @@ def explain(code: str) -> Dict[str, str]:
     if code not in CODES:
         raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
     sev, name, meaning = CODES[code]
-    return {"code": code, "severity": sev, "slug": name, "meaning": meaning, "fix": fix(code)}
+    return {"code": code, "severity": sev, "slug": name, "meaning": meaning, "fix": fix(code), "url": docs_url(code)}
+
+
+def docs_url(code: str) -> str:
+    """The full URL of a code's row on the published Error codes page.
+
+    Args:
+        code: a TS code, a str (any spelling ``normalize`` takes).
+    Returns:
+        ``https://sharvenrane.github.io/truestar/ERRORS/#ts010`` for TS010, a str.
+    Raises:
+        KeyError: code is not in CODES.
+    Example:
+        from truestar import codes
+
+        assert codes.docs_url("TS010") == "https://sharvenrane.github.io/truestar/ERRORS/#ts010"
+        assert codes.docs_url("ts10") == codes.docs_url("TS010")
+    """
+    c = normalize(code)
+    if c not in CODES:
+        raise KeyError(f"unknown truestar code {code!r}; `truestar codes` lists them all")
+    return f"{DOCS_URL}ERRORS/#{c.lower()}"
+
+
+_DOC_PATH = None
+
+
+def doc_page_url(path: str) -> str:
+    """The full site URL of a page given as its repository path: ``docs/MEMORY.md`` gives
+    ``https://sharvenrane.github.io/truestar/MEMORY/``, ``docs/tutorials/index.md`` gives
+    ``.../tutorials/``. Pages under docs/upstream/ are not on the site and keep their path.
+
+    Args:
+        path: a path such as ``docs/NAME.md`` (a leading ``docs/`` is optional), a str.
+    Returns:
+        the URL, a str.
+    Example:
+        from truestar import codes
+
+        assert codes.doc_page_url("docs/MEMORY.md") == codes.DOCS_URL + "MEMORY/"
+        assert codes.doc_page_url("docs/tutorials/index.md") == codes.DOCS_URL + "tutorials/"
+    """
+    rel = path[len("docs/"):] if path.startswith("docs/") else path
+    if rel.startswith("upstream/") or not rel.endswith(".md"):
+        return path
+    stem = rel[:-3]
+    if stem == "index":
+        return DOCS_URL
+    if stem.endswith("/index"):
+        stem = stem[: -len("/index")]
+    return f"{DOCS_URL}{stem}/"
+
+
+def with_doc_urls(text: str) -> str:
+    """``text`` with every ``docs/NAME.md`` path turned into the page's full site URL (doc_page_url).
+
+    Args:
+        text: a message or fix text, a str.
+    Returns:
+        the text with full URLs, a str.
+    Example:
+        from truestar import codes
+
+        out = codes.with_doc_urls("see docs/MEMORY.md section 2")
+        assert out == "see " + codes.DOCS_URL + "MEMORY/ section 2"
+    """
+    global _DOC_PATH
+    if _DOC_PATH is None:
+        import re
+
+        _DOC_PATH = re.compile(r"(?<![\w/.])docs/[A-Za-z0-9_./-]+?\.md\b")
+    return _DOC_PATH.sub(lambda m: doc_page_url(m.group(0)), text)
 
 
 _CODE_IN_TEXT = None
@@ -2464,7 +2621,7 @@ def fix_line(message: str, code: Optional[str] = None) -> str:
         text = fix(found)
     except KeyError:
         return ""
-    return f"\n  fix ({found}): {text} More: `truestar explain {found}`, or its row in docs/ERRORS.md."
+    return f"\n  fix ({found}): {with_doc_urls(text)} More: `truestar explain {found}`, or {docs_url(found)}"
 
 
 class CodedError:
@@ -2488,7 +2645,35 @@ class CodedError:
 
     def __str__(self) -> str:
         text = super().__str__()
+        if os.environ.get("TRUESTAR_ERROR_STYLE", "").strip().lower() == "framed":
+            try:
+                from .errcontract import render
+                return render(self.to_dict())
+            except Exception:  # noqa: BLE001 - str() of an error never raises: fall back to the plain form
+                pass
         return text + fix_line(text, ts_code_of(self))
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The error as one agent error contract v2 object (docs/ERROR_CONTRACT.md): code, slug, severity,
+        category, message, diagnosis, location, expected, actual, fix (text, applicability, edits,
+        commands), retryable, doc_url, doc_path and exception.
+
+        Returns:
+            a JSON ready dict matching ``truestar.errcontract.ERROR_SCHEMA``. An error that names no TS code
+            is reported as TS021.
+        """
+        from .errcontract import error_dict
+        return error_dict(self)
+
+    def render(self) -> str:
+        """The framed text form of the error: title bar with slug and code, message, location, expected
+        against actual, fix and docs link (``str(err)`` under TRUESTAR_ERROR_STYLE=framed).
+
+        Returns:
+            the text, a str.
+        """
+        from .errcontract import render
+        return render(self.to_dict())
 
 
 def ts_code_of(err: BaseException) -> Optional[str]:

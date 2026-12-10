@@ -35,6 +35,53 @@ def test_fp8_kernels_refuse_below_sm89_with_ts1890(monkeypatch):
 
 
 @gpu
+@pytest.mark.parametrize("cc", [(8, 6), (7, 5)])
+def test_nvfp4_activation_quantizer_refuses_below_sm89_with_ts1890(monkeypatch, cc):
+    """Fails before: quant_act_fp4(x, "nvfp4") had no capability check of its own (only the
+    quantized_matmul route checked, ahead of it), so the public quantizer and lpgemm's nvfp4 GEMM,
+    which calls it directly, reached Triton's 'type fp8e4nv not supported in this architecture' on an
+    A10G (the E4M3 block scales). MXFP4 (E8M0 scales, no float8 type) is not refused."""
+    from truestar.quant import kernels as Q
+    x = torch.randn(4, 256, device="cuda", dtype=torch.float16)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+    with pytest.raises(Q.QuantKernelError, match=rf"\[TS1890\] nvfp4 activation quantizer.*sm_89.*sm_{cc[0]}{cc[1]}"):
+        Q.quant_act_fp4(x, "nvfp4")
+    asked = []
+    monkeypatch.setattr(Q, "_need_cc", lambda t, what, cc=Q.FP8_MIN_CC: asked.append(what))
+    monkeypatch.setattr(Q, "_quant_fp4_rows", None)    # nothing may launch under the forced cc
+    with pytest.raises(TypeError):
+        Q.quant_act_fp4(x, "mxfp4")
+    assert asked == []
+
+
+@gpu
+@pytest.mark.parametrize("cc", [(8, 6), (7, 5)])
+def test_mxfp8_e4m3_matmul_refuses_below_sm89_with_ts1890(monkeypatch, cc):
+    """Fails before: mx_kernels.matmul (and MXLinear, an imported MXFP8 checkpoint's layer) had no
+    capability check, so an E4M3 operand reached Triton's 'type fp8e4nv not supported in this
+    architecture' on an A10G (12-09 final suite, test_quant_mx_ckpt.py). E5M2 x E5M2 compiles there and
+    passes verdict (a), so it is not refused. Nothing launches under the forced capability: the kernel is
+    replaced by None, so a call that gets past the check raises TypeError."""
+    from truestar.quant import kernels as Q, mx, mx_kernels as MK
+    g = torch.Generator().manual_seed(0)
+    q = {f: mx.quantize(torch.randn(8, 128, generator=g), f) for f in ("mxfp8_e4m3", "mxfp8_e5m2")}
+    q = {f: mx.MXTensor(t.fmt, t.codes.cuda(), t.scale_codes.cuda(), t.rule) for f, t in q.items()}
+    monkeypatch.setattr(MK, "_mx_kernel", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: cc)
+    msg = rf"\[TS1890\] mxfp8_e4m3 matmul.*sm_89.*sm_{cc[0]}{cc[1]}"
+    for fa, fb in (("mxfp8_e4m3", "mxfp8_e4m3"), ("mxfp8_e4m3", "mxfp8_e5m2"), ("mxfp8_e5m2", "mxfp8_e4m3")):
+        with pytest.raises(Q.QuantKernelError, match=msg):
+            MK.matmul(q[fa], q[fb])
+    with pytest.raises(Q.QuantKernelError, match=msg):
+        MK.MXLinear(q["mxfp8_e4m3"], name="l")(torch.randn(2, 128, device="cuda"))
+    asked = []
+    monkeypatch.setattr(Q, "_need_cc", lambda t, what, cc=Q.FP8_MIN_CC: asked.append(what))
+    with pytest.raises(TypeError):
+        MK.matmul(q["mxfp8_e5m2"], q["mxfp8_e5m2"])
+    assert asked == []
+
+
+@gpu
 def test_int_formats_are_not_refused(monkeypatch):
     """The check is FP8 only: the weight only int4 entry never asks for sm_89 (no kernel is run under
     the forced capability: Triton would compile for sm_75 and cache a binary this GPU cannot run)."""

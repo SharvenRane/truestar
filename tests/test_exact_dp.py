@@ -603,6 +603,44 @@ def test_overlap_buckets_are_smaller_with_one_unit_per_rank():
     assert sizes[1] > sizes[2] >= 1, sizes
 
 
+def _fill_run(fill):
+    import torch.utils.deterministic as det
+
+    old = ExactDataParallel.FILL_UNINITIALIZED
+    ExactDataParallel.FILL_UNINITIALIZED = fill
+    seen = []
+    try:
+        net, o = build("adamw")
+        dp = ExactDataParallel(net, o, loss_fn, units=UNITS, mode="native")
+        dp.debug_after_update = lambda _dp: seen.append(det.fill_uninitialized_memory)
+        losses = [dp.step(batch(k)).loss for k in range(STEPS)]
+    finally:
+        ExactDataParallel.FILL_UNINITIALIZED = old
+    return seen, losses, state_sha256(net)
+
+
+def test_a_step_runs_without_torchs_uninitialized_memory_fill_and_restores_it():
+    """With deterministic algorithms on, torch fills every new tensor before its kernel writes it unless
+    torch.utils.deterministic.fill_uninitialized_memory is off: a step turns it off (every kernel of the
+    step writes its whole output), puts the caller's value back after the step, and gives the bits of a
+    step that keeps the fill."""
+    import torch.utils.deterministic as det
+
+    prev_alg, prev_fill = torch.are_deterministic_algorithms_enabled(), det.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True)
+    det.fill_uninitialized_memory = True
+    try:
+        seen, losses, sha = _fill_run(False)
+        after = det.fill_uninitialized_memory
+        seen_on, losses_on, sha_on = _fill_run(True)
+    finally:
+        torch.use_deterministic_algorithms(prev_alg)
+        det.fill_uninitialized_memory = prev_fill
+    assert seen == [False] * STEPS and after is True
+    assert seen_on == [True] * STEPS
+    assert losses == losses_on and sha == sha_on
+
+
 @pytest.mark.parametrize("bad", [0, -1, 1.5, True, "1"])
 def test_nccl_max_ctas_takes_a_positive_int_with_overlap(bad):
     """nccl_max_ctas caps the CTAs of the overlapped sum's communicators: a positive int with overlap=True
@@ -627,3 +665,32 @@ def test_bench_side_names_carry_a_cta_cap():
     assert b.parse_side("ddp_cta1") == ("ddp", None, None, None) and b.side_ctas("ddp_cta1") == 1
     assert b.parse_side("truestar_u4_ovl_c50_cta2") == ("truestar", 4, "ovl", 50)
     assert b.side_ctas("truestar_u4_ovl_c50_cta2") == 2 and b.side_ctas("ddp") is None
+
+
+def test_overlapping_steps_share_one_save_and_restore_of_the_fill_setting():
+    """Two steps that overlap (threads) save the caller's fill setting once and the last one out puts it
+    back; a save and restore per step would leave it off (first saves on, second saves off, first restores
+    on, second restores off). Fails before: the per step version ends with False."""
+    import torch.utils.deterministic as det
+    from truestar.parallel import exact_dp
+
+    prev = det.fill_uninitialized_memory
+    det.fill_uninitialized_memory = True
+    try:
+        a = exact_dp._fill_scope(False)
+        b = exact_dp._fill_scope(False)
+        a.__enter__()
+        assert det.fill_uninitialized_memory is False
+        b.__enter__()
+        a.__exit__(None, None, None)
+        assert det.fill_uninitialized_memory is False      # b still runs
+        b.__exit__(None, None, None)
+        assert det.fill_uninitialized_memory is True
+        with exact_dp._fill_scope(True):
+            assert det.fill_uninitialized_memory is True
+        det.fill_uninitialized_memory = False
+        with exact_dp._fill_scope(True):                    # True keeps the caller's setting, here off
+            assert det.fill_uninitialized_memory is False
+        assert det.fill_uninitialized_memory is False
+    finally:
+        det.fill_uninitialized_memory = prev

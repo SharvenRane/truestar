@@ -1,4 +1,4 @@
-"""The tutorial pages run: every Python block of docs/PORTING.md and of each docs/tutorials/ page, in
+"""The tutorial pages run: every Python block of docs/PORTING.md, docs/MIGRATING.md and of each docs/tutorials/ page, in
 order, as one script on a CPU, exits 0 (scripts/check_docs_snippets.py, PAGE_SCRIPTS)."""
 
 import importlib.util
@@ -19,7 +19,7 @@ def _runner():
 
 R = _runner()
 PAGES = [it for it in R.collect() if it["kind"] == "page"]
-EXPECTED = {"docs/PORTING.md", "docs/tutorials/train.md", "docs/tutorials/finetune.md", "docs/tutorials/huggingface.md", "docs/tutorials/quantized.md",
+EXPECTED = {"docs/PORTING.md", "docs/MIGRATING.md", "docs/tutorials/train.md", "docs/tutorials/finetune.md", "docs/tutorials/huggingface.md", "docs/tutorials/quantized.md",
             "docs/tutorials/data.md", "docs/tutorials/first_steps.md", "docs/tutorials/train_options.md", "docs/tutorials/debug_step.md", "docs/tutorials/serve.md",
             "docs/tutorials/distributed.md", "docs/tutorials/export.md", "docs/tutorials/debug_mismatch.md",
             "docs/tutorials/profile.md"}

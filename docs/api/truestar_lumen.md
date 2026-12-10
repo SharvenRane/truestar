@@ -126,11 +126,13 @@ Kinds (PHASE_E_DESIGN 3.3, plus the two that describe what GPU code does today):
 * pairwise           balanced tree pairing adjacent indices
 * butterfly          balanced tree pairing i with i + n/2 (the warp shuffle xor tree)
 * blocked(b, i, o)   chunks of b consecutive indices reduced by i, partials by o
-* gpu_row(v, lanes, warps, reps)
+* gpu_row(v, lanes, warps, reps, fold)
                      the tree of a register tiled row reduction: thread (warp w, lane l) owns
                      columns rc*(v*lanes*warps) + w*(v*lanes) + l*v + e for rc < reps, e < v and
-                     folds them in that order (seq); lanes then combine by butterfly; warps by
-                     butterfly. This is the layout tree of Triton's tl.sum and of Lumen's PTX.
+                     folds them in that order, by seq (fold "seq") or by pairwise (fold
+                     "pairwise"); lanes then combine by butterfly; warps by butterfly. This is the
+                     layout tree of Triton's tl.sum and of Lumen's PTX: Triton 3.7 folds a
+                     thread's elements by seq, Triton 3.8 and 3.9 by pairwise (measured, docs/LUMEN.md 3).
 * chain(block, inner) a looped reduction: seq over NEUTRAL then inner(block k) for k = 0, 1, ...
 
 Two trees are the same order when they are equal up to swapping the children of a node (IEEE

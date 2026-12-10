@@ -5,6 +5,7 @@ section. Every Python block on the page runs, top to bottom, as one script on a 
 `tests/test_tutorials.py`, so the code here is the code that works today. Each Truestar block is
 followed by a check against the PyTorch block above it where the two can be compared.
 
+[MIGRATING.md](MIGRATING.md) moves an existing eager or `torch.compile` model over without a rewrite first.
 [SWITCHING.md](SWITCHING.md) walks through one longer training loop and one inference script; the
 [tutorials](tutorials/index.md) go task by task (train, fine tune, serve, distributed, export).
 Every public name used here is in the [API reference](api/index.md).

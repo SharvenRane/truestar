@@ -10,6 +10,10 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -18,6 +22,7 @@ from truestar import ir
 from truestar.compiler import gather_native as GN
 
 CUDA = torch.cuda.is_available() and GN.backend_for("cuda") == "triton"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _g(seed):
@@ -126,7 +131,8 @@ def test_rope_cat_is_a_kernel_and_matches_float64(device, monkeypatch):
         for g, r, b in zip(got if isinstance(got, (list, tuple)) else [got], ref, bounds):
             err = (g.double().cpu() - r).abs()
             assert bool((err <= b).all()), (err.max().item(), b.max().item())
-    monkeypatch.setenv("TRUESTAR_KERNEL_CAT", "0")
+    from truestar.compiler import lower as LW
+    monkeypatch.setattr(LW, "KERNEL_CAT", False)
     cp = compile_program(prog, device=device, dtype="float32")
     assert any(type(s).__name__ == "ImplStep" and s.nodes[0].op == "cat" for s in cp.plan.steps)
 
@@ -171,6 +177,45 @@ def _fixed(call):
         raise
 
 
+_ALLOC_CHILD = r"""
+import json, sys
+import torch
+from truestar.compiler import attention_bwd as AB
+causal, T, D, dtype = sys.argv[1] == "1", int(sys.argv[2]), int(sys.argv[3]), getattr(torch, sys.argv[4])
+g = torch.Generator().manual_seed(T + D)
+B, H = 2, 3
+q, k, v, do = (torch.randn((B, T, H, D), generator=g).cuda().to(dtype).transpose(1, 2) for _ in range(4))
+o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal).contiguous()
+do = do.contiguous()
+try:
+    AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=1)          # compiles the kernels
+except Exception as e:  # noqa: BLE001
+    if type(e).__name__ == "OutOfResources":
+        print(json.dumps({"skip": str(e)}))
+        sys.exit(0)
+    raise
+torch.cuda.synchronize()
+torch.cuda.reset_peak_memory_stats()
+base = torch.cuda.memory_allocated()
+AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=2)
+torch.cuda.synchronize()
+print(json.dumps({"extra": torch.cuda.max_memory_allocated() - base}))
+"""
+
+
+def _allocated_extra_in_a_fresh_process(causal, T, D, dtype):
+    """The allocated peak of the measured call in a process of its own: its caching allocator holds no
+    block an earlier test left, so the peak is what this call costs a user."""
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    r = subprocess.run([sys.executable, "-c", _ALLOC_CHILD, "1" if causal else "0", str(T), str(D),
+                        str(dtype).replace("torch.", "")], capture_output=True, text=True, env=env, timeout=600)
+    assert r.returncode == 0, r.stderr[-3000:]
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    if "skip" in got:
+        pytest.skip(f"the fixed launch needs more shared memory than this GPU has: {got['skip']}")
+    return got["extra"]
+
+
 @pytest.mark.skipif(not CUDA, reason="needs CUDA and Triton")
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("T,D,dtype", [(77, 64, torch.float32), (200, 40, torch.float32), (256, 128, torch.float32),
@@ -179,7 +224,19 @@ def test_attention_backward_allocates_nothing_score_sized_and_is_bitwise_at_ever
     """The backward recomputes the probabilities from q, k, v and the row log sum exp: its only
     temporaries are two float32 rows per head (the kernel before stored the [T, T] score gradients
     of every head). The stage count changes how loads overlap, never a sum's order: the bits are
-    the same at 1 and 2 stages and on every call."""
+    the same at 1 and 2 stages and on every call.
+
+    Two measures, one bound: the requested bytes in this process (what the call asks for, blind to
+    the caching allocator's blocks) and the allocated peak (what the call costs a user) in a fresh
+    process. In process, the allocated peak also counts blocks earlier tests left: the caching
+    allocator hands a free block out whole when its rest is under the large pool's 1 MiB split
+    minimum, and empty_cache cannot release a free block inside a segment that still holds live
+    tensors. In the A10G suite order of 2026-12-09 (docstring_examples through lumen_gpu before this
+    file) the 256 x 128 float32 call made the same four requests as alone (out 2359296, ds 1572864,
+    two rows of 6144: 3944448 B requested), no kernel had global or profile scratch, every active
+    block was its requested size, and the allocated peak read 4141056 B (and 4435968 B on a later
+    call), with or without empty_cache: the 196608 B over the request is the unsplit rest of a free
+    block (1769472 B would fit) that served the ds request."""
     from truestar.compiler import attention_bwd as AB
     g = torch.Generator().manual_seed(T + D)
     B, H = 2, 3
@@ -189,15 +246,18 @@ def test_attention_backward_allocates_nothing_score_sized_and_is_bitwise_at_ever
     a = _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=1))   # compiles the kernels
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
+    rbase = torch.cuda.memory_stats()["requested_bytes.all.current"]
     b = _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False, num_stages=2))
     torch.cuda.synchronize()
-    extra = torch.cuda.max_memory_allocated() - base
+    requested = torch.cuda.memory_stats()["requested_bytes.all.peak"] - rbase
+    extra = _allocated_extra_in_a_fresh_process(causal, T, D, dtype)
     out_bytes = 3 * q.numel() * q.element_size()
     rows = 2 * B * H * T * 4
     # float32 also holds the score gradients of the heads it works on, 256 MiB at most (the stored schedule)
     ds = AB.ds_heads(T, B * H, dtype) * T * T * 4 if AB.stores_ds(dtype, T) else 0
-    assert extra <= out_bytes + rows + ds + 4 * 512, (extra, out_bytes, rows, ds)      # allocator rounds to 512 B
+    bound = out_bytes + rows + ds + 4 * 512                                              # allocator rounds to 512 B
+    assert requested <= bound, (requested, out_bytes, rows, ds)       # what Truestar asks for
+    assert extra <= bound, (extra, out_bytes, rows, ds)               # what the allocator handed out
     assert torch.equal(a, b)
     assert torch.equal(a, _fixed(lambda: AB._triton(q, k, v, o, do, D ** -0.5, causal, False)))
 

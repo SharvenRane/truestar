@@ -47,7 +47,7 @@ def test_clean_venv_reaches_a_verified_train_step_and_a_serve_call_in_ten_minute
         ("truestar switches", [str(bindir / "truestar"), "switches"]),
         ("python examples/quickstart.py", [py, os.path.join(ROOT, "examples", "quickstart.py")]),
     ]
-    rows, total, out = [], 0.0, ""
+    rows, total, out, stdout = [], 0.0, "", ""
     for name, cmd in steps:
         t0 = time.perf_counter()
         p = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8",
@@ -55,7 +55,7 @@ def test_clean_venv_reaches_a_verified_train_step_and_a_serve_call_in_ten_minute
         took = time.perf_counter() - t0
         total += took
         rows.append((name, took, p.returncode))
-        out = p.stdout + p.stderr
+        out, stdout = p.stdout + p.stderr, p.stdout
         assert p.returncode == 0, f"{name}: exit {p.returncode}\n{out[-3000:]}"
     where = subprocess.run([py, "-c", "import truestar, torch; print(truestar.__version__, truestar.__file__, "
                             "torch.__version__)"], cwd=work, env=env, capture_output=True, text=True).stdout
@@ -64,5 +64,7 @@ def test_clean_venv_reaches_a_verified_train_step_and_a_serve_call_in_ten_minute
         print(f"  {name:34} {took:7.1f} s  exit {rc}")
     print(f"  {'total':34} {total:7.1f} s")
     assert "site-packages" in where, where
-    assert "the same request again gives the same bits: True" in out and out.rstrip().endswith("OK"), out
+    # the quickstart's result lines are its stdout; stderr may carry the one line note of the first
+    # shared CPU kernel build (cb50f2d0, 2026-12-06), which lands after them in stdout + stderr
+    assert "the same request again gives the same bits: True" in stdout and stdout.rstrip().endswith("OK"), out
     assert total < LIMIT_S, f"the first ten minutes took {total:.0f} s"

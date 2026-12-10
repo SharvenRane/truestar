@@ -61,6 +61,68 @@ def make_probe(program: Program, inputs: Sequence[torch.Tensor], batch_slicable:
                                              + ("" if batch_slicable else " and the batch is not the leading dim of every input")}
 
 
+PROBES_MAX_BYTES = 1024 * 1024   # storage budget of every probe of one artifact together
+
+
+def make_probes(program: Program, sets: Sequence[Tuple[str, Sequence[torch.Tensor]]], batch_slicable: bool
+                ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """One probe per checked size: the example (``PROBE_NAME``) and each extra check set the export
+    ran (``second_batch``, ``second_T``: a symbolic dim at its second size), so a device is checked at
+    two sizes of every symbolic dim, not one shape. Each probe keeps the ``PROBE_MAX_BYTES`` budget
+    (an extra one that must be sliced keeps 2 rows, or 3 when 2 rows would give the example's shapes,
+    so a second batch stays a different batch); together they keep ``PROBES_MAX_BYTES``. A probe whose
+    shapes equal one already stored is not stored twice.
+
+    Args:
+        program: the shipped program.
+        sets: (name, inputs) pairs, the example first, inputs in the artifact's order.
+        batch_slicable: every input's dim 0 is the batch.
+
+    Returns:
+        (probes, record): the probes and the evidence record of the first (``stored``, ``name``,
+        ``bytes``, ``rows``, ``input_shapes`` or ``reason``) with ``probes``, one record per set.
+    """
+    probes: List[Dict[str, Any]] = []
+    records: List[Dict[str, Any]] = []
+    total = 0
+    for k, (name, inputs) in enumerate(sets):
+        if k == 0:
+            probe, rec = make_probe(program, inputs, batch_slicable)
+        else:
+            probe, rec = None, None
+            for rows in (None, 2, 3):
+                ins = [t.detach().cpu().contiguous() for t in inputs]
+                if rows is not None:
+                    if not (batch_slicable and all(t.dim() and t.shape[0] > rows for t in ins)):
+                        continue
+                    ins = [t[:rows].contiguous() for t in ins]
+                shapes = [list(t.shape) for t in ins]
+                if any(shapes == [list(t.shape) for t in p["inputs"]] for p in probes):
+                    continue
+                outs = [o.detach().cpu().contiguous() for o in _run(program, *ins)]
+                nb = _nbytes(ins) + _nbytes(outs)
+                if nb <= PROBE_MAX_BYTES:
+                    probe = {"name": name, "inputs": ins, "outputs": outs}
+                    rec = {"stored": True, "name": name, "bytes": nb, "rows": rows, "input_shapes": shapes}
+                    break
+            if rec is None:
+                rec = {"stored": False, "name": name, "reason": f"no slice of {name} fits the {PROBE_MAX_BYTES} byte "
+                                                                "probe budget with shapes unlike the stored probes"}
+        if probe is not None:
+            if total + rec["bytes"] > PROBES_MAX_BYTES:
+                probe, rec = None, {"stored": False, "name": name,
+                                    "reason": f"over the {PROBES_MAX_BYTES} byte budget of all probes"}
+            else:
+                total += rec["bytes"]
+                probes.append(probe)
+        records.append(rec)
+        if k == 0 and probe is None:
+            break       # no example probe: the artifact has none (version 1)
+    first = dict(records[0])
+    first["probes"] = records
+    return probes, first
+
+
 class DeviceVerificationError(CodedError, Exception):
     """TS2168: a device does not reproduce an artifact's stored probe, or the artifact has none. The
     message lists every check."""

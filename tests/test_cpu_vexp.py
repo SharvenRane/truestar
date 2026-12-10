@@ -157,6 +157,33 @@ def _compare32(xs: np.ndarray):
     return np.isnan(fast), (xs >= V.LO32) & (xs <= V.HI32)
 
 
+def test_exp_nt_relative_error_under_2_to_minus_50():
+    """cpu_vexp._exp_nt, the table free double part of vexp32 and of erf1p32's erfc form: within
+    2^-50 relative of exp on [-87, 88] (vexp32's window) and on [-42.25, 0] (erf1p32's), measured
+    against numpy's exp (within an ulp, so the check allows 2^-50 + 2^-52). The midpoint test
+    of the callers assumes 2^-49."""
+    V = _vx()
+    f = V._exp_nt
+
+    @numba.njit(cache=False)
+    def run(a, out):
+        for i in range(a.size):
+            out[i] = f(a[i])
+
+    rng = np.random.default_rng(11)
+    xs = np.concatenate([rng.uniform(-87.0, 88.0, 200_000), rng.uniform(-42.25, 0.0, 200_000),
+                         np.arange(-87.0, 88.0, 0.125), np.array([0.0, -0.0, -87.0, 88.0, -42.25]),
+                         # both sides of each reduction boundary (n ln2 +- ln2 / 2)
+                         ((np.arange(-126, 128) + 0.5)[:, None] * math.log(2.0)
+                         + np.array([-1e-12, 0.0, 1e-12])[None, :]).ravel()])
+    xs = xs[(xs >= -87.0) & (xs <= 88.0)]
+    got = np.empty_like(xs)
+    run(xs, got)
+    want = np.exp(xs)
+    rel = np.abs(got - want) / want
+    assert float(rel.max()) < 2.0 ** -50 + 2.0 ** -52, (float(np.log2(rel.max())), xs[int(rel.argmax())])
+
+
 def test_vexp32_bits_1m():
     rng = np.random.default_rng(6)
     parts = [rng.integers(0, 1 << 32, 600_000, dtype=np.uint64).astype(np.uint32).view(np.float32),
@@ -446,6 +473,20 @@ def test_erf1p32_bits_1m():
     kept = [1.0 - float(_compare_erf1p(p).mean()) for p in gelu]
     print("erf1p32: all bits equal; certain lanes per GELU scale 0.2, 0.6, 1, 3:", [round(f, 3) for f in kept])
     assert kept[0] > 0.6 and kept[1] > 0.3       # a linear layer's outputs mostly skip the erf call
+    # with ERF_MID (W far from a float32 rounding midpoint fixes E) nearly every lane is certain:
+    # the interval test alone kept 40 to 73 percent of the S7 training row's GELU backward lanes
+    assert min(kept) > 0.999, kept
+
+
+def test_erf1p32_mid_test_leaves_few_lanes():
+    """ERF_MID: on GELU arguments of every scale fewer than 1 lane in 1000 takes the exact pass
+    (before it, 27 to 60 percent of the S7 training row's lanes did), and every value is the scalar
+    expression's."""
+    rng = np.random.default_rng(10)
+    for s in (0.1, 0.3, 0.6, 1.0, 2.0, 4.0):
+        xs = (rng.standard_normal(200_000) * s).astype(np.float32)
+        left = _compare_erf1p(xs)
+        assert left.mean() < 1e-3, (s, float(left.mean()))
 
 
 def test_erf1p32_interval_holds_every_erff_within_one_ulp():
@@ -457,7 +498,7 @@ def test_erf1p32_interval_holds_every_erff_within_one_ulp():
     rng = np.random.default_rng(9)
     xs = (rng.standard_normal(200_000) * 0.5).astype(np.float32)
     fast = np.empty_like(xs)
-    V.erf1p32_fast_only(xs, fast, xs.size)
+    V.erf1p32_interval_only(xs, fast, xs.size)    # the lanes ERF_MID decides rest on erf64's bound
     for a, f in zip(xs[:20000], fast[:20000]):
         if f != f:
             continue

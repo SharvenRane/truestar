@@ -1,0 +1,38 @@
+{
+  "schema": "truestar.errcert",
+  "version": 1,
+  "id": "gemm_cpu_f64",
+  "title": "gemmbound: per call enclosure radius of the CPU executor's float64 accumulation contract (c1, c0, SAFETY)",
+  "claim": "Every entry of a GEMM of float32 operands computed as a binary64 sum of the exact products (n = K roundings, K + 1 with a bias) and stored to float32 once is within r = (c1 (P_hat + K eta / 2) + c0 + u |c_hat|) SAFETY of the exact product, with r evaluated in float64 as enclose_matmul does.",
+  "assumptions": [
+    "products of float32 operands are exact in binary64 and far above its underflow range",
+    "the float32 store rounds to nearest; |fl(x) - x| <= u |fl(x)| + eta / 2",
+    "P_hat is computed under the any order float32 model (gemm_any_order)",
+    "the radius is evaluated in float64 with rounding to nearest (five roundings)"
+  ],
+  "basis": ["proofs/lean-analysis/TruestarAnalysis/TreeBound.lean: tree_bound, pow_sub_one_le_gamma", "src/truestar/gemmbound.py module docstring"],
+  "grid": {"K": {"union": [{"range": [1, 512]}, {"geom": [512, 8388606, 8]}]}, "bias": [0, 1]},
+  "let": [["u", "pow2(-24)"], ["u64", "pow2(-53)"], ["eta", "pow2(-149)"], ["n", "K + bias"],
+          ["g", "gamma(n, u64)"], ["k", "1 / (1 - n * u)"]],
+  "scales": {"P": "the exact |A| |B| (+ |bias|) entry", "PH": "P_hat, its float32 value as computed", "CH": "|c_hat|"},
+  "model": [
+    {"name": "C", "op": "exact"},
+    {"name": "S64", "op": "sum_rounded", "of": "C", "n": "n", "u": "u64", "scale": "P"},
+    {"name": "c_hat", "op": "round", "of": "S64", "p": "24", "mode": "nearest", "eta": "eta / 2", "value_scale": "CH"},
+    {"name": "p_hat", "op": "sum_rounded", "of": "P", "n": "n", "u": "u", "scale": "P", "eta": "eta / 2", "count": "K",
+     "nonneg": true, "value_scale": "PH"}
+  ],
+  "hypotheses": [],
+  "steps": [
+    {"id": "acc", "rule": "sum_any_order", "args": {"def": "S64"}, "fact": ["dist", "S64", "C"], "bound": {"P": "g"}},
+    {"id": "store", "rule": "round_result", "args": {"def": "c_hat"}, "fact": ["dist", "c_hat", "S64"],
+     "bound": {"CH": "u", "1": "eta / 2"}},
+    {"id": "err", "rule": "triangle", "uses": ["store", "acc"], "args": {"a": "c_hat", "via": "S64", "c": "C"},
+     "fact": ["dist", "c_hat", "C"], "bound": {"P": "g", "CH": "u", "1": "eta / 2"}},
+    {"id": "p_up", "rule": "nonneg_lower", "args": {"def": "p_hat"}, "fact": ["le", "P"],
+     "bound": {"PH": "k", "1": "k * K * eta / 2"}},
+    {"id": "radius", "rule": "substitute", "uses": ["err", "p_up"], "fact": ["dist", "c_hat", "C"],
+     "bound": {"PH": "g * k", "CH": "u", "1": "g * k * K * eta / 2 + eta / 2"}}
+  ],
+  "conclusion": {"fact": ["dist", "c_hat", "C"], "link": "gemmbound.cpu_f64", "cover": "dominate"}
+}

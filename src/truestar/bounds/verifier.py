@@ -11,8 +11,9 @@ deployed arithmetic. Two models of that error, per layer ``y = round(W x + b)`` 
   monotone, so the stored value lies in ``[rnd32(lo), rnd32(hi)]`` for any real bounds ``lo <= S <=
   hi``: the float32 rounding is taken exactly, not as an error term.
 * **generic** (what a verifier must assume when the order is not fixed): any summation order and a
-  float32 rounding at every product and add, ``|y - z| <= gamma_{K+1}(2^-24) (|W| |x| + |b|)``,
-  with y some float32 value in that interval.
+  float32 rounding at every product and add, ``|y - z| <= gamma_{K+1}(2^-24) (|W| |x| + |b|) +
+  (1 + gamma_{K+1}(2^-24)) K 2^-150`` (a product below the float32 normal range is off by up to
+  2^-150), with y some float32 value in that interval.
 
 Every bound below is computed in float64 with its own rounding covered (each float64 evaluation of
 a dot product gets a ``gamma_{K+2}(2^-53)`` term and the endpoints move one float64 ulp outward),
@@ -47,6 +48,37 @@ def gamma(n: int, u: float) -> float:
         The factor, a float (inf when ``n u >= 1``).
     """
     return math.inf if n * u >= 1 else n * u / (1 - n * u)
+
+
+ETA32 = 2.0 ** -149       # the smallest float32 subnormal: a product below the normal range is off by at most half
+
+
+def sum_error_coeffs(K: int, model: str, exact: bool = False):
+    """``(cA, c0)``: the sum of one layer's K products and bias is within ``cA A + c0`` of the exact
+    ``W x + b``, where ``A`` bounds ``|W| |x| + |b|``.
+
+    exact: the float64 sum in index order of exact products, ``gamma_{K+1}(2^-53)``, no underflow (a
+    product of two float32 values is far above float64's range limit). generic: float32 products and
+    adds in any order, ``gamma_{K+1}(2^-24)``, and each of the K products may land below the float32
+    normal range with an absolute error of up to ``ETA32 / 2`` (Higham 3.1 with gradual underflow; until
+    2026-12-09 that term was missing, and four products of 0.625 2^-149 each, which round to 2^-149,
+    summed to 4 2^-149 outside the generic interval [2, 3] 2^-149). Plain arithmetic: floats here,
+    exact fractions from the certificate checker (proofs/certs/ibp_generic.json).
+
+    Args:
+        K: the number of products.
+        model: "exact" or "generic".
+        exact: evaluate in fractions (the certificate checker) instead of float64.
+    """
+    if exact:
+        from fractions import Fraction
+        u64, u32, eta = Fraction(U64), Fraction(U32), Fraction(ETA32)
+    else:
+        u64, u32, eta = U64, U32, ETA32
+    if model == "exact":
+        return gamma(K + 1, u64), 0 * u64
+    g = gamma(K + 1, u32)
+    return g, (1 + g) * K * (eta / 2)
 
 
 @dataclass
@@ -226,10 +258,8 @@ def propagate(layers: Sequence[Layer], lo: np.ndarray, hi: np.ndarray, model: st
         M = np.maximum(np.abs(L), np.abs(H))
         A = (M @ np.abs(W).T + np.abs(bb)) * (1.0 + gamma(K + 2, U64)) + K * 2.0 ** -1074
         ev = gamma(K + 2, U64) * A          # this float64 evaluation of zlo and zhi (any order)
-        if model == "exact":
-            err = gamma(K + 1, U64) * A     # the kernel's float64 sum in index order
-        else:
-            err = gamma(K + 1, U32) * A     # any order, float32 products and adds
+        ca, c0 = sum_error_coeffs(K, model)  # exact: the kernel's float64 sum in index order; generic: any order
+        err = ca * A + c0
         vlo = _down(_down(zlo - ev) - err)
         vhi = _up(_up(zhi + ev) + err)
         if model == "exact":

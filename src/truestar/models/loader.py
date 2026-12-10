@@ -27,6 +27,7 @@ a view of its slice.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ from .config import DecoderConfig, ModelLoadError, decoder_config, read_config
 from .decoder import DecoderLM
 
 CODE_MISSING, CODE_UNEXPECTED, CODE_SHAPE, CODE_CAST, CODE_NOT_LOCAL = "TS1392", "TS1393", "TS1394", "TS1396", "TS1397"
+CODE_PICKLE = "TS1980"   # truestar.interop.safeload.CODE_PICKLE: pickle weights without the opt in
 CODE_VISION = "TS1520"
 
 _DT = {"f64": torch.float64, "f32": torch.float32, "bf16": torch.bfloat16, "f16": torch.float16,
@@ -73,6 +75,8 @@ class LoadInfo:
         load_check: the float64 check after the load (``truestar.interop.safeload.LoadCheck.as_dict()``:
             file sha256, tensors and values compared, non finite tensors, seconds), a dict, default empty
             (the check was off).
+        imported: what a GGUF or MLX import read (``truestar.models.from_gguf``, ``from_mlx``: "format",
+            "dequantized" tensor count and the reader's report), a dict, default empty (not an import).
     """
 
     source: str
@@ -89,13 +93,15 @@ class LoadInfo:
     quant: str = ""                                      # a quantized folder's format (QuantizedLinear)
     quant_issues: List[Any] = field(default_factory=list)   # its import findings (TS465, TS466)
     load_check: Dict[str, Any] = field(default_factory=dict)  # the float64 check after the load (safeload.LoadCheck)
+    imported: Dict[str, Any] = field(default_factory=dict)    # a GGUF or MLX import's report (models.importers)
 
     def findings(self) -> List[Dict[str, Any]]:
         """The load's notices as report entries.
 
         Returns:
             list of {"code", "severity", "message"} dicts: TS1396 when weights were converted from the stored
-            dtype, TS1520 when vision tensors were left out, and the codes of the quantized import findings.
+            dtype, TS1520 when vision tensors were left out, the codes of the quantized import findings, and
+            TS2345 when a GGUF or MLX import dequantized weights.
         """
         out = []
         if self.cast:
@@ -109,6 +115,11 @@ class LoadInfo:
         for i in self.quant_issues:
             from ..codes import severity
             out.append({"code": i.code, "severity": severity(i.code), "message": i.message})
+        if self.imported.get("dequantized"):
+            out.append({"code": "TS2345", "severity": "info",
+                        "message": f"{self.imported['dequantized']} tensor(s) were dequantized exactly to float64 "
+                                   f"from the {self.imported.get('format', '')} quantized format before the model "
+                                   "was built"})
         return out
 
 
@@ -524,23 +535,8 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     from ..quant import native as QN
     problems = []
     names = ck.names()
-    keys = [n for n in names if n.rsplit(".", 1)[-1] in ("qweight", "qzeros", "scales", "g_idx",
-                                                          "weight_scale", "weight_scale_inv", "input_scale",
-                                                          "weight_packed", "weight_shape", "weight_zero_point",
-                                                          "weight_g_idx", "SCB", "weight_format")]
-    from ..quant.ckpt import HQQ_FIELDS
-    hqq = {n[: -len(".W_q")] for n in names if n.endswith(".W_q")}
     nameset = set(names)
-    keys += [f"{p}.{f}" for p in hqq for f in HQQ_FIELDS if f"{p}.{f}" in nameset]
-    if str(qc.get("quant_method", "")).lower() == "marlin" or str(qc.get("checkpoint_format", "")).lower() == "marlin":
-        keys += [n for n in names if n.rsplit(".", 1)[-1] in ("B", "s", "workspace")]
-    keys += [n[: -len(".SCB")] + ".weight" for n in names if n.endswith(".SCB")]
-    exl2 = {n[: -len(".q_groups")] for n in names if n.endswith(".q_groups")}
-    keys += [f"{p}.{f}" for p in exl2 for f in QC.EXL2_FIELDS if f"{p}.{f}" in nameset]
-    bnb = {n.split(".weight.quant_state.")[0] for n in names if ".weight.quant_state." in n}
-    keys += [n for n in names if any(n == f"{p}.weight" or n.startswith(f"{p}.weight.") for p in bnb)]
-    fp8 = [n for n in names if n.endswith(".weight") and ck[n].dtype in ("F8_E4M3", "F8_E5M2")]
-    sd = {n: ck[n].torch() for n in dict.fromkeys(keys + fp8)}
+    sd = {n: ck[n].torch() for n in _quant_keys(ck, qc)}
     bias = {n[: -len(".bias")] for n in names if n.endswith(".bias")}
     try:
         imp = QC.import_linears(sd, qc)
@@ -591,6 +587,86 @@ def _quantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any
     return qcfg, _QuantView(ck, held, drop, _zero_biases(qcfg, ck, got, nameset))
 
 
+def _quant_keys(ck, qc: Dict[str, Any]) -> List[str]:
+    """The names of a quantized folder's tensors that ``truestar.quant.ckpt.import_linears`` reads:
+    packed codes, scales, zero points, act order indices and the float8 or packed FP4 weights."""
+    from ..quant import ckpt as QC
+    from ..quant.ckpt import HQQ_FIELDS
+    names = ck.names()
+    nameset = set(names)
+    keys = [n for n in names if n.rsplit(".", 1)[-1] in ("qweight", "qzeros", "scales", "g_idx",
+                                                          "weight_scale", "weight_scale_inv", "input_scale",
+                                                          "weight_packed", "weight_shape", "weight_zero_point",
+                                                          "weight_g_idx", "SCB", "weight_format",
+                                                          "weight_global_scale", "input_global_scale",
+                                                          "weight_scale_2")]
+    hqq = {n[: -len(".W_q")] for n in names if n.endswith(".W_q")}
+    keys += [f"{p}.{f}" for p in hqq for f in HQQ_FIELDS if f"{p}.{f}" in nameset]
+    if str(qc.get("quant_method", "")).lower() == "marlin" or str(qc.get("checkpoint_format", "")).lower() == "marlin":
+        keys += [n for n in names if n.rsplit(".", 1)[-1] in ("B", "s", "workspace")]
+    keys += [n[: -len(".SCB")] + ".weight" for n in names if n.endswith(".SCB")]
+    exl2 = {n[: -len(".q_groups")] for n in names if n.endswith(".q_groups")}
+    keys += [f"{p}.{f}" for p in exl2 for f in QC.EXL2_FIELDS if f"{p}.{f}" in nameset]
+    bnb = {n.split(".weight.quant_state.")[0] for n in names if ".weight.quant_state." in n}
+    keys += [n for n in names if any(n == f"{p}.weight" or n.startswith(f"{p}.weight.") for p in bnb)]
+    keys += [n for n in names if n.endswith(".weight") and ck[n].dtype in ("F8_E4M3", "F8_E5M2")]
+    # ModelOpt NVFP4: packed uint8 codes under the plain .weight name, next to weight_scale_2
+    keys += [n[: -len("_scale_2")] for n in names if n.endswith(".weight_scale_2")
+             and n[: -len("_scale_2")] in nameset]
+    return list(dict.fromkeys(keys))
+
+
+# activation and KV cache scales a quantized folder may carry; a weights only import does not use them
+_RUNTIME_SCALES = (".input_scale", ".input_global_scale", ".k_scale", ".v_scale", ".q_scale",
+                   ".output_scale")
+
+
+def _dequantized(cfg: DecoderConfig, ck, qc: Dict[str, Any], info_issues: List[Any]):
+    """The checkpoint view of a quantized folder loaded as float weights (``dequantize=True``): every
+    quantized linear becomes ``<name>.weight`` holding the checkpoint's value in float64 (codes times
+    scales, exact for every layout ``truestar.quant.ckpt`` reads; a compressed tensors NVFP4 division
+    by its global scale rounds once in float64). Activation and KV cache scales are left out and
+    listed in ``LoadInfo.ignored``; TS467 says what was dequantized."""
+    from ..codes import Issue
+    from ..quant import ckpt as QC
+    names = ck.names()
+    sd = {n: ck[n].torch() for n in _quant_keys(ck, qc)}
+    try:
+        imp = QC.import_linears(sd, qc, divided=True)
+    except QC.QuantImportError as ex:
+        raise ModelLoadError(QC.CODE_UNSUPPORTED, f"{ck.source}: the quantized checkpoint cannot be read exactly",
+                             [str(ex).splitlines()[0]]) from None
+    held: Dict[str, torch.Tensor] = {}
+    member = {n: st for st, ns in imp.stacked.items() for n in ns}
+    stacks: Dict[str, Dict[str, torch.Tensor]] = {}
+    kinds: Dict[str, int] = {}
+    for p, w in list(imp.weights.items()) + list(imp.mx.items()) + list(imp.divided.items()):
+        d = w.dequantize().to(torch.float64)
+        kind = getattr(getattr(w, "fmt", None), "spec", None) or str(getattr(w, "fmt", "nvfp4/g"))
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if p in member:
+            stacks.setdefault(member[p], {})[p] = d
+        else:
+            held[f"{p}.weight"] = d
+    for st, parts in stacks.items():
+        held[st] = torch.stack([parts[n] for n in imp.stacked[st]])
+    bias = {n for n in names if n.endswith(".bias")}
+    drop = [n for n in imp.consumed if n not in bias]
+    dropped = set(drop)
+    ignored = [n for n in names if n.endswith(_RUNTIME_SCALES) and n not in dropped]
+    info_issues.extend(i for i in imp.issues if i.code != QC.CODE_STATIC_INPUT)
+    static = len([n for n in names if n.endswith((".input_scale", ".input_global_scale"))])
+    what = ", ".join(f"{v} {k}" for k, v in sorted(kinds.items()))
+    msg = (f"{len(held)} quantized weights loaded as float weights ({what}), each the checkpoint's codes "
+           "times scales in float64")
+    if imp.divided:
+        msg += f"; {len(imp.divided)} compressed tensors NVFP4 weights divide by their global scale, rounded once in float64"
+    if static or ignored:
+        msg += f"; {static + len(ignored)} activation or KV cache scales are not used (weights only import)"
+    info_issues.append(Issue(QC.CODE_DEQUANTIZED, msg))
+    return _QuantView(ck, held, drop, ignored)
+
+
 def _zero_biases(cfg: DecoderConfig, ck, quantized, nameset) -> List[str]:
     """The bias tensors of quantized linears that the native model has no bias for and that hold only
     zeros (AutoGPTQ style exporters write one for every linear, TheBloke's GPTQ folders among them):
@@ -610,10 +686,14 @@ def _quant_dtype(raw_dtype) -> str:
 
 
 def _build(cfg: DecoderConfig, ck, dtype: Optional[str], executor, t0: float,
-           quant_config: Optional[Dict[str, Any]] = None, check: bool = True):
+           quant_config: Optional[Dict[str, Any]] = None, check: bool = True, dequantize: bool = False):
     cfg = _resolve_prefix(cfg, ck.names())
     quant_issues: List[Any] = []
-    if quant_config:
+    if quant_config and dequantize:
+        ck = _dequantized(cfg, ck, quant_config, quant_issues)
+        if dtype is None:
+            dtype = "f32"
+    elif quant_config:
         cfg, ck = _quantized(cfg, ck, quant_config, quant_issues)
         if dtype is None:
             dtype = _quant_dtype(cfg.raw.get("torch_dtype"))
@@ -632,7 +712,8 @@ def _build(cfg: DecoderConfig, ck, dtype: Optional[str], executor, t0: float,
     return PretrainedLM(model, params, cfg, info, executor)
 
 
-def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, check: bool = True) -> "PretrainedLM":
+def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, check: bool = True,
+                    allow_pickle: bool = False, dequantize: bool = False) -> "PretrainedLM":
     """Build the native model of a local Hugging Face folder.
 
     ``dtype``: "f64", "f32", "bf16", "f16"; None takes the checkpoint's float dtype (F64 files give
@@ -645,6 +726,11 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, ch
     ``.safetensors`` file. Every tensor is checked against the native model before anything is kept:
     a missing, unexpected or misshapen tensor refuses the whole load (docs/MODELS.md).
 
+    Safetensors first: when the folder holds safetensors weights, those are read and any pickle
+    weights beside them (``pytorch_model.bin``) are never opened. A folder with only pickle weights is
+    refused (TS1980) unless ``allow_pickle=True`` opts in for a folder you trust: each pickle file is then
+    read by ``truestar.interop.safeload`` in a separate process and checked like a safetensors file.
+
     Args:
         path: a local folder (str or path like).
         dtype: keyword, "f64", "f32", "bf16" or "f16"; default None, from the checkpoint as above.
@@ -653,6 +739,15 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, ch
         check: keyword, the float64 check after the load (``truestar.interop.safeload``): every tensor
             read is compared with an independent read of the file's bytes in float64, NaN and
             infinity are refused, and each file's sha256 is kept in ``lm.info.load_check``; default True.
+        allow_pickle: keyword, True reads a folder whose weights are only pickle files
+            (``pytorch_model.bin``, or the files a ``pytorch_model.bin.index.json`` names) in a separate
+            process; default False refuses it with TS1980. Ignored when safetensors weights are present.
+        dequantize: keyword, for a quantized folder: load every quantized linear as a float weight equal
+            to the checkpoint's codes times scales (exact in float64 for every layout
+            ``truestar.quant.ckpt`` reads, MXFP4, MXFP8 and NVFP4 included; a compressed tensors NVFP4
+            division by its global scale rounds once in float64), instead of native quantized layers.
+            Activation and KV cache scales are not used. dtype defaults to "f32" then; "f64" keeps every
+            value exact. Finding TS467. Default False.
     Returns:
         A ``PretrainedLM``: ``lm(ids)`` gives logits [B, T, vocab] for int64 ids [B, T];
         ``lm.init_cache(B, S)``, ``lm.step(ids, pos, cache)`` and ``lm.generate(ids, n)`` decode
@@ -668,9 +763,10 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, ch
         TS1393 (ModelLoadError): when the folder holds a tensor the model does not use.
         TS1394 (ModelLoadError): when a tensor's shape differs from the model's.
         TS1395 (SafetensorsError): when the folder's safetensors files or sharded index are inconsistent.
-        TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``); they are
-            never unpickled here (``truestar convert-weights --allow-pickle`` converts a file you trust).
-        TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway).
+        TS1980 (ModelLoadError): when the folder holds only pickle weights (``pytorch_model.bin``) and
+            ``allow_pickle`` is False (``truestar convert-weights --allow-pickle`` converts a file you trust).
+        TS1982 (ModelLoadError): when a weight holds NaN or infinity (``check=False`` loads it anyway);
+            with ``allow_pickle`` on a pickle only folder, this and TS1983 come as safeload's SafeLoadError.
         TS1983 (ModelLoadError): when a loaded tensor differs from the file read again in float64.
         TS1106 (ArithProfileError): when the checkpoint declares a reference arithmetic profile
             (docs/ARITH_PROFILE.md); the native model cannot emulate it.
@@ -725,12 +821,20 @@ def from_pretrained(path: str, *, dtype: Optional[str] = None, executor=None, ch
                               "it never downloads from the Hub"],
                              "download the model yourself (for example huggingface_hub.snapshot_download) and pass "
                              "the folder")
-    _refuse_pickle_only(path)
+    pick = _refuse_pickle_only(path, allow_pickle)
     raw = read_config(path)
     cfg = decoder_config(raw)
+    if pick:
+        ck, checks = _pickle_checkpoint(path, pick, check)
+        lm = _build(cfg, ck, dtype, executor, t0, raw.get("quantization_config"), check, dequantize)
+        if check:
+            lm.info.load_check = _merged_check(checks)
+        return lm
     ck = stnp.open_checkpoint(path)
     _refuse_declared_arithmetic(ck, path)
-    return _build(cfg, ck, dtype, executor, t0, raw.get("quantization_config"), check)
+    if dequantize and not raw.get("quantization_config"):
+        raise ValueError("[TS464] dequantize=True needs a quantized folder (a quantization_config in config.json)")
+    return _build(cfg, ck, dtype, executor, t0, raw.get("quantization_config"), check, dequantize)
 
 
 def _refuse_declared_arithmetic(ck, path: str) -> None:
@@ -743,19 +847,92 @@ def _refuse_declared_arithmetic(ck, path: str) -> None:
             refuse_if_declared(meta, f"truestar.models.from_pretrained({path!r})")
 
 
-def _refuse_pickle_only(path: str) -> None:
-    """TS1980 for a folder whose weights are only pickle files (``pytorch_model.bin`` and the like)."""
-    from ..interop.safeload import CODE_PICKLE, PICKLE_SUFFIXES
+PICKLE_INDEX_NAME = "pytorch_model.bin.index.json"
+PICKLE_SINGLE_NAME = "pytorch_model.bin"
+
+
+def _pickle_only(path: str) -> List[str]:
+    """The pickle files of a folder that has no safetensors weights (``pytorch_model.bin`` and the like),
+    sorted; empty when the folder has safetensors weights (safetensors first) or no pickle files."""
+    from ..interop.safeload import PICKLE_SUFFIXES
     names = os.listdir(path)
     if any(n.endswith(".safetensors") or n == stnp.INDEX_NAME for n in names):
-        return
-    pick = sorted(n for n in names if n.endswith(PICKLE_SUFFIXES) and not n.startswith("training_args"))
-    if pick:
-        raise ModelLoadError(CODE_PICKLE, f"{path} holds its weights only as pickle files, which Truestar never "
-                             f"unpickles (reading a pickle can run code):", pick,
+        return []
+    return sorted(n for n in names if n.endswith(PICKLE_SUFFIXES) and not n.startswith("training_args"))
+
+
+def _refuse_pickle_only(path: str, allow_pickle: bool = False) -> List[str]:
+    """TS1980 for a folder whose weights are only pickle files, unless ``allow_pickle``; returns those
+    files (empty when the folder has safetensors weights)."""
+    pick = _pickle_only(path)
+    if pick and not allow_pickle:
+        raise ModelLoadError(CODE_PICKLE, f"{path} holds its weights only as pickle files, which Truestar does not "
+                             f"unpickle by default (reading a pickle can run code):", pick,
                              "convert each file once where you trust it: truestar convert-weights "
-                             f"{pick[0]} model.safetensors --allow-pickle (or download the safetensors version "
-                             "of the model)")
+                             f"{pick[0]} model.safetensors --allow-pickle; or opt in for this folder with "
+                             "from_pretrained(path, allow_pickle=True); or download the safetensors version")
+    return pick
+
+
+def _pickle_weight_files(path: str, pick: List[str]) -> List[str]:
+    """The pickle files that hold the weights: those a ``pytorch_model.bin.index.json`` names, else
+    ``pytorch_model.bin``, else the folder's only pickle file."""
+    idx = os.path.join(path, PICKLE_INDEX_NAME)
+    if os.path.isfile(idx):
+        with open(idx, encoding="utf-8") as f:
+            wm = json.load(f).get("weight_map", {})
+        files = sorted(set(wm.values()))
+        bad = [n for n in files if not isinstance(n, str) or os.path.basename(n) != n
+               or not os.path.isfile(os.path.join(path, n))]
+        if bad or not files:
+            raise ModelLoadError(CODE_PICKLE, f"{PICKLE_INDEX_NAME} in {path} names files that are not in the "
+                                 f"folder", [repr(n) for n in bad] or ["no weight_map"],
+                                 "download the missing shards, or the safetensors version of the model")
+        return files
+    if PICKLE_SINGLE_NAME in pick:
+        return [PICKLE_SINGLE_NAME]
+    if len(pick) == 1:
+        return pick
+    raise ModelLoadError(CODE_PICKLE, f"{path} holds several pickle files and no {PICKLE_SINGLE_NAME} or "
+                         f"{PICKLE_INDEX_NAME}, so which one holds the weights is not known:", pick,
+                         "convert the weights file once: truestar convert-weights FILE model.safetensors "
+                         "--allow-pickle")
+
+
+def _pickle_checkpoint(path: str, pick: List[str], check: bool):
+    """(a checkpoint over the tensors of the folder's pickle weight files, their LoadChecks): each file read
+    with ``safeload.load_tensors(allow_pickle=True)`` in a separate process and checked there; its
+    SafeLoadError passes through."""
+    from ..interop import safeload
+    sd: Dict[str, torch.Tensor] = {}
+    checks = []
+    files = _pickle_weight_files(path, pick)
+    for n in files:
+        # a refusal (TS1980 the restricted unpickler, TS1982, TS1983, TS1984) is safeload's own coded error
+        t = safeload.load_tensors(os.path.join(path, n), allow_pickle=True, check=check, allow_nonfinite=not check)
+        twice = sorted(set(t) & set(sd))
+        if twice:
+            raise ModelLoadError(CODE_UNEXPECTED, f"{n} in {path} holds tensors another weight file holds:", twice)
+        sd.update(t)
+        if t.check is not None:
+            checks.append(t.check)
+    ck = _StateDict(sd, os.path.join(path, files[0]) if len(files) == 1 else os.path.join(path, PICKLE_INDEX_NAME))
+    ck.files = [os.path.join(path, n) for n in files]
+    return ck, checks
+
+
+def _merged_check(checks) -> Dict[str, Any]:
+    """One ``LoadCheck.as_dict()`` over the checks of several files."""
+    out: Dict[str, Any] = {"files": {}, "checked": 0, "values": 0, "skipped": [], "nonfinite": [], "seconds": 0.0}
+    for c in checks:
+        d = c.as_dict()
+        out["files"].update(d["files"])
+        for k in ("checked", "values", "seconds"):
+            out[k] += d[k]
+        out["skipped"] += d["skipped"]
+        out["nonfinite"] += d["nonfinite"]
+    out["seconds"] = round(out["seconds"], 6)
+    return out
 
 
 class _Held:

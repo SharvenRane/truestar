@@ -45,7 +45,8 @@ def test_explain_code_tool_answers_in_process_without_torch():
     doc, is_error = _call("explain_code", {"codes": ["ts10", "TS020", "nope"]})
     assert is_error is False
     assert [r["code"] for r in doc["codes"]] == ["TS010", "TS020"] and doc["unknown"] == ["nope"]
-    assert set(doc["codes"][0]) == {"code", "severity", "slug", "meaning", "fix"}
+    assert set(doc["codes"][0]) == {"code", "severity", "slug", "meaning", "fix", "url"}
+    assert doc["codes"][0]["url"] == "https://sharvenrane.github.io/truestar/ERRORS/#ts010"
     if not torch_before:
         assert "torch" not in sys.modules
 

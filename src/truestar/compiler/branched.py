@@ -264,13 +264,16 @@ class StepRecord:
         name: the step name.
         first: the node count when the step started.
     """
-    __slots__ = ("name", "first", "last", "values", "outs", "temps")
+    __slots__ = ("name", "first", "last", "values", "outs", "temps", "parts")
 
     def __init__(self, name, first):
         self.name, self.first, self.last = name, first, first
         self.values: List[Tuple[int, int]] = []     # storage ranges of every value the env holds
         self.outs: List[Tuple[int, int]] = []       # storage ranges of the values this step produced
         self.temps: List[Tuple[int, int]] = []      # buffers allocated while the step ran
+        # node ranges the step declared with what they read and write (``declare``):
+        # (first, last, [(start, end, write)])
+        self.parts: List[Tuple[int, int, List[Tuple[int, int, bool]]]] = []
 
 
 class Recorder:
@@ -338,6 +341,58 @@ class Recorder:
                 self._cur.temps.append(r)
 
 
+_ACTIVE: List[Recorder] = []     # the recorder of the capture in progress (``recording``)
+
+
+class _Declared:
+    """``declare``: the nodes captured inside form a unit of their own with the given accesses."""
+
+    def __init__(self, reads, writes):
+        self.reads, self.writes = reads, writes
+        self.rec = _ACTIVE[-1] if _ACTIVE else None
+        self.first = None
+
+    def __enter__(self):
+        if self.rec is not None and self.rec._cur is not None:
+            self.first = capture_node_count()
+        return self
+
+    def __exit__(self, *exc):
+        if self.first is None or exc[0] is not None or self.rec._cur is None:
+            return False
+        acc = []
+        for ts, w in ((self.reads, False), (self.writes, True)):
+            for t in ts:
+                if t is None:
+                    continue
+                r = _storage_range(t)
+                if r is None:
+                    return False         # an operand not in device memory: nothing declared
+                acc.append((r[0], r[1], w))
+        self.rec._cur.parts.append((self.first, capture_node_count(), acc))
+        return False
+
+
+def declare(reads: Sequence, writes: Sequence) -> _Declared:
+    """A context for a library step (a plan step that launches several kernels): the kernels
+    launched inside it read ``reads`` and write ``writes`` (tensors; each counts as its whole
+    storage) and nothing else, so while the step is captured for branched replay they form a unit
+    of their own, apart from the step's other kernels: the linear cross entropy's weight gradient
+    product then runs beside its data gradient product, which reads the same block gradient. A
+    declaration is checked against the captured kernels (``plan_edges``): a kernel that touches a
+    value of the step outside the declared ranges makes the part a plain piece of the step's chain
+    again. Outside a branched capture it does nothing.
+
+    Args:
+        reads: the tensors the kernels inside read.
+        writes: the tensors they write.
+
+    Returns:
+        The context.
+    """
+    return _Declared(list(reads), list(writes))
+
+
 class _AllocSpy:
     """torch.empty wrapped while capturing, so a buffer a kernel step allocates for itself (a split
     workspace) is known exactly instead of as its whole allocation."""
@@ -347,6 +402,7 @@ class _AllocSpy:
         self.orig = None
 
     def __enter__(self):
+        _ACTIVE.append(self.rec)
         self.orig = torch.empty
         orig, rec = self.orig, self.rec
 
@@ -359,6 +415,8 @@ class _AllocSpy:
 
     def __exit__(self, *exc):
         torch.empty = self.orig
+        if _ACTIVE and _ACTIVE[-1] is self.rec:
+            _ACTIVE.pop()
         return False
 
 
@@ -409,8 +467,8 @@ def plan_edges(graph: int, rec: Recorder) -> Dict[str, object]:
             j += 1
             continue
         s = rec.steps[owner[j]]
-        idx = list(range(s.first, s.last))
-        units.append((idx, _accesses(s, [nodes[k] for k in idx])))
+        for idx, acc in _step_units(s, nodes):
+            units.append((idx, acc))
         j = s.last
     deps = unit_deps([acc for _, acc in units])
     pairs: List[Tuple[int, int]] = []
@@ -426,6 +484,48 @@ def plan_edges(graph: int, rec: Recorder) -> Dict[str, object]:
         depth[u] = len(idx) + max((depth[v] for v in deps[u]), default=0)
     return {"nodes": n, "units": len(units), "barriers": sum(1 for _, a in units if a is None),
             "edges_before": before, "edges_after": len(pairs), "critical_nodes": max(depth, default=0)}
+
+
+def _step_units(s: StepRecord, nodes: Sequence[int]):
+    """The units of one plan step: its whole node range with the accesses its kernels show
+    (``_accesses``), or, when it declared parts (``declare``), each declared part with its declared
+    accesses and every stretch between them as a unit of its own. A part whose kernels touch a
+    value of the step outside its declared ranges is not taken: the step stays one unit."""
+    whole = [(list(range(s.first, s.last)), None)]
+    parts = sorted(p for p in s.parts if s.first <= p[0] < p[1] <= s.last)
+    if not parts or any(a[1] > b[0] for a, b in zip(parts, parts[1:])):
+        return [(idx, _accesses(s, [nodes[k] for k in idx])) for idx, _ in whole]
+    out = []
+    at = s.first
+    for first, last, acc in parts:
+        if not _declared_covers(s, [nodes[k] for k in range(first, last)], acc):
+            return [(idx, _accesses(s, [nodes[k] for k in idx])) for idx, _ in whole]
+        if first > at:
+            idx = list(range(at, first))
+            out.append((idx, _accesses(s, [nodes[k] for k in idx])))
+        out.append((list(range(first, last)), acc))
+        at = last
+    if at < s.last:
+        idx = list(range(at, s.last))
+        out.append((idx, _accesses(s, [nodes[k] for k in idx])))
+    return out
+
+
+def _declared_covers(s: StepRecord, nodes: Sequence[int], acc) -> bool:
+    """Every node is a kernel and every address it passes that lies in a value, an output or a
+    buffer of the step, or in any device allocation, lies in a declared range."""
+    for node in nodes:
+        if node_type(node) != _KERNEL_NODE:
+            return False
+        words = kernel_words(node)
+        if words is None:
+            return False
+        for w in words:
+            if w < 4096 or any(a <= w < b for a, b, _ in acc):
+                continue
+            if _find(s.outs, w) or _find(s.temps, w) or _find(s.values, w) or classify(w) is not None:
+                return False
+    return True
 
 
 def unit_deps(accs: Sequence[Optional[Sequence[Tuple[int, int, bool]]]]) -> List[List[int]]:

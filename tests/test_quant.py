@@ -9,6 +9,7 @@ import torch
 
 from truestar import codes
 from truestar.quant import formats as F
+from gpucaps import fp8_or_refused
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="quantized kernels need CUDA")
 
@@ -155,8 +156,11 @@ def test_activation_quantizers_are_exact():
     x = (torch.randn(256, 512, device="cuda", generator=g)
          * torch.logspace(-6, 1, 256, device="cuda")[:, None]).half()
     x[5, :64] = 0
-    for act in (Q.quant_act_fp8(x, "e4m3"), Q.quant_act_fp8(x, "e5m2"),
-                Q.quant_act_fp4(x, "nvfp4"), Q.quant_act_fp4(x, "mxfp4")):
+    # FP8 and NVFP4 (E4M3 block scales) need sm_89: below it each is checked to be refused (TS1890)
+    # in place of its codes, and MXFP4 still runs
+    acts = [fp8_or_refused(lambda: Q.quant_act_fp8(x, "e4m3")), fp8_or_refused(lambda: Q.quant_act_fp8(x, "e5m2")),
+            fp8_or_refused(lambda: Q.quant_act_fp4(x, "nvfp4")), Q.quant_act_fp4(x, "mxfp4")]
+    for act in (a for a in acts if a is not None):
         bad, amb = V.check_quantizer(x, act)
         assert bad == 0, (act.fmt.spec, bad, amb)
 

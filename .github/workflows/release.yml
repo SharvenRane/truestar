@@ -1,7 +1,7 @@
 name: release
 
 # Signed release (prepared 2026-11-30, docs/RELEASES.md). Runs only on a pushed vX.Y.Z tag, after the
-# owner's yes, never by hand; the pypi environment REQUIRES the owner as reviewer before any upload. Nothing in it holds a token: PyPI accepts the upload through Trusted
+# owner's yes, never by hand. The pypi environment has no required reviewer: the upload starts as soon as build, sbom and attest pass, so the owner's yes is given before the tag is pushed. Nothing in it holds a token: PyPI accepts the upload through Trusted
 # Publishing (OIDC) and signs it with PEP 740 attestations (Sigstore, tied to this workflow).
 #   1. build: sdist and wheel from the tag; the version must match the tag.
 #   2. sbom: the wheel installed into a fresh venv with CPU torch; a CycloneDX 1.6 SBOM of that venv

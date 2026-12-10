@@ -95,7 +95,7 @@ Args:
 
 ## Buffer
 
-class: `Buffer(name, shape, dtype='float32', vec=0)`
+class: `Buffer(name, shape, dtype='float32', vec=0, cl=False)`
 
 ```text
 A named input buffer with a shape and a dtype. ``buf[i, j]`` builds a Load.
@@ -995,6 +995,26 @@ plans, checks and raises as before. Same launch, same bits (tests/test_plain_ste
 
 Args:
     js: an input position, or a tuple with one input position or -1 per output.
+    args: the positional input tensors.
+    _chk: the int32 check flag buffer, or None.
+    _env: the call environment read by the caller, or None.
+```
+
+### CompiledKernel.run_targets_args
+
+method: `run_targets_args(self, targets, args, _chk=None, _env=None)`
+
+```text
+``call_into`` with targets that are not inputs (a training step's new weight copy written over
+the old copy, compiler/runtime.py ``_into_targets``): ``targets`` is a tensor (one output) or a
+list with a tensor or None per output; ``args`` the positional inputs. A signature already
+planned and verified, while no check runs on this call, launches through a bound launch of that
+signature (``_bind_targets``), the launch ``call_into`` issues with the same targets, so the same
+bits; each target's shape, dtype, device and layout, and that no two share a storage, are
+checked on every call, since the signature does not fix them. Anything else is ``call_into``.
+
+Args:
+    targets: a tensor, or a list with a tensor or None per output.
     args: the positional input tensors.
     _chk: the int32 check flag buffer, or None.
     _env: the call environment read by the caller, or None.

@@ -149,8 +149,11 @@ def _step_io(step, with_check: bool) -> Tuple[List[int], List[int]]:
     if isinstance(s, R.KernelStep):
         if s.outs is not None:      # a kernel with several outputs (all float tensors, no true typed copy)
             reads, writes = list(s.in_slots), list(s.outs)
+            # a slot an output may be written over (MultiKernelStep.copy_slots) lives until this step
+            reads += [x for x in (getattr(s, "copy_slots", None) or {}).values() if x not in reads]
         else:
             reads, writes = list(s.in_slots), [s.out] + ([s.true_slot] if s.true_slot is not None else [])
+            reads += [x for x in (getattr(s, "copy_slots", None) or {}).values() if x not in reads]
     elif isinstance(s, R.AdapterStep):
         reads, writes = [s.src], [s.dst]
     elif isinstance(s, (R.ImplStep, R.CreateStep, R.LibraryStep, R.IntStep, R.RandomStep, R.ConvGradStep)):
@@ -201,6 +204,11 @@ class Schedule:
     # update target is written only by an index_copy of it or an elementwise kernel, as update=
     # promises (CompiledProgram.__call__)
     donate_only: Set[int] = field(default_factory=set)
+    # a kernel step: output position -> a donated program input slot the kernel
+    # does not read, whose buffer that output may take (a training step's new 16 bit weight copy over
+    # the old copy, MultiKernelStep.copy_slots): the input is dead after the step and nothing else
+    # shares it, so writing over it is safe for any kernel
+    into: Dict[int, Dict[int, int]] = field(default_factory=dict)
 
 
 class _Union:
@@ -316,17 +324,32 @@ def elementwise_inputs_multi(ck) -> List[List[int]]:
     k = ck.kernel
     none: List[List[int]] = [[] for _ in k.outputs]
     res = none
-    axes = tuple(k.outputs[0].axes)
+    plan = getattr(getattr(ck, "art", None), "plan", None)
+    # a weight gradient kernel's folded row reductions (triton_backend._plan_rowfold, compiler/lower.py
+    # _monitor_rows_in): outputs per row reduced from the epilogue values over N into the workspace
+    # and stored by kern_rowfold; they load nothing at the update's index and never take a buffer.
+    # The plan names the canonical kernel's outputs: here they are the outputs of lower rank.
+    top = max(len(o.axes) for o in k.outputs)
+    # (a bias sum of the same kernel, _plan_rowsums, is lower rank too, but holds no reduction inside its sum)
+    folded = set()
+    if getattr(plan, "rfold", ()):
+        folded = {o.name for o in k.outputs if len(o.axes) < top
+                  and any(isinstance(n, kir.Reduce) and kir.contains_reduce(n.body) for n in kir.walk(o.expr))}
+    axes = tuple(next((o for o in k.outputs if o.name not in folded), k.outputs[0]).axes)
     plain = not any(kir.contains_reduce(o.expr) for o in k.outputs) and all(tuple(o.axes) == axes for o in k.outputs)
     # a Triton row reduction kernel (tile shape) with outputs over (rows, lane) and outputs per row
     # (triton_backend._plan_tile_rows): one program covers whole rows, computes its reductions and
     # every output's block from loads made before its first store, so an input every load of which
     # is at the lane outputs' own index is still read before it is written. A row output has
     # another shape and never takes a buffer; an input a reduction reads along the row is not safe.
-    plan = getattr(getattr(ck, "art", None), "plan", None)
     rows = (not plain and getattr(plan, "kind", None) == "tile" and bool(getattr(plan, "row_outputs", None))
             and all(tuple(o.axes) in (axes, axes[:-1]) for o in k.outputs))
-    if plain or rows or (_update_epilogue(ck) and all(tuple(o.axes) == axes for o in k.outputs)):
+    # a weight gradient kernel's bias sums (triton_backend._plan_rowsums, compiler/lower.py
+    # _bias_sums_in): outputs per row, computed by programs of their own from the left factor alone,
+    # which load no buffer at the update's index and store nothing there; they never take a buffer
+    others = [o for o in k.outputs if tuple(o.axes) != axes and o.name not in folded]
+    rsums = len(others) == len(getattr(plan, "rsums", ()) or ()) and all(isinstance(o.expr, kir.Reduce) for o in others)
+    if plain or rows or (_update_epilogue(ck) and rsums):
         loads: Dict[str, List[Any]] = {}
         own: List[List[str]] = []        # per output: the buffers its expression loads, first load first
         for o in k.outputs:
@@ -410,6 +433,10 @@ def schedule(plan, reuse: bool = True) -> Schedule:
         return sched
     template = {i for i, t in enumerate(plan.template) if t is not None}
     inputs = set(plan.in_slots)
+    # channels last activations (runtime.PermKernelStep): never written over and never written
+    # into another buffer, whose strides are the plain ones (call_into takes contiguous targets)
+    cl = {st.out for st in plan.steps if type(st) is R.PermKernelStep}
+    cl |= {s for st in plan.steps if type(st) is R.PermMultiKernelStep for s in st.outs}
 
     def dead_after(s: int, i: int) -> bool:
         for m in groups.group(s):
@@ -436,7 +463,7 @@ def schedule(plan, reuse: bool = True) -> Schedule:
         for j in sorted({j for js in per for j in js}):
             s = st.in_slots[j]
             group = groups.group(s)
-            if j in scalar_ins or any(m in outs or m in template for m in group) or st.in_slots.count(s) > 1 \
+            if j in scalar_ins or any(m in outs or m in template or m in cl for m in group) or st.in_slots.count(s) > 1 \
                     or not dead_after(s, i):
                 continue
             if any(groups.find(x) == groups.find(s) for k, x in enumerate(st.in_slots) if k != j):
@@ -484,10 +511,10 @@ def schedule(plan, reuse: bool = True) -> Schedule:
         elif type(st) in (R.MultiKernelStep, R.ConvTailStep):     # ConvTailStep: a MultiKernelStep
             multi(i, st)
             continue
-        elif type(st) is not R.KernelStep or st.scalar:
+        elif type(st) is not R.KernelStep or st.scalar or st.out in cl:
             continue
         else:
-            eligible = elementwise_inputs(st.ck)
+            eligible = [j for j in elementwise_inputs(st.ck) if not any(m in cl for m in groups.group(st.in_slots[j]))]
             if eligible and product_epilogue_only(st.ck):
                 sched.donate_only.add(i)
         scalar_ins = getattr(st, "scalar_ins", ())
@@ -518,6 +545,31 @@ def schedule(plan, reuse: bool = True) -> Schedule:
                 break
         if prefer_donated and i in sched.inplace_donated:
             sched.donated_first.add(i)
+    # an output written over a donated program input its kernel does not read (KernelStep.copy_slots:
+    # a training step's new 16 bit weight copy over the old copy), when no step reads that input after
+    # this one and the output takes no other buffer
+    for i, st in enumerate(plan.steps):
+        copy_slots = getattr(st, "copy_slots", None)
+        if not copy_slots:
+            continue
+        slots = list(st.outs) if st.outs is not None else [st.out]
+        multi_picks = sched.inplace_multi.get(i)
+        got: Dict[int, int] = {}
+        for k, s in sorted(copy_slots.items()):
+            if k >= len(slots) or s not in inputs or s in st.in_slots or not dead_after(s, i):
+                continue
+            if multi_picks is not None and (multi_picks[k][0] >= 0 or multi_picks[k][1] >= 0):
+                continue
+            if st.outs is None and (i in sched.inplace or i in sched.inplace_donated):
+                continue
+            group = groups.group(s)
+            if any(m in outs or m in template for m in group) or slots[k] not in outs \
+                    or any(groups.find(x) == groups.find(s) for x in st.in_slots):
+                continue
+            groups.union(slots[k], s)
+            got[k] = s
+        if got:
+            sched.into[i] = got
     return sched
 
 
@@ -532,22 +584,44 @@ def _owner_counts(t: torch.Tensor) -> Tuple[int, int]:
     return _counts(t)
 
 
-def _calibrate() -> Tuple[int, int]:
-    """The counts a tensor held by exactly one list slot shows through ``sole_owner``'s call path
-    (they depend on the interpreter: measured, not assumed)."""
-    env = [torch.empty(1)]
-    return _owner_counts(env[0])
+def _control() -> list:
+    """One slot holding a tensor nobody else refers to: ``sole_owner`` measures it beside the
+    tensor it judges, through the same two frames, so whatever the interpreter adds to every frame's
+    references at that moment is in both counts.
+
+    The counts used to be measured once, at this module's first import, and compared to a constant.
+    They depend on the interpreter's state, not only its version: after a torch.compile candidate
+    past dynamo's recompile limit (tests/test_edge_tools.py, verify with recompile_limit=1) every
+    later call read (6, 2) for a tensor held by one slot, against the (4, 2) measured at import,
+    with no referrer but the slot; a dispatch mode keeping the tensors it makes, active at the
+    first import, left (5, 3), a profile function reading its frames' locals (6, 2). Each time the
+    runtime wrote nothing in place for the rest of the process (CPython 3.12, torch 2.14 and 2.15):
+    every donated input got a new buffer and a call's peak was its no in place peak
+    (tests/test_view_fusion.py measured 92724 bytes against a planned 43572). The control is made
+    with no torch mode active, so no mode holds a reference to it."""
+    from torch.utils._python_dispatch import _disable_current_modes
+    with _disable_current_modes(), torch._C.DisableTorchFunction():
+        return [torch.empty(1)]
 
 
-_SOLE = _calibrate()
+_CONTROL = _control()
 
 
-def sole_owner(t: torch.Tensor) -> bool:
+def sole_owner(t: torch.Tensor, c: Optional[torch.Tensor] = None) -> bool:
     """True when the runtime's slot is the only reference to ``t`` and to its storage, and ``t`` covers
     its whole storage: then writing over it cannot be seen by anyone. Called as ``sole_owner(env[s])``.
     A caller that kept the tensor, a view of it anywhere, or a second slot holding it, all raise one of
-    the two counts, and the step then allocates a new buffer instead."""
-    return (_counts(t) == _SOLE and t.storage_offset() == 0 and t.is_contiguous()
+    the two counts above the control's (``_control``), and the step then allocates a new buffer instead."""
+    if c is not None:
+        # ``c`` is the control, passed by the caller as ``_CONTROL[0]`` beside ``t`` (both as call arguments
+        # straight from their lists): whatever the interpreter adds per passed argument is in both counts
+        # (after dynamo's recompile limit each passed argument reads one more; a plain local or a default does
+        # not). Measured inline, one Python call per check (tests/test_plain_step_host.py on Triton 3.6).
+        use = torch._C._storage_Use_Count
+        return (sys.getrefcount(t) == sys.getrefcount(c) and t.storage_offset() == 0 and t.is_contiguous()
+                and use(t.untyped_storage()._cdata) == use(c.untyped_storage()._cdata)
+                and t.untyped_storage().nbytes() == t.numel() * t.element_size())
+    return (_counts(t) == _owner_counts(_CONTROL[0]) and t.storage_offset() == 0 and t.is_contiguous()
             and t.untyped_storage().nbytes() == t.numel() * t.element_size())
 
 
@@ -688,11 +762,19 @@ def dry_run(plan, dims: List[int], bindings: Dict[str, int], metas: List[torch.T
         elif isinstance(st, R.KernelStep) and st.outs is not None:      # several outputs, each with its sizes
             for k, (slot, dt, sizes) in enumerate(zip(st.outs, st.out_dtypes, st.outs_sizes)):
                 shape = tuple(eval_ksize(x, bindings) for x in sizes) or (1,)
-                f.writes.append(fresh(slot, _stored_meta(shape, dt or wdt, _out_order(st.ck, k))))
+                if type(st) is R.PermMultiKernelStep:    # stored [N, H, W, C], read as [N, C, H, W]
+                    m = _meta((shape[0], shape[2], shape[3], shape[1]), dt or wdt).permute(0, 3, 1, 2)
+                else:
+                    m = _stored_meta(shape, dt or wdt, _out_order(st.ck, k))
+                f.writes.append(fresh(slot, m))
             _kernel_workspace(st, env, dev, f, loose)
         elif isinstance(st, R.KernelStep):
             shape = tuple(eval_ksize(x, bindings) for x in st.out_sizes) or (1,)
-            f.writes.append(fresh(st.out, _stored_meta(shape, st.out_dtype or wdt, _out_order(st.ck, 0))))
+            if type(st) is R.PermKernelStep:      # stored [N, H, W, C], read as its [N, C, H, W] view
+                m = _meta((shape[0], shape[2], shape[3], shape[1]), st.out_dtype or wdt).permute(0, 3, 1, 2)
+            else:
+                m = _stored_meta(shape, st.out_dtype or wdt, _out_order(st.ck, 0))
+            f.writes.append(fresh(st.out, m))
             if st.true_slot is not None:
                 f.writes.append(fresh(st.true_slot, _meta(shape if st.out_sizes else (), torch.bool)))
             _kernel_workspace(st, env, dev, f, loose)

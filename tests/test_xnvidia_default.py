@@ -6,8 +6,16 @@ constant with one IEEE fma and one add around the same ex2.approx tl.exp used. I
 same bits on every NVIDIA GPU, so the default mode bits across GPUs should be unchanged by it; this file pins them.
 Each case's output hash on this GPU must equal the committed docs/cross_chip/xnvidia_default.json, made on the
 RTX 5070 Ti (sm_120) and equal on a Tesla T4 (sm_75, Kaggle, Triton 3.7.1) for every case that builds there
-(``not_on_cc``: float32 attention's default config does not fit sm_75's shared memory).
+(``not_on_cc``: float32 attention's default config does not fit sm_75's shared memory). Float32 attention gives
+other bits on sm_86 and sm_89 (A10G, L4, L40S, 2026-12-09, the same on all three): ``other_bits_on_cc`` pins those
+architectures to their own measured hash, so a change there still fails.
 Regenerate only when two NVIDIA architectures agree on a fresh run (``python tests/test_xnvidia_default.py out.json``, the xvendor rule).
+
+The pin is per Triton version (docs/CROSS_CHIP.md: the default mode claim is across NVIDIA GPUs at one Triton version).
+The top level record is Triton 3.7.1's; ``by_triton`` holds the others, each committed only once two NVIDIA
+architectures agreed on it. Triton 3.8.0 (A10G sm_86 and L40S sm_89, 2026-12-09): tl.sum adds a thread's elements of
+a row pairwise where 3.7.1 runs a running sum (docs/LUMEN.md 3), so softmax_float32 and attention_d64_float32 have other
+hashes; the other four cases equal 3.7.1's. A Triton version with no record fails, naming how to make one.
 
 Not on ROCm: AMD runs another exp2 instruction, so the default mode is not claimed across vendors (the same bits
 mode is, tests/test_xvendor.py)."""
@@ -83,12 +91,33 @@ def run(path=None) -> dict:
     return rec
 
 
+def record_for(want: dict, triton_version: str) -> dict:
+    """The committed record of one Triton version: the top level one (made under the Triton its ``agreed_on``
+    entries name) or ``by_triton[version]``; a local build suffix (``+...``) is ignored.
+
+    Raises:
+        LookupError: no record for this Triton version (never a skip: the bits of a new Triton are unpinned).
+    """
+    v = triton_version.split("+")[0]
+    top = {a["triton"] for a in want["agreed_on"]}
+    if top == {v}:
+        return want
+    rec = want.get("by_triton", {}).get(v)
+    if rec is None:
+        have = sorted(top | set(want.get("by_triton", {})))
+        raise LookupError(f"no committed default mode bits for Triton {v} (records: {', '.join(have)}). Run "
+                          f"`python tests/test_xnvidia_default.py out.json` on two NVIDIA architectures with Triton {v}; "
+                          f"when every case hash agrees, commit it as by_triton['{v}'] of {EXPECTED.name}")
+    return rec
+
+
 @pytest.mark.skipif(not _nvidia(), reason="needs an NVIDIA GPU with Triton (default mode bits are claimed across "
                                           "NVIDIA GPUs only)")
 def test_default_mode_exp_kernels_have_the_committed_bits_on_this_nvidia_gpu():
     """On a GPU of an architecture the pin was made on, always; on any other NVIDIA GPU once two architectures
     agreed (``agreed_on``: sm_120 and sm_75 since 2026-12-01)."""
-    want = json.loads(EXPECTED.read_text())
+    import triton
+    want = record_for(json.loads(EXPECTED.read_text()), triton.__version__)
     cc = list(torch.cuda.get_device_capability(0))
     if len(want["agreed_on"]) < 2 and cc not in [a["cc"] for a in want["agreed_on"]]:
         pytest.skip(f"the pin is from one architecture ({want['agreed_on'][0]['gpu']}); a second one must agree first")
@@ -101,11 +130,28 @@ def test_default_mode_exp_kernels_have_the_committed_bits_on_this_nvidia_gpu():
             continue
         assert "error" not in g, f"{name}: {g['error']}"
         assert g["run_to_run"], name
-        if g["sha"] != w["sha"]:
-            bad.append(f"{name}: {g['sha']} here ({got['gpu']}), {w['sha']} committed ({', '.join(x['gpu'] for x in want['agreed_on'])})")
+        other = w.get("other_bits_on_cc", {}).get(f"{cc[0]}.{cc[1]}")   # measured other bits on this architecture:
+        sha = other["sha"] if other else w["sha"]                         # still pinned, to that architecture's hash
+        if g["sha"] != sha:
+            bad.append(f"{name}: {g['sha']} here ({got['gpu']}), {sha} committed for cc {cc[0]}.{cc[1]} "
+                       f"({', '.join(x['gpu'] for x in want['agreed_on'])})")
     if bad and got["codegen"] != want["codegen"]:     # the hashes decide; codegen only explains a mismatch
         bad.append(f"CODEGEN {got['codegen']} here, {want['codegen']} committed: rerun on two NVIDIA architectures and recommit")
     assert not bad, "\n".join(bad)
+
+
+def test_the_record_is_picked_by_triton_version():
+    """CPU only: 3.7.1 reads the top level record, 3.8.0 its own, an unknown version fails with how to make one."""
+    want = json.loads(EXPECTED.read_text())
+    assert record_for(want, "3.7.1") is want
+    r38 = record_for(want, "3.8.0")
+    assert {a["triton"] for a in r38["agreed_on"]} == {"3.8.0"} and len({tuple(a["cc"]) for a in r38["agreed_on"]}) >= 2
+    assert set(r38["cases"]) == set(want["cases"])
+    assert all(r38["cases"][n]["inputs"] == want["cases"][n]["inputs"] for n in want["cases"])
+    assert r38["cases"]["softmax_float32"]["sha"] != want["cases"]["softmax_float32"]["sha"]
+    assert record_for(want, "3.8.0+git1a2b") is r38
+    with pytest.raises(LookupError, match=r"Triton 9[.]9[.]9 .*two NVIDIA architectures"):
+        record_for(want, "9.9.9")
 
 
 if __name__ == "__main__":

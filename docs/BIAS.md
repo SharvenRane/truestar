@@ -91,7 +91,10 @@ raised to the magnitude of its sums' terms (`magnitude_kernel`, the size check's
 rounding in a sum scales with what it added. Crafted cancelling inputs (the order probe's +M, -M and
 units, whose absorbed units are always lost the same way) lean in plain units and not in these, and
 are not refused; a round toward zero accumulation of positive terms still is (terms magnitude equals
-the result).
+the result). Since 0.5 the size check of a 16 bit kernel measures a sum of exact terms against its
+float32 accumulation only (docs/KERNEL_IR.md, section 7); the lean test keeps the full magnitude
+(`verify.LEAN_PREFIX` outputs of the magnitude kernel), because a truncating matrix unit leans by about
+K u of the terms, which those smaller units would call a lean.
 
 ## Catches (tests/test_bias.py)
 

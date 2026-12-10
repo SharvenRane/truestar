@@ -1,5 +1,5 @@
-"""truestar export --to onnx|litert|coreml|executorch: the deployable file, written from Truestar's
-verified IR and run in its own runtime before it is kept.
+"""truestar export --to onnx|litert|coreml|executorch|c: the deployable file, written from Truestar's
+verified IR and run in its own runtime before it is kept (for c: compiled by the C compiler here).
 
 1. The model is imported and verified against PyTorch in float64 exactly as for .tstar (exporter.py).
 2. Input independent nodes are folded (lower.prepare) and the target writer emits the file.
@@ -46,8 +46,10 @@ TARGETS = {
                "runtimes": ("tflite:interp", "tflite:ref", "tflite:cpu", "tflite:gpu", "tflite:gpu-f32")},
     "coreml": {"ext": ".mlpackage", "runtime": None, "runtimes": ()},
     "executorch": {"ext": ".pte", "runtime": "pte:cpu", "runtimes": ("pte:cpu",)},
+    "c": {"ext": ".c", "runtime": "c:cc", "runtimes": ("c:cc",)},
 }
-ALIASES = {"tflite": "litert", "pte": "executorch", "mlpackage": "coreml"}
+ALIASES = {"tflite": "litert", "pte": "executorch", "mlpackage": "coreml", "c99": "c"}
+SYMBOLIC_TARGETS = ("onnx", "c")   # targets that keep every symbolic dim; the others fix them
 EVIDENCE_SUFFIX = ".truestar.json"
 
 
@@ -173,7 +175,7 @@ def _feeds(sample: Sequence[torch.Tensor], target: str, low: Lowered) -> List[np
                 raise DeployError("TS1419", f"input {v.name} holds {int(np.abs(a).max())}, beyond the int32 the "
                                             f"{target} file takes for it")
             a = a.astype(np.int32)
-        out.append(np.ascontiguousarray(a))
+        out.append(a if a.flags.c_contiguous else a.copy(order="C"))   # ascontiguousarray makes 0-D 1-D
     return out
 
 
@@ -187,6 +189,9 @@ def _write(target: str, low: Lowered, example, recurrence: str = "loop"):
     if target == "coreml":
         from .coreml_writer import write
         return write(low)
+    if target == "c":
+        from .c_writer import write
+        return write(low, low.meta.get("probe"))
     from .pte_writer import write
     return write(low, example)
 
@@ -464,7 +469,8 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
         args: the example inputs (a tensor or a tuple of tensors; for a native function its call).
         output: the file to write, with the target's extension; None writes nothing and puts the
             bytes in the result's ``.data``.
-        to: the target: "onnx", "litert" (or "tflite"), "coreml" (or "mlpackage"), "executorch" (or "pte").
+        to: the target: "onnx", "litert" (or "tflite"), "coreml" (or "mlpackage"), "executorch" (or "pte"),
+            "c" (or "c99": one C99 file that runs with no Python, checked by the C compiler here).
         runtime: a conform runtime name of the target's format (default: ONNX Runtime CPU, the LiteRT
             interpreter, the ExecuTorch runtime).
         force: write the file even when its runtime result fails the check (TS1415).
@@ -479,7 +485,7 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
             Attention, RMSNormalization and RotaryEmbedding, 27 with LinearAttention), lowered to what
             the installed onnx and onnxruntime can write and run (TS1780); a number insists on it
             (TS1781 when it cannot be checked here).
-        dynamic_dims: ONNX only, PyTorch modules: more symbolic dims, ``{"x": {1: "T"}}`` (as for
+        dynamic_dims: ONNX and C, PyTorch modules: more symbolic dims, ``{"x": {1: "T"}}`` (as for
             ``truestar.export.export``). Every symbol of the file is checked at a second size.
         weights: native functions only: the names of its parameters stored in the file, as for
             ``truestar.export.export``.
@@ -517,12 +523,13 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
     if not native and (not args or not all(isinstance(a, torch.Tensor) for a in args)):
         raise DeployError("TS1419", "deploy targets take positional tensor inputs (nested or keyword "
                                     "inputs export to .tstar only)")
-    if dynamic_dims and (native or to != "onnx"):
-        raise DeployError("TS1419", "dynamic_dims names symbolic dims of a PyTorch module's inputs for ONNX; a native "
-                                    "function's symbols come from its signature, other targets have static shapes")
+    if dynamic_dims and (native or to not in SYMBOLIC_TARGETS):
+        raise DeployError("TS1419", "dynamic_dims names symbolic dims of a PyTorch module's inputs for ONNX and C; a "
+                                    "native function's symbols come from its signature, other targets have static "
+                                    "shapes")
     sizes = dict(sizes or {})
     notes: List[str] = []
-    static_target = to != "onnx"
+    static_target = to not in SYMBOLIC_TARGETS
     if native:
         name = name or getattr(model, "name", None) or "native"
         try:
@@ -537,7 +544,7 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
     else:
         name = name or type(model).__name__
         model = model.eval()
-        dynamic = to == "onnx" and not static_batch and all(a.dim() and a.shape[0] == args[0].shape[0] for a in args) \
+        dynamic = to in SYMBOLIC_TARGETS and not static_batch and all(a.dim() and a.shape[0] == args[0].shape[0] for a in args) \
             and args[0].shape[0] >= 2
         try:
             res = export(model, args, None, dynamic_batch=dynamic, dynamic_dims=dynamic_dims, tolerance=tolerance,
@@ -653,6 +660,8 @@ def export_to(model: Any, args: Any, output: Optional[str] = None, *, to: str,
             raise DeployError("TS1412", str(e)) from None
 
     use_opset = None
+    if to == "c":   # the probe the file carries for ts_self_check: the example, its float64 outputs, the bars
+        low.meta["probe"] = {"inputs": _feeds(smp[0], to, low), "ref64": ref64[0], "thr": thr, "bounds": bounds[0]}
     if to == "onnx":
         use_opset, plan_notes = _onnx_plan(low, opset, rt_name)
         notes.extend(plan_notes)
@@ -741,6 +750,17 @@ def _verify(to: str, data, low: Lowered, smp, labels, ref64, bounds, thr, noise,
             meaning = [evaluate64(dec, f) for f in feeds_all]
         elif to == "executorch":
             reason = "ExecuTorch programs have no float64 evaluator; judged by the runtime check only"
+        elif to == "c":
+            from .c_writer import Build, CompilerMissing
+            try:
+                b64 = Build(data, float64=True)
+            except CompilerMissing as exc:
+                b64, reason = None, f"no C compiler here ({exc})"
+            if b64 is not None:
+                try:
+                    meaning = [b64.run(f) for f in feeds_all]
+                finally:
+                    b64.close()
         else:
             art = _artifact(to, data)
             names = [n for n, _, _ in art.input_specs()] if to == "onnx" else [v.name for v in low.inputs]
@@ -804,7 +824,10 @@ def _verify(to: str, data, low: Lowered, smp, labels, ref64, bounds, thr, noise,
             result.issues.append(("TS1417", "the runtime replaced written ops with its own fused kernels: "
                                             + ", ".join(fused)))
 
-    if to == "coreml":
+    if to == "c":
+        if _run_c(result, data, feeds_all, _judge) is False:
+            runtime_ok = False
+    elif to == "coreml":
         cm = _coreml_run(data, feeds_all)
         if isinstance(cm, str):
             result.runtime = None
@@ -873,6 +896,47 @@ def _verify(to: str, data, low: Lowered, smp, labels, ref64, bounds, thr, noise,
         result.issues.append(("TS1786", f"the {to} file's own math was not evaluated in float64 ({reason}); "
                                         "it is checked by its runtime run only, not verified"))
     return result
+
+
+def _run_c(result: "DeployResult", data: bytes, feeds_all, judge) -> Optional[bool]:
+    """Compile the C file with the C compiler here, run it on every sample and its stored probe.
+    False when it does not compile, does not run or fails its self check; None when no compiler."""
+    from .c_writer import FLAGS, Build, CompilerMissing, compiler_version, find_compiler
+
+    try:
+        cmd = find_compiler()
+    except CompilerMissing as exc:
+        result.issues.append(("TS1413", f"c:cc cannot run here ({exc}); the file is written, its runtime "
+                                        "verification is pending"))
+        return None
+    t0 = time.perf_counter()
+    try:
+        b = Build(data, cmd=cmd)
+    except Exception as exc:
+        result.issues.append(("TS1414", f"c:cc could not compile the file ({str(exc)[:400]})"))
+        result.checks.append({"name": "compile", "shapes": [], "outputs": [], "passed": False})
+        return False
+    try:
+        result.used["compiler"] = compiler_version(cmd)
+        result.used["flags"] = list(FLAGS)
+        result.used["compile_seconds"] = round(time.perf_counter() - t0, 2)
+        try:
+            outs = [b.run(f) for f in feeds_all]
+        except Exception as exc:
+            result.issues.append(("TS1414", f"c:cc: {str(exc)[:400]}"))
+            result.checks.append({"name": "run", "shapes": [], "outputs": [], "passed": False})
+            return False
+        rc, text = b.self_check()
+        result.used["self_check"] = {"exit": rc, "report": text}
+        judge(outs)
+        if rc != 0:
+            result.issues.append(("TS1414", "the file's stored probe failed its own self check here (model "
+                                            f"--self-check exit {rc}): {text[-300:]}"))
+            result.checks.append({"name": "self_check", "shapes": [], "outputs": [], "passed": False})
+            return False
+        return True
+    finally:
+        b.close()
 
 
 def _put_bytes(path: str, blob: bytes) -> None:

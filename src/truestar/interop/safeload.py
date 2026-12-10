@@ -46,6 +46,9 @@ import numpy as np
 from ..codes import CodedError
 
 CODE_PICKLE, CODE_OLD_TORCH, CODE_NONFINITE, CODE_CHANGED, CODE_FORMAT = "TS1980", "TS1981", "TS1982", "TS1983", "TS1984"
+CODE_FILE_CHANGED = "TS1985"
+# plain values a structure may carry next to its tensors (``scalars=True``): an optimizer's settings
+_SCALARS = (bool, int, float, str, type(None))
 PICKLE_SUFFIXES = (".pt", ".pth", ".bin", ".ckpt", ".pkl", ".pickle")
 # torch versions whose weights_only unpickler is known to corrupt memory on a crafted file
 FIXED_TORCH = (2, 10)
@@ -56,7 +59,7 @@ class SafeLoadError(CodedError, ValueError):
     ``problems`` lists every finding.
 
     Args:
-        code: the TS code, a str (TS1980, TS1982, TS1983 or TS1984).
+        code: the TS code, a str (TS1980, TS1982, TS1983, TS1984 or TS1985).
         summary: one line saying what is wrong, a str.
         problems: every finding, one str each, default empty; the message shows the first 30.
     """
@@ -505,24 +508,36 @@ import torch
 from truestar.interop.safeload import _flatten_for_child
 from truestar.interop.safetensors import save_file
 from truestar.interop.safeload import _structure_of
+scalars = sys.argv[4] == "1"
 obj = torch.load(sys.argv[1], map_location="cpu", weights_only=True)
-flat = _flatten_for_child(obj)
+flat = _flatten_for_child(obj, scalars=scalars)
 save_file(flat, sys.argv[2], metadata={"truestar.converted_from": "pickle",
-                                       "truestar.structure": json.dumps(_structure_of(obj))})
+                                       "truestar.structure": json.dumps(_structure_of(obj, scalars=scalars))})
 """
 
 
-def _structure_of(obj, prefix: str = "") -> list:
+def _key_ok(k, scalars: bool) -> bool:
+    """A dict key a structure keeps: a non empty str, or with ``scalars`` an int (an optimizer's state
+    is keyed by parameter number)."""
+    return (isinstance(k, str) and bool(k)) or (scalars and isinstance(k, int) and not isinstance(k, bool))
+
+
+def _structure_of(obj, prefix: str = "", *, scalars: bool = False) -> list:
     """The nesting of ``obj`` with each tensor named as ``_flatten_for_child`` names it (``load_structured``
-    rebuilds it exactly, tuples and dotted keys included)."""
+    rebuilds it exactly, tuples and dotted keys included). ``scalars`` keeps plain values (bool, int,
+    float, str, None) in the structure as ``["s", value]`` and allows int dict keys."""
     import torch
     if isinstance(obj, torch.Tensor):
         return ["t", prefix or "tensor"]
     if isinstance(obj, Mapping):
-        return ["d", [[k, _structure_of(v, f"{prefix}.{k}" if prefix else k)] for k, v in obj.items()]]
+        return ["d", [[k, _structure_of(v, f"{prefix}.{k}" if prefix else str(k), scalars=scalars)]
+                      for k, v in obj.items()]]
     if isinstance(obj, (list, tuple)):
         kind = "u" if isinstance(obj, tuple) else "l"
-        return [kind, [_structure_of(v, f"{prefix}.{i}" if prefix else str(i)) for i, v in enumerate(obj)]]
+        return [kind, [_structure_of(v, f"{prefix}.{i}" if prefix else str(i), scalars=scalars)
+                       for i, v in enumerate(obj)]]
+    if scalars and isinstance(obj, _SCALARS):
+        return ["s", obj]
     raise TypeError(f"[TS1805] {prefix or 'the file'} holds a {type(obj).__name__}, not tensors")
 
 
@@ -532,30 +547,58 @@ def _put(out: Dict[str, Any], name: str, t) -> None:
     out[name] = t
 
 
-def _flatten_for_child(obj, prefix: str = "") -> Dict[str, Any]:
+def _flatten_for_child(obj, prefix: str = "", *, scalars: bool = False) -> Dict[str, Any]:
     """Nested dicts, lists and tuples of tensors as one flat dict with dotted names (list positions
     are their index). Keys may hold dots (a state dict's "0.weight" stays as it is); two paths that
-    give the same name, and anything that is not a tensor, are refused."""
+    give the same name, and anything that is not a tensor, are refused. ``scalars`` lets plain values
+    (kept by ``_structure_of``, not here) and int dict keys through."""
     import torch
     out: Dict[str, Any] = {}
     if isinstance(obj, torch.Tensor):
         out[prefix or "tensor"] = obj.detach().contiguous()
     elif isinstance(obj, Mapping):
         for k, v in obj.items():
-            if not isinstance(k, str) or not k:
+            if not _key_ok(k, scalars):
                 raise TypeError(f"[TS1805] key {k!r} cannot be a safetensors name part")
-            for n, t in _flatten_for_child(v, f"{prefix}.{k}" if prefix else k).items():
+            for n, t in _flatten_for_child(v, f"{prefix}.{k}" if prefix else str(k), scalars=scalars).items():
                 _put(out, n, t)
     elif isinstance(obj, (list, tuple)):
         for i, v in enumerate(obj):
-            for n, t in _flatten_for_child(v, f"{prefix}.{i}" if prefix else str(i)).items():
+            for n, t in _flatten_for_child(v, f"{prefix}.{i}" if prefix else str(i), scalars=scalars).items():
                 _put(out, n, t)
+    elif scalars and isinstance(obj, _SCALARS):
+        pass
     else:
         raise TypeError(f"[TS1805] {prefix or 'the file'} holds a {type(obj).__name__}, not tensors")
     return out
 
 
-def _load_pickle_in_child(path: str, timeout: float) -> Tuple[Dict[str, Any], "LoadCheck"]:
+def _in_pickle_order(tensors: Dict[str, Any], meta: Mapping[str, str]) -> Dict[str, Any]:
+    """The tensors in the order the pickle held them (a dict's insertion order, list positions), read from
+    the structure the child recorded; the safetensors file in between keeps them sorted by name."""
+    try:
+        tree = json.loads(meta.get("truestar.structure", "null"))
+    except (ValueError, RecursionError):
+        return tensors
+    names: List[str] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, list) or len(node) != 2:
+            continue
+        kind, body = node
+        if kind == "t" and isinstance(body, str):
+            names.append(body)
+        elif kind in ("l", "u") and isinstance(body, list):
+            stack.extend(reversed(body))
+        elif kind == "d" and isinstance(body, list):
+            stack.extend(reversed([kv[1] for kv in body if isinstance(kv, list) and len(kv) == 2]))
+    if sorted(names) != sorted(tensors):
+        return tensors
+    return {n: tensors[n] for n in names}
+
+
+def _load_pickle_in_child(path: str, timeout: float, scalars: bool = False) -> Tuple[Dict[str, Any], "LoadCheck"]:
     """Read a pickle in an isolated child (``python -I``: no working folder, PYTHON* variables or user
     site on its path; a fresh temporary working folder). The parent reads only the safetensors file the
     child writes, and checks the loaded tensors against an independent read of that file."""
@@ -566,7 +609,8 @@ def _load_pickle_in_child(path: str, timeout: float) -> Tuple[Dict[str, Any], "L
     here = {"", ".", os.path.abspath(os.getcwd())}
     paths = [src] + [p for p in sys.path if p and os.path.abspath(p) not in here and p != src]
     try:
-        p = subprocess.run([sys.executable, "-I", "-c", _CHILD, os.path.abspath(path), out, json.dumps(paths)],
+        p = subprocess.run([sys.executable, "-I", "-c", _CHILD, os.path.abspath(path), out, json.dumps(paths),
+                            "1" if scalars else "0"],
                            cwd=d, capture_output=True, text=True, timeout=timeout)
         if p.returncode != 0 or not os.path.isfile(out):
             tail = (p.stderr or p.stdout).strip().splitlines()[-3:]
@@ -638,7 +682,8 @@ def _npy_members(path: str, fmt: str) -> Dict[str, np.ndarray]:
 
 
 def load_tensors(path: str, *, device="cpu", allow_pickle: bool = False, check: bool = True,
-                 allow_nonfinite: bool = False, timeout: float = 600.0) -> LoadedTensors:
+                 allow_nonfinite: bool = False, timeout: float = 600.0, scalars: bool = False,
+                 expect_sha256: Optional[str] = None) -> LoadedTensors:
     """Every tensor of a file, through a format that holds only data, checked in float64 after the load.
 
     Args:
@@ -650,6 +695,11 @@ def load_tensors(path: str, *, device="cpu", allow_pickle: bool = False, check: 
         check: keyword, the float64 check after the load (TS1982, TS1983); default True.
         allow_nonfinite: keyword, True keeps tensors with NaN or infinity; default False refuses them.
         timeout: keyword, seconds the opted in pickle reader may take, default 600.
+        scalars: keyword, True lets an opted in pickle hold plain values (bool, int, float, str, None)
+            and int dict keys next to its tensors, as an optimizer state dict does; they are kept in the
+            ``truestar.structure`` metadata (``load_structured`` puts them back). Default False refuses them.
+        expect_sha256: keyword, the sha256 the file had when it was written; a file whose bytes differ
+            now is refused with TS1985 before anything is parsed. Default None skips it.
     Returns:
         a LoadedTensors: a dict name -> tensor (a ``.npy`` file gives the one name "array"; nested
         pickled containers give dotted names, list positions as their index), with ``check`` and
@@ -657,7 +707,7 @@ def load_tensors(path: str, *, device="cpu", allow_pickle: bool = False, check: 
     Raises:
         SafeLoadError: TS1980 for a pickle file without ``allow_pickle``; TS1984 for a format that is
             not one of these or a pickle that holds something other than tensors; TS1982 and TS1983
-            from the check.
+            from the check; TS1985 when the file's sha256 is not ``expect_sha256``.
         OSError: the file cannot be read.
     Example:
         import os
@@ -683,6 +733,12 @@ def load_tensors(path: str, *, device="cpu", allow_pickle: bool = False, check: 
     import torch
 
     path = os.fspath(path)
+    if expect_sha256 is not None:
+        got = _sha256(path)
+        if got != expect_sha256:
+            raise SafeLoadError(CODE_FILE_CHANGED, f"{path} changed after it was written: its sha256 is not the "
+                                                   f"recorded one, nothing was loaded",
+                                [f"recorded {expect_sha256}", f"now      {got}"])
     fmt = sniff(path)
     chk: Optional[LoadCheck] = None
     meta: Dict[str, str] = {}
@@ -747,8 +803,9 @@ def load_tensors(path: str, *, device="cpu", allow_pickle: bool = False, check: 
                           f"unpickler has a known memory corruption bug (CVE-2026-24747); {path} is read in a "
                           f"separate process, but upgrade torch before reading files you did not write",
                           stacklevel=2)
-        tensors, chk = _load_pickle_in_child(path, timeout)
+        tensors, chk = _load_pickle_in_child(path, timeout, scalars)
         meta = chk.__dict__.pop("_metadata", {})
+        tensors = _in_pickle_order(tensors, meta)
         chk.files = {path: _sha256(path)}
         if not check:
             chk = None
@@ -798,13 +855,17 @@ def unflatten(flat: Mapping[str, Any]) -> Any:
     return fix(tree)
 
 
-def load_structured(path: str, *, allow_pickle: bool = False) -> Any:
+def load_structured(path: str, *, allow_pickle: bool = False, scalars: bool = False,
+                    allow_nonfinite: bool = False, expect_sha256: Optional[str] = None) -> Any:
     """A file of nested tensors (inputs of ``truestar run``, ``truestar conform``, prefix check dumps):
     ``load_tensors`` then ``unflatten``.
 
     Args:
         path: the file, a str.
         allow_pickle: keyword, see ``load_tensors``; default False.
+        scalars: keyword, see ``load_tensors``; default False.
+        allow_nonfinite: keyword, see ``load_tensors``; default False.
+        expect_sha256: keyword, see ``load_tensors``; default None.
     A file written by ``save_structured`` carries its exact structure in the metadata (key
     ``truestar.structure``), so dict keys with dots and lists come back as they were written; other files
     are rebuilt from their dotted names (``unflatten``).
@@ -814,7 +875,8 @@ def load_structured(path: str, *, allow_pickle: bool = False) -> Any:
     Raises:
         SafeLoadError: as ``load_tensors``.
     """
-    t = load_tensors(path, allow_pickle=allow_pickle)
+    t = load_tensors(path, allow_pickle=allow_pickle, scalars=scalars, allow_nonfinite=allow_nonfinite,
+                     expect_sha256=expect_sha256)
     tree = None
     if "truestar.structure" in t.metadata:
         try:
@@ -835,9 +897,14 @@ def _build_structure(tree, t: Mapping[str, Any], path: str) -> Any:
     def build(node, depth=0):
         if depth > 200:
             raise SafeLoadError(CODE_FORMAT, f"{path}: its truestar.structure metadata nests too deep", [])
-        if not isinstance(node, list) or len(node) != 2 or node[0] not in ("t", "l", "u", "d"):
+        if not isinstance(node, list) or len(node) != 2 or node[0] not in ("t", "l", "u", "d", "s"):
             raise SafeLoadError(CODE_FORMAT, f"{path}: its truestar.structure metadata is malformed", [repr(node)[:120]])
         kind, body = node
+        if kind == "s":
+            if not isinstance(body, _SCALARS):
+                raise SafeLoadError(CODE_FORMAT, f"{path}: its truestar.structure metadata is malformed",
+                                    [repr(node)[:120]])
+            return body
         if kind == "t":
             if not isinstance(body, str) or body not in t:
                 raise SafeLoadError(CODE_FORMAT, f"{path}: the structure names a tensor the file does not hold",
@@ -850,7 +917,7 @@ def _build_structure(tree, t: Mapping[str, Any], path: str) -> Any:
         if kind in ("l", "u"):
             items = [build(x, depth + 1) for x in body]
             return tuple(items) if kind == "u" else items
-        if not all(isinstance(kv, list) and len(kv) == 2 and isinstance(kv[0], str) for kv in body):
+        if not all(isinstance(kv, list) and len(kv) == 2 and _key_ok(kv[0], True) for kv in body):
             raise SafeLoadError(CODE_FORMAT, f"{path}: its truestar.structure metadata is malformed", [])
         return {k: build(v, depth + 1) for k, v in body}
     out = build(tree)
@@ -862,12 +929,15 @@ def _build_structure(tree, t: Mapping[str, Any], path: str) -> Any:
     return out
 
 
-def save_structured(obj: Any, path: str) -> str:
+def save_structured(obj: Any, path: str, *, scalars: bool = False) -> str:
     """Write nested dicts, lists and tuples of tensors as one safetensors file (``load_structured`` reads it).
 
     Args:
         obj: a tensor or nested containers of tensors.
         path: the file to write, a str.
+        scalars: keyword, True also keeps plain values (bool, int, float, str, None) and int dict keys,
+            in the ``truestar.structure`` metadata, so an optimizer state dict round trips; default False
+            refuses them (TS1805).
     Returns:
         path.
     Example:
@@ -893,11 +963,13 @@ def save_structured(obj: Any, path: str) -> str:
             flat[name] = o.detach().contiguous()
             return ["t", name]
         if isinstance(o, Mapping):
-            if not all(isinstance(k, str) for k in o):
+            if not all(isinstance(k, str) or _key_ok(k, scalars) for k in o):
                 raise TypeError("[TS1805] save_structured: dict keys must be str")
             return ["d", [[k, walk(v)] for k, v in o.items()]]
         if isinstance(o, (list, tuple)):
             return ["u" if isinstance(o, tuple) else "l", [walk(v) for v in o]]
+        if scalars and isinstance(o, _SCALARS):
+            return ["s", o]
         raise TypeError(f"[TS1805] save_structured: a {type(o).__name__} is not a tensor or a container of tensors")
     tree = walk(obj)
     return save_file(flat, path, metadata={"truestar.structure": json.dumps(tree, separators=(",", ":"))})
@@ -958,5 +1030,5 @@ def main(argv=None) -> int:
     return 0
 
 
-__all__ = ["SafeLoadError", "LoadCheck", "LoadedTensors", "sniff", "check_safetensors", "load_tensors",
+__all__ = ["CODE_FILE_CHANGED", "SafeLoadError", "LoadCheck", "LoadedTensors", "sniff", "check_safetensors", "load_tensors",
            "unflatten", "load_structured", "save_structured", "convert", "PICKLE_SUFFIXES"]

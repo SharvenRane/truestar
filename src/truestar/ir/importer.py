@@ -2415,8 +2415,9 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
                 isinstance(i, torch.fx.Node) and getattr(i.meta.get("val"), "dtype", None) in (torch.bool, torch.uint8)
                 for i in node.args[1]) and not _foldable_mask_index(node):
             problems.append(f"  boolean mask indexing x[mask] at {_describe(node)} has a data dependent shape and is "
-                            "not supported; keep the shape with torch.where(mask, x, fill) (the assignment "
-                            "x[mask] = value is supported)")
+                            "not supported in one program (with fixed input shapes the model imports as a chain "
+                            "of programs split at the mask, ir/split_import.py); keep the shape with "
+                            "torch.where(mask, x, fill) (the assignment x[mask] = value is supported)")
         elif node.op == "call_function" and _target_name(node) in _DATA_DEPENDENT_SIZE:
             problems.append(f"  {_describe(node)} returns as many elements as the input "
                             "has entries that pass, a data dependent shape the IR does not have (refused on "
@@ -2440,6 +2441,8 @@ def import_exported(ep: "torch.export.ExportedProgram", name: str = "program",
                                  + "\nSupported ATen ops: truestar.ir.supported_aten_ops()")
         if unknown:     # an op with no lowering (TS2162); the other problems name their own fix
             err.code = "TS2162"
+        if all(p.startswith("  boolean mask indexing x[mask] at ") for p in problems):
+            err.data_dependent_mask = True    # _import_module retries it as a ProgramChain
         raise err
 
     c = _Ctx(ep, name, check_against_export=input_shapes is None)
@@ -2927,7 +2930,21 @@ def _import_module(model, args, dynamic_shapes, name, decompose, **kw) -> Progra
                     dim_names[(inp, axis)] = d.root.__name__  # a derived dim names its root symbol
                 elif d is not None and hasattr(d, "__name__"):
                     dim_names[(inp, axis)] = d.__name__
-    return import_exported(ep, name=name or type(model).__name__, dim_names=dim_names, **kw)
+    try:
+        return import_exported(ep, name=name or type(model).__name__, dim_names=dim_names, **kw)
+    except UnsupportedOpError as e:
+        # x[mask] with a mask the input reaches: torch's own definition, x[mask.nonzero().unbind(1)],
+        # splits into a chain like nonzero does (fixed shapes only). Imports that pass are untouched.
+        if not getattr(e, "data_dependent_mask", False) or dynamic_shapes is not None or decompose:
+            raise
+        from .split_import import split_import
+        try:
+            return split_import(model, args, name or type(model).__name__, gm=ep.module(), masks=True, **kw)
+        except Exception as chained:  # noqa: BLE001
+            if hasattr(e, "add_note"):
+                e.add_note(f"The chain of programs split at the mask was tried too and failed: "
+                           f"{type(chained).__name__}: {str(chained).splitlines()[0][:300] if str(chained) else ''}")
+            raise e from None
 
 
 # ----------------------------------------------------------------------------- decoder LLM ops (2026-11-24)
@@ -3211,8 +3228,12 @@ def _index_put(c, a):
         if x.type.rank < d + m or not all(dims_equal(p, q) for p, q in zip(t.type.shape, x.type.shape[d:d + m])):
             _unsupported(c, f"boolean mask {t.type} does not match dims {d} to {d + m - 1} of {x.type}")
         if not all(dims_equal(s, 1) for s in vals.type.shape):
-            _unsupported(c, "x[mask] = values with more than one value has a data dependent shape; "
-                            "write torch.where(mask, values, x) instead")
+            out = _masked_rows_put(c, x, t, d, vals)
+            if out is None:
+                _unsupported(c, "x[mask] = values with more than one value is supported for a mask on the "
+                                "leading dims, fixed sizes and one values row per kept entry; write "
+                                "torch.where(mask, values, x) instead")
+            return out
         mask = _cast_if(c, t, torch.bool)
         mask = _reshape_if(c, mask, [1] * d + list(t.type.shape) + [1] * (x.type.rank - d - m))
         v = _cast_if(c, _reshape_if(c, vals, []), x.type.dtype)
@@ -3226,6 +3247,34 @@ def _index_put(c, a):
 
 
 _plain_index = _index
+
+
+def _masked_rows_put(c, x: Value, t: Value, d: int, vals: Value) -> Optional[Value]:
+    """``x[mask] = values`` with a mask on the leading dims of ``x`` and one row of ``values`` per
+    kept entry, in row major order (torch's masked scatter; image features written into the image
+    tokens of the text). Kept entry j takes values row ``cumsum(mask)[j] - 1``; a ``where`` keeps the
+    rest. A require stops the program when the mask keeps another count than ``values`` has rows
+    (torch raises a shape mismatch there). None when the shapes are not of that form."""
+    from .require import OP as REQUIRE
+    m = t.type.rank
+    lead, rest = list(x.type.shape[:m]), list(x.type.shape[m:])
+    n = vals.type.shape[0] if vals.type.rank else None
+    if d != 0 or not all(isinstance(s, int) for s in lead) or not isinstance(n, int) or n < 1             or vals.type.rank != 1 + len(rest) or not all(dims_equal(p, q) for p, q in zip(vals.type.shape[1:], rest)):
+        return None
+    size = math.prod(lead)
+    keep = _reshape_if(c, _cast_if(c, t, torch.bool), [size])
+    ones = _cast_if(c, keep, torch.int64)
+    row = c.emit("sub", [c.emit("cumsum", [ones], dim=0), c.const(1, ones)])
+    row = c.emit("minimum", [c.emit("maximum", [row, c.const(0, row)]), c.const(n - 1, row)])
+    picked = c.emit("index_select", [_cast_if(c, vals, x.type.dtype), row], dim=0)
+    flat = _reshape_if(c, x, [size] + rest)
+    out = c.emit("where", [_reshape_if(c, keep, [size] + [1] * len(rest)), picked, flat])
+    count = c.emit("sum", [ones], dims=[0], keepdim=False)
+    checked = c.emit(REQUIRE, [c.emit("eq", [count, c.const(n, count)])], message=(
+        f"x[mask] = values at {c.node.name if c.node is not None else 'an index_put'}: the mask keeps another "
+        f"number of entries than the {n} rows of values (torch raises a shape mismatch)")[:400])
+    c.requires.append(checked)
+    return _reshape_if(c, out, list(x.type.shape))
 
 
 def _is_bool_fx(i) -> bool:
@@ -3254,10 +3303,16 @@ def _index_bool_checked(c, a):
             out = fold_mask_index(c, c.tensor(a["self"]), vals[d], d, c.node.meta.get("val") if c.node else None)
             if out is not None:
                 return out
-        _unsupported(c, "boolean mask indexing x[mask] has a data dependent shape and is not supported "
-                        "(a rank 1 mask that only sizes and weights reach is folded, ir/mask_fold.py; this one "
-                        "is not); keep the shape with torch.where(mask, x, fill) or x.masked_fill(~mask, fill) "
-                        "(the assignment x[mask] = value is supported)")
+        try:
+            _unsupported(c, "boolean mask indexing x[mask] has a data dependent shape and is not supported "
+                            "in one program (a rank 1 mask that only sizes and weights reach is folded, "
+                            "ir/mask_fold.py; this one is not; with fixed input shapes the model imports as a "
+                            "chain of programs split at the mask, ir/split_import.py); keep the shape with "
+                            "torch.where(mask, x, fill) or x.masked_fill(~mask, fill) (the assignment "
+                            "x[mask] = value is supported)")
+        except UnsupportedOpError as e:
+            e.data_dependent_mask = True       # _import_module retries it as a ProgramChain
+            raise
     return _plain_index(c, a)
 
 

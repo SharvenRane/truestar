@@ -34,8 +34,11 @@ LAYERS: Dict[str, Tuple[str, str, str, str]] = {
     "Qwen3NextGatedDeltaNet": ("linear", "delta", "scalar", "Gated DeltaNet: scalar decay, delta rule"),
     "Qwen3_5GatedDeltaNet": ("linear", "delta", "scalar", "Gated DeltaNet"),
     "Qwen3_5MoeGatedDeltaNet": ("linear", "delta", "scalar", "Gated DeltaNet"),
+    "Qwen4TextGatedDeltaNet": ("linear", "delta", "scalar", "Gated DeltaNet (Qwen4)"),
+    "Qwen4MoeTextGatedDeltaNet": ("linear", "delta", "scalar", "Gated DeltaNet (Qwen4 MoE)"),
     "KimiDeltaAttention": ("linear", "delta", "channel", "Kimi Delta Attention: per channel decay, delta rule"),
     "KimiLinearDeltaAttention": ("linear", "delta", "channel", "Kimi Delta Attention (transformers 5.24 class name)"),
+    "BailingHybridDeltaAttention": ("linear", "delta", "channel", "Kimi Delta Attention (Bailing Hybrid, Ling 3)"),
     "MiniMaxLightningAttention": ("linear", "add", "scalar", "lightning attention: fixed per head decay"),
 }
 

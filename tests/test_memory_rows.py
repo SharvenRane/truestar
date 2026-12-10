@@ -160,6 +160,8 @@ def _record(r):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("row", ROWS)
 def test_memory_row(row, tmp_path):
+    if row.startswith("resnet18"):
+        pytest.importorskip("torchvision", reason="the resnet18 row builds torchvision's resnet18, an optional test package")
     eager = _run(tmp_path, row, "eager")
     ts = _run(tmp_path, row, "truestar")
     assert eager.get("ran"), eager

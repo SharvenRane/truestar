@@ -79,6 +79,12 @@ def test_prefetch_tune_hands_the_workers_only_launchable_schedules(optin, monkey
     monkeypatch.setattr(driver, "arch", lambda device=0: "sm_89")
     monkeypatch.setattr(g32, "_prebuild_async", lambda todo, *a: got.append(list(todo)) or True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    # no winner in this process yet (prefetch_tune starts nothing for a tuned GEMM): the B64 MLP of
+    # tests/test_tune_bits_rule.py times this very GEMM (64 x 1024 by 1024 x 2048, bias and GELU),
+    # and earlier in the same worker it left the key in _tuned (L40S suite, 2026-12-09). The dry
+    # run's record of the GEMM it started goes to a dict of the test's own, not the process's.
+    monkeypatch.setattr(g32, "_tuned", {})
+    monkeypatch.setattr(g32, "_ahead", {})
     a = torch.empty(64, 1024, device="meta")
     b = torch.empty(1024, 2048, device="meta")      # B stored [K, N]
     assert g32.prefetch_tune(a, b, "kn", bias=torch.empty(2048, device="meta"), gelu=True)

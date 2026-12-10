@@ -152,14 +152,14 @@ Evidence stored in the artifact under `metadata.truestar_export`: per check the 
 dtypes, sha256 of the inputs, max abs and max relative error; the tolerance; the batch symbol and
 range; the program hash it verified; torch, truestar and Python versions; UTC date.
 
-## File format (versions 1 and 2)
+## File format (versions 1, 2 and 3)
 
 One file, no new dependencies, all integers little endian:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `TRUESTAR` |
-| 8 | 4 | u32 format version (1) |
+| 8 | 4 | u32 format version (1, 2 or 3) |
 | 12 | 4 | u32 reserved, must be 0 |
 | 16 | 8 | u64 header length H |
 | 24 | H | header, UTF 8 JSON with sorted keys and no whitespace |
@@ -201,7 +201,10 @@ every version from 1 to the newest it knows; a newer version says "upgrade trues
 other is refused, never guessed at. `tests/data/artifacts/mlp_v1.tsx` (written before version 2
 existed) and `mlp_v2.tsx` are committed, and `tests/test_export_device.py` loads both, rewrites both to the same
 bytes and checks their program hashes agree. A format change that cannot keep those tests green needs a new
-version, a new fixture and an old reader test.
+version, a new fixture and an old reader test. Version 3 (0.5) is version 2's layout, written only when the
+program or a probe holds a float8 dtype (`f8e4m3fn`, `f8e5m2`, one byte per value), with `probes` empty when
+there are none: a 0.4 reader refuses it by its version with "upgrade truestar", and every file without float8
+keeps its version 1 or 2 bytes (`tests/test_dtypes.py::test_only_a_float8_artifact_is_format_version_3_and_a_0_4_reader_refuses_it`).
 
 **Reading** checks, in order, and raises `ArtifactError` on the first failure: magic, format
 version (a newer version says "upgrade truestar", an unknown one is never guessed at), reserved
@@ -228,6 +231,14 @@ print(r.device_report.to_text())
 ```
 truestar run model.tstar --executor cuda --verify-device
 ```
+
+Since 2026-12-09 the file stores one probe per size the export checked: the example, the second batch
+and each named dim at its second size (`second_T`), each within 256 KiB (an extra probe that must be
+sliced keeps 2 rows, or 3 when 2 rows would repeat the example's shapes) and 1 MiB together. The device
+runs all of them, so a symbolic dim is checked on the device at two sizes, not one shape: an executor
+right at the example's length and wrong at another passes one probe and fails the second
+(`tests/test_export_dims_device.py`). Checks of the probes after the first are named with the probe and
+its shapes (`[second_T [[3, 9, 4]]] ...`).
 
 Checks, each named in the report:
 
@@ -559,6 +570,8 @@ truestar export model.py --to onnx -o model.onnx          # symbolic batch B, ve
 truestar export model.py --to litert -o model.tflite      # static shapes
 truestar export model.py --to coreml -o model.mlpackage   # runtime check pending off a Mac
 truestar export model.py --to executorch -o model.pte
+truestar export model.py --to c -o model.c                # one C99 file, no Python needed to run it
+truestar export model.py --to c -o model.c --dynamic input:1=T   # a named dim beyond the batch (onnx too)
 truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json report.json
 ```
 
@@ -568,11 +581,14 @@ truestar export model.py --to onnx -o m.onnx --runtime ort:cuda --force --json r
 | `litert` (alias `tflite`) | `.tflite` | `tflite:interp` | `tflite:ref`, `tflite:cpu`, `tflite:gpu`, `tflite:gpu-f32` |
 | `coreml` (alias `mlpackage`) | `.mlpackage` | none off Apple devices | none |
 | `executorch` (alias `pte`) | `.pte` | `pte:cpu` | none |
+| `c` (alias `c99`) | `.c` | `c:cc` (the C compiler here) | none |
 
 The other flags: `--samples` (inputs the file is checked on, default 4, the example first),
 `--force` (write a file whose runtime check failed, TS1415), `--json` (the report as JSON). The
 evidence is written next to the file as `<file>.truestar.json`. The optional packages must be
-installed (`onnx` and `onnxruntime`, `ai-edge-litert`, `executorch`; TS022 otherwise).
+installed (`onnx` and `onnxruntime`, `ai-edge-litert`, `executorch`; TS022 otherwise). The `c` target
+needs a C compiler instead (`cc`, `gcc`, `clang`, a versioned `gcc-13`, `TRUESTAR_CC`, or the `ziglang`
+package); without one the file is written and its check is pending (TS1413).
 
 ```python
 import os
@@ -621,6 +637,80 @@ has none, so only its runtime check judges. The report lists what the runtime ac
 `truestar explain TS1414` prints the fix; the table of every code is [ERRORS.md](ERRORS.md).
 Deploy exit codes: 0 written (verified, or runtime check pending), 1 refused, or written with
 `--force` after a failed check, 2 usage error or a missing optional package.
+
+### C: deploy without Python (2026-12-09)
+
+`--to c` writes the verified program as one C99 file: every weight as an exact hexadecimal literal,
+a C API, a probe and, under `-DTS_MAIN`, a command line program. It needs a C compiler and libm on
+the machine that runs it, nothing else: no Python, no runtime library, no framework.
+
+```
+cc -O2 -std=c99 -ffp-contract=off -DTS_MAIN model.c -lm -o model
+./model --self-check          # the stored probe, judged here against Truestar's float64 reference: exit 0 or 1
+./model --info                # inputs and outputs with their ranks and dtypes
+./model in.tsio out.tsio      # run on tensors in TSIO files
+```
+
+```c
+int ts_output_dims(const int64_t *in_dims, int64_t *out_dims);   /* every input's dims, concatenated */
+int ts_run(const int64_t *in_dims, const void *const *inputs, void *const *outputs);
+const char *ts_error(void);   /* the message of the last nonzero code */
+int ts_self_check(FILE *log);
+```
+
+```python
+import os
+import tempfile
+
+import torch
+from truestar.export.deploy import export_to
+
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.GELU(), torch.nn.Linear(16, 4)).eval()
+path = os.path.join(tempfile.mkdtemp(), "mlp.c")
+r = export_to(model, torch.randn(4, 8), path, to="c")
+print(r.to_text())               # verified in c:cc, or pending (TS1413) where no C compiler is installed
+assert r.status in ("verified", "pending") and os.path.exists(path)
+```
+
+What is checked before the file is kept, as for the other targets: the file is compiled by the C
+compiler here and run on the example, three more samples and every symbolic dim at a second size,
+each output against Truestar's float64 reference with the float32 threshold and the per element
+derived bound; then the same file is compiled with `-DTS_FLOAT64`, which turns float32 storage into
+double, and that build's outputs are compared with the float64 interpreter (the conversion check: a
+wrong lowering fails it, TS1418, nothing written). Every op computes its value in double and stores it
+in the declared dtype, so an IEEE op on float32 gives the float32 result and a sum or a transcendental
+is at least as accurate as a float32 run. No fast math; `-ffp-contract=off`.
+
+Every symbolic dim stays symbolic: the file reads the symbols from the input dims, checks them against
+their ranges and against every dim the program fixes, and sizes each buffer from them, so one file runs
+any batch and any length in range (a symbol out of range or a wrong fixed dim returns code 1 with
+`TS1412: ...` from `ts_error()`). An index out of range returns code 3 with `TS504: ...`; nothing reads
+outside a buffer.
+
+The probe (the example input, its float64 outputs, the bars and the per element bounds, within
+256 KiB) makes `--self-check` the device verification of the deployed file on the machine that
+compiled it, with nothing but the file. A changed reference value or a compiler that computes
+something else fails it.
+
+Ops (refused otherwise, naming the node, TS1412): elementwise math and comparisons with broadcasting,
+`where`, `cast`, `clamp`, the activations (`relu`, `gelu` both forms, `silu`, `sigmoid`, `tanh`,
+`hardswish`, ...), `sum`, `mean`, `amax`, `amin`, `any`, `vector_norm` (orders 1, 2, inf),
+`softmax`, `log_softmax`, `matmul`, `linear`, `conv2d` (groups, stride, padding, dilation),
+`batch_norm`, `layer_norm`, `rms_norm`, `attention` (causal, boolean or additive mask),
+`max_pool2d`, `avg_pool2d`, `adaptive_avg_pool2d`, `reshape`, `permute`, `expand`, `select`, `slice`,
+`cat`, `index_select`, one tensor `index`, `full`, `full_like`, `arange`, `triu`, `tril`. Dtypes:
+float32, float64, int64, int32, bool (float16 and bfloat16 are refused). The loops are plain (no
+tiling, no threads): it is the portable path, not the fast one.
+
+TSIO, the tensor file of the command line (little endian): `TSIO0001`, u32 count, then per tensor u32
+dtype code (0 float32, 1 float64, 2 int64, 3 int32, 4 bool as one byte), u32 rank, the dims as i64,
+the data. `truestar.export.deploy.c_writer.write_tsio` and `read_tsio` write and read it.
+
+Measured (the CPU test machine, Ubuntu 24.04, gcc 13, 2026-12-09, tests/test_export_c.py): an MLP, a CNN (conv with
+groups and stride, batch norm, max pool, adaptive pool) and a causal attention block with a symbolic
+batch and length verified, float64 build within 1e-12 of the interpreter, the attention file run at
+(B, T) = (1, 2), (5, 11), (3, 64), sizes no check used, within 1e-5 of PyTorch.
 
 ### ONNX opsets, native programs, every symbolic dim (0.3)
 
@@ -745,8 +835,9 @@ if torchvision is not None:
 * PyTorch modules: only dim 0 is symbolic automatically; other dims through `dynamic_dims` /
   `--dynamic`, by argument path (nested arguments included) with an optional range. A dim is never
   guessed: the caller names it. Native models keep every symbolic dim of their signature.
-* A device probe is one input. It shows the device computes that input right, not every shape; the
-  first call check of a compiled executor still runs at each new shape.
+* Device probes are the sizes the export checked (the example, the second batch, each named dim at
+  its second size). They show the device computes those right, not every shape; the first call check
+  of a compiled executor still runs at each new shape.
 * Native models export to deploy targets from their own IR (`export_to`, no torch.export); the
   `truestar export --to` command line still takes PyTorch modules. A symbol that appears only inside
   an expression of an input dim (`T - 1`) gets no second size check (TS1782). Random draws and

@@ -408,6 +408,16 @@ SMALL_GRID_ROWS = 512    # 128 row tile: up 128 columns wide, the row kernels 25
 DA_TILE = dict(BM=32, BN=128, num_warps=4, num_stages=4)   # strict float32 da kernel, every batch
 WG_TILE = dict(BM=128, BN=128, BK=16, num_warps=8, num_stages=2)   # strict float32 weight gradients
 K_MAJOR_ROWS = 512       # rows per expert from which the forward reads n contiguous weight copies
+# 16 bit tiles from HALF_ROWS rows per expert on (``config``): the forward's up and down projections and
+# the backward's da, dx and gate_up weight gradient kernels. Order free
+# keys only (rows per program, columns, warps, stages): BK, the reduction block of every sum, is the
+# rule's, so every output and gradient keeps its bits (tests/test_moe_half_tiles.py).
+HALF_UP = dict(BM=64, BN=128, num_warps=8, num_stages=3)
+HALF_DOWN = dict(BM=64, BN=256, num_warps=8, num_stages=3)
+HALF_DA = dict(BM=64, BN=128, num_warps=4, num_stages=3)
+HALF_DX = dict(BM=64, BN=256, num_warps=8, num_stages=3)
+HALF_WGU = dict(BM=128, BN=256, BK=64, num_warps=8, num_stages=3)
+HALF_ROWS = 512
 
 
 def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: bool = False, device=None) -> dict:
@@ -421,7 +431,15 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
       is one fused multiply add chain over the reduction index in order, so these tiles give the
       bits any other tiles give on that device.
 
-    * 16 bit floats: tensor core tiles (the L4 sweep of 2026-11-27).
+    * 16 bit floats: tensor core tiles (the L4 sweep of 2026-11-27). From ``HALF_ROWS`` rows per
+      expert the forward's up projection runs 64 x 128 programs (``HALF_UP``), its down projection
+      64 x 256 (``HALF_DOWN``), and the backward's da (``HALF_DA``), dx (``HALF_DX``) and gate_up
+      weight gradient (``HALF_WGU``) kernels take wider tiles too. L40S at 1500 MHz, bfloat16, 12-09,
+      every variant bitwise equal to the old tiles in the forward and every gradient: mixtral T8192
+      forward 3.39 -> 2.72 ms, step 11.80 -> 9.19; qwen3 T8192 forward 6.48 -> 5.20, step 22.18 ->
+      17.09; mixtral T2048 step 2.72 -> 2.48. Under 512 rows per expert they lost: the backward tiles
+      at qwen3 T2048 (256 rows, step 5.12 -> 5.26), the forward tiles in its compiled training step
+      (official bench, 5.01 -> 5.21) and at qwen3 T512 (64 rows, forward 1.102 -> 1.112).
     * TF32 float32: tensor cores as well, the same tiles with a 32 wide reduction block.
     * Strict float32 (FMA units): the contraction kernels' measured strict float32 rule
       (kernel/triton_backend._ref_sm_ieee): the widest tile, 128 rows by 256 columns with a 16 wide
@@ -463,9 +481,13 @@ def config(dtype: torch.dtype, T: int, k: int, E: int, H: int, I: int, tf32: boo
     rows = T * k / max(1, E)                     # average rows per expert
     if half:
         bm = 128 if rows >= 256 else 64
-        return dict(BM=bm, BK=64, up=dict(BN=64, num_warps=8 if bm == 128 else 4, num_stages=3),
-                    rows=dict(BN=128, num_warps=8 if bm == 128 else 4, num_stages=3),
-                    wg=dict(BM=128, BN=128, BK=64, num_warps=4, num_stages=3))
+        cfg = dict(BM=bm, BK=64, up=dict(BN=64, num_warps=8 if bm == 128 else 4, num_stages=3),
+                   rows=dict(BN=128, num_warps=8 if bm == 128 else 4, num_stages=3),
+                   wg=dict(BM=128, BN=128, BK=64, num_warps=4, num_stages=3))
+        if rows >= HALF_ROWS:
+            cfg["up"], cfg["down"] = dict(HALF_UP), dict(HALF_DOWN)
+            cfg["da"], cfg["dx"], cfg["wgu"] = dict(HALF_DA), dict(HALF_DX), dict(HALF_WGU)
+        return cfg
     if tf32:
         bm = 128 if rows >= 256 else 64
         return dict(BM=bm, BK=32, up=dict(BN=64, num_warps=8 if bm == 128 else 4, num_stages=3),
@@ -550,8 +572,14 @@ def fma_only(device) -> bool:
     return torch.cuda.get_device_capability(dev) < (8, 0)
 
 
+# da (the rows kernel with the activation backward epilogue, which reads h and writes two outputs per
+# element) takes 16 columns: from Triton 3.8 on, its float32 tanh GELU variant at 64 columns on 8
+# warps spills 32 B on sm_75 (Triton 3.7.1 did not), and 32 columns still spill 12 B under 3.8.0. At
+# 16 columns on 8 warps every activation in float32, float16 and bfloat16 spills nothing, at most 79
+# registers (ptxas -v, Triton 3.8.0 and 3.9.0, 2026-12-09). On an FMA only GPU each output is one
+# fused multiply add chain over the reduction index in order, so the column count changes no bit.
 FMA_RULE = dict(BM=64, BK=16, up=dict(BN=64, num_warps=8, num_stages=2),
-                rows=dict(BN=64, num_warps=8, num_stages=2),
+                rows=dict(BN=64, num_warps=8, num_stages=2), da=dict(BN=16, num_warps=8, num_stages=2),
                 wg=dict(BM=64, BN=128, BK=16, num_warps=8, num_stages=2), rule="fma")
 
 LAUNCHES: dict = {}   # (rule, kernel) -> launches of the tiles method (structural proof of the path taken)

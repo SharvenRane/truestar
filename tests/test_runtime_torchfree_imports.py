@@ -169,14 +169,28 @@ def _resolve(mod, node):
     return out
 
 
+def _type_checking_only(node):
+    """True for ``if TYPE_CHECKING:`` (also ``typing.TYPE_CHECKING`` or a module's private alias of it,
+    such as truestar/__init__.py's ``_TYPE_CHECKING``): typing.TYPE_CHECKING is False at run time, so
+    the body of that branch never runs (its else branch does)."""
+    t = node.test
+    name = t.id if isinstance(t, ast.Name) else t.attr if isinstance(t, ast.Attribute) else None
+    return name in ("TYPE_CHECKING", "_TYPE_CHECKING")
+
+
 def _module_level_imports(tree):
     """Imports that run when the module is imported (import statements and dynamic import calls):
-    not inside a function body."""
+    not inside a function body, and not in the body of an ``if TYPE_CHECKING:`` branch, which never
+    runs (_type_checking_only)."""
     out = []
 
     def visit(n):
         for c in ast.iter_child_nodes(n):
             if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(c, ast.If) and _type_checking_only(c):
+                for b in c.orelse:
+                    visit(ast.Module(body=[b], type_ignores=[]))
                 continue
             if isinstance(c, (ast.Import, ast.ImportFrom)):
                 out.append(c)
@@ -471,3 +485,19 @@ def test_dynamic_imports_with_a_constant_name_are_followed_and_computed_ones_are
                    "builtin": [("torch", True)],
                    "computed": [(UNRESOLVED, None)],
                    "clean": [("truestar.clean", False)]}
+
+
+def test_the_module_level_scan_skips_only_the_type_checking_branch():
+    """The scan counted the imports of truestar/__init__.py's type checker block (7f533e2c, never run:
+    typing.TYPE_CHECKING is False at run time) as module level imports, so every Truestar module
+    seemed to import torch through ``truestar -> truestar.optim``. The body of that branch is left
+    out; its else branch and every other ``if`` are still scanned."""
+    tree = ast.parse(
+        "from typing import TYPE_CHECKING as _TYPE_CHECKING\n"
+        "import typing\n"
+        "if _TYPE_CHECKING:\n    import torch\nelse:\n    import json\n"
+        "if typing.TYPE_CHECKING:\n    import torch.nn\n"
+        "if DEBUG:\n    import torch.cuda\n")
+    names = sorted(a.name for n in _module_level_imports(tree) if isinstance(n, ast.Import) for a in n.names)
+    assert names == ["json", "torch.cuda", "typing"]
+    assert _imports_torch("truestar") is None

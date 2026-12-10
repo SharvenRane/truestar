@@ -52,13 +52,15 @@ def add_firstdiff(sub) -> None:
     f = sub.add_parser("firstdiff", help="name the first tensor whose bits differ between two "
                                          "dumps (activations, checkpoints, logprobs), with its ULP "
                                          "size")
-    f.add_argument("a", help="dump A: .safetensors, .pt, .npz, .jsonl or .json")
+    f.add_argument("a", help="dump A: .safetensors, .npz, .jsonl or .json (.pt only with --allow-pickle)")
     f.add_argument("b", help="dump B")
     f.add_argument("--reference", default=None, help="a reference dump (e.g. float64) to say "
                                                      "which side is closer")
     f.add_argument("--order", default=None, help="file (default), natural, or a file with one "
                                                  "tensor name per line")
     f.add_argument("--top", type=int, default=10, help="further differing tensors to list")
+    f.add_argument("--allow-pickle", action="store_true",
+                   help="read .pt/.pth/.bin dumps you trust, in a separate process (docs/SAFE_LOADING.md)")
     f.add_argument("--json", dest="json_path", help="also write the agent JSON here")
     f.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
@@ -130,15 +132,22 @@ def add_bits(sub) -> None:
                                                        "eager every module's output) for firstdiff")
     r.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    from .prreceipt import add_flag
+
+    add_flag(r)
     c = s2.add_parser("check", help="rerun and compare with BITS.json (exit 1 when changed)")
     c.add_argument("bits", help="BITS.json")
     c.add_argument("--model", default=None, help="model file (default: the recorded path)")
     c.add_argument("--ack", default=None, help="acknowledgement file (default BITS_ACK.txt next "
                                                "to BITS.json)")
     c.add_argument("--device", default=None, help="default: the recorded device")
+    c.add_argument("--allow-pickle", action="store_true",
+                   help="read a BITS.pt dump recorded before 0.5 (pickle), in a separate process; "
+                        "record again to get BITS.safetensors (docs/SAFE_LOADING.md)")
     c.add_argument("--json", dest="json_path", help="also write the agent JSON here")
     c.add_argument("--format", choices=("text", "agent"), default="text",
                    help="text: a report for people; agent: one JSON document on stdout (docs/AGENT_INTERFACE.md)")
+    add_flag(c)
 
 
 def add_bisect(sub) -> None:
